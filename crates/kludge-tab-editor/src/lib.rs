@@ -45,6 +45,7 @@ mod dap_run;
 use dap_console::{ConsoleRow, DapView, dap_log_pane};
 mod dap_vars;
 mod edit_session;
+mod goto;
 mod gutter_git;
 mod lsp_ui;
 mod note_links;
@@ -379,6 +380,9 @@ pub struct EditorTab {
     markdown_viewer: String,
     /// A `:preview!` launch in flight; its report lands in `poll`.
     md_launch: Option<kludge_buffer::markdown::Launch>,
+    /// `gx`: the OS opener on a URL, detached; its report lands in
+    /// `poll`.
+    url_launch: Option<kludge_buffer::markdown::Launch>,
     /// The terminal viewer `:preview!` handed the shell (its name), until
     /// `after_resume`.
     md_viewer_running: Option<String>,
@@ -859,6 +863,7 @@ impl EditorTab {
             preview_focused: false,
             markdown_viewer: config.ui.markdown_viewer.clone(),
             md_launch: None,
+            url_launch: None,
             md_viewer_running: None,
             open_opts: open_opts_from_config(&config),
             trim_trailing: config.editor.trim_trailing,
@@ -1073,30 +1078,6 @@ impl EditorTab {
         // Newly-opened buffer inherits its breakpoint markers from
         // the persisted set.
         self.refresh_breakpoint_markers();
-    }
-
-    /// Drain LSP go-to-definition jumps from any open buffer (not just
-    /// the active one — a stale response from a backgrounded pane is
-    /// still meaningful). For each: open or focus the target file,
-    /// then seek the cursor on the now-active buffer.
-    fn consume_pending_jumps(&mut self) -> bool {
-        let mut jumps: Vec<kludge_buffer::PendingJump> = Vec::new();
-        for buf in self.buffers.iter_mut() {
-            if let Some(j) = buf.take_pending_jump() {
-                jumps.push(j);
-            }
-        }
-        let jumped = !jumps.is_empty();
-        for j in jumps {
-            if let Some(here) = self.here_loc() {
-                self.jumps.push(here, same_line);
-            }
-            self.open_or_focus(j.path);
-            if let Some(buf) = self.active_buffer_mut() {
-                buf.jump_to(j.line as usize, j.col as usize);
-            }
-        }
-        jumped
     }
 
     /// Split the active leaf in `dir`. If `path` is given, the new pane
@@ -2331,8 +2312,16 @@ impl Tab for EditorTab {
     }
 
     fn poll(&mut self) -> bool {
-        let jumped = self.consume_pending_jumps();
+        // Every LSP answer drains here, never in `render`: the shell only
+        // draws within a settle window of a change, so an answer drained
+        // by a render (a go-to-definition from a cold pyright, a hover)
+        // waited for the next keypress.
+        let mut streamed = false;
+        for buf in self.buffers.iter_mut() {
+            streamed |= buf.refresh_lsp();
+        }
         let lsp = self.poll_lsp_answers();
+        let jumped = self.poll_url_launch();
         self.drain_dap_events();
         let run = self.drain_run_events();
         let evals = self.poll_dap_evals() | self.poll_dap_vars();
@@ -2360,6 +2349,7 @@ impl Tab for EditorTab {
         // idle editor (static file, no debugger) returns false → the
         // shell skips its render, which is the whole point.
         jumped
+            || streamed
             || lsp
             || run
             || evals
@@ -2978,8 +2968,12 @@ impl Tab for EditorTab {
         let origins = buf.take_jumps();
         let marks = buf.take_mark_requests();
         let float = buf.take_diag_float_request();
+        let host = buf.take_host_request();
         if float {
             self.open_diag_float();
+        }
+        if let Some(req) = host {
+            self.host_request(req);
         }
         for from in origins {
             self.jumps.push((path.clone(), from.row, from.col), same_line);
@@ -3415,6 +3409,10 @@ impl Tab for EditorTab {
                         "Replace the character under the cursor (`3rx` replaces three)",
                     ),
                     ("~", "Toggle case and step right (`3~`)"),
+                    (
+                        "gu / gU / g~ {motion}",
+                        "Lowercase / uppercase / toggle case over a motion or object (`gUiw`, `gu3w`); `guu` `gUU` `g~~` the line (`3gUU`); visual `u` `U` `~`",
+                    ),
                     ("J / gJ", "Join lines with / without a space"),
                     (
                         "U",
@@ -3487,7 +3485,28 @@ impl Tab for EditorTab {
                     ("<leader> r r / gr", "References in a picker (type to filter, Enter jumps)"),
                     ("<leader> r f", "Format the buffer (`[editor] format_on_save` after :w)"),
                     ("<leader> r s", "Document symbols (outline) picker"),
-                    ("<leader> r d", "Go to definition"),
+                    (
+                        "<leader> r d / gd",
+                        "Go to definition; when the server has none (or no server runs: Groovy, shell, a missing pyright) this file's declarations, then the code index; the status says which and why",
+                    ),
+                    (
+                        "gD",
+                        "Go to declaration (the definition on a server without declarations)",
+                    ),
+                    ("<leader> r t / gy", "Go to the type definition"),
+                    (
+                        "<leader> r i",
+                        "Implementations: one jumps, several open the picker",
+                    ),
+                    (
+                        "gf",
+                        "Open the file named under the cursor (beside this file, then the project); path:line[:col] lands there",
+                    ),
+                    (
+                        "gx",
+                        "Open the URL under the cursor in the OS opener (open / xdg-open)",
+                    ),
+                    ("K", "Hover: the type / docs at the cursor in a popup"),
                     ("<leader> r w", "Workspace symbols for the word under the cursor"),
                     ("<leader> r l", "Diagnostics of every open buffer (the list); Enter jumps"),
                     ("]d / [d", "Next / previous diagnostic in the buffer, wrapping"),
@@ -3758,6 +3777,15 @@ impl Tab for EditorTab {
         {
             return Some(z_sheet());
         }
+        if !self.explorer_focused
+            && self.picker.is_none()
+            && self
+                .active_buf_idx()
+                .and_then(|i| self.buffers.get(i))
+                .is_some_and(Buffer::g_chord_pending)
+        {
+            return Some(goto::g_sheet());
+        }
         if self.leader_tab_pending {
             return Some(kludge_tab_api::tab_sheet(self.leader_char, "Esc  cancel"));
         }
@@ -4008,11 +4036,42 @@ const EDITOR_NORMAL_HERE: &[kludge_tab_api::HereKey] = &[
         "comment",
         "The agent writes doc comments (the code at the cursor / the file); y applies",
     ),
+    (
+        "gd",
+        "definition",
+        "Go to definition (LSP; with none, or no server, this file's declarations then the code index - the status says which)",
+    ),
+    (
+        "gD",
+        "declaration",
+        "Go to declaration (the definition on a server without declarations)",
+    ),
+    ("gy", "type definition", "Go to the type definition (LSP)"),
     ("gr", "references", "LSP references in a picker"),
+    (
+        "gf",
+        "file under cursor",
+        "Open the file named under the cursor, beside this file then in the project; path:line[:col] lands there",
+    ),
+    (
+        "gx",
+        "URL under cursor",
+        "Open the URL under the cursor in the OS opener",
+    ),
+    (
+        "gu / gU",
+        "case",
+        "Lowercase / uppercase a motion (gUiw, gu3w; guu gUU the line); g~ toggles; visual u / U / ~",
+    ),
+    (
+        "K",
+        "hover",
+        "The type / docs at the cursor in a popup (LSP)",
+    ),
     (
         "<leader> r",
         "lsp",
-        "n rename, r references, d definition, f format, s / w symbols, l diagnostics",
+        "n rename, r references, d definition, t type definition, i implementations, f format, s / w symbols, l diagnostics",
     ),
     (
         "<leader> [ / ]",
@@ -4021,7 +4080,11 @@ const EDITOR_NORMAL_HERE: &[kludge_tab_api::HereKey] = &[
     ),
     ("<leader> v", "block", "Visual block mode (vim's Ctrl-V)"),
     (":s/a/b/g", "substitute", ":s :%s :'<,'>s :N,Ms; flags g c i"),
-    ("<leader> r d", "definition", "Go to definition (LSP)"),
+    (
+        "<leader> r d / r t / r i",
+        "definition",
+        "Go to definition (as gd) / type definition (as gy) / implementations (one jumps, several: the picker)",
+    ),
     (
         "<leader> a",
         "code actions",
@@ -4114,6 +4177,11 @@ const EDITOR_VISUAL_HERE: &[kludge_tab_api::HereKey] = &[
         "Reindent the selected lines / reflow them to [editor] textwidth",
     ),
     ("gc", "comment", "Toggle comments on the selected lines"),
+    (
+        "u / U / ~",
+        "case",
+        "Lowercase / uppercase / toggle the case of the selection (also gu / gU / g~)",
+    ),
     ("S{char}", "surround", "Surround the selection: S\" S) St<div>"),
     (":", "command", "An ex command over the selection (:'<,'>s/a/b/)"),
     (
@@ -4424,6 +4492,8 @@ const LEADER_TREE: &[(&str, &str)] = &[
     ("r s", "document symbols"),
     ("r w", "workspace symbols"),
     ("r d", "go to definition"),
+    ("r t", "go to type definition"),
+    ("r i", "implementations"),
     ("r l", "diagnostics list"),
     ("v", "visual block"),
     ("[", "jump back"),
@@ -4980,7 +5050,7 @@ impl EditorTab {
             (Some(parts[0]), parts[1])
         };
 
-        buf.refresh_lsp();
+        // No `refresh_lsp` here: answers drain in `Tab::poll`.
         buf.render_with_opts(frame, body, focused, opts);
         // After the buffer: the gutter reads the rows it actually drew
         // (scroll, wrap and closed folds included).

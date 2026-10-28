@@ -27,7 +27,7 @@ server's `ClientMsg::KgIndex`, its upgrade pass and git watch
 | `embedder.rs` | `Embedder` trait; `HashEmbedder` (tests, probes) |
 | `symbols.rs` (+ `symbols/tests.rs`) | `Lang`, `lang_of`, `Symbol`, `SymbolKind`, `scan` |
 | `chunk.rs` | `chunk_file` (item-shaped), `chunk_lines` (the old windows), `embed_text` |
-| `index.rs` | `Index`: walk, run, store, `symbol` / `symbols_in`, roots, version, `Hit` |
+| `index.rs` | `Index`: walk, run, store, `symbol` / `symbols_in`, roots, version, `Hit`; `symbols_named(kv, repo, name)` (5.13): every symbol whose qualname or name is exactly `name`, over a bare `KvStore` (no embedder / vector store) - the Editor's `gd` fallback |
 | `hybrid.rs` | `Index::search` / `search_where` / `search_multihop` (an alias) |
 | `edges.rs` | `uses` edges: `SymbolId`, `Edge`, `edges_out` / `edges_in` / `clear_edges_for_file`; the new-name pass; the hub's `dep` / `depends` edges (`write_repo_edges`, `depends_edges`) |
 | `hub.rs` | `RepoHub` / `Dep` / `REPOS_TABLE`, `Index::hub` / `hubs`, the writer `write_hub`, `FileHub` (a file's hub facts), `entry_points`, `lang_label`, `layout`, `watch_targets` |

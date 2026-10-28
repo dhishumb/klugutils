@@ -33,7 +33,7 @@ pub(crate) fn prep(
     buf.set_format_on_save(fos.applies_to(buf.syntax_ext.as_deref()));
 }
 
-fn utf16_to_char(line: &str, u: u32) -> usize {
+pub(crate) fn utf16_to_char(line: &str, u: u32) -> usize {
     let mut units = 0u32;
     for (i, c) in line.chars().enumerate() {
         if units >= u {
@@ -45,7 +45,7 @@ fn utf16_to_char(line: &str, u: u32) -> usize {
 }
 
 /// A path shortened for a picker row: relative to `root` when under it.
-fn short(path: &Path, root: Option<&Path>) -> String {
+pub(crate) fn short(path: &Path, root: Option<&Path>) -> String {
     root.and_then(|r| path.strip_prefix(r).ok())
         .unwrap_or(path)
         .display()
@@ -209,10 +209,21 @@ impl EditorTab {
                 }
             }
             // `d` go to definition (was `<leader> d`, now the debug
-            // group); the diagnostics list moved to `l`.
+            // group; also `gd`); the diagnostics list moved to `l`.
             KeyCode::Char('d') => {
                 if let Some(b) = self.active_buffer_mut() {
                     b.request_definition();
+                }
+            }
+            // `t` type definition (also `gy`), `i` implementation.
+            KeyCode::Char('t') => {
+                if let Some(b) = self.active_buffer_mut() {
+                    b.request_goto(kludge_lsp::Goto::TypeDefinition);
+                }
+            }
+            KeyCode::Char('i') => {
+                if let Some(b) = self.active_buffer_mut() {
+                    b.request_goto(kludge_lsp::Goto::Implementation);
                 }
             }
             KeyCode::Char('l') => self.open_diagnostics_picker(),
@@ -237,7 +248,7 @@ impl EditorTab {
             KeyCode::Char('m') => self.open_recent_picker(),
             KeyCode::Esc => self.set_status("lsp chord cancelled".into(), StatusKind::Info),
             other => self.set_status(
-                format!("lsp chord: unknown key {other:?} - try n/r/d/f/s/w/l/h/v/e/m"),
+                format!("lsp chord: unknown key {other:?} - try n/r/d/t/i/f/s/w/l/h/v/e/m"),
                 StatusKind::Error,
             ),
         }
@@ -259,8 +270,9 @@ impl EditorTab {
         any
     }
 
-    fn handle_answer(&mut self, _from: usize, a: LspAnswer) {
+    fn handle_answer(&mut self, from: usize, a: LspAnswer) {
         match a {
+            LspAnswer::Goto { kind, word, result } => self.goto_answer(from, kind, &word, result),
             LspAnswer::Rename(edit) => {
                 let msg = self.apply_workspace_edit(&edit);
                 self.set_status(format!("rename: {msg}"), StatusKind::Info);
@@ -292,7 +304,7 @@ impl EditorTab {
 
     /// The text of `path` as this session sees it: an open buffer's,
     /// else the shared store's, else the disk's.
-    fn text_of(&self, path: &Path) -> Option<String> {
+    pub(crate) fn text_of(&self, path: &Path) -> Option<String> {
         if let Some(b) = self.buffers.iter().find(|b| b.path == path) {
             return Some(b.text());
         }
@@ -307,7 +319,7 @@ impl EditorTab {
         fs::read_to_string(path).ok()
     }
 
-    fn location_items(&self, locs: &[Location]) -> Vec<PickItem> {
+    pub(crate) fn location_items(&self, locs: &[Location]) -> Vec<PickItem> {
         let root = self.current_project_root.clone();
         let mut cache: HashMap<PathBuf, Vec<String>> = HashMap::new();
         locs.iter()

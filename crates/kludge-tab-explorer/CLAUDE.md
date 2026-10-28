@@ -217,6 +217,11 @@ the shared document: the inline edit `sync_shared`s before each key and
 in `poll`). Dirty, it stays open with `unsaved changes | :wq to save,
 :q! to discard`. `F1` / `F3` / `F4` still fire
 from inside it. (There are no Alt escapes — AeroSpace owns Alt.)
+Its LSP answers drain in `Tab::poll` (`poll_edit_lsp`: `refresh_lsp`
+and `poll_lsp_requests`), never in `render` (5.13): `gd` / `gD` / `gy`
+in this file move the cursor, into another file post
+`TabAction::OpenAt` (the Editor opens it there); a list answer (`gr`,
+symbols) and `gf` / `gx` say to use the Editor tab.
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |

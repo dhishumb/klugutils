@@ -175,6 +175,8 @@ them, not just this tab.
 | Search word  | `*` / `#` (whole word); `n` / `N` continue, backward after `#` |
 | Indent       | `>>` / `<<` with a count, visual `>` / `<`; one `tab_width` of spaces, a tab in a tab-indented file |
 | Small edits  | `r{c}` (`3rx`), `~` (`3~`), `P`, `J` (vim join, one space) / `gJ` (no space) |
+| Case         | `gu` / `gU` / `g~` + motion / object (`gUiw` `gu3w` `g~ip`), `guu` `gUU` `g~~` (`3gUU`, `gugu`), visual `u` `U` `~`; one undo step, `.` repeats |
+| Go to        | `gd` definition, `gD` declaration, `gy` type definition, `gr` references (see "Go to" below); `gf` the file under the cursor, `gx` the URL under the cursor |
 | Redo         | `U` (Helix-style; vim's line-undo `U` is dropped). `Ctrl+R` still works if it gets through. |
 | Comments     | `gcc` (`3gcc`), `gc{motion}` (`gc3j` `gcip` `gcG`), visual `gc`; the syntax by grammar, extension, then file name (`Jenkinsfile` `//`, `Dockerfile` / `Makefile` / `.env` `#`); none -> `no comment syntax for <file>` in the modeline. List: `kludge-buffer` CLAUDE.md. Tests: `daily_tests::gcc_*`, kludge-core `app::editor_comment_tests` (through the shell: `3gcc` is a count, not a tab jump) |
 | Surround     | `ys{motion}{char}`, `yss{char}`, `cs{old}{new}`, `ds{char}`, visual `S{char}`; `t` / `<` take a tag |
@@ -205,14 +207,59 @@ leader.
 | `<leader> r n` | Rename: `rename_prompt` (status line, prefilled with `Buffer::word_under_cursor`), `Enter` -> `Buffer::request_rename` |
 | `<leader> r r` / `gr` | References -> the location picker (`lsp_ui::Picker`) |
 | `<leader> r f` | Format (`Buffer::request_format`; applied in the buffer, one undo) |
-| `<leader> r d` | Go to definition (was `<leader> d`, which is the debug group now) |
+| `<leader> r d` / `gd` | Go to definition (was `<leader> d`, which is the debug group now) |
+| `gD` | Go to declaration (the definition on a server without declarations) |
+| `<leader> r t` / `gy` | Go to the type definition |
+| `<leader> r i` | Implementations: one jumps, several open the picker |
 | `<leader> r s` / `<leader> r w` | Document / workspace symbols picker |
 | `<leader> r l` | Diagnostics of every open buffer in the picker |
 | `<leader> v` | Visual block (`Buffer::start_block`) |
 | `<leader> [` / `<leader> ]` | Jump list back / forward |
 
 - **Answers drain in `Tab::poll`** (`poll_lsp_answers` ->
-  `Buffer::poll_lsp_requests`), never in `render`. A rename's
+  `Buffer::poll_lsp_requests`, and every buffer's `refresh_lsp`:
+  diagnostics, completion, hover, signature help, code actions), never
+  in `render`. Until 5.13 `render_leaf` called `refresh_lsp` and the
+  go-to-definition answer was consumed there (`consume_pending_jumps`,
+  gone): the shell draws only within 1.5 s of a change, so a cold
+  pyright / indexing rust-analyzer answer sat in its channel until the
+  next keypress - "`<leader> r d` did nothing" (with `gd` unbound: "gd
+  does not open definitions").
+- **Go to** (`src/goto.rs`). `LspAnswer::Goto { kind, word, result }`
+  from `poll`: `Found` -> `location_items`; one -> the jump list gets
+  here, `goto_loc` there; several -> the picker (`definition (2)`,
+  `implementation (2)`). `Nothing(why)` for a definition / declaration
+  with a word: first this buffer's declarations (`kludge_kg::scan` of
+  its text when `lang_of` knows the file: Python, TS / JS, Rust, Go,
+  Groovy / Jenkinsfile, shell, SQL; `note_links::decl_row` for the row,
+  the name's column), then the code index - `kludge_kg::symbols_named
+  (kv, None, word)` over `EditorTab::kv` (exact qualname or name,
+  `kg/names` -> `kg/symbols`, two prefix reads; no embedder, no vector
+  store), kept when `repo/path` is under the canonical project root, at
+  most 50, each row's line read through `text_of` (open buffer, shared
+  store, disk). One hit jumps with the status `definition (this file;
+  <why>)` / `definition (code index; <why>)`, several open the picker
+  titled the same way with the count. Nothing anywhere: `no definition
+  for `<word>`: <why>; not in this file or the code index`, where why
+  is `the server had none`, `definition: <error>`, `the server has no
+  definition`, `no language server: pyright-langserver not on PATH` or
+  `no language server for this file`. Type definition / implementation
+  have no fallback: `no type definition for `<word>`: <why>`.
+- **`gf` / `gx`**: the buffer leaves a `HostRequest`, taken right after
+  the key (`host_request`). `gf`: an absolute or `~/` name as is, else
+  beside the buffer's file, then the project root, then the session's
+  cwd; the first file wins (canonicalized, so no duplicate buffer), the
+  jump list gets here, `:line[:col]` lands there (`goto_loc`), no line
+  keeps the buffer's cursor (`open_or_focus`); a directory or nothing
+  -> one status line. `gx`: `markdown::open_url(url, ctx.child_env())`
+  (the OS opener, detached, the session's `PATH`; `url_launch`), the
+  report (`opened <url> in open`) on the tab's status line from
+  `poll_url_launch`.
+- **The `g` which-key level**: while the active buffer's grammar waits
+  after `g` in normal mode (`Buffer::g_chord_pending`), `which_key`
+  returns `goto::g_sheet()` (`G_TREE`, the same keys as
+  `kludge_buffer::vim::G_KEYS` - a test checks they agree), like the
+  `z` level. Glyph screen `shell:which-key-editor-g`. A rename's
   `WorkspaceEdit` (`changes` or `documentChanges`) goes through
   `edit_path` per file: an open buffer takes it as one undo step
   (`set_text_undoable`, published to the shared store); a file another
@@ -240,7 +287,23 @@ leader.
   symbols / `format_on_save` list / diagnostics + `]d` against a fake
   Python server (skipped without `python3`), a server without the
   capability, jump list + global marks across `:wsave` / `:wload`,
-  shared registers, and `help_lists_every_new_key`.
+  shared registers, and `help_lists_every_new_key`. `goto_tests`
+  (5.13, a child of `daily_tests`; nothing in it renders - every
+  answer comes through `poll`): `a_late_definition_lands_by_poll_alone`
+  (the fake server holds the answer until the test creates `gate`),
+  `hover_lands_by_poll_alone`, `definition_declaration_type_and_implementations`,
+  `null_and_error_answers_fall_back_then_say_why`,
+  `a_missing_server_binary_is_named`,
+  `no_server_files_jump_by_scan_then_by_the_code_index` (a Jenkinsfile,
+  shell files, an in-memory `SqliteStore` indexed with `HashEmbedder`),
+  `gf_opens_the_file_under_the_cursor`,
+  `gx_hands_the_url_to_the_opener_on_the_session_path` (a fake opener
+  on the child env's `PATH`), `case_operators_through_the_tab`,
+  `the_g_level_has_a_which_key_sheet`. Through the shell: kludge-core
+  `app::editor_goto_tests`. PROBE (`probe_goto_fallback_and_idle_poll`,
+  `#[ignore]`, release): the poll that runs the no-server fallback over
+  a 10,000-line Python buffer - median 3.8 ms, max 15 ms; an idle `poll`
+  with 20 buffers open (each `refresh_lsp`) - median 7.5 us.
 
 ## Editor pass 2 (`src/pass2.rs`, `src/gutter_git.rs`)
 

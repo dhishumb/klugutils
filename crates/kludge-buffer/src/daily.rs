@@ -12,6 +12,7 @@ use super::*;
 use crate::block::{self, Block};
 use crate::comment;
 use crate::edits;
+use crate::goto::{self, FileTarget};
 use crate::macros::MacroRecorder;
 use crate::marks::{MarkRequest, Marks};
 use crate::pairs::{self, PairAction};
@@ -19,9 +20,9 @@ use crate::registers::Registers;
 use crate::substitute::{self, Hit};
 use crate::surround::{self, Wrap};
 use crate::textobj::{self, KObject};
-use crate::vim::OpTarget;
+use crate::vim::{Case, OpTarget};
 use edtui::actions::kludge::{Motion, Operate, Operator, Span as ESpan, Target, TextObject};
-use kludge_lsp::{LspReply, SymbolEntry};
+use kludge_lsp::{Goto, LspReply, SymbolEntry};
 use lsp_types::{Location, WorkspaceEdit};
 
 /// What an LSP request this buffer made came back with, for the host
@@ -39,6 +40,36 @@ pub enum LspAnswer {
         workspace: bool,
         items: Vec<SymbolEntry>,
     },
+    /// A go-to request (`gd` `gD` `gy`, `<leader> r d` / `r t` / `r i`)
+    /// ended: `word` was under the cursor when it was asked.
+    Goto {
+        kind: Goto,
+        word: String,
+        result: GotoResult,
+    },
+}
+
+/// How a go-to request ended.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GotoResult {
+    /// The server's locations (one or more).
+    Found(Vec<Location>),
+    /// Nothing from the server, and why, for the status line: `the
+    /// server had none`, `the server has no type definition`,
+    /// `definition: <error>`, `no language server: pyright-langserver
+    /// not on PATH`, `no language server for this file`. The host may
+    /// look elsewhere first (the Editor: this file, the code index).
+    Nothing(String),
+}
+
+/// What `gf` / `gx` ask the host for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostRequest {
+    /// `gf`: open this file (relative to the buffer's directory, then
+    /// the project root), at its `:line[:col]` when given.
+    OpenFile(FileTarget),
+    /// `gx`: open this URL with the OS opener.
+    OpenUrl(String),
 }
 
 /// A `:s///c` in progress.
@@ -91,6 +122,14 @@ pub(super) struct Extras {
     /// The search being typed came from `?`: `Enter` lands on the hit
     /// before where it started, and `n` / `N` keep going up / down.
     pub(super) search_back: bool,
+    /// The word under the cursor when the go-to request in flight was
+    /// asked (the fallback looks it up).
+    pub(super) goto_word: String,
+    /// A go-to answer known on the key (no LSP for the buffer), handed
+    /// out by the next `poll_lsp_requests`.
+    pub(super) goto_ready: Option<LspAnswer>,
+    /// `gf` / `gx`, for the host ([`Buffer::take_host_request`]).
+    pub(super) host_request: Option<HostRequest>,
 }
 
 impl Extras {
@@ -426,6 +465,11 @@ impl Buffer {
                 | Command::MacroPlay { .. }
                 | Command::DiagJump { .. }
                 | Command::References
+                | Command::Definition
+                | Command::Declaration
+                | Command::TypeDefinition
+                | Command::FileUnderCursor
+                | Command::UrlUnderCursor
         ) && !matches!(
             cmd,
             Command::KOperate {
@@ -593,8 +637,159 @@ impl Buffer {
             Command::MacroPlay { reg, count } => self.play_macro(reg, count),
             Command::DiagJump { next } => self.diag_jump(next),
             Command::References => self.request_references(),
+            Command::Definition => self.request_goto(Goto::Definition),
+            Command::Declaration => self.request_goto(Goto::Declaration),
+            Command::TypeDefinition => self.request_goto(Goto::TypeDefinition),
+            Command::FileUnderCursor => {
+                let row = self.row_chars(self.editor.cursor.row);
+                match goto::file_target(&row, self.editor.cursor.col) {
+                    Some(t) => self.x.host_request = Some(HostRequest::OpenFile(t)),
+                    None => self.set_status_info("gf: no file name under the cursor"),
+                }
+            }
+            Command::UrlUnderCursor => {
+                let row = self.row_chars(self.editor.cursor.row);
+                match goto::url_at(&row, self.editor.cursor.col) {
+                    Some(u) => self.x.host_request = Some(HostRequest::OpenUrl(u)),
+                    None => self.set_status_info("gx: no URL under the cursor"),
+                }
+            }
+            Command::Case {
+                case,
+                target,
+                count,
+            } => {
+                let span = match target {
+                    OpTarget::Edtui(Target::Lines) => {
+                        let r = self.editor.cursor.row;
+                        let end =
+                            (r + count.max(1) - 1).min(self.editor.lines.len().saturating_sub(1));
+                        Some(ESpan {
+                            start: Index2::new(r, 0),
+                            end: Index2::new(end, self.line_len(end)),
+                            linewise: true,
+                            empty: false,
+                        })
+                    }
+                    t => self.target_span(Operator::Yank, t, count),
+                };
+                if let Some(span) = span.filter(|s| !s.empty) {
+                    let col = self.editor.cursor.col;
+                    self.recase(&span, case);
+                    self.editor.cursor = if span.linewise {
+                        Index2::new(
+                            span.start.row,
+                            col.min(self.line_len(span.start.row).saturating_sub(1)),
+                        )
+                    } else {
+                        span.start
+                    };
+                }
+            }
+            Command::CaseVisual(case) => {
+                let Some(sel) = self.editor.selection.take() else {
+                    return;
+                };
+                self.editor.mode = EditorMode::Normal;
+                let (s, e) = (sel.start(), sel.end());
+                let span = ESpan {
+                    start: if sel.line_mode {
+                        Index2::new(s.row, 0)
+                    } else {
+                        s
+                    },
+                    end: if sel.line_mode {
+                        Index2::new(e.row, self.line_len(e.row))
+                    } else {
+                        e
+                    },
+                    linewise: sel.line_mode,
+                    empty: false,
+                };
+                self.recase(&span, case);
+                self.editor.cursor = Index2::new(
+                    s.row,
+                    if sel.line_mode {
+                        0
+                    } else {
+                        s.col.min(self.line_len(s.row).saturating_sub(1))
+                    },
+                );
+            }
             _ => {}
         }
+    }
+
+    /// Change the case of every char `span` covers (its end inclusive;
+    /// linewise: whole rows), as one undo step. Nothing happens (and no
+    /// undo step is taken) when no char changes.
+    fn recase(&mut self, span: &ESpan, case: Case) {
+        let (a, b) = (span.start.row, span.end.row);
+        self.open_folds_touching(a, b);
+        let mut rows: Vec<(usize, Vec<char>)> = Vec::new();
+        for r in a..=b.min(self.editor.lines.len().saturating_sub(1)) {
+            let old = self.row_chars(r);
+            let from = if span.linewise || r > a {
+                0
+            } else {
+                span.start.col
+            };
+            let to = if span.linewise || r < b {
+                old.len()
+            } else {
+                (span.end.col + 1).min(old.len())
+            };
+            let mut new = old.clone();
+            for c in new.iter_mut().take(to).skip(from) {
+                *c = case.apply(*c);
+            }
+            if new != old {
+                rows.push((r, new));
+            }
+        }
+        if rows.is_empty() {
+            return;
+        }
+        self.editor.capture_undo();
+        for (r, v) in rows {
+            self.set_row_chars(r, v);
+        }
+    }
+
+    /// `gf` / `gx`: what the host should open, once.
+    pub fn take_host_request(&mut self) -> Option<HostRequest> {
+        self.x.host_request.take()
+    }
+
+    /// A go-to request (`gd` `gD` `gy`, `<leader> r d` / `r t` / `r i`) at
+    /// the cursor. With no LSP for the buffer, or a server that is not
+    /// running, the answer says so on the next
+    /// [`Buffer::poll_lsp_requests`] (the host can then look elsewhere);
+    /// the status line says it at once.
+    pub fn request_goto(&mut self, kind: Goto) {
+        let word = self.word_under_cursor();
+        let label = kind.label();
+        let (row, col) = self.lsp_position_at_cursor();
+        let failed = self.lsp.as_ref().map(|d| d.server_failure());
+        let why = match failed {
+            None => Some("no language server for this file".to_string()),
+            Some(Some(why)) => Some(format!("no language server: {why}")),
+            Some(None) => None,
+        };
+        if let Some(why) = why {
+            self.set_status_info(&format!("{label}: {why}"));
+            self.x.goto_ready = Some(LspAnswer::Goto {
+                kind,
+                word,
+                result: GotoResult::Nothing(why),
+            });
+            return;
+        }
+        if let Some(doc) = self.lsp.as_mut() {
+            doc.request_goto(kind, row, col);
+        }
+        self.x.goto_word = word;
+        self.set_status_info(&format!("{label}..."));
     }
 
     /// The rows an operator's target covers (a doubled operator: the
@@ -1245,14 +1440,55 @@ impl Buffer {
                 self.status = Some((format!("{what} failed: {first}"), StatusKind::Error));
                 None
             }
+            LspReply::NoServer(why) => {
+                self.status = Some((
+                    format!("{what}: no language server: {why}"),
+                    StatusKind::Error,
+                ));
+                None
+            }
         }
     }
 
-    /// Drain this buffer's rename / references / formatting / symbol
-    /// answers. Formatting is applied here; the rest is returned for the
-    /// host. Call from `Tab::poll`.
+    /// A go-to reply as the host sees it; the status line says what
+    /// happened until the host (maybe after its own lookup) says more.
+    fn goto_answer(&mut self, kind: Goto, r: LspReply<Vec<Location>>) -> LspAnswer {
+        let word = std::mem::take(&mut self.x.goto_word);
+        let label = kind.label();
+        let result = match r {
+            LspReply::Ok(locs) if !locs.is_empty() => GotoResult::Found(locs),
+            LspReply::Ok(_) => GotoResult::Nothing("the server had none".into()),
+            LspReply::Unsupported(cap) => GotoResult::Nothing(format!("the server has no {cap}")),
+            LspReply::Failed(e) => GotoResult::Nothing(format!(
+                "{label}: {}",
+                e.lines().next().unwrap_or("").trim()
+            )),
+            LspReply::NoServer(why) => GotoResult::Nothing(format!("no language server: {why}")),
+        };
+        match &result {
+            GotoResult::Found(_) => self.status = None,
+            GotoResult::Nothing(why) if word.is_empty() => {
+                self.set_status_info(&format!("no {label} here: {why}"));
+            }
+            GotoResult::Nothing(why) => {
+                self.set_status_info(&format!("no {label} for `{word}`: {why}"));
+            }
+        }
+        LspAnswer::Goto { kind, word, result }
+    }
+
+    /// Drain this buffer's rename / references / formatting / symbol /
+    /// go-to answers. Formatting is applied here; the rest is returned
+    /// for the host. Call from `Tab::poll`.
     pub fn poll_lsp_requests(&mut self) -> Vec<LspAnswer> {
         let mut out = Vec::new();
+        if let Some(a) = self.x.goto_ready.take() {
+            out.push(a);
+        }
+        if let Some((kind, r)) = self.lsp.as_mut().and_then(LspDoc::poll_goto) {
+            let a = self.goto_answer(kind, r);
+            out.push(a);
+        }
         let Some(doc) = self.lsp.as_mut() else {
             return out;
         };

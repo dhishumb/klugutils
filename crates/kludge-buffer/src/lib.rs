@@ -13,6 +13,7 @@ pub mod editorconfig;
 pub mod exg;
 pub mod folds;
 pub mod format;
+pub mod goto;
 pub mod indent;
 pub mod jumps;
 pub mod json;
@@ -40,11 +41,8 @@ pub mod vim;
 pub mod wrapmotion;
 
 pub use buffer::{
-    Buffer, BufferOpts, DiskChange, ESC_DIRTY_MSG, EditOutcome, EscOutcome, InlayRow, LspAnswer,
-    OpenOpts,
-    PendingJump,
-    StatusKind, editor_command,
-    esc_closes,
+    Buffer, BufferOpts, DiskChange, ESC_DIRTY_MSG, EditOutcome, EscOutcome, GotoResult,
+    HostRequest, InlayRow, LspAnswer, OpenOpts, StatusKind, editor_command, esc_closes,
 };
 pub use decorations::{
     BracketCache, IndentWidth, RenderOpts, ScreenMap, WhitespaceMode, detect_indent_width,

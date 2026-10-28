@@ -33,7 +33,7 @@ pub use chunk::{Chunk, chunk_file, chunk_lines, embed_text};
 pub use edges::{DEP, DEPENDS, Edge, SymbolId, USES};
 pub use embedder::{Embedder, HashEmbedder};
 pub use hub::{Dep, REPOS_TABLE, RepoHub, watch_targets};
-pub use index::{Hit, INDEX_VERSION, Index, IndexProgress, IndexStats};
+pub use index::{Hit, INDEX_VERSION, Index, IndexProgress, IndexStats, symbols_named};
 pub use neighbourhood::{
     Anchor, Neighbourhood, NeighbourhoodOpts, NoteHit, NoteRef, Packed, Section, SectionKind,
     est_tokens,

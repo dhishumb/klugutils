@@ -948,31 +948,7 @@ impl Index {
         name: &str,
         repo: Option<&str>,
     ) -> Vec<((String, String, String), Option<Symbol>)> {
-        let mut prefix = vec![tag, 0];
-        prefix.extend_from_slice(name.as_bytes());
-        prefix.push(0);
-        if let Some(r) = repo {
-            prefix.extend_from_slice(r.as_bytes());
-            prefix.push(0);
-        }
-        self.kv
-            .iter_prefix(NAMES_TABLE, &prefix)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|(k, _)| {
-                let mut parts = k.split(|b| *b == 0).skip(2);
-                let r = String::from_utf8(parts.next()?.to_vec()).ok()?;
-                let p = String::from_utf8(parts.next()?.to_vec()).ok()?;
-                let q = String::from_utf8(parts.next()?.to_vec()).ok()?;
-                let sym = self
-                    .kv
-                    .get(SYMBOLS_TABLE, &symbol_key(&r, &p, &q))
-                    .ok()
-                    .flatten()
-                    .and_then(|v| serde_json::from_slice::<Symbol>(&v).ok());
-                Some(((r, p, q), sym))
-            })
-            .collect()
+        named_in(&*self.kv, tag, name, repo)
     }
 
     /// The symbols of `path` (repo-relative) in `repo` (canonical), in
@@ -1067,6 +1043,66 @@ pub(crate) fn file_prefix(repo: &str, path: &str) -> Vec<u8> {
 }
 
 /// `repo \0 path \0 qualkey`: a symbol's row (and its id in an edge).
+/// [`Index::named`] over a bare store: the `kg/names` prefix scan and
+/// each match's `kg/symbols` row.
+fn named_in(
+    kv: &dyn KvStore,
+    tag: u8,
+    name: &str,
+    repo: Option<&str>,
+) -> Vec<((String, String, String), Option<Symbol>)> {
+    let mut prefix = vec![tag, 0];
+    prefix.extend_from_slice(name.as_bytes());
+    prefix.push(0);
+    if let Some(r) = repo {
+        prefix.extend_from_slice(r.as_bytes());
+        prefix.push(0);
+    }
+    kv.iter_prefix(NAMES_TABLE, &prefix)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(k, _)| {
+            let mut parts = k.split(|b| *b == 0).skip(2);
+            let r = String::from_utf8(parts.next()?.to_vec()).ok()?;
+            let p = String::from_utf8(parts.next()?.to_vec()).ok()?;
+            let q = String::from_utf8(parts.next()?.to_vec()).ok()?;
+            let sym = kv
+                .get(SYMBOLS_TABLE, &symbol_key(&r, &p, &q))
+                .ok()
+                .flatten()
+                .and_then(|v| serde_json::from_slice::<Symbol>(&v).ok());
+            Some(((r, p, q), sym))
+        })
+        .collect()
+}
+
+/// Every symbol declared with exactly this qualname or this name
+/// (qualname matches first, each once) - the exact half of
+/// [`Index::symbol`] without its "qualname hides names" rule or its
+/// prefix / full-text match, since `find` under the cursor may be a
+/// function or any class's method. Read straight from a store's
+/// `kg/names` and `kg/symbols` rows: no embedder, no vector store, two
+/// indexed prefix reads. `repo` (canonical root) narrows to one root.
+/// The Editor's go-to-definition fallback calls it on a key press.
+pub fn symbols_named(kv: &dyn KvStore, repo: Option<&str>, name: &str) -> Vec<Symbol> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Vec::new();
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for tag in *b"qn" {
+        for (id, s) in named_in(kv, tag, name, repo) {
+            if let Some(s) = s
+                && seen.insert(id)
+            {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn symbol_key(repo: &str, path: &str, qualkey: &str) -> Vec<u8> {
     format!("{repo}\0{path}\0{qualkey}").into_bytes()
 }
@@ -1463,6 +1499,24 @@ mod root_tests {
         // No exact one: a prefix.
         assert_eq!(ix.symbol(None, "find_a")[0].qualname, "UserRepo.find_all");
         assert!(ix.symbol(Some("/elsewhere"), "find").is_empty());
+        // The bare-store lookup (the Editor's `gd` fallback): every exact
+        // `find`, the function and the method, never the prefix match.
+        let named = |repo: Option<&str>, q: &str| -> Vec<String> {
+            symbols_named(&*ix.kv, repo, q)
+                .into_iter()
+                .map(|s| s.qualname)
+                .collect()
+        };
+        assert_eq!(
+            named(Some(&root), "find"),
+            vec!["find".to_string(), "UserRepo.find".to_string()]
+        );
+        assert_eq!(
+            named(None, "UserRepo.find"),
+            vec!["UserRepo.find".to_string()]
+        );
+        assert!(named(None, "find_a").is_empty(), "no prefix match");
+        assert!(named(Some("/elsewhere"), "find").is_empty());
         let in_file = ix.symbols_in(&root, "repo.py");
         assert_eq!(
             in_file

@@ -6,6 +6,53 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **"When browsing through code `gd` does not open definitions. The
+  keybind that is in help did not do anything."** (`kludge-buffer`,
+  `kludge-tab-editor`, `kludge-lsp`, `kludge-tab-explorer`). Three
+  causes. `gd` was not bound: the vim grammar's `g` level cancelled
+  every key it did not know, silently. `<leader> r d` (the key in the
+  help) sent the request, but its answer - like hover (`K`),
+  completion, signature help, code actions and diagnostics - was
+  drained only while the Editor rendered, and the shell renders only
+  within 1.5 s of a change: a cold pyright or typescript-language-server,
+  or rust-analyzer still indexing, answered later and the jump waited
+  for the next keypress. And the outcomes were silent: a `null` answer
+  left `go-to-definition...` up forever, an error answer was dropped,
+  and a language server whose binary is not on `PATH` failed without a
+  word. Every LSP answer now drains in `Tab::poll` (the Files tab's
+  inline edit too); no render path drains one.
+- A go-to request always ends in a jump, the location picker or one
+  line saying why: `no definition for `x`: the server had none` /
+  `definition: <error>` / `the server has no definition` / `no language
+  server: pyright-langserver not on PATH` / `no language server for this
+  file`. `K` with a `null` answer says `no hover information here`.
+
+### Added
+
+- **`gd` go to definition** (as `<leader> r d`), with a fallback when
+  the language server has nothing - or there is none (Groovy /
+  Jenkinsfile, shell, a missing pyright): the declarations in the
+  buffer itself, then the project's code index (an exact-name lookup in
+  the store, no embedding). One hit jumps (`definition (code index; no
+  language server for this file)`), several open the picker.
+- **`gD`** go to declaration (the definition on servers without
+  declarations), **`gy`** / **`<leader> r t`** go to the type
+  definition, **`<leader> r i`** implementations (one jumps, several
+  open the picker). The client now advertises declaration, type
+  definition and implementation.
+- **`gf`** opens the file named under the cursor (beside the file, then
+  in the project; `path:line[:col]` lands on the spot), **`gx`** opens
+  the URL under the cursor in the OS opener.
+- **Case operators**: `gu` / `gU` / `g~` with any motion or object
+  (`gUiw`, `gu3w`), `guu` / `gUU` / `g~~` for lines (`3gUU`), visual
+  `u` / `U` / `~`; one undo step each, `.` repeats.
+- The which-key sheet has a `g` level listing every `g` key; the `?`
+  modal's Here table lists `gd gD gy gr gf gx gu gU K`.
+- `kludge_kg::symbols_named(kv, repo, name)`: the exact-name symbol
+  lookup over a bare store.
+
 ## [5.12.0] — 2026-10-27
 
 **5.12.0** (minor): kludge as `$EDITOR`. `kludge <file>` opens the file

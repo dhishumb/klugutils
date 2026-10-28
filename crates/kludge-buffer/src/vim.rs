@@ -21,6 +21,60 @@ pub const Z_KEYS: &[&str] = &[
     "a", "o", "c", "v", "R", "M", "j", "k", "J", "K", "z", "t", "b",
 ];
 
+/// The `g` chord's second keys (normal mode), for the which-key sheet
+/// and the help.
+pub const G_KEYS: &[&str] = &[
+    "g", "d", "D", "y", "r", "f", "x", "u", "U", "~", "c", "q", "v", "i", "l", ";", ",", "e", "E",
+    "J", "j", "k",
+];
+
+/// What a case operator does (`gu` / `gU` / `g~`, visual `u` / `U` / `~`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Case {
+    Lower,
+    Upper,
+    Toggle,
+}
+
+impl Case {
+    /// The case a key names after `g` (and in visual mode).
+    #[must_use]
+    pub fn from_key(c: char) -> Option<Self> {
+        Some(match c {
+            'u' => Self::Lower,
+            'U' => Self::Upper,
+            '~' => Self::Toggle,
+            _ => return None,
+        })
+    }
+
+    /// The key that doubles the operator into its linewise form (`guu`).
+    #[must_use]
+    pub fn key(self) -> char {
+        match self {
+            Self::Lower => 'u',
+            Self::Upper => 'U',
+            Self::Toggle => '~',
+        }
+    }
+
+    /// `c` in this case, one char for one (the German sharp s uppercases
+    /// to `S`, not `SS`).
+    #[must_use]
+    pub fn apply(self, c: char) -> char {
+        let flip_up = match self {
+            Self::Lower => false,
+            Self::Upper => true,
+            Self::Toggle => !c.is_uppercase(),
+        };
+        if flip_up {
+            c.to_uppercase().next().unwrap_or(c)
+        } else {
+            c.to_lowercase().next().unwrap_or(c)
+        }
+    }
+}
+
 /// What an operator acts on: one of edtui's targets, or a kludge object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpTarget {
@@ -123,6 +177,27 @@ pub enum Command {
     },
     /// `gr`: LSP references.
     References,
+    /// `gd`: go to the definition (the LSP, then this file, then the
+    /// code index - the host's fallback).
+    Definition,
+    /// `gD`: go to the declaration (the definition on a server without
+    /// declarations).
+    Declaration,
+    /// `gy`: go to the type definition.
+    TypeDefinition,
+    /// `gf`: open the file path under the cursor (the host resolves it).
+    FileUnderCursor,
+    /// `gx`: open the URL under the cursor with the OS opener (the host's).
+    UrlUnderCursor,
+    /// `gu{motion}` / `gU{motion}` / `g~{motion}`; doubled (`guu`) for
+    /// lines.
+    Case {
+        case: Case,
+        target: OpTarget,
+        count: usize,
+    },
+    /// Visual `u` / `U` / `~` (and `gu` / `gU` / `g~`).
+    CaseVisual(Case),
     /// `gv`: reselect the last visual selection.
     Reselect,
     /// `gi`: insert where insert mode was last left.
@@ -185,6 +260,8 @@ enum AnyOp {
     Reindent,
     /// `gq`.
     Format,
+    /// `gu` / `gU` / `g~`.
+    Case(Case),
 }
 
 impl AnyOp {
@@ -195,6 +272,7 @@ impl AnyOp {
             Self::Surround => 's',
             Self::Reindent => '=',
             Self::Format => 'q',
+            Self::Case(c) => c.key(),
         }
     }
 }
@@ -345,6 +423,12 @@ impl VimKeys {
         self.pending == Pending::Z
     }
 
+    /// True while `g` waits for its second key: the which-key level.
+    #[must_use]
+    pub fn g_pending(&self) -> bool {
+        self.pending == Pending::G
+    }
+
     /// Drop anything pending.
     pub fn reset(&mut self) {
         self.count = None;
@@ -403,6 +487,11 @@ impl VimKeys {
             (AnyOp::Comment, target) => Outcome::Run(Command::Comment { target, count }),
             (AnyOp::Reindent, target) => Outcome::Run(Command::Reindent { target, count }),
             (AnyOp::Format, target) => Outcome::Run(Command::Format { target, count }),
+            (AnyOp::Case(case), target) => Outcome::Run(Command::Case {
+                case,
+                target,
+                count,
+            }),
             (AnyOp::Surround, target) => {
                 self.pending = Pending::SurroundWith(target, count);
                 Outcome::Pending
@@ -467,6 +556,29 @@ impl VimKeys {
                     Some('r') if !visual => {
                         self.reset();
                         return Outcome::Run(Command::References);
+                    }
+                    // The go-to family and `gf` / `gx` (normal mode only:
+                    // a visual `gd` cancels, harmlessly).
+                    Some(ch @ ('d' | 'D' | 'y' | 'f' | 'x')) if !visual => {
+                        self.reset();
+                        return Outcome::Run(match ch {
+                            'd' => Command::Definition,
+                            'D' => Command::Declaration,
+                            'y' => Command::TypeDefinition,
+                            'f' => Command::FileUnderCursor,
+                            _ => Command::UrlUnderCursor,
+                        });
+                    }
+                    // `gu` / `gU` / `g~`: case operators (visual: the
+                    // selection). Like `gc`, the count waits for the motion.
+                    Some(ch @ ('u' | 'U' | '~')) => {
+                        let case = Case::from_key(ch).unwrap_or(Case::Toggle);
+                        if visual {
+                            self.reset();
+                            return Outcome::Run(Command::CaseVisual(case));
+                        }
+                        self.pending = Pending::Op(AnyOp::Case(case));
+                        return Outcome::Pending;
                     }
                     Some('v') if !visual => {
                         self.reset();
@@ -568,8 +680,8 @@ impl VimKeys {
             },
             Pending::Op(op) => self.feed_operator(op, key, c),
             Pending::OpG(op) => {
-                // `gqgq` is `gqq`.
-                if op == AnyOp::Format && c == Some('q') {
+                // `gqgq` is `gqq`, `gugu` `guu`, `gUgU` `gUU`, `g~g~` `g~~`.
+                if matches!(op, AnyOp::Format | AnyOp::Case(_)) && c == Some(op.doubled()) {
                     let n = self.total();
                     return self.finish(op, OpTarget::Edtui(Target::Lines), n);
                 }
@@ -801,6 +913,13 @@ impl VimKeys {
                 self.count = None;
                 self.pending = Pending::VisualObject(ch == 'a');
                 Outcome::Pending
+            }
+            // Visual `u` / `U` / `~`: the selection's case.
+            Some(ch @ ('u' | 'U' | '~')) if visual => {
+                self.reset();
+                Outcome::Run(Command::CaseVisual(
+                    Case::from_key(ch).unwrap_or(Case::Toggle),
+                ))
             }
             Some('S') if visual => {
                 self.count = None;
@@ -1100,6 +1219,109 @@ mod tests {
             );
             assert!(!v.is_pending());
         }
+    }
+
+    /// The `g` keys the user asked for (`gd` did nothing before 5.13: the
+    /// `g` level cancelled every key it did not know).
+    #[test]
+    fn g_maps_the_goto_family_files_urls_and_case() {
+        let last = |s: &str, visual: bool| {
+            let mut v = VimKeys::default();
+            let out: Vec<Outcome> = s.chars().map(|c| v.feed(&k(c), visual)).collect();
+            assert!(!v.is_pending(), "{s} left something pending");
+            out.last().cloned().unwrap()
+        };
+        assert_eq!(last("gd", false), Outcome::Run(Command::Definition));
+        assert_eq!(last("gD", false), Outcome::Run(Command::Declaration));
+        assert_eq!(last("gy", false), Outcome::Run(Command::TypeDefinition));
+        assert_eq!(last("gf", false), Outcome::Run(Command::FileUnderCursor));
+        assert_eq!(last("gx", false), Outcome::Run(Command::UrlUnderCursor));
+        // A count before `gd` is dropped, not left pending.
+        assert_eq!(last("3gd", false), Outcome::Run(Command::Definition));
+        let lines = OpTarget::Edtui(Target::Lines);
+        let word = OpTarget::Edtui(Target::Motion(Motion::WordForward { big: false }));
+        for (keys, case, target, count) in [
+            ("guu", Case::Lower, lines, 1),
+            ("gugu", Case::Lower, lines, 1),
+            ("gUU", Case::Upper, lines, 1),
+            ("gUgU", Case::Upper, lines, 1),
+            ("g~~", Case::Toggle, lines, 1),
+            ("g~g~", Case::Toggle, lines, 1),
+            ("3gUU", Case::Upper, lines, 3),
+            ("gUw", Case::Upper, word, 1),
+            ("gU3w", Case::Upper, word, 3),
+            ("2gu3w", Case::Lower, word, 6),
+            ("g~w", Case::Toggle, word, 1),
+        ] {
+            assert_eq!(
+                last(keys, false),
+                Outcome::Run(Command::Case {
+                    case,
+                    target,
+                    count
+                }),
+                "{keys}"
+            );
+        }
+        assert_eq!(
+            last("gUiw", false),
+            Outcome::Run(Command::Case {
+                case: Case::Upper,
+                target: OpTarget::Edtui(Target::Object {
+                    object: TextObject::from_key('w').unwrap(),
+                    around: false
+                }),
+                count: 1
+            })
+        );
+        assert_eq!(
+            last("guip", false),
+            Outcome::Run(Command::Case {
+                case: Case::Lower,
+                target: OpTarget::K {
+                    obj: KObject::from_key('p').unwrap(),
+                    around: false
+                },
+                count: 1
+            })
+        );
+        // Visual: `u` / `U` / `~` and `gu` / `gU` / `g~` case the
+        // selection; `gd` and friends cancel, nothing else happens.
+        for (keys, case) in [
+            ("u", Case::Lower),
+            ("U", Case::Upper),
+            ("~", Case::Toggle),
+            ("gu", Case::Lower),
+            ("gU", Case::Upper),
+            ("g~", Case::Toggle),
+        ] {
+            assert_eq!(
+                last(keys, true),
+                Outcome::Run(Command::CaseVisual(case)),
+                "v {keys}"
+            );
+        }
+        for keys in ["gd", "gD", "gy", "gf", "gx"] {
+            assert_eq!(last(keys, true), Outcome::Cancelled, "visual {keys}");
+        }
+        // The which-key list names every `g` key the grammar runs.
+        for key in G_KEYS {
+            let mut v = VimKeys::default();
+            v.feed(&k('g'), false);
+            assert!(v.g_pending());
+            let c = key.chars().next().unwrap();
+            assert_ne!(v.feed(&k(c), false), Outcome::Cancelled, "g{key}");
+        }
+    }
+
+    #[test]
+    fn case_applies_per_char() {
+        assert_eq!(Case::Upper.apply('a'), 'A');
+        assert_eq!(Case::Lower.apply('A'), 'a');
+        assert_eq!(Case::Toggle.apply('a'), 'A');
+        assert_eq!(Case::Toggle.apply('A'), 'a');
+        assert_eq!(Case::Upper.apply('1'), '1');
+        assert_eq!(Case::Upper.apply('\u{df}'), 'S', "one char out");
     }
 
     #[test]

@@ -25,7 +25,7 @@ use crossterm::event::{Event, KeyCode};
 use kludge_buffer::json_view::{JsonDoc, PaneKey, ViewerPane};
 use kludge_buffer::markdown::{self, External, Launch, MarkdownView};
 use kludge_buffer::registers::Registers;
-use kludge_buffer::{Buffer, EditOutcome, StatusKind, editor_command};
+use kludge_buffer::{Buffer, EditOutcome, GotoResult, LspAnswer, StatusKind, editor_command};
 use kludge_lsp::LspManager;
 use kludge_buffer::shared::SharedDocs;
 use kludge_tab_api::{Attachment, ChatContext, HelpSection, SessionCtx, Tab, TabAction, TabRole};
@@ -656,6 +656,52 @@ impl ExplorerTab {
             self.parent_entries.clear();
             self.parent_selected = None;
         }
+    }
+
+    /// The inline edit's LSP answers (from `poll`, never `render`):
+    /// diagnostics / completion / hover, and the requests its keys made.
+    /// A go-to answer in this file moves the cursor; in another file it
+    /// opens the Editor there (`TabAction::OpenAt`); a picker answer
+    /// (`gr`, symbols) points at the Editor. Whether anything arrived.
+    fn poll_edit_lsp(&mut self) -> bool {
+        let Some(edit) = self.edit.as_mut() else {
+            return false;
+        };
+        let mut got = edit.refresh_lsp();
+        if edit.take_host_request().is_some() {
+            got = true;
+            edit.set_status_info("gf / gx: open the file in the Editor tab (Enter) for those");
+        }
+        for a in edit.poll_lsp_requests() {
+            got = true;
+            match a {
+                LspAnswer::Goto {
+                    result: GotoResult::Found(locs),
+                    ..
+                } => {
+                    let Some(loc) = locs.first() else { continue };
+                    let Ok(path) = loc.uri.to_file_path() else {
+                        continue;
+                    };
+                    let (line, col) = (loc.range.start.line, loc.range.start.character);
+                    if path == edit.path {
+                        edit.jump_to(line as usize, col as usize);
+                    } else {
+                        self.pending_action = Some(TabAction::OpenAt {
+                            path,
+                            line: Some(line + 1),
+                            col: Some(col + 1),
+                        });
+                    }
+                }
+                // The buffer's status already says why.
+                LspAnswer::Goto { .. } => {}
+                _ => edit.set_status_info(
+                    "that list opens in the Editor tab (Enter opens the file there)",
+                ),
+            }
+        }
+        got
     }
 
     /// Follow the disk (from `poll`, at most once per `DISK_CHECK`): a
@@ -1795,7 +1841,7 @@ impl Tab for ExplorerTab {
             Some(&self.listing_footer()),
         );
         if let Some(edit) = self.edit.as_mut() {
-            edit.refresh_lsp();
+            // LSP answers drain in `poll`, never here.
             edit.render_with_focus(frame, cols[2], true);
         } else if let Some(b) = self.bulk.as_mut() {
             b.buf.render_with_focus(frame, cols[2], true);
@@ -1868,6 +1914,7 @@ impl Tab for ExplorerTab {
         changed |= running || std::mem::replace(&mut self.sizes_was_running, running);
         // The directory and the preview follow the disk.
         changed |= self.check_disk();
+        changed |= self.poll_edit_lsp();
         changed | self.edit.as_mut().is_some_and(Buffer::sync_shared)
     }
 

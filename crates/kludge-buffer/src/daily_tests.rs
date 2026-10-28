@@ -619,3 +619,147 @@ fn auto_edit_probe_typing_p99() {
         off.0, off.1, on.0, on.1
     );
 }
+
+// ---- 5.13: case operators, the go-to keys, gf / gx --------------------
+
+/// `gu` / `gU` / `g~` with motions, objects, counts and the doubled
+/// forms; each one undo step; `.` repeats it.
+#[test]
+fn case_operators_motions_counts_undo_and_dot() {
+    let mut b = buf("hello world foo\nSecond Line\nthird", "txt");
+    feed(&mut b, "gUiw");
+    assert_eq!(b.text(), "HELLO world foo\nSecond Line\nthird");
+    assert_eq!(cur(&b), (0, 0));
+    feed(&mut b, "w.");
+    assert_eq!(
+        b.text(),
+        "HELLO WORLD foo\nSecond Line\nthird",
+        ". repeats gUiw"
+    );
+    feed(&mut b, "u");
+    assert_eq!(
+        b.text(),
+        "HELLO world foo\nSecond Line\nthird",
+        "one undo step"
+    );
+    feed(&mut b, "0gu2w");
+    assert_eq!(b.text(), "hello world foo\nSecond Line\nthird");
+    feed(&mut b, "j2g~~");
+    assert_eq!(b.text(), "hello world foo\nsECOND lINE\nTHIRD");
+    feed(&mut b, "u");
+    assert_eq!(
+        b.text(),
+        "hello world foo\nSecond Line\nthird",
+        "2g~~ undoes at once"
+    );
+    feed(&mut b, "gUU");
+    assert_eq!(b.text(), "hello world foo\nSECOND LINE\nthird");
+    feed(&mut b, "gugu");
+    assert_eq!(b.text(), "hello world foo\nsecond line\nthird");
+    feed(&mut b, "gg3gUU");
+    assert_eq!(b.text(), "HELLO WORLD FOO\nSECOND LINE\nTHIRD");
+    feed(&mut b, "u");
+    assert_eq!(b.text(), "hello world foo\nsecond line\nthird");
+    feed(&mut b, "$g~b");
+    assert_eq!(
+        b.text(),
+        "hello world FOo\nsecond line\nthird",
+        "g~b is exclusive"
+    );
+}
+
+/// Visual `u` / `U` / `~` (and `gU` there), charwise and linewise.
+#[test]
+fn visual_case_keys() {
+    let mut b = buf("abc def\nghi", "txt");
+    feed(&mut b, "veU");
+    assert_eq!(b.text(), "ABC def\nghi");
+    assert!(b.is_normal_mode(), "back to normal");
+    feed(&mut b, "Vj~");
+    assert_eq!(b.text(), "abc DEF\nGHI");
+    feed(&mut b, "u");
+    assert_eq!(b.text(), "ABC def\nghi", "one undo step");
+    feed(&mut b, "gg0wvegU");
+    assert_eq!(b.text(), "ABC DEF\nghi");
+    feed(&mut b, "0vlu");
+    assert_eq!(b.text(), "abC DEF\nghi");
+}
+
+/// A read-only viewer: the case keys change nothing.
+#[test]
+fn case_keys_do_nothing_in_a_viewer() {
+    let mut b = Buffer::readonly("[v]".into(), "abc def", None);
+    feed(&mut b, "gUiwveU<Esc>g~~");
+    assert_eq!(b.text(), "abc def");
+}
+
+/// `gd` / `gD` / `gy` with no LSP for the buffer: the status says so at
+/// once and the next poll hands the host an answer with the word, so it
+/// can look elsewhere - never silence. `gf` / `gx` leave a request.
+#[test]
+fn goto_keys_without_a_server_answer_on_the_next_poll() {
+    let mut b = buf(
+        "x = target()\nsee docs/a.md:3 and https://example.com/x.",
+        "py",
+    );
+    feed(&mut b, "4l");
+    for (keys, kind) in [
+        ("gd", kludge_lsp::Goto::Definition),
+        ("gD", kludge_lsp::Goto::Declaration),
+        ("gy", kludge_lsp::Goto::TypeDefinition),
+    ] {
+        feed(&mut b, keys);
+        let label = kind.label();
+        assert_eq!(
+            b.status.as_ref().map(|s| s.0.clone()),
+            Some(format!("{label}: no language server for this file"))
+        );
+        let got = b.poll_lsp_requests();
+        assert_eq!(got.len(), 1, "{keys}");
+        match &got[0] {
+            LspAnswer::Goto {
+                kind: k,
+                word,
+                result,
+            } => {
+                assert_eq!(*k, kind);
+                assert_eq!(word, "target");
+                assert_eq!(
+                    result,
+                    &GotoResult::Nothing("no language server for this file".into())
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(b.poll_lsp_requests().is_empty(), "once");
+    }
+    feed(&mut b, "j4lgf");
+    assert_eq!(
+        b.take_host_request(),
+        Some(HostRequest::OpenFile(crate::goto::FileTarget {
+            path: "docs/a.md".into(),
+            line: Some(3),
+            col: None
+        }))
+    );
+    assert_eq!(b.take_host_request(), None);
+    feed(&mut b, "$gx");
+    assert_eq!(
+        b.take_host_request(),
+        Some(HostRequest::OpenUrl("https://example.com/x".into()))
+    );
+    feed(&mut b, "0gx");
+    assert_eq!(b.take_host_request(), None);
+    assert_eq!(
+        b.status.as_ref().map(|s| s.0.as_str()),
+        Some("gx: no URL under the cursor")
+    );
+    // Visual `gd` cancels: nothing asked, the selection stays.
+    feed(&mut b, "vlgd");
+    assert!(b.poll_lsp_requests().is_empty());
+    assert!(matches!(b.editor.mode, EditorMode::Visual));
+    assert_eq!(
+        b.text(),
+        "x = target()\nsee docs/a.md:3 and https://example.com/x."
+    );
+}

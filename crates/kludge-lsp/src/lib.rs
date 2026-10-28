@@ -17,8 +17,7 @@ use std::{
 
 use lsp_types::{
     CodeActionOrCommand, CodeActionResponse, CompletionItem, CompletionResponse, Diagnostic,
-    FoldingRange, GotoDefinitionResponse, Hover, Location, Position, Range, SignatureHelp,
-    TextEdit, Url, WorkspaceEdit,
+    FoldingRange, Hover, Location, Position, Range, SignatureHelp, TextEdit, Url, WorkspaceEdit,
 };
 
 use tokio::runtime::Handle;
@@ -29,17 +28,21 @@ mod server;
 pub use lang::{ServerSpec, server_for_ext, workspace_root};
 
 use server::{ServerCmd, ServerHandle, spawn_server};
-pub use server::{Cap, advertises, syncs_incrementally};
+pub use server::{Cap, Goto, advertises, goto_locations, syncs_incrementally};
 
 /// An answer to one of the optional requests (rename, references,
-/// formatting, symbols): the value, "the server has no such capability"
-/// (the editor shows a one-line status, not an error), or a failure.
+/// formatting, symbols, the go-to family): the value, "the server has no
+/// such capability" (the editor shows a one-line status, not an error),
+/// a failure, or "no server is running" (why: its binary is missing).
 #[derive(Clone, Debug, PartialEq)]
 pub enum LspReply<T> {
     Ok(T),
     /// The server didn't advertise it; the label names it (`rename`).
     Unsupported(&'static str),
     Failed(String),
+    /// The server is not running: `pyright-langserver not on PATH`, or
+    /// it failed to start.
+    NoServer(String),
 }
 
 /// One symbol from `documentSymbol` (flattened, `depth` = nesting) or
@@ -219,6 +222,16 @@ impl LspManager {
 
         let key = (spec.language_id.to_string(), root.clone());
         let mut servers = self.servers.lock().unwrap_or_else(|e| e.into_inner());
+        // A server that never started (its binary missing) is tried again:
+        // its actor is gone, so a doc on it could not even say why - and
+        // a binary installed since is picked up without a restart.
+        if servers
+            .map
+            .get(&key)
+            .is_some_and(|e| e.handle.failure().is_some())
+        {
+            servers.map.remove(&key);
+        }
         if !servers.map.contains_key(&key) {
             servers.next_generation += 1;
             let generation = servers.next_generation;
@@ -287,7 +300,7 @@ impl LspManager {
             last_diags: Vec::new(),
             completion_rx: None,
             hover_rx: None,
-            definition_rx: None,
+            goto_rx: None,
             sig_help_rx: None,
             code_action_rx: None,
             folding_rx: None,
@@ -318,7 +331,8 @@ pub struct LspDoc {
     last_diags: Vec<Diagnostic>,
     completion_rx: Option<std_mpsc::Receiver<Option<CompletionResponse>>>,
     hover_rx: Option<std_mpsc::Receiver<Option<Hover>>>,
-    definition_rx: Option<std_mpsc::Receiver<Option<GotoDefinitionResponse>>>,
+    /// The go-to request in flight (one at a time: a new one replaces it).
+    goto_rx: Option<(Goto, std_mpsc::Receiver<LspReply<Vec<Location>>>)>,
     sig_help_rx: Option<std_mpsc::Receiver<Option<SignatureHelp>>>,
     code_action_rx: Option<std_mpsc::Receiver<Option<CodeActionResponse>>>,
     folding_rx: Option<std_mpsc::Receiver<Option<Vec<FoldingRange>>>>,
@@ -330,8 +344,13 @@ pub struct LspDoc {
     inlay_rx: Option<std_mpsc::Receiver<LspReply<Vec<lsp_types::InlayHint>>>>,
 }
 
-/// Take a reply off `rx` if one arrived; a dead actor reads as a failure.
-fn poll_reply<T>(rx: &mut Option<std_mpsc::Receiver<LspReply<T>>>) -> Option<LspReply<T>> {
+/// Take a reply off `rx` if one arrived; a dead actor reads as "no
+/// server" when the handle knows why (its binary is missing), else as a
+/// failure.
+fn poll_reply<T>(
+    handle: &ServerHandle,
+    rx: &mut Option<std_mpsc::Receiver<LspReply<T>>>,
+) -> Option<LspReply<T>> {
     let r = rx.as_ref()?;
     match r.try_recv() {
         Ok(v) => {
@@ -341,7 +360,10 @@ fn poll_reply<T>(rx: &mut Option<std_mpsc::Receiver<LspReply<T>>>) -> Option<Lsp
         Err(std_mpsc::TryRecvError::Empty) => None,
         Err(std_mpsc::TryRecvError::Disconnected) => {
             *rx = None;
-            Some(LspReply::Failed("language server went away".into()))
+            Some(match handle.failure() {
+                Some(why) => LspReply::NoServer(why),
+                None => LspReply::Failed("language server went away".into()),
+            })
         }
     }
 }
@@ -372,7 +394,7 @@ impl LspDoc {
 
     /// The rename answer, once it arrived.
     pub fn poll_rename(&mut self) -> Option<LspReply<Option<WorkspaceEdit>>> {
-        poll_reply(&mut self.rename_rx)
+        poll_reply(&self.handle, &mut self.rename_rx)
     }
 
     /// `textDocument/references` at `(line, character)`.
@@ -394,7 +416,7 @@ impl LspDoc {
 
     /// The references answer, once it arrived.
     pub fn poll_references(&mut self) -> Option<LspReply<Vec<Location>>> {
-        poll_reply(&mut self.references_rx)
+        poll_reply(&self.handle, &mut self.references_rx)
     }
 
     /// `textDocument/formatting` with the buffer's indent.
@@ -417,7 +439,7 @@ impl LspDoc {
 
     /// The formatting answer, once it arrived.
     pub fn poll_formatting(&mut self) -> Option<LspReply<Vec<TextEdit>>> {
-        poll_reply(&mut self.formatting_rx)
+        poll_reply(&self.handle, &mut self.formatting_rx)
     }
 
     /// `textDocument/documentSymbol`.
@@ -438,7 +460,7 @@ impl LspDoc {
 
     /// The document-symbol answer, once it arrived.
     pub fn poll_document_symbols(&mut self) -> Option<LspReply<Vec<SymbolEntry>>> {
-        poll_reply(&mut self.doc_symbols_rx)
+        poll_reply(&self.handle, &mut self.doc_symbols_rx)
     }
 
     /// `workspace/symbol` for `query`.
@@ -459,7 +481,7 @@ impl LspDoc {
 
     /// The workspace-symbol answer, once it arrived.
     pub fn poll_workspace_symbols(&mut self) -> Option<LspReply<Vec<SymbolEntry>>> {
-        poll_reply(&mut self.ws_symbols_rx)
+        poll_reply(&self.handle, &mut self.ws_symbols_rx)
     }
 }
 
@@ -547,7 +569,7 @@ impl LspDoc {
 
     /// The inlay-hint answer, once it arrived.
     pub fn poll_inlay_hints(&mut self) -> Option<LspReply<Vec<lsp_types::InlayHint>>> {
-        poll_reply(&mut self.inlay_rx)
+        poll_reply(&self.handle, &mut self.inlay_rx)
     }
 
     /// `didChange` for an edit from `old` to `new`: the changed range to
@@ -656,55 +678,81 @@ impl LspDoc {
         }
     }
 
-    pub fn poll_hover(&mut self) -> Option<Hover> {
+    /// The hover answer, once it arrived: `Some(None)` is "nothing here"
+    /// (a `null` answer, a failure, or the server gone), so the caller
+    /// can say so instead of waiting forever.
+    pub fn poll_hover(&mut self) -> Option<Option<Hover>> {
         let rx = self.hover_rx.as_ref()?;
         let resp = match rx.try_recv() {
             Ok(r) => r,
-            Err(_) => return None,
+            Err(std_mpsc::TryRecvError::Empty) => return None,
+            Err(std_mpsc::TryRecvError::Disconnected) => None,
         };
         self.hover_rx = None;
-        resp
+        Some(resp)
     }
 
-    /// Fire `textDocument/definition` at `(line, character)`.
-    pub fn request_definition(&mut self, line: u32, character: u32) {
+    /// Why this document's server is not running (`pyright-langserver
+    /// not on PATH`); `None` while it is starting or running.
+    pub fn server_failure(&self) -> Option<String> {
+        self.handle.failure()
+    }
+
+    /// Fire a go-to request (`kind`) at `(line, character)`; the answer
+    /// comes from [`LspDoc::poll_goto`]. A server that is not running
+    /// answers `NoServer` at once (on the next poll).
+    pub fn request_goto(&mut self, kind: Goto, line: u32, character: u32) {
         let (tx, rx) = std_mpsc::channel();
-        if self
-            .handle
-            .cmd_tx
-            .send(ServerCmd::Definition {
-                uri: self.uri.clone(),
-                position: Position { line, character },
-                response_tx: tx,
-            })
-            .is_ok()
-        {
-            self.definition_rx = Some(rx);
+        let sent = self.handle.cmd_tx.send(ServerCmd::Goto {
+            kind,
+            uri: self.uri.clone(),
+            position: Position { line, character },
+            response_tx: tx,
+        });
+        if let Err(e) = sent {
+            // The actor is gone: answer here, so the request never hangs.
+            let why = self
+                .handle
+                .failure()
+                .unwrap_or_else(|| "the language server stopped".into());
+            if let ServerCmd::Goto { response_tx, .. } = e.0 {
+                let _ = response_tx.send(LspReply::NoServer(why));
+            }
         }
+        self.goto_rx = Some((kind, rx));
     }
 
-    /// Non-blocking poll. Flattens `Scalar` / `Array` / `Link` into a
-    /// uniform `Vec<Location>` so the editor doesn't care which form
-    /// the server returned.
-    pub fn poll_definition(&mut self) -> Option<Vec<Location>> {
-        let rx = self.definition_rx.as_ref()?;
-        let resp = match rx.try_recv() {
-            Ok(r) => r,
-            Err(_) => return None,
-        };
-        self.definition_rx = None;
-        let locs = match resp? {
-            GotoDefinitionResponse::Scalar(loc) => vec![loc],
-            GotoDefinitionResponse::Array(v) => v,
-            GotoDefinitionResponse::Link(links) => links
-                .into_iter()
-                .map(|l| Location {
-                    uri: l.target_uri,
-                    range: l.target_selection_range,
-                })
-                .collect(),
-        };
-        Some(locs)
+    /// `textDocument/definition` at `(line, character)`.
+    pub fn request_definition(&mut self, line: u32, character: u32) {
+        self.request_goto(Goto::Definition, line, character);
+    }
+
+    /// `textDocument/declaration` (the definition on a server without
+    /// declarations).
+    pub fn request_declaration(&mut self, line: u32, character: u32) {
+        self.request_goto(Goto::Declaration, line, character);
+    }
+
+    /// `textDocument/typeDefinition`.
+    pub fn request_type_definition(&mut self, line: u32, character: u32) {
+        self.request_goto(Goto::TypeDefinition, line, character);
+    }
+
+    /// `textDocument/implementation`.
+    pub fn request_implementation(&mut self, line: u32, character: u32) {
+        self.request_goto(Goto::Implementation, line, character);
+    }
+
+    /// The go-to answer, once it arrived: which request, and its
+    /// locations (`Ok(vec![])` for a `null` / empty answer).
+    pub fn poll_goto(&mut self) -> Option<(Goto, LspReply<Vec<Location>>)> {
+        let kind = self.goto_rx.as_ref()?.0;
+        let mut rx = self.goto_rx.take().map(|(_, rx)| rx);
+        let r = poll_reply(&self.handle, &mut rx);
+        if let Some(rx) = rx {
+            self.goto_rx = Some((kind, rx));
+        }
+        r.map(|r| (kind, r))
     }
 
     /// Fire `textDocument/signatureHelp`. `trigger_char` is `Some('(')`
@@ -1281,5 +1329,118 @@ while True:
         );
         drop(doc);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// A server whose binary is not installed: every go-to request answers
+/// `NoServer` naming it - never silence.
+#[cfg(test)]
+mod goto_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_missing_server_binary_is_named_in_the_answer() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut m = LspManager::new(rt.handle().clone());
+        m.set_spec_override(Some(ServerSpec {
+            language_id: "fake",
+            program: "kludge-no-such-language-server",
+            args: &[],
+            root_markers: &[],
+        }));
+        let dir = std::env::temp_dir().join(format!("kludge-lsp-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.py");
+        std::fs::write(&file, "x\n").unwrap();
+        let mut doc = m
+            .open_doc(&file, "x\n")
+            .expect("a doc, even with no server");
+        // The spawn fails on the runtime; wait for it (60 s hang-catcher).
+        let until = Instant::now() + Duration::from_secs(60);
+        while doc.server_failure().is_none() {
+            assert!(Instant::now() < until, "the spawn never failed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            doc.server_failure().as_deref(),
+            Some("kludge-no-such-language-server not on PATH")
+        );
+        for kind in [
+            Goto::Definition,
+            Goto::Declaration,
+            Goto::TypeDefinition,
+            Goto::Implementation,
+        ] {
+            doc.request_goto(kind, 0, 0);
+            let (k, r) = doc.poll_goto().expect("answered at once");
+            assert_eq!(k, kind);
+            assert_eq!(
+                r,
+                LspReply::NoServer("kludge-no-such-language-server not on PATH".into())
+            );
+            assert!(doc.poll_goto().is_none(), "one answer per request");
+        }
+        // A file opened after the failure still gets a doc that can say
+        // why (the spawn is tried again, and fails again).
+        let other = dir.join("b.py");
+        std::fs::write(&other, "y\n").unwrap();
+        let doc2 = m.open_doc(&other, "y\n").expect("a doc after the failure");
+        while doc2.server_failure().is_none() {
+            assert!(Instant::now() < until, "the second spawn never failed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        drop(doc2);
+        drop(doc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_goto_capabilities_are_read_from_initialize() {
+        use lsp_types::{
+            DeclarationCapability, ImplementationProviderCapability, OneOf, ServerCapabilities,
+            TypeDefinitionProviderCapability,
+        };
+        let mut caps = ServerCapabilities::default();
+        for c in [
+            Cap::Definition,
+            Cap::Declaration,
+            Cap::TypeDefinition,
+            Cap::Implementation,
+        ] {
+            assert!(!advertises(&caps, c), "{c:?} absent means no");
+        }
+        caps.definition_provider = Some(OneOf::Left(true));
+        caps.declaration_provider = Some(DeclarationCapability::Simple(false));
+        caps.type_definition_provider = Some(TypeDefinitionProviderCapability::Simple(true));
+        caps.implementation_provider = Some(ImplementationProviderCapability::Simple(true));
+        assert!(advertises(&caps, Cap::Definition));
+        assert!(!advertises(&caps, Cap::Declaration));
+        assert!(advertises(&caps, Cap::TypeDefinition));
+        assert!(advertises(&caps, Cap::Implementation));
+        assert_eq!(Goto::TypeDefinition.label(), "type definition");
+        // A link answer is its target's selection range.
+        let uri = Url::parse("file:///tmp/x.py").unwrap();
+        let r = |l| Range {
+            start: Position {
+                line: l,
+                character: 1,
+            },
+            end: Position {
+                line: l,
+                character: 2,
+            },
+        };
+        let links = lsp_types::GotoDefinitionResponse::Link(vec![lsp_types::LocationLink {
+            origin_selection_range: None,
+            target_uri: uri.clone(),
+            target_range: r(3),
+            target_selection_range: r(4),
+        }]);
+        assert_eq!(
+            goto_locations(Some(links)),
+            vec![Location { uri, range: r(4) }]
+        );
+        assert!(goto_locations(None).is_empty(), "null is none");
     }
 }

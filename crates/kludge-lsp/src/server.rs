@@ -31,6 +31,9 @@ use lsp_types::{
     TextDocumentIdentifier, TextDocumentItem, TextDocumentPositionParams, Url,
     VersionedTextDocumentIdentifier, WorkDoneProgressParams, WorkspaceFolder,
 };
+use lsp_types::{
+    DeclarationCapability, ImplementationProviderCapability, TypeDefinitionProviderCapability,
+};
 use tokio::{process::Command, runtime::Handle, sync::mpsc};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tower::ServiceBuilder;
@@ -96,10 +99,15 @@ pub enum ServerCmd {
         position: Position,
         response_tx: std_mpsc::Sender<Option<Hover>>,
     },
-    Definition {
+    /// `textDocument/definition` / `declaration` / `typeDefinition` /
+    /// `implementation` (`kind`), flattened to locations. Answered
+    /// `Unsupported` at once when the server has no such provider; a
+    /// declaration falls back to the definition when only that is there.
+    Goto {
+        kind: Goto,
         uri: Url,
         position: Position,
-        response_tx: std_mpsc::Sender<Option<GotoDefinitionResponse>>,
+        response_tx: std_mpsc::Sender<LspReply<Vec<Location>>>,
     },
     SignatureHelp {
         uri: Url,
@@ -162,6 +170,53 @@ pub enum Cap {
     DocumentSymbol,
     WorkspaceSymbol,
     InlayHint,
+    Definition,
+    Declaration,
+    TypeDefinition,
+    Implementation,
+}
+
+/// Which of the go-to requests (`gd` `gD` `gy`, `<leader> r i`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Goto {
+    Definition,
+    Declaration,
+    TypeDefinition,
+    Implementation,
+}
+
+impl Goto {
+    /// The capability the request needs.
+    pub fn cap(self) -> Cap {
+        match self {
+            Self::Definition => Cap::Definition,
+            Self::Declaration => Cap::Declaration,
+            Self::TypeDefinition => Cap::TypeDefinition,
+            Self::Implementation => Cap::Implementation,
+        }
+    }
+
+    /// The name the status line uses (`no definition for ...`).
+    pub fn label(self) -> &'static str {
+        self.cap().label()
+    }
+}
+
+/// A go-to answer as locations: `Scalar`, `Array` and `Link` alike (a
+/// link's target selection range); `null` is none.
+pub fn goto_locations(resp: Option<GotoDefinitionResponse>) -> Vec<Location> {
+    match resp {
+        None => Vec::new(),
+        Some(GotoDefinitionResponse::Scalar(loc)) => vec![loc],
+        Some(GotoDefinitionResponse::Array(v)) => v,
+        Some(GotoDefinitionResponse::Link(links)) => links
+            .into_iter()
+            .map(|l| Location {
+                uri: l.target_uri,
+                range: l.target_selection_range,
+            })
+            .collect(),
+    }
 }
 
 impl Cap {
@@ -174,6 +229,10 @@ impl Cap {
             Self::DocumentSymbol => "document symbols",
             Self::WorkspaceSymbol => "workspace symbols",
             Self::InlayHint => "inlay hints",
+            Self::Definition => "definition",
+            Self::Declaration => "declaration",
+            Self::TypeDefinition => "type definition",
+            Self::Implementation => "implementation",
         }
     }
 }
@@ -206,6 +265,19 @@ pub fn advertises(caps: &ServerCapabilities, cap: Cap) -> bool {
         Cap::DocumentSymbol => one_of(&caps.document_symbol_provider),
         Cap::WorkspaceSymbol => one_of(&caps.workspace_symbol_provider),
         Cap::InlayHint => one_of(&caps.inlay_hint_provider),
+        Cap::Definition => one_of(&caps.definition_provider),
+        Cap::Declaration => !matches!(
+            caps.declaration_provider,
+            None | Some(DeclarationCapability::Simple(false))
+        ),
+        Cap::TypeDefinition => !matches!(
+            caps.type_definition_provider,
+            None | Some(TypeDefinitionProviderCapability::Simple(false))
+        ),
+        Cap::Implementation => !matches!(
+            caps.implementation_provider,
+            None | Some(ImplementationProviderCapability::Simple(false))
+        ),
     }
 }
 
@@ -302,6 +374,10 @@ pub struct ServerHandle {
     inlay: Arc<AtomicU8>,
     /// `FOLD_*` for incremental text sync (`FOLD_YES` = incremental).
     sync: Arc<AtomicU8>,
+    /// Why the server is not running: its binary could not be spawned
+    /// (`pyright-langserver not on PATH`) or `initialize` failed. `None`
+    /// while it is starting or running.
+    failure: Arc<Mutex<Option<String>>>,
 }
 
 fn tri(v: &AtomicU8) -> Option<bool> {
@@ -332,6 +408,24 @@ impl ServerHandle {
     pub fn syncs_incrementally(&self) -> Option<bool> {
         tri(&self.sync)
     }
+
+    /// Why the server is not running (its binary is missing, or it
+    /// failed to start); `None` while it is starting or running.
+    pub fn failure(&self) -> Option<String> {
+        self.failure
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+/// The one-line reason a server could not be spawned.
+fn spawn_failure(program: &str, e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::NotFound {
+        format!("{program} not on PATH")
+    } else {
+        format!("{program}: {e}")
+    }
 }
 
 /// Spawn an LSP server actor on the runtime. The returned handle is sync-safe.
@@ -346,6 +440,8 @@ pub fn spawn_server(rt: &Handle, spec: ServerSpec, root: PathBuf) -> ServerHandl
     let sync_for_actor = sync.clone();
     let caps: Caps = Arc::new(Mutex::new(None));
     let caps_for_actor = caps.clone();
+    let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let failure_for_actor = failure.clone();
 
     let subs_for_router = subs.clone();
     rt.spawn(async move {
@@ -388,7 +484,13 @@ pub fn spawn_server(rt: &Handle, spec: ServerSpec, root: PathBuf) -> ServerHandl
             .spawn()
         {
             Ok(c) => c,
-            Err(_) => return,
+            Err(e) => {
+                // Set before the actor (and so `cmd_rx`) goes, so a
+                // request that finds the channel closed can name it.
+                *failure_for_actor.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(spawn_failure(spec.program, &e));
+                return;
+            }
         };
         let stdout = child.stdout.take().unwrap().compat();
         let stdin = child.stdin.take().unwrap();
@@ -448,10 +550,12 @@ pub fn spawn_server(rt: &Handle, spec: ServerSpec, root: PathBuf) -> ServerHandl
                 sync_for_actor.store(yes(syncs_incrementally(&c)), Ordering::Relaxed);
                 *caps_for_actor.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
             }
-            Err(_) => {
+            Err(e) => {
                 folding_for_actor.store(FOLD_NO, Ordering::Relaxed);
                 inlay_for_actor.store(FOLD_NO, Ordering::Relaxed);
                 sync_for_actor.store(FOLD_NO, Ordering::Relaxed);
+                *failure_for_actor.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(format!("{} did not start: {e}", spec.program));
                 return;
             }
         }
@@ -466,6 +570,7 @@ pub fn spawn_server(rt: &Handle, spec: ServerSpec, root: PathBuf) -> ServerHandl
         folding,
         inlay,
         sync,
+        failure,
     }
 }
 
@@ -486,6 +591,18 @@ async fn init_server(
                 content_format: Some(vec![MarkupKind::Markdown, MarkupKind::PlainText]),
             }),
             definition: Some(GotoCapability {
+                dynamic_registration: Some(false),
+                link_support: Some(false),
+            }),
+            declaration: Some(GotoCapability {
+                dynamic_registration: Some(false),
+                link_support: Some(false),
+            }),
+            type_definition: Some(GotoCapability {
+                dynamic_registration: Some(false),
+                link_support: Some(false),
+            }),
+            implementation: Some(GotoCapability {
                 dynamic_registration: Some(false),
                 link_support: Some(false),
             }),
@@ -842,11 +959,25 @@ async fn run_actor(
                     let _ = response_tx.send(result);
                 });
             }
-            ServerCmd::Definition {
+            ServerCmd::Goto {
+                kind,
                 uri,
                 position,
                 response_tx,
             } => {
+                // `gD` on a server with no declarations is `gd`.
+                let kind = if kind == Goto::Declaration
+                    && !offers(Cap::Declaration)
+                    && offers(Cap::Definition)
+                {
+                    Goto::Definition
+                } else {
+                    kind
+                };
+                if !offers(kind.cap()) {
+                    let _ = response_tx.send(LspReply::Unsupported(kind.label()));
+                    continue;
+                }
                 let mut s = server.clone();
                 tokio::spawn(async move {
                     let params = GotoDefinitionParams {
@@ -857,8 +988,17 @@ async fn run_actor(
                         work_done_progress_params: WorkDoneProgressParams::default(),
                         partial_result_params: PartialResultParams::default(),
                     };
-                    let result = s.definition(params).await.ok().flatten();
-                    let _ = response_tx.send(result);
+                    let r = match kind {
+                        Goto::Definition => s.definition(params).await,
+                        Goto::Declaration => s.declaration(params).await,
+                        Goto::TypeDefinition => s.type_definition(params).await,
+                        Goto::Implementation => s.implementation(params).await,
+                    };
+                    let r = match r {
+                        Ok(v) => LspReply::Ok(goto_locations(v)),
+                        Err(e) => LspReply::Failed(e.to_string()),
+                    };
+                    let _ = response_tx.send(r);
                 });
             }
             ServerCmd::SignatureHelp {

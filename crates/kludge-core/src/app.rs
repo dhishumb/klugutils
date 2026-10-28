@@ -6040,6 +6040,17 @@ mod glyph_guard_tests {
         }
         out.push(("editor:block".into(), snapshot(&mut app, W, H)));
         press(&mut app, KeyCode::Esc, NONE);
+        // The `g` level of the which-key sheet (5.13: gd gD gy gf gx gu gU).
+        {
+            press(&mut app, KeyCode::Char('g'), NONE);
+            app.which_key.pin();
+            let buf = snapshot(&mut app, W, H);
+            let text = screen_text(&buf);
+            assert!(text.contains("go to definition"), "{text}");
+            out.push(("shell:which-key-editor-g".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
+            app.which_key.clear();
+        }
         // Editor pass 2: the viewer popup (hunk preview / diagnostics
         // float / comment diff) with end-of-line virtual text under it,
         // and the file tree's prompt.
@@ -11631,6 +11642,9 @@ mod chat_from_editor_tests {
 #[cfg(test)]
 #[path = "app_comment_tests.rs"]
 mod editor_comment_tests;
+#[cfg(test)]
+#[path = "app_goto_tests.rs"]
+mod editor_goto_tests;
 #[cfg(test)]
 #[path = "app_escape_tests.rs"]
 mod escape_tests;

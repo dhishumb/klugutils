@@ -25,9 +25,14 @@ code folding (`src/folds.rs`).
 - **`StatusKind`** — the buffer's status-line severity badge
   (`Info` / `Error`). Used by hosts that surface buffer messages
   in their own status row.
-- **`PendingJump`** — LSP go-to-def payload (`path`, `line`,
-  `col`). Drained by the host so it can `open_or_focus` the
-  target before placing the cursor.
+- **`LspAnswer::Goto { kind, word, result: GotoResult }`** — a go-to
+  request ended (`GotoResult::Found(locations)` or `Nothing(why)`);
+  from `poll_lsp_requests`, for the host to jump / pick / fall back.
+  (`PendingJump` and `take_pending_jump`, drained by the Editor's
+  render, are gone in 5.13.)
+- **`HostRequest`** — `gf` (`OpenFile(goto::FileTarget)`) / `gx`
+  (`OpenUrl`), taken by the host after the key
+  (`Buffer::take_host_request`).
 
 ## Terminal paste (`Buffer::paste`)
 
@@ -102,9 +107,18 @@ where they get undo capture and the yank register for free.
 - `VimKeys::feed(key, visual) -> Outcome` is a pure state machine:
   counts (a leading `0` stays a motion; `2d3w` multiplies), operators
   `d c y > <` + motion / text object / find / doubled form, `f t F T`
-  + `; ,`, `r{c}`, the `g` prefix (`gg`, `ge`, `gJ`, `gj`, `gk`, `{n}gg`), the `z`
+  + `; ,`, `r{c}`, the `g` prefix (`gg`, `ge`, `gJ`, `gj`, `gk`, `{n}gg`;
+  every second key is `vim::G_KEYS`, the which-key sheet's list), the `z`
   prefix, `[z` / `]z`, `.`, and the aliases `Y S C s D J` (parsed here so their
-  counts are native). Anything else is `PassThrough { count }`: fed to
+  counts are native). Before 5.13 the `g` level cancelled every key it
+  did not know - `gd` did nothing at all. Now (normal mode only; a
+  visual `gd` cancels): `gd` `Command::Definition`, `gD` `Declaration`,
+  `gy` `TypeDefinition`, `gf` `FileUnderCursor`, `gx` `UrlUnderCursor`;
+  and the case operators `gu` / `gU` / `g~` (`AnyOp::Case(vim::Case)`:
+  motions, objects, counts `2gu3w` = 6, doubled `guu` / `gugu` / `3gUU`)
+  -> `Command::Case { case, target, count }`, visual `u` / `U` / `~` and
+  `gu` / `gU` / `g~` -> `CaseVisual(case)`. `Case::apply` maps one char
+  to one char. Anything else is `PassThrough { count }`: fed to
   edtui `count` times inside one undo group, stopping once it enters
   insert / search (`3i` inserts once).
 - `Buffer::dispatch_key` runs one key through it; `handle_event` wraps
@@ -228,18 +242,51 @@ Wiring, in `buffer.rs`:
   `I A c d x y $ o Esc`, and `daily_highlights` paints the rectangle
   (and the `:s///c` match) into the render's `extra` highlights.
 - **LSP requests** (`request_rename / references / format /
-  document_symbols / workspace_symbols`): answers drain in
+  document_symbols / workspace_symbols`, and `request_goto(Goto)` /
+  `request_definition` for `gd` `gD` `gy`): answers drain in
   `poll_lsp_requests` (the host's `Tab::poll`) as `LspAnswer`s; a
   formatting answer is applied here (one undo; skipped when the text
-  moved since the request). `set_format_on_save(true)` asks for
+  moved since the request). A go-to request remembers the word under
+  the cursor (`x.goto_word`); with no LSP doc, or a server that failed
+  to start (`LspDoc::server_failure`), it says so on the status line at
+  once and queues the answer (`x.goto_ready`: `Nothing("no language
+  server for this file")` / `Nothing("no language server: <why>")`) for
+  the next poll, so the host can still look elsewhere. `goto_answer`
+  turns the reply into `Found` / `Nothing(why)` (`the server had none`,
+  `the server has no <cap>`, `<label>: <error>`, `no language server:
+  <why>`) and sets `no <label> for `<word>`: <why>` until the host says
+  more. **`refresh_lsp`** (diagnostics, completion, hover, signature
+  help, code actions; returns whether anything arrived) is also the
+  host's `Tab::poll`'s - no render path calls it (the Editor's
+  `render_leaf` and the Files inline edit's render used to, so an
+  answer after the 1.5 s settle window waited for a keypress).
+- **Case operators** (`Command::Case` / `CaseVisual`, `recase`): the
+  span from `target_span(Yank, ..)` (so `g~b` is exclusive like `yb`),
+  each char through `Case::apply`, one `capture_undo` only when a char
+  changed; `.` repeats (the keys are recorded like any change); a
+  read-only buffer drops them (`run_daily`'s mutating guard; visual `u
+  U ~` are in `VISUAL_EDIT_KEYS`).
+- **`gf` / `gx`** (`goto.rs`, pure): `file_target(row, col)` - the
+  `isfname` run under (or after) the cursor, trailing `.,:;` dropped,
+  `:line[:col]` split off, `file://` stripped; `url_at(row, col)` -
+  `http(s)://` / `file://` in the non-blank run, unbalanced closing
+  brackets and trailing punctuation dropped. The buffer leaves a
+  `HostRequest`; nothing found -> `gf: no file name under the cursor` /
+  `gx: no URL under the cursor`. `markdown::open_url(url, env)` is the
+  detached OS-opener launch `gx` hosts use (`launch_detached` now takes
+  the target and the name its report shows). `set_format_on_save(true)` asks for
   formatting after a successful `:w` and writes again when it lands.
   `]d` / `[d` read the doc's diagnostics.
 - `apply_char_edits` / `apply_lsp_edits` / `set_text_undoable` are the
   host's way in for cross-file edits (rename, project replace).
 
 Tests: `daily_tests` (plan tests 1-6, 9; `percent_s_on_ten_thousand_lines_is_fast`
-prints `PROBE :%s`, `auto_edit_probe_typing_p99` is `#[ignore]`d) plus
-each module's own.
+prints `PROBE :%s`, `auto_edit_probe_typing_p99` is `#[ignore]`d;
+5.13: `case_operators_motions_counts_undo_and_dot`, `visual_case_keys`,
+`case_keys_do_nothing_in_a_viewer`,
+`goto_keys_without_a_server_answer_on_the_next_poll`) plus each
+module's own (`vim::tests::g_maps_the_goto_family_files_urls_and_case`,
+`case_applies_per_char`; `goto::tests`).
 
 ## Every editable buffer is a full vim buffer
 

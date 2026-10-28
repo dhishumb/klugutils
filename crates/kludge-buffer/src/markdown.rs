@@ -1631,7 +1631,20 @@ pub fn open_external(
             program,
             args,
             instead_of,
-        } => External::Detached(launch_detached(program, args, instead_of, path, env)),
+        } => {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            External::Detached(launch_detached(
+                program,
+                args,
+                instead_of,
+                path.as_os_str(),
+                name,
+                env,
+            ))
+        }
         Resolved::Missing { message } => {
             let (tx, rx) = mpsc::channel();
             let _ = tx.send(Err(message));
@@ -1640,19 +1653,43 @@ pub fn open_external(
     }
 }
 
-/// Spawn the opener on `path` on a worker thread, detached from the
-/// terminal (null stdio, its own process group), with `env` applied. The
-/// report: `opened <file> in <opener>`, `<viewer> not found: opened with
-/// <opener>`, or the spawn error.
+/// `gx`: `url` in the OS opener (`open` / `xdg-open`), detached on a
+/// worker with `env` (the session's child env, so its `PATH` finds the
+/// opener). The report - `opened <url> in <opener>`, or why not - lands
+/// in [`Launch::poll`].
+pub fn open_url(url: &str, env: Vec<(String, String)>) -> Launch {
+    let opener = os_opener();
+    match find_program(opener, &env) {
+        Some(program) => launch_detached(
+            program,
+            Vec::new(),
+            None,
+            std::ffi::OsStr::new(url),
+            url.to_string(),
+            env,
+        ),
+        None => {
+            let (tx, rx) = mpsc::channel();
+            let _ = tx.send(Err(format!("gx: {opener} not found on PATH")));
+            Launch { rx }
+        }
+    }
+}
+
+/// Spawn the opener on `target` (a path or a URL) on a worker thread,
+/// detached from the terminal (null stdio, its own process group), with
+/// `env` applied. The report: `opened <name> in <opener>`, `<viewer> not
+/// found: opened with <opener>`, or the spawn error.
 fn launch_detached(
     program: PathBuf,
     args: Vec<String>,
     instead_of: Option<String>,
-    path: &Path,
+    target: &std::ffi::OsStr,
+    name: String,
     env: Vec<(String, String)>,
 ) -> Launch {
     let (tx, rx) = mpsc::channel();
-    let path = path.to_path_buf();
+    let path = target.to_os_string();
     std::thread::spawn(move || {
         let prog = program
             .file_name()
@@ -1672,10 +1709,6 @@ fn launch_detached(
         kludge_tab_api::apply_env(&mut cmd, &env);
         match cmd.spawn() {
             Ok(mut child) => {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string());
                 let _ = tx.send(Ok(match instead_of {
                     Some(m) => format!("{m} not found: opened with {prog}"),
                     None => format!("opened {name} in {prog}"),

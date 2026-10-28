@@ -32,18 +32,40 @@ language-specific markers (e.g. `Cargo.toml`, `package.json`, `.git`).
   identifier characters / `.` / `:`. The actor clones `ServerSocket`
   per request and spawns a task that awaits the response, sending it
   back via `std::sync::mpsc`. The `Buffer` polls in `refresh_lsp`
-  and renders a popup anchored under the cursor (using
-  `EditorState::cursor_screen_position`). Accept honours
+  (the host's `Tab::poll` - never a render: the shell draws only
+  within a settle window of a change, so an answer drained by a render
+  waits for the next keypress) and renders a popup anchored under the
+  cursor (using `EditorState::cursor_screen_position`). Accept honours
   `CompletionItem::text_edit` when present, otherwise replaces the
   identifier prefix immediately before the cursor.
 - **Hover**: `K` in normal mode requests `textDocument/hover`. Same
-  actor / channel pattern as completion. Renders a bordered popup
-  just above the cursor; any keystroke dismisses.
-- **Go-to-definition**: `<leader> d` in normal mode (vim's `gd` would
-  fight edtui's `gg` motion). Response sets `Buffer::pending_jump`;
-  the `EditorTab::render` consumes it via `consume_pending_jumps`,
-  opening or focusing the target file and seeking the cursor.
-  Cross-buffer jumps reuse `open_or_focus`.
+  actor / channel pattern as completion. `poll_hover() ->
+  Option<Option<Hover>>`: `Some(None)` is a `null` answer (or the
+  server gone), so the buffer says `no hover information here` instead
+  of leaving `hover...` up. Renders a bordered popup just above the
+  cursor; any keystroke dismisses.
+- **The go-to family** (5.13): `LspDoc::request_goto(Goto, line, char)`
+  (`request_definition` / `request_declaration` /
+  `request_type_definition` / `request_implementation` wrap it) ->
+  `ServerCmd::Goto`; one request in flight per doc (a new one replaces
+  it); `poll_goto() -> Option<(Goto, LspReply<Vec<Location>>)>`.
+  `goto_locations` flattens `Scalar` / `Array` / `Link` (a link's
+  `target_selection_range`) and `null` to locations (`Ok(vec![])` is
+  "the server had none"). The actor answers `Unsupported` at once when
+  the server lacks the provider (`Cap::Definition` / `Declaration` /
+  `TypeDefinition` / `Implementation`, from `initialize`); `gD` on a
+  server with definitions but no declarations is sent as a definition.
+  An error answer is `Failed(message)` - no longer flattened to
+  silence. The client advertises `declaration`, `typeDefinition` and
+  `implementation` beside `definition`. Keys: `gd` / `<leader> r d`,
+  `gD`, `gy` / `<leader> r t`, `<leader> r i` (the editor; `<leader> d`
+  is the debug group). The answer reaches the host as
+  `kludge_buffer::LspAnswer::Goto` from `Buffer::poll_lsp_requests`;
+  the Editor jumps (one location), opens the picker (several), or falls
+  back to the buffer's declarations and the code index (definition /
+  declaration) before saying why there is none. Tests:
+  `goto_tests::a_missing_server_binary_is_named_in_the_answer`,
+  `the_goto_capabilities_are_read_from_initialize`.
 - **Code actions**: `<leader> a` in normal mode. Popup of available
   actions; Up/Down navigate, Enter applies the embedded
   `WorkspaceEdit`. v1 only applies edits targeting the active buffer
@@ -69,8 +91,9 @@ language-specific markers (e.g. `Cargo.toml`, `package.json`, `.git`).
   `request_workspace_symbols`; `poll_*` each). Same actor / channel
   pattern; answers are `LspReply<T>`: `Ok`, `Unsupported(label)` (the
   server's `initialize` answer, kept in the actor as `Caps`, lacks the
-  provider - `advertises(caps, Cap)`; the editor shows one status line)
-  or `Failed`. The client advertises rename, references, formatting,
+  provider - `advertises(caps, Cap)`; the editor shows one status line),
+  `Failed`, or `NoServer(why)` (the server is not running; see
+  "Missing servers"). The client advertises rename, references, formatting,
   hierarchical document symbols, workspace symbols and
   `workspaceEdit.documentChanges`. `flatten_symbols` turns nested
   `DocumentSymbol`s into `SymbolEntry { name, kind, depth, uri, line,
@@ -111,8 +134,20 @@ language-specific markers (e.g. `Cargo.toml`, `package.json`, `.git`).
   without `python3`): stop after the interval, restart on open with
   diagnostics, a server with an open doc stays, `0` never reaps.
 - **Missing servers**: if the language server binary isn't on `PATH`,
-  the child spawn fails silently and the editor still works as a
-  plain modal editor — no diagnostics, but no error either.
+  the editor still works as a plain modal editor - no diagnostics -
+  but the failure is no longer silent: the actor stores why on the
+  handle before it exits (`ServerHandle::failure`, `LspDoc::
+  server_failure()`: `pyright-langserver not on PATH`, or `<program>
+  did not start: <error>` when `initialize` fails), and a request that
+  finds the actor gone answers `LspReply::NoServer(why)` (also what
+  `poll_reply` reads a closed channel as when the handle knows why).
+  The buffer says `definition: no language server: pyright-langserver
+  not on PATH` (`K`: `hover: no language server: ...`). `open_doc`
+  drops a server entry whose handle has a failure and spawns again:
+  without that, every file opened after the failure got no `LspDoc`
+  (the dead actor refused `didOpen`) and could not say why; and a
+  binary installed since is picked up without a restart. The 5.13 probe
+  caught it (20 files on a missing server).
 
 Currently registered: rust (`rust-analyzer`),
 typescript/javascript (`typescript-language-server`),
@@ -124,7 +159,7 @@ python (`pyright-langserver`), go (`gopls`). Add new languages in
 - Code actions: `Command`-only items (need
   `workspace/executeCommand`), and the newer `document_changes` style
   of `WorkspaceEdit`.
-- Go-to-definition cross-file jump: the cursor seeks to (line, char)
+- Go-to cross-file jumps: the cursor seeks to (line, char)
   using the LSP-reported `character` field as a char index — for
   non-BMP source the target file's content would need to be loaded
   to convert UTF-16 back to chars. ASCII / BMP source is fine.

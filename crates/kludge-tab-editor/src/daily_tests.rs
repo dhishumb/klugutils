@@ -69,9 +69,14 @@ impl KvStore for MemKv {
 }
 
 /// A language server offering rename / references / formatting / both
-/// symbol requests, with one diagnostic per line 0 and 1 on open.
+/// symbol requests, with one diagnostic per line 0 and 1 on open; and
+/// (5.13) hover and the go-to family. A definition asked on line 2 or 5
+/// answers `null`, on line 3 an error (`boom`), on line 4 only once the
+/// test creates `gate` beside the file; any other line `b.fake` (0, 0).
+/// Declaration: `b.fake` (0, 2) as a link; type definition `b.fake` (0, 1);
+/// implementation: two locations.
 const FAKE: &str = r#"
-import sys, json
+import sys, json, os, time
 inp, out = sys.stdin.buffer, sys.stdout.buffer
 def send(msg):
     b = json.dumps(msg).encode()
@@ -99,7 +104,31 @@ while True:
         send({'jsonrpc': '2.0', 'id': body['id'], 'result': {'capabilities': {
             'textDocumentSync': 1, 'renameProvider': True, 'referencesProvider': True,
             'documentFormattingProvider': True, 'documentSymbolProvider': True,
-            'workspaceSymbolProvider': True}}})
+            'workspaceSymbolProvider': True, 'hoverProvider': True, 'definitionProvider': True,
+            'declarationProvider': True, 'typeDefinitionProvider': True,
+            'implementationProvider': True}}})
+    elif m == 'textDocument/hover':
+        send({'jsonrpc': '2.0', 'id': body['id'], 'result': {'contents': 'the hover text'}})
+    elif m == 'textDocument/definition':
+        line = p['position']['line']
+        if line in (2, 5):
+            send({'jsonrpc': '2.0', 'id': body['id'], 'result': None})
+        elif line == 3:
+            send({'jsonrpc': '2.0', 'id': body['id'], 'error': {'code': -32603, 'message': 'boom'}})
+        else:
+            if line == 4:
+                gate = os.path.join(os.path.dirname(uri[len('file://'):]), 'gate')
+                while not os.path.exists(gate):
+                    time.sleep(0.01)
+            send({'jsonrpc': '2.0', 'id': body['id'], 'result': {'uri': buri, 'range': rng(0, 3 if line == 4 else 0, 4)}})
+    elif m == 'textDocument/declaration':
+        send({'jsonrpc': '2.0', 'id': body['id'], 'result': [{'targetUri': buri,
+            'targetRange': rng(0, 0, 5), 'targetSelectionRange': rng(0, 2, 3)}]})
+    elif m == 'textDocument/typeDefinition':
+        send({'jsonrpc': '2.0', 'id': body['id'], 'result': {'uri': buri, 'range': rng(0, 1, 2)}})
+    elif m == 'textDocument/implementation':
+        send({'jsonrpc': '2.0', 'id': body['id'], 'result': [
+            {'uri': uri, 'range': rng(0, 4, 10)}, {'uri': buri, 'range': rng(0, 0, 3)}]})
     elif m == 'shutdown':
         send({'jsonrpc': '2.0', 'id': body['id'], 'result': None})
     elif m == 'exit':
@@ -467,16 +496,12 @@ fn diagnostics_list_and_bracket_d_wraps() {
         return;
     };
     f.tab.open_path(&a);
-    // Diagnostics drain in `refresh_lsp` (the render path); do it here.
-    for _ in 0..500 {
-        if let Some(b) = f.tab.active_buffer_mut() {
-            b.refresh_lsp();
-            if b.lsp.as_ref().is_some_and(|d| d.diagnostics().len() == 2) {
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    // Diagnostics drain in `Tab::poll` (never in render).
+    settle(&mut f.tab, |t| {
+        t.active_buffer()
+            .and_then(|b| b.lsp.as_ref())
+            .is_some_and(|d| d.diagnostics().len() == 2)
+    });
     assert_eq!(
         f.tab
             .active_buffer()
@@ -505,9 +530,10 @@ fn diagnostics_list_and_bracket_d_wraps() {
 
 /// Go to definition joined the lsp group (`<leader> r d`; `<leader> d` is
 /// the debug group now) and the diagnostics list moved to `r l`. No
-/// server: `r d` reaches the buffer's definition request (its "no LSP"
-/// line), `r l` the diagnostics list (its empty line), and neither opens
-/// the other.
+/// server: `r d` reaches the buffer's definition request (its "no
+/// language server" line, then - after the poll found nothing in the file
+/// or the index - the full why), `r l` the diagnostics list (its empty
+/// line), and neither opens the other.
 #[test]
 fn leader_r_d_requests_definition_and_r_l_lists_diagnostics() {
     let mut f = fixture("r-d-r-l", None);
@@ -517,8 +543,13 @@ fn leader_r_d_requests_definition_and_r_l_lists_diagnostics() {
     keys(&mut f.tab, " rd");
     assert_eq!(
         buf_status(&f.tab),
-        "no LSP for this buffer",
+        "definition: no language server for this file",
         "r d: definition"
+    );
+    f.tab.poll();
+    assert_eq!(
+        buf_status(&f.tab),
+        "no definition for `one`: no language server for this file; not in this file or the code index"
     );
     assert!(f.tab.picker.is_none());
     assert!(
@@ -687,25 +718,37 @@ fn help_lists_every_new_key() {
         "<leader> r s",
         "<leader> r w",
         "<leader> r d",
+        "<leader> r t",
+        "<leader> r i",
         "<leader> r l",
         "<leader> [",
         "<leader> v",
         "auto_pairs",
         "auto_indent",
+        // 5.13: the go-to keys and the case operators.
+        "gd",
+        "gD",
+        "gy",
+        "gf",
+        "gx",
+        "gu / gU",
+        "g~",
+        "K",
+        "u / U / ~",
     ] {
         assert!(all.contains(want), "`{want}` missing from the ? modal");
     }
     let leader: Vec<&str> = LEADER_TREE.iter().map(|(c, _)| *c).collect();
     for want in [
-        "r n", "r r", "r f", "r s", "r w", "r d", "r l", "v", "[", "]",
+        "r n", "r r", "r f", "r s", "r w", "r d", "r t", "r i", "r l", "v", "[", "]",
     ] {
         assert!(leader.contains(&want), "`{want}` missing from LEADER_TREE");
     }
     let sheet = leader_sheet(' ', false, &["r"]);
-    // n r f s w d l, and pass 2's h v e m.
+    // n r f s w d t i l, and pass 2's h v e m.
     assert_eq!(
         sheet.entries.len(),
-        11,
+        13,
         "the which-key sheet lists the lsp group"
     );
 }
@@ -905,3 +948,6 @@ fn gcc_on_an_unknown_file_says_why() {
     assert_eq!(t, "a\n");
     assert_eq!(s, "no comment syntax for foo.zzz");
 }
+
+#[path = "goto_tests.rs"]
+mod goto_tests;

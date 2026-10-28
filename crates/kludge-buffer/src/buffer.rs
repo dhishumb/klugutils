@@ -26,7 +26,7 @@ use crate::vim::{Command, KeyState, Outcome, normalize, plain_char};
 
 #[path = "daily.rs"]
 mod daily;
-pub use daily::LspAnswer;
+pub use daily::{GotoResult, HostRequest, LspAnswer};
 #[path = "pass2.rs"]
 mod pass2;
 pub use pass2::{BufferOpts, InlayRow, OpenOpts};
@@ -71,9 +71,6 @@ pub struct Buffer {
     /// LSP code-actions popup (normal mode, `<leader> a`). Same UX as
     /// completion: Up/Down navigate, Enter applies, Esc dismisses.
     pub code_actions: Option<CodeActionUi>,
-    /// Cross-file jump produced by go-to-definition. EditorTab consumes
-    /// this from `render_leaf` and opens the target file.
-    pub pending_jump: Option<PendingJump>,
     /// "Host-persisted" mode — `:w` / `:wq` / `ZZ` skip the built-in
     /// file-write path and either no-op (for `:w`) or emit
     /// `EditOutcome::Quit { force: false }` (for `:wq` / `ZZ`).
@@ -176,16 +173,6 @@ pub struct SignatureHelpUi {
 pub struct CodeActionUi {
     pub items: Vec<lsp_types::CodeAction>,
     pub selected: usize,
-}
-
-/// Pending cross-file jump from go-to-definition. EditorTab opens the
-/// file in the active pane (or focuses an existing buffer) and seeks
-/// the cursor to (line, col).
-#[derive(Clone, Debug)]
-pub struct PendingJump {
-    pub path: PathBuf,
-    pub line: u32,
-    pub col: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -308,7 +295,6 @@ impl Buffer {
             hover: None,
             signature_help: None,
             code_actions: None,
-            pending_jump: None,
             host_persistence: false,
             dap_breakpoints: std::collections::BTreeSet::new(),
             dap_exec_line: None,
@@ -367,7 +353,6 @@ impl Buffer {
             hover: None,
             signature_help: None,
             code_actions: None,
-            pending_jump: None,
             host_persistence: false,
             dap_breakpoints: std::collections::BTreeSet::new(),
             dap_exec_line: None,
@@ -622,7 +607,6 @@ impl Buffer {
             hover: None,
             signature_help: None,
             code_actions: None,
-            pending_jump: None,
             host_persistence: false,
             dap_breakpoints: std::collections::BTreeSet::new(),
             dap_exec_line: None,
@@ -684,7 +668,6 @@ impl Buffer {
         self.hover = None;
         self.signature_help = None;
         self.code_actions = None;
-        self.pending_jump = None;
     }
 
     /// True when `:q` would refuse — the single definition of "not clean".
@@ -989,9 +972,16 @@ impl Buffer {
             && matches!(key.code, KeyCode::Char('K'))
         {
             let (row, col) = self.lsp_position_at_cursor();
-            if let Some(doc) = self.lsp.as_mut() {
-                doc.request_hover(row, col);
-                self.set_status_info("hover...");
+            match self.lsp.as_mut() {
+                Some(doc) => match doc.server_failure() {
+                    Some(why) => self.set_status_info(&format!("hover: no language server: {why}")),
+                    None => {
+                        doc.request_hover(row, col);
+                        self.set_status_info("hover...");
+                    }
+                },
+                None if self.readonly || self.host_persistence => {}
+                None => self.set_status_info("hover: no language server for this file"),
             }
             return EditOutcome::Continue;
         }
@@ -1499,6 +1489,13 @@ impl Buffer {
         self.keys.vim.z_pending()
     }
 
+    /// True while `g` waits for its second key in normal mode (the
+    /// which-key level).
+    #[must_use]
+    pub fn g_chord_pending(&self) -> bool {
+        self.editor.mode == EditorMode::Normal && self.keys.vim.g_pending()
+    }
+
     /// True when the next key belongs to something in flight here — a
     /// count, operator, find-char, `z` / `Z` chord or the `:` prompt —
     /// so a host must not take it as its own (`f<Space>` finds a space;
@@ -1774,73 +1771,70 @@ impl Buffer {
         }
     }
 
-    pub fn refresh_lsp(&mut self) {
-        if let Some(doc) = self.lsp.as_mut() {
-            if doc.poll_diagnostics() {
-                rebuild_highlights(
-                    &mut self.editor,
-                    doc.diagnostics(),
-                    &self.dap_breakpoints,
-                    self.dap_exec_line,
-                );
+    /// Drain the LSP's streamed answers: diagnostics, completion, hover,
+    /// signature help, code actions. Call from the host's `Tab::poll`,
+    /// never from `render` (the shell only draws within a settle window
+    /// of a change, so an answer drained there waits for a keypress).
+    /// True when anything arrived. The go-to family and the other
+    /// requests drain in [`Buffer::poll_lsp_requests`].
+    pub fn refresh_lsp(&mut self) -> bool {
+        let Some(doc) = self.lsp.as_mut() else {
+            return false;
+        };
+        let mut got = false;
+        if doc.poll_diagnostics() {
+            got = true;
+            rebuild_highlights(
+                &mut self.editor,
+                doc.diagnostics(),
+                &self.dap_breakpoints,
+                self.dap_exec_line,
+            );
+        }
+        if let Some(items) = doc.poll_completion() {
+            got = true;
+            if items.is_empty() {
+                self.completion = None;
+            } else {
+                let prev = self.completion.as_ref().map(|c| c.selected).unwrap_or(0);
+                let selected = prev.min(items.len() - 1);
+                self.completion = Some(CompletionUi { items, selected });
             }
-            if let Some(items) = doc.poll_completion() {
-                if items.is_empty() {
-                    self.completion = None;
-                } else {
-                    let prev = self.completion.as_ref().map(|c| c.selected).unwrap_or(0);
-                    let selected = prev.min(items.len() - 1);
-                    self.completion = Some(CompletionUi { items, selected });
-                }
-            }
-            if let Some(h) = doc.poll_hover() {
-                let text = render_hover_contents(&h);
-                if !text.trim().is_empty() {
-                    self.hover = Some(HoverUi { text });
-                }
+        }
+        if let Some(h) = doc.poll_hover() {
+            got = true;
+            let text = h.as_ref().map(render_hover_contents).unwrap_or_default();
+            if text.trim().is_empty() {
+                self.status = Some(("no hover information here".into(), StatusKind::Info));
+            } else {
+                self.hover = Some(HoverUi { text });
                 self.status = None;
             }
-            if let Some(locs) = doc.poll_definition() {
-                if let Some(loc) = locs.into_iter().next() {
-                    if let Ok(path) = loc.uri.to_file_path() {
-                        self.pending_jump = Some(PendingJump {
-                            path,
-                            line: loc.range.start.line,
-                            col: loc.range.start.character,
-                        });
-                        self.status = None;
-                    }
-                } else {
-                    self.status = Some(("no definition".into(), StatusKind::Info));
-                }
-            }
-            if let Some(sh) = doc.poll_signature_help() {
-                self.signature_help = build_signature_help_ui(&sh);
-            }
-            if let Some(actions) = doc.poll_code_actions() {
-                if actions.is_empty() {
-                    self.code_actions = None;
-                    self.status = Some(("no code actions".into(), StatusKind::Info));
-                } else {
-                    self.code_actions = Some(CodeActionUi {
-                        items: actions,
-                        selected: 0,
-                    });
-                }
+        }
+        if let Some(sh) = doc.poll_signature_help() {
+            got = true;
+            self.signature_help = build_signature_help_ui(&sh);
+        }
+        if let Some(actions) = doc.poll_code_actions() {
+            got = true;
+            if actions.is_empty() {
+                self.code_actions = None;
+                self.status = Some(("no code actions".into(), StatusKind::Info));
+            } else {
+                self.code_actions = Some(CodeActionUi {
+                    items: actions,
+                    selected: 0,
+                });
             }
         }
+        got
     }
 
-    /// Fire `textDocument/definition` at the cursor. The response lands
-    /// asynchronously and `refresh_lsp` populates `pending_jump`.
+    /// Go to definition at the cursor (`gd`, `<leader> r d`): the answer,
+    /// or why there is none, comes out of [`Buffer::poll_lsp_requests`]
+    /// as an [`LspAnswer::Goto`].
     pub fn request_definition(&mut self) {
-        let (row, col) = self.lsp_position_at_cursor();
-        if let Some(doc) = self.lsp.as_mut() {
-            doc.request_definition(row, col);
-            self.set_status_info("go-to-definition...");
-        } else {
-            self.set_status_info("no LSP for this buffer");
-        }
+        self.request_goto(kludge_lsp::Goto::Definition);
     }
 
     /// Fire `textDocument/codeAction` at the cursor. Same lifecycle as
@@ -1865,12 +1859,6 @@ impl Buffer {
             row as u32,
             char_col_to_utf16(&self.editor.lines, row, col),
         )
-    }
-
-    /// Pop the cross-file jump out of the buffer (so the EditorTab can
-    /// open the target without re-jumping next render).
-    pub fn take_pending_jump(&mut self) -> Option<PendingJump> {
-        self.pending_jump.take()
     }
 
     /// Apply a CodeAction's embedded WorkspaceEdit. v1 scope: only
