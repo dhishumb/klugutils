@@ -53,9 +53,10 @@ Ermine's own settings (`EXTRA` in `tools/gen-settings.py`):
 
 | Setting | Type | Default |
 |---|---|---|
-| `tabs.layout` | `single` or `tile` | `single` |
-| `tabs.tile.panes` | int, 1–8 | `3` |
-| `tabs.tile.ratio` | float, 0.1–0.9 | `0.55` |
+| `panes.layout` | `tile` or `monocle` (layout of a new tab) | `tile` |
+| `panes.ratio` | float, 0.1–0.9 (master share of a new tab) | `0.55` |
+| `panes.masters` | int, 1–8 (master panes of a new tab) | `1` |
+| `panes.new_position` | `stack` or `master` (where `pane-new` puts a pane) | `stack` |
 | `auth.cookies.persist_session` | list of URL patterns | `[]` |
 | `auth.kerberos.server_allowlist` | list of hosts / wildcards | `[]` |
 | `auth.kerberos.delegate_allowlist` | list of hosts / wildcards | `[]` |
@@ -81,14 +82,38 @@ silently. `:set` writes the new name to `autoconfig.toml`. The table is `DEPRECA
 |---|---|
 | `auth.netrc` | `auth.netrc.enabled` |
 | `content.cookies.persist_session` | `auth.cookies.persist_session` |
+| `tabs.tile.ratio` | `panes.ratio` |
+
+Retired with the pane model (0.26): `tabs.layout` and `tabs.tile.panes` meant "tile the
+first N tabs", which no longer exists. They are accepted in `config.toml`, ignored, and warn
+with a sentence about the new model; `:set` warns the same way; RPC `config.set` answers
+with that sentence as an error. They are removed in 1.0.0. The table is `RETIRED` in
+`crates/ermine-core/src/config.rs`.
 
 ## Commands
 
 qutebrowser's command names, arguments and flags (`crates/ermine-core/src/commands.rs`,
 generated from qutebrowser's documentation), `:later`, `;;` chaining, the `{url}`-style
-variables (`{url}`, ...) and the default aliases. Ermine's own commands: `tile-toggle`, `tile-focus`
-(`left`, `right`, `up`, `down`, `master`, `next`, `prev`), `tile-zoom`, `tile-count`,
-`tile-ratio`, `keys`.
+variables (`{url}`, ...) and the default aliases. Ermine's own commands: `keys`, and the
+pane commands. A tab has one or more panes (one web view each); commands that act on the
+page act on the focused pane of the current tab, `tab-*` commands on whole tabs:
+
+- `pane-new [URL]`, `pane-close [-f]`, `pane-focus [left|right|up|down|next|prev|master]`
+  (count repeats), `pane-zoom`, `pane-layout tile|monocle|toggle`, `pane-promote`,
+  `pane-ratio [N|+|-]`, `pane-masters [N|+|-]`, `pane-break`, `pane-move [INDEX|new]`
+  (asks without an index), `pane-rename [NAME]`;
+- `tab-merge [INDEX]` (asks without an index), `tab-rename [NAME]`;
+- `open --pane` (`-P`) opens in a new pane of the current tab.
+
+Deprecated, removed in 1.0.0: `tile-focus`, `tile-zoom`, `tile-ratio` and `tile-toggle` run
+`pane-focus`, `pane-promote`, `pane-ratio` and `pane-layout toggle` with the same arguments
+and warn (`<old> is now <new>; update your bindings (it goes away in 1.0.0)`); `tile-count`
+does nothing but warn. The table is `DEPRECATED_COMMANDS` in `crates/ermine-core/src/config.rs`.
+
+Sessions (`~/.ermine/sessions/*.toml`) keep panes: a tab with more than one pane (or a named
+pane) adds `panes = [{url, title, name?}]`, `focused`, `layout`, `ratio` and `masters`; its
+`url`/`title` stay the focused pane's, and a single-pane tab is written as before, so
+sessions from older versions load as single-pane tabs.
 
 Not promised: the commands listed in `NOT_IMPLEMENTED` in `crates/ermine-app/src/shell.rs`
 (hidden from completion; they report that they are not implemented), and the wording of

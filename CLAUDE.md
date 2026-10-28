@@ -44,7 +44,8 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `hints` (label generation letter/number/word, filtering, auto-follow, the session state
   machine as `HintEffect`s; the hint key parser is `ParserKind::Hint` in `keyparser`),
   `urlmarks` (quickmarks `name url` / bookmarks `url title`, insertion-ordered, qutebrowser
-  error texts), `editor` (which argv `editor.command` runs: the setting, or while it is
+  error texts), `panes` (a tab's panes: dwm layout with nmaster, focus by direction,
+  promote, zoom/monocle, break out / move / merge across tabs; generic over the pane), `editor` (which argv `editor.command` runs: the setting, or while it is
   qutebrowser's `gvim` default `$VISUAL`/`$EDITOR` with GUI wait flags, a terminal editor in
   Ghostty, gvim, `open -W -n -t`/`xdg-open`; pure, the shell passes env and `which`).
 - `crates/ermine-app/src/main.rs` — CEF bootstrap, winit loop, `UserEvent` channel.
@@ -82,18 +83,28 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   window, other windows are `WindowSlot`s swapped in to handle their events (`with_window`,
   `with_browser_window`); focus/key/mouse events activate a window; windows are created in
   `after()` from `pending_windows`; private windows own a CEF `RequestContext`.
-- `crates/ermine-app/src/shell/tiles.rs` — tiled tabs (`tabs.layout = tile`): the first
-  `tabs.tile.panes` tabs are laid out master + stack (`pane_rects`), `relayout` positions
-  and shows every visible pane and hides the rest (single mode hides all but the current),
-  `tile_bring_in` moves a tab into the last pane when it becomes current, key events and
-  `FocusHandler::on_got_focus` make the pane under them current (`tile_focus_browser`);
-  the chrome paints the pane borders in the 3 px gaps (`ChromeState::panes`). The tile
-  commands change the settings (`Scope::Temp`) and `after_config_change` relayouts.
-  Pane keys are plyterm's (user's request): `<Meta-hjkl>`/`<Meta-n>`/`<Meta-z>`/`<Meta-d>`/
-  `<Meta-arrows>`/`<Meta-[>`/`<Meta-]>`/`<Meta-1..9>`/`<Meta-?>` and the `<Meta-p>` group on
-  macOS, `<Alt-...>` on Linux, plus the `<Space>` chords. Cmd chords reach
-  `on_pre_key_event` before Cocoa's menu (re-verified 0.25 with `cargo xtask keys --front`:
-  `<Meta-h>` with Ermine frontmost runs `tile-focus left`, and the process stays visible).
+- `crates/ermine-app/src/shell/panes.rs` — panes inside tabs (plyterm's model): a window
+  has tabs, a tab (`ermine_core::panes::Tab<Pane>`, the core keeps order, focus, layout
+  `tile`/`monocle`, ratio, masters, name, pin) has one or more panes, each a `Pane` (one CEF
+  browser: id, title, url, loading, muted, name, saved mode, DevTools, page scripts).
+  "The current page" is the focused pane of the current tab (`cur_pane`, `current_id`);
+  `tab-*` commands act on whole tabs. `locate(id) -> (tab, pane)` finds a browser in the
+  active window. `relayout` lays out the current tab's panes (`Tab::rects`, 3 px gaps)
+  and hides every other pane; key events and `FocusHandler::on_got_focus` make the pane
+  they landed in the focused one (`pane_focus_browser`, which leaves the input mode to the
+  page's signals; pane-focus commands go through `focus_moved`, `tabs.mode_on_change`).
+  `pane-break`/`pane-move`/`tab-merge` use the core's `break_out`/`move_pane`/`merge`
+  (views stay parented to the same window, only the lists change); a moved pane keeps the
+  keyboard focus and its mode. New tabs take `panes.*`; a broken-out pane keeps its tab's
+  layout. The tile-* commands are deprecated (`config::DEPRECATED_COMMANDS`, run through
+  `cmd_deprecated`), `tabs.layout`/`tabs.tile.panes` retired (`config::RETIRED`). Keys are
+  plyterm's table (`defaults::PANE_CHORDS`): normal mode gets each with Meta and Alt,
+  insert/passthrough get the platform's modifier without `TEXT_FIELD_CHORDS` (macOS
+  cut/copy/paste/undo/select-all, ⌘ arrows, ⌘⏎). A choice prompt (`pane-move` without an
+  index) answers as soon as typed digits name one item (`choice_digit`), so `⌘p m 2` needs
+  no Return; its choices are listed in the completion panel, which `content_rect` reserves
+  in prompt mode too. Cmd chords reach `on_pre_key_event` before Cocoa's menu (verified
+  0.26 with `cargo xtask keys`: `<Meta-h>` runs `pane-focus left`, the app does not hide).
 - `crates/ermine-app/src/shell/extra.rs` — `fake-key` (DOM key events via JS; CEF's
   `send_key_event` reaches no parented view on macOS), the `rl-*` edits (`ui::CmdlineOp`,
   applied by the chrome where egui's cursor lives), `cmd-edit`, macros (command lines
@@ -140,7 +151,9 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
 - `crates/ermine-app/src/history.rs` — SQLite history (qutebrowser schema) on a worker thread;
   the main thread owns an in-memory copy for completion and never touches the database.
 - `crates/ermine-app/src/session.rs` — sessions as TOML under `~/.ermine/sessions/`
-  (`_autosave` on quit when `auto_save.session`).
+  (`_autosave` on quit when `auto_save.session`). A tab with several panes adds
+  `panes`/`focused`/`layout`/`ratio`/`masters`; a single-pane tab is written as 0.25 wrote
+  it, so older sessions load as single-pane tabs.
 - `crates/ermine-app/src/keymap.rs` — CEF/winit key events -> core `KeyEvent`; CEF -> egui events.
 - `crates/ermine-app/src/ui.rs` — egui/wgpu chrome: tab bar, status bar (mode, message, url,
   keystring), command line.
@@ -230,9 +243,13 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   (`performClose:` on macOS; winit only reports `CloseRequested`), which is wrong for a tab. On
   macOS `do_close` returns 1 and the shell removes CEF's NSView itself (`platform::destroy_child`,
   deferred via `shell_call`); the release yields `on_before_close`. On X11 CEF owns a child
-  window per browser and destroys it, so `do_close` returns 0. `Tab::closing` marks a tab whose
-  view may be detached: never show, lay out or focus it again (its NSView becomes a zombie and
-  objc2 panics). A 3 s `quit_deadline` exits anyway. The CloseRequested-while-quitting fallback
+  window per browser and destroys it, so `do_close` returns 0. A pane whose browser was asked to
+  close (`retire_pane`: hidden, then `close_browser(1)`) leaves its tab at once and waits in
+  `Shell::closing_panes` (per window) until `on_before_close` (`browser_closed`): its view may
+  be detached, so nothing may show, lay out or focus it again (its NSView becomes a zombie and
+  objc2 panics); `browser_pos` still finds its window, and a window slot is dropped only when
+  its tabs and closing panes are gone. Closing removes the tab from the list immediately, so
+  loops that close several tabs go from the highest index down. A 3 s `quit_deadline` exits anyway. The CloseRequested-while-quitting fallback
   that drops the window is kept.
 - Cmd-Q is handled in `platform_shortcut` before the mode manager: Cocoa's menu key equivalent
   is unreliable with Chromium's view as first responder.
@@ -261,8 +278,9 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `with_browser_window(id, ..)`; a browser may belong to a window that is not active. The
   swap is symmetric, so handlers must not keep indexes across it. Chrome state that belongs
   to the shell (prompt, cmdline, downloads, message) is carried over on activation.
-- Tabs: one CEF browser per tab, all parented to the window; only the current one is visible
-  (`platform::set_child_visible`: `setHidden:` / X11 map/unmap). Events from CEF carry
+- Tabs: one CEF browser per pane, all parented to the window; only the current tab's panes
+  are visible (`platform::set_child_visible`: `setHidden:` / X11 map/unmap; monocle shows
+  only the focused pane). Events from CEF carry
   `Browser::identifier()` and are routed by id. Browser creation is synchronous
   (`browser_host_create_browser_sync`).
 - JavaScript with a result: CEF's browser process has no evaluate-with-value, so
