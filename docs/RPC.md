@@ -71,10 +71,14 @@ another window makes that window the active one.
 | `events.subscribe` | `types?: []` (empty = all; `tab.*` matches every `tab.` event) | `null` |
 | `events.unsubscribe` | | `null` |
 | `window.list` | | `[{id, active, private, tabs, current}]` |
+| `bookmark.list` | `folder?` (only that folder and its subfolders) | `[bookmark]` in file order |
+| `bookmark.add` | `url?` (default: the current page), `title?` (default: the page title, or empty with `url`), `folder?` (a path like `Work/Jira`, created when missing; default the top level), `toggle?` | `bookmark`, or `null` when `toggle` removed an existing one; `-32000` with qutebrowser's text (`Bookmark already exists!`) |
 | `window.raise` | | `null` |
 | `quit` | | `null` |
 
-A `tab` is `{index, id, window, url, title, loading, pinned, current, private}`.
+A `tab` is `{index, id, window, url, title, loading, pinned, current, private}`. A
+`bookmark` is `{url, title, folder, added}`: `folder` `""` is the top level, `added` is
+RFC 3339 (`""` when unknown).
 
 ## Remote commands
 
@@ -135,6 +139,7 @@ After `events.subscribe` the browser sends notifications
 ermine-cli :open -t https://example.com     # run a command line
 ermine-cli https://example.com              # open like a second `ermine URL` would
 ermine-cli tabs | current | open URL [-b] | close [N|id:ID] | focus N|id:ID
+ermine-cli bookmarks [FOLDER]               # folder, url, title per line
 ermine-cli eval 'document.title' | text | html | selection
 ermine-cli get tabs.position | set tabs.position bottom [-t]
 ermine-cli message 'hi' [-e|-w] | ask yesno|text 'Title' [default]

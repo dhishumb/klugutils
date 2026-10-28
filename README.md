@@ -92,9 +92,14 @@ a tab to select it. `f` shows hint labels on everything clickable; type one to f
 (`F` in a new tab, `;y` yanks the link, `;o` puts it on the command line, `;i` hints images,
 `gi` focuses the first input, `;r` opens links in background tabs until `Esc`).
 `:hint --mode number links` numbers them and lets you type the link text to narrow down.
-`m` saves the page as a quickmark (you name it), `b` loads one, `M` bookmarks the page, `gb`
-loads a bookmark, `Sq` lists both; qutebrowser's `quickmarks` and `bookmarks/urls` files drop
-into `~/.ermine/` unchanged. `:spawn mpv {url}` runs a program, `:spawn --userscript
+`m` saves the page as a quickmark (you name it), `b` loads one, `M` bookmarks the page, `gM`
+bookmarks it in a folder (`Work/Jira`; completion lists the folders), `gb` loads a bookmark
+(typing a folder name finds what is in it), `Sq` lists both, folders collapsible, with a
+filter box and move/delete links. `:bookmark-move`, `:bookmark-folder-rename` and
+`:bookmark-folder-del` organize them; `:bookmark-import chrome` brings Chrome's bookmarks
+with their folders (also `firefox-html` for any browser's HTML export, and `qutebrowser`).
+qutebrowser's `quickmarks` file drops into `~/.ermine/` unchanged, and its `bookmarks/urls`
+is read once into `~/.ermine/bookmarks.toml`. `:spawn mpv {url}` runs a program, `:spawn --userscript
 qute-pass` runs a qutebrowser userscript from `~/.ermine/userscripts/` (the `QUTE_*` protocol
 is unchanged), `:edit-text` opens the focused field in `editor.command`, `:config-edit` the
 config file. `;d` downloads a link, `gd` the page; the downloads bar shows progress, `ad`
