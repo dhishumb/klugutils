@@ -1,0 +1,76 @@
+# Maintainer: Vikram Gupta <vikramgupta2@gmail.com>
+#
+# Binary package built from the GitHub release tarball. The repo is private, so the
+# tarball is downloaded first (see README.md) and `source=` names the local file.
+
+pkgname=ermine-bin
+pkgver=0.27.0
+pkgrel=1
+pkgdesc='Keyboard-driven web browser (qutebrowser re-implementation on CEF)'
+arch=(x86_64)
+url='https://github.com/dhishumb/ermine'
+license=(GPL-3.0-or-later)
+# Sonames below are the DT_NEEDED entries of libcef.so, ermine and ermine-cli in the 0.27.0
+# bundle, mapped with `pacman -Qo` on Arch. libvulkan and libvk_swiftshader ship in the bundle.
+depends=(
+  alsa-lib      # libasound
+  at-spi2-core  # libatk, libatk-bridge, libatspi
+  cairo
+  dbus
+  expat
+  glib2
+  glibc
+  libcups
+  libgcc
+  libx11
+  libxcb
+  libxcomposite
+  libxdamage
+  libxext
+  libxfixes
+  libxkbcommon
+  libxrandr
+  mesa          # libgbm
+  nspr
+  nss
+  pango
+  systemd-libs  # libudev
+)
+provides=(ermine)
+conflicts=(ermine)
+options=(!strip !debug !emptydirs)
+source=("ermine-${pkgver}-x86_64-unknown-linux-gnu.tar.gz")
+sha256sums=('39a9084b14e4a44bcd4475d0077f85734d614b810be749292f8fb9b1b0a96f5a')
+
+package() {
+  cd "ermine-${pkgver}-x86_64-unknown-linux-gnu"
+
+  install -d "$pkgdir/opt/ermine" "$pkgdir/usr/bin"
+  cp -a ermine/. "$pkgdir/opt/ermine/"
+
+  # chrome-sandbox is left as shipped (mode 755, root-owned), exactly as scripts/install.sh
+  # leaves it (it only copies the bundle). A setuid-root helper from a prebuilt tarball is
+  # needless attack surface: Chromium/CEF uses the user-namespace sandbox when the helper is
+  # not setuid, and Arch enables unprivileged user namespaces by default.
+  chmod 755 "$pkgdir/opt/ermine/chrome-sandbox"
+
+  # The binary has an $ORIGIN runpath; the loader resolves it through the symlinks.
+  ln -s /opt/ermine/ermine "$pkgdir/usr/bin/ermine"
+  ln -s /opt/ermine/ermine-cli "$pkgdir/usr/bin/ermine-cli"
+
+  install -Dm644 /dev/stdin "$pkgdir/usr/share/applications/ermine.desktop" <<'DESKTOP'
+[Desktop Entry]
+Type=Application
+Name=Ermine
+Comment=Keyboard-driven web browser
+Exec=/usr/bin/ermine %u
+Icon=ermine
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+StartupWMClass=ermine
+DESKTOP
+
+  install -Dm644 ermine/ermine.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/ermine.png"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
