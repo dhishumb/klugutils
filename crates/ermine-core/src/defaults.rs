@@ -103,6 +103,7 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
             ("B", "cmd-set-text -s :quickmark-load -t"),
             ("wb", "cmd-set-text -s :quickmark-load -w"),
             ("M", "bookmark-add"),
+            ("gM", "bookmark-add --ask-folder"),
             ("gb", "cmd-set-text -s :bookmark-load"),
             ("gB", "cmd-set-text -s :bookmark-load -t"),
             ("wB", "cmd-set-text -s :bookmark-load -w"),
