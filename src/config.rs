@@ -38,6 +38,10 @@ pub struct Config {
     pub processes_hotkey: String,
     /// Opens the panel as a blank note (the note editor).
     pub notes_hotkey: String,
+    /// Opens the panel straight into the Tatami source. Empty (the
+    /// default) means off, and a blank value stays blank: Tatami owns
+    /// `Alt+o` until its own overview binding is removed.
+    pub tatami_hotkey: String,
     /// Global "copy" chord: sends the OS copy keystroke (⌘c / Ctrl+c) to
     /// the frontmost app so the whole workflow stays on Control.
     pub copy_hotkey: String,
@@ -88,6 +92,7 @@ impl Default for Config {
             menu_hotkey: "Ctrl+Shift+Space".into(),
             processes_hotkey: "Ctrl+Shift+p".into(),
             notes_hotkey: "Ctrl+Shift+n".into(),
+            tatami_hotkey: String::new(),
             copy_hotkey: "Ctrl+Shift+c".into(),
             slot_modifier: "Ctrl+Shift".into(),
             max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
@@ -344,6 +349,12 @@ mod tests {
         assert_eq!(blank.menu_hotkey, "Ctrl+Shift+Space", "blank → default");
         let (blank, _) = parse(r#"{"notes_hotkey": ""}"#).unwrap();
         assert_eq!(blank.notes_hotkey, "Ctrl+Shift+n", "blank → default");
+        // The Tatami hotkey is off unless set, and blank stays blank.
+        assert_eq!(cfg.tatami_hotkey, "", "missing → off");
+        let (blank, _) = parse(r#"{"tatami_hotkey": "  "}"#).unwrap();
+        assert_eq!(blank.tatami_hotkey.trim(), "", "blank → still off");
+        let (set, _) = parse(r#"{"tatami_hotkey": "Alt+o"}"#).unwrap();
+        assert_eq!(set.tatami_hotkey, "Alt+o");
     }
 
     #[test]

@@ -25,7 +25,7 @@ use crate::config::{self, Config, Theme};
 use crate::platform::{self, MOD_LABEL, MonitorRect};
 use crate::secrets::SecretRef;
 use crate::sources::clipboard::Tab;
-use crate::sources::{self, Action, Registry, SourceId, menu};
+use crate::sources::{self, Action, Registry, SourceId, TatamiThen, menu};
 use crate::store::{self, Item, Kind, SlotItem};
 use crate::{Event, focus, notes, paste};
 
@@ -144,6 +144,18 @@ impl Row {
         }
     }
 
+    /// The Tatami window a row stands for.
+    fn tatami_handle(&self) -> Option<u64> {
+        match self {
+            Row::Line {
+                source: SourceId::Tatami,
+                id,
+                ..
+            } => Some(*id),
+            _ => None,
+        }
+    }
+
     /// The process a row stands for.
     fn pid(&self) -> Option<u32> {
         match self {
@@ -186,7 +198,7 @@ pub fn rows_on_show(panel_rows: usize, event: Event) -> usize {
         Event::ShowMenu => sources::root_len_on_show(),
         // Always more processes than rows; size for the full panel. The
         // note editor takes the full panel too.
-        Event::ShowProcesses | Event::NewNote => usize::MAX,
+        Event::ShowProcesses | Event::NewNote | Event::ShowTatami => usize::MAX,
         Event::Menu => menu::pending_len().unwrap_or(0),
         _ => {
             let c = store::counts();
@@ -329,6 +341,8 @@ pub struct PluckApp {
     focus_search: bool,
     /// When the Processes source last ran `ps`.
     processes_at: Option<Instant>,
+    /// When the Tatami source last listed the windows.
+    tatami_at: Option<Instant>,
     /// The last signal's result, shown in the footer for `STATUS_FOR`.
     status: Option<(String, Instant)>,
     /// The note editor's fields (meaningful in `View::Note`).
@@ -397,6 +411,7 @@ impl PluckApp {
             scroll_to_selected: false,
             focus_search: false,
             processes_at: None,
+            tatami_at: None,
             status: None,
             note: NoteEdit::new(String::new(), String::new()),
             notes_gen: u64::MAX,
@@ -626,6 +641,15 @@ impl PluckApp {
         ) {
             self.refresh_processes(false);
         }
+        if matches!(
+            view,
+            View::In {
+                source: SourceId::Tatami,
+                ..
+            }
+        ) {
+            self.refresh_tatami(false);
+        }
     }
 
     /// Open `id` from the root.
@@ -708,6 +732,58 @@ impl PluckApp {
             && self
                 .processes_at
                 .is_none_or(|t| t.elapsed() >= PROCESS_REFRESH)
+    }
+
+    /// Re-list Tatami's windows, keeping the highlight on the same window
+    /// (with `keep`) when it is still there.
+    fn refresh_tatami(&mut self, keep: bool) {
+        let handle = if keep {
+            self.rows().get(self.selected).and_then(Row::tatami_handle)
+        } else {
+            None
+        };
+        let Some(t) = self.registry.tatami.as_mut() else {
+            return;
+        };
+        t.refresh();
+        self.tatami_at = Some(Instant::now());
+        if let Some(h) = handle
+            && let Some(i) = self
+                .rows()
+                .iter()
+                .position(|r| r.tatami_handle() == Some(h))
+        {
+            self.selected = i;
+        }
+    }
+
+    /// The windows are due for a re-list: as for `ps` (`processes_due`).
+    fn tatami_due(&self) -> bool {
+        let wanted = match self.view {
+            View::Root => !self.query.trim().is_empty(),
+            View::In { source, .. } => source == SourceId::Tatami,
+            View::Note { .. } => false,
+        };
+        self.visible
+            && wanted
+            && self.registry.tatami.is_some()
+            && self
+                .tatami_at
+                .is_none_or(|t| t.elapsed() >= PROCESS_REFRESH)
+    }
+
+    /// Hide (no focus hand-back: Tatami moves the focus), then focus the
+    /// window and do the follow-up on a worker thread.
+    fn tatami_action(&mut self, ctx: &egui::Context, handle: u64, then: TatamiThen) {
+        let Some(bin) = self.registry.tatami.as_ref().map(|t| t.bin().to_path_buf()) else {
+            return;
+        };
+        self.hide(ctx);
+        std::thread::spawn(move || {
+            // Let the hide land before the focus moves.
+            std::thread::sleep(Duration::from_millis(40));
+            sources::tatami::act(&bin, handle, then);
+        });
     }
 
     // ───────────────────────── show / hide ─────────────────────────
@@ -835,6 +911,20 @@ impl PluckApp {
                     from_root: false,
                 },
             ),
+            Event::ShowTatami if self.registry.tatami.is_none() => {
+                say!("tatami hotkey: no tatami CLI was found; nothing to show");
+            }
+            Event::ShowTatami => {
+                self.cancel_menu();
+                self.show(
+                    ctx,
+                    View::In {
+                        source: SourceId::Tatami,
+                        section: 0,
+                        from_root: false,
+                    },
+                );
+            }
             Event::Menu => {
                 // `submit` has already cancelled any earlier menu; None
                 // here means this one was answered before we got to it.
@@ -884,6 +974,7 @@ impl PluckApp {
                 self.enter_view(View::Note { id: Some(id), from });
             }
             Action::Signal { pid, force } => self.signal(pid, force),
+            Action::Tatami { handle, then } => self.tatami_action(ctx, handle, then),
             Action::Refresh => self.refresh_processes(true),
             Action::Nothing => {}
         }
@@ -1241,6 +1332,18 @@ impl PluckApp {
                         self.signal(pid, true);
                     } else if let Some(id) = selected.and_then(Row::note_id) {
                         self.delete_note(id);
+                    } else if let Some(handle) = selected.and_then(Row::tatami_handle) {
+                        self.tatami_action(ctx, handle, TatamiThen::Close);
+                        return;
+                    }
+                }
+                // Ctrl+1–9 on a window: send it to that workspace.
+                if let Some(handle) = selected.and_then(Row::tatami_handle) {
+                    for (key, n) in DIGIT_KEYS {
+                        if chord(key) {
+                            self.tatami_action(ctx, handle, TatamiThen::ToWorkspace(n));
+                            return;
+                        }
                     }
                 }
             }
@@ -1485,6 +1588,16 @@ impl PluckApp {
             Some(SourceId::Processes) => {
                 vec!["↵ TERM".into(), format!("{m}Backspace KILL")]
             }
+            Some(SourceId::Tatami) => {
+                if let Some(e) = self.registry.tatami.as_ref().and_then(|t| t.error()) {
+                    return e.to_string();
+                }
+                vec![
+                    "Enter focus".into(),
+                    format!("{m}1–9 to workspace"),
+                    format!("{m}Backspace close"),
+                ]
+            }
         };
         if self.opened_from_root() {
             hints.push("← back".into());
@@ -1520,6 +1633,13 @@ impl PluckApp {
                 let total = self.registry.get(source).map_or(0, |s| s.rows(0, "").len());
                 match (source, total) {
                     (SourceId::Processes, 0) => "No processes.".to_string(),
+                    (SourceId::Tatami, 0) => self
+                        .registry
+                        .tatami
+                        .as_ref()
+                        .and_then(|t| t.error())
+                        .unwrap_or("No windows.")
+                        .to_string(),
                     (SourceId::Notes, 0) => format!("No notes yet. {MOD_LABEL}n writes one."),
                     (SourceId::Menu, 0) => "Nothing to pick.".to_string(),
                     _ => "No matches.".to_string(),
@@ -1800,6 +1920,9 @@ impl eframe::App for PluckApp {
         if self.processes_due() {
             self.refresh_processes(true);
         }
+        if self.tatami_due() {
+            self.refresh_tatami(true);
+        }
 
         let items = self.rows();
         self.selected = self.selected.min(items.len().saturating_sub(1));
@@ -1941,6 +2064,7 @@ mod tests {
                 ],
                 999_999,
             ),
+            tatami: None,
             menu: Some(MenuSource::new(
                 7,
                 vec!["alpha".into(), "beta".into()],

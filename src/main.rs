@@ -48,6 +48,8 @@ pub enum Event {
     /// Open the note editor on a blank note (`notes_hotkey`, `pluck
     /// note`); while it is open, save and close it.
     NewNote,
+    /// Open the panel straight into the Tatami source (`tatami_hotkey`).
+    ShowTatami,
     /// Open the pending `pluck menu` (`sources::menu::submit` holds it).
     Menu,
     ShowSettings,
@@ -237,6 +239,7 @@ fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
         | Event::ShowMenu
         | Event::ShowProcesses
         | Event::NewNote
+        | Event::ShowTatami
         | Event::Menu
             if !visible =>
         {
@@ -303,6 +306,7 @@ pub fn reload_config() {
         || old.menu_hotkey != new.menu_hotkey
         || old.processes_hotkey != new.processes_hotkey
         || old.notes_hotkey != new.notes_hotkey
+        || old.tatami_hotkey != new.tatami_hotkey
         || old.copy_hotkey != new.copy_hotkey
         || old.slot_modifier != new.slot_modifier;
     // Also retry when registration had failed (another app held a chord).
@@ -458,6 +462,15 @@ fn bindings(cfg: &config::Config) -> Vec<(String, Event)> {
         (normalize_accel(&cfg.notes_hotkey), Event::NewNote),
         (normalize_accel(&cfg.copy_hotkey), Event::Copy),
     ];
+    // Off unless set; and only with a Tatami source to open.
+    let tatami = cfg.tatami_hotkey.trim();
+    if !tatami.is_empty() {
+        if sources::tatami::detect().is_some() {
+            out.push((normalize_accel(tatami), Event::ShowTatami));
+        } else {
+            say!("tatami_hotkey {tatami} not registered: no tatami CLI was found");
+        }
+    }
     let slot_mod = normalize_accel(&cfg.slot_modifier);
     for n in 1..=9usize {
         out.push((format!("{slot_mod}+{n}"), Event::PasteSlot(n - 1)));

@@ -32,6 +32,7 @@ pub struct Form {
     menu: Option<String>,
     processes: Option<String>,
     notes: Option<String>,
+    tatami: Option<String>,
     copy: Option<String>,
     slot: Option<String>,
 }
@@ -229,6 +230,22 @@ impl Form {
             cfg.notes_hotkey = v.clone();
             commit_hotkey(e, |c| c.notes_hotkey = v);
         }
+        if let Some(v) = hotkey_row_inner(
+            ui,
+            "Show Tatami windows",
+            &mut self.tatami,
+            &cfg.tatami_hotkey,
+            "empty = off · Alt+o once Tatami's own overview is unbound",
+            true,
+        ) {
+            cfg.tatami_hotkey = v.clone();
+            commit_hotkey(e, |c| c.tatami_hotkey = v);
+        }
+        note(
+            ui,
+            "Show Tatami windows is off until you set it. Alt+o is Tatami's overview \
+             until you remove \"alt+o\" = \"overview\" from Tatami's keymap; then set it here.",
+        );
         if let Some(v) = hotkey_row(
             ui,
             "Copy chord",
@@ -357,6 +374,19 @@ fn hotkey_row(
     current: &str,
     hint: &str,
 ) -> Option<String> {
+    hotkey_row_inner(ui, name, draft, current, hint, false)
+}
+
+/// `hotkey_row`; with `allow_blank`, clearing the field is a change too
+/// (an optional hotkey, off when blank).
+fn hotkey_row_inner(
+    ui: &mut Ui,
+    name: &str,
+    draft: &mut Option<String>,
+    current: &str,
+    hint: &str,
+    allow_blank: bool,
+) -> Option<String> {
     ui.horizontal(|ui| {
         label(ui, name);
         let mut text = draft.clone().unwrap_or_else(|| current.to_string());
@@ -372,7 +402,7 @@ fn hotkey_row(
             return None;
         }
         let v = draft.take()?.trim().to_string();
-        (!v.is_empty() && v != current).then_some(v)
+        ((allow_blank || !v.is_empty()) && v != current).then_some(v)
     })
     .inner
 }
