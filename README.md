@@ -128,7 +128,8 @@ left and a stack on the right. `⌘hjkl` (or `⌘⇧←↓↑→`) move between 
 open), `⌘⏎` swaps it with the master, `⌘←`/`⌘→` resize the master column. `⌘p` and one
 letter are the pane group: `n`/`s` new, `x` close, `z` zoom, `p` promote, `=`/`-` more or
 fewer masters, `t` tile or monocle, `b` breaks the pane out into its own tab, `m` moves it
-to another tab (`⌘p m 2`), and `:tab-merge 2` pulls tab 2's panes in. `⌘t` and one letter
+to another tab (`⌘p m 2`), and `:tab-merge 2` pulls tab 2's panes in; `;p` follows a link
+into a new pane. `⌘t` and one letter
 are the tab group: `n` new, `x` close (also `⌘x`), `h`/`l` previous/next (also `⌘[`/`⌘]`),
 `1`–`9` jump (also `⌘1`–`⌘9`; `9` is the last), `r` rename, `H`/`L` move. `⌘?` lists every
 binding, `⌘:` opens the command line. The pane chords work in insert mode too, except the

@@ -110,7 +110,8 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `pane-break`/`pane-move`/`tab-merge` use the core's `break_out`/`move_pane`/`merge`
   (views stay parented to the same window, only the lists change); a moved pane keeps the
   keyboard focus and its mode. New tabs take `panes.*`; a broken-out pane keeps its tab's
-  layout. The tile-* commands are deprecated (`config::DEPRECATED_COMMANDS`, run through
+  layout. The hint target `pane` (`;p`) opens the link's resolved href with `add_pane`.
+  The tile-* commands are deprecated (`config::DEPRECATED_COMMANDS`, run through
   `cmd_deprecated`), `tabs.layout`/`tabs.tile.panes` retired (`config::RETIRED`). Keys are
   plyterm's table (`defaults::PANE_CHORDS`): normal mode gets each with Meta and Alt,
   insert/passthrough get the platform's modifier without `TEXT_FIELD_CHORDS` (macOS
@@ -270,6 +271,11 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   that drops the window is kept.
 - Cmd-Q is handled in `platform_shortcut` before the mode manager: Cocoa's menu key equivalent
   is unreliable with Chromium's view as first responder.
+- macOS edit chords: Ermine has no Edit menu, so `⌘x/c/v/a/z/⇧z` reach a parented CEF view
+  from nowhere. `edit_chord` (after the mode manager, for keys no binding took) runs the
+  CEF `Frame` command on the focused pane's focused frame and consumes the key; verified
+  0.27+ with the key harness (cut/paste/undo/redo in a field, ⌘c of a page selection).
+  Linux needs nothing: Chromium handles Ctrl+x/c/v (verified on megabox with xdotool).
 - Drop the shell (`shell::uninstall()`) before `cef::shutdown()`; dropping it during
   thread-local destruction panics in winit/objc2 destructors.
 - Config: `Core::load_config_files` reads `~/.ermine/config.toml` (Scope::File) then

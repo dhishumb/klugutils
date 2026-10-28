@@ -114,7 +114,8 @@ page act on the focused pane of the current tab, `tab-*` commands on whole tabs:
   `pane-ratio [N|+|-]`, `pane-masters [N|+|-]`, `pane-break`, `pane-move [INDEX|new]`
   (asks without an index), `pane-rename [NAME]`;
 - `tab-merge [INDEX]` (asks without an index), `tab-rename [NAME]`;
-- `open --pane` (`-P`) opens in a new pane of the current tab.
+- `open --pane` (`-P`) opens in a new pane of the current tab; the hint target `pane`
+  (`;p`, `hint links pane`) opens a link's resolved URL the same way.
 
 Deprecated, removed in 1.0.0: `tile-focus`, `tile-zoom`, `tile-ratio` and `tile-toggle` run
 `pane-focus`, `pane-promote`, `pane-ratio` and `pane-layout toggle` with the same arguments
