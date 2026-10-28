@@ -101,7 +101,9 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
 - `crates/ermine-app/src/shell/windows.rs` — windows: the shell's fields describe the *active*
   window, other windows are `WindowSlot`s swapped in to handle their events (`with_window`,
   `with_browser_window`); focus/key/mouse events activate a window; windows are created in
-  `after()` from `pending_windows`; private windows own a CEF `RequestContext`.
+  `after()` from `pending_windows`; private windows own a CEF `RequestContext`. `:close` and the
+  title bar's close button go through `close_window_or_quit` (the window closes; Ermine quits
+  only with the last one).
 - `crates/ermine-app/src/shell/panes.rs` — panes inside tabs (plyterm's model): a window
   has tabs, a tab (`ermine_core::panes::Tab<Pane>`, the core keeps order, focus, layout
   `tile`/`monocle`, ratio, masters, name, pin) has one or more panes, each a `Pane` (one CEF

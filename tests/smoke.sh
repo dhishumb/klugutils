@@ -453,6 +453,43 @@ else
 fi
 kill "$pages_pid" 2>/dev/null
 
+# --- tab bar: hiding it gives the page its 26 px; a vertical tab bar is refused
+height() { cli eval 'innerHeight' 2>/dev/null; }
+height_is() { [[ $(height) == "$1" ]]; }
+tall=$(height)
+if [[ -n $tall ]] && cli :set -t tabs.show never && retry 5 height_is $((tall + 26)); then
+    pass "tabs.show never: the page grows from $tall to $((tall + 26)) px"
+else
+    fail "tabs.show never: expected $((tall + 26)) px, got $(height) (was $tall)"
+fi
+if cli :set -t tabs.show always && cli :set -t tabs.position bottom && retry 5 height_is "$tall"; then
+    pass "tabs.show always, tabs.position bottom: $tall px again"
+else
+    fail "tabs.position bottom: expected $tall px, got $(height)"
+fi
+err=$(cli :set -t tabs.position left 2>&1)
+if [[ $err == *'vertical tab bars (left, right) are not supported'* &&
+    $(cli get tabs.position) == 'tabs.position = "bottom"' ]]; then
+    pass "tabs.position left refused: ${err#ermine-cli: }"
+else
+    fail "tabs.position left: expected a refusal, got: $err; $(cli get tabs.position)"
+fi
+cli :set -t tabs.position top >/dev/null
+
+# --- windows: :close closes the current window only; Ermine quits with the last one
+windows() { jcli call window.list | pyj 'len(v)'; }
+windows_are() { [[ $(windows) == "$1" ]]; }
+if cli :open -w ermine://version && retry 10 windows_are 2; then
+    pass ":open -w: 2 windows"
+else
+    fail ":open -w: expected 2 windows, got $(windows)"
+fi
+if cli :close && retry 10 windows_are 1 && kill -0 "$ermine_pid" 2>/dev/null && has_tabs 1; then
+    pass ":close in window 2: 1 window left, Ermine still running"
+else
+    fail ":close: expected 1 window and a running Ermine; windows: $(windows)"
+fi
+
 # --- quit
 cli :quit >/dev/null 2>&1
 deadline=$((SECONDS + 10))

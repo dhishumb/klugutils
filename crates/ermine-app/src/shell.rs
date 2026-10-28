@@ -965,9 +965,7 @@ impl Shell {
                 }
                 self.window_event_active(event);
             }
-            WindowEvent::CloseRequested if !self.others.is_empty() && !self.quitting => {
-                self.close_window(id);
-            }
+            WindowEvent::CloseRequested if !self.quitting => self.close_window_or_quit(id),
             _ => {
                 self.with_window(id, |s| s.window_event_active(event));
             }
@@ -2342,7 +2340,11 @@ impl Shell {
                 }
             }
             "navigate" => self.navigate_cmd(args.pos(0).unwrap_or(""), n),
-            "quit" | "close" => self.quit(),
+            "quit" => self.quit(),
+            "close" => match self.window.as_ref().map(|w| w.id()) {
+                Some(id) => self.close_window_or_quit(id),
+                None => self.quit(),
+            },
             "tab-next" => self.tab_step(n),
             "tab-prev" => self.tab_step(-n),
             "tab-close" => {
