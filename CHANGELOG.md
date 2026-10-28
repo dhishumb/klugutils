@@ -6,6 +6,65 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.12.0] — 2026-10-27
+
+**5.12.0** (minor): kludge as `$EDITOR`. `kludge <file>` opens the file
+in a new session that ends when it closes, so `git commit`, `crontab
+-e` and `gh pr create` can wait on it; and the Editor indexes only
+real projects, never a lone file's folder.
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.12.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.** To use it:
+`export EDITOR=kludge` (or `GIT_EDITOR=kludge`). The client/server
+protocol is v16: a client and server from different builds refuse each
+other with the usual message until both are restarted.
+
+### Added
+
+- **`kludge <file>[:line[:col]] ...` edit sessions** (`kludge-core`,
+  `kludge-ipc`, `kludge-tab-editor`). Every positional argument that
+  names an existing file, or a new file with a `/` or `.` in its path
+  under an existing directory, is opened in a new session on the
+  Editor, relative to the invoking terminal's cwd; `path:12`,
+  `path:12:3` and `+12 path` place the cursor. The client exits when
+  the last requested file closes (`:q`, `:q!`, `:wq`, `:x`, `ZZ`,
+  `ZQ`, `:bd`, the tree's `d`, `:close` on the last pane) with code 0,
+  or with code 1 on `:cq` (every buffer discarded), so a commit
+  waiting on the editor aborts; a session that panics also exits 1.
+  Files opened meanwhile with `:e` do not keep the session alive. An
+  edit session restores nothing, writes no session state or
+  auto-workspace (the project's own comes back untouched), and indexes
+  nothing. `kl <tab>` still opens the tab, unless a file of that exact
+  name is in the cwd, which is then edited; `kludge notes` stays the
+  subcommand (`kludge ./notes` edits the file). Help: `kludge --help`.
+  New `:cq` / `:cquit` ex command; outside an edit session it only
+  says so.
+
+### Changed
+
+- **The Editor indexes only projects** (`kludge-tab-editor`). Opening a
+  file posts an index of its root only when that root came from a
+  `.git` / `.kludge` / `.hg` / `.svn` marker. A fallback root (the
+  file's own folder) is never indexed: editing `~/.zshrc` used to
+  index the home directory and `/etc/hosts` the `/etc` folder, and
+  those roots stayed in the store, got a git watch and were re-run on
+  every release's upgrade pass. `[coder] auto_index` (default `true`),
+  parsed and ignored since it was added, is honoured: `false` posts no
+  index from the Editor (`!index` and `kludge kg index` are
+  unaffected).
+
+### Known
+
+- A forced close (`:q!`) outside an edit session still keeps the
+  discarded text in the shared document store, so the next open of that
+  path in the same server shows it again. Edit sessions drop it; the
+  general case is a follow-up.
+- Closing the terminal mid-edit leaves the edit session detached like
+  any other (`kludge --end-detached` cleans up); the waiting program
+  keeps waiting until then.
+
 ## [5.11.0] — 2026-10-26
 
 **5.11.0** (minor): the Git tab after a week of daily use. A failed git
