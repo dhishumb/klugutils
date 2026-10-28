@@ -2,9 +2,13 @@
 
 ## Goal
 
-A fifth launcher entry (asked for by the user 2026-10-28): see
-containers and images from Podman or Docker, and open a shell inside a
-container in a terminal window, "like ssh". The entry exists only when
+A fifth launcher entry (asked for by the user 2026-10-28): see the
+running containers from Podman or Docker, and open a shell inside one
+in a terminal window, "like ssh". The user narrowed it the same day:
+"just list the running ones", "with a flag to see all", "and yes exec
+into the vm of running ones". So the list shows running containers by
+default, a toggle shows stopped ones too, images are not listed, and a
+running Podman machine gets an ssh row. The entry exists only when
 Podman or Docker is installed (the user's condition). Builds on 3.5.0
 (Notes, Tatami); version becomes 3.6.0.
 
@@ -32,11 +36,10 @@ Podman or Docker is installed (the user's condition). Builds on 3.5.0
 
 ```
 ┌────────────────────────────────────────────────────────────────┐
-│ Search Containers                       CONTAINERS · IMAGES     │
-│ ▸ searxng           searxng/searxng:latest     Up 16 hours  ●  │
-│   cfaas-postgres    library/postgres           Exited 18 h ago │
+│ Search Containers                                               │
+│ ▸ searxng           searxng/searxng:latest     Up 16 hours     │
 │   podman machine    podman-machine-default     running         │
-│ Enter shell  Ctrl+s start/stop  Ctrl+l logs  Ctrl+Backspace remove  ← back
+│ Enter shell  Ctrl+l logs  Ctrl+s stop  ← back  Esc              │
 └────────────────────────────────────────────────────────────────┘
 ```
 
@@ -54,48 +57,48 @@ Podman or Docker is installed (the user's condition). Builds on 3.5.0
    the first stderr line); Docker failing while Podman works stays
    quiet in the footer and is logged once per open.
 
-2. **Two sections: `CONTAINERS · IMAGES`.** The strip shows as it does
-   for the clipboard. Containers: running first, then by created time
-   descending. Text: the container name. Hint (dim): the image shortened
-   (drop the registry host and any `@sha256:` digest, keep `repo:tag`;
-   a bare digest shows the first 12 hex characters), then `Up 16 hours`
-   or `Exited 18 h ago` (no age when `ExitedAt` is not a real time),
-   then the engine when both exist. Podman machines appear at the end
-   of CONTAINERS as `podman machine` with the machine name and
-   `running` or `stopped` (`podman machine list --format json`). Images:
-   newest first. Text: `repo:tag`, or `<none>` plus the short id. Hint:
-   short id, size (`264 MB`, `1.2 GB`), age, `in use` when a container
-   uses it. Query matches name, image, id prefix, state.
+2. **Flat, running containers by default; `Ctrl+a` shows all.** No tab
+   strip. Rows come from `<engine> ps --format json`, so only running
+   containers are listed, newest started first. `Ctrl+a` flips a
+   show-all flag: the worker then runs `ps -a`, stopped containers follow
+   the running ones (by created time descending) with the status
+   `Exited 18 h ago` (no age when `ExitedAt` is not a real time:
+   never-run containers report `-62135596800`), and the search hint reads
+   `Search Containers (all)`. The flag is saved as config
+   `containers_show_all` (default `false`) so it sticks across opens and
+   restarts, and appears as a checkbox in Settings. Text: the container name. Hint (dim):
+   the image shortened (drop the registry host and any `@sha256:`
+   digest, keep `repo:tag`; a bare digest shows the first 12 hex
+   characters), then the status (`Up 16 hours`), then the engine when
+   both exist. A running Podman machine appears last as `podman
+   machine` with its name (`podman machine list --format json`, running
+   ones only). Query matches name, image, id prefix. When nothing runs,
+   one dim line says `no running containers`.
 
-3. **Refresh off the UI thread.** A worker thread runs the listings on
-   entry and then every 2 s for containers and every 10 s for images
-   while the source is open (images also on switching to the IMAGES
-   section), and sends the parsed rows over a channel; the panel never
-   blocks on a CLI. Selection is kept on the same id across refreshes.
-   Until the first result arrives the list shows a single dim
-   `loading…` line. Stop the worker's loop when the source closes.
+3. **Refresh off the UI thread.** A worker thread runs the listing on
+   entry and then every 2 s while the source is open and sends the
+   parsed rows over a channel; the panel never blocks on a CLI.
+   Selection is kept on the same id across refreshes. Until the first
+   result arrives the list shows a single dim `loading…` line. Stop the
+   worker's loop when the source closes.
 
 4. **Keys.**
-   - Container, running: `Enter` opens a shell in a terminal:
+   - Container: `Enter` opens a shell in a terminal:
      `<engine> exec -it <name> sh -c 'command -v bash >/dev/null && exec bash || exec sh'`.
-   - Container, stopped: `Enter` starts it and stays open; the footer
-     shows `started cfaas-postgres` for 2 s; a second `Enter` once it
-     runs opens the shell.
-   - `Ctrl+s` starts or stops (stays open, footer reports).
    - `Ctrl+l` opens `<engine> logs -f --tail 200 <name>` in a terminal.
-   - `Ctrl+Backspace` removes a stopped container (`rm`); a running one
-     is refused with `stop it first`.
+   - `Ctrl+s` stops a running container (stays open, footer shows
+     `stopped searxng` for 2 s; the row leaves on the next refresh unless
+     show-all is on). With show-all on, `Enter` or `Ctrl+s` on a stopped
+     container starts it (footer `started cfaas-postgres`); a second
+     `Enter` once it runs opens the shell.
+   - `Ctrl+a` toggles show-all (any row, footer `showing all` /
+     `showing running` for 2 s).
    - Podman machine row: `Enter` opens `podman machine ssh <name>` in a
-     terminal (that is literally ssh into the VM); `Ctrl+s` starts or
-     stops the machine.
-   - Image: `Enter` opens `<engine> run --rm -it <image> sh -c '…same
-     bash-or-sh…'` in a terminal; `Ctrl+Backspace` removes the image
-     (`rmi`, no force); the engine's error, such as image in use, goes
-     to the footer.
+     terminal (that is literally ssh into the VM). No stop key on it.
    Commands that open a terminal hide the panel first without handing
-   focus back to the previous app. Stay-open commands run on the worker
-   thread and trigger a refresh. Footer hints spell keys out and change
-   with the highlighted row's kind.
+   focus back to the previous app. `Ctrl+s` runs on the worker thread
+   and triggers a refresh. Footer hints spell keys out and change with
+   the highlighted row's kind.
 
 5. **Terminal launching is its own module.** `src/terminal.rs`:
    `open(title: &str, argv: &[String]) -> Result<(), String>`, used only
@@ -124,17 +127,19 @@ Podman or Docker is installed (the user's condition). Builds on 3.5.0
 
 7. **Out of scope.** Remote engines over `podman system connection` /
    Docker contexts other than the default, pods, compose projects,
-   volumes, image pulls, Windows support (the source is macOS-only like
+   volumes, images, removing containers,
+   image pulls, Windows support (the source is macOS-only like
    Tatami).
 
 ## Files
 
 - `src/sources/containers.rs` (new): engine discovery, JSON parsing,
   rows, worker, actions. `src/terminal.rs` (new).
-- `src/sources/mod.rs`: id, actions, registry. `src/app.rs`: section
-  strip for the source, worker channel, per-kind keys and footers,
+- `src/sources/mod.rs`: id, actions, registry. `src/app.rs`: worker
+  channel, per-kind keys and footers,
   `loading…` row, log name `containers`.
-- `src/config.rs`, `src/settings.rs`: `terminal`, `containers_hotkey`.
+- `src/config.rs`, `src/settings.rs`: `terminal`, `containers_hotkey`,
+  `containers_show_all`.
 - Docs: README, USER_GUIDE ("Containers"), DEVELOPER (modules,
   decisions, the terminal recipes), CHANGELOG 3.6.0, Cargo.toml 3.6.0.
 
@@ -142,16 +147,19 @@ Podman or Docker is installed (the user's condition). Builds on 3.5.0
 
 - `cargo test --release`, all existing tests, plus:
   - `sources::containers::tests` on fixtures copied from real `podman
-    ps -a --format json`, `podman images --format json`, `podman machine
-    list --format json` and `docker ps -a --format '{{json .}}'` output:
-    sort order, image shortening (registry, digest, `<none>`), size and
-    age formatting, the `292 years` case shows no age, Docker rows with
-    a Podman id are skipped, query hits, the action for each row kind
-    and state.
+    ps --format json`, `podman machine list --format json` and `docker
+    ps --format '{{json .}}'` output: sort order, image shortening
+    (registry, digest), Docker rows with a Podman id are skipped, a
+    stopped machine is not listed, show-all off lists only running
+    containers and on lists stopped ones after them with the right
+    status (the `292 years` case shows no age), the action for a stopped
+    row is start, query hits, the action for each row
+    kind, the empty-list line.
   - `terminal::tests`: shell quoting; `auto` order given a fake set of
     installed terminals; the Plyterm session slug.
   - Registry: Containers absent when no engine binary is found.
-  - `config::tests`: `terminal` defaults to `auto`; `containers_hotkey`
+  - `config::tests`: `terminal` defaults to `auto`;
+    `containers_show_all` defaults to `false`; `containers_hotkey`
     missing or blank stays disabled.
 - `cargo build --release` with no warnings.
 
@@ -160,13 +168,13 @@ Podman or Docker is installed (the user's condition). Builds on 3.5.0
 - Opening Containers shows `loading…` and then rows; the panel's frame
   time never stalls on the CLI (no `panel shown` delay compared with
   Processes).
-- `Enter` on `searxng` (running) opens a Plyterm window inside the
-  container; `exit` closes that pane.
-- `Enter` on a stopped container starts it (`podman ps` shows it up),
-  then a second `Enter` opens the shell. `Ctrl+s` stops it again.
+- The rows match `podman ps` exactly; no stopped container appears.
+  `Ctrl+a`: the rows match `podman ps -a`; close and reopen, still all;
+  `Ctrl+a` again goes back to running only.
+- `Enter` on `searxng` opens a Plyterm window inside the container;
+  `exit` closes that pane.
+- `Ctrl+l` follows its logs in a terminal.
 - `Enter` on the podman machine row gives a shell in the VM.
-- Images list shows 31 images matching `podman images`; `Enter` on one
-  opens a throwaway shell and `podman ps -a` shows nothing left after
-  `exit`.
-- With `PATH` stripped and the engine paths absent (unit-level), the
-  entry is not in the root.
+- `Ctrl+s` on a throwaway container (`podman run -d --name pluck-test
+  alpine sleep 600`) stops it and it leaves the list; clean it up after.
+- With no engine binary found (unit-level), the entry is not in the root.
