@@ -975,6 +975,7 @@ impl PluckApp {
             }
             Action::Signal { pid, force } => self.signal(pid, force),
             Action::Tatami { handle, then } => self.tatami_action(ctx, handle, then),
+            Action::Container(_) => {}
             Action::Refresh => self.refresh_processes(true),
             Action::Nothing => {}
         }
@@ -1624,6 +1625,7 @@ impl PluckApp {
             Some(SourceId::Processes) => {
                 vec!["↵ TERM".into(), format!("{m}Backspace KILL")]
             }
+            Some(SourceId::Containers) => Vec::new(),
             Some(SourceId::Tatami) => {
                 if let Some(e) = self.registry.tatami.as_ref().and_then(|t| t.error()) {
                     return e.to_string();
@@ -2136,6 +2138,7 @@ mod tests {
                 999_999,
             ),
             tatami: None,
+            containers: None,
             menu: Some(MenuSource::new(
                 7,
                 vec!["alpha".into(), "beta".into()],

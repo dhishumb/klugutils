@@ -1,0 +1,209 @@
+[
+ {
+  "AutoRemove": false,
+  "Command": [
+   "python",
+   "-m",
+   "http.server",
+   "8000",
+   "--directory",
+   "/index"
+  ],
+  "CreatedAt": "11 days ago",
+  "CIDFile": "",
+  "Exited": false,
+  "ExitedAt": -62135596800,
+  "ExitCode": 0,
+  "ExposedPorts": {
+   "8000": [
+    "tcp"
+   ]
+  },
+  "Id": "2b7bf6e2eb04427efbaa49a04264107ebb6d6c89efd501e3accd4b44cd64fb56",
+  "Image": "public.ecr.aws/docker/library/python@sha256:8d9d0b8bcf6506481eae4907c18f5e3e7902e629f5f6d684f9e7c32e85e3ddf0",
+  "ImageID": "ebd5199dff301d17e539f7497e5674a67dfd7a75982a6a103d77dc990258da7d",
+  "IsInfra": false,
+  "Labels": {
+   "com.docker.compose.config-hash": "84d188f41940bed8be1e7674c80cef6df2f3a6e21eca81a2e3cd8c668a83b213"
+  },
+  "Mounts": [
+   "/index"
+  ],
+  "Names": [
+   "cfaas-package-index"
+  ],
+  "Namespaces": {},
+  "Networks": [
+   "cfaas_default"
+  ],
+  "Pid": 0,
+  "Pod": "",
+  "PodName": "",
+  "Ports": [
+   {
+    "host_ip": "127.0.0.1",
+    "container_port": 8000,
+    "host_port": 3141,
+    "range": 1,
+    "protocol": "tcp"
+   }
+  ],
+  "Restarts": 0,
+  "Size": null,
+  "StartedAt": 1792259332,
+  "State": "exited",
+  "Status": "Exited (0) 292 years ago",
+  "Created": 1792259332
+ },
+ {
+  "AutoRemove": false,
+  "Command": null,
+  "CreatedAt": "11 days ago",
+  "CIDFile": "",
+  "Exited": false,
+  "ExitedAt": 1793153459,
+  "ExitCode": 0,
+  "ExposedPorts": {
+   "8080": [
+    "tcp"
+   ]
+  },
+  "Id": "b25e7f95aef9d8cd875e928e0fe5b852c734430458257fc3d66646fa89bbdcc6",
+  "Image": "docker.io/searxng/searxng:latest",
+  "ImageID": "55361d535637f472c29ef0797cd59f2be011a8dae9d3a57862bd20d85c7478e2",
+  "IsInfra": false,
+  "Labels": {
+   "org.opencontainers.image.created": "2026-10-17T09:20:05Z"
+  },
+  "Mounts": [
+   "/etc/searxng",
+   "/var/cache/searxng"
+  ],
+  "Names": [
+   "searxng"
+  ],
+  "Namespaces": {},
+  "Networks": [
+   "podman"
+  ],
+  "Pid": 1692,
+  "Pod": "",
+  "PodName": "",
+  "Ports": [
+   {
+    "host_ip": "",
+    "container_port": 8080,
+    "host_port": 8888,
+    "range": 1,
+    "protocol": "tcp"
+   }
+  ],
+  "Restarts": 0,
+  "Size": null,
+  "StartedAt": 1793162916,
+  "State": "running",
+  "Status": "Up 16 hours",
+  "Created": 1792259382
+ },
+ {
+  "AutoRemove": false,
+  "Command": [
+   "postgres"
+  ],
+  "CreatedAt": "11 days ago",
+  "CIDFile": "",
+  "Exited": true,
+  "ExitedAt": 1793153459,
+  "ExitCode": 0,
+  "ExposedPorts": {
+   "5432": [
+    "tcp"
+   ]
+  },
+  "Id": "a1efc3ad208509a8ad4d2d74e53abd1144e2c832431f9bf5f164fe5fc0c90613",
+  "Image": "docker.io/library/postgres@sha256:b0f9560a2de083e2cc7382e75f808c7381a32852a7ec49117deedb300e552b24",
+  "ImageID": "25a89970a83255ae96484d709005bb35aa71f7455f941bc1634514f31c5d5c62",
+  "IsInfra": false,
+  "Labels": {
+   "com.docker.compose.config-hash": "450dde4ffae4e47fae0e6312a19d8b7bfa128f8480835f6367da1ec7ad5bd530"
+  },
+  "Mounts": [
+   "/var/lib/postgresql/data"
+  ],
+  "Names": [
+   "cfaas-postgres"
+  ],
+  "Namespaces": {},
+  "Networks": [
+   "cfaas_default"
+  ],
+  "Pid": 0,
+  "Pod": "",
+  "PodName": "",
+  "Ports": [
+   {
+    "host_ip": "127.0.0.1",
+    "container_port": 5432,
+    "host_port": 5432,
+    "range": 1,
+    "protocol": "tcp"
+   }
+  ],
+  "Restarts": 0,
+  "Size": null,
+  "StartedAt": 1792265438,
+  "State": "exited",
+  "Status": "Exited (0) 19 hours ago",
+  "Created": 1792265438
+ },
+ {
+  "AutoRemove": false,
+  "Command": [
+   "python",
+   "/app/flow/server.py"
+  ],
+  "CreatedAt": "11 days ago",
+  "CIDFile": "",
+  "Exited": false,
+  "ExitedAt": -62135596800,
+  "ExitCode": 0,
+  "ExposedPorts": {
+   "8080": [
+    "tcp"
+   ]
+  },
+  "Id": "8f524b8292a5f5329a8110e9729a052aa5bb8725aeb563f65a1f32a5545a9952",
+  "Image": "localhost/cfaas-agents:cfaas_addition",
+  "ImageID": "d508dbac0f73b14e2d10f915a71c2fd7d3c8bad4c5e5005ded99dce2aa077a10",
+  "IsInfra": false,
+  "Labels": {
+   "com.docker.compose.config-hash": "31a293ca96fbfbb10853f2bedfe4cc3e4444797364f5a44f579557abf6e315f7"
+  },
+  "Mounts": [],
+  "Names": [
+   "cfaas-agentcore-addition"
+  ],
+  "Namespaces": {},
+  "Networks": [
+   "cfaas_default"
+  ],
+  "Pid": 0,
+  "Pod": "",
+  "PodName": "",
+  "Ports": [
+   {
+    "host_ip": "127.0.0.1",
+    "container_port": 8080,
+    "host_port": 8080,
+    "range": 1,
+    "protocol": "tcp"
+   }
+  ],
+  "Restarts": 0,
+  "Size": null,
+  "StartedAt": 1792270966,
+  "State": "exited",
+  "Status": "Exited (0) 292 years ago",
+  "Created": 1792270956
+ }
+]

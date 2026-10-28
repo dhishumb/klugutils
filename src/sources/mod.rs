@@ -4,11 +4,13 @@
 //!
 //! The clipboard (four sections), notes (3.5.0, flat, from `notes.rs`),
 //! running processes (flat, refreshed while open), Tatami's windows (3.5.0,
-//! macOS, only when the `tatami` CLI is found) and a transient `pluck
-//! menu` (flat, lines from stdin, present only while one is pending). The
+//! macOS, only when the `tatami` CLI is found), containers (3.6.0, macOS,
+//! only when `podman` or `docker` is found) and a transient `pluck menu`
+//! (flat, lines from stdin, present only while one is pending). The
 //! panel's root lists them in `Registry` order.
 
 pub mod clipboard;
+pub mod containers;
 pub mod menu;
 pub mod notes;
 pub mod processes;
@@ -17,6 +19,7 @@ pub mod tatami;
 use crate::app::Row;
 
 pub use clipboard::ClipboardSource;
+pub use containers::{ContainerOp, ContainersSource};
 pub use menu::MenuSource;
 pub use notes::NotesSource;
 pub use processes::ProcessSource;
@@ -28,6 +31,7 @@ pub enum SourceId {
     Notes,
     Processes,
     Tatami,
+    Containers,
     Menu,
 }
 
@@ -39,6 +43,7 @@ impl SourceId {
             SourceId::Notes => "notes",
             SourceId::Processes => "processes",
             SourceId::Tatami => "tatami",
+            SourceId::Containers => "containers",
             SourceId::Menu => "menu",
         }
     }
@@ -65,6 +70,9 @@ pub enum Action {
         handle: u64,
         then: TatamiThen,
     },
+    /// A container's shell, logs, stop or start, or ssh into the Podman
+    /// machine.
+    Container(ContainerOp),
     /// Stay open and rebuild the rows. Nothing returns it in phase one; a
     /// phase-two `Run` item with `keep_open` will.
     #[allow(dead_code)]
@@ -88,7 +96,8 @@ pub trait Source {
 }
 
 /// The sources in root order: Clipboard, Notes, Processes, Tatami (when its
-/// CLI was found), then Menu while one is pending. The fields are typed because the panel drives a few
+/// CLI was found), Containers (when Podman or Docker was found), then Menu
+/// while one is pending. The fields are typed because the panel drives a few
 /// source-specific things (the clipboard's snapshot, the process refresh,
 /// the menu's answer); everything else goes through `Source`.
 pub struct Registry {
@@ -96,21 +105,34 @@ pub struct Registry {
     pub notes: NotesSource,
     pub processes: ProcessSource,
     pub tatami: Option<TatamiSource>,
+    pub containers: Option<ContainersSource>,
     pub menu: Option<MenuSource>,
 }
 
 impl Registry {
     pub fn new() -> Registry {
-        Registry::with_tatami(tatami::detect())
+        Registry::with_tools(tatami::detect(), containers::detect())
     }
 
-    /// The registry with the `tatami` CLI at `bin` (None: no Tatami source).
+    /// The registry with the `tatami` CLI at `bin` (None: no Tatami source)
+    /// and no Containers source.
+    #[cfg(test)]
     pub fn with_tatami(bin: Option<std::path::PathBuf>) -> Registry {
+        Registry::with_tools(bin, containers::Engines::default())
+    }
+
+    /// The registry with the `tatami` CLI at `tatami` and the container
+    /// `engines` found (neither: no Containers source).
+    pub fn with_tools(
+        tatami: Option<std::path::PathBuf>,
+        engines: containers::Engines,
+    ) -> Registry {
         Registry {
             clipboard: ClipboardSource::default(),
             notes: NotesSource::default(),
             processes: ProcessSource::new(),
-            tatami: bin.map(TatamiSource::new),
+            tatami: tatami.map(TatamiSource::new),
+            containers: engines.any().then(|| ContainersSource::new(engines)),
             menu: None,
         }
     }
@@ -120,6 +142,9 @@ impl Registry {
         let mut v: Vec<&dyn Source> = vec![&self.clipboard, &self.notes, &self.processes];
         if let Some(t) = &self.tatami {
             v.push(t);
+        }
+        if let Some(c) = &self.containers {
+            v.push(c);
         }
         if let Some(m) = &self.menu {
             v.push(m);
@@ -135,7 +160,9 @@ impl Registry {
 /// Rows the root lists when the panel opens on it (no query: one per
 /// source), for the native show path. Safe from any thread.
 pub fn root_len_on_show() -> usize {
-    3 + usize::from(tatami::detect().is_some()) + usize::from(menu::pending_len().is_some())
+    3 + usize::from(tatami::detect().is_some())
+        + usize::from(containers::detect().any())
+        + usize::from(menu::pending_len().is_some())
 }
 
 /// Case-insensitive substring match; `q` is lowercased already.
@@ -211,5 +238,46 @@ mod tatami_order {
         // A missing binary: no Tatami source at all.
         let r = Registry::with_tatami(None);
         assert!(r.get(SourceId::Tatami).is_none());
+    }
+}
+
+#[cfg(test)]
+mod containers_order {
+    use super::*;
+    use containers::Engines;
+
+    #[test]
+    fn containers_sit_after_tatami_and_before_the_menu() {
+        let ids = |r: &Registry| r.sources().iter().map(|s| s.id()).collect::<Vec<_>>();
+        let podman = Engines {
+            podman: Some("/opt/homebrew/bin/podman".into()),
+            docker: None,
+        };
+        let mut r = Registry::with_tools(Some("/x/tatami".into()), podman);
+        r.menu = Some(MenuSource::new(1, vec!["x".into()], None));
+        assert_eq!(
+            ids(&r),
+            [
+                SourceId::Clipboard,
+                SourceId::Notes,
+                SourceId::Processes,
+                SourceId::Tatami,
+                SourceId::Containers,
+                SourceId::Menu
+            ]
+        );
+        let docker = Engines {
+            podman: None,
+            docker: Some("/usr/local/bin/docker".into()),
+        };
+        let r = Registry::with_tools(None, docker);
+        assert_eq!(
+            r.get(SourceId::Containers).map(|s| s.name()),
+            Some("Containers"),
+            "Docker alone is enough"
+        );
+        // Neither engine found: no Containers entry in the root.
+        let r = Registry::with_tools(None, Engines::default());
+        assert!(r.get(SourceId::Containers).is_none());
     }
 }

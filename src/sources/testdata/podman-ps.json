@@ -1,0 +1,52 @@
+[
+ {
+  "AutoRemove": false,
+  "Command": null,
+  "CreatedAt": "11 days ago",
+  "CIDFile": "",
+  "Exited": false,
+  "ExitedAt": 1793153459,
+  "ExitCode": 0,
+  "ExposedPorts": {
+   "8080": [
+    "tcp"
+   ]
+  },
+  "Id": "b25e7f95aef9d8cd875e928e0fe5b852c734430458257fc3d66646fa89bbdcc6",
+  "Image": "docker.io/searxng/searxng:latest",
+  "ImageID": "55361d535637f472c29ef0797cd59f2be011a8dae9d3a57862bd20d85c7478e2",
+  "IsInfra": false,
+  "Labels": {
+   "org.opencontainers.image.created": "2026-10-17T09:20:05Z"
+  },
+  "Mounts": [
+   "/etc/searxng",
+   "/var/cache/searxng"
+  ],
+  "Names": [
+   "searxng"
+  ],
+  "Namespaces": {},
+  "Networks": [
+   "podman"
+  ],
+  "Pid": 1692,
+  "Pod": "",
+  "PodName": "",
+  "Ports": [
+   {
+    "host_ip": "",
+    "container_port": 8080,
+    "host_port": 8888,
+    "range": 1,
+    "protocol": "tcp"
+   }
+  ],
+  "Restarts": 0,
+  "Size": null,
+  "StartedAt": 1793162916,
+  "State": "running",
+  "Status": "Up 16 hours",
+  "Created": 1792259382
+ }
+]
