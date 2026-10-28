@@ -26,6 +26,7 @@ use hints::Hinting;
 use urlmarks::Urlmarks;
 
 mod caret;
+mod chrome;
 mod downloads;
 mod extra;
 pub use downloads::DOWNLOAD_ROW_H;
@@ -388,6 +389,7 @@ impl Core {
         input.platform = Platform::Other;
         input.match_counts = cfg.get_bool("input.match_counts");
         input.partial_timeout = cfg.get_int("input.partial_timeout").max(0) as u64;
+        input.keyhint_delay = cfg.get_int("keyhint.delay").max(0) as u64;
         input.forward_unbound_keys = match cfg.get_string("input.forward_unbound_keys").as_str() {
             "all" => ForwardUnboundKeys::All,
             "none" => ForwardUnboundKeys::None,
@@ -761,6 +763,7 @@ impl Shell {
             self.delayed.iter().map(|d| d.0).min(),
             self.downloads_cleanup_deadline(),
             self.autosave_deadline(),
+            self.tabbar_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -772,6 +775,7 @@ impl Shell {
         self.core.modeman.tick(now);
         self.download_tick(now);
         self.autosave_tick(now);
+        self.tabbar_tick(now);
         self.process_mode_events();
         if self.quit_deadline.is_some_and(|t| t <= now) {
             tracing::warn!("browser did not close in time; exiting anyway");
@@ -961,9 +965,7 @@ impl Shell {
                 }
                 self.window_event_active(event);
             }
-            WindowEvent::CloseRequested if !self.others.is_empty() && !self.quitting => {
-                self.close_window(id);
-            }
+            WindowEvent::CloseRequested if !self.quitting => self.close_window_or_quit(id),
             _ => {
                 self.with_window(id, |s| s.window_event_active(event));
             }
@@ -1071,27 +1073,33 @@ impl Shell {
         let size = window.inner_size().to_logical::<f64>(scale);
         let completion = match (&self.state.completion, self.core.modeman.mode) {
             // Prompt mode too: choice prompts and text prompt suggestions use the panel.
-            (Some(v), KeyMode::Command | KeyMode::Prompt) => v.height as f64,
-            _ => 0.0,
+            (Some(v), KeyMode::Command | KeyMode::Prompt) if v.height > 0.0 => v.height as f64,
+            // Otherwise the keyhint sheet may have it.
+            _ => self.state.keyhint.as_ref().map_or(0.0, |v| v.height as f64),
         };
         let downloads = self.state.downloads_height as f64;
-        let top = TABBAR_H as f64
-            + if self.state.downloads_top {
-                downloads
-            } else {
-                0.0
-            };
+        let tabbar = if self.state.tabbar_shown {
+            TABBAR_H as f64
+        } else {
+            0.0
+        };
+        let (tab_top, tab_bottom) = if self.state.tabbar_bottom {
+            (0.0, tabbar)
+        } else {
+            (tabbar, 0.0)
+        };
+        let (dl_top, dl_bottom) = if self.state.downloads_top {
+            (downloads, 0.0)
+        } else {
+            (0.0, downloads)
+        };
+        let top = tab_top + dl_top;
         Rect {
             x: 0,
             y: top as i32,
             width: size.width as i32,
-            height: (size.height - top - STATUSBAR_H as f64 - completion - downloads
-                + if self.state.downloads_top {
-                    downloads
-                } else {
-                    0.0
-                })
-            .max(1.0) as i32,
+            height: (size.height - top - STATUSBAR_H as f64 - tab_bottom - dl_bottom - completion)
+                .max(1.0) as i32,
         }
     }
 
@@ -1274,6 +1282,8 @@ impl Shell {
             self.last_tab = Some(id);
         }
         self.current = idx;
+        self.tabbar_switched();
+        self.update_tabbar();
         self.relayout();
         self.focus_moved(from);
         let tab = self.rpc_tab(idx);
@@ -1448,6 +1458,9 @@ impl Shell {
 
     /// Mirror the tab list and the current tab into the chrome state.
     fn sync_chrome(&mut self) {
+        if self.update_tabbar() {
+            self.relayout();
+        }
         self.state.panes = self.pane_frames();
         self.state.private = self.private;
         self.state.win_id = self.win_id;
@@ -1838,6 +1851,7 @@ impl Shell {
                         }
                     }
                     ModeEvent::HintFilter(filter) => self.hint_filter(&filter),
+                    ModeEvent::KeyHint(prefix) => self.keyhint_show(prefix),
                     ModeEvent::Entered(mode) => {
                         tracing::debug!("entered {mode}");
                         self.rpc_emit(
@@ -2326,7 +2340,11 @@ impl Shell {
                 }
             }
             "navigate" => self.navigate_cmd(args.pos(0).unwrap_or(""), n),
-            "quit" | "close" => self.quit(),
+            "quit" => self.quit(),
+            "close" => match self.window.as_ref().map(|w| w.id()) {
+                Some(id) => self.close_window_or_quit(id),
+                None => self.quit(),
+            },
             "tab-next" => self.tab_step(n),
             "tab-prev" => self.tab_step(-n),
             "tab-close" => {
@@ -3794,8 +3812,13 @@ impl Shell {
     fn after_config_change(&mut self, temp: bool) {
         self.core.apply_config();
         self.sync_blocking_config();
-        self.relayout();
-        self.sync_chrome();
+        // Every window: tabs.show, tabs.position and downloads.position change their layout.
+        self.for_each_window(|s| {
+            s.update_tabbar();
+            s.relayout();
+            s.sync_chrome();
+            s.request_redraw();
+        });
         if !temp {
             self.persist_config();
         }

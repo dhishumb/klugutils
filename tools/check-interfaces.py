@@ -28,6 +28,9 @@ Checks:
                   and commands) is in INTERFACES.md's deprecations, marked "removed in
                   1.0.0" with its replacement; the deprecations table lists nothing else.
   7. pages        INTERFACES.md's `ermine://` pages against the `match head` in pages.rs.
+  8. unsupported  every `(setting, value)` in config.rs's `UNSUPPORTED_VALUES` (qutebrowser
+                  values Ermine refuses) names a setting, and a paragraph of INTERFACES.md
+                  names both.
 """
 
 import ast
@@ -377,6 +380,32 @@ def code_deprecated():
                 entry.append(t.text)
     if not tables:
         raise AuditError(f"no DEPRECATED/RETIRED table in {CONFIG_RS}")
+    return out
+
+
+@functools.cache
+def code_unsupported():
+    """`(setting, value)` pairs of `UNSUPPORTED_VALUES` in config.rs (3-string tuples; the
+    third is the refusal's sentence)."""
+    toks = tokens(CONFIG_RS)
+    i = find_seq(toks, ["const", "UNSUPPORTED_VALUES"])
+    if i < 0:
+        raise AuditError(f"no `UNSUPPORTED_VALUES` table in {CONFIG_RS}")
+    j = find_seq(toks, ["=", "&", "["], i)
+    out, entry, depth = [], [], 0
+    for t in toks[j + 2 :]:
+        if t.kind == "op" and t.text in ("(", "["):
+            depth += 1
+            entry = []
+        elif t.kind == "op" and t.text in (")", "]"):
+            depth -= 1
+            if len(entry) >= 2:
+                out.append((entry[0], entry[1]))
+            entry = []
+            if depth < 0 or (depth == 0 and t.text == "]"):
+                break
+        elif t.kind == "str":
+            entry.append(t.text)
     return out
 
 
@@ -804,6 +833,21 @@ def check_pages(docs):
     return out
 
 
+def check_unsupported(docs):
+    out = []
+    pairs, settings = code_unsupported(), set(code_settings())
+    found["unsupported values"] = [f"{n}={v}" for n, v in pairs]
+    paragraphs = re.split(r"\n\s*\n", strip_fences(docs))
+    for name, value in pairs:
+        if name not in settings:
+            out.append(f"config.rs refuses a value of `{name}`, which is not a setting")
+        elif not any(name in ticks(p) and value in ticks(p) for p in paragraphs):
+            out.append(
+                f"config.rs refuses `{name}` = `{value}`; no paragraph of INTERFACES.md says so"
+            )
+    return out
+
+
 def main():
     verbose = "--verbose" in sys.argv[1:] or "-v" in sys.argv[1:]
     unknown = [a for a in sys.argv[1:] if a not in ("--verbose", "-v")]
@@ -821,6 +865,7 @@ def main():
             ("5 environment", check_env(docs)),
             ("6 deprecated names", check_deprecated(docs)),
             ("7 pages", check_pages(docs)),
+            ("8 unsupported values", check_unsupported(docs)),
         ]
     except AuditError as e:
         print(f"check-interfaces: {e}", file=sys.stderr)

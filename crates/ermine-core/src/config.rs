@@ -147,6 +147,32 @@ pub fn retired(name: &str) -> Option<&'static str> {
     RETIRED.iter().find(|(n, _)| *n == name).map(|(_, w)| *w)
 }
 
+/// Values qutebrowser allows that Ermine does not implement, `(setting, value, why)`:
+/// setting one is refused with the sentence, so the old value stays in effect.
+pub const UNSUPPORTED_VALUES: &[(&str, &str, &str)] = &[
+    (
+        "tabs.position",
+        "left",
+        "vertical tab bars (left, right) are not supported; use top or bottom",
+    ),
+    (
+        "tabs.position",
+        "right",
+        "vertical tab bars (left, right) are not supported; use top or bottom",
+    ),
+];
+
+/// Why `value` cannot be used for `name`, `None` when it can.
+pub fn unsupported(name: &str, value: &Value) -> Option<&'static str> {
+    let Value::Str(v) = value else {
+        return None;
+    };
+    UNSUPPORTED_VALUES
+        .iter()
+        .find(|(n, val, _)| *n == name && val == v)
+        .map(|(_, _, why)| *why)
+}
+
 /// Renamed commands, `(old, new command line)`: 0.20's tiled-tab commands. The shell runs
 /// the new command with the old one's arguments and warns, until 1.0.0 removes them. An
 /// empty replacement does nothing but warn. (The parser's `aliases` table would only
@@ -354,6 +380,12 @@ impl Config {
             name: name.into(),
             msg,
         })?;
+        if let Some(why) = unsupported(name, &value) {
+            return Err(ConfigError::Invalid {
+                name: name.into(),
+                msg: why.into(),
+            });
+        }
         match pattern {
             Some(pat) => {
                 if !spec.supports_pattern {
@@ -1046,9 +1078,9 @@ mod tests {
                 .is_err()
         );
         assert_eq!(
-            c.set_str("tabs.position", "left", None, Scope::Auto)
+            c.set_str("tabs.position", "bottom", None, Scope::Auto)
                 .unwrap(),
-            Value::Str("left".into())
+            Value::Str("bottom".into())
         );
         assert_eq!(
             c.set_str(
@@ -1158,7 +1190,7 @@ startup = ["python3 ~/.ermine/config.py"]
 nope = 1
 [tabs]
 wrap = false
-position = "left"
+position = "bottom"
 [tabs.new_position]
 related = "last"
 [url.searchengines]
@@ -1185,7 +1217,7 @@ match = "bad pattern with spaces"
             .unwrap();
         assert_eq!(c.get("content.javascript.enabled"), Value::Bool(false));
         assert_eq!(c.get("tabs.wrap"), Value::Bool(false));
-        assert_eq!(c.get("tabs.position"), Value::Str("left".into()));
+        assert_eq!(c.get("tabs.position"), Value::Str("bottom".into()));
         assert_eq!(
             c.get("tabs.new_position.related"),
             Value::Str("last".into())
@@ -1356,7 +1388,7 @@ match = "bad pattern with spaces"
             Scope::File,
         )
         .unwrap();
-        c.set_str("tabs.position", "left", None, Scope::Auto)
+        c.set_str("tabs.position", "bottom", None, Scope::Auto)
             .unwrap();
         c.set_str("tabs.wrap", "true", None, Scope::Temp).unwrap();
         assert_eq!(c.get("tabs.wrap"), Value::Bool(true));
@@ -1417,19 +1449,38 @@ match = "bad pattern with spaces"
         assert!(b.contains(&("normal".into(), ",x".into(), "open example.com".into())));
         assert!(b.contains(&("normal".into(), "d".into(), "".into())));
         assert_eq!(
-            c.cycle("tabs.position", &["left", "right"], None, Scope::Auto)
+            c.cycle("tabs.position", &["bottom", "top"], None, Scope::Auto)
                 .unwrap(),
-            Value::Str("left".into())
+            Value::Str("bottom".into())
         );
         assert_eq!(
-            c.cycle("tabs.position", &["left", "right"], None, Scope::Auto)
+            c.cycle("tabs.position", &["bottom", "top"], None, Scope::Auto)
                 .unwrap(),
-            Value::Str("right".into())
+            Value::Str("top".into())
         );
         assert_eq!(
-            c.cycle("tabs.position", &["left", "right"], None, Scope::Auto)
+            c.cycle("tabs.position", &["bottom", "top"], None, Scope::Auto)
                 .unwrap(),
-            Value::Str("left".into())
+            Value::Str("bottom".into())
+        );
+    }
+
+    #[test]
+    fn unsupported_values_are_refused() {
+        let mut c = Config::new();
+        c.set_str("tabs.position", "bottom", None, Scope::Auto)
+            .unwrap();
+        let err = c
+            .set_str("tabs.position", "left", None, Scope::Auto)
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid value for tabs.position: vertical tab bars (left, right) are not supported; use top or bottom"
+        );
+        assert_eq!(c.get_string("tabs.position"), "bottom");
+        assert!(
+            c.set_str("tabs.show", "switching", None, Scope::Temp)
+                .is_ok()
         );
     }
 }

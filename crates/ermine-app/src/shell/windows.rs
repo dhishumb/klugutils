@@ -34,6 +34,7 @@ pub struct PendingWindow {
 fn carry_chrome(from: &mut ui::ChromeState, to: &mut ui::ChromeState) {
     to.prompt = from.prompt.take();
     to.completion = from.completion.take();
+    to.keyhint = from.keyhint.take();
     to.cmdline = std::mem::take(&mut from.cmdline);
     to.focus_cmdline = std::mem::take(&mut from.focus_cmdline);
     to.message = from.message.take();
@@ -261,6 +262,20 @@ impl Shell {
                 .iter()
                 .map(|o| count(&o.tabs, &o.closing_panes))
                 .sum::<usize>()
+    }
+
+    /// `:close` and the title bar's close button: close window `id`, or quit when no other
+    /// window is left open (qutebrowser's `close`). Another window becomes active once the
+    /// closed one's browsers are gone (`drop_closed_windows`).
+    pub(super) fn close_window_or_quit(&mut self, id: WindowId) {
+        let open = usize::from(self.window.is_some() && !self.window_closing)
+            + self.others.iter().filter(|o| !o.closing).count();
+        if open > 1 && !self.quitting {
+            tracing::debug!(win = self.win_id, "closing the window");
+            self.close_window(id);
+        } else {
+            self.quit();
+        }
     }
 
     /// Close every tab of the window; the slot is dropped once CEF reports them gone.

@@ -4,7 +4,7 @@
 //! gets back whether to swallow the key plus a list of events (mode changes, commands to run).
 
 use crate::keyparser::{ForwardUnboundKeys, InputConfig, KeyParser, ParserEvent, ParserKind};
-use crate::keys::{KeyEvent, SequenceMatch};
+use crate::keys::{KeyEvent, KeySequence, SequenceMatch};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -107,6 +107,10 @@ pub enum ModeEvent {
     },
     /// Hint mode: filter the hints by element text (number mode).
     HintFilter(String),
+    /// The keyhint sheet: `Some(prefix)` opens it (or updates it, once open) for the
+    /// current mode's pending sequence; `None` closes it. It opens only after the sequence
+    /// stayed pending for `keyhint.delay`, so a chord typed at speed never shows it.
+    KeyHint(Option<KeySequence>),
     Error(String),
 }
 
@@ -142,6 +146,10 @@ pub struct ModeManager {
     /// Key presses that were passed through, so the matching release passes too.
     release_events_to_pass: HashSet<(u32, String)>,
     events: Vec<ModeEvent>,
+    /// When the keyhint sheet opens if no further key arrives (armed by a partial match).
+    keyhint_deadline: Option<Instant>,
+    /// The sheet is open: further keys update it instead of re-arming the clock.
+    keyhint_shown: bool,
 }
 
 impl ModeManager {
@@ -183,6 +191,8 @@ impl ModeManager {
             config,
             release_events_to_pass: HashSet::new(),
             events: Vec::new(),
+            keyhint_deadline: None,
+            keyhint_shown: false,
         }
     }
 
@@ -270,8 +280,63 @@ impl ModeManager {
         }
         if !dry_run {
             self.collect_parser_events(mode);
+            if !ev.info().is_modifier_key() {
+                self.keyhint_after_key(now);
+            }
         }
         filter_this
+    }
+
+    // --- keyhint clock ------------------------------------------------------------------------
+
+    /// The current mode's pending sequence, if the keyhint sheet may describe it (hint mode
+    /// labels its own keys).
+    fn keyhint_pending(&self) -> Option<KeySequence> {
+        if self.mode == KeyMode::Hint {
+            return None;
+        }
+        let seq = self.parser(self.mode).sequence();
+        (!seq.is_empty()).then(|| seq.clone())
+    }
+
+    /// A key was handled: an open sheet follows the sequence (or closes once it resolved);
+    /// a closed one restarts its clock while a sequence is pending.
+    fn keyhint_after_key(&mut self, now: Instant) {
+        match self.keyhint_pending() {
+            None => self.keyhint_close(),
+            Some(seq) if self.keyhint_shown => self.events.push(ModeEvent::KeyHint(Some(seq))),
+            Some(seq) if self.config.keyhint_delay == 0 => {
+                self.keyhint_deadline = None;
+                self.keyhint_shown = true;
+                self.events.push(ModeEvent::KeyHint(Some(seq)));
+            }
+            Some(_) => {
+                self.keyhint_deadline =
+                    Some(now + Duration::from_millis(self.config.keyhint_delay));
+            }
+        }
+    }
+
+    /// Disarm the clock and close the sheet if it is open.
+    fn keyhint_close(&mut self) {
+        self.keyhint_deadline = None;
+        if std::mem::take(&mut self.keyhint_shown) {
+            self.events.push(ModeEvent::KeyHint(None));
+        }
+    }
+
+    /// The clock ran out (or the sequence was cleared by the partial timeout).
+    fn keyhint_tick(&mut self, now: Instant) {
+        match self.keyhint_pending() {
+            None => self.keyhint_close(),
+            Some(seq) => {
+                if self.keyhint_deadline.is_some_and(|t| t <= now) {
+                    self.keyhint_deadline = None;
+                    self.keyhint_shown = true;
+                    self.events.push(ModeEvent::KeyHint(Some(seq)));
+                }
+            }
+        }
     }
 
     /// Handle a key release: passed through only if the matching press was.
@@ -286,6 +351,7 @@ impl ModeManager {
         self.parsers
             .values()
             .filter_map(KeyParser::next_deadline)
+            .chain(self.keyhint_deadline)
             .min()
     }
 
@@ -295,6 +361,7 @@ impl ModeManager {
             self.parser_mut(mode).tick(now);
             self.collect_parser_events(mode);
         }
+        self.keyhint_tick(now);
     }
 
     pub fn enter(&mut self, mode: KeyMode, reason: &str, only_if_normal: bool) {
@@ -327,6 +394,7 @@ impl ModeManager {
         } else {
             KeyMode::Normal
         };
+        self.keyhint_close();
         self.mode = mode;
         self.events.push(ModeEvent::Entered(mode));
     }
@@ -359,6 +427,7 @@ impl ModeManager {
         tracing::debug!("leaving mode {mode} (reason: {reason})");
         // Leaving a mode implies clearing the keychain (qutebrowser #1805).
         self.clear_keychain();
+        self.keyhint_close();
         self.mode = KeyMode::Normal;
         self.events.push(ModeEvent::Left {
             mode,
@@ -384,6 +453,7 @@ impl ModeManager {
         let mode = self.mode;
         self.parser_mut(mode).clear_keystring();
         self.collect_parser_events(mode);
+        self.keyhint_close();
     }
 
     /// Hint mode: bind the current hint strings (`HintKeyParser.update_bindings`).
@@ -414,7 +484,7 @@ impl ModeManager {
 mod tests {
     use super::*;
     use crate::keyparser::key_event;
-    use crate::keys::{Key, KeySequence, Modifiers, Platform};
+    use crate::keys::{Key, Modifiers, Platform};
 
     fn seq(s: &str) -> KeySequence {
         KeySequence::parse(s).unwrap()
@@ -638,5 +708,111 @@ mod tests {
         mm.tick(deadline);
         assert!(mm.parser(KeyMode::Normal).sequence().is_empty());
         assert!(mm.next_deadline().is_none());
+    }
+
+    fn keyhints(mm: &mut ModeManager) -> Vec<Option<KeySequence>> {
+        mm.take_events()
+            .into_iter()
+            .filter_map(|e| match e {
+                ModeEvent::KeyHint(p) => Some(p),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn ms(t: Instant, n: u64) -> Instant {
+        t + Duration::from_millis(n)
+    }
+
+    #[test]
+    fn keyhint_opens_after_the_delay() {
+        let mut mm = ModeManager::new(config());
+        let t0 = Instant::now();
+        mm.handle_keypress(&key_event(B, NONE), false, t0);
+        assert!(keyhints(&mut mm).is_empty());
+        assert_eq!(mm.next_deadline(), Some(ms(t0, 500)));
+        mm.tick(ms(t0, 499));
+        assert!(keyhints(&mut mm).is_empty());
+        mm.tick(ms(t0, 500));
+        assert_eq!(keyhints(&mut mm), vec![Some(seq("b"))]);
+        assert!(mm.next_deadline().is_none());
+        // The next key resolves the chord: the sheet closes.
+        mm.handle_keypress(&key_event(A, NONE), false, ms(t0, 900));
+        assert_eq!(keyhints(&mut mm), vec![None]);
+    }
+
+    #[test]
+    fn keyhint_not_shown_for_a_fast_chord() {
+        let mut mm = ModeManager::new(config());
+        let t0 = Instant::now();
+        mm.handle_keypress(&key_event(B, NONE), false, t0);
+        mm.handle_keypress(&key_event(A, NONE), false, ms(t0, 80));
+        assert!(mm.next_deadline().is_none());
+        mm.tick(ms(t0, 600));
+        assert!(keyhints(&mut mm).is_empty());
+    }
+
+    #[test]
+    fn keyhint_clock_restarts_on_every_key() {
+        let mut cfg = config();
+        cfg.bindings
+            .get_mut("normal")
+            .unwrap()
+            .insert(seq("bcd"), "message-info bcd".into());
+        let mut mm = ModeManager::new(cfg);
+        let t0 = Instant::now();
+        mm.handle_keypress(&key_event(B, NONE), false, t0);
+        mm.handle_keypress(&key_event(Key(0x43), NONE), false, ms(t0, 400));
+        mm.tick(ms(t0, 500));
+        assert!(keyhints(&mut mm).is_empty());
+        assert_eq!(mm.next_deadline(), Some(ms(t0, 900)));
+        mm.tick(ms(t0, 900));
+        assert_eq!(keyhints(&mut mm), vec![Some(seq("bc"))]);
+    }
+
+    #[test]
+    fn keyhint_closes_on_escape_and_mode_change() {
+        let mut mm = ModeManager::new(config());
+        let t0 = Instant::now();
+        mm.handle_keypress(&key_event(B, NONE), false, t0);
+        mm.tick(ms(t0, 500));
+        assert_eq!(keyhints(&mut mm), vec![Some(seq("b"))]);
+        mm.handle_keypress(&key_event(Key::ESCAPE, NONE), false, ms(t0, 600));
+        assert_eq!(keyhints(&mut mm), vec![None]);
+
+        mm.handle_keypress(&key_event(B, NONE), false, ms(t0, 700));
+        mm.tick(ms(t0, 1200));
+        assert_eq!(keyhints(&mut mm), vec![Some(seq("b"))]);
+        mm.enter(KeyMode::Insert, "test", false);
+        assert_eq!(keyhints(&mut mm), vec![None]);
+        // Back in normal mode the old sequence does not bring the sheet back by itself.
+        mm.leave(KeyMode::Insert, "test", false).unwrap();
+        mm.tick(ms(t0, 3000));
+        assert!(keyhints(&mut mm).is_empty());
+    }
+
+    #[test]
+    fn keyhint_ignores_modifier_presses_and_honours_zero_delay() {
+        let mut cfg = config();
+        cfg.keyhint_delay = 0;
+        let mut mm = ModeManager::new(cfg);
+        let t0 = Instant::now();
+        mm.handle_keypress(&key_event(B, NONE), false, t0);
+        assert_eq!(keyhints(&mut mm), vec![Some(seq("b"))]);
+        mm.handle_keypress(&key_event(Key::SHIFT, Modifiers::SHIFT), false, t0);
+        assert!(keyhints(&mut mm).is_empty());
+    }
+
+    #[test]
+    fn keyhint_closes_when_the_partial_timeout_clears() {
+        let mut cfg = config();
+        cfg.partial_timeout = 800;
+        let mut mm = ModeManager::new(cfg);
+        let t0 = Instant::now();
+        mm.handle_keypress(&key_event(B, NONE), false, t0);
+        mm.tick(ms(t0, 500));
+        assert_eq!(keyhints(&mut mm), vec![Some(seq("b"))]);
+        mm.tick(ms(t0, 800));
+        assert_eq!(keyhints(&mut mm), vec![None]);
     }
 }
