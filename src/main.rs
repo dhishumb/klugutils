@@ -17,6 +17,7 @@ mod platform;
 mod secrets;
 mod settings;
 mod settings_app;
+mod sources;
 mod store;
 
 use std::cell::RefCell;
@@ -38,6 +39,11 @@ use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 pub enum Event {
     Toggle,
     Show,
+    /// Open the launcher's root (`menu_hotkey`, `pluck menu` from a
+    /// terminal); visible, switch to it.
+    ShowMenu,
+    /// Open the pending `pluck menu` (`sources::menu::submit` holds it).
+    Menu,
     ShowSettings,
     PasteSlot(usize),
     /// Perform the OS copy in the frontmost app (global copy chord).
@@ -219,9 +225,9 @@ fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
             // Visible: the app hides the panel so the window is not
             // behind it.
         }
-        Event::Toggle | Event::Show if !visible => {
+        Event::Toggle | Event::Show | Event::ShowMenu | Event::Menu if !visible => {
             let cfg = config::get();
-            let rows = app::rows_on_show(cfg.panel_rows);
+            let rows = app::rows_on_show(cfg.panel_rows, event);
             platform::present_window(cfg, rows);
         }
         _ => {}
@@ -235,8 +241,8 @@ fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
 /// them (the socket server). Set once the event loop is up.
 static UI: OnceLock<(mpsc::Sender<Event>, egui::Context)> = OnceLock::new();
 
-/// `dispatch` from the socket server (`pluck show`). Settings needs no
-/// panel, so it works before the event loop is up too.
+/// `dispatch` from the socket server (`pluck show`, `pluck menu`).
+/// Settings needs no panel, so it works before the event loop is up too.
 pub fn dispatch_external(event: Event) -> ipc::Response {
     match UI.get() {
         None if event == Event::ShowSettings => {
@@ -280,6 +286,7 @@ pub fn reload_config() {
         }
     );
     let hotkeys_changed = old.toggle_hotkey != new.toggle_hotkey
+        || old.menu_hotkey != new.menu_hotkey
         || old.copy_hotkey != new.copy_hotkey
         || old.slot_modifier != new.slot_modifier;
     // Also retry when registration had failed (another app held a chord).
@@ -430,6 +437,7 @@ fn normalize_accel(accel: &str) -> String {
 fn bindings(cfg: &config::Config) -> Vec<(String, Event)> {
     let mut out: Vec<(String, Event)> = vec![
         (normalize_accel(&cfg.toggle_hotkey), Event::Toggle),
+        (normalize_accel(&cfg.menu_hotkey), Event::ShowMenu),
         (normalize_accel(&cfg.copy_hotkey), Event::Copy),
     ];
     let slot_mod = normalize_accel(&cfg.slot_modifier);

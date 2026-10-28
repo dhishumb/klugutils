@@ -158,8 +158,9 @@ at most 103 bytes, gotcha 13), and usually `PLUCK_ISOLATED=1`:
 | `main.rs`        | Entry: `cli::parse`, then the daemon (`run_daemon`: instance lock, log, `migrate::run`, eframe launch, `Event`), the Settings window, or a client command; `Hotkeys` (one manager for the run, `apply` unregisters everything and registers a config's shortcuts, id → event table read by the listener thread), `reload_hotkeys`; `reload_config` (IPC `Reload`: re-read config.json, log the changed fields, re-register hotkeys if they changed, apply a lower history size, honour persist-off); `open_settings`; `dispatch_external` for the socket server |
 | `migrate.rs`     | One-shot `~/.hoarder` → `~/.pluck` (see above): `migrate_dir` (testable on any two dirs), `legacy_items` (`permanent`+`history` or a 2.7+ `items.json`), the marker |
 | `cli.rs`         | Hand-rolled argument parsing (`parse`, pure), role selection for a bare `pluck` (`role`, `Launch`, `BUNDLE_ID`), the usage table (`usage()`, built from `brand`), and the client side of `copy/paste/ls/rm/pin/clear/show/status/daemon …`; `agent_summary` / `restarts_summary` for `status` and Settings |
-| `ipc.rs`         | `Request`/`Response`/`WireItem`/`WireKind` (serde, base64 image bytes), the daemon's socket server thread and `request()` for clients; Windows stubs return "unsupported" |
-| `app.rs`         | `PluckApp`: the centred panel (38 pt header, 30 pt rows, 20 pt footer), show/hide, resize-to-content, keyboard handling, the all/pinned/secrets list, paste flow; `rows_on_show` for the native show path |
+| `ipc.rs`         | `Request`/`Response`/`WireItem`/`WireKind` (serde, base64 image bytes), the daemon's socket server thread and `request()` / `request_timeout(req, Option<Duration>)` for clients; `Menu` waits for the pick with no timeout; `request_cap` (the request-size limit, also checked by `pluck menu`); Windows stubs return "unsupported" |
+| `app.rs`         | `PluckApp`: the centred panel (38 pt header, 30 pt rows, 20 pt footer), show/hide, resize-to-content, keyboard handling, paste flow; `View` (`Root` or `In { source, section, from_root }`), `Row` (`Item`, `Secret`, `Line`, `Source`), the root's rows and search (`root_rows`, `root_action`, `root_prefix`), the search hint (`hint_text`), `Action` execution; `rows_on_show(panel_rows, event)` for the native show path |
+| `sources/`       | The launcher's sources (see "The launcher" below). `mod.rs`: `Source` trait (`id`, `name`, `sections`, `rows`, `activate`, `hint`), `Action`, `SourceId`, `Registry` (Clipboard, Processes, then Menu while one is pending). `clipboard.rs`: `Tab` and the four sections, rows from the store snapshot. `processes.rs`: `ps` parsing (`parse_ps`, `display_name`), refresh, signals via `/bin/kill`, the refusal for our own pid. `menu.rs`: the pending `pluck menu` (`submit`, `answer`, `current`, sequence numbers) and `MenuSource` |
 | `settings.rs`    | The Settings sections General / Capture / Hotkeys / Appearance (egui widgets; every change goes through `config::update` and is reported in `Edits`; hotkey fields are drafts committed when the field is left) |
 | `settings_app.rs`| `pluck settings`: the `Pluck Settings` window (own eframe process, 520×620, decorated, resizable, Regular activation policy, one at a time via `settings.lock`); draws `settings.rs`'s sections plus Daemon (polled `Status` + agent state + restart count; Start / Restart / Quit / Open log on a worker thread) and About; sends `Reload` after each change (300 ms debounce, at once for hotkeys) |
 | `platform.rs`    | `center_panel_origin` / `panel_height` / `visible_rows` (pure placement); macOS: accessory activation policy, all-Spaces + tiler-proof window (decision 16), cursor monitor, native present, Apple Symbols fallback font. Windows: cursor monitor, native present |
@@ -299,11 +300,16 @@ cdhash and change every build. See gotcha #7.
    frame to `center_panel_origin(cursor monitor, panel_width, rows)`,
    orders it front and runs the activation retries. Then it sends the
    `Event` and calls `request_repaint()`.
-2. `PluckApp::ui` drains the channel. `show()` captures the frontmost
-   app again, resets the search state and the view (List), remembers the
-   cursor's monitor, and sends `InnerSize` + `OuterPosition` for the
-   rows the list will show (`platform::panel_viewport_frame`), then
-   `Visible(true)` and `Focus`. The log says `panel shown (N rows)`.
+2. `PluckApp::ui` drains the channel. `show(view)` captures the frontmost
+   app again, resets the search state and sets the view (`Toggle`/`Show`:
+   the clipboard on its last section; `ShowMenu`: the root; `Menu`: the
+   pending menu), remembers the cursor's monitor, and sends `InnerSize`
+   + `OuterPosition` for the rows the list will show
+   (`platform::panel_viewport_frame`), then `Visible(true)` and `Focus`.
+   The log says `panel shown (clipboard, N rows)` (or `root`, `menu`,
+   `processes`). `dispatch` sized the native window with
+   `app::rows_on_show(panel_rows, event)`: the event, not the last view,
+   decides what the next show opens.
 3. Every frame, `fit_to_content` compares (width, rows) with what was
    last applied and, when the filtered row count changed, resizes and
    re-centres on the monitor the panel opened on (so moving the mouse
@@ -411,6 +417,62 @@ tilers tile it, unlike the panel. Edits go through `config::update`
 section every 2 s (`Status` over the socket, `launchctl print`, the
 log's start count) so the UI thread never blocks on either; buttons run
 `launchagent::control_*` on a worker thread.
+
+### The launcher: sources, views, `pluck menu` (3.4.0)
+
+The panel is a dmenu-style picker whose first source is the clipboard
+(plan: `docs/plans/pluck-launcher.md`). Decisions, with the reason for
+each:
+
+1. **A source gives rows for a query and acts on a picked row**
+   (`sources::Source`; `Action` = `Paste`, `Pick(line)`, `Drill(id)`,
+   `Signal { pid, force }`, `Refresh`, `Nothing`). Naming that boundary
+   lets later sources (Apps, a `Run` list from `~/.pluck/menu.toml`,
+   script sources under `~/.pluck/menu/`) be a `Source` impl plus a line
+   in `Registry`. `Row` stays in `app.rs` because the painter needs the
+   clipboard's thumbnails, pin dots and slot badges. `Registry` has
+   typed fields rather than a `Vec<Box<dyn Source>>` because the panel
+   drives a few source-specific things (the clipboard's snapshot, the
+   process refresh and signals, the menu's answer); `sources()` and
+   `get(id)` give the ordered trait-object view everything else uses.
+2. **The clipboard moved, its behaviour did not.** `Tab` and the old
+   `items()` body live in `sources/clipboard.rs`; the `⌘p ⌘s ⌘n ⌘1–9
+   ⌘⌫` chords stay in `app.rs` (`clipboard_chords`), gated on the
+   clipboard being the open source. `⌘,` works in every view.
+3. **Two ways in.** `⌃⇧v` / `pluck show` open `View::In { Clipboard,
+   from_root: false }` (no root, no back); `menu_hotkey`
+   (`Ctrl+Shift+Space`) and `ShowMenu` open `View::Root`. `←` (only
+   with an empty search, so the caret still moves) and `Esc` go up only
+   when `from_root`; otherwise `Esc` closes. `pluck show` while another
+   view is up switches to the clipboard.
+4. **The search hint is the breadcrumb** (`Search`, `Search Clipboard`,
+   a menu's `--prompt`); the section strip is drawn only for a source
+   with sections, and the search field takes the full width otherwise.
+5. **Root search spans sources**: matching source names, then up to 20
+   rows of each source's section 0, painted after the source's name in
+   `pal.dim`; `Enter` asks that row's own source what to do.
+6. **`pluck menu` is dmenu.** The connection thread calls
+   `menu::submit` (which answers any earlier pending menu `None`),
+   dispatches `Event::Menu` and blocks on the channel; the panel answers
+   with `menu::answer(seq, …)`. Sequence numbers keep a late answer for
+   a replaced menu from reaching the new one. The `Menu` connection
+   drops its read/write timeouts and the client reads with none. Exit 0
+   pick, 1 cancel, 2 error. The lines are never logged: the log has
+   `ipc menu` and `ipc menu (N lines): picked|cancelled`.
+7. **A pick or Esc hands focus back** (`paste::hand_back_focus(true)`
+   on a thread), so the shell that ran `pluck menu` is frontmost again.
+   Hiding for any other reason (focus lost, `⌃⇧v`, `⌘,`, a slot key)
+   cancels a pending menu without moving focus.
+8. **Window size before the first frame**: `rows_on_show` takes the
+   event (clipboard section count, `2 + pending menu` sources for the
+   root, the menu's line count).
+9. **Processes** run `ps -x -U <uid> -o pid=,pcpu=,pmem=,comm=` on entry,
+   every 2 s while open, and at the root while a search is typed (an
+   empty root runs none, so the launcher opens without a `ps`). `ps`
+   runs on the UI thread (about 40 ms for ~650 processes on this
+   machine). The highlight follows the pid across refreshes; a signal's
+   result shows in the footer for 2 s; our own pid is refused
+   (`processes::refusal`).
 
 ## Gotchas, in the order we hit them
 
@@ -555,6 +617,13 @@ log's start count) so the UI thread never blocks on either; buttons run
     "pluck"` resolves to whichever `pluck` System Events finds first.
     The window title is `Pluck panel` so a title rule can single it out.
 
+16. **`ps -ax -U <uid>` lists everyone's processes on macOS.** With
+    `-a` the `-U` filter is a union, not a restriction: measured
+    2026-10-27, `ps -axo user= -U $(id -u)` printed 661 of our
+    processes plus 149 `root` and 18 `_rmd` ones. The Processes source
+    uses `-x -U <uid>` (658 of ours, plus 2 setuid ones whose real uid
+    is ours).
+
 ## Adding a feature
 
 A typical mini-flow:
@@ -581,7 +650,12 @@ A typical mini-flow:
 
 ## Testing
 
-`cargo test` covers the pure pieces: `store::insert` (ordering, cap,
+`cargo test` covers the pure pieces: the launcher's sources (a menu's
+filter and pick, `ps` parsing with spaces and `.app` bundles, CPU
+order, pid search, the refusal for our own pid, the clipboard's
+sections, the pending-menu replace/answer rules), the root's rows and
+hint text, `pluck menu` parsing and line splitting, `menu_hotkey`'s
+default, `store::insert` (ordering, cap,
 eviction skipping pinned items, move-to-front dedupe for text / images /
 files, pinned no-op), `Snapshot::nth`, store-lock poison recovery, the
 Hoarder → Pluck migration (`migrate`: a 2.5-era fixture written with
@@ -612,6 +686,10 @@ keychain is manual:
 
 - Capture 3 strings → panel → see all 3 newest-first on All, the panel
   640×148 (38 + 3 × 30 + 20)
+- `⌃⇧Space` → root with Clipboard and Processes; `⏎` on Processes, type
+  a name, `⏎` → footer `sent TERM to …`, row gone within 2 s; `←` back
+- `printf 'a\nb\n' | pluck menu` → `↓ ⏎` prints `b`, exit 0; `Esc`
+  prints nothing, exit 1; the terminal is frontmost again
 - Filter, ↓/↑, Enter — pastes the right item into a target app
 - Click a row — same as Enter
 - Pin (`Ctrl+p`) — the row gets a dot on All and shows on Pinned; evict via FIFO — survives
@@ -656,7 +734,16 @@ image file, two files), `paste` (byte-identical PNG), `ls`, `kill -9`,
 restart, checks all three items and that `items.json` decrypts, then
 `status` (including the scratch agent line and `restarts since …: 2`),
 a raw `Reload` after editing `config.json` (the log names
-`panel_rows`), `pin`, `clear`, `rm`.
+`panel_rows`), `pin`, `clear`, `rm`. A second test
+(`menu_requests_show_wait_and_cancel`, its own scratch daemon) sends a
+raw `Menu` with two lines (the log says `panel shown (menu, 2 rows)`
+within 2 s), a second `Menu` (the first connection gets `Cancelled`),
+then `pluck show` (`panel shown (clipboard, 2 rows)` for the two stored
+items, and the second menu is cancelled); `pluck menu` with piped stdin
+exits 1 on that cancel and 2 on empty input, and none of the lines
+reach the log. It waits for the first frame (`window subrole` in the
+log) before the first `Menu`: the socket answers before the event loop
+is up, and a request then gets "the panel is not ready yet".
 
 Windows is type-checked from macOS with
 `cargo check --release --target x86_64-pc-windows-gnu`; running it needs a

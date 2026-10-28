@@ -151,9 +151,43 @@ fn decrypt_items(home: &Path) -> serde_json::Value {
     serde_json::from_slice(&plain).unwrap()
 }
 
-fn scratch_home() -> PathBuf {
+/// Send one raw request line and keep the connection open: a `Menu` is
+/// answered only when the panel picks or cancels.
+fn raw_send(home: &Path, line: &str) -> std::os::unix::net::UnixStream {
+    use std::os::unix::net::UnixStream;
+    let mut s = UnixStream::connect(home.join("pluck.sock")).expect("connect");
+    s.write_all(format!("{line}\n").as_bytes()).unwrap();
+    s.shutdown(std::net::Shutdown::Write).unwrap();
+    s
+}
+
+/// The response line on a connection from `raw_send`, waiting at most 5 s.
+fn read_answer(s: std::os::unix::net::UnixStream) -> String {
+    use std::io::{BufRead, BufReader};
+    // EINVAL on macOS when the daemon has already answered and closed.
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut out = String::new();
+    BufReader::new(&s)
+        .read_line(&mut out)
+        .expect("an answer within 5 s");
+    out.trim_end().to_string()
+}
+
+/// The daemon's log once it has `needle` `times` times (or after `within`).
+fn wait_log(home: &Path, needle: &str, times: usize, within: Duration) -> String {
+    let deadline = Instant::now() + within;
+    loop {
+        let log = std::fs::read_to_string(home.join("pluck.log")).unwrap_or_default();
+        if log.matches(needle).count() >= times || Instant::now() > deadline {
+            return log;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn scratch_home(tag: &str) -> PathBuf {
     // Short: the socket path must fit in sun_path (104 bytes on macOS).
-    let d = std::env::temp_dir().join(format!("hrd-it-{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("hrd-it-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d.canonicalize().unwrap()
@@ -162,7 +196,7 @@ fn scratch_home() -> PathBuf {
 #[test]
 #[ignore = "starts a real daemon; needs a macOS GUI session"]
 fn copy_paste_list_survive_a_kill_9() {
-    let home = scratch_home();
+    let home = scratch_home("c");
     let real_home = std::env::var_os("HOME").map(PathBuf::from).unwrap();
     assert!(
         !home.starts_with(real_home.join(".pluck")),
@@ -313,5 +347,101 @@ fn copy_paste_list_survive_a_kill_9() {
         "{}",
         String::from_utf8_lossy(&gone.stderr)
     );
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+#[ignore = "starts a real daemon; needs a macOS GUI session"]
+fn menu_requests_show_wait_and_cancel() {
+    let home = scratch_home("m");
+    let daemon = Daemon::start(&home);
+    // The socket answers before the event loop is up; the panel can be
+    // shown once its window has been configured on the first frame.
+    let log = wait_log(&home, "window subrole", 1, Duration::from_secs(10));
+    assert!(log.contains("window subrole"), "{log}");
+    ok(&home, &["copy"], Some(b"one"));
+    ok(&home, &["copy"], Some(b"two"));
+
+    // A raw Menu opens the panel on its lines and waits for a pick.
+    let started = Instant::now();
+    let first = raw_send(
+        &home,
+        r#"{"Menu":{"lines":["zebra-menu-line","yak-menu-line"],"prompt":null}}"#,
+    );
+    let log = wait_log(
+        &home,
+        "panel shown (menu, 2 rows)",
+        1,
+        Duration::from_secs(2),
+    );
+    assert!(log.contains("panel shown (menu, 2 rows)"), "{log}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    // A second Menu cancels the first.
+    let second = raw_send(&home, r#"{"Menu":{"lines":["x"],"prompt":"Pick"}}"#);
+    assert_eq!(read_answer(first), "\"Cancelled\"");
+    let log = wait_log(
+        &home,
+        "panel shown (menu, 1 rows)",
+        1,
+        Duration::from_secs(2),
+    );
+    assert!(log.contains("panel shown (menu, 1 rows)"), "{log}");
+
+    // `pluck show` still opens the clipboard, sized for its items as
+    // before, and that cancels the menu on screen.
+    ok(&home, &["show"], None);
+    let log = wait_log(
+        &home,
+        "panel shown (clipboard, 2 rows)",
+        1,
+        Duration::from_secs(2),
+    );
+    assert!(log.contains("panel shown (clipboard, 2 rows)"), "{log}");
+    assert_eq!(read_answer(second), "\"Cancelled\"");
+
+    // The CLI: piped stdin waits; a cancel exits 1 with nothing printed.
+    let child = Command::new(BIN)
+        .args(["menu", "--prompt", "Pick a host"])
+        .env("PLUCK_HOME", &home)
+        .env("PLUCK_ISOLATED", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child = child;
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"alpha\nbeta\n")
+        .unwrap();
+    let log = wait_log(
+        &home,
+        "panel shown (menu, 2 rows)",
+        2,
+        Duration::from_secs(3),
+    );
+    assert_eq!(
+        log.matches("panel shown (menu, 2 rows)").count(),
+        2,
+        "{log}"
+    );
+    ok(&home, &["show"], None);
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    // Nothing to pick from is an error, exit 2.
+    assert_eq!(pluck(&home, &["menu"], Some(b"")).status.code(), Some(2));
+
+    // The lines never reach the log; the outcome does.
+    let log = std::fs::read_to_string(home.join("pluck.log")).unwrap();
+    for line in ["zebra-menu-line", "yak-menu-line", "alpha", "beta"] {
+        assert!(!log.contains(line), "{line} logged: {log}");
+    }
+    assert!(log.contains("ipc menu (2 lines): cancelled"), "{log}");
+
+    drop(daemon);
     let _ = std::fs::remove_dir_all(&home);
 }

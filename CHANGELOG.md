@@ -1,5 +1,44 @@
 # Changelog
 
+## v3.4.0 — 2026-10-27
+
+The panel becomes a small launcher whose first source is the clipboard.
+
+- **Launcher root (`⌃⇧Space`).** A new global hotkey, `menu_hotkey`
+  (default `Ctrl+Shift+Space`, Settings → Hotkeys → Show launcher,
+  re-registered on reload like the others), opens the panel one level
+  up: a list of sources. `⏎` or `→` opens one, `←` (with an empty
+  search) or `Esc` comes back; the search hint names where you are
+  (`Search`, `Search Clipboard`), and the tab strip shows only for a
+  source with sections. Typing at the root searches every source: the
+  matching source names, then up to 20 hits from each, after the
+  source's name in grey; `⏎` acts on a hit directly. `⌃⇧v` and `pluck
+  show` still open straight into the clipboard with no level above it,
+  and the clipboard's `⌘p ⌘s ⌘n ⌘1–9 ⌘⌫` work exactly as before, inside
+  the clipboard only.
+- **Processes.** The second source lists your own processes (`ps -x -U
+  <uid>`), busiest first, as the app or executable name with the pid,
+  `% cpu` and `% mem` in grey; search by name or pid. `⏎` sends
+  SIGTERM, `⌘⌫` SIGKILL; the panel stays open, the footer reports `sent
+  TERM to 1234 Safari` (or the failure) for 2 s, and the list refreshes
+  every 2 s with the highlight kept on the same process. Pluck's own
+  daemon is listed but refuses: use `pluck daemon stop`.
+- **`pluck menu [--prompt TEXT]`.** dmenu over the panel: with stdin
+  piped, the lines open in the panel (the prompt as the search hint);
+  the picked line is printed with a newline, exit 0; `Esc`, clicking
+  away or `⌃⇧v` exit 1 with nothing printed; errors exit 2. Focus goes
+  back to the shell. A second menu while one is open cancels the first.
+  The lines are not stored, pasted or logged (the log says `ipc menu (N
+  lines): picked|cancelled`). With a terminal on stdin, `pluck menu`
+  opens the launcher root. New socket requests `ShowMenu` and `Menu {
+  lines, prompt }`, answered `Pick(line)` or `Cancelled`; a `Menu`
+  connection has no timeout on either side.
+- **`pluck show` while a menu or the launcher is up** switches the panel
+  to the clipboard (a pending menu is cancelled); while the clipboard is
+  up it still does nothing.
+- The log's show line names the view: `panel shown (clipboard, 8 rows)`,
+  `(root, 2 rows)`, `(menu, N rows)`, `(processes, N rows)`.
+
 ## v3.3.0 — 2026-10-27
 
 - **⌘ is the panel's leader, with letters that mean something.** `⌘p`

@@ -16,6 +16,8 @@ pluck ls                   # index, kind, age, preview
 ```
 
 Press **`⌃⇧v`** anywhere for the panel: type to filter, `↑↓`, `⏎` pastes.
+Press **`⌃⇧Space`** for the launcher (Clipboard, Processes), and pipe
+lines into **`pluck menu`** to pick one from a script, dmenu-style.
 
 ## How it works
 
@@ -31,6 +33,14 @@ short-lived clients that talk to it over a private Unix socket
   any Space. It is as tall as its matches (up to 8 rows by default),
   with `TEXT · MEDIA · PINNED · SECRETS` tabs (images and files have
   their own tab) and a one-line footer of keys.
+- **A launcher, too** — `⌃⇧Space` opens the panel one level up, on a
+  list of sources: **Clipboard** and **Processes** (your own, busiest
+  first; `⏎` sends SIGTERM, `⌘⌫` SIGKILL, the list refreshes every 2 s).
+  Typing there searches every source at once; `⏎`/`→` opens one, `←`/`Esc`
+  comes back. `⌃⇧v` still goes straight to the clipboard.
+- **`pluck menu`** — dmenu over the panel: `ls | pluck menu` shows the
+  lines, prints the one you pick (exit 0) or nothing on `Esc` (exit 1).
+  The lines are never stored or logged.
 - **Paste where you were** — selecting an item pastes it into the app
   you came from (needs Accessibility on macOS; without it the item goes
   to the clipboard, focus goes back, and the footer says `⌘v to paste`).
@@ -76,7 +86,7 @@ upgrades. `./scripts/install.sh --help` lists the knobs (`PREFIX`,
 `SKIP_BUILD`, `PLUCK_SKIP_CODESIGN`, `PLUCK_SKIP_MACAPP`, …).
 
 ```bash
-pluck --version       # pluck 3.0.0
+pluck --version       # pluck 3.4.0
 pluck status          # running, pid, items, agent, restarts
 ```
 
@@ -126,28 +136,33 @@ deletes nothing. Details in the
 | `pluck ls [-n N]` | `index  kind  age  preview`, newest first. |
 | `pluck rm N` · `pluck pin N` · `pluck clear` | Remove item N · pin/unpin it · remove every unpinned item. |
 | `pluck show` | Open the panel. A bare `pluck` in a terminal does the same. |
+| `… \| pluck menu [--prompt TEXT]` | Pick one of stdin's lines in the panel; prints it (exit 0), or nothing on `Esc` (exit 1); errors exit 2. From a terminal, opens the launcher. |
 | `pluck status` | Running? pid, uptime, counts, hotkeys, the LaunchAgent, restarts. |
 | `pluck settings` | The Settings window (also: Spotlight → Pluck). |
 | `pluck daemon install\|uninstall` | Write and load / unload and remove the LaunchAgent (launch at login, restart on crash). |
 | `pluck daemon start\|stop\|restart\|status` | Control the daemon through launchd. `stop` unloads the agent so it stays stopped until the next login. |
 
-Usage errors exit 2, other failures 1. Secrets are not reachable from the
+Usage errors exit 2, other failures 1 (`pluck menu`: 1 is a cancel, 2
+any failure). Secrets are not reachable from the
 command line.
 
 ## Keys
 
 | Key | Where | Action |
 | --- | --- | --- |
-| `⌃⇧v` | anywhere | Toggle the panel |
+| `⌃⇧v` | anywhere | Toggle the panel (Clipboard) |
+| `⌃⇧Space` | anywhere | Open the launcher: Clipboard, Processes |
 | `⌃⇧c` | anywhere | Copy in the current app |
 | `⌃⇧1`–`⌃⇧9` | anywhere | Paste slot N without opening the panel |
 | type / `↑↓` / `⏎` | panel | Filter / move / paste the item |
 | `Tab` | panel | Text → Media → Pinned → Secrets |
-| `⌘p` · `⌘n` · `⌘s` | panel | Pin · name · save as a Secret |
+| `⌘p` · `⌘n` · `⌘s` | panel (Clipboard) | Pin · name · save as a Secret |
 | `⌘1`–`⌘9` | panel | Bind the item to slot N |
 | `⌘⌫` | panel | Delete the item |
 | `⌘,` | panel | Open Settings |
-| `Esc` | panel | Close |
+| `Esc` | panel | Close (in a source opened from the launcher: back) |
+| `⏎` / `→` · `←` | launcher | Open a source · back to the list |
+| `⏎` · `⌘⌫` | Processes | SIGTERM · SIGKILL the process; the panel stays open |
 
 Everything is on Control, also on Windows. Full reference:
 [User Guide](docs/USER_GUIDE.md).

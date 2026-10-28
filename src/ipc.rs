@@ -3,8 +3,10 @@
 //! connection. Image bytes travel base64-encoded.
 //!
 //! The daemon runs `serve` on a thread; requests act on `store` directly,
-//! `Show`/`ShowSettings` go through `main::dispatch_external` (Settings
-//! is spawned as its own process), `Reload` through `main::reload_config`.
+//! `Show`/`ShowMenu`/`ShowSettings` go through `main::dispatch_external`
+//! (Settings is spawned as its own process), `Reload` through
+//! `main::reload_config`. `Menu` is the one request answered only when a
+//! person acts: its connection thread waits for the pick, with no timeout.
 //! Clients call `request`. Windows: not implemented yet (named pipes are a follow-up);
 //! both sides return "unsupported".
 
@@ -18,6 +20,15 @@ use crate::store::{self, Item, Kind};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Request {
     Show,
+    /// Open the launcher's root (`pluck menu` from a terminal).
+    ShowMenu,
+    /// `pluck menu` with piped stdin: show `lines` and answer `Pick` with
+    /// the chosen one, or `Cancelled`. Never stored or logged.
+    Menu {
+        lines: Vec<String>,
+        #[serde(default)]
+        prompt: Option<String>,
+    },
     ShowSettings,
     /// Store `kind` (as `pluck copy` does) and put it on the clipboard.
     Copy {
@@ -60,6 +71,11 @@ pub enum Response {
     },
     Item(WireItem),
     Items(Vec<WireItem>),
+    /// `Menu`: the line picked.
+    Pick(String),
+    /// `Menu`: closed without a pick (Esc, clicked away, replaced by
+    /// another menu).
+    Cancelled,
     Status {
         pid: u32,
         uptime_s: u64,
@@ -194,6 +210,8 @@ fn index_of(id: u64) -> usize {
 fn handle(req: Request) -> Response {
     match req {
         Request::Show => crate::dispatch_external(crate::Event::Show),
+        Request::ShowMenu => crate::dispatch_external(crate::Event::ShowMenu),
+        Request::Menu { lines, prompt } => menu(lines, prompt),
         Request::ShowSettings => crate::dispatch_external(crate::Event::ShowSettings),
         Request::Copy { kind } => {
             let payload = match kind {
@@ -293,10 +311,43 @@ fn handle(req: Request) -> Response {
     }
 }
 
+/// `Menu`: hand the lines to the panel and wait (as long as it takes)
+/// for the pick. A newer `Menu` answers this one `Cancelled`.
+fn menu(lines: Vec<String>, prompt: Option<String>) -> Response {
+    let n = lines.len();
+    let (seq, rx) = crate::sources::menu::submit(lines, prompt);
+    match crate::dispatch_external(crate::Event::Menu) {
+        Response::Ok => {}
+        other => {
+            crate::sources::menu::answer(seq, None);
+            return other;
+        }
+    }
+    let resp = match rx.recv() {
+        Ok(Some(line)) => Response::Pick(line),
+        Ok(None) | Err(_) => Response::Cancelled,
+    };
+    // The count and the outcome only: never the lines.
+    say!(
+        "ipc menu ({n} lines): {}",
+        if matches!(resp, Response::Pick(_)) {
+            "picked"
+        } else {
+            "cancelled"
+        }
+    );
+    resp
+}
+
 /// The longest request line accepted: a base64 image at the size cap,
 /// with room for JSON escaping of text.
 fn max_request_bytes() -> u64 {
-    let cfg = crate::config::get();
+    request_cap(&crate::config::get())
+}
+
+/// `max_request_bytes` for `cfg`; `pluck menu` checks its input against
+/// it before sending.
+pub fn request_cap(cfg: &crate::config::Config) -> u64 {
     (cfg.max_image_bytes.max(cfg.max_entry_bytes) as u64) * 4 + (1 << 20)
 }
 
@@ -412,6 +463,11 @@ mod imp {
             Ok(_) => match serde_json::from_slice::<Request>(&line) {
                 Ok(req) => {
                     let quit = req == Request::Quit;
+                    if matches!(req, Request::Menu { .. }) {
+                        // Answered when a person picks: minutes, maybe.
+                        let _ = stream.set_read_timeout(None);
+                        let _ = stream.set_write_timeout(None);
+                    }
                     if !matches!(
                         req,
                         Request::Status | Request::List { .. } | Request::Get { .. }
@@ -441,13 +497,13 @@ mod imp {
 
     /// Client side: send `req` to the running daemon and wait for its answer.
     pub fn request(req: &Request) -> Result<Response, String> {
-        request_timeout(req, IO_TIMEOUT)
+        request_timeout(req, Some(IO_TIMEOUT))
     }
 
     /// `request` with its own wait for the answer, for a request the
     /// daemon may answer only after a person acts (`MigrateSecrets` waits
-    /// on Keychain prompts).
-    pub fn request_timeout(req: &Request, timeout: Duration) -> Result<Response, String> {
+    /// on Keychain prompts; `Menu` on a pick, with `None`: no limit).
+    pub fn request_timeout(req: &Request, timeout: Option<Duration>) -> Result<Response, String> {
         let path = socket_path().ok_or("no data directory")?;
         let stream = match UnixStream::connect(&path) {
             Ok(s) => s,
@@ -468,7 +524,7 @@ mod imp {
             }
         };
         let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-        let _ = stream.set_read_timeout(Some(timeout));
+        let _ = stream.set_read_timeout(timeout);
         let mut body = serde_json::to_vec(req).map_err(|e| format!("encode request: {e}"))?;
         body.push(b'\n');
         let mut w = &stream;
@@ -500,10 +556,10 @@ mod imp {
     }
 
     pub fn request(req: &Request) -> Result<Response, String> {
-        request_timeout(req, IO_TIMEOUT)
+        request_timeout(req, Some(IO_TIMEOUT))
     }
 
-    pub fn request_timeout(_req: &Request, _timeout: Duration) -> Result<Response, String> {
+    pub fn request_timeout(_req: &Request, _timeout: Option<Duration>) -> Result<Response, String> {
         Err(format!(
             "the {} command line is unsupported on this platform",
             crate::brand::CLI
@@ -524,6 +580,8 @@ pub const DAEMON_NOT_RUNNING: &str = concat!(
 fn request_name(req: &Request) -> &'static str {
     match req {
         Request::Show => "show",
+        Request::ShowMenu => "show menu",
+        Request::Menu { .. } => "menu",
         Request::ShowSettings => "show settings",
         Request::Copy { .. } => "copy",
         Request::Get { .. } => "get",
@@ -569,6 +627,15 @@ mod tests {
     fn every_request_round_trips() {
         for req in [
             Request::Show,
+            Request::ShowMenu,
+            Request::Menu {
+                lines: vec!["alpha".into(), String::new(), "a \"quoted\"\tline".into()],
+                prompt: Some("Pick a host".into()),
+            },
+            Request::Menu {
+                lines: Vec::new(),
+                prompt: None,
+            },
             Request::ShowSettings,
             Request::Copy {
                 kind: WireKind::Text("hi\nthere".into()),
@@ -622,6 +689,8 @@ mod tests {
                 hotkeys_ok: true,
                 version: "2.7.0".into(),
             },
+            Response::Pick("beta".into()),
+            Response::Cancelled,
             Response::Error("nope".into()),
         ] {
             round_trip(&resp);

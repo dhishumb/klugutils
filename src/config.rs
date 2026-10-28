@@ -30,6 +30,10 @@ pub struct Config {
     pub persist_history: bool,
     pub skip_sensitive_clipboard: bool,
     pub toggle_hotkey: String,
+    /// Global chord for the launcher: the panel's root, which lists the
+    /// sources (Clipboard, Processes, …). `toggle_hotkey` opens the
+    /// clipboard directly.
+    pub menu_hotkey: String,
     /// Global "copy" chord: sends the OS copy keystroke (⌘c / Ctrl+c) to
     /// the frontmost app so the whole workflow stays on Control.
     pub copy_hotkey: String,
@@ -77,6 +81,7 @@ impl Default for Config {
             persist_history: true,
             skip_sensitive_clipboard: true,
             toggle_hotkey: "Ctrl+Shift+v".into(),
+            menu_hotkey: "Ctrl+Shift+Space".into(),
             copy_hotkey: "Ctrl+Shift+c".into(),
             slot_modifier: "Ctrl+Shift".into(),
             max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
@@ -169,6 +174,17 @@ pub fn path() -> Option<PathBuf> {
     crate::paths::file(FILE)
 }
 
+/// What config.json says now, for a client that must not create or
+/// rewrite it (`pluck menu` sizing its request); defaults when it is
+/// missing or unreadable.
+pub fn peek() -> Config {
+    path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| parse(&s))
+        .map(|(c, _)| c)
+        .unwrap_or_default()
+}
+
 fn load_or_default() -> Config {
     match try_load() {
         Some(c) => c,
@@ -252,6 +268,9 @@ impl Config {
         if self.copy_hotkey.trim().is_empty() {
             self.copy_hotkey = d.copy_hotkey;
         }
+        if self.menu_hotkey.trim().is_empty() {
+            self.menu_hotkey = d.menu_hotkey;
+        }
         let m = self.slot_modifier.trim();
         if m.is_empty() || ["Alt", "CmdOrCtrl+Alt", "CmdOrCtrl+Shift"].contains(&m) {
             self.slot_modifier = d.slot_modifier;
@@ -302,6 +321,16 @@ mod tests {
     }
 
     #[test]
+    fn a_config_without_menu_hotkey_gets_the_default() {
+        let (cfg, _) =
+            parse(r#"{"toggle_hotkey": "Ctrl+Shift+v", "copy_hotkey": "Alt+c"}"#).expect("parses");
+        assert_eq!(cfg.menu_hotkey, "Ctrl+Shift+Space");
+        assert_eq!(cfg.copy_hotkey, "Alt+c", "the others are kept");
+        let (blank, _) = parse(r#"{"menu_hotkey": "  "}"#).unwrap();
+        assert_eq!(blank.menu_hotkey, "Ctrl+Shift+Space", "blank → default");
+    }
+
+    #[test]
     fn panel_size_is_clamped() {
         let mut c = Config {
             panel_width: 100,
@@ -347,6 +376,7 @@ mod tests {
             assert!(!saved.contains(k), "{k} still in {saved}");
         }
         assert!(saved.contains("\"panel_rows\""));
+        assert!(saved.contains("\"menu_hotkey\": \"Ctrl+Shift+Space\""));
         let (again, rewrite) = parse(&saved).unwrap();
         assert_eq!(again, cfg);
         assert!(!rewrite, "a clean file is not rewritten again");

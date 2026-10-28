@@ -56,6 +56,11 @@ const USAGE_ROWS: &[(&str, &str)] = &[
     ("clear", "remove every unpinned item"),
     ("show", "open the panel"),
     (
+        "menu [--prompt TEXT]",
+        "pick one of stdin's lines in the panel and print it",
+    ),
+    ("", "(exit 1 on esc); from a terminal: open the launcher"),
+    (
         "status",
         "is the daemon running? pid, uptime, counts, agent",
     ),
@@ -214,6 +219,10 @@ pub enum Command {
     },
     Clear,
     Show,
+    /// `pluck menu`: dmenu over the panel (piped stdin), or the launcher.
+    Menu {
+        prompt: Option<String>,
+    },
     Status,
     /// `store::migrate_secrets` in the daemon.
     Migrate,
@@ -297,6 +306,20 @@ pub fn parse(args: &[String], launch: &Launch) -> Result<Command, UsageError> {
         "show" => no_args(Command::Show),
         "status" => no_args(Command::Status),
         "migrate" => no_args(Command::Migrate),
+        "menu" => {
+            let mut prompt = None;
+            let mut it = rest.iter();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--prompt" | "-p" => match it.next() {
+                        Some(p) => prompt = Some(p.to_string()),
+                        None => return err("menu --prompt needs a text"),
+                    },
+                    other => return err(format!("menu: unexpected argument {other:?}")),
+                }
+            }
+            Ok(Command::Menu { prompt })
+        }
         "copy" => {
             let mut image = false;
             let mut files = Vec::new();
@@ -436,6 +459,7 @@ pub fn run(cmd: Command) -> i32 {
         },
         Command::Clear => expect_ok(Request::Clear),
         Command::Show => expect_ok(Request::Show),
+        Command::Menu { prompt } => return menu(prompt),
         Command::Status => status(),
         Command::Migrate => match migrate() {
             Ok(Response::Secrets { moved, remaining }) => {
@@ -464,7 +488,78 @@ fn migrate() -> Result<Response, String> {
         crate::brand::legacy::KEYCHAIN_SERVICE,
         crate::brand::KEYCHAIN_SERVICE
     );
-    ipc::request_timeout(&Request::MigrateSecrets, MIGRATE_TIMEOUT)
+    ipc::request_timeout(&Request::MigrateSecrets, Some(MIGRATE_TIMEOUT))
+}
+
+/// `pluck menu`'s exit status when anything goes wrong (0 is a pick, 1
+/// a cancel, as dmenu does).
+pub const MENU_ERROR: i32 = 2;
+
+/// `pluck menu`. From a terminal: open the launcher. With stdin piped:
+/// show its lines, print the one picked (exit 0) or nothing on Esc (exit
+/// 1); any failure exits 2.
+fn menu(prompt: Option<String>) -> i32 {
+    if std::io::stdin().is_terminal() {
+        return match expect_ok(Request::ShowMenu) {
+            Ok(()) => 0,
+            Err(e) => {
+                say!("{e}");
+                MENU_ERROR
+            }
+        };
+    }
+    match menu_pick(prompt) {
+        Ok(Some(line)) => {
+            let mut out = std::io::stdout().lock();
+            match writeln!(out, "{line}").and_then(|()| out.flush()) {
+                Ok(()) => 0,
+                Err(e) => {
+                    say!("write stdout: {e}");
+                    MENU_ERROR
+                }
+            }
+        }
+        Ok(None) => 1,
+        Err(e) => {
+            say!("{e}");
+            MENU_ERROR
+        }
+    }
+}
+
+fn menu_pick(prompt: Option<String>) -> Result<Option<String>, String> {
+    let text = String::from_utf8(read_stdin()?).map_err(|_| "stdin is not UTF-8 text")?;
+    let lines = menu_lines(&text);
+    if lines.is_empty() {
+        return Err("nothing to pick from (stdin was empty)".into());
+    }
+    let n = lines.len();
+    let req = Request::Menu { lines, prompt };
+    // The daemon drops a request past its size cap mid-read; say why here.
+    let size = serde_json::to_vec(&req).map_or(0, |v| v.len() as u64 + 1);
+    let cap = ipc::request_cap(&crate::config::peek());
+    if size >= cap {
+        return Err(format!(
+            "too much input for one menu: {n} lines make a {size}-byte request; \
+             the daemon accepts at most {cap} bytes (max_image_bytes in config.json sets it)"
+        ));
+    }
+    // No read timeout: a person may take minutes to pick.
+    match ipc::request_timeout(&req, None) {
+        Ok(Response::Pick(line)) => Ok(Some(line)),
+        Ok(Response::Cancelled) => Ok(None),
+        other => Err(failure(other)),
+    }
+}
+
+/// stdin's lines for a menu: split on `\n`; a trailing empty line (the
+/// final newline) is dropped, other empty lines are kept. Pure.
+pub fn menu_lines(text: &str) -> Vec<String> {
+    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+    if lines.last().is_some_and(String::is_empty) {
+        lines.pop();
+    }
+    lines
 }
 
 const MIGRATE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
@@ -999,6 +1094,36 @@ mod tests {
         assert_eq!(p(&["migrate"]), Ok(Command::Migrate));
         assert_eq!(p(&["--version"]), Ok(Command::Version));
         assert_eq!(p(&["-h"]), Ok(Command::Help));
+    }
+
+    #[test]
+    fn menu_parses_its_prompt_and_nothing_else() {
+        assert_eq!(p(&["menu"]), Ok(Command::Menu { prompt: None }));
+        assert_eq!(
+            p(&["menu", "--prompt", "x"]),
+            Ok(Command::Menu {
+                prompt: Some("x".into())
+            })
+        );
+        assert_eq!(
+            p(&["menu", "-p", "Pick a host"]),
+            Ok(Command::Menu {
+                prompt: Some("Pick a host".into())
+            })
+        );
+        assert!(matches!(p(&["menu", "extra"]), Err(UsageError(_))));
+        assert!(matches!(p(&["menu", "--prompt"]), Err(UsageError(_))));
+        assert!(matches!(p(&["menu", "--bogus"]), Err(UsageError(_))));
+    }
+
+    #[test]
+    fn menu_lines_keep_inner_empty_lines_only() {
+        assert_eq!(menu_lines("a\nb\n"), ["a", "b"]);
+        assert_eq!(menu_lines("a\nb"), ["a", "b"]);
+        assert_eq!(menu_lines("a\n\nb\n"), ["a", "", "b"]);
+        assert_eq!(menu_lines("a\n\n"), ["a", ""]);
+        assert!(menu_lines("").is_empty());
+        assert_eq!(menu_lines("\n"), [""]);
     }
 
     #[test]

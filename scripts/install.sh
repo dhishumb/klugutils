@@ -316,6 +316,8 @@ ${MIGRATED}
 First run:
 
   - Open the panel:         ⌃⇧v  (or: $CLI show)
+  - Launcher:               ⌃⇧Space  (Clipboard, Processes; or: $CLI menu)
+                            Scripts:  ls | $CLI menu   prints the line you pick
   - Command line:           $CLI --help   (copy / paste / ls / rm / pin / clear / status)
   - Accessibility:          ${APP_NAME} has a new bundle id, so macOS asks again:
                             the prompt appears when the daemon starts or on the
@@ -331,6 +333,7 @@ Keybinds (full reference: docs/USER_GUIDE.md):
   ↑↓ / ⏎     select / paste        Tab      all → pinned → secrets
   ⌘p         pin / unpin           ⌘s       save selected as a Secret
   ⌘n         name an item          ⌘⌫       delete selected
+  ⌃⇧Space    launcher              ⏎ / → ←  open a source / back
 
 Data under $DATA_DIR:
   config.json      settings (plaintext)

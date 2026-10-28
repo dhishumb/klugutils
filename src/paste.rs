@@ -197,7 +197,10 @@ fn should_synthesize() -> bool {
 /// Wait for the hide to land, re-activate the previous app (on the main
 /// thread), and give the window server a moment to switch. Mirrors the
 /// 1.x timing: 40 ms, activate, 60 ms.
-fn hand_back_focus(restore: bool) {
+/// Give focus back to the app that had it before the panel opened (with
+/// `restore`), once the Enter that triggered it is released. Blocking;
+/// never on the main thread.
+pub fn hand_back_focus(restore: bool) {
     thread::sleep(Duration::from_millis(40));
     // The paste was triggered by Enter. If that key is still held when the
     // previous app becomes active, its key-repeat lands there as newlines.

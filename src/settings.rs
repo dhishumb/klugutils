@@ -29,6 +29,7 @@ pub struct Edits {
 #[derive(Default)]
 pub struct Form {
     toggle: Option<String>,
+    menu: Option<String>,
     copy: Option<String>,
     slot: Option<String>,
 }
@@ -183,7 +184,7 @@ pub fn capture(ui: &mut Ui, cfg: &mut Config, e: &mut Edits) {
 }
 
 impl Form {
-    /// Hotkeys: show, copy chord, slot modifier.
+    /// Hotkeys: show, launcher, copy chord, slot modifier.
     pub fn hotkeys(&mut self, ui: &mut Ui, cfg: &mut Config, e: &mut Edits) {
         heading(ui, "Hotkeys");
         if let Some(v) = hotkey_row(
@@ -195,6 +196,16 @@ impl Form {
         ) {
             cfg.toggle_hotkey = v.clone();
             commit_hotkey(e, |c| c.toggle_hotkey = v);
+        }
+        if let Some(v) = hotkey_row(
+            ui,
+            "Show launcher",
+            &mut self.menu,
+            &cfg.menu_hotkey,
+            "Ctrl+Shift+Space · Alt+Space  (lists Clipboard, Processes, …)",
+        ) {
+            cfg.menu_hotkey = v.clone();
+            commit_hotkey(e, |c| c.menu_hotkey = v);
         }
         if let Some(v) = hotkey_row(
             ui,
@@ -225,7 +236,8 @@ impl Form {
             ui,
             format!(
                 "In the panel: {MOD_LABEL}p pin · {MOD_LABEL}s save as secret · {MOD_LABEL}n name · \
-                 {MOD_LABEL}1–9 assign slot · {MOD_LABEL}⌫ delete · {MOD_LABEL}, settings · Tab switch tabs"
+                 {MOD_LABEL}1–9 assign slot · {MOD_LABEL}⌫ delete · {MOD_LABEL}, settings · Tab switch tabs · \
+                 in the launcher: ↵ or → open, ← or esc back"
             ),
         );
     }

@@ -4,7 +4,9 @@ Every key, setting and flow. Pluck has two faces on one history: the
 **panel** (`⌃⇧v`) for picking an item and pasting it where you were,
 and the **command line** (`pluck copy`, `pluck paste`, …) for scripts
 and terminals. Both talk to the same background daemon, which launchd
-keeps running.
+keeps running. Since 3.4.0 the same panel is also a small **launcher**
+(`⌃⇧Space`): a list of sources (Clipboard, Processes) to search and
+act on, and `pluck menu` turns it into a dmenu for shell scripts.
 
 ## The panel
 
@@ -69,6 +71,83 @@ panel opens after the grant.
 If you'd rather always paste yourself, turn off **Settings → General →
 "Paste on select"**.
 
+## The launcher
+
+`Ctrl+Shift+Space` (Settings → Hotkeys → **Show launcher**), or `pluck
+menu` typed in a terminal, opens the panel one level up, on the
+**root**: a list of sources.
+
+```
+┌──────────────────────────────┐
+│ Search                       │
+│ ▸  Clipboard                 │
+│ ▸  Processes                 │
+│ ↵ open   ⌘, settings   esc   │
+└──────────────────────────────┘
+```
+
+- `Enter` or `→` opens the highlighted source; inside it the search
+  field says `Search Clipboard` (or `Search Processes`), and the footer
+  gains `← back`.
+- `←` (with an empty search field; otherwise it moves the cursor) or
+  `Esc` goes back to the root; `Esc` at the root closes the panel.
+- The tab strip appears only for a source with sections: the Clipboard
+  keeps `TEXT · MEDIA · PINNED · SECRETS`, Processes has none.
+- **Typing at the root searches every source**: the sources whose name
+  matches, then up to 20 matches from each (the clipboard's TEXT tab,
+  the processes), each after its source's name in grey. `Enter` acts on
+  a match directly: a clip is pasted, a process is sent SIGTERM.
+- The clipboard's `⌘` keys (`⌘p ⌘s ⌘n ⌘1–9 ⌘⌫`) work only inside the
+  Clipboard; `⌘,` works everywhere.
+
+`Ctrl+Shift+v` and `pluck show` still open straight into the Clipboard,
+with no root above it and no `← back`: the everyday path has no extra
+step.
+
+## Processes
+
+The Processes source lists **your own** running processes (`ps -x -U
+<you>`; killing anyone else's needs root), busiest first: the name (an
+app shows as the app, `Safari`, not its executable path), then in grey
+the pid, `% cpu` and `% mem`. Type part of a name or a pid to filter.
+
+| Key       | Action                                                              |
+| --------- | ------------------------------------------------------------------- |
+| `Enter`   | Send `SIGTERM` (ask it to quit)                                     |
+| `⌘⌫`      | Send `SIGKILL` (force quit)                                         |
+| `←` `Esc` | Back to the root                                                    |
+
+The panel stays open after a signal so you can stop several in a row;
+the footer says `sent TERM to 1234 Safari` (or why it failed, e.g.
+`Operation not permitted`) for two seconds. The list refreshes every
+2 s while it is open, and the highlight stays on the same process. Pluck's
+own daemon is listed but refuses to be signalled from here: use `pluck
+daemon stop`.
+
+## `pluck menu`
+
+dmenu for the panel: pipe lines in, pick one, get it back on stdout.
+
+```bash
+host=$(grep '^Host ' ~/.ssh/config | cut -d' ' -f2 | pluck menu --prompt 'Pick a host') \
+  && ssh "$host"
+git branch --format='%(refname:short)' | pluck menu | xargs git switch
+```
+
+- The panel opens straight into the lines (no root, no `← back`), with
+  `--prompt TEXT` (or `-p`) as the search field's hint (default
+  `Search`). Typing filters (case-insensitive substring).
+- `Enter` prints the highlighted line plus a newline and exits **0**;
+  `Esc`, clicking elsewhere or `⌃⇧v` print nothing and exit **1**; any
+  error (no daemon, empty or non-UTF-8 input, too much input) exits
+  **2**. Focus goes back to the terminal that ran it.
+- Lines are split on newlines; the final newline is dropped, empty
+  lines in between are kept. The lines are never stored, pasted or
+  written to the log.
+- A second `pluck menu` while one is open replaces it (the first exits
+  1). `pluck menu` with a terminal on stdin opens the launcher's root
+  instead.
+
 ## Keybinds
 
 ### Global (work anywhere on the system)
@@ -76,7 +155,8 @@ If you'd rather always paste yourself, turn off **Settings → General →
 | Key             | Action                                                                  |
 | --------------- | ----------------------------------------------------------------------- |
 | `Ctrl+Shift+c`   | Copy in the current app (sends ⌘c / Ctrl+c for you), so the whole flow stays on Control |
-| `Ctrl+Shift+v`   | Toggle the panel (rebindable in Settings)                               |
+| `Ctrl+Shift+v`   | Toggle the panel, on the Clipboard (rebindable in Settings)             |
+| `Ctrl+Shift+Space` | Open the launcher's root: Clipboard, Processes (rebindable)           |
 | `Ctrl+Shift+1..9`| Copy slot N to the clipboard, no UI (bound item, else positional)      |
 
 ### Inside the panel (input focused)
@@ -96,6 +176,19 @@ If you'd rather always paste yourself, turn off **Settings → General →
 | `⌘,`            | Close the panel and open the Settings window                            |
 
 `⌘` here means `Ctrl` on Windows; on macOS `Ctrl` is accepted as well.
+The `⌘p ⌘n ⌘1–9 ⌘s ⌘⌫` rows apply inside the Clipboard only.
+
+### In the launcher
+
+| Key             | Action                                                                  |
+| --------------- | ----------------------------------------------------------------------- |
+| Type text       | At the root: filter the sources and search every source at once         |
+| `Enter` / `→`   | Open the highlighted source (at the root); act on a search hit          |
+| `←`             | Back to the root (with an empty search field)                           |
+| `Esc`           | Back to the root from a source opened there; close at the root          |
+| `Enter` (Processes) | Send `SIGTERM` to the highlighted process; the panel stays open     |
+| `⌘⌫` (Processes)   | Send `SIGKILL`                                                      |
+| `Enter` (`pluck menu`) | Print the highlighted line and close; `Esc` cancels (exit 1)     |
 
 ### Naming (after `⌘n`)
 
@@ -154,7 +247,9 @@ store files itself. If the daemon is not running every command says
 | `pluck rm N` | Remove item N (and its image file). |
 | `pluck pin N` | Pin or unpin item N. |
 | `pluck clear` | Remove every unpinned item. Pinned items and secrets stay. |
-| `pluck show` | Open the panel. |
+| `pluck show` | Open the panel (on the Clipboard; if a menu or the launcher is up, switch to the Clipboard). |
+| `… \| pluck menu [--prompt TEXT]` | Show stdin's lines in the panel; print the picked one (exit 0), nothing on `Esc` (exit 1); errors exit 2. See [`pluck menu`](#pluck-menu). |
+| `pluck menu` | In a terminal (nothing piped in): open the launcher's root. |
 | `pluck status` | `running`, pid, uptime, item / pinned / secret counts, hotkeys, version, then `agent: installed, loaded, pid …` (the LaunchAgent) and `restarts since <first log line>: N` (daemon starts in the current `pluck.log`). Without a daemon it prints `not running` and the agent lines, and exits 1. |
 | `pluck settings` | Open the Settings window (what opening Pluck.app does). |
 | `pluck daemon` | Run the daemon in this terminal (what the LaunchAgent runs). |
@@ -294,6 +389,8 @@ window still edits `config.json`; the daemon reads it when it starts.
   `global-hotkey`'s accelerator syntax: modifiers joined by `+`, ending
   with the key — e.g. `CmdOrCtrl+Shift+v`, `Ctrl+Space`, `Super+P`.
   `CmdOrCtrl` resolves to Cmd on macOS and Ctrl elsewhere.
+- **Show launcher** — default `Ctrl+Shift+Space`: the panel's root,
+  listing the sources (see [The launcher](#the-launcher)). Same syntax.
 - **Copy chord** — default `Ctrl+Shift+c`. Pluck sends the OS copy
   keystroke to the app you're in; plain `Ctrl+c` is deliberately not
   used because it is the interrupt key in terminals.

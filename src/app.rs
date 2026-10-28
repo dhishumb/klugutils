@@ -1,8 +1,13 @@
-//! The panel: a centred, Spotlight-like palette — a 44 pt header with the
-//! search field and the `TEXT · MEDIA · PINNED · SECRETS` tabs, 30 pt rows, and a
-//! 24 pt key-hint footer. It resizes to the rows it shows. One
-//! `eframe::App`; the window stays hidden until a hotkey or `pluck show`
-//! arrives on the event channel.
+//! The panel: a centred, Spotlight-like palette — a 38 pt header with the
+//! search field (and, for a source with sections, its tab strip), 30 pt
+//! rows, and a 20 pt key-hint footer. It resizes to the rows it shows. One
+//! `eframe::App`; the window stays hidden until a hotkey, `pluck show` or
+//! `pluck menu` arrives on the event channel.
+//!
+//! Two levels (3.4.0): the root lists the sources (`sources::Registry`),
+//! Enter or → opens one, ← or Esc comes back. ⌃⇧v and `pluck show` open
+//! straight into the clipboard with no root above it; the launcher hotkey
+//! opens the root; `pluck menu` opens straight into its lines.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -19,78 +24,10 @@ use crate::color;
 use crate::config::{self, Config, Theme};
 use crate::platform::{self, MOD_LABEL, MonitorRect};
 use crate::secrets::SecretRef;
-use crate::store::{self, Item, Kind, SlotItem, Snapshot};
+use crate::sources::clipboard::Tab;
+use crate::sources::{self, Action, Registry, SourceId, menu};
+use crate::store::{self, Item, Kind, SlotItem};
 use crate::{Event, focus, paste};
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tab {
-    /// Text items, pinned and not, newest first; pinned ones are marked.
-    Text,
-    /// Images and files (documents, folders), newest first; pinned marked.
-    Media,
-    /// Pinned items of every kind.
-    Pinned,
-    Secrets,
-}
-
-impl Tab {
-    const TABS: [Tab; 4] = [Tab::Text, Tab::Media, Tab::Pinned, Tab::Secrets];
-
-    fn label(self) -> &'static str {
-        match self {
-            Tab::Text => "TEXT",
-            Tab::Media => "MEDIA",
-            Tab::Pinned => "PINNED",
-            Tab::Secrets => "SECRETS",
-        }
-    }
-
-    fn next(self) -> Tab {
-        match self {
-            Tab::Text => Tab::Media,
-            Tab::Media => Tab::Pinned,
-            Tab::Pinned => Tab::Secrets,
-            Tab::Secrets => Tab::Text,
-        }
-    }
-
-    fn prev(self) -> Tab {
-        match self {
-            Tab::Text => Tab::Secrets,
-            Tab::Media => Tab::Text,
-            Tab::Pinned => Tab::Media,
-            Tab::Secrets => Tab::Pinned,
-        }
-    }
-
-    fn index(self) -> u8 {
-        match self {
-            Tab::Text => 0,
-            Tab::Media => 1,
-            Tab::Pinned => 2,
-            Tab::Secrets => 3,
-        }
-    }
-
-    fn from_index(i: u8) -> Tab {
-        match i {
-            1 => Tab::Media,
-            2 => Tab::Pinned,
-            3 => Tab::Secrets,
-            _ => Tab::Text,
-        }
-    }
-
-    /// Does this tab list `item`? (Secrets lists none; they are not items.)
-    fn lists(self, item: &Item) -> bool {
-        match self {
-            Tab::Text => !item.kind.is_media(),
-            Tab::Media => item.kind.is_media(),
-            Tab::Pinned => item.pinned,
-            Tab::Secrets => false,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -99,18 +36,65 @@ enum Mode {
     SaveSecret {
         entry_id: u64,
     },
-    /// The search field is the new name for an entry or secret (⌘L).
+    /// The search field is the new name for an entry or secret (⌘n).
     Rename {
         id: u64,
         is_secret: bool,
     },
 }
 
-/// One row of the list: a stored item, or a secret (Secrets tab).
-#[derive(Clone)]
-enum Row {
+/// Where the panel is: the list of sources, or inside one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum View {
+    Root,
+    In {
+        source: SourceId,
+        /// Index into the source's `sections()` (0 for a flat source).
+        section: usize,
+        /// Reached from the root: ← and Esc go back up instead of closing.
+        from_root: bool,
+    },
+}
+
+/// One row of the list.
+#[derive(Clone, Debug)]
+pub enum Row {
+    /// A clipboard item.
     Item(Item),
+    /// A secret (the clipboard's SECRETS section).
     Secret(SecretRef),
+    /// A line of a flat source: a process (`id` = pid), a menu line
+    /// (`id` = its index). `hint` is drawn dim after the text.
+    Line {
+        source: SourceId,
+        text: String,
+        hint: String,
+        id: u64,
+    },
+    /// A source, at the root: Enter opens it.
+    Source(SourceId),
+}
+
+impl Row {
+    /// The source this row belongs to (a root `Source` row: the one it opens).
+    fn source(&self) -> SourceId {
+        match self {
+            Row::Item(_) | Row::Secret(_) => SourceId::Clipboard,
+            Row::Line { source, .. } | Row::Source(source) => *source,
+        }
+    }
+
+    /// The process a row stands for.
+    fn pid(&self) -> Option<u32> {
+        match self {
+            Row::Line {
+                source: SourceId::Processes,
+                id,
+                ..
+            } => Some(*id as u32),
+            _ => None,
+        }
+    }
 }
 
 /// An image row's thumbnail: decoded off the UI thread, then uploaded.
@@ -125,27 +109,101 @@ enum Thumb {
 /// whether they have to act without one (hidden).
 pub static VISIBLE: AtomicBool = AtomicBool::new(false);
 
-/// The current tab (`Tab::index`), so the native show path can size the
-/// window for the rows the next frame will draw.
-static TAB: AtomicU8 = AtomicU8::new(0);
+/// The clipboard's current section (`Tab::index`): ⌃⇧v reopens it, and
+/// the native show path sizes the window for it.
+static CLIP_SECTION: AtomicU8 = AtomicU8::new(0);
 
-/// Rows the panel will show when it next opens: every item of the current
-/// tab (the search is cleared on show), at most `panel_rows`. Safe from
-/// any thread.
-pub fn rows_on_show(panel_rows: usize) -> usize {
-    let c = store::counts();
-    let n = match Tab::from_index(TAB.load(Ordering::Relaxed)) {
-        Tab::Text => c.text,
-        Tab::Media => c.media,
-        Tab::Pinned => c.pinned,
-        Tab::Secrets => c.secrets,
+fn clip_section() -> usize {
+    CLIP_SECTION.load(Ordering::Relaxed) as usize
+}
+
+/// Rows the panel will show when `event` opens it (the search is cleared
+/// on show), at most `panel_rows`: the clipboard section's items for
+/// ⌃⇧v / `pluck show`, one per source for the launcher, the lines of a
+/// `pluck menu`. Safe from any thread.
+pub fn rows_on_show(panel_rows: usize, event: Event) -> usize {
+    let n = match event {
+        Event::ShowMenu => sources::root_len_on_show(),
+        Event::Menu => menu::pending_len().unwrap_or(0),
+        _ => {
+            let c = store::counts();
+            match Tab::from_index(clip_section()) {
+                Tab::Text => c.text,
+                Tab::Media => c.media,
+                Tab::Pinned => c.pinned,
+                Tab::Secrets => c.secrets,
+            }
+        }
     };
     platform::visible_rows(n, panel_rows)
+}
+
+/// At the root, each source contributes at most this many search hits.
+const ROOT_HITS: usize = 20;
+
+/// The root's rows. No query: one row per source, in registry order.
+/// A query: the sources whose name matches, then up to `ROOT_HITS`
+/// matching rows of each source's first section.
+fn root_rows(reg: &Registry, query: &str) -> Vec<Row> {
+    let q = query.trim().to_lowercase();
+    let all = reg.sources();
+    let mut out: Vec<Row> = all
+        .iter()
+        .filter(|s| sources::matches(s.name(), &q))
+        .map(|s| Row::Source(s.id()))
+        .collect();
+    if !q.is_empty() {
+        for s in &all {
+            out.extend(s.rows(0, &q).into_iter().take(ROOT_HITS));
+        }
+    }
+    out
+}
+
+/// What picking `row` at the root does: open a source, or whatever its
+/// own source does with it.
+fn root_action(reg: &Registry, row: &Row) -> Action {
+    match row {
+        Row::Source(id) => Action::Drill(*id),
+        other => reg
+            .get(other.source())
+            .map_or(Action::Nothing, |s| s.activate(other)),
+    }
+}
+
+/// A root search hit is drawn after its source's name, dim.
+fn root_prefix<'a>(reg: &'a Registry, row: &Row) -> Option<&'a str> {
+    match row {
+        Row::Source(_) => None,
+        other => reg.get(other.source()).map(|s| s.name()),
+    }
+}
+
+/// The search field's hint: `Search` at the root, `Search <name>` inside
+/// a source (a menu's `--prompt` instead), or what the edit mode wants.
+fn hint_text(view: View, reg: &Registry, mode: Mode) -> String {
+    match mode {
+        Mode::SaveSecret { .. } => "Name this secret, then ⏎".into(),
+        Mode::Rename {
+            is_secret: true, ..
+        } => "Rename secret, then ⏎".into(),
+        Mode::Rename { .. } => "Name this item (empty clears), then ⏎".into(),
+        Mode::Search => match view {
+            View::Root => "Search".into(),
+            View::In { source, .. } => reg
+                .get(source)
+                .map_or_else(|| "Search".into(), |s| s.hint()),
+        },
+    }
 }
 
 /// After showing, the window reports "unfocused" for a frame or two until
 /// the OS makes it key. Don't treat that as the user clicking away.
 const FOCUS_GRACE: Duration = Duration::from_millis(1000);
+/// How often the Processes source re-runs `ps` while it is open.
+const PROCESS_REFRESH: Duration = Duration::from_secs(2);
+/// How long a signal's result stays in the footer.
+const STATUS_FOR: Duration = Duration::from_secs(2);
 const HEADER_HEIGHT: f32 = platform::PANEL_HEADER as f32;
 const ROW_HEIGHT: f32 = platform::PANEL_ROW as f32;
 const FOOTER_HEIGHT: f32 = platform::PANEL_FOOTER as f32;
@@ -196,14 +254,18 @@ pub struct PluckApp {
     /// (width, rows) the viewport was last sized for.
     applied: Option<(u32, usize)>,
 
-    tab: Tab,
+    view: View,
+    registry: Registry,
     mode: Mode,
     query: String,
     selected: usize,
     scroll_to_selected: bool,
     focus_search: bool,
+    /// When the Processes source last ran `ps`.
+    processes_at: Option<Instant>,
+    /// The last signal's result, shown in the footer for `STATUS_FOR`.
+    status: Option<(String, Instant)>,
 
-    snap: Snapshot,
     snap_gen: u64,
     cfg: Config,
     cfg_gen: u64,
@@ -258,13 +320,15 @@ impl PluckApp {
             window_configured: false,
             monitor: None,
             applied: None,
-            tab: Tab::Text,
+            view: clipboard_view(),
+            registry: Registry::new(),
             mode: Mode::Search,
             query: String::new(),
             selected: 0,
             scroll_to_selected: false,
             focus_search: false,
-            snap: Snapshot::default(),
+            processes_at: None,
+            status: None,
             snap_gen: u64::MAX,
             cfg_gen: config::generation(),
             cfg,
@@ -308,10 +372,11 @@ impl PluckApp {
         if g != self.snap_gen {
             self.snap_gen = g;
             let s = store::snapshot();
-            if s != self.snap {
-                self.snap = s;
+            let snap = &mut self.registry.clipboard.snap;
+            if s != *snap {
+                *snap = s;
                 let live: std::collections::HashSet<u64> =
-                    self.snap.items.iter().map(|i| i.id).collect();
+                    snap.items.iter().map(|i| i.id).collect();
                 self.thumbs.retain(|id, _| live.contains(id));
             }
         }
@@ -390,6 +455,162 @@ impl PluckApp {
         }
     }
 
+    // ───────────────────────── views ─────────────────────────
+
+    /// The source open right now (None at the root).
+    fn open_source(&self) -> Option<SourceId> {
+        match self.view {
+            View::Root => None,
+            View::In { source, .. } => Some(source),
+        }
+    }
+
+    fn opened_from_root(&self) -> bool {
+        matches!(
+            self.view,
+            View::In {
+                from_root: true,
+                ..
+            }
+        )
+    }
+
+    /// The open source's section names (none at the root or in a flat source).
+    fn sections(&self) -> &[&str] {
+        self.open_source()
+            .and_then(|id| self.registry.get(id))
+            .map_or(&[], |s| s.sections())
+    }
+
+    /// The rows the list shows now: the root's, or the open source's for
+    /// the current section and search (none while naming something).
+    fn rows(&self) -> Vec<Row> {
+        let q = match self.mode {
+            Mode::Search => self.query.trim(),
+            Mode::SaveSecret { .. } | Mode::Rename { .. } => "",
+        };
+        match self.view {
+            View::Root => root_rows(&self.registry, q),
+            View::In {
+                source, section, ..
+            } => self
+                .registry
+                .get(source)
+                .map(|s| s.rows(section, q))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Switch to `view` with a fresh search. The Processes source re-runs
+    /// `ps` on entry.
+    fn enter_view(&mut self, view: View) {
+        self.view = view;
+        if let View::In {
+            source: SourceId::Clipboard,
+            section,
+            ..
+        } = view
+        {
+            CLIP_SECTION.store(section as u8, Ordering::Relaxed);
+        }
+        self.query.clear();
+        self.mode = Mode::Search;
+        self.selected = 0;
+        self.scroll_to_selected = true;
+        self.focus_search = true;
+        self.status = None;
+        if matches!(
+            view,
+            View::In {
+                source: SourceId::Processes,
+                ..
+            }
+        ) {
+            self.refresh_processes(false);
+        }
+    }
+
+    /// Open `id` from the root.
+    fn drill(&mut self, id: SourceId) {
+        let section = if id == SourceId::Clipboard {
+            clip_section()
+        } else {
+            0
+        };
+        self.enter_view(View::In {
+            source: id,
+            section,
+            from_root: true,
+        });
+    }
+
+    /// Back up to the root, with the source we came from highlighted.
+    fn go_root(&mut self) {
+        let came_from = self.open_source();
+        self.enter_view(View::Root);
+        if let Some(id) = came_from {
+            self.selected = self
+                .rows()
+                .iter()
+                .position(|r| matches!(r, Row::Source(s) if *s == id))
+                .unwrap_or(0);
+        }
+    }
+
+    fn switch_section(&mut self, section: usize) {
+        if let View::In {
+            source,
+            section: cur,
+            from_root,
+        } = self.view
+            && cur != section
+        {
+            self.view = View::In {
+                source,
+                section,
+                from_root,
+            };
+            if source == SourceId::Clipboard {
+                CLIP_SECTION.store(section as u8, Ordering::Relaxed);
+            }
+            self.selected = 0;
+            self.scroll_to_selected = true;
+        }
+        self.focus_search = true;
+    }
+
+    /// Re-run `ps`. With `keep`, the highlight stays on the same process
+    /// when it is still there.
+    fn refresh_processes(&mut self, keep: bool) {
+        let pid = if keep {
+            self.rows().get(self.selected).and_then(Row::pid)
+        } else {
+            None
+        };
+        self.registry.processes.refresh();
+        self.processes_at = Some(Instant::now());
+        if let Some(pid) = pid
+            && let Some(i) = self.rows().iter().position(|r| r.pid() == Some(pid))
+        {
+            self.selected = i;
+        }
+    }
+
+    /// `ps` is due: every `PROCESS_REFRESH` while Processes is open, and
+    /// at the root while a search is typed (its hits include processes;
+    /// an empty root lists only the sources, so showing it runs no `ps`).
+    fn processes_due(&self) -> bool {
+        let wanted = match self.view {
+            View::Root => !self.query.trim().is_empty(),
+            View::In { source, .. } => source == SourceId::Processes,
+        };
+        self.visible
+            && wanted
+            && self
+                .processes_at
+                .is_none_or(|t| t.elapsed() >= PROCESS_REFRESH)
+    }
+
     // ───────────────────────── show / hide ─────────────────────────
 
     /// Rows the panel should have room for right now.
@@ -419,35 +640,59 @@ impl PluckApp {
         }
     }
 
-    fn show(&mut self, ctx: &egui::Context) {
-        // Snapshot the frontmost app BEFORE we take focus, so paste can
-        // hand focus back to it.
-        focus::capture_prev_app();
-        self.accessibility_ok = platform::accessibility_trusted(false);
-        self.query.clear();
-        self.selected = 0;
-        self.mode = Mode::Search;
-        self.scroll_to_selected = true;
-        self.focus_search = true;
-        self.monitor = platform::cursor_monitor();
-        let rows = self.wanted_rows(self.items().len());
+    /// Show the panel on `view` (or, already visible, switch to it).
+    fn show(&mut self, ctx: &egui::Context, view: View) {
+        if !self.visible {
+            // Snapshot the frontmost app BEFORE we take focus, so paste
+            // can hand focus back to it.
+            focus::capture_prev_app();
+            self.accessibility_ok = platform::accessibility_trusted(false);
+            self.monitor = platform::cursor_monitor();
+        }
+        self.enter_view(view);
+        let rows = self.wanted_rows(self.rows().len());
         self.reposition(ctx, rows);
-        say!("panel shown ({rows} rows)");
-        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(ViewportCommand::Focus);
-        self.visible = true;
-        VISIBLE.store(true, Ordering::Release);
-        self.shown_at = Some(Instant::now());
+        let what = match view {
+            View::Root => "root",
+            View::In { source, .. } => source.log_name(),
+        };
+        say!("panel shown ({what}, {rows} rows)");
+        if !self.visible {
+            ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+            self.visible = true;
+            VISIBLE.store(true, Ordering::Release);
+            self.shown_at = Some(Instant::now());
+        }
     }
 
+    /// Hide the panel. A pending `pluck menu` is answered "cancelled".
     fn hide(&mut self, ctx: &egui::Context) {
         if self.visible {
             say!("panel hidden");
         }
+        self.cancel_menu();
         ctx.send_viewport_cmd(ViewportCommand::Visible(false));
         self.visible = false;
         VISIBLE.store(false, Ordering::Release);
         self.shown_at = None;
+    }
+
+    fn cancel_menu(&mut self) {
+        if let Some(m) = self.registry.menu.take() {
+            menu::answer(m.seq, None);
+        }
+    }
+
+    /// Answer the pending menu (`None`: cancelled), hide, and give focus
+    /// back as the copy-only paste does: the shell that ran `pluck menu`
+    /// is waiting for the line.
+    fn finish_menu(&mut self, ctx: &egui::Context, pick: Option<String>) {
+        if let Some(m) = self.registry.menu.take() {
+            menu::answer(m.seq, pick);
+        }
+        self.hide(ctx);
+        std::thread::spawn(|| paste::hand_back_focus(true));
     }
 
     fn handle_event(&mut self, ctx: &egui::Context, ev: Event) {
@@ -456,13 +701,33 @@ impl PluckApp {
                 if self.visible {
                     self.hide(ctx);
                 } else {
-                    self.show(ctx);
+                    self.show(ctx, clipboard_view());
                 }
             }
+            // `pluck show`: open on the clipboard; if the panel is up on
+            // another view (a menu, the launcher), switch to it.
             Event::Show => {
-                if !self.visible {
-                    self.show(ctx);
+                if !self.visible || self.open_source() != Some(SourceId::Clipboard) {
+                    self.cancel_menu();
+                    self.show(ctx, clipboard_view());
                 }
+            }
+            Event::ShowMenu => self.show(ctx, View::Root),
+            Event::Menu => {
+                // `submit` has already cancelled any earlier menu; None
+                // here means this one was answered before we got to it.
+                let Some(m) = menu::current() else {
+                    return;
+                };
+                self.registry.menu = Some(m);
+                self.show(
+                    ctx,
+                    View::In {
+                        source: SourceId::Menu,
+                        section: 0,
+                        from_root: false,
+                    },
+                );
             }
             // The Settings window is its own process (main::open_settings
             // has already spawned it); just get out of its way.
@@ -475,9 +740,38 @@ impl PluckApp {
 
     // ───────────────────────── actions ─────────────────────────
 
+    /// Enter (or a click) on `row`: ask its source what to do, then do it.
+    fn activate_row(&mut self, ctx: &egui::Context, row: Row) {
+        let action = match self.view {
+            View::Root => root_action(&self.registry, &row),
+            View::In { source, .. } => self
+                .registry
+                .get(source)
+                .map_or(Action::Nothing, |s| s.activate(&row)),
+        };
+        match action {
+            Action::Paste => self.paste_item(ctx, row),
+            Action::Pick(line) => self.finish_menu(ctx, Some(line)),
+            Action::Drill(id) => self.drill(id),
+            Action::Signal { pid, force } => self.signal(pid, force),
+            Action::Refresh => self.refresh_processes(true),
+            Action::Nothing => {}
+        }
+    }
+
+    /// Signal a process, report it in the footer, stay open.
+    fn signal(&mut self, pid: u32, force: bool) {
+        let msg = self.registry.processes.signal(pid, force);
+        self.status = Some((msg, Instant::now()));
+        self.refresh_processes(true);
+    }
+
     /// Hide, give focus back to the app that had it, and paste on a
     /// worker thread (keychain fetch + clipboard write + key synth).
     fn paste_item(&mut self, ctx: &egui::Context, row: Row) {
+        if !matches!(row, Row::Item(_) | Row::Secret(_)) {
+            return;
+        }
         self.hide(ctx);
         std::thread::spawn(move || match row {
             Row::Item(item) => paste::paste_item(item, true),
@@ -485,6 +779,7 @@ impl PluckApp {
                 Ok(v) => paste::paste_secret(v, true),
                 Err(e) => say!("secret fetch failed: {e}"),
             },
+            Row::Line { .. } | Row::Source(_) => {}
         });
     }
 
@@ -496,51 +791,19 @@ impl PluckApp {
         paste_slot_direct_with(slot, true);
     }
 
-    fn items(&self) -> Vec<Row> {
-        let q = match self.mode {
-            Mode::Search => self.query.trim().to_lowercase(),
-            Mode::SaveSecret { .. } | Mode::Rename { .. } => String::new(),
-        };
-        let matches = |t: &str| q.is_empty() || t.to_lowercase().contains(&q);
-        // Text content, labels and file basenames are searchable.
-        let item_matches = |e: &Item| {
-            e.label.as_deref().is_some_and(matches)
-                || match &e.kind {
-                    Kind::Text(t) => matches(t),
-                    Kind::Files(f) => {
-                        q.is_empty() || store::basenames(f).iter().any(|b| matches(b))
-                    }
-                    Kind::Image { .. } => q.is_empty(),
-                }
-        };
-        match self.tab {
-            Tab::Text | Tab::Media | Tab::Pinned => self
-                .snap
-                .items
-                .iter()
-                .filter(|e| self.tab.lists(e) && item_matches(e))
-                .cloned()
-                .map(Row::Item)
-                .collect(),
-            Tab::Secrets => self
-                .snap
-                .secrets
-                .iter()
-                .filter(|s| matches(&s.label))
-                .cloned()
-                .map(Row::Secret)
-                .collect(),
+    /// Esc with nothing being named: up to the root when we came from
+    /// there; otherwise close (a menu is answered "cancelled").
+    fn back_or_close(&mut self, ctx: &egui::Context) {
+        match self.view {
+            View::In {
+                from_root: true, ..
+            } => self.go_root(),
+            View::In {
+                source: SourceId::Menu,
+                ..
+            } => self.finish_menu(ctx, None),
+            _ => self.hide(ctx),
         }
-    }
-
-    fn switch_tab(&mut self, tab: Tab) {
-        if self.tab != tab {
-            self.tab = tab;
-            TAB.store(tab.index(), Ordering::Relaxed);
-            self.selected = 0;
-            self.scroll_to_selected = true;
-        }
-        self.focus_search = true;
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context, items: &[Row]) {
@@ -560,7 +823,8 @@ impl PluckApp {
                 self.mode = Mode::Search;
                 self.query.clear();
             } else {
-                self.hide(ctx);
+                self.back_or_close(ctx);
+                return;
             }
         }
         if !in_save {
@@ -572,87 +836,52 @@ impl PluckApp {
                 self.selected -= 1;
                 self.scroll_to_selected = true;
             }
-            if consume(Modifiers::NONE, Key::Tab) {
-                self.switch_tab(self.tab.next());
-            }
-            if consume(Modifiers::SHIFT, Key::Tab) {
-                self.switch_tab(self.tab.prev());
-            }
-            if chord(Key::P)
-                && let Some(Row::Item(e)) = items.get(self.selected)
+            // ← goes back up, but only with an empty search: otherwise it
+            // moves the caret, as in any text field.
+            if self.opened_from_root()
+                && self.query.is_empty()
+                && consume(Modifiers::NONE, Key::ArrowLeft)
             {
-                store::toggle_pin(e.id);
+                self.go_root();
+                return;
             }
-            if chord(Key::S) {
-                match items.get(self.selected) {
-                    Some(Row::Item(e)) if matches!(e.kind, Kind::Text(_)) => {
-                        self.mode = Mode::SaveSecret { entry_id: e.id };
-                        self.query.clear();
-                        self.focus_search = true;
-                    }
-                    _ => say!("nothing to save as secret (only text can be)"),
-                }
+            // → opens the highlighted source (root rows only).
+            if let Some(Row::Source(id)) = items.get(self.selected)
+                && consume(Modifiers::NONE, Key::ArrowRight)
+            {
+                self.drill(*id);
+                return;
             }
-            if chord(Key::Backspace) || chord(Key::Delete) {
-                match items.get(self.selected) {
-                    Some(Row::Item(e)) => {
-                        store::delete_entry(e.id);
-                    }
-                    Some(Row::Secret(s)) => store::delete_secret(s.id),
-                    None => {}
-                }
+            let n = self.sections().len();
+            let section = match self.view {
+                View::In { section, .. } => section,
+                View::Root => 0,
+            };
+            if consume(Modifiers::NONE, Key::Tab) && n > 0 {
+                self.switch_section((section + 1) % n);
+            }
+            if consume(Modifiers::SHIFT, Key::Tab) && n > 0 {
+                self.switch_section((section + n - 1) % n);
             }
             if chord(Key::Comma) {
                 self.hide(ctx);
                 crate::open_settings();
+                return;
             }
-            // ⌘n: name the highlighted item (secrets: rename).
-            if chord(Key::N) {
-                match items.get(self.selected) {
-                    Some(Row::Item(e)) => {
-                        self.mode = Mode::Rename {
-                            id: e.id,
-                            is_secret: false,
-                        };
-                        self.query = e.label.clone().unwrap_or_default();
-                        self.focus_search = true;
-                    }
-                    Some(Row::Secret(r)) => {
-                        self.mode = Mode::Rename {
-                            id: r.id,
-                            is_secret: true,
-                        };
-                        self.query = r.label.clone();
-                        self.focus_search = true;
-                    }
-                    None => {}
-                }
-            }
-            // ⌘1–⌘9: give the highlighted item that slot hotkey. An
-            // unpinned item is pinned first, so the slot survives history
-            // eviction.
-            for (key, slot) in DIGIT_KEYS {
-                if chord(key) {
-                    match items.get(self.selected) {
-                        Some(Row::Item(e)) => {
-                            if !e.pinned {
-                                store::toggle_pin(e.id);
-                            }
-                            store::assign_slot(e.id, slot);
-                        }
-                        Some(Row::Secret(r)) => {
-                            store::assign_slot(r.id, slot);
-                        }
-                        None => {}
-                    }
-                }
+            if self.open_source() == Some(SourceId::Clipboard) {
+                self.clipboard_chords(items, &chord);
+            } else if (chord(Key::Backspace) || chord(Key::Delete))
+                && let Some(pid) = items.get(self.selected).and_then(Row::pid)
+            {
+                // ⌘⌫ on a process: SIGKILL.
+                self.signal(pid, true);
             }
         }
         if consume(Modifiers::NONE, Key::Enter) {
             match self.mode {
                 Mode::Search => {
-                    if let Some(item) = items.get(self.selected) {
-                        self.paste_item(ctx, item.clone());
+                    if let Some(row) = items.get(self.selected) {
+                        self.activate_row(ctx, row.clone());
                     }
                 }
                 Mode::SaveSecret { entry_id } => {
@@ -680,25 +909,93 @@ impl PluckApp {
         }
     }
 
+    /// The clipboard's ⌘ chords (p s n 1–9 ⌫), unchanged since 3.3.0;
+    /// they fire only while the clipboard source is open.
+    fn clipboard_chords(&mut self, items: &[Row], chord: &impl Fn(Key) -> bool) {
+        if chord(Key::P)
+            && let Some(Row::Item(e)) = items.get(self.selected)
+        {
+            store::toggle_pin(e.id);
+        }
+        if chord(Key::S) {
+            match items.get(self.selected) {
+                Some(Row::Item(e)) if matches!(e.kind, Kind::Text(_)) => {
+                    self.mode = Mode::SaveSecret { entry_id: e.id };
+                    self.query.clear();
+                    self.focus_search = true;
+                }
+                _ => say!("nothing to save as secret (only text can be)"),
+            }
+        }
+        if chord(Key::Backspace) || chord(Key::Delete) {
+            match items.get(self.selected) {
+                Some(Row::Item(e)) => {
+                    store::delete_entry(e.id);
+                }
+                Some(Row::Secret(s)) => store::delete_secret(s.id),
+                _ => {}
+            }
+        }
+        // ⌘n: name the highlighted item (secrets: rename).
+        if chord(Key::N) {
+            match items.get(self.selected) {
+                Some(Row::Item(e)) => {
+                    self.mode = Mode::Rename {
+                        id: e.id,
+                        is_secret: false,
+                    };
+                    self.query = e.label.clone().unwrap_or_default();
+                    self.focus_search = true;
+                }
+                Some(Row::Secret(r)) => {
+                    self.mode = Mode::Rename {
+                        id: r.id,
+                        is_secret: true,
+                    };
+                    self.query = r.label.clone();
+                    self.focus_search = true;
+                }
+                _ => {}
+            }
+        }
+        // ⌘1–⌘9: give the highlighted item that slot hotkey. An unpinned
+        // item is pinned first, so the slot survives history eviction.
+        for (key, slot) in DIGIT_KEYS {
+            if chord(key) {
+                match items.get(self.selected) {
+                    Some(Row::Item(e)) => {
+                        if !e.pinned {
+                            store::toggle_pin(e.id);
+                        }
+                        store::assign_slot(e.id, slot);
+                    }
+                    Some(Row::Secret(r)) => {
+                        store::assign_slot(r.id, slot);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     // ───────────────────────── drawing ─────────────────────────
 
-    /// 44 pt: the search field, then the tabs at the right.
+    /// 38 pt: the search field, then the open source's sections at the
+    /// right (when it has any).
     fn draw_header(&mut self, ui: &mut Ui, pal: &Palette) {
-        let hint = match self.mode {
-            Mode::Search => "Search",
-            Mode::SaveSecret { .. } => "Name this secret, then ⏎",
-            Mode::Rename {
-                is_secret: true, ..
-            } => "Rename secret, then ⏎",
-            Mode::Rename { .. } => "Name this item (empty clears), then ⏎",
-        };
+        let hint = hint_text(self.view, &self.registry, self.mode);
+        let strip = !self.sections().is_empty();
         let edit = egui::TextEdit::singleline(&mut self.query)
             .hint_text(RichText::new(hint).color(pal.dim))
             .text_color(pal.fg)
             .font(FontId::proportional(15.0))
             .frame(egui::Frame::NONE)
             .lock_focus(true)
-            .desired_width((ui.available_width() - TABS_WIDTH).max(60.0));
+            .desired_width(if strip {
+                (ui.available_width() - TABS_WIDTH).max(60.0)
+            } else {
+                ui.available_width()
+            });
         let resp = ui.add(edit);
         // The search box owns keyboard focus whenever the list is
         // showing; nothing else in this view takes input.
@@ -706,17 +1003,24 @@ impl PluckApp {
             resp.request_focus();
             self.focus_search = false;
         }
-
+        if !strip {
+            return;
+        }
+        let current = match self.view {
+            View::In { section, .. } => section,
+            View::Root => 0,
+        };
+        let labels: Vec<String> = self.sections().iter().map(|s| s.to_string()).collect();
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            for (i, tab) in Tab::TABS.iter().rev().enumerate() {
-                if i > 0 {
+            for (i, label) in labels.iter().enumerate().rev() {
+                if i + 1 < labels.len() {
                     ui.label(RichText::new("·").size(10.5).color(pal.dim));
                 }
-                let active = *tab == self.tab;
+                let active = i == current;
                 let color = if active { pal.fg } else { pal.dim };
                 let r = ui.add(
-                    egui::Label::new(RichText::new(tab.label()).size(10.5).color(color))
+                    egui::Label::new(RichText::new(label).size(10.5).color(color))
                         .sense(Sense::click())
                         .selectable(false),
                 );
@@ -728,22 +1032,30 @@ impl PluckApp {
                     );
                 }
                 if r.clicked() {
-                    self.switch_tab(*tab);
+                    self.switch_section(i);
                 }
             }
-            if self.cfg.capture_paused {
+            if self.cfg.capture_paused && self.open_source() == Some(SourceId::Clipboard) {
                 ui.add_space(6.0);
                 ui.label(RichText::new("paused").size(10.0).color(pal.dim));
             }
         });
     }
 
-    /// 24 pt: key hints, or — while the paste keystroke would be dropped
-    /// for want of the Accessibility grant — how to paste and a click
-    /// target that opens the right System Settings pane.
+    /// 20 pt: key hints for the view, a signal's result for 2 s, or —
+    /// in the clipboard, while the paste keystroke would be dropped for
+    /// want of the Accessibility grant — how to paste and a click target
+    /// that opens the right System Settings pane.
     fn draw_footer(&mut self, ui: &mut Ui, pal: &Palette) {
+        if let Some((msg, at)) = &self.status
+            && at.elapsed() < STATUS_FOR
+        {
+            ui.label(RichText::new(msg.as_str()).size(11.0).color(pal.fg));
+            return;
+        }
+        let clipboard = self.open_source() == Some(SourceId::Clipboard);
         let needs_ax = self.cfg.paste_on_select && !self.accessibility_ok;
-        if needs_ax && matches!(self.mode, Mode::Search) {
+        if clipboard && needs_ax && matches!(self.mode, Mode::Search) {
             let r = ui
                 .add(
                     egui::Label::new(
@@ -768,40 +1080,77 @@ impl PluckApp {
             }
             return;
         }
+        ui.label(RichText::new(self.footer_text()).size(11.0).color(pal.dim));
+    }
+
+    fn footer_text(&self) -> String {
         let m = MOD_LABEL;
-        let text = match self.mode {
-            Mode::Search => {
+        if !matches!(self.mode, Mode::Search) {
+            return "↵ save   esc cancel".to_string();
+        }
+        let mut hints: Vec<String> = match self.open_source() {
+            None => vec!["↵ open".into(), format!("{m}, settings")],
+            Some(SourceId::Clipboard) => {
                 let enter = if self.cfg.paste_on_select {
                     "paste"
                 } else {
                     "copy"
                 };
-                format!("↵ {enter}   {m}p pin   {m}s secret   {m}n name   {m}, settings   esc")
+                vec![
+                    format!("↵ {enter}"),
+                    format!("{m}p pin"),
+                    format!("{m}s secret"),
+                    format!("{m}n name"),
+                    format!("{m}, settings"),
+                ]
             }
-            Mode::SaveSecret { .. } | Mode::Rename { .. } => "↵ save   esc cancel".to_string(),
+            Some(SourceId::Menu) => vec!["↵ pick".into()],
+            Some(SourceId::Processes) => vec!["↵ TERM".into(), format!("{m}⌫ KILL")],
         };
-        ui.label(RichText::new(text).size(11.0).color(pal.dim));
+        if self.opened_from_root() {
+            hints.push("← back".into());
+        }
+        hints.push("esc".into());
+        hints.join("   ")
+    }
+
+    fn empty_message(&self) -> String {
+        match self.view {
+            View::Root => "No matches.".to_string(),
+            View::In {
+                source: SourceId::Clipboard,
+                section,
+                ..
+            } => {
+                let tab = Tab::from_index(section);
+                match (tab, self.registry.clipboard.total(tab)) {
+                    (Tab::Text, 0) => "No text copied yet.".to_string(),
+                    (Tab::Media, 0) => {
+                        "No images or files yet. Copy one in Finder or any app.".to_string()
+                    }
+                    (Tab::Pinned, 0) => {
+                        format!("No pinned items. Select one and press {MOD_LABEL}p.")
+                    }
+                    (Tab::Secrets, 0) => {
+                        format!("No secrets. Select a text item and press {MOD_LABEL}s.")
+                    }
+                    _ => "No matches.".to_string(),
+                }
+            }
+            View::In { source, .. } => {
+                let total = self.registry.get(source).map_or(0, |s| s.rows(0, "").len());
+                match (source, total) {
+                    (SourceId::Processes, 0) => "No processes.".to_string(),
+                    (SourceId::Menu, 0) => "Nothing to pick.".to_string(),
+                    _ => "No matches.".to_string(),
+                }
+            }
+        }
     }
 
     fn draw_list(&mut self, ui: &mut Ui, pal: &Palette, items: &[Row]) -> Option<usize> {
         if items.is_empty() {
-            let total = match self.tab {
-                Tab::Secrets => self.snap.secrets.len(),
-                tab => self.snap.items.iter().filter(|e| tab.lists(e)).count(),
-            };
-            let msg = match (self.tab, total) {
-                (Tab::Text, 0) => "No text copied yet.".to_string(),
-                (Tab::Media, 0) => {
-                    "No images or files yet. Copy one in Finder or any app.".to_string()
-                }
-                (Tab::Pinned, 0) => {
-                    format!("No pinned items. Select one and press {MOD_LABEL}p.")
-                }
-                (Tab::Secrets, 0) => {
-                    format!("No secrets. Select a text item and press {MOD_LABEL}s.")
-                }
-                _ => "No matches.".to_string(),
-            };
+            let msg = self.empty_message();
             ui.allocate_ui_with_layout(
                 egui::vec2(ui.available_width(), ROW_HEIGHT),
                 Layout::centered_and_justified(egui::Direction::LeftToRight),
@@ -812,7 +1161,15 @@ impl PluckApp {
 
         let mut clicked = None;
         let font = FontId::proportional(13.0);
-        let mark_pinned = matches!(self.tab, Tab::Text | Tab::Media);
+        let mark_pinned = matches!(
+            self.view,
+            View::In {
+                source: SourceId::Clipboard,
+                section: 0 | 1,
+                ..
+            }
+        );
+        let at_root = self.view == View::Root;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -836,6 +1193,7 @@ impl PluckApp {
                     let (label, slot, pinned) = match item {
                         Row::Item(e) => (e.label.as_deref(), e.slot, e.pinned),
                         Row::Secret(r) => (None, r.slot, false),
+                        Row::Line { .. } | Row::Source(_) => (None, None, false),
                     };
                     let cy = rect.center().y;
                     // Pin marker column (TEXT and MEDIA tabs).
@@ -881,20 +1239,35 @@ impl PluckApp {
                         wrap: TextWrapping::truncate_at_width(text_width.max(10.0)),
                         ..Default::default()
                     };
-                    if let Some(label) = label {
-                        job.append(label, 0.0, egui::TextFormat::simple(font.clone(), pal.fg));
-                        job.append("  ", 0.0, egui::TextFormat::simple(font.clone(), pal.dim));
-                        job.append(
-                            &preview(item),
-                            0.0,
-                            egui::TextFormat::simple(font.clone(), pal.dim),
-                        );
-                    } else {
-                        job.append(
-                            &preview(item),
-                            0.0,
-                            egui::TextFormat::simple(font.clone(), pal.fg),
-                        );
+                    let fg = egui::TextFormat::simple(font.clone(), pal.fg);
+                    let dim = egui::TextFormat::simple(font.clone(), pal.dim);
+                    // A root search hit says which source it is from.
+                    if at_root && let Some(prefix) = root_prefix(&self.registry, item) {
+                        job.append(prefix, 0.0, dim.clone());
+                        job.append("   ", 0.0, dim.clone());
+                    }
+                    match item {
+                        Row::Source(id) => {
+                            job.append("▸  ", 0.0, dim.clone());
+                            let name = self.registry.get(*id).map_or("", |s| s.name());
+                            job.append(name, 0.0, fg.clone());
+                        }
+                        Row::Line { text, hint, .. } => {
+                            job.append(&one_line(text), 0.0, fg.clone());
+                            if !hint.is_empty() {
+                                job.append("   ", 0.0, dim.clone());
+                                job.append(hint, 0.0, dim.clone());
+                            }
+                        }
+                        Row::Item(_) | Row::Secret(_) => {
+                            if let Some(label) = label {
+                                job.append(label, 0.0, fg.clone());
+                                job.append("  ", 0.0, dim.clone());
+                                job.append(&preview(item), 0.0, dim.clone());
+                            } else {
+                                job.append(&preview(item), 0.0, fg.clone());
+                            }
+                        }
                     }
                     let galley = ui.fonts_mut(|f| f.layout_job(job));
                     let pos = egui::pos2(left, cy - galley.size().y / 2.0);
@@ -918,6 +1291,16 @@ impl PluckApp {
             });
         self.scroll_to_selected = false;
         clicked
+    }
+}
+
+/// ⌃⇧v and `pluck show`: the clipboard, on the section last used, with no
+/// root above it.
+fn clipboard_view() -> View {
+    View::In {
+        source: SourceId::Clipboard,
+        section: clip_section(),
+        from_root: false,
     }
 }
 
@@ -968,22 +1351,28 @@ fn paste_slot_direct_with(slot: usize, restore_focus: bool) {
 fn preview(row: &Row) -> String {
     match row {
         Row::Item(e) => match &e.kind {
-            Kind::Text(t) => t
-                .chars()
-                .map(|c| {
-                    if matches!(c, '\n' | '\r' | '\t') {
-                        ' '
-                    } else {
-                        c
-                    }
-                })
-                .take(200)
-                .collect(),
+            Kind::Text(t) => one_line(t),
             Kind::Image { w, h, .. } => format!("{w}×{h} image"),
             Kind::Files(f) => store::basenames(f).join(", "),
         },
         Row::Secret(s) => s.label.clone(),
+        Row::Line { text, .. } => one_line(text),
+        Row::Source(_) => String::new(),
     }
+}
+
+/// The first 200 characters of `t` with line breaks and tabs as spaces.
+fn one_line(t: &str) -> String {
+    t.chars()
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\t') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .take(200)
+        .collect()
 }
 
 /// Decode an image item's blob into a thumbnail at most `THUMB_PX` on a side.
@@ -1027,11 +1416,15 @@ impl eframe::App for PluckApp {
             }
         }
 
-        let items = self.items();
+        if self.processes_due() {
+            self.refresh_processes(true);
+        }
+
+        let items = self.rows();
         self.selected = self.selected.min(items.len().saturating_sub(1));
         self.handle_keys(&ctx, &items);
-        // Keys can change what the list shows (tab, mode, Settings).
-        let items = if self.visible { self.items() } else { items };
+        // Keys can change what the list shows (view, section, mode, Settings).
+        let items = if self.visible { self.rows() } else { items };
         self.selected = self.selected.min(items.len().saturating_sub(1));
         self.fit_to_content(&ctx, items.len());
 
@@ -1084,7 +1477,7 @@ impl eframe::App for PluckApp {
                 );
                 if let Some(i) = clicked {
                     self.selected = i;
-                    self.paste_item(&ctx, items[i].clone());
+                    self.activate_row(&ctx, items[i].clone());
                 }
             });
 
@@ -1099,47 +1492,130 @@ impl eframe::App for PluckApp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
+    use crate::sources::processes::{Proc, ProcessSource};
+    use crate::sources::{ClipboardSource, MenuSource};
+    use crate::store::Snapshot;
     use std::sync::Arc;
     use std::time::SystemTime;
 
-    fn item(kind: Kind, pinned: bool) -> Item {
+    fn text_item(id: u64, text: &str) -> Item {
         Item {
-            id: 1,
-            kind,
+            id,
+            kind: Kind::Text(Arc::from(text)),
             captured_at: SystemTime::UNIX_EPOCH,
             label: None,
             slot: None,
-            pinned,
+            pinned: false,
+        }
+    }
+
+    /// Clipboard (two text items), Processes (two), and a pending menu.
+    fn registry() -> Registry {
+        Registry {
+            clipboard: ClipboardSource::new(Snapshot {
+                items: vec![text_item(1, "ssh -t megabox"), text_item(2, "Hello world")],
+                secrets: Vec::new(),
+            }),
+            processes: ProcessSource::with_procs(
+                vec![
+                    Proc {
+                        pid: 731,
+                        name: "Safari".into(),
+                        cpu: 3.0,
+                        mem: 1.0,
+                    },
+                    Proc {
+                        pid: 42,
+                        name: "zsh".into(),
+                        cpu: 0.1,
+                        mem: 0.1,
+                    },
+                ],
+                999_999,
+            ),
+            menu: Some(MenuSource::new(
+                7,
+                vec!["alpha".into(), "beta".into()],
+                Some("Pick a host".into()),
+            )),
         }
     }
 
     #[test]
-    fn tabs_split_text_from_media_and_round_trip_their_index() {
-        let text = item(Kind::Text(Arc::from("hi")), false);
-        let files = item(Kind::Files(vec![PathBuf::from("/a")]), true);
-        let image = item(
-            Kind::Image {
-                w: 1,
-                h: 1,
-                png: PathBuf::from("blobs/1.png"),
-                len: 1,
-                hash: 1,
-            },
-            false,
+    fn root_rows() {
+        let reg = registry();
+        // No query: one Drill row per source, in registry order.
+        let rows = super::root_rows(&reg, "");
+        let actions: Vec<Action> = rows.iter().map(|r| root_action(&reg, r)).collect();
+        assert_eq!(
+            actions,
+            [
+                Action::Drill(SourceId::Clipboard),
+                Action::Drill(SourceId::Processes),
+                Action::Drill(SourceId::Menu),
+            ]
         );
-        assert!(Tab::Text.lists(&text) && !Tab::Text.lists(&files) && !Tab::Text.lists(&image));
-        assert!(!Tab::Media.lists(&text) && Tab::Media.lists(&files) && Tab::Media.lists(&image));
-        assert!(Tab::Pinned.lists(&files) && !Tab::Pinned.lists(&text));
-        assert!(!Tab::Secrets.lists(&files));
-        for t in Tab::TABS {
-            assert_eq!(Tab::from_index(t.index()), t);
-        }
-        let mut t = Tab::Text;
-        for _ in 0..Tab::TABS.len() {
-            assert_eq!(t.next().prev(), t);
-            t = t.next();
-        }
-        assert_eq!(t, Tab::Text);
+        assert!(rows.iter().all(|r| root_prefix(&reg, r).is_none()));
+        // A source's name: only that source.
+        let rows = super::root_rows(&reg, "clip");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(matches!(rows[0], Row::Source(SourceId::Clipboard)));
+        // A clipboard item's text: that item, under the source's name.
+        let rows = super::root_rows(&reg, "HELLO");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(matches!(&rows[0], Row::Item(i) if i.id == 2));
+        assert_eq!(root_prefix(&reg, &rows[0]), Some("Clipboard"));
+        assert_eq!(root_action(&reg, &rows[0]), Action::Paste);
+        // Hits from the other sources act as they do inside them.
+        let rows = super::root_rows(&reg, "safari");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(root_prefix(&reg, &rows[0]), Some("Processes"));
+        assert_eq!(
+            root_action(&reg, &rows[0]),
+            Action::Signal {
+                pid: 731,
+                force: false
+            }
+        );
+        let rows = super::root_rows(&reg, "beta");
+        assert_eq!(root_action(&reg, &rows[0]), Action::Pick("beta".into()));
+    }
+
+    #[test]
+    fn root_search_takes_at_most_twenty_rows_per_source() {
+        let mut reg = registry();
+        reg.clipboard.snap.items = (0..30).map(|i| text_item(i, "same text")).collect();
+        assert_eq!(super::root_rows(&reg, "same").len(), ROOT_HITS);
+    }
+
+    #[test]
+    fn hint_text() {
+        let reg = registry();
+        let inside = |source| View::In {
+            source,
+            section: 0,
+            from_root: false,
+        };
+        assert_eq!(super::hint_text(View::Root, &reg, Mode::Search), "Search");
+        assert_eq!(
+            super::hint_text(inside(SourceId::Clipboard), &reg, Mode::Search),
+            "Search Clipboard"
+        );
+        assert_eq!(
+            super::hint_text(inside(SourceId::Processes), &reg, Mode::Search),
+            "Search Processes"
+        );
+        assert_eq!(
+            super::hint_text(inside(SourceId::Menu), &reg, Mode::Search),
+            "Pick a host"
+        );
+        assert_eq!(
+            super::hint_text(
+                inside(SourceId::Clipboard),
+                &reg,
+                Mode::SaveSecret { entry_id: 1 }
+            ),
+            "Name this secret, then ⏎"
+        );
     }
 }
