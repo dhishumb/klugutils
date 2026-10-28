@@ -8,6 +8,40 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.30.0] — 2026-10-28
+
+The which-key sheet, tab bar options, and `:close` that closes a window.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.30.0 &&
+./scripts/install.sh --upgrade` from source; on Arch, `packaging/arch/PKGBUILD`. `:close`
+now closes only the current window (it used to quit Ermine); use `:quit` or ⌘Q to quit.
+`tabs.position = "left"` or `"right"` in config.toml is refused with a message.
+
+### Added
+
+- **Which-key sheet.** Pause after the first key of a chord (`⌘p`, `⌘t`, `<Space>`, `g`,
+  `z`, `;`, ...) and a sheet above the statusbar lists every key that can follow, with its
+  command, the way plyterm's does. It waits `keyhint.delay` (qutebrowser's 500 ms), so a
+  chord typed at speed never shows it. It follows deeper keys and closes when the chord
+  resolves, on Escape and on a mode change. `keyhint.blacklist` hides chords by glob, and
+  `["*"]` turns the sheet off.
+- **`tabs.show` and `tabs.position`.** The tab bar can be hidden (`never`), shown only with
+  more than one tab (`multiple`), or shown for `tabs.show_switching_delay` ms after a tab
+  switch (`switching`), and it can sit at the bottom above the statusbar. Changes apply at
+  once. Vertical tab bars (`left`, `right`) are refused with a message instead of being
+  silently ignored; the interface audit checks that the refusal is documented.
+
+### Fixed
+
+- **`:close` quit Ermine with all its windows.** qutebrowser's `close` closes the current
+  window, and now Ermine's does too: its tabs and panes close, another window becomes
+  active, and Ermine quits only when the last window closes. The title bar's close button
+  takes the same path.
+- A config change re-laid out only the focused window, so other windows kept a stale
+  layout until they were focused. Every window is laid out again now.
+
 ## [0.29.0] — 2026-10-28
 
 Panes over RPC, in ermine-cli, the SDKs, `ermine://tabs` and the tab completion: a script
