@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>link zoo</title>
+<!-- (f) Link kinds. Each link's `data-expect` is the path a mouse click loads (in the same
+     tab, or in a new tab for target=_blank); `/land/...` answers 200 (see serve.py), every
+     other unknown path is a 404. Follow each by mouse, `f`, `F`/`;b`, `;o` and `;y` and
+     compare the loaded URL with data-expect. -->
+<style>
+  body { font: 15px sans-serif; margin: 20px; }
+  li { margin: 6px 0; }
+  #log { white-space: pre; background: #eee; padding: 6px; }
+  #view { border: 1px dashed #888; padding: 6px; }
+</style>
+<ol>
+  <li><a id="rel" data-expect="/land/rel?x=1" href="land/rel?x=1">relative</a></li>
+  <li><a id="root" data-expect="/land/root" href="/land/root">root-relative</a></li>
+  <li><a id="blank" data-expect="/land/blank" href="/land/blank" target="_blank">target=_blank</a></li>
+  <li><a id="noopener" data-expect="/land/noopener" href="/land/noopener" target="_blank" rel="noopener noreferrer">target=_blank rel=noopener</a></li>
+  <li><a id="winopen" data-expect="/land/winopen" href="#" onclick="var w = window.open(); w.opener = null; w.location = '/land/winopen'; return false">window.open() then location</a></li>
+  <li><a id="hashlink" data-expect="/land/hash-onclick" href="#" onclick="location.href = '/land/hash-onclick'; return false">href=# with onclick</a></li>
+  <li><a id="jslink" data-expect="/land/js" href="javascript:location.href='/land/js'">javascript: href</a></li>
+  <li><a id="placeholder" data-expect="/land/real" href="/app/placeholder" onclick="location.href = '/land/real'; return false">placeholder href, real target in onclick</a></li>
+  <li><a id="spa" data-expect="/app/route/42" href="/app/route/42" data-route>pushState route (server 404s it)</a></li>
+  <li><a id="mousedown" data-expect="/land/rewritten" href="/land/plain" onmousedown="this.href = '/land/rewritten'">href rewritten on mousedown</a></li>
+  <li><a id="pct" data-expect="/land/a%20b%2Fc%3F" href="/land/a%20b%2Fc%3F">percent-encoded</a></li>
+  <li><a id="unicode" data-expect="/land/caf%C3%A9/%E6%97%A5%E6%9C%AC" href="/land/café/日本">unicode</a></li>
+  <li><a id="space" data-expect="/land/with%20space" href="/land/with space">raw space</a></li>
+  <li><a id="quote" data-expect="/land/it's" href="/land/it's">apostrophe</a></li>
+  <li><a id="braces" data-expect='/land/q?f={%22a%22:1}' href='/land/q?f={"a":1}'>JSON in the query</a></li>
+  <li><a id="semis" data-expect="/land/s?a=1;;b=2" href="/land/s?a=1;;b=2">;; in the query</a></li>
+  <li><a id="frag" data-expect="/land/frag#sec-2" href="/land/frag#sec-2">with fragment</a></li>
+  <li><span id="spanlink" data-expect="/land/role-link" role="link" tabindex="0" onclick="location.href = '/land/role-link'">role=link span</span></li>
+</ol>
+<x-links></x-links>
+<iframe id="frame" src="sub/frame.html" style="width: 500px; height: 60px"></iframe>
+<div id="view">route view: <span id="route">none</span></div>
+<div id="log"></div>
+<script src="common.js"></script>
+<script>
+  // A tiny router: plain clicks on [data-route] links are handled with pushState; modified
+  // clicks are left to the browser (React Router does the same).
+  document.addEventListener("click", (e) => {
+    const a = e.target.closest && e.target.closest("a[data-route]");
+    if (!a || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    history.pushState({}, "", a.href);
+    document.getElementById("route").textContent = location.pathname;
+    log("route:" + location.pathname);
+  });
+  customElements.define("x-links", class extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({mode: "open"}).innerHTML =
+        "<p>shadow: <a id='shadowrel' data-expect='/land/shadow-rel' href='land/shadow-rel'>relative link in a shadow root</a></p>";
+    }
+  });
+</script>

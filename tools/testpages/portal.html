@@ -1,0 +1,96 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>portal menu</title>
+<!-- (a) A portal menu as MUI/Radix build it: a button opens a menu appended to <body> at
+     z-index 1300 behind an invisible full-page backdrop, items are role=menuitem divs with
+     click handlers (no href, tabindex=-1), the page is scroll-locked (body overflow hidden),
+     the other body children get aria-hidden, focus is trapped in the menu, and the menu
+     grows in with a 200 ms transition. -->
+<style>
+  body { font: 15px sans-serif; margin: 0; }
+  header { position: sticky; top: 0; background: #234; color: white; padding: 10px; z-index: 10; }
+  main { padding: 10px 20px; }
+  .backdrop { position: fixed; inset: 0; z-index: 1300; background: transparent; }
+  .paper { position: absolute; background: white; box-shadow: 0 4px 20px rgba(0,0,0,.35);
+           border-radius: 4px; padding: 6px 0; min-width: 200px; transform-origin: top left;
+           transition: transform 200ms, opacity 200ms; opacity: 0; transform: scale(.75); }
+  .paper.in { opacity: 1; transform: none; }
+  [role=menuitem] { padding: 8px 16px; }
+  [role=menuitem]:hover, [role=menuitem]:focus { background: #def; outline: none; }
+  .cursor { cursor: pointer; padding: 8px 16px; }
+  #log { white-space: pre; background: #eee; padding: 6px; }
+</style>
+<header>
+  <button id="open" aria-haspopup="menu">Open menu</button>
+  <span id="status">menu closed</span>
+</header>
+<main>
+  <div id="log"></div>
+  <div id="fill"></div>
+</main>
+<script src="common.js"></script>
+<script>
+  filler(document.getElementById("fill"), 60);
+  let backdrop = null;
+  let prevFocus = null;
+  function closeMenu(why) {
+    if (!backdrop) return;
+    backdrop.remove();
+    backdrop = null;
+    document.body.style.overflow = "";
+    for (const c of document.body.children) c.removeAttribute("aria-hidden");
+    document.getElementById("status").textContent = "menu closed";
+    log("closed:" + why);
+    if (prevFocus) prevFocus.focus();
+  }
+  function openMenu() {
+    if (backdrop) return;
+    prevFocus = document.activeElement;
+    for (const c of document.body.children) {
+      if (c.tagName !== "SCRIPT") c.setAttribute("aria-hidden", "true");
+    }
+    document.body.style.overflow = "hidden";
+    backdrop = document.createElement("div");
+    backdrop.className = "backdrop";
+    backdrop.addEventListener("click", (e) => { if (e.target === backdrop) closeMenu("backdrop"); });
+    const paper = document.createElement("div");
+    paper.className = "paper";
+    paper.setAttribute("role", "menu");
+    paper.tabIndex = -1;
+    const r = document.getElementById("open").getBoundingClientRect();
+    paper.style.left = r.left + "px";
+    paper.style.top = (r.bottom + 4) + "px";
+    for (const name of ["Profile", "Settings", "Sign out"]) {
+      const item = document.createElement("div");
+      item.setAttribute("role", "menuitem");
+      item.tabIndex = -1;
+      item.textContent = name;
+      item.addEventListener("click", () => { log("item:" + name); closeMenu("item"); });
+      paper.appendChild(item);
+    }
+    // A custom item with only a click handler and cursor:pointer (no role, no tabindex).
+    const custom = document.createElement("div");
+    custom.className = "cursor";
+    custom.textContent = "Help (div with handler)";
+    custom.addEventListener("click", () => { log("item:Help"); closeMenu("item"); });
+    paper.appendChild(custom);
+    backdrop.appendChild(paper);
+    document.body.appendChild(backdrop);
+    requestAnimationFrame(() => requestAnimationFrame(() => paper.classList.add("in")));
+    paper.firstChild.focus();
+    // Focus trap: Tab cycles inside the menu, focus leaving it is pulled back.
+    paper.addEventListener("keydown", (e) => {
+      const items = [...paper.children];
+      const i = items.indexOf(document.activeElement);
+      if (e.key === "ArrowDown") { items[(i + 1) % items.length].focus(); e.preventDefault(); }
+      if (e.key === "ArrowUp") { items[(i + items.length - 1) % items.length].focus(); e.preventDefault(); }
+      if (e.key === "Escape") closeMenu("escape");
+    });
+    document.getElementById("status").textContent = "menu open";
+    log("opened");
+  }
+  document.addEventListener("focusin", (e) => {
+    if (backdrop && !backdrop.contains(e.target)) backdrop.querySelector("[role=menuitem]").focus();
+  });
+  document.getElementById("open").addEventListener("click", openMenu);
+</script>

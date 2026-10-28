@@ -96,9 +96,10 @@ qutebrowser's command names, arguments and flags (`crates/ermine-core/src/comman
 generated from qutebrowser's documentation), `:later`, `;;` chaining, the `{url}`-style
 variables (`{url}`, ...) and the default aliases. Ermine's own commands: `tile-toggle`, `tile-focus`
 (`left`, `right`, `up`, `down`, `master`, `next`, `prev`), `tile-zoom`, `tile-count`,
-`tile-ratio`, `keys`, and for bookmark folders `bookmark-move`, `bookmark-folder-rename`,
-`bookmark-folder-del`, `bookmark-import` (`chrome`, `firefox-html`, `qutebrowser`) plus
-`bookmark-add`'s `-f/--folder` and `-F/--ask-folder` (bound to `gM`).
+`tile-ratio`, `keys`, `focus-input`, and for bookmark folders `bookmark-move`,
+`bookmark-folder-rename`, `bookmark-folder-del`, `bookmark-import` (`chrome`,
+`firefox-html`, `qutebrowser`) plus `bookmark-add`'s `-f/--folder` and `-F/--ask-folder`
+(bound to `gM`).
 
 Not promised: the commands listed in `NOT_IMPLEMENTED` in `crates/ermine-app/src/shell.rs`
 (hidden from completion; they report that they are not implemented), and the wording of

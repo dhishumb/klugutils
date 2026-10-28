@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>shadow dom</title>
+<!-- (d) A web component with an open shadow root holding buttons, a link and an <input>,
+     and a nested component inside it (Salesforce Lightning, Microsoft FAST and Shoelace
+     build pages like this). -->
+<style>
+  body { font: 15px sans-serif; margin: 20px; }
+  #log { white-space: pre; background: #eee; padding: 6px; }
+</style>
+<p><button id="light">Light DOM button</button></p>
+<x-toolbar></x-toolbar>
+<div id="log"></div>
+<script src="common.js"></script>
+<script>
+  class Inner extends HTMLElement {
+    constructor() {
+      super();
+      const root = this.attachShadow({mode: "open"});
+      root.innerHTML = "<button id='deep'>Nested shadow button</button>" +
+        "<input id='deepinput' placeholder='nested shadow input'>";
+      root.getElementById("deep").onclick = () => log("click:deep");
+    }
+  }
+  customElements.define("x-inner", Inner);
+  class Toolbar extends HTMLElement {
+    constructor() {
+      super();
+      const root = this.attachShadow({mode: "open"});
+      root.innerHTML =
+        "<style>:host{display:block;border:1px solid #aaa;padding:8px;margin:8px 0}</style>" +
+        "<button id='s1'>Shadow button 1</button> <button id='s2'>Shadow button 2</button> " +
+        "<a href='land/shadow-relative'>shadow link</a> " +
+        "<input id='sinput' placeholder='shadow search'> " +
+        "<span id='s3' style='cursor:pointer'>shadow span with handler</span>" +
+        "<p><x-inner></x-inner></p>";
+      root.getElementById("s1").onclick = () => log("click:s1");
+      root.getElementById("s2").onclick = () => log("click:s2");
+      root.getElementById("s3").onclick = () => log("click:s3");
+    }
+  }
+  customElements.define("x-toolbar", Toolbar);
+  document.getElementById("light").onclick = () => log("click:light");
+  window.shadowInput = () => document.querySelector("x-toolbar").shadowRoot.getElementById("sinput");
+</script>

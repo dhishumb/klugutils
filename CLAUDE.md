@@ -55,8 +55,12 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   CEF client/request handlers; `platform` glue (NSView on macOS, X11 via x11rb on Linux);
   `glib_pump` (Linux).
 - `crates/ermine-app/src/shell/hints.rs` — `:hint`/`:hint-follow`, label drawing and the fired
-  actions; `src/js/hints.js` is the page-side script (element discovery, label overlay),
-  prepended to every call so a fresh page installs it.
+  actions, `focus-input` (`gI`), `synth_mouse` (DevTools mouse events, also used by
+  `click-element`); `src/js/hints.js` is the page-side script (element discovery through
+  open shadow roots and same-origin frames, modal/`inert`/`aria-hidden` filtering, the label
+  layer as a top-layer popover, the click-time `prepare` hit test, `focusInput`), prepended
+  to every call so a fresh page installs it. `src/js/scroll.js` (`__ermine_scroll`) is the
+  scroller behind `scroll`/`scroll-px`/`scroll-page`/`scroll-to-perc`.
 - `crates/ermine-app/src/shell/urlmarks.rs` — `~/.ermine/quickmarks` (qutebrowser format)
   and `bookmarks.toml` (`bookmarks/urls` is migrated once, never written; a file that fails
   to parse is never overwritten: `Urlmarks::broken`), the `bookmark-*`/`quickmark-*`
@@ -162,6 +166,9 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
 - `scripts/install.sh`, `scripts/release.sh`, `docs/RELEASING.md` — install and release flow,
   same shape as plyterm and kludge (see below).
 - `tools/testserver` — local HTTP/TLS server for header injection, Basic auth, client certs.
+- `tools/testpages` — hint/menu/link fixtures (portal menu, `<dialog>`, popover, shadow DOM,
+  combobox, link zoo, scroll-locked page) and `serve.py` (threaded; `/land/...` answers 200
+  titled with the path). `tests/smoke.sh` serves them and counts hints.
 
 ## Conventions (shared with plyterm and kludge)
 
@@ -282,9 +289,17 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
 - Hints: the session (`ermine_core::hints::HintSession`) lives in `Shell::hinting`; the hint
   parser's `KeystringUpdated` drives `handle_partial_key`, `ModeEvent::HintFilter` drives
   number-mode text filtering, leaving hint mode removes the labels. Following clicks with a
-  synthesized CEF mouse event (view DIPs = CSS px * 1.2^zoom_level): a JS `click()` has no
-  user activation, so `target=_blank` links are silently popup-blocked. Element rects are
-  cached at discovery time (as in qutebrowser).
+  mouse event synthesized through DevTools `Input.dispatchMouseEvent` (CSS px, no zoom
+  factor): a JS `click()` has no user activation, so `target=_blank` links are silently
+  popup-blocked. Never CEF's `send_mouse_click_event` on a parented view: from the second
+  document of a tab on, such a click that leads to `history.pushState` plus a DOM change
+  crashes the renderer (CEF 156 macOS, `EXC_BREAKPOINT`; the crash recovery then reloaded
+  SPAs at the pushed URL, a 404 where the server does not know the route). Labels are drawn
+  from the discovery-time rects; the click point is re-measured at fire time (`prepare`):
+  if the element is not topmost there, a plain click falls back to `el.click()` and a tab
+  click opens the resolved `href`. Tab targets are a Cmd (macOS) / Ctrl click (+Shift for
+  the foreground), so page handlers decide the target as in Chrome; Alloy CEF loads such
+  clicks in the same tab unless `on_open_urlfrom_tab` turns them into tabs (it does).
 - Processes: `process::start` pipes stdout/stderr and waits on a thread; the userscript FIFO
   is opened read+write (as qutebrowser does) so the reader never sees EOF, and the exit
   watcher writes a sentinel line to stop it. The editor is polled for mtime changes every

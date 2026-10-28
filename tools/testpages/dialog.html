@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>modal dialog menu</title>
+<!-- (b) A menu in a <dialog> opened with showModal(): it lives in the top layer, above any
+     z-index, and makes everything outside it inert. -->
+<style>
+  body { font: 15px sans-serif; margin: 20px; }
+  dialog { border: 1px solid #888; border-radius: 6px; padding: 12px; }
+  dialog::backdrop { background: rgba(0,0,0,.4); }
+  .pick { cursor: pointer; padding: 6px; }
+  #log { white-space: pre; background: #eee; padding: 6px; }
+</style>
+<button id="open">Open dialog menu</button>
+<a href="/land/behind-dialog">a link behind the dialog</a>
+<div id="log"></div>
+<div id="fill"></div>
+<dialog id="dlg">
+  <h3>Pick one</h3>
+  <button id="b1">Alpha</button>
+  <button id="b2">Beta</button>
+  <div class="pick" id="d1">Gamma (div)</div>
+  <a href="/land/from-dialog">Delta (link)</a>
+  <p><input id="q" placeholder="filter in dialog"></p>
+  <button id="close">Close</button>
+</dialog>
+<script src="common.js"></script>
+<script>
+  filler(document.getElementById("fill"), 40);
+  const dlg = document.getElementById("dlg");
+  document.getElementById("open").onclick = () => { dlg.showModal(); log("opened"); };
+  document.getElementById("close").onclick = () => { dlg.close(); log("closed"); };
+  for (const id of ["b1", "b2", "d1"]) {
+    document.getElementById(id).addEventListener("click", (e) => log("item:" + e.currentTarget.textContent));
+  }
+</script>
