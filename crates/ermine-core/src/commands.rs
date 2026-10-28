@@ -5,6 +5,11 @@ use crate::command::{ArgSpec, CommandRegistry, CommandSpec};
 use crate::modeman::KeyMode;
 
 /// Every qutebrowser command, with its arguments, flags and parsing rules.
+///
+/// Ermine's own commands and arguments sit between a `// Ermine-only: <why>` comment and
+/// the next `// Ermine-only end.`; everything outside those regions is qutebrowser's.
+/// `tools/check-interfaces.py` reads the markers to require that `docs/INTERFACES.md`
+/// names every Ermine-only command and flag.
 pub fn builtin_commands() -> CommandRegistry {
     let mut r = CommandRegistry::new();
     // `later` lives in qutebrowser's misc commands, outside the generated table.
@@ -56,6 +61,7 @@ pub fn builtin_commands() -> CommandRegistry {
         ))
         .count(),
     );
+    // Ermine-only end.
     // Ermine-only: the searchable bindings list (`<Space>?`, `F1`).
     r.register(
         CommandSpec::new(
@@ -65,11 +71,13 @@ pub fn builtin_commands() -> CommandRegistry {
         .arg(ArgSpec::optional("key", "A key sequence to run the binding of."))
         .maxsplit(0),
     );
+    // Ermine-only end.
     // Ermine-only: keyboard access to the text field of an open menu or dropdown (`gI`).
     r.register(CommandSpec::new(
         "focus-input",
         "Focus the first text field of the topmost open dialog, popover, menu or dropdown (else of the page) and enter insert mode.",
     ));
+    // Ermine-only end.
     r.register(
         CommandSpec::new("back", "Go back in the history of the current tab.")
             .arg(ArgSpec::flag("tab", 't', "Go back in a new tab."))
@@ -106,6 +114,7 @@ pub fn builtin_commands() -> CommandRegistry {
             't',
             "remove the bookmark instead of raising an error if it already exists.",
         ))
+        // Ermine-only: bookmark folders.
         .arg(ArgSpec::option(
             "folder",
             Some('f'),
@@ -116,6 +125,7 @@ pub fn builtin_commands() -> CommandRegistry {
             'F',
             "Ask for the folder, with the existing folders as completion.",
         ))
+        // Ermine-only end.
         .arg(ArgSpec::optional(
             "url",
             "url to save as a bookmark. If not given, use url of current page.",
@@ -174,6 +184,7 @@ pub fn builtin_commands() -> CommandRegistry {
         ))
         .maxsplit(1),
     );
+    // Ermine-only end.
     r.register(
         CommandSpec::new("bookmark-del", "Delete a bookmark.")
             .arg(ArgSpec::flag("all", 'a', "If given, delete all bookmarks."))
