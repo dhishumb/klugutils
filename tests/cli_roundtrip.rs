@@ -445,3 +445,85 @@ fn menu_requests_show_wait_and_cancel() {
     drop(daemon);
     let _ = std::fs::remove_dir_all(&home);
 }
+
+/// The scratch `.key` as bytes.
+fn scratch_key(home: &Path) -> Vec<u8> {
+    let hex = std::fs::read_to_string(home.join(".key")).unwrap();
+    (0..64)
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex.trim()[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// `HRDR1\0 | nonce | ciphertext`, as `crypto::encrypt` writes.
+fn encrypt_for(home: &Path, plain: &[u8]) -> Vec<u8> {
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+    let cipher = XChaCha20Poly1305::new_from_slice(&scratch_key(home)).unwrap();
+    let nonce = [5u8; 24];
+    let mut out = b"HRDR1\0".to_vec();
+    out.extend_from_slice(&nonce);
+    out.extend(cipher.encrypt(XNonce::from_slice(&nonce), plain).unwrap());
+    out
+}
+
+fn decrypt_notes(home: &Path) -> serde_json::Value {
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+    let blob = std::fs::read(home.join("notes.json")).unwrap();
+    assert_eq!(&blob[..6], b"HRDR1\0", "notes.json is not encrypted");
+    let cipher = XChaCha20Poly1305::new_from_slice(&scratch_key(home)).unwrap();
+    let plain = cipher
+        .decrypt(XNonce::from_slice(&blob[6..30]), &blob[30..])
+        .expect("notes.json decrypts");
+    serde_json::from_slice(&plain).unwrap()
+}
+
+#[test]
+#[ignore = "starts a real daemon; needs a macOS GUI session"]
+fn note_opens_the_editor_and_history_operations_leave_notes_alone() {
+    let home = scratch_home("n");
+    // A key of our own, so the notes file can be written before start.
+    std::fs::write(home.join(".key"), "ab".repeat(32)).unwrap();
+    let notes = br#"[{"id":3,"label":"walrus-note-label","text":"walrus body\nline two","created":1,"updated":2}]"#;
+    std::fs::write(home.join("notes.json"), encrypt_for(&home, notes)).unwrap();
+
+    let daemon = Daemon::start(&home);
+    let log = wait_log(&home, "window subrole", 1, Duration::from_secs(10));
+    assert!(log.contains("notes: 1 loaded"), "{log}");
+
+    // `pluck note` opens the editor on the full panel within 2 s.
+    let started = Instant::now();
+    ok(&home, &["note"], None);
+    let log = wait_log(&home, "panel shown (note, ", 1, Duration::from_secs(2));
+    assert!(log.contains("panel shown (note, 8 rows)"), "{log}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // Leaving a blank new note creates nothing.
+    ok(&home, &["show"], None);
+    wait_log(&home, "panel shown (clipboard", 1, Duration::from_secs(2));
+
+    // History operations leave notes.json alone.
+    let before = std::fs::read(home.join("notes.json")).unwrap();
+    ok(&home, &["copy"], Some(b"one"));
+    ok(&home, &["copy"], Some(b"two"));
+    ok(&home, &["clear"], None);
+    assert_eq!(ok_text(&home, &["ls"]), "");
+    assert_eq!(
+        std::fs::read(home.join("notes.json")).unwrap(),
+        before,
+        "pluck clear touched notes.json"
+    );
+
+    // And they survive a kill -9 and restart.
+    daemon.kill_9();
+    let daemon = Daemon::start(&home);
+    let log = wait_log(&home, "notes: 1 loaded", 2, Duration::from_secs(10));
+    assert_eq!(log.matches("notes: 1 loaded").count(), 2, "{log}");
+    let back = decrypt_notes(&home);
+    assert_eq!(back[0]["label"], "walrus-note-label");
+    assert_eq!(back[0]["text"], "walrus body\nline two");
+    assert!(!log.contains("walrus"), "note contents logged: {log}");
+
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(&home);
+}

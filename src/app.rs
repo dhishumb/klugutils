@@ -184,8 +184,9 @@ fn clip_section() -> usize {
 pub fn rows_on_show(panel_rows: usize, event: Event) -> usize {
     let n = match event {
         Event::ShowMenu => sources::root_len_on_show(),
-        // Always more processes than rows; size for the full panel.
-        Event::ShowProcesses => usize::MAX,
+        // Always more processes than rows; size for the full panel. The
+        // note editor takes the full panel too.
+        Event::ShowProcesses | Event::NewNote => usize::MAX,
         Event::Menu => menu::pending_len().unwrap_or(0),
         _ => {
             let c = store::counts();
@@ -814,6 +815,18 @@ impl PluckApp {
                 }
             }
             Event::ShowMenu => self.show(ctx, View::Root),
+            // Again while the editor is up: save and close.
+            Event::NewNote if self.visible && self.in_note() => self.hide(ctx),
+            Event::NewNote => {
+                self.cancel_menu();
+                self.show(
+                    ctx,
+                    View::Note {
+                        id: None,
+                        from: NoteFrom::Hotkey,
+                    },
+                );
+            }
             Event::ShowProcesses => self.show(
                 ctx,
                 View::In {

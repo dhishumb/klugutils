@@ -45,6 +45,9 @@ pub enum Event {
     ShowMenu,
     /// Open the panel straight into Processes (`processes_hotkey`).
     ShowProcesses,
+    /// Open the note editor on a blank note (`notes_hotkey`, `pluck
+    /// note`); while it is open, save and close it.
+    NewNote,
     /// Open the pending `pluck menu` (`sources::menu::submit` holds it).
     Menu,
     ShowSettings,
@@ -229,7 +232,12 @@ fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
             // Visible: the app hides the panel so the window is not
             // behind it.
         }
-        Event::Toggle | Event::Show | Event::ShowMenu | Event::ShowProcesses | Event::Menu
+        Event::Toggle
+        | Event::Show
+        | Event::ShowMenu
+        | Event::ShowProcesses
+        | Event::NewNote
+        | Event::Menu
             if !visible =>
         {
             let cfg = config::get();
@@ -294,6 +302,7 @@ pub fn reload_config() {
     let hotkeys_changed = old.toggle_hotkey != new.toggle_hotkey
         || old.menu_hotkey != new.menu_hotkey
         || old.processes_hotkey != new.processes_hotkey
+        || old.notes_hotkey != new.notes_hotkey
         || old.copy_hotkey != new.copy_hotkey
         || old.slot_modifier != new.slot_modifier;
     // Also retry when registration had failed (another app held a chord).
@@ -446,6 +455,7 @@ fn bindings(cfg: &config::Config) -> Vec<(String, Event)> {
         (normalize_accel(&cfg.toggle_hotkey), Event::Toggle),
         (normalize_accel(&cfg.menu_hotkey), Event::ShowMenu),
         (normalize_accel(&cfg.processes_hotkey), Event::ShowProcesses),
+        (normalize_accel(&cfg.notes_hotkey), Event::NewNote),
         (normalize_accel(&cfg.copy_hotkey), Event::Copy),
     ];
     let slot_mod = normalize_accel(&cfg.slot_modifier);

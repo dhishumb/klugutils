@@ -31,6 +31,7 @@ pub struct Form {
     toggle: Option<String>,
     menu: Option<String>,
     processes: Option<String>,
+    notes: Option<String>,
     copy: Option<String>,
     slot: Option<String>,
 }
@@ -217,6 +218,16 @@ impl Form {
         ) {
             cfg.processes_hotkey = v.clone();
             commit_hotkey(e, |c| c.processes_hotkey = v);
+        }
+        if let Some(v) = hotkey_row(
+            ui,
+            "New note",
+            &mut self.notes,
+            &cfg.notes_hotkey,
+            "Ctrl+Shift+n  (the panel as a note editor: label, Enter, type)",
+        ) {
+            cfg.notes_hotkey = v.clone();
+            commit_hotkey(e, |c| c.notes_hotkey = v);
         }
         if let Some(v) = hotkey_row(
             ui,

@@ -22,6 +22,8 @@ pub enum Request {
     Show,
     /// Open the launcher's root (`pluck menu` from a terminal).
     ShowMenu,
+    /// Open the note editor on a blank note (`pluck note`).
+    NewNote,
     /// `pluck menu` with piped stdin: show `lines` and answer `Pick` with
     /// the chosen one, or `Cancelled`. Never stored or logged.
     Menu {
@@ -211,6 +213,7 @@ fn handle(req: Request) -> Response {
     match req {
         Request::Show => crate::dispatch_external(crate::Event::Show),
         Request::ShowMenu => crate::dispatch_external(crate::Event::ShowMenu),
+        Request::NewNote => crate::dispatch_external(crate::Event::NewNote),
         Request::Menu { lines, prompt } => menu(lines, prompt),
         Request::ShowSettings => crate::dispatch_external(crate::Event::ShowSettings),
         Request::Copy { kind } => {
@@ -581,6 +584,7 @@ fn request_name(req: &Request) -> &'static str {
     match req {
         Request::Show => "show",
         Request::ShowMenu => "show menu",
+        Request::NewNote => "new note",
         Request::Menu { .. } => "menu",
         Request::ShowSettings => "show settings",
         Request::Copy { .. } => "copy",
@@ -628,6 +632,7 @@ mod tests {
         for req in [
             Request::Show,
             Request::ShowMenu,
+            Request::NewNote,
             Request::Menu {
                 lines: vec!["alpha".into(), String::new(), "a \"quoted\"\tline".into()],
                 prompt: Some("Pick a host".into()),

@@ -55,6 +55,7 @@ const USAGE_ROWS: &[(&str, &str)] = &[
     ("pin N", "pin or unpin item N"),
     ("clear", "remove every unpinned item"),
     ("show", "open the panel"),
+    ("note", "open the panel on a new note"),
     (
         "menu [--prompt TEXT]",
         "pick one of stdin's lines in the panel and print it",
@@ -219,6 +220,8 @@ pub enum Command {
     },
     Clear,
     Show,
+    /// `pluck note`: the note editor on a blank note.
+    Note,
     /// `pluck menu`: dmenu over the panel (piped stdin), or the launcher.
     Menu {
         prompt: Option<String>,
@@ -304,6 +307,7 @@ pub fn parse(args: &[String], launch: &Launch) -> Result<Command, UsageError> {
         }
         "clear" => no_args(Command::Clear),
         "show" => no_args(Command::Show),
+        "note" => no_args(Command::Note),
         "status" => no_args(Command::Status),
         "migrate" => no_args(Command::Migrate),
         "menu" => {
@@ -459,6 +463,7 @@ pub fn run(cmd: Command) -> i32 {
         },
         Command::Clear => expect_ok(Request::Clear),
         Command::Show => expect_ok(Request::Show),
+        Command::Note => expect_ok(Request::NewNote),
         Command::Menu { prompt } => return menu(prompt),
         Command::Status => status(),
         Command::Migrate => match migrate() {
@@ -1090,6 +1095,8 @@ mod tests {
         assert_eq!(p(&["pin", "0"]), Ok(Command::Pin { index: 0 }));
         assert_eq!(p(&["clear"]), Ok(Command::Clear));
         assert_eq!(p(&["show"]), Ok(Command::Show));
+        assert_eq!(p(&["note"]), Ok(Command::Note));
+        assert!(p(&["note", "extra"]).is_err(), "no arguments");
         assert_eq!(p(&["status"]), Ok(Command::Status));
         assert_eq!(p(&["migrate"]), Ok(Command::Migrate));
         assert_eq!(p(&["--version"]), Ok(Command::Version));
