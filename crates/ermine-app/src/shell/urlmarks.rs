@@ -1,14 +1,21 @@
 //! Quickmarks and bookmarks in the shell: the files under `~/.ermine`, the
-//! `bookmark-*` / `quickmark-*` commands and the `bookmark-list` page. The data structures
-//! and their file formats are `ermine_core::urlmarks`.
+//! `bookmark-*` / `quickmark-*` commands, imports and the `ermine://bookmarks` actions.
+//! The data structures, file formats and importers are `ermine_core::urlmarks`.
 
 use super::*;
-use ermine_core::urlmarks::{Bookmarks, Quickmarks};
+use ermine_core::completion::Item;
+use ermine_core::urlmarks::{self, Added, Bookmarks, Quickmarks};
 use std::path::PathBuf;
 
 pub struct Urlmarks {
     pub quickmarks: Quickmarks,
     pub bookmarks: Bookmarks,
+    /// Why `bookmarks.toml` could not be read. While set, the file is never written, so a
+    /// typo in a hand edit does not cost the user their bookmarks.
+    pub broken: Option<String>,
+    /// A secret for this run, embedded in the `ermine://bookmarks` action links: an
+    /// action URL without it is refused (`Shell::page_action`).
+    pub token: String,
 }
 
 fn quickmarks_path() -> PathBuf {
@@ -16,16 +23,136 @@ fn quickmarks_path() -> PathBuf {
 }
 
 fn bookmarks_path() -> PathBuf {
+    crate::ermine_dir().join("bookmarks.toml")
+}
+
+/// qutebrowser's format, read once when `bookmarks.toml` does not exist; never written.
+fn legacy_bookmarks_path() -> PathBuf {
     crate::ermine_dir().join("bookmarks").join("urls")
 }
 
+/// The current time as RFC 3339 (`added` of new bookmarks).
+pub fn now_rfc3339() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    urlmarks::rfc3339(secs)
+}
+
+/// 128 random bits as hex: `RandomState` keys come from the OS's random source.
+fn new_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let part = |salt: u64| {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(salt);
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        );
+        h.finish()
+    };
+    format!("{:016x}{:016x}", part(1), part(std::process::id() as u64))
+}
+
+/// Where `:bookmark-import FORMAT` looks without a path: the first that exists.
+fn default_import_paths(format: &str) -> Vec<PathBuf> {
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let config = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    match format {
+        "chrome" => {
+            let base = if cfg!(target_os = "macos") {
+                let support = home.join("Library").join("Application Support");
+                vec![
+                    support.join("Google").join("Chrome"),
+                    support.join("Chromium"),
+                ]
+            } else {
+                vec![config.join("google-chrome"), config.join("chromium")]
+            };
+            base.into_iter()
+                .map(|b| b.join("Default").join("Bookmarks"))
+                .collect()
+        }
+        "qutebrowser" => vec![
+            home.join(".qutebrowser").join("bookmarks").join("urls"),
+            config.join("qutebrowser").join("bookmarks").join("urls"),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// `"Other bookmarks"` -> `Other bookmarks`: completion quotes arguments with spaces, and
+/// commands with `maxsplit` keep the quotes.
+fn unquote(s: &str) -> String {
+    let s = s.trim();
+    match s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        Some(inner) => inner.replace("\\\"", "\""),
+        None => s.to_string(),
+    }
+}
+
+/// `Work/Jira`, or `the top level` for the empty path.
+pub fn folder_name(folder: &str) -> &str {
+    if folder.is_empty() {
+        "the top level"
+    } else {
+        folder
+    }
+}
+
+/// `%XX` for everything but unreserved characters (the action links' query values).
+pub fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = bytes
+            .get(i + 1..i + 3)
+            .and_then(|h| std::str::from_utf8(h).ok())
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match bytes[i] {
+            b'%' if hex.is_some() => {
+                out.extend(hex);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 impl Urlmarks {
-    /// Read both files (missing files mean no marks). Same layout as qutebrowser's config
-    /// directory, so its `quickmarks` and `bookmarks/urls` can be copied over.
+    /// Read the files (missing files mean no marks). `quickmarks` has qutebrowser's format;
+    /// bookmarks come from `bookmarks.toml`, or once from qutebrowser's `bookmarks/urls`.
     pub fn load() -> Self {
+        let (bookmarks, broken) = Self::read_bookmarks();
         Self {
             quickmarks: Self::read_quickmarks(),
-            bookmarks: Self::read_bookmarks(),
+            bookmarks,
+            broken,
+            token: new_token(),
         }
     }
 
@@ -38,14 +165,49 @@ impl Urlmarks {
         marks
     }
 
-    fn read_bookmarks() -> Bookmarks {
-        let text = std::fs::read_to_string(bookmarks_path()).unwrap_or_default();
-        Bookmarks::parse(&text)
+    /// `bookmarks.toml`; without it, `bookmarks/urls` migrated to the top level (and
+    /// written as `bookmarks.toml`; the old file is left alone).
+    fn read_bookmarks() -> (Bookmarks, Option<String>) {
+        let path = bookmarks_path();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => match Bookmarks::from_toml(&text) {
+                Ok((marks, warnings)) => {
+                    for w in warnings {
+                        tracing::warn!("{w}");
+                    }
+                    (marks, None)
+                }
+                Err(e) => {
+                    let why = format!("{}: {e}", path.display());
+                    tracing::error!("bookmarks not loaded, the file is left as it is: {why}");
+                    (Bookmarks::default(), Some(why))
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Ok(text) = std::fs::read_to_string(legacy_bookmarks_path()) else {
+                    return (Bookmarks::default(), None);
+                };
+                let marks = Bookmarks::from_qutebrowser(&text, &now_rfc3339());
+                tracing::info!(
+                    "migrated {} bookmarks from bookmarks/urls to bookmarks.toml",
+                    marks.len()
+                );
+                if !marks.is_empty() {
+                    write_file(path, marks.to_toml());
+                }
+                (marks, None)
+            }
+            Err(e) => {
+                let why = format!("{}: {e}", path.display());
+                tracing::error!("bookmarks not loaded: {why}");
+                (Bookmarks::default(), Some(why))
+            }
+        }
     }
 }
 
 /// Write `text` to `path` off the main thread (the files are tiny, but the main thread
-/// never does file I/O).
+/// never does file I/O), through a temporary file and a rename.
 fn write_file(path: PathBuf, text: String) {
     std::thread::spawn(move || {
         if let Some(dir) = path.parent() {
@@ -59,13 +221,56 @@ fn write_file(path: PathBuf, text: String) {
     });
 }
 
+/// The commands `ermine://bookmarks` links may run.
+const PAGE_ACTIONS: &[&str] = &[
+    "bookmark-del",
+    "bookmark-move",
+    "bookmark-folder-del",
+    "bookmark-folder-rename",
+    "cmd-set-text",
+];
+
 impl Shell {
     fn save_quickmarks(&self) {
         write_file(quickmarks_path(), self.urlmarks.quickmarks.to_text());
     }
 
-    fn save_bookmarks(&self) {
-        write_file(bookmarks_path(), self.urlmarks.bookmarks.to_text());
+    /// Write `bookmarks.toml` and reload the `ermine://bookmarks` pages. Returns false (and
+    /// says why) when the file could not be read at startup and is protected.
+    fn save_bookmarks(&mut self) -> bool {
+        if self.bookmarks_locked() {
+            return false;
+        }
+        write_file(bookmarks_path(), self.urlmarks.bookmarks.to_toml());
+        self.reload_bookmark_pages();
+        true
+    }
+
+    /// True (and says why) while `bookmarks.toml` could not be read: commands that change
+    /// bookmarks check this first, so memory and file never part ways.
+    fn bookmarks_locked(&mut self) -> bool {
+        let Some(why) = &self.urlmarks.broken else {
+            return false;
+        };
+        self.error(format!(
+            "bookmarks.toml could not be read, so it is not overwritten ({why}); \
+             fix it and run :bookmarks-reload"
+        ));
+        true
+    }
+
+    /// Every tab showing `ermine://bookmarks`, in every window, shows the change.
+    fn reload_bookmark_pages(&self) {
+        let is_page = |url: &str| {
+            url.starts_with("ermine://bookmarks") || url.starts_with("qute://bookmarks")
+        };
+        let tabs = self
+            .tabs
+            .iter()
+            .chain(self.others.iter().flat_map(|w| w.tabs.iter()));
+        for t in tabs.filter(|t| !t.closing && is_page(&t.url)) {
+            t.browser.reload();
+        }
     }
 
     /// The current page's URL without a password, as qutebrowser stores bookmarks.
@@ -87,8 +292,69 @@ impl Shell {
         }
     }
 
+    /// The existing folders as prompt suggestions (with their bookmark counts).
+    fn folder_suggestions(&self) -> (String, Vec<Item>) {
+        let b = &self.urlmarks.bookmarks;
+        let items = b
+            .folders()
+            .iter()
+            .map(|f| Item {
+                text: f.clone(),
+                desc: match b.count_in(f) {
+                    1 => "1 bookmark".into(),
+                    n => format!("{n} bookmarks"),
+                },
+                extra: String::new(),
+            })
+            .collect();
+        ("Folders".into(), items)
+    }
+
+    /// Add a bookmark and say where it went.
+    pub(super) fn bookmark_add(&mut self, url: &str, title: &str, folder: &str, toggle: bool) {
+        if self.bookmarks_locked() {
+            return;
+        }
+        let folder = urlmarks::normalize_folder(folder);
+        match self
+            .urlmarks
+            .bookmarks
+            .add(url, title, &folder, &now_rfc3339(), toggle)
+        {
+            Ok(Added::Added { new_folder }) => {
+                if !self.save_bookmarks() {
+                    return;
+                }
+                let place = match (folder.is_empty(), new_folder) {
+                    (true, _) => String::new(),
+                    (false, false) => format!(" in {folder}"),
+                    (false, true) => format!(" in {folder} (new folder)"),
+                };
+                self.info(format!("Bookmarked {url}{place}"));
+            }
+            Ok(Added::Removed) => {
+                if self.save_bookmarks() {
+                    self.info(format!("Removed bookmark {url}"));
+                }
+            }
+            Err(e) => self.error(e.to_string()),
+        }
+    }
+
     pub(super) fn cmd_urlmark(&mut self, inv: &Invocation) {
         let args = &inv.args;
+        let changes_bookmarks = matches!(
+            inv.name.as_str(),
+            "bookmark-add"
+                | "bookmark-del"
+                | "bookmark-move"
+                | "bookmark-folder-rename"
+                | "bookmark-folder-del"
+                | "bookmark-import"
+        ) || (inv.name == "bookmark-load" && args.flag("delete"));
+        if changes_bookmarks && self.bookmarks_locked() {
+            return;
+        }
         match inv.name.as_str() {
             "bookmark-add" => {
                 let (url, title) = match (args.pos(0), args.pos(1)) {
@@ -102,27 +368,35 @@ impl Shell {
                 if url.is_empty() {
                     return self.error("No URL to bookmark".into());
                 }
-                match self
-                    .urlmarks
-                    .bookmarks
-                    .add(&url, &title, args.flag("toggle"))
-                {
-                    Ok(true) => {
-                        self.save_bookmarks();
-                        self.info(format!("Bookmarked {url}"));
+                let toggle = args.flag("toggle");
+                if args.flag("ask-folder") && args.value("folder").is_none() {
+                    if self.urlmarks.bookmarks.contains(&url) && !toggle {
+                        return self.error(urlmarks::Error::AlreadyExists.to_string());
                     }
-                    Ok(false) => {
-                        self.save_bookmarks();
-                        self.info(format!("Removed bookmark {url}"));
-                    }
-                    Err(e) => self.error(e.to_string()),
+                    let suggest = self.folder_suggestions();
+                    return self.ask(Prompt {
+                        title: format!("Bookmark {url} in folder (empty: top level):"),
+                        kind: PromptKind::Text {
+                            default: String::new(),
+                            suggest: Some(suggest),
+                            on_answer: Box::new(move |s, answer| {
+                                if let Some(folder) = answer {
+                                    s.bookmark_add(&url, &title, &folder, toggle);
+                                }
+                            }),
+                        },
+                    });
                 }
+                let folder = args.value("folder").unwrap_or("").to_string();
+                self.bookmark_add(&url, &title, &folder, toggle);
             }
             "bookmark-del" => {
                 if args.flag("all") {
                     self.urlmarks.bookmarks.clear();
-                    self.save_bookmarks();
-                    return self.info("All bookmarks deleted.".into());
+                    if self.save_bookmarks() {
+                        self.info("All bookmarks deleted.".into());
+                    }
+                    return;
                 }
                 let url = match args.pos(0) {
                     Some(u) => u.to_string(),
@@ -130,8 +404,9 @@ impl Shell {
                 };
                 match self.urlmarks.bookmarks.delete(&url) {
                     Ok(()) => {
-                        self.save_bookmarks();
-                        self.info(format!("Removed bookmark {url}"));
+                        if self.save_bookmarks() {
+                            self.info(format!("Removed bookmark {url}"));
+                        }
                     }
                     Err(e) => self.error(e.to_string()),
                 }
@@ -151,8 +426,9 @@ impl Shell {
                 if args.flag("delete") {
                     match self.urlmarks.bookmarks.delete(raw) {
                         Ok(()) => {
-                            self.save_bookmarks();
-                            self.info(format!("Removed bookmark {raw}"));
+                            if self.save_bookmarks() {
+                                self.info(format!("Removed bookmark {raw}"));
+                            }
                         }
                         Err(e) => self.error(e.to_string()),
                     }
@@ -173,9 +449,108 @@ impl Shell {
                 );
             }
             "bookmarks-reload" => {
-                self.urlmarks.bookmarks = Urlmarks::read_bookmarks();
-                let n = self.urlmarks.bookmarks.len();
-                self.info(format!("Reloaded {n} bookmarks."));
+                let (marks, broken) = Urlmarks::read_bookmarks();
+                self.urlmarks.bookmarks = marks;
+                self.urlmarks.broken = broken.clone();
+                self.reload_bookmark_pages();
+                match broken {
+                    Some(why) => self.error(format!("Bookmarks not loaded: {why}")),
+                    None => {
+                        let n = self.urlmarks.bookmarks.len();
+                        self.info(format!("Reloaded {n} bookmarks."));
+                    }
+                }
+            }
+            "bookmark-move" => {
+                let (Some(url), Some(folder)) = (args.pos(0), args.pos(1)) else {
+                    return self.error("bookmark-move: url and folder are required".into());
+                };
+                let (url, folder) = (url.to_string(), unquote(folder));
+                match self.urlmarks.bookmarks.move_to(&url, &folder) {
+                    Ok(new_folder) => {
+                        if !self.save_bookmarks() {
+                            return;
+                        }
+                        let folder = urlmarks::normalize_folder(&folder);
+                        let new = if new_folder { " (new folder)" } else { "" };
+                        self.info(format!("Moved {url} to {}{new}", folder_name(&folder)));
+                    }
+                    Err(e) => self.error(e.to_string()),
+                }
+            }
+            "bookmark-folder-rename" => {
+                let (Some(old), Some(new)) = (args.pos(0), args.pos(1)) else {
+                    return self.error("bookmark-folder-rename: old and new are required".into());
+                };
+                let (old, new) = (
+                    urlmarks::normalize_folder(&unquote(old)),
+                    urlmarks::normalize_folder(&unquote(new)),
+                );
+                match self.urlmarks.bookmarks.rename_folder(&old, &new) {
+                    Ok(n) => {
+                        if self.save_bookmarks() {
+                            self.info(format!(
+                                "Renamed folder {old} to {new} ({n} bookmarks moved)"
+                            ));
+                        }
+                    }
+                    Err(e) => self.error(e.to_string()),
+                }
+            }
+            "bookmark-folder-del" => {
+                let Some(folder) = args.pos(0) else {
+                    return self.error("bookmark-folder-del: folder is required".into());
+                };
+                let folder = urlmarks::normalize_folder(&unquote(folder));
+                let b = &self.urlmarks.bookmarks;
+                let n = b.count_in(&folder);
+                let subfolders = b.subfolders(&folder).count();
+                // A missing folder or the top level: the core refuses and says why.
+                let missing = folder.is_empty() || !b.folder_exists(&folder);
+                if missing || args.flag("force") || (n == 0 && subfolders == 0) {
+                    return self.bookmark_folder_del(&folder);
+                }
+                let parent = folder_name(urlmarks::parent_folder(&folder)).to_string();
+                let what = match (n, subfolders) {
+                    (0, s) => format!("Its {s} subfolders move"),
+                    (1, 0) => "Its bookmark moves".to_string(),
+                    (n, 0) => format!("Its {n} bookmarks move"),
+                    (n, s) => format!("Its {n} bookmarks and {s} subfolders move"),
+                };
+                self.ask_yesno(
+                    format!("Delete folder {folder}? {what} to {parent}."),
+                    false,
+                    Box::new(move |s, yes| {
+                        if yes {
+                            s.bookmark_folder_del(&folder);
+                        }
+                    }),
+                );
+            }
+            "bookmark-import" => {
+                let format = args.pos(0).unwrap_or("").to_string();
+                let path = match args.pos(1).map(unquote) {
+                    Some(p) => PathBuf::from(crate::process::expand_user(&p)),
+                    None => match default_import_paths(&format)
+                        .into_iter()
+                        .find(|p| p.exists())
+                    {
+                        Some(p) => p,
+                        None if format == "firefox-html" => {
+                            return self.error(
+                                "bookmark-import firefox-html: give the path of the exported \
+                                 bookmarks HTML file"
+                                    .into(),
+                            );
+                        }
+                        None => {
+                            return self.error(format!(
+                                "bookmark-import {format}: no bookmarks file found; give its path"
+                            ));
+                        }
+                    },
+                };
+                self.bookmark_import(format, path);
             }
             "quickmark-add" => {
                 let (Some(url), Some(name)) = (args.pos(0), args.pos(1)) else {
@@ -194,6 +569,7 @@ impl Shell {
                     title: format!("Add quickmark: Please enter a quickmark name for {url}"),
                     kind: PromptKind::Text {
                         default: String::new(),
+                        suggest: None,
                         on_answer: Box::new(move |s, answer| {
                             if let Some(name) = answer {
                                 s.quickmark_add(url, name.trim().to_string());
@@ -251,6 +627,111 @@ impl Shell {
         }
     }
 
+    fn bookmark_folder_del(&mut self, folder: &str) {
+        match self.urlmarks.bookmarks.delete_folder(folder) {
+            Ok(n) => {
+                if !self.save_bookmarks() {
+                    return;
+                }
+                let parent = folder_name(urlmarks::parent_folder(folder));
+                if n == 0 {
+                    self.info(format!("Deleted folder {folder}"));
+                } else {
+                    self.info(format!(
+                        "Deleted folder {folder}; {n} bookmarks moved to {parent}"
+                    ));
+                }
+            }
+            Err(e) => self.error(e.to_string()),
+        }
+    }
+
+    /// Read and parse the file on a thread, merge on the main thread.
+    fn bookmark_import(&mut self, format: String, path: PathBuf) {
+        self.info(format!(
+            "Importing {format} bookmarks from {}",
+            path.display()
+        ));
+        std::thread::spawn(move || {
+            let parsed = std::fs::read(&path)
+                .map_err(|e| {
+                    // macOS guards other apps' data (TCC): say how to get past it.
+                    let hint = if e.kind() == std::io::ErrorKind::PermissionDenied
+                        && cfg!(target_os = "macos")
+                    {
+                        "; macOS blocks reading another app's data: allow Ermine in System \
+                         Settings > Privacy & Security (App Management or Full Disk Access), \
+                         or export the bookmarks to HTML (chrome://bookmarks, menu, Export) \
+                         and run :bookmark-import firefox-html FILE"
+                    } else {
+                        ""
+                    };
+                    format!("{}: {e}{hint}", path.display())
+                })
+                .and_then(|bytes| {
+                    let text = String::from_utf8_lossy(&bytes);
+                    match format.as_str() {
+                        "chrome" => urlmarks::parse_chrome(&text),
+                        "firefox-html" => Ok(urlmarks::parse_netscape(&text)),
+                        "qutebrowser" => Ok(urlmarks::parse_qutebrowser(&text)),
+                        other => Err(format!("unknown format {other}")),
+                    }
+                });
+            call_on_main(move |s| match parsed {
+                Ok(_) if s.bookmarks_locked() => {}
+                Ok(imported) => {
+                    let report = s.urlmarks.bookmarks.import(imported, &now_rfc3339());
+                    tracing::info!(
+                        imported = report.imported,
+                        skipped = report.skipped,
+                        folders = report.folders.len(),
+                        "bookmark-import {format}"
+                    );
+                    if report.imported == 0 && report.new_folders == 0 {
+                        return s.info(report.to_string());
+                    }
+                    if s.save_bookmarks() {
+                        s.info(report.to_string());
+                    }
+                }
+                Err(e) => s.error(format!("bookmark-import {format}: {e}")),
+            });
+        });
+    }
+
+    /// `ermine://bookmarks/do?cmd=...&token=...`: run a bookmark command for a link on the
+    /// bookmarks page, then show the page again. `initiator` is the URL of the frame the
+    /// request came from. Refused unless that frame shows an `ermine://`/`qute://` page,
+    /// the token is this run's and the command is one of `PAGE_ACTIONS`, so a web page can
+    /// neither forge nor replay an action. Either way the answer is a redirect.
+    pub fn page_action(&mut self, query: &str, initiator: &str) -> crate::scheme::Page {
+        let back = crate::scheme::Page::redirect("ermine://bookmarks");
+        // A refusal redirects too: an action URL never commits in a tab, so a reload or
+        // Back can never resend one from an `ermine://` frame.
+        let refused = crate::scheme::Page::redirect("ermine://bookmarks/refused");
+        let param = |name: &str| {
+            query
+                .split('&')
+                .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
+                .map(percent_decode)
+                .unwrap_or_default()
+        };
+        let from_page = initiator.starts_with("ermine://") || initiator.starts_with("qute://");
+        if !from_page || param("token") != self.urlmarks.token {
+            tracing::warn!(initiator, "bookmarks page action refused");
+            return refused;
+        }
+        let cmd = param("cmd");
+        let name = cmd.split_whitespace().next().unwrap_or("");
+        if !PAGE_ACTIONS.contains(&name) {
+            tracing::warn!(cmd, "bookmarks page action refused: not a bookmark command");
+            return refused;
+        }
+        tracing::debug!(cmd, "bookmarks page action");
+        self.run_command_line(&cmd, None);
+        back
+    }
+
     /// `quickmark_add` in qutebrowser: an existing name asks before being overwritten.
     fn quickmark_add(&mut self, url: String, name: String) {
         if name.is_empty() {
@@ -284,5 +765,21 @@ impl Shell {
             }
             Err(e) => self.error(e.to_string()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percent_round_trip() {
+        let s = "bookmark-move https://a.example/?q=1&b=2 Work/Jira \"x\"";
+        let enc = percent_encode(s);
+        assert!(!enc.contains(['&', ' ', '=', '"', '/']));
+        assert_eq!(percent_decode(&enc), s);
+        assert_eq!(percent_decode("a+b%2"), "a b%2");
+        assert_eq!(unquote("\"Other bookmarks\""), "Other bookmarks");
+        assert_eq!(unquote("Work"), "Work");
     }
 }

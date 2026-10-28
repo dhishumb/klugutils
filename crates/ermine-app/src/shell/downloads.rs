@@ -168,6 +168,7 @@ impl Shell {
             title: format!("Save file to: ({name})"),
             kind: PromptKind::Text {
                 default: suggestion,
+                suggest: None,
                 on_answer: Box::new(move |s, answer| {
                     let Some(i) = s.downloads.iter().position(|d| d.id == id) else {
                         return;

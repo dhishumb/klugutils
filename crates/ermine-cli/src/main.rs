@@ -15,6 +15,7 @@ usage: ermine-cli [-s SOCKET] [--json] <what> ...
   URL...                     open URLs the way a second `ermine URL` would
   tabs                       list the tabs (index, id, url, title)
   current                    the current tab
+  bookmarks [FOLDER]         list bookmarks (folder, url, title), or those in FOLDER
   open URL [-b]              open a tab (-b: in the background)
   close [INDEX|id:ID]        close the current tab (or the given one)
   focus INDEX|id:ID          focus a tab
@@ -190,6 +191,18 @@ fn dispatch(
             } else if let Some(list) = v.as_array() {
                 for t in list {
                     print_tab(t);
+                }
+            }
+        }
+        "bookmarks" => {
+            let params = rest.first().map_or(json!({}), |f| json!({"folder": f}));
+            let v = client.call("bookmark.list", params)?;
+            if raw {
+                print(raw, &v);
+            } else {
+                for b in v.as_array().into_iter().flatten() {
+                    let s = |k: &str| b.get(k).and_then(|v| v.as_str()).unwrap_or("");
+                    println!("{}\t{}\t{}", s("folder"), s("url"), s("title"));
                 }
             }
         }

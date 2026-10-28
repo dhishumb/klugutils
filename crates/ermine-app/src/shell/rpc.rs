@@ -149,6 +149,12 @@ pub fn from_json(v: &Json) -> Value {
     }
 }
 
+/// A bookmark as RPC returns it: `{url, title, folder, added}` (`folder` `""` is the top
+/// level, `added` RFC 3339 or `""`).
+fn bookmark_json(b: &ermine_core::urlmarks::Bookmark) -> Json {
+    json!({"url": b.url, "title": b.title, "folder": b.folder, "added": b.added})
+}
+
 fn invalid(msg: &str) -> RpcError {
     RpcError::new(ERR_INVALID_PARAMS, msg)
 }
@@ -736,6 +742,7 @@ impl Shell {
                     },
                     "text" => PromptKind::Text {
                         default: str_of(&p, "default").unwrap_or_default(),
+                        suggest: None,
                         on_answer: Box::new(move |_, answer| {
                             if let Some(r) = r {
                                 match answer {
@@ -859,6 +866,47 @@ impl Shell {
                     c.types.clear();
                 }
                 Ok(Json::Null)
+            }
+            "bookmark.list" => {
+                let folder = str_of(&p, "folder")
+                    .map(|f| ermine_core::urlmarks::normalize_folder(&f))
+                    .unwrap_or_default();
+                let below = format!("{folder}/");
+                Ok(Json::Array(
+                    self.urlmarks
+                        .bookmarks
+                        .iter()
+                        .filter(|b| {
+                            folder.is_empty() || b.folder == folder || b.folder.starts_with(&below)
+                        })
+                        .map(bookmark_json)
+                        .collect(),
+                ))
+            }
+            "bookmark.add" => {
+                let (url, title) = match str_of(&p, "url") {
+                    Some(u) => (self.fuzzy_url(&u), str_of(&p, "title").unwrap_or_default()),
+                    None => (
+                        hints::strip_password(&self.state.url),
+                        str_of(&p, "title").unwrap_or_else(|| self.state.title.clone()),
+                    ),
+                };
+                if url.is_empty() {
+                    return Err(invalid("url required (no current page)"));
+                }
+                let folder = str_of(&p, "folder").unwrap_or_default();
+                let toggle = bool_of(&p, "toggle");
+                let messages = self.rpc_captured(|s| s.bookmark_add(&url, &title, &folder, toggle));
+                let result = json!({"messages": messages_json(&messages)});
+                if let Some((_, text)) = messages.iter().find(|(level, _)| level == "error") {
+                    return Err(RpcError::new(ERR_COMMAND, text.clone()).with_data(result));
+                }
+                // `null` when `toggle` removed it.
+                Ok(self
+                    .urlmarks
+                    .bookmarks
+                    .get(&url)
+                    .map_or(Json::Null, bookmark_json))
             }
             "window.list" => Ok(Json::Array(self.rpc_windows())),
             "window.raise" => {
