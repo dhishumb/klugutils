@@ -332,15 +332,15 @@ impl Shell {
 
     /// A tab's renderer died: reload it once and say so.
     pub(super) fn renderer_crashed(&mut self, browser: i32, status: &str) {
-        let Some(idx) = self.tabs.iter().position(|t| t.id == browser && !t.closing) else {
+        let Some((idx, pane)) = self.locate(browser) else {
             return;
         };
-        let title = self.tabs[idx].title.clone();
+        let title = self.tabs[idx].panes()[pane].title.clone();
         self.error(format!(
             "Renderer process for tab {} ({title}) {status}; reloading",
             idx + 1
         ));
-        self.tabs[idx].browser.reload();
+        self.tabs[idx].panes()[pane].browser.reload();
     }
 
     /// `auto_save.session` with `auto_save.interval`: write `_autosave` when the open

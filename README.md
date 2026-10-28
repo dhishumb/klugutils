@@ -8,7 +8,7 @@ Chromium (CEF). Two deliberate differences from qutebrowser:
 2. **Corporate SSO that works**: Kerberos/NTLM, client certificates, Okta FastPass, Microsoft
    Entra device compliance, PAC proxies, passkeys.
 
-Status: 0.27.0, interfaces frozen for 1.0 (`docs/INTERFACES.md`); milestones 1 (core browsing), 2 (qutebrowser parity), 3 (RPC and SDKs) and 5 (daily-driver polish) complete, milestone 4 (corporate SSO) at Entra ID device sign-in on macOS (Kerberos allowlists, netrc logins, client certificate rules, proxies, persisted sign-ins before it): RPC socket, `ermine-cli`, Python/Node/Rust SDKs, remote commands, startup scripts, example scripts, plus hints, bookmarks and quickmarks, `:spawn`, userscripts, the external editor, downloads, `ermine://` pages (the start page is a shortcuts grid), greasemonkey, adblock, windows and private windows, caret mode, bookmark folders, hints that reach menus and web components. Next: panes inside tabs, then the 1.0 freeze. qutebrowser's key model, modes, command parser,
+Status: 0.28.0, interfaces frozen for 1.0 (`docs/INTERFACES.md`); milestones 1 (core browsing), 2 (qutebrowser parity), 3 (RPC and SDKs) and 5 (daily-driver polish) complete, milestone 4 (corporate SSO) at Entra ID device sign-in on macOS (Kerberos allowlists, netrc logins, client certificate rules, proxies, persisted sign-ins before it): RPC socket, `ermine-cli`, Python/Node/Rust SDKs, remote commands, startup scripts, example scripts, plus hints, bookmarks and quickmarks, `:spawn`, userscripts, the external editor, downloads, `ermine://` pages (the start page is a shortcuts grid), greasemonkey, adblock, windows and private windows, caret mode, bookmark folders, hints that reach menus and web components, panes inside tabs. Next: panes over RPC, then the 1.0 freeze. qutebrowser's key model, modes, command parser,
 all 172 commands and all default bindings are ported to `crates/ermine-core` with the original
 tests; the shell runs them on macOS and Linux (X11), with tabs, `config.toml`, completion,
 history, sessions, prompts (HTTP auth, certificates, JavaScript dialogs), hints, bookmarks and
@@ -33,7 +33,7 @@ cmake ninja`; Arch: `pacman -S cmake ninja`).
 ### From a release
 
 ```sh
-VERSION=0.27.0
+VERSION=0.28.0
 TRIPLE=$(rustc -vV 2>/dev/null | awk -F': ' '/^host:/ { print $2 }')   # or aarch64-apple-darwin
 gh release download v${VERSION} --repo dhishumb/ermine -p "*${TRIPLE}.tar.gz*"
 shasum -a 256 -c ermine-${VERSION}-${TRIPLE}.tar.gz.sha256
@@ -53,7 +53,7 @@ survive upgrades; one password prompt the first time. `PREFIX`, `ERMINE_APP_DIR`
 `scripts/install.sh --help`.
 
 ```sh
-ermine --version    # -> ermine 0.27.0
+ermine --version    # -> ermine 0.28.0
 ermine              # or: open -a Ermine
 ```
 
@@ -65,7 +65,7 @@ and the installer refuses to swap the bundle under a running instance.
 ```sh
 git clone https://github.com/dhishumb/ermine.git
 cd ermine
-git checkout v0.27.0
+git checkout v0.28.0
 ./scripts/install.sh                      # cargo xtask bundle --release, then installs
 SKIP_BUILD=1 ./scripts/install.sh --upgrade   # later: reuse bundle/
 ```
@@ -121,12 +121,21 @@ command history. `:session-save` and `:session-load` keep sets of tabs; with `[a
 session = true` in the config the open tabs come back on the next start.
 `;;` chains commands and `{url}` expands in arguments. `:quit` or Cmd-Q quits.
 
-`⌘d` (Linux: `Alt+d`) tiles the first tabs side by side, dwm style, a master pane plus a
-stack; the pane keys are plyterm's: `⌘hjkl` move between panes, `⌘z` swaps with the
-master, `⌘n` cycles, `⌘←→` resize, `⌘↑↓` add or remove a pane, `⌘[`/`⌘]` and `⌘1`–`⌘8`
-switch tabs (`⌘9`, like `Alt+9` in qutebrowser, is the last one), `⌘?` lists every binding.
-`<Space>` has a subset: `t` toggles, `h`/`j`/`k`/`l` move, `m` goes to the master,
-`<Return>` swaps with it, `,`/`.` resize, `i`/`d` add or remove a pane.
+A tab can hold several pages side by side, plyterm's panes: `⌘d` (Linux: `Alt+d`, as for
+every `⌘` chord here) opens a pane in the current tab, dwm style, a master column on the
+left and a stack on the right. `⌘hjkl` (or `⌘⇧←↓↑→`) move between panes and `⌘n` cycles,
+`⌘w` closes a pane, `⌘z` zooms the focused one to the whole tab and back (the others stay
+open), `⌘⏎` swaps it with the master, `⌘←`/`⌘→` resize the master column. `⌘p` and one
+letter are the pane group: `n`/`s` new, `x` close, `z` zoom, `p` promote, `=`/`-` more or
+fewer masters, `t` tile or monocle, `b` breaks the pane out into its own tab, `m` moves it
+to another tab (`⌘p m 2`), and `:tab-merge 2` pulls tab 2's panes in; `;p` follows a link
+into a new pane. `⌘t` and one letter
+are the tab group: `n` new, `x` close (also `⌘x`), `h`/`l` previous/next (also `⌘[`/`⌘]`),
+`1`–`9` jump (also `⌘1`–`⌘9`; `9` is the last), `r` rename, `H`/`L` move. `⌘?` lists every
+binding, `⌘:` opens the command line. The pane chords work in insert mode too, except the
+ones a text field needs (`⌘x`, `⌘c`, `⌘v`, `⌘z`, `⌘a`, `⌘⏎`, `⌘` with arrows). `<Space>`
+has a subset: `t` zooms, `h`/`j`/`k`/`l` move, `m` goes to the master, `<Return>` swaps
+with it, `,`/`.` resize, `i`/`d` more or fewer masters. Sessions keep the panes.
 From a terminal, `ermine` returns at once and logs to `~/.ermine/ermine.log` (`-f` keeps it
 attached). Pages see your desktop's dark or light mode (`colors.webpage.preferred_color_scheme`).
 Commands can be given on the command line and run once the first tab exists, which also makes

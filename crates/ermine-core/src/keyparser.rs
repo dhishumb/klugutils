@@ -144,18 +144,17 @@ impl Default for InputConfig {
 }
 
 impl InputConfig {
-    /// qutebrowser's default bindings for every mode.
+    /// qutebrowser's default bindings for every mode, plus Ermine's pane chords
+    /// (`defaults::default_bindings` for this platform).
     pub fn with_defaults() -> Self {
         let mut cfg = Self::default();
-        for (mode, bindings) in crate::defaults::DEFAULT_BINDINGS {
-            let entry = cfg.bindings.entry((*mode).to_string()).or_default();
-            for (keys, command) in *bindings {
-                match KeySequence::parse(keys) {
-                    Ok(seq) => {
-                        entry.insert(seq, (*command).to_string());
-                    }
-                    Err(e) => tracing::warn!("default binding {keys:?}: {e}"),
+        for (mode, keys, command) in crate::defaults::default_bindings(cfg!(target_os = "macos")) {
+            let entry = cfg.bindings.entry(mode.to_string()).or_default();
+            match KeySequence::parse(&keys) {
+                Ok(seq) => {
+                    entry.insert(seq, command.to_string());
                 }
+                Err(e) => tracing::warn!("default binding {keys:?}: {e}"),
             }
         }
         cfg

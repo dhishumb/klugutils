@@ -126,7 +126,50 @@ pub const DEPRECATED: &[(&str, &str)] = &[
         "content.cookies.persist_session",
         "auth.cookies.persist_session",
     ),
+    ("tabs.tile.ratio", "panes.ratio"),
 ];
+
+/// Settings that no longer mean anything, with the sentence that explains why: they are
+/// accepted (config.toml still loads), ignored, and warned about until 1.0.0.
+pub const RETIRED: &[(&str, &str)] = &[
+    (
+        "tabs.layout",
+        "tabs.layout is gone: a tab now has its own panes (pane-new, ⌘d) and pane-zoom shows one at a time; set panes.layout instead",
+    ),
+    (
+        "tabs.tile.panes",
+        "tabs.tile.panes is gone: tabs are no longer tiled, a tab has its own panes (pane-new, ⌘d)",
+    ),
+];
+
+/// The warning for a retired setting, `None` for any other name.
+pub fn retired(name: &str) -> Option<&'static str> {
+    RETIRED.iter().find(|(n, _)| *n == name).map(|(_, w)| *w)
+}
+
+/// Renamed commands, `(old, new command line)`: 0.20's tiled-tab commands. The shell runs
+/// the new command with the old one's arguments and warns, until 1.0.0 removes them. An
+/// empty replacement does nothing but warn. (The parser's `aliases` table would only
+/// rewrite the first command of a line, so a binding like `tile-focus left ;; tile-zoom`
+/// would break; the old names stay registered as deprecated commands instead.)
+pub const DEPRECATED_COMMANDS: &[(&str, &str)] = &[
+    ("tile-focus", "pane-focus"),
+    ("tile-zoom", "pane-promote"),
+    ("tile-ratio", "pane-ratio"),
+    ("tile-toggle", "pane-layout toggle"),
+    ("tile-count", ""),
+];
+
+/// `(replacement, warning)` for a deprecated command name.
+pub fn command_deprecation(name: &str) -> Option<(&'static str, String)> {
+    let (_, new) = DEPRECATED_COMMANDS.iter().find(|(old, _)| *old == name)?;
+    let warning = if new.is_empty() {
+        format!("{name} does nothing: panes are opened with pane-new now")
+    } else {
+        format!("{name} is now {new}; update your bindings (it goes away in 1.0.0)")
+    };
+    Some((new, warning))
+}
 
 /// The current name of a setting: `name` itself, or what a deprecated name became.
 pub fn canonical(name: &str) -> &str {
@@ -145,7 +188,12 @@ pub fn deprecation(name: &str) -> Option<String> {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConfigError {
     NoSuchSetting(String),
-    Invalid { name: String, msg: String },
+    /// A setting from an older model (`RETIRED`): the message says what replaced it.
+    Retired(&'static str),
+    Invalid {
+        name: String,
+        msg: String,
+    },
     NoPatternSupport(String),
     Parse(String),
 }
@@ -154,6 +202,7 @@ impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ConfigError::NoSuchSetting(n) => write!(f, "No option '{n}'"),
+            ConfigError::Retired(why) => f.write_str(why),
             ConfigError::Invalid { name, msg } => write!(f, "Invalid value for {name}: {msg}"),
             ConfigError::NoPatternSupport(n) => {
                 write!(f, "{n} does not support URL patterns")
@@ -292,6 +341,9 @@ impl Config {
         scope: Scope,
     ) -> Result<(), ConfigError> {
         let name = canonical(name);
+        if let Some(why) = retired(name) {
+            return Err(ConfigError::Retired(why));
+        }
         let spec = spec(name).ok_or_else(|| ConfigError::NoSuchSetting(name.into()))?;
         // TOML has no null; `persistent_toml` writes qutebrowser's None as the string "null".
         let value = match value {
@@ -348,6 +400,9 @@ impl Config {
         scope: Scope,
     ) -> Result<Value, ConfigError> {
         let name = canonical(name);
+        if let Some(why) = retired(name) {
+            return Err(ConfigError::Retired(why));
+        }
         let spec = spec(name).ok_or_else(|| ConfigError::NoSuchSetting(name.into()))?;
         let value = parse_value(spec, text).map_err(|msg| ConfigError::Invalid {
             name: name.into(),
@@ -658,12 +713,13 @@ fn flatten(
                 flatten(&format!("{prefix}.{k}"), v, out, warnings);
             }
         }
-        value => match deprecation(prefix) {
-            Some(w) => {
+        value => match (deprecation(prefix), retired(prefix)) {
+            (Some(w), _) => {
                 warnings.push(w);
                 out.push((canonical(prefix).to_string(), from_toml(&value)));
             }
-            None => warnings.push(format!("No option '{prefix}'")),
+            (None, Some(why)) => warnings.push(why.to_string()),
+            (None, None) => warnings.push(format!("No option '{prefix}'")),
         },
     }
 }
@@ -1218,6 +1274,78 @@ match = "bad pattern with spaces"
         assert_eq!(c.get("auth.netrc.enabled"), Value::Bool(false));
         assert_eq!(deprecation("auth.netrc.enabled"), None);
         assert_eq!(deprecation("nope"), None);
+    }
+
+    #[test]
+    fn tiled_tab_settings() {
+        // tabs.tile.ratio became panes.ratio; tabs.layout and tabs.tile.panes are ignored
+        // with a sentence about the pane model.
+        let mut c = Config::new();
+        let warnings = c
+            .load_toml(
+                "[tabs]\nlayout = \"tile\"\nwrap = false\n[tabs.tile]\npanes = 4\nratio = 0.6\n",
+                Scope::File,
+            )
+            .unwrap();
+        assert_eq!(c.get("panes.ratio"), Value::Float(0.6));
+        assert_eq!(c.get("tabs.wrap"), Value::Bool(false));
+        assert_eq!(c.get("tabs.layout"), Value::Null);
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with("tabs.layout is gone: a tab now has its own panes"))
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.starts_with("tabs.tile.panes is gone"))
+        );
+        assert!(
+            warnings.contains(&"tabs.tile.ratio is now panes.ratio; update config.toml".into())
+        );
+        let err = c
+            .set_str("tabs.layout", "tile", None, Scope::Temp)
+            .unwrap_err();
+        assert!(err.to_string().contains("panes.layout"), "{err}");
+        for (name, _) in RETIRED {
+            assert!(spec(name).is_none(), "{name} still exists");
+        }
+        assert_eq!(c.get("panes.layout"), Value::Str("tile".into()));
+        assert_eq!(c.get("panes.new_position"), Value::Str("stack".into()));
+        assert_eq!(c.get("panes.masters"), Value::Int(1));
+        c.set_str("panes.layout", "monocle", None, Scope::Temp)
+            .unwrap();
+        assert!(
+            c.set_str("panes.layout", "single", None, Scope::Temp)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn deprecated_commands() {
+        let reg = crate::commands::builtin_commands();
+        for (old, new) in DEPRECATED_COMMANDS {
+            let spec = reg.get(old).expect("old name stays registered until 1.0.0");
+            assert!(spec.deprecated.is_some(), "{old} not marked deprecated");
+            if let Some(first) = new.split_whitespace().next() {
+                assert!(reg.get(first).is_some(), "{new} is no command");
+            }
+        }
+        assert_eq!(
+            command_deprecation("tile-focus"),
+            Some((
+                "pane-focus",
+                "tile-focus is now pane-focus; update your bindings (it goes away in 1.0.0)".into()
+            ))
+        );
+        assert!(
+            command_deprecation("tile-count")
+                .unwrap()
+                .1
+                .contains("pane-new")
+        );
+        assert_eq!(command_deprecation("pane-focus"), None);
     }
 
     #[test]

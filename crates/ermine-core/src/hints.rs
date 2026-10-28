@@ -26,10 +26,12 @@ pub enum HintTarget {
     Userscript,
     Spawn,
     Delete,
+    /// Ermine: open the link in a new pane of the current tab (`pane-new`).
+    Pane,
 }
 
 impl HintTarget {
-    pub const ALL: [HintTarget; 16] = [
+    pub const ALL: [HintTarget; 17] = [
         HintTarget::Normal,
         HintTarget::Current,
         HintTarget::Tab,
@@ -46,6 +48,7 @@ impl HintTarget {
         HintTarget::Userscript,
         HintTarget::Spawn,
         HintTarget::Delete,
+        HintTarget::Pane,
     ];
 
     pub fn name(self) -> &'static str {
@@ -66,6 +69,7 @@ impl HintTarget {
             HintTarget::Userscript => "userscript",
             HintTarget::Spawn => "spawn",
             HintTarget::Delete => "delete",
+            HintTarget::Pane => "pane",
         }
     }
 
@@ -92,6 +96,7 @@ impl HintTarget {
             HintTarget::Userscript => "Call userscript via hint",
             HintTarget::Spawn => "Spawn command via hint",
             HintTarget::Delete => "Delete an element",
+            HintTarget::Pane => "Follow hint in new pane",
         }
     }
 
@@ -104,6 +109,7 @@ impl HintTarget {
                 | HintTarget::Run
                 | HintTarget::Fill
                 | HintTarget::Spawn
+                | HintTarget::Pane
         )
     }
 
@@ -128,7 +134,8 @@ impl HintTarget {
             | HintTarget::Normal
             | HintTarget::Current
             | HintTarget::Yank
-            | HintTarget::YankPrimary => true,
+            | HintTarget::YankPrimary
+            | HintTarget::Pane => true,
             HintTarget::Tab => tabs_background,
             _ => false,
         }

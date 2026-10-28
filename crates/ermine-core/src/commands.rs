@@ -26,23 +26,67 @@ pub fn builtin_commands() -> CommandRegistry {
         "adblock-update",
         "Update block lists for both the host- and the Brave ad blocker.",
     ));
-    // Ermine-only: tiled tabs (dwm style).
-    r.register(CommandSpec::new(
-        "tile-toggle",
-        "Show the first tabs side by side (master + stack) or one at a time; flips `tabs.layout`.",
-    ));
+    // Ermine-only: panes inside tabs (plyterm's model, dwm layout). A tab has one or more
+    // panes; commands that act on "the page" act on the focused pane of the current tab.
     r.register(
-        CommandSpec::new("tile-focus", "Focus another pane: left/master, right, up, down (within the stack), next (default) or prev.")
-            .arg(ArgSpec::optional("which", "left, right, up, down, master, next or prev.")),
+        CommandSpec::new(
+            "pane-new",
+            "Open a pane in the current tab (at `url.default_page` without URL) and focus it; `panes.new_position` says where.",
+        )
+        .arg(ArgSpec::optional("url", "The URL to open."))
+        .maxsplit(0),
+    );
+    r.register(
+        CommandSpec::new(
+            "pane-close",
+            "Close the focused pane; closing the last pane closes the tab.",
+        )
+        .arg(ArgSpec::flag(
+            "force",
+            'f',
+            "Close the tab even if it is pinned (when this is its last pane).",
+        )),
+    );
+    r.register(
+        CommandSpec::new(
+            "pane-focus",
+            "Focus another pane of the current tab: left, right, up, down, next (default), prev or master.",
+        )
+        .arg(
+            ArgSpec::optional("which", "left, right, up, down, next, prev or master.")
+                .choices(&["left", "right", "up", "down", "next", "prev", "master"]),
+        )
+        .count(),
     );
     r.register(CommandSpec::new(
-        "tile-zoom",
-        "Swap the current tab with the master pane.",
+        "pane-zoom",
+        "Show the focused pane alone (monocle) or all panes again (tile).",
+    ));
+    r.register(
+        CommandSpec::new("pane-layout", "Set how the current tab shows its panes.").arg(
+            ArgSpec::positional("layout", "tile, monocle or toggle.")
+                .choices(&["tile", "monocle", "toggle"]),
+        ),
+    );
+    r.register(CommandSpec::new(
+        "pane-promote",
+        "Swap the focused pane with the master (dwm's zoom); the master swaps with the next pane.",
     ));
     r.register(
         CommandSpec::new(
-            "tile-count",
-            "Set how many tabs are tiled (`tabs.tile.panes`): a number, + or -.",
+            "pane-ratio",
+            "Set the master column's share of the current tab's width: a number, + or -.",
+        )
+        .arg(ArgSpec::optional(
+            "ratio",
+            "0.1 to 0.9, + or - (steps of 0.05; a count multiplies the step).",
+        ))
+        .count(),
+    );
+    r.register(
+        CommandSpec::new(
+            "pane-masters",
+            "Set how many panes share the master column of the current tab (dwm's nmaster): a number, + or -.",
         )
         .arg(ArgSpec::optional(
             "count",
@@ -50,16 +94,81 @@ pub fn builtin_commands() -> CommandRegistry {
         ))
         .count(),
     );
+    r.register(CommandSpec::new(
+        "pane-break",
+        "Move the focused pane into a new tab right after the current one.",
+    ));
     r.register(
         CommandSpec::new(
-            "tile-ratio",
-            "Set the master pane's share of the width (`tabs.tile.ratio`): a number, + or -.",
+            "pane-move",
+            "Move the focused pane to the bottom of another tab's stack; asks which tab without an index.",
         )
         .arg(ArgSpec::optional(
-            "ratio",
-            "0.1 to 0.9, + or - (steps of 0.05).",
+            "index",
+            "The 1-based tab index, or `new` for a new tab (the same as pane-break).",
         ))
         .count(),
+    );
+    r.register(
+        CommandSpec::new(
+            "tab-merge",
+            "Bring every pane of another tab into the current tab, which closes the other tab.",
+        )
+        .arg(ArgSpec::optional(
+            "index",
+            "The 1-based index of the tab to merge in (count takes precedence).",
+        ))
+        .count(),
+    );
+    r.register(
+        CommandSpec::new(
+            "pane-rename",
+            "Name the focused pane; asks without a name, an empty name clears it.",
+        )
+        .arg(ArgSpec::optional("name", "The new name."))
+        .maxsplit(0),
+    );
+    r.register(
+        CommandSpec::new(
+            "tab-rename",
+            "Name the current tab (shown in the tab bar instead of the title); asks without a name, an empty name clears it.",
+        )
+        .arg(ArgSpec::optional("name", "The new name."))
+        .maxsplit(0),
+    );
+    // Deprecated: 0.20's tiled tabs. They run their pane replacement (`config::DEPRECATED_COMMANDS`)
+    // with a warning until 1.0.0 removes them.
+    r.register(
+        CommandSpec::new("tile-toggle", "Deprecated: pane-layout toggle.")
+            .deprecated("tile-toggle is now pane-layout toggle"),
+    );
+    r.register(
+        CommandSpec::new("tile-focus", "Deprecated: pane-focus.")
+            .arg(ArgSpec::optional(
+                "which",
+                "left, right, up, down, master, next or prev.",
+            ))
+            .count()
+            .deprecated("tile-focus is now pane-focus"),
+    );
+    r.register(
+        CommandSpec::new("tile-zoom", "Deprecated: pane-promote.")
+            .deprecated("tile-zoom is now pane-promote"),
+    );
+    r.register(
+        CommandSpec::new(
+            "tile-count",
+            "Deprecated: does nothing; panes are opened with pane-new.",
+        )
+        .arg(ArgSpec::optional("count", "Ignored."))
+        .count()
+        .deprecated("panes are opened with pane-new now"),
+    );
+    r.register(
+        CommandSpec::new("tile-ratio", "Deprecated: pane-ratio.")
+            .arg(ArgSpec::optional("ratio", "0.1 to 0.9, + or -."))
+            .count()
+            .deprecated("tile-ratio is now pane-ratio"),
     );
     // Ermine-only end.
     // Ermine-only: the searchable bindings list (`<Space>?`, `F1`).
@@ -735,6 +844,9 @@ pub fn builtin_commands() -> CommandRegistry {
             .arg(ArgSpec::flag("window", 'w', "Open in a new window."))
             .arg(ArgSpec::flag("secure", 's', "Force HTTPS."))
             .arg(ArgSpec::flag("private", 'p', "Open a new window in private browsing mode."))
+            // Ermine-only: panes inside tabs.
+            .arg(ArgSpec::flag("pane", 'P', "Open in a new pane of the current tab."))
+            // Ermine-only end.
             .arg(ArgSpec::optional("url", "The URL to open."))
             .maxsplit(0)
             .count(),
@@ -1641,7 +1753,7 @@ pub fn builtin_commands() -> CommandRegistry {
 mod tests {
     use super::*;
     use crate::command::{CommandError, CommandParser, ParserConfig};
-    use crate::defaults::DEFAULT_BINDINGS;
+    use crate::defaults::default_bindings;
     use crate::keys::KeySequence;
 
     #[test]
@@ -1650,8 +1762,9 @@ mod tests {
         let parser = CommandParser::new(false, true);
         let cfg = ParserConfig::default();
         let mut problems = Vec::new();
-        for (mode, bindings) in DEFAULT_BINDINGS {
-            for (keys, cmdline) in *bindings {
+        for mac in [true, false] {
+            for (mode, keys, cmdline) in default_bindings(mac) {
+                let keys = keys.as_str();
                 if let Err(e) = KeySequence::parse(keys) {
                     problems.push(format!("{mode} {keys:?}: {e}"));
                 }
@@ -1724,16 +1837,16 @@ mod tests {
 
     #[test]
     fn config_edit_on_cmd_comma() {
-        let normal = DEFAULT_BINDINGS
-            .iter()
-            .find(|(mode, _)| *mode == "normal")
-            .unwrap()
-            .1;
+        let all = default_bindings(true);
         for keys in ["<Meta-,>", "<Alt-,>"] {
             let seq = KeySequence::parse(keys).unwrap();
             // A comma inside `<...>` is the key, not a separator; shown Qt-style.
             assert_eq!(seq.to_string(), keys.replace('-', "+"));
-            assert!(normal.contains(&(keys, "config-edit")), "{keys}");
+            assert!(
+                all.iter()
+                    .any(|(m, k, c)| *m == "normal" && k == keys && *c == "config-edit"),
+                "{keys}"
+            );
         }
     }
 

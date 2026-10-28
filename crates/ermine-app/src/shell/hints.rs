@@ -518,6 +518,17 @@ impl Shell {
                 Err(e) => self.error(e),
             },
             HintTarget::Delete => self.hint_js(tab, &format!("remove({})", elem.id)),
+            // The resolved `href`, also for links whose real target a script decides: a
+            // pane cannot take a modified click the way a tab does.
+            HintTarget::Pane => match url_for(&elem) {
+                Ok(url) => {
+                    if add_history {
+                        self.history.visit(&url, "");
+                    }
+                    self.add_pane(&url);
+                }
+                Err(e) => self.error(e),
+            },
             HintTarget::Download => match url_for(&elem) {
                 Ok(url) => self.start_download(&url),
                 Err(e) => self.error(e),

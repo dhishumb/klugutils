@@ -1,5 +1,11 @@
 //! Sessions: the open tabs saved to `~/.ermine/sessions/<name>.toml` and restored later.
 //! TOML rather than qutebrowser's YAML (same information; an importer can come later).
+//!
+//! A tab with one pane is written as before panes existed (`url`, `title`, `pinned`), so
+//! older sessions load unchanged and older Ermines read newer sessions as the focused
+//! pane of every tab. A tab with more panes (or a named pane) adds `panes = [{url, title,
+//! name}]`, `focused`, `layout`, `ratio` and `masters`; `url`/`title` stay the focused
+//! pane's.
 
 use std::path::PathBuf;
 
@@ -20,9 +26,50 @@ pub struct SessionWindow {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionTab {
+    /// The focused pane's URL and title.
     pub url: String,
     pub title: String,
     pub pinned: bool,
+    /// The tab's name (`tab-rename`).
+    pub name: Option<String>,
+    /// Every pane in dwm order; empty for a tab with a single unnamed pane.
+    pub panes: Vec<SessionPane>,
+    /// Index of the focused pane in `panes`.
+    pub focused: usize,
+    /// `tile` or `monocle`; `None` takes `panes.layout`.
+    pub layout: Option<String>,
+    pub ratio: Option<f64>,
+    pub masters: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SessionPane {
+    pub url: String,
+    pub title: String,
+    pub name: Option<String>,
+}
+
+impl SessionTab {
+    /// A tab with one pane showing `url`.
+    pub fn single(url: &str) -> Self {
+        SessionTab {
+            url: url.to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// The panes to open: `panes`, or the single pane `url`/`title` describe.
+    pub fn pane_list(&self) -> Vec<SessionPane> {
+        if self.panes.is_empty() {
+            vec![SessionPane {
+                url: self.url.clone(),
+                title: self.title.clone(),
+                name: None,
+            }]
+        } else {
+            self.panes.clone()
+        }
+    }
 }
 
 pub fn dir() -> PathBuf {
@@ -109,6 +156,35 @@ fn tabs_to_toml(tabs: &[SessionTab]) -> Vec<toml::Value> {
             if t.pinned {
                 tab.insert("pinned".into(), toml::Value::Boolean(true));
             }
+            if let Some(name) = &t.name {
+                tab.insert("name".into(), toml::Value::String(name.clone()));
+            }
+            if !t.panes.is_empty() {
+                let panes = t
+                    .panes
+                    .iter()
+                    .map(|p| {
+                        let mut pane = toml::Table::new();
+                        pane.insert("url".into(), toml::Value::String(p.url.clone()));
+                        pane.insert("title".into(), toml::Value::String(p.title.clone()));
+                        if let Some(name) = &p.name {
+                            pane.insert("name".into(), toml::Value::String(name.clone()));
+                        }
+                        toml::Value::Table(pane)
+                    })
+                    .collect();
+                tab.insert("panes".into(), toml::Value::Array(panes));
+                tab.insert("focused".into(), toml::Value::Integer(t.focused as i64));
+            }
+            if let Some(layout) = &t.layout {
+                tab.insert("layout".into(), toml::Value::String(layout.clone()));
+            }
+            if let Some(ratio) = t.ratio {
+                tab.insert("ratio".into(), toml::Value::Float(ratio));
+            }
+            if let Some(masters) = t.masters {
+                tab.insert("masters".into(), toml::Value::Integer(masters as i64));
+            }
             toml::Value::Table(tab)
         })
         .collect()
@@ -119,28 +195,72 @@ fn tabs_from_toml(v: Option<&toml::Value>) -> Vec<SessionTab> {
         .map(|arr| {
             arr.iter()
                 .filter_map(|t| t.as_table())
-                .map(|t| SessionTab {
-                    url: t
-                        .get("url")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    title: t
-                        .get("title")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                    pinned: t.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false),
-                })
-                .filter(|t| !t.url.is_empty())
+                .map(tab_from_toml)
+                .filter(|t| !t.url.is_empty() || !t.panes.is_empty())
                 .collect()
         })
         .unwrap_or_default()
 }
 
+fn str_of(t: &toml::Table, key: &str) -> Option<String> {
+    t.get(key).and_then(|v| v.as_str()).map(str::to_string)
+}
+
+fn tab_from_toml(t: &toml::Table) -> SessionTab {
+    let panes: Vec<SessionPane> = t
+        .get("panes")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| p.as_table())
+                .map(|p| SessionPane {
+                    url: str_of(p, "url").unwrap_or_default(),
+                    title: str_of(p, "title").unwrap_or_default(),
+                    name: str_of(p, "name"),
+                })
+                .filter(|p| !p.url.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let focused = t
+        .get("focused")
+        .and_then(|v| v.as_integer())
+        .unwrap_or(0)
+        .clamp(0, panes.len().saturating_sub(1) as i64) as usize;
+    let mut tab = SessionTab {
+        url: str_of(t, "url").unwrap_or_default(),
+        title: str_of(t, "title").unwrap_or_default(),
+        pinned: t.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false),
+        name: str_of(t, "name"),
+        panes,
+        focused,
+        layout: str_of(t, "layout"),
+        ratio: t
+            .get("ratio")
+            .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64))),
+        masters: t
+            .get("masters")
+            .and_then(|v| v.as_integer())
+            .map(|m| m.max(1) as usize),
+    };
+    // A hand-edited file may give only `panes`: the focused one is the tab's URL.
+    if tab.url.is_empty()
+        && let Some(p) = tab.panes.get(tab.focused)
+    {
+        tab.url = p.url.clone();
+        tab.title = p.title.clone();
+    }
+    tab
+}
+
 pub fn load(name: &str) -> Result<Session, String> {
     let text = std::fs::read_to_string(path(name)).map_err(|e| format!("Session {name}: {e}"))?;
-    let doc: toml::Table = toml::from_str(&text).map_err(|e| format!("Session {name}: {e}"))?;
+    from_text(&text).map_err(|e| format!("Session {name}: {e}"))
+}
+
+/// Parse a session file's text (what `to_text` writes, or any older version of it).
+pub fn from_text(text: &str) -> Result<Session, String> {
+    let doc: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
     let current = doc
         .get("current")
         .and_then(|v| v.as_integer())
@@ -174,4 +294,67 @@ pub fn load(name: &str) -> Result<Session, String> {
 
 pub fn delete(name: &str) -> std::io::Result<()> {
     std::fs::remove_file(path(name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file written by 0.25 (one URL per tab) loads as single-pane tabs.
+    #[test]
+    fn old_sessions_load_as_single_panes() {
+        let s = from_text(
+            "current = 1\n[[tabs]]\nurl = \"https://a.example/\"\ntitle = \"A\"\n\
+             [[tabs]]\nurl = \"ermine://start\"\ntitle = \"Start\"\npinned = true\n",
+        )
+        .unwrap();
+        assert_eq!(s.current, 1);
+        assert_eq!(s.tabs.len(), 2);
+        assert!(
+            s.tabs
+                .iter()
+                .all(|t| t.panes.is_empty() && t.layout.is_none())
+        );
+        assert_eq!(s.tabs[1].pane_list().len(), 1);
+        assert_eq!(s.tabs[1].pane_list()[0].url, "ermine://start");
+        assert!(s.tabs[1].pinned);
+    }
+
+    #[test]
+    fn panes_round_trip() {
+        let tab = SessionTab {
+            url: "https://b.example/".into(),
+            title: "B".into(),
+            pinned: false,
+            name: Some("work".into()),
+            panes: vec![
+                SessionPane {
+                    url: "https://a.example/".into(),
+                    title: "A".into(),
+                    name: None,
+                },
+                SessionPane {
+                    url: "https://b.example/".into(),
+                    title: "B".into(),
+                    name: Some("docs".into()),
+                },
+            ],
+            focused: 1,
+            layout: Some("monocle".into()),
+            ratio: Some(0.6),
+            masters: Some(2),
+        };
+        let session = Session {
+            tabs: vec![tab, SessionTab::single("ermine://start")],
+            current: 0,
+            windows: vec![SessionWindow {
+                tabs: vec![SessionTab::single("https://c.example/")],
+                current: 0,
+            }],
+        };
+        let text = to_text(&session);
+        assert_eq!(from_text(&text).unwrap(), session, "{text}");
+        // The single-pane tab is written the old way.
+        assert_eq!(text.matches("[[tabs.panes]]").count(), 2, "{text}");
+    }
 }

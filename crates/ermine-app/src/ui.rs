@@ -13,6 +13,8 @@ pub struct TabLabel {
     pub loading: bool,
     pub pinned: bool,
     pub muted: bool,
+    /// How many panes the tab has; more than one shows as ` ·N`.
+    pub panes: usize,
 }
 
 /// The completion menu as drawn: categories of rows (text, description, extra).
@@ -186,7 +188,7 @@ pub fn apply_cmdline_op(
     }
 }
 
-/// A tiled pane's frame (logical pixels) for the focus border.
+/// A pane's frame (logical pixels) for the focus border.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PaneFrame {
     pub x: f32,
@@ -197,8 +199,10 @@ pub struct PaneFrame {
 }
 
 pub struct ChromeState {
-    /// Tiled panes to frame (empty unless `tabs.layout = tile`).
+    /// The current tab's panes to frame (empty for one pane or monocle).
     pub panes: Vec<PaneFrame>,
+    /// `(focused, count)` of the current tab's panes in monocle, shown as `pane 2/3`.
+    pub pane_position: Option<(usize, usize)>,
     /// A readline edit to apply to the command line on the next frame.
     pub cmdline_op: Option<CmdlineOp>,
     /// What the last kill put aside (`rl-yank`).
@@ -241,6 +245,7 @@ impl Default for ChromeState {
         Self {
             prompt: None,
             panes: Vec::new(),
+            pane_position: None,
             cmdline_op: None,
             kill_ring: String::new(),
             completion: None,
@@ -528,6 +533,9 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
                         text.push_str("[M] ");
                     }
                     text.push_str(&truncate(title, 32));
+                    if tab.panes > 1 {
+                        text.push_str(&format!(" ·{}", tab.panes));
+                    }
                     if tab.loading {
                         text.push_str(" …");
                     }
@@ -654,6 +662,10 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
                             chrome.tabs.len().max(1)
                         ));
                         ui.separator();
+                        if let Some((pane, count)) = chrome.pane_position {
+                            ui.monospace(format!("pane {pane}/{count}"));
+                            ui.separator();
+                        }
                         ui.monospace(&chrome.keystring);
                     });
                 }
