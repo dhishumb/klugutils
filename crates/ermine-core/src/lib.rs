@@ -13,6 +13,7 @@ pub mod hints;
 pub mod keyparser;
 pub mod keys;
 pub mod modeman;
+pub mod panes;
 pub mod runner;
 pub mod settings;
 pub mod split;
