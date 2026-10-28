@@ -316,8 +316,11 @@ ${MIGRATED}
 First run:
 
   - Open the panel:         Ctrl+Shift+v  (or: $CLI show)
-  - Launcher:               Ctrl+Shift+Space  (Clipboard, Processes; or: $CLI menu)
+  - Launcher:               Ctrl+Shift+Space  (Clipboard, Notes, Processes, Tatami; or: $CLI menu)
   - Processes:              Ctrl+Shift+p  (search, Enter sends TERM)
+  - Notes:                  Ctrl+Shift+n  (label, Enter, type; Esc saves; or: $CLI note)
+  - Tatami windows:         in the launcher when tatami is installed; Settings → Hotkeys
+                            → Show Tatami windows sets a hotkey (off by default)
                             Scripts:  ls | $CLI menu   prints the line you pick
   - Command line:           $CLI --help   (copy / paste / ls / rm / pin / clear / status)
   - Accessibility:          ${APP_NAME} has a new bundle id, so macOS asks again:
@@ -332,6 +335,7 @@ First run:
 Keybinds (full reference: docs/USER_GUIDE.md):
   Ctrl+Shift+v       toggle panel           Ctrl+Shift+1..9   paste slot N directly
   Ctrl+Shift+Space   launcher               Ctrl+Shift+p      processes
+  Ctrl+Shift+n       new note               Ctrl+Enter        save note / paste a note
   Up/Down, Enter     select / paste         Tab               text > media > pinned > secrets
   Ctrl+p             pin / unpin            Ctrl+s            save selected as a Secret
   Ctrl+n             name an item           Ctrl+Backspace    delete selected
@@ -342,6 +346,7 @@ Data under $DATA_DIR:
   items.json       history and pinned items    (encrypted)
   blobs/           image items                 (encrypted)
   secrets.json     labels of keychain Secrets  (encrypted; values are in the macOS Keychain)
+  notes.json       your notes                  (encrypted)
   .key             the encryption key, mode 0600
   pluck.log        the daemon's log;  pluck.sock  the CLI socket
 

@@ -76,16 +76,22 @@ If you'd rather always paste yourself, turn off **Settings → General →
 `Ctrl+Shift+Space` (Settings → Hotkeys → **Show launcher**), or `pluck
 menu` typed in a terminal, opens the panel one level up, on the
 **root**: a list of sources. `Ctrl+Shift+p` (**Show processes**) skips
-the root and opens Processes directly.
+the root and opens Processes directly; `Ctrl+Shift+n` (**New note**)
+opens the [note editor](#notes).
 
 ```
 ┌──────────────────────────────┐
 │ Search                       │
 │ ▸  Clipboard                 │
+│ ▸  Notes                     │
 │ ▸  Processes                 │
+│ ▸  Tatami                    │
 │ ↵ open   Ctrl+, settings   esc   │
 └──────────────────────────────┘
 ```
+
+**Tatami** is listed only when the `tatami` command is installed (see
+[Tatami](#tatami)).
 
 - `Enter` or `→` opens the highlighted source; inside it the search
   field says `Search Clipboard` (or `Search Processes`), and the footer
@@ -96,8 +102,10 @@ the root and opens Processes directly.
   keeps `TEXT · MEDIA · PINNED · SECRETS`, Processes has none.
 - **Typing at the root searches every source**: the sources whose name
   matches, then up to 20 matches from each (the clipboard's TEXT tab,
-  the processes), each after its source's name in grey. `Enter` acts on
-  a match directly: a clip is pasted, a process is sent SIGTERM.
+  the notes, the processes, Tatami's windows), each after its source's
+  name in grey. `Enter` acts on a match directly: a clip is pasted, a
+  note opens in the editor, a process is sent SIGTERM, a window is
+  focused.
 - The clipboard's `Cmd+` keys (`Ctrl+p Ctrl+s Ctrl+n Ctrl+1–9 Ctrl+Backspace`) work only inside the
   Clipboard; `Ctrl+,` works everywhere.
 
@@ -124,6 +132,116 @@ the footer says `sent TERM to 1234 Safari` (or why it failed, e.g.
 2 s while it is open, and the highlight stays on the same process. Pluck's
 own daemon is listed but refuses to be signalled from here: use `pluck
 daemon stop`.
+
+## Notes
+
+Short notes you write on purpose, kept next to the clipboard history but
+apart from it: the history size, "Persist history", `pluck clear` and
+deleting clips never touch them.
+
+**Writing one.** `Ctrl+Shift+n` (Settings → Hotkeys → **New note**, or
+`pluck note`) opens the panel as a small editor:
+
+```
+┌────────────────────────────────────────┐
+│ Label  standup                         │
+│ ────────────────────────────────────── │
+│ ask about the cache bust               │
+│ ping ops re: certs                     │
+│                                        │
+│ Shift+Tab label  Ctrl+Enter save  Esc save and close │
+└────────────────────────────────────────┘
+```
+
+| Key | Action |
+| --- | --- |
+| type | The cursor starts in **Label** (one line, optional) |
+| `Enter` or `Tab` (in Label) | Go to the body. So a quick note is `Ctrl+Shift+n`, `Enter`, type |
+| `Enter` (in the body) | A new line |
+| `Shift+Tab` (in the body) | Back to Label |
+| `Ctrl+Enter` | Save and close (`Cmd+Enter` works too on macOS) |
+| `Esc` | Save and close; opened from the Notes list, save and go back to it |
+| `Ctrl+Shift+n` again | Save and close |
+| click elsewhere | Save and close |
+
+The note is also saved one second after you stop typing, so nothing is
+lost if Pluck stops. A new note with an empty label and body is not
+kept; an existing note you empty stays (delete it from the list). A
+note without a label is listed by its first line.
+
+**The Notes list.** In the launcher, open **Notes**: newest change
+first, each as its label, then in grey the start of its body and its
+age (`now`, `5 m`, `2 h`, `3 d`, `4 w`). Typing filters on label and
+body.
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Open the note in the editor (`Esc` there comes back here) |
+| `Ctrl+Enter` | Paste the note's body into the app you came from, as a clip pastes (with "Paste on select" off, it goes to the clipboard) |
+| `Ctrl+n` | A new note |
+| `Ctrl+Backspace` | Delete the note; the footer says `deleted standup` |
+| `←` `Esc` | Back to the root |
+
+Notes are stored encrypted in `~/.pluck/notes.json`, like the history.
+Their text never goes into the log (it says `note saved (id 7, 42
+chars)`).
+
+## Tatami
+
+If you use [Tatami](https://github.com/dhishumb/tatami) (the tiling
+window manager), the launcher has a **Tatami** source: the list its own
+`Alt+o` overview shows, every window on every monitor and workspace.
+It appears when Pluck finds the `tatami` command in your `PATH`,
+`~/.local/bin`, `/opt/homebrew/bin` or `/usr/local/bin` (macOS only).
+
+```
+┌────────────────────────────────────────────────────────┐
+│ Search Tatami                                          │
+│ ▸ Plyterm         ply                  1 · CQ32G4  focused │
+│   Google Chrome   dhishumb/hippo: …    2 · ZOWIE RL LCD    │
+│ Enter focus  Ctrl+1–9 to workspace  Ctrl+Backspace close  ← back
+└────────────────────────────────────────────────────────┘
+```
+
+Each row is the app, then in grey the window title, `<workspace> ·
+<monitor>`, and `focused` or `minimized`. Rows are in the overview's
+order (monitor, then workspace). Typing filters on app, title,
+workspace or monitor name. The list refreshes every 2 s while it is
+open.
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Focus the window (switching its monitor to its workspace) |
+| `Ctrl+1` … `Ctrl+9` | Send the window to workspace N |
+| `Ctrl+Backspace` | Close the window |
+| `←` `Esc` | Back to the root |
+
+Each action closes the panel first, then runs `tatami focus --window-id
+<id>` and, for the last two, `tatami move-node-to-workspace N` or
+`tatami close`. If Tatami is not running, the list is empty and the
+footer says `tatami is not running`.
+
+**A hotkey for it.** Settings → Hotkeys → **Show Tatami windows**
+(`tatami_hotkey` in `config.json`) opens the panel straight into this
+list. It is **off** (empty) by default, because Tatami's own overview
+holds `Alt+o`. To let Pluck take `Alt+o`:
+
+1. Take `Alt+o` away from Tatami. The binding `"alt+o" = "overview"`
+   comes from its preset: unbind it under `[keys]` in
+   `~/.config/tatami/config.toml`, or delete that line if you keep your
+   own keymap file, then run `tatami reload-config`:
+
+   ```toml
+   [keys]
+   preset = "tatami"
+   "alt+o" = []                    # Pluck's Tatami source takes it
+   ```
+
+2. In Pluck Settings → Hotkeys, set **Show Tatami windows** to `Alt+o`
+   and leave the field.
+
+Clearing the field turns the hotkey off again. If the `tatami` command
+is not found, the hotkey is not registered and the log says so.
 
 ## `pluck menu`
 
@@ -159,6 +277,8 @@ git branch --format='%(refname:short)' | pluck menu | xargs git switch
 | `Ctrl+Shift+v`   | Toggle the panel, on the Clipboard (rebindable in Settings)             |
 | `Ctrl+Shift+Space` | Open the launcher's root: Clipboard, Processes (rebindable)           |
 | `Ctrl+Shift+p`   | Open the panel straight into Processes (rebindable)                    |
+| `Ctrl+Shift+n`   | Open the note editor on a new note (rebindable)                        |
+| (off)            | Open the panel straight into Tatami's windows: set **Show Tatami windows**, e.g. `Alt+o` |
 | `Ctrl+Shift+1..9`| Copy slot N to the clipboard, no UI (bound item, else positional)      |
 
 ### Inside the panel (input focused)
@@ -190,6 +310,10 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Esc`           | Back to the root from a source opened there; close at the root          |
 | `Enter` (Processes) | Send `SIGTERM` to the highlighted process; the panel stays open     |
 | `Ctrl+Backspace` (Processes)   | Send `SIGKILL`                                                      |
+| `Enter` · `Ctrl+Enter` (Notes) | Open the note · paste its body                                  |
+| `Ctrl+n` · `Ctrl+Backspace` (Notes) | New note · delete the note                                 |
+| `Enter` (Tatami) | Focus the window                                                      |
+| `Ctrl+1`..`Ctrl+9` · `Ctrl+Backspace` (Tatami) | Send the window to workspace N · close it     |
 | `Enter` (`pluck menu`) | Print the highlighted line and close; `Esc` cancels (exit 1)     |
 
 ### Naming (after `Ctrl+n`)
@@ -250,6 +374,7 @@ store files itself. If the daemon is not running every command says
 | `pluck pin N` | Pin or unpin item N. |
 | `pluck clear` | Remove every unpinned item. Pinned items and secrets stay. |
 | `pluck show` | Open the panel (on the Clipboard; if a menu or the launcher is up, switch to the Clipboard). |
+| `pluck note` | Open the panel as the note editor on a new note (what `Ctrl+Shift+n` does). See [Notes](#notes). |
 | `… \| pluck menu [--prompt TEXT]` | Show stdin's lines in the panel; print the picked one (exit 0), nothing on `Esc` (exit 1); errors exit 2. See [`pluck menu`](#pluck-menu). |
 | `pluck menu` | In a terminal (nothing piped in): open the launcher's root. |
 | `pluck status` | `running`, pid, uptime, item / pinned / secret counts, hotkeys, version, then `agent: installed, loaded, pid …` (the LaunchAgent) and `restarts since <first log line>: N` (daemon starts in the current `pluck.log`). Without a daemon it prints `not running` and the agent lines, and exits 1. |
@@ -395,6 +520,11 @@ window still edits `config.json`; the daemon reads it when it starts.
   listing the sources (see [The launcher](#the-launcher)). Same syntax.
 - **Show processes** — default `Ctrl+Shift+p`: straight into
   [Processes](#processes).
+- **New note** — default `Ctrl+Shift+n`: the [note editor](#notes) on
+  a new note.
+- **Show Tatami windows** — off (empty) by default: straight into
+  [Tatami](#tatami)'s window list. Set it to `Alt+o` once Tatami's own
+  overview no longer uses that key; clear the field to turn it off.
 - **Copy chord** — default `Ctrl+Shift+c`. Pluck sends the OS copy
   keystroke to the app you're in; plain `Ctrl+c` is deliberately not
   used because it is the interrupt key in terminals.
@@ -444,6 +574,8 @@ LaunchAgent's label and plist path.
 - **History on disk is encrypted.** XChaCha20-Poly1305 with a fresh
   24-byte random nonce per file write. Key is 32 random bytes in
   `~/.pluck/.key` (mode `0600`).
+- **Notes are encrypted the same way** (`~/.pluck/notes.json`), and
+  their text is never written to the log.
 - **Secret values never touch disk in plaintext.** They live in the OS
   keychain, fetched on demand.
 - **Secrets don't stay on the system clipboard.** Saving one clears the

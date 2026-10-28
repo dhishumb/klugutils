@@ -1,5 +1,53 @@
 # Changelog
 
+## v3.5.0 — 2026-10-28
+
+Two new launcher sources: Notes and Tatami. The root now lists
+Clipboard, Notes, Processes, Tatami (when installed), then a pending
+`pluck menu`.
+
+- **Notes.** `Ctrl+Shift+n` (`notes_hotkey`, Settings → Hotkeys → **New
+  note**, re-registered on reload) or `pluck note` opens the panel as a
+  note editor at its full height: a one-line **Label** (the cursor
+  starts there), then the body. `Enter` or `Tab` in the label goes to
+  the body, so a quick note is `Ctrl+Shift+n`, `Enter`, type; `Enter`
+  in the body is a new line and `Shift+Tab` goes back. `Ctrl+Enter`,
+  `Esc`, `Ctrl+Shift+n` again and clicking away all save and close
+  (`Esc` from the Notes list saves and returns to it). The note also
+  saves one second after the last keystroke. A blank new note is not
+  kept; an emptied one is (delete is explicit). The panel's clipboard
+  keys are off in the editor.
+- **The Notes source** lists notes newest change first: the label (or
+  the body's first line), then in grey the body's first line and the
+  age (`now`, `5 m`, `2 h`, `3 d`, `4 w`); search covers label and
+  body, also from the root. `Enter` opens a note, `Ctrl+Enter` pastes
+  its body into the app you came from (like a clip; "Paste on select"
+  applies), `Ctrl+n` writes a new one, `Ctrl+Backspace` deletes it
+  (`deleted standup` in the footer for 2 s).
+- **Notes are stored on their own**, encrypted in `~/.pluck/notes.json`
+  (`HRDR1`, written atomically), loaded at start (`notes: N loaded`).
+  The history cap, "Persist history" and `pluck clear` never touch
+  them. Their text is never logged: `note saved (id 7, 42 chars)`.
+- **Tatami.** With the `tatami` CLI in `PATH`, `~/.local/bin`,
+  `/opt/homebrew/bin` or `/usr/local/bin` (looked up once at start;
+  macOS only), the **Tatami** source lists what Tatami's `Alt+o`
+  overview shows: every window, by monitor and workspace, as the app
+  with the title, `<workspace> · <monitor>` and `focused` / `minimized`
+  in grey. It refreshes every 2 s while open and keeps the highlight
+  on the same window. `Enter` focuses the window, `Ctrl+1`–`Ctrl+9`
+  sends it to workspace N, `Ctrl+Backspace` closes it: the panel hides,
+  then Pluck runs `tatami focus --window-id <id>` and the follow-up off
+  the UI thread (`tatami: focus 6738` in the log). If Tatami is not
+  running the footer says `tatami is not running`.
+- **`tatami_hotkey`** (Settings → Hotkeys → **Show Tatami windows**)
+  opens the panel straight into Tatami's windows. Off by default and
+  blank stays blank, since Tatami's own overview holds `Alt+o`: unbind
+  it in Tatami (`"alt+o" = []` under `[keys]`), then set this to
+  `Alt+o`. Without the `tatami` CLI it is not registered, and the log
+  says why.
+- `pluck note` and the IPC request `NewNote` open the editor; the log
+  says `panel shown (note, 8 rows)`.
+
 ## v3.4.1 — 2026-10-27
 
 - **Keys are written out.** Every hint, badge and doc says `Ctrl+`,

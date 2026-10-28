@@ -16,8 +16,9 @@ pluck ls                   # index, kind, age, preview
 ```
 
 Press **`Ctrl+Shift+v`** anywhere for the panel: type to filter, `↑↓`, `⏎` pastes.
-Press **`Ctrl+Shift+Space`** for the launcher (Clipboard, Processes), and pipe
-lines into **`pluck menu`** to pick one from a script, dmenu-style.
+Press **`Ctrl+Shift+Space`** for the launcher (Clipboard, Notes, Processes,
+Tatami), **`Ctrl+Shift+n`** to jot a note, and pipe lines into **`pluck
+menu`** to pick one from a script, dmenu-style.
 
 ## How it works
 
@@ -38,6 +39,17 @@ short-lived clients that talk to it over a private Unix socket
   first; `⏎` sends SIGTERM, `Ctrl+Backspace` SIGKILL, the list refreshes every 2 s).
   Typing there searches every source at once; `⏎`/`→` opens one, `←`/`Esc`
   comes back. `Ctrl+Shift+v` still goes straight to the clipboard.
+- **Notes** — `Ctrl+Shift+n` (or `pluck note`) opens the panel as a
+  small editor: a label, `Enter`, the body; `Esc` or `Ctrl+Enter` saves,
+  and it autosaves a second after you stop typing. The **Notes** source
+  lists them: `Enter` opens one, `Ctrl+Enter` pastes its body,
+  `Ctrl+n` new, `Ctrl+Backspace` delete. Encrypted in
+  `~/.pluck/notes.json`, never evicted or cleared with the history.
+- **Tatami windows** — with the [Tatami](https://github.com/dhishumb/tatami)
+  tiler installed, the **Tatami** source lists every window on every
+  monitor and workspace, like its `Alt+o` overview: `Enter` focuses,
+  `Ctrl+1`–`Ctrl+9` sends to a workspace, `Ctrl+Backspace` closes. An
+  optional hotkey (off by default) opens it directly.
 - **`pluck menu`** — dmenu over the panel: `ls | pluck menu` shows the
   lines, prints the one you pick (exit 0) or nothing on `Esc` (exit 1).
   The lines are never stored or logged.
@@ -87,7 +99,7 @@ upgrades. `./scripts/install.sh --help` lists the knobs (`PREFIX`,
 `SKIP_BUILD`, `PLUCK_SKIP_CODESIGN`, `PLUCK_SKIP_MACAPP`, …).
 
 ```bash
-pluck --version       # pluck 3.4.0
+pluck --version       # pluck 3.5.0
 pluck status          # running, pid, items, agent, restarts
 ```
 
@@ -137,6 +149,7 @@ deletes nothing. Details in the
 | `pluck ls [-n N]` | `index  kind  age  preview`, newest first. |
 | `pluck rm N` · `pluck pin N` · `pluck clear` | Remove item N · pin/unpin it · remove every unpinned item. |
 | `pluck show` | Open the panel. A bare `pluck` in a terminal does the same. |
+| `pluck note` | Open the panel as the note editor on a new note. |
 | `… \| pluck menu [--prompt TEXT]` | Pick one of stdin's lines in the panel; prints it (exit 0), or nothing on `Esc` (exit 1); errors exit 2. From a terminal, opens the launcher. |
 | `pluck status` | Running? pid, uptime, counts, hotkeys, the LaunchAgent, restarts. |
 | `pluck settings` | The Settings window (also: Spotlight → Pluck). |
@@ -152,8 +165,9 @@ command line.
 | Key | Where | Action |
 | --- | --- | --- |
 | `Ctrl+Shift+v` | anywhere | Toggle the panel (Clipboard) |
-| `Ctrl+Shift+Space` | anywhere | Open the launcher: Clipboard, Processes |
+| `Ctrl+Shift+Space` | anywhere | Open the launcher: Clipboard, Notes, Processes, Tatami |
 | `Ctrl+Shift+p` | anywhere | Open Processes directly |
+| `Ctrl+Shift+n` | anywhere | New note (the panel as a note editor) |
 | `Ctrl+Shift+c` | anywhere | Copy in the current app |
 | `Ctrl+Shift+1`–`Ctrl+Shift+9` | anywhere | Paste slot N without opening the panel |
 | type / `↑↓` / `⏎` | panel | Filter / move / paste the item |
@@ -165,6 +179,10 @@ command line.
 | `Esc` | panel | Close (in a source opened from the launcher: back) |
 | `⏎` / `→` · `←` | launcher | Open a source · back to the list |
 | `⏎` · `Ctrl+Backspace` | Processes | SIGTERM · SIGKILL the process; the panel stays open |
+| `Enter` / `Tab` · `Shift+Tab` | note editor | Label → body · body → label |
+| `Ctrl+Enter` · `Esc` | note editor | Save and close (`Esc` from the Notes list: save and back) |
+| `Enter` · `Ctrl+Enter` · `Ctrl+n` · `Ctrl+Backspace` | Notes | Open · paste the body · new · delete |
+| `Enter` · `Ctrl+1`–`Ctrl+9` · `Ctrl+Backspace` | Tatami | Focus · send to workspace N · close the window |
 
 Everything is on Control, also on Windows. Full reference:
 [User Guide](docs/USER_GUIDE.md).
@@ -207,6 +225,7 @@ tests and scratch daemons):
 | `items.json` | Every item, newest first; pinned ones flagged | yes |
 | `blobs/<id>.png` | Image items | yes |
 | `secrets.json` | Secret labels (values are in the Keychain, service `Pluck`) | yes |
+| `notes.json` | Notes (label, body, times); never touched by history operations | yes |
 | `.key` | The XChaCha20-Poly1305 key, mode 0600 | — |
 | `pluck.sock` | The CLI's socket, mode 0600 | — |
 | `pluck.log` | The daemon's log: appended, timestamped, rotated at 1 MiB | — |

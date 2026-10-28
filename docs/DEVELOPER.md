@@ -15,7 +15,7 @@ One binary, three roles, picked by subcommand (`cli::parse`):
                     ▼
 ┌───────────────────────────────────────────────────────────┐
 │ pluck daemon                     (no tray, no Dock icon)  │
-│  log::install → migrate::run → config → store → ipc       │
+│  log::install → migrate::run → config → store → notes → ipc│
 │  ├─ clipboard watcher thread: files → text → image        │
 │  │    → store::push (dedupe, evict, atomic save)          │
 │  ├─ ipc server thread ── store::* directly; Show via       │
@@ -46,6 +46,8 @@ Data, all under `~/.pluck/` (`$PLUCK_HOME`):
 ├─ blobs/<id>.png  XChaCha20-Poly1305: image bytes
 ├─ secrets.json    XChaCha20-Poly1305: secret labels / slots (values in the
 │                  Keychain, service "Pluck"; a migrated ref names its old service)
+├─ notes.json      XChaCha20-Poly1305: the notes (3.5.0); never touched by the
+│                  history cap, persist-off or `pluck clear`
 ├─ .key            32-byte AEAD key, mode 0600
 ├─ pluck.sock      the CLI socket, mode 0600
 ├─ pluck.lock      single-instance lock;  settings.lock: one Settings window
@@ -159,8 +161,9 @@ at most 103 bytes, gotcha 13), and usually `PLUCK_ISOLATED=1`:
 | `migrate.rs`     | One-shot `~/.hoarder` → `~/.pluck` (see above): `migrate_dir` (testable on any two dirs), `legacy_items` (`permanent`+`history` or a 2.7+ `items.json`), the marker |
 | `cli.rs`         | Hand-rolled argument parsing (`parse`, pure), role selection for a bare `pluck` (`role`, `Launch`, `BUNDLE_ID`), the usage table (`usage()`, built from `brand`), and the client side of `copy/paste/ls/rm/pin/clear/show/status/daemon …`; `agent_summary` / `restarts_summary` for `status` and Settings |
 | `ipc.rs`         | `Request`/`Response`/`WireItem`/`WireKind` (serde, base64 image bytes), the daemon's socket server thread and `request()` / `request_timeout(req, Option<Duration>)` for clients; `Menu` waits for the pick with no timeout; `request_cap` (the request-size limit, also checked by `pluck menu`); Windows stubs return "unsupported" |
-| `app.rs`         | `PluckApp`: the centred panel (38 pt header, 30 pt rows, 20 pt footer), show/hide, resize-to-content, keyboard handling, paste flow; `View` (`Root` or `In { source, section, from_root }`), `Row` (`Item`, `Secret`, `Line`, `Source`), the root's rows and search (`root_rows`, `root_action`, `root_prefix`), the search hint (`hint_text`), `Action` execution; `rows_on_show(panel_rows, event)` for the native show path |
-| `sources/`       | The launcher's sources (see "The launcher" below). `mod.rs`: `Source` trait (`id`, `name`, `sections`, `rows`, `activate`, `hint`), `Action`, `SourceId`, `Registry` (Clipboard, Processes, then Menu while one is pending). `clipboard.rs`: `Tab` and the four sections, rows from the store snapshot. `processes.rs`: `ps` parsing (`parse_ps`, `display_name`), refresh, signals via `/bin/kill`, the refusal for our own pid. `menu.rs`: the pending `pluck menu` (`submit`, `answer`, `current`, sequence numbers) and `MenuSource` |
+| `app.rs`         | `PluckApp`: the centred panel (38 pt header, 30 pt rows, 20 pt footer), show/hide, resize-to-content, keyboard handling, paste flow; `View` (`Root`, `In { source, section, from_root }` or `Note { id, from }`, the note editor), `NoteEdit` (the editor's buffers, focus, autosave clock), `Row` (`Item`, `Secret`, `Line`, `Source`), the root's rows and search (`root_rows`, `root_action`, `root_prefix`), the search hint (`hint_text`), `Action` execution; `rows_on_show(panel_rows, event)` for the native show path |
+| `notes.rs`       | Notes (3.5.0): `Note`, the pure `Notes` model (`create` refuses a blank note, `update` reports `Changed`/`Unchanged`/`Missing` and moves `updated` only on a change, `delete`), `read_file`/`write_file` with the cipher passed in (tests use a fixed key), and the daemon's copy behind a `Mutex` + generation counter; each change is written on a worker thread under a save lock (`crypto::encrypt` → `atomic_write`). An unreadable file goes to `notes.json.corrupt` |
+| `sources/`       | The launcher's sources (see "The launcher" below). `mod.rs`: `Source` trait (`id`, `name`, `sections`, `rows`, `activate`, `hint`), `Action`, `SourceId`, `Registry` (Clipboard, Notes, Processes, Tatami when found, then Menu while one is pending). `notes.rs`: rows from a notes snapshot, ages. `tatami.rs`: `find_binary`/`detect`, `parse` of `list-windows --all --json` + `list-monitors --json`, `run` with a timeout, `act` (focus, then `close` / `move-node-to-workspace`). `clipboard.rs`: `Tab` and the four sections, rows from the store snapshot. `processes.rs`: `ps` parsing (`parse_ps`, `display_name`), refresh, signals via `/bin/kill`, the refusal for our own pid. `menu.rs`: the pending `pluck menu` (`submit`, `answer`, `current`, sequence numbers) and `MenuSource` |
 | `settings.rs`    | The Settings sections General / Capture / Hotkeys / Appearance (egui widgets; every change goes through `config::update` and is reported in `Edits`; hotkey fields are drafts committed when the field is left) |
 | `settings_app.rs`| `pluck settings`: the `Pluck Settings` window (own eframe process, 520×620, decorated, resizable, Regular activation policy, one at a time via `settings.lock`); draws `settings.rs`'s sections plus Daemon (polled `Status` + agent state + restart count; Start / Restart / Quit / Open log on a worker thread) and About; sends `Reload` after each change (300 ms debounce, at once for hotkeys) |
 | `platform.rs`    | `center_panel_origin` / `panel_height` / `visible_rows` (pure placement); macOS: accessory activation policy, all-Spaces + tiler-proof window (decision 16), cursor monitor, native present, Apple Symbols fallback font. Windows: cursor monitor, native present |
@@ -473,6 +476,33 @@ each:
    machine). The highlight follows the pid across refreshes; a signal's
    result shows in the footer for 2 s; our own pid is refused
    (`processes::refusal`).
+10. **Notes (3.5.0, plan `docs/plans/pluck-notes-tatami.md`) are their
+    own store**, not clipboard items: written on purpose, they must never
+    be evicted. `notes.rs` mirrors `store.rs` (mutex, generation,
+    `HRDR1` file) but saves on a worker thread, because the editor
+    autosaves while someone types and `atomic_write`'s fsyncs would stall
+    the UI thread.
+11. **The editor is a panel mode** (`View::Note`), not a second window:
+    the panel's placement, floating subrole (Tatami must not tile it) and
+    theme come for free. It takes the full `panel_rows` height. Every
+    way out goes through `commit_note`: `hide` (Esc, Ctrl+Enter, focus
+    lost, Ctrl+Shift+n again) and `enter_view` (Esc back to the list or
+    the root) both call it, and a 1 s debounce (`NOTE_AUTOSAVE`) saves
+    while typing. Focus between the two fields is moved by id *before*
+    they are drawn (`handle_note_keys`): the frame's events are split at
+    the Enter/Tab, the typing before it is applied to the old field
+    (`apply_typed`) and the rest reaches the new one. Without that,
+    synthesized or very fast typing after `Enter` landed in the label
+    (measured 2026-10-28 with System Events keystrokes).
+12. **Tatami** is found once (`sources::tatami::detect`: `$PATH`,
+    `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`, since
+    launchd's PATH is minimal). Listing runs on the UI thread like `ps`
+    (about 5 ms per command here) but with an 800 ms timeout, so a wedged
+    tatamid cannot freeze the panel. Tatami takes a window id only on
+    `focus`, so an action hides the panel (no focus hand-back) and a
+    worker thread runs `focus --window-id H` then the follow-up.
+    `tatami_hotkey` is off by default (Tatami's overview owns `Alt+o`)
+    and `bindings` skips it, with a log line, when no CLI was found.
 
 ## Gotchas, in the order we hit them
 
@@ -655,7 +685,16 @@ filter and pick, `ps` parsing with spaces and `.app` bundles, CPU
 order, pid search, the refusal for our own pid, the clipboard's
 sections, the pending-menu replace/answer rules), the root's rows and
 hint text, `pluck menu` parsing and line splitting, `menu_hotkey`'s
-default, `store::insert` (ordering, cap,
+default, notes (an encrypted round-trip through a scratch file with a
+fixed key and the `HRDR1` header, a blank new note refused, an emptied
+note kept, `updated` unchanged without a change, the list's order,
+titles, search and ages, the editor's `apply_typed`), Tatami (real
+`list-windows --all --json` / `list-monitors --json` fixtures parsed
+into sorted rows and hints, search on title and monitor name, numeric
+workspace order, the binary lookup order and its absence, the
+not-running message), the registry order with and without Tatami,
+`notes_hotkey`'s default and `tatami_hotkey` staying blank,
+`store::insert` (ordering, cap,
 eviction skipping pinned items, move-to-front dedupe for text / images /
 files, pinned no-op), `Snapshot::nth`, store-lock poison recovery, the
 Hoarder → Pluck migration (`migrate`: a 2.5-era fixture written with
@@ -688,6 +727,15 @@ keychain is manual:
   640×148 (38 + 3 × 30 + 20)
 - `Ctrl+Shift+Space` → root with Clipboard and Processes; `⏎` on Processes, type
   a name, `⏎` → footer `sent TERM to …`, row gone within 2 s; `←` back
+- `Ctrl+Shift+n` → `panel shown (note, 8 rows)`; type a label, `Enter`,
+  a body, `Esc` → `note saved (id N, M chars)`; `pluck daemon
+  restart`; the note is in Notes unchanged; `xxd ~/.pluck/notes.json`
+  starts `HRDR1`; `Ctrl+Enter` on it pastes the body into TextEdit
+- Launcher → Tatami lists what `tatami list-windows --all` lists;
+  `Enter` on a window on another workspace makes `tatami list-windows
+  --all --json` show it `focused`; `Ctrl+3` / `Ctrl+Backspace` on a
+  throwaway window move / close it; `tatami list-windows --all --json`
+  never lists the panel, in the editor or the lists
 - `printf 'a\nb\n' | pluck menu` → `↓ ⏎` prints `b`, exit 0; `Esc`
   prints nothing, exit 1; the terminal is frontmost again
 - Filter, ↓/↑, Enter — pastes the right item into a target app
@@ -743,7 +791,14 @@ items, and the second menu is cancelled); `pluck menu` with piped stdin
 exits 1 on that cancel and 2 on empty input, and none of the lines
 reach the log. It waits for the first frame (`window subrole` in the
 log) before the first `Menu`: the socket answers before the event loop
-is up, and a request then gets "the panel is not ready yet".
+is up, and a request then gets "the panel is not ready yet". A third
+(`note_opens_the_editor_and_history_operations_leave_notes_alone`)
+writes its own `.key` and an encrypted `notes.json` before starting the
+daemon, then checks `notes: 1 loaded`, that `pluck note` logs `panel
+shown (note, 8 rows)` within 2 s, that leaving a blank note creates
+nothing, that `copy` + `clear` leave `notes.json` byte for byte, that
+the note decrypts after a `kill -9` and restart, and that its text is
+not in the log.
 
 Windows is type-checked from macOS with
 `cargo check --release --target x86_64-pc-windows-gnu`; running it needs a
