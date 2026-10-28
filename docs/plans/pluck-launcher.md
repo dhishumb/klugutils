@@ -7,7 +7,8 @@ whose first source is the clipboard, so that other lists (apps,
 commands, scripts, anything piped in from a shell) get the same search
 field, list, keys and placement without a second app. This plan designs
 the whole and builds phase one: the source abstraction, the root view
-with drill-down, and `pluck menu` reading lines from stdin.
+with drill-down, `pluck menu` reading lines from stdin, and a
+Processes source that finds and kills running processes.
 
 ## Design
 
@@ -25,7 +26,7 @@ root                                 inside Clipboard (opened from root)
 ┌──────────────────────────────┐     ┌──────────────────────────────────────────┐
 │ Search                       │     │ Search Clipboard   TEXT · MEDIA · PINNED · SECRETS
 │ ▸ Clipboard                  │     │   ssh -t megabox …                       │
-│ ▸ Menu                       │     │   Hello wold!                            │
+│ ▸ Processes                  │     │   Hello wold!                            │
 │ ↵ open   ⌘, settings   esc   │     │ ↵ paste  ⌘p pin  ⌘s secret  ⌘n name  ← back  esc
 └──────────────────────────────┘     └──────────────────────────────────────────┘
 ```
@@ -104,7 +105,24 @@ root                                 inside Clipboard (opened from root)
    `copy_hotkey` (serde default, re-registered on reload, a field in
    Settings → Hotkeys). No other config.
 
-10. **Later phases, designed now so phase one does not box them in.**
+10. **Processes is the first non-clipboard source (asked for by the
+    user 2026-10-27).** `src/sources/processes.rs`, flat. Rows come from
+    `ps -axo pid=,pcpu=,pmem=,comm= -U <uid>` run on show and every 2 s
+    while the source is open: the user's own processes only, since
+    killing anyone else's needs root. Each row shows the basename (an
+    `.app` bundle's executable shows as the app name), then dim `pid`,
+    `cpu%` and `mem%`; sorted by CPU descending so the hogs sit on top;
+    the query matches name or pid. Enter sends `SIGTERM`, `⌘⌫` sends
+    `SIGKILL`; the panel stays open and refreshes so several can go in
+    a row, and the footer shows `sent TERM to 1234 Safari` for 2 s. A
+    kill that fails (`EPERM`, gone already) is shown the same way. Pluck's
+    own daemon is listed but a kill on it is refused with a hint to use
+    `pluck daemon stop`. `Action` gains `Signal { pid, force }` and
+    `Refresh` (stay open, rebuild rows). Reason: this is the kind of
+    list the launcher exists for, it exercises a source that refreshes
+    itself and acts without closing, and `ps` needs no new crate.
+
+11. **Later phases, designed now so phase one does not box them in.**
     Phase two: an `Apps` source (bundles under `/Applications` and
     `~/Applications`, action = open) and a `Run` source from
     `~/.pluck/menu.toml` (`[[item]] label, command, keep_open`). Phase
@@ -121,6 +139,7 @@ root                                 inside Clipboard (opened from root)
   `items()` move here from `app.rs`.
 - `src/sources/menu.rs` (new): the transient stdin source and the
   pending-pick channel.
+- `src/sources/processes.rs` (new): `ps` parsing, refresh, signals.
 - `src/app.rs`: `View` state (`Root`, `In { source, section, from_root
   }`), header hint and conditional strip, root rows, drill/back keys,
   `Action` execution, `Row::Line` painting, `rows_on_show` via `VIEW`.
@@ -145,8 +164,13 @@ root                                 inside Clipboard (opened from root)
     "gamma"]` returns all three for an empty query, `["beta"]` for
     `"ET"` (case-insensitive substring), and `activate` on a row gives
     `Action::Pick("beta")`.
-  - `app::tests::root_rows`: with sources Clipboard and Menu, an empty
-    query yields two `Drill` rows in registry order; query `"clip"`
+  - `sources::processes::tests`: parsing a fixture of `ps` output lines
+    (including a command path with spaces and an `.app` bundle path)
+    yields rows with the right pid, name, cpu and mem; rows sort by cpu
+    descending; query `"42"` matches pid 42 and nothing else; the
+    daemon's own pid maps to a refused kill.
+  - `app::tests::root_rows`: with sources Clipboard, Processes and Menu,
+    an empty query yields three `Drill` rows in registry order; query `"clip"`
     yields only Clipboard; query matching a clipboard text item yields
     that item prefixed by the source name.
   - `app::tests::hint_text`: root → `Search`; inside Clipboard →
@@ -177,6 +201,10 @@ root                                 inside Clipboard (opened from root)
 - **Contract.** `printf 'a\nb\n' | pluck menu` then `↓ ⏎` prints `b`
   and exits 0; `Esc` prints nothing and exits 1; the shell is frontmost
   again within 1 s of either.
+- **Processes.** `sleep 1000 &` then ⌃⇧Space, enter Processes, type
+  `sleep`, ⏎: the footer reports the TERM, the row is gone on the next
+  refresh, and `jobs` in the shell shows it terminated. Kill on the
+  daemon's own row is refused and the daemon keeps running.
 - **Noise to hold constant.** Same daemon build (`pluck status` shows
   3.4.0), Accessibility granted (the footer path differs without it),
   the tiler (tatami) running as usual since the panel's floating-window
@@ -206,7 +234,18 @@ Build exactly this, in order, committing after each step with a passing
    `menu.rs`: `MenuSource { lines, prompt }` built from a pending
    request, flat, case-insensitive substring filter, `activate` →
    `Action::Pick(line)`; a module-level `Mutex<Option<Pending>>` where
-   `Pending { lines, prompt, reply: Sender<Option<String>> }`.
+   `Pending { lines, prompt, reply: Sender<Option<String>> }`. Add
+   `processes.rs`: `ProcessSource` with a cached `Vec<Proc { pid, name,
+   cpu, mem }>` rebuilt by `refresh()` from `ps -axo pid=,pcpu=,pmem=,
+   comm= -U <uid>` (parse: pid, two floats, then the rest of the line is
+   the command path, which may contain spaces; name = basename, or the
+   `.app` name when the path contains `.app/`); rows sorted by cpu
+   descending, filtered by name or pid substring; `activate` →
+   `Action::Signal { pid, force: false }`, and `app.rs` maps `⌘⌫` on a
+   process row to `force: true`. Sending uses `libc::kill` via
+   `std::process::Command::new("kill")` with `-TERM`/`-KILL` (no new
+   crate); the daemon's own pid returns a refusal message. Registry
+   order: Clipboard, Processes, then Menu while one is pending.
 
 2. **View state in `app.rs`.** Replace `tab: Tab` with `view: View`:
    `Root` or `In { source: SourceId, section: usize, from_root: bool }`.
@@ -226,7 +265,12 @@ Build exactly this, in order, committing after each step with a passing
    static `VIEW` replaces `TAB` so `rows_on_show` returns the root's
    source count, a menu's line count, or the clipboard section's rows.
    Log `panel shown (root, N rows)`, `(clipboard, N rows)`, `(menu, N
-   rows)`.
+   rows)`, `(processes, N rows)`. While the Processes source is open,
+   call `refresh()` on entry and every 2 s (request a repaint after 2 s),
+   keep the selection on the same pid across refreshes when it is still
+   there, and show the last signal result in the footer for 2 s. `Action::
+   Signal` sends, records the result text, and triggers a refresh
+   without hiding; `Action::Refresh` just rebuilds rows.
 
 3. **Events and hotkeys.** `Event::ShowMenu` opens Root (if visible,
    switches to Root). `config.menu_hotkey` (default `Ctrl+Shift+Space`)
@@ -261,9 +305,9 @@ Build exactly this, in order, committing after each step with a passing
    thread).
 
 6. **Docs and release.** `CHANGELOG.md` 3.4.0 entry (launcher root,
-   `pluck menu`, `menu_hotkey`); `README.md` feature bullet, keybind
-   table, CLI table; `docs/USER_GUIDE.md` sections "The launcher" and
-   "`pluck menu`", keybind tables; `docs/DEVELOPER.md` module table
+   `pluck menu`, Processes, `menu_hotkey`); `README.md` feature bullet, keybind
+   table, CLI table; `docs/USER_GUIDE.md` sections "The launcher",
+   "Processes" and "`pluck menu`", keybind tables; `docs/DEVELOPER.md` module table
    (`sources/`), decision list; `scripts/install.sh` first-run notes;
    `Cargo.toml` 3.4.0. Then `./scripts/bundle-app.sh --install` and
    `pluck daemon restart`, screenshot the root and a menu, and run the
