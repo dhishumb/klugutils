@@ -84,13 +84,35 @@ Chromium trusts what the platform trusts: certificates added to the macOS Keycha
 or login) or to NSS on Linux are honoured. `content.tls.certificate_errors` (`ask`,
 `block`, `load-insecurely`) governs the rest.
 
+## Entra ID device sign-in (macOS)
+
+Signing in with your email and the Authenticator push works like in any browser. What a
+*managed* Mac adds is the device: the Microsoft Enterprise SSO extension (installed by
+MDM together with Company Portal) holds the device's sign-in state and hands it to
+browsers that ask. Ermine asks on every navigation to an Entra authority
+(`auth.entra.authorities`: `login.microsoftonline.com` and the sovereign clouds) with the
+same request Firefox makes (`get_sso_cookies`, protocol version 4) and attaches the
+returned `prt_headers` and `device_headers` to the request. With that, Entra sees the
+managed device: no password when the device already has a session, and Conditional
+Access policies that require a compliant device pass.
+
+`ermine://sso` shows whether an extension is registered for each authority and what it
+answered on every attempt. The three outcomes:
+
+- *headers attached*: it works.
+- *no SSO extension registered for this host*: the Mac has no Enterprise SSO profile, or
+  the extension does not answer Ermine. IT must add Ermine's bundle id
+  `com.dhishumb.ermine` to the extension configuration (`AppAllowList` or
+  `AppPrefixAllowList` in the MDM profile, or `Enable_SSO_On_All_ManagedApps`).
+- *extension error* with a code: show it to IT with the bundle id; the extension may
+  also require the app to be signed with a Team ID it knows.
+
+`auth.entra.enabled = false` turns the hook off. The navigation never waits more than 5 s.
+
 ## Still to come
 
-- Okta FastPass (loopback probe permission and the `com-okta-authenticator:` hand-off).
-- Entra ID device headers through the macOS Enterprise SSO extension and the Intune
-  broker on Linux (needs an MDM-enrolled device; the IT allowlist entry is Ermine's bundle
-  id `com.dhishumb.ermine`).
+- The Intune broker on Linux (`com.microsoft.identity.Broker1` over D-Bus) for the same
+  device headers.
+- Okta FastPass, if ever needed (loopback probe permission and the
+  `com-okta-authenticator:` hand-off).
 - WebAuthn beyond USB keys (Touch ID needs Developer ID signing).
-
-The order follows what the work machine shows: the sign-in page's address
-(`login.microsoftonline.com` is Entra, `*.okta.com` is Okta) and any error Ermine prints.

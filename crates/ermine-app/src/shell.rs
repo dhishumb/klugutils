@@ -364,6 +364,7 @@ impl Core {
     fn apply_config(&mut self) {
         let cfg = &self.config;
         crate::auth::sync(cfg);
+        crate::entra::sync(cfg);
         crate::cookies::configure(
             cfg.get_str_list("content.cookies.persist_session")
                 .iter()
@@ -1551,7 +1552,7 @@ impl Shell {
     }
 
     fn quit(&mut self) {
-        tracing::debug!(tabs = self.tabs.len(), "quit requested");
+        tracing::debug!(tabs = self.tabs.len(), pid = std::process::id(), "quit requested");
         if self.quitting {
             return;
         }
@@ -4345,11 +4346,39 @@ wrap_resource_request_handler! {
             _browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
             request: Option<&mut Request>,
-            _callback: Option<&mut Callback>,
+            callback: Option<&mut Callback>,
         ) -> ReturnValue {
             let Some(req) = request else { return ReturnValue::CONTINUE };
             let url = userfree(&req.url());
             let kind = req.resource_type();
+            // Entra ID device sign-in: a navigation to an authority host waits for the SSO
+            // extension's headers (asked on the main thread), then continues.
+            if (kind == ResourceType::MAIN_FRAME || kind == ResourceType::SUB_FRAME)
+                && let Some(host) = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string))
+                && crate::entra::wants(&host)
+                && let Some(cb) = callback
+            {
+                let cb = ThreadSafe(cb.clone());
+                let req = ThreadSafe(req.clone());
+                let target = url.clone();
+                tracing::info!("entra: asking the SSO extension for {host}");
+                call_on_main(move |_s| {
+                    crate::entra::fetch(
+                        target,
+                        Box::new(move |headers| {
+                            for (name, value) in &headers {
+                                req.0.set_header_by_name(
+                                    Some(&CefString::from(name.as_str())),
+                                    Some(&CefString::from(value.as_str())),
+                                    1,
+                                );
+                            }
+                            cb.0.cont();
+                        }),
+                    );
+                });
+                return ReturnValue::CONTINUE_ASYNC;
+            }
             if crate::blocking::enabled() {
                 let first_party = userfree(&req.first_party_for_cookies());
                 let rt = crate::blocking::request_type(kind);

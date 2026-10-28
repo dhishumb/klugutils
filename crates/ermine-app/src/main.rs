@@ -11,6 +11,7 @@ mod blocking;
 mod cookies;
 mod custom_schemes;
 mod early;
+mod entra;
 mod fetch;
 mod greasemonkey;
 mod history;
@@ -277,6 +278,7 @@ fn main() {
         .with_writer(logbuf::Tee)
         .init();
 
+    tracing::info!(pid = std::process::id(), "ermine {VERSION} starting");
     // 1. Load the CEF framework (macOS: from the app bundle next to the executable).
     #[cfg(target_os = "macos")]
     let _library = {

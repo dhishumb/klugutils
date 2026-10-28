@@ -6,7 +6,7 @@ members = ["crates/*", "examples/rust"]
 # Single source of truth for the release version: every crate inherits it
 # (`version.workspace = true`) and `ermine --version` prints it. Bump at every tag;
 # see docs/RELEASING.md.
-version = "0.21.0"
+version = "0.22.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 authors = ["vikram <vikramgupta2@gmail.com>"]
@@ -34,6 +34,7 @@ ermine-core = { path = "crates/ermine-core" }
 objc2 = "0.6"
 objc2-foundation = "0.3"
 objc2-app-kit = { version = "0.3", default-features = false }
+objc2-authentication-services = { version = "0.3", default-features = false }
 x11rb = "0.13"
 glib-sys = "0.20"
 libc = "0.2"

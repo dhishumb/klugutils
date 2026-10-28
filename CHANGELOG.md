@@ -8,6 +8,40 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.22.0] — 2026-10-28
+
+Entra ID device sign-in on macOS. Milestone 4 phase B.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.22.0 &&
+./scripts/install.sh --upgrade` from source. Nothing changes on a machine without the
+Microsoft Enterprise SSO extension; on a managed Mac, check `ermine://sso` after the first
+sign-in.
+
+### Added
+
+- **Entra ID device sign-in (macOS)**: a navigation to an Entra authority
+  (`login.microsoftonline.com` and the sovereign clouds, `auth.entra.authorities`) asks the
+  macOS Enterprise SSO extension for the device's sign-in cookies (Firefox's
+  `get_sso_cookies` request) and attaches the returned headers to the request, so the
+  sign-in counts as this managed device: no password prompt when the device already has a
+  session, and Conditional Access policies that require a compliant device are satisfied.
+  `auth.entra.enabled` (default true) turns it off. The navigation never waits more than
+  5 s for the extension.
+- **`ermine://sso`**: what the extension answered for every attempt (headers attached,
+  no extension registered, an error with its code), whether an extension is registered for
+  each authority, and the note for IT: Ermine's bundle id `com.dhishumb.ermine` must be on
+  the extension's `AppAllowList`.
+- The log says which process is running (`pid`) at start, on RPC requests and at quit.
+
+### Known limitations
+
+- Linux: web sign-in works; the device-bound headers need the Intune broker over D-Bus
+  (planned). `ermine://sso` says so.
+- The extension's answer could not be exercised here (no managed device); the diagnostics
+  page exists so the first real attempt is explainable.
+
 ## [0.21.0] — 2026-10-27
 
 The remaining commands, and a browser that recovers: macros, readline editing on the

@@ -340,7 +340,7 @@ impl Shell {
     }
 
     pub fn rpc_request(&mut self, conn: u64, req: Request, mut responder: Option<Responder>) {
-        tracing::debug!(conn, method = req.method, "rpc request");
+        tracing::debug!(conn, method = req.method, pid = std::process::id(), "rpc request");
         let result = self.rpc_dispatch(conn, &req, &mut responder);
         match (responder, result) {
             (Some(r), Ok(v)) => r.ok(v),

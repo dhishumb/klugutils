@@ -73,6 +73,7 @@ wrap_scheme_handler_factory! {
             _scheme_name: Option<&CefString>,
             _request: Option<&mut Request>,
         ) -> Option<ResourceHandler> {
+            tracing::debug!("scheme: create");
             Some(ErmineResourceHandler::new(Arc::new(Mutex::new(Served::default()))))
         }
     }
@@ -96,6 +97,7 @@ wrap_resource_handler! {
             handle_request: Option<&mut ::std::os::raw::c_int>,
             callback: Option<&mut Callback>,
         ) -> ::std::os::raw::c_int {
+            tracing::debug!("scheme: ope");
             let (Some(request), Some(cb)) = (request, callback) else { return 0 };
             let url = CefString::from(&request.url()).to_string();
             if let Some(h) = handle_request {
@@ -121,6 +123,7 @@ wrap_resource_handler! {
             response_length: Option<&mut i64>,
             _redirect_url: Option<&mut CefString>,
         ) {
+            tracing::debug!("scheme: response_headers");
             let Some(response) = response else { return };
             let g = self.served.lock().unwrap();
             let Some(page) = &g.page else {
@@ -142,6 +145,7 @@ wrap_resource_handler! {
             bytes_read: Option<&mut ::std::os::raw::c_int>,
             _callback: Option<&mut ResourceReadCallback>,
         ) -> ::std::os::raw::c_int {
+            tracing::debug!("scheme: read");
             let mut g = self.served.lock().unwrap();
             let Some(page) = &g.page else { return 0 };
             let remaining = page.body.len().saturating_sub(g.offset);

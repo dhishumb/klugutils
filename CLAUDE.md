@@ -113,6 +113,14 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   caught in `on_console_message`, mapped onto `input.insert_mode.*`). `assets/` holds the
   icon (SVG source, `mac/ermine.icns`, `ermine.png`); xtask passes `assets` as the
   bundle's resources dir so cef sets `CFBundleIconFile`.
+- `crates/ermine-app/src/entra.rs` — Entra ID device sign-in (macOS): `wants(host)` on
+  CEF's IO thread makes `on_before_resource_load` return `CONTINUE_ASYNC` for navigations
+  to the authorities; `fetch` on the main thread runs `ASAuthorizationSingleSignOnProvider`
+  (`get_sso_cookies`, `sso_url`, `types_of_header=0`, `msg_protocol_ver=4`) with an
+  `ASAuthorizationController` delegate (`define_class!`, kept alive in a thread-local
+  until it fires), parses the `sso_cookies` JSON into headers and continues the request;
+  a 5 s timeout finishes on the main thread. Attempts are recorded for `ermine://sso`.
+  Linux has a stub. `objc2-authentication-services` provides the bindings.
 - `crates/ermine-app/src/auth.rs` — the `auth.*` policy: netrc parsing and lookup, client
   certificate rules (`choose_cert`), the startup switches from an early config read
   (`load_early`, used by `on_before_command_line_processing`); state behind a lock so
@@ -305,6 +313,12 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   launch go through a real pty (`pty.fork` in Python; `script` cannot allocate one here).
 - DevTools: `js_result` hands the method's own dictionary to the callback when there is
   no `result` key (`Page.captureScreenshot` -> `{data}`).
+
+- Sandbox caveat: inside this sandboxed harness, after a tab has loaded
+  `login.microsoftonline.com` the test process becomes invisible to `ps`/`kill -0`, its
+  RPC socket "disappears" and new `ermine://` tabs stay blank, while the process itself
+  keeps running (same pid logs its scheduled quit). Flows involving that page must be
+  verified by the user outside the sandbox; everything else tests normally.
 
 ## Testing by driving the real app
 

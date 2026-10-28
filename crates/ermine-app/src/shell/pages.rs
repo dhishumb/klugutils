@@ -47,7 +47,7 @@ fn page(title: &str, body: &str) -> Page {
          </head><body><nav><a href=\"ermine://start\">start</a><a href=\"ermine://bookmarks\">bookmarks</a>\
          <a href=\"ermine://history\">history</a><a href=\"ermine://tabs\">tabs</a>\
          <a href=\"ermine://settings\">settings</a><a href=\"ermine://bindings\">bindings</a>\
-         <a href=\"ermine://help\">help</a><a href=\"ermine://version\">version</a>\
+         <a href=\"ermine://help\">help</a><a href=\"ermine://sso\">sso</a><a href=\"ermine://version\">version</a>\
          <a href=\"ermine://log\">log</a></nav>{body}</body></html>",
         esc(title)
     ))
@@ -109,6 +109,7 @@ impl Shell {
                  <a href=\"javascript:history.back()\">Load it</a> or press <code>H</code>.</p>",
             ),
             "spawn-output" => self.page_spawn_output(),
+            "sso" => self.page_sso(),
             _ => Page::not_found(url),
         }
     }
@@ -163,6 +164,51 @@ impl Shell {
              <a href=\"ermine://bindings\">all bindings</a>, <a href=\"ermine://help\">help</a></p>",
         );
         page("Ermine", &body)
+    }
+
+    /// `ermine://sso`: the Entra device sign-in diagnostics.
+    fn page_sso(&self) -> Page {
+        let mut body = String::from("<h1>Corporate sign-in</h1>");
+        let enabled = crate::entra::enabled();
+        let authorities = crate::entra::authorities();
+        body.push_str("<h2>Entra ID device sign-in</h2>");
+        if !crate::entra::supported() {
+            body.push_str("<p class=\"desc\">Not available on this platform yet (the Linux broker comes later). \
+                Web sign-in works; the device-bound headers do not.</p>");
+        }
+        body.push_str("<table>");
+        body.push_str(&format!("<tr><td class=\"k\">auth.entra.enabled</td><td>{enabled}</td></tr>"));
+        for host in &authorities {
+            let state = if crate::entra::supported() {
+                if crate::entra::can_perform(host) { "SSO extension registered" } else { "no SSO extension for this host" }
+            } else {
+                "n/a"
+            };
+            body.push_str(&format!("<tr><td class=\"k\">{}</td><td>{state}</td></tr>", esc(host)));
+        }
+        body.push_str("</table>");
+        body.push_str("<h2>Attempts</h2>");
+        let attempts = crate::entra::attempts();
+        if attempts.is_empty() {
+            body.push_str("<p class=\"empty\">None yet. Open a page that signs in through Microsoft; each navigation to an authority host is listed here.</p>");
+        } else {
+            body.push_str(&rows(attempts.iter().map(|a| {
+                let mut text = format!("{}: {}", esc(&a.host), esc(&a.outcome));
+                if !a.headers.is_empty() {
+                    text.push_str(&format!(" ({})", esc(&a.headers.join(", "))));
+                }
+                (time_str(a.when), text)
+            })));
+        }
+        body.push_str(
+            "<h2>For IT</h2><p class=\"desc\">The Microsoft Enterprise SSO extension answers only apps on its \
+             allowlist. Ermine's bundle id is <code>com.dhishumb.ermine</code>; add it to the extension \
+             configuration's <code>AppAllowList</code> (or <code>AppPrefixAllowList</code>) in the MDM profile, \
+             or enable <code>Enable_SSO_On_All_ManagedApps</code>. Ermine sends Firefox's request \
+             (<code>get_sso_cookies</code>, protocol version 4) and attaches the returned \
+             <code>prt_headers</code> and <code>device_headers</code> to navigations to the hosts above.</p>",
+        );
+        page("Corporate sign-in", &body)
     }
 
     fn page_bookmarks(&self) -> Page {

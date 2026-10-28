@@ -38,6 +38,15 @@ EXTRA = {
         "type": {"name": "Float", "minval": 0.1, "maxval": 0.9}, "default": 0.55,
         "desc": "The master pane's share of the width when tabs are tiled.",
     },
+    "auth.entra.enabled": {
+        "type": "Bool", "default": True,
+        "desc": "Ask the macOS Enterprise SSO extension (Company Portal, installed by MDM) for the device's Entra ID sign-in cookies when navigating to an Entra authority and attach them to the request, so the sign-in counts as this managed device. `ermine://sso` shows what the extension answered. No effect where no extension is registered.",
+    },
+    "auth.entra.authorities": {
+        "type": {"name": "List", "valtype": "String"},
+        "default": ["login.microsoftonline.com", "login.microsoft.com", "sts.windows.net", "login.partner.microsoftonline.cn", "login.microsoftonline.de", "login.microsoftonline.us"],
+        "desc": "Entra ID authority hosts the device sign-in applies to (Firefox's list: the public cloud, sovereign clouds).",
+    },
     "content.cookies.persist_session": {
         "type": {"name": "List", "valtype": "UrlPattern"}, "default": [],
         "desc": 'URL patterns whose session cookies (those without an expiry, which carry most sign-ins) are kept across restarts, e.g. `["*://*.okta.com/*", "*://login.microsoftonline.com/*", "*://jira.example.com/*"]`. Session cookies of every other site are deleted at quit and at startup, as Chrome does. Empty: none are kept.',

@@ -44,8 +44,9 @@ adblock.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
-objc2-foundation = { workspace = true, features = ["NSGeometry"] }
+objc2-foundation = { workspace = true, features = ["NSGeometry", "NSURL", "NSURLResponse", "NSError", "NSDictionary", "NSString", "NSArray", "NSObject", "NSEnumerator"] }
 objc2-app-kit = { workspace = true, features = ["NSApplication", "NSEvent", "NSResponder", "NSView", "NSWindow"] }
+objc2-authentication-services = { workspace = true, features = ["std", "ASAuthorization", "ASAuthorizationController", "ASAuthorizationRequest", "ASAuthorizationSingleSignOnProvider", "ASAuthorizationSingleSignOnRequest", "ASAuthorizationSingleSignOnCredential", "ASAuthorizationCredential", "ASAuthorizationOpenIDRequest", "ASAuthorizationError"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 x11rb.workspace = true
