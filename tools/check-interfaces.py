@@ -24,9 +24,10 @@ Checks:
                   and the `--help` text against the `match` arms in ermine-cli.
   5. env          INTERFACES.md's environment table and its "Not promised" list against
                   `std::env::var`/`var_os` reads.
-  6. deprecated   every name in a `*DEPRECATED*`/`*RETIRED*` table in config.rs (settings
-                  and commands) is in INTERFACES.md's deprecations, marked "removed in
-                  1.0.0" with its replacement; the deprecations table lists nothing else.
+  6. removed      every name in `REMOVED` (removed.rs: settings and commands 1.0.0 removed,
+                  kept for their messages) is a row of INTERFACES.md's "Removed in 1.0.0"
+                  table with its replacement, and the table lists nothing else; a removed
+                  name is no setting or command any more, its replacement is one.
   7. pages        INTERFACES.md's `ermine://` pages against the `match head` in pages.rs.
   8. unsupported  every `(setting, value)` in config.rs's `UNSUPPORTED_VALUES` (qutebrowser
                   values Ermine refuses) names a setting, and a paragraph of INTERFACES.md
@@ -52,6 +53,7 @@ SETTINGS_RS = "crates/ermine-core/src/settings.rs"
 GEN_SETTINGS = "tools/gen-settings.py"
 COMMANDS_RS = "crates/ermine-core/src/commands.rs"
 CONFIG_RS = "crates/ermine-core/src/config.rs"
+REMOVED_RS = "crates/ermine-core/src/removed.rs"
 RPC_RS = "crates/ermine-app/src/shell/rpc.rs"
 PAGES_RS = "crates/ermine-app/src/shell/pages.rs"
 CLI_RS = "crates/ermine-cli/src/main.rs"
@@ -349,41 +351,39 @@ def code_commands():
 
 
 @functools.cache
-def code_deprecated():
-    """Deprecated and retired names from every `const` table in config.rs whose name has
-    DEPRECATED or RETIRED in it, as {old: (kind, new)}: kind is `command` for a table named
-    *COMMAND*, else `setting`; `new` is the tuple's second string (the new name or command
-    line) in a DEPRECATED table, None in a RETIRED one (its second string is a message)."""
-    toks, out, tables = tokens(CONFIG_RS), {}, 0
-    for i, t in enumerate(toks[:-1]):
-        table = toks[i + 1].text
-        if t.text != "const" or not re.search(r"DEPRECATED|RETIRED", table):
-            continue
-        tables += 1
-        kind = "command" if "COMMAND" in table else "setting"
-        retired = "RETIRED" in table
-        j = find_seq(toks, ["=", "&", "["], i)
-        if j < 0:
-            raise AuditError(f"{CONFIG_RS}:{t.line}: `{table}` is not a `&[...]` table")
-        depth, entry = 0, []
-        for t in toks[j + 2 :]:
-            if t.kind == "op" and t.text in ("(", "["):
-                depth += 1
+def code_removed():
+    """The names 1.0.0 removed, from `REMOVED` in removed.rs, as {name: (kind, new)}: each
+    entry is `(Kind::Setting|Kind::Command, name, replacement, note)`; kind is `setting` or
+    `command`, `new` the replacement (a setting or command line), None when it is empty."""
+    toks = tokens(REMOVED_RS)
+    i = find_seq(toks, ["const", "REMOVED"])
+    j = find_seq(toks, ["=", "&", "["], i) if i >= 0 else -1
+    if j < 0:
+        raise AuditError(f"no `REMOVED: &[...]` table in {REMOVED_RS}")
+    out, entry, depth = {}, [], 0
+    for t in toks[j + 2 :]:
+        if t.kind == "op" and t.text in ("(", "["):
+            depth += 1
+            entry = []
+        elif t.kind == "op" and t.text in (")", "]"):
+            depth -= 1
+            if t.text == ")":
+                kinds = [x.text for x in entry if x.kind == "ident" and x.text != "Kind"]
+                strs = [x.text for x in entry if x.kind == "str"]
+                if kinds[:1] not in (["Setting"], ["Command"]) or len(strs) != 3:
+                    line = entry[0].line if entry else t.line
+                    raise AuditError(
+                        f"{REMOVED_RS}:{line}: a REMOVED entry is not "
+                        "`(Kind::Setting|Kind::Command, name, replacement, note)`"
+                    )
+                out[strs[0]] = (kinds[0].lower(), strs[1] or None)
                 entry = []
-            elif t.kind == "op" and t.text in (")", "]"):
-                depth -= 1
-                if entry:  # a tuple, or the strings of a flat list
-                    olds = entry[:1] if t.text == ")" else entry
-                    new = entry[1] if t.text == ")" and len(entry) > 1 and not retired else None
-                    for old in olds:
-                        out[old] = (kind, new)
-                    entry = []
-                if depth == 0:
-                    break
-            elif t.kind == "str":
-                entry.append(t.text)
-    if not tables:
-        raise AuditError(f"no DEPRECATED/RETIRED table in {CONFIG_RS}")
+            if depth == 0:
+                break
+        elif t.kind in ("ident", "str"):
+            entry.append(t)
+    if not out:
+        raise AuditError(f"`REMOVED` in {REMOVED_RS} is empty")
     return out
 
 
@@ -597,11 +597,11 @@ def check_settings(docs, rpc):
     for n in sorted(table - set(extra)):
         what = "a qutebrowser setting" if n in names else "not a setting"
         out.append(f"INTERFACES.md's table of Ermine's settings lists `{n}`, {what}")
-    # Dotted names in either doc that look like settings must be settings (or a deprecated
+    # Dotted names in either doc that look like settings must be settings (or a removed
     # name, an RPC method or event; file names are skipped).
     sections = {n.split(".")[0] for n in settings if "." in n}
     other = (
-        set(code_deprecated())
+        set(code_removed())
         | code_rpc_methods()
         | set(code_rpc_events()[0])
         | code_rpc_outgoing()
@@ -806,39 +806,39 @@ def check_env(docs):
     return out
 
 
-def check_deprecated(docs):
-    """Each deprecated or retired name must be in an entry of the deprecations section
-    (a table row with its header, a list item or a paragraph), or in a paragraph elsewhere
-    that starts with "Deprecated", and that entry must say "removed in 1.0.0" and name the
-    replacement. Table rows there must name something config.rs deprecates."""
+def check_removed(docs):
+    """INTERFACES.md's "Removed in 1.0.0" section lists exactly what `REMOVED` in
+    removed.rs knows: each name is the first code span of a table row that also names its
+    replacement, and every row names something removed. In the code, a removed name is no
+    longer a setting or command, and its replacement is one."""
     out = []
-    names, settings = code_deprecated(), set(code_settings())
+    names, settings = code_removed(), set(code_settings())
     commands = code_commands()[0]
-    found["deprecated/retired names"] = [
-        f"{o} -> {n}" if n else o for o, (_, n) in sorted(names.items())
-    ]
-    text = strip_fences(section(docs, r"[Dd]eprecat|[Rr]etired", INTERFACES))
-    rows = [(" ".join(h) + " " + " ".join(r), r) for h, r in table_rows(text)]
-    entries = [e for e, _ in rows]
-    entries += [p for p in re.split(r"\n\s*\n", text) if not p.lstrip().startswith("|")]
-    entries += [p for p in re.split(r"\n\s*\n", strip_fences(docs)) if p.startswith("Deprecated")]
+    found["removed in 1.0.0"] = [f"{o} -> {n}" if n else o for o, (_, n) in sorted(names.items())]
     for old, (kind, new) in sorted(names.items()):
-        if kind == "setting" and new is not None and new not in settings:
-            out.append(f"config.rs renames `{old}` to `{new}`, which is not a setting")
-        if kind == "command" and new and new.split()[0] not in commands:
-            out.append(f"config.rs renames `{old}` to `{new}`, which is not a command")
-        mine = [e for e in entries if old in ticks(e)]
-        if not mine:
-            out.append(f"`{old}` (config.rs) is missing from INTERFACES.md's deprecations")
-            continue
-        if not any("removed in 1.0.0" in e.lower() for e in mine):
-            out.append(f'INTERFACES.md does not say `{old}` is "removed in 1.0.0"')
-        if new and not any(new in ticks(e) for e in mine):
-            out.append(f"INTERFACES.md does not name `{new}` as what replaces `{old}`")
-    for _, row in rows:
+        if kind == "setting":
+            if old in settings:
+                out.append(f"removed.rs lists `{old}` as removed; it is still a setting")
+            if new is not None and new not in settings:
+                out.append(f"removed.rs replaces `{old}` with `{new}`, which is not a setting")
+        else:
+            if old in commands:
+                out.append(f"removed.rs lists `{old}` as removed; it is still a command")
+            if new and new.split()[0] not in commands:
+                out.append(f"removed.rs replaces `{old}` with `{new}`, which is not a command")
+    text = strip_fences(section(docs, r"^Removed in 1\.0\.0$", INTERFACES))
+    rows = {}
+    for _, row in table_rows(text):
         first = ticks(row[0]) if row else []
-        if first and first[0] not in names:
-            out.append(f"INTERFACES.md lists `{first[0]}` as deprecated; config.rs does not")
+        if first:
+            rows[first[0]] = " ".join(row[1:])
+    for old, (_, new) in sorted(names.items()):
+        if old not in rows:
+            out.append(f"`{old}` (removed.rs) is missing from INTERFACES.md's Removed in 1.0.0")
+        elif new and new not in ticks(rows[old]):
+            out.append(f"INTERFACES.md does not name `{new}` as what replaces `{old}`")
+    for first in sorted(set(rows) - set(names)):
+        out.append(f"INTERFACES.md lists `{first}` as removed in 1.0.0; removed.rs does not")
     return out
 
 
@@ -906,7 +906,7 @@ def main():
             ("3 rpc", check_rpc(docs, rpc)),
             ("4 ermine-cli", check_cli(docs, rpc)),
             ("5 environment", check_env(docs)),
-            ("6 deprecated names", check_deprecated(docs)),
+            ("6 removed names", check_removed(docs)),
             ("7 pages", check_pages(docs)),
             ("8 unsupported values", check_unsupported(docs)),
             ("9 ermine flags", check_app_flags(docs)),

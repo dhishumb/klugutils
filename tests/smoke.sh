@@ -78,27 +78,32 @@ export DISPLAY=$display
 export ERMINE_DIR=$work/home ERMINE_FOREGROUND=1
 # Info level: the startup warnings checked below, and a useful log tail on failure.
 export RUST_LOG=${RUST_LOG:-ermine=info}
-# Two renamed settings under their old names (`config::DEPRECATED`): they must still apply.
-# `tabs.layout` is retired (`config::RETIRED`): accepted, ignored, warned about.
+# Names 1.0.0 removed (`removed::REMOVED`), in every spelling: the config must still load
+# (`tabs.wrap` applies), the old values go nowhere, and each name warns "removed in 1.0.0".
 mkdir -p "$ERMINE_DIR"
 cat >"$ERMINE_DIR/config.toml" <<'TOML'
 "auth.netrc" = false
 "tabs.layout" = "tile"
+"tabs.wrap" = false
 [content.cookies]
 persist_session = ["*://*.okta.com/*"]
+[bindings.normal]
+",z" = "tile-zoom"
 TOML
 unset ERMINE_RPC_SOCKET
 
-# --- ermine --check-config, before CEF: the config above lists all three old names and
+# --- ermine --check-config, before CEF: the config above lists all four removed names and
 # exits 1; an empty home directory exits 0.
 out=$(timeout 20 "$bundle/ermine" --check-config 2>&1)
 status=$?
-if ((status == 1)) && [[ $out == *"deprecated: auth.netrc is now auth.netrc.enabled"* &&
-    $out == *"deprecated: content.cookies.persist_session is now"* &&
-    $out == *"retired: tabs.layout is gone"* && $out == *"3 problems in config.toml"* ]]; then
-    pass "--check-config lists the old names (exit 1)"
+if ((status == 1)) && [[ $out == *"removed: auth.netrc was removed in 1.0.0; use auth.netrc.enabled"* &&
+    $out == *"removed: content.cookies.persist_session was removed in 1.0.0; use auth.cookies.persist_session"* &&
+    $out == *"removed: tabs.layout was removed in 1.0.0; use panes.layout"* &&
+    $out == *'removed: [bindings.normal] ",z" = "tile-zoom": tile-zoom was removed in 1.0.0; use pane-promote'* &&
+    $out == *"4 problems in config.toml"* ]]; then
+    pass "--check-config lists the removed names (exit 1)"
 else
-    fail "--check-config on the old names: exit $status, output: $out"
+    fail "--check-config on the removed names: exit $status, output: $out"
 fi
 mkdir -p "$work/empty"
 out=$(ERMINE_DIR=$work/empty timeout 20 "$bundle/ermine" --check-config 2>&1)
@@ -217,14 +222,16 @@ else
     fail ":pane-close on the last pane: expected 1 tab, got: $(cli tabs)"
 fi
 
-# Deprecated commands still work, with a warning (exit 0, the warning on stderr).
+# A command 1.0.0 removed does not run: it is an error that names the replacement, and the
+# focus stays in the stack.
 cli :pane-new ermine://version >/dev/null && retry 10 width_below "$full"
 err=$(cli :tile-focus left 2>&1 >/dev/null)
 code=$?
-if ((code == 0)) && [[ $err == 'warning: tile-focus is now pane-focus'* ]] && retry 5 width_is "$master"; then
-    pass ":tile-focus left: $err"
+if ((code != 0)) && [[ $err == *'tile-focus was removed in 1.0.0; use pane-focus'* ]] &&
+    sleep 1 && width_is "$stack"; then
+    pass ":tile-focus left: exit $code, ${err#ermine-cli: }"
 else
-    fail ":tile-focus left: exit $code, stderr: $err, width $(width) (master $master)"
+    fail ":tile-focus left: exit $code, stderr: $err, width $(width) (stack $stack)"
 fi
 cli :pane-close >/dev/null
 
@@ -306,16 +313,18 @@ if cli pane-focus "$pane0" && [[ $(jcli panes | pyj '[p["id"] for p in v if p["f
 else
     fail "pane.focus $pane0: panes: $(cli panes)"
 fi
-# A 0.28 script names a tab by its focused pane's browser id: that still works (until 1.0).
+# A pane id where a tab id is expected (what a tab id was up to 0.28) is an error since 1.0.0.
 if [[ $p1 != "$tab" ]]; then
-    if [[ $(jcli call tab.focus "{\"id\": $p1}" | pyj 'v["id"]') == "$tab" &&
+    err=$(cli call tab.focus "{\"id\": $p1}" 2>&1 >/dev/null)
+    code=$?
+    if ((code == 1)) && [[ $err == *"no tab with id $p1"* &&
         $(jcli call js.eval "{\"code\": \"location.href\", \"pane\": $p1}") == '"ermine://version/"' ]]; then
-        pass "a pane id ($p1) as a tab id names tab $tab; js.eval {pane} runs in that pane"
+        pass "a pane id ($p1) as a tab id: exit $code, ${err#ermine-cli: }; js.eval {pane} runs in that pane"
     else
-        fail "pane id $p1 as tab id: $(jcli call tab.focus "{\"id\": $p1}"); eval: $(jcli call js.eval "{\"code\": \"location.href\", \"pane\": $p1}")"
+        fail "pane id $p1 as tab id: exit $code, stderr: $err; eval: $(jcli call js.eval "{\"code\": \"location.href\", \"pane\": $p1}")"
     fi
 else
-    fail "pane id $p1 equals the tab id: cannot test the 0.28 fallback"
+    fail "pane id $p1 equals the tab id: cannot test that it is refused"
 fi
 if [[ $(jcli call pane.layout '{"layout": "monocle"}' | pyj 'v["layout"]') == monocle &&
     $(jcli call pane.layout '{"layout": "tile"}' | pyj 'v["layout"]') == tile ]]; then
@@ -359,43 +368,47 @@ if [[ $out == *"'pane-focus left'"* ]]; then
 else
     fail ":bind <Alt-h>: expected pane-focus left, got: $out"
 fi
-w='tabs.layout is gone: a tab now has its own panes'
-if grep -qF "$w" "$log"; then
-    pass "startup warning: $w"
-else
-    fail "startup warning missing: $w"
-fi
 
-# --- renamed settings: old names in config.toml and in :set still work, with a warning
+# --- removed names: config.toml still loaded, the old values went nowhere, each name
+# warned at startup, and :set / config.get refuse them with the same sentence
+out=$(cli get tabs.wrap)
+if [[ $out == 'tabs.wrap = false' ]]; then
+    pass "config.toml with removed names still applies the rest: $out"
+else
+    fail "config.toml with removed names: expected tabs.wrap = false, got: $out"
+fi
 out=$(cli get auth.netrc.enabled)
-if [[ $out == 'auth.netrc.enabled = false' ]]; then
-    pass "config.toml auth.netrc -> $out"
+cookies=$(cli get auth.cookies.persist_session)
+if [[ $out == 'auth.netrc.enabled = true' && $cookies != *okta* ]]; then
+    pass "removed names do not apply: $out, ${cookies//$'\n'/ }"
 else
-    fail "config.toml auth.netrc: expected auth.netrc.enabled = false, got: $out"
+    fail "removed names applied: $out; $cookies"
 fi
-out=$(cli get auth.cookies.persist_session)
-if [[ $out == *'*://*.okta.com/*'* ]]; then
-    pass "config.toml content.cookies.persist_session -> ${out//$'\n'/ }"
-else
-    fail "config.toml content.cookies.persist_session: got: $out"
-fi
-for w in 'auth.netrc is now auth.netrc.enabled' \
-    'content.cookies.persist_session is now auth.cookies.persist_session'; do
+for w in 'auth.netrc was removed in 1.0.0; use auth.netrc.enabled' \
+    'content.cookies.persist_session was removed in 1.0.0; use auth.cookies.persist_session' \
+    'tabs.layout was removed in 1.0.0; use panes.layout' \
+    'tile-zoom was removed in 1.0.0; use pane-promote'; do
     if grep -qF "$w" "$log"; then
         pass "startup warning: $w"
     else
         fail "startup warning missing: $w"
     fi
 done
-# A warning, not an error: command.run succeeds (exit 0) and prints it on stderr.
 err=$(cli :set auth.netrc true 2>&1 >/dev/null)
 code=$?
 out=$(cli get auth.netrc.enabled)
-if ((code == 0)) && [[ $err == 'warning: auth.netrc is now auth.netrc.enabled'* &&
+if ((code != 0)) && [[ $err == *'auth.netrc was removed in 1.0.0; use auth.netrc.enabled'* &&
     $out == 'auth.netrc.enabled = true' ]]; then
-    pass ":set auth.netrc true: $err; $out"
+    pass ":set auth.netrc true: exit $code, ${err#ermine-cli: }"
 else
     fail ":set auth.netrc true: exit $code, stderr: $err; then: $out"
+fi
+err=$(cli get tabs.layout 2>&1 >/dev/null)
+code=$?
+if ((code != 0)) && [[ $err == *'tabs.layout was removed in 1.0.0; use panes.layout'* ]]; then
+    pass "config.get tabs.layout: exit $code, ${err#ermine-cli: }"
+else
+    fail "config.get tabs.layout: exit $code, stderr: $err"
 fi
 
 # --- hints on local test pages (tools/testpages): shadow DOM, a portal menu, a modal

@@ -19,6 +19,8 @@ pub enum CommandError {
         name: String,
         similar: Option<String>,
     },
+    /// A command 1.0.0 removed (`removed::REMOVED`): `message` says what to use instead.
+    Removed { name: String, message: String },
     /// Argument parsing failed for `command`.
     Argument { command: String, message: String },
     /// Not allowed in the current mode etc.
@@ -41,6 +43,7 @@ impl fmt::Display for CommandError {
                 name,
                 similar: None,
             } => write!(f, "{name}: no such command"),
+            CommandError::Removed { message, .. } => f.write_str(message),
             CommandError::Argument { command, message } => write!(f, "{command}: {message}"),
             CommandError::Prerequisites(m) | CommandError::Other(m) => f.write_str(m),
         }
@@ -184,7 +187,6 @@ pub struct CommandSpec {
     /// `{url}`-style variables are left alone.
     pub no_replace_variables: bool,
     pub takes_count: bool,
-    pub deprecated: Option<String>,
     pub debug: bool,
     /// Registered by an external script over RPC (invocations are forwarded to it).
     pub remote: Option<String>,
@@ -203,7 +205,6 @@ impl CommandSpec {
             no_cmd_split: false,
             no_replace_variables: false,
             takes_count: false,
-            deprecated: None,
             debug: false,
             remote: None,
             not_implemented: false,
@@ -240,10 +241,6 @@ impl CommandSpec {
     }
     pub fn count(mut self) -> Self {
         self.takes_count = true;
-        self
-    }
-    pub fn deprecated(mut self, why: &str) -> Self {
-        self.deprecated = Some(why.to_string());
         self
     }
     pub fn debug(mut self) -> Self {
@@ -693,6 +690,12 @@ impl CommandParser {
             name = self.completion_match(&name, registry, config);
         }
         let Some(cmd) = registry.get(&name) else {
+            if let Some(message) = crate::removed::command(cmdstr) {
+                return Err(CommandError::Removed {
+                    name: cmdstr.to_string(),
+                    message,
+                });
+            }
             let similar = if self.find_similar {
                 registry.closest(cmdstr)
             } else {

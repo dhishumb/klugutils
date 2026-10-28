@@ -4,7 +4,8 @@ All notable changes to Ermine are documented here. Format adapted from
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); Ermine follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html). Every change ships as a version
 bump: patch for fixes, minor for new commands, bindings, settings or SSO mechanisms, major for
-config or protocol breaks. Pre-1.0, breaking changes may land in minors and say so here.
+config or protocol breaks. From 1.0.0 on, breaking changes land only in major releases, and
+their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
@@ -17,10 +18,14 @@ else.
 
 Run `ermine --check-config` before upgrading (0.31 or later): it lists every name below
 that your `config.toml`, `autoconfig.toml` or `[bindings.*]` still use, with what to write
-instead, and exits 0 once nothing is left. After the upgrade the old setting names are
-unknown settings and the old commands unknown commands, so a binding to one does nothing.
-Scripts that pass a pane id where a tab id is expected get "no tab with id" instead of the
-pane's tab.
+instead, and exits 0 once nothing is left. After the upgrade the old names no longer do
+anything. A config that still uses one loads: the old setting is skipped, the rest of the
+file applies, and a startup warning says `<old> was removed in 1.0.0; use <new>`. `:set`
+and RPC `config.get`/`config.set` refuse an old name with that sentence. A binding or
+command line that names a `tile-*` command does not run; it shows the same sentence, and
+a binding to one also warns at startup. `ermine --check-config` still lists them all
+(labelled `removed`). Scripts that pass a pane id where a tab id is expected get error
+`-32003` "no tab with id N" instead of the pane's tab.
 
 ### Removed
 
@@ -40,6 +45,17 @@ pane's tab.
 - RPC: a pane id given where a tab id is expected (`id` of `tab.close`, `tab.focus`,
   `js.eval`, `page.*`; `tab` of `pane.*`) no longer names the pane's tab. Use the tab's
   `id` from `tab.list`, or `pane` to name a page.
+
+### Changed
+
+- `docs/INTERFACES.md` is frozen: from 1.0.0 on its interfaces change only in a major
+  release. Its deprecations became a "Removed in 1.0.0" table, which the interface audit
+  checks against the code.
+- `install.sh` warns when `ERMINE_CODESIGN_CERT` names an identity that is not in the
+  login keychain, instead of quietly installing unsigned; `ERMINE_SKIP_CODESIGN=1` is the
+  one way to skip signing. The release tarball's `INSTALL.txt` and the README now say what
+  the first signed install asks for (your login password, once, to trust
+  `ermine-codesign`) and how to check the signature.
 
 ## [0.31.0] — 2026-10-28
 

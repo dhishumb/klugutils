@@ -49,13 +49,10 @@ Tick an item when it passed; when it did not, write down what you saw next to it
   link opens the page a mouse click opens, and `f` labels the open menu. If one still
   fails, note the site, the page and the keys you pressed.
 
-- [ ] **Bookmarks.** Moving the bookmarks over is what makes Ermine the everyday
-  browser. Run `:bookmark-import chrome`. If macOS refuses access to Chrome's profile,
-  export from `chrome://bookmarks` (⋮ → Export bookmarks) and run
-  `:bookmark-import firefox-html ~/Downloads/bookmarks_<date>.html`. *Passed:*
-  `ermine://bookmarks` shows Chrome's folders with their bookmarks.
-
 - [ ] **CI on GitHub is green.** The Linux job proves the headless build and the smoke
   test outside megabox, and it only runs once the pushes reach GitHub.
   `gh run list --repo dhishumb/ermine --limit 5`. *Passed:* the newest run on `main` says
   `completed success` for every job.
+
+Bookmarks are not a gate: folders are built in Ermine with `gM` (`:bookmark-add -f`), and
+`:bookmark-import` stays an optional command.

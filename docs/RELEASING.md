@@ -14,7 +14,8 @@ Every change that lands on `main` ships as a version bump. Size it:
 - **Major** (`x.0.0 -> y.0.0`): `config.toml` schema breaks, RPC protocol breaks, removed or
   renamed commands or settings. Rare.
 
-While Ermine is pre-1.0, breaking changes may land in minors; the CHANGELOG entry says so.
+From 1.0.0 on, a breaking change to anything `docs/INTERFACES.md` promises is made only in
+a major release, with an **Upgrading** part in its CHANGELOG section that names it.
 
 ## Steps (about 15 minutes plus the upload)
 

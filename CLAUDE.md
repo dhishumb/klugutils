@@ -57,7 +57,12 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   Ghostty, gvim, `open -W -n -t`/`xdg-open`; pure, the shell passes env and `which`),
   `check` (`ermine --check-config`: `Config::load_toml_report`'s typed warnings plus every
   binding's command; `main.rs` only reads the files and prints; the shell reuses
-  `binding_problems` to warn at startup about bindings to deprecated commands).
+  `binding_problems` to warn at startup about bindings to removed commands), `removed`
+  (the `REMOVED` table: names 1.0.0 removed, kept only for the "X was removed in 1.0.0;
+  use Y" message that `Config::load_toml`/`set`, `CommandParser::parse`
+  (`CommandError::Removed`), `:set`, RPC `config.get` and the check give; nothing maps an
+  old name to a new one; the interface audit checks it against INTERFACES.md's
+  "Removed in 1.0.0" table).
 - `crates/ermine-app/src/main.rs` — CEF bootstrap, winit loop, `UserEvent` channel.
 - `crates/ermine-app/src/shell.rs` — the shell: thread-local `Shell` driven by a thin winit `App`
   handler; CEF pump scheduling; key routing into `ModeManager`; command execution (`execute`);
@@ -121,8 +126,8 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   (views stay parented to the same window, only the lists change); a moved pane keeps the
   keyboard focus and its mode. New tabs take `panes.*`; a broken-out pane keeps its tab's
   layout. The hint target `pane` (`;p`) opens the link's resolved href with `add_pane`.
-  The tile-* commands are deprecated (`config::DEPRECATED_COMMANDS`, run through
-  `cmd_deprecated`), `tabs.layout`/`tabs.tile.panes` retired (`config::RETIRED`). Keys are
+  The tile-* commands and `tabs.layout`/`tabs.tile.panes` are gone since 1.0.0 (only their
+  messages remain, `ermine_core::removed`). Keys are
   plyterm's table (`defaults::PANE_CHORDS`): normal mode gets each with Meta and Alt,
   insert/passthrough get the platform's modifier without `TEXT_FIELD_CHORDS` (macOS
   cut/copy/paste/undo/select-all, ⌘ arrows, ⌘⏎). A choice prompt (`pane-move` without an
@@ -161,7 +166,7 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   methods on the shell (`rpc_dispatch`), captures statusbar messages for `command.run`
   (`rpc_capture`) and emits events (`rpc_emit`) from the places where state changes.
   Over RPC a tab is `Tab::id()` and a pane its browser id (`tab_json`/`pane_json`);
-  `rpc_tab_by_id` falls back to a pane id naming its tab (0.28 scripts, removed in 1.0.0).
+  `rpc_tab_by_id` takes only tab ids (the 0.28 pane-id fallback is gone since 1.0.0).
   `tab.opened`/`pane.opened`/`tab.closed`/`pane.closed` are sent when the tab list
   changes (`insert_tab`, `add_pane_to`, `retire_pane`, moves), not from CEF's created and
   closed callbacks; `pane.focused` from wherever a tab's focused pane changes

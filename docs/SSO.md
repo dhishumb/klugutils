@@ -4,8 +4,8 @@ What Ermine does for the sign-in mechanisms corporate sites use, how to configur
 what is still to come. Settings live under `auth.*` in `config.toml` (plus a few of
 qutebrowser's `content.*` ones); `:help auth.netrc.enabled` and friends show the
 descriptions. Two were renamed in 0.24.0: `auth.netrc` is now `auth.netrc.enabled` and
-`content.cookies.persist_session` is now `auth.cookies.persist_session`; the old names
-still work with a warning and are removed in 1.0.0.
+`content.cookies.persist_session` is now `auth.cookies.persist_session`; 1.0.0 removed the
+old names, and a config that still uses them gets a warning that names the new one.
 
 ## Kerberos and NTLM (Negotiate)
 

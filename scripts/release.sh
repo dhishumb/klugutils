@@ -136,6 +136,14 @@ Linux: $LAYOUT goes to ~/.local/lib/ermine and a symlink to ~/.local/bin/ermine.
 Override with PREFIX=/usr/local, ERMINE_APP_DIR=..., ERMINE_DIR=... (see
 scripts/install.sh --help).
 
+macOS signing: install.sh signs Ermine.app with a self-signed identity,
+'ermine-codesign', so privacy grants (Downloads, camera, microphone) survive
+upgrades. The first install creates it in your login keychain, and macOS asks
+once for your login password to trust it; later installs reuse it without asking.
+ERMINE_SKIP_CODESIGN=1 leaves the bundle unsigned. Check the signature with
+
+  codesign -dv /Applications/Ermine.app 2>&1 | grep Authority   # Authority=ermine-codesign
+
 Verify:
 
   ermine --version       # -> ermine $VERSION

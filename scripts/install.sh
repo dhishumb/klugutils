@@ -266,7 +266,7 @@ sign_bundle() {
         if [[ "$cert" == "ermine-codesign" ]]; then
             create_codesign_cert "$cert" || return 0
         else
-            info "no '$cert' code-signing identity in your login keychain; not signing"
+            warn "no '$cert' code-signing identity in your login keychain; the bundle is installed unsigned"
             return 0
         fi
     fi
