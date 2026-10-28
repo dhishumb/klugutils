@@ -19,6 +19,12 @@ host/EasyList request blocking, multiple and private windows, and caret mode.
 `CHANGELOG.md` lists what works and what does not; `CLAUDE.md` has the architecture and the
 hard-won rules.
 
+1.0.0 waits on a few checks only the user can make: Entra sign-in on the work Mac, a signed
+install, `ermine --check-config` against the real config, a day on panes, the work sites,
+the bookmark import and a green CI run. `docs/CHECKLIST-1.0.md` lists them with the steps
+and what passing looks like; the draft `[1.0.0]` section of `CHANGELOG.md` lists what 1.0.0
+removes.
+
 Everything in this repository is Rust. The web engine is Chromium (via CEF), loaded as a
 binary the same way qutebrowser loads QtWebEngine; on Linux the shell also calls two GLib
 functions that libcef itself depends on. The Python script under `tools/testserver` is a
@@ -237,7 +243,9 @@ session only, `:set -u *://example.org/* content.javascript.enabled false` per s
 `:config-unset`, `:config-diff`, `:config-source` to reload. Persistent changes are written to
 `~/.ermine/autoconfig.toml` and loaded after `config.toml` on the next start; `config.toml`
 itself is never rewritten. Values are validated against qutebrowser's types, so a typo in a
-name or a value is refused with the allowed values.
+name or a value is refused with the allowed values. `ermine --check-config` checks both
+files without starting the browser: deprecated and unknown names, refused values, and
+bindings to commands that do not exist (exit 1 if it lists anything).
 
 ## Documentation
 
@@ -245,6 +253,7 @@ name or a value is refused with the allowed values.
 - `docs/RPC.md`: the RPC methods and events, `ermine-cli`, the SDKs.
 - `docs/SSO.md`: corporate sign-in.
 - `docs/RELEASING.md`: versioning and the release ritual.
+- `docs/CHECKLIST-1.0.md`: the checks before 1.0.0 that only the user can make.
 - `CHANGELOG.md`: what changed in each release.
 
 ## Layout
