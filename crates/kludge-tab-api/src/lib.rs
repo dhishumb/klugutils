@@ -411,6 +411,11 @@ pub enum TabAction {
     /// paste, opening the terminal when it is hidden: the Editor's visual
     /// `<leader> t t`.
     SendToTerminal(String),
+    /// End this session as `q` + `y` does, the client exiting with
+    /// `code`: the Editor posts it in an edit session (`kludge <file>`,
+    /// kludge as `$EDITOR`) when the last requested file closes (0) or on
+    /// `:cq` (1).
+    EndSession { code: i32 },
 }
 
 /// What a [`OneShotAgent`] streams back.

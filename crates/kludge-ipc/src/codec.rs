@@ -295,6 +295,36 @@ mod tests {
         }
     }
 
+    /// `kludge <file>[:line[:col]]`: the targets an attached client sends
+    /// after `Attached`, and the exit code `Quit` carries back.
+    #[test]
+    fn edit_session_messages_round_trip() {
+        use crate::proto::OpenFileTarget;
+        let open = ClientMsg::OpenFiles {
+            targets: vec![
+                OpenFileTarget {
+                    path: "/repo/.git/COMMIT_EDITMSG".into(),
+                    line: None,
+                    col: None,
+                },
+                OpenFileTarget {
+                    path: "/repo/src/main.rs".into(),
+                    line: Some(12),
+                    col: Some(3),
+                },
+            ],
+        };
+        let mut buf = Vec::new();
+        write_msg(&mut buf, &open).unwrap();
+        assert_eq!(read_msg::<_, ClientMsg>(&mut Cursor::new(buf)).unwrap(), open);
+        for code in [0, 1, -1] {
+            let quit = ServerMsg::Quit { code };
+            let mut buf = Vec::new();
+            write_msg(&mut buf, &quit).unwrap();
+            assert_eq!(read_msg::<_, ServerMsg>(&mut Cursor::new(buf)).unwrap(), quit);
+        }
+    }
+
     /// Every `Event` variant the client can forward has to survive
     /// bincode. crossterm's derives don't use `untagged`, but its
     /// bitflags fields (`KeyModifiers`, `KeyEventState`) are the kind

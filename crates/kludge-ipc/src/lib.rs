@@ -32,5 +32,5 @@ pub use codec::{read_msg, write_msg};
 pub use glyphs::{GlyphWidths, NormalizingBackend};
 pub use proto::{
     Attach, ClientMsg, ClientOp, ClientSettings, DbOp, KgIndexStats, ModelStatus, NoteDraft,
-    PROTOCOL_VERSION, ServerMsg, ServerStatus, SessionId, SessionInfo, TermCaps,
+    OpenFileTarget, PROTOCOL_VERSION, ServerMsg, ServerStatus, SessionId, SessionInfo, TermCaps,
 };

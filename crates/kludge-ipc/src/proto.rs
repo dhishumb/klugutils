@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -216,6 +216,16 @@ pub struct NoteDraft {
     pub body: Option<String>,
 }
 
+/// One file `kludge <file>[:line[:col]]` asks to edit: `path` absolute
+/// (resolved in the client's cwd, never the server's), `line` / `col`
+/// 1-based.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenFileTarget {
+    pub path: PathBuf,
+    pub line: Option<u32>,
+    pub col: Option<u32>,
+}
+
 /// Client → server.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {
@@ -330,6 +340,15 @@ pub enum ClientMsg {
     OpenTab {
         name: String,
     },
+    /// Make this attached client's session an **edit session** and open
+    /// `targets` in its Editor (sent right after `Attached`, like
+    /// `OpenTab`): `kludge <file>[:line[:col]] ...`, kludge as `$EDITOR`.
+    /// The session restores nothing, saves no workspace, indexes
+    /// nothing, and ends when the last of these files closes - the
+    /// client then exits with [`ServerMsg::Quit`]'s code (`:cq`: 1).
+    OpenFiles {
+        targets: Vec<OpenFileTarget>,
+    },
     /// Move this attached client to session `id` (sent in answer to
     /// [`ServerMsg::SwitchTo`]): the reader of this connection - the only
     /// thread that may hand the socket on - detaches it from the current
@@ -396,8 +415,10 @@ pub enum ServerMsg {
     SwitchTo { id: SessionId },
     /// Do this on your tty and report back with `OpResult`.
     RunOnClient { id: u64, op: ClientOp },
-    /// The session ended (user quit); the client should exit cleanly.
-    Quit,
+    /// The session ended (user quit); the client should exit with
+    /// `code`: 0, but 1 for an edit session's `:cq` (so a commit with
+    /// kludge as its editor aborts) or a session that failed.
+    Quit { code: i32 },
     /// Sessions a control request ended.
     Ended { ids: Vec<SessionId> },
     /// Reply to [`ClientMsg::Status`].

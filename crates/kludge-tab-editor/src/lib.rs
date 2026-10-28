@@ -44,6 +44,7 @@ mod dap_console;
 mod dap_run;
 use dap_console::{ConsoleRow, DapView, dap_log_pane};
 mod dap_vars;
+mod edit_session;
 mod gutter_git;
 mod lsp_ui;
 mod note_links;
@@ -95,6 +96,18 @@ pub struct EditorTab {
     /// `pending_action` is empty — first one always fires that tick,
     /// the index follows on the next.
     pending_index_root: Option<PathBuf>,
+    /// `[coder] auto_index`: whether opening a file in a project not seen
+    /// yet posts `IndexProject` (only a marker root ever does).
+    auto_index: bool,
+    /// An edit session (`kludge <file>`, kludge as `$EDITOR`): nothing is
+    /// indexed and no auto-workspace is saved, loaded or reset
+    /// (`edit_session.rs`).
+    edit_session: bool,
+    /// The files the edit session was asked for: when the last of them
+    /// closes, the tab posts `TabAction::EndSession { code: 0 }`.
+    edit_set: Vec<PathBuf>,
+    /// An `EndSession` code waiting for `take_pending_action` (`:cq`).
+    end_session: Option<i32>,
     lsp: Arc<LspManager>,
     status: Option<(String, StatusKind)>,
     /// Tab-level ex-command line. Used when there's no buffer to host the
@@ -753,6 +766,10 @@ impl EditorTab {
             configured: render_opts_from_config(&config),
             pending_action: None,
             pending_index_root: None,
+            auto_index: config.coder.auto_index,
+            edit_session: false,
+            edit_set: Vec::new(),
+            end_session: None,
             lsp,
             status: None,
             command: None,
@@ -1172,6 +1189,10 @@ impl EditorTab {
             Some(removing - 1)
         };
 
+        // `:q!` on an edit session's file: its discarded text must not
+        // outlive the session in the shared store (the next commit's
+        // message would open with it).
+        self.forget_discarded_edit(removing);
         self.buffers.remove(removing);
         self.workspace_dirty = true;
 
@@ -1513,7 +1534,16 @@ impl EditorTab {
             return;
         }
         if cmd == ":close" || cmd == ":close!" {
+            if self.edit_close_refused() {
+                return;
+            }
             self.close_active_pane();
+            return;
+        }
+        // vim's `:cq`: quit with an error, so the program that started
+        // `kludge <file>` as its editor (a commit) aborts.
+        if matches!(cmd, ":cq" | ":cq!" | ":cquit" | ":cquit!") {
+            self.quit_with_error();
             return;
         }
         // Debug control via ex-commands — keyboard-independent
@@ -2136,7 +2166,8 @@ impl EditorTab {
         let Some(root) = self.current_project_root.clone() else {
             return;
         };
-        if self.buffers.is_empty() {
+        // An edit session's files are not the project's workspace.
+        if self.buffers.is_empty() || self.edit_session {
             return;
         }
         let name = auto_workspace_name(&root);
@@ -2245,7 +2276,7 @@ impl EditorTab {
     /// the only remaining gap.
     pub fn checkpoint(&mut self) {
         let Some(root) = self.current_project_root.clone() else { return };
-        if self.buffers.is_empty() {
+        if self.buffers.is_empty() || self.edit_session {
             return;
         }
         let name = auto_workspace_name(&root);
@@ -2369,6 +2400,7 @@ impl Tab for EditorTab {
         self.git_signs = config.editor.git_signs;
         self.set_note_links(config.editor.note_links);
         self.textwidth = config.editor.textwidth;
+        self.auto_index = config.coder.auto_index;
         if config.editor.debug_panel_height != self.dap_panel_height_cfg {
             self.dap_panel_height_cfg = config.editor.debug_panel_height;
             self.dap_panel_height = self.dap_panel_height_cfg.max(DAP_PANEL_MIN_ROWS);
@@ -2988,7 +3020,13 @@ impl Tab for EditorTab {
             None => true,
         };
 
-        if switching {
+        if switching && self.edit_session {
+            // An edit session opens the requested files and nothing
+            // else: the project's auto-workspace is neither saved, loaded
+            // nor reset (its buffers would join the edit), and nothing is
+            // indexed. The root still names the project (search, `:where`).
+            self.current_project_root = Some(new_root.clone());
+        } else if switching {
             if let Some(prev_root) = self.current_project_root.clone() {
                 if !self.buffers.is_empty() {
                     let prev_name = auto_workspace_name(&prev_root);
@@ -3005,13 +3043,18 @@ impl Tab for EditorTab {
             // RAG over `coder/index/chunks` is grounded in the
             // current codebase. Chat dedupes per session, so revisits
             // are no-ops; `Index::index_repo` itself skips files
-            // whose mtime hasn't changed since the last walk.
-            self.pending_index_root = Some(new_root.clone());
+            // whose mtime hasn't changed since the last walk. Only a
+            // project (a marker root) is indexed, and only with `[coder]
+            // auto_index`: a fallback root is the file's own folder
+            // (`~` for `~/.zshrc`, `/etc` for `/etc/hosts`).
+            if self.indexes(&detail.reason) {
+                self.pending_index_root = Some(new_root.clone());
+            }
             let basename = new_root
                 .file_name()
                 .and_then(|s| s.to_str())
                 .unwrap_or("(root)");
-            let via = match detail.reason {
+            let via = match &detail.reason {
                 ProjectRootReason::Marker(m) => format!("via {m}"),
                 ProjectRootReason::Fallback => "no VCS root found".into(),
             };
@@ -3075,6 +3118,11 @@ impl Tab for EditorTab {
     }
 
     fn take_pending_action(&mut self) -> Option<TabAction> {
+        // The shell drains this every loop, so every close path - `:q`,
+        // `:wq`, `ZZ`, `:bd`, the file tree's `d`, `:close` - is seen here.
+        if let Some(code) = self.edit_session_end() {
+            return Some(TabAction::EndSession { code });
+        }
         if let Some(action) = self.pending_action.take() {
             return Some(action);
         }
@@ -3190,6 +3238,7 @@ impl Tab for EditorTab {
                     (":q! / :bd!", "Force close - discard unsaved changes"),
                     (":close / :close!", "Close active pane (buffer stays in list)"),
                     (":bdl / :bdr / :bdo", "Close left / right / others"),
+                    (":cq", "Edit session (kludge <file> as $EDITOR): close everything unsaved, exit 1 (a commit aborts)"),
                     (":help / :h", "Pop up the global `?` help overlay"),
                 ],
             },
@@ -8556,3 +8605,6 @@ mod disk_tests;
 #[cfg(test)]
 #[path = "explorer_focus_tests.rs"]
 mod explorer_focus_tests;
+
+#[cfg(test)]
+mod edit_session_tests;
