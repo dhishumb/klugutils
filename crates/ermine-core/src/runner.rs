@@ -125,6 +125,18 @@ mod tests {
             run("nope", None, &reg, &cfg, KeyMode::Normal, resolve),
             Err(CommandError::NoSuchCommand { .. })
         ));
+        // A command 1.0.0 removed says what to use instead, also later in a chain.
+        for line in ["tile-focus left", "pane-new ;; tile-focus left"] {
+            let err = run(line, None, &reg, &cfg, KeyMode::Normal, resolve).unwrap_err();
+            assert!(
+                matches!(&err, CommandError::Removed { name, .. } if name == "tile-focus"),
+                "{line}: {err:?}"
+            );
+            assert_eq!(
+                err.to_string(),
+                "tile-focus was removed in 1.0.0; use pane-focus"
+            );
+        }
     }
 
     #[test]

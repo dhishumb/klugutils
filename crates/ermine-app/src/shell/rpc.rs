@@ -485,41 +485,24 @@ impl Shell {
 
     // --- naming tabs and panes in requests ----------------------------------------------------
 
-    /// Tab `id` in the active window: a tab id, else (deprecated) a pane id, which names
-    /// the pane's tab. No window changes.
+    /// Tab `id` (a tab's own id, never a pane id) in the active window. No window changes.
     fn tab_in_window(&self, id: i64) -> Option<usize> {
-        if let Some(i) = self.tabs.iter().position(|t| t.id() as i64 == id) {
-            return Some(i);
-        }
-        let pane = i32::try_from(id).ok()?;
-        let (t, _) = self.locate(pane)?;
-        tracing::warn!(
-            id,
-            tab = self.tabs[t].id(),
-            "rpc: a pane id named a tab (the 0.28 meaning of a tab id); use the tab's own id, \
-             this fallback goes away in 1.0.0"
-        );
-        Some(t)
+        self.tabs.iter().position(|t| t.id() as i64 == id)
     }
 
-    /// Tab `id` in any window, which becomes the active one. A tab id first; a pane id
-    /// (what a tab id was up to 0.28) names its tab until 1.0.0.
+    /// Tab `id` in any window, which becomes the active one.
     fn rpc_tab_by_id(&mut self, id: i64) -> Result<usize, RpcError> {
-        let other = |s: &Shell, want: &dyn Fn(&Tab) -> bool| {
-            s.others
-                .iter()
-                .find_map(|o| o.tabs.iter().find(|t| want(t)).map(|t| t.focused_pane().id))
-        };
-        if let Some(i) = self.tabs.iter().position(|t| t.id() as i64 == id) {
+        if let Some(i) = self.tab_in_window(id) {
             return Ok(i);
         }
-        if let Some(browser) = other(self, &|t| t.id() as i64 == id) {
+        let other = self.others.iter().find_map(|o| {
+            o.tabs
+                .iter()
+                .find(|t| t.id() as i64 == id)
+                .map(|t| t.focused_pane().id)
+        });
+        if let Some(browser) = other {
             self.activate_browser_window(browser);
-        } else if let Ok(pane) = i32::try_from(id)
-            && self.locate(pane).is_none()
-            && other(self, &|t| t.panes().iter().any(|p| p.id == pane)).is_some()
-        {
-            self.activate_browser_window(pane);
         }
         self.tab_in_window(id)
             .ok_or_else(|| RpcError::new(ERR_NO_SUCH_TAB, format!("no tab with id {id}")))
@@ -715,7 +698,9 @@ impl Shell {
             "config.get" => {
                 let name = str_of(&p, "name").ok_or_else(|| invalid("name required"))?;
                 if ermine_core::config::spec(&name).is_none() {
-                    return Err(invalid(&format!("No option '{name}'")));
+                    return Err(invalid(
+                        &ermine_core::config::no_such_setting(&name).to_string(),
+                    ));
                 }
                 let value = match str_of(&p, "url") {
                     Some(url) => self.core.config.get_for(&name, Some(&url)),

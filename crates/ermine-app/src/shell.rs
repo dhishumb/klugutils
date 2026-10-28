@@ -362,8 +362,8 @@ impl Core {
             }
             tracing::info!("loaded {}", path.display());
         }
-        // A binding to a deprecated `tile-*` command would only warn when pressed. Unknown
-        // commands are left alone: startup scripts register theirs over RPC later.
+        // A binding to a command 1.0.0 removed (`tile-*`) would only say so when pressed.
+        // Unknown commands are left alone: startup scripts register theirs over RPC later.
         let parser = ParserConfig {
             aliases: config.get_aliases().into_iter().collect(),
             ..ParserConfig::default()
@@ -371,7 +371,7 @@ impl Core {
         warnings.extend(
             ermine_core::check::binding_problems(&config, &self.registry, &parser)
                 .into_iter()
-                .filter(|(kind, _)| *kind == ermine_core::check::Kind::Deprecated)
+                .filter(|(kind, _)| *kind == ermine_core::check::Kind::Removed)
                 .map(|(_, w)| w),
         );
         self.config = config;
@@ -2021,14 +2021,6 @@ impl Shell {
         self.request_redraw();
     }
 
-    /// Shown like an error, but a `command.run` that only warned still succeeds.
-    fn warning(&mut self, msg: String) {
-        tracing::warn!("{msg}");
-        self.message_shown("warning", &msg);
-        self.state.message = Some(msg);
-        self.request_redraw();
-    }
-
     fn info(&mut self, msg: String) {
         tracing::info!("{msg}");
         self.message_shown("info", &msg);
@@ -2838,9 +2830,6 @@ impl Shell {
             "pane-new" | "pane-close" | "pane-focus" | "pane-zoom" | "pane-layout"
             | "pane-promote" | "pane-ratio" | "pane-masters" | "pane-break" | "pane-move"
             | "tab-merge" | "pane-rename" | "tab-rename" => self.cmd_pane(&inv),
-            "tile-toggle" | "tile-focus" | "tile-zoom" | "tile-count" | "tile-ratio" => {
-                self.cmd_deprecated(&inv)
-            }
             "insert-text" => {
                 let text = args.pos(0).unwrap_or("").to_string();
                 self.cmd_insert_text(&text);
@@ -3630,23 +3619,11 @@ impl Shell {
         let Some(option) = option else {
             return self.error("set: usage :set [-t] [-u pattern] option [value]".into());
         };
-        // A renamed setting (`config::DEPRECATED`) still works, with a warning; a retired
-        // one (`config::RETIRED`) is accepted and ignored, with the sentence that says why.
+        // A name 1.0.0 removed says what to use instead (`removed::REMOVED`).
         let base = option.trim_end_matches(['?', '!']);
-        if let Some(why) = ermine_core::config::retired(base) {
-            return self.warning(why.to_string());
+        if let Some(msg) = ermine_core::removed::setting(base) {
+            return self.error(msg);
         }
-        let renamed = ermine_core::config::deprecation(base).map(|w| {
-            let new = ermine_core::config::canonical(base);
-            (w, format!("{new}{}", &option[base.len()..]))
-        });
-        let option = match &renamed {
-            Some((warning, renamed)) => {
-                self.warning(warning.clone());
-                renamed.as_str()
-            }
-            None => option,
-        };
         let pattern = match self.parse_pattern(pattern) {
             Ok(p) => p,
             Err(e) => return self.error(e),
@@ -5122,5 +5099,60 @@ mod glib_pump {
                 let _unused = shared.changed.wait_while(guard, |g| g.1 == seen).unwrap();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn core() -> Core {
+        Core {
+            modeman: ModeManager::new(InputConfig::with_defaults()),
+            registry: builtin_commands(),
+            parser_config: ParserConfig::default(),
+            config: Config::new(),
+            config_warnings: Vec::new(),
+        }
+    }
+
+    /// A config that still names what 1.0.0 removed loads: the rest applies, and the
+    /// startup warnings say what to use instead, for settings and for bindings alike.
+    #[test]
+    fn removed_names_warn_at_startup_and_the_rest_applies() {
+        let path = std::env::temp_dir().join(format!("ermine-removed-{}.toml", std::process::id()));
+        std::fs::write(
+            &path,
+            "\"tabs.layout\" = \"tile\"\n\"auth.netrc\" = false\n\"tabs.wrap\" = false\n\
+             [bindings.normal]\n\",t\" = \"tile-focus left\"\n\",x\" = \"no-such-command\"\n",
+        )
+        .unwrap();
+        let mut core = core();
+        core.load_config_files(Some(&path));
+        let _ = std::fs::remove_file(&path);
+        let w = &core.config_warnings;
+        assert_eq!(w.len(), 3, "{w:#?}");
+        let name = file_name(&path);
+        assert!(
+            w.iter().any(|w| w.starts_with(&format!(
+                "{name}: tabs.layout was removed in 1.0.0; use panes.layout"
+            ))),
+            "{w:#?}"
+        );
+        assert!(
+            w.contains(&format!(
+                "{name}: auth.netrc was removed in 1.0.0; use auth.netrc.enabled"
+            )),
+            "{w:#?}"
+        );
+        // Unknown commands are left to RPC scripts; removed ones are reported.
+        assert!(
+            w.iter()
+                .any(|w| w.ends_with("tile-focus was removed in 1.0.0; use pane-focus")),
+            "{w:#?}"
+        );
+        assert!(!core.config.get_bool("tabs.wrap"));
+        assert!(core.config.get_bool("auth.netrc.enabled"));
+        assert!(core.registry.get("tile-focus").is_none());
     }
 }

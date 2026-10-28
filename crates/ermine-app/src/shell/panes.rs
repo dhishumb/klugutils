@@ -581,39 +581,4 @@ impl Shell {
             _ => {}
         }
     }
-
-    /// A deprecated `tile-*` command (`config::DEPRECATED_COMMANDS`): run its replacement
-    /// with the same arguments and count, then warn (last, so the warning stays visible).
-    pub(super) fn cmd_deprecated(&mut self, inv: &Invocation) {
-        let Some((new, warning)) = ermine_core::config::command_deprecation(&inv.name) else {
-            return;
-        };
-        if !new.is_empty() {
-            let mut line = new.to_string();
-            for a in &inv.raw_args {
-                line.push(' ');
-                line.push_str(a);
-            }
-            let mode = self.core.modeman.mode;
-            match runner::run(
-                &line,
-                inv.count,
-                &self.core.registry,
-                &self.core.parser_config,
-                mode,
-                |name| Err(format!("unknown variable {name}")),
-            ) {
-                Ok(invocations) => {
-                    for i in invocations {
-                        match i {
-                            Ok(i) => self.execute(i),
-                            Err(e) => self.error(e.to_string()),
-                        }
-                    }
-                }
-                Err(e) => self.error(e.to_string()),
-            }
-        }
-        self.warning(warning);
-    }
 }

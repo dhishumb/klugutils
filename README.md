@@ -8,8 +8,8 @@ Chromium (CEF). Two deliberate differences from qutebrowser:
 2. **Corporate SSO that works**: Kerberos/NTLM, client certificates, Okta FastPass, Microsoft
    Entra device compliance, PAC proxies, passkeys.
 
-Status: 0.31.0, interfaces frozen for 1.0 (`docs/INTERFACES.md`); milestones 1 (core browsing), 2 (qutebrowser parity), 3 (RPC and SDKs) and 5 (daily-driver polish) complete, milestone 4 (corporate SSO) at Entra ID device sign-in on macOS (Kerberos allowlists, netrc logins, client certificate rules, proxies, persisted sign-ins before it): RPC socket, `ermine-cli`, Python/Node/Rust SDKs, remote commands, startup scripts, example scripts, plus hints, bookmarks and quickmarks, `:spawn`, userscripts, the external editor, downloads, `ermine://` pages (the start page is a shortcuts grid), greasemonkey, adblock, windows and private windows, caret mode, bookmark folders, hints that reach menus and web components, panes inside tabs. Panes are in RPC, the SDKs and `ermine-cli` too (a tab has its own id and lists its
-panes), a which-key sheet and tab bar options. This is the 1.0.0 release candidate: 1.0.0 removes the deprecated names and changes nothing else (`docs/CHECKLIST-1.0.md`). qutebrowser's key model, modes, command parser,
+Status: 0.31.0, interfaces frozen as of 1.0.0 (`docs/INTERFACES.md`); milestones 1 (core browsing), 2 (qutebrowser parity), 3 (RPC and SDKs) and 5 (daily-driver polish) complete, milestone 4 (corporate SSO) at Entra ID device sign-in on macOS (Kerberos allowlists, netrc logins, client certificate rules, proxies, persisted sign-ins before it): RPC socket, `ermine-cli`, Python/Node/Rust SDKs, remote commands, startup scripts, example scripts, plus hints, bookmarks and quickmarks, `:spawn`, userscripts, the external editor, downloads, `ermine://` pages (the start page is a shortcuts grid), greasemonkey, adblock, windows and private windows, caret mode, bookmark folders, hints that reach menus and web components, panes inside tabs. Panes are in RPC, the SDKs and `ermine-cli` too (a tab has its own id and lists its
+panes), a which-key sheet and tab bar options. 1.0.0 is ready: it removes the names deprecated on the way to the pane model, changes nothing else, and is released once the checks in `docs/CHECKLIST-1.0.md` pass. qutebrowser's key model, modes, command parser,
 all 172 commands and all default bindings are ported to `crates/ermine-core` with the original
 tests; the shell runs them on macOS and Linux (X11), with tabs, `config.toml`, completion,
 history, sessions, prompts (HTTP auth, certificates, JavaScript dialogs), hints, bookmarks and
@@ -20,8 +20,8 @@ host/EasyList request blocking, multiple and private windows, and caret mode.
 hard-won rules.
 
 1.0.0 waits on a few checks only the user can make: Entra sign-in on the work Mac, a signed
-install, `ermine --check-config` against the real config, a day on panes, the work sites,
-the bookmark import and a green CI run. `docs/CHECKLIST-1.0.md` lists them with the steps
+install, `ermine --check-config` against the real config, a day on panes, the work sites
+and a green CI run. `docs/CHECKLIST-1.0.md` lists them with the steps
 and what passing looks like; the draft `[1.0.0]` section of `CHANGELOG.md` lists what 1.0.0
 removes.
 
@@ -54,8 +54,11 @@ ERMINE_BUNDLE=. ./scripts/install.sh --upgrade  # bundle-only update, config unt
 `install.sh` installs `Ermine.app` to `/Applications` and a launcher to `~/.local/bin/ermine`
 on macOS, or the bundle to `~/.local/lib/ermine` with a symlink in `~/.local/bin` and a
 desktop entry on Linux. It warns if `~/.local/bin` is not on your `PATH`. On macOS it also
-signs the bundle with a local certificate so privacy grants (Downloads, camera, microphone)
-survive upgrades; one password prompt the first time. `PREFIX`, `ERMINE_APP_DIR`,
+signs the bundle with a self-signed identity, `ermine-codesign`, so privacy grants
+(Downloads, camera, microphone) survive upgrades: the first install creates it in your
+login keychain and macOS asks once for your login password to trust it, later installs
+reuse it. `ERMINE_SKIP_CODESIGN=1` leaves the bundle unsigned;
+`codesign -dv /Applications/Ermine.app 2>&1 | grep Authority` shows the signature. `PREFIX`, `ERMINE_APP_DIR`,
 `ERMINE_DIR`, `ERMINE_SKIP_CODESIGN=1` and `ERMINE_FORCE=1` are documented in
 `scripts/install.sh --help`.
 
@@ -106,8 +109,9 @@ window itself does not scroll.
 bookmarks it in a folder (`Work/Jira`; completion lists the folders), `gb` loads a bookmark
 (typing a folder name finds what is in it), `Sq` lists both, folders collapsible, with a
 filter box and move/delete links. `:bookmark-move`, `:bookmark-folder-rename` and
-`:bookmark-folder-del` organize them; `:bookmark-import chrome` brings Chrome's bookmarks
-with their folders (also `firefox-html` for any browser's HTML export, and `qutebrowser`).
+`:bookmark-folder-del` organize them. If you want another browser's bookmarks,
+`:bookmark-import` brings them in with their folders (`chrome`, `firefox-html` for any
+browser's HTML export, `qutebrowser`); it is optional, nothing needs it.
 qutebrowser's `quickmarks` file drops into `~/.ermine/` unchanged, and its `bookmarks/urls`
 is read once into `~/.ermine/bookmarks.toml`. `:spawn mpv {url}` runs a program, `:spawn --userscript
 qute-pass` runs a qutebrowser userscript from `~/.ermine/userscripts/` (the `QUTE_*` protocol
@@ -244,8 +248,8 @@ session only, `:set -u *://example.org/* content.javascript.enabled false` per s
 `~/.ermine/autoconfig.toml` and loaded after `config.toml` on the next start; `config.toml`
 itself is never rewritten. Values are validated against qutebrowser's types, so a typo in a
 name or a value is refused with the allowed values. `ermine --check-config` checks both
-files without starting the browser: deprecated and unknown names, refused values, and
-bindings to commands that do not exist (exit 1 if it lists anything).
+files without starting the browser: names removed in 1.0.0 (with what to write instead),
+unknown names, refused values, and bindings to commands that do not exist (exit 1 if it lists anything).
 
 ## Documentation
 

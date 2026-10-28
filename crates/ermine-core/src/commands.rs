@@ -136,40 +136,6 @@ pub fn builtin_commands() -> CommandRegistry {
         .arg(ArgSpec::optional("name", "The new name."))
         .maxsplit(0),
     );
-    // Deprecated: 0.20's tiled tabs. They run their pane replacement (`config::DEPRECATED_COMMANDS`)
-    // with a warning until 1.0.0 removes them.
-    r.register(
-        CommandSpec::new("tile-toggle", "Deprecated: pane-layout toggle.")
-            .deprecated("tile-toggle is now pane-layout toggle"),
-    );
-    r.register(
-        CommandSpec::new("tile-focus", "Deprecated: pane-focus.")
-            .arg(ArgSpec::optional(
-                "which",
-                "left, right, up, down, master, next or prev.",
-            ))
-            .count()
-            .deprecated("tile-focus is now pane-focus"),
-    );
-    r.register(
-        CommandSpec::new("tile-zoom", "Deprecated: pane-promote.")
-            .deprecated("tile-zoom is now pane-promote"),
-    );
-    r.register(
-        CommandSpec::new(
-            "tile-count",
-            "Deprecated: does nothing; panes are opened with pane-new.",
-        )
-        .arg(ArgSpec::optional("count", "Ignored."))
-        .count()
-        .deprecated("panes are opened with pane-new now"),
-    );
-    r.register(
-        CommandSpec::new("tile-ratio", "Deprecated: pane-ratio.")
-            .arg(ArgSpec::optional("ratio", "0.1 to 0.9, + or -."))
-            .count()
-            .deprecated("tile-ratio is now pane-ratio"),
-    );
     // Ermine-only end.
     // Ermine-only: the searchable bindings list (`<Space>?`, `F1`).
     r.register(
@@ -1805,9 +1771,7 @@ mod tests {
         let allowed = |name: &str| QUTEBROWSER_ALLOWED.iter().any(|(n, _)| *n == name);
         let mut found = vec![];
         for spec in builtin_commands().specs() {
-            let texts = std::iter::once(&spec.desc)
-                .chain(spec.args.iter().map(|a| &a.desc))
-                .chain(spec.deprecated.as_ref());
+            let texts = std::iter::once(&spec.desc).chain(spec.args.iter().map(|a| &a.desc));
             for text in texts {
                 if text.to_lowercase().contains("qutebrowser") && !allowed(&spec.name) {
                     found.push(format!(":{} {text:?}", spec.name));

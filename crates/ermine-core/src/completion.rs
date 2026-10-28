@@ -325,7 +325,7 @@ fn commands(s: &Sources) -> Category {
     let mut items: Vec<Item> = s
         .registry
         .specs()
-        .filter(|spec| spec.deprecated.is_none() && !spec.debug && !spec.not_implemented)
+        .filter(|spec| !spec.debug && !spec.not_implemented)
         .map(|spec| Item {
             text: spec.name.clone(),
             desc: spec.desc.clone(),

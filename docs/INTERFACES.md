@@ -1,13 +1,12 @@
 # Ermine's interfaces
 
-What Ermine keeps stable from 1.0.0 on. Everything listed here follows semantic versioning
-as `docs/RELEASING.md` defines it: a minor release may add to it, only a major release
-removes or renames something or changes what it means. Anything not listed here, and
-everything under [Not promised](#not-promised), may change in any release.
+What Ermine keeps stable. These interfaces are frozen as of 1.0.0 and follow semantic
+versioning as `docs/RELEASING.md` defines it: a minor release may add to them, only a
+major release removes or renames something or changes what it means. Anything not listed
+here, and everything under [Not promised](#not-promised), may change in any release.
 
-The list was frozen at 0.24.0; until 1.0.0 it may still be corrected, and every change to
-it is called out in `CHANGELOG.md`. `tools/check-interfaces.py` (run by CI) checks this
-file and `docs/RPC.md` against the code in both directions.
+Every change to this list is called out in `CHANGELOG.md`. `tools/check-interfaces.py`
+(run by CI) checks this file and `docs/RPC.md` against the code in both directions.
 
 ## Home directory
 
@@ -78,35 +77,8 @@ Ermine's own settings (`EXTRA` in `tools/gen-settings.py`):
 | `auth.entra.authorities` | list of hosts | the Entra authorities |
 
 New settings may arrive in minor releases with defaults that keep the old behaviour.
-`docs/SSO.md` describes the `auth.*` settings.
-
-### Deprecated names
-
-Renamed before the freeze; the old names still work until 1.0.0 removes them. In
-`config.toml`/`autoconfig.toml` (dotted, nested or in `[[pattern]]`) they apply to the new
-setting with a startup warning (`<old> is now <new>; update config.toml`); `:set` accepts
-them with the same warning; RPC `config.get`/`config.set`/`config.unset` resolve them
-silently. `:set` writes the new name to `autoconfig.toml`. The table is `DEPRECATED` in
-`crates/ermine-core/src/config.rs`.
-
-| Old name (removed in 1.0.0) | New name |
-|---|---|
-| `auth.netrc` | `auth.netrc.enabled` |
-| `content.cookies.persist_session` | `auth.cookies.persist_session` |
-| `tabs.tile.ratio` | `panes.ratio` |
-
-Deprecated in RPC, removed in 1.0.0: a pane id where a tab id is expected (`id` of
-`tab.close`, `tab.focus`, `js.eval`, `page.*`; `tab` of `pane.*`). Up to 0.28 a tab's id
-was its focused pane's browser id; tabs have ids of their own since 0.29, and a pane id
-still names the pane's tab for this one release cycle (an id that is both means the
-tab). The replacement is the tab's `id` from `tab.list`, or `pane` for a page. The
-fallback is `tab_in_window` in `crates/ermine-app/src/shell/rpc.rs`.
-
-Retired with the pane model (0.26): `tabs.layout` and `tabs.tile.panes` meant "tile the
-first N tabs", which no longer exists. They are accepted in `config.toml`, ignored, and warn
-with a sentence about the new model; `:set` warns the same way; RPC `config.set` answers
-with that sentence as an error. They are removed in 1.0.0. The table is `RETIRED` in
-`crates/ermine-core/src/config.rs`.
+`docs/SSO.md` describes the `auth.*` settings. The setting names 1.0.0 removed are listed
+under [Removed in 1.0.0](#removed-in-100).
 
 ## Commands
 
@@ -129,11 +101,6 @@ page act on the focused pane of the current tab, `tab-*` commands on whole tabs:
 - `tab-select TAB.PANE` (`2.3`: the third pane of tab 2) focuses that pane and its tab,
   as the tab completion and `ermine://tabs` list them; a substring focuses the first pane
   whose title or URL contains it.
-
-Deprecated, removed in 1.0.0: `tile-focus`, `tile-zoom`, `tile-ratio` and `tile-toggle` run
-`pane-focus`, `pane-promote`, `pane-ratio` and `pane-layout toggle` with the same arguments
-and warn (`<old> is now <new>; update your bindings (it goes away in 1.0.0)`); `tile-count`
-does nothing but warn. The table is `DEPRECATED_COMMANDS` in `crates/ermine-core/src/config.rs`.
 
 Sessions (`~/.ermine/sessions/*.toml`) keep panes: a tab with more than one pane (or a named
 pane) adds `panes = [{url, title, name?}]`, `focused`, `layout`, `ratio` and `masters`; its
@@ -203,8 +170,8 @@ URLs open in tabs in order, `:command` arguments run once the first tab exists; 
 Ermine runs on the same home directory, the arguments go to it (`instance.open`).
 
 `ermine --check-config` reads `config.toml` and `autoconfig.toml` without starting the
-browser and lists, one per line, parse errors, deprecated and retired names (with what
-replaces them), unknown settings, refused values, and bindings to unknown or deprecated
+browser and lists, one per line, parse errors, names removed in 1.0.0 (with what
+replaces them), unknown settings, refused values, and bindings to unknown or removed
 commands. It exits 0 when it lists nothing and 1 otherwise; the wording of the lines is
 not promised.
 
@@ -224,6 +191,35 @@ Not promised: `ERMINE_TEST_AUTH`, `ERMINE_TEST_CLIENT_CERT`,
 These `ermine://` URLs exist (`qute://` is an alias): `start`, `bookmarks`, `tabs`,
 `history`, `version`, `log`, `plainlog`, `settings`, `bindings`, `configdiff`, `help`,
 `back`, `spawn-output`, `sso`. Their content and layout are not promised.
+
+## Removed in 1.0.0
+
+The names deprecated on the way to the pane model are gone; Ermine keeps them only to say
+what replaced them. A removed setting in `config.toml` or `autoconfig.toml` (dotted,
+nested or in `[[pattern]]`) is skipped with a startup warning
+(`<old> was removed in 1.0.0; use <new>`) and the rest of the file applies; `:set` and
+RPC `config.get`/`config.set` refuse it with the same sentence. A removed command does
+not run: the command line, a binding or an alias that names it reports the sentence, and
+a binding to one also warns at startup. `ermine --check-config` lists both. The table is
+`REMOVED` in `crates/ermine-core/src/removed.rs`; the messages' wording is not promised.
+
+| Removed name | Use instead |
+|---|---|
+| `auth.netrc` | `auth.netrc.enabled` |
+| `content.cookies.persist_session` | `auth.cookies.persist_session` |
+| `tabs.tile.ratio` | `panes.ratio` |
+| `tabs.layout` | `panes.layout` (the layout of a new tab); `pane-zoom` shows one pane at a time |
+| `tabs.tile.panes` | nothing: tabs are no longer tiled, a tab has its own panes (`pane-new`) |
+| `tile-focus` | `pane-focus` |
+| `tile-zoom` | `pane-promote` |
+| `tile-ratio` | `pane-ratio` |
+| `tile-toggle` | `pane-layout toggle` |
+| `tile-count` | nothing: remove the binding; panes are opened with `pane-new` |
+
+RPC: a pane id given where a tab id is expected (`id` of `tab.close`, `tab.focus`,
+`js.eval`, `page.*`; `tab` of `pane.*`) no longer names the pane's tab; it is answered
+`-32003` "no tab with id N". Up to 0.28 a tab's id was its focused pane's browser id;
+use the tab's `id` from `tab.list`, or `pane` to name a page.
 
 ## Not promised
 

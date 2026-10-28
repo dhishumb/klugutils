@@ -54,10 +54,8 @@ pane unless they are given a `pane`.
 - A **pane** is named by `pane`, its pane id (the Chromium browser id, unique across
   windows, stable for the pane's life). Naming a pane in another window makes that window
   the active one.
-- **Deprecated, removed in 1.0.0:** up to 0.28 a tab's `id` was its focused pane's browser
-  id. A pane id given where a tab id is expected still names the pane's tab, so scripts
-  written against 0.28 keep working for one release cycle. An id that is both a tab's and
-  a pane's means the tab. Use the tab's `id` from `tab.list`, or `pane` for a page.
+- Tab ids and pane ids are separate: a pane id where a tab id is expected names no tab
+  (`-32003`), even when it is the id of a pane in that tab.
 
 | Method | Params | Result |
 |---|---|---|

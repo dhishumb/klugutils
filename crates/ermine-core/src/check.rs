@@ -1,14 +1,14 @@
 //! `ermine --check-config`: everything in `config.toml` and `autoconfig.toml` that Ermine
-//! warns about, or that stops working in 1.0.0, found without starting the browser.
+//! warns about, found without starting the browser.
 //!
 //! The files are read the way the shell reads them (`Config::load_toml`, `config.toml` then
 //! `autoconfig.toml` into one `Config`), so the check and a real start agree. On top of the
-//! load warnings it looks at the command of every binding: a deprecated `tile-*` command
-//! warns only when the key is pressed, and an unknown one only says so then.
+//! load warnings it looks at the command of every binding: a binding to a command 1.0.0
+//! removed, or to an unknown one, would otherwise only say so when its key is pressed.
 
 use crate::command::{CommandError, CommandParser, CommandRegistry, ParserConfig};
 use crate::commands::builtin_commands;
-use crate::config::{Config, LoadWarning, Scope, command_deprecation};
+use crate::config::{Config, LoadWarning, Scope};
 use crate::keys::KeySequence;
 use crate::modeman::KeyMode;
 use std::fmt;
@@ -18,10 +18,9 @@ use std::fmt;
 pub enum Kind {
     /// The file is not valid TOML; nothing in it was applied.
     Parse,
-    /// A renamed setting, or a binding to a renamed command: works until 1.0.0.
-    Deprecated,
-    /// A setting from an older model: ignored now, unknown in 1.0.0.
-    Retired,
+    /// A setting, or a binding to a command, that 1.0.0 removed (`removed::REMOVED`): the
+    /// text says what to use instead.
+    Removed,
     UnknownSetting,
     /// A value, URL pattern or table shape that was refused.
     Invalid,
@@ -35,8 +34,7 @@ impl Kind {
     pub fn label(self) -> &'static str {
         match self {
             Kind::Parse => "parse error",
-            Kind::Deprecated => "deprecated",
-            Kind::Retired => "retired",
+            Kind::Removed => "removed",
             Kind::UnknownSetting => "unknown setting",
             Kind::Invalid => "invalid value",
             Kind::UnknownCommand => "unknown command",
@@ -121,24 +119,19 @@ pub fn check(files: &[(&str, &str)]) -> Vec<Finding> {
     out
 }
 
-/// A load warning in the check's words: deprecated and retired names say that 1.0.0 removes
-/// them and what to write instead.
+/// A load warning in the check's words.
 fn describe(w: &LoadWarning) -> (Kind, String) {
     match w {
-        LoadWarning::Deprecated { old, new } => (
-            Kind::Deprecated,
-            format!("{old} is now {new} ({old} is removed in 1.0.0)"),
-        ),
-        LoadWarning::Retired(why) => (Kind::Retired, format!("{why}; removed in 1.0.0")),
+        LoadWarning::Removed(msg) => (Kind::Removed, msg.clone()),
         LoadWarning::Unknown(name) => (Kind::UnknownSetting, format!("no setting named {name}")),
         LoadWarning::Invalid(msg) => (Kind::Invalid, msg.clone()),
     }
 }
 
 /// Problems with the bindings of `config` (`[bindings.<mode>]` and `bindings.commands`):
-/// unknown modes, unparsable keys, unknown commands and deprecated `tile-*` commands. The
-/// shell reports the deprecated ones at startup; unknown commands it cannot judge there,
-/// since scripts register commands over RPC after the config loads.
+/// unknown modes, unparsable keys, unknown commands and commands 1.0.0 removed. The shell
+/// reports the removed ones at startup; unknown commands it cannot judge there, since
+/// scripts register commands over RPC after the config loads.
 pub fn binding_problems(
     config: &Config,
     registry: &CommandRegistry,
@@ -160,24 +153,9 @@ pub fn binding_problems(
             continue; // "null": the default binding is disabled.
         }
         match commands.parse_all(&command, registry, parser, true, false) {
-            Ok(parsed) => {
-                for p in parsed {
-                    let Some((new, _)) = command_deprecation(&p.name) else {
-                        continue;
-                    };
-                    let text = if new.is_empty() {
-                        format!(
-                            "{at}: {} does nothing; remove the binding ({} is removed in 1.0.0)",
-                            p.name, p.name
-                        )
-                    } else {
-                        format!(
-                            "{at}: {} is now {new} ({} is removed in 1.0.0)",
-                            p.name, p.name
-                        )
-                    };
-                    out.push((Kind::Deprecated, text));
-                }
+            Ok(_) => {}
+            Err(e @ CommandError::Removed { .. }) => {
+                out.push((Kind::Removed, format!("{at}: {e}")));
             }
             Err(e @ CommandError::NoSuchCommand { .. }) => {
                 out.push((Kind::UnknownCommand, format!("{at}: {e}")));
@@ -215,7 +193,7 @@ pub fn report(dir: &str, checked: &[&str], findings: &[Finding]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{DEPRECATED, DEPRECATED_COMMANDS, RETIRED};
+    use crate::removed::{self, REMOVED};
 
     fn kinds(findings: &[Finding]) -> Vec<Kind> {
         findings.iter().map(|f| f.kind).collect()
@@ -249,47 +227,32 @@ gg2 = "scroll top"
     }
 
     #[test]
-    fn every_deprecated_and_retired_name_is_found() {
+    fn every_removed_name_is_found() {
         let mut text = String::new();
-        for (old, new) in DEPRECATED {
-            let value = crate::config::to_toml(&crate::settings::default_value(new).unwrap());
-            text.push_str(&format!("{old:?} = {value}\n"));
+        let mut bindings = String::from("[bindings.normal]\n");
+        for (i, (kind, name, _, _)) in REMOVED.iter().enumerate() {
+            match kind {
+                removed::Kind::Setting => text.push_str(&format!("{name:?} = 1\n")),
+                removed::Kind::Command => bindings.push_str(&format!("\",{i}\" = \"{name}\"\n")),
+            }
         }
-        for (name, _) in RETIRED {
-            text.push_str(&format!("{name:?} = 1\n"));
-        }
-        text.push_str("[bindings.normal]\n");
-        for (i, (old, _)) in DEPRECATED_COMMANDS.iter().enumerate() {
-            text.push_str(&format!("\",{i}\" = \"{old}\"\n"));
-        }
+        text.push_str(&bindings);
         let f = check(&[("config.toml", &text)]);
-        for (old, new) in DEPRECATED {
-            assert!(
-                f.iter().any(|f| f.kind == Kind::Deprecated
-                    && f.text.starts_with(&format!("{old} is now {new} ("))
-                    && f.text.contains("removed in 1.0.0")),
-                "{old}: {f:#?}"
-            );
-        }
-        for (name, why) in RETIRED {
+        for (kind, name, _, _) in REMOVED {
+            let msg = match kind {
+                removed::Kind::Setting => removed::setting(name),
+                removed::Kind::Command => removed::command(name),
+            }
+            .unwrap();
             assert!(
                 f.iter()
-                    .any(|f| f.kind == Kind::Retired && f.text.starts_with(why)),
+                    .any(|f| f.kind == Kind::Removed && f.text.ends_with(&msg)),
                 "{name}: {f:#?}"
             );
         }
-        for (old, new) in DEPRECATED_COMMANDS {
-            assert!(
-                f.iter().any(|f| f.kind == Kind::Deprecated
-                    && f.text.contains(&format!("= \"{old}\": {old} "))
-                    && f.text.contains(new)
-                    && f.text.contains("removed in 1.0.0")),
-                "{old}: {f:#?}"
-            );
-        }
-        let expected = DEPRECATED.len() + RETIRED.len() + DEPRECATED_COMMANDS.len();
-        assert_eq!(f.len(), expected, "{f:#?}");
+        assert_eq!(f.len(), REMOVED.len(), "{f:#?}");
         assert!(f.iter().all(|f| f.file == "config.toml"));
+        assert!(f.iter().all(|f| f.text.contains("removed in 1.0.0")));
     }
 
     #[test]
@@ -304,28 +267,28 @@ match = "*://*.example.com/*"
 "content.cookies.persist_session" = []
 "#;
         let f = check(&[("config.toml", text)]);
-        let mut k = kinds(&f);
-        k.sort_by_key(|k| k.label());
         assert_eq!(
-            k,
-            vec![
-                Kind::Deprecated,
-                Kind::Deprecated,
-                Kind::Invalid,
-                Kind::Retired
-            ],
+            kinds(&f),
+            vec![Kind::Removed, Kind::Removed, Kind::Removed],
             "{f:#?}"
         );
         assert!(
             f.iter()
-                .any(|f| f.text.starts_with("tabs.tile.ratio is now panes.ratio"))
+                .any(|f| f.text == "tabs.tile.ratio was removed in 1.0.0; use panes.ratio")
         );
-        assert!(f.iter().any(|f| f.text.starts_with("tabs.layout is gone")));
-        // auth.cookies.persist_session takes no URL pattern.
         assert!(
             f.iter()
-                .any(|f| f.text.contains("does not support URL patterns")),
+                .any(|f| f.text.starts_with("tabs.layout was removed in 1.0.0"))
+        );
+        assert!(
+            f.iter().any(|f| f
+                .text
+                .starts_with("content.cookies.persist_session was removed")),
             "{f:#?}"
+        );
+        assert_eq!(
+            f[0].to_string(),
+            format!("config.toml: removed: {}", f[0].text)
         );
     }
 
@@ -389,13 +352,14 @@ tz = "tile-zoom"
         assert!(texts.iter().any(|(k, t)| *k == Kind::UnknownCommand
             && t.contains("no-such-command: no such command")
             && t.contains("startup script")));
-        assert!(texts.iter().any(|(k, t)| *k == Kind::Deprecated
+        // A removed command is not "fine if a startup script registers it".
+        assert!(texts.iter().any(|(k, t)| *k == Kind::Removed
             && t.contains("\",b\"")
-            && t.contains("tile-focus is now pane-focus")));
+            && t.ends_with("tile-focus was removed in 1.0.0; use pane-focus")));
         // Aliases resolve the way the command line resolves them.
-        assert!(texts.iter().any(|(k, t)| *k == Kind::Deprecated
+        assert!(texts.iter().any(|(k, t)| *k == Kind::Removed
             && t.contains("\",c\"")
-            && t.contains("tile-zoom is now pane-promote")));
+            && t.ends_with("tile-zoom was removed in 1.0.0; use pane-promote")));
         assert!(texts.iter().any(|(k, t)| *k == Kind::BadBinding && t.contains("Could not parse \"<Hyper-x>\"")), "{texts:#?}");
         assert!(
             texts
@@ -415,6 +379,10 @@ tz = "tile-zoom"
         ]);
         assert_eq!(f.len(), 1, "{f:#?}");
         assert_eq!(f[0].file, "autoconfig.toml");
-        assert!(f[0].text.contains("tile-count does nothing"));
+        assert_eq!(f[0].kind, Kind::Removed);
+        assert!(
+            f[0].text
+                .contains("tile-count was removed in 1.0.0: remove the binding")
+        );
     }
 }
