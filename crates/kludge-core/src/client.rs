@@ -15,7 +15,7 @@ use std::time::Duration;
 use crossterm::execute;
 use kludge_ipc::{
     Attach, ClientMsg, ClientOp, ClientSettings, PROTOCOL_VERSION, ServerMsg, ServerStatus,
-    SessionId, SessionInfo, TermCaps,
+    OpenFileTarget, SessionId, SessionInfo, TermCaps,
 };
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -58,6 +58,10 @@ pub enum ClientMode {
     /// Start a new session with the tab called `name` in front
     /// (`kludge config edit` -> `Settings`).
     NewWithTab(String),
+    /// Start an edit session on these files (`kludge <file>[:line[:col]]
+    /// ...`, kludge as `$EDITOR`): runs until the last one closes, and
+    /// `run` returns the code the session ended with (`:cq`: 1).
+    Edit(Vec<OpenFileTarget>),
     /// Re-attach to an existing session.
     Attach(SessionId),
     /// Print the session list and exit.
@@ -69,18 +73,21 @@ pub enum ClientMode {
 }
 
 /// Connect (spawning a server if needed) and run until the session ends.
-pub fn run(mode: ClientMode) -> color_eyre::Result<()> {
+/// Returns the code the process should exit with: the session's
+/// (`ServerMsg::Quit`), 0 for everything that is not a session.
+pub fn run(mode: ClientMode) -> color_eyre::Result<i32> {
     match mode {
         ClientMode::List => {
             let sessions = list_sessions()?;
             print_sessions(&sessions);
-            Ok(())
+            Ok(0)
         }
         ClientMode::New => attach(Attach::New, None),
-        ClientMode::NewWithTab(name) => attach(Attach::New, Some(name)),
+        ClientMode::NewWithTab(name) => attach(Attach::New, Some(ClientMsg::OpenTab { name })),
+        ClientMode::Edit(targets) => attach(Attach::New, Some(ClientMsg::OpenFiles { targets })),
         ClientMode::Attach(id) => attach(Attach::Resume(id), None),
-        ClientMode::End(id) => end_sessions(ClientMsg::EndSession { id }),
-        ClientMode::EndDetached => end_sessions(ClientMsg::EndDetached),
+        ClientMode::End(id) => end_sessions(ClientMsg::EndSession { id }).map(|()| 0),
+        ClientMode::EndDetached => end_sessions(ClientMsg::EndDetached).map(|()| 0),
     }
 }
 
@@ -288,8 +295,10 @@ pub(crate) fn picker_for(settings: &ClientSettings) -> ratatui_image::picker::Pi
 
 /// The full attach path: connect -> Hello -> Welcome (settings) ->
 /// picker probe -> glyph probe -> Caps -> Attached, then the paint loop.
-/// `open_tab` is sent right after `Attached` (`ClientMsg::OpenTab`).
-fn attach(how: Attach, open_tab: Option<String>) -> color_eyre::Result<()> {
+/// `first` is sent right after `Attached` (`ClientMsg::OpenTab` /
+/// `ClientMsg::OpenFiles`), before any key. Returns the session's exit
+/// code.
+fn attach(how: Attach, first: Option<ClientMsg>) -> color_eyre::Result<i32> {
     let (cols, rows) = terminal_size();
 
     ensure_server_running()?;
@@ -321,8 +330,8 @@ fn attach(how: Attach, open_tab: Option<String>) -> color_eyre::Result<()> {
             return Err(e);
         }
     };
-    if let Some(name) = open_tab
-        && let Err(e) = kludge_ipc::write_msg(&mut stream, &ClientMsg::OpenTab { name })
+    if let Some(msg) = first
+        && let Err(e) = kludge_ipc::write_msg(&mut stream, &msg)
     {
         ratatui::restore();
         return Err(e.into());
@@ -359,7 +368,7 @@ fn paint_loop(
     stream: &mut UnixStream,
     msg_rx: &Receiver<ServerMsg>,
     _session_id: SessionId,
-) -> io::Result<()> {
+) -> io::Result<i32> {
     let _ = execute!(stdout(), crossterm::event::EnableBracketedPaste);
     // The client keeps its own copy of the screen so it can repaint
     // after a `Redraw`, and so a resize doesn't leave stale cells.
@@ -424,9 +433,9 @@ fn paint_loop(
                     screen.reset();
                     let _ = terminal.clear();
                 }
-                Ok(ServerMsg::Quit) => {
+                Ok(ServerMsg::Quit { code }) => {
                     let _ = execute!(stdout(), crossterm::event::DisableBracketedPaste);
-                    return Ok(());
+                    return Ok(code);
                 }
                 // The session switcher picked another session: answer on
                 // this connection; the server's reader moves it.
@@ -452,7 +461,7 @@ fn paint_loop(
                 // Server went away.
                 Err(TryRecvError::Disconnected) => {
                     let _ = execute!(stdout(), crossterm::event::DisableBracketedPaste);
-                    return Ok(());
+                    return Ok(0);
                 }
             }
         }

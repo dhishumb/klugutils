@@ -109,8 +109,8 @@ pub fn run(args: &[String]) -> color_eyre::Result<()> {
                     eprintln!("config: opening the Settings tab - pick `{name}` in its tree");
                 }
                 drop(cli);
-                return crate::client::run(crate::client::ClientMode::NewWithTab(
-                    SETTINGS_TAB.into(),
+                return crate::exit_with(crate::client::run(
+                    crate::client::ClientMode::NewWithTab(SETTINGS_TAB.into()),
                 ));
             }
             edit(&cli, name)

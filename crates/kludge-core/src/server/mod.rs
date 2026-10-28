@@ -1040,7 +1040,7 @@ mod tests {
         let mut saw_quit = false;
         while std::time::Instant::now() < deadline {
             match client.recv_timeout(Duration::from_millis(100)) {
-                Ok(ServerMsg::Quit) => {
+                Ok(ServerMsg::Quit { .. }) => {
                     saw_quit = true;
                     break;
                 }
@@ -1249,6 +1249,80 @@ mod tests {
         let tab = kludge_tab_api::tab_for_arg("h").unwrap();
         assert_eq!(tab, "http");
         assert_eq!(open_tab_lands_on(tab, "HTTP"), "HTTP");
+    }
+
+    /// `kludge <file>` against a running server: a client that sends
+    /// `OpenFiles` after `Attached` gets the Editor on that file; `:cq`
+    /// ends the session and the client is told `Quit { code: 1 }`.
+    #[test]
+    fn open_files_edits_and_cq_quits_with_one() {
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let services = test_services();
+        let registry = Arc::new(Registry::new());
+        let dir = std::fs::canonicalize(crate::search::test_dir("open-files")).unwrap();
+        let file = dir.join("MSG.txt");
+        std::fs::write(&file, "\n# the message\n").unwrap();
+        let (server_end, mut c) = UnixStream::pair().expect("socketpair");
+        let (svc, reg) = (services.clone(), registry.clone());
+        let t = std::thread::spawn(move || {
+            handle_connection(server_end, svc, reg, Arc::new(AtomicBool::new(false)))
+        });
+        kludge_ipc::write_msg(
+            &mut c,
+            &ClientMsg::Hello {
+                protocol: PROTOCOL_VERSION,
+                binary_version: "test".into(),
+                cwd: dir.clone(),
+                shell: "sh".into(),
+                attach: Attach::New,
+            },
+        )
+        .unwrap();
+        let _welcome: ServerMsg = kludge_ipc::read_msg(&mut c).unwrap();
+        kludge_ipc::write_msg(&mut c, &ClientMsg::Caps(caps())).unwrap();
+        let ServerMsg::Attached { session_id } = kludge_ipc::read_msg(&mut c).unwrap() else {
+            panic!("expected Attached");
+        };
+        t.join().unwrap().unwrap();
+        let targets = vec![kludge_ipc::OpenFileTarget { path: file.clone(), line: None, col: None }];
+        kludge_ipc::write_msg(&mut c, &ClientMsg::OpenFiles { targets }).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut reader = c.try_clone().unwrap();
+        std::thread::spawn(move || {
+            while let Ok(msg) = kludge_ipc::read_msg::<_, ServerMsg>(&mut reader) {
+                if tx.send(msg).is_err() {
+                    return;
+                }
+            }
+        });
+        // Hang-catcher deadlines only: the session reports its tab and
+        // buffers on each draw.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let info = loop {
+            let info = registry.list().into_iter().find(|s| s.id == session_id);
+            let ready = info.as_ref().is_some_and(|s| s.active_tab == "Editor" && s.buffers == 1);
+            if ready || std::time::Instant::now() > deadline {
+                break info;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let info = info.expect("the session is registered");
+        assert_eq!((info.active_tab.as_str(), info.buffers), ("Editor", 1));
+        for code in [KeyCode::Char(':'), KeyCode::Char('c'), KeyCode::Char('q'), KeyCode::Enter] {
+            let ev = Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+            kludge_ipc::write_msg(&mut c, &ClientMsg::Input(ev)).unwrap();
+        }
+        let quit = loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(ServerMsg::Quit { code }) => break Some(code),
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    if std::time::Instant::now() < deadline => {}
+                Err(_) => break None,
+            }
+        };
+        assert_eq!(quit, Some(1), ":cq reaches the client as Quit {{ code: 1 }}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `kludge config import` against a running server: saved, reloaded,

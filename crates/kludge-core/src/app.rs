@@ -206,6 +206,13 @@ pub struct App {
     child_env_rx: Option<std::sync::mpsc::Receiver<ChildEnvRead>>,
     /// `env_generation()` when the child env was last read.
     child_env_gen: u64,
+    /// An edit session (`kludge <file>`, kludge as `$EDITOR`; set by
+    /// `open_files`): no `IndexProject`, no checkpoint at the end, and the
+    /// Editor ends the session when the last requested file closes.
+    pub(crate) edit_session: bool,
+    /// What the client exits with when this session ends
+    /// (`TabAction::EndSession`; `:cq` is 1).
+    exit_code: i32,
 }
 
 /// A finished read of `name`'s `env` part (`None`: no such profile).
@@ -929,6 +936,8 @@ impl App {
             child_env_rx: None,
             // Never read: the first `poll_async` reads it.
             child_env_gen: u64::MAX,
+            edit_session: false,
+            exit_code: 0,
         };
         app.note_tab_help(0);
         app
@@ -1230,11 +1239,46 @@ impl App {
         }
     }
 
+    /// `ClientMsg::OpenFiles` (`kludge <file>[:line[:col]] ...`): make this
+    /// an edit session and open `targets` in the Editor (by role, built on
+    /// the way), each at its position, brought forward. The Editor is told
+    /// first, so opening them indexes nothing and touches no
+    /// auto-workspace, then which files end the session when they close.
+    pub(crate) fn open_files(&mut self, targets: Vec<kludge_ipc::OpenFileTarget>) {
+        self.edit_session = true;
+        let Some(&idx) = self.roles.get(&TabRole::Editor) else { return };
+        self.ensure_built(idx);
+        let Some(ed) = self.tabs[idx]
+            .get_mut()
+            .and_then(|t| t.as_any_mut())
+            .and_then(|a| a.downcast_mut::<EditorTab>())
+        else {
+            return;
+        };
+        ed.set_edit_session(true);
+        for t in &targets {
+            ed.open_path_at(&t.path, t.line, t.col);
+        }
+        ed.set_edit_set(targets.into_iter().map(|t| t.path).collect());
+        self.activate(idx);
+    }
+
+    /// The code the client exits with once this session's loop has ended:
+    /// 0, or what `TabAction::EndSession` carried (`:cq`: 1).
+    pub fn exit_code(&self) -> i32 {
+        self.exit_code
+    }
+
     /// Walk the live state, build a [`Session`], and persist it.
     /// Called once on quit so the next launch's `App::new` sees the
     /// latest snapshot. Errors are swallowed inside `session::save`
     /// — a failed write shouldn't keep the user from quitting.
     fn checkpoint_session(&mut self) {
+        // An edit session leaves nothing behind: no tab state, no
+        // auto-workspace (the project's own must come back untouched).
+        if self.edit_session {
+            return;
+        }
         // Per-session state a later session in the same place restores
         // (the HTTP tab's request strip). A tab never built has nothing
         // to save.
@@ -1579,6 +1623,12 @@ impl App {
                 self.activate_named(&name);
                 last_change = std::time::Instant::now();
             }
+            // `kludge <file>`: the client asked for files right after
+            // attaching, before any key; this is an edit session now.
+            if let Some(targets) = fe.take_open_files() {
+                self.open_files(targets);
+                last_change = std::time::Instant::now();
+            }
             // The session switcher reaches the server through the
             // frontend: its list, its requests, a refused switch.
             if self.service_session_switch(fe) {
@@ -1733,6 +1783,9 @@ impl App {
             TabAction::CycleTerminal => {
                 self.cycle_terminal_state();
             }
+            // An edit session indexes nothing (the Editor posts none
+            // there either).
+            TabAction::IndexProject(_) if self.edit_session => {}
             TabAction::IndexProject(root) => {
                 self.chat.lock().unwrap_or_else(|e| e.into_inner()).start_background_index(root);
             }
@@ -1779,6 +1832,12 @@ impl App {
                 run,
             } => self.ship_pipeline(&files, through, run),
             TabAction::RunChatCommand(cmd) => self.run_chat_command(&cmd),
+            // The edit session's last file closed (or `:cq`): leave the
+            // loop as `q` + `y` does; the client exits with `code`.
+            TabAction::EndSession { code } => {
+                self.exit_code = code;
+                self.quit = true;
+            }
         }
         Ok(())
     }
@@ -11803,3 +11862,7 @@ mod git_status_key_tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 }
+
+#[cfg(test)]
+#[path = "app_edit_session_tests.rs"]
+mod app_edit_session_tests;

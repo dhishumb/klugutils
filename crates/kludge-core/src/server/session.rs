@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::Event;
 use kludge_ipc::{
-    ClientMsg, ClientOp, NormalizingBackend, ServerMsg, SessionId, SessionInfo, TermCaps,
+    ClientMsg, ClientOp, NormalizingBackend, OpenFileTarget, ServerMsg, SessionId, SessionInfo, TermCaps,
     WireBackend,
 };
 use kludge_tab_api::SessionCtx;
@@ -305,18 +305,26 @@ pub fn spawn_session(
                         shutdown, control,
                     )
                 }));
-                match result {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => eprintln!("kludge server: session {id} ended: {e}"),
+                // The code the client exits with: the app's (an edit
+                // session's `:cq` is 1), 1 for a session that failed.
+                let code = match result {
+                    Ok(Ok(code)) => code,
+                    Ok(Err(e)) => {
+                        eprintln!("kludge server: session {id} ended: {e}");
+                        1
+                    }
                     // One session panicking must not take the server —
                     // and the other nine clients — down with it.
-                    Err(_) => eprintln!("kludge server: session {id} panicked; session closed"),
-                }
+                    Err(_) => {
+                        eprintln!("kludge server: session {id} panicked; session closed");
+                        1
+                    }
+                };
                 // Tell the client to exit, then drop out of the registry.
                 {
                     let mut guard = handle_for_thread.out.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(stream) = guard.as_mut() {
-                        let _ = kludge_ipc::write_msg(stream, &ServerMsg::Quit);
+                        let _ = kludge_ipc::write_msg(stream, &ServerMsg::Quit { code });
                     }
                     *guard = None;
                 }
@@ -341,7 +349,7 @@ fn run_session(
     buffers: Arc<AtomicU32>,
     shutdown: Arc<AtomicBool>,
     control: SessionControl,
-) -> io::Result<()> {
+) -> io::Result<i32> {
     let picker = picker_from_caps(&caps);
     let mut app = App::new_session(services, picker, ctx);
     // The glyph widths are view state: this client's terminal, measured
@@ -367,11 +375,13 @@ fn run_session(
         finished: false,
         redraw_pending: true,
         open_tab: None,
+        open_files: None,
         control,
         caps: last_caps,
         session_note: None,
     };
-    app.run(&mut fe)
+    app.run(&mut fe)?;
+    Ok(app.exit_code())
 }
 
 /// Rebuild the client's image capabilities server-side.
@@ -431,6 +441,8 @@ struct WireFrontend {
     redraw_pending: bool,
     /// A `ClientMsg::OpenTab` waiting for the app loop.
     open_tab: Option<String>,
+    /// A `ClientMsg::OpenFiles` waiting for the app loop.
+    open_files: Option<Vec<OpenFileTarget>>,
     /// The registry and shared layers, for the session switcher.
     control: SessionControl,
     /// The attached client's terminal (a new session from the switcher
@@ -489,6 +501,11 @@ impl WireFrontend {
             // Delivered to the app by `take_open_tab`, between events.
             SessionInput::Client(ClientMsg::OpenTab { name }) => {
                 self.open_tab = Some(name);
+                None
+            }
+            // The same, by `take_open_files`: it makes this an edit session.
+            SessionInput::Client(ClientMsg::OpenFiles { targets }) => {
+                self.open_files = Some(targets);
                 None
             }
             // Handshake messages belong to the accept path, never to an
@@ -656,6 +673,10 @@ impl Frontend for WireFrontend {
 
     fn take_open_tab(&mut self) -> Option<String> {
         self.open_tab.take()
+    }
+
+    fn take_open_files(&mut self) -> Option<Vec<OpenFileTarget>> {
+        self.open_files.take()
     }
 
     fn sessions(&mut self) -> Option<Vec<SessionInfo>> {

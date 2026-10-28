@@ -89,6 +89,12 @@ pub trait Frontend {
         None
     }
 
+    /// The files an edit-session client asked for (`ClientMsg::OpenFiles`,
+    /// `kludge <file>`), once. Standalone has no client to ask.
+    fn take_open_files(&mut self) -> Option<Vec<kludge_ipc::OpenFileTarget>> {
+        None
+    }
+
     /// The server's sessions, for the session switcher; `None` with no
     /// server (standalone: this process is the only session).
     fn sessions(&mut self) -> Option<Vec<SessionInfo>> {

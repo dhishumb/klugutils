@@ -28,9 +28,14 @@ impl EditorTab {
 
     /// The files the edit session was asked for (the paths they were
     /// opened under). When the last one closes the tab posts
-    /// `TabAction::EndSession { code: 0 }`; an empty set never ends.
+    /// `TabAction::EndSession { code: 0 }`. Only the ones that opened
+    /// count: with none (a directory, an unreadable file) the session
+    /// stays up on the open error - `:cq` ends it with 1.
     pub fn set_edit_set(&mut self, paths: Vec<PathBuf>) {
-        self.edit_set = paths;
+        self.edit_set = paths
+            .into_iter()
+            .filter(|p| self.buffers.iter().any(|b| &b.path == p))
+            .collect();
     }
 
     /// Whether opening a file under a root found for `reason` indexes it:

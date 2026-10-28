@@ -9,6 +9,7 @@ mod config_cmd;
 mod config_hub;
 mod db_cmd;
 mod debug_cmd;
+mod edit_args;
 mod fetch_models;
 mod frontend;
 mod glyph_probe;
@@ -59,13 +60,18 @@ fn main() -> color_eyre::Result<()> {
     let kl = invoked_as_kl(&std::env::args().next().unwrap_or_default());
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `kl <tab>`: one argument that names a tab wins over a subcommand
-    // (`kl notes` is the Notes tab; `kludge notes` the subcommand).
-    // Anything else under `kl` is the `kludge` dispatch below.
-    if kl
-        && let [one] = args.as_slice()
-        && let Some(tab) = kludge_tab_api::tab_for_arg(one)
-    {
-        return open_tab_session(tab);
+    // (`kl notes` is the Notes tab; `kludge notes` the subcommand), but a
+    // file of that name here is edited. `kludge <file>[:line[:col]] ...`
+    // is an edit session. Anything else is the dispatch below. The cwd is
+    // this (client) process's: the server's would be wrong.
+    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+    match edit_args::parse_invocation(&args, kl, &cwd, &edit_args::disk_kind) {
+        Ok(edit_args::Invocation::Tab(tab)) => return open_tab_session(tab),
+        Ok(edit_args::Invocation::Edit(targets)) => {
+            return exit_with(client::run(client::ClientMode::Edit(targets)));
+        }
+        Ok(edit_args::Invocation::Dispatch) => {}
+        Err(msg) => return Err(color_eyre::eyre::eyre!("{msg}")),
     }
     match args.first().map(String::as_str) {
         Some("migrate-sled") => return run_migrate_sled(&args[1..]),
@@ -126,7 +132,7 @@ fn main() -> color_eyre::Result<()> {
         }
         Some("server") => return run_server_cmd(&args[1..]),
         Some("--list") | Some("-l") => {
-            return client::run(client::ClientMode::List);
+            return exit_with(client::run(client::ClientMode::List));
         }
         Some("--attach") | Some("-a") => {
             let Some(id) = args.get(1).and_then(|s| s.parse().ok()) else {
@@ -134,7 +140,7 @@ fn main() -> color_eyre::Result<()> {
                     "--attach needs a session id (see `kludge --list`)"
                 ));
             };
-            return client::run(client::ClientMode::Attach(id));
+            return exit_with(client::run(client::ClientMode::Attach(id)));
         }
         Some("--end") => {
             let Some(id) = args.get(1).and_then(|s| s.parse().ok()) else {
@@ -142,10 +148,10 @@ fn main() -> color_eyre::Result<()> {
                     "--end needs a session id (see `kludge --list`)"
                 ));
             };
-            return client::run(client::ClientMode::End(id));
+            return exit_with(client::run(client::ClientMode::End(id)));
         }
         Some("--end-detached") => {
-            return client::run(client::ClientMode::EndDetached);
+            return exit_with(client::run(client::ClientMode::EndDetached));
         }
         Some("--tab") | Some("-t") => {
             let Some(arg) = args.get(1) else {
@@ -179,7 +185,7 @@ fn main() -> color_eyre::Result<()> {
         }
         // Default: behave like `emacsclient -a ''` — attach to the
         // server, starting one first if nothing is listening.
-        None => return client::run(client::ClientMode::New),
+        None => return exit_with(client::run(client::ClientMode::New)),
         Some("--standalone") => {}
         Some(other) => {
             return Err(color_eyre::eyre::eyre!(
@@ -210,7 +216,22 @@ fn open_tab_session(key: &'static str) -> color_eyre::Result<()> {
             tab_choices()
         ));
     }
-    client::run(client::ClientMode::NewWithTab(key.to_string()))
+    exit_with(client::run(client::ClientMode::NewWithTab(key.to_string())))
+}
+
+/// A session's exit code as this process's: 0 returns (the normal
+/// teardown), anything else exits with it once stdout / stderr are
+/// flushed (`:cq` in an edit session: 1, so a commit waiting on the
+/// editor aborts).
+fn exit_with(code: color_eyre::Result<i32>) -> color_eyre::Result<()> {
+    let code = code?;
+    if code != 0 {
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        std::process::exit(code);
+    }
+    Ok(())
 }
 
 /// The tabs `kl <tab>` / `--tab` take, in the default tab order:
@@ -292,7 +313,7 @@ fn run_standalone() -> color_eyre::Result<()> {
     });
     ratatui::restore();
     result?;
-    Ok(())
+    exit_with(Ok(app.exit_code()))
 }
 
 /// `kludge server <start|stop|status|restart>` — and the internal
@@ -336,9 +357,12 @@ fn help_text() -> String {
          USAGE:\n  \
              kludge                        Attach a client, starting the server if needed.\n  \
              kludge --tab <tab>            The same, the new session on that tab (-t; {tabs}).\n  \
+             kludge <file>[:line[:col]] ...   Edit the files in a new session; exits when the last one closes (use as $EDITOR).\n  \
+             \x20                             `:cq` exits 1; `+LINE <file>` works too; a new file needs a `/` or `.` in its path.\n  \
              kl [tab]                      `kludge` under a second name: `kl` attaches, `kl e` / `kl http` land on that tab.\n  \
              \x20                             Under `kl` one argument that names a tab wins: `kl notes` is the Notes tab,\n  \
              \x20                             `kludge notes` the subcommand; anything else is `kludge`'s (`kl --list`).\n  \
+             \x20                             A file of that name in the current directory wins over the tab: it is edited.\n  \
              kludge --list                 List running sessions.\n  \
              kludge --attach <id>          Re-attach to a detached session.\n  \
              kludge --end <id>             End a session for good (closes it, not just detach).\n  \
@@ -421,6 +445,22 @@ mod help_tests {
         let tab = lines.iter().find(|l| l.contains("--tab <tab>")).unwrap();
         let under = lines.iter().find(|l| l.contains("Under `kl`")).unwrap();
         assert_eq!(col(tab), col(under), "\n{tab}\n{under}");
+    }
+
+    /// `kludge <file>`: the help names the form next to `--tab`, and how
+    /// `kl <tab>` and a file of that name are told apart.
+    #[test]
+    fn help_names_the_edit_form() {
+        let h = super::help_text();
+        for want in [
+            "  kludge <file>[:line[:col]] ...   Edit the files in a new session; exits when the last one closes (use as $EDITOR).",
+            "A file of that name in the current directory wins over the tab",
+        ] {
+            assert!(h.contains(want), "{want} in\n{h}");
+        }
+        let lines: Vec<&str> = h.lines().collect();
+        let tab = lines.iter().position(|l| l.contains("kludge --tab <tab>")).unwrap();
+        assert!(lines[tab + 1].contains("kludge <file>"), "right after --tab");
     }
 
     #[test]
