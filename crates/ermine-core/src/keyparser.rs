@@ -122,6 +122,9 @@ pub struct InputConfig {
     pub match_counts: bool,
     /// `input.partial_timeout` in milliseconds (0 = never clear).
     pub partial_timeout: u64,
+    /// `keyhint.delay` in milliseconds: how long a partial sequence must stay pending
+    /// before the keyhint sheet opens (0 = at once).
+    pub keyhint_delay: u64,
     pub forward_unbound_keys: ForwardUnboundKeys,
     /// `bindings.key_mappings`.
     pub key_mappings: BTreeMap<KeySequence, KeySequence>,
@@ -135,6 +138,7 @@ impl Default for InputConfig {
         Self {
             match_counts: true,
             partial_timeout: 0,
+            keyhint_delay: 500,
             forward_unbound_keys: ForwardUnboundKeys::Auto,
             key_mappings: BTreeMap::new(),
             bindings: BTreeMap::new(),

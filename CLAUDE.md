@@ -43,6 +43,9 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   (menu model: categories/items per command line, focus movement with wrap-to-typed),
   `hints` (label generation letter/number/word, filtering, auto-follow, the session state
   machine as `HintEffect`s; the hint key parser is `ParserKind::Hint` in `keyparser`),
+  `keyhint` (the keyhint sheet's rows: the keys that can follow a pending sequence, with
+  `keyhint.blacklist` globs; the clock that opens it after `keyhint.delay` is in `modeman`,
+  `ModeEvent::KeyHint`),
   `urlmarks` (quickmarks `name url`; bookmarks with folders (`Work/Jira`, `""` = top level)
   and their move/rename/delete rules, `bookmarks.toml` (de)serialisation, the Chrome JSON /
   Netscape HTML / qutebrowser importers as pure parsers; insertion-ordered, qutebrowser
@@ -120,6 +123,13 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   no Return; its choices are listed in the completion panel, which `content_rect` reserves
   in prompt mode too. Cmd chords reach `on_pre_key_event` before Cocoa's menu (verified
   0.26 with `cargo xtask keys`: `<Meta-h>` runs `pane-focus left`, the app does not hide).
+- `crates/ermine-app/src/shell/chrome.rs` — chrome that comes and goes: the keyhint sheet
+  (drawn in the completion panel's slot above the statusbar; the web view shrinks for it),
+  `tabs.show` (`switching` keeps a per-window `ChromeState::tabbar_until`) and
+  `tabs.position` top/bottom (`left`/`right` are refused by `config::UNSUPPORTED_VALUES`);
+  `sync_chrome` relayouts when the tab bar appears, disappears or moves.
+  `for_each_window` runs a closure in every window through `with_window`;
+  `after_config_change` relayouts every window with it, not only the active one.
 - `crates/ermine-app/src/shell/extra.rs` — `fake-key` (DOM key events via JS; CEF's
   `send_key_event` reaches no parented view on macOS), the `rl-*` edits (`ui::CmdlineOp`,
   applied by the chrome where egui's cursor lives), `cmd-edit`, macros (command lines

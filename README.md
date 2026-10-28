@@ -228,7 +228,7 @@ match = "*://*.corp.example.com/*"
 
 At runtime: `:set tabs.wrap false`, `:set tabs.wrap?`, `:set tabs.wrap!`, `:set -t` for the
 session only, `:set -u *://example.org/* content.javascript.enabled false` per site,
-`:config-cycle tabs.position left right`, `:bind ,x open example.org`, `:unbind d`,
+`:config-cycle tabs.position top bottom`, `:bind ,x open example.org`, `:unbind d`,
 `:config-unset`, `:config-diff`, `:config-source` to reload. Persistent changes are written to
 `~/.ermine/autoconfig.toml` and loaded after `config.toml` on the next start; `config.toml`
 itself is never rewritten. Values are validated against qutebrowser's types, so a typo in a

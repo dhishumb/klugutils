@@ -56,6 +56,8 @@ All of qutebrowser's settings (`configdata.yml`: 354 names, with qutebrowser's t
 allowed values) are accepted under qutebrowser's names. Defaults are qutebrowser's except
 `url.default_page` and `url.start_pages` (`ermine://start`). Settings Ermine does not act
 on are accepted all the same, so a qutebrowser configuration translated to TOML loads.
+The one exception is a value Ermine cannot draw: `tabs.position` `left` and `right`
+(vertical tab bars) are refused with a message, and the previous value stays.
 
 Ermine's own settings (`EXTRA` in `tools/gen-settings.py`):
 

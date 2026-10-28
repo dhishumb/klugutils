@@ -34,6 +34,7 @@ pub struct PendingWindow {
 fn carry_chrome(from: &mut ui::ChromeState, to: &mut ui::ChromeState) {
     to.prompt = from.prompt.take();
     to.completion = from.completion.take();
+    to.keyhint = from.keyhint.take();
     to.cmdline = std::mem::take(&mut from.cmdline);
     to.focus_cmdline = std::mem::take(&mut from.focus_cmdline);
     to.message = from.message.take();

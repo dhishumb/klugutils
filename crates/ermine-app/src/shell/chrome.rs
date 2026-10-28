@@ -1,0 +1,142 @@
+//! Chrome that comes and goes: the keyhint sheet and the tab bar's `tabs.show` /
+//! `tabs.position`. Both change how much room the web view gets, so both relayout when
+//! they appear or disappear (`content_rect` reads `ChromeState`).
+
+use super::*;
+use ermine_core::keyhint;
+
+impl Shell {
+    // --- keyhint ----------------------------------------------------------------------------
+
+    /// `ModeEvent::KeyHint`: open or update the sheet for `prefix` (the current mode's
+    /// pending sequence), or close it. The mode manager's clock already waited
+    /// `keyhint.delay`; here the rows are built and the web view makes room.
+    pub(super) fn keyhint_show(&mut self, prefix: Option<KeySequence>) {
+        let view = prefix.and_then(|p| self.keyhint_view(&p));
+        let before = self.state.keyhint.as_ref().map_or(0.0, |v| v.height);
+        if let Some(v) = &view {
+            tracing::debug!(prefix = %v.title, rows = v.rows.len(), "keyhint shown");
+        } else if self.state.keyhint.is_some() {
+            tracing::debug!("keyhint hidden");
+        }
+        self.state.keyhint = view;
+        if before != self.state.keyhint.as_ref().map_or(0.0, |v| v.height) {
+            self.relayout();
+            self.state.panes = self.pane_frames();
+        }
+        self.request_redraw();
+    }
+
+    fn keyhint_view(&self, prefix: &KeySequence) -> Option<ui::KeyHintView> {
+        let mode = self.core.modeman.mode;
+        let parser = self.core.modeman.parser(mode);
+        let count = parser.count().to_string();
+        let blacklist = self.core.config.get_str_list("keyhint.blacklist");
+        let registry = &self.core.registry;
+        let rows = keyhint::hints(
+            prefix,
+            !count.is_empty(),
+            self.core
+                .modeman
+                .config()
+                .bindings_for(parser.config_mode()),
+            &blacklist,
+            |cmd| {
+                let name = cmd.split_whitespace().next().unwrap_or("");
+                registry.get(name).is_some_and(|s| s.takes_count)
+            },
+        );
+        if rows.is_empty() {
+            return None;
+        }
+        let window = self.window.as_ref()?;
+        let size = window.inner_size().to_logical::<f32>(window.scale_factor());
+        let columns = ((size.width / ui::KEYHINT_COL_W).floor() as usize).clamp(1, rows.len());
+        let lines = rows.len().div_ceil(columns);
+        // At most 40% of the window; the rows that do not fit are left out.
+        let max_lines = ((size.height * 0.4 / ui::COMPLETION_ROW_H).floor() as usize)
+            .saturating_sub(1)
+            .max(1);
+        let height = (lines.min(max_lines) + 1) as f32 * ui::COMPLETION_ROW_H + 4.0;
+        Some(ui::KeyHintView {
+            title: format!("{count}{prefix}"),
+            rows: rows.into_iter().map(|h| (h.key, h.desc)).collect(),
+            columns,
+            height,
+        })
+    }
+
+    // --- tab bar ----------------------------------------------------------------------------
+
+    /// `tabs.show` for the active window, now.
+    fn tabbar_visible(&self) -> bool {
+        match self.core.config.get_string("tabs.show").as_str() {
+            "never" => false,
+            "multiple" => self.tabs.len() > 1,
+            "switching" => self.state.tabbar_until.is_some_and(|t| t > Instant::now()),
+            _ => true,
+        }
+    }
+
+    /// Mirror `tabs.show` / `tabs.position` into the chrome state. Returns whether the tab
+    /// bar appeared, disappeared or moved, i.e. whether the web view needs a relayout.
+    pub(super) fn update_tabbar(&mut self) -> bool {
+        let shown = self.tabbar_visible();
+        // `left`/`right` are refused when set (`config::UNSUPPORTED_VALUES`).
+        let bottom = self.core.config.get_string("tabs.position") == "bottom";
+        let changed = (shown, bottom) != (self.state.tabbar_shown, self.state.tabbar_bottom);
+        self.state.tabbar_shown = shown;
+        self.state.tabbar_bottom = bottom;
+        changed
+    }
+
+    /// A tab switch: under `tabs.show = switching` the bar shows for
+    /// `tabs.show_switching_delay` ms.
+    pub(super) fn tabbar_switched(&mut self) {
+        if self.core.config.get_string("tabs.show") == "switching" {
+            let ms = self.core.config.get_int("tabs.show_switching_delay").max(0) as u64;
+            self.state.tabbar_until = Some(Instant::now() + Duration::from_millis(ms));
+        }
+    }
+
+    /// The earliest `tabs.show = switching` deadline of any window.
+    pub(super) fn tabbar_deadline(&self) -> Option<Instant> {
+        std::iter::once(self.state.tabbar_until)
+            .chain(self.others.iter().map(|o| o.state.tabbar_until))
+            .flatten()
+            .min()
+    }
+
+    /// Hide the tab bar of every window whose switching delay ran out.
+    pub(super) fn tabbar_tick(&mut self, now: Instant) {
+        let due = |st: &ui::ChromeState| st.tabbar_until.is_some_and(|t| t <= now);
+        let ids: Vec<WindowId> = std::iter::once((&self.window, &self.state))
+            .chain(self.others.iter().map(|o| (&o.window, &o.state)))
+            .filter(|(_, st)| due(st))
+            .filter_map(|(w, _)| w.as_ref().map(|w| w.id()))
+            .collect();
+        for id in ids {
+            self.with_window(id, |s| {
+                s.state.tabbar_until = None;
+                s.sync_chrome();
+                s.request_redraw();
+            });
+        }
+    }
+
+    // --- every window -----------------------------------------------------------------------
+
+    /// Run `f` once per window, each swapped in as the active one (`with_window`), the
+    /// active window last. Windows are named by id, so `f` may not keep indexes across.
+    pub(super) fn for_each_window(&mut self, mut f: impl FnMut(&mut Shell)) {
+        let ids: Vec<WindowId> = self
+            .others
+            .iter()
+            .filter_map(|o| o.window.as_ref().map(|w| w.id()))
+            .collect();
+        for id in ids {
+            self.with_window(id, &mut f);
+        }
+        f(self);
+    }
+}

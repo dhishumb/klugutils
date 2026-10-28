@@ -26,6 +26,23 @@ pub struct CompletionView {
     pub height: f32,
 }
 
+/// The keyhint sheet (qutebrowser's keyhint, plyterm's which-key layout): the keys that
+/// can follow the pending sequence, in columns filled top to bottom. It takes the
+/// completion panel's place above the statusbar.
+#[derive(Clone, Debug, Default)]
+pub struct KeyHintView {
+    /// The pending sequence (count included), the sheet's title.
+    pub title: String,
+    /// `(key, what it does)`.
+    pub rows: Vec<(String, String)>,
+    pub columns: usize,
+    /// Logical pixels the panel takes above the statusbar.
+    pub height: f32,
+}
+
+/// Width of one keyhint column, logical pixels.
+pub const KEYHINT_COL_W: f32 = 240.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DownloadKind {
     Running,
@@ -210,6 +227,15 @@ pub struct ChromeState {
     pub prompt: Option<PromptView>,
     /// Shown above the statusbar in command mode when it has rows.
     pub completion: Option<CompletionView>,
+    /// The keyhint sheet, in the completion panel's place (outside command/prompt modes).
+    pub keyhint: Option<KeyHintView>,
+    /// `tabs.show` decided the tab bar is visible now.
+    pub tabbar_shown: bool,
+    /// `tabs.position = bottom`: the tab bar sits above the statusbar.
+    pub tabbar_bottom: bool,
+    /// `tabs.show = switching`: the tab bar stays up until then after a tab switch
+    /// (shell-owned; per window).
+    pub tabbar_until: Option<std::time::Instant>,
     /// First row of the completion menu that is drawn (kept across frames).
     pub completion_scroll: usize,
     /// Set by the menu when a row was clicked; the shell applies it after rendering.
@@ -249,6 +275,10 @@ impl Default for ChromeState {
             cmdline_op: None,
             kill_ring: String::new(),
             completion: None,
+            keyhint: None,
+            tabbar_shown: true,
+            tabbar_bottom: false,
+            tabbar_until: None,
             completion_scroll: 0,
             clicked_item: None,
             cmdline_edited: false,
@@ -508,66 +538,9 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
         .fill(bg)
         .inner_margin(egui::Margin::symmetric(6, 3));
 
-    egui::Panel::top("tabbar")
-        .exact_size(TABBAR_H)
-        .frame(frame)
-        .show(ui, |ui| {
-            ui.horizontal_centered(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for (i, tab) in chrome.tabs.iter().enumerate() {
-                    let selected = i == chrome.current;
-                    let title = if tab.title.is_empty() {
-                        if tab.loading {
-                            "Loading…"
-                        } else {
-                            "(untitled)"
-                        }
-                    } else {
-                        &tab.title
-                    };
-                    let mut text = format!("{}: ", i + 1);
-                    if tab.pinned {
-                        text.push_str("[P] ");
-                    }
-                    if tab.muted {
-                        text.push_str("[M] ");
-                    }
-                    text.push_str(&truncate(title, 32));
-                    if tab.panes > 1 {
-                        text.push_str(&format!(" ·{}", tab.panes));
-                    }
-                    if tab.loading {
-                        text.push_str(" …");
-                    }
-                    let (fg, bg) = if selected {
-                        (
-                            egui::Color32::from_rgb(240, 240, 240),
-                            egui::Color32::from_rgb(70, 70, 76),
-                        )
-                    } else {
-                        (
-                            egui::Color32::from_rgb(170, 170, 170),
-                            egui::Color32::TRANSPARENT,
-                        )
-                    };
-                    let resp = egui::Frame::NONE
-                        .fill(bg)
-                        .inner_margin(egui::Margin::symmetric(6, 1))
-                        .corner_radius(3.0)
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(text).color(fg))
-                                    .selectable(false)
-                                    .sense(egui::Sense::click()),
-                            )
-                        })
-                        .inner;
-                    if resp.clicked() {
-                        chrome.clicked_tab = Some(i);
-                    }
-                }
-            });
-        });
+    if chrome.tabbar_shown && !chrome.tabbar_bottom {
+        draw_tabbar(ui, chrome, egui::Panel::top("tabbar"), frame);
+    }
 
     if chrome.downloads_top {
         draw_downloads(ui, chrome);
@@ -672,8 +645,22 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
             });
         });
 
+    // A bottom tab bar sits right above the statusbar (panels nest inward).
+    if chrome.tabbar_shown && chrome.tabbar_bottom {
+        draw_tabbar(ui, chrome, egui::Panel::bottom("tabbar"), frame);
+    }
+
     if !chrome.downloads_top {
         draw_downloads(ui, chrome);
+    }
+
+    let completion_shown = matches!(chrome.mode, KeyMode::Command | KeyMode::Prompt)
+        && chrome.completion.as_ref().is_some_and(|v| v.height > 0.0);
+    if !completion_shown
+        && let Some(view) = chrome.keyhint.clone()
+        && view.height > 0.0
+    {
+        draw_keyhint(ui, &view);
     }
 
     // The completion menu sits above the statusbar (panels nest inward, so a second bottom
@@ -776,6 +763,142 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
 }
 
 pub const COMPLETION_ROW_H: f32 = 18.0;
+
+/// The tab bar, in `panel` (top or bottom, per `tabs.position`).
+fn draw_tabbar(
+    ui: &mut egui::Ui,
+    chrome: &mut ChromeState,
+    panel: egui::Panel,
+    frame: egui::Frame,
+) {
+    panel.exact_size(TABBAR_H).frame(frame).show(ui, |ui| {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (i, tab) in chrome.tabs.iter().enumerate() {
+                let selected = i == chrome.current;
+                let title = if tab.title.is_empty() {
+                    if tab.loading {
+                        "Loading…"
+                    } else {
+                        "(untitled)"
+                    }
+                } else {
+                    &tab.title
+                };
+                let mut text = format!("{}: ", i + 1);
+                if tab.pinned {
+                    text.push_str("[P] ");
+                }
+                if tab.muted {
+                    text.push_str("[M] ");
+                }
+                text.push_str(&truncate(title, 32));
+                if tab.panes > 1 {
+                    text.push_str(&format!(" ·{}", tab.panes));
+                }
+                if tab.loading {
+                    text.push_str(" …");
+                }
+                let (fg, bg) = if selected {
+                    (
+                        egui::Color32::from_rgb(240, 240, 240),
+                        egui::Color32::from_rgb(70, 70, 76),
+                    )
+                } else {
+                    (
+                        egui::Color32::from_rgb(170, 170, 170),
+                        egui::Color32::TRANSPARENT,
+                    )
+                };
+                let resp = egui::Frame::NONE
+                    .fill(bg)
+                    .inner_margin(egui::Margin::symmetric(6, 1))
+                    .corner_radius(3.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(text).color(fg))
+                                .selectable(false)
+                                .sense(egui::Sense::click()),
+                        )
+                    })
+                    .inner;
+                if resp.clicked() {
+                    chrome.clicked_tab = Some(i);
+                }
+            }
+        });
+    });
+}
+
+/// The keyhint sheet: a title row with the pending keys, then `key  command` cells in
+/// columns, filled top to bottom (which-key's order), as many rows as the height allows.
+fn draw_keyhint(ui: &mut egui::Ui, view: &KeyHintView) {
+    egui::Panel::bottom("completion")
+        .exact_size(view.height)
+        .frame(
+            egui::Frame::NONE
+                .fill(egui::Color32::from_rgb(24, 24, 27))
+                .inner_margin(egui::Margin::symmetric(0, 2)),
+        )
+        .show(ui, |ui| {
+            let area = ui.max_rect();
+            let painter = ui.painter();
+            let header =
+                egui::Rect::from_min_size(area.min, egui::vec2(area.width(), COMPLETION_ROW_H));
+            painter.rect_filled(header, 0.0, egui::Color32::from_rgb(45, 45, 52));
+            painter.text(
+                header.left_center() + egui::vec2(6.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                &view.title,
+                egui::FontId::monospace(12.0),
+                egui::Color32::from_rgb(200, 200, 120),
+            );
+            let columns = view.columns.max(1);
+            let lines = view.rows.len().div_ceil(columns).max(1);
+            // From the height the shell asked for (as the completion menu does): the panel's
+            // rect is a few pixels short of it.
+            let fit = ((view.height / COMPLETION_ROW_H).floor() as usize)
+                .saturating_sub(1)
+                .max(1);
+            let lines_drawn = lines.min(fit);
+            let col_w = area.width() / columns as f32;
+            // One key column width for the whole sheet, so the commands line up.
+            let key_chars = view
+                .rows
+                .iter()
+                .map(|r| r.0.chars().count())
+                .max()
+                .unwrap_or(1);
+            let key_w = key_chars as f32 * 7.4 + 12.0;
+            for (i, (key, desc)) in view.rows.iter().enumerate() {
+                let (col, line) = (i / lines, i % lines);
+                if line >= lines_drawn {
+                    continue;
+                }
+                let x = area.left() + col as f32 * col_w + 6.0;
+                let y = area.top() + COMPLETION_ROW_H * (line as f32 + 1.5);
+                let clip = egui::Rect::from_min_max(
+                    egui::pos2(x, y - COMPLETION_ROW_H / 2.0),
+                    egui::pos2(x + col_w - 10.0, y + COMPLETION_ROW_H / 2.0),
+                );
+                let p = painter.with_clip_rect(clip);
+                p.text(
+                    egui::pos2(x, y),
+                    egui::Align2::LEFT_CENTER,
+                    key,
+                    egui::FontId::monospace(12.0),
+                    egui::Color32::from_rgb(230, 190, 110),
+                );
+                p.text(
+                    egui::pos2(x + key_w, y),
+                    egui::Align2::LEFT_CENTER,
+                    desc,
+                    egui::FontId::monospace(12.0),
+                    egui::Color32::from_rgb(200, 200, 200),
+                );
+            }
+        });
+}
 
 fn truncate(s: &str, max_chars: usize) -> String {
     if s.chars().count() <= max_chars {

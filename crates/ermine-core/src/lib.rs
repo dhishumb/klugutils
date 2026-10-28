@@ -10,6 +10,7 @@ pub mod config;
 pub mod defaults;
 pub mod editor;
 pub mod hints;
+pub mod keyhint;
 pub mod keyparser;
 pub mod keys;
 pub mod modeman;
