@@ -31,6 +31,9 @@ Checks:
   8. unsupported  every `(setting, value)` in config.rs's `UNSUPPORTED_VALUES` (qutebrowser
                   values Ermine refuses) names a setting, and a paragraph of INTERFACES.md
                   names both.
+  9. ermine flags the flags `ermine` handles (the `match` in main.rs's `handle_cli_flags`
+                  and the `a == "-f"` tests) against INTERFACES.md's usage block and the
+                  `--help` text.
 """
 
 import ast
@@ -52,6 +55,7 @@ CONFIG_RS = "crates/ermine-core/src/config.rs"
 RPC_RS = "crates/ermine-app/src/shell/rpc.rs"
 PAGES_RS = "crates/ermine-app/src/shell/pages.rs"
 CLI_RS = "crates/ermine-cli/src/main.rs"
+MAIN_RS = "crates/ermine-app/src/main.rs"
 APP_SRC = "crates/ermine-app/src"
 ENV_DIRS = ["crates/ermine-app/src", "crates/ermine-rpc", "crates/ermine-cli"]
 CLIENT_DIRS = ["crates/ermine-cli", "crates/ermine-rpc"]
@@ -508,6 +512,26 @@ def usage_subcommands(usage):
     return out
 
 
+def code_app_flags():
+    """`ermine`'s own flags: string patterns of `match std::env::args().nth(1).as_deref()`
+    plus every `a == "-x"` test in main.rs, and the flags its `--help` text lists."""
+    scrutinee = "std :: env :: args ( ) . nth ( 1 ) . as_deref ( )".split()
+    flags = {n for a in match_arms(MAIN_RS, scrutinee) for n in a["names"]}
+    toks = tokens(MAIN_RS)
+    for k in range(len(toks) - 2):
+        if [t.text for t in toks[k : k + 2]] == ["a", "=="] and toks[k + 2].kind == "str":
+            flags.add(toks[k + 2].text)
+    usage = next((t.text for t in toks if t.kind == "str" and "usage: ermine" in t.text), None)
+    if usage is None:
+        raise AuditError(f"no `usage: ermine` help text in {MAIN_RS}")
+    helped = set()
+    for line in usage.split("\n"):
+        m = re.match(r"^  (-\S.*?)(?:\s{2,}|$)", line)
+        if m:
+            helped.update(f.strip() for f in m[1].split(","))
+    return flags, helped
+
+
 @functools.cache
 def code_pages():
     """`ermine://` page names: the string patterns of `match head` in pages.rs ('' is the
@@ -818,6 +842,25 @@ def check_deprecated(docs):
     return out
 
 
+def check_app_flags(docs):
+    out = []
+    flags, helped = code_app_flags()
+    found["ermine flags"] = sorted(flags)
+    block = "\n".join(
+        fenced_blocks(section(docs, r"^Command line and environment$", INTERFACES))
+    )
+    documented = set()
+    for line in block.split("\n"):
+        if line.strip().startswith("ermine"):
+            documented.update(re.findall(r"(?<![\w-])--?[A-Za-z][\w-]*", line))
+    for where, names in ((INTERFACES, documented), (f"{MAIN_RS} --help", helped)):
+        for n in sorted(names - flags):
+            out.append(f"{where} documents the ermine flag `{n}`, which main.rs does not handle")
+        for n in sorted(flags - names):
+            out.append(f"ermine handles `{n}`; {where} does not document it")
+    return out
+
+
 def check_pages(docs):
     out = []
     pages = code_pages()
@@ -866,6 +909,7 @@ def main():
             ("6 deprecated names", check_deprecated(docs)),
             ("7 pages", check_pages(docs)),
             ("8 unsupported values", check_unsupported(docs)),
+            ("9 ermine flags", check_app_flags(docs)),
         ]
     except AuditError as e:
         print(f"check-interfaces: {e}", file=sys.stderr)

@@ -86,17 +86,18 @@ pub fn chromium_version() -> String {
     )
 }
 
-/// `--version` / `--help` answer before CEF is loaded. CEF sub-processes are launched with
-/// `--type=...` as their first argument, so they never match here.
+/// `--version` / `--help` / `--check-config` answer before CEF is loaded. CEF sub-processes
+/// are launched with `--type=...` as their first argument, so they never match here.
 fn handle_cli_flags() {
     match std::env::args().nth(1).as_deref() {
         Some("--version" | "-V") => {
             println!("ermine {VERSION}");
             std::process::exit(0);
         }
+        Some("--check-config") => std::process::exit(check_config()),
         Some("--help" | "-h") => {
             println!(
-                "ermine {VERSION}\n\nusage: ermine [-f] [URL...] [:command ...]\n\n  -f, --foreground  stay attached to the terminal (default: run in the background,\n                    log to ~/.ermine/ermine.log)\n  -V, --version     print the version\n  -h, --help        print this help\n\n\
+                "ermine {VERSION}\n\nusage: ermine [-f] [URL...] [:command ...]\n\n  -f, --foreground  stay attached to the terminal (default: run in the background,\n                    log to ~/.ermine/ermine.log)\n  -V, --version     print the version\n  --check-config    check config.toml and autoconfig.toml (deprecated and unknown\n                    names, bad values and bindings); exit 1 if anything is listed\n  -h, --help        print this help\n\n\
                  While Ermine runs, `ermine URL` opens the URL in it.\n\
                  ERMINE_DIR overrides the home directory (default ~/.ermine).\n\
                  RUST_LOG=ermine=debug traces keys, modes and commands."
@@ -105,6 +106,34 @@ fn handle_cli_flags() {
         }
         _ => {}
     }
+}
+
+/// `ermine --check-config`: read the config files the way a start does and print what
+/// `ermine_core::check` finds. 0 when clean, 1 when anything is listed or a file could not
+/// be read.
+fn check_config() -> i32 {
+    let dir = ermine_dir();
+    let mut texts = Vec::new();
+    let mut unreadable = 0;
+    for name in ["config.toml", "autoconfig.toml"] {
+        let path = dir.join(name);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => texts.push((name, text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                println!("{}: {e}", path.display());
+                unreadable += 1;
+            }
+        }
+    }
+    let files: Vec<(&str, &str)> = texts.iter().map(|(n, t)| (*n, t.as_str())).collect();
+    let findings = ermine_core::check::check(&files);
+    let checked: Vec<&str> = files.iter().map(|(n, _)| *n).collect();
+    print!(
+        "{}",
+        ermine_core::check::report(&dir.display().to_string(), &checked, &findings)
+    );
+    i32::from(!findings.is_empty() || unreadable > 0)
 }
 
 wrap_app! {

@@ -195,11 +195,18 @@ The human-readable output is for people; scripts use `--json`.
 ```
 ermine [-f|--foreground] [URL...] [:command ...]
 ermine -V|--version
+ermine --check-config
 ermine -h|--help
 ```
 
 URLs open in tabs in order, `:command` arguments run once the first tab exists; while an
 Ermine runs on the same home directory, the arguments go to it (`instance.open`).
+
+`ermine --check-config` reads `config.toml` and `autoconfig.toml` without starting the
+browser and lists, one per line, parse errors, deprecated and retired names (with what
+replaces them), unknown settings, refused values, and bindings to unknown or deprecated
+commands. It exits 0 when it lists nothing and 1 otherwise; the wording of the lines is
+not promised.
 
 | Variable | Effect |
 |---|---|
