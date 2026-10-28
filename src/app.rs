@@ -1092,21 +1092,71 @@ impl PluckApp {
             crate::open_settings();
             return;
         }
-        // Shift+Tab first: a plain-Tab pattern also matches Shift+Tab.
-        let back = consume(Modifiers::SHIFT, Key::Tab);
-        match self.note.field {
-            NoteField::Label => {
-                let next =
-                    consume(Modifiers::NONE, Key::Enter) || consume(Modifiers::NONE, Key::Tab);
-                if next {
-                    self.note.focus = Some(NoteField::Body);
-                }
+        // Enter or Tab in the label goes to the body; Shift+Tab in the body
+        // back to the label. Focus moves now, before the fields are drawn,
+        // so keys typed after the switch in the same frame (fast typing,
+        // synthesized input) land in the new field; the text typed before
+        // it is applied to the old field here.
+        let (from, to) = match self.note.field {
+            NoteField::Label => (NoteField::Label, NoteField::Body),
+            NoteField::Body => (NoteField::Body, NoteField::Label),
+        };
+        let switch = |e: &egui::Event| match e {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } if !modifiers.ctrl && !modifiers.command && !modifiers.alt => match from {
+                NoteField::Label => *key == Key::Enter || (*key == Key::Tab && !modifiers.shift),
+                NoteField::Body => *key == Key::Tab && modifiers.shift,
+            },
+            _ => false,
+        };
+        let before = ctx.input_mut(|i| {
+            let at = i.events.iter().position(switch)?;
+            let before: Vec<egui::Event> = i.events.drain(..at).collect();
+            i.events.remove(0);
+            Some(before)
+        });
+        if let Some(before) = before {
+            let field = match from {
+                NoteField::Label => &mut self.note.label,
+                NoteField::Body => &mut self.note.body,
+            };
+            if apply_typed(field, &before) {
+                self.note.changed_at = Some(Instant::now());
             }
-            NoteField::Body => {
-                if back {
-                    self.note.focus = Some(NoteField::Label);
-                }
-            }
+            self.note.focus = Some(to);
+        }
+        // Shift+Tab in the label goes nowhere (and never to another widget).
+        if from == NoteField::Label {
+            consume(Modifiers::SHIFT, Key::Tab);
+        }
+        // Give focus where it is wanted (opening, a switch, a click that
+        // left nothing focused) before anything is drawn.
+        let nothing_focused = ctx.memory(|m| m.focused().is_none());
+        let want = self
+            .note
+            .focus
+            .take()
+            .or(nothing_focused.then_some(self.note.field));
+        if let Some(f) = want {
+            let id = note_field_id(f);
+            ctx.memory_mut(|m| m.request_focus(id));
+            // The caret goes to the end, to carry on writing.
+            let len = match f {
+                NoteField::Label => self.note.label.chars().count(),
+                NoteField::Body => self.note.body.chars().count(),
+            };
+            let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(len),
+                )));
+            state.store(ctx, id);
+            self.note.field = f;
         }
     }
 
@@ -1127,7 +1177,7 @@ impl PluckApp {
         ui.label(RichText::new("Label").size(12.0).color(pal.dim));
         ui.add_space(6.0);
         let edit = egui::TextEdit::singleline(&mut self.note.label)
-            .id_salt("note-label")
+            .id(note_field_id(NoteField::Label))
             .hint_text(RichText::new("optional").color(pal.dim))
             .text_color(pal.fg)
             .font(FontId::proportional(15.0))
@@ -1137,13 +1187,6 @@ impl PluckApp {
         let resp = ui.add(edit);
         if resp.changed() {
             self.note.changed_at = Some(Instant::now());
-        }
-        let nothing_focused = ui.memory(|m| m.focused().is_none());
-        if self.note.focus == Some(NoteField::Label)
-            || (nothing_focused && self.note.field == NoteField::Label)
-        {
-            resp.request_focus();
-            self.note.focus = None;
         }
         if resp.has_focus() {
             self.note.field = NoteField::Label;
@@ -1159,7 +1202,7 @@ impl PluckApp {
                 .stick_to_bottom(false)
                 .show(ui, |ui| {
                     let edit = egui::TextEdit::multiline(&mut self.note.body)
-                        .id_salt("note-body")
+                        .id(note_field_id(NoteField::Body))
                         .hint_text(RichText::new("Write the note…").color(pal.dim))
                         .text_color(pal.fg)
                         .font(FontId::proportional(13.0))
@@ -1170,13 +1213,6 @@ impl PluckApp {
                     let resp = ui.add(edit);
                     if resp.changed() {
                         self.note.changed_at = Some(Instant::now());
-                    }
-                    let nothing_focused = ui.memory(|m| m.focused().is_none());
-                    if self.note.focus == Some(NoteField::Body)
-                        || (nothing_focused && self.note.field == NoteField::Body)
-                    {
-                        resp.request_focus();
-                        self.note.focus = None;
                     }
                     if resp.has_focus() {
                         self.note.field = NoteField::Body;
@@ -1794,6 +1830,41 @@ impl PluckApp {
     }
 }
 
+/// The note editor's text fields have fixed ids so focus can be moved
+/// before they are drawn.
+fn note_field_id(f: NoteField) -> egui::Id {
+    egui::Id::new(match f {
+        NoteField::Label => "pluck-note-label",
+        NoteField::Body => "pluck-note-body",
+    })
+}
+
+/// Apply the typing in `events` to the end of `field` (where the caret is
+/// while someone types): text is appended, Backspace removes the last
+/// character. True when `field` changed. Used for the keys that arrive in
+/// the same frame as, and before, an Enter or Tab that moves the focus.
+fn apply_typed(field: &mut String, events: &[egui::Event]) -> bool {
+    let mut changed = false;
+    for e in events {
+        match e {
+            egui::Event::Text(t) => {
+                field.push_str(t);
+                changed |= !t.is_empty();
+            }
+            egui::Event::Key {
+                key: Key::Backspace,
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.is_none() => {
+                changed |= field.pop().is_some();
+            }
+            _ => {}
+        }
+    }
+    changed
+}
+
 /// ⌃⇧v and `pluck show`: the clipboard, on the section last used, with no
 /// root above it.
 fn clipboard_view() -> View {
@@ -2124,6 +2195,26 @@ mod tests {
         let mut reg = registry();
         reg.clipboard.snap.items = (0..30).map(|i| text_item(i, "same text")).collect();
         assert_eq!(super::root_rows(&reg, "same").len(), ROOT_HITS);
+    }
+
+    #[test]
+    fn keys_before_a_field_switch_are_applied_to_the_old_field() {
+        let key = |k: Key| egui::Event::Key {
+            key: k,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let mut label = "stand".to_string();
+        let events = [
+            egui::Event::Text("upx".into()),
+            key(Key::Backspace),
+            egui::Event::Text("-zq".into()),
+        ];
+        assert!(apply_typed(&mut label, &events));
+        assert_eq!(label, "standup-zq");
+        assert!(!apply_typed(&mut label, &[key(Key::ArrowLeft)]));
     }
 
     #[test]
