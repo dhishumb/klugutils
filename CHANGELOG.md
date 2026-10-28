@@ -1,5 +1,16 @@
 # Changelog
 
+## v3.4.1 — 2026-10-27
+
+- **Keys are written out.** Every hint, badge and doc says `Ctrl+`,
+  `Shift+`, `Cmd+`, `Backspace` instead of the ⌃ ⇧ ⌘ ⌫ glyphs, which
+  read as keys of their own. Control is the labelled leader inside the
+  panel again (`Ctrl+p` pin, `Ctrl+s` secret, `Ctrl+n` name,
+  `Ctrl+Backspace` delete, `Ctrl+,` settings); Cmd still works for them
+  on macOS, unlabelled. The slot badge on a row reads `Ctrl+Shift+N`.
+- **`Ctrl+Shift+p` opens Processes directly** (Settings → Hotkeys →
+  **Show processes**), skipping the launcher root.
+
 ## v3.4.0 — 2026-10-27
 
 The panel becomes a small launcher whose first source is the clipboard.

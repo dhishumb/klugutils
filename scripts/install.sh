@@ -315,25 +315,27 @@ cat <<EOF
 ${MIGRATED}
 First run:
 
-  - Open the panel:         ⌃⇧v  (or: $CLI show)
-  - Launcher:               ⌃⇧Space  (Clipboard, Processes; or: $CLI menu)
+  - Open the panel:         Ctrl+Shift+v  (or: $CLI show)
+  - Launcher:               Ctrl+Shift+Space  (Clipboard, Processes; or: $CLI menu)
+  - Processes:              Ctrl+Shift+p  (search, Enter sends TERM)
                             Scripts:  ls | $CLI menu   prints the line you pick
   - Command line:           $CLI --help   (copy / paste / ls / rm / pin / clear / status)
   - Accessibility:          ${APP_NAME} has a new bundle id, so macOS asks again:
                             the prompt appears when the daemon starts or on the
                             first paste (System Settings → Privacy & Security →
                             Accessibility → ${APP_NAME}). Until then a picked item
-                            goes to the clipboard and you press ⌘v.
-  - Settings:               Spotlight → ${APP_NAME}, or: $CLI settings  (⌘, in the panel)
+                            goes to the clipboard and you press Cmd+v.
+  - Settings:               Spotlight → ${APP_NAME}, or: $CLI settings  (Ctrl+, in the panel)
   - Daemon:                 $CLI status · $CLI daemon restart · $CLI daemon stop
                             (launchd starts it at login and after a crash)
 
 Keybinds (full reference: docs/USER_GUIDE.md):
-  ⌃⇧v        toggle panel          ⌃⇧1..9   paste slot N directly
-  ↑↓ / ⏎     select / paste        Tab      all → pinned → secrets
-  ⌘p         pin / unpin           ⌘s       save selected as a Secret
-  ⌘n         name an item          ⌘⌫       delete selected
-  ⌃⇧Space    launcher              ⏎ / → ←  open a source / back
+  Ctrl+Shift+v       toggle panel           Ctrl+Shift+1..9   paste slot N directly
+  Ctrl+Shift+Space   launcher               Ctrl+Shift+p      processes
+  Up/Down, Enter     select / paste         Tab               text > media > pinned > secrets
+  Ctrl+p             pin / unpin            Ctrl+s            save selected as a Secret
+  Ctrl+n             name an item           Ctrl+Backspace    delete selected
+  Enter / Right      open a source          Left / Esc        back / close
 
 Data under $DATA_DIR:
   config.json      settings (plaintext)

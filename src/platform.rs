@@ -600,7 +600,7 @@ pub fn symbol_font() -> Option<Vec<u8>> {
     }
 }
 
-/// Render an accelerator string for the UI: `Ctrl+Shift+v` → `⌃⇧v` on
+/// Render an accelerator string for the UI: `CmdOrCtrl+Shift+v` → `Cmd+Shift+v` on
 /// macOS, `Ctrl+Shift+v` elsewhere. Key letters are shown lowercase: a
 /// capital reads as "hold Shift", which these chords never need.
 pub fn accel_label(accel: &str) -> String {
@@ -609,17 +609,21 @@ pub fn accel_label(accel: &str) -> String {
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .collect();
+    // Words, never the ⌃ ⌘ ⌥ ⇧ glyphs (3.4.1): the user read ⌃ as a key of
+    // its own, not as Control.
     if cfg!(target_os = "macos") {
         parts
             .iter()
             .map(|p| match p.to_ascii_lowercase().as_str() {
-                "cmd" | "command" | "super" | "cmdorctrl" | "commandorcontrol" => "⌘".to_string(),
-                "ctrl" | "control" => "⌃".to_string(),
-                "alt" | "option" => "⌥".to_string(),
-                "shift" => "⇧".to_string(),
+                "cmd" | "command" | "super" | "cmdorctrl" | "commandorcontrol" => "Cmd".to_string(),
+                "ctrl" | "control" => "Ctrl".to_string(),
+                "alt" | "option" => "Opt".to_string(),
+                "shift" => "Shift".to_string(),
+                "space" => "Space".to_string(),
                 _ => p.to_lowercase(),
             })
-            .collect()
+            .collect::<Vec<_>>()
+            .join("+")
     } else {
         parts
             .iter()
@@ -639,13 +643,9 @@ pub fn accel_label(accel: &str) -> String {
     }
 }
 
-/// The in-panel leader for on-screen hints: ⌘ on macOS (where it is the
-/// key under the thumb; Control still works, unlabelled), Ctrl elsewhere.
-pub const MOD_LABEL: &str = if cfg!(target_os = "macos") {
-    "⌘"
-} else {
-    "Ctrl+"
-};
+/// The in-panel leader for on-screen hints: Control, spelled out, on
+/// every platform (⌘ is accepted too on macOS, unlabelled).
+pub const MOD_LABEL: &str = "Ctrl+";
 
 #[cfg(test)]
 mod tests {
@@ -680,8 +680,9 @@ mod tests {
     #[test]
     fn labels_follow_the_platform() {
         if cfg!(target_os = "macos") {
-            assert_eq!(accel_label("CmdOrCtrl+Alt+3"), "⌘⌥3");
-            assert_eq!(accel_label("CmdOrCtrl+Shift+V"), "⌘⇧v");
+            assert_eq!(accel_label("CmdOrCtrl+Alt+3"), "Cmd+Opt+3");
+            assert_eq!(accel_label("CmdOrCtrl+Shift+V"), "Cmd+Shift+v");
+            assert_eq!(accel_label("Ctrl+Shift+Space"), "Ctrl+Shift+Space");
         } else {
             assert_eq!(accel_label("CmdOrCtrl+Alt+3"), "Ctrl+Alt+3");
             assert_eq!(accel_label("CmdOrCtrl+Shift+V"), "Ctrl+Shift+v");

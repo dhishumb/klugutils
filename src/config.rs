@@ -34,6 +34,8 @@ pub struct Config {
     /// sources (Clipboard, Processes, …). `toggle_hotkey` opens the
     /// clipboard directly.
     pub menu_hotkey: String,
+    /// Opens the panel straight into Processes.
+    pub processes_hotkey: String,
     /// Global "copy" chord: sends the OS copy keystroke (⌘c / Ctrl+c) to
     /// the frontmost app so the whole workflow stays on Control.
     pub copy_hotkey: String,
@@ -82,6 +84,7 @@ impl Default for Config {
             skip_sensitive_clipboard: true,
             toggle_hotkey: "Ctrl+Shift+v".into(),
             menu_hotkey: "Ctrl+Shift+Space".into(),
+            processes_hotkey: "Ctrl+Shift+p".into(),
             copy_hotkey: "Ctrl+Shift+c".into(),
             slot_modifier: "Ctrl+Shift".into(),
             max_entry_bytes: DEFAULT_MAX_ENTRY_BYTES,
@@ -271,6 +274,9 @@ impl Config {
         if self.menu_hotkey.trim().is_empty() {
             self.menu_hotkey = d.menu_hotkey;
         }
+        if self.processes_hotkey.trim().is_empty() {
+            self.processes_hotkey = d.processes_hotkey;
+        }
         let m = self.slot_modifier.trim();
         if m.is_empty() || ["Alt", "CmdOrCtrl+Alt", "CmdOrCtrl+Shift"].contains(&m) {
             self.slot_modifier = d.slot_modifier;
@@ -325,6 +331,7 @@ mod tests {
         let (cfg, _) =
             parse(r#"{"toggle_hotkey": "Ctrl+Shift+v", "copy_hotkey": "Alt+c"}"#).expect("parses");
         assert_eq!(cfg.menu_hotkey, "Ctrl+Shift+Space");
+        assert_eq!(cfg.processes_hotkey, "Ctrl+Shift+p");
         assert_eq!(cfg.copy_hotkey, "Alt+c", "the others are kept");
         let (blank, _) = parse(r#"{"menu_hotkey": "  "}"#).unwrap();
         assert_eq!(blank.menu_hotkey, "Ctrl+Shift+Space", "blank → default");
@@ -377,6 +384,7 @@ mod tests {
         }
         assert!(saved.contains("\"panel_rows\""));
         assert!(saved.contains("\"menu_hotkey\": \"Ctrl+Shift+Space\""));
+        assert!(saved.contains("\"processes_hotkey\": \"Ctrl+Shift+p\""));
         let (again, rewrite) = parse(&saved).unwrap();
         assert_eq!(again, cfg);
         assert!(!rewrite, "a clean file is not rewritten again");

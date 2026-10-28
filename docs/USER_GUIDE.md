@@ -1,11 +1,11 @@
 # Pluck — User Guide
 
 Every key, setting and flow. Pluck has two faces on one history: the
-**panel** (`⌃⇧v`) for picking an item and pasting it where you were,
+**panel** (`Ctrl+Shift+v`) for picking an item and pasting it where you were,
 and the **command line** (`pluck copy`, `pluck paste`, …) for scripts
 and terminals. Both talk to the same background daemon, which launchd
 keeps running. Since 3.4.0 the same panel is also a small **launcher**
-(`⌃⇧Space`): a list of sources (Clipboard, Processes) to search and
+(`Ctrl+Shift+Space`): a list of sources (Clipboard, Processes) to search and
 act on, and `pluck menu` turns it into a dmenu for shell scripts.
 
 ## The panel
@@ -19,8 +19,8 @@ It has three parts:
 - the **list**, one row per item: the item's name if it has one, a
   one-line preview, a small thumbnail for images, and the slot hotkey if
   one is bound;
-- a **footer** with the keys: `↵ paste  ⌘p pin  ⌘s secret  ⌘n name
-  ⌘, settings  esc`.
+- a **footer** with the keys: `↵ paste  Ctrl+p pin  Ctrl+s secret  Ctrl+n name
+  Ctrl+, settings  esc`.
 
 The panel is as tall as the rows it shows: it shrinks while you type and
 fewer items match, and grows up to **Panel rows** (Settings →
@@ -33,14 +33,14 @@ Appearance → **Panel width** (default 640).
 - **Media** tab — images and files (documents, folders), newest first,
   with a thumbnail for images and the file names for files. Pinned ones
   are marked the same way.
-- **Pinned** tab — items you pinned with `⌘p`. They never get
+- **Pinned** tab — items you pinned with `Ctrl+p`. They never get
   evicted and survive restarts.
 - **Secrets** tab — one line per saved secret showing its label. The
   value stays in the keychain until you paste it.
 
-`Tab` / `⇧Tab` (or clicking a tab name) cycles through the three. A dim
+`Tab` / `Shift+Tab` (or clicking a tab name) cycles through the three. A dim
 `paused` appears next to the tabs while capture is paused. Without an
-explicit binding, slot 1 of the slot hotkeys `⌃⇧1`–`⌃⇧9` is the first
+explicit binding, slot 1 of the slot hotkeys `Ctrl+Shift+1`–`Ctrl+Shift+9` is the first
 pinned item, then recent items, then secrets.
 
 Clicking a row selects it, the same as `Enter`. `Esc` or clicking
@@ -51,9 +51,9 @@ itself a floating window and stays above the tiles. Its window title is
 `Pluck panel` if you want a window rule for it anyway (see the
 README).
 
-Inside the panel the leader is `⌘` on macOS (Control works too, as it
-did before 3.3.0) and `Ctrl` on Windows. The global keys use Control
-everywhere, so they stay off `⌘` for apps that use it as a leader.
+Every chord is written out as `Ctrl+`, `Shift+`, `Cmd+`, never as the
+⌃ ⌘ ⇧ glyphs. Control is the leader inside the panel and for the global
+keys; on macOS Cmd works inside the panel too, unlabelled.
 
 ## Selecting and pasting
 
@@ -63,8 +63,8 @@ opening the panel.
 
 On macOS the paste keystroke needs Accessibility permission. Until it is
 granted, selecting puts the item on the clipboard and returns you to your
-app, and the footer reads `⌘v to paste · click to enable Accessibility`:
-press `⌘v` yourself, or click the footer to open the right System
+app, and the footer reads `Cmd+v to paste · click to enable Accessibility`:
+press `Cmd+v` yourself, or click the footer to open the right System
 Settings pane. The footer goes back to the key hints the next time the
 panel opens after the grant.
 
@@ -75,14 +75,15 @@ If you'd rather always paste yourself, turn off **Settings → General →
 
 `Ctrl+Shift+Space` (Settings → Hotkeys → **Show launcher**), or `pluck
 menu` typed in a terminal, opens the panel one level up, on the
-**root**: a list of sources.
+**root**: a list of sources. `Ctrl+Shift+p` (**Show processes**) skips
+the root and opens Processes directly.
 
 ```
 ┌──────────────────────────────┐
 │ Search                       │
 │ ▸  Clipboard                 │
 │ ▸  Processes                 │
-│ ↵ open   ⌘, settings   esc   │
+│ ↵ open   Ctrl+, settings   esc   │
 └──────────────────────────────┘
 ```
 
@@ -97,8 +98,8 @@ menu` typed in a terminal, opens the panel one level up, on the
   matches, then up to 20 matches from each (the clipboard's TEXT tab,
   the processes), each after its source's name in grey. `Enter` acts on
   a match directly: a clip is pasted, a process is sent SIGTERM.
-- The clipboard's `⌘` keys (`⌘p ⌘s ⌘n ⌘1–9 ⌘⌫`) work only inside the
-  Clipboard; `⌘,` works everywhere.
+- The clipboard's `Cmd+` keys (`Ctrl+p Ctrl+s Ctrl+n Ctrl+1–9 Ctrl+Backspace`) work only inside the
+  Clipboard; `Ctrl+,` works everywhere.
 
 `Ctrl+Shift+v` and `pluck show` still open straight into the Clipboard,
 with no root above it and no `← back`: the everyday path has no extra
@@ -114,7 +115,7 @@ the pid, `% cpu` and `% mem`. Type part of a name or a pid to filter.
 | Key       | Action                                                              |
 | --------- | ------------------------------------------------------------------- |
 | `Enter`   | Send `SIGTERM` (ask it to quit)                                     |
-| `⌘⌫`      | Send `SIGKILL` (force quit)                                         |
+| `Ctrl+Backspace`      | Send `SIGKILL` (force quit)                                         |
 | `←` `Esc` | Back to the root                                                    |
 
 The panel stays open after a signal so you can stop several in a row;
@@ -138,7 +139,7 @@ git branch --format='%(refname:short)' | pluck menu | xargs git switch
   `--prompt TEXT` (or `-p`) as the search field's hint (default
   `Search`). Typing filters (case-insensitive substring).
 - `Enter` prints the highlighted line plus a newline and exits **0**;
-  `Esc`, clicking elsewhere or `⌃⇧v` print nothing and exit **1**; any
+  `Esc`, clicking elsewhere or `Ctrl+Shift+v` print nothing and exit **1**; any
   error (no daemon, empty or non-UTF-8 input, too much input) exits
   **2**. Focus goes back to the terminal that ran it.
 - Lines are split on newlines; the final newline is dropped, empty
@@ -154,9 +155,10 @@ git branch --format='%(refname:short)' | pluck menu | xargs git switch
 
 | Key             | Action                                                                  |
 | --------------- | ----------------------------------------------------------------------- |
-| `Ctrl+Shift+c`   | Copy in the current app (sends ⌘c / Ctrl+c for you), so the whole flow stays on Control |
+| `Ctrl+Shift+c`   | Copy in the current app (sends Cmd+c / Ctrl+c for you), so the whole flow stays on Control |
 | `Ctrl+Shift+v`   | Toggle the panel, on the Clipboard (rebindable in Settings)             |
 | `Ctrl+Shift+Space` | Open the launcher's root: Clipboard, Processes (rebindable)           |
+| `Ctrl+Shift+p`   | Open the panel straight into Processes (rebindable)                    |
 | `Ctrl+Shift+1..9`| Copy slot N to the clipboard, no UI (bound item, else positional)      |
 
 ### Inside the panel (input focused)
@@ -165,18 +167,18 @@ git branch --format='%(refname:short)' | pluck menu | xargs git switch
 | --------------- | ----------------------------------------------------------------------- |
 | Type text       | Filter the list (case-insensitive substring on item text / secret label)|
 | `↑` / `↓`       | Move selection within the filtered list                                 |
-| `Enter`         | Select the highlighted item: paste it into your app (without Accessibility: copy it; ⌘v pastes) |
+| `Enter`         | Select the highlighted item: paste it into your app (without Accessibility: copy it; Cmd+v pastes) |
 | `Esc`           | Hide the panel                                                          |
-| `Tab` / `⇧Tab`  | Cycle through the Text, Media, Pinned and Secrets tabs                  |
-| `⌘p`            | Pin / unpin the highlighted clip                                        |
-| `⌘n`            | Name the highlighted clip / pinned item (rename a secret)               |
-| `⌘1`..`⌘9`      | Bind the highlighted pinned item or secret to slot N (`Ctrl+Shift+N`)   |
-| `⌘s`            | Convert the highlighted clip into a Secret (enter Save-Secret mode)     |
-| `⌘⌫`            | Delete the highlighted clip, pinned item or secret (also `⌘` + forward delete) |
-| `⌘,`            | Close the panel and open the Settings window                            |
+| `Tab` / `Shift+Tab`  | Cycle through the Text, Media, Pinned and Secrets tabs                  |
+| `Ctrl+p`            | Pin / unpin the highlighted clip                                        |
+| `Ctrl+n`            | Name the highlighted clip / pinned item (rename a secret)               |
+| `Ctrl+1`..`Ctrl+9`      | Bind the highlighted pinned item or secret to slot N (`Ctrl+Shift+N`)   |
+| `Ctrl+s`            | Convert the highlighted clip into a Secret (enter Save-Secret mode)     |
+| `Ctrl+Backspace`            | Delete the highlighted clip, pinned item or secret (also `Cmd+` + forward delete) |
+| `Ctrl+,`            | Close the panel and open the Settings window                            |
 
-`⌘` here means `Ctrl` on Windows; on macOS `Ctrl` is accepted as well.
-The `⌘p ⌘n ⌘1–9 ⌘s ⌘⌫` rows apply inside the Clipboard only.
+The `Ctrl+p Ctrl+n Ctrl+1–9 Ctrl+s Ctrl+Backspace` rows apply inside the
+Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 
 ### In the launcher
 
@@ -187,10 +189,10 @@ The `⌘p ⌘n ⌘1–9 ⌘s ⌘⌫` rows apply inside the Clipboard only.
 | `←`             | Back to the root (with an empty search field)                           |
 | `Esc`           | Back to the root from a source opened there; close at the root          |
 | `Enter` (Processes) | Send `SIGTERM` to the highlighted process; the panel stays open     |
-| `⌘⌫` (Processes)   | Send `SIGKILL`                                                      |
+| `Ctrl+Backspace` (Processes)   | Send `SIGKILL`                                                      |
 | `Enter` (`pluck menu`) | Print the highlighted line and close; `Esc` cancels (exit 1)     |
 
-### Naming (after `⌘n`)
+### Naming (after `Ctrl+n`)
 
 | Key       | Action                                                   |
 | --------- | -------------------------------------------------------- |
@@ -205,11 +207,11 @@ The `⌘p ⌘n ⌘1–9 ⌘s ⌘⌫` rows apply inside the Clipboard only.
 slot 1 is the first pinned item (in the order the Pinned tab shows them,
 newest copy first), then recent clips, then secrets. To make
 a slot always mean one specific item, highlight it in the Pinned or
-Secrets tab and press `Ctrl+N`: the row gets a `⌃⇧N` badge and that key is
+Secrets tab and press `Ctrl+N`: the row gets a `Ctrl+Shift+N` badge and that key is
 taken away from whatever had it. Press `Ctrl+N` again on the same item to
 unbind. On an unpinned item (Text or Media tab) `Ctrl+N` pins it first.
 
-### Save-Secret mode (after `⌘s`)
+### Save-Secret mode (after `Ctrl+s`)
 
 | Key       | Action                                |
 | --------- | ------------------------------------- |
@@ -222,7 +224,7 @@ unbind. On an unpinned item (Text or Media tab) `Ctrl+N` pins it first.
 Pluck has no menu-bar or tray icon and no Dock icon. Open the panel with
 `Ctrl+Shift+v`, `pluck show` or a bare `pluck` in a terminal. Open
 Settings from Spotlight (Pluck), with `pluck settings`, or with
-`⌘,` in the panel. Stop the daemon with Settings → Daemon → Quit
+`Ctrl+,` in the panel. Stop the daemon with Settings → Daemon → Quit
 daemon or `pluck daemon stop`.
 
 ## Command line
@@ -307,15 +309,15 @@ written to `items.json`.
 
 ### Pinned
 
-Highlight any item and press `⌘p` (or run `pluck pin N`) to pin
+Highlight any item and press `Ctrl+p` (or run `pluck pin N`) to pin
 it: it gets a dot on its Text or Media tab and appears on the Pinned tab. Pinned
 items are flagged in `items.json` and never get evicted by FIFO.
-`⌘p` on a pinned row un-pins it; it stays at its place in the
+`Ctrl+p` on a pinned row un-pins it; it stays at its place in the
 newest-first order.
 
 ### Secrets
 
-Highlight a clip and press `⌘s` to convert it into a Secret. The search
+Highlight a clip and press `Ctrl+s` to convert it into a Secret. The search
 field becomes a name field (`Name this secret, then ⏎`); type a label and
 press `Enter`. The secret then shows up on the Secrets tab. The value is removed from the encrypted JSON files and stored in
 the **macOS Keychain** under service `Pluck`, keyed by the entry id.
@@ -325,13 +327,13 @@ Pasting a Secret (press `Enter` or use the slot hotkey) fetches the value
 from the keychain on demand and synthesizes `Cmd+v` into the previously
 focused app.
 
-`⌘⌫` (or `⌘` + forward delete) on a highlighted Secret removes
+`Ctrl+Backspace` (or `Cmd+` + forward delete) on a highlighted Secret removes
 both the keychain entry and the metadata.
 
 ## Settings
 
 Settings is its own window, **Pluck Settings**: open Pluck from
-Spotlight or Finder, run `pluck settings`, or press `⌘,` in the
+Spotlight or Finder, run `pluck settings`, or press `Ctrl+,` in the
 panel. While it is open Pluck has a Dock icon (the daemon itself never
 does), and a tiling window manager tiles the window like any other.
 Only one opens at a time; opening it again brings the open one forward.
@@ -354,7 +356,7 @@ window still edits `config.json`; the daemon reads it when it starts.
 - **Paste on select** — on by default. Selecting an item also sends the
   paste keystroke to the app you came from. Needs Accessibility on macOS;
   without it Pluck copies only and the footer says so. Off: the item
-  goes to the clipboard and you press `⌘v` yourself.
+  goes to the clipboard and you press `Cmd+v` yourself.
 - **Trim surrounding line breaks** — on by default. Newlines at the very
   start or end of a copied item are dropped (a whole-line selection in a
   terminal otherwise pastes with an extra Enter). Lines inside the item
@@ -391,6 +393,8 @@ window still edits `config.json`; the daemon reads it when it starts.
   `CmdOrCtrl` resolves to Cmd on macOS and Ctrl elsewhere.
 - **Show launcher** — default `Ctrl+Shift+Space`: the panel's root,
   listing the sources (see [The launcher](#the-launcher)). Same syntax.
+- **Show processes** — default `Ctrl+Shift+p`: straight into
+  [Processes](#processes).
 - **Copy chord** — default `Ctrl+Shift+c`. Pluck sends the OS copy
   keystroke to the app you're in; plain `Ctrl+c` is deliberately not
   used because it is the interrupt key in terminals.
@@ -444,7 +448,7 @@ LaunchAgent's label and plist path.
   keychain, fetched on demand.
 - **Secrets don't stay on the system clipboard.** Saving one clears the
   clipboard if it still holds the value. Selecting one puts it on the
-  clipboard for your `⌘v`, then restores whatever was there before (or
+  clipboard for your `Cmd+v`, then restores whatever was there before (or
   clears it) after 30 s or as soon as you copy something else; with
   "Paste on select" that happens half a second after the paste. Pluck
   does not record the secret while it passes through.
@@ -452,7 +456,7 @@ LaunchAgent's label and plist path.
   managers tag their clipboard items with community UTIs; Pluck
   respects them before the text ever enters memory.
 - **Manually-typed passwords**, however, look like regular text to the
-  clipboard. Either pause capture before copying them, or use `⌘s` to
+  clipboard. Either pause capture before copying them, or use `Ctrl+s` to
   immediately move the item from history into the keychain.
 
 If you delete `~/.pluck/.key`, the encrypted files become unreadable.
@@ -481,7 +485,7 @@ already owns that chord). An unparseable toggle falls back to
 
 **The synthesized `Cmd+v` doesn't paste** (the item lands on the clipboard,
 but you have to press `Cmd+v` yourself). Pluck lacks Accessibility
-permission. The panel's footer says `⌘v to paste · click to enable
+permission. The panel's footer says `Cmd+v to paste · click to enable
 Accessibility` while that is the case; click it (or go to System Settings
 → Privacy & Security → Accessibility) and enable Pluck. The footer
 goes back to the key hints the next time the panel opens. If Pluck is
@@ -500,7 +504,7 @@ records each paste attempt.
 
 **`pluck` exits immediately with "another instance is already running".**
 That's the single-instance lock (`~/.pluck/pluck.lock`). Use the one
-that's running (⌃⇧v), or stop it first (`pluck daemon stop`).
+that's running (Ctrl+Shift+v), or stop it first (`pluck daemon stop`).
 
 **A Keychain prompt appears when pasting a Secret.** Either the secret
 came from Hoarder and is being moved to the `Pluck` keychain service (once

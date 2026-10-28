@@ -325,7 +325,7 @@ cdhash and change every build. See gotcha #7.
    resolves `Snapshot::nth(n)` instead. The keystroke is sent only when
    `paste_on_select` is on *and* `accessibility_trusted(false)` (checked
    per paste); otherwise the item is copied, focus is handed back, and
-   the footer has told the user to press ⌘v. Secrets then linger 30 s.
+   the footer has told the user to press Cmd+v. Secrets then linger 30 s.
 2. `paste_item` hides the viewport and calls `focus::restore_prev_app()`
    on the UI thread, then spawns a worker thread.
 3. The worker fetches the keychain value for secrets (`store::fetch_secret`,
@@ -436,10 +436,10 @@ each:
    process refresh and signals, the menu's answer); `sources()` and
    `get(id)` give the ordered trait-object view everything else uses.
 2. **The clipboard moved, its behaviour did not.** `Tab` and the old
-   `items()` body live in `sources/clipboard.rs`; the `⌘p ⌘s ⌘n ⌘1–9
-   ⌘⌫` chords stay in `app.rs` (`clipboard_chords`), gated on the
-   clipboard being the open source. `⌘,` works in every view.
-3. **Two ways in.** `⌃⇧v` / `pluck show` open `View::In { Clipboard,
+   `items()` body live in `sources/clipboard.rs`; the `Ctrl+p Ctrl+s Ctrl+n Ctrl+1–9
+   Ctrl+Backspace` chords stay in `app.rs` (`clipboard_chords`), gated on the
+   clipboard being the open source. `Ctrl+,` works in every view.
+3. **Two ways in.** `Ctrl+Shift+v` / `pluck show` open `View::In { Clipboard,
    from_root: false }` (no root, no back); `menu_hotkey`
    (`Ctrl+Shift+Space`) and `ShowMenu` open `View::Root`. `←` (only
    with an empty search, so the caret still moves) and `Esc` go up only
@@ -461,7 +461,7 @@ each:
    `ipc menu` and `ipc menu (N lines): picked|cancelled`.
 7. **A pick or Esc hands focus back** (`paste::hand_back_focus(true)`
    on a thread), so the shell that ran `pluck menu` is frontmost again.
-   Hiding for any other reason (focus lost, `⌃⇧v`, `⌘,`, a slot key)
+   Hiding for any other reason (focus lost, `Ctrl+Shift+v`, `Ctrl+,`, a slot key)
    cancels a pending menu without moving focus.
 8. **Window size before the first frame**: `rows_on_show` takes the
    event (clipboard section count, `2 + pending menu` sources for the
@@ -686,14 +686,14 @@ keychain is manual:
 
 - Capture 3 strings → panel → see all 3 newest-first on All, the panel
   640×148 (38 + 3 × 30 + 20)
-- `⌃⇧Space` → root with Clipboard and Processes; `⏎` on Processes, type
+- `Ctrl+Shift+Space` → root with Clipboard and Processes; `⏎` on Processes, type
   a name, `⏎` → footer `sent TERM to …`, row gone within 2 s; `←` back
 - `printf 'a\nb\n' | pluck menu` → `↓ ⏎` prints `b`, exit 0; `Esc`
   prints nothing, exit 1; the terminal is frontmost again
 - Filter, ↓/↑, Enter — pastes the right item into a target app
 - Click a row — same as Enter
 - Pin (`Ctrl+p`) — the row gets a dot on All and shows on Pinned; evict via FIFO — survives
-- Save secret (`⌘s` → label → Enter) — moves out of All, into
+- Save secret (`Ctrl+s` → label → Enter) — moves out of All, into
   Secrets; restart app, secret still there
 - Enter on a secret — value pastes (after Accessibility grant)
 - `Ctrl+Backspace` on a secret — disappears from both `secrets.json` and

@@ -124,6 +124,8 @@ fn clip_section() -> usize {
 pub fn rows_on_show(panel_rows: usize, event: Event) -> usize {
     let n = match event {
         Event::ShowMenu => sources::root_len_on_show(),
+        // Always more processes than rows; size for the full panel.
+        Event::ShowProcesses => usize::MAX,
         Event::Menu => menu::pending_len().unwrap_or(0),
         _ => {
             let c = store::counts();
@@ -213,8 +215,8 @@ const PAD: f32 = 12.0;
 const THUMB_PT: f32 = 24.0;
 const THUMB_PX: u32 = 48;
 const TABS_WIDTH: f32 = 236.0;
-/// Room reserved at the right of a row for the "⌃⇧N" slot badge.
-const BADGE_WIDTH: f32 = 34.0;
+/// Room reserved at the right of a row for the "Ctrl+Shift+N" slot badge.
+const BADGE_WIDTH: f32 = 76.0;
 
 const DIGIT_KEYS: [(Key, u8); 9] = [
     (Key::Num1, 1),
@@ -713,6 +715,14 @@ impl PluckApp {
                 }
             }
             Event::ShowMenu => self.show(ctx, View::Root),
+            Event::ShowProcesses => self.show(
+                ctx,
+                View::In {
+                    source: SourceId::Processes,
+                    section: 0,
+                    from_root: false,
+                },
+            ),
             Event::Menu => {
                 // `submit` has already cancelled any earlier menu; None
                 // here means this one was answered before we got to it.
@@ -808,10 +818,9 @@ impl PluckApp {
 
     fn handle_keys(&mut self, ctx: &egui::Context, items: &[Row]) {
         let consume = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
-        // The panel's leader (3.3.0): ⌘ on macOS, the key under the thumb;
-        // Control is still accepted everywhere (it was the leader from
-        // 2.3.0, kept clear of ⌘ for apps that use ⌘-hold chords). The
-        // letters are mnemonic: p pin, s secret, n name.
+        // The panel's leader is Control, labelled "Ctrl+" (3.4.1; ⌘ is
+        // accepted too on macOS, unlabelled). The letters are mnemonic:
+        // p pin, s secret, n name.
         let chord = |k: Key| {
             (cfg!(target_os = "macos") && consume(Modifiers::COMMAND, k))
                 || consume(Modifiers::CTRL, k)
@@ -1059,7 +1068,7 @@ impl PluckApp {
             let r = ui
                 .add(
                     egui::Label::new(
-                        RichText::new("⌘v to paste · click to enable Accessibility")
+                        RichText::new("Cmd+v to paste · click to enable Accessibility")
                             .size(11.0)
                             .color(pal.accent),
                     )
@@ -1105,7 +1114,9 @@ impl PluckApp {
                 ]
             }
             Some(SourceId::Menu) => vec!["↵ pick".into()],
-            Some(SourceId::Processes) => vec!["↵ TERM".into(), format!("{m}⌫ KILL")],
+            Some(SourceId::Processes) => {
+                vec!["↵ TERM".into(), format!("{m}Backspace KILL")]
+            }
         };
         if self.opened_from_root() {
             hints.push("← back".into());

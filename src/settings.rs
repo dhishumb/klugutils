@@ -30,6 +30,7 @@ pub struct Edits {
 pub struct Form {
     toggle: Option<String>,
     menu: Option<String>,
+    processes: Option<String>,
     copy: Option<String>,
     slot: Option<String>,
 }
@@ -85,7 +86,7 @@ pub fn general(ui: &mut Ui, cfg: &mut Config, launch_at_login: Option<bool>, e: 
         .on_hover_text(
             "On: Enter / click / slot hotkey pastes into the app you came from (needs \
              Accessibility permission on macOS; without it the item is copied and you \
-             press ⌘v). Off: the item goes to the clipboard and you paste yourself.",
+             press Cmd+v). Off: the item goes to the clipboard and you paste yourself.",
         )
         .changed()
     {
@@ -209,6 +210,16 @@ impl Form {
         }
         if let Some(v) = hotkey_row(
             ui,
+            "Show processes",
+            &mut self.processes,
+            &cfg.processes_hotkey,
+            "Ctrl+Shift+p  (straight into Processes: search, Enter kills)",
+        ) {
+            cfg.processes_hotkey = v.clone();
+            commit_hotkey(e, |c| c.processes_hotkey = v);
+        }
+        if let Some(v) = hotkey_row(
+            ui,
             "Copy chord",
             &mut self.copy,
             &cfg.copy_hotkey,
@@ -236,7 +247,7 @@ impl Form {
             ui,
             format!(
                 "In the panel: {MOD_LABEL}p pin · {MOD_LABEL}s save as secret · {MOD_LABEL}n name · \
-                 {MOD_LABEL}1–9 assign slot · {MOD_LABEL}⌫ delete · {MOD_LABEL}, settings · Tab switch tabs · \
+                 {MOD_LABEL}1–9 assign slot · {MOD_LABEL}Backspace delete · {MOD_LABEL}, settings · Tab switch tabs · \
                  in the launcher: ↵ or → open, ← or esc back"
             ),
         );

@@ -15,8 +15,8 @@ pluck copy *.pdf           # files, pasted back into Finder as files
 pluck ls                   # index, kind, age, preview
 ```
 
-Press **`⌃⇧v`** anywhere for the panel: type to filter, `↑↓`, `⏎` pastes.
-Press **`⌃⇧Space`** for the launcher (Clipboard, Processes), and pipe
+Press **`Ctrl+Shift+v`** anywhere for the panel: type to filter, `↑↓`, `⏎` pastes.
+Press **`Ctrl+Shift+Space`** for the launcher (Clipboard, Processes), and pipe
 lines into **`pluck menu`** to pick one from a script, dmenu-style.
 
 ## How it works
@@ -28,35 +28,36 @@ short-lived clients that talk to it over a private Unix socket
 
 ## Features
 
-- **Centred panel** — `⌃⇧v` (rebindable) or `pluck show` opens a search
+- **Centred panel** — `Ctrl+Shift+v` (rebindable) or `pluck show` opens a search
   palette on the monitor your cursor is on, a third of the way down, on
   any Space. It is as tall as its matches (up to 8 rows by default),
   with `TEXT · MEDIA · PINNED · SECRETS` tabs (images and files have
   their own tab) and a one-line footer of keys.
-- **A launcher, too** — `⌃⇧Space` opens the panel one level up, on a
+- **A launcher, too** — `Ctrl+Shift+Space` opens the panel one level up, on a
   list of sources: **Clipboard** and **Processes** (your own, busiest
-  first; `⏎` sends SIGTERM, `⌘⌫` SIGKILL, the list refreshes every 2 s).
+  first; `⏎` sends SIGTERM, `Ctrl+Backspace` SIGKILL, the list refreshes every 2 s).
   Typing there searches every source at once; `⏎`/`→` opens one, `←`/`Esc`
-  comes back. `⌃⇧v` still goes straight to the clipboard.
+  comes back. `Ctrl+Shift+v` still goes straight to the clipboard.
 - **`pluck menu`** — dmenu over the panel: `ls | pluck menu` shows the
   lines, prints the one you pick (exit 0) or nothing on `Esc` (exit 1).
   The lines are never stored or logged.
 - **Paste where you were** — selecting an item pastes it into the app
   you came from (needs Accessibility on macOS; without it the item goes
-  to the clipboard, focus goes back, and the footer says `⌘v to paste`).
+  to the clipboard, focus goes back, and the footer says `Cmd+v to paste`).
 - **Text, images and files** — screenshots and copied images are kept as
   encrypted PNGs with thumbnails; Finder files as their paths.
 - **Command line** — `pluck copy` / `paste` / `ls` / `rm` / `pin` /
   `clear` / `show` / `status` / `settings` / `daemon …`, table below.
-- **Pins, names, slots** — `⌘p` pins an item (never evicted), `⌘n` names
-  it, `⌘1`–`⌘9` binds it to a slot pasted by `⌃⇧1`–`⌃⇧9` without
+- **Pins, names, slots** — `Ctrl+p` pins an item (never evicted), `Ctrl+n` names
+  it, `Ctrl+1`–`Ctrl+9` binds it to a slot pasted by `Ctrl+Shift+1`–`Ctrl+Shift+9` without
   opening the panel.
-- **Secrets** — `⌘s` moves a text item into the macOS Keychain; only its
+- **Secrets** — `Ctrl+s` moves a text item into the macOS Keychain; only its
   label stays on disk (encrypted). Password-manager copies are never
   recorded.
-- **Control for the global keys** — `⌃⇧v`, `⌃⇧c` and the slots work from
-  any app and stay off ⌘. Inside the panel ⌘ is the leader (Control
-  still works there too).
+- **Control everywhere, written out** — `Ctrl+Shift+v`, `Ctrl+Shift+c`,
+  `Ctrl+Shift+Space`, `Ctrl+Shift+p` and the slots work from any app;
+  `Ctrl+p`, `Ctrl+s`, `Ctrl+n` inside the panel (Cmd works there too).
+  Hints say `Ctrl+`, never the ⌃ glyph.
 - **Supervised** — the LaunchAgent restarts the daemon within 5 s of any
   exit; files are written atomically, the log survives restarts, and
   `pluck status` shows how often it restarted.
@@ -93,7 +94,7 @@ pluck status          # running, pid, items, agent, restarts
 **First run:** macOS asks for **Accessibility** for Pluck (System
 Settings → Privacy & Security → Accessibility) — the prompt appears when
 the daemon starts or on the first paste. Until you allow it, a picked
-item lands on the clipboard and you press `⌘v`.
+item lands on the clipboard and you press `Cmd+v`.
 
 Upgrade: `git pull && ./scripts/install.sh --upgrade` (restarts the
 daemon on the new build). Uninstall: `./scripts/uninstall.sh` (keeps
@@ -150,19 +151,20 @@ command line.
 
 | Key | Where | Action |
 | --- | --- | --- |
-| `⌃⇧v` | anywhere | Toggle the panel (Clipboard) |
-| `⌃⇧Space` | anywhere | Open the launcher: Clipboard, Processes |
-| `⌃⇧c` | anywhere | Copy in the current app |
-| `⌃⇧1`–`⌃⇧9` | anywhere | Paste slot N without opening the panel |
+| `Ctrl+Shift+v` | anywhere | Toggle the panel (Clipboard) |
+| `Ctrl+Shift+Space` | anywhere | Open the launcher: Clipboard, Processes |
+| `Ctrl+Shift+p` | anywhere | Open Processes directly |
+| `Ctrl+Shift+c` | anywhere | Copy in the current app |
+| `Ctrl+Shift+1`–`Ctrl+Shift+9` | anywhere | Paste slot N without opening the panel |
 | type / `↑↓` / `⏎` | panel | Filter / move / paste the item |
 | `Tab` | panel | Text → Media → Pinned → Secrets |
-| `⌘p` · `⌘n` · `⌘s` | panel (Clipboard) | Pin · name · save as a Secret |
-| `⌘1`–`⌘9` | panel | Bind the item to slot N |
-| `⌘⌫` | panel | Delete the item |
-| `⌘,` | panel | Open Settings |
+| `Ctrl+p` · `Ctrl+n` · `Ctrl+s` | panel (Clipboard) | Pin · name · save as a Secret |
+| `Ctrl+1`–`Ctrl+9` | panel | Bind the item to slot N |
+| `Ctrl+Backspace` | panel | Delete the item |
+| `Ctrl+,` | panel | Open Settings |
 | `Esc` | panel | Close (in a source opened from the launcher: back) |
 | `⏎` / `→` · `←` | launcher | Open a source · back to the list |
-| `⏎` · `⌘⌫` | Processes | SIGTERM · SIGKILL the process; the panel stays open |
+| `⏎` · `Ctrl+Backspace` | Processes | SIGTERM · SIGKILL the process; the panel stays open |
 
 Everything is on Control, also on Windows. Full reference:
 [User Guide](docs/USER_GUIDE.md).
@@ -170,7 +172,7 @@ Everything is on Control, also on Windows. Full reference:
 ## Settings
 
 Open **Pluck** from Spotlight or Finder, run `pluck settings`, or press
-`⌘,` in the panel: a normal window with a Dock icon while it is open.
+`Ctrl+,` in the panel: a normal window with a Dock icon while it is open.
 General (launch at login, paste on select, trim line breaks), Capture
 (history size, text and image caps, skip password-manager copies,
 pause), Hotkeys, Appearance (theme, colours, panel width and rows),
@@ -217,7 +219,7 @@ The LaunchAgent is `~/Library/LaunchAgents/com.dhishumb.pluck.plist`.
 
 The crate compiles for Windows (`cargo check --target
 x86_64-pc-windows-gnu`) and `pluck.exe daemon` runs the daemon: hotkeys,
-the panel, capture, Settings via `⌘,`. There is no installer, no launch
+the panel, capture, Settings via `Ctrl+,`. There is no installer, no launch
 at login, and no command line yet — the CLI's transport is a Unix
 socket, so the client commands answer "unsupported" on Windows; a
 named-pipe transport is a follow-up.
