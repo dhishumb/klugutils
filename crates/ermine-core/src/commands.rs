@@ -1658,10 +1658,16 @@ mod tests {
 
     /// Descriptions that may name qutebrowser, because they mean qutebrowser itself and not
     /// the running app: (command or setting, why).
-    const QUTEBROWSER_ALLOWED: &[(&str, &str)] = &[(
-        "backend",
-        "says the setting exists so qutebrowser configs load, and that Ermine ignores it",
-    )];
+    const QUTEBROWSER_ALLOWED: &[(&str, &str)] = &[
+        (
+            "backend",
+            "says the setting exists so qutebrowser configs load, and that Ermine ignores it",
+        ),
+        (
+            "bookmark-import",
+            "names qutebrowser as a source to import bookmarks from, not the running app",
+        ),
+    ];
 
     /// Help texts mean Ermine when they say "the browser": "Quit qutebrowser." on `:help`
     /// was the 0.22 complaint. Settings get the same rewrite in tools/gen-settings.py.
@@ -1686,12 +1692,13 @@ mod tests {
         }
         assert!(found.is_empty(), "{}", found.join("\n"));
         for (name, _) in QUTEBROWSER_ALLOWED {
-            let still_needed = builtin_commands()
-                .get(name)
-                .is_some_and(|c| c.desc.contains("qutebrowser"))
-                || crate::settings::SETTINGS
-                    .iter()
-                    .any(|s| s.name == *name && s.desc.contains("qutebrowser"));
+            let still_needed = builtin_commands().get(name).is_some_and(|c| {
+                std::iter::once(&c.desc)
+                    .chain(c.args.iter().map(|a| &a.desc))
+                    .any(|t| t.contains("qutebrowser"))
+            }) || crate::settings::SETTINGS
+                .iter()
+                .any(|s| s.name == *name && s.desc.contains("qutebrowser"));
             assert!(
                 still_needed,
                 "{name} is allowlisted but no longer says qutebrowser"

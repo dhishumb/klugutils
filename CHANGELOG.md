@@ -8,6 +8,55 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.26.0] — 2026-10-28
+
+Bookmark folders, and Chrome's bookmarks with them.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.26.0 &&
+./scripts/install.sh --upgrade` from source. **`bookmarks/urls` is replaced by
+`bookmarks.toml`.** Ermine migrates it on first start and no longer writes the old file, so
+tools that read `bookmarks/urls` should read `bookmarks.toml` instead.
+
+### Added
+
+- **Bookmark folders.** Bookmarks were one flat list, because qutebrowser's `url title` lines
+  have no room for anything else, and there was no way to organize them. Each bookmark now
+  has a folder, a path like `Work/Jira`; the empty path is the top level.
+  - `:bookmark-add -f Work/Jira` creates the folder if needed. `gM` asks for the folder,
+    with the existing folders listed as you type.
+  - `:bookmark-move URL FOLDER`, `:bookmark-folder-rename OLD NEW` (subfolders follow) and
+    `:bookmark-folder-del F` (asks first; the contents move to the parent) organize them.
+  - Completion shows `Folder › title`, so `:open jira` finds everything under `Work/Jira`.
+- **`:bookmark-import chrome|firefox-html|qutebrowser [PATH]`** keeps the source's folders.
+  It reads Chrome's own file when no path is given, and `firefox-html` takes the bookmark
+  HTML that every browser exports (`chrome://bookmarks` → ⋮ → Export). Chrome's bookmarks
+  bar lands at the top level, URLs already bookmarked are skipped, and the result says how
+  many went into which folders. On macOS, reading Chrome's file may need Ermine to be
+  allowed under Privacy & Security; the error says so.
+- **`ermine://bookmarks` is organized by folder.** Folders are collapsible with counts, a
+  filter box is reachable with `gi`, and each bookmark has move and delete links that run
+  the same commands. The links only work from that page in the running Ermine.
+- **RPC `bookmark.list` and `bookmark.add` (with `folder`)**, so scripts can organize too.
+  They are in the Python and Node SDKs and in `ermine-cli bookmarks [FOLDER]`.
+
+### Changed
+
+- **Bookmarks live in `~/.ermine/bookmarks.toml`.** An existing `bookmarks/urls` is read
+  once into the top level and left untouched. A `bookmarks.toml` that fails to parse is
+  never overwritten; fix it and run `:bookmarks-reload`.
+- **The start page shows only top-level bookmarks** (at most 24), so an import does not
+  bury it; the folders are on `ermine://bookmarks`.
+
+### Fixed
+
+- **Choice prompts' list of choices was hidden behind the page** (and now the folder
+  suggestions too): the web view did not make room for the panel in prompt mode.
+- **`install.sh --upgrade` refused while any Ermine ran**, including a build running from a
+  source tree, which does not use the installed files. It now refuses only when Ermine runs
+  from the copy being replaced.
+
 ## [0.25.0] — 2026-10-28
 
 Fixes from the first day with 0.22: `:config-edit` opens your editor (also on `⌘,`), `⌘?`
