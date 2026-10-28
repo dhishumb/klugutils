@@ -141,69 +141,19 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
             // Ermine: the searchable bindings list, kludge-style (`<leader> ?`, F1).
             ("<Space>?", "keys"),
             ("<F1>", "keys"),
-            // Ermine: tiled tabs, dwm chords behind the leader.
-            ("<Space>t", "tile-toggle"),
-            ("<Space>h", "tile-focus left"),
-            ("<Space>l", "tile-focus right"),
-            ("<Space>j", "tile-focus down"),
-            ("<Space>k", "tile-focus up"),
-            ("<Space>m", "tile-focus master"),
-            ("<Space><Return>", "tile-zoom"),
-            ("<Space>,", "tile-ratio -"),
-            ("<Space>.", "tile-ratio +"),
-            // Ermine: plyterm's pane chords (Cmd on macOS, Alt on Linux).
-            ("<Meta-h>", "tile-focus left"),
-            ("<Meta-j>", "tile-focus down"),
-            ("<Meta-k>", "tile-focus up"),
-            ("<Meta-l>", "tile-focus right"),
-            ("<Meta-n>", "tile-focus next"),
-            ("<Meta-z>", "tile-zoom"),
-            ("<Meta-d>", "tile-toggle"),
-            ("<Meta-Left>", "tile-ratio -"),
-            ("<Meta-Right>", "tile-ratio +"),
-            ("<Meta-Up>", "tile-count +"),
-            ("<Meta-Down>", "tile-count -"),
-            ("<Meta-[>", "tab-prev"),
-            ("<Meta-]>", "tab-next"),
-            ("<Meta-1>", "tab-focus 1"),
-            ("<Meta-2>", "tab-focus 2"),
-            ("<Meta-3>", "tab-focus 3"),
-            ("<Meta-4>", "tab-focus 4"),
-            ("<Meta-5>", "tab-focus 5"),
-            ("<Meta-6>", "tab-focus 6"),
-            ("<Meta-7>", "tab-focus 7"),
-            ("<Meta-8>", "tab-focus 8"),
-            ("<Meta-9>", "tab-focus -1"),
-            ("<Meta-?>", "keys"),
-            // Ermine: the macOS preferences shortcut (Alt on Linux).
-            ("<Meta-,>", "config-edit"),
-            ("<Alt-,>", "config-edit"),
-            ("<Meta-p>=", "tile-count +"),
-            ("<Meta-p>-", "tile-count -"),
-            ("<Meta-p>z", "tile-zoom"),
-            ("<Meta-p>n", "tile-toggle"),
-            ("<Meta-p>x", "tab-close"),
-            ("<Alt-h>", "tile-focus left"),
-            ("<Alt-j>", "tile-focus down"),
-            ("<Alt-k>", "tile-focus up"),
-            ("<Alt-l>", "tile-focus right"),
-            ("<Alt-n>", "tile-focus next"),
-            ("<Alt-z>", "tile-zoom"),
-            ("<Alt-d>", "tile-toggle"),
-            ("<Alt-Left>", "tile-ratio -"),
-            ("<Alt-Right>", "tile-ratio +"),
-            ("<Alt-Up>", "tile-count +"),
-            ("<Alt-Down>", "tile-count -"),
-            ("<Alt-[>", "tab-prev"),
-            ("<Alt-]>", "tab-next"),
-            ("<Alt-?>", "keys"),
-            ("<Alt-p>=", "tile-count +"),
-            ("<Alt-p>-", "tile-count -"),
-            ("<Alt-p>z", "tile-zoom"),
-            ("<Alt-p>n", "tile-toggle"),
-            ("<Alt-p>x", "tab-close"),
-            ("<Space>i", "tile-count +"),
-            ("<Space>d", "tile-count -"),
+            // Ermine: the pane commands behind the leader (0.20's chords, dwm's letters).
+            ("<Space>t", "pane-zoom"),
+            ("<Space>h", "pane-focus left"),
+            ("<Space>l", "pane-focus right"),
+            ("<Space>j", "pane-focus down"),
+            ("<Space>k", "pane-focus up"),
+            ("<Space>m", "pane-focus master"),
+            ("<Space><Return>", "pane-promote"),
+            ("<Space>,", "pane-ratio -"),
+            ("<Space>.", "pane-ratio +"),
+            ("<Space>i", "pane-masters +"),
+            ("<Space>d", "pane-masters -"),
+            // The plyterm chords (`<Meta-...>` and `<Alt-...>`) are in `PANE_CHORDS`.
             ("ZQ", "quit"),
             ("ZZ", "quit --save"),
             ("<Ctrl-F>", "scroll-page 0 1"),
@@ -460,3 +410,196 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
     ),
     ("register", &[("<Escape>", "mode-leave")]),
 ];
+
+/// Ermine: plyterm's pane and tab chords (its README, "Groups", "Splits & panes", "Tabs"),
+/// written with `<Meta-...>` (⌘). [`default_bindings`] binds each in normal mode with Meta
+/// and with Alt (Linux has no ⌘ for applications), and in insert and passthrough mode with
+/// the platform's modifier, except [`TEXT_FIELD_CHORDS`]. Two keys, never three: a ⌘ chord
+/// and one letter for the `⌘p` (panes) and `⌘t` (tabs) groups.
+pub const PANE_CHORDS: &[(&str, &str)] = &[
+    // New pane: plyterm's split right, new pane, split down, new stacked pane. Under dwm
+    // every pane but the masters is in the stack, so they all mean `pane-new`.
+    ("<Meta-d>", "pane-new"),
+    ("<Meta-p>n", "pane-new"),
+    ("<Meta-Shift-p>", "pane-new"),
+    ("<Meta-p>s", "pane-new"),
+    ("<Meta-p>d", "pane-new"),
+    ("<Meta-w>", "pane-close"),
+    ("<Meta-p>x", "pane-close"),
+    ("<Meta-h>", "pane-focus left"),
+    ("<Meta-j>", "pane-focus down"),
+    ("<Meta-k>", "pane-focus up"),
+    ("<Meta-l>", "pane-focus right"),
+    ("<Meta-Shift-Left>", "pane-focus left"),
+    ("<Meta-Shift-Down>", "pane-focus down"),
+    ("<Meta-Shift-Up>", "pane-focus up"),
+    ("<Meta-Shift-Right>", "pane-focus right"),
+    ("<Meta-n>", "pane-focus next"),
+    // dwm has one master share, so only left/right resize; `⌘↑`/`⌘↓` stay free.
+    ("<Meta-Left>", "pane-ratio -"),
+    ("<Meta-Right>", "pane-ratio +"),
+    ("<Meta-z>", "pane-zoom"),
+    ("<Meta-p>z", "pane-zoom"),
+    ("<Meta-Return>", "pane-promote"),
+    ("<Meta-p>p", "pane-promote"),
+    ("<Meta-p>=", "pane-masters +"),
+    ("<Meta-p>-", "pane-masters -"),
+    ("<Meta-p>b", "pane-break"),
+    ("<Meta-p>m", "pane-move"),
+    ("<Meta-p>t", "pane-layout toggle"),
+    ("<Meta-r>", "pane-rename"),
+    ("<Meta-p>c", "pane-rename"),
+    // Tabs.
+    ("<Meta-t>n", "open -t"),
+    ("<Meta-t>x", "tab-close"),
+    ("<Meta-x>", "tab-close"),
+    ("<Meta-t>h", "tab-prev"),
+    ("<Meta-t>l", "tab-next"),
+    ("<Meta-[>", "tab-prev"),
+    ("<Meta-]>", "tab-next"),
+    ("<Meta-t>r", "tab-rename"),
+    ("<Meta-t>H", "tab-move -"),
+    ("<Meta-t>L", "tab-move +"),
+    ("<Meta-t>1", "tab-focus 1"),
+    ("<Meta-t>2", "tab-focus 2"),
+    ("<Meta-t>3", "tab-focus 3"),
+    ("<Meta-t>4", "tab-focus 4"),
+    ("<Meta-t>5", "tab-focus 5"),
+    ("<Meta-t>6", "tab-focus 6"),
+    ("<Meta-t>7", "tab-focus 7"),
+    ("<Meta-t>8", "tab-focus 8"),
+    ("<Meta-t>9", "tab-focus -1"),
+    ("<Meta-1>", "tab-focus 1"),
+    ("<Meta-2>", "tab-focus 2"),
+    ("<Meta-3>", "tab-focus 3"),
+    ("<Meta-4>", "tab-focus 4"),
+    ("<Meta-5>", "tab-focus 5"),
+    ("<Meta-6>", "tab-focus 6"),
+    ("<Meta-7>", "tab-focus 7"),
+    ("<Meta-8>", "tab-focus 8"),
+    ("<Meta-9>", "tab-focus -1"),
+    // Standalone: help, the command line ("palette"), the macOS preferences shortcut.
+    ("<Meta-?>", "keys"),
+    ("<Meta-/>", "keys"),
+    ("<Meta-:>", "cmd-set-text :"),
+    ("<Meta-,>", "config-edit"),
+];
+
+/// Chords a focused text field needs on macOS, so insert and passthrough mode leave them to
+/// the page: cut, copy, paste, undo, select all, caret moves and selections by line and
+/// document, and `⌘⏎`, which work sites (GitHub, Jira, Slack) use to submit a form.
+pub const TEXT_FIELD_CHORDS: &[&str] = &[
+    "<Meta-x>",
+    "<Meta-c>",
+    "<Meta-v>",
+    "<Meta-z>",
+    "<Meta-a>",
+    "<Meta-Left>",
+    "<Meta-Right>",
+    "<Meta-Up>",
+    "<Meta-Down>",
+    "<Meta-Shift-Left>",
+    "<Meta-Shift-Right>",
+    "<Meta-Shift-Up>",
+    "<Meta-Shift-Down>",
+    "<Meta-Return>",
+];
+
+/// A `PANE_CHORDS` key with Alt in place of Meta (the Linux form).
+fn alt(keys: &str) -> String {
+    keys.replace("<Meta-", "<Alt-")
+}
+
+/// Every default binding as `(mode, keys, command)`: [`DEFAULT_BINDINGS`], then
+/// [`PANE_CHORDS`] in normal mode with Meta and Alt, and in insert and passthrough mode
+/// with Meta on macOS (`mac`) and Alt elsewhere, without [`TEXT_FIELD_CHORDS`]. Without the
+/// insert-mode chords the pane keys would be dead whenever a field has focus, which on
+/// work sites is most of the time.
+pub fn default_bindings(mac: bool) -> Vec<(&'static str, String, &'static str)> {
+    let mut out: Vec<(&'static str, String, &'static str)> = DEFAULT_BINDINGS
+        .iter()
+        .flat_map(|(mode, bindings)| bindings.iter().map(|(k, c)| (*mode, k.to_string(), *c)))
+        .collect();
+    for (keys, command) in PANE_CHORDS {
+        out.push(("normal", keys.to_string(), command));
+        out.push(("normal", alt(keys), command));
+    }
+    for mode in ["insert", "passthrough"] {
+        for (keys, command) in PANE_CHORDS {
+            if TEXT_FIELD_CHORDS.contains(keys) {
+                continue;
+            }
+            let keys = if mac { keys.to_string() } else { alt(keys) };
+            out.push((mode, keys, command));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::KeySequence;
+
+    fn find<'a>(all: &'a [(&str, String, &str)], mode: &str, keys: &str) -> Option<&'a str> {
+        let seq = KeySequence::parse(keys).unwrap();
+        all.iter()
+            .find(|(m, k, _)| *m == mode && KeySequence::parse(k).unwrap() == seq)
+            .map(|(_, _, c)| *c)
+    }
+
+    #[test]
+    fn plyterm_keys_in_normal_mode_on_both_modifiers() {
+        let all = default_bindings(true);
+        for (keys, command) in [
+            ("<Meta-d>", "pane-new"),
+            ("<Meta-p>n", "pane-new"),
+            ("<Meta-Shift-p>", "pane-new"),
+            ("<Meta-w>", "pane-close"),
+            ("<Meta-l>", "pane-focus right"),
+            ("<Meta-z>", "pane-zoom"),
+            ("<Meta-p>b", "pane-break"),
+            ("<Meta-p>m", "pane-move"),
+            ("<Meta-x>", "tab-close"),
+            ("<Meta-t>n", "open -t"),
+            ("<Meta-9>", "tab-focus -1"),
+        ] {
+            assert_eq!(find(&all, "normal", keys), Some(command), "{keys}");
+            assert_eq!(find(&all, "normal", &alt(keys)), Some(command), "{keys}");
+        }
+        // dwm has no per-row size: the vertical resize chords stay unbound.
+        assert_eq!(find(&all, "normal", "<Meta-Up>"), None);
+        assert_eq!(find(&all, "normal", "<Meta-Down>"), None);
+    }
+
+    #[test]
+    fn shifted_letter_chords() {
+        // ⌘⇧p is Meta+Shift+p; a bare uppercase letter is the same key without Shift
+        // (Qt key codes do not distinguish case), so `<Meta-P>` would mean ⌘p.
+        let shifted = KeySequence::parse("<Meta-Shift-p>").unwrap();
+        assert_eq!(shifted, KeySequence::parse("<Meta-Shift-P>").unwrap());
+        assert_ne!(shifted, KeySequence::parse("<Meta-p>").unwrap());
+        assert_eq!(
+            KeySequence::parse("<Meta-P>").unwrap(),
+            KeySequence::parse("<Meta-p>").unwrap()
+        );
+    }
+
+    #[test]
+    fn insert_mode_keeps_text_field_chords() {
+        for (mac, m) in [(true, "<Meta-"), (false, "<Alt-")] {
+            let all = default_bindings(mac);
+            for mode in ["insert", "passthrough"] {
+                let k = |s: &str| s.replace("<Meta-", m);
+                assert_eq!(find(&all, mode, &k("<Meta-l>")), Some("pane-focus right"));
+                assert_eq!(find(&all, mode, &k("<Meta-p>b")), Some("pane-break"));
+                for keys in TEXT_FIELD_CHORDS {
+                    assert_eq!(find(&all, mode, &k(keys)), None, "{mode} {keys}");
+                }
+                // Only the platform's modifier: Option types characters on macOS.
+                let other = if mac { "<Alt-l>" } else { "<Meta-l>" };
+                assert_eq!(find(&all, mode, other), None, "{mode} {other}");
+            }
+        }
+    }
+}
