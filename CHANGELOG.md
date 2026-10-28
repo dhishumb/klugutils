@@ -41,6 +41,40 @@ pane's tab.
   `js.eval`, `page.*`; `tab` of `pane.*`) no longer names the pane's tab. Use the tab's
   `id` from `tab.list`, or `pane` to name a page.
 
+## [0.31.0] — 2026-10-28
+
+The 1.0.0 release candidate: everything 1.0.0 will remove now warns, and one command finds
+it in your config. 1.0.0 removes the deprecated names and changes nothing else.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.31.0 &&
+./scripts/install.sh --upgrade` from source; on Arch, `packaging/arch/PKGBUILD`. Then run
+`ermine --check-config` on every machine you use Ermine on, and work through
+`docs/CHECKLIST-1.0.md`: it lists the checks before 1.0.0 that only you can make.
+
+### Added
+
+- **`ermine --check-config`** reads `config.toml` and `autoconfig.toml` without starting the
+  browser and lists what Ermine would warn about at startup, and what stops working in
+  1.0.0: TOML errors, deprecated and retired names with what to write instead, unknown
+  settings, refused values, and bindings to unknown commands or to the deprecated `tile-*`
+  commands. It exits 0 when it lists nothing. Your config on another machine is the one
+  nobody has checked against 1.0.0's removals; this makes that a one-line check.
+- **`docs/CHECKLIST-1.0.md`**: the checks before 1.0.0 that only you can make (Entra at
+  work, a signed install, `--check-config` on the work Mac, a day on panes, the work sites,
+  the bookmark import, a green CI run), each with steps and what passing looks like.
+- The 1.0.0 section of this file is drafted below `[Unreleased]`: what 1.0.0 removes and
+  what replaces each name.
+
+### Changed
+
+- A binding in `config.toml` to `tile-focus`, `tile-zoom`, `tile-ratio`, `tile-toggle` or
+  `tile-count` now warns at startup, not only when its key is pressed, so the rename is
+  noticed before 1.0.0 removes the command.
+- The interface audit also checks `ermine`'s own command-line flags against
+  `docs/INTERFACES.md` and `--help`.
+
 ## [0.30.0] — 2026-10-28
 
 The which-key sheet, tab bar options, and `:close` that closes a window.
