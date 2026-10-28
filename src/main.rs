@@ -11,6 +11,7 @@ mod ipc;
 mod launchagent;
 mod log;
 mod migrate;
+mod notes;
 mod paste;
 mod paths;
 mod platform;
@@ -140,6 +141,7 @@ fn run_daemon() {
 
     secrets::init();
     store::start_capture();
+    notes::init();
     ipc::serve();
     launchagent::sync_on_startup();
     // The synthesized paste keystroke needs the Accessibility grant. When
