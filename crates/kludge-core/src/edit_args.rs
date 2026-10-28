@@ -156,7 +156,7 @@ fn target(
     let parent_dir = path
         .parent()
         .is_some_and(|d| kind(d) == Some(PathKind::Dir));
-    (looks && parent_dir && kind(&path).is_none()).then(|| Ok(OpenFileTarget { path, line, col }))
+    (looks && parent_dir && kind(&path).is_none()).then_some(Ok(OpenFileTarget { path, line, col }))
 }
 
 /// `a.rs:12:3` -> `("a.rs", 12, 3)`, `a.rs:12` -> `("a.rs", 12, None)`;
