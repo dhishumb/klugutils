@@ -8,6 +8,70 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.28.0] — 2026-10-28
+
+Panes inside tabs, plyterm's model: a tab is a window that can hold several pages, a pane
+can be broken out into its own tab and moved back, and turning tiling off zooms instead of
+scattering panes into tabs. Also copy and paste in text fields on macOS.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.28.0 &&
+./scripts/install.sh --upgrade` from source; on Arch, `packaging/arch/PKGBUILD`.
+
+- **The ⌘ chords changed meaning** (Alt on Linux): `⌘d` opens a pane instead of toggling
+  tiling, `⌘z` zooms the pane instead of swapping it with the master (that is `⌘⏎` now),
+  `⌘w` closes a pane, `⌘x` a tab, and `⌘↑`/`⌘↓` are unbound.
+- **`tabs.layout` and `tabs.tile.panes` are gone:** they tiled the first N *tabs*, which no
+  longer exists. They are ignored with a warning; remove them from config.toml.
+  `tabs.tile.ratio` is now `panes.ratio` (the old name works, with a warning, until 1.0.0).
+- `tile-focus`, `tile-zoom`, `tile-ratio` and `tile-toggle` run `pane-focus`,
+  `pane-promote`, `pane-ratio` and `pane-layout toggle` with a warning; `tile-count` only
+  warns. All go in 1.0.0.
+- Sessions from 0.27 and older load as single-pane tabs.
+
+### Added
+
+- **Panes.** A tab holds one or more pages laid out dwm style, a master column and a stack:
+  `pane-new` (`⌘d`, `⌘p n`, `⌘⇧p`), `pane-close` (`⌘w`), `pane-focus` (`⌘hjkl`,
+  `⌘⇧←↓↑→`, `⌘n`), `pane-zoom` (`⌘z`), `pane-layout tile|monocle|toggle` (`⌘p t`),
+  `pane-promote` (`⌘⏎`), `pane-ratio` (`⌘←`/`⌘→`), `pane-masters` (`⌘p =`/`⌘p -`),
+  `pane-rename` (`⌘r`), `open --pane`. Linux uses Alt for every ⌘ chord, as before. The
+  user asked for "a tab is a window and it can have tiles"; 0.23 had copied plyterm's
+  letters onto tiled tabs, which is not what they do in plyterm.
+- **Moving panes between tabs.** `pane-break` (`⌘p b`) gives the focused pane its own tab,
+  `pane-move N` (`⌘p m`, then the tab's number) moves it into tab N, and `tab-merge N`
+  pulls every pane of tab N into this one. The pages are not reloaded.
+- **Hint target `pane`** (`;p`, `:hint links pane`): follow a link into a new pane of the
+  current tab. It opens the link's resolved address, also for links whose real target a
+  script decides, since a pane cannot take the modified click a new tab gets.
+- **The `⌘t` group:** `n` new tab, `x` close, `h`/`l` previous/next, `1`–`9`, `r`
+  `tab-rename`, `H`/`L` move; also `⌘?`/`⌘/` for the bindings list and `⌘:` for the
+  command line.
+- **Settings for new tabs:** `panes.layout` (`tile`/`monocle`), `panes.ratio`,
+  `panes.masters`, and `panes.new_position` (`stack`, plyterm's default, or `master`).
+- The pane chords work in insert and passthrough mode too, except the ones a text field
+  needs (`⌘x`, `⌘c`, `⌘v`, `⌘z`, `⌘a`, `⌘⏎`, `⌘` with arrows); without that they were dead
+  whenever a field had focus, which on work sites is most of the time.
+- The tab bar shows a tab's pane count (`3: GitHub ·2`), the statusbar `pane 2/3` while
+  zoomed. Sessions, `_autosave`, `undo`, `tab-give` and `tab-take` keep panes.
+- **Arch Linux package.** `packaging/arch/PKGBUILD` builds `ermine-bin` from the release
+  tarball (download it first with `gh release download`; the repo is private) and checks
+  it against the release's `.sha256`. It installs the bundle to `/opt/ermine`, links
+  `ermine` and `ermine-cli` into `/usr/bin`, and adds the desktop entry, icon and license:
+  the installer's layout in system paths, so `makepkg -si` installs and `pacman -R` removes.
+
+### Fixed
+
+- **⌘x, ⌘c, ⌘v, ⌘a, ⌘z and ⌘⇧z did nothing in text fields on macOS, and ⌘c did not copy
+  a page selection.** Cocoa sends these through an Edit menu, which Ermine does not have,
+  so the page never got them. An edit chord no binding takes now runs the matching edit
+  command (cut, copy, paste, select all, undo, redo) in the focused pane. Linux was not
+  affected: Ctrl+x/c/v work as before.
+- **After a prompt was answered, the next key went nowhere** until something focused the
+  page again: accepting left the keyboard with the chrome, which ignores keys in normal
+  mode. A choice prompt also takes a typed number now, at once when it is unambiguous.
+
 ## [0.27.0] — 2026-10-28
 
 Menus, hints and links: following links by keyboard works where the mouse did.
