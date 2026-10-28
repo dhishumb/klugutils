@@ -27,7 +27,7 @@ use crate::secrets::SecretRef;
 use crate::sources::clipboard::Tab;
 use crate::sources::{self, Action, Registry, SourceId, menu};
 use crate::store::{self, Item, Kind, SlotItem};
-use crate::{Event, focus, paste};
+use crate::{Event, focus, notes, paste};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -54,6 +54,54 @@ enum View {
         /// Reached from the root: ← and Esc go back up instead of closing.
         from_root: bool,
     },
+    /// The note editor (3.5.0): a label field and a multi-line body.
+    /// `id` is None until a new note has something in it.
+    Note {
+        id: Option<u64>,
+        from: NoteFrom,
+    },
+}
+
+/// Where the note editor was opened from, which decides where Esc goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoteFrom {
+    /// `notes_hotkey` / `pluck note`: Esc saves and closes.
+    Hotkey,
+    /// The Notes list: Esc saves and returns to it.
+    List { from_root: bool },
+    /// A root search hit: Esc saves and returns to the root.
+    Root,
+}
+
+/// The editor's two fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoteField {
+    Label,
+    Body,
+}
+
+/// What the note editor holds while it is open.
+struct NoteEdit {
+    label: String,
+    body: String,
+    /// The field with keyboard focus (as of the last frame).
+    field: NoteField,
+    /// Give this field focus on the next frame.
+    focus: Option<NoteField>,
+    /// The last unsaved edit, for the 1 s autosave.
+    changed_at: Option<Instant>,
+}
+
+impl NoteEdit {
+    fn new(label: String, body: String) -> NoteEdit {
+        NoteEdit {
+            label,
+            body,
+            field: NoteField::Label,
+            focus: Some(NoteField::Label),
+            changed_at: None,
+        }
+    }
 }
 
 /// One row of the list.
@@ -81,6 +129,18 @@ impl Row {
         match self {
             Row::Item(_) | Row::Secret(_) => SourceId::Clipboard,
             Row::Line { source, .. } | Row::Source(source) => *source,
+        }
+    }
+
+    /// The note a row stands for.
+    fn note_id(&self) -> Option<u64> {
+        match self {
+            Row::Line {
+                source: SourceId::Notes,
+                id,
+                ..
+            } => Some(*id),
+            _ => None,
         }
     }
 
@@ -195,6 +255,7 @@ fn hint_text(view: View, reg: &Registry, mode: Mode) -> String {
             View::In { source, .. } => reg
                 .get(source)
                 .map_or_else(|| "Search".into(), |s| s.hint()),
+            View::Note { .. } => "Label".into(),
         },
     }
 }
@@ -206,6 +267,8 @@ const FOCUS_GRACE: Duration = Duration::from_millis(1000);
 const PROCESS_REFRESH: Duration = Duration::from_secs(2);
 /// How long a signal's result stays in the footer.
 const STATUS_FOR: Duration = Duration::from_secs(2);
+/// The note editor saves this long after the last keystroke.
+const NOTE_AUTOSAVE: Duration = Duration::from_secs(1);
 const HEADER_HEIGHT: f32 = platform::PANEL_HEADER as f32;
 const ROW_HEIGHT: f32 = platform::PANEL_ROW as f32;
 const FOOTER_HEIGHT: f32 = platform::PANEL_FOOTER as f32;
@@ -267,6 +330,9 @@ pub struct PluckApp {
     processes_at: Option<Instant>,
     /// The last signal's result, shown in the footer for `STATUS_FOR`.
     status: Option<(String, Instant)>,
+    /// The note editor's fields (meaningful in `View::Note`).
+    note: NoteEdit,
+    notes_gen: u64,
 
     snap_gen: u64,
     cfg: Config,
@@ -331,6 +397,8 @@ impl PluckApp {
             focus_search: false,
             processes_at: None,
             status: None,
+            note: NoteEdit::new(String::new(), String::new()),
+            notes_gen: u64::MAX,
             snap_gen: u64::MAX,
             cfg_gen: config::generation(),
             cfg,
@@ -381,6 +449,14 @@ impl PluckApp {
                     snap.items.iter().map(|i| i.id).collect();
                 self.thumbs.retain(|id, _| live.contains(id));
             }
+        }
+    }
+
+    fn sync_notes(&mut self) {
+        let g = notes::generation();
+        if g != self.notes_gen {
+            self.notes_gen = g;
+            self.registry.notes = sources::NotesSource::new(notes::snapshot(), None);
         }
     }
 
@@ -462,9 +538,19 @@ impl PluckApp {
     /// The source open right now (None at the root).
     fn open_source(&self) -> Option<SourceId> {
         match self.view {
-            View::Root => None,
+            View::Root | View::Note { .. } => None,
             View::In { source, .. } => Some(source),
         }
+    }
+
+    fn in_note(&self) -> bool {
+        matches!(self.view, View::Note { .. })
+    }
+
+    /// The list length the panel sizes for: the editor always takes the
+    /// full panel.
+    fn list_len(&self, rows: usize) -> usize {
+        if self.in_note() { usize::MAX } else { rows }
     }
 
     fn opened_from_root(&self) -> bool {
@@ -500,13 +586,22 @@ impl PluckApp {
                 .get(source)
                 .map(|s| s.rows(section, q))
                 .unwrap_or_default(),
+            View::Note { .. } => Vec::new(),
         }
     }
 
     /// Switch to `view` with a fresh search. The Processes source re-runs
     /// `ps` on entry.
     fn enter_view(&mut self, view: View) {
+        // Leaving (or replacing) the editor saves it.
+        self.commit_note();
         self.view = view;
+        if let View::Note { id, .. } = view {
+            let (label, body) = id
+                .and_then(notes::get)
+                .map_or_else(Default::default, |n| (n.label, n.text));
+            self.note = NoteEdit::new(label, body);
+        }
         if let View::In {
             source: SourceId::Clipboard,
             section,
@@ -605,6 +700,7 @@ impl PluckApp {
         let wanted = match self.view {
             View::Root => !self.query.trim().is_empty(),
             View::In { source, .. } => source == SourceId::Processes,
+            View::Note { .. } => false,
         };
         self.visible
             && wanted
@@ -652,11 +748,12 @@ impl PluckApp {
             self.monitor = platform::cursor_monitor();
         }
         self.enter_view(view);
-        let rows = self.wanted_rows(self.rows().len());
+        let rows = self.wanted_rows(self.list_len(self.rows().len()));
         self.reposition(ctx, rows);
         let what = match view {
             View::Root => "root",
             View::In { source, .. } => source.log_name(),
+            View::Note { .. } => "note",
         };
         say!("panel shown ({what}, {rows} rows)");
         if !self.visible {
@@ -670,6 +767,8 @@ impl PluckApp {
 
     /// Hide the panel. A pending `pluck menu` is answered "cancelled".
     fn hide(&mut self, ctx: &egui::Context) {
+        // Every way out of the editor saves it (Esc, Ctrl+Enter, focus lost).
+        self.commit_note();
         if self.visible {
             say!("panel hidden");
         }
@@ -758,14 +857,242 @@ impl PluckApp {
                 .registry
                 .get(source)
                 .map_or(Action::Nothing, |s| s.activate(&row)),
+            View::Note { .. } => Action::Nothing,
         };
         match action {
             Action::Paste => self.paste_item(ctx, row),
             Action::Pick(line) => self.finish_menu(ctx, Some(line)),
             Action::Drill(id) => self.drill(id),
+            Action::OpenNote(id) => {
+                let from = match self.view {
+                    View::In { from_root, .. } => NoteFrom::List { from_root },
+                    _ => NoteFrom::Root,
+                };
+                self.enter_view(View::Note { id: Some(id), from });
+            }
             Action::Signal { pid, force } => self.signal(pid, force),
             Action::Refresh => self.refresh_processes(true),
             Action::Nothing => {}
+        }
+    }
+
+    // ───────────────────────── notes ─────────────────────────
+
+    /// Save what the editor holds: a new note is created once it is not
+    /// blank, an existing one is updated (unchanged text writes nothing).
+    fn commit_note(&mut self) {
+        let View::Note { id, from } = self.view else {
+            return;
+        };
+        self.note.changed_at = None;
+        match id {
+            Some(id) => {
+                notes::update(id, &self.note.label, &self.note.body);
+            }
+            None => {
+                if let Some(id) = notes::create(&self.note.label, &self.note.body) {
+                    self.view = View::Note { id: Some(id), from };
+                }
+            }
+        }
+    }
+
+    /// Esc in the editor: save, then back to where it was opened from
+    /// (the Notes list with that note highlighted, the root) or close.
+    fn note_back(&mut self, ctx: &egui::Context) {
+        let View::Note { from, .. } = self.view else {
+            return;
+        };
+        self.commit_note();
+        let id = match self.view {
+            View::Note { id, .. } => id,
+            _ => None,
+        };
+        match from {
+            NoteFrom::Hotkey => self.hide(ctx),
+            NoteFrom::Root => self.enter_view(View::Root),
+            NoteFrom::List { from_root } => {
+                self.sync_notes();
+                self.enter_view(View::In {
+                    source: SourceId::Notes,
+                    section: 0,
+                    from_root,
+                });
+                if let Some(id) = id {
+                    self.selected = self
+                        .rows()
+                        .iter()
+                        .position(|r| r.note_id() == Some(id))
+                        .unwrap_or(0);
+                }
+            }
+        }
+    }
+
+    /// Ctrl+n in the Notes list: a blank note; Esc comes back here.
+    fn new_note_from_list(&mut self) {
+        let from_root = self.opened_from_root();
+        self.enter_view(View::Note {
+            id: None,
+            from: NoteFrom::List { from_root },
+        });
+    }
+
+    /// Ctrl+Enter on a note: paste its body into the previous app, as a
+    /// text item pastes (honouring "Paste on select").
+    fn paste_note(&mut self, ctx: &egui::Context, id: u64) {
+        let Some(body) = self.registry.notes.get(id).map(|n| n.text.clone()) else {
+            return;
+        };
+        if body.trim().is_empty() {
+            self.status = Some(("that note is empty".into(), Instant::now()));
+            return;
+        }
+        say!("note {id}: pasting");
+        self.hide(ctx);
+        std::thread::spawn(move || paste::paste_text(body, true));
+    }
+
+    /// Ctrl+Backspace on a note: delete it, say so in the footer.
+    fn delete_note(&mut self, id: u64) {
+        if let Some(gone) = notes::delete(id) {
+            let title = gone.title();
+            let title = if title.is_empty() {
+                "the empty note"
+            } else {
+                title
+            };
+            self.status = Some((format!("deleted {}", one_line(title)), Instant::now()));
+            self.sync_notes();
+        }
+    }
+
+    /// The editor's keys, consumed before its text fields see them.
+    fn handle_note_keys(&mut self, ctx: &egui::Context) {
+        let consume = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        let chord = |m: Modifiers, k: Key| {
+            (cfg!(target_os = "macos") && consume(Modifiers::COMMAND | m, k))
+                || consume(Modifiers::CTRL | m, k)
+        };
+        // Ctrl+Shift+n again, Ctrl+Enter: save and close.
+        if chord(Modifiers::SHIFT, Key::N) || chord(Modifiers::NONE, Key::Enter) {
+            self.hide(ctx);
+            return;
+        }
+        if consume(Modifiers::NONE, Key::Escape) {
+            self.note_back(ctx);
+            return;
+        }
+        if chord(Modifiers::NONE, Key::Comma) {
+            self.hide(ctx);
+            crate::open_settings();
+            return;
+        }
+        // Shift+Tab first: a plain-Tab pattern also matches Shift+Tab.
+        let back = consume(Modifiers::SHIFT, Key::Tab);
+        match self.note.field {
+            NoteField::Label => {
+                let next =
+                    consume(Modifiers::NONE, Key::Enter) || consume(Modifiers::NONE, Key::Tab);
+                if next {
+                    self.note.focus = Some(NoteField::Body);
+                }
+            }
+            NoteField::Body => {
+                if back {
+                    self.note.focus = Some(NoteField::Label);
+                }
+            }
+        }
+    }
+
+    /// Autosave 1 s after the last change.
+    fn note_autosave(&mut self, ctx: &egui::Context) {
+        if let Some(at) = self.note.changed_at {
+            let left = NOTE_AUTOSAVE.saturating_sub(at.elapsed());
+            if left.is_zero() {
+                self.commit_note();
+            } else {
+                ctx.request_repaint_after(left);
+            }
+        }
+    }
+
+    /// 38 pt: a dim `Label`, then the label field.
+    fn draw_note_header(&mut self, ui: &mut Ui, pal: &Palette) {
+        ui.label(RichText::new("Label").size(12.0).color(pal.dim));
+        ui.add_space(6.0);
+        let edit = egui::TextEdit::singleline(&mut self.note.label)
+            .id_salt("note-label")
+            .hint_text(RichText::new("optional").color(pal.dim))
+            .text_color(pal.fg)
+            .font(FontId::proportional(15.0))
+            .frame(egui::Frame::NONE)
+            .lock_focus(true)
+            .desired_width(ui.available_width());
+        let resp = ui.add(edit);
+        if resp.changed() {
+            self.note.changed_at = Some(Instant::now());
+        }
+        let nothing_focused = ui.memory(|m| m.focused().is_none());
+        if self.note.focus == Some(NoteField::Label)
+            || (nothing_focused && self.note.field == NoteField::Label)
+        {
+            resp.request_focus();
+            self.note.focus = None;
+        }
+        if resp.has_focus() {
+            self.note.field = NoteField::Label;
+        }
+    }
+
+    /// The rows band: the body, scrolling inside.
+    fn draw_note_body(&mut self, ui: &mut Ui, pal: &Palette) {
+        let rect = ui.max_rect().shrink2(egui::vec2(PAD, 6.0));
+        ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .stick_to_bottom(false)
+                .show(ui, |ui| {
+                    let edit = egui::TextEdit::multiline(&mut self.note.body)
+                        .id_salt("note-body")
+                        .hint_text(RichText::new("Write the note…").color(pal.dim))
+                        .text_color(pal.fg)
+                        .font(FontId::proportional(13.0))
+                        .frame(egui::Frame::NONE)
+                        .lock_focus(true)
+                        .desired_width(f32::INFINITY)
+                        .min_size(egui::vec2(rect.width(), rect.height()));
+                    let resp = ui.add(edit);
+                    if resp.changed() {
+                        self.note.changed_at = Some(Instant::now());
+                    }
+                    let nothing_focused = ui.memory(|m| m.focused().is_none());
+                    if self.note.focus == Some(NoteField::Body)
+                        || (nothing_focused && self.note.field == NoteField::Body)
+                    {
+                        resp.request_focus();
+                        self.note.focus = None;
+                    }
+                    if resp.has_focus() {
+                        self.note.field = NoteField::Body;
+                    }
+                });
+        });
+    }
+
+    fn note_footer_text(&self) -> String {
+        let m = MOD_LABEL;
+        let close = match self.view {
+            View::Note {
+                from: NoteFrom::Hotkey,
+                ..
+            } => "Esc save and close",
+            _ => "Esc save and back",
+        };
+        match self.note.field {
+            NoteField::Label => format!("Enter body   {m}Enter save   {close}"),
+            NoteField::Body => format!("Shift+Tab label   {m}Enter save   {close}"),
         }
     }
 
@@ -817,6 +1144,10 @@ impl PluckApp {
     }
 
     fn handle_keys(&mut self, ctx: &egui::Context, items: &[Row]) {
+        if self.in_note() {
+            self.handle_note_keys(ctx);
+            return;
+        }
         let consume = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
         // The panel's leader is Control, labelled "Ctrl+" (3.4.1; ⌘ is
         // accepted too on macOS, unlabelled). The letters are mnemonic:
@@ -864,7 +1195,7 @@ impl PluckApp {
             let n = self.sections().len();
             let section = match self.view {
                 View::In { section, .. } => section,
-                View::Root => 0,
+                View::Root | View::Note { .. } => 0,
             };
             if consume(Modifiers::NONE, Key::Tab) && n > 0 {
                 self.switch_section((section + 1) % n);
@@ -879,11 +1210,26 @@ impl PluckApp {
             }
             if self.open_source() == Some(SourceId::Clipboard) {
                 self.clipboard_chords(items, &chord);
-            } else if (chord(Key::Backspace) || chord(Key::Delete))
-                && let Some(pid) = items.get(self.selected).and_then(Row::pid)
-            {
-                // ⌘⌫ on a process: SIGKILL.
-                self.signal(pid, true);
+            } else {
+                let selected = items.get(self.selected);
+                if self.open_source() == Some(SourceId::Notes) && chord(Key::N) {
+                    self.new_note_from_list();
+                    return;
+                }
+                if let Some(id) = selected.and_then(Row::note_id)
+                    && chord(Key::Enter)
+                {
+                    self.paste_note(ctx, id);
+                    return;
+                }
+                if chord(Key::Backspace) || chord(Key::Delete) {
+                    if let Some(pid) = selected.and_then(Row::pid) {
+                        // Ctrl+Backspace on a process: SIGKILL.
+                        self.signal(pid, true);
+                    } else if let Some(id) = selected.and_then(Row::note_id) {
+                        self.delete_note(id);
+                    }
+                }
             }
         }
         if consume(Modifiers::NONE, Key::Enter) {
@@ -1017,7 +1363,7 @@ impl PluckApp {
         }
         let current = match self.view {
             View::In { section, .. } => section,
-            View::Root => 0,
+            View::Root | View::Note { .. } => 0,
         };
         let labels: Vec<String> = self.sections().iter().map(|s| s.to_string()).collect();
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1093,6 +1439,9 @@ impl PluckApp {
     }
 
     fn footer_text(&self) -> String {
+        if self.in_note() {
+            return self.note_footer_text();
+        }
         let m = MOD_LABEL;
         if !matches!(self.mode, Mode::Search) {
             return "↵ save   esc cancel".to_string();
@@ -1114,6 +1463,12 @@ impl PluckApp {
                 ]
             }
             Some(SourceId::Menu) => vec!["↵ pick".into()],
+            Some(SourceId::Notes) => vec![
+                "Enter open".into(),
+                format!("{m}Enter paste"),
+                format!("{m}n new"),
+                format!("{m}Backspace delete"),
+            ],
             Some(SourceId::Processes) => {
                 vec!["↵ TERM".into(), format!("{m}Backspace KILL")]
             }
@@ -1127,7 +1482,7 @@ impl PluckApp {
 
     fn empty_message(&self) -> String {
         match self.view {
-            View::Root => "No matches.".to_string(),
+            View::Root | View::Note { .. } => "No matches.".to_string(),
             View::In {
                 source: SourceId::Clipboard,
                 section,
@@ -1152,6 +1507,7 @@ impl PluckApp {
                 let total = self.registry.get(source).map_or(0, |s| s.rows(0, "").len());
                 match (source, total) {
                     (SourceId::Processes, 0) => "No processes.".to_string(),
+                    (SourceId::Notes, 0) => format!("No notes yet. {MOD_LABEL}n writes one."),
                     (SourceId::Menu, 0) => "Nothing to pick.".to_string(),
                     _ => "No matches.".to_string(),
                 }
@@ -1412,6 +1768,7 @@ impl eframe::App for PluckApp {
         }
         self.sync_config(&ctx);
         self.sync_snapshot();
+        self.sync_notes();
         self.receive_thumbs(&ctx);
 
         while let Ok(ev) = self.rx.try_recv() {
@@ -1437,7 +1794,10 @@ impl eframe::App for PluckApp {
         // Keys can change what the list shows (view, section, mode, Settings).
         let items = if self.visible { self.rows() } else { items };
         self.selected = self.selected.min(items.len().saturating_sub(1));
-        self.fit_to_content(&ctx, items.len());
+        if self.visible && self.in_note() {
+            self.note_autosave(&ctx);
+        }
+        self.fit_to_content(&ctx, self.list_len(items.len()));
 
         let pal = self.palette(&ctx);
         let frame_style = egui::Frame::new()
@@ -1459,11 +1819,18 @@ impl eframe::App for PluckApp {
                     egui::pos2(full.left(), header.bottom()),
                     egui::pos2(full.right(), footer.top()),
                 );
+                let in_note = self.in_note();
                 ui.scope_builder(
                     UiBuilder::new()
                         .max_rect(header.shrink2(egui::vec2(PAD, 0.0)))
                         .layout(Layout::left_to_right(Align::Center)),
-                    |ui| self.draw_header(ui, &pal),
+                    |ui| {
+                        if in_note {
+                            self.draw_note_header(ui, &pal)
+                        } else {
+                            self.draw_header(ui, &pal)
+                        }
+                    },
                 );
                 ui.painter().hline(
                     header.x_range(),
@@ -1472,7 +1839,12 @@ impl eframe::App for PluckApp {
                 );
                 let clicked = ui
                     .scope_builder(UiBuilder::new().max_rect(list), |ui| {
-                        self.draw_list(ui, &pal, &items)
+                        if in_note {
+                            self.draw_note_body(ui, &pal);
+                            None
+                        } else {
+                            self.draw_list(ui, &pal, &items)
+                        }
                     })
                     .inner;
                 ui.painter().hline(
@@ -1503,8 +1875,9 @@ impl eframe::App for PluckApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notes::Note;
     use crate::sources::processes::{Proc, ProcessSource};
-    use crate::sources::{ClipboardSource, MenuSource};
+    use crate::sources::{ClipboardSource, MenuSource, NotesSource};
     use crate::store::Snapshot;
     use std::sync::Arc;
     use std::time::SystemTime;
@@ -1520,13 +1893,24 @@ mod tests {
         }
     }
 
-    /// Clipboard (two text items), Processes (two), and a pending menu.
+    /// Clipboard (two text items), Notes (one), Processes (two), and a
+    /// pending menu.
     fn registry() -> Registry {
         Registry {
             clipboard: ClipboardSource::new(Snapshot {
                 items: vec![text_item(1, "ssh -t megabox"), text_item(2, "Hello world")],
                 secrets: Vec::new(),
             }),
+            notes: NotesSource::new(
+                vec![Note {
+                    id: 5,
+                    label: "standup".into(),
+                    text: "ask about the cache".into(),
+                    created: 0,
+                    updated: 0,
+                }],
+                Some(0),
+            ),
             processes: ProcessSource::with_procs(
                 vec![
                     Proc {
@@ -1562,6 +1946,7 @@ mod tests {
             actions,
             [
                 Action::Drill(SourceId::Clipboard),
+                Action::Drill(SourceId::Notes),
                 Action::Drill(SourceId::Processes),
                 Action::Drill(SourceId::Menu),
             ]
@@ -1588,6 +1973,11 @@ mod tests {
                 force: false
             }
         );
+        // A note opens in the editor.
+        let rows = super::root_rows(&reg, "cache");
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(root_prefix(&reg, &rows[0]), Some("Notes"));
+        assert_eq!(root_action(&reg, &rows[0]), Action::OpenNote(5));
         let rows = super::root_rows(&reg, "beta");
         assert_eq!(root_action(&reg, &rows[0]), Action::Pick("beta".into()));
     }
@@ -1615,6 +2005,10 @@ mod tests {
         assert_eq!(
             super::hint_text(inside(SourceId::Processes), &reg, Mode::Search),
             "Search Processes"
+        );
+        assert_eq!(
+            super::hint_text(inside(SourceId::Notes), &reg, Mode::Search),
+            "Search Notes"
         );
         assert_eq!(
             super::hint_text(inside(SourceId::Menu), &reg, Mode::Search),

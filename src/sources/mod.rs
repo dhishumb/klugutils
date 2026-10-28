@@ -2,24 +2,28 @@
 //! plan). A source gives rows for a query and says what picking a row
 //! does; the panel (`app.rs`) owns search, keys, placement and painting.
 //!
-//! Phase one has three: the clipboard (four sections), running processes
-//! (flat, refreshed while open) and a transient `pluck menu` (flat, lines
-//! from stdin, present only while one is pending). The panel's root lists
-//! them in `Registry` order.
+//! The clipboard (four sections), notes (3.5.0, flat, from `notes.rs`),
+//! running processes (flat, refreshed while open), Tatami's windows (3.5.0,
+//! macOS, only when the `tatami` CLI is found) and a transient `pluck
+//! menu` (flat, lines from stdin, present only while one is pending). The
+//! panel's root lists them in `Registry` order.
 
 pub mod clipboard;
 pub mod menu;
+pub mod notes;
 pub mod processes;
 
 use crate::app::Row;
 
 pub use clipboard::ClipboardSource;
 pub use menu::MenuSource;
+pub use notes::NotesSource;
 pub use processes::ProcessSource;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SourceId {
     Clipboard,
+    Notes,
     Processes,
     Menu,
 }
@@ -29,6 +33,7 @@ impl SourceId {
     pub fn log_name(self) -> &'static str {
         match self {
             SourceId::Clipboard => "clipboard",
+            SourceId::Notes => "notes",
             SourceId::Processes => "processes",
             SourceId::Menu => "menu",
         }
@@ -49,6 +54,8 @@ pub enum Action {
         pid: u32,
         force: bool,
     },
+    /// Open the note editor on this note.
+    OpenNote(u64),
     /// Stay open and rebuild the rows. Nothing returns it in phase one; a
     /// phase-two `Run` item with `keep_open` will.
     #[allow(dead_code)]
@@ -71,12 +78,13 @@ pub trait Source {
     }
 }
 
-/// The sources in root order: Clipboard, Processes, then Menu while one is
-/// pending. The fields are typed because the panel drives a few
+/// The sources in root order: Clipboard, Notes, Processes, then Menu while
+/// one is pending. The fields are typed because the panel drives a few
 /// source-specific things (the clipboard's snapshot, the process refresh,
 /// the menu's answer); everything else goes through `Source`.
 pub struct Registry {
     pub clipboard: ClipboardSource,
+    pub notes: NotesSource,
     pub processes: ProcessSource,
     pub menu: Option<MenuSource>,
 }
@@ -85,6 +93,7 @@ impl Registry {
     pub fn new() -> Registry {
         Registry {
             clipboard: ClipboardSource::default(),
+            notes: NotesSource::default(),
             processes: ProcessSource::new(),
             menu: None,
         }
@@ -92,7 +101,7 @@ impl Registry {
 
     /// Every source, in root order.
     pub fn sources(&self) -> Vec<&dyn Source> {
-        let mut v: Vec<&dyn Source> = vec![&self.clipboard, &self.processes];
+        let mut v: Vec<&dyn Source> = vec![&self.clipboard, &self.notes, &self.processes];
         if let Some(m) = &self.menu {
             v.push(m);
         }
@@ -107,7 +116,7 @@ impl Registry {
 /// Rows the root lists when the panel opens on it (no query: one per
 /// source), for the native show path. Safe from any thread.
 pub fn root_len_on_show() -> usize {
-    2 + usize::from(menu::pending_len().is_some())
+    3 + usize::from(menu::pending_len().is_some())
 }
 
 /// Case-insensitive substring match; `q` is lowercased already.
@@ -140,14 +149,22 @@ mod tests {
     }
 
     #[test]
-    fn registry_order_is_clipboard_processes_then_menu() {
+    fn registry_order_is_clipboard_notes_processes_then_menu() {
         let mut r = Registry::new();
         let ids = |r: &Registry| r.sources().iter().map(|s| s.id()).collect::<Vec<_>>();
-        assert_eq!(ids(&r), [SourceId::Clipboard, SourceId::Processes]);
+        assert_eq!(
+            ids(&r),
+            [SourceId::Clipboard, SourceId::Notes, SourceId::Processes]
+        );
         r.menu = Some(MenuSource::new(1, vec!["x".into()], None));
         assert_eq!(
             ids(&r),
-            [SourceId::Clipboard, SourceId::Processes, SourceId::Menu]
+            [
+                SourceId::Clipboard,
+                SourceId::Notes,
+                SourceId::Processes,
+                SourceId::Menu
+            ]
         );
         assert_eq!(r.get(SourceId::Menu).map(|s| s.name()), Some("Menu"));
     }
