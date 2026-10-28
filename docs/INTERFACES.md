@@ -18,12 +18,20 @@ it is called out in `CHANGELOG.md`.
 | `autoconfig.toml` | `:set` / `:bind` overrides, loaded after `config.toml` | yes |
 | `sessions/<name>.toml` | sessions; `_autosave` (`auto_save.session`) and `_restart` (`:restart`) are Ermine's | yes |
 | `quickmarks` | qutebrowser format: one `name url` per line | yes |
-| `bookmarks/urls` | qutebrowser format: one `url title` per line | yes |
+| `bookmarks.toml` | bookmarks with folders (below) | yes |
+| `bookmarks/urls` | qutebrowser's format, read once into the top level while `bookmarks.toml` does not exist | never |
 | `history.sqlite` | browsing history, qutebrowser's schema | yes |
 | `userscripts/` | `:spawn --userscript` looks here first, then qutebrowser's directories | never |
 | `greasemonkey/` | user scripts (`*.js`), then qutebrowser's directory | never |
 | `ermine.log` | the log when Ermine detached from a terminal | yes |
 | `cache/` | Chromium's profile (`cache/cef/`), downloads parked by a dismissed prompt | yes |
+
+`bookmarks.toml` is TOML with two arrays of tables. `[[folder]]` has `path`, a folder path
+like `"Work/Jira"` (segments separated by `/`); every folder is listed, in display order,
+so empty folders are kept. `[[bookmark]]` has `url`, `title`, `folder` (a path, `""` for
+the top level; a folder named only here exists too) and `added` (an RFC 3339 date-time;
+a string is accepted when reading). Unknown keys are ignored. Ermine writes the file
+through a temporary file and a rename, and never writes it when it could not read it.
 
 Ermine 1.x reads the files that any earlier 1.x wrote. The contents of `cache/`, and the
 files Ermine keeps in the home directory for itself (`runtime/`, `blocked-hosts`,
@@ -88,7 +96,9 @@ qutebrowser's command names, arguments and flags (`crates/ermine-core/src/comman
 generated from qutebrowser's documentation), `:later`, `;;` chaining, the `{url}`-style
 variables (`{url}`, ...) and the default aliases. Ermine's own commands: `tile-toggle`, `tile-focus`
 (`left`, `right`, `up`, `down`, `master`, `next`, `prev`), `tile-zoom`, `tile-count`,
-`tile-ratio`, `keys`.
+`tile-ratio`, `keys`, and for bookmark folders `bookmark-move`, `bookmark-folder-rename`,
+`bookmark-folder-del`, `bookmark-import` (`chrome`, `firefox-html`, `qutebrowser`) plus
+`bookmark-add`'s `-f/--folder` and `-F/--ask-folder` (bound to `gM`).
 
 Not promised: the commands listed in `NOT_IMPLEMENTED` in `crates/ermine-app/src/shell.rs`
 (hidden from completion; they report that they are not implemented), and the wording of
@@ -109,9 +119,11 @@ all of it is promised:
   home directory>.sock`), modes 0700/0600, one socket per home directory;
 - the framing (JSON-RPC 2.0, one object per line) and the error codes (`-32000` to
   `-32003` besides the standard ones);
-- every method in the table, with its parameters and result fields, and the `tab` object;
+- every method in the table, with its parameters and result fields, and the `tab` and
+  `bookmark` objects;
   the method names keep their current namespaces as they are (`tab.*`, `window.*`,
-  `command.*`, `page.*`, `prompt.*`, `message.*`, `config.*`, `instance.*`, and the plural
+  `command.*`, `page.*`, `prompt.*`, `message.*`, `config.*`, `instance.*`, `bookmark.*`,
+  and the plural
   `keys.*` and `events.*`), `version` and `quit`;
 - every event type and its data;
 - the remote command contract: `command.register`, the `command.invoke` request
@@ -129,6 +141,7 @@ module `ermine` (`sdks/python/ermine.py`, package `ermine-sdk`: `connect`, `Ermi
 list.
 
 `ermine-cli`: the subcommands in its `--help` (`:COMMAND`, `URL...`, `tabs`, `current`,
+`bookmarks`,
 `open`, `close`, `focus`, `eval`, `text`, `html`, `selection`, `get`, `set`, `message`,
 `ask`, `events`, `call`, `version`, `socket`), `-s/--socket`, `--json` (the raw result)
 and the exit status (0, 1 the browser reported an error, 2 usage or connection error).

@@ -14,6 +14,8 @@ pub struct Page {
     pub status: i32,
     pub mime: String,
     pub body: Vec<u8>,
+    /// Send the browser here instead (a 302: the action URL stays out of the history).
+    pub redirect: Option<String>,
 }
 
 impl Page {
@@ -22,6 +24,30 @@ impl Page {
             status: 200,
             mime: "text/html".into(),
             body: body.into_bytes(),
+            redirect: None,
+        }
+    }
+
+    pub fn redirect(url: &str) -> Self {
+        Self {
+            status: 302,
+            mime: "text/html".into(),
+            body: Vec::new(),
+            redirect: Some(url.to_string()),
+        }
+    }
+
+    pub fn forbidden(why: &str) -> Self {
+        Self {
+            status: 403,
+            mime: "text/html".into(),
+            body: format!(
+                "<!doctype html><meta charset=\"utf-8\"><title>Refused</title>\
+                 <h1>Refused</h1><p>{}</p>",
+                shell::pages::esc(why)
+            )
+            .into_bytes(),
+            redirect: None,
         }
     }
 
@@ -30,6 +56,7 @@ impl Page {
             status: 200,
             mime: "text/plain".into(),
             body: body.into_bytes(),
+            redirect: None,
         }
     }
 
@@ -43,6 +70,7 @@ impl Page {
                 shell::pages::esc(what)
             )
             .into_bytes(),
+            redirect: None,
         }
     }
 }
@@ -66,12 +94,20 @@ wrap_scheme_handler_factory! {
         fn create(
             &self,
             _browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             _scheme_name: Option<&CefString>,
             _request: Option<&mut Request>,
         ) -> Option<ResourceHandler> {
-            tracing::debug!("scheme: create");
-            Some(ErmineResourceHandler::new(Arc::new(Mutex::new(Served::default()))))
+            // The document the request comes from: for a link click, the frame still shows
+            // the page with the link. Page actions check it (`Shell::page_action`).
+            let initiator = frame
+                .map(|f| CefString::from(&f.url()).to_string())
+                .unwrap_or_default();
+            tracing::debug!(initiator, "scheme: create");
+            Some(ErmineResourceHandler::new(
+                Arc::new(Mutex::new(Served::default())),
+                initiator,
+            ))
         }
     }
 }
@@ -85,6 +121,7 @@ struct Served {
 wrap_resource_handler! {
     struct ErmineResourceHandler {
         served: Arc<Mutex<Served>>,
+        initiator: String,
     }
 
     impl ResourceHandler {
@@ -102,9 +139,10 @@ wrap_resource_handler! {
             }
             let cb = ThreadSafe(cb.clone());
             let served = self.served.clone();
+            let initiator = self.initiator.clone();
             // Rendering needs the shell (bookmarks, tabs, config): main thread, then resume.
             call_on_main(move |s| {
-                let page = s.render_page(&url);
+                let page = s.render_page(&url, &initiator);
                 if let Ok(mut g) = served.lock() {
                     g.page = Some(page);
                     g.offset = 0;
@@ -118,7 +156,7 @@ wrap_resource_handler! {
             &self,
             response: Option<&mut Response>,
             response_length: Option<&mut i64>,
-            _redirect_url: Option<&mut CefString>,
+            redirect_url: Option<&mut CefString>,
         ) {
             tracing::debug!("scheme: response_headers");
             let Some(response) = response else { return };
@@ -128,6 +166,13 @@ wrap_resource_handler! {
                 return;
             };
             response.set_status(page.status);
+            // Write into CEF's string in place: assigning a new `CefString` would only
+            // replace the wrapper and the redirect would be lost.
+            if let (Some(to), Some(r)) = (&page.redirect, redirect_url)
+                && !r.try_set(to)
+            {
+                tracing::error!("scheme: could not set the redirect to {to}");
+            }
             response.set_mime_type(Some(&CefString::from(page.mime.as_str())));
             response.set_charset(Some(&CefString::from("utf-8")));
             if let Some(len) = response_length {

@@ -43,7 +43,9 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   (menu model: categories/items per command line, focus movement with wrap-to-typed),
   `hints` (label generation letter/number/word, filtering, auto-follow, the session state
   machine as `HintEffect`s; the hint key parser is `ParserKind::Hint` in `keyparser`),
-  `urlmarks` (quickmarks `name url` / bookmarks `url title`, insertion-ordered, qutebrowser
+  `urlmarks` (quickmarks `name url`; bookmarks with folders (`Work/Jira`, `""` = top level)
+  and their move/rename/delete rules, `bookmarks.toml` (de)serialisation, the Chrome JSON /
+  Netscape HTML / qutebrowser importers as pure parsers; insertion-ordered, qutebrowser
   error texts), `editor` (which argv `editor.command` runs: the setting, or while it is
   qutebrowser's `gvim` default `$VISUAL`/`$EDITOR` with GUI wait flags, a terminal editor in
   Ghostty, gvim, `open -W -n -t`/`xdg-open`; pure, the shell passes env and `which`).
@@ -55,9 +57,16 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
 - `crates/ermine-app/src/shell/hints.rs` — `:hint`/`:hint-follow`, label drawing and the fired
   actions; `src/js/hints.js` is the page-side script (element discovery, label overlay),
   prepended to every call so a fresh page installs it.
-- `crates/ermine-app/src/shell/urlmarks.rs` — quickmarks/bookmarks files under `~/.ermine`
-  (qutebrowser formats), the `bookmark-*`/`quickmark-*` commands, the `bookmark-list` page
-  (a `data:` URL until `ermine://bookmarks` exists); data structures in `ermine-core::urlmarks`.
+- `crates/ermine-app/src/shell/urlmarks.rs` — `~/.ermine/quickmarks` (qutebrowser format)
+  and `bookmarks.toml` (`bookmarks/urls` is migrated once, never written; a file that fails
+  to parse is never overwritten: `Urlmarks::broken`), the `bookmark-*`/`quickmark-*`
+  commands, `:bookmark-import` (read and parsed on a thread), `gM`'s folder prompt
+  (`PromptKind::Text { suggest }`, filtered into `Shell::prompt_completion`). The
+  `ermine://bookmarks` page (`pages.rs`) runs its move/delete/rename links through
+  `ermine://bookmarks/do?token=..&cmd=..` (`page_action`): refused unless the requesting
+  frame shows an `ermine://` page (`scheme.rs` passes the frame URL from the factory's
+  `create`) and the token is this run's; the answer is a 302 back to the page, and every
+  save reloads the open bookmarks pages.
 - `crates/ermine-app/src/shell/spawn.rs` — `:spawn`, userscripts (`QUTE_*` env, page dumps via
   DevTools), `edit-text`/`edit-url`/`config-edit`, hint targets `spawn`/`userscript`;
   `src/js/editor.js` reads/writes the focused field. `src/process.rs` is the thread side:

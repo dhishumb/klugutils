@@ -18,6 +18,15 @@ export interface Tab {
   private: boolean;
 }
 
+export interface Bookmark {
+  url: string;
+  title: string;
+  /** A path like `Work/Jira`; `""` is the top level. */
+  folder: string;
+  /** RFC 3339, or `""` when unknown. */
+  added: string;
+}
+
 export interface Message {
   level: "info" | "warning" | "error";
   text: string;
@@ -92,6 +101,8 @@ export class Ermine extends EventEmitter {
   ask(kind: "yesno" | "text" | "alert", title: string, def?: any): Promise<any>;
   choose(title: string, items: string[], def?: number): Promise<number>;
   windows(): Promise<Array<{ id: number; active: boolean; private: boolean; tabs: number; current: number }>>;
+  bookmarks(folder?: string): Promise<Bookmark[]>;
+  bookmarkAdd(opts?: { url?: string; title?: string; folder?: string; toggle?: boolean }): Promise<Bookmark | null>;
   quit(): Promise<null>;
   command(name: string, spec: CommandSpec, handler: (inv: Invocation) => CommandResult | Promise<CommandResult>): Promise<void>;
   command(name: string, handler: (inv: Invocation) => CommandResult | Promise<CommandResult>): Promise<void>;

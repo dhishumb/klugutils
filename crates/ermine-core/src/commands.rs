@@ -101,11 +101,73 @@ pub fn builtin_commands() -> CommandRegistry {
             't',
             "remove the bookmark instead of raising an error if it already exists.",
         ))
+        .arg(ArgSpec::option(
+            "folder",
+            Some('f'),
+            "The folder to put the bookmark in (a path like `Work/Jira`), created if it does not exist. Without it, the top level.",
+        ))
+        .arg(ArgSpec::flag(
+            "ask-folder",
+            'F',
+            "Ask for the folder, with the existing folders as completion.",
+        ))
         .arg(ArgSpec::optional(
             "url",
             "url to save as a bookmark. If not given, use url of current page.",
         ))
         .arg(ArgSpec::optional("title", "title of the new bookmark.")),
+    );
+    // Ermine-only: bookmark folders and imports.
+    r.register(
+        CommandSpec::new("bookmark-move", "Move a bookmark to another folder.")
+            .arg(ArgSpec::positional("url", "The url of the bookmark."))
+            .arg(ArgSpec::positional(
+                "folder",
+                "The folder to move it to (`/` for the top level), created if it does not exist.",
+            ))
+            .maxsplit(1),
+    );
+    r.register(
+        CommandSpec::new(
+            "bookmark-folder-rename",
+            "Rename or move a bookmark folder, with its subfolders.",
+        )
+        .arg(ArgSpec::positional(
+            "old",
+            "The folder, a path like `Work/Jira`.",
+        ))
+        .arg(ArgSpec::positional("new", "Its new path.")), // No maxsplit: folder names with spaces are quoted, as completion inserts them.
+    );
+    r.register(
+        CommandSpec::new(
+            "bookmark-folder-del",
+            "Delete a bookmark folder; its bookmarks and subfolders move to its parent. Asks first when it is not empty.",
+        )
+        .arg(ArgSpec::flag(
+            "force",
+            'f',
+            "Don't ask, even when the folder is not empty.",
+        ))
+        .arg(ArgSpec::positional("folder", "The folder to delete."))
+        .maxsplit(0),
+    );
+    r.register(
+        CommandSpec::new(
+            "bookmark-import",
+            "Import bookmarks with their folders; URLs already bookmarked are skipped.",
+        )
+        .arg(
+            ArgSpec::positional(
+                "format",
+                "`chrome` (its Bookmarks JSON), `firefox-html` (the bookmark HTML every browser exports) or `qutebrowser` (its bookmarks/urls).",
+            )
+            .choices(&["chrome", "firefox-html", "qutebrowser"]),
+        )
+        .arg(ArgSpec::optional(
+            "path",
+            "The file. Without it, the default profile's file for `chrome` and `qutebrowser`.",
+        ))
+        .maxsplit(1),
     );
     r.register(
         CommandSpec::new("bookmark-del", "Delete a bookmark.")

@@ -511,6 +511,9 @@ pub enum PromptKind {
     },
     Text {
         default: String,
+        /// Suggestions listed in the completion panel, filtered as the answer is typed
+        /// (category name, items); Tab/Up/Down pick one.
+        suggest: Option<(String, Vec<ermine_core::completion::Item>)>,
         on_answer: Box<dyn FnOnce(&mut Shell, Option<String>) + Send>,
     },
     UserPass {
@@ -569,6 +572,9 @@ pub struct Shell {
     first_frame_logged: bool,
     /// The completion menu for the current command line, in command mode.
     completion: Option<Completion>,
+    /// The active text prompt's suggestions filtered by what was typed (`PromptKind::Text`
+    /// with `suggest`).
+    prompt_completion: Option<Completion>,
     /// Commands accepted this session, oldest first (`completion-item-focus --history`).
     cmd_history: Vec<String>,
     /// Position while browsing `cmd_history` with Up/Down, and the text typed before.
@@ -666,6 +672,7 @@ impl Shell {
             started: Instant::now(),
             first_frame_logged: false,
             completion: None,
+            prompt_completion: None,
             cmd_history: Vec::new(),
             history_pos: None,
             completion_requested: false,
@@ -1045,7 +1052,8 @@ impl Shell {
         let scale = window.scale_factor();
         let size = window.inner_size().to_logical::<f64>(scale);
         let completion = match (&self.state.completion, self.core.modeman.mode) {
-            (Some(v), KeyMode::Command) => v.height as f64,
+            // Prompt mode too: choice prompts and text prompt suggestions use the panel.
+            (Some(v), KeyMode::Command | KeyMode::Prompt) => v.height as f64,
             _ => 0.0,
         };
         let downloads = self.state.downloads_height as f64;
@@ -2714,9 +2722,20 @@ impl Shell {
             "edit-text" => self.cmd_edit_text(),
             "edit-url" => self.cmd_edit_url(args),
             "config-edit" => self.cmd_config_edit(args.flag("no-source")),
-            "bookmark-add" | "bookmark-del" | "bookmark-list" | "bookmark-load"
-            | "bookmarks-reload" | "quickmark-add" | "quickmark-del" | "quickmark-load"
-            | "quickmark-save" | "quickmarks-reload" => self.cmd_urlmark(&inv),
+            "bookmark-add"
+            | "bookmark-del"
+            | "bookmark-list"
+            | "bookmark-load"
+            | "bookmarks-reload"
+            | "bookmark-move"
+            | "bookmark-folder-rename"
+            | "bookmark-folder-del"
+            | "bookmark-import"
+            | "quickmark-add"
+            | "quickmark-del"
+            | "quickmark-load"
+            | "quickmark-save"
+            | "quickmarks-reload" => self.cmd_urlmark(&inv),
             other => self.error(format!("{other}: not implemented yet")),
         }
     }
@@ -2895,6 +2914,7 @@ impl Shell {
             yesno,
         });
         self.active_prompt = Some(prompt);
+        self.filter_prompt_suggestions();
         self.sync_prompt_choices();
         // Leave whatever input mode is active first, then enter the prompt mode.
         let cur = self.core.modeman.mode;
@@ -2903,12 +2923,59 @@ impl Shell {
         }
         self.core.modeman.enter(mode, "prompt", false);
         self.process_mode_events();
+        if self.state.completion.is_some() {
+            // The panel's height counts only once the prompt mode is on (`content_rect`).
+            self.relayout();
+        }
         self.request_redraw();
     }
 
-    /// Choices are listed in the completion panel.
+    /// A text prompt's suggestions, filtered by the typed answer (none for other prompts).
+    fn filter_prompt_suggestions(&mut self) {
+        self.prompt_completion = match &self.active_prompt {
+            Some(Prompt {
+                kind:
+                    PromptKind::Text {
+                        suggest: Some((name, items)),
+                        ..
+                    },
+                ..
+            }) => Some(Completion::for_items(
+                name,
+                items.clone(),
+                &self.state.cmdline,
+            )),
+            _ => None,
+        };
+    }
+
+    /// Choices, and a text prompt's suggestions, are listed in the completion panel.
     fn sync_prompt_choices(&mut self) {
         let before = self.state.completion.as_ref().map_or(0.0, |v| v.height);
+        if let Some(c) = self.prompt_completion.as_ref().filter(|c| !c.is_empty()) {
+            let rows = c.len() + c.categories.len();
+            self.state.completion = Some(ui::CompletionView {
+                categories: c
+                    .categories
+                    .iter()
+                    .map(|cat| {
+                        (
+                            cat.name.clone(),
+                            cat.items
+                                .iter()
+                                .map(|i| [i.text.clone(), i.desc.clone(), i.extra.clone()])
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+                selected: c.selected,
+                height: (rows as f32 * ui::COMPLETION_ROW_H).min(300.0),
+            });
+            if before != self.state.completion.as_ref().map_or(0.0, |v| v.height) {
+                self.relayout();
+            }
+            return;
+        }
         self.state.completion = match &self.active_prompt {
             Some(Prompt {
                 kind: PromptKind::Choice {
@@ -2997,6 +3064,23 @@ impl Shell {
     }
 
     fn prompt_item_focus(&mut self, which: &str) {
+        if let Some(c) = &mut self.prompt_completion {
+            let focus = if which == "prev" {
+                Focus::Prev
+            } else {
+                Focus::Next
+            };
+            if c.focus(focus) {
+                // The pick replaces the answer; past the last item the typed text returns.
+                self.state.cmdline = c
+                    .selected_item()
+                    .map_or_else(|| c.typed.clone(), |i| i.text.clone());
+                self.state.focus_cmdline = true;
+            }
+            self.sync_prompt_choices();
+            self.request_redraw();
+            return;
+        }
         if let Some(Prompt {
             kind: PromptKind::Choice {
                 items, selected, ..
@@ -3018,6 +3102,7 @@ impl Shell {
 
     /// Deliver the answer (or the cancellation) to whoever asked.
     fn finish_prompt(&mut self, prompt: Prompt, answer: PromptAnswer) {
+        self.prompt_completion = None;
         match (prompt.kind, answer) {
             (PromptKind::YesNo { on_answer, .. }, PromptAnswer::Bool(b)) => on_answer(self, b),
             (PromptKind::YesNo { on_answer, .. }, _) => on_answer(self, false),
@@ -3144,6 +3229,12 @@ impl Shell {
 
     /// Rebuild the menu for the current command line (`completion.show` permitting).
     fn update_completion(&mut self) {
+        if self.core.modeman.mode == KeyMode::Prompt && self.prompt_completion.is_some() {
+            self.filter_prompt_suggestions();
+            self.sync_prompt_choices();
+            self.request_redraw();
+            return;
+        }
         if self.core.modeman.mode != KeyMode::Command {
             self.completion = None;
             if self.active_prompt.is_none() {
@@ -3180,12 +3271,6 @@ impl Shell {
             .iter()
             .map(|(n, u)| (n.to_string(), u.to_string()))
             .collect();
-        let bookmarks: Vec<(String, String)> = self
-            .urlmarks
-            .bookmarks
-            .iter()
-            .map(|(u, t)| (u.to_string(), t.to_string()))
-            .collect();
         let bindings = self.all_bindings();
         let sources = Sources {
             registry: &self.core.registry,
@@ -3194,7 +3279,8 @@ impl Shell {
             history: &history,
             sessions: &sessions,
             quickmarks: &quickmarks,
-            bookmarks: &bookmarks,
+            bookmarks: self.urlmarks.bookmarks.as_slice(),
+            folders: self.urlmarks.bookmarks.folders(),
             bindings: &bindings,
         };
         let completion = Completion::for_text(&text, &sources);
@@ -4098,6 +4184,7 @@ wrap_jsdialog_handler! {
                             title: format!("[{host}] {message}"),
                             kind: PromptKind::Text {
                                 default,
+                                suggest: None,
                                 on_answer: Box::new(move |_s, answer| match answer {
                                     Some(t) => cb.0.cont(1, Some(&CefString::from(t.as_str()))),
                                     None => cb.0.cont(0, None),
