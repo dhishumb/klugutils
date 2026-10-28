@@ -1699,7 +1699,51 @@ impl Shell {
             .handle_keypress(&core_ev, false, Instant::now());
         self.process_mode_events();
         tracing::trace!("page key {core_ev:?} -> filtered={filtered}");
+        if !filtered && self.edit_chord(&core_ev) {
+            return true;
+        }
         filtered
+    }
+
+    /// macOS: `⌘x`/`⌘c`/`⌘v`/`⌘a`/`⌘z`/`⌘⇧z` that no binding took run the edit command
+    /// on the focused pane's focused frame. A parented CEF view gets them from nowhere
+    /// else: Cocoa routes them through an Edit menu, which Ermine does not have, so they
+    /// did nothing in a field (0.25 included). Consumed, so a page never sees them twice.
+    fn edit_chord(&mut self, ev: &CoreKeyEvent) -> bool {
+        if !cfg!(target_os = "macos") {
+            return false; // Linux: Chromium handles Ctrl+x/c/v itself.
+        }
+        let key = |c: u8| ev.key == Key(c as u32);
+        let shift_z = ev.modifiers == (Modifiers::META | Modifiers::SHIFT) && key(b'Z');
+        if ev.modifiers != Modifiers::META && !shift_z {
+            return false;
+        }
+        let Some(frame) = self.current_browser().and_then(|b| b.focused_frame()) else {
+            return false;
+        };
+        let what = if shift_z {
+            frame.redo();
+            "redo"
+        } else if key(b'X') {
+            frame.cut();
+            "cut"
+        } else if key(b'C') {
+            frame.copy();
+            "copy"
+        } else if key(b'V') {
+            frame.paste();
+            "paste"
+        } else if key(b'A') {
+            frame.select_all();
+            "select all"
+        } else if key(b'Z') {
+            frame.undo();
+            "undo"
+        } else {
+            return false;
+        };
+        tracing::debug!(what, "edit chord");
+        true
     }
 
     /// Key release delivered to the web view: swallow unless the press was forwarded.
