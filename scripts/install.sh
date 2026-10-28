@@ -123,11 +123,16 @@ fi
 
 # 2. Refuse to replace the bundle under a running Ermine: Chromium spawns helper processes
 #    from the bundle on demand (new tabs, GPU restarts) and would launch mismatched ones.
-if pgrep -x ermine >/dev/null 2>&1 && [[ "${ERMINE_FORCE:-0}" != "1" ]]; then
-    warn "Ermine is running. Quit it (:quit) and re-run, or set ERMINE_FORCE=1 to replace"
-    warn "the bundle anyway (the running instance keeps working until it opens a new process)."
-    exit 1
-fi
+#    Only an Ermine started from the copy being replaced counts; a build running from a
+#    source tree or another prefix does not use these files.
+refuse_if_running() {
+    local exe="$1"
+    if pgrep -f "^${exe}( |\$)" >/dev/null 2>&1 && [[ "${ERMINE_FORCE:-0}" != "1" ]]; then
+        warn "Ermine is running from $exe. Quit it (:quit) and re-run, or set ERMINE_FORCE=1"
+        warn "to replace it anyway (the running instance keeps working until it opens a new process)."
+        exit 1
+    fi
+}
 
 # 3. Install the bundle.
 mkdir -p "$BIN_DIR"
@@ -139,6 +144,7 @@ if [[ "$OS" == "Darwin" ]]; then
     fi
     mkdir -p "$APP_DIR"
     APP="$APP_DIR/Ermine.app"
+    refuse_if_running "$APP/Contents/MacOS/ermine"
     rm -rf "$APP"
     # ditto keeps the framework's symlinks and resource layout intact; cp -R is fine too
     # but ditto is what Apple's own tooling uses for bundles.
@@ -166,6 +172,7 @@ LAUNCHER
 else
     mkdir -p "$LIB_DIR"
     DEST="$LIB_DIR/ermine"
+    refuse_if_running "$DEST/ermine"
     rm -rf "$DEST"
     cp -a "$SRC" "$DEST"
     ok "installed $DEST ($(du -sh "$DEST" | cut -f1))"

@@ -311,6 +311,23 @@ class Ermine:
     def windows(self) -> list[dict]:
         return self.call("window.list")
 
+    def bookmarks(self, folder: str | None = None) -> list[dict]:
+        """Bookmarks as `{url, title, folder, added}`; with `folder`, only those in it and
+        its subfolders (`""` is the top level)."""
+        params = {} if folder is None else {"folder": folder}
+        return self.call("bookmark.list", **params)
+
+    def bookmark_add(self, url: str | None = None, title: str | None = None,
+                     folder: str = "", toggle: bool = False) -> dict | None:
+        """Bookmark `url` (default: the current page) in `folder` (created if missing).
+        Returns the bookmark; None when `toggle` removed an existing one."""
+        params: dict[str, Any] = {"folder": folder, "toggle": toggle}
+        if url is not None:
+            params["url"] = url
+        if title is not None:
+            params["title"] = title
+        return self.call("bookmark.add", **params)
+
     def quit(self) -> None:
         self.call("quit")
 

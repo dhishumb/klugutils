@@ -268,6 +268,18 @@ class Ermine extends EventEmitter {
   windows() {
     return this.call("window.list");
   }
+  /** Bookmarks as `{url, title, folder, added}`; with `folder`, those in it and below. */
+  bookmarks(folder) {
+    return this.call("bookmark.list", folder === undefined ? {} : { folder });
+  }
+  /** Bookmark `url` (default: the current page) in `folder` (created if missing);
+   * resolves with the bookmark, or null when `toggle` removed an existing one. */
+  bookmarkAdd({ url, title, folder = "", toggle = false } = {}) {
+    const params = { folder, toggle };
+    if (url !== undefined) params.url = url;
+    if (title !== undefined) params.title = title;
+    return this.call("bookmark.add", params);
+  }
   quit() {
     return this.call("quit");
   }

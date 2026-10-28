@@ -515,6 +515,9 @@ pub enum PromptKind {
     },
     Text {
         default: String,
+        /// Suggestions listed in the completion panel, filtered as the answer is typed
+        /// (category name, items); Tab/Up/Down pick one.
+        suggest: Option<(String, Vec<ermine_core::completion::Item>)>,
         on_answer: Box<dyn FnOnce(&mut Shell, Option<String>) + Send>,
     },
     UserPass {
@@ -575,6 +578,9 @@ pub struct Shell {
     first_frame_logged: bool,
     /// The completion menu for the current command line, in command mode.
     completion: Option<Completion>,
+    /// The active text prompt's suggestions filtered by what was typed (`PromptKind::Text`
+    /// with `suggest`).
+    prompt_completion: Option<Completion>,
     /// Commands accepted this session, oldest first (`completion-item-focus --history`).
     cmd_history: Vec<String>,
     /// Position while browsing `cmd_history` with Up/Down, and the text typed before.
@@ -673,6 +679,7 @@ impl Shell {
             started: Instant::now(),
             first_frame_logged: false,
             completion: None,
+            prompt_completion: None,
             cmd_history: Vec::new(),
             history_pos: None,
             completion_requested: false,
@@ -1052,7 +1059,7 @@ impl Shell {
         let scale = window.scale_factor();
         let size = window.inner_size().to_logical::<f64>(scale);
         let completion = match (&self.state.completion, self.core.modeman.mode) {
-            // The panel lists completions, and a choice prompt's choices.
+            // Prompt mode too: choice prompts and text prompt suggestions use the panel.
             (Some(v), KeyMode::Command | KeyMode::Prompt) => v.height as f64,
             _ => 0.0,
         };
@@ -1489,6 +1496,12 @@ impl Shell {
         if let Some(frame) = self.frame() {
             frame.execute_java_script(Some(&CefString::from(code)), None, 0);
         }
+    }
+
+    /// A call on `js/scroll.js` (`__ermine_scroll`) in the current tab: scrolls the focused
+    /// element's scroller, the window, or the largest scrollable element.
+    fn scroll_js(&self, call: &str) {
+        self.eval_js(&format!("{SCROLL_JS}\n__ermine_scroll.{call}"));
     }
 
     /// Run JavaScript in the pane with browser id `id` (fire and forget).
@@ -2007,34 +2020,30 @@ impl Shell {
             }
             "scroll" => {
                 let step = 40 * n;
-                let (x, y) = match args.pos(0).unwrap_or("") {
-                    "up" => (0, -step),
-                    "down" => (0, step),
-                    "left" => (-step, 0),
-                    "right" => (step, 0),
-                    "top" => return self.eval_js("window.scrollTo(window.scrollX, 0)"),
-                    "bottom" => return self.eval_js("window.scrollTo(window.scrollX, document.documentElement.scrollHeight)"),
-                    "page-up" => return self.eval_js(&format!("window.scrollBy(0, -window.innerHeight*{n})")),
-                    "page-down" => return self.eval_js(&format!("window.scrollBy(0, window.innerHeight*{n})")),
-                    "page-left" => return self.eval_js(&format!("window.scrollBy(-window.innerWidth*{n}, 0)")),
-                    "page-right" => return self.eval_js(&format!("window.scrollBy(window.innerWidth*{n}, 0)")),
+                let call = match args.pos(0).unwrap_or("") {
+                    "up" => format!("by(0, {})", -step),
+                    "down" => format!("by(0, {step})"),
+                    "left" => format!("by({}, 0)", -step),
+                    "right" => format!("by({step}, 0)"),
+                    "top" => "toPerc(0, false)".to_string(),
+                    "bottom" => "toPerc(1, false)".to_string(),
+                    "page-up" => format!("page(0, -{n})"),
+                    "page-down" => format!("page(0, {n})"),
+                    "page-left" => format!("page(-{n}, 0)"),
+                    "page-right" => format!("page({n}, 0)"),
                     other => return self.error(format!("scroll: Invalid value {other} - expected one of: up, down, left, right, top, bottom, page-up, page-down, page-left, page-right")),
                 };
-                self.eval_js(&format!("window.scrollBy({x}, {y})"));
+                self.scroll_js(&call);
             }
             "scroll-px" => {
                 let x: i64 = args.pos(0).and_then(|v| v.parse().ok()).unwrap_or(0);
                 let y: i64 = args.pos(1).and_then(|v| v.parse().ok()).unwrap_or(0);
-                self.eval_js(&format!("window.scrollBy({}, {})", x * n, y * n));
+                self.scroll_js(&format!("by({}, {})", x * n, y * n));
             }
             "scroll-page" => {
                 let x: f64 = args.pos(0).and_then(|v| v.parse().ok()).unwrap_or(0.0);
                 let y: f64 = args.pos(1).and_then(|v| v.parse().ok()).unwrap_or(0.0);
-                self.eval_js(&format!(
-                    "window.scrollBy(window.innerWidth*{}, window.innerHeight*{})",
-                    x * n as f64,
-                    y * n as f64
-                ));
+                self.scroll_js(&format!("page({}, {})", x * n as f64, y * n as f64));
             }
             "scroll-to-perc" => {
                 let perc: f64 = match (count, args.pos(0).and_then(|v| v.parse::<f64>().ok())) {
@@ -2043,11 +2052,7 @@ impl Shell {
                     (None, None) => 100.0,
                 };
                 let perc = perc.clamp(0.0, 100.0) / 100.0;
-                if args.flag("horizontal") {
-                    self.eval_js(&format!("window.scrollTo((document.documentElement.scrollWidth - window.innerWidth)*{perc}, window.scrollY)"));
-                } else {
-                    self.eval_js(&format!("window.scrollTo(window.scrollX, (document.documentElement.scrollHeight - window.innerHeight)*{perc})"));
-                }
+                self.scroll_js(&format!("toPerc({perc}, {})", args.flag("horizontal")));
             }
             "scroll-to-anchor" => {
                 if let Some(name) = args.pos(0) {
@@ -2118,6 +2123,9 @@ impl Shell {
                 if let Err(e) = self.core.modeman.mode_leave() {
                     self.error(e.to_string());
                 }
+                // Now, not at the next key: from RPC or a `;;` chain, a stale "left hint"
+                // event would otherwise end the next hint session as soon as it starts.
+                self.process_mode_events();
             }
             "clear-keychain" => self.core.modeman.clear_keychain(),
             "cmd-set-text" => {
@@ -2736,6 +2744,7 @@ impl Shell {
                 let text = args.pos(0).unwrap_or("").to_string();
                 self.cmd_insert_text(&text);
             }
+            "focus-input" => self.cmd_focus_input(),
             "clear-messages" => {
                 self.state.message = None;
                 self.request_redraw();
@@ -2763,9 +2772,20 @@ impl Shell {
             "edit-text" => self.cmd_edit_text(),
             "edit-url" => self.cmd_edit_url(args),
             "config-edit" => self.cmd_config_edit(args.flag("no-source")),
-            "bookmark-add" | "bookmark-del" | "bookmark-list" | "bookmark-load"
-            | "bookmarks-reload" | "quickmark-add" | "quickmark-del" | "quickmark-load"
-            | "quickmark-save" | "quickmarks-reload" => self.cmd_urlmark(&inv),
+            "bookmark-add"
+            | "bookmark-del"
+            | "bookmark-list"
+            | "bookmark-load"
+            | "bookmarks-reload"
+            | "bookmark-move"
+            | "bookmark-folder-rename"
+            | "bookmark-folder-del"
+            | "bookmark-import"
+            | "quickmark-add"
+            | "quickmark-del"
+            | "quickmark-load"
+            | "quickmark-save"
+            | "quickmarks-reload" => self.cmd_urlmark(&inv),
             other => self.error(format!("{other}: not implemented yet")),
         }
     }
@@ -2946,6 +2966,7 @@ impl Shell {
             yesno,
         });
         self.active_prompt = Some(prompt);
+        self.filter_prompt_suggestions();
         self.sync_prompt_choices();
         // Leave whatever input mode is active first, then enter the prompt mode.
         let cur = self.core.modeman.mode;
@@ -2954,14 +2975,59 @@ impl Shell {
         }
         self.core.modeman.enter(mode, "prompt", false);
         self.process_mode_events();
-        // Make room for the choices now that the prompt mode counts in `content_rect`.
-        self.relayout();
+        if self.state.completion.is_some() {
+            // The panel's height counts only once the prompt mode is on (`content_rect`).
+            self.relayout();
+        }
         self.request_redraw();
     }
 
-    /// Choices are listed in the completion panel.
+    /// A text prompt's suggestions, filtered by the typed answer (none for other prompts).
+    fn filter_prompt_suggestions(&mut self) {
+        self.prompt_completion = match &self.active_prompt {
+            Some(Prompt {
+                kind:
+                    PromptKind::Text {
+                        suggest: Some((name, items)),
+                        ..
+                    },
+                ..
+            }) => Some(Completion::for_items(
+                name,
+                items.clone(),
+                &self.state.cmdline,
+            )),
+            _ => None,
+        };
+    }
+
+    /// Choices, and a text prompt's suggestions, are listed in the completion panel.
     fn sync_prompt_choices(&mut self) {
         let before = self.state.completion.as_ref().map_or(0.0, |v| v.height);
+        if let Some(c) = self.prompt_completion.as_ref().filter(|c| !c.is_empty()) {
+            let rows = c.len() + c.categories.len();
+            self.state.completion = Some(ui::CompletionView {
+                categories: c
+                    .categories
+                    .iter()
+                    .map(|cat| {
+                        (
+                            cat.name.clone(),
+                            cat.items
+                                .iter()
+                                .map(|i| [i.text.clone(), i.desc.clone(), i.extra.clone()])
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+                selected: c.selected,
+                height: (rows as f32 * ui::COMPLETION_ROW_H).min(300.0),
+            });
+            if before != self.state.completion.as_ref().map_or(0.0, |v| v.height) {
+                self.relayout();
+            }
+            return;
+        }
         self.state.completion = match &self.active_prompt {
             Some(Prompt {
                 kind: PromptKind::Choice {
@@ -3089,6 +3155,23 @@ impl Shell {
     }
 
     fn prompt_item_focus(&mut self, which: &str) {
+        if let Some(c) = &mut self.prompt_completion {
+            let focus = if which == "prev" {
+                Focus::Prev
+            } else {
+                Focus::Next
+            };
+            if c.focus(focus) {
+                // The pick replaces the answer; past the last item the typed text returns.
+                self.state.cmdline = c
+                    .selected_item()
+                    .map_or_else(|| c.typed.clone(), |i| i.text.clone());
+                self.state.focus_cmdline = true;
+            }
+            self.sync_prompt_choices();
+            self.request_redraw();
+            return;
+        }
         if let Some(Prompt {
             kind: PromptKind::Choice {
                 items, selected, ..
@@ -3110,6 +3193,7 @@ impl Shell {
 
     /// Deliver the answer (or the cancellation) to whoever asked.
     fn finish_prompt(&mut self, prompt: Prompt, answer: PromptAnswer) {
+        self.prompt_completion = None;
         match (prompt.kind, answer) {
             (PromptKind::YesNo { on_answer, .. }, PromptAnswer::Bool(b)) => on_answer(self, b),
             (PromptKind::YesNo { on_answer, .. }, _) => on_answer(self, false),
@@ -3213,6 +3297,12 @@ impl Shell {
 
     /// Rebuild the menu for the current command line (`completion.show` permitting).
     fn update_completion(&mut self) {
+        if self.core.modeman.mode == KeyMode::Prompt && self.prompt_completion.is_some() {
+            self.filter_prompt_suggestions();
+            self.sync_prompt_choices();
+            self.request_redraw();
+            return;
+        }
         if self.core.modeman.mode != KeyMode::Command {
             self.completion = None;
             if self.active_prompt.is_none() {
@@ -3252,12 +3342,6 @@ impl Shell {
             .iter()
             .map(|(n, u)| (n.to_string(), u.to_string()))
             .collect();
-        let bookmarks: Vec<(String, String)> = self
-            .urlmarks
-            .bookmarks
-            .iter()
-            .map(|(u, t)| (u.to_string(), t.to_string()))
-            .collect();
         let bindings = self.all_bindings();
         let sources = Sources {
             registry: &self.core.registry,
@@ -3266,7 +3350,8 @@ impl Shell {
             history: &history,
             sessions: &sessions,
             quickmarks: &quickmarks,
-            bookmarks: &bookmarks,
+            bookmarks: self.urlmarks.bookmarks.as_slice(),
+            folders: self.urlmarks.bookmarks.folders(),
             bindings: &bindings,
         };
         let completion = Completion::for_text(&text, &sources);
@@ -4098,6 +4183,9 @@ wrap_life_span_handler! {
     }
 }
 
+/// The page-side scroller (`__ermine_scroll`), prepended to every scroll call.
+const SCROLL_JS: &str = include_str!("js/scroll.js");
+
 // DevTools protocol answers for `Shell::eval_js_result` (UI thread).
 wrap_dev_tools_message_observer! {
     struct ErmineDevToolsObserver;
@@ -4174,6 +4262,7 @@ wrap_jsdialog_handler! {
                             title: format!("[{host}] {message}"),
                             kind: PromptKind::Text {
                                 default,
+                                suggest: None,
                                 on_answer: Box::new(move |_s, answer| match answer {
                                     Some(t) => cb.0.cont(1, Some(&CefString::from(t.as_str()))),
                                     None => cb.0.cont(0, None),
@@ -4321,6 +4410,32 @@ wrap_request_handler! {
             // Navigations (document loads) always get a per-request handler; subresources
             // only when request blocking is on, so they otherwise stay on Chromium's fast path.
             (is_navigation != 0 || crate::blocking::enabled()).then(ErmineResourceRequestHandler::new)
+        }
+
+        /// A link followed "in a special way": Cmd/Ctrl+click, middle click, Shift+click.
+        /// Alloy-style CEF has no tabs and would load it in this tab; open a tab instead,
+        /// as `on_before_popup` does.
+        fn on_open_urlfrom_tab(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            target_url: Option<&CefString>,
+            target_disposition: WindowOpenDisposition,
+            user_gesture: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB;
+            let new_tab = background
+                || target_disposition == WindowOpenDisposition::NEW_FOREGROUND_TAB
+                || target_disposition == WindowOpenDisposition::NEW_WINDOW
+                || target_disposition == WindowOpenDisposition::NEW_POPUP;
+            if !new_tab {
+                return 0;
+            }
+            let url = cef_str(target_url);
+            let gesture = user_gesture != 0;
+            tracing::debug!(url, background, gesture, "open url from tab");
+            shell_call(move |s| s.popup_requested(url, background, gesture));
+            1
         }
 
         /// A tab's renderer died (crash, kill, OOM): reload it and tell the user.

@@ -218,24 +218,18 @@ impl Shell {
              el.scrollIntoView({{block:'nearest'}});var r=el.getBoundingClientRect();\
              return [r.left+r.width/2, r.top+r.height/2];}})()"
         );
+        // Chromium's link-click modifiers; `on_open_urlfrom_tab`/`on_before_popup` open the tab.
         let modifiers: u32 = match target {
-            "tab" | "tab-bg" => 1 << 2, // Ctrl: opens in a new tab (foreground via popup handling)
-            "window" => 1 << 1,         // Shift: new window
+            "tab" => super::hints::MOD_NEW_TAB | super::hints::MOD_SHIFT,
+            "tab-bg" => super::hints::MOD_NEW_TAB,
+            "window" => super::hints::MOD_SHIFT,
             _ => 0,
         };
         self.eval_js_result(&code, move |s, result| match result {
             Ok(serde_json::Value::Array(p)) if p.len() == 2 => {
                 let (x, y) = (p[0].as_f64().unwrap_or(0.0), p[1].as_f64().unwrap_or(0.0));
-                let Some(host) = s.host() else { return };
-                let zoom = 1.2f64.powf(host.zoom_level());
-                let ev = MouseEvent {
-                    x: (x * zoom) as i32,
-                    y: (y * zoom) as i32,
-                    modifiers,
-                };
-                host.send_mouse_move_event(Some(&ev), 0);
-                host.send_mouse_click_event(Some(&ev), MouseButtonType::LEFT, 0, 1);
-                host.send_mouse_click_event(Some(&ev), MouseButtonType::LEFT, 1, 1);
+                let Some(tab) = s.current_id() else { return };
+                s.synth_mouse(tab, x, y, modifiers, Some(super::hints::Button::Left));
             }
             Ok(serde_json::Value::String(_)) => {}
             Ok(_) => s.error("No element found with this filter!".into()),

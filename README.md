@@ -8,7 +8,7 @@ Chromium (CEF). Two deliberate differences from qutebrowser:
 2. **Corporate SSO that works**: Kerberos/NTLM, client certificates, Okta FastPass, Microsoft
    Entra device compliance, PAC proxies, passkeys.
 
-Status: 0.25.0, interfaces frozen for 1.0 (`docs/INTERFACES.md`); milestones 1 (core browsing), 2 (qutebrowser parity), 3 (RPC and SDKs) and 5 (daily-driver polish) complete, milestone 4 (corporate SSO) at Entra ID device sign-in on macOS (Kerberos allowlists, netrc logins, client certificate rules, proxies, persisted sign-ins before it): RPC socket, `ermine-cli`, Python/Node/Rust SDKs, remote commands, startup scripts, example scripts, plus hints, bookmarks and quickmarks, `:spawn`, userscripts, the external editor, downloads, `ermine://` pages (the start page is a shortcuts grid), greasemonkey, adblock, windows and private windows, caret mode.. Next: Okta FastPass and Entra ID. qutebrowser's key model, modes, command parser,
+Status: 0.27.0, interfaces frozen for 1.0 (`docs/INTERFACES.md`); milestones 1 (core browsing), 2 (qutebrowser parity), 3 (RPC and SDKs) and 5 (daily-driver polish) complete, milestone 4 (corporate SSO) at Entra ID device sign-in on macOS (Kerberos allowlists, netrc logins, client certificate rules, proxies, persisted sign-ins before it): RPC socket, `ermine-cli`, Python/Node/Rust SDKs, remote commands, startup scripts, example scripts, plus hints, bookmarks and quickmarks, `:spawn`, userscripts, the external editor, downloads, `ermine://` pages (the start page is a shortcuts grid), greasemonkey, adblock, windows and private windows, caret mode, bookmark folders, hints that reach menus and web components. Next: panes inside tabs, then the 1.0 freeze. qutebrowser's key model, modes, command parser,
 all 172 commands and all default bindings are ported to `crates/ermine-core` with the original
 tests; the shell runs them on macOS and Linux (X11), with tabs, `config.toml`, completion,
 history, sessions, prompts (HTTP auth, certificates, JavaScript dialogs), hints, bookmarks and
@@ -33,7 +33,7 @@ cmake ninja`; Arch: `pacman -S cmake ninja`).
 ### From a release
 
 ```sh
-VERSION=0.25.0
+VERSION=0.27.0
 TRIPLE=$(rustc -vV 2>/dev/null | awk -F': ' '/^host:/ { print $2 }')   # or aarch64-apple-darwin
 gh release download v${VERSION} --repo dhishumb/ermine -p "*${TRIPLE}.tar.gz*"
 shasum -a 256 -c ermine-${VERSION}-${TRIPLE}.tar.gz.sha256
@@ -53,7 +53,7 @@ survive upgrades; one password prompt the first time. `PREFIX`, `ERMINE_APP_DIR`
 `scripts/install.sh --help`.
 
 ```sh
-ermine --version    # -> ermine 0.25.0
+ermine --version    # -> ermine 0.27.0
 ermine              # or: open -a Ermine
 ```
 
@@ -65,7 +65,7 @@ and the installer refuses to swap the bundle under a running instance.
 ```sh
 git clone https://github.com/dhishumb/ermine.git
 cd ermine
-git checkout v0.25.0
+git checkout v0.27.0
 ./scripts/install.sh                      # cargo xtask bundle --release, then installs
 SKIP_BUILD=1 ./scripts/install.sh --upgrade   # later: reuse bundle/
 ```
@@ -90,11 +90,19 @@ field takes focus), `Esc` returns to normal. Tabs: `J`/`K` next and previous, `d
 undo, `g0`/`g$` first and last, `gm`/`gl`/`gr` move, `co` keep only this one, `gC` clone, click
 a tab to select it. `f` shows hint labels on everything clickable; type one to follow it
 (`F` in a new tab, `;y` yanks the link, `;o` puts it on the command line, `;i` hints images,
-`gi` focuses the first input, `;r` opens links in background tabs until `Esc`).
+`gi` focuses the first input, `gI` the text field of an open menu, dialog or dropdown, `;r`
+opens links in background tabs until `Esc`). Hints reach into web components (shadow DOM)
+and above `<dialog>` and popover menus; `j`/`k` scroll the page's own scrolling area when the
+window itself does not scroll.
 `:hint --mode number links` numbers them and lets you type the link text to narrow down.
-`m` saves the page as a quickmark (you name it), `b` loads one, `M` bookmarks the page, `gb`
-loads a bookmark, `Sq` lists both; qutebrowser's `quickmarks` and `bookmarks/urls` files drop
-into `~/.ermine/` unchanged. `:spawn mpv {url}` runs a program, `:spawn --userscript
+`m` saves the page as a quickmark (you name it), `b` loads one, `M` bookmarks the page, `gM`
+bookmarks it in a folder (`Work/Jira`; completion lists the folders), `gb` loads a bookmark
+(typing a folder name finds what is in it), `Sq` lists both, folders collapsible, with a
+filter box and move/delete links. `:bookmark-move`, `:bookmark-folder-rename` and
+`:bookmark-folder-del` organize them; `:bookmark-import chrome` brings Chrome's bookmarks
+with their folders (also `firefox-html` for any browser's HTML export, and `qutebrowser`).
+qutebrowser's `quickmarks` file drops into `~/.ermine/` unchanged, and its `bookmarks/urls`
+is read once into `~/.ermine/bookmarks.toml`. `:spawn mpv {url}` runs a program, `:spawn --userscript
 qute-pass` runs a qutebrowser userscript from `~/.ermine/userscripts/` (the `QUTE_*` protocol
 is unchanged), `:edit-text` opens the focused field in your editor, `:config-edit` (`⌘,`,
 Linux `Alt+,`) the config file. The editor is `editor.command`; while that is still

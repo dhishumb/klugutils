@@ -6,6 +6,7 @@ use crate::command::CommandRegistry;
 use crate::config::{Config, Value};
 use crate::modeman::KeyMode;
 use crate::settings::SETTINGS;
+use crate::urlmarks::Bookmark;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
@@ -34,8 +35,10 @@ pub struct Sources<'a> {
     pub sessions: &'a [String],
     /// `(name, url)` quickmarks in file order.
     pub quickmarks: &'a [(String, String)],
-    /// `(url, title)` bookmarks in file order.
-    pub bookmarks: &'a [(String, String)],
+    /// Bookmarks in file order.
+    pub bookmarks: &'a [Bookmark],
+    /// Bookmark folders in display order.
+    pub folders: &'a [String],
     /// `(mode, key, command)` for every binding, for `:keys`.
     pub bindings: &'a [(String, String, String)],
 }
@@ -94,6 +97,24 @@ impl Completion {
             selected: None,
             typed: text.to_string(),
             prefix,
+        }
+    }
+
+    /// A one-category menu over fixed items (a prompt's suggestions), filtered by `typed`.
+    pub fn for_items(name: &str, items: Vec<Item>, typed: &str) -> Self {
+        let items = filter(items, typed);
+        Self {
+            categories: if items.is_empty() {
+                Vec::new()
+            } else {
+                vec![Category {
+                    name: name.to_string(),
+                    items,
+                }]
+            },
+            selected: None,
+            typed: typed.to_string(),
+            prefix: String::new(),
         }
     }
 
@@ -203,12 +224,39 @@ fn build(text: &str, s: &Sources) -> (String, String, Vec<Category>) {
         return (prefix, partial, vec![commands(s)]);
     }
     let command = words[0];
+    // Options that take a value (`-f F`): the value is not a positional.
+    let options = s
+        .registry
+        .get(command)
+        .map(|spec| spec.flags_with_args())
+        .unwrap_or_default();
+    let is_option = |w: &str| options.iter().any(|o| o == w);
+    // The value of such an option is being completed.
+    let before = if ends_with_space {
+        words.last().copied()
+    } else {
+        words.len().checked_sub(2).map(|i| words[i])
+    };
+    if let Some(opt) = before.filter(|w| words.len() > 1 && is_option(w)) {
+        let cats = match (command, opt) {
+            ("bookmark-add", "-f" | "--folder") => vec![folders(s)],
+            _ => Vec::new(),
+        };
+        return (prefix, partial, cats);
+    }
     // Positional index of the word being completed (flags like -t do not count).
-    let args: Vec<&str> = words[1..]
-        .iter()
-        .copied()
-        .filter(|w| !w.starts_with('-'))
-        .collect();
+    let mut args: Vec<&str> = Vec::new();
+    let mut skip = false;
+    for w in &words[1..] {
+        if std::mem::take(&mut skip) {
+            continue;
+        }
+        if w.starts_with('-') {
+            skip = is_option(w);
+            continue;
+        }
+        args.push(w);
+    }
     let arg_index = if ends_with_space {
         args.len()
     } else {
@@ -224,7 +272,11 @@ fn build(text: &str, s: &Sources) -> (String, String, Vec<Category>) {
         ("tab-select" | "tab-focus" | "tab-take" | "tab-give", 0) => vec![tabs(s)],
         ("open" | "tab-clone", 0) => vec![urls(s), quickmarks(s), bookmarks(s), history(s)],
         ("quickmark-load" | "quickmark-del", 0) => vec![quickmark_names(s)],
-        ("bookmark-load" | "bookmark-del", 0) => vec![bookmarks(s)],
+        ("bookmark-load" | "bookmark-del" | "bookmark-move", 0) => vec![bookmarks(s)],
+        ("bookmark-move", 1) | ("bookmark-folder-rename", 0 | 1) | ("bookmark-folder-del", 0) => {
+            vec![folders(s)]
+        }
+        ("bookmark-import", 0) => vec![import_formats()],
         ("mode-enter", 0) => vec![modes()],
         ("session-load" | "session-delete" | "session-save", 0) => vec![sessions(s)],
         ("keys", 0) => vec![bindings(s)],
@@ -422,18 +474,74 @@ fn quickmark_names(s: &Sources) -> Category {
     }
 }
 
+/// Bookmarks by URL, described as `Folder › title`, so a folder name finds everything in
+/// it (`:open jira` lists `Work/Jira`).
 fn bookmarks(s: &Sources) -> Category {
     Category {
         name: "Bookmarks".into(),
         items: s
             .bookmarks
             .iter()
-            .map(|(url, title)| Item {
-                text: url.clone(),
-                desc: title.clone(),
+            .map(|b| Item {
+                text: b.url.clone(),
+                desc: b.label(),
                 extra: String::new(),
             })
             .collect(),
+    }
+}
+
+/// Bookmark folders with their bookmark counts (subfolders included).
+fn folders(s: &Sources) -> Category {
+    let count = |f: &str| {
+        let below = format!("{f}/");
+        s.bookmarks
+            .iter()
+            .filter(|b| b.folder == f || b.folder.starts_with(&below))
+            .count()
+    };
+    Category {
+        name: "Folders".into(),
+        items: s
+            .folders
+            .iter()
+            .map(|f| Item {
+                text: f.clone(),
+                desc: match count(f) {
+                    1 => "1 bookmark".into(),
+                    n => format!("{n} bookmarks"),
+                },
+                extra: String::new(),
+            })
+            .collect(),
+    }
+}
+
+fn import_formats() -> Category {
+    let items = [
+        (
+            "chrome",
+            "Chrome's Bookmarks file (its default profile without a path)",
+        ),
+        (
+            "firefox-html",
+            "the bookmark HTML that Firefox, Chrome and Safari export",
+        ),
+        (
+            "qutebrowser",
+            "qutebrowser's bookmarks/urls (its default without a path)",
+        ),
+    ]
+    .iter()
+    .map(|(name, desc)| Item {
+        text: name.to_string(),
+        desc: desc.to_string(),
+        extra: String::new(),
+    })
+    .collect();
+    Category {
+        name: "Formats".into(),
+        items,
     }
 }
 
@@ -523,6 +631,7 @@ mod tests {
             sessions: &[],
             quickmarks: &[],
             bookmarks: &[],
+            folders: &[],
             bindings: &[],
         }
     }
@@ -607,6 +716,81 @@ mod tests {
         );
         c.focus(Focus::Prev);
         assert_eq!(c.text(), "open https://rust-lang.org/");
+    }
+
+    #[test]
+    fn bookmark_folders() {
+        let reg = builtin_commands();
+        let cfg = Config::new();
+        let mut marks = crate::urlmarks::Bookmarks::default();
+        let now = "2026-10-28T09:30:00Z";
+        marks
+            .add("https://jira.example/", "Board", "Work/Jira", now, false)
+            .unwrap();
+        marks
+            .add("https://news.example/", "News", "", now, false)
+            .unwrap();
+        let bookmarks: Vec<Bookmark> = marks.iter().cloned().collect();
+        let folders = marks.folders().to_vec();
+        let src = Sources {
+            bookmarks: &bookmarks,
+            folders: &folders,
+            ..sources(&reg, &cfg, &[])
+        };
+        let items = |c: &Completion| -> Vec<(String, String)> {
+            c.categories
+                .iter()
+                .flat_map(|c| c.items.iter().map(|i| (i.text.clone(), i.desc.clone())))
+                .collect()
+        };
+        // A folder name finds the bookmarks in it; the description shows the folder.
+        let c = Completion::for_text("open jira", &src);
+        assert_eq!(
+            items(&c),
+            [(
+                "https://jira.example/".to_string(),
+                "Work/Jira \u{203a} Board".to_string()
+            )]
+        );
+        let c = Completion::for_text("bookmark-load ", &src);
+        assert_eq!(c.categories[0].items[1].desc, "News");
+        // Folder arguments.
+        let c = Completion::for_text("bookmark-add -f Wo", &src);
+        assert_eq!(c.categories[0].name, "Folders");
+        assert_eq!(
+            items(&c),
+            [
+                ("Work".to_string(), "1 bookmark".to_string()),
+                ("Work/Jira".to_string(), "1 bookmark".to_string())
+            ]
+        );
+        assert_eq!(
+            Completion::for_text("bookmark-add --folder ", &src).categories[0].name,
+            "Folders"
+        );
+        // The option's value is not the url positional.
+        assert!(Completion::for_text("bookmark-add -f Work ", &src).is_empty());
+        let c = Completion::for_text("bookmark-move https://news.example/ ", &src);
+        assert_eq!(c.categories[0].name, "Folders");
+        let c = Completion::for_text("bookmark-move ", &src);
+        assert_eq!(c.categories[0].name, "Bookmarks");
+        let c = Completion::for_text("bookmark-folder-rename Work ", &src);
+        assert_eq!(c.categories[0].name, "Folders");
+        let c = Completion::for_text("bookmark-import f", &src);
+        assert_eq!(c.categories[0].items[0].text, "firefox-html");
+        // Prompt suggestions.
+        let items = folders
+            .iter()
+            .map(|f| Item {
+                text: f.clone(),
+                desc: String::new(),
+                extra: String::new(),
+            })
+            .collect();
+        let mut c = Completion::for_items("Folders", items, "jir");
+        assert_eq!(c.len(), 1);
+        c.focus(Focus::Next);
+        assert_eq!(c.selected_item().unwrap().text, "Work/Jira");
     }
 
     #[test]

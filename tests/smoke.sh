@@ -251,6 +251,81 @@ else
     fail ":set auth.netrc true: exit $code, stderr: $err; then: $out"
 fi
 
+# --- hints on local test pages (tools/testpages): shadow DOM, a portal menu, a modal
+# dialog, a scroll-locked page. Served offline on a free port.
+pages_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+python3 -I "$root/tools/testpages/serve.py" "$pages_port" >"$work/pages.log" 2>&1 &
+pages_pid=$!
+pages=http://127.0.0.1:$pages_port
+labels_js='Array.from(document.querySelectorAll("[data-ermine-hint]")).filter(s => s.style.display !== "none").length'
+open_page() {
+    cli ":open $pages/$1" >/dev/null
+    retry 15 eval_is "location.pathname === '/$1' && document.readyState === 'complete'" true
+}
+eval_is() { [[ $(cli eval "$1" 2>/dev/null) == "$2" ]]; }
+hint_count() {
+    cli ":hint $*" >/dev/null
+    retry 5 eval_is "$labels_js > 0" true
+    cli eval "$labels_js"
+}
+if retry 10 curl -sf -o /dev/null "$pages/index.html"; then
+    pass "test pages served on $pages"
+else
+    fail "test page server did not start: $(cat "$work/pages.log")"
+fi
+
+open_page shadow.html
+n=$(hint_count)
+cli :mode-leave >/dev/null 2>&1
+if [[ $n == 8 ]]; then
+    pass "shadow DOM: 8 hints (1 light DOM button + 7 elements in two shadow roots)"
+else
+    fail "shadow DOM: expected 8 hints, got $n"
+fi
+
+open_page portal.html
+cli :click-element id open >/dev/null
+if retry 5 eval_is '!!document.querySelector(".backdrop")' true; then
+    n=$(hint_count)
+    if [[ $n == 4 ]]; then
+        pass "portal menu: 4 hints, all on the menu (page behind it aria-hidden)"
+    else
+        fail "portal menu: expected 4 hints, got $n"
+    fi
+    cli :hint-follow a >/dev/null 2>&1
+    if retry 5 eval_is 'window.__log.includes("item:Profile")' true; then
+        pass "portal menu: hint a clicked Profile"
+    else
+        fail "portal menu: hint a did not click Profile: $(cli eval 'JSON.stringify(window.__log)')"
+    fi
+else
+    fail "portal menu: click-element did not open the menu"
+fi
+
+open_page dialog.html
+cli :click-element id open >/dev/null
+if retry 5 eval_is 'document.getElementById("dlg").open' true; then
+    n=$(hint_count)
+    top=$(cli eval 'document.getElementById("ermine-hints").matches(":popover-open")')
+    cli :mode-leave >/dev/null 2>&1
+    if [[ $n == 6 && $top == true ]]; then
+        pass "modal dialog: 6 hints, all in the dialog, label layer in the top layer"
+    else
+        fail "modal dialog: expected 6 hints in the top layer, got $n (top layer: $top)"
+    fi
+else
+    fail "modal dialog: click-element did not open the dialog"
+fi
+
+open_page scroll.html
+cli :scroll-page 0 1 >/dev/null
+if retry 5 eval_is 'document.getElementById("content").scrollTop > 0' true; then
+    pass "scroll-page scrolls the content div of an overflow:hidden page"
+else
+    fail "scroll-page: content div did not scroll"
+fi
+kill "$pages_pid" 2>/dev/null
+
 # --- quit
 cli :quit >/dev/null 2>&1
 deadline=$((SECONDS + 10))

@@ -41,6 +41,9 @@ h2{border-color:#444}.search input{background:#26262b;color:#eee;border-color:#4
 .tile{background:#26262b;border-color:#3a3a40;color:#ddd}.tile:hover{border-color:#777}\
 .tile .ini{background:#3a4260;color:#dde}.tile .host{color:#999}.desc,.keys{color:#aaa}p.empty{color:#888}}";
 
+/// How many top-level bookmarks the start page shows as tiles.
+const START_BOOKMARKS: usize = 24;
+
 fn page(title: &str, body: &str) -> Page {
     Page::html(format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title><style>{CSS}</style>\
@@ -82,7 +85,8 @@ fn time_str(atime: i64) -> String {
 
 impl Shell {
     /// Render `url` (`ermine://path?query#fragment`; `qute://` is accepted too).
-    pub fn render_page(&mut self, url: &str) -> Page {
+    /// `initiator` is the URL of the frame the request came from (page actions check it).
+    pub fn render_page(&mut self, url: &str, initiator: &str) -> Page {
         let rest = url
             .strip_prefix("ermine://")
             .or_else(|| url.strip_prefix("qute://"))
@@ -93,6 +97,11 @@ impl Shell {
         let (head, tail) = path.split_once('/').unwrap_or((path, ""));
         match head {
             "" | "start" => self.page_start(),
+            "bookmarks" if tail == "do" => self.page_action(query, initiator),
+            "bookmarks" if tail == "refused" => Page::forbidden(
+                "A bookmarks page action was refused: it did not come from ermine://bookmarks \
+                 in this run of Ermine.",
+            ),
             "bookmarks" => self.page_bookmarks(),
             "tabs" => self.page_tabs(),
             "history" => self.page_history(query),
@@ -134,11 +143,15 @@ impl Shell {
             .iter()
             .map(|(n, u)| (n.to_string(), u.to_string()))
             .collect();
+        // Top-level bookmarks only (Chrome's bookmarks bar lands there on import); the
+        // folders are one click away on ermine://bookmarks.
         let bookmarks: Vec<(String, String)> = self
             .urlmarks
             .bookmarks
             .iter()
-            .map(|(u, t)| (t.to_string(), u.to_string()))
+            .filter(|b| b.folder.is_empty())
+            .take(START_BOOKMARKS)
+            .map(|b| (b.title.clone(), b.url.clone()))
             .collect();
         let top: Vec<(String, String)> = self
             .history
@@ -229,12 +242,37 @@ impl Shell {
                 .map(|(n, u)| (n.to_string(), link(u, u))),
         ));
         body.push_str("<h1 id=\"bookmarks\">Bookmarks</h1>");
-        body.push_str(&rows(
-            self.urlmarks
-                .bookmarks
-                .iter()
-                .map(|(u, t)| (t.to_string(), link(u, u))),
+        let b = &self.urlmarks.bookmarks;
+        if let Some(why) = &self.urlmarks.broken {
+            body.push_str(&format!(
+                "<p class=\"warn\">bookmarks.toml could not be read and is left alone: {}. \
+                 Fix it and run <code>:bookmarks-reload</code>.</p>",
+                esc(why)
+            ));
+        }
+        if b.is_empty() && b.folders().is_empty() {
+            body.push_str(
+                "<p class=\"empty\">None yet. <code>M</code> bookmarks the page, \
+                 <code>gM</code> asks for a folder first, <code>:bookmark-import chrome</code> \
+                 brings Chrome's bookmarks with their folders.</p>",
+            );
+            return page("Bookmarks", &body);
+        }
+        body.push_str(&format!(
+            "<input id=\"filter\" type=\"search\" placeholder=\"Filter by title, URL or folder \
+             (gi)\" autocomplete=\"off\"><p class=\"desc\">{} bookmarks in {} folders. \
+             <code>gM</code> bookmarks the page in a folder; <code>:bookmark-move</code>, \
+             <code>:bookmark-folder-rename</code> and <code>:bookmark-folder-del</code> \
+             organize them, as the links here do.</p>",
+            b.len(),
+            b.folders().len()
         ));
+        let token = &self.urlmarks.token;
+        body.push_str(&bookmark_rows(b, "", token));
+        for f in b.subfolders("") {
+            body.push_str(&folder_html(b, f, token));
+        }
+        body.push_str(BOOKMARKS_EXTRA);
         page("Bookmarks", &body)
     }
 
@@ -454,6 +492,116 @@ impl Shell {
         page("Command output", &body)
     }
 }
+
+/// A link that runs `cmd` through `ermine://bookmarks/do` (`Shell::page_action`).
+fn action(cmd: &str, token: &str, text: &str) -> String {
+    format!(
+        "<a class=\"act\" href=\"ermine://bookmarks/do?token={token}&amp;cmd={}\">{text}</a>",
+        super::urlmarks::percent_encode(cmd)
+    )
+}
+
+/// A folder argument as completion would insert it (quoted when it has spaces).
+fn quote_arg(s: &str) -> String {
+    if s.contains(char::is_whitespace) {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    } else {
+        s.to_string()
+    }
+}
+
+/// The bookmarks directly in `folder`, one row each with move and delete actions; the
+/// row's `data-s` (title, URL, folder) is what the filter box searches.
+fn bookmark_rows(b: &ermine_core::urlmarks::Bookmarks, folder: &str, token: &str) -> String {
+    let mut out = String::new();
+    for m in b.iter().filter(|m| m.folder == folder) {
+        let search = format!("{} {} {}", m.title, m.url, m.folder).to_lowercase();
+        out.push_str(&format!(
+            "<tr data-s=\"{}\"><td class=\"t\">{}</td><td class=\"u\">{}</td>\
+             <td class=\"acts\">{} {}</td></tr>",
+            esc(&search),
+            link(&m.url, &m.title),
+            esc(&m.url),
+            action(
+                &format!("cmd-set-text -s :bookmark-move {}", m.url),
+                token,
+                "move"
+            ),
+            action(&format!("bookmark-del {}", m.url), token, "delete"),
+        ));
+    }
+    if out.is_empty() {
+        return out;
+    }
+    format!("<table class=\"bm\">{out}</table>")
+}
+
+/// A collapsible folder (`<details>`, so hints open it) with its count, rename/delete
+/// actions, its bookmarks and its subfolders.
+fn folder_html(b: &ermine_core::urlmarks::Bookmarks, folder: &str, token: &str) -> String {
+    let name = folder.rsplit('/').next().unwrap_or(folder);
+    let mut out = format!(
+        "<details data-folder=\"{}\"><summary><span class=\"fname\">{}</span> \
+         <span class=\"count\">{}</span> <span class=\"acts\">{} {}</span></summary>\
+         <div class=\"fbody\">",
+        esc(folder),
+        esc(name),
+        b.count_in(folder),
+        action(
+            &format!(
+                "cmd-set-text :bookmark-folder-rename {} {}",
+                quote_arg(folder),
+                quote_arg(folder)
+            ),
+            token,
+            "rename"
+        ),
+        action(&format!("bookmark-folder-del {folder}"), token, "delete"),
+    );
+    let rows = bookmark_rows(b, folder, token);
+    let subs: Vec<&String> = b.subfolders(folder).collect();
+    if rows.is_empty() && subs.is_empty() {
+        out.push_str("<p class=\"empty\">Empty.</p>");
+    }
+    out.push_str(&rows);
+    for sub in subs {
+        out.push_str(&folder_html(b, sub, token));
+    }
+    out.push_str("</div></details>");
+    out
+}
+
+/// The bookmarks page's own style and filter script. The filter text and the open folders
+/// survive the reload that follows every change (`sessionStorage`).
+const BOOKMARKS_EXTRA: &str = "<style>\
+#filter{width:100%;font-size:1em;padding:.4em .7em;border:1px solid #ccc;border-radius:.4em;\
+box-sizing:border-box;margin:.2em 0 .4em;background:#fff}\
+table.bm td.t{width:40%}table.bm td.u{color:#777;font-size:.85em;overflow:hidden;\
+text-overflow:ellipsis;white-space:nowrap}table.bm td.acts{width:8em;text-align:right}\
+details{margin:.15em 0}details .fbody{margin-left:1.2em;border-left:1px solid #ddd;padding-left:.6em}\
+summary{cursor:pointer;padding:.15em 0}summary .fname{font-weight:600}\
+.count{color:#777;font-size:.85em;background:#eee;border-radius:.6em;padding:0 .5em}\
+.acts a.act{color:#888;font-size:.8em;margin-left:.6em}.acts a.act:hover{color:#1a0dab}\
+p.warn{background:#fde8e8;border:1px solid #e0a0a0;padding:.5em .8em}\
+@media (prefers-color-scheme: dark){#filter{background:#26262b;color:#eee;border-color:#444}\
+.count{background:#2a2a2e;color:#aaa}details .fbody{border-color:#444}\
+p.warn{background:#3a2020;border-color:#704040}}</style>\
+<script>(function(){\
+var f=document.getElementById('filter'),key='ermine-bookmarks';if(!f)return;\
+function all(s){return Array.prototype.slice.call(document.querySelectorAll(s));}\
+function save(){try{var st={q:f.value};if(!f.value.trim()){st.open=all('details[open]')\
+.map(function(d){return d.dataset.folder;});}else{var old=JSON.parse(sessionStorage.getItem(key)||'{}');\
+st.open=old.open||[];}sessionStorage.setItem(key,JSON.stringify(st));}catch(e){}}\
+function apply(){var q=f.value.trim().toLowerCase();\
+all('tr[data-s]').forEach(function(r){r.hidden=!!q&&r.dataset.s.indexOf(q)<0;});\
+all('details').reverse().forEach(function(d){if(!q){d.hidden=false;return;}\
+var hit=d.querySelector('tr[data-s]:not([hidden])')||d.dataset.folder.toLowerCase().indexOf(q)>=0;\
+d.hidden=!hit;if(hit)d.open=true;});}\
+try{var st=JSON.parse(sessionStorage.getItem(key)||'{}');(st.open||[]).forEach(function(n){\
+all('details').forEach(function(d){if(d.dataset.folder===n)d.open=true;});});\
+if(st.q)f.value=st.q;}catch(e){}\
+f.addEventListener('input',function(){apply();save();});\
+document.addEventListener('toggle',save,true);apply();})();</script>";
 
 /// A two-column table; the first column is escaped, the second is HTML.
 fn rows(items: impl Iterator<Item = (String, String)>) -> String {

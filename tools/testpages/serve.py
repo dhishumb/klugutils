@@ -1,0 +1,53 @@
+"""Static server for the hint/menu test pages (tools/testpages), threaded.
+
+    python3 -I tools/testpages/serve.py [PORT]        # default 8790, binds 127.0.0.1
+
+Any path with a `/land` segment answers 200 with a page titled `landed <raw path>`, so a
+test can tell which URL a followed link really loaded. Everything else is a static file;
+a missing one is a 404 titled `404 not found <path>` (what an SPA route that the server
+does not know looks like when it is loaded directly).
+"""
+import html
+import http.server
+import os
+import sys
+from functools import partial
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        sys.stdout.write("SERVE %s\n" % (fmt % args))
+        sys.stdout.flush()
+
+    def _page(self, code, title):
+        body = ("<!doctype html><meta charset=utf-8><title>%s</title><h1>%s</h1>"
+                % (html.escape(title), html.escape(title))).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if "/land" in self.path.split("?")[0]:
+            return self._page(200, "landed " + self.path)
+        return super().do_GET()
+
+    def send_error(self, code, message=None, explain=None):
+        if code == 404:
+            return self._page(404, "404 not found " + self.path)
+        return super().send_error(code, message, explain)
+
+
+def main():
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8790
+    srv = http.server.ThreadingHTTPServer(
+        ("127.0.0.1", port), partial(Handler, directory=ROOT))
+    print("serving %s on http://127.0.0.1:%d/" % (ROOT, port), flush=True)
+    srv.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

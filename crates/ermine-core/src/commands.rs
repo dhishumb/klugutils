@@ -174,6 +174,11 @@ pub fn builtin_commands() -> CommandRegistry {
         .arg(ArgSpec::optional("key", "A key sequence to run the binding of."))
         .maxsplit(0),
     );
+    // Ermine-only: keyboard access to the text field of an open menu or dropdown (`gI`).
+    r.register(CommandSpec::new(
+        "focus-input",
+        "Focus the first text field of the topmost open dialog, popover, menu or dropdown (else of the page) and enter insert mode.",
+    ));
     r.register(
         CommandSpec::new("back", "Go back in the history of the current tab.")
             .arg(ArgSpec::flag("tab", 't', "Go back in a new tab."))
@@ -210,11 +215,73 @@ pub fn builtin_commands() -> CommandRegistry {
             't',
             "remove the bookmark instead of raising an error if it already exists.",
         ))
+        .arg(ArgSpec::option(
+            "folder",
+            Some('f'),
+            "The folder to put the bookmark in (a path like `Work/Jira`), created if it does not exist. Without it, the top level.",
+        ))
+        .arg(ArgSpec::flag(
+            "ask-folder",
+            'F',
+            "Ask for the folder, with the existing folders as completion.",
+        ))
         .arg(ArgSpec::optional(
             "url",
             "url to save as a bookmark. If not given, use url of current page.",
         ))
         .arg(ArgSpec::optional("title", "title of the new bookmark.")),
+    );
+    // Ermine-only: bookmark folders and imports.
+    r.register(
+        CommandSpec::new("bookmark-move", "Move a bookmark to another folder.")
+            .arg(ArgSpec::positional("url", "The url of the bookmark."))
+            .arg(ArgSpec::positional(
+                "folder",
+                "The folder to move it to (`/` for the top level), created if it does not exist.",
+            ))
+            .maxsplit(1),
+    );
+    r.register(
+        CommandSpec::new(
+            "bookmark-folder-rename",
+            "Rename or move a bookmark folder, with its subfolders.",
+        )
+        .arg(ArgSpec::positional(
+            "old",
+            "The folder, a path like `Work/Jira`.",
+        ))
+        .arg(ArgSpec::positional("new", "Its new path.")), // No maxsplit: folder names with spaces are quoted, as completion inserts them.
+    );
+    r.register(
+        CommandSpec::new(
+            "bookmark-folder-del",
+            "Delete a bookmark folder; its bookmarks and subfolders move to its parent. Asks first when it is not empty.",
+        )
+        .arg(ArgSpec::flag(
+            "force",
+            'f',
+            "Don't ask, even when the folder is not empty.",
+        ))
+        .arg(ArgSpec::positional("folder", "The folder to delete."))
+        .maxsplit(0),
+    );
+    r.register(
+        CommandSpec::new(
+            "bookmark-import",
+            "Import bookmarks with their folders; URLs already bookmarked are skipped.",
+        )
+        .arg(
+            ArgSpec::positional(
+                "format",
+                "`chrome` (its Bookmarks JSON), `firefox-html` (the bookmark HTML every browser exports) or `qutebrowser` (its bookmarks/urls).",
+            )
+            .choices(&["chrome", "firefox-html", "qutebrowser"]),
+        )
+        .arg(ArgSpec::optional(
+            "path",
+            "The file. Without it, the default profile's file for `chrome` and `qutebrowser`.",
+        ))
+        .maxsplit(1),
     );
     r.register(
         CommandSpec::new("bookmark-del", "Delete a bookmark.")
@@ -1707,10 +1774,16 @@ mod tests {
 
     /// Descriptions that may name qutebrowser, because they mean qutebrowser itself and not
     /// the running app: (command or setting, why).
-    const QUTEBROWSER_ALLOWED: &[(&str, &str)] = &[(
-        "backend",
-        "says the setting exists so qutebrowser configs load, and that Ermine ignores it",
-    )];
+    const QUTEBROWSER_ALLOWED: &[(&str, &str)] = &[
+        (
+            "backend",
+            "says the setting exists so qutebrowser configs load, and that Ermine ignores it",
+        ),
+        (
+            "bookmark-import",
+            "names qutebrowser as a source to import bookmarks from, not the running app",
+        ),
+    ];
 
     /// Help texts mean Ermine when they say "the browser": "Quit qutebrowser." on `:help`
     /// was the 0.22 complaint. Settings get the same rewrite in tools/gen-settings.py.
@@ -1735,12 +1808,13 @@ mod tests {
         }
         assert!(found.is_empty(), "{}", found.join("\n"));
         for (name, _) in QUTEBROWSER_ALLOWED {
-            let still_needed = builtin_commands()
-                .get(name)
-                .is_some_and(|c| c.desc.contains("qutebrowser"))
-                || crate::settings::SETTINGS
-                    .iter()
-                    .any(|s| s.name == *name && s.desc.contains("qutebrowser"));
+            let still_needed = builtin_commands().get(name).is_some_and(|c| {
+                std::iter::once(&c.desc)
+                    .chain(c.args.iter().map(|a| &a.desc))
+                    .any(|t| t.contains("qutebrowser"))
+            }) || crate::settings::SETTINGS
+                .iter()
+                .any(|s| s.name == *name && s.desc.contains("qutebrowser"));
             assert!(
                 still_needed,
                 "{name} is allowlisted but no longer says qutebrowser"

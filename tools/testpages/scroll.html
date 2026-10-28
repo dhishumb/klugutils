@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>scroll container</title>
+<!-- (g) An app shell: body overflow hidden, a fixed header and sidebar, and the content in
+     a long scrollable <div> (Outlook, Teams, Jira and most single-page apps). Window
+     scrolling does nothing here. -->
+<style>
+  html, body { height: 100%; margin: 0; overflow: hidden; font: 15px sans-serif; }
+  header { height: 48px; background: #234; color: white; padding: 12px; box-sizing: border-box; }
+  .shell { display: flex; height: calc(100% - 48px); }
+  nav { width: 180px; overflow: auto; background: #f4f4f4; }
+  nav a { display: block; padding: 4px 8px; }
+  #content { flex: 1; overflow: auto; padding: 0 16px; }
+</style>
+<header>App header</header>
+<div class="shell">
+  <nav id="nav"></nav>
+  <div id="content"></div>
+</div>
+<script src="common.js"></script>
+<script>
+  filler(document.getElementById("content"), 200);
+  const nav = document.getElementById("nav");
+  for (let i = 0; i < 8; i++) {
+    const a = document.createElement("a");
+    a.href = "#nav" + i;
+    a.textContent = "Nav " + i;
+    nav.appendChild(a);
+  }
+</script>

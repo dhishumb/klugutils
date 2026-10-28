@@ -380,6 +380,7 @@ impl Shell {
             title: if tab { "Tab name:" } else { "Pane name:" }.into(),
             kind: PromptKind::Text {
                 default: current.unwrap_or_default(),
+                suggest: None,
                 on_answer: Box::new(move |s: &mut Shell, answer: Option<String>| {
                     if let Some(name) = answer {
                         apply(s, name);
