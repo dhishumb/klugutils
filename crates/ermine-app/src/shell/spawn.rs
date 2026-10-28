@@ -173,8 +173,16 @@ impl Shell {
         });
     }
 
-    pub(super) fn editor_command(&self) -> Vec<String> {
-        self.core.config.get_str_list("editor.command")
+    /// The editor argv for `what` (`config-edit`, `edit-text`, ...): `editor.command`, or,
+    /// while it is qutebrowser's `gvim` default, `$VISUAL`/`$EDITOR` and the other fallbacks
+    /// of `ermine_core::editor::resolve`. The error names the command and says what to set.
+    pub(super) fn editor_command(&self, what: &str) -> Result<Vec<String>, String> {
+        let configured = self.core.config.get_str_list("editor.command");
+        let env = process::editor_env();
+        let resolved = ermine_core::editor::resolve(&configured, &env, &process::which)
+            .map_err(|e| format!("{what}: {e}"));
+        tracing::debug!(?configured, ?env, ?resolved, "editor");
+        resolved
     }
 
     /// `edit-text`: the focused field's value goes to the editor; saves write it back.
@@ -210,9 +218,9 @@ impl Shell {
                     });
                 });
             let remove = s.core.config.get_bool("editor.remove_file");
-            if let Err(e) =
-                process::edit_text(s.editor_command(), &text, caret, remove, on_update, None)
-            {
+            if let Err(e) = s.editor_command("edit-text").and_then(|command| {
+                process::edit_text(command, &text, caret, remove, on_update, None)
+            }) {
                 s.error(e);
             }
         });
@@ -253,8 +261,9 @@ impl Shell {
                 s.run_command_line(&format!("open {flags} {new}"), None);
             });
         let remove = self.core.config.get_bool("editor.remove_file");
-        if let Err(e) =
-            process::edit_text(self.editor_command(), &url, None, remove, on_update, None)
+        if let Err(e) = self
+            .editor_command("edit-url")
+            .and_then(|command| process::edit_text(command, &url, None, remove, on_update, None))
         {
             self.error(e);
         }
@@ -281,15 +290,9 @@ impl Shell {
                     s.run_command_line("config-source", None);
                 }
             });
-        if let Err(e) = process::edit_file(
-            self.editor_command(),
-            path,
-            None,
-            &initial,
-            false,
-            on_update,
-            None,
-        ) {
+        if let Err(e) = self.editor_command("config-edit").and_then(|command| {
+            process::edit_file(command, path, None, &initial, false, on_update, None)
+        }) {
             self.error(e);
         }
     }

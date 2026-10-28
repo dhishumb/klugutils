@@ -572,6 +572,7 @@ impl KeySequence {
         if modifiers == Modifiers::SHIFT && key.is_printable() && !is_upper(&ev.text) {
             modifiers = Modifiers::NONE;
         }
+        modifiers = drop_symbol_shift(key, modifiers);
 
         if platform == Platform::Mac {
             let ctrl = modifiers.contains(Modifiers::CTRL);
@@ -754,7 +755,35 @@ fn single_char_key(c: char, modifiers: Modifiers) -> Result<KeyInfo, String> {
         // Qt cannot represent non-BMP keys in a QKeySequence; keep parity.
         return Err(format!("Key {c:?} is outside the BMP"));
     }
-    Ok(KeyInfo::new(Key::from_char(c), modifiers))
+    let key = Key::from_char(c);
+    // `<Meta-Shift-?>` is `<Meta-?>` (see `drop_symbol_shift`). Only symbols that Shift
+    // types on a US layout: `<Meta-Shift-1>` must not become `<Meta-1>`.
+    let modifiers = if "~!@#$%^&*()_+{}|:\"<>?".contains(c) {
+        drop_symbol_shift(key, modifiers)
+    } else {
+        modifiers
+    };
+    Ok(KeyInfo::new(key, modifiers))
+}
+
+/// Ermine: with another modifier held, Shift on a symbol is already in the key: Cmd+Shift+/
+/// arrives as Meta+Shift+`?`, and must match `<Meta-?>` (qutebrowser drops Shift only when it
+/// is the sole modifier, so its `<Ctrl-?>`-style bindings never fire from a keyboard). Key
+/// events go through this for every uncased key, since the key is already the shifted
+/// character; letters keep Shift: `<Meta-Shift-a>` is not `<Meta-a>`.
+fn drop_symbol_shift(key: Key, modifiers: Modifiers) -> Modifiers {
+    let uncased = char::from_u32(key.0).is_some_and(|c| {
+        c.to_lowercase().eq(std::iter::once(c)) && c.to_uppercase().eq(std::iter::once(c))
+    });
+    if modifiers.contains(Modifiers::SHIFT)
+        && modifiers != Modifiers::SHIFT
+        && key.is_printable()
+        && uncased
+    {
+        modifiers.without(Modifiers::SHIFT)
+    } else {
+        modifiers
+    }
 }
 
 impl fmt::Display for KeySequence {
@@ -1094,6 +1123,15 @@ pub(crate) mod tests {
                 .modifiers,
             Modifiers::SHIFT
         );
+        // Ermine: Cmd+Shift+/ from a keyboard is Meta+Shift+'?' and matches `<Meta-?>`;
+        // `<Meta-Shift-?>` in a config means the same. Letters keep their Shift.
+        let question = KeyEvent::new(Key('?' as u32), Modifiers::META | Modifiers::SHIFT, "?");
+        let got = seq("").append_event(&question, Platform::Other).unwrap();
+        assert_eq!(got, seq("<Meta-?>"));
+        assert_eq!(got.keys()[0].modifiers, Modifiers::META);
+        assert_eq!(seq("<Meta-Shift-?>"), seq("<Meta-?>"));
+        assert_ne!(seq("<Meta-Shift-a>"), seq("<Meta-a>"));
+        assert_ne!(seq("<Meta-Shift-1>"), seq("<Meta-1>"));
         // Invalid keys.
         assert!(
             seq("")

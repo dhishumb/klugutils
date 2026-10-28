@@ -44,7 +44,9 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `hints` (label generation letter/number/word, filtering, auto-follow, the session state
   machine as `HintEffect`s; the hint key parser is `ParserKind::Hint` in `keyparser`),
   `urlmarks` (quickmarks `name url` / bookmarks `url title`, insertion-ordered, qutebrowser
-  error texts).
+  error texts), `editor` (which argv `editor.command` runs: the setting, or while it is
+  qutebrowser's `gvim` default `$VISUAL`/`$EDITOR` with GUI wait flags, a terminal editor in
+  Ghostty, gvim, `open -W -n -t`/`xdg-open`; pure, the shell passes env and `which`).
 - `crates/ermine-app/src/main.rs` — CEF bootstrap, winit loop, `UserEvent` channel.
 - `crates/ermine-app/src/shell.rs` — the shell: thread-local `Shell` driven by a thin winit `App`
   handler; CEF pump scheduling; key routing into `ModeManager`; command execution (`execute`);
@@ -90,7 +92,8 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   Pane keys are plyterm's (user's request): `<Meta-hjkl>`/`<Meta-n>`/`<Meta-z>`/`<Meta-d>`/
   `<Meta-arrows>`/`<Meta-[>`/`<Meta-]>`/`<Meta-1..9>`/`<Meta-?>` and the `<Meta-p>` group on
   macOS, `<Alt-...>` on Linux, plus the `<Space>` chords. Cmd chords reach
-  `on_pre_key_event` before Cocoa's menu (verified: `<Meta-h>` does not hide the app).
+  `on_pre_key_event` before Cocoa's menu (re-verified 0.25 with `cargo xtask keys --front`:
+  `<Meta-h>` with Ermine frontmost runs `tile-focus left`, and the process stays visible).
 - `crates/ermine-app/src/shell/extra.rs` — `fake-key` (DOM key events via JS; CEF's
   `send_key_event` reaches no parented view on macOS), the `rl-*` edits (`ui::CmdlineOp`,
   applied by the chrome where egui's cursor lives), `cmd-edit`, macros (command lines
@@ -143,7 +146,10 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   keystring), command line.
 - `crates/ermine-app/src/mac.rs` — `NSApplication` subclass conforming to CEF's `CefAppProtocol`.
 - `crates/ermine-app/src/bin/ermine_helper.rs` — macOS CEF helper process entry.
-- `crates/xtask` — `cargo xtask bundle [--release]` (macOS app bundle / Linux flat bundle).
+- `crates/xtask` — `cargo xtask bundle [--release]` (macOS app bundle / Linux flat bundle);
+  `cargo xtask keys --pid N [--delay MS] [--front] KEYS...` (`src/keys.rs`, macOS) posts
+  Quartz key events to one process with `CGEventPostToPid`, keys in Ermine's syntax parsed by
+  ermine-core and mapped to ANSI `kVK_*` codes.
 - `scripts/install.sh`, `scripts/release.sh`, `docs/RELEASING.md` — install and release flow,
   same shape as plyterm and kludge (see below).
 - `tools/testserver` — local HTTP/TLS server for header injection, Basic auth, client certs.
@@ -187,6 +193,10 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   key-down yields no CHAR event on Linux, so `keymap::cef_to_egui` synthesizes the text itself.
 - CEF reports Cmd and Ctrl separately; use `Platform::Other` for the core so qutebrowser's Qt-era
   macOS Ctrl/Meta swap is not applied.
+- A shifted symbol with another modifier arrives with Shift set (Cmd+Shift+/ is Meta+Shift+`?`).
+  qutebrowser drops Shift only when it is the sole modifier, so `<Meta-?>` never fired from a
+  keyboard until 0.25: `keys::drop_symbol_shift` drops it for uncased keys on events, and on
+  parse for US-shifted symbols (`<Meta-Shift-?>` == `<Meta-?>`, `<Meta-Shift-1>` stays).
 - Linux: libcef's X11 event watcher is a GSource on GLib's default main context. With an external
   message pump nobody iterates it (cefclient relies on GTK's loop), so no mouse/keyboard events reach
   Chromium. `glib_pump` iterates the context after every pump and a poller thread watches the
@@ -269,10 +279,17 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
 - Processes: `process::start` pipes stdout/stderr and waits on a thread; the userscript FIFO
   is opened read+write (as qutebrowser does) so the reader never sees EOF, and the exit
   watcher writes a sentinel line to stop it. The editor is polled for mtime changes every
-  250 ms while it runs (saves apply live) and read once more on a clean exit. `:hint` has
-  `maxsplit=2`, so hint arguments arrive as one string: `spawn` joins and re-splits them.
-  `commands.rs` is generated but hand-fixed where the docs mislabel an option as a flag
-  (`download --dest`).
+  250 ms while it runs (saves apply live) and read once more on a clean exit; an editor that
+  exits cleanly within 2 s was a launcher (`xdg-open`, a forking terminal), so polling goes on
+  until 30 min without a change. Editors run with `process::editor_path()` (own `$PATH` plus
+  the login shell's): a Dock launch has no `$EDITOR` and a bare `$PATH`, so
+  `process::read_login_env` asks `$SHELL -lic` once at startup (own session, 5 s cap; skipped
+  when `$VISUAL`/`$EDITOR` are set). Ghostty's argv is `open -W -na Ghostty.app --args
+  --quit-after-last-window-closed=true -e EDITOR FILE` (verified: `open -W` returns when the
+  editor exits). `:hint` has `maxsplit=2`, so hint arguments arrive as one string: `spawn`
+  joins and re-splits them. `commands.rs` has no generator any more and is edited directly
+  (descriptions say "Ermine"; `commands::tests::descriptions_say_ermine` also checks the
+  settings, whose rewrite is in `tools/gen-settings.py`).
 - Custom schemes must be registered in **every** process (`on_register_custom_schemes` in
   the main app and in `bin/ermine_helper.rs`); a helper that misses them makes the network
   service reject every request for that scheme with mojo deserialization errors. The factory
@@ -351,10 +368,15 @@ makes the next start take seconds or hang. Let scripts end with `:later N quit`,
 `ermine-cli eval JS`, `ermine-cli tabs`; a second `ermine URL` with the same `ERMINE_DIR` is
 forwarded to it. Prefer scripted sessions over synthetic keys: `ermine URL ':later 2000 open -t x' ':later 4000
 tab-close' ':later 6000 quit'` runs commands at known times on both platforms (`:` arguments run
-once the first tab exists; `:later` schedules). System Events on macOS queues keystrokes and may
-deliver them seconds late in one burst, so key-driven tests are only good for the key path itself:
-`osascript -e 'tell application "System Events" to keystroke "o"'` after `set frontmost of (first
-process whose unix id is PID) to true`, paced, no long shifted strings. Linux: `xdotool key colon;
+once the first tab exists; `:later` schedules). Keys on macOS go through the harness only:
+`cargo xtask keys --pid PID '<Meta-p>' x '<Escape>'` posts to that process, frontmost or not
+(verified 0.25: a background Ermine ran `keys` and `tab-close` while Finder stayed in front),
+150 ms apart (`--delay`). Never System Events keystrokes: they go to whatever app is in front
+and once typed into the user's terminal. `--front` (needed only for behaviour that depends on
+being the active app, such as Cocoa's menu key equivalents) activates the process, refuses to
+send while another app is frontmost and stops when focus moves. Run the test Ermine with
+`ERMINE_FOREGROUND=1 RUST_LOG=ermine=debug` and read `definitive match for ...` in its log.
+The terminal running the harness needs the Accessibility permission. Linux: `xdotool key colon;
 xdotool type --delay 30 "open ..."; xdotool key Return`. Launch the executable by path, not
 `open -a` (Launch Services may pick another copy). `screencapture -x a.png b.png c.png` captures
 every display; the window position varies per launch.

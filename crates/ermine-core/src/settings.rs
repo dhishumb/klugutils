@@ -68,7 +68,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         none_ok: false,
         supports_pattern: false,
         restart: false,
-        desc: "When to show a changelog after qutebrowser was upgraded.",
+        desc: "When to show a changelog after Ermine was upgraded.",
     },
     SettingSpec {
         name: "search.ignore_case",
@@ -188,7 +188,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         none_ok: false,
         supports_pattern: false,
         restart: true,
-        desc: "Backend to use to display websites. qutebrowser supports two different web rendering engines / backends, QtWebEngine and QtWebKit (not recommended). QtWebEngine is Qt's official successor to QtWebKit, and both the default/recommended backend. It's based on a stripped-down Chromium and regularly updated with security fixes and new features by the Qt project: https://wiki.qt.io/QtWebEngine QtWebKit was qutebrowser's original backend when the project was started. However, support for QtWebKit was discontinued by the Qt project with Qt 5.6 in 2016. The development of QtWebKit was picked up in an official fork: https://github.com/qtwebkit/qtwebkit - however, the project seems to have stalled again. The latest release (5.212.0 Alpha 4) from March 2020 is based on a WebKit version from 2016, with many known security vulnerabilities. Additionally, there is no process isolation and sandboxing. Due to all those issues, while support for QtWebKit is still available in qutebrowser for now, using it is strongly discouraged.",
+        desc: "Backend to use to display websites. Accepted so qutebrowser configs load; Ermine always renders with Chromium (CEF) and ignores it.",
     },
     SettingSpec {
         name: "qt.args",
@@ -396,7 +396,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         none_ok: false,
         supports_pattern: false,
         restart: false,
-        desc: "Always restore open sites when qutebrowser is reopened. Without this option set, `:wq` (`:quit --save`) needs to be used to save open tabs (and restore them), while quitting qutebrowser in any other way will not save/restore the session. By default, this will save to the session which was last loaded. This behavior can be customized via the `session.default_name` setting.",
+        desc: "Always restore open sites when Ermine is reopened. Without this option set, `:wq` (`:quit --save`) needs to be used to save open tabs (and restore them), while quitting Ermine in any other way will not save/restore the session. By default, this will save to the session which was last loaded. This behavior can be customized via the `session.default_name` setting.",
     },
     SettingSpec {
         name: "content.autoplay",
@@ -468,7 +468,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         none_ok: false,
         supports_pattern: true,
         restart: false,
-        desc: "Which cookies to accept. With QtWebEngine, this setting also controls other features with tracking capabilities similar to those of cookies; including IndexedDB, DOM storage, filesystem API, service workers, and AppCache. Note that with QtWebKit, only `all` and `never` are supported as per-domain values. Setting `no-3rdparty` or `no-unknown-3rdparty` per-domain on QtWebKit will have the same effect as `all`. If this setting is used with URL patterns, the pattern gets applied to the origin/first party URL of the page making the request, not the request URL. With QtWebEngine 5.15.0+, paths will be stripped from URLs, so URL patterns using paths will not match. With QtWebEngine 5.15.2+, subdomains are additionally stripped as well, so you will typically need to set this setting for `example.com` when the cookie is set on `somesubdomain.example.com` for it to work properly. To debug issues with this setting, start qutebrowser with `--debug --logfilter network --debug-flag log-cookies` which will show all cookies being set.",
+        desc: "Which cookies to accept. With QtWebEngine, this setting also controls other features with tracking capabilities similar to those of cookies; including IndexedDB, DOM storage, filesystem API, service workers, and AppCache. Note that with QtWebKit, only `all` and `never` are supported as per-domain values. Setting `no-3rdparty` or `no-unknown-3rdparty` per-domain on QtWebKit will have the same effect as `all`. If this setting is used with URL patterns, the pattern gets applied to the origin/first party URL of the page making the request, not the request URL. With QtWebEngine 5.15.0+, paths will be stripped from URLs, so URL patterns using paths will not match. With QtWebEngine 5.15.2+, subdomains are additionally stripped as well, so you will typically need to set this setting for `example.com` when the cookie is set on `somesubdomain.example.com` for it to work properly.",
     },
     SettingSpec {
         name: "content.cookies.store",
@@ -658,7 +658,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         none_ok: true,
         supports_pattern: true,
         restart: false,
-        desc: "Custom headers for qutebrowser HTTP requests.",
+        desc: "Custom headers for Ermine HTTP requests.",
     },
     SettingSpec {
         name: "content.headers.do_not_track",
@@ -670,7 +670,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         none_ok: true,
         supports_pattern: true,
         restart: false,
-        desc: "Value to send in the `DNT` header. When this is set to true, qutebrowser asks websites to not track your identity. If set to null, the DNT header is not sent at all.",
+        desc: "Value to send in the `DNT` header. When this is set to true, Ermine asks websites to not track your identity. If set to null, the DNT header is not sent at all.",
     },
     SettingSpec {
         name: "content.headers.referer",
@@ -862,7 +862,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         none_ok: false,
         supports_pattern: false,
         restart: false,
-        desc: "Log levels to use for JavaScript console logging messages. When a JavaScript message with the level given in the dictionary key is logged, the corresponding dictionary value selects the qutebrowser logger to use. On QtWebKit, the \"unknown\" setting is always used. The following levels are valid: `none`, `debug`, `info`, `warning`, `error`.",
+        desc: "Log levels to use for JavaScript console logging messages. When a JavaScript message with the level given in the dictionary key is logged, the corresponding dictionary value selects the Ermine logger to use. On QtWebKit, the \"unknown\" setting is always used. The following levels are valid: `none`, `debug`, `info`, `warning`, `error`.",
     },
     SettingSpec {
         name: "content.javascript.log_message.levels",
@@ -874,7 +874,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         none_ok: true,
         supports_pattern: false,
         restart: false,
-        desc: "Javascript message sources/levels to show in the qutebrowser UI. When a JavaScript message is logged from a location matching the glob pattern given in the key, and is from one of the levels listed as value, it's surfaced as a message in the qutebrowser UI. By default, errors happening in qutebrowser internally are shown to the user.",
+        desc: "Javascript message sources/levels to show in the Ermine UI. When a JavaScript message is logged from a location matching the glob pattern given in the key, and is from one of the levels listed as value, it's surfaced as a message in the Ermine UI. By default, errors happening in Ermine internally are shown to the user.",
     },
     SettingSpec {
         name: "content.javascript.log_message.excludes",
@@ -886,7 +886,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         none_ok: true,
         supports_pattern: false,
         restart: false,
-        desc: "Javascript messages to *not* show in the UI, despite a corresponding `content.javascript.log_message.levels` setting. Both keys and values are glob patterns, with the key matching the location of the error, and the value matching the error message. By default, the https://web.dev/csp/[Content security policy] violations triggered by qutebrowser's stylesheet handling are excluded, as those errors are to be expected and can't be easily handled by the underlying code.",
+        desc: "Javascript messages to *not* show in the UI, despite a corresponding `content.javascript.log_message.levels` setting. Both keys and values are glob patterns, with the key matching the location of the error, and the value matching the error message. By default, the https://web.dev/csp/[Content security policy] violations triggered by Ermine's stylesheet handling are excluded, as those errors are to be expected and can't be easily handled by the underlying code.",
     },
     SettingSpec {
         name: "content.javascript.modal_dialog",
@@ -1311,7 +1311,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         none_ok: true,
         supports_pattern: false,
         restart: false,
-        desc: "Format of timestamps (e.g. for the history completion). See https://sqlite.org/lang_datefunc.html and https://docs.python.org/3/library/datetime.html#strftime-strptime-behavior for allowed substitutions, qutebrowser uses both sqlite and Python to format its timestamps.",
+        desc: "Format of timestamps (e.g. for the history completion). See https://sqlite.org/lang_datefunc.html and https://docs.python.org/3/library/datetime.html#strftime-strptime-behavior for allowed substitutions.",
     },
     SettingSpec {
         name: "completion.web_history.exclude",
@@ -4286,7 +4286,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         none_ok: true,
         supports_pattern: false,
         restart: false,
-        desc: "Map keys to other keys, so that they are equivalent in all modes. When the key used as dictionary-key is pressed, the binding for the key used as dictionary-value is invoked instead. This is useful for global remappings of keys, for example to map <Ctrl-[> to <Escape>. NOTE: This should only be used if two keys should always be equivalent, i.e. for things like <Enter> (keypad) and <Return> (non-keypad). For normal command bindings, qutebrowser works differently to vim: You always bind keys to commands, usually via `:bind` or `config.bind()`. Instead of using this setting, consider finding the command a key is bound to (e.g. via `:bind gg`) and then binding the same command to the desired key. Note that when a key is bound (via `bindings.default` or `bindings.commands`), the mapping is ignored.",
+        desc: "Map keys to other keys, so that they are equivalent in all modes. When the key used as dictionary-key is pressed, the binding for the key used as dictionary-value is invoked instead. This is useful for global remappings of keys, for example to map <Ctrl-[> to <Escape>. NOTE: This should only be used if two keys should always be equivalent, i.e. for things like <Enter> (keypad) and <Return> (non-keypad). For normal command bindings, Ermine works differently to vim: You always bind keys to commands, usually via `:bind` or `config.bind()`. Instead of using this setting, consider finding the command a key is bound to (e.g. via `:bind gg`) and then binding the same command to the desired key. Note that when a key is bound (via `bindings.default` or `bindings.commands`), the mapping is ignored.",
     },
     SettingSpec {
         name: "bindings.commands",

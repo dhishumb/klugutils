@@ -330,6 +330,8 @@ fn main() {
     if code >= 0 {
         std::process::exit(code);
     }
+    // $VISUAL/$EDITOR/$PATH from the login shell for a Dock launch (`editor.command`).
+    process::read_login_env();
 
     // 4. winit event loop with a user-event channel for CEF wake-ups.
     let event_loop = {

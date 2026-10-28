@@ -1,5 +1,8 @@
 //! Developer tasks: `cargo xtask bundle [--release]` assembles `bundle/Ermine.app` (macOS) or
-//! `bundle/ermine` + CEF runtime (Linux).
+//! `bundle/ermine` + CEF runtime (Linux); `cargo xtask keys --pid N KEYS...` posts key
+//! events to a running Ermine for tests (macOS, `keys.rs`).
+
+mod keys;
 
 use anyhow::{Context, Result, bail};
 use std::{env, path::PathBuf};
@@ -8,8 +11,11 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
         Some("bundle") => bundle(args.any(|a| a == "--release")),
+        Some("keys") => keys::run(keys::parse_args(args)?),
         _ => {
-            eprintln!("usage: cargo xtask bundle [--release]");
+            eprintln!(
+                "usage: cargo xtask bundle [--release]\n       cargo xtask keys --pid N [--delay MS] [--front] KEYS..."
+            );
             Ok(())
         }
     }

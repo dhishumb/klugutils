@@ -315,6 +315,150 @@ pub fn run_userscript(
 
 // --- external editor -----------------------------------------------------------------------
 
+/// What the login shell knows that a Dock or desktop launch does not: `$VISUAL`, `$EDITOR`
+/// and the `$PATH` the user's editors live on.
+#[derive(Debug, Default)]
+pub struct LoginEnv {
+    pub visual: Option<String>,
+    pub editor: Option<String>,
+    pub path: Option<String>,
+}
+
+static LOGIN_ENV: std::sync::OnceLock<LoginEnv> = std::sync::OnceLock::new();
+
+/// Started without `$VISUAL` and `$EDITOR` (from the Dock or a desktop entry): ask the login
+/// shell for them and its `$PATH`, once, on a thread. The shell runs interactive (`-lic`,
+/// where most people set them) in its own session, so it can never touch a terminal, and is
+/// killed after 5 s. Until it answers, editor resolution uses Ermine's own environment.
+pub fn read_login_env() {
+    if std::env::var_os("VISUAL").is_some() || std::env::var_os("EDITOR").is_some() {
+        let _ = LOGIN_ENV.set(LoginEnv::default());
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("login-env".into())
+        .spawn(|| {
+            let env = login_env().unwrap_or_else(|e| {
+                tracing::debug!("login shell environment: {e}");
+                LoginEnv::default()
+            });
+            tracing::debug!(?env, "login shell environment");
+            let _ = LOGIN_ENV.set(env);
+        });
+}
+
+const LOGIN_ENV_MARK: &str = "__ermine_login_env__";
+
+fn login_env() -> Result<LoginEnv, String> {
+    use std::os::unix::process::CommandExt;
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+    let script =
+        format!(r#"printf '\n{LOGIN_ENV_MARK}\n%s\n%s\n%s\n' "$VISUAL" "$EDITOR" "$PATH""#);
+    let mut cmd = Command::new(&shell);
+    cmd.args(["-lic", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe; it gives the shell no controlling terminal.
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let mut child = cmd.spawn().map_err(|e| format!("{shell}: {e}"))?;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while child.try_wait().map_err(|e| e.to_string())?.is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("{shell} -lic took over 5 s"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut out = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = std::io::Read::read_to_string(&mut stdout, &mut out);
+    }
+    Ok(parse_login_env(&out))
+}
+
+/// The three lines after the marker (rc files may print anything before it).
+fn parse_login_env(out: &str) -> LoginEnv {
+    let lines = out.rsplit_once(LOGIN_ENV_MARK).map_or("", |(_, rest)| rest);
+    // Exactly one newline ends the marker line: an empty $VISUAL is an empty line.
+    let mut lines = lines.strip_prefix('\n').unwrap_or(lines).split('\n');
+    let mut next = || {
+        lines
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+    };
+    LoginEnv {
+        visual: next(),
+        editor: next(),
+        path: next(),
+    }
+}
+
+/// `$PATH` for finding and running editors: Ermine's own, then the login shell's.
+pub fn editor_path() -> String {
+    let own = std::env::var("PATH").unwrap_or_default();
+    let login = LOGIN_ENV
+        .get()
+        .and_then(|e| e.path.clone())
+        .unwrap_or_default();
+    let mut dirs: Vec<&str> = vec![];
+    for dir in own.split(':').chain(login.split(':')) {
+        if !dir.is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs.join(":")
+}
+
+/// The environment `ermine_core::editor::resolve` reads: Ermine's own variables, else the
+/// login shell's.
+pub fn editor_env() -> ermine_core::editor::EditorEnv {
+    let login = LOGIN_ENV.get();
+    let var = |name: &str, from_login: Option<&Option<String>>| {
+        std::env::var(name)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| from_login.cloned().flatten())
+    };
+    ermine_core::editor::EditorEnv {
+        visual: var("VISUAL", login.map(|l| &l.visual)),
+        editor: var("EDITOR", login.map(|l| &l.editor)),
+        term_program: std::env::var("TERM_PROGRAM").ok(),
+        macos: cfg!(target_os = "macos"),
+    }
+}
+
+/// `which`: the full path of an executable on `editor_path()`; a path (with `/`, `~`
+/// expanded) is returned as is when it exists.
+pub fn which(name: &str) -> Option<String> {
+    use std::os::unix::fs::PermissionsExt;
+    let name = expand_user(name);
+    if name.contains('/') {
+        return Path::new(&name).exists().then_some(name);
+    }
+    editor_path().split(':').find_map(|dir| {
+        let candidate = Path::new(dir).join(&name);
+        let meta = std::fs::metadata(&candidate).ok()?;
+        (meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+            .then(|| candidate.to_string_lossy().into_owned())
+    })
+}
+
+/// A launcher that returns at once (`open` without `-W`, `xdg-open`, a terminal that forks)
+/// ends the editor process before the user has typed anything. When it exits cleanly within
+/// this time, the watcher keeps polling the file instead...
+const QUICK_EXIT: Duration = Duration::from_secs(2);
+/// ...until it has not changed for this long.
+const DETACHED_IDLE: Duration = Duration::from_secs(30 * 60);
+
 /// Open `file` in `editor.command` and report its contents whenever it changes (saved while
 /// the editor runs, or at exit). `on_update` runs on the main thread each time; `on_done`
 /// after the editor exits, with whether it exited cleanly.
@@ -343,8 +487,10 @@ pub fn edit_file(
         })
         .collect();
     let cmd = expand_user(cmd);
+    let started = std::time::Instant::now();
     let mut child = Command::new(&cmd)
         .args(&args)
+        .env("PATH", editor_path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -384,6 +530,23 @@ pub fn edit_file(
                 }
             };
             let ok = matches!(status, Some(s) if s.success());
+            if ok && started.elapsed() < QUICK_EXIT {
+                tracing::debug!(
+                    "editor returned at once; watching {} until {} min without a change",
+                    file.display(),
+                    DETACHED_IDLE.as_secs() / 60
+                );
+                let mut idle_since = std::time::Instant::now();
+                while idle_since.elapsed() < DETACHED_IDLE {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let mtime = std::fs::metadata(&file).and_then(|m| m.modified()).ok();
+                    if mtime.is_some() && mtime != last_mtime {
+                        last_mtime = mtime;
+                        idle_since = std::time::Instant::now();
+                        report(&mut last_text);
+                    }
+                }
+            }
             if ok {
                 report(&mut last_text);
             } else {
@@ -449,6 +612,19 @@ mod tests {
         assert_eq!(line_column("ab\ncd\nef", 4), (2, 2));
         assert_eq!(line_column("ab\n", 3), (2, 1));
         assert_eq!(line_column("ab", 10), (1, 3));
+    }
+
+    #[test]
+    fn login_env_after_marker() {
+        let out = format!("motd junk\n\n{LOGIN_ENV_MARK}\nzed\nnvim\n/opt/homebrew/bin:/usr/bin\n");
+        let env = parse_login_env(&out);
+        assert_eq!(env.visual.as_deref(), Some("zed"));
+        assert_eq!(env.editor.as_deref(), Some("nvim"));
+        assert_eq!(env.path.as_deref(), Some("/opt/homebrew/bin:/usr/bin"));
+        let env = parse_login_env(&format!("\n{LOGIN_ENV_MARK}\n\nnvim\n/bin\n"));
+        assert_eq!(env.visual, None);
+        assert_eq!(env.editor.as_deref(), Some("nvim"));
+        assert!(parse_login_env("no marker").editor.is_none());
     }
 
     #[test]

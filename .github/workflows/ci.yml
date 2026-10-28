@@ -51,7 +51,9 @@ jobs:
   app:
     name: linux app smoke test
     needs: core
-    runs-on: ubuntu-latest
+    # Pinned: the apt list uses Ubuntu 24.04's t64 package names, and ubuntu-latest moves to
+    # 26.04 from October 2026.
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
       # Line tables only: panics still name the line, and target/ (which rust-cache uploads)

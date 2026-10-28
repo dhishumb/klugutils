@@ -16,6 +16,33 @@ OVERRIDES = {
     "url.default_page": "ermine://start",
     "url.start_pages": ["ermine://start"],
 }
+# Descriptions say "Ermine" where qutebrowser's say "qutebrowser" for the running app
+# (`desc_for`). These are rewritten first, where the plain replacement would be wrong:
+# (setting, text in qutebrowser's description, Ermine's text). A missing text fails the run,
+# so an upstream rewording is noticed.
+DESC_FIXES = [
+    ("backend", None,
+     "Backend to use to display websites. Accepted so qutebrowser configs load; Ermine always renders with Chromium (CEF) and ignores it."),
+    ("content.cookies.accept",
+     " To debug issues with this setting, start qutebrowser with `--debug --logfilter network --debug-flag log-cookies` which will show all cookies being set.",
+     ""),
+    ("completion.timestamp_format",
+     ", qutebrowser uses both sqlite and Python to format its timestamps.",
+     "."),
+]
+
+def desc_for(name, desc):
+    for fname, old, new in DESC_FIXES:
+        if fname != name:
+            continue
+        if old is None:
+            return new
+        if old not in desc:
+            sys.exit(f"DESC_FIXES: {name}: text not found: {old!r}")
+        desc = desc.replace(old, new)
+    # `descriptions_say_ermine` in crates/ermine-core/src/commands.rs checks the result.
+    return desc.replace("qutebrowser", "Ermine")
+
 # Ermine-only settings (the `auth.*` namespace); same shape as configdata.yml entries.
 EXTRA = {
     "auth.kerberos.server_allowlist": {
@@ -154,7 +181,7 @@ def main(path):
             f"        none_ok: {str(none_ok).lower()},\n"
             f"        supports_pattern: {str(bool(body.get('supports_pattern', False))).lower()},\n"
             f"        restart: {str(bool(body.get('restart', False))).lower()},\n"
-            f"        desc: {rs_str(first_para(body.get('desc')))},\n"
+            f"        desc: {rs_str(desc_for(name, first_para(body.get('desc'))))},\n"
             "    },"
         )
         default = OVERRIDES.get(name, body.get('default'))

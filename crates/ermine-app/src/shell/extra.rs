@@ -86,7 +86,10 @@ impl Shell {
     /// `cmd-edit [--run]`: edit the command line in `editor.command`.
     pub(super) fn cmd_edit(&mut self, run: bool) {
         let text = self.state.cmdline.trim_start_matches(':').to_string();
-        let command = self.editor_command();
+        let command = match self.editor_command("cmd-edit") {
+            Ok(c) => c,
+            Err(e) => return self.error(e),
+        };
         let on_update: Arc<dyn Fn(&mut Shell, String) + Send + Sync> = Arc::new(|s, t| {
             let line = t.trim_end_matches('\n').to_string();
             if s.core.modeman.mode == KeyMode::Command {

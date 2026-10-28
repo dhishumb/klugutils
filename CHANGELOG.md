@@ -8,6 +8,61 @@ config or protocol breaks. Pre-1.0, breaking changes may land in minors and say 
 
 ## [Unreleased]
 
+## [0.25.0] — 2026-10-28
+
+Fixes from the first day with 0.22: `:config-edit` opens your editor (also on `⌘,`), `⌘?`
+works, and the help says Ermine.
+
+### Upgrading
+
+`ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` from the tarball, or `git checkout v0.25.0 &&
+./scripts/install.sh --upgrade` from source. Nothing to change in the config. If you set
+`editor.command` it is used as before; if you never did, Ermine now finds your editor
+instead of trying `gvim`.
+
+### Added
+
+- **`⌘,` (Linux `Alt+,`) runs `:config-edit`**, the macOS preferences shortcut.
+- **`cargo xtask keys --pid N KEYS...`** posts real key events to one process on macOS
+  (`CGEventPostToPid`), with keys written the way bindings write them (`'<Meta-p>' x`,
+  `'<Shift-Meta-Left>'`, `gg`). Key tests used System Events keystrokes, which go to
+  whatever app is in front and on 2026-10-28 typed into the user's terminal; the harness
+  sends to Ermine's process only. `--front` brings Ermine forward first and stops the
+  moment another app takes the front.
+
+### Fixed
+
+- **`:config-edit`, `:edit-text`, `:edit-url` and `:cmd-edit` opened nothing.** The
+  default `editor.command` is qutebrowser's `gvim -f {file} ...`, and a Mac without MacVim
+  has no `gvim`; the failure was a log line nobody saw. While `editor.command` is still that
+  default, Ermine now takes `$VISUAL`, then `$EDITOR`. Started from the Dock, Ermine has
+  neither, so it asks the login shell for them (and its `$PATH`) once at startup.
+  `code`, `cursor`, `zed` get `--wait`, `subl`/`mate` `-w`, `gvim`/`mvim` `-f`, so the
+  editor stays attached until you close the file. A terminal editor (`nvim`, `vim`, `hx`,
+  ...) opens in a new Ghostty window, which goes away when the editor exits. Without any of
+  these, `gvim` itself, then TextEdit (`open -W -n -t`; `xdg-open` on Linux). When nothing
+  can run, the statusbar says why and what to set, e.g. `config-edit: no editor found (gvim
+  missing, $EDITOR unset); set editor.command, e.g. ["zed", "--wait", "{file}"]`, and a
+  configured editor that is not installed says `zed not found` instead of an OS error. An
+  editor launcher that returns at once (`xdg-open`, an `open` without `-W`) used to end the
+  watch on the file before you typed anything; when the editor process exits cleanly within
+  2 s, Ermine keeps applying saves until the file has gone 30 minutes without a change.
+- **`⌘?` (Linux `Alt+?`) did nothing.** Typing it holds Shift, so the key arrived as
+  Meta+Shift+`?`, and qutebrowser's rule drops Shift only when it is the sole modifier: the
+  `<Meta-?>` binding never matched. The new key harness, which sets Shift the way a keyboard
+  does, showed it (`giving up with '<Meta+Shift+?>'`). With another modifier held, Shift on
+  a symbol is now dropped too, since the symbol already says it; a binding written
+  `<Meta-Shift-?>` means the same as `<Meta-?>`. Letters keep Shift (`<Meta-Shift-a>` is
+  not `<Meta-a>`), and so do digits (`<Meta-Shift-1>`).
+- **Help texts said "qutebrowser" where they meant Ermine**: `:quit` was "Quit
+  qutebrowser.", `--temp` flags kept values "until qutebrowser is closed", and 11 setting
+  descriptions did the same. They say Ermine now; `backend` says Ermine ignores it, and
+  the `content.cookies.accept`/`completion.timestamp_format` texts lose qutebrowser's
+  command-line and Python advice. `tools/gen-settings.py` applies this on regeneration,
+  and a core test fails if a command or setting description names qutebrowser outside a
+  short allowlist. `:config-edit`, `:config-source` and `:config-clear` talked about
+  `config.py` and `autoconfig.yml`; they say `config.toml` and `autoconfig.toml`.
+
 ## [0.24.0] — 2026-10-28
 
 The interfaces are frozen for 1.0, and CI runs the real browser.

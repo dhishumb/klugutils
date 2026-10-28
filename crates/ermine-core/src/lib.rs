@@ -8,6 +8,7 @@ pub mod commands;
 pub mod completion;
 pub mod config;
 pub mod defaults;
+pub mod editor;
 pub mod hints;
 pub mod keyparser;
 pub mod keys;

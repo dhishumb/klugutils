@@ -252,7 +252,7 @@ pub fn builtin_commands() -> CommandRegistry {
             ArgSpec::flag(
                 "save",
                 's',
-                "If given, all configuration in autoconfig.yml is also removed.",
+                "If given, all configuration in autoconfig.toml is also removed.",
             ),
         ),
     );
@@ -266,7 +266,7 @@ pub fn builtin_commands() -> CommandRegistry {
             .arg(ArgSpec::flag(
                 "temp",
                 't',
-                "Set value temporarily until qutebrowser is closed.",
+                "Set value temporarily until Ermine is closed.",
             ))
             .arg(ArgSpec::flag(
                 "print",
@@ -288,7 +288,7 @@ pub fn builtin_commands() -> CommandRegistry {
         .arg(ArgSpec::flag(
             "temp",
             't',
-            "Add value temporarily until qutebrowser is closed.",
+            "Add value temporarily until Ermine is closed.",
         ))
         .arg(ArgSpec::flag(
             "replace",
@@ -307,7 +307,7 @@ pub fn builtin_commands() -> CommandRegistry {
             .arg(ArgSpec::flag(
                 "temp",
                 't',
-                "Remove value temporarily until qutebrowser is closed.",
+                "Remove value temporarily until Ermine is closed.",
             ))
             .arg(ArgSpec::positional("option", "The name of the option."))
             .arg(ArgSpec::positional(
@@ -319,11 +319,11 @@ pub fn builtin_commands() -> CommandRegistry {
         CommandSpec::new("config-diff", "Show all customized options.").arg(ArgSpec::flag(
             "include-hidden",
             'i',
-            "Also include internal qutebrowser settings.",
+            "Also include internal Ermine settings.",
         )),
     );
     r.register(
-        CommandSpec::new("config-edit", "Open the config.py file in the editor.").arg(
+        CommandSpec::new("config-edit", "Open the config.toml file in the editor.").arg(
             ArgSpec::flag(
                 "no-source",
                 'n',
@@ -339,7 +339,7 @@ pub fn builtin_commands() -> CommandRegistry {
         .arg(ArgSpec::flag(
             "temp",
             't',
-            "Add value temporarily until qutebrowser is closed.",
+            "Add value temporarily until Ermine is closed.",
         ))
         .arg(ArgSpec::positional("option", "The name of the option."))
         .arg(ArgSpec::positional(
@@ -352,7 +352,7 @@ pub fn builtin_commands() -> CommandRegistry {
             .arg(ArgSpec::flag(
                 "temp",
                 't',
-                "Remove value temporarily until qutebrowser is closed.",
+                "Remove value temporarily until Ermine is closed.",
             ))
             .arg(ArgSpec::positional("option", "The name of the option."))
             .arg(ArgSpec::positional(
@@ -361,11 +361,11 @@ pub fn builtin_commands() -> CommandRegistry {
             )),
     );
     r.register(
-        CommandSpec::new("config-source", "Read a config.py file.")
+        CommandSpec::new("config-source", "Read a config file.")
             .arg(ArgSpec::flag("clear", 'c', "Clear current settings first."))
             .arg(ArgSpec::optional(
                 "filename",
-                "The file to load. If not given, loads the default config.py.",
+                "The file to load. If not given, loads the default config.toml.",
             )),
     );
     r.register(
@@ -378,7 +378,7 @@ pub fn builtin_commands() -> CommandRegistry {
             .arg(ArgSpec::flag(
                 "temp",
                 't',
-                "Set value temporarily until qutebrowser is closed.",
+                "Set value temporarily until Ermine is closed.",
             ))
             .arg(ArgSpec::positional("option", "The name of the option.")),
     );
@@ -488,12 +488,12 @@ pub fn builtin_commands() -> CommandRegistry {
     r.register(
         CommandSpec::new(
             "fake-key",
-            "Send a fake keypress or key string to the website or qutebrowser.",
+            "Send a fake keypress or key string to the website or Ermine.",
         )
         .arg(ArgSpec::flag(
             "global",
             'g',
-            "If given, the keys are sent to the qutebrowser UI.",
+            "If given, the keys are sent to the Ermine UI.",
         ))
         .arg(ArgSpec::positional("keystring", "The keystring to send.")),
     );
@@ -676,7 +676,7 @@ pub fn builtin_commands() -> CommandRegistry {
             .count(),
     );
     r.register(
-        CommandSpec::new("process", "Manage processes spawned by qutebrowser.")
+        CommandSpec::new("process", "Manage processes spawned by Ermine.")
             .arg(ArgSpec::optional(
                 "pid",
                 "The process ID of the process to manage.",
@@ -732,7 +732,7 @@ pub fn builtin_commands() -> CommandRegistry {
         "Reload quickmarks from disk.",
     ));
     r.register(
-        CommandSpec::new("quit", "Quit qutebrowser.")
+        CommandSpec::new("quit", "Quit Ermine.")
             .arg(ArgSpec::flag(
                 "save",
                 's',
@@ -749,7 +749,7 @@ pub fn builtin_commands() -> CommandRegistry {
             .count(),
     );
     r.register(
-        CommandSpec::new("report", "Report a bug in qutebrowser.")
+        CommandSpec::new("report", "Report a bug in Ermine.")
             .arg(ArgSpec::optional(
                 "info",
                 "Information about the bug report. If given, no report dialog shows up.",
@@ -761,7 +761,7 @@ pub fn builtin_commands() -> CommandRegistry {
     );
     r.register(CommandSpec::new(
         "restart",
-        "Restart qutebrowser while keeping existing tabs open.",
+        "Restart Ermine while keeping existing tabs open.",
     ));
     r.register(
         CommandSpec::new("save", "Save configs and state.")
@@ -908,7 +908,7 @@ pub fn builtin_commands() -> CommandRegistry {
             .arg(ArgSpec::flag(
                 "temp",
                 't',
-                "Set value temporarily until qutebrowser is closed.",
+                "Set value temporarily until Ermine is closed.",
             ))
             .arg(ArgSpec::flag(
                 "print",
@@ -939,7 +939,7 @@ pub fn builtin_commands() -> CommandRegistry {
             .arg(ArgSpec::flag("verbose", 'v', "Show notifications when the command started/exited."))
             .arg(ArgSpec::flag("output", 'o', "Show the output in a new tab."))
             .arg(ArgSpec::flag("output-messages", 'm', "Show the output as messages."))
-            .arg(ArgSpec::flag("detach", 'd', "Detach the command from qutebrowser so that it continues running when qutebrowser quits."))
+            .arg(ArgSpec::flag("detach", 'd', "Detach the command from Ermine so that it continues running when Ermine quits."))
             .arg(ArgSpec::positional("cmdline", "The commandline to execute."))
             .maxsplit(0)
             .no_replace_variables()
@@ -1592,6 +1592,64 @@ mod tests {
             }
         }
         assert!(problems.is_empty(), "{}", problems.join("\n"));
+    }
+
+    /// Descriptions that may name qutebrowser, because they mean qutebrowser itself and not
+    /// the running app: (command or setting, why).
+    const QUTEBROWSER_ALLOWED: &[(&str, &str)] = &[(
+        "backend",
+        "says the setting exists so qutebrowser configs load, and that Ermine ignores it",
+    )];
+
+    /// Help texts mean Ermine when they say "the browser": "Quit qutebrowser." on `:help`
+    /// was the 0.22 complaint. Settings get the same rewrite in tools/gen-settings.py.
+    #[test]
+    fn descriptions_say_ermine() {
+        let allowed = |name: &str| QUTEBROWSER_ALLOWED.iter().any(|(n, _)| *n == name);
+        let mut found = vec![];
+        for spec in builtin_commands().specs() {
+            let texts = std::iter::once(&spec.desc)
+                .chain(spec.args.iter().map(|a| &a.desc))
+                .chain(spec.deprecated.as_ref());
+            for text in texts {
+                if text.to_lowercase().contains("qutebrowser") && !allowed(&spec.name) {
+                    found.push(format!(":{} {text:?}", spec.name));
+                }
+            }
+        }
+        for setting in crate::settings::SETTINGS {
+            if setting.desc.to_lowercase().contains("qutebrowser") && !allowed(setting.name) {
+                found.push(format!("{} {:?}", setting.name, setting.desc));
+            }
+        }
+        assert!(found.is_empty(), "{}", found.join("\n"));
+        for (name, _) in QUTEBROWSER_ALLOWED {
+            let still_needed = builtin_commands()
+                .get(name)
+                .is_some_and(|c| c.desc.contains("qutebrowser"))
+                || crate::settings::SETTINGS
+                    .iter()
+                    .any(|s| s.name == *name && s.desc.contains("qutebrowser"));
+            assert!(
+                still_needed,
+                "{name} is allowlisted but no longer says qutebrowser"
+            );
+        }
+    }
+
+    #[test]
+    fn config_edit_on_cmd_comma() {
+        let normal = DEFAULT_BINDINGS
+            .iter()
+            .find(|(mode, _)| *mode == "normal")
+            .unwrap()
+            .1;
+        for keys in ["<Meta-,>", "<Alt-,>"] {
+            let seq = KeySequence::parse(keys).unwrap();
+            // A comma inside `<...>` is the key, not a separator; shown Qt-style.
+            assert_eq!(seq.to_string(), keys.replace('-', "+"));
+            assert!(normal.contains(&(keys, "config-edit")), "{keys}");
+        }
     }
 
     #[test]

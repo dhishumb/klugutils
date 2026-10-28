@@ -175,6 +175,9 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
             ("<Meta-8>", "tab-focus 8"),
             ("<Meta-9>", "tab-focus -1"),
             ("<Meta-?>", "keys"),
+            // Ermine: the macOS preferences shortcut (Alt on Linux).
+            ("<Meta-,>", "config-edit"),
+            ("<Alt-,>", "config-edit"),
             ("<Meta-p>=", "tile-count +"),
             ("<Meta-p>-", "tile-count -"),
             ("<Meta-p>z", "tile-zoom"),
