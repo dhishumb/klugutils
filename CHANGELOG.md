@@ -6,7 +6,9 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-The last slice of quick access from the shell (slice 5 of
+## [5.16.0] — 2026-10-29
+
+**5.16.0** (minor): the last slice of quick access from the shell (slice 5 of
 `docs/plans/cli-quick-access.md`): `kl kg show` and shell completion.
 
 ### Added
@@ -33,8 +35,10 @@ The last slice of quick access from the shell (slice 5 of
 
 ### Upgrading
 
-Nothing to run; add the completion line above to your shell's startup
-file to get completion.
+`git fetch --tags && git checkout v5.16.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.** The protocol
+is unchanged (v16). For completion, add the line above to your shell's
+startup file.
 
 ### Measured
 
