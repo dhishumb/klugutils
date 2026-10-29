@@ -201,6 +201,20 @@ if [[ -n $master && -n ${stack:-} ]] && ((master > stack && master < full)); the
 else
     fail ":pane-focus left: expected a width between ${stack:-?} and $full, got $master"
 fi
+# panes.borders false drops the 3 px gap: Tab::rects with gap 0 makes the master column
+# round(full * panes.ratio) wide (0.55 by default) instead of round((full - 3) * 0.55).
+edge=$(awk -v w="$full" 'BEGIN { printf "%d", int(w * 0.55 + 0.5) }')
+if cli :set -t panes.borders false && retry 5 width_is "$edge" && [[ $(settled_width) == "$edge" ]] &&
+    ((edge > master)); then
+    pass "panes.borders false: the master is $edge px edge to edge (was $master)"
+else
+    fail "panes.borders false: expected $edge px (> $master), got $(width)"
+fi
+if cli :set -t panes.borders true && retry 5 width_is "$master" && [[ $(settled_width) == "$master" ]]; then
+    pass "panes.borders true: the master is $master px again"
+else
+    fail "panes.borders true: expected $master px, got $(width)"
+fi
 if cli :pane-zoom && retry 5 width_is "$full"; then
     pass ":pane-zoom: the focused pane fills the tab ($full px)"
 else
@@ -525,6 +539,17 @@ else
     fail "tabs.position left: expected a refusal, got: $err; $(cli get tabs.position)"
 fi
 cli :set -t tabs.position top >/dev/null
+# `xt` is `config-cycle tabs.show always never` (keys are not sent here; the command is).
+if cli :config-cycle -t tabs.show always never && retry 5 height_is $((tall + 26)); then
+    pass "config-cycle tabs.show always never: hidden, $((tall + 26)) px"
+else
+    fail "config-cycle tabs.show: expected $((tall + 26)) px, got $(height) (was $tall)"
+fi
+if cli :config-cycle -t tabs.show always never && retry 5 height_is "$tall"; then
+    pass "config-cycle tabs.show again: shown, $tall px"
+else
+    fail "config-cycle tabs.show again: expected $tall px, got $(height)"
+fi
 
 # --- windows: :close closes the current window only; Ermine quits with the last one
 windows() { jcli call window.list | pyj 'len(v)'; }

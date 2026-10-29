@@ -67,6 +67,7 @@ Ermine's own settings (`EXTRA` in `tools/gen-settings.py`):
 | `panes.ratio` | float, 0.1–0.9 (master share of a new tab) | `0.55` |
 | `panes.masters` | int, 1–8 (master panes of a new tab) | `1` |
 | `panes.new_position` | `stack` or `master` (where `pane-new` puts a pane) | `stack` |
+| `panes.borders` | bool (gaps and a focus border between a tab's panes) | `true` |
 | `auth.cookies.persist_session` | list of URL patterns | `[]` |
 | `auth.kerberos.server_allowlist` | list of hosts / wildcards | `[]` |
 | `auth.kerberos.delegate_allowlist` | list of hosts / wildcards | `[]` |

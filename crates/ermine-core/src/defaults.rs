@@ -13,6 +13,10 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
             ("gO", "cmd-set-text :open -t -r {url:pretty}"),
             ("xo", "cmd-set-text -s :open -b"),
             ("xO", "cmd-set-text :open -b -r {url:pretty}"),
+            // Ermine's: hide and show the tab bar and the pane borders (the `x` toggles
+            // qutebrowser users bind themselves).
+            ("xt", "config-cycle tabs.show always never"),
+            ("xb", "config-cycle panes.borders"),
             ("wo", "cmd-set-text -s :open -w"),
             ("wO", "cmd-set-text :open -w {url:pretty}"),
             ("/", "cmd-set-text /"),
@@ -574,6 +578,40 @@ mod tests {
         // dwm has no per-row size: the vertical resize chords stay unbound.
         assert_eq!(find(&all, "normal", "<Meta-Up>"), None);
         assert_eq!(find(&all, "normal", "<Meta-Down>"), None);
+    }
+
+    #[test]
+    fn x_toggles_tab_bar_and_pane_borders() {
+        for mac in [true, false] {
+            let all = default_bindings(mac);
+            assert_eq!(
+                find(&all, "normal", "xt"),
+                Some("config-cycle tabs.show always never")
+            );
+            assert_eq!(
+                find(&all, "normal", "xb"),
+                Some("config-cycle panes.borders")
+            );
+            assert_eq!(find(&all, "normal", "x"), None);
+            // No other normal-mode binding is a prefix of them or starts with them, so
+            // neither waits for a longer binding nor shadows one; no other mode binds them.
+            for keys in ["xt", "xb"] {
+                let seq = KeySequence::parse(keys).unwrap();
+                for (mode, k, cmd) in &all {
+                    let other = KeySequence::parse(k).unwrap();
+                    if other == seq {
+                        assert_eq!(*mode, "normal", "{keys} bound in {mode}: {cmd}");
+                        continue;
+                    }
+                    let n = other.len().min(seq.len());
+                    let collides = other.slice(0..n) == seq.slice(0..n);
+                    assert!(
+                        *mode != "normal" || !collides,
+                        "{keys} collides with {mode} {k} ({cmd})"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

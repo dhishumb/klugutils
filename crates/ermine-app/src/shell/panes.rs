@@ -13,7 +13,7 @@ use ermine_core::panes::{self as model, Dir};
 /// The shell's tab: the core's tab of `Pane`s.
 pub type Tab = model::Tab<Pane>;
 
-/// Pixels between panes; the chrome paints the borders there.
+/// Pixels between panes under `panes.borders`; the chrome paints the borders there.
 const GAP: i32 = 3;
 
 fn to_core(r: &Rect) -> model::Rect {
@@ -77,9 +77,15 @@ impl Shell {
             return;
         }
         let area = to_core(&self.content_rect());
+        // `panes.borders = false`: edge to edge.
+        let gap = if self.core.config.get_bool("panes.borders") {
+            GAP
+        } else {
+            0
+        };
         for (ti, tab) in self.tabs.iter().enumerate() {
             let rects = if ti == self.current {
-                tab.rects(area, GAP)
+                tab.rects(area, gap)
             } else {
                 Vec::new()
             };
@@ -99,12 +105,16 @@ impl Shell {
     }
 
     /// Pane frames for the chrome (`ChromeState::panes`), logical pixels: the current tab's
-    /// panes when more than one is shown.
+    /// panes when more than one is shown and `panes.borders` is on.
     pub(super) fn pane_frames(&self) -> Vec<ui::PaneFrame> {
         let Some(tab) = self.tabs.get(self.current) else {
             return Vec::new();
         };
-        if self.window.is_none() || tab.len() < 2 || tab.layout() == Layout::Monocle {
+        if self.window.is_none()
+            || tab.len() < 2
+            || tab.layout() == Layout::Monocle
+            || !self.core.config.get_bool("panes.borders")
+        {
             return Vec::new();
         }
         tab.rects(to_core(&self.content_rect()), GAP)
