@@ -7,7 +7,13 @@ command-line quick access as menus and submenus. The user's words:
 "kl http ls gives a list of all http commands; there are shortcuts for
 cloud, notes, db, vector search. wanted those created in pluck as menu
 submenu." (An earlier reading, Kludge's keybinding cheatsheet, was
-wrong and is dropped.) Nested levels in the launcher are new and
+wrong and is dropped.) Later the same day: "if you run kl kg --help a
+list will come", "submenus have their own help. just use judgement. i
+dont mean to replace commandline but sometimes it is useful to have a
+menu driven thing". So each Kludge group's menu mirrors the verbs its
+`--help` lists (read-only ones acting in the panel, anything
+interactive or long-running in a terminal), and each group has a
+`Help` row. Nested levels in the launcher are new and
 generic (the launcher plan reserved them, decision 11). Version becomes
 3.7.0.
 
@@ -48,7 +54,7 @@ stdout and messages to stderr, exits 0 ok / 1 failed / 2 usage.
 root            Kludge               Kludge › HTTP                 Kludge › HTTP › cfaas-local › …
 ▸ Clipboard     ▸ HTTP        41     ▸ cfaas-aws (REAL AWS…)  12    ▸ POST start addition   https://…
   …               Notes       57       cfaas-local            22      GET  get result         https://…
-▸ Kludge          Code search          curl                    7    Enter details  Ctrl+Enter send in terminal
+▸ Kludge          Code index (kg)      curl                    7    Enter details  Ctrl+Enter send in terminal
                   Cloud                                               Ctrl+c copy curl  Left back  Esc
                   DB
 ```
@@ -110,15 +116,33 @@ root            Kludge               Kludge › HTTP                 Kludge › 
    (vector)…` open query levels: typing runs `notes search <q> --json`
    (`--related` for the second), debounced 300 ms, results as note rows.
 
-7. **Code search (the vector search).** A query level: typing runs `kg
-   search <q> --k 20 --json`, debounced 400 ms, the previous call
-   cancelled (killed) when a newer query starts. Hit row: qualname, hint
-   `kind  repo/path:start-end  score`. `Enter`: detail view of `kg show
-   <repo:path#symbol>`. `Ctrl+Enter`: open the file at the line in
-   Kludge's editor in a terminal (`kludge <abs path>:<line>`; resolve the
-   repo root from `kg roots --json`). `Ctrl+c` copies `path:line`.
-   Until something is typed, one dim row: `type to search the code
-   index`.
+7. **Code index (kg), mirroring `kl kg --help`.** Children, in the
+   help's order: `Search` (the vector/hybrid search), `Symbol`, `Show`,
+   `Why`, `Neighbourhood`, `Links`, `Hub`, `Deps`, `Roots`, `Index`,
+   then `Help`.
+   - `Search`, `Symbol`, `Show`, `Why`, `Neighbourhood`, `Links` are
+     query levels: typing runs the verb with the typed text (`kg search
+     <q> --k 20 --json`, `kg symbol <q> --json`, …), debounced 400 ms,
+     an older call killed when a newer one starts. Until something is
+     typed one dim row names what to type (`type to search the code
+     index`, `type a symbol name`, `type repo:path#symbol`). Search and
+     symbol hits are rows (qualname; hint `kind  repo/path:start-end`,
+     plus score for search); `Enter` on a hit shows `kg show
+     <repo:path#symbol>` in the detail view; `Ctrl+Enter` opens the file
+     at the line in Kludge's editor in a terminal (`kludge <abs
+     path>:<line>`; the repo root from `kg roots --json`); `Ctrl+c` copies
+     `path:line`. `Show`, `Why`, `Neighbourhood`, `Links` put the verb's
+     output straight into a detail view (`Enter` runs it for the typed
+     text).
+   - `Hub`, `Deps`, `Roots` are lists: `hub --all --json` repos (Enter:
+     that repo's hub in the detail view), `deps --json` edges, `roots
+     --json` roots (Enter: `hub <root>`).
+   - `Index`: rows `Index all roots` and one per root; `Ctrl+Enter` runs
+     `kg index <root>` / `--all` in a held terminal (it is long and
+     writes the index, so never from `Enter`, which shows what it will
+     do).
+   - The first `search` / `neighbourhood` call loads the embedding model
+     in-process; time it and allow 30 s, later calls 10 s.
 
 8. **Cloud and DB.** `Cloud` has `S3`, `DynamoDB`, `Valkey`, `Vault`
    groups, all lazy and read-only. S3: buckets → prefixes/keys (one
@@ -133,6 +157,12 @@ root            Kludge               Kludge › HTTP                 Kludge › 
    group's error row shows Kludge's message. `DB`: `db list` rows as
    leaves (table, hint rows and size); `Enter` shows the full `db list`
    output. No destructive DB verb is exposed.
+
+8b. **Every group has a `Help` row**, last: its detail view is that
+    group's `kludge <group> --help` (`http`, `notes`, `kg`, `cloud`,
+    `db`), so the menu and the CLI stay one step apart. The top Kludge
+    level also has `Help` (`kludge --help`) and `Open Kludge` (runs `kl`
+    in a terminal, `Ctrl+Enter` or `Enter`).
 
 9. **Terminal hold.** `terminal::open` gains a `hold` flag: after the
    command ends, the window prints `[exit N] press Enter to close` and
@@ -150,7 +180,8 @@ root            Kludge               Kludge › HTTP                 Kludge › 
 
 12. **Out of scope.** Writing anything through Kludge (no `notes add`,
     `http import`, `db delete`, cloud writes), `http run`, the
-    keybinding cheatsheet, `kg why` / `neighbourhood` / `hub`.
+    keybinding cheatsheet. The menus complement the CLI, they do not
+    replace it: anything with many flags stays on the command line.
 
 ## Files
 
@@ -194,10 +225,12 @@ root            Kludge               Kludge › HTTP                 Kludge › 
 - Notes: categories and counts match `kl notes ls -n 0`; `Enter` shows
   the raw note; text search and related search return what the CLI
   returns for the same query.
-- Code search: `kg search` hits for a known symbol (for example a Pluck
+- Code index: the menu lists the verbs of `kl kg --help` in order;
+  `kg search` hits for a known symbol (for example a Pluck
   or Kludge function name); first-call and later-call times logged;
   `Ctrl+Enter` opens Kludge at the line in a terminal.
 - Cloud: each group shows the credentials error row (this machine has no
   AWS login); DB shows the tables of `kludge db list`.
+- Each group's `Help` row shows the same text as `kl <group> --help`.
 - The panel never stalls: no frame waits on a CLI (log timings).
 - Clipboard path and all other sources unchanged.
