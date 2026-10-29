@@ -4,12 +4,20 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-10-29)
 
-- **1.1.1 published and installed** (v1.1.1 = 094568b, sign-in popups keep their opener; megabox 64/64 on both paths). 1.1.0 = 3aa7871.
-  - The macOS assets are uploaded; the Linux upload is being attempted by a megabox mechanic.
-  - Installed in /Applications (unsigned).
-  - Megabox smoke: 62/62 on both Vulkan and GL.
-- **Linux uploads** are blocked by the permission check; the user decides whether to drop them from the ritual or run the upload themselves.
-  survives: OAuth, MSAL loginPopup). It ships as 1.1.1.
+- **1.1.2 published and installed** (v1.1.2 = 7f05215, the memory pass: bounded undo
+  stack, DevTools calls of closed panes fail, two swapchain images, `ermine://version`
+  counters, `tools/memstat.sh`; megabox 66/66 on Vulkan and GL). 1.1.1 = 094568b,
+  1.1.0 = 3aa7871. macOS asset only; installed in /Applications (unsigned).
+  - Memory numbers (release, footprint): idle 226 MB, 10 real sites 1238 MB vs Chrome
+    1325 MB. No per-cycle growth in Ermine state. Not done, proposals only: tab discarding
+    (~70% saving on 10 tabs; needs pane-id indirection over RPC), `--process-per-site`
+    (582 -> 312 MB on 10 same-site tabs) as an opt-in via `qt.chromium.process_model`.
+- **Linux uploads** (1.1.0, 1.1.1, 1.1.2 tarballs built on megabox) are blocked by the
+  permission check; the user decides whether to drop them from the ritual or run the
+  upload themselves.
+- **Security pass in progress:** two builders, items 1+2+4 (cef-check, sandbox evidence,
+  device-API denials) and item 5 (Ermine-layer audit, docs/SECURITY.md). Then the CEF
+  upgrade as its own release, then items 3 (JIT) and 6 (fuzzing).
 - **Known gaps from 1.1.0:**
   - spellcheck: CEF `set_preference` returns 0 for every pref; Alloy shows no underlines;
   - notifications: permission wired, macOS banner display not verified;
@@ -20,7 +28,7 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## After 1.1.0 (the user's order, 2026-10-28)
 
-1. Memory usage pass: measure RSS (browser plus helpers) and look for leaks.
+1. ~~Memory usage pass~~ (done in 1.1.2).
 2. Security pass: `docs/plans/security-hardening.md`, in this order:
    - the CEF update routine (`xtask cef-check`) and the move to the newest CEF;
    - verifying the sandbox and site isolation;
