@@ -1,0 +1,14 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>popup child</title>
+<!-- Opened by popup.html: posts `child:name=<window.name>` to window.opener, closes itself
+     when the opener answers "close". -->
+<p id="log"></p>
+<script>
+  document.title = window.opener ? "child with opener" : "child without opener";
+  document.getElementById("log").textContent = document.title + ", name " + window.name;
+  if (window.opener) window.opener.postMessage("child:name=" + window.name, "*");
+  window.addEventListener("message", (e) => {
+    if (e.source === window.opener && e.data === "close") window.close();
+  });
+</script>

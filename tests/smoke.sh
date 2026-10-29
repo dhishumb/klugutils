@@ -551,6 +551,28 @@ else
     fail "scroll-page: content div did not scroll"
 fi
 
+# --- a sign-in style popup: window.open returns the child's window, the child (a tab of
+# its own) posts to window.opener and closes itself when answered, its tab goes and the
+# opener is current again. Without a user gesture the popup is still blocked.
+popup_done='popup opened=true message=child:name=ermine-child closed=true'
+before=$(tab_count)
+popups=$(grep -cE 'popup opened([^=]|$)' "$log")
+open_page popup.html
+cli :click-element id open >/dev/null
+if retry 15 eval_is 'document.title' "$popup_done" && retry 5 tab_count_is "$before" &&
+    (($(grep -cE 'popup opened([^=]|$)' "$log") == popups + 1)); then
+    pass "window.open popup: opened as a tab, posted to its opener, window.close closed it ($before tabs)"
+else
+    fail "window.open popup: expected '$popup_done' and $before tabs, got: $(cli eval 'document.title'); tabs: $(cli tabs)"
+fi
+cli ":open $pages/popup.html?auto" >/dev/null
+if retry 15 eval_is 'document.title' 'popup opened=false message=null closed=null' &&
+    sleep 1 && tab_count_is "$before"; then
+    pass "window.open without a user gesture: blocked (null), still $before tabs"
+else
+    fail "window.open without a user gesture: got: $(cli eval 'document.title'); tabs: $(cli tabs)"
+fi
+
 # --- camera and microphone (fake devices, see the start line): the setting decides,
 # `ask` asks with a yes/no prompt, and the answer reaches getUserMedia.
 gum_title() { cli eval 'document.title' 2>/dev/null; }

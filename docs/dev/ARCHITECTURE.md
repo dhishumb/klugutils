@@ -505,8 +505,13 @@ sequenceDiagram
   renderer (CEF 156, macOS). The crash recovery then reloaded single-page apps at the
   pushed URL, a 404 where the server does not know the route.
 - Alloy CEF loads Cmd/Ctrl clicks in the same tab; `RequestHandler::on_open_urlfrom_tab`
-  turns them into tabs, and `on_before_popup` cancels every popup and opens a tab instead
-  (`popup_requested`).
+  turns them into tabs (`popup_requested`). Script popups (`window.open`, `target=_blank`)
+  are created by CEF so they keep `window.opener` (sign-in popups post back to it):
+  `on_before_popup` parents the popup's view into the opener's window (`popup_parent`,
+  which also applies the no-gesture rule) and records it in `pending_popups`;
+  `on_after_created` adopts the new browser as a tab (`popup_created`). A page that closes
+  itself (`window.close()`) leaves its tab in `do_close` (`browser_closing`), as a retired
+  pane would, and a popup's tab hands the focus back to its opener's.
 
 ## The `ermine://` scheme
 

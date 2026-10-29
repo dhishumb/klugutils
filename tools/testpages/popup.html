@@ -1,0 +1,48 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>popup</title>
+<!-- A sign-in style popup (MSAL loginPopup, "Sign in with GitHub/Google"): window.open
+     must return the child's window, the child posts to window.opener, then closes itself
+     when the opener answers. The title says what happened:
+       popup opened=true message=child:name=ermine-child closed=true
+     `?auto` opens the child on load, with no user gesture (blocked unless
+     content.javascript.can_open_tabs_automatically: opened=false). `?hold` keeps the
+     child open (no answer). -->
+<style>
+  body { font: 15px sans-serif; margin: 20px; }
+  #log { white-space: pre; background: #eee; padding: 6px; }
+</style>
+<button id="open">Open popup</button>
+<div id="log"></div>
+<script>
+  const params = new URLSearchParams(location.search);
+  const state = { opened: null, message: null, closed: null };
+  let child = null;
+  function show() {
+    document.title = `popup opened=${state.opened} message=${state.message} closed=${state.closed}`;
+    document.getElementById("log").textContent = document.title;
+  }
+  function openChild() {
+    child = window.open("popup-child.html", "ermine-child");
+    state.opened = child !== null;
+    show();
+    if (child) {
+      const poll = setInterval(() => {
+        if (child.closed) {
+          clearInterval(poll);
+          state.closed = true;
+          show();
+        }
+      }, 100);
+    }
+  }
+  window.addEventListener("message", (e) => {
+    if (e.source !== child) return;
+    state.message = e.data;
+    show();
+    if (!params.has("hold")) child.postMessage("close", "*");
+  });
+  document.getElementById("open").addEventListener("click", openChild);
+  if (params.has("auto")) openChild();
+  else show();
+</script>
