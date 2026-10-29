@@ -1,0 +1,49 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>media</title>
+<body style="font: 15px sans-serif; margin: 20px">
+<h1>Camera, microphone, screen and notification permissions</h1>
+<p>Each button reports its result in the title (<code>gum ok 2</code>, <code>gdm NotAllowedError</code>,
+<code>notify granted</code>). <code>media.html?gum</code> / <code>?audio</code> / <code>?video</code> /
+<code>?notify</code> run on load; screen sharing needs a click (<code>:click-element id gdm</code>).</p>
+<button id="gum" onclick="gum({video: true, audio: true})">camera + microphone</button>
+<button id="audio" onclick="gum({audio: true})">microphone</button>
+<button id="video" onclick="gum({video: true})">camera</button>
+<button id="gdm" onclick="gdm()">share screen</button>
+<button id="notify" onclick="notify()">notifications</button>
+<pre id="log"></pre>
+<script src="common.js"></script>
+<script>
+function report(text) {
+    document.title = text;
+    log(text);
+}
+function tracks(kind, stream) {
+    report(kind + " ok " + stream.getTracks().length + " " +
+        stream.getTracks().map(t => t.kind + ":" + t.label).join(","));
+    stream.getTracks().forEach(t => t.stop());
+}
+function gum(constraints) {
+    const kind = constraints.audio && constraints.video ? "gum" : constraints.audio ? "audio" : "video";
+    navigator.mediaDevices.getUserMedia(constraints)
+        .then(s => tracks(kind, s), e => report(kind + " " + e.name));
+}
+function gdm() {
+    navigator.mediaDevices.getDisplayMedia({video: true})
+        .then(s => tracks("gdm", s), e => report("gdm " + e.name));
+}
+function notify() {
+    Notification.requestPermission().then(p => {
+        report("notify " + p);
+        if (p === "granted") {
+            new Notification("Ermine test", {body: "a web notification"});
+        }
+    }, e => report("notify " + e.name));
+}
+const q = location.search.slice(1);
+if (q === "gum") gum({video: true, audio: true});
+if (q === "audio") gum({audio: true});
+if (q === "video") gum({video: true});
+if (q === "notify") notify();
+</script>
+</body>

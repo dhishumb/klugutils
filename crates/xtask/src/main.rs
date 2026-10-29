@@ -96,6 +96,7 @@ fn bundle(release: bool) -> Result<()> {
         std::fs::remove_dir_all(&final_app)?;
     }
     std::fs::rename(&staging, &final_app)?;
+    browser_plist(&final_app.join("Contents").join("Info.plist"))?;
     // The RPC client ships inside the bundle; install.sh puts a launcher on PATH.
     std::fs::copy(
         target_path.join("ermine-cli"),
@@ -103,6 +104,47 @@ fn bundle(release: bool) -> Result<()> {
     )
     .context("copying ermine-cli")?;
     println!("bundle ready: {}", final_app.display());
+    Ok(())
+}
+
+/// Info.plist keys cef's bundler does not write: the URL schemes and document types that
+/// make macOS list Ermine as a web browser (System Settings > Default web browser, links
+/// from other apps), and usage texts for the camera/microphone TCC dialogs (cef writes the
+/// executable name). Screen recording has no usage key.
+#[cfg(target_os = "macos")]
+fn browser_plist(plist: &std::path::Path) -> Result<()> {
+    const KEYS: &[(&str, &str, &str)] = &[
+        (
+            "CFBundleURLTypes",
+            "-json",
+            r#"[{"CFBundleURLName":"Web site URL","CFBundleURLSchemes":["http","https"]}]"#,
+        ),
+        (
+            "CFBundleDocumentTypes",
+            "-json",
+            r#"[{"CFBundleTypeName":"HTML document","CFBundleTypeRole":"Viewer","LSHandlerRank":"Default","LSItemContentTypes":["public.html","public.xhtml"]},{"CFBundleTypeName":"PDF document","CFBundleTypeRole":"Viewer","LSHandlerRank":"Alternate","LSItemContentTypes":["com.adobe.pdf"]}]"#,
+        ),
+        (
+            "NSCameraUsageDescription",
+            "-string",
+            "Websites you allow can use the camera.",
+        ),
+        (
+            "NSMicrophoneUsageDescription",
+            "-string",
+            "Websites you allow can use the microphone.",
+        ),
+    ];
+    for (key, kind, value) in KEYS {
+        let status = std::process::Command::new("plutil")
+            .args(["-replace", key, kind, value])
+            .arg(plist)
+            .status()
+            .context("running plutil")?;
+        if !status.success() {
+            bail!("plutil -replace {key} {} failed", plist.display());
+        }
+    }
     Ok(())
 }
 
