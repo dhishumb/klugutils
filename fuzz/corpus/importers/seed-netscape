@@ -1,0 +1,12 @@
+<!DOCTYPE NETSCAPE-Bookmark-file-1>
+<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">
+<DL><p>
+<DT><H3 ADD_DATE="1">Work</H3>
+<DL><p>
+<DT><A HREF="https://a.example/?x=1&amp;y=2" ADD_DATE="1700000000">A &amp; B</A>
+<DT><H3>Sub/Folder</H3>
+<DL><p>
+</DL><p>
+</DL><p>
+<DT><A HREF='https://b.example'>B &#x41; &#65;</A>
+</DL><p>

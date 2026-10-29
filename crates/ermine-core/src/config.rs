@@ -625,25 +625,30 @@ impl Config {
     /// `bindings.commands` from every layer flattened to (mode, key, command) for the key
     /// parser; `:bind` entries override config.toml ones for the same key.
     pub fn user_bindings(&self) -> Vec<(String, String, String)> {
-        let mut out: Vec<(String, String, String)> = Vec::new();
+        // A later entry for the same (mode, key) replaces the earlier one and goes last;
+        // the slot it leaves is skipped. Indexed, since a file may hold thousands.
+        let mut out: Vec<Option<(String, String, String)>> = Vec::new();
+        let mut at: std::collections::HashMap<(String, String), usize> = Default::default();
         for layer in [&self.file, &self.auto, &self.temp] {
             if let Some(Value::Dict(modes)) = layer.get("bindings.commands") {
                 for (mode, keys) in modes {
                     if let Value::Dict(keys) = keys {
                         for (key, cmd) in keys {
-                            out.retain(|(m, k, _)| !(m == mode && k == key));
                             // Null (or its TOML spelling "null") disables a default binding.
                             let cmd = match cmd.as_str() {
                                 Some("null") | None => String::new(),
                                 Some(c) => c.to_string(),
                             };
-                            out.push((mode.clone(), key.clone(), cmd));
+                            if let Some(i) = at.insert((mode.clone(), key.clone()), out.len()) {
+                                out[i] = None;
+                            }
+                            out.push(Some((mode.clone(), key.clone(), cmd)));
                         }
                     }
                 }
             }
         }
-        out
+        out.into_iter().flatten().collect()
     }
 
     /// `:bind --default`: drop the `:bind` entry so the default (or config.toml) binding
@@ -1001,6 +1006,30 @@ pub fn validate(spec: &SettingSpec, value: &Value) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Found by a size sweep after the `config` fuzz target: every binding was checked
+    /// against all the ones before it, so 20,000 of them took over a second, at every
+    /// `:set` (`apply_config`) and in `--check-config`.
+    #[test]
+    fn many_bindings_flatten_in_linear_time() {
+        let n = 20_000;
+        let file: String = String::from("[bindings.normal]\n")
+            + &(0..n)
+                .map(|i| format!("\"x{i}\" = \"open {i}\"\n"))
+                .collect::<String>();
+        let mut c = Config::new();
+        c.load_toml(&file, Scope::File).unwrap();
+        c.load_toml("[bindings.normal]\n\"x1\" = \"back\"\n", Scope::Auto)
+            .unwrap();
+        let start = std::time::Instant::now();
+        let all = c.user_bindings();
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+        assert_eq!(all.len(), n);
+        // A later layer's entry replaces the earlier one and goes last, as it did.
+        assert_eq!(all.iter().filter(|b| b.1 == "x1").count(), 1);
+        assert_eq!(all[n - 1], ("normal".into(), "x1".into(), "back".into()));
+    }
 
     #[test]
     fn defaults_and_get() {

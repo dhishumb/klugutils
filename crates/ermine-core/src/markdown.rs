@@ -15,7 +15,7 @@ pub fn to_html(md: &str) -> String {
 /// Render `md` as an HTML fragment; `link` maps each link target to the `href` to use.
 pub fn to_html_with(md: &str, link: &dyn Fn(&str) -> String) -> String {
     let lines: Vec<&str> = md.lines().collect();
-    blocks(&lines, link)
+    blocks(&lines, link, 0)
 }
 
 /// HTML-escape text (also for attribute values, in either kind of quotes).
@@ -130,7 +130,20 @@ pub fn slug(heading: &str) -> String {
 
 type Link<'a> = &'a dyn Fn(&str) -> String;
 
-fn blocks(lines: &[&str], link: Link) -> String {
+/// How deep blockquotes and inline markup (links, bold, emphasis) nest before the rest
+/// renders as text: recursion is per level, so unbounded nesting overflows the stack.
+const MAX_NESTING: usize = 16;
+
+/// How far a link label, a link target or a code/bold/emphasis span may reach for its
+/// closing mark. Unbounded, every unclosed opener rescans the rest of the paragraph, which
+/// is quadratic; the longest span in the docs is a 1,079-character setting default.
+const MAX_SPAN: usize = 4096;
+
+/// `depth`: how many blockquotes these lines are in.
+fn blocks(lines: &[&str], link: Link, depth: usize) -> String {
+    if depth >= MAX_NESTING {
+        return format!("<p>{}</p>\n", escape(lines.join(" ").trim()));
+    }
     let mut out = String::new();
     let mut para: Vec<&str> = Vec::new();
     let flush = |para: &mut Vec<&str>, out: &mut String| {
@@ -185,7 +198,7 @@ fn blocks(lines: &[&str], link: Link) -> String {
                 i += 1;
             }
             out.push_str("<blockquote>\n");
-            out.push_str(&blocks(&quoted, link));
+            out.push_str(&blocks(&quoted, link, depth + 1));
             out.push_str("</blockquote>\n");
             continue;
         }
@@ -338,6 +351,15 @@ fn list(lines: &[&str], start: usize, out: &mut String, link: Link) -> usize {
 
 /// Inline markup: code spans, links, `**bold**`, `*emphasis*`, backslash escapes.
 fn inline(s: &str, link: Link) -> String {
+    inline_at(s, link, 0)
+}
+
+/// `inline` for text `depth` links/spans deep; past [`MAX_NESTING`] it is plain text.
+fn inline_at(s: &str, link: Link, depth: usize) -> String {
+    if depth >= MAX_NESTING {
+        return escape(s);
+    }
+    let inline = |s: &str, link: Link| inline_at(s, link, depth + 1);
     let c: Vec<char> = s.chars().collect();
     let text = |a: usize, b: usize| -> String { c[a..b].iter().collect() };
     let mut out = String::new();
@@ -397,7 +419,8 @@ fn inline(s: &str, link: Link) -> String {
                 }
             },
             '*' if c.get(i + 1).is_some_and(|n| !n.is_whitespace()) => {
-                let end = (i + 2..c.len()).find(|&j| c[j] == '*' && !c[j - 1].is_whitespace());
+                let end = (i + 2..c.len().min(i + 2 + MAX_SPAN))
+                    .find(|&j| c[j] == '*' && !c[j - 1].is_whitespace());
                 match end {
                     Some(end) if c.get(end + 1) != Some(&'*') => {
                         out.push_str("<em>");
@@ -420,9 +443,11 @@ fn inline(s: &str, link: Link) -> String {
     out
 }
 
-/// The first index at or after `from` where `pat` occurs in `c`.
+/// The first index at or after `from`, and at most [`MAX_SPAN`] past it, where `pat`
+/// occurs in `c`.
 fn find(c: &[char], from: usize, pat: &[char]) -> Option<usize> {
-    (from..=c.len().checked_sub(pat.len())?).find(|&j| c[j..j + pat.len()] == *pat)
+    let last = c.len().checked_sub(pat.len())?.min(from + MAX_SPAN);
+    (from..=last).find(|&j| c[j..j + pat.len()] == *pat)
 }
 
 /// `[label](target)` with `c[i] == '['`: (label, target, the index after it).
@@ -430,7 +455,7 @@ fn link_at(c: &[char], i: usize) -> Option<(String, String, usize)> {
     let mut depth = 0;
     let mut code = false;
     let mut j = i;
-    while j < c.len() {
+    while j < c.len().min(i + MAX_SPAN) {
         match c[j] {
             '`' => code = !code,
             '[' if !code => depth += 1,
@@ -444,10 +469,10 @@ fn link_at(c: &[char], i: usize) -> Option<(String, String, usize)> {
         }
         j += 1;
     }
-    if c.get(j + 1) != Some(&'(') {
+    if depth != 0 || c.get(j + 1) != Some(&'(') {
         return None;
     }
-    let close = (j + 2..c.len()).find(|&k| c[k] == ')')?;
+    let close = (j + 2..c.len().min(j + 2 + MAX_SPAN)).find(|&k| c[k] == ')')?;
     let label = c[i + 1..j].iter().collect();
     let target: String = c[j + 2..close].iter().collect();
     Some((label, target.trim().to_string(), close + 1))
@@ -587,6 +612,39 @@ mod tests {
         assert_eq!(slug("Tabs, panes & windows"), "tabs-panes--windows");
         assert_eq!(slug("jump_mark"), "jump_mark");
         assert_eq!(slug(":tab-select"), "tab-select");
+    }
+
+    /// Found by a size sweep after the `markdown` fuzz target: deep blockquotes overflowed
+    /// the stack, and unclosed brackets, spans and link targets each rescanned the rest of
+    /// the paragraph (seconds for 50 KB of `[`). Each must render in well under a second.
+    #[test]
+    fn hostile_nesting_and_unclosed_markup() {
+        let cases = [
+            "> ".repeat(100_000) + "x",
+            "[".repeat(20_000) + "x",
+            "[a](".repeat(10_000),
+            "*a ".repeat(20_000),
+            "``a`".repeat(10_000),
+            "[**[*".repeat(5_000),
+            "[".repeat(5_000) + &"]".repeat(5_000) + "(x)",
+        ];
+        for md in &cases {
+            let start = std::time::Instant::now();
+            let html = to_html(md);
+            let took = start.elapsed();
+            assert!(
+                took < std::time::Duration::from_millis(500),
+                "{:?}...: {took:?}",
+                &md[..20]
+            );
+            assert!(!html.contains("<script"));
+        }
+        // Nesting up to the limit still renders as markup, deeper levels as text.
+        let deep = to_html(&("> ".repeat(3) + "q"));
+        assert_eq!(deep.matches("<blockquote>").count(), 3);
+        let html = to_html(&("> ".repeat(MAX_NESTING + 5) + "q"));
+        assert_eq!(html.matches("<blockquote>").count(), MAX_NESTING);
+        assert!(html.contains("&gt; &gt; q"), "{html}");
     }
 
     /// Every doc the browser bundles renders without leaving Markdown markers behind in

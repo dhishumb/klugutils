@@ -1,0 +1,15 @@
+# Ermine bookmarks.
+[[folder]]
+path = "Work/Jira"
+
+[[bookmark]]
+url = "https://a.example"
+title = "A"
+folder = "Work"
+added = 2024-01-01T00:00:00Z
+
+[[bookmark]]
+url = "https://b.example/?q=\"x\""
+title = "B \u00e9"
+folder = ""
+added = "yesterday"

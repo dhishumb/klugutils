@@ -76,4 +76,5 @@ checked and the commit that fixed what was found.
 | Block lists: https only (or a local file), also after redirects | fixed | 0233cdb, d406dbd |
 | Entra ID: headers only for the configured hosts, over https, not past a redirect | fixed | 325a92c |
 | Config, sessions, bookmarks, importers: no panics on hostile input | checked, regression tests added | 2bf6ec7 |
+| Fuzzing (`fuzz/`, cargo-fuzz, 10 minutes per target): key strings, command lines, config and URL patterns, bookmarks and importers, Markdown, RPC lines, sessions | fixed: `<Shift-?>` bindings never fired, deep Markdown overflowed the stack, a deeply nested bookmark import ran out of memory and a deep folder in bookmarks.toml took seconds, 50,000 bookmarks took seconds to load | 39ff18a, 988f090, 8f70d4f, c25bb6b |
 | `ermine URL` hand-off, Apple Events, `instance.open` | checked (same user only; action URLs refused without the token) | |

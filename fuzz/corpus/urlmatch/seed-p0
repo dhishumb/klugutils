@@ -1,0 +1,2 @@
+*://*.example.com:8080/path*
+https://sub.example.com:8080/path/x?q#f

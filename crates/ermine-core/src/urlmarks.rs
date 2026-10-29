@@ -5,6 +5,7 @@
 //! Netscape HTML every browser exports and qutebrowser's file are pure parsers here. No
 //! I/O: the shell reads and writes the files.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +38,9 @@ impl Quickmarks {
     pub fn parse(text: &str) -> (Self, Vec<String>) {
         let mut marks = Self::default();
         let mut errors = Vec::new();
+        // `set` for every line, with the lookup by name in a map: a later line for the
+        // same name overwrites the earlier one in its place.
+        let mut index: HashMap<String, usize> = HashMap::new();
         for line in text.lines() {
             let line = line.trim();
             if line.is_empty() {
@@ -44,7 +48,14 @@ impl Quickmarks {
             }
             match line.rsplit_once(char::is_whitespace) {
                 Some((name, url)) if !name.trim().is_empty() => {
-                    marks.set(name.trim(), url);
+                    let name = name.trim();
+                    match index.get(name) {
+                        Some(&i) => marks.marks[i].1 = url.to_string(),
+                        None => {
+                            index.insert(name.to_string(), marks.marks.len());
+                            marks.marks.push((name.to_string(), url.to_string()));
+                        }
+                    }
                 }
                 _ => errors.push(format!("Invalid quickmark '{line}'")),
             }
@@ -174,12 +185,18 @@ pub struct Bookmarks {
     folders: Vec<String>,
 }
 
-/// `Work//Jira/ ` -> `Work/Jira`: segments trimmed, empty ones dropped. `""` and `"/"` are
-/// the top level.
+/// How deep a folder may nest. Every ancestor of a folder is kept as a full path, so a
+/// path of d levels costs d squared; deeper paths keep their first `MAX_FOLDER_DEPTH`
+/// levels (so deeper folders merge into the deepest one kept).
+pub const MAX_FOLDER_DEPTH: usize = 32;
+
+/// `Work//Jira/ ` -> `Work/Jira`: segments trimmed, empty ones dropped, at most
+/// [`MAX_FOLDER_DEPTH`] of them. `""` and `"/"` are the top level.
 pub fn normalize_folder(path: &str) -> String {
     path.split('/')
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .take(MAX_FOLDER_DEPTH)
         .collect::<Vec<_>>()
         .join("/")
 }
@@ -204,7 +221,8 @@ fn rebase(path: &str, from: &str, to: &str) -> String {
     match (to.is_empty(), rest.is_empty()) {
         (true, _) => rest.to_string(),
         (false, true) => to.to_string(),
-        (false, false) => format!("{to}/{rest}"),
+        // Moved under a deeper folder, it may now nest too deep.
+        (false, false) => normalize_folder(&format!("{to}/{rest}")),
     }
 }
 
@@ -227,6 +245,9 @@ impl Bookmarks {
         let doc: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
         let mut marks = Self::default();
         let mut warnings = Vec::new();
+        // Folders and URLs read so far, so a large file loads in linear time.
+        let mut known = HashSet::new();
+        let mut urls = HashSet::new();
         let text_of = |t: &toml::Table, key: &str| -> String {
             match t.get(key) {
                 Some(toml::Value::String(s)) => s.clone(),
@@ -238,7 +259,7 @@ impl Bookmarks {
             for f in folders {
                 match f.as_table().map(|t| normalize_folder(&text_of(t, "path"))) {
                     Some(path) if !path.is_empty() => {
-                        marks.ensure_folder(&path);
+                        marks.ensure_folder_in(&path, &mut known);
                     }
                     _ => warnings.push(format!("bookmarks.toml: [[folder]] without a path: {f}")),
                 }
@@ -255,12 +276,12 @@ impl Bookmarks {
                     warnings.push("bookmarks.toml: [[bookmark]] without a url skipped".into());
                     continue;
                 }
-                if marks.contains(&url) {
+                if !urls.insert(url.clone()) {
                     warnings.push(format!("bookmarks.toml: duplicate {url} skipped"));
                     continue;
                 }
                 let folder = normalize_folder(&text_of(t, "folder"));
-                marks.ensure_folder(&folder);
+                marks.ensure_folder_in(&folder, &mut known);
                 marks.marks.push(Bookmark {
                     url,
                     title: text_of(t, "title"),
@@ -354,6 +375,24 @@ impl Bookmarks {
     /// Bookmarks directly in `folder`.
     pub fn count_directly_in(&self, folder: &str) -> usize {
         self.marks.iter().filter(|b| b.folder == folder).count()
+    }
+
+    /// `ensure_folder` for bulk reads: `known` holds every folder in `self.folders`.
+    fn ensure_folder_in(&mut self, path: &str, known: &mut HashSet<String>) -> bool {
+        if path.is_empty() || known.contains(path) {
+            return false;
+        }
+        let mut prefix = String::new();
+        for seg in path.split('/') {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(seg);
+            if known.insert(prefix.clone()) {
+                self.folders.push(prefix.clone());
+            }
+        }
+        true
     }
 
     /// Create `path` and its ancestors; true when `path` itself was new.
@@ -527,27 +566,34 @@ impl Bookmarks {
     /// in the source) are skipped; entries without a date get `now`.
     pub fn import(&mut self, imported: Imported, now: &str) -> ImportReport {
         let mut report = ImportReport::default();
+        // Lookups in sets, not the lists: an import may bring tens of thousands.
+        let mut known: HashSet<String> = self.folders.iter().cloned().collect();
+        let mut urls: HashSet<String> = self.marks.iter().map(|b| b.url.clone()).collect();
+        let mut counted: HashMap<String, usize> = HashMap::new();
         for f in &imported.folders {
             let f = normalize_folder(f);
-            if !f.is_empty() && self.ensure_folder(&f) {
+            if !f.is_empty() && self.ensure_folder_in(&f, &mut known) {
                 report.new_folders += 1;
             }
         }
         for mut b in imported.bookmarks {
-            if b.url.is_empty() || self.contains(&b.url) {
+            if b.url.is_empty() || !urls.insert(b.url.clone()) {
                 report.skipped += 1;
                 continue;
             }
             b.folder = normalize_folder(&b.folder);
-            if self.ensure_folder(&b.folder) {
+            if self.ensure_folder_in(&b.folder, &mut known) {
                 report.new_folders += 1;
             }
             if b.added.is_empty() {
                 b.added = now.to_string();
             }
-            match report.folders.iter_mut().find(|(f, _)| *f == b.folder) {
-                Some((_, n)) => *n += 1,
-                None => report.folders.push((b.folder.clone(), 1)),
+            match counted.get(&b.folder) {
+                Some(&i) => report.folders[i].1 += 1,
+                None => {
+                    counted.insert(b.folder.clone(), report.folders.len());
+                    report.folders.push((b.folder.clone(), 1));
+                }
             }
             report.imported += 1;
             self.marks.push(b);
@@ -565,10 +611,18 @@ pub struct Imported {
 }
 
 impl Imported {
+    /// Note a folder; repeats are dropped by `dedup_folders` once parsing is done.
     fn folder(&mut self, path: &str) {
-        if !path.is_empty() && !self.folders.iter().any(|f| f == path) {
+        if !path.is_empty() && self.folders.last().is_none_or(|f| f != path) {
             self.folders.push(path.to_string());
         }
+    }
+
+    /// Every folder once, where it first appeared.
+    fn dedup_folders(mut self) -> Self {
+        let mut seen = HashSet::new();
+        self.folders.retain(|f| seen.insert(f.clone()));
+        self
     }
 }
 
@@ -625,7 +679,12 @@ fn segment(name: &str) -> String {
     }
 }
 
+/// A folder `name` inside `parent`; past [`MAX_FOLDER_DEPTH`] it is `parent` itself, so
+/// an importer's paths stay bounded before they are normalised.
 fn join(parent: &str, name: &str) -> String {
+    if !parent.is_empty() && parent.split('/').count() >= MAX_FOLDER_DEPTH {
+        return parent.to_string();
+    }
     if parent.is_empty() {
         segment(name)
     } else {
@@ -692,7 +751,7 @@ pub fn parse_chrome(text: &str) -> Result<Imported, String> {
         };
         chrome_children(children, &path, &mut out);
     }
-    Ok(out)
+    Ok(out.dedup_folders())
 }
 
 fn chrome_children(children: &[serde_json::Value], folder: &str, out: &mut Imported) {
@@ -789,7 +848,7 @@ pub fn parse_netscape(text: &str) -> Imported {
             _ => {}
         }
     }
-    out
+    out.dedup_folders()
 }
 
 /// A tag's attributes: lowercased names, entity-decoded values.
@@ -1338,5 +1397,106 @@ mod tests {
         assert_eq!(normalize_folder("/"), "");
         assert_eq!(parent_folder("A/B/C"), "A/B");
         assert_eq!(parent_folder("A"), "");
+    }
+
+    /// Found by a size sweep after the `importers` and `bookmarks` fuzz targets: every
+    /// bookmark, folder and quickmark was checked against all the ones before it, so
+    /// reading 50,000 of them took seconds (bookmarks.toml at every start, an import, the
+    /// quickmarks file). Bulk reads now look them up in a set.
+    #[test]
+    fn many_bookmarks_load_in_linear_time() {
+        let n = 20_000;
+        let html: String = (0..n)
+            .map(|i| format!("<DT><H3>F{i}</H3>\n<DL><p>\n<DT><A HREF=\"https://e{i}.example/\">B</A>\n</DL><p>\n"))
+            .collect();
+        let quick: String = (0..n)
+            .map(|i| format!("q{i} https://e{i}.example/\n"))
+            .collect();
+        let start = std::time::Instant::now();
+        let imported = parse_netscape(&html);
+        assert_eq!(imported.folders.len(), n);
+        let mut marks = Bookmarks::default();
+        let report = marks.import(imported.clone(), "2026-01-01T00:00:00Z");
+        assert_eq!((report.imported, report.new_folders), (n, n));
+        assert_eq!(report.folders.len(), n);
+        let again = marks.import(imported, "2026-01-01T00:00:00Z");
+        assert_eq!((again.imported, again.skipped), (0, n));
+        let (back, warnings) = Bookmarks::from_toml(&marks.to_toml()).unwrap();
+        assert!(warnings.is_empty());
+        assert_eq!(back, marks);
+        let (q, errors) = Quickmarks::parse(&quick);
+        assert!(errors.is_empty());
+        assert_eq!(q.len(), n);
+        let took = start.elapsed();
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+        // Duplicates still go the way they went: the first bookmark, the last quickmark.
+        let (b, w) = Bookmarks::from_toml(
+            "[[bookmark]]\nurl = \"u\"\ntitle = \"1\"\n[[bookmark]]\nurl = \"u\"\ntitle = \"2\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (b.len(), b.get("u").unwrap().title.as_str(), w.len()),
+            (1, "1", 1)
+        );
+        let (q, _) = Quickmarks::parse("a https://1/\nb https://2/\na https://3/\n");
+        assert_eq!(q.to_text(), "a https://3/\nb https://2/\n");
+    }
+
+    /// Found by the `bookmarks` fuzz target: a 4 KB bookmarks.toml with a 500-level
+    /// folder path took seconds (every ancestor is stored as a full path, so a path of
+    /// d levels costs d squared), and a 100 KB one would not fit in memory. Every folder
+    /// path, wherever it comes from, keeps at most `MAX_FOLDER_DEPTH` levels.
+    #[test]
+    fn folder_paths_are_capped_everywhere() {
+        let deep = vec!["F"; 20_000].join("/");
+        let kept = vec!["F"; MAX_FOLDER_DEPTH].join("/");
+        assert_eq!(normalize_folder(&deep), kept);
+        let start = std::time::Instant::now();
+        let toml = format!(
+            "[[folder]]\npath = \"{deep}\"\n[[bookmark]]\nurl = \"u\"\nfolder = \"{deep}/G\"\n"
+        );
+        let (mut b, _) = Bookmarks::from_toml(&toml).unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(b.folders().len(), MAX_FOLDER_DEPTH);
+        assert_eq!(b.get("u").unwrap().folder, kept);
+        // A rename into a deep folder cannot get past the cap either.
+        b.add("v", "", "A/B", "", false).unwrap();
+        b.rename_folder("A", &vec!["G"; MAX_FOLDER_DEPTH].join("/"))
+            .unwrap();
+        let depth = |p: &str| p.split('/').count();
+        assert!(b.folders().iter().all(|f| depth(f) <= MAX_FOLDER_DEPTH));
+        assert_eq!(depth(&b.get("v").unwrap().folder), MAX_FOLDER_DEPTH);
+        let (back, _) = Bookmarks::from_toml(&b.to_toml()).unwrap();
+        assert_eq!(back, b);
+    }
+
+    /// Found by a size sweep after the `importers` fuzz target: a 1 MB Netscape file
+    /// nesting 50,000 folders made paths of every length up to 50,000 segments (gigabytes)
+    /// and the import ran out of memory. Deeper folders now merge into the deepest one kept.
+    #[test]
+    fn deep_folder_nesting_is_capped() {
+        let depth = MAX_FOLDER_DEPTH + 500;
+        let html = "<DT><H3>F</H3>\n<DL><p>\n".repeat(depth)
+            + "<DT><A HREF=\"https://deep.example/\">Deep</A>\n";
+        let imported = parse_netscape(&html);
+        let segments = |p: &str| p.split('/').count();
+        assert_eq!(imported.folders.len(), MAX_FOLDER_DEPTH);
+        assert!(
+            imported
+                .folders
+                .iter()
+                .all(|f| segments(f) <= MAX_FOLDER_DEPTH)
+        );
+        assert_eq!(segments(&imported.bookmarks[0].folder), MAX_FOLDER_DEPTH);
+        let mut marks = Bookmarks::default();
+        let report = marks.import(imported, "2026-01-01T00:00:00Z");
+        assert_eq!(report.imported, 1);
+        assert_eq!(marks.folders().len(), MAX_FOLDER_DEPTH);
+        // A folder name with slashes is one segment, so it cannot get past the cap either.
+        assert_eq!(
+            join(&vec!["F"; MAX_FOLDER_DEPTH].join("/"), "a/b"),
+            vec!["F"; MAX_FOLDER_DEPTH].join("/")
+        );
+        assert_eq!(join("F", "a/b"), "F/a-b");
     }
 }

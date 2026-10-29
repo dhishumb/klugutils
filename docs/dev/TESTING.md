@@ -111,6 +111,52 @@ tar --exclude ./target --exclude ./bundle -cf - . | ssh megabox 'mkdir -p ~/ermi
 ssh megabox 'cd ~/ermine && cargo xtask bundle && SMOKE_DISPLAY=:98 tests/smoke.sh'
 ```
 
+## Fuzzing
+
+`fuzz/` holds cargo-fuzz (libFuzzer) targets for the parsers that read what a user may
+get from elsewhere or what a local client sends. It is its own Cargo workspace, so the
+root's `cargo build`/`test`/`clippy` never build it, and no shipped crate depends on it.
+It needs a nightly toolchain and cargo-fuzz:
+
+```sh
+rustup toolchain install nightly --profile minimal
+cargo install cargo-fuzz
+fuzz/run.sh                  # every target for 10 minutes, one after another
+fuzz/run.sh 60 markdown rpc  # some targets, 60 s each
+cargo +nightly fuzz list     # (in fuzz/) the targets
+```
+
+| Target | What it reads | Checked beyond "no panic" |
+|---|---|---|
+| `keys` | key strings (`<Ctrl-x>ab`), raw key events | print and parse again give the same sequence (three ambiguities kept from qutebrowser aside: bare `<`/`>`, `<Shift-1>`, a modifier key with its own modifier) |
+| `cmdline` | command lines: `split`, `;;`, aliases, arguments, `{url}`, completion | |
+| `config` | config.toml with `[[pattern]]`, `--check-config`, bindings into the mode manager | autoconfig.toml reads back without warnings, writes the same |
+| `urlmatch` | URL patterns and matching | a pattern prints as text that parses to it |
+| `bookmarks` | bookmarks.toml, quickmarks, the folder operations | what is written reads back the same; every bookmark's folder exists |
+| `importers` | Chrome JSON, Netscape HTML, qutebrowser `bookmarks/urls` | the import writes a bookmarks.toml that reads back the same |
+| `markdown` | the help-page renderer, `is_script_url` | only the renderer's tags and attributes; no `<script`; every `href` http(s), mailto, `ermine://` or relative, as a browser decodes it |
+| `rpc` | `ermine_rpc::Message::parse`, every line on the socket | a message written back is one line that parses again |
+| `session` | session TOML (`crates/ermine-app/src/session.rs`, compiled in as a module; no CEF), restored into the core pane model | written sessions read back and write the same |
+
+`run.sh` runs with debug assertions (overflow checks), AddressSanitizer, a 1 s limit per
+input and 2 GB of memory: a crash, hang or OOM stops the target and leaves the input in
+`fuzz/artifacts/<target>/`. Reproduce it with `cargo +nightly fuzz run -a <target>
+fuzz/artifacts/<target>/<file>`; fix it with a regression test in the crate's own tests
+(not only a corpus file) and keep the minimised input as `fuzz/corpus/<target>/seed-<name>`.
+
+libFuzzer keeps inputs to a few KB, too small to see stack depth or quadratic time. Also
+run a built target once on large crafted inputs (100,000 `> ` or `[`, 50,000 nested or
+unique folders, 20,000 bindings): `fuzz/target/<triple>/release/<target> -timeout=10 FILE`.
+The first fuzzing pass found its markdown, import and binding fixes that way.
+
+The corpus is `fuzz/corpus/<target>/`: a few `seed-*` files from the tests and docs,
+which are committed, plus whatever libFuzzer adds while it runs, which `fuzz/.gitignore`
+keeps out of git (delete it with `git clean -fdX fuzz/` along with `fuzz/target/`, about
+700 MB). Run every target for 10 minutes before a release that touches one of these
+parsers, and in each security pass; it is not a gate otherwise.
+`crates/ermine-core/tests/hostile_input.rs` is the cheap stable-toolchain stand-in that
+runs with the normal tests.
+
 ## Driving the real app
 
 Prefer scripted sessions and RPC over synthetic keys: they run the same on both
