@@ -44,7 +44,7 @@ def desc_for(name, desc):
     return desc.replace("qutebrowser", "Ermine")
 
 # Ermine-only settings (the `auth.*` and `panes.*` namespaces, which qutebrowser does not
-# have); same shape as configdata.yml entries.
+# have, and `content.javascript.jit`); same shape as configdata.yml entries.
 EXTRA = {
     "auth.kerberos.server_allowlist": {
         "type": {"name": "List", "valtype": "String"}, "default": [], "restart": True,
@@ -98,6 +98,10 @@ EXTRA = {
     "auth.client_cert.rules": {
         "type": {"name": "List", "valtype": "Dict"}, "default": [],
         "desc": 'Client certificate rules: a list of tables with `pattern` (a URL pattern the server must match), and optionally `subject` and `issuer` (text the identity\'s subject / issuer name must contain). The first rule whose pattern matches picks the first offered identity satisfying it. Example: `[{pattern = "https://*.corp.example.com/*", issuer = "Corp CA"}]`.',
+    },
+    "content.javascript.jit": {
+        "type": "Bool", "default": True, "supports_pattern": True,
+        "desc": "Compile JavaScript with V8's JIT compilers. `false` runs a site's scripts in V8's interpreter only (Chromium's per-site JIT setting, the renderer gets `--jitless`): compute-heavy scripts run many times slower and WebAssembly is unavailable, but the compilers behind most browser exploits are out of reach. Takes URL patterns, so the JIT can be off by default and on for chosen sites. A change applies to pages loaded after it (`:reload` applies it to an open page).",
     },
 }
 

@@ -649,6 +649,40 @@ if [[ $(cli eval 'location.href') == "$pages/frames.html?nav=qute://version" ]];
 else
     fail "a web page navigating to qute://version: now on $(cli eval 'location.href')"
 fi
+
+# --- content.javascript.jit: Chromium's per-site JIT setting. Off here, on by pattern for
+# localhost (a second site on the same server): the 127.0.0.1 renderer starts --jitless
+# (no WebAssembly, the typed-array loop many times slower), the localhost one has the JIT.
+# Zygote-forked renderers keep the zygote's command line on Linux, so `ps` cannot show
+# --jitless here (macOS shows it).
+jit_run() {
+    cli ":open -t $1" >/dev/null
+    retry 30 eval_is 'document.title.startsWith("jit ")' true && cli eval 'JSON.stringify(window.__jit)'
+}
+cli :set -t content.javascript.jit false >/dev/null
+cli ":set -t -u *://localhost/* content.javascript.jit true" >/dev/null
+jit_off=$(jit_run "$pages/jit.html?n=10000000")
+jit_on=$(jit_run "http://localhost:$pages_port/jit.html?n=10000000")
+cli :tab-close >/dev/null
+cli :tab-close >/dev/null
+cli :set -t content.javascript.jit true >/dev/null
+bad=$(python3 -I -B -c '
+import json, sys
+try:
+    off, on = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+except ValueError:
+    sys.exit(print("no result"))
+bad = []
+if off["wasm"] or not on["wasm"]:
+    bad.append("WebAssembly off %s, on %s" % (off["wasm"], on["wasm"]))
+if off["ms"] < 3 * max(on["ms"], 1):
+    bad.append("off %d ms is not 3x on %d ms" % (off["ms"], on["ms"]))
+print(", ".join(bad))' "$jit_off" "$jit_on")
+if [[ -z $bad ]]; then
+    pass "content.javascript.jit false, on for localhost: no WebAssembly, loop $(pyj 'v["ms"]' <<<"$jit_off") ms; with the JIT $(pyj 'v["ms"]' <<<"$jit_on") ms"
+else
+    fail "content.javascript.jit: $bad; off $jit_off, on $jit_on"
+fi
 kill "$pages_pid" 2>/dev/null
 
 # --- tab bar: hiding it gives the page its 26 px; a vertical tab bar is refused

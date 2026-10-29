@@ -19,6 +19,11 @@ is mostly Chromium's; what Ermine adds must not open holes around it.
   Serial and Web Bluetooth are not exposed to pages, and MIDI with sysex is denied without
   a prompt. No remote-debugging port is opened. Web pages cannot frame or navigate to
   `ermine://`/`qute://` pages, as Chrome treats `chrome://`.
+- **The JavaScript JIT, off where you choose.** `content.javascript.jit = false` runs
+  JavaScript in V8's interpreter only (Chromium's per-site JIT setting, renderers start
+  with `--jitless`), everywhere or per site with `[[pattern]]`; the JIT compilers are the
+  most exploited part of every browser. It is on by default, since heavy web apps slow
+  down without it; [CONFIG.md](CONFIG.md#the-javascript-jit) has the recipes.
 - **An audit of Ermine's own layer** (below), with a test for every fix.
 
 What that means in practice:

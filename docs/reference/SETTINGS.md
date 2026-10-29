@@ -799,6 +799,14 @@ Automatically mute tabs. Note that if the `:tab-mute` command is used, the mute 
 - Default: `false`
 - Per-site (`[[pattern]]`, `:set -u`)
 
+### content.javascript.jit
+
+Compile JavaScript with V8's JIT compilers. `false` runs a site's scripts in V8's interpreter only (Chromium's per-site JIT setting, the renderer gets `--jitless`): compute-heavy scripts run many times slower and WebAssembly is unavailable, but the compilers behind most browser exploits are out of reach. Takes URL patterns, so the JIT can be off by default and on for chosen sites. A change applies to pages loaded after it (`:reload` applies it to an open page).
+
+- Type: `Bool`
+- Default: `true`
+- Per-site (`[[pattern]]`, `:set -u`)
+
 ## completion
 
 ### completion.cmd_history_max_items

@@ -84,6 +84,38 @@ match = "https://intranet.corp.example.com/*"
 Patterns are `scheme://host/path` with `*` wildcards: `*://*.example.org/*` covers the
 domain and its subdomains over any scheme.
 
+### The JavaScript JIT
+
+`content.javascript.jit = false` runs a site's JavaScript in V8's interpreter only, as
+Edge's enhanced security mode does: the JIT compilers, where most browser exploits start,
+are not used. Ordinary pages work the same; compute-heavy scripts run many times slower
+(a numeric loop: about 40 times), and WebAssembly is not available. Off everywhere:
+
+```toml
+"content.javascript.jit" = false
+```
+
+Off by default, on for the sites that need the speed:
+
+```toml
+"content.javascript.jit" = false
+
+[[pattern]]
+match = "*://teams.microsoft.com/*"
+"content.javascript.jit" = true
+
+[[pattern]]
+match = "*://outlook.office.com/*"
+"content.javascript.jit" = true
+
+[[pattern]]
+match = "*://*.github.com/*"
+"content.javascript.jit" = true
+```
+
+Chromium decides it when a page gets its renderer process, so a change applies to pages
+loaded after it; `:reload` applies it to an open page. It holds in private windows too.
+
 ## Key bindings
 
 ```toml
