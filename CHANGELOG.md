@@ -9,6 +9,45 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.2.0] — 2026-10-29
+
+The rest of the first security pass: the JavaScript JIT per site, and fuzzing of every
+parser that reads text Ermine did not write.
+
+### Added
+
+- `content.javascript.jit` keeps a site's JavaScript away from V8's JIT compilers, the
+  part of every browser that attackers exploit most. With `false`, Chromium starts that
+  site's renderers with `--jitless` and its scripts run in V8's interpreter only, as in
+  Edge's enhanced security mode. The default is `true`, so nothing changes unless you set
+  it. It takes `[[pattern]]`, so the JIT can be off everywhere and on for Teams, Outlook or
+  GitHub, and applies from the next page load without a restart, in private windows too.
+  Without the JIT, WebAssembly is unavailable and compute-heavy scripts slow down (the test
+  page's numeric loop ran 20 to 50 times slower), while page loads of GitHub, MDN and a news
+  site barely changed. `docs/CONFIG.md` has both recipes.
+
+### Fixed
+
+- A binding written `<Shift-?>` (or `<Shift-:>`, any symbol Shift types) never fired: a
+  Shift+/ keypress arrives as a plain `?`, and the binding printed as `?` in `:bind` while
+  doing nothing. Such a binding now means the symbol, as `<Meta-Shift-?>` already did.
+- Large bookmark files were slow: 50,000 bookmarks took about 2 s to load at every start
+  and to import, quickmarks likewise, and 20,000 key bindings over a second at every
+  `:set`. Each entry was checked against all the ones before it; they are now looked up in
+  sets.
+- A Netscape bookmark file with very deeply nested folders could exhaust memory on
+  `:bookmark-import`, and a very deep folder in bookmarks.toml slowed every start. Folder
+  paths now keep at most 32 levels; deeper folders merge into the deepest one kept.
+- Help pages with very deep blockquotes or many unclosed brackets could overflow the
+  stack or take seconds. Only bundled docs are rendered there, so no web page could cause
+  it.
+
+### Development
+
+- `fuzz/` adds cargo-fuzz targets for key strings, command lines, config, URL patterns,
+  bookmarks and importers, Markdown, RPC lines and sessions; each ran 10 minutes clean
+  before this release (`docs/dev/TESTING.md`, "Fuzzing").
+
 ## [1.1.3] — 2026-10-29
 
 The first security pass: Chromium's sandbox and site isolation verified, device APIs

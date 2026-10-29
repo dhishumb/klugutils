@@ -80,6 +80,10 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   (`ERMINE_BLESS_DOCS=1 cargo test -p ermine-core docs`), the `ermine://help/<topic>`
   table and link rewriting, and a small hand-written markdown renderer (raw HTML escaped).
 - `extras/` — `ermine-extras`, a separate RPC script binary (`:prs`, `:term`, `:jump`).
+- `fuzz/` — cargo-fuzz targets for every parser of untrusted text (own `[workspace]`, never
+  built by the main one; `fuzz/run.sh [SECONDS] [TARGET...]`, `docs/dev/TESTING.md`). The
+  session target compiles `ermine-app/src/session.rs` in with `#[path]`: keep that file free
+  of other `crate::` dependencies.
 - `crates/ermine-app/src/shell/hints.rs` — `:hint`/`:hint-follow`, label drawing and the fired
   actions, `focus-input` (`gI`), `synth_mouse` (DevTools mouse events, also used by
   `click-element`); `src/js/hints.js` is the page-side script (element discovery through
