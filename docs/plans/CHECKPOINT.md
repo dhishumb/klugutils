@@ -4,6 +4,10 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-10-29)
 
+- **1.3.0 published and installed** (v1.3.0 = 51d5738: JSON and Markdown viewers in the
+  page's own origin, `content.viewer.json`/`.markdown`; CEF pump stall after a long pump
+  fixed; megabox 76/76 on Vulkan and GL). Everything the user ordered on 2026-10-28
+  (memory pass, security pass, the Chromium plan, now "harden and keep") is done.
 - **1.2.0 published and installed** (v1.2.0 = 56b6c8f: `content.javascript.jit` per site
   through Chromium's JAVASCRIPT_JIT content setting, no restart; `fuzz/` with 9 cargo-fuzz
   targets, 5 core fixes; megabox 71/71 on Vulkan and GL). The security plan's items 1-6
@@ -27,7 +31,10 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 - **Linux uploads** (1.1.0 to 1.1.3 tarballs built on megabox) are blocked by the
   permission check; the user decides whether to drop them from the ritual or run the
   upload themselves.
-- **Next:** the built-in JSON and Markdown viewers (builder running).
+- **Candidates for next (not started; the user picks):** the docs builder's findings
+  (`[[`/`]]`, `tab-focus stack-*`, `prompt-fileselect-external` bound but unimplemented;
+  per-site JS/image toggles applied only at browser creation; ~257 settings never read;
+  PKGBUILD deps), tab discarding, a `--process-per-site` opt-in, the next CEF build.
 - **Known gaps from 1.1.0:**
   - spellcheck: CEF `set_preference` returns 0 for every pref; Alloy shows no underlines;
   - notifications: permission wired, macOS banner display not verified;
