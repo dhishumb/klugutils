@@ -9,6 +9,30 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.1.2] — 2026-10-29
+
+### Fixed
+
+- The undo stack kept every closed tab and pane for the whole session:
+  `tabs.undo_stack_size` (100 by default) was accepted but never applied. The oldest entries
+  are now dropped beyond it; `-1` keeps all and `0` keeps none, as in qutebrowser.
+- A DevTools call to a pane that closed before it answered never finished, so an RPC
+  `js.eval` (or a userscript page dump) whose pane closed waited forever and kept its
+  connection's thread alive. Such calls now fail at once with "the pane closed".
+
+### Changed
+
+- The chrome asks for two swapchain images instead of three. It redraws only on events, so
+  the third image bought nothing and cost a full-window buffer (about 15 MB on a Retina
+  display).
+
+### Added
+
+- `ermine://version` lists counters for the browser's long-lived state (tabs, panes, closing
+  panes, pending DevTools calls, the undo stack, RPC connections and waiters, the log tail,
+  the history copy, ...), for spotting leaks. `tools/memstat.sh PID` prints resident and
+  physical-footprint memory for Ermine and each of its helper processes.
+
 ## [1.1.1] — 2026-10-29
 
 ### Fixed

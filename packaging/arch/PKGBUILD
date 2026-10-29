@@ -4,7 +4,7 @@
 # tarball is downloaded first (see README.md) and `source=` names the local file.
 
 pkgname=ermine-bin
-pkgver=1.1.1
+pkgver=1.1.2
 pkgrel=1
 pkgdesc='Keyboard-driven web browser (qutebrowser re-implementation on CEF)'
 arch=(x86_64)
