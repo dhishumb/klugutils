@@ -386,6 +386,39 @@ else
     fail ":bind <Alt-h>: expected pane-focus left, got: $out"
 fi
 
+# --- prompt.ask kind text with items (the Python SDK's pick): the answer is the text typed
+# or accepted, plus the index of the item it names (null for other text).
+# pick_answer TEXT: open the prompt from the SDK, accept TEXT, print [answer, index].
+pick_answer() {
+    python3 -I -B - "$root/sdks/python" >"$work/pick.out" 2>"$work/pick.err" <<'PY' &
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import ermine
+e = ermine.connect()
+items = ["alpha", {"text": "beta", "desc": "second", "extra": "B"}, "gamma"]
+print(json.dumps(e.pick("Pick", items)), flush=True)
+PY
+    local pid=$!
+    # :prompt-accept is refused until the prompt is up.
+    if ! retry 10 cli :prompt-accept "$1" >/dev/null 2>&1; then
+        cli :mode-leave >/dev/null 2>&1
+    fi
+    wait "$pid"
+    cat "$work/pick.out"
+}
+out=$(pick_answer beta)
+if [[ $out == '["beta", 1]' ]]; then
+    pass "prompt.ask text with items: beta is item 1"
+else
+    fail "prompt.ask text with items: expected [\"beta\", 1], got: $out $(cat "$work/pick.err")"
+fi
+out=$(pick_answer zeta)
+if [[ $out == '["zeta", null]' ]]; then
+    pass "prompt.ask text with items: other text has index null"
+else
+    fail "prompt.ask text with items: expected [\"zeta\", null], got: $out $(cat "$work/pick.err")"
+fi
+
 # --- removed names: config.toml still loaded, the old values went nowhere, each name
 # warned at startup, and :set / config.get refuse them with the same sentence
 out=$(cli get tabs.wrap)

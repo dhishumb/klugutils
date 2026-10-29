@@ -79,7 +79,7 @@ pane unless they are given a `pane`.
 | `pane.move` | `pane`, `tab` (a tab id in the pane's window, or `"new"`; or `index`) | `tab` that received the pane, which becomes current, as `:pane-move` does; a tab left without panes closes; moving into its own tab, or `"new"` for a tab's only pane, is `-32602` |
 | `pane.layout` | `tab?` (or `index?`), `layout` (`tile`, `monocle` or `toggle`) | `tab` |
 | `message.show` | `text`, `level?` (`info`, `warning`, `error`) | `null` |
-| `prompt.ask` | `kind` (`yesno`, `text`, `alert`, `choice`), `title`, `default?`, `items?` (for `choice`) | `{answer}` once answered (`choice`: the index, plus `item`); `-32002` when dismissed |
+| `prompt.ask` | `kind` (`yesno`, `text`, `alert`, `choice`), `title`, `default?`, `items?` (for `choice`: strings; for `text`: suggestions listed in the completion panel and filtered as the answer is typed, as `gM` filters folders: strings or `{text, desc?, extra?}`) | `{answer}` once answered (`choice`: the index, plus `item`; `text` with `items`: plus `index`, the item whose `text` is the answer, or `null`); `-32002` when dismissed |
 | `command.register` | `name`, `desc?`, `args?: [{name, kind?, short?, desc?, choices?}]` (`kind`: `positional` default, `optional`, `vararg`, `flag`, `option`), `count?`, `modes?`, `maxsplit?` | `{name}`; the command exists until the connection closes; built-in names are refused |
 | `command.unregister` | `name` | `{name}` |
 | `keys.bind` | `key`, `command` (a command line), `mode?` (`normal`) | `{key, mode, command}`; session-only, removed when the connection closes |

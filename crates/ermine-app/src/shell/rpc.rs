@@ -178,6 +178,31 @@ fn list_of(p: &Map<String, Json>, key: &str) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// `prompt.ask`'s `items` for a text prompt: strings, or `{text, desc?, extra?}` objects
+/// (the completion panel's three columns). `None` when absent or empty.
+fn suggest_items(p: &Map<String, Json>) -> Option<Vec<ermine_core::completion::Item>> {
+    let field = |v: &Json, key: &str| v.get(key).and_then(Json::as_str).unwrap_or("").to_string();
+    let items: Vec<_> = p
+        .get("items")?
+        .as_array()?
+        .iter()
+        .filter_map(|v| match v {
+            Json::String(s) => Some(ermine_core::completion::Item {
+                text: s.clone(),
+                desc: String::new(),
+                extra: String::new(),
+            }),
+            Json::Object(_) => Some(ermine_core::completion::Item {
+                text: field(v, "text"),
+                desc: field(v, "desc"),
+                extra: field(v, "extra"),
+            }),
+            _ => None,
+        })
+        .collect();
+    (!items.is_empty()).then_some(items)
+}
+
 impl Shell {
     pub fn rpc_connected(&mut self, conn: u64) {
         self.rpc_conns.insert(conn, RpcConn::default());
@@ -943,18 +968,32 @@ impl Shell {
                             }
                         }),
                     },
-                    "text" => PromptKind::Text {
-                        default: str_of(&p, "default").unwrap_or_default(),
-                        suggest: None,
-                        on_answer: Box::new(move |_, answer| {
-                            if let Some(r) = r {
-                                match answer {
-                                    Some(text) => r.ok(json!({"answer": text})),
-                                    None => r.err(RpcError::new(ERR_CANCELLED, "prompt dismissed")),
+                    "text" => {
+                        // `items`: suggestions filtered as the answer is typed (as `gM`'s
+                        // folders are); the result then names the item the answer is.
+                        let items = suggest_items(&p);
+                        let texts: Option<Vec<String>> = items
+                            .as_ref()
+                            .map(|v| v.iter().map(|i| i.text.clone()).collect());
+                        PromptKind::Text {
+                            default: str_of(&p, "default").unwrap_or_default(),
+                            suggest: items.map(|v| ("Items".to_string(), v)),
+                            on_answer: Box::new(move |_, answer| {
+                                if let Some(r) = r {
+                                    match (answer, texts) {
+                                        (Some(text), Some(texts)) => {
+                                            let index = texts.iter().position(|t| *t == text);
+                                            r.ok(json!({"answer": text, "index": index}))
+                                        }
+                                        (Some(text), None) => r.ok(json!({"answer": text})),
+                                        (None, _) => {
+                                            r.err(RpcError::new(ERR_CANCELLED, "prompt dismissed"))
+                                        }
+                                    }
                                 }
-                            }
-                        }),
-                    },
+                            }),
+                        }
+                    }
                     "choice" => {
                         let items = list_of(&p, "items");
                         if items.is_empty() {
@@ -1187,6 +1226,24 @@ mod tests {
         assert!(c.wants("tab.url"));
         assert!(c.wants("quit"));
         assert!(!c.wants("mode.entered"));
+    }
+
+    #[test]
+    fn prompt_items() {
+        let p = json!({"items": ["a", {"text": "t2", "desc": "Title", "extra": "https://x"}, 3]});
+        let items = suggest_items(p.as_object().unwrap()).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!((items[0].text.as_str(), items[0].desc.as_str()), ("a", ""));
+        assert_eq!(
+            (
+                items[1].text.as_str(),
+                items[1].desc.as_str(),
+                items[1].extra.as_str()
+            ),
+            ("t2", "Title", "https://x")
+        );
+        assert!(suggest_items(json!({"items": []}).as_object().unwrap()).is_none());
+        assert!(suggest_items(json!({}).as_object().unwrap()).is_none());
     }
 
     #[test]

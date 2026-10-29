@@ -298,6 +298,15 @@ class Ermine extends EventEmitter {
   async choose(title, items, def = 0) {
     return (await this.call("prompt.ask", { kind: "choice", title, items, default: def })).answer;
   }
+  /** Ask for text with `items` (strings or `{text, desc?, extra?}`) as suggestions the typed
+   * answer filters; resolves with `{answer, index}`, `index` the item whose text the answer
+   * is, else null (rejects when dismissed). */
+  async pick(title, items, def) {
+    const params = { kind: "text", title, items };
+    if (def !== undefined) params.default = def;
+    const r = await this.call("prompt.ask", params);
+    return { answer: r.answer, index: r.index ?? null };
+  }
   windows() {
     return this.call("window.list");
   }
