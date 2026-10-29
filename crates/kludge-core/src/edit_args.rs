@@ -317,6 +317,29 @@ mod tests {
         }
     }
 
+    /// The same split for the cloud verbs: `kl cloud` is the tab, `kl
+    /// cloud s3 ls` the subcommand.
+    #[test]
+    fn kl_cloud_is_the_tab_and_kl_cloud_s3_ls_the_subcommand() {
+        let c = cwd("quick-cloud");
+        let d = &c.0;
+        assert_eq!(parse("cloud", true, d), Ok(Invocation::Tab("cloud")));
+        for line in [
+            "cloud s3 ls",
+            "cloud s3 get logs/readme.txt -o r.txt",
+            "cloud ddb scan users -n 2 --json",
+            "cloud valkey keys user:* --conn cache1",
+            "cloud vault ls ap000001/plat",
+        ] {
+            assert_eq!(parse(line, true, d), Ok(Invocation::Dispatch), "kl {line}");
+            assert_eq!(
+                parse(line, false, d),
+                Ok(Invocation::Dispatch),
+                "kludge {line}"
+            );
+        }
+    }
+
     /// Flags and subcommands go to the dispatch; `--tab e` is unchanged.
     #[test]
     fn flags_and_subcommands_are_dispatched() {

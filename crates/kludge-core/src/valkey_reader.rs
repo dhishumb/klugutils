@@ -75,19 +75,9 @@ impl CloudValkeyReader {
         let conn = conn.trim().to_string();
         self.rt.spawn(async move {
             let label = shown(&conn);
-            let resolved = {
-                let conn = conn.clone();
-                tokio::task::spawn_blocking(move || resolve_env(kv, &profile, &conn))
-                    .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r)
-            };
-            let r = match resolved {
+            let r = match valkey_access(&hub, kv, profile, conn, &cwd).await {
                 Err(e) => Err(e),
-                Ok((env, venv)) => match access_for(&hub, env, venv, &cwd).await {
-                    Err(e) => Err(e),
-                    Ok(a) => op(hub.backends().kv, a).await,
-                },
+                Ok(a) => op(hub.backends().kv, a).await,
             };
             let _ = tx.send(r.map_err(|e| format!("valkey {label}: {e}")));
         });
@@ -95,11 +85,40 @@ impl CloudValkeyReader {
     }
 }
 
+/// The access for connection `conn` (a URL, a stored alias, `profile`, an
+/// `[aws]` cache) over `profile`: the one resolver every Valkey read from
+/// outside the Cloud tab goes through (the HTTP tab's providers, `kl cloud
+/// valkey keys / get`). Store reads on a blocking task; an IAM target's
+/// credentials from the hub's `CredCache`. The error is unprefixed (callers
+/// name the connection with [`shown`]).
+pub(crate) async fn valkey_access(
+    hub: &CloudHub,
+    kv: Arc<dyn KvStore>,
+    profile: String,
+    conn: String,
+    cwd: &std::path::Path,
+) -> Result<Access, String> {
+    let (env, venv) = tokio::task::spawn_blocking(move || resolve_env(kv, &profile, &conn))
+        .await
+        .map_err(|e| e.to_string())??;
+    access_for(hub, env, venv, cwd).await
+}
+
+/// The connection `kl cloud valkey keys / get` reads without `--conn`:
+/// `[http.providers] valkey` (what the providers list reads), else
+/// `profile` (the profile's own `VALKEY_*`).
+pub(crate) fn default_conn(providers_valkey: &str) -> String {
+    match providers_valkey.trim() {
+        "" => connections::PROFILE_CONN.to_string(),
+        c => c.to_string(),
+    }
+}
+
 /// A boxed, sendable future (the cloud crate's `BoxFut` shape, owned).
 type Fut<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
 
 /// `conn` as an error may name it: a URL with its password masked.
-fn shown(conn: &str) -> String {
+pub(crate) fn shown(conn: &str) -> String {
     if is_url(conn) {
         connections::mask_url(conn)
     } else {
@@ -119,13 +138,14 @@ fn resolve_env(
     profile: &str,
     conn: &str,
 ) -> Result<(CloudEnv, CloudEnv), String> {
-    let store = EnvStore::new(kv.clone());
-    let p = store.load(profile)?;
-    let shared = store.load(kludge_storage::SHARED_PROFILE)?;
-    let env = p
-        .map(|p| CloudEnv::from_profile(&p))
-        .unwrap_or_else(|| CloudEnv::new(profile, Vec::new(), Vec::new()))
-        .with_shared(shared.as_ref());
+    let env = match profile_env(&kv, profile)? {
+        Some(env) => env,
+        None => CloudEnv::new(profile, Vec::new(), Vec::new()).with_shared(
+            EnvStore::new(kv.clone())
+                .load(kludge_storage::SHARED_PROFILE)?
+                .as_ref(),
+        ),
+    };
     let conns = if is_url(conn) {
         Vec::new()
     } else {
@@ -133,6 +153,20 @@ fn resolve_env(
     };
     let venv = resolve_conn(&env, &conns, conn)?;
     Ok((env, venv))
+}
+
+/// Profile `profile`'s cloud env, backed by `shared`; `None` when there is
+/// no such profile. Store reads only.
+pub(crate) fn profile_env(
+    kv: &Arc<dyn KvStore>,
+    profile: &str,
+) -> Result<Option<CloudEnv>, String> {
+    let store = EnvStore::new(kv.clone());
+    let Some(p) = store.load(profile)? else {
+        return Ok(None);
+    };
+    let shared = store.load(kludge_storage::SHARED_PROFILE)?;
+    Ok(Some(CloudEnv::from_profile(&p).with_shared(shared.as_ref())))
 }
 
 /// The env connection `conn` (a URL, a stored alias, `profile`, or an

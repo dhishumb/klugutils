@@ -512,7 +512,26 @@ pub struct MockS3 {
     pub calls: Mutex<Vec<String>>,
 }
 
+/// How many of `calls` are writes (`Put` / `Delete` / `PutItem` /
+/// `DeleteItem` lines).
+fn writes_in(calls: &Mutex<Vec<String>>) -> usize {
+    calls
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|c| {
+            let op = c.split(' ').next().unwrap_or("");
+            matches!(op, "Put" | "Delete" | "PutItem" | "DeleteItem")
+        })
+        .count()
+}
+
 impl MockS3 {
+    /// The writes (`put` / `delete`) called so far.
+    pub fn writes(&self) -> usize {
+        writes_in(&self.calls)
+    }
+
     /// Two buckets; `logs` has folders and a JSON object.
     pub fn sample() -> Self {
         let mut o = BTreeMap::new();
@@ -721,6 +740,11 @@ fn sort_key(item: &Value, attr: &str) -> (f64, String) {
 }
 
 impl MockDynamo {
+    /// The writes (`put_item` / `delete_item`) called so far.
+    pub fn writes(&self) -> usize {
+        writes_in(&self.calls)
+    }
+
     /// A table from a `DescribeTable` `Table` object (keys, indexes,
     /// attribute types) holding `items`.
     pub fn add_described(&mut self, table: Value, items: Vec<Value>) {

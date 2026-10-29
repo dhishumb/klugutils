@@ -553,6 +553,67 @@ login fails the AWS services without calling them
 (`fail: no credentials (see above)`). The exit code is 1 when a
 configured service fails, or when nothing is configured at all; else 0.
 
+### Reading from the shell: `kl cloud <service> <verb>`
+
+```
+kl cloud s3 ls [bucket[/prefix]] [--all]
+kl cloud s3 get <bucket/key> [-o file]
+kl cloud ddb ls
+kl cloud ddb scan <table> [-n 50] [--raw]
+kl cloud ddb get <table> '<key json>' [--raw]
+kl cloud valkey keys [pattern] [-n 200] [--conn <c>]
+kl cloud valkey get <key> [--conn <c>]
+kl cloud vault ls [path]
+```
+
+Quick reads without opening the tab (`kl cloud` alone opens it). They
+are read-only whatever `[cloud] allow_writes` says, use the profile's
+credentials the way `kludge cloud check` does (a stored login is
+reused), and need no server. Every verb takes `--profile` / `--env`
+(default `[profiles] active`) and `--json`; data goes to stdout,
+messages to stderr; exit 0, 1 when it failed (not found, denied), 2 on
+a usage error.
+
+```
+$ kl cloud s3 ls logs
+PRE                            2024/
+33   2024-02-01T00:00:00.000Z  config.json
+5    2024-02-01T00:00:00.000Z  readme.txt
+$ kl cloud ddb get users '{"pk": "user#1", "sk": "profile"}'
+{
+  "age": 36,
+  "name": "Ada",
+  "pk": "user#1",
+  "sk": "profile"
+}
+$ kl cloud valkey get profile:1 --conn cache1
+hash  no ttl  2 elements  (cache1)
+name  Ada
+role  admin
+$ kl cloud vault ls ap000001/plat
+ap000001/plat/tenant01/
+ap000001/plat/tenant02/
+```
+
+- `s3 ls` lists one page of keys (a note says when there are more);
+  `--all` follows every continuation token. With `S3_BUCKETS` in the
+  profile the bucket list is those names, as in the view.
+- `s3 get` writes the object's bytes as stored: to stdout when piped,
+  to a file with `-o`; a binary object is refused on a terminal.
+  `--json` gives `body` (text) or `body_base64`.
+- `ddb scan` prints one JSON item per line with plain values; `--raw`
+  keeps DynamoDB JSON. `ddb get`'s key is plain JSON (a string is `S`,
+  a number `N`) or DynamoDB JSON (`{"pk": {"S": "user#1"}}`).
+- The Valkey verbs take `--conn`: a stored connection's name,
+  `aws:<cache>` (an `ELASTICACHE_CACHES` entry), `profile` (the
+  profile's own `VALKEY_*`) or a `redis://` / `rediss://` URL - its
+  password is masked in every message. Without it they use
+  `[http.providers] valkey`, then `profile`. `valkey get` prints the
+  first page of a collection (200 elements, a stream's newest 100) and
+  says when there is more; the type, TTL and size go to stderr.
+- **`vault ls` prints paths, never a value** - only `LIST` is sent. The
+  Vault view is read-only with no export, and the CLI keeps that rule.
+
 ## Using it
 
 ### Everywhere

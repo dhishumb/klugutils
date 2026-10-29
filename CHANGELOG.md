@@ -33,6 +33,21 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   profile's values and a fresh token in a 0600 variables file (removed
   afterwards; nothing secret in argv). Needs `hurl` on PATH (`brew
   install hurl`).
+- **Quick access to the Cloud tab's data from the shell** (slice 4 of
+  `docs/plans/cli-quick-access.md`): `kl cloud s3 ls [bucket[/prefix]]
+  [--all]`, `s3 get <bucket/key> [-o file]`, `ddb ls`, `ddb scan <table>
+  [-n 50] [--raw]`, `ddb get <table> '<key json>' [--raw]`, `valkey keys
+  [pattern] [-n 200]`, `valkey get <key>`, `vault ls [path]`. Read-only,
+  whatever `[cloud] allow_writes` says; credentials resolve as `kludge
+  cloud check` resolves them (a stored login reused). `ddb get` takes a
+  plain key (`{"pk": "user#1"}`) or DynamoDB JSON; `s3 get` writes the
+  bytes as stored (to a file with `-o`; a binary object is refused on a
+  terminal). The Valkey verbs take `--conn` (a stored connection, `aws:
+  <cache>`, `profile` or a `redis[s]://` URL, its password never
+  printed), default `[http.providers] valkey`, then `profile`. **`vault
+  ls` prints paths, never a value.** Every verb has `--json`,
+  `--profile` / `--env` and exits 0 / 1 / 2. `kl cloud` alone still
+  opens the tab; `kludge cloud valkey list | add | rm` are unchanged.
 
 ## [5.14.0] — 2026-10-28
 

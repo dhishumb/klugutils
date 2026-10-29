@@ -28,8 +28,9 @@
 //!
 //! **Build gate.** `Out` and `json_text` are in every build (`kg` uses
 //! them). The rest (`mod quick`, re-exported here) exists only in a build
-//! with an area that uses it - `any(feature = "tab-http")` today; the
-//! slim build has none, and the code would be dead there. An area that
+//! with an area that uses it - `any(feature = "tab-http", feature =
+//! "tab-notes", feature = "tab-cloud")` today; the slim build has none, and the code would be
+//! dead there. An area that
 //! adopts it adds its feature to the `any(..)` (four places: the `usage`
 //! field, the `use`, `mod quick`, the tests); a core verb (`kg show`,
 //! completions) drops the gate.
@@ -44,7 +45,7 @@ pub(crate) struct Out {
     /// Exit 1.
     pub failed: bool,
     /// Exit 2 (wins over `failed`).
-    #[cfg(any(feature = "tab-http", feature = "tab-notes"))]
+    #[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
     pub usage: bool,
     pub value: serde_json::Value,
 }
@@ -64,11 +65,11 @@ pub(crate) fn json_text(v: &serde_json::Value) -> String {
     s
 }
 
-#[cfg(any(feature = "tab-http", feature = "tab-notes"))]
+#[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
 pub(crate) use quick::*;
 
 /// The verbs' half of the contract (see the build gate above).
-#[cfg(any(feature = "tab-http", feature = "tab-notes"))]
+#[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
 mod quick {
     use super::Out;
 
@@ -328,7 +329,7 @@ mod quick {
     }
 }
 
-#[cfg(all(test, any(feature = "tab-http", feature = "tab-notes")))]
+#[cfg(all(test, any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud")))]
 mod tests {
     use std::sync::Arc;
 
@@ -464,6 +465,54 @@ mod tests {
             assert_eq!(out.code(), EXIT_USAGE, "{bad:?}: {:?}", out.notes);
             let err = out.notes.join("\n");
             let usage = crate::http_cmd::usage_of(bad[0]);
+            assert!(
+                err.contains(usage.lines().next().unwrap().trim()),
+                "{bad:?}: the verb's help on stderr: {err}"
+            );
+            assert!(out.stdout.is_empty(), "{bad:?}");
+        }
+    }
+
+    /// The same contract over the cloud verbs (`kl cloud <service>
+    /// <verb>`), against the kludge-tab-cloud mocks and a fake Vault.
+    #[cfg(feature = "tab-cloud")]
+    #[test]
+    fn every_cloud_verb_prints_json_and_a_usage_error_exits_2() {
+        let fx = crate::cloud_cmd::quick::tests::Fixture::new();
+        let env = fx.env();
+        let run = |args: &[&str]| crate::cloud_cmd::quick::run_verb(&env, &s(args));
+        let rows: &[(&[&str], &[&str])] = &[
+            (&["s3", "ls", "--json"], &["s3", "ls", "a", "b"]),
+            (&["s3", "ls", "logs/2024/", "--json"], &["s3", "ls", "--nope"]),
+            (&["s3", "get", "logs/readme.txt", "--json"], &["s3", "get", "logs"]),
+            (&["ddb", "ls", "--json"], &["ddb", "ls", "x"]),
+            (
+                &["ddb", "scan", "users", "-n", "2", "--json"],
+                &["ddb", "scan", "users", "-n", "many"],
+            ),
+            (
+                &["ddb", "get", "users", r#"{"pk":"user#1","sk":"profile"}"#, "--json"],
+                &["ddb", "get", "users", "not json"],
+            ),
+            (
+                &["valkey", "keys", "user:*", "--conn", "cache1", "--json"],
+                &["valkey", "keys", "a", "b"],
+            ),
+            (
+                &["valkey", "get", "profile:1", "--conn", "cache1", "--json"],
+                &["valkey", "get"],
+            ),
+            (&["vault", "ls", "--json"], &["vault", "ls", "--conn", "x"]),
+        ];
+        for (ok, bad) in rows {
+            let out = run(ok);
+            assert_eq!(out.code(), EXIT_OK, "{ok:?}: {:?}", out.notes);
+            serde_json::from_str::<serde_json::Value>(&out.stdout)
+                .unwrap_or_else(|e| panic!("{ok:?}: {e}: {}", out.stdout));
+            let out = run(bad);
+            assert_eq!(out.code(), EXIT_USAGE, "{bad:?}: {:?}", out.notes);
+            let err = out.notes.join("\n");
+            let usage = crate::cloud_cmd::quick::usage_of(&format!("{} {}", bad[0], bad[1]));
             assert!(
                 err.contains(usage.lines().next().unwrap().trim()),
                 "{bad:?}: the verb's help on stderr: {err}"

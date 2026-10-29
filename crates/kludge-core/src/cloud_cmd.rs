@@ -40,6 +40,10 @@ use kludge_tab_cloud::check::{self, ValkeyPick};
 use kludge_tab_cloud::connections::{ConnAuth, ConnStore, ValkeyConn};
 use kludge_tab_cloud::elasticache::{self, CacheEntry};
 
+/// The quick-access reads: `s3 ls / get`, `ddb ls / scan / get`, `valkey
+/// keys / get`, `vault ls`.
+pub(crate) mod quick;
+
 /// The check's report text and exit code for `profile` (default: the
 /// `[profiles] active` one) in `kv`, probing through `backends`.
 #[cfg(test)]
@@ -614,6 +618,10 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
             }
             Ok(())
         }
+        (Some(service @ ("s3" | "ddb" | "vault")), rest) => quick::run(rt, service, rest),
+        (Some("valkey"), rest) if rest.first().is_some_and(|v| quick::is_verb("valkey", v)) => {
+            quick::run(rt, "valkey", rest)
+        }
         (Some("valkey"), rest) => {
             let kv = crate::config_cmd::open_db()?.kv;
             let stdin = || std::io::read_to_string(std::io::stdin());
@@ -709,6 +717,19 @@ fn print_help() {
          CLOUD_PASSWORD, AWS_REGION, CLOUD_ROLE, CLOUD_ACCOUNT. Values are never\n\
          printed. See docs/guides/cloud.md."
     );
+    eprintln!(
+        "\nQUICK ACCESS (read-only, whatever [cloud] allow_writes says; `kl cloud s3 ls`\n\
+         is the subcommand, `kl cloud` the tab; --json on each, exit 1 when it failed):"
+    );
+    for u in quick::help_lines() {
+        let mut lines = u.lines();
+        if let Some(first) = lines.next() {
+            eprintln!("  {first}");
+        }
+        for l in lines {
+            eprintln!("      {}", l.trim_start());
+        }
+    }
 }
 
 #[cfg(test)]

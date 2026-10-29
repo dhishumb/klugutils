@@ -1185,6 +1185,10 @@ resolves the credentials (printing the source and expiry - `stored,
 one `ok` / `fail: <error>` / `skip` line each with timings; exit 1 when
 a configured service fails. No server needed; a fresh login's set is
 stored, nothing else is written.
+`kl cloud s3 ls | s3 get | ddb ls | ddb scan | ddb get | valkey keys |
+valkey get | vault ls` read the same data from the shell (read-only,
+`--json`, `--profile`; `vault ls` prints paths, never values; see
+`docs/guides/cloud.md`).
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |

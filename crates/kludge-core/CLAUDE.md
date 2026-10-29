@@ -1563,7 +1563,8 @@ more of them under load (counting them failed the test there).
   active`), read once when the area opens its environment.
 - Build gate: only `Out` (minus `usage`) and `json_text` are in every
   build (`kg` uses them); the rest sits in `mod quick` under
-  `cfg(any(feature = "tab-http"))` so the slim build has no dead code. An
+  `cfg(any(feature = "tab-http", feature = "tab-cloud"))` so the slim
+  build has no dead code. An
   area adopting it adds its feature to that `any(..)` (the `usage` field,
   the `use`, `mod quick`, the tests); a core verb drops the gate.
 - Shape of an area: a pure `parse_verb(verb, args) -> Result<Cmd, Usage>`,
@@ -1603,7 +1604,7 @@ variables file, its mode and the child env),
 `edit_args::tests::kl_http_is_the_tab_and_kl_http_ls_the_subcommand`.
 
 **Notes verbs** (`notes_cmd.rs`, feature `tab-notes`; `cli_out`'s gate is
-`any(tab-http, tab-notes)`): `ls [--category c] [-n 20]`, `show
+`any(tab-http, tab-notes, tab-cloud)`): `ls [--category c] [-n 20]`, `show
 <title|id> [--raw]`, `search <query> [--related] [-n 20]`, `daily [--raw]`,
 `links <title|id>`, all read-only over `kludge_tab_notes::cli`
 (`all_notes`, `find_note`, `search`, `related`, `daily`, `backlinks`,
@@ -1627,6 +1628,46 @@ temp SQLite store, five notes on the fake model, the last through
 `cli_out::tests::every_verb_prints_json_and_a_usage_error_exits_2`, and the
 PROBE's `kl notes ls` / `kl notes show` rows (500 notes, `fixture_notes`).
 
+**Cloud verbs** (`cloud_cmd/quick.rs`, feature `tab-cloud`; `docs/plans/
+cli-quick-access.md` section 8): `s3 ls [bucket[/prefix]] [--all]`, `s3
+get <bucket/key> [-o file]`, `ddb ls`, `ddb scan <table> [-n 50]
+[--raw]`, `ddb get <table> '<key json>' [--raw]`, `valkey keys [pattern]
+[-n 200] [--conn c]`, `valkey get <key> [--conn c]`, `vault ls [path]`.
+`cloud_cmd::run` routes `s3` / `ddb` / `vault` and `valkey keys | get`
+(`quick::is_verb`) here; `valkey list | add | rm` stay the connection
+manager. `VERBS` holds the usage lines (`usage_of`; `help_lines` feeds
+`cloud --help`). `CloudCli { kv, rt, hub, cwd, default_profile,
+providers_valkey, tty }` is the environment (`open`: the store directly,
+`CloudHub::new` of the CLI's own; tests: `over(..)` with
+`CloudHub::with_parts(CredCache, mocks.backends())`). AWS access is
+`valkey_reader::profile_env` + `auth::source_in` + the hub's `CredCache`
+(as `cloud check`); S3 / DynamoDB lists go through `scoped::list_buckets`
+/ `list_tables` (`S3_BUCKETS` / `DYNAMODB_TABLES` honoured, a stderr note
+says so) and errors through `scoped::hint`. `s3 get` is `head` + one
+`get_range`; `exec` returns a `Reply { out, raw }` so the bytes go to
+stdout untouched (refused on a tty when not UTF-8). `ddb get`'s key is
+plain JSON (`key_av`: string -> S, number -> N, bool -> BOOL) or
+DynamoDB JSON. Valkey goes through `valkey_reader::valkey_access` (the
+providers reader's resolver) and `valkey::inspect_typed` (one page per
+type, `truncated` in the JSON and a note); `SCAN` pages of 1000 until
+`-n` is passed. `vault ls` calls `VaultHub::list` only (never a read) and
+prints `path/name`. Only reads are called on the traits.
+
+Tests: `cloud_cmd::quick::tests` (`Fixture`: a SQLite store in a temp
+dir, profile `dev` with static keys, the fake Vault, `VALKEY_URL`, an
+`[aws]` cache, a stored `cache1`; the mocks behind a hub of its own):
+`the_verbs_parse`, `s3_ls_lists_buckets_keys_and_every_page_with_all`,
+`s3_get_writes_the_bytes_as_stored`, `ddb_ls_scan_and_get`,
+`valkey_keys_respects_n_and_get_reads_every_type`,
+`valkey_connection_choice` (stored name, `aws:<name>`, bare cache name,
+`profile`, a URL, the `[http.providers] valkey` default; `MockKv::targets`
+records the target per `SCAN`; the password never printed),
+`vault_ls_prints_paths_never_values` (every value of the fake's sample
+checked against stdout and stderr; the fake's request log has no
+`/data/` read), `no_verb_writes_even_with_allow_writes`
+(`MockS3::writes` / `MockDynamo::writes` stay 0); and the contract row
+`cli_out::tests::every_cloud_verb_prints_json_and_a_usage_error_exits_2`.
+
 ## The Valkey reader (`valkey_reader.rs`, feature `tab-cloud`)
 
 `CloudValkeyReader { hub: Arc<CloudHub>, kv, rt, ctx, profile }`
@@ -1649,7 +1690,12 @@ profile sets no VALKEY_URL / VALKEY_HOST; its [aws] caches are: <names>
 - name one of those in [http.providers] valkey` (the `merge(own,
 shared)` ids without `aws:`; `none - add one to ELASTICACHE_CACHES or a
 [manual] connection in the Cloud tab` when empty); an unknown alias ends
-`; the connections are: <stored aliases>, <cache names>`. Tests:
+`; the connections are: <stored aliases>, <cache names>`.
+`valkey_access(hub, kv, profile, conn, cwd)` is that resolution on its
+own (the reader's `run` and `kl cloud valkey keys / get` both call it);
+`profile_env(kv, name)` is a profile's `CloudEnv` backed by `shared`
+(`None` for no such profile); `default_conn` is the CLI's default
+(`[http.providers] valkey`, else `profile`). Tests:
 `valkey_reader::tests::an_alias_or_a_url_resolves_and_an_unknown_alias_is_named`,
 `the_profile_alias_without_keys_names_the_aws_caches`.
 
