@@ -537,7 +537,7 @@ impl Shell {
                 // `hint_spawn` runs `spawn ARGS` as a command line, so the page's URL must
                 // not carry a `;;` into it (`https://x/;;quit` ran `:quit`).
                 let url = elem.url.clone().unwrap_or_default();
-                let args = hint_args_for_command_line(&args, &url);
+                let args = hint_args_for_command_line(args, &url);
                 self.hint_spawn(&args);
             }
             HintTarget::Userscript => self.hint_userscript(tab, &elem, &args),
