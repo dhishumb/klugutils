@@ -39,6 +39,7 @@ mod rpc;
 mod scripts;
 mod spawn;
 mod urlmarks;
+mod viewer;
 mod windows;
 use ermine_core::panes::{Layout, NewPosition, Removed};
 use panes::Tab;
@@ -214,10 +215,12 @@ fn drain_deferred() {
 /// Run CEF's pending work with no shell borrow held, so callbacks may use the shell.
 fn pump() {
     tracing::trace!("pump");
+    let started = Instant::now();
     do_message_loop_work();
+    let took = started.elapsed();
     #[cfg(target_os = "linux")]
     glib_pump::iterate();
-    with_shell(|s| s.after_pump());
+    with_shell(|s| s.after_pump(took));
     drain_deferred();
 }
 
@@ -778,10 +781,21 @@ impl Shell {
 
     // --- event loop plumbing -------------------------------------------------------------
 
-    fn after_pump(&mut self) {
+    /// After a CEF pump that took `took`.
+    fn after_pump(&mut self, took: Duration) {
         self.next_cef_work = None;
         self.stats.pumps += 1;
         self.stats.report();
+        // A pump that ran for longer than a heartbeat found work, and CEF does not ask
+        // again for work it already has queued: without this, a pump busy past the active
+        // window (a 20 MB DevTools message takes seconds) ended the heartbeat with work
+        // left over, and CEF stopped for good.
+        if took > CEF_HEARTBEAT {
+            if took > CEF_ACTIVE_WINDOW / 4 {
+                tracing::debug!(ms = took.as_millis() as u64, "long CEF pump");
+            }
+            self.cef_active_until = Instant::now() + CEF_ACTIVE_WINDOW;
+        }
         // Mirror CEF's reference pump: keep a ~30 Hz heartbeat while CEF is active (it asked
         // for work within the last second) since it does not report leftover work; stop when
         // idle so an idle browser costs no CPU.
@@ -935,6 +949,9 @@ impl Shell {
                         }
                         if !is_loading && self.current_id() == Some(id) {
                             self.apply_pending_mark();
+                        }
+                        if !is_loading {
+                            self.viewer_probe(id);
                         }
                         if let Some(tab) = self.tab_id_of(id) {
                             self.rpc_emit(

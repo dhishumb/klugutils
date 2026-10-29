@@ -198,3 +198,5 @@ The same list starts the [guide](GUIDE.md#things-you-might-be-missing).
 - `auto_save.session = true` reopens your tabs after a crash or restart, as Chrome does.
 - `ermine --check-config` checks your config without starting the browser.
 - `:adblock-update` once, and ads are blocked from then on.
+- JSON and Markdown files show [pretty-printed and rendered](GUIDE.md#json-and-markdown-files);
+  the Raw checkbox at the top shows the text as served.

@@ -4492,6 +4492,30 @@ pub static SETTINGS: &[SettingSpec] = &[
         restart: false,
         desc: "Compile JavaScript with V8's JIT compilers. `false` runs a site's scripts in V8's interpreter only (Chromium's per-site JIT setting, the renderer gets `--jitless`): compute-heavy scripts run many times slower and WebAssembly is unavailable, but the compilers behind most browser exploits are out of reach. Takes URL patterns, so the JIT can be off by default and on for chosen sites. A change applies to pages loaded after it (`:reload` applies it to an open page).",
     },
+    SettingSpec {
+        name: "content.viewer.json",
+        ty: "Bool",
+        elem: "",
+        valid: &[],
+        min: None,
+        max: None,
+        none_ok: false,
+        supports_pattern: true,
+        restart: false,
+        desc: "Show JSON documents (`application/json`, `text/json`, `*+json`) pretty-printed: indented, coloured, objects and arrays collapsible, http(s) URLs as links. The page stays in its own origin and keeps its text: the Raw checkbox at the top shows it as served. Takes URL patterns. Documents over 5 MB stay raw. Applies to pages loaded after a change.",
+    },
+    SettingSpec {
+        name: "content.viewer.markdown",
+        ty: "Bool",
+        elem: "",
+        valid: &[],
+        min: None,
+        max: None,
+        none_ok: false,
+        supports_pattern: true,
+        restart: false,
+        desc: "Show Markdown documents (`text/markdown`, `text/x-markdown`, and `text/plain` whose path ends in `.md` or `.markdown`, such as raw.githubusercontent.com and `file://` READMEs) rendered: headings, lists, tables, code. Raw HTML in the document is shown as text, and `javascript:`, `data:` and `file:` links as their text. The Raw checkbox at the top shows the text as served. Takes URL patterns. Documents over 1 MB stay raw. Applies to pages loaded after a change.",
+    },
 ];
 
 /// The default value of a setting, or None for an unknown name.
@@ -4866,6 +4890,8 @@ pub fn default_value(name: &str) -> Option<Value> {
         "auth.client_cert.select" => Value::Str("ask".into()),
         "auth.client_cert.rules" => Value::List(vec![]),
         "content.javascript.jit" => Value::Bool(true),
+        "content.viewer.json" => Value::Bool(true),
+        "content.viewer.markdown" => Value::Bool(true),
         _ => return None,
     })
 }

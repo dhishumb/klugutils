@@ -1,0 +1,5 @@
+{"name": "viewer fixture", "id": 12345678901234567890, "ratio": 1.50,
+ "home": "https://example.com/a?b=1&c=<d>", "script": "<script>document.title='pwned'</script>",
+ "js": "javascript:document.title='pwned'",
+ "nested": {"list": [1, 2, {"deep": [true, false, null]}], "empty": {}, "none": []},
+ "z_last": "kept in order"}

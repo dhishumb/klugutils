@@ -9,9 +9,10 @@
 //! layered config ([`settings`], [`config`]), hints ([`hints`]), completion
 //! ([`completion`]). Ermine's own additions follow the same rule: the pane model
 //! ([`panes`]), bookmark folders ([`urlmarks`]), the keyhint sheet ([`keyhint`]), the
-//! editor choice ([`editor`]), `--check-config` ([`check`]) and the names 1.0.0 removed
-//! ([`removed`]). The browser (`crates/ermine-app`) owns all I/O and turns the values and
-//! events returned here into CEF calls.
+//! editor choice ([`editor`]), `--check-config` ([`check`]), the JSON and Markdown viewers
+//! ([`viewer`]) and the names 1.0.0 removed ([`removed`]). The browser
+//! (`crates/ermine-app`) owns all I/O and turns the values and events returned here into
+//! CEF calls.
 //!
 //! The developer documentation starts at `docs/dev/README.md`; `docs/dev/ARCHITECTURE.md`
 //! describes how this crate and the shell fit together.
@@ -38,3 +39,4 @@ pub mod settings;
 pub mod split;
 pub mod urlmarks;
 pub mod urlmatch;
+pub mod viewer;

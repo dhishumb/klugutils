@@ -41,6 +41,8 @@ and [binding](reference/KEYS.md). In the browser, `:help` opens all of this.
 - `auto_save.session = true` reopens your tabs after a crash or restart, as Chrome does.
 - `ermine --check-config` checks your config without starting the browser.
 - `:adblock-update` once, and ads are blocked from then on.
+- JSON and Markdown files show [pretty-printed and rendered](#json-and-markdown-files);
+  the Raw checkbox at the top shows the text as served.
 
 ## First start
 
@@ -289,6 +291,35 @@ on the way); a local file works too (`file:///path`, `/path` or `~/path`).
 | `ermine://sso` | corporate sign-in diagnostics ([SSO.md](SSO.md)) |
 
 `qute://` works as an alias for `ermine://`.
+
+## JSON and Markdown files
+
+A JSON document (an API answer, a `.json` file) shows pretty-printed: indented and
+coloured, every object and array collapsible (click its first line, or follow its hint
+with `f`), URLs as links. Key order and numbers stay exactly as served. Documents over
+1 MB open with only the outermost level expanded.
+
+A Markdown document shows rendered: one served as `text/markdown`, or as plain text with
+a path ending in `.md` or `.markdown`, which covers `raw.githubusercontent.com` and
+READMEs opened with `file://`. Relative links work as they would on the server. Raw HTML
+in the file is shown as text, and `javascript:` or `data:` links stay text.
+
+The page keeps its address and its text: tick **Raw** at the top to see the text as
+served, untick it to go back. Search, hints, caret mode and yanking work on either
+(search skips a collapsed block until you expand it). Files over 5 MB (JSON) or 1 MB
+(Markdown) stay raw.
+
+Both are on by default. Turn them off with `content.viewer.json = false` or
+`content.viewer.markdown = false`, everywhere or for some sites:
+
+```toml
+[[pattern]]
+match = "*://api.example.com/*"
+"content.viewer.json" = false
+```
+
+or for this session only, `:set -t -u *://api.example.com/* content.viewer.json false`.
+A change applies to pages loaded after it (`r` reloads this one).
 
 ## Camera, microphone and screen sharing
 
