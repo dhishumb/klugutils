@@ -81,6 +81,23 @@ pub fn ermine_dir() -> PathBuf {
         })
 }
 
+/// The home directory holds history, bookmarks, sessions, cookies and the log: it is this
+/// user's only. Created 0700; an existing one that others could read is tightened to
+/// 0700 (Chromium's profile below it is 0700 already; the files Ermine writes next to it
+/// get the default mode, which the directory then keeps private).
+fn make_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    let mode = std::fs::metadata(dir)?.permissions().mode();
+    if mode & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The Chromium version CEF was built from, in full (`156.0.8078.48`). The user agent keeps
@@ -332,6 +349,12 @@ fn main() {
     }
     handle_cli_flags();
     forward_to_running_instance();
+    if !std::env::args()
+        .nth(1)
+        .is_some_and(|a| a.starts_with("--type="))
+    {
+        let _ = make_private_dir(&ermine_dir());
+    }
     detach_from_terminal();
     wait_for_profile_unlock();
     tracing_subscriber::fmt()
@@ -447,4 +470,25 @@ fn main() {
     drop(shell::uninstall());
     rpc::shutdown();
     shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn home_is_private() {
+        let base = std::env::temp_dir().join(format!("ermine-home-test-{}", std::process::id()));
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let fresh = base.join("new").join(".ermine");
+        make_private_dir(&fresh).unwrap();
+        assert_eq!(mode(&fresh), 0o700);
+        let open = base.join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        make_private_dir(&open).unwrap();
+        assert_eq!(mode(&open), 0o700, "an existing readable home is tightened");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 }

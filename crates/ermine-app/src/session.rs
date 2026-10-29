@@ -320,6 +320,31 @@ mod tests {
         assert!(s.tabs[1].pinned);
     }
 
+    /// Hand-edited or hostile files fail or load something sane; nothing panics.
+    #[test]
+    fn hostile_sessions() {
+        for text in [
+            "",
+            "current = -5\n[[tabs]]\nurl = \"x\"",
+            "current = 9223372036854775807\n[[tabs]]\nurl = \"x\"",
+            "tabs = 3",
+            "[[tabs]]\nurl = 1\ntitle = []\npinned = \"yes\"",
+            "[[tabs]]\nurl = \"a\"\npanes = [{url = \"b\"}, 7, {}]\nfocused = -3",
+            "[[tabs]]\nurl = \"a\"\npanes = [{url = \"b\"}]\nfocused = 99999999999",
+            "[[tabs]]\nurl = \"a\"\npanes = [{url = \"b\"}, {url = \"c\"}]\nratio = nan\nmasters = -1",
+            "[[tabs]]\nurl = \"a\"\npanes = []\nlayout = \"bogus\"\nratio = inf",
+            "[[windows]]\ncurrent = -1\ntabs = [{url = \"a\"}]\n[[windows]]\ntabs = 5",
+            "[[tabs]\nurl = ",
+        ] {
+            if let Ok(s) = from_text(text) {
+                for t in s.tabs.iter().chain(s.windows.iter().flat_map(|w| &w.tabs)) {
+                    let panes = t.pane_list();
+                    assert!(panes.is_empty() || t.focused < panes.len(), "{text:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn panes_round_trip() {
         let tab = SessionTab {

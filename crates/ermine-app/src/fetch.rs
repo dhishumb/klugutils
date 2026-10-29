@@ -24,8 +24,20 @@ pub fn in_flight() -> usize {
     REQUESTS.with(|v| v.borrow().len())
 }
 
-/// GET `url`; `done` gets the body, or an error with the CEF error code / HTTP status.
-/// `file://` paths are read directly.
+/// A list from the network must come over https: one fetched in the clear (or redirected
+/// to plain http) could be swapped on the way, unblocking trackers or blocking sites.
+/// Local lists (`file://`, an absolute path, `~/`) are read directly and never get here.
+fn remote_allowed(url: &str) -> Result<(), String> {
+    match ermine_core::markdown::url_scheme(url).as_deref() {
+        Some("https") => Ok(()),
+        _ => Err("refused, block lists are fetched over https only \
+             (or give a local file: file:///path, /path, ~/path)"
+            .to_string()),
+    }
+}
+
+/// GET `url` (https only, `remote_allowed`); `done` gets the body, or an error with the
+/// CEF error code / HTTP status. `file://` paths are read directly.
 pub fn fetch(url: &str, done: Done) {
     if let Some(path) = url.strip_prefix("file://") {
         let path = crate::process::expand_user(path);
@@ -40,6 +52,9 @@ pub fn fetch(url: &str, done: Done) {
         let path = crate::process::expand_user(path);
         done(std::fs::read(&path).map_err(|e| format!("{path}: {e}")));
         return;
+    }
+    if let Err(e) = remote_allowed(url) {
+        return done(Err(e));
     }
     let Some(request) = request_create() else {
         return done(Err("cannot create request".into()));
@@ -88,7 +103,17 @@ wrap_urlrequest_client! {
             let Some(request) = request else { return };
             let status = request.request_status();
             let http = request.response().map(|r| r.status()).unwrap_or(0);
-            let result = if status == UrlrequestStatus::SUCCESS && (200..300).contains(&http) {
+            // Where a redirect chain ended: it must still be https.
+            let landed = request
+                .response()
+                .map(|r| CefString::from(&r.url()).to_string())
+                .unwrap_or_default();
+            let result = if status == UrlrequestStatus::SUCCESS
+                && !landed.is_empty()
+                && let Err(e) = remote_allowed(&landed)
+            {
+                Err(format!("redirected to {landed}: {e}"))
+            } else if status == UrlrequestStatus::SUCCESS && (200..300).contains(&http) {
                 Ok(std::mem::take(&mut self.pending.borrow_mut().data))
             } else if status == UrlrequestStatus::SUCCESS {
                 Err(format!("{}: HTTP {http}", self.url))
@@ -101,6 +126,26 @@ wrap_urlrequest_client! {
             if let Some(done) = done {
                 done(result);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn https_only() {
+        assert!(remote_allowed("https://easylist.to/easylist/easylist.txt").is_ok());
+        assert!(remote_allowed("HTTPS://example.org/hosts").is_ok());
+        for bad in [
+            "http://example.org/hosts",
+            "ftp://example.org/list",
+            "data:text/plain,example.org",
+            "example.org/hosts",
+            "",
+        ] {
+            assert!(remote_allowed(bad).is_err(), "{bad}");
         }
     }
 }

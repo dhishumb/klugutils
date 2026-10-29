@@ -49,6 +49,19 @@ pub fn serve() -> std::io::Result<PathBuf> {
     let path = ermine_rpc::socket_path();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
+        // A directory someone else made first (`/tmp/ermine-<uid>` when there is no
+        // `$XDG_RUNTIME_DIR`), or a symlink planted there, is not ours to serve from.
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(dir)?;
+        if !meta.is_dir() || meta.uid() != ermine_rpc::own_uid() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "{} is not a directory owned by this user; not serving there",
+                    dir.display()
+                ),
+            ));
+        }
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
     if path.exists() {
@@ -68,7 +81,11 @@ pub fn serve() -> std::io::Result<PathBuf> {
         .spawn(move || {
             for stream in listener.incoming() {
                 match stream {
-                    Ok(s) => connection(s),
+                    // Only our own user may drive the browser (`ermine_rpc::peer_allowed`).
+                    Ok(s) => match ermine_rpc::check_peer(&s) {
+                        Ok(()) => connection(s),
+                        Err(e) => tracing::warn!("rpc: connection refused: {e}"),
+                    },
                     Err(e) => {
                         tracing::warn!("rpc accept: {e}");
                         break;

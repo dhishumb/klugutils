@@ -188,16 +188,33 @@ pub fn load_all() -> (Vec<Script>, Vec<String>) {
     (scripts, warnings)
 }
 
-/// `@require`: a file under `<dir>/requires/` (by name, or by the URL's last segment).
+/// Where `@require VALUE` may be read from: `<dir>/requires/` only, by the URL's (or
+/// path's) last segment, or by a relative path below it. Nothing is fetched from the
+/// network, and an absolute path, `~` or `..` is never followed: a script copied from
+/// the web must not be able to pull a local file (`~/.ssh/...`) into every page.
+fn require_candidates(dir: &Path, req: &str) -> Vec<PathBuf> {
+    let requires = dir.join("requires");
+    let mut out = Vec::new();
+    let name = req.rsplit(['/', '\\']).next().unwrap_or(req);
+    if !name.is_empty() && name != "." && name != ".." {
+        out.push(requires.join(name));
+    }
+    let relative = !req.contains("://")
+        && !req.starts_with(['/', '~', '\\'])
+        && Path::new(req)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)));
+    if relative && req.contains('/') {
+        out.push(requires.join(req));
+    }
+    out
+}
+
+/// `@require`: a file under `<dir>/requires/` (`require_candidates`).
 fn inline_requires(script: &mut Script, dir: &Path, warnings: &mut Vec<String>) {
     let mut prefix = String::new();
     for req in &script.requires {
-        let name = req.rsplit('/').next().unwrap_or(req);
-        let candidates = [
-            dir.join("requires").join(name),
-            dir.join("requires").join(req),
-            PathBuf::from(crate::process::expand_user(req)),
-        ];
+        let candidates = require_candidates(dir, req);
         match candidates
             .iter()
             .find_map(|p| std::fs::read_to_string(p).ok())
@@ -280,6 +297,49 @@ mod tests {
         );
         assert_eq!(match_to_regex("*://*/*"), "^(https?)://[^/]*/.*$");
         assert_eq!(glob_to_regex("http://a.b/*.php"), "^http://a\\.b/.*\\.php$");
+    }
+
+    #[test]
+    fn requires_stay_in_the_requires_dir() {
+        let dir = Path::new("/gm");
+        let r = |req: &str| require_candidates(dir, req);
+        assert_eq!(r("lib.js"), vec![PathBuf::from("/gm/requires/lib.js")]);
+        assert_eq!(
+            r("https://cdn.example/jquery/3.7/jquery.min.js"),
+            vec![PathBuf::from("/gm/requires/jquery.min.js")]
+        );
+        assert_eq!(
+            r("vendor/lib.js"),
+            vec![
+                PathBuf::from("/gm/requires/lib.js"),
+                PathBuf::from("/gm/requires/vendor/lib.js")
+            ]
+        );
+        for hostile in [
+            "/etc/passwd",
+            "~/.ssh/id_ed25519",
+            "../../.ssh/id_ed25519",
+            "file:///Users/me/.ssh/id_ed25519",
+            "..",
+            "a/../../b",
+        ] {
+            for p in r(hostile) {
+                assert!(p.starts_with("/gm/requires/"), "{hostile}: {}", p.display());
+                assert!(
+                    p.components().all(|c| c != std::path::Component::ParentDir),
+                    "{hostile}: {}",
+                    p.display()
+                );
+            }
+        }
+    }
+
+    /// Ermine's own pages are privileged (they hold the page-action token): user scripts,
+    /// even `@include *` ones, never run there.
+    #[test]
+    fn runtime_skips_ermine_pages() {
+        let b = bundle(&[parse("1;")], "0.0.0");
+        assert!(b.contains("/^(ermine|qute):/i.test(href)"));
     }
 
     #[test]

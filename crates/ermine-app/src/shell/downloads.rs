@@ -108,11 +108,9 @@ impl Shell {
         suggested: String,
         cb: BeforeDownloadCallback,
     ) {
-        let name = if suggested.is_empty() {
-            "download".to_string()
-        } else {
-            suggested.clone()
-        };
+        // Chromium sanitizes the name already; this is the guarantee that it stays a plain
+        // file name inside the chosen directory.
+        let name = safe_filename(&suggested);
         let dest = self.pending_dests.remove(&url);
         let idx = match self.downloads.iter().position(|d| d.id == id) {
             Some(i) => {
@@ -206,7 +204,7 @@ impl Shell {
 
     fn download_start_to(&mut self, idx: usize, path: PathBuf, cb: BeforeDownloadCallback) {
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            let _ = create_private_dir(parent);
         }
         let d = &mut self.downloads[idx];
         d.path = path.clone();
@@ -224,11 +222,7 @@ impl Shell {
                 self.downloads.push(Download {
                     id: u.id,
                     url: u.url.clone(),
-                    name: if u.name.is_empty() {
-                        "download".into()
-                    } else {
-                        u.name.clone()
-                    },
+                    name: safe_filename(&u.name),
                     path: PathBuf::from(&u.path),
                     state: DlState::Pending,
                     total: u.total,
@@ -255,7 +249,7 @@ impl Shell {
             d.path = PathBuf::from(&u.path);
         }
         if d.name == "download" && !u.name.is_empty() {
-            d.name = u.name.clone();
+            d.name = safe_filename(&u.name);
         }
         d.total = u.total;
         d.received = u.received;
@@ -303,7 +297,7 @@ impl Shell {
 
     fn download_tmp_dir(&self) -> PathBuf {
         let dir = crate::ermine_dir().join("cache").join("downloads");
-        let _ = std::fs::create_dir_all(&dir);
+        let _ = create_private_dir(&dir);
         dir
     }
 
@@ -659,6 +653,44 @@ impl Shell {
     }
 }
 
+/// A server's suggested file name as a plain name that stays inside the directory it is
+/// joined to: only the part after the last `/` or `\`, no NUL or other control
+/// characters, no leading or trailing dots or spaces (so no `..`, no hidden dotfile),
+/// at most 255 bytes with the extension kept; `download` when nothing is left.
+fn safe_filename(suggested: &str) -> String {
+    let base = suggested.rsplit(['/', '\\']).next().unwrap_or("");
+    let clean: String = base.chars().filter(|c| !c.is_control()).collect();
+    let clean = clean.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if clean.is_empty() {
+        return "download".into();
+    }
+    const MAX: usize = 255;
+    if clean.len() <= MAX {
+        return clean.to_string();
+    }
+    let ext = match clean.rsplit_once('.') {
+        Some((_, ext)) if !ext.is_empty() && ext.len() <= 16 => {
+            &clean[clean.len() - ext.len() - 1..]
+        }
+        _ => "",
+    };
+    let mut stem_end = MAX - ext.len();
+    while !clean.is_char_boundary(stem_end) {
+        stem_end -= 1;
+    }
+    format!("{}{ext}", &clean[..stem_end])
+}
+
+/// `create_dir_all` with 0700 for every directory it creates; existing ones keep their
+/// mode (a user's `~/Downloads` is theirs to set).
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
 /// Turn a prompt answer or `--dest` into a full path: `~` expanded, relative to `dir`, a
 /// directory (existing, or written with a trailing slash) gets `name` appended.
 fn resolve_dest(text: &str, dir: &Path, name: &str) -> PathBuf {
@@ -697,5 +729,48 @@ mod tests {
         );
         assert_eq!(resolve_dest("sub/", dir, "n"), PathBuf::from("/dl/sub/n"));
         assert_eq!(resolve_dest("/tmp", dir, "n"), PathBuf::from("/tmp/n"));
+    }
+
+    #[test]
+    fn hostile_names_stay_inside() {
+        let dir = Path::new("/dl");
+        for (suggested, want) in [
+            ("report.pdf", "report.pdf"),
+            ("../../.ssh/authorized_keys", "authorized_keys"),
+            ("/etc/passwd", "passwd"),
+            ("..\\..\\evil.exe", "evil.exe"),
+            ("a\0b.txt", "ab.txt"),
+            ("line\nbreak.txt", "linebreak.txt"),
+            ("..", "download"),
+            (".", "download"),
+            ("", "download"),
+            ("dir/", "download"),
+            (".bashrc", "bashrc"),
+            ("  name.txt. ", "name.txt"),
+            ("ünïcode – file.zip", "ünïcode – file.zip"),
+        ] {
+            let name = safe_filename(suggested);
+            assert_eq!(name, want, "{suggested:?}");
+            let path = resolve_dest(&format!("{}/", dir.display()), dir, &name);
+            assert_eq!(path.parent(), Some(dir), "{suggested:?} -> {path:?}");
+            assert_eq!(dir.join(&name).parent(), Some(dir), "{suggested:?}");
+        }
+        let long = format!("{}.tar.gz", "é".repeat(200));
+        let name = safe_filename(&long);
+        assert!(name.len() <= 255, "{}", name.len());
+        assert!(name.ends_with(".gz"));
+    }
+
+    #[test]
+    fn private_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("ermine-dl-test-{}", std::process::id()));
+        let dir = base.join("a").join("b");
+        create_private_dir(&dir).unwrap();
+        for d in [&base, &base.join("a"), &dir] {
+            let mode = std::fs::metadata(d).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", d.display());
+        }
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

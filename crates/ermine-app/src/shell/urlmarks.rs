@@ -39,20 +39,57 @@ pub fn now_rfc3339() -> String {
     urlmarks::rfc3339(secs)
 }
 
-/// 128 random bits as hex: `RandomState` keys come from the OS's random source.
+/// 128 bits from the OS's random source (`getentropy`, else `/dev/urandom`) as hex, new
+/// each run. Without either there is no safe token, so the browser does not start.
 fn new_token() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    let part = |salt: u64| {
-        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-        h.write_u64(salt);
-        h.write_u128(
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos()),
-        );
-        h.finish()
-    };
-    format!("{:016x}{:016x}", part(1), part(std::process::id() as u64))
+    let mut buf = [0u8; 16];
+    // SAFETY: `buf` is 16 writable bytes; getentropy takes up to 256.
+    let ok = unsafe { libc::getentropy(buf.as_mut_ptr().cast(), buf.len()) } == 0
+        || std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut buf))
+            .is_ok();
+    assert!(ok, "no random source for the ermine:// page token");
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Whether `given` equals `token`, in time that depends only on the lengths (the token
+/// is a secret; an empty one never matches).
+fn token_matches(given: &str, token: &str) -> bool {
+    let (a, b) = (given.as_bytes(), token.as_bytes());
+    if a.len() != b.len() || b.is_empty() {
+        return false;
+    }
+    let diff = a
+        .iter()
+        .zip(b)
+        .fold(0u8, |acc, (x, y)| std::hint::black_box(acc | (x ^ y)));
+    diff == 0
+}
+
+/// The gate in front of every page action: the request comes from a frame showing an
+/// `ermine://`/`qute://` page and carries this run's token.
+fn action_permitted(initiator: &str, given: &str, token: &str) -> bool {
+    let from_page = initiator.starts_with("ermine://") || initiator.starts_with("qute://");
+    from_page && token_matches(given, token)
+}
+
+/// Whether a page action's command line is exactly one command, one in `allowed`, with no
+/// `{variables}`. The links carry bookmark URLs and folder names, which may come from an
+/// imported file or from a page's own URL: a `;;` in one must not start a second command.
+fn one_page_command(
+    cmd: &str,
+    allowed: &[&str],
+    registry: &ermine_core::command::CommandRegistry,
+    config: &ermine_core::command::ParserConfig,
+    mode: KeyMode,
+) -> bool {
+    let parsed = runner::run(cmd, None, registry, config, mode, |_| {
+        Err("no variables in page actions".into())
+    });
+    match parsed.as_deref() {
+        Ok([Ok(inv)]) => allowed.contains(&inv.name.as_str()),
+        _ => false,
+    }
 }
 
 /// Where `:bookmark-import FORMAT` looks without a path: the first that exists.
@@ -726,15 +763,23 @@ impl Shell {
                 .map(percent_decode)
                 .unwrap_or_default()
         };
-        let from_page = initiator.starts_with("ermine://") || initiator.starts_with("qute://");
-        if !from_page || param("token") != self.urlmarks.token {
+        if !action_permitted(initiator, &param("token"), &self.urlmarks.token) {
             tracing::warn!(initiator, page, "page action refused");
             return refused;
         }
         let cmd = param("cmd");
-        let name = cmd.split_whitespace().next().unwrap_or("");
-        if !allowed.contains(&name) {
-            tracing::warn!(cmd, page, "page action refused: not a command of that page");
+        if !one_page_command(
+            &cmd,
+            allowed,
+            &self.core.registry,
+            &self.core.parser_config,
+            self.core.modeman.mode,
+        ) {
+            tracing::warn!(
+                cmd,
+                page,
+                "page action refused: not one command of that page"
+            );
             return refused;
         }
         tracing::debug!(cmd, page, "page action");
@@ -781,6 +826,66 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tokens() {
+        let t = new_token();
+        assert_eq!(t.len(), 32);
+        assert!(t.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(t, new_token(), "a fresh token each time");
+        assert!(token_matches(&t, &t));
+        assert!(!token_matches("", ""), "an empty token never matches");
+        assert!(!token_matches(&t[..31], &t));
+        let mut other = t.clone().into_bytes();
+        other[31] = if other[31] == b'0' { b'1' } else { b'0' };
+        assert!(!token_matches(std::str::from_utf8(&other).unwrap(), &t));
+    }
+
+    #[test]
+    fn action_gate() {
+        let t = new_token();
+        assert!(action_permitted("ermine://bookmarks/", &t, &t));
+        assert!(action_permitted("qute://tabs", &t, &t));
+        assert!(!action_permitted("https://evil.example/", &t, &t));
+        assert!(
+            !action_permitted("", &t, &t),
+            "a typed or external URL has no initiator"
+        );
+        assert!(!action_permitted("ermine://bookmarks/", "guess", &t));
+        assert!(!action_permitted("ermine://bookmarks/", &new_token(), &t));
+    }
+
+    #[test]
+    fn page_commands() {
+        let reg = ermine_core::commands::builtin_commands();
+        let cfg = ermine_core::command::ParserConfig::default();
+        let one = |cmd: &str, allowed: &[&str]| {
+            one_page_command(cmd, allowed, &reg, &cfg, KeyMode::Normal)
+        };
+        assert!(one("bookmark-del https://a.example/", PAGE_ACTIONS));
+        assert!(one(
+            "cmd-set-text -s :bookmark-move https://a.example/",
+            PAGE_ACTIONS
+        ));
+        assert!(one("bookmark-folder-del \"Work stuff\"", PAGE_ACTIONS));
+        assert!(one("tab-select 2.3", TABS_ACTIONS));
+        // A bookmark URL or folder name carrying a second command.
+        assert!(!one(
+            "bookmark-del https://evil.example/;;quit",
+            PAGE_ACTIONS
+        ));
+        assert!(!one(
+            "bookmark-folder-del x ;; spawn touch /tmp/x",
+            PAGE_ACTIONS
+        ));
+        assert!(!one(
+            "bookmark-del https://evil.example/{clipboard}",
+            PAGE_ACTIONS
+        ));
+        assert!(!one("spawn touch /tmp/x", PAGE_ACTIONS));
+        assert!(!one("bookmark-del https://a.example/", TABS_ACTIONS));
+        assert!(!one("", PAGE_ACTIONS));
+    }
 
     #[test]
     fn percent_round_trip() {

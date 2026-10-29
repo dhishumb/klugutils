@@ -5,11 +5,21 @@
 use super::*;
 use crate::scheme::Page;
 
+/// HTML-escape text or an attribute value. Every value a page interpolates goes through
+/// here (titles, URLs, bookmark and folder names, history, log lines, settings).
 pub fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+    ermine_core::markdown::escape(s)
+}
+
+/// An `href` attribute for a stored URL (bookmark, quickmark, history entry), or nothing
+/// for a `javascript:`/`data:`/`vbscript:` one: followed from an `ermine://` page, it
+/// would run with that page's privileges (its action token). Such entries show as text.
+fn href_attr(url: &str) -> String {
+    if ermine_core::markdown::is_script_url(url) {
+        String::new()
+    } else {
+        format!(" href=\"{}\"", esc(url))
+    }
 }
 
 const CSS: &str = "body{font-family:sans-serif;margin:2em auto;max-width:72em;padding:0 1em;\
@@ -60,7 +70,7 @@ fn page(title: &str, body: &str) -> Page {
 
 fn link(url: &str, text: &str) -> String {
     let text = if text.is_empty() { url } else { text };
-    format!("<a href=\"{}\">{}</a>", esc(url), esc(text))
+    format!("<a{}>{}</a>", href_attr(url), esc(text))
 }
 
 fn time_str(atime: i64) -> String {
@@ -592,7 +602,7 @@ impl Shell {
             return Page::not_found(&format!("help topic {topic}"));
         }
         let mut body = String::from("<h1>Help</h1><h2 id=\"guides\">Guides</h2>");
-        body.push_str(&rows(ermine_core::docs::HELP_PAGES.iter().map(
+        body.push_str(&rows_html(ermine_core::docs::HELP_PAGES.iter().map(
             |(topic, _, title)| {
                 (
                     format!("<a href=\"ermine://help/{topic}\">{}</a>", esc(title)),
@@ -607,19 +617,21 @@ impl Shell {
         );
         let mut specs: Vec<_> = self.core.registry.iter().collect();
         specs.sort_by(|a, b| a.name.cmp(&b.name));
-        body.push_str(&rows(specs.iter().map(|s| {
+        body.push_str(&rows_html(specs.iter().map(|s| {
             (
                 format!("<a href=\"ermine://help/{0}\">:{0}</a>", esc(&s.name)),
                 esc(&s.desc),
             )
         })));
         body.push_str("<h2 id=\"settings\">Settings</h2>");
-        body.push_str(&rows(ermine_core::settings::SETTINGS.iter().map(|s| {
-            (
-                format!("<a href=\"ermine://help/{0}\">{0}</a>", esc(s.name)),
-                esc(s.desc.lines().next().unwrap_or("")),
-            )
-        })));
+        body.push_str(&rows_html(ermine_core::settings::SETTINGS.iter().map(
+            |s| {
+                (
+                    format!("<a href=\"ermine://help/{0}\">{0}</a>", esc(s.name)),
+                    esc(s.desc.lines().next().unwrap_or("")),
+                )
+            },
+        )));
         page("Help", &body)
     }
 
@@ -793,14 +805,17 @@ document.addEventListener('toggle',save,true);apply();})();</script>";
 
 /// A two-column table; the first column is escaped, the second is HTML.
 fn rows(items: impl Iterator<Item = (String, String)>) -> String {
+    rows_html(items.map(|(k, v)| (esc(&k), v)))
+}
+
+/// A two-column table with HTML in both columns (the help index's links). `rows` used to
+/// pass any key starting with `<a ` through unescaped, so a quickmark named that way put
+/// its markup on `ermine://bookmarks`.
+fn rows_html(items: impl Iterator<Item = (String, String)>) -> String {
     let mut out = String::from("<table>");
     let mut n = 0;
     for (k, v) in items {
-        out.push_str(&format!(
-            "<tr><td class=\"k\">{}</td><td>{}</td></tr>",
-            if k.starts_with("<a ") { k } else { esc(&k) },
-            v
-        ));
+        out.push_str(&format!("<tr><td class=\"k\">{k}</td><td>{v}</td></tr>"));
         n += 1;
     }
     out.push_str("</table>");
@@ -857,10 +872,10 @@ fn tiles(heading: &str, items: &[(String, String)]) -> String {
             None => String::new(),
         };
         out.push_str(&format!(
-            "<a class=\"tile\" href=\"{}\" title=\"{}\"><span class=\"icon\">\
+            "<a class=\"tile\"{} title=\"{}\"><span class=\"icon\">\
              <span class=\"ini\">{}</span>{icon}</span><span class=\"name\">{}</span>\
              <span class=\"host\">{}</span></a>",
-            esc(url),
+            href_attr(url),
             esc(url),
             esc(&initial),
             esc(&shown),
@@ -956,6 +971,34 @@ mod tests {
         let t = tiles("x", &[("".into(), "ermine://help".into())]);
         assert!(t.contains("<span class=\"name\">ermine://help</span>"));
         assert!(!t.contains("<img"));
+        let t = tiles("x", &[("js".into(), " JavaScript:alert(1)".into())]);
+        assert!(!t.contains("href"), "{t}");
+    }
+
+    /// Stored values reach the pages escaped, and script URLs are never links.
+    #[test]
+    fn escaping() {
+        assert_eq!(
+            esc("<a href='x' onclick=\"y\">&"),
+            "&lt;a href=&#39;x&#39; onclick=&quot;y&quot;&gt;&amp;"
+        );
+        assert_eq!(
+            link("https://a.example/?q=\"><script>", "t<b>"),
+            "<a href=\"https://a.example/?q=&quot;&gt;&lt;script&gt;\">t&lt;b&gt;</a>"
+        );
+        assert_eq!(link("javascript:alert(1)", "bm"), "<a>bm</a>");
+        assert_eq!(link("data:text/html,x", ""), "<a>data:text/html,x</a>");
+        // The first column is always text now, even when it looks like a link.
+        let r = rows(std::iter::once((
+            "<a href=x onmouseover=alert(1)>".to_string(),
+            "v".to_string(),
+        )));
+        assert!(r.contains("&lt;a href=x onmouseover=alert(1)&gt;"), "{r}");
+        let r = rows_html(std::iter::once((
+            "<a href=\"ermine://help\">h</a>".into(),
+            "v".into(),
+        )));
+        assert!(r.contains("<a href=\"ermine://help\">h</a>"));
     }
 
     #[test]

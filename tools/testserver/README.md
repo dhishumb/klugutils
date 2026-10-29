@@ -11,6 +11,7 @@ python3 -I tools/testserver/server.py /tmp/ermine-certs     # http://127.0.0.1:8
 |---|---|
 | `/headers` | logs `X-Ermine-Spike` (injected by `on_before_resource_load` on navigations only) |
 | `/auth` | Basic challenge, realm `ermine-spike`; expects `user:passwd` (`ERMINE_TEST_AUTH=user:passwd`) |
+| `/redirect?to=URL` | 302 to `URL`; with `ERMINE_TEST_ENTRA_AUTHORITY=127.0.0.1`, `https://127.0.0.1:8782/redirect?to=https://localhost:8782/headers` shows the test sign-in header (`x-ms-RefreshTokenCredential`) reaching the authority and not the next host |
 | `https://…:8782/…` | self-signed server cert (`ERMINE_TEST_IGNORE_CERT_ERRORS=1`), requests a client cert; logs the presented subject |
 
 To offer a client identity on macOS without touching the login keychain:

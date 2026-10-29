@@ -84,6 +84,71 @@ pub fn socket_path() -> PathBuf {
     }
 }
 
+/// The effective uid of this process: what the kernel reports for us to a peer.
+pub fn own_uid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// The effective uid of the process at the other end of a connected Unix socket
+/// (`SO_PEERCRED` on Linux, `getpeereid` on macOS and the BSDs).
+pub fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
+    use std::os::fd::AsRawFd;
+    let fd = stream.as_raw_fd();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // SAFETY: an all-zero ucred is valid; getsockopt writes at most `len` bytes into it.
+        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let r = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                (&mut cred as *mut libc::ucred).cast(),
+                &mut len,
+            )
+        };
+        if r != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(cred.uid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    {
+        let (mut uid, mut gid) = (0, 0);
+        // SAFETY: valid out-pointers for one uid_t and one gid_t.
+        if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(uid)
+    }
+}
+
+/// Whether a peer may use the socket: only our own user, and never a peer whose uid could
+/// not be read. The socket's 0600 mode and its 0700 directory say the same; this holds
+/// even where they do not (a socket path set through `$ERMINE_RPC_SOCKET`, a directory
+/// someone else created first).
+pub fn peer_allowed(peer: Option<u32>, own: u32) -> bool {
+    peer == Some(own)
+}
+
+/// Refuse a connection whose peer is another user (both ends call this: the browser for
+/// its clients, a client for the browser it reached).
+pub fn check_peer(stream: &UnixStream) -> io::Result<()> {
+    let peer = peer_uid(stream).ok();
+    if peer_allowed(peer, own_uid()) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        match peer {
+            Some(uid) => format!("the other end of the socket is uid {uid}, not us"),
+            None => "the other end of the socket has no readable uid".to_string(),
+        },
+    ))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Request {
     pub jsonrpc: String,
@@ -282,8 +347,11 @@ impl Client {
         Self::connect_to(&socket_path())
     }
 
+    /// Connect to `path`. A socket served by another user is refused: it could be a
+    /// stand-in waiting in a shared directory for the URLs and commands we would send.
     pub fn connect_to(path: &Path) -> io::Result<Client> {
         let stream = UnixStream::connect(path)?;
+        check_peer(&stream)?;
         let reader = BufReader::new(stream.try_clone()?);
         Ok(Client {
             writer: stream,
@@ -390,6 +458,18 @@ pub fn messages_of(result: &Value) -> Vec<MessageLine> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peers() {
+        assert!(peer_allowed(Some(501), 501));
+        assert!(!peer_allowed(Some(502), 501));
+        assert!(!peer_allowed(Some(0), 501), "root is another user too");
+        assert!(!peer_allowed(None, 501), "an unreadable peer is refused");
+        // A real socket pair: both ends are this process.
+        let (a, b) = UnixStream::pair().unwrap();
+        assert_eq!(peer_uid(&a).unwrap(), own_uid());
+        assert!(check_peer(&b).is_ok());
+    }
 
     #[test]
     fn fnv() {

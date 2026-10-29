@@ -184,7 +184,7 @@ not promised.
 | `ERMINE_NEW_INSTANCE` | start a new instance instead of handing the arguments over |
 
 Not promised: `ERMINE_TEST_AUTH`, `ERMINE_TEST_CLIENT_CERT`,
-`ERMINE_TEST_IGNORE_CERT_ERRORS`, `ERMINE_AUTH_SERVER_ALLOWLIST` (test knobs), and
+`ERMINE_TEST_IGNORE_CERT_ERRORS`, `ERMINE_TEST_ENTRA_AUTHORITY`, `ERMINE_AUTH_SERVER_ALLOWLIST` (test knobs), and
 `RUST_LOG` filters.
 
 ## Pages
