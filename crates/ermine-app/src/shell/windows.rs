@@ -30,8 +30,26 @@ pub struct PendingWindow {
     pub private: bool,
     /// Where a restored window was.
     pub geometry: Option<session::Geometry>,
-    /// Opened behind the active window, which stays active (session restore).
-    pub background: bool,
+}
+
+thread_local! {
+    /// The window whose page `focus_page` focused last, and when.
+    static PAGE_FOCUSED: std::cell::Cell<Option<(u32, Instant)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn page_focused(win: u32) {
+    PAGE_FOCUSED.set(Some((win, Instant::now())));
+}
+
+/// A window manager focus for `win` right after another window's page took the
+/// keyboard: handing it to `win`'s page too would start a bounce. On X11, with two
+/// windows restored at once and the pointer over both, each `focus_page` made the window
+/// manager focus the other window, forever (the event loop starved: RPC went unanswered).
+pub(super) fn focus_bounce(win: u32) -> bool {
+    PAGE_FOCUSED
+        .get()
+        .is_some_and(|(w, t)| w != win && t.elapsed() < Duration::from_millis(300))
 }
 
 /// A window's place for a session: outer position and inner size in logical pixels.
@@ -244,12 +262,11 @@ impl Shell {
             current,
             private,
             geometry: None,
-            background: false,
         });
     }
 
-    /// Ask the event loop for a session's further window, behind the active one and
-    /// where it was.
+    /// Ask the event loop for a session's window, where it was. Like every new window it
+    /// becomes the active one.
     pub(super) fn open_session_window(&mut self, w: &session::SessionWindow) {
         if w.tabs.is_empty() {
             return;
@@ -259,7 +276,6 @@ impl Shell {
             current: w.current,
             private: false,
             geometry: w.geometry,
-            background: true,
         });
     }
 
@@ -312,11 +328,6 @@ impl Shell {
             let background = n != p.current;
             let pos = self.tabs.len();
             self.open_session_tab(tab, background, pos);
-        }
-        if p.background {
-            // Back to the window that was active; the new one keeps its tabs in `others[i]`.
-            self.activate_slot(i);
-            return;
         }
         self.sync_chrome();
         self.request_redraw();

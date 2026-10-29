@@ -234,8 +234,7 @@ fn after(event_loop: &ActiveEventLoop) {
             } else {
                 "Ermine"
             })
-            .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0))
-            .with_active(!p.background);
+            .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0));
         // A restored window goes back where it was (session geometry).
         if let Some(g) = p.geometry {
             attrs = attrs.with_inner_size(winit::dpi::LogicalSize::new(g.width, g.height));
@@ -1099,7 +1098,8 @@ impl Shell {
             // When the window manager activates us, keyboard focus lands on the top-level
             // window; hand it to the web view unless the command line owns the keyboard.
             WindowEvent::Focused(true) => {
-                if self.core.modeman.mode != KeyMode::Command {
+                if self.core.modeman.mode != KeyMode::Command && !windows::focus_bounce(self.win_id)
+                {
                     self.focus_page();
                 }
             }
@@ -1655,6 +1655,7 @@ impl Shell {
             return;
         }
         tracing::trace!(id = self.current_id(), "focus page");
+        windows::page_focused(self.win_id);
         if let Some(host) = self.host() {
             host.set_focus(1);
             platform::focus_child(host.window_handle());
@@ -3599,25 +3600,39 @@ impl Shell {
     }
 
     /// Open a session's tabs; with `clear` the existing tabs are closed first. Returns
-    /// whether any tab was opened. The session's further windows open behind this one,
-    /// and every window goes back where it was; this one only when the session replaces
-    /// all of its tabs (startup, `--clear`).
+    /// whether any tab was opened. The session's other windows open as new windows, and
+    /// every window goes back where it was.
+    ///
+    /// When the session replaces all of this window's tabs (startup, `--clear`), this
+    /// window takes the session's last window and the first one, which was the active
+    /// one, opens last: a new window becomes the active one, and that is the only order
+    /// X11 window managers agree with (a window opened behind the active one got the
+    /// window manager's focus and bounced it with the active one forever).
     fn load_session_tabs(&mut self, s: &Session, clear: bool) -> bool {
         let old = if clear { self.tabs.len() } else { 0 };
         let first = self.tabs.len();
-        if old == first
-            && let (Some(g), Some(w)) = (s.geometry, self.window.clone())
-        {
-            windows::place_window(&w, g);
+        let mut windows: Vec<session::SessionWindow> = s.windows.clone();
+        let mut here = session::SessionWindow {
+            tabs: s.tabs.clone(),
+            current: s.current,
+            geometry: s.geometry,
+        };
+        if old == first {
+            if let Some(last) = windows.pop() {
+                windows.push(std::mem::replace(&mut here, last));
+            }
+            if let (Some(g), Some(w)) = (here.geometry, self.window.clone()) {
+                windows::place_window(&w, g);
+            }
         }
         let mut opened = 0;
-        for (i, tab) in s.tabs.iter().enumerate() {
-            let background = i != s.current.min(s.tabs.len() - 1);
+        for (i, tab) in here.tabs.iter().enumerate() {
+            let background = i != here.current.min(here.tabs.len() - 1);
             if self.open_session_tab(tab, background, first + opened) {
                 opened += 1;
             }
         }
-        for w in &s.windows {
+        for w in &windows {
             self.open_session_window(w);
         }
         // Close the pre-existing tabs now that the session's own are in place (from the
