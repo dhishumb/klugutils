@@ -1,5 +1,7 @@
 # No Chromium
 
+> **Shelved 2026-10-28.** The user chose to keep Chromium for the experience and harden it instead (`security-hardening.md`). Revisit when Servo or WebKit can carry Entra, Teams and Outlook.
+
 ## Goal
 
 Remove Chromium (CEF) from Ermine. The long-term aim is a memory-safe, extensible browser

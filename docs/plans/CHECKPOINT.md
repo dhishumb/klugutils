@@ -47,9 +47,15 @@ GUIDE/CHEATSHEET.
 ## After 1.1.0 (the user's order, 2026-10-28)
 
 1. Memory usage pass: measure RSS (browser plus helpers) and look for leaks.
-2. Security pass on the browser.
-3. A plan to remove Chromium entirely. Research is running (engine inventory; Servo, Blitz,
-   WKWebView/WebKitGTK, Boa); the plan goes in `docs/plans/no-chromium.md`.
+2. Security pass: `docs/plans/security-hardening.md`, in this order:
+   - the CEF update routine (`xtask cef-check`) and the move to the newest CEF;
+   - verifying the sandbox and site isolation;
+   - device-API denials;
+   - the Ermine-layer audit;
+   - the per-site JIT setting;
+   - fuzzing.
+3. `docs/plans/no-chromium.md` is written and **shelved**: the user keeps Chromium for the
+   experience, hardens it, and customises Ermine.
 
 Also queued: the built-in JSON and Markdown viewers, in Rust (`ermine_core::markdown`
 exists), and the docs builder's findings: about 257 settings never read; `[[`/`]]`,
