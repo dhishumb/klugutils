@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "examples/rust"]
+members = ["crates/*", "examples/rust", "extras"]
 
 [workspace.package]
 # Single source of truth for the release version: every crate inherits it

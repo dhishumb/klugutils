@@ -358,6 +358,16 @@ class Ermine:
         return self.call("prompt.ask", kind="choice", title=title, items=list(items),
                          default=default).get("answer")
 
+    def pick(self, title: str, items: list, default: str = "") -> tuple[str, int | None]:
+        """Ask for text with `items` (strings, or dicts `{text, desc, extra}`) as suggestions
+        the typed answer filters; returns `(answer, index)`, `index` the item whose text the
+        answer is, else None (raises RpcError(-32002) if dismissed)."""
+        params: dict[str, Any] = {"kind": "text", "title": title, "items": list(items)}
+        if default:
+            params["default"] = default
+        result = self.call("prompt.ask", **params)
+        return result.get("answer"), result.get("index")
+
     def windows(self) -> list[dict]:
         return self.call("window.list")
 

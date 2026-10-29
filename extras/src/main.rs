@@ -1,0 +1,830 @@
+//! ermine-extras: an RPC script that adds `:prs` (your open pull requests, via `gh`),
+//! `:term` (a terminal in the local clone of the GitHub repository on the page) and `:jump`
+//! (one fuzzy picker over every tab, pane and bookmark). Run it from
+//! `startup = ["~/.cargo/bin/ermine-extras"]` in `~/.ermine/config.toml`, or by hand.
+//!
+//! The connection that registered the commands only serves `command.invoke`: each
+//! invocation is answered at once and then runs on a thread with a connection of its own,
+//! so `gh`, a clone or an open prompt never holds up the next invocation. What a command
+//! has to say goes to the statusbar with `message.show`.
+
+mod config;
+mod fuzzy;
+mod github;
+mod repos;
+mod term;
+
+use config::Config;
+use ermine_rpc::{Client, ClientError, Message, Request, Response};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const USAGE: &str = "usage: ermine-extras [--help | --version]
+
+Connects to the running Ermine ($ERMINE_RPC_SOCKET, else the socket for $ERMINE_DIR) and
+adds :prs, :term and :jump until the browser goes away. Configuration:
+$ERMINE_DIR/extras.toml (default ~/.ermine/extras.toml). ERMINE_EXTRAS_DRY_RUN=1 shows the
+clone, checkout and terminal commands instead of running them.";
+
+/// What every invocation shares.
+struct Ctx {
+    config: Config,
+    home: PathBuf,
+    /// `$PATH` plus the usual install directories: a Dock-launched Ermine starts its
+    /// scripts with a bare `$PATH`, where `gh` and `ply` are not.
+    path: String,
+    dry_run: bool,
+    /// Local clones by repository, scanned once per session (again on a miss).
+    clones: Mutex<Option<HashMap<repos::Key, PathBuf>>>,
+}
+
+/// Why a command stopped early: a dismissed prompt says nothing, an error is shown.
+enum Stop {
+    Cancelled,
+    Error(String),
+}
+
+impl From<ClientError> for Stop {
+    fn from(e: ClientError) -> Self {
+        match e {
+            ClientError::Rpc(e) if e.code == ermine_rpc::ERR_CANCELLED => Stop::Cancelled,
+            e => Stop::Error(e.to_string()),
+        }
+    }
+}
+
+impl From<String> for Stop {
+    fn from(e: String) -> Self {
+        Stop::Error(e)
+    }
+}
+
+/// `Ok(Some(text))` is shown as information.
+type Outcome = Result<Option<String>, Stop>;
+
+fn search_path(home: &Path) -> String {
+    let own = std::env::var("PATH").unwrap_or_default();
+    let home = home.display();
+    let extra = [
+        "/opt/homebrew/bin".to_string(),
+        "/usr/local/bin".to_string(),
+        format!("{home}/.local/bin"),
+        format!("{home}/.cargo/bin"),
+        "/usr/bin".to_string(),
+        "/bin".to_string(),
+    ];
+    let mut dirs: Vec<String> = Vec::new();
+    for d in own.split(':').map(str::to_string).chain(extra) {
+        if !d.is_empty() && !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    dirs.join(":")
+}
+
+impl Ctx {
+    fn which(&self, name: &str) -> Option<PathBuf> {
+        use std::os::unix::fs::PermissionsExt;
+        self.path
+            .split(':')
+            .map(|d| Path::new(d).join(name))
+            .find(|p| {
+                p.metadata()
+                    .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            })
+    }
+
+    fn command(&self, program: &Path) -> Command {
+        let mut c = Command::new(program);
+        c.env("PATH", &self.path).stdin(Stdio::null());
+        c
+    }
+
+    /// Run to completion with captured output.
+    fn output(&self, mut c: Command) -> Result<Output, String> {
+        c.output()
+            .map_err(|e| format!("{:?}: {e}", c.get_program()))
+    }
+
+    fn gh(&self) -> Result<PathBuf, String> {
+        self.which("gh").ok_or_else(|| {
+            format!(
+                "gh (GitHub CLI) not found: install it, then run gh auth login --hostname {}",
+                self.config.github.host
+            )
+        })
+    }
+
+    /// `gh` for `host`: `GH_HOST` selects the account for Enterprise hosts.
+    fn gh_command(&self, gh: &Path, host: &str) -> Command {
+        let mut c = self.command(gh);
+        c.env("GH_HOST", host);
+        c
+    }
+
+    /// What to tell the user after `gh` failed for `host`.
+    fn gh_failure(&self, gh: &Path, host: &str, out: &Output) -> String {
+        let logged_in = self
+            .gh_command(gh, host)
+            .args(["auth", "status", "--hostname", host])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !logged_in {
+            return format!("gh is not logged in to {host}: run gh auth login --hostname {host}");
+        }
+        format!("gh failed: {}", last_line(&out.stderr))
+    }
+
+    fn find_clone(&self, k: &repos::Key) -> Option<PathBuf> {
+        let mut cache = self.clones.lock().unwrap();
+        let roots = self.config.roots(&self.home);
+        if let Some(dir) = cache.get_or_insert_with(|| repos::scan(&roots)).get(k)
+            && dir.is_dir()
+        {
+            return Some(dir.clone());
+        }
+        // Not found (or moved since): the clone may be new, look once more.
+        let fresh = repos::scan(&roots);
+        let found = fresh.get(k).cloned();
+        *cache = Some(fresh);
+        found
+    }
+
+    fn remember_clone(&self, k: repos::Key, dir: PathBuf) {
+        if let Some(map) = self.clones.lock().unwrap().as_mut() {
+            map.insert(k, dir);
+        }
+    }
+
+    /// Start a program that outlives the command (a terminal window): no stdio, its own
+    /// process group, reaped on a thread.
+    fn spawn_detached(&self, argv: &[String]) -> Result<(), String> {
+        use std::os::unix::process::CommandExt;
+        let program = self
+            .which(&argv[0])
+            .unwrap_or_else(|| PathBuf::from(&argv[0]));
+        let mut child = self
+            .command(&program)
+            .args(&argv[1..])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .map_err(|e| format!("{}: {e}", argv[0]))?;
+        std::thread::spawn(move || child.wait());
+        Ok(())
+    }
+}
+
+fn last_line(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .rev()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("no output")
+        .trim()
+        .to_string()
+}
+
+fn flag(p: &Value, name: &str) -> bool {
+    let flags = &p["flags"];
+    flags[name].as_bool().unwrap_or(false) || flags[name.replace('-', "_")].as_bool() == Some(true)
+}
+
+fn show(c: &mut Client, level: &str, text: &str) {
+    let _ = c.call("message.show", json!({"text": text, "level": level}));
+}
+
+fn yesno(c: &mut Client, title: &str, default: bool) -> Result<bool, Stop> {
+    let v = c.call(
+        "prompt.ask",
+        json!({"kind": "yesno", "title": title, "default": default}),
+    )?;
+    Ok(v["answer"].as_bool().unwrap_or(false))
+}
+
+// --- :prs ----------------------------------------------------------------------------------
+
+fn prs(ctx: &Ctx, c: &mut Client, p: &Value) -> Outcome {
+    let gh = ctx.gh()?;
+    let host = ctx.config.github.host.clone();
+    let hosts = if flag(p, "all-hosts") {
+        let out = ctx.output({
+            let mut cmd = ctx.command(&gh);
+            cmd.args(["auth", "status", "--json", "hosts"]);
+            cmd
+        })?;
+        let hosts = github::parse_auth_hosts(&String::from_utf8_lossy(&out.stdout));
+        if hosts.is_empty() { vec![host] } else { hosts }
+    } else {
+        vec![host]
+    };
+    let (filter, what) = if flag(p, "review") {
+        ("--review-requested=@me", "waiting for your review")
+    } else if flag(p, "author") {
+        ("--author=@me", "opened by you")
+    } else {
+        ("--assignee=@me", "assigned to you")
+    };
+    let mut found: Vec<(String, github::Pr)> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for h in &hosts {
+        let mut cmd = ctx.gh_command(&gh, h);
+        cmd.args([
+            "search",
+            "prs",
+            filter,
+            "--state=open",
+            "--limit=100",
+            "--json=number,title,repository,url,updatedAt",
+        ]);
+        let out = ctx.output(cmd)?;
+        if !out.status.success() {
+            errors.push(ctx.gh_failure(&gh, h, &out));
+            continue;
+        }
+        let list = github::parse_prs(&String::from_utf8_lossy(&out.stdout))?;
+        found.extend(list.into_iter().map(|pr| (h.clone(), pr)));
+    }
+    if found.is_empty() {
+        if !errors.is_empty() {
+            return Err(Stop::Error(errors.join("; ")));
+        }
+        return Ok(Some(format!(
+            "No open pull requests {what} on {}",
+            hosts.join(", ")
+        )));
+    }
+    for e in &errors {
+        show(c, "error", e);
+    }
+    found.sort_by(|a, b| b.1.updated.cmp(&a.1.updated));
+    let several_hosts = hosts.len() > 1;
+    let items: Vec<String> = found
+        .iter()
+        .map(|(h, pr)| {
+            let host = if several_hosts {
+                format!("{h}/")
+            } else {
+                String::new()
+            };
+            format!("{host}{}#{} {}", pr.repo, pr.number, pr.title)
+        })
+        .collect();
+    let answer = c.call(
+        "prompt.ask",
+        json!({"kind": "choice", "title": format!("Pull requests {what}"), "items": items}),
+    )?;
+    let Some(i) = answer["answer"].as_u64() else {
+        return Ok(None);
+    };
+    let Some((_, pr)) = found.get(i as usize) else {
+        return Ok(None);
+    };
+    if flag(p, "tab") {
+        c.call("tab.open", json!({"url": pr.url}))?;
+    } else {
+        let mut params = json!({"url": pr.url, "position": "stack"});
+        if let Some(tab) = p["tab"]["id"].as_u64() {
+            params["tab"] = json!(tab);
+        }
+        c.call("pane.open", params)?;
+    }
+    Ok(None)
+}
+
+// --- :term ---------------------------------------------------------------------------------
+
+fn term(ctx: &Ctx, c: &mut Client, p: &Value) -> Outcome {
+    let url = match p["tab"]["url"].as_str() {
+        Some(u) => u.to_string(),
+        None => c.call("tab.current", json!({}))?["url"]
+            .as_str()
+            .unwrap_or("")
+            .to_string(),
+    };
+    let host = ctx.config.github.host.clone();
+    let r = github::parse_url(&url, &host)
+        .ok_or_else(|| format!("term: not a GitHub repository page on {host}: {url}"))?;
+    let slug = format!("{}/{}", r.owner, r.repo);
+    let k = repos::key(&host, &r.owner, &r.repo);
+    let dir = match ctx.find_clone(&k) {
+        Some(dir) => dir,
+        None => {
+            let dest = ctx.config.clone_root(&ctx.home).join(&r.repo);
+            if dest.exists() && !repos::is_clone_of(&dest, &k) {
+                return Err(Stop::Error(format!(
+                    "term: no clone of {slug} under {}, and {} is something else",
+                    ctx.config.repos.roots.join(", "),
+                    dest.display()
+                )));
+            }
+            if !dest.exists() {
+                let title = format!("No clone of {slug}. Clone it into {}?", dest.display());
+                if !yesno(c, &title, true)? {
+                    return Ok(None);
+                }
+                let gh = ctx.gh()?;
+                let repo_arg = if host == "github.com" {
+                    slug.clone()
+                } else {
+                    format!("{host}/{slug}")
+                };
+                if ctx.dry_run {
+                    show(
+                        c,
+                        "info",
+                        &format!(
+                            "dry run: GH_HOST={host} {} repo clone {repo_arg} {}",
+                            gh.display(),
+                            dest.display()
+                        ),
+                    );
+                } else {
+                    show(c, "info", &format!("Cloning {slug}..."));
+                    let mut cmd = ctx.gh_command(&gh, &host);
+                    cmd.args(["repo", "clone", &repo_arg]).arg(&dest);
+                    let out = ctx.output(cmd)?;
+                    if !out.status.success() {
+                        return Err(Stop::Error(format!(
+                            "term: cloning {slug} failed: {}",
+                            last_line(&out.stderr)
+                        )));
+                    }
+                    ctx.remember_clone(k, dest.clone());
+                }
+            }
+            dest
+        }
+    };
+    if let Some(n) = r.pr {
+        let title = format!("Check out pull request #{n} in {}?", dir.display());
+        if yesno(c, &title, false)? {
+            let gh = ctx.gh()?;
+            if ctx.dry_run {
+                show(
+                    c,
+                    "info",
+                    &format!(
+                        "dry run: (cd {}; GH_HOST={host} {} pr checkout {n})",
+                        dir.display(),
+                        gh.display()
+                    ),
+                );
+            } else {
+                let mut cmd = ctx.gh_command(&gh, &host);
+                cmd.args(["pr", "checkout", &n.to_string()])
+                    .current_dir(&dir);
+                let out = ctx.output(cmd)?;
+                if !out.status.success() {
+                    return Err(Stop::Error(format!(
+                        "term: gh pr checkout {n} failed: {}",
+                        last_line(&out.stderr)
+                    )));
+                }
+            }
+        }
+    }
+    open_terminal(ctx, c, &dir, &r.repo)
+}
+
+fn plyterm_app(home: &Path) -> Option<PathBuf> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    [
+        PathBuf::from("/Applications/Plyterm.app"),
+        home.join("Applications/Plyterm.app"),
+    ]
+    .into_iter()
+    .find(|p| p.is_dir())
+}
+
+fn open_terminal(ctx: &Ctx, c: &mut Client, dir: &Path, repo: &str) -> Outcome {
+    if let Some(command) = ctx.config.terminal_command() {
+        let argv = term::custom_argv(command, dir)?;
+        if ctx.dry_run {
+            show(c, "info", &format!("dry run: terminal: {argv:?}"));
+            return Ok(None);
+        }
+        ctx.spawn_detached(&argv)?;
+        return Ok(Some(format!("Terminal in {}", dir.display())));
+    }
+    let ply = ctx.which("ply").ok_or_else(|| {
+        "term: plyterm's ply not found; install plyterm or set terminal.command in extras.toml"
+            .to_string()
+    })?;
+    let session = term::session_name(repo);
+    let attach = term::ply_attach_argv(
+        plyterm_app(&ctx.home).as_deref(),
+        &ply.display().to_string(),
+        &session,
+    );
+    let cd = term::cd_line(dir);
+    if ctx.dry_run {
+        show(
+            c,
+            "info",
+            &format!(
+                "dry run: terminal: {attach:?}, then (for a new session) {:?}",
+                [&ply.display().to_string(), "send", &session, &cd]
+            ),
+        );
+        return Ok(None);
+    }
+    let sessions = |ctx: &Ctx| -> Vec<String> {
+        let mut cmd = ctx.command(&ply);
+        cmd.arg("ls").stderr(Stdio::null());
+        ctx.output(cmd)
+            .map(|o| term::parse_ply_ls(&String::from_utf8_lossy(&o.stdout)))
+            .unwrap_or_default()
+    };
+    let existed = sessions(ctx).contains(&session);
+    ctx.spawn_detached(&attach)?;
+    if existed {
+        return Ok(Some(format!(
+            "plyterm session {session} was already open: attached, its directory left as it was"
+        )));
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sessions(ctx).contains(&session) {
+        if Instant::now() > deadline {
+            return Err(Stop::Error(format!(
+                "term: plyterm session {session} did not appear within 10 s"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let mut cmd = ctx.command(&ply);
+    cmd.args(["send", &session, &cd]);
+    let out = ctx.output(cmd)?;
+    if !out.status.success() {
+        return Err(Stop::Error(format!(
+            "term: ply send failed: {}",
+            last_line(&out.stderr)
+        )));
+    }
+    Ok(Some(format!(
+        "plyterm session {session} in {}",
+        dir.display()
+    )))
+}
+
+// --- :jump ---------------------------------------------------------------------------------
+
+enum Target {
+    Tab(u64),
+    Pane(u64),
+    Url(String),
+}
+
+struct Entry {
+    text: String,
+    desc: String,
+    extra: String,
+    target: Target,
+}
+
+/// Every tab and pane of every window (`tab.list`, active window first), then the
+/// bookmarks. Labels: `t3` the third tab of the active window, `t3.2` its second pane,
+/// `w2:t1` the first tab of the window with id 2 (another window), `b4` the fourth
+/// bookmark.
+fn jump_entries(tabs: &[Value], bookmarks: &[Value]) -> Vec<Entry> {
+    let active = tabs.first().and_then(|t| t["window"].as_u64());
+    let mut out = Vec::new();
+    for t in tabs {
+        let index = t["index"].as_u64().unwrap_or(0);
+        let label = match t["window"].as_u64() {
+            w if w == active => format!("t{index}"),
+            w => format!("w{}:t{index}", w.unwrap_or(0)),
+        };
+        let panes = t["panes"].as_array().cloned().unwrap_or_default();
+        let title = t["name"]
+            .as_str()
+            .or(t["title"].as_str())
+            .unwrap_or("")
+            .to_string();
+        let desc = if panes.len() > 1 {
+            format!("{title} ({} panes)", panes.len())
+        } else {
+            title
+        };
+        if let Some(id) = t["id"].as_u64() {
+            out.push(Entry {
+                text: label.clone(),
+                desc,
+                extra: t["url"].as_str().unwrap_or("").to_string(),
+                target: Target::Tab(id),
+            });
+        }
+        if panes.len() > 1 {
+            for (i, pane) in panes.iter().enumerate() {
+                let Some(id) = pane["id"].as_u64() else {
+                    continue;
+                };
+                out.push(Entry {
+                    text: format!("{label}.{}", i + 1),
+                    desc: pane["name"]
+                        .as_str()
+                        .or(pane["title"].as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    extra: pane["url"].as_str().unwrap_or("").to_string(),
+                    target: Target::Pane(id),
+                });
+            }
+        }
+    }
+    for (i, b) in bookmarks.iter().enumerate() {
+        let Some(url) = b["url"].as_str() else {
+            continue;
+        };
+        let title = b["title"].as_str().unwrap_or("");
+        let folder = b["folder"].as_str().unwrap_or("");
+        out.push(Entry {
+            text: format!("b{}", i + 1),
+            desc: if folder.is_empty() {
+                title.to_string()
+            } else {
+                format!("{folder}/{title}")
+            },
+            extra: url.to_string(),
+            target: Target::Url(url.to_string()),
+        });
+    }
+    out
+}
+
+/// The entry `answer` names: the row picked in the panel (`index`), else an exact label,
+/// else the best fuzzy match over label, title and URL.
+fn resolve<'a>(entries: &'a [Entry], answer: &str, index: Option<usize>) -> Option<&'a Entry> {
+    if let Some(e) = index.and_then(|i| entries.get(i)) {
+        return Some(e);
+    }
+    let answer = answer.trim();
+    if let Some(e) = entries.iter().find(|e| e.text == answer) {
+        return Some(e);
+    }
+    let hay: Vec<String> = entries
+        .iter()
+        .map(|e| format!("{} {} {}", e.text, e.desc, e.extra))
+        .collect();
+    fuzzy::rank(answer, hay.iter().map(String::as_str))
+        .first()
+        .map(|&i| &entries[i])
+}
+
+fn jump(c: &mut Client, p: &Value) -> Outcome {
+    let tabs = c.call("tab.list", json!({}))?;
+    let bookmarks = c.call("bookmark.list", json!({})).unwrap_or_default();
+    let entries = jump_entries(
+        tabs.as_array().map_or(&[][..], |v| v),
+        bookmarks.as_array().map_or(&[][..], |v| v),
+    );
+    let query: Vec<&str> = p["args"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let query = query.join(" ");
+    let (answer, index) = if query.trim().is_empty() {
+        let items: Vec<Value> = entries
+            .iter()
+            .map(|e| json!({"text": e.text, "desc": e.desc, "extra": e.extra}))
+            .collect();
+        let v = c.call(
+            "prompt.ask",
+            json!({"kind": "text", "title": "Jump to", "items": items}),
+        )?;
+        let answer = v["answer"].as_str().unwrap_or("").to_string();
+        if answer.trim().is_empty() {
+            return Ok(None);
+        }
+        (answer, v["index"].as_u64().map(|i| i as usize))
+    } else {
+        (query, None)
+    };
+    let Some(entry) = resolve(&entries, &answer, index) else {
+        return Err(Stop::Error(format!("jump: nothing matches {answer}")));
+    };
+    match &entry.target {
+        Target::Tab(id) => c.call("tab.focus", json!({"id": id}))?,
+        Target::Pane(id) => c.call("pane.focus", json!({"pane": id}))?,
+        Target::Url(url) => c.call("tab.open", json!({"url": url}))?,
+    };
+    Ok(None)
+}
+
+// --- serving -------------------------------------------------------------------------------
+
+fn run(ctx: &Ctx, name: &str, p: &Value) {
+    let mut c = match Client::connect() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("ermine-extras: {name}: cannot connect: {e}");
+            return;
+        }
+    };
+    let outcome = match name {
+        "prs" => prs(ctx, &mut c, p),
+        "term" => term(ctx, &mut c, p),
+        "jump" => jump(&mut c, p),
+        other => Err(Stop::Error(format!("{other}: no handler"))),
+    };
+    match outcome {
+        Ok(Some(text)) => show(&mut c, "info", &text),
+        Ok(None) | Err(Stop::Cancelled) => {}
+        Err(Stop::Error(e)) => show(&mut c, "error", &e),
+    }
+}
+
+fn register(client: &mut Client) -> Result<(), ClientError> {
+    let flag = |name: &str, short: Option<&str>, desc: &str| {
+        let mut a = json!({"name": name, "kind": "flag", "desc": desc});
+        if let Some(s) = short {
+            a["short"] = json!(s);
+        }
+        a
+    };
+    client.call(
+        "command.register",
+        json!({
+            "name": "prs",
+            "desc": "Pick one of your open pull requests (gh) and open it beside the page",
+            "args": [
+                flag("review", Some("r"), "Pull requests waiting for your review"),
+                flag("author", Some("a"), "Pull requests you opened"),
+                flag("all-hosts", None, "Every host gh is logged in to"),
+                flag("tab", Some("t"), "Open in a new tab instead of a pane"),
+            ],
+        }),
+    )?;
+    client.call(
+        "command.register",
+        json!({
+            "name": "term",
+            "desc": "Open a terminal in the local clone of the GitHub repository on the page",
+        }),
+    )?;
+    client.call(
+        "command.register",
+        json!({
+            "name": "jump",
+            "desc": "Jump to a tab, pane or bookmark, picked by fuzzy search",
+            "args": [{"name": "query", "kind": "vararg",
+                      "desc": "Jump straight to the best match"}],
+        }),
+    )?;
+    Ok(())
+}
+
+fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("--help" | "-h") => {
+            println!("{USAGE}");
+            return;
+        }
+        Some("--version" | "-V") => {
+            println!("ermine-extras {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Some(other) => {
+            eprintln!("ermine-extras: unknown argument {other}\n{USAGE}");
+            std::process::exit(2);
+        }
+        None => {}
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let config_path = ermine_rpc::ermine_dir().join("extras.toml");
+    let config = Config::load(&config_path).unwrap_or_else(|e| {
+        // Started by Ermine, stderr lines show as errors.
+        eprintln!("ermine-extras: {e} (using the defaults)");
+        Config::default()
+    });
+    let ctx = Arc::new(Ctx {
+        config,
+        path: search_path(&home),
+        home,
+        dry_run: std::env::var("ERMINE_EXTRAS_DRY_RUN").is_ok_and(|v| !v.is_empty() && v != "0"),
+        clones: Mutex::new(None),
+    });
+    let mut client = match Client::connect() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!(
+                "ermine-extras: cannot connect to {}: {e} (is Ermine running?)",
+                ermine_rpc::socket_path().display()
+            );
+            std::process::exit(2);
+        }
+    };
+    if let Err(e) = register(&mut client) {
+        eprintln!("ermine-extras: {e}");
+        std::process::exit(1);
+    }
+    // Serve invocations until the connection closes.
+    while let Ok(msg) = client.next_message() {
+        let Message::Request(Request {
+            id: Some(id),
+            method,
+            params,
+            ..
+        }) = msg
+        else {
+            continue;
+        };
+        if method != "command.invoke" {
+            continue;
+        }
+        if client
+            .send(&Response::ok(id, json!({"messages": []})))
+            .is_err()
+        {
+            break;
+        }
+        let p = params.unwrap_or(Value::Null);
+        let name = p["name"].as_str().unwrap_or("").to_string();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || run(&ctx, &name, &p));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (Vec<Value>, Vec<Value>) {
+        let tabs = json!([
+            {"index": 1, "id": 1, "window": 1, "url": "https://example.com/", "title": "Example",
+             "name": null, "panes": [{"id": 11, "url": "https://example.com/", "title": "Example"}]},
+            {"index": 2, "id": 2, "window": 1, "url": "https://github.com/o/r/pull/3",
+             "title": "Fix it", "name": null, "panes": [
+                {"id": 21, "url": "https://github.com/o/r/pull/3", "title": "Fix it", "name": null},
+                {"id": 22, "url": "ermine://start", "title": "Start", "name": "notes"}]},
+            {"index": 1, "id": 5, "window": 7, "url": "https://docs.rs/", "title": "Docs.rs",
+             "name": "rust docs", "panes": [{"id": 51, "url": "https://docs.rs/", "title": "Docs.rs"}]}
+        ]);
+        let bookmarks = json!([
+            {"url": "https://jira.example/", "title": "Board", "folder": "Work/Jira", "added": ""},
+            {"url": "https://news.example/", "title": "News", "folder": "", "added": ""}
+        ]);
+        (
+            tabs.as_array().unwrap().clone(),
+            bookmarks.as_array().unwrap().clone(),
+        )
+    }
+
+    #[test]
+    fn entries_cover_tabs_panes_and_bookmarks() {
+        let (tabs, bookmarks) = fixture();
+        let e = jump_entries(&tabs, &bookmarks);
+        let rows: Vec<(&str, &str)> = e
+            .iter()
+            .map(|e| (e.text.as_str(), e.desc.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("t1", "Example"),
+                ("t2", "Fix it (2 panes)"),
+                ("t2.1", "Fix it"),
+                ("t2.2", "notes"),
+                ("w7:t1", "rust docs"),
+                ("b1", "Work/Jira/Board"),
+                ("b2", "News"),
+            ]
+        );
+        assert!(matches!(e[3].target, Target::Pane(22)));
+        assert!(matches!(e[4].target, Target::Tab(5)));
+        assert!(matches!(&e[5].target, Target::Url(u) if u == "https://jira.example/"));
+    }
+
+    #[test]
+    fn answers_resolve() {
+        let (tabs, bookmarks) = fixture();
+        let e = jump_entries(&tabs, &bookmarks);
+        let text =
+            |answer: &str, index: Option<usize>| resolve(&e, answer, index).map(|e| e.text.clone());
+        assert_eq!(text("whatever", Some(6)).as_deref(), Some("b2"));
+        assert_eq!(text("t2.2", None).as_deref(), Some("t2.2"));
+        assert_eq!(text("jira", None).as_deref(), Some("b1"));
+        assert_eq!(text("work board", None).as_deref(), Some("b1"));
+        assert_eq!(text("rustdocs", None).as_deref(), Some("w7:t1"));
+        assert_eq!(text("zzzz", None), None);
+    }
+
+    #[test]
+    fn path_has_install_dirs() {
+        let p = search_path(Path::new("/home/u"));
+        assert!(p.split(':').any(|d| d == "/home/u/.cargo/bin"));
+        assert!(p.split(':').any(|d| d == "/opt/homebrew/bin"));
+        let dirs: Vec<&str> = p.split(':').collect();
+        let unique: std::collections::HashSet<&str> = dirs.iter().copied().collect();
+        assert_eq!(dirs.len(), unique.len());
+    }
+}

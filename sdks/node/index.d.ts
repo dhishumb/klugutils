@@ -135,6 +135,7 @@ export class Ermine extends EventEmitter {
   message(text: string, level?: "info" | "warning" | "error"): Promise<null>;
   ask(kind: "yesno" | "text" | "alert", title: string, def?: any): Promise<any>;
   choose(title: string, items: string[], def?: number): Promise<number>;
+  pick(title: string, items: Array<string | { text: string; desc?: string; extra?: string }>, def?: string): Promise<{ answer: string; index: number | null }>;
   windows(): Promise<Array<{ id: number; active: boolean; private: boolean; tabs: number; current: number }>>;
   bookmarks(folder?: string): Promise<Bookmark[]>;
   bookmarkAdd(opts?: { url?: string; title?: string; folder?: string; toggle?: boolean }): Promise<Bookmark | null>;
