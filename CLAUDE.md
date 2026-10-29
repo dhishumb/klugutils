@@ -188,7 +188,12 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   renderers (macOS `sandbox_check`; Linux `/proc/PID/status`: nested PID namespace and
   `Seccomp: 2` for processes below the sandboxed zygote) and that site isolation is on;
   `DISABLED_BLINK_FEATURES` (WebBluetooth, WebUSB, WebHID, Serial: CEF has no chooser
-  UI, and a Bluetooth request froze the main thread on macOS). `CEF_BUILD_DATE` in
+  UI, and a Bluetooth request froze the main thread on macOS); `content.javascript.jit`
+  as Chromium's per-site `JAVASCRIPT_JIT` content setting (renderers of a blocked site
+  get `--js-flags=--jitless`): the default follows the global value, and
+  `on_before_browse` writes or removes the exception for the URL's origin and each parent
+  domain (Chromium looks it up by site, or by origin once it isolates one with an
+  exception; verified per subdomain, same-tab, private windows). `CEF_BUILD_DATE` in
   `main.rs` is checked by `cargo xtask cef-check` (`crates/xtask/src/cef_check.rs`).
 - `crates/ermine-app/src/early.rs` — config read before `cef::initialize` for the
   command-line switches (auth allowlists, proxy, colour scheme, session-cookie

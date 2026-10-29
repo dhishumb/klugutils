@@ -385,6 +385,7 @@ impl Core {
         let cfg = &self.config;
         crate::auth::sync(cfg);
         crate::entra::sync(cfg);
+        crate::hardening::sync_jit(cfg);
         crate::cookies::configure(
             cfg.get_str_list("auth.cookies.persist_session")
                 .iter()
@@ -848,6 +849,7 @@ impl Shell {
                 // The sandbox verdict once the first renderer runs (`hardening.rs`).
                 crate::hardening::read_switches();
                 crate::hardening::spawn_startup_check();
+                crate::hardening::jit_ready();
                 crate::scheme::register();
                 crate::cookies::prune();
                 self.load_greasemonkey(true);
@@ -4759,6 +4761,23 @@ wrap_request_handler! {
             // Navigations (document loads) always get a per-request handler; subresources
             // only when request blocking is on, so they otherwise stay on Chromium's fast path.
             (is_navigation != 0 || crate::blocking::enabled()).then(ErmineResourceRequestHandler::new)
+        }
+
+        /// Every navigation of every frame, redirects included, on the UI thread before
+        /// Chromium picks the renderer: `content.javascript.jit` for the URL's site.
+        fn on_before_browse(
+            &self,
+            browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _user_gesture: ::std::os::raw::c_int,
+            _is_redirect: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            let context = browser.and_then(|b| b.host()).and_then(|h| h.request_context());
+            if let (Some(context), Some(request)) = (context, request) {
+                crate::hardening::jit_navigation(&context, &userfree(&request.url()));
+            }
+            0
         }
 
         /// A link followed "in a special way": Cmd/Ctrl+click, middle click, Shift+click.

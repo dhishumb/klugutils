@@ -11,8 +11,17 @@
 //!
 //! `spawn_startup_check` logs one line once the first renderer runs:
 //! `sandbox: on (...), site isolation: on (...)`; `ermine://version` shows the same.
+//!
+//! `content.javascript.jit` is Chromium's per-site `JAVASCRIPT_JIT` content setting: a
+//! site whose setting is "block" gets renderers started with `--js-flags=--jitless`
+//! (`ChromeContentBrowserClient::IsJitDisabledForSite`, `RenderProcessHostImpl`). Ermine
+//! keeps the default in step with the setting's global value (`sync_jit`) and, before each
+//! navigation, writes or removes the exception for the URL's site (`jit_navigation`).
 
-use std::sync::Mutex;
+use cef::{ContentSettingTypes, ContentSettingValues, ImplRequestContext, RequestContext};
+use ermine_core::config::Config;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Mutex, RwLock};
 
 /// Blink features with no UI in Ermine: the device choosers (WebUSB, WebHID, Web Serial,
 /// Web Bluetooth) have none in Alloy style, so Chromium answers "no device selected" at
@@ -212,6 +221,125 @@ pub fn spawn_startup_check() {
         });
 }
 
+const JIT: &str = "content.javascript.jit";
+
+/// The config `jit_navigation` reads: `on_before_browse` can run while the shell is
+/// borrowed (a browser created synchronously starts navigating), so it keeps a copy.
+static JIT_CONFIG: RwLock<Option<Config>> = RwLock::new(None);
+/// The default last written to the global request context: 0 none (CEF not up yet), 1 on,
+/// 2 off.
+static JIT_DEFAULT: AtomicU8 = AtomicU8::new(0);
+
+/// The config changed (or was loaded): keep a copy and, once CEF runs, the default.
+pub fn sync_jit(config: &Config) {
+    let on = config.get_bool(JIT);
+    if let Ok(mut g) = JIT_CONFIG.write() {
+        *g = Some(config.clone());
+    }
+    if JIT_DEFAULT.load(Ordering::Relaxed) != 0 {
+        set_jit_default(on);
+    }
+}
+
+/// CEF is up: write the default for the first time (private windows' contexts inherit it).
+pub fn jit_ready() {
+    let on = JIT_CONFIG
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().map(|c| c.get_bool(JIT)))
+        .unwrap_or(true);
+    set_jit_default(on);
+}
+
+fn set_jit_default(on: bool) {
+    let want = if on { 1 } else { 2 };
+    if JIT_DEFAULT.swap(want, Ordering::Relaxed) == want {
+        return;
+    }
+    if let Some(ctx) = cef::request_context_get_global_context() {
+        ctx.set_content_setting(None, None, ContentSettingTypes::JAVASCRIPT_JIT, value(on));
+        tracing::info!(
+            "javascript jit: {} by default",
+            if on { "on" } else { "off" }
+        );
+    }
+}
+
+fn value(on: bool) -> ContentSettingValues {
+    if on {
+        ContentSettingValues::ALLOW
+    } else {
+        ContentSettingValues::BLOCK
+    }
+}
+
+/// Before a navigation of any frame (UI thread, so the write is synchronous and in place
+/// when Chromium picks the process): an exception for `url`'s site when its pattern value
+/// differs from the global one, none otherwise. Writing every time also replaces what an
+/// earlier config left in the profile, and an exception for a site that agrees with the
+/// default is never stored (the profile does not collect the hosts visited).
+pub fn jit_navigation(ctx: &RequestContext, url: &str) {
+    let Ok(url) = url::Url::parse(url) else {
+        return;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return;
+    }
+    // The lock is not held across the CEF calls.
+    let Some((global, here)) = JIT_CONFIG.read().ok().and_then(|g| {
+        let config = g.as_ref()?;
+        let global = config.get_bool(JIT);
+        let here = config.get_for(JIT, Some(url.as_str())).as_bool();
+        Some((global, here.unwrap_or(global)))
+    }) else {
+        return;
+    };
+    let setting = if here == global {
+        ContentSettingValues::DEFAULT
+    } else {
+        value(here)
+    };
+    for site in jit_site_urls(&url) {
+        let site = cef::CefString::from(site.as_str());
+        ctx.set_content_setting(
+            Some(&site),
+            Some(&site),
+            ContentSettingTypes::JAVASCRIPT_JIT,
+            setting,
+        );
+    }
+    if here != global {
+        tracing::debug!(url = %url, "javascript jit: {}", if here { "on" } else { "off" });
+    }
+}
+
+/// The URLs Chromium may look `url`'s JIT setting up by. A renderer serves a site (scheme
+/// plus registrable domain, no port), or an origin once Chromium isolates one that has an
+/// exception; the exception is stored per origin (`TOP_ORIGIN_ONLY_SCOPE`). Ermine has no
+/// public-suffix list, so every parent domain of two labels or more stands in for the site.
+pub fn jit_site_urls(url: &url::Url) -> Vec<String> {
+    let scheme = url.scheme();
+    let Some(host) = url.host() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(port) = url.port() {
+        out.push(format!("{scheme}://{host}:{port}/"));
+    }
+    match host {
+        url::Host::Domain(name) => {
+            let labels: Vec<&str> = name.trim_end_matches('.').split('.').collect();
+            for i in 0..labels.len() {
+                if i == 0 || labels.len() - i >= 2 {
+                    out.push(format!("{scheme}://{}/", labels[i..].join(".")));
+                }
+            }
+        }
+        ip => out.push(format!("{scheme}://{ip}/")),
+    }
+    out
+}
+
 /// `(pid, ppid, args)` rows -> the renderer processes descending from `root`.
 ///
 /// macOS (and Linux without a zygote) names them `--type=renderer`. Linux forks renderers
@@ -361,6 +489,35 @@ pub fn linux_probe(status: &str) -> Probe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jit_sites() {
+        let sites = |u: &str| jit_site_urls(&url::Url::parse(u).unwrap());
+        assert_eq!(
+            sites("https://teams.microsoft.com/v2/?x=1"),
+            ["https://teams.microsoft.com/", "https://microsoft.com/"]
+        );
+        assert_eq!(sites("https://github.com/"), ["https://github.com/"]);
+        assert_eq!(
+            sites("http://localhost:8790/jit.html"),
+            ["http://localhost:8790/", "http://localhost/"]
+        );
+        assert_eq!(
+            sites("http://127.0.0.1:8790/"),
+            ["http://127.0.0.1:8790/", "http://127.0.0.1/"]
+        );
+        assert_eq!(sites("http://[::1]/"), ["http://[::1]/"]);
+        assert_eq!(
+            sites("https://a.b.example.co.uk/"),
+            [
+                "https://a.b.example.co.uk/",
+                "https://b.example.co.uk/",
+                "https://example.co.uk/",
+                "https://co.uk/"
+            ]
+        );
+        assert!(sites("data:text/html,x").is_empty());
+    }
 
     #[test]
     fn renderers_are_found_below_the_browser_only() {

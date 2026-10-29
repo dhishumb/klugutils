@@ -76,6 +76,7 @@ Ermine's own settings (`EXTRA` in `tools/gen-settings.py`):
 | `auth.client_cert.rules` | list of `{pattern, subject?, issuer?}` | `[]` |
 | `auth.entra.enabled` | bool | `true` |
 | `auth.entra.authorities` | list of hosts | the Entra authorities |
+| `content.javascript.jit` | bool, per-site (V8's JIT compilers; `false` runs the site `--jitless`) | `true` |
 
 New settings may arrive in minor releases with defaults that keep the old behaviour.
 `docs/SSO.md` describes the `auth.*` settings. The setting names 1.0.0 removed are listed
