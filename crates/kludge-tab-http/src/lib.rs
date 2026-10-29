@@ -107,6 +107,7 @@ pub mod export;
 mod extras_tests;
 #[cfg(test)]
 mod scripting_tests;
+mod headless;
 pub mod import;
 mod history;
 mod inherit;
@@ -128,6 +129,12 @@ mod tabs;
 #[cfg(test)]
 mod test_support;
 mod tree;
+pub use headless::{
+    CheckRow, CodeLang, ExportFormat, HeadlessReq, HistoryDetail, HistoryRow, ProviderBody,
+    ProviderRow, RequestRow, SendOutcome, ShownRequest, TokenOutcome, TokenSource, export_headless,
+    history_entry_headless, history_headless, list_headless, provider_body_headless,
+    providers_headless, send_headless, show_headless, token_headless,
+};
 pub use oauth::{Pruned, prune_expired};
 pub use runner::{HeadlessOutcome, HeadlessRun, run_headless};
 use profiles::{ProfFocus, ProfIo, SideView};
@@ -9812,33 +9819,7 @@ async fn execute(job: SendJob, stream: Option<&mpsc::Sender<SendMsg>>) -> SendMs
     } else if state.auth.kind == AuthKind::OAuth2 {
         // An OAuth token about to expire: another send's cached one for
         // the same config, else refreshed here, before the send.
-        let o = &state.auth.oauth;
-        let key = (oauth::needs_token(o, now_secs()) && !o.token_url.trim().is_empty())
-            .then(|| oauth::manual_cache_key(o, &env_vars));
-        let shared = match &key {
-            Some(k) => oauth::manual_cached(kv.clone(), k.clone()).await,
-            None => oauth::ManualCache::Missing,
-        };
-        let res = match shared {
-            oauth::ManualCache::Good(r) => Ok(Some(r)),
-            other => {
-                // A stale cached row (settled: its access token is gone)
-                // still lends its refresh token to an auth that has none
-                // (an authorization-code config gets a new token only so).
-                let mut o = state.auth.oauth.clone();
-                if let oauth::ManualCache::Stale { refresh_token } = other
-                    && !refresh_token.is_empty()
-                    && apply_vars(&o.refresh_token, &env_vars).is_empty()
-                {
-                    o.refresh_token = refresh_token;
-                }
-                let res = oauth::ensure_fresh(&o, &env_vars).await;
-                if let (Ok(Some(r)), Some(k)) = (&res, &key) {
-                    oauth::manual_store(kv.clone(), k.clone(), r).await;
-                }
-                res
-            }
-        };
+        let (res, _) = oauth::fresh_manual(&state.auth.oauth, &env_vars, kv.clone()).await;
         match res {
             Ok(Some(r)) => {
                 r.apply(&mut state.auth.oauth);

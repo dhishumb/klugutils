@@ -147,6 +147,31 @@ pub(crate) fn text_matches(
         .collect()
 }
 
+/// The search over `entries` (their `hay`): every word in the line
+/// ([`filter_indices`]) or a full-text match ([`text_matches`]: the body
+/// too), in `coll` when set; the indexes in order and the full-text
+/// snippets by entry time. The overlay's `/` and `kludge http history`.
+pub(crate) fn matching(
+    kv: &dyn kludge_storage::KvStore,
+    hay: &[String],
+    entries: &[HistoryEntry],
+    query: &str,
+    coll: Option<&str>,
+) -> (Vec<usize>, std::collections::HashMap<i64, String>) {
+    let mut shown = filter_indices(hay, entries, query, coll);
+    let snippets = text_matches(kv, query);
+    if !snippets.is_empty() {
+        let extra = (0..entries.len()).filter(|&i| {
+            let e = &entries[i];
+            snippets.contains_key(&e.ts) && coll.is_none_or(|c| e.collection.as_deref() == Some(c))
+        });
+        shown.extend(extra);
+        shown.sort_unstable();
+        shown.dedup();
+    }
+    (shown, snippets)
+}
+
 /// Every history entry, newest first.
 pub(crate) fn load(kv: &dyn kludge_storage::KvStore) -> Vec<HistoryEntry> {
     let mut out: Vec<HistoryEntry> = kv
@@ -279,24 +304,14 @@ impl HttpTab {
             .as_deref()
             .unwrap_or(&self.hist.filter)
             .to_string();
-        let mut shown = filter_indices(
+        let (shown, snippets) = matching(
+            &*self.kv,
             &self.hist.hay,
             &self.history_cache,
             &q,
             self.hist.coll.as_deref(),
         );
-        self.hist.snippets = text_matches(&*self.kv, &q);
-        if !self.hist.snippets.is_empty() {
-            let coll = self.hist.coll.as_deref();
-            let extra = (0..self.history_cache.len()).filter(|&i| {
-                let e = &self.history_cache[i];
-                self.hist.snippets.contains_key(&e.ts)
-                    && coll.is_none_or(|c| e.collection.as_deref() == Some(c))
-            });
-            shown.extend(extra);
-            shown.sort_unstable();
-            shown.dedup();
-        }
+        self.hist.snippets = snippets;
         self.hist.shown = shown;
         let n = self.hist.shown.len();
         self.history_cursor = self.history_cursor.min(n.saturating_sub(1));

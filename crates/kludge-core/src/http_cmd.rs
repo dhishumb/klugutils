@@ -24,12 +24,31 @@
 //! write; a token preset's token goes to the shared `http/oauth_tokens`
 //! cache, as on any send - SQLite's busy timeout orders that write with a
 //! running server's), so it works with or without a server.
+//!
+//! The quick-access verbs (`docs/plans/cli-quick-access.md`; `kl http ls`
+//! is the subcommand, `kl http` alone the tab) - `ls`, `show`, `send`,
+//! `token`, `curl`, `code`, `history [show]`, `providers [show]` - follow
+//! the `cli_out` contract (data on stdout, messages on stderr, `--json`,
+//! exit 0 / 1 / 2, `--profile` / `--env`, default the `[profiles] active`
+//! one). Each is [`run_verb`] over a [`CliEnv`]: the store opened
+//! directly (no server needed), the config's `[http.providers]` and
+//! `[http] history_body_kb`, and - only for the providers verbs and `send
+//! --provider` - a Valkey reader over the CLI's own Cloud hub (none
+//! without the Cloud addon: `(needs the Cloud addon)`). They drive the
+//! HTTP tab headless (`kludge_tab_http::{list,show,send,token,export}
+//! _headless`), so a send is the tab's send. Writes: the OAuth token cache
+//! (as `http run`) and a send's history entry - nothing else.
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use color_eyre::eyre::eyre;
 use kludge_storage::{EnvStore, KvStore};
+use kludge_tab_api::ValkeyReader;
+use kludge_tab_http::{CodeLang, ExportFormat, HeadlessReq};
+use serde_json::json;
+
+use crate::cli_out::{Args, Out, Usage, table};
 
 /// Run `kludge http <args>`.
 pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()> {
@@ -37,6 +56,15 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
         None | Some("--help") | Some("-h") | Some("help") => {
             print_help();
             Ok(())
+        }
+        Some(verb) if is_verb(verb) => {
+            // A usage error answers before the store opens.
+            let cmd = match parse_verb(verb, &args[1..]) {
+                Ok(c) => c,
+                Err(u) => return crate::cli_out::exit(usage(verb, u).emit()),
+            };
+            let env = CliEnv::open(rt, cmd.needs_valkey())?;
+            crate::cli_out::exit(exec(&env, cmd).emit())
         }
         Some("import") => {
             let (path, link, temp) = match curl_arg(&args[1..])? {
@@ -78,6 +106,587 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
             Err(eyre!("http: unknown subcommand `{other}` - see above"))
         }
     }
+}
+
+/// The quick-access verbs and their usage lines (`kludge http <verb>`'s
+/// help on a usage error; `print_help` lists them all).
+const VERBS: &[(&str, &str)] = &[
+    (
+        "ls",
+        "kludge http ls [collection[/folder]] [--json]\n\
+         The requests in tree order: METHOD  collection/folder/name  url.",
+    ),
+    (
+        "show",
+        "kludge http show <path> [--reveal] [--profile p] [--var K=V]... [--json]\n\
+         The request as it would go on the wire, {{KEY}} resolved; secret\n\
+         values masked unless --reveal.",
+    ),
+    (
+        "send",
+        "kludge http send <path> [-i] [--fail] [--provider <name>] [--profile p] [--var K=V]... [--json]\n\
+         Send it: the status line to stderr, the body to stdout (pretty JSON on\n\
+         a terminal, as received when piped); -i adds the headers; checks print\n\
+         to stderr. Exit 1 when a check failed, or a non-2xx with --fail.\n\
+         --provider fills the runprovider request's body from that provider first.",
+    ),
+    (
+        "token",
+        "kludge http token <path> [--profile p] [--var K=V]... [--json]\n\
+         The bearer token the request's auth produces (its token preset, OAuth\n\
+         2.0 or Bearer), alone on stdout; --json adds the expiry and the source\n\
+         (cache / fetched / request).",
+    ),
+    (
+        "curl",
+        "kludge http curl <path> [--profile p] [--var K=V]... [--json]\n\
+         The request as a curl command (the tab's yc).",
+    ),
+    (
+        "code",
+        "kludge http code <path> --lang py|js|go|rust|httpie [--profile p] [--var K=V]... [--json]\n\
+         The request as code (the tab's yC).",
+    ),
+    (
+        "history",
+        "kludge http history [-n 20] [query] [--json]\n\
+         kludge http history show <id> [--json]\n\
+         Recent sends, newest first; a query matches the line or (full text) the\n\
+         response body. `show` prints one entry: request, status, headers, body.",
+    ),
+    (
+        "providers",
+        "kludge http providers [filter] [--profile p] [--json]\n\
+         kludge http providers show <name> [--profile p] [--json]\n\
+         The provider names from Valkey ([http.providers]), a saved entry marked\n\
+         `saved`; `show` prints the body the tab would fill for one.",
+    ),
+];
+
+fn is_verb(word: &str) -> bool {
+    VERBS.iter().any(|(v, _)| *v == word)
+}
+
+/// Verb `verb`'s usage lines.
+pub(crate) fn usage_of(verb: &str) -> &'static str {
+    VERBS
+        .iter()
+        .find(|(v, _)| *v == verb)
+        .map_or("", |(_, u)| u)
+}
+
+/// A usage error of `verb` (exit 2, its help on stderr).
+fn usage(verb: &str, u: Usage) -> Out {
+    Out::usage_error(usage_of(verb), format_args!("http {verb}: {u}"))
+}
+
+/// A parsed quick-access verb.
+#[derive(Debug, Clone, PartialEq)]
+enum Verb {
+    Ls {
+        target: String,
+    },
+    Show {
+        path: String,
+        reveal: bool,
+    },
+    Send {
+        path: String,
+        include: bool,
+        fail: bool,
+        provider: Option<String>,
+    },
+    Token {
+        path: String,
+    },
+    Curl {
+        path: String,
+    },
+    Code {
+        path: String,
+        lang: CodeLang,
+    },
+    History {
+        n: usize,
+        query: String,
+    },
+    HistoryShow {
+        id: i64,
+    },
+    Providers {
+        filter: String,
+    },
+    ProviderShow {
+        name: String,
+    },
+}
+
+/// A verb with the options every verb reads.
+#[derive(Debug, Clone, PartialEq)]
+struct Cmd {
+    verb: Verb,
+    json: bool,
+    profile: Option<String>,
+    vars: Vec<(String, String)>,
+}
+
+impl Cmd {
+    /// It reads Valkey (the providers verbs, `send --provider`).
+    fn needs_valkey(&self) -> bool {
+        matches!(
+            self.verb,
+            Verb::Providers { .. }
+                | Verb::ProviderShow { .. }
+                | Verb::Send {
+                    provider: Some(_),
+                    ..
+                }
+        )
+    }
+}
+
+/// `kludge http <verb> <args>` parsed (pure).
+fn parse_verb(verb: &str, args: &[String]) -> Result<Cmd, Usage> {
+    let mut a = Args::new(args);
+    let common = a.common()?;
+    let vars = a
+        .values(&["--var"])?
+        .into_iter()
+        .map(|kv| match kv.split_once('=') {
+            Some((k, v)) if !k.trim().is_empty() => Ok((k.trim().to_string(), v.to_string())),
+            _ => Err(Usage(format!("--var `{kv}`: KEY=value"))),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let one = |a: Args| -> Result<String, Usage> { Ok(a.positionals(1, 1)?.remove(0)) };
+    let verb = match verb {
+        "ls" => Verb::Ls {
+            target: a.positionals(0, 1)?.pop().unwrap_or_default(),
+        },
+        "show" => Verb::Show {
+            reveal: a.flag(&["--reveal"]),
+            path: one(a)?,
+        },
+        "send" => {
+            let include = a.flag(&["-i", "--include"]);
+            let fail = a.flag(&["--fail", "-f"]);
+            let provider = a.value(&["--provider"])?;
+            Verb::Send {
+                path: one(a)?,
+                include,
+                fail,
+                provider,
+            }
+        }
+        "token" => Verb::Token { path: one(a)? },
+        "curl" => Verb::Curl { path: one(a)? },
+        "code" => {
+            let lang = a
+                .value(&["--lang", "-l"])?
+                .ok_or_else(|| Usage("needs --lang".into()))?;
+            let lang = CodeLang::parse(&lang).ok_or_else(|| {
+                Usage(format!(
+                    "--lang `{lang}`: one of {}",
+                    CodeLang::NAMES.join(", ")
+                ))
+            })?;
+            Verb::Code {
+                path: one(a)?,
+                lang,
+            }
+        }
+        "history" => {
+            let n = a.number(&["-n", "--limit"], 20)?;
+            let pos = a.positionals(0, usize::MAX)?;
+            if pos.first().map(String::as_str) == Some("show") {
+                let [_, id] = pos.as_slice() else {
+                    return Err(Usage("history show takes one id".into()));
+                };
+                let id = id
+                    .parse()
+                    .map_err(|_| Usage(format!("`{id}` is not a history id")))?;
+                Verb::HistoryShow { id }
+            } else {
+                Verb::History {
+                    n,
+                    query: pos.join(" "),
+                }
+            }
+        }
+        "providers" => {
+            let pos = a.positionals(0, 2)?;
+            match pos.as_slice() {
+                [s, name] if s == "show" => Verb::ProviderShow { name: name.clone() },
+                [s] if s == "show" => return Err(Usage("providers show needs a name".into())),
+                [filter] => Verb::Providers {
+                    filter: filter.clone(),
+                },
+                [] => Verb::Providers {
+                    filter: String::new(),
+                },
+                [_, extra] => return Err(Usage(format!("unexpected `{extra}`"))),
+                _ => unreachable!("at most two"),
+            }
+        }
+        other => return Err(Usage(format!("unknown verb `{other}`"))),
+    };
+    Ok(Cmd {
+        verb,
+        json: common.json,
+        profile: common.profile,
+        vars,
+    })
+}
+
+/// What a verb runs against: the store, the runtime, this process's cwd,
+/// the config's parts it reads and (providers verbs) a Valkey reader.
+pub(crate) struct CliEnv {
+    pub kv: Arc<dyn KvStore>,
+    pub rt: tokio::runtime::Handle,
+    pub cwd: PathBuf,
+    pub providers: kludge_config::ProvidersConfig,
+    pub history_body_kb: usize,
+    /// `[profiles] active`: the profile when `--profile` is not given.
+    pub default_profile: String,
+    pub valkey: Option<Arc<dyn ValkeyReader>>,
+    /// stdout is a terminal: a JSON body is pretty-printed.
+    pub tty: bool,
+}
+
+impl CliEnv {
+    /// The store opened here (no server needed), its config, and a Valkey
+    /// reader over the CLI's own Cloud hub when `valkey` (none without the
+    /// Cloud addon).
+    fn open(rt: tokio::runtime::Handle, valkey: bool) -> color_eyre::Result<Self> {
+        let cli = crate::config_cmd::open_store()?;
+        let snap =
+            crate::config_hub::load_snapshot(&cli.store, &crate::config_hub::Overrides::from_env());
+        let cwd = std::env::current_dir()?;
+        let kv = cli.kv.clone();
+        let reader = if valkey {
+            valkey_reader(&kv, &rt, &cwd)
+        } else {
+            None
+        };
+        Ok(Self {
+            kv,
+            rt,
+            cwd,
+            providers: snap.config.http.providers.clone(),
+            history_body_kb: snap.config.http.history_body_kb,
+            default_profile: snap.config.profiles.starting_profile().to_string(),
+            valkey: reader,
+            tty: crate::cli_out::stdout_is_tty(),
+        })
+    }
+
+    fn req(&self, cmd: &Cmd) -> HeadlessReq {
+        HeadlessReq {
+            profile: cmd
+                .profile
+                .clone()
+                .unwrap_or_else(|| self.default_profile.clone()),
+            cwd: self.cwd.clone(),
+            providers: Some(self.providers.clone()),
+            valkey: self.valkey.clone(),
+            vars: cmd.vars.clone(),
+            history_body_kb: Some(self.history_body_kb),
+        }
+    }
+}
+
+/// The providers' Valkey for this process: the Cloud tab's reader over a
+/// hub of its own (the server's pool is not reachable from here).
+#[cfg(feature = "tab-cloud")]
+fn valkey_reader(
+    kv: &Arc<dyn KvStore>,
+    rt: &tokio::runtime::Handle,
+    cwd: &std::path::Path,
+) -> Option<Arc<dyn ValkeyReader>> {
+    let hub = kludge_tab_cloud::hub::CloudHub::new(kv.clone());
+    let ctx = kludge_tab_api::SessionCtx::new(cwd.to_path_buf(), String::new());
+    Some(Arc::new(crate::valkey_reader::CloudValkeyReader::new(
+        hub,
+        kv.clone(),
+        rt.clone(),
+        ctx,
+    )))
+}
+
+/// Without the Cloud addon there is no reader: the providers verbs say
+/// `(needs the Cloud addon)`.
+#[cfg(not(feature = "tab-cloud"))]
+fn valkey_reader(
+    _kv: &Arc<dyn KvStore>,
+    _rt: &tokio::runtime::Handle,
+    _cwd: &std::path::Path,
+) -> Option<Arc<dyn ValkeyReader>> {
+    None
+}
+
+/// `kludge http <verb> <args>` over `env`: parsed, run, printed into an
+/// [`Out`] (a usage error is exit 2 with the verb's help). `run` does the
+/// same in two steps, so a usage error answers before the store opens.
+#[cfg(test)]
+pub(crate) fn run_verb(env: &CliEnv, args: &[String]) -> Out {
+    let verb = args.first().map(String::as_str).unwrap_or("");
+    match parse_verb(verb, args.get(1..).unwrap_or(&[])) {
+        Ok(cmd) => exec(env, cmd),
+        Err(u) => usage(verb, u),
+    }
+}
+
+/// Run a parsed verb.
+fn exec(env: &CliEnv, cmd: Cmd) -> Out {
+    let (kv, rt) = (env.kv.clone(), env.rt.clone());
+    let json = cmd.json;
+    let req = env.req(&cmd);
+    let fail = |verb: &str, e: String| Out::failure(format!("http {verb}: {e}"));
+    match cmd.verb {
+        Verb::Ls { target } => match kludge_tab_http::list_headless(kv, rt, &target) {
+            Err(e) => fail("ls", e),
+            Ok(rows) => {
+                let text = table(
+                    &rows
+                        .iter()
+                        .map(|r| vec![r.method.clone(), r.path.clone(), r.url.clone()])
+                        .collect::<Vec<_>>(),
+                );
+                let empty = rows.is_empty();
+                let out = Out::data(json, json!(rows), text);
+                if empty {
+                    out.note("http ls: no requests")
+                } else {
+                    out
+                }
+            }
+        },
+        Verb::Show { path, reveal } => {
+            match kludge_tab_http::show_headless(kv, rt, &req, &path, reveal) {
+                Err(e) => fail("show", e),
+                Ok(s) => {
+                    let mut text = format!("{} {}\n", s.method, s.url);
+                    for (k, v) in &s.headers {
+                        text.push_str(&format!("{k}: {v}\n"));
+                    }
+                    if !s.body.is_empty() {
+                        text.push('\n');
+                        text.push_str(&s.body);
+                        if !s.body.ends_with('\n') {
+                            text.push('\n');
+                        }
+                    }
+                    let mut out = Out::data(json, json!(s), text);
+                    if let Some(p) = &s.preset {
+                        out = out.note(format!(
+                            "auth: token preset {p} (kludge http token {path} prints its token)"
+                        ));
+                    }
+                    if s.masked {
+                        out = out.note(format!(
+                            "profile {}: secret values masked (--reveal shows them)",
+                            s.profile
+                        ));
+                    }
+                    out
+                }
+            }
+        }
+        Verb::Send {
+            path,
+            include,
+            fail: fail_non_2xx,
+            provider,
+        } => match kludge_tab_http::send_headless(kv, rt, &req, &path, provider.as_deref()) {
+            Err(e) => fail("send", e),
+            Ok(o) => send_out(&o, json, include, fail_non_2xx, env.tty),
+        },
+        Verb::Token { path } => match kludge_tab_http::token_headless(kv, rt, &req, &path) {
+            Err(e) => fail("token", e),
+            Ok(t) => Out::data(json, json!(t), format!("{}\n", t.token)),
+        },
+        Verb::Curl { path } => {
+            match kludge_tab_http::export_headless(kv, rt, &req, &path, ExportFormat::Curl) {
+                Err(e) => fail("curl", e),
+                Ok(c) => Out::data(json, json!({ "command": c }), with_newline(c.clone())),
+            }
+        }
+        Verb::Code { path, lang } => {
+            match kludge_tab_http::export_headless(kv, rt, &req, &path, ExportFormat::Code(lang)) {
+                Err(e) => fail("code", e),
+                Ok(c) => Out::data(
+                    json,
+                    json!({ "lang": format!("{lang:?}").to_lowercase(), "code": c }),
+                    with_newline(c.clone()),
+                ),
+            }
+        }
+        Verb::History { n, query } => {
+            let rows = kludge_tab_http::history_headless(&*kv, n, &query);
+            let text = table(
+                &rows
+                    .iter()
+                    .map(|r| {
+                        vec![
+                            r.id.to_string(),
+                            r.time.clone(),
+                            r.method.clone(),
+                            r.status.to_string(),
+                            format!("{}ms", r.elapsed_ms),
+                            r.url.clone(),
+                            r.request.clone().unwrap_or_default(),
+                        ]
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let empty = rows.is_empty();
+            let out = Out::data(json, json!(rows), text);
+            if empty {
+                out.note("http history: no sends")
+            } else {
+                out
+            }
+        }
+        Verb::HistoryShow { id } => match kludge_tab_http::history_entry_headless(&*kv, id) {
+            None => Out::failure(format!("http history: no entry {id}")),
+            Some(d) => {
+                let r = &d.row;
+                let mut text = format!(
+                    "{} {}  ({}{}{})\n",
+                    r.method,
+                    r.url,
+                    r.time,
+                    r.request
+                        .as_deref()
+                        .map(|n| format!(", {n}"))
+                        .unwrap_or_default(),
+                    r.profile
+                        .as_deref()
+                        .map(|p| format!(", profile {p}"))
+                        .unwrap_or_default(),
+                );
+                for (k, v) in &d.request_headers {
+                    text.push_str(&format!("{k}: {v}\n"));
+                }
+                if !d.request_body.is_empty() {
+                    text.push('\n');
+                    text.push_str(&with_newline(d.request_body.clone()));
+                }
+                text.push_str(&format!(
+                    "\nHTTP {} {}  {} ms  {} B\n",
+                    r.status, d.status_text, r.elapsed_ms, r.size_bytes
+                ));
+                for (k, v) in &d.response_headers {
+                    text.push_str(&format!("{k}: {v}\n"));
+                }
+                text.push('\n');
+                text.push_str(&with_newline(d.body.clone()));
+                let out = Out::data(json, json!(d), text);
+                if d.body_cut {
+                    out.note("http history: the body was cut at [http] history_body_kb")
+                } else {
+                    out
+                }
+            }
+        },
+        Verb::Providers { filter } => {
+            match kludge_tab_http::providers_headless(kv, rt, &req, &filter) {
+                Err(e) => fail("providers", e),
+                Ok(rows) => {
+                    let text = table(
+                        &rows
+                            .iter()
+                            .map(|r| {
+                                vec![
+                                    r.name.clone(),
+                                    if r.saved {
+                                        "saved".into()
+                                    } else {
+                                        String::new()
+                                    },
+                                ]
+                            })
+                            .collect::<Vec<_>>(),
+                    );
+                    Out::data(json, json!(rows), text)
+                }
+            }
+        }
+        Verb::ProviderShow { name } => {
+            match kludge_tab_http::provider_body_headless(kv, rt, &req, &name) {
+                Err(e) => fail("providers", e),
+                Ok(b) => {
+                    let note = format!("provider {}: body from the {}", b.name, b.source);
+                    Out::data(json, json!(b), with_newline(b.body.clone())).note(note)
+                }
+            }
+        }
+    }
+}
+
+/// `s`, ending in a newline.
+fn with_newline(mut s: String) -> String {
+    if !s.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}
+
+/// `send`'s output: the status line and the checks on stderr; the body
+/// on stdout (pretty JSON on a terminal, else as received), the status
+/// line and headers before it with `-i`. Exit 1: a check failed, or a
+/// non-2xx with `--fail`.
+fn send_out(
+    o: &kludge_tab_http::SendOutcome,
+    json: bool,
+    include: bool,
+    fail_non_2xx: bool,
+    tty: bool,
+) -> Out {
+    let status = format!(
+        "HTTP {} {}  {} ms  {} B",
+        o.status, o.status_text, o.elapsed_ms, o.size_bytes
+    );
+    let mut text = String::new();
+    if include {
+        text.push_str(&status);
+        text.push('\n');
+        for (k, v) in &o.headers {
+            text.push_str(&format!("{k}: {v}\n"));
+        }
+        text.push('\n');
+    }
+    match (&o.pretty, tty) {
+        (Some(p), true) => text.push_str(&with_newline(p.clone())),
+        (_, true) => text.push_str(&with_newline(o.body.clone())),
+        (_, false) => text.push_str(&o.body),
+    }
+    let mut out = Out::data(json, json!(o), text);
+    out.notes.extend(o.provider.iter().cloned());
+    out.notes.extend(o.notes.iter().cloned());
+    if !include || json {
+        // With `-i` the status line is on stdout already.
+        out.notes.push(status);
+    }
+    for c in &o.checks {
+        let mark = if c.pass { "ok" } else { "x " };
+        let detail = if c.detail.is_empty() {
+            String::new()
+        } else {
+            format!("  {}", c.detail)
+        };
+        out.notes.push(format!("{mark} {}{detail}", c.line));
+    }
+    let failed_checks = o.checks.iter().filter(|c| !c.pass).count();
+    if failed_checks > 0 {
+        out.notes
+            .push(format!("http send: {failed_checks} check(s) failed"));
+        out.failed = true;
+    }
+    if fail_non_2xx && !(200..300).contains(&o.status) {
+        out.notes.push(format!("http send: {} (--fail)", o.status));
+        out.failed = true;
+    }
+    out
 }
 
 /// `<target> [--data f] [--env p] [--report out] [--iterations n]
@@ -217,7 +826,31 @@ fn parse_import(args: &[String]) -> color_eyre::Result<(PathBuf, bool)> {
 }
 
 fn print_help() {
-    eprintln!(
+    eprintln!("{}", help_text());
+}
+
+/// `kludge http --help`: import and run, then the quick-access verbs.
+fn help_text() -> String {
+    let mut verbs = String::from(
+        "\n\nQUICK ACCESS (`kl http <verb>`; `kl http` alone opens the tab). A <path> is\n\
+         collection/folder/name; --profile (or --env) picks the profile, default the\n\
+         [profiles] active one; data goes to stdout, messages to stderr; --json on\n\
+         every verb; exit 0 ok, 1 failed (not found, a check, --fail), 2 usage:",
+    );
+    for (_, u) in VERBS {
+        for line in u.lines() {
+            let indent = if line.starts_with("kludge http") {
+                "  "
+            } else {
+                "      "
+            };
+            verbs.push('\n');
+            verbs.push_str(indent);
+            verbs.push_str(line);
+        }
+    }
+    format!(
+        "{}{verbs}",
         "kludge http - the HTTP tab's collections from the command line\n\
          \n\
          USAGE:\n  \
@@ -241,11 +874,11 @@ fn print_help() {
          \n\
          With a server running, the import saves through it and every session's\n\
          HTTP tab re-reads its collections."
-    );
+    )
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -402,5 +1035,592 @@ mod tests {
         opts.target = "nope".into();
         assert!(execute_run(kv, rt, &opts, None).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the fixture's server saw.
+    #[derive(Default)]
+    pub(crate) struct Seen {
+        /// Requests to `/token`.
+        pub token_calls: std::sync::atomic::AtomicUsize,
+        /// `(path, body)` of every other request.
+        pub requests: std::sync::Mutex<Vec<(String, String)>>,
+    }
+
+    /// One HTTP/1.1 exchange on `s`: `/token` answers a token (counted),
+    /// `/fail` a 500, anything else 200 with a JSON body and `x-test: yes`.
+    fn answer(mut s: std::net::TcpStream, seen: &Seen) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::sync::atomic::Ordering;
+        let mut r = BufReader::new(s.try_clone().unwrap());
+        let mut line = String::new();
+        let _ = r.read_line(&mut line);
+        let path = line.split_whitespace().nth(1).unwrap_or("").to_string();
+        let mut len = 0usize;
+        loop {
+            let mut h = String::new();
+            if r.read_line(&mut h).unwrap_or(0) == 0 || h.trim().is_empty() {
+                break;
+            }
+            if let Some((k, v)) = h.split_once(':')
+                && k.eq_ignore_ascii_case("content-length")
+            {
+                len = v.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0u8; len];
+        let _ = r.read_exact(&mut body);
+        let (code, text) = if path.starts_with("/token") {
+            let n = seen.token_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            (
+                200,
+                format!(r#"{{"access_token":"tok-{n}-zz","expires_in":3600}}"#),
+            )
+        } else {
+            seen.requests
+                .lock()
+                .unwrap()
+                .push((path.clone(), String::from_utf8_lossy(&body).into_owned()));
+            if path.starts_with("/fail") {
+                (500, r#"{"error":"boom"}"#.to_string())
+            } else {
+                (200, r#"{"users":["zebra-crossing"],"n":1}"#.to_string())
+            }
+        };
+        let _ = write!(
+            s,
+            "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\nx-test: yes\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+            text.len()
+        );
+    }
+
+    /// A store in a temp dir with profile `dev` (`BASE` = a loopback
+    /// server the fixture owns, a secret `API_KEY`, the `JWT` token preset
+    /// against that server), collection `api` (`users/list`, `users/get`,
+    /// `admin/purge` - a 500 behind the preset -, `ping`) and `providers`
+    /// (`runprovider`), and a Valkey reader over the Cloud tab's Adapt
+    /// mocks (`adaptv2:dev:provider-000`.. and `adaptv2:dev:not-a-provider`).
+    pub(crate) struct Fixture {
+        pub dir: PathBuf,
+        pub kv: Arc<dyn KvStore>,
+        pub seen: Arc<Seen>,
+        pub providers: kludge_config::ProvidersConfig,
+        valkey: Option<Arc<dyn ValkeyReader>>,
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl Fixture {
+        pub(crate) fn new() -> Self {
+            use kludge_storage::Section;
+            static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let dir =
+                std::env::temp_dir().join(format!("kludge-http-verbs-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let seen = Arc::new(Seen::default());
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+            let s2 = seen.clone();
+            std::thread::spawn(move || {
+                for conn in listener.incoming() {
+                    let Ok(c) = conn else { break };
+                    answer(c, &s2);
+                }
+            });
+            let kv: Arc<dyn KvStore> =
+                Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).unwrap());
+            let envs = EnvStore::new(kv.clone());
+            envs.seed_defaults().unwrap();
+            let mut dev = envs.load("dev").unwrap().unwrap();
+            for (k, v) in [
+                ("BASE", base.as_str()),
+                ("API_KEY", "k-very-secret-1"),
+                ("JWT_OAUTH_URL", &format!("{base}/token")),
+                ("JWT_OAUTH_CLIENT_ID", "client-1"),
+                ("JWT_OAUTH_CLIENT_SECRET", "cs-hidden-1"),
+            ] {
+                dev.set(Section::Http, k, v);
+            }
+            envs.save(&dev).unwrap();
+            let req = |folder: &str, name: &str, method: &str, path: &str| {
+                kludge_tab_http::SavedRequest {
+                    name: name.into(),
+                    method: method.into(),
+                    url: format!("{{{{BASE}}}}{path}"),
+                    folder: folder.into(),
+                    timeout_ms: 10_000,
+                    follow_redirects: true,
+                    max_redirects: 10,
+                    ..kludge_tab_http::SavedRequest::default()
+                }
+            };
+            let mut get = req("users", "get", "GET", "/users/1");
+            get.headers.push(kludge_tab_http::KvPair {
+                key: "X-Api-Key".into(),
+                value: "{{API_KEY}}".into(),
+                enabled: true,
+                secret: false,
+            });
+            let mut purge = req("admin", "purge", "DELETE", "/fail");
+            purge.auth.preset = "JWT".into();
+            let mut api = kludge_tab_http::Collection {
+                name: "api".into(),
+                folders: vec!["users".into(), "admin".into()],
+                requests: vec![
+                    req("", "ping", "GET", "/ping"),
+                    req("users", "list", "GET", "/users?api_key={{API_KEY}}"),
+                    get,
+                    purge,
+                ],
+                ..kludge_tab_http::Collection::default()
+            };
+            let mut run = req("", "runprovider", "POST", "/runprovider");
+            run.body_kind = kludge_tab_http::BodyKind::Json;
+            let mut providers = kludge_tab_http::Collection {
+                name: "providers".into(),
+                requests: vec![run],
+                ..kludge_tab_http::Collection::default()
+            };
+            for c in [&mut api, &mut providers] {
+                c.normalize();
+                kv.put(
+                    "http/collections",
+                    c.name.as_bytes(),
+                    &serde_json::to_vec(c).unwrap(),
+                )
+                .unwrap();
+            }
+            let providers = kludge_config::ProvidersConfig {
+                valkey: "redis://mock.local:6379".into(),
+                prefix: "adaptv2:dev:".into(),
+                security_context: "ctx-123".into(),
+                ..kludge_config::ProvidersConfig::default()
+            };
+            let valkey = Self::valkey(&kv);
+            Self {
+                dir,
+                kv,
+                seen,
+                providers,
+                valkey,
+            }
+        }
+
+        #[cfg(feature = "tab-cloud")]
+        fn valkey(kv: &Arc<dyn KvStore>) -> Option<Arc<dyn ValkeyReader>> {
+            let mocks = kludge_tab_cloud::mock::adapt_mocks(4, 0);
+            let hub = kludge_tab_cloud::hub::CloudHub::with_parts(
+                Arc::new(kludge_tab_cloud::auth::CredCache::new()),
+                mocks.backends(),
+            );
+            Some(Arc::new(crate::valkey_reader::CloudValkeyReader::new(
+                hub,
+                kv.clone(),
+                crate::app::test_support::runtime(),
+                kludge_tab_api::SessionCtx::default(),
+            )))
+        }
+
+        #[cfg(not(feature = "tab-cloud"))]
+        fn valkey(_kv: &Arc<dyn KvStore>) -> Option<Arc<dyn ValkeyReader>> {
+            None
+        }
+
+        /// The verbs' environment over this store (profile `dev`, piped).
+        pub(crate) fn env(&self) -> CliEnv {
+            CliEnv {
+                kv: self.kv.clone(),
+                rt: crate::app::test_support::runtime(),
+                cwd: self.dir.clone(),
+                providers: self.providers.clone(),
+                history_body_kb: 256,
+                default_profile: "dev".into(),
+                valkey: self.valkey.clone(),
+                tty: false,
+            }
+        }
+    }
+
+    fn verb(env: &CliEnv, line: &[&str]) -> Out {
+        run_verb(env, &args(line))
+    }
+
+    #[test]
+    fn the_verbs_parse() {
+        let p = |v: &str, a: &[&str]| parse_verb(v, &args(a));
+        let c = p(
+            "send",
+            &["api/x", "-i", "--fail", "--var", "A=1", "--env", "qa"],
+        )
+        .unwrap();
+        assert_eq!(
+            c.verb,
+            Verb::Send {
+                path: "api/x".into(),
+                include: true,
+                fail: true,
+                provider: None
+            }
+        );
+        assert_eq!(c.vars, [("A".to_string(), "1".to_string())]);
+        assert_eq!(c.profile.as_deref(), Some("qa"));
+        assert!(!c.needs_valkey());
+        assert!(p("send", &["a", "--provider", "x"]).unwrap().needs_valkey());
+        assert_eq!(
+            p("history", &["-n", "3", "zebra", "crossing"])
+                .unwrap()
+                .verb,
+            Verb::History {
+                n: 3,
+                query: "zebra crossing".into()
+            }
+        );
+        assert_eq!(
+            p("history", &["show", "17"]).unwrap().verb,
+            Verb::HistoryShow { id: 17 }
+        );
+        assert!(p("history", &["show", "x"]).is_err());
+        assert!(p("send", &["a", "--var", "nokey"]).is_err());
+        assert_eq!(
+            p("code", &["a", "--lang", "PY"]).unwrap().verb,
+            Verb::Code {
+                path: "a".into(),
+                lang: CodeLang::Py
+            }
+        );
+        assert!(p("code", &["a"]).is_err());
+        assert_eq!(
+            p("providers", &["show", "x"]).unwrap().verb,
+            Verb::ProviderShow { name: "x".into() }
+        );
+        assert!(p("ls", &["--reveal"]).is_err());
+        // The help names every verb.
+        let help = help_text();
+        for (v, _) in VERBS {
+            assert!(help.contains(&format!("kludge http {v}")), "{v}");
+        }
+    }
+
+    /// `http ls` lists the two-folder fixture in tree order (folders in
+    /// their order, then the root's requests); a folder narrows it.
+    #[test]
+    fn ls_lists_the_tree_in_order() {
+        let fx = Fixture::new();
+        let env = fx.env();
+        let out = verb(&env, &["ls"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        let paths: Vec<&str> = out
+            .stdout
+            .lines()
+            .map(|l| l.split_whitespace().nth(1).unwrap())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "api/users/list",
+                "api/users/get",
+                "api/admin/purge",
+                "api/ping",
+                "providers/runprovider"
+            ]
+        );
+        assert_eq!(
+            out.stdout.lines().next().unwrap(),
+            "GET     api/users/list         {{BASE}}/users?api_key={{API_KEY}}"
+        );
+        let out = verb(&env, &["ls", "api/admin", "--json"]);
+        assert_eq!(out.value[0]["path"], "api/admin/purge");
+        assert_eq!(out.value.as_array().unwrap().len(), 1);
+        assert_eq!(verb(&env, &["ls", "nope"]).code(), 1);
+    }
+
+    /// `http show` resolves `{{KEY}}` from the chosen profile and masks a
+    /// secret unless `--reveal`; another profile resolves differently.
+    #[test]
+    fn show_resolves_and_masks() {
+        let fx = Fixture::new();
+        let env = fx.env();
+        let out = verb(&env, &["show", "api/users/get"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert!(
+            out.stdout.starts_with("GET http://127.0.0.1:"),
+            "{}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains("X-Api-Key: ********\n"),
+            "{}",
+            out.stdout
+        );
+        assert!(!out.stdout.contains("k-very-secret-1"));
+        assert!(
+            out.notes.iter().any(|n| n.contains("masked")),
+            "{:?}",
+            out.notes
+        );
+        let out = verb(&env, &["show", "api/users/list", "--reveal"]);
+        assert!(
+            out.stdout.contains("api_key=k-very-secret-1"),
+            "{}",
+            out.stdout
+        );
+        // `local` has no BASE: the placeholder stays.
+        let out = verb(&env, &["show", "api/ping", "--profile", "local"]);
+        assert!(
+            out.stdout.starts_with("GET {{BASE}}/ping"),
+            "{}",
+            out.stdout
+        );
+        let out = verb(&env, &["show", "api/ping", "--var", "BASE=http://v.test"]);
+        assert!(
+            out.stdout.starts_with("GET http://v.test/ping"),
+            "{}",
+            out.stdout
+        );
+        let out = verb(&env, &["show", "api/admin/purge"]);
+        assert!(
+            out.notes.iter().any(|n| n.contains("token preset JWT")),
+            "{:?}",
+            out.notes
+        );
+        assert_eq!(verb(&env, &["show", "api/users/nope"]).code(), 1);
+        assert_eq!(verb(&env, &["show", "api", "--profile", "nope"]).code(), 1);
+    }
+
+    /// `http send`: the body on stdout as received, the status on stderr;
+    /// `-i` adds the headers; a 500 is exit 0, exit 1 with `--fail`; the
+    /// preset's token went out. Then `http history` lists the sends and a
+    /// query matches a word of a response body; `history show` reads one.
+    #[test]
+    fn send_then_history() {
+        let fx = Fixture::new();
+        let env = fx.env();
+        let out = verb(&env, &["send", "api/users/list"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(out.stdout, r#"{"users":["zebra-crossing"],"n":1}"#);
+        assert!(
+            out.notes.iter().any(|n| n.starts_with("HTTP 200 OK  ")),
+            "{:?}",
+            out.notes
+        );
+        let out = verb(&env, &["send", "api/users/list", "-i"]);
+        assert!(out.stdout.starts_with("HTTP 200 OK"), "{}", out.stdout);
+        assert!(out.stdout.contains("x-test: yes\n"), "{}", out.stdout);
+        assert!(
+            out.stdout
+                .ends_with("\n\n{\"users\":[\"zebra-crossing\"],\"n\":1}")
+        );
+        // A terminal gets the body pretty-printed.
+        let tty = CliEnv {
+            tty: true,
+            ..fx.env()
+        };
+        let out = verb(&tty, &["send", "api/ping"]);
+        assert!(out.stdout.starts_with("{\n  \"users\""), "{}", out.stdout);
+
+        let out = verb(&env, &["send", "api/admin/purge"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        let out = verb(&env, &["send", "api/admin/purge", "--fail"]);
+        assert_eq!(out.code(), 1, "{:?}", out.notes);
+        assert!(out.notes.last().unwrap().contains("500 (--fail)"));
+        assert_eq!(
+            fx.seen
+                .token_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the preset's token fetched once, cached for the second send"
+        );
+
+        let out = verb(&env, &["history", "--json"]);
+        let rows = out.value.as_array().unwrap();
+        assert_eq!(rows.len(), 5, "{}", out.stdout);
+        assert_eq!(rows[0]["request"], "api/purge");
+        assert_eq!(rows[4]["request"], "api/list");
+        let out = verb(&env, &["history", "-n", "2"]);
+        assert_eq!(out.stdout.lines().count(), 2, "{}", out.stdout);
+        // `crossing` is only in the response bodies (full text).
+        let out = verb(&env, &["history", "crossing", "--json"]);
+        let hits = out.value.as_array().unwrap();
+        assert_eq!(hits.len(), 3, "{}", out.stdout);
+        assert!(hits.iter().all(|h| h["status"] == 200));
+        let id = hits[0]["id"].to_string();
+        let out = verb(&env, &["history", "show", &id]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert!(out.stdout.contains("HTTP 200 OK"), "{}", out.stdout);
+        assert!(
+            out.stdout
+                .ends_with("{\"users\":[\"zebra-crossing\"],\"n\":1}\n")
+        );
+        assert_eq!(verb(&env, &["history", "show", "1"]).code(), 1);
+        // A refused connection fails (exit 1), with no data on stdout.
+        let out = verb(
+            &env,
+            &["send", "api/ping", "--var", "BASE=http://127.0.0.1:9"],
+        );
+        assert_eq!(out.code(), 1, "{:?}", out.notes);
+        assert!(out.stdout.is_empty());
+    }
+
+    /// `http token` returns the preset's token; a second call within its
+    /// expiry asks the endpoint nothing and says `cache` with `--json`.
+    #[test]
+    fn token_is_fetched_once_then_cached() {
+        use std::sync::atomic::Ordering;
+        let fx = Fixture::new();
+        let env = fx.env();
+        let out = verb(&env, &["token", "api/admin/purge"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(out.stdout, "tok-1-zz\n");
+        assert_eq!(out.value["source"], "fetched");
+        assert_eq!(fx.seen.token_calls.load(Ordering::SeqCst), 1);
+        let out = verb(&env, &["token", "api/admin/purge", "--json"]);
+        assert_eq!(out.value["source"], "cache");
+        assert_eq!(out.value["token"], "tok-1-zz");
+        assert!(out.value["expires_at"].as_i64().unwrap() > 0);
+        assert_eq!(
+            fx.seen.token_calls.load(Ordering::SeqCst),
+            1,
+            "no second fetch"
+        );
+        let out = verb(&env, &["token", "api/ping"]);
+        assert_eq!(out.code(), 1);
+        assert!(
+            out.notes[0].contains("gives no bearer token"),
+            "{:?}",
+            out.notes
+        );
+    }
+
+    /// `http curl` / `http code` are the tab's `yc` / `yC`.
+    #[test]
+    fn curl_and_code() {
+        let fx = Fixture::new();
+        let env = fx.env();
+        let out = verb(&env, &["curl", "api/users/get"]);
+        assert!(out.stdout.starts_with("curl"), "{}", out.stdout);
+        assert!(
+            out.stdout.contains("X-Api-Key: k-very-secret-1"),
+            "{}",
+            out.stdout
+        );
+        let out = verb(&env, &["code", "api/users/get", "--lang", "go", "--json"]);
+        assert_eq!(out.value["lang"], "go");
+        assert!(out.value["code"].as_str().unwrap().contains("net/http"));
+    }
+
+    /// Providers over the Adapt mocks: the names under the prefix as the
+    /// tab lists them (`not-a-provider` is a key under the prefix too, so
+    /// it is listed - the tab's row shows it the same way); a saved entry
+    /// is marked and its body wins in `show`; `send --provider` sends the
+    /// filled body (the server records it) and saves nothing.
+    #[cfg(feature = "tab-cloud")]
+    #[test]
+    fn providers_list_show_and_send() {
+        let fx = Fixture::new();
+        let env = fx.env();
+        let out = verb(&env, &["providers", "--json"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        let names: Vec<&str> = out
+            .value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "not-a-provider",
+                "provider-000",
+                "provider-001",
+                "provider-002",
+                "provider-003"
+            ]
+        );
+        let out = verb(&env, &["providers", "001"]);
+        assert_eq!(out.stdout, "provider-001\n");
+        // From the schema: the sample input.
+        let out = verb(&env, &["providers", "show", "provider-001", "--json"]);
+        assert_eq!(out.value["source"], "schema", "{}", out.stdout);
+        assert!(out.stdout.contains("provider-001"));
+        // A saved entry is marked and wins.
+        let entry = json!({"v": 1, "name": "provider-002", "body": "{\"input\":{\"saved\":true}}", "header": null, "saved_at": 1});
+        fx.kv
+            .put(
+                "http/providers",
+                b"provider-002",
+                entry.to_string().as_bytes(),
+            )
+            .unwrap();
+        let out = verb(&env, &["providers"]);
+        assert!(
+            out.stdout.lines().any(|l| l == "provider-002    saved"),
+            "{}",
+            out.stdout
+        );
+        let out = verb(&env, &["providers", "show", "provider-002"]);
+        assert_eq!(out.stdout, "{\"input\":{\"saved\":true}}\n");
+        assert!(
+            out.notes[0].ends_with("body from the saved"),
+            "{:?}",
+            out.notes
+        );
+
+        let before = fx.kv.get("http/collections", b"providers").unwrap();
+        let out = verb(
+            &env,
+            &[
+                "send",
+                "providers/runprovider",
+                "--provider",
+                "provider-001",
+            ],
+        );
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        let reqs = fx.seen.requests.lock().unwrap().clone();
+        let (path, body) = reqs.last().unwrap();
+        assert_eq!(path, "/runprovider");
+        assert!(
+            body.contains("\"providername\": \"provider-001\""),
+            "{body}"
+        );
+        assert_eq!(
+            fx.kv.get("http/collections", b"providers").unwrap(),
+            before,
+            "the collection is not saved"
+        );
+        let out = verb(
+            &env,
+            &[
+                "send",
+                "providers/runprovider",
+                "--provider",
+                "provider-002",
+            ],
+        );
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        let body = fx.seen.requests.lock().unwrap().last().unwrap().1.clone();
+        assert_eq!(body, "{\"input\":{\"saved\":true}}");
+    }
+
+    /// Without the Cloud addon (no reader) the providers verbs say so.
+    #[test]
+    fn providers_without_the_cloud_addon() {
+        let fx = Fixture::new();
+        let env = CliEnv {
+            valkey: None,
+            ..fx.env()
+        };
+        let out = verb(&env, &["providers"]);
+        assert_eq!(out.code(), 1);
+        assert_eq!(
+            out.notes,
+            ["http providers: providers (needs the Cloud addon)"]
+        );
     }
 }

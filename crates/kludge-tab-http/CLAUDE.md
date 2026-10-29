@@ -1020,6 +1020,44 @@ and the headless runner merge through `apply`). `o` on `Prompt::Run` ->
 then any case), `run_steps`, `rt.block_on(run_all)` - nothing written
 back. `kludge http run` (kludge-core `http_cmd.rs`) is its CLI.
 
+**Headless, one request** (`headless.rs`, the `kl http` quick-access
+verbs). `open_tab(kv, rt, &HeadlessReq { profile, cwd, providers, valkey,
+vars, history_body_kb })` is the one way in (`run_headless` uses it
+too): `HttpTab::new`, `load_profiles_now` (the name lowercased; empty =
+`local`), the profile's `[env]` part as the ctx's child env (scripts),
+`providers_fill_headless`, `with_valkey`, `--var`s over the active
+profile's `[http]` part in memory. `request_of_path` resolves
+`collection/folder/name` (`collection_of_path`, split out of
+`resolve_run_target`, then `folder/name` exact, then any case; a miss
+names ten candidates); `load_path` = `load_request` (never
+`open_request_tab`: that saves the strip). Then, through the tab's own
+code: `list_headless` (`requests_in_order`, no profile read),
+`show_headless` (`codegen::resolve` over `live_job`; masked unless
+`reveal`: every value of a secret var - flagged or `is_secret_key` - of
+the active profile, `shared` and the collection, `Authorization`
+credentials, a header / query value whose name looks secret),
+`send_headless` (`--provider`: `provider_body_blocking` - the entry, else
+the schema via `read_schema_blocking` - then `apply_provider_body_to(..,
+persist: false)`; `live_job` -> `execute` -> `append_history`; `Err` for a
+`SendMsg::Error`), `token_headless` (the preset's `preset_token`, else a
+manual OAuth's `oauth::fresh_manual` - the block `execute` now calls too
+- else a Bearer value; `TokenSource::{Cache, Fetched, Request}`; the
+`Debug` masks the token), `export_headless(.., ExportFormat::{Curl,
+Code(CodeLang)})` (`to_curl` / `codegen::render`; slice 2 adds hurl),
+`history_headless` (`history::matching`, shared with the overlay's `/`)
+/ `history_entry_headless`, `providers_headless` /
+`provider_body_headless` (`provider_names_blocking`: one `SCAN`; the
+listing is the row's - `adaptv2:dev:not-a-provider` is a name under the
+prefix, so it is listed as the row lists it). The schema read's order
+is one function, `schema_after`, for `poll_schema` and the blocking
+read. Writes: the token cache (as any send) and a send's history row;
+no cookie, profile, collection or strip write. Tests:
+`headless::tests` (`ls_is_tree_order_and_paths_resolve`,
+`show_resolves_and_masks_unless_revealed`,
+`send_records_history_and_curl_matches_yc`,
+`providers_without_a_reader_need_the_cloud_addon`); the CLI's in
+kludge-core `http_cmd::tests` / `cli_out::tests`.
+
 **Export** (`export/`): `start_export` (`X`) -> the format picker ->
 `ask_export_path` (Bruno: the tree's own form, `start_bruno_export`) ->
 `submit_export` -> `write_file` on a `kludge-http-tree` job

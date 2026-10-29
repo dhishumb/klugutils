@@ -2,6 +2,7 @@ mod agent_oneshot;
 mod app;
 mod bundle;
 mod chat;
+mod cli_out;
 mod client;
 #[cfg(feature = "tab-cloud")]
 mod cloud_cmd;
@@ -385,6 +386,8 @@ fn help_text() -> String {
              kludge kg links <repo:path#sym> [--json]  The notes linking to a symbol or file.\n  \
              kludge http import <path> [--link]  Import a Bruno folder / Postman v2.1 / OpenAPI 3 into the HTTP tab.\n  \
              kludge http import --curl <cmd|->   Add a curl command as a request (the `curl` collection).\n  \
+             kludge http run <collection[/folder]> [opts]  Run requests headless, as the tab's runner does.\n  \
+             kludge http ls|show|send|token|curl|code|history|providers ...  Quick access (`kl http ls`; see `kludge http --help`).\n  \
              kludge notes import <dir> [--category-from-path] [--dry-run]  A folder of markdown into the Notes tab.\n  \
              kludge notes add --title <t> [--template decision] [--link <repo:path#sym>]... [--tag <t>]... [--category <c>] [--body-file <f>|-]  One note (prints its id).\n  \
              kludge cloud check [profile] [--valkey <name>|--all-valkey]  Resolve cloud credentials, probe S3 / DynamoDB / Valkey (read-only).\n  \

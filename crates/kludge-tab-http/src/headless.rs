@@ -1,0 +1,974 @@
+//! The tab without a terminal, one request at a time: what `kludge http
+//! ls | show | send | token | curl | code | history | providers` answer
+//! (kludge-core's `http_cmd.rs` prints it). Each builds an [`HttpTab`]
+//! over the store ([`open_tab`], shared with [`crate::run_headless`]),
+//! loads the profile, finds the request by its `collection/folder/name`
+//! path and goes through the tab's own code: [`HttpTab::load_request`]
+//! puts it in the live fields, `live_job` snapshots it exactly as a send
+//! from the tab would (inheritance, `{{KEY}}`, the preset, scripts,
+//! checks) and `execute` runs it - there is no second request builder.
+//!
+//! Nothing is written back except what a tab send writes on its own
+//! worker: a token preset's / manual OAuth config's token into the shared
+//! cache (`http/oauth_tokens`), and [`send_headless`] records the send in
+//! the history (`http/history`, as `'` lists it). No cookie jar, profile,
+//! collection or request-strip write: `--var` and `--provider` change the
+//! request in memory only.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use kludge_config::ProvidersConfig;
+use kludge_storage::{EnvVar, KvStore, SHARED_PROFILE, is_secret_key};
+use kludge_tab_api::{SessionCtx, ValkeyReader};
+use serde::Serialize;
+use tokio::runtime::Handle;
+
+use crate::codegen::{self, Body};
+use crate::history::{self, HistoryEntry};
+use crate::{AuthKind, HttpTab, SendMsg, apply_vars, oauth};
+
+/// What every headless call starts from.
+#[derive(Clone, Default)]
+pub struct HeadlessReq {
+    /// The HTTP profile (`{{KEY}}`, its `[env]` part for scripts); empty =
+    /// `local`. Any case.
+    pub profile: String,
+    /// Relative paths (scripts' `bru.cwd()`, a data file) resolve here.
+    pub cwd: PathBuf,
+    /// `[http.providers]`: the shared variable, and the providers verbs.
+    pub providers: Option<ProvidersConfig>,
+    /// The providers' Valkey (kludge-core's `CloudValkeyReader`); `None`
+    /// in a build without the Cloud addon.
+    pub valkey: Option<Arc<dyn ValkeyReader>>,
+    /// `--var K=V`: over the profile's `[http]` part, in memory.
+    pub vars: Vec<(String, String)>,
+    /// `[http] history_body_kb` (`None`: the tab's default).
+    pub history_body_kb: Option<usize>,
+}
+
+/// A tab over `kv` with `req`'s profile loaded (and made the session's
+/// child env), `[http.providers]` and the Valkey reader handed over and
+/// `--var`s applied. Nothing is written.
+pub(crate) fn open_tab(
+    kv: Arc<dyn KvStore>,
+    rt: Handle,
+    req: &HeadlessReq,
+) -> Result<HttpTab, String> {
+    let ctx = SessionCtx::new(req.cwd.clone(), String::new());
+    let mut tab = HttpTab::new(kv, rt, &ctx);
+    if let Some(r) = &req.valkey {
+        tab = tab.with_valkey(r.clone());
+    }
+    let profile = match req.profile.trim() {
+        "" => kludge_storage::DEFAULT_PROFILES[0].to_string(),
+        p => kludge_storage::normalize_profile_name(p),
+    };
+    tab.load_profiles_now(&profile)?;
+    // Scripts get the profile's `[env]` part, as in a session.
+    if let Ok(Some(p)) = tab.env_store.load(&profile) {
+        ctx.set_child_env(p.child_env());
+    }
+    if let Some(p) = &req.providers {
+        tab.providers_fill_headless(p);
+    }
+    if let Some(kb) = req.history_body_kb {
+        tab.history_body_kb = kb;
+    }
+    if let Some(e) = tab.active_env.and_then(|i| tab.envs.get_mut(i)) {
+        for (k, v) in &req.vars {
+            match e.http.iter_mut().find(|x| x.key == *k) {
+                Some(x) => x.value = v.clone(),
+                None => e.http.push(EnvVar::new(k, v)),
+            }
+        }
+    }
+    Ok(tab)
+}
+
+impl HttpTab {
+    /// The request at `path` (`collection/folder/name`, `collection/name`;
+    /// the collection as `kludge http run` finds it, then the rest
+    /// exact, then in any case): `(collection, request)`.
+    pub(crate) fn request_of_path(&self, path: &str) -> Result<(usize, usize), String> {
+        let t = path.trim().trim_matches('/');
+        let col = self.collection_of_path(t)?;
+        let c = &self.collections[col];
+        let rest = t[c.name.len().min(t.len())..].trim_start_matches('/');
+        if rest.is_empty() {
+            return Err(format!("`{t}` is a collection: name a request in it"));
+        }
+        let full: Vec<String> = c.requests.iter().map(request_rel).collect();
+        let found = full
+            .iter()
+            .position(|f| f == rest)
+            .or_else(|| full.iter().position(|f| f.eq_ignore_ascii_case(rest)));
+        match found {
+            Some(i) => Ok((col, i)),
+            None => {
+                let mut names: Vec<&str> = full.iter().map(String::as_str).take(10).collect();
+                if full.len() > 10 {
+                    names.push("...");
+                }
+                Err(format!(
+                    "no request `{rest}` in {} (there are: {})",
+                    c.name,
+                    names.join(", ")
+                ))
+            }
+        }
+    }
+
+    /// Put request `path` in the live fields, as `Enter` in the tree does.
+    fn load_path(&mut self, path: &str) -> Result<(usize, usize), String> {
+        let (col, req) = self.request_of_path(path)?;
+        self.load_request(col, req);
+        Ok((col, req))
+    }
+
+    /// The values `show` masks: every non-empty value of a secret var
+    /// (flagged, or by the key rule) of the active profile and `shared`,
+    /// and of the collection's vars; longest first.
+    fn secret_values(&self, col: usize) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for e in self.envs.iter().filter(|e| {
+            e.name == SHARED_PROFILE || Some(e.name.as_str()) == self.active_env_name_opt()
+        }) {
+            for v in e.http.iter().chain(e.env.iter()) {
+                if (v.secret || is_secret_key(&v.key)) && !v.value.is_empty() {
+                    out.push(v.value.clone());
+                }
+            }
+        }
+        if let Some(c) = self.collections.get(col) {
+            for v in &c.vars {
+                if (v.secret || is_secret_key(&v.key)) && !v.value.is_empty() {
+                    out.push(v.value.clone());
+                }
+            }
+        }
+        out.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        out.dedup();
+        out
+    }
+
+    fn active_env_name_opt(&self) -> Option<&str> {
+        self.active_env
+            .and_then(|i| self.envs.get(i))
+            .map(|e| e.name.as_str())
+    }
+}
+
+/// `folder/name` (or `name` at the root) of a request in its collection.
+fn request_rel(r: &crate::SavedRequest) -> String {
+    if r.folder.is_empty() {
+        r.name.clone()
+    } else {
+        format!("{}/{}", r.folder, r.name)
+    }
+}
+
+/// One `kludge http ls` row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RequestRow {
+    pub method: String,
+    /// `collection/folder/name`.
+    pub path: String,
+    /// As stored (`{{KEY}}` kept).
+    pub url: String,
+}
+
+/// The requests under `target` (`""` = every collection; `collection` or
+/// `collection/folder`) in the tree's order: each folder's subfolders
+/// first, then its requests. No profile is read.
+pub fn list_headless(
+    kv: Arc<dyn KvStore>,
+    rt: Handle,
+    target: &str,
+) -> Result<Vec<RequestRow>, String> {
+    let tab = HttpTab::new(kv, rt, &SessionCtx::default());
+    let scopes: Vec<(usize, String)> = if target.trim().trim_matches('/').is_empty() {
+        (0..tab.collections.len())
+            .map(|i| (i, String::new()))
+            .collect()
+    } else {
+        match tab.resolve_run_target(target)? {
+            crate::tree::TreeTarget::Collection(i) => vec![(i, String::new())],
+            crate::tree::TreeTarget::Folder(i, f) => vec![(i, f)],
+            crate::tree::TreeTarget::Request(i, _) => vec![(i, String::new())],
+        }
+    };
+    let mut out = Vec::new();
+    for (col, root) in scopes {
+        let c = &tab.collections[col];
+        for i in crate::runner::requests_in_order(c, &root) {
+            let r = &c.requests[i];
+            out.push(RequestRow {
+                method: r.method.to_ascii_uppercase(),
+                path: format!("{}/{}", c.name, request_rel(r)),
+                url: r.url.clone(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// A request as `kludge http show` prints it: what a send puts on the
+/// wire, `{{KEY}}` resolved.
+#[derive(Clone, Debug, Serialize)]
+pub struct ShownRequest {
+    pub method: String,
+    /// With the query.
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    /// The body as sent (a form urlencoded, a multipart part per line).
+    pub body: String,
+    /// The token preset a send would take its `Bearer` from.
+    pub preset: Option<String>,
+    /// The HTTP profile it resolved against.
+    pub profile: String,
+    /// Secret values were masked.
+    pub masked: bool,
+}
+
+/// What a mask leaves of a secret.
+const SHOW_MASK: &str = "********";
+
+/// Request `path` as a send would put it on the wire (`codegen::resolve`
+/// over the tab's `live_job`), secrets masked unless `reveal`: the values
+/// of secret vars wherever they appear, `Authorization` credentials, and
+/// any header or query value whose name looks secret.
+pub fn show_headless(
+    kv: Arc<dyn KvStore>,
+    rt: Handle,
+    req: &HeadlessReq,
+    path: &str,
+    reveal: bool,
+) -> Result<ShownRequest, String> {
+    let mut tab = open_tab(kv, rt, req)?;
+    let (col, _) = tab.load_path(path)?;
+    let job = tab.live_job();
+    let r = codegen::resolve(&job.state, &job.env_vars, &job.cookies);
+    let preset = job.preset.as_ref().map(|p| match p {
+        Ok(cfg) => cfg.name().to_string(),
+        Err(_) => tab.auth.preset.clone(),
+    });
+    let mut shown = ShownRequest {
+        method: r.method.clone(),
+        url: r.url.clone(),
+        headers: r.headers.clone(),
+        body: body_text(&r.body),
+        preset,
+        profile: tab.active_env_name().to_string(),
+        masked: !reveal,
+    };
+    if !reveal {
+        let secrets = tab.secret_values(col);
+        let m = |s: &str| mask_values(s, &secrets);
+        shown.url = mask_query(&m(&shown.url));
+        shown.body = m(&shown.body);
+        for (k, v) in &mut shown.headers {
+            *v = if k.eq_ignore_ascii_case("authorization")
+                || k.eq_ignore_ascii_case("proxy-authorization")
+            {
+                match v.split_once(' ') {
+                    Some((scheme, _)) => format!("{scheme} {SHOW_MASK}"),
+                    None => SHOW_MASK.to_string(),
+                }
+            } else if is_secret_key(k) {
+                SHOW_MASK.to_string()
+            } else {
+                m(v)
+            };
+        }
+    }
+    Ok(shown)
+}
+
+/// A resolved body as text.
+fn body_text(b: &Body) -> String {
+    match b {
+        Body::None => String::new(),
+        Body::Text(t) => t.clone(),
+        Body::Form(pairs) => serde_urlencoded::to_string(pairs).unwrap_or_default(),
+        Body::Multipart(parts) => parts
+            .iter()
+            .map(|(k, v, file)| {
+                if *file {
+                    format!("{k}=@{v}")
+                } else {
+                    format!("{k}={v}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
+/// `s` with every secret value in `secrets` (longest first) masked.
+fn mask_values(s: &str, secrets: &[String]) -> String {
+    let mut out = s.to_string();
+    for v in secrets {
+        out = out.replace(v.as_str(), SHOW_MASK);
+    }
+    out
+}
+
+/// `url` with the value of every query parameter whose name looks secret
+/// masked.
+fn mask_query(url: &str) -> String {
+    let Some((base, query)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let parts: Vec<String> = query
+        .split('&')
+        .map(|p| match p.split_once('=') {
+            Some((k, _)) if is_secret_key(k) => format!("{k}={SHOW_MASK}"),
+            _ => p.to_string(),
+        })
+        .collect();
+    format!("{base}?{}", parts.join("&"))
+}
+
+/// One check (an `Assert` line or a script `test`) of a send.
+#[derive(Clone, Debug, Serialize)]
+pub struct CheckRow {
+    pub line: String,
+    pub pass: bool,
+    pub detail: String,
+}
+
+/// A finished `kludge http send`.
+#[derive(Clone, Debug, Serialize)]
+pub struct SendOutcome {
+    pub method: String,
+    pub url: String,
+    pub status: u16,
+    pub status_text: String,
+    pub elapsed_ms: u128,
+    pub size_bytes: usize,
+    pub headers: Vec<(String, String)>,
+    /// The body as received (lossy UTF-8; cut at the tab's 16 MB limit).
+    pub body: String,
+    pub truncated: bool,
+    pub checks: Vec<CheckRow>,
+    /// The history entry the send was recorded as (`kludge http history
+    /// show <id>`).
+    pub history_id: Option<i64>,
+    /// `provider <name>: body from ...` when `--provider` filled it.
+    pub provider: Option<String>,
+    /// Pre / post script output, a refreshed or failed token (stderr).
+    pub notes: Vec<String>,
+    /// The body pretty-printed when it is JSON (a terminal shows this).
+    #[serde(skip)]
+    pub pretty: Option<String>,
+}
+
+/// Send request `path` through the tab's own pipeline (scripts, the token
+/// preset or OAuth refresh, checks), first filling its body from provider
+/// `provider` (its saved entry, else its Valkey schema - the providers
+/// row's `Enter`) when one is named. The send is recorded in the history;
+/// nothing else is written. `Err`: the request could not be sent (a bad
+/// path, a failed token, a refused connection).
+pub fn send_headless(
+    kv: Arc<dyn KvStore>,
+    rt: Handle,
+    req: &HeadlessReq,
+    path: &str,
+    provider: Option<&str>,
+) -> Result<SendOutcome, String> {
+    let mut tab = open_tab(kv, rt.clone(), req)?;
+    let (col, _) = tab.load_path(path)?;
+    let mut provider_note = None;
+    if let Some(name) = provider {
+        let (body, header, source) = tab.provider_body_blocking(name)?;
+        tab.apply_provider_body_to(col, body, header, false);
+        provider_note = Some(format!("provider {name}: body from the {source}"));
+    }
+    if crate::METHODS[tab.method_idx] == "WS" {
+        return Err("a WebSocket request: open it in the HTTP tab".into());
+    }
+    let job = tab.live_job();
+    let mut notes: Vec<String> = job
+        .conn
+        .notes
+        .iter()
+        .map(|n| format!("profile {n} (ignored)"))
+        .collect();
+    let msg = rt.block_on(crate::execute(job, None));
+    let script_notes = |pre: &crate::ScriptOutput, post: &crate::ScriptOutput| {
+        let mut out = Vec::new();
+        for (phase, s) in [("pre-request", pre), ("post-response", post)] {
+            for line in s.stdout.lines().chain(s.stderr.lines()) {
+                out.push(format!("{phase}: {line}"));
+            }
+        }
+        out
+    };
+    match msg {
+        SendMsg::Done {
+            response,
+            pre_log,
+            post_log,
+            oauth,
+            ..
+        } => {
+            notes.extend(script_notes(&pre_log, &post_log));
+            if let Some((_, Err(e))) = &oauth {
+                notes.push(format!("token refresh failed: {e}"));
+            }
+            let history_id = tab.append_history(&response);
+            let pretty = crate::json::pretty(&response.body).map(|p| p.text);
+            Ok(SendOutcome {
+                method: response.method,
+                url: response.url,
+                status: response.status,
+                status_text: response.status_text,
+                elapsed_ms: response.elapsed_ms,
+                size_bytes: response.size_bytes,
+                headers: response.headers,
+                body: response.body,
+                truncated: response.truncated,
+                checks: response
+                    .checks
+                    .into_iter()
+                    .map(|c| CheckRow {
+                        line: c.line,
+                        pass: c.pass,
+                        detail: c.detail,
+                    })
+                    .collect(),
+                history_id,
+                provider: provider_note,
+                notes,
+                pretty,
+            })
+        }
+        SendMsg::Error {
+            message,
+            pre_log,
+            post_log,
+            ..
+        } => {
+            let mut lines = script_notes(&pre_log, &post_log);
+            lines.push(message);
+            Err(lines.join("\n"))
+        }
+        SendMsg::Head { .. } | SendMsg::Chunk(_) => Err("send: no answer".into()),
+    }
+}
+
+/// Where `kludge http token`'s token came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TokenSource {
+    /// The shared cache (`http/oauth_tokens`), still good.
+    Cache,
+    /// Fetched now (and cached).
+    Fetched,
+    /// The request's own (a Bearer token, a manual OAuth token still good).
+    Request,
+}
+
+/// A bearer token for a request.
+#[derive(Clone, Serialize)]
+pub struct TokenOutcome {
+    pub token: String,
+    pub source: TokenSource,
+    /// Unix seconds; 0 = unknown.
+    pub expires_at: i64,
+    /// The token preset it came from.
+    pub preset: Option<String>,
+}
+
+impl std::fmt::Debug for TokenOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenOutcome")
+            .field("token", &kludge_oauth::MASK)
+            .field("source", &self.source)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
+}
+
+/// The bearer token request `path`'s auth produces, as a send would get
+/// it: its token preset's (`preset_token`: the cached one while good,
+/// else fetched and cached), a manual OAuth 2.0 config's (`fresh_manual`:
+/// the request's own while good, the shared cache, else fetched), or a
+/// Bearer auth's value. No request is sent.
+pub fn token_headless(
+    kv: Arc<dyn KvStore>,
+    rt: Handle,
+    req: &HeadlessReq,
+    path: &str,
+) -> Result<TokenOutcome, String> {
+    let mut tab = open_tab(kv, rt.clone(), req)?;
+    tab.load_path(path)?;
+    let job = tab.live_job();
+    if let Some(p) = job.preset {
+        let cfg = p?;
+        let (token, out) = rt
+            .block_on(oauth::preset_token(&cfg, job.kv.clone(), false))
+            .map_err(|e| format!("preset {}: {e}", cfg.name()))?;
+        return Ok(TokenOutcome {
+            token,
+            source: if out.fetched {
+                TokenSource::Fetched
+            } else {
+                TokenSource::Cache
+            },
+            expires_at: out.expires_at,
+            preset: Some(out.name),
+        });
+    }
+    let auth = &job.state.auth;
+    match auth.kind {
+        AuthKind::OAuth2 => {
+            let (res, cached) = rt.block_on(oauth::fresh_manual(
+                &auth.oauth,
+                &job.env_vars,
+                job.kv.clone(),
+            ));
+            match res? {
+                Some(r) => Ok(TokenOutcome {
+                    token: r.access_token,
+                    source: if cached {
+                        TokenSource::Cache
+                    } else {
+                        TokenSource::Fetched
+                    },
+                    expires_at: r.expires_at,
+                    preset: None,
+                }),
+                None => {
+                    let token = apply_vars(&auth.oauth.access_token, &job.env_vars);
+                    if token.is_empty() {
+                        return Err("OAuth 2.0 without a token or a token URL".into());
+                    }
+                    Ok(TokenOutcome {
+                        token,
+                        source: TokenSource::Request,
+                        expires_at: auth.oauth.expires_at,
+                        preset: None,
+                    })
+                }
+            }
+        }
+        AuthKind::Bearer => {
+            let token = apply_vars(&auth.bearer_token, &job.env_vars);
+            if token.is_empty() {
+                return Err("the Bearer token is empty".into());
+            }
+            Ok(TokenOutcome {
+                token,
+                source: TokenSource::Request,
+                expires_at: 0,
+                preset: None,
+            })
+        }
+        other => Err(format!(
+            "auth `{}` gives no bearer token (OAuth 2.0, Bearer or a token preset do)",
+            format!("{other:?}").to_lowercase()
+        )),
+    }
+}
+
+/// A language `kludge http code --lang` writes (the tab's `yC` targets).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeLang {
+    /// JavaScript `fetch`.
+    Js,
+    /// Python `requests`.
+    Py,
+    Httpie,
+    /// Go `net/http`.
+    Go,
+    /// Rust `reqwest` (blocking).
+    Rust,
+}
+
+impl CodeLang {
+    /// The `--lang` words, in help order.
+    pub const NAMES: [&'static str; 5] = ["py", "js", "go", "rust", "httpie"];
+
+    /// `--lang <word>` (any case; `python`, `javascript`, `fetch` too).
+    pub fn parse(s: &str) -> Option<Self> {
+        Some(match s.to_ascii_lowercase().as_str() {
+            "js" | "javascript" | "fetch" => Self::Js,
+            "py" | "python" => Self::Py,
+            "httpie" | "http" => Self::Httpie,
+            "go" => Self::Go,
+            "rust" | "rs" => Self::Rust,
+            _ => return None,
+        })
+    }
+
+    /// Its index in `codegen::TARGETS`.
+    fn target(self) -> usize {
+        match self {
+            Self::Js => 0,
+            Self::Py => 1,
+            Self::Httpie => 2,
+            Self::Go => 3,
+            Self::Rust => 4,
+        }
+    }
+}
+
+/// What [`export_headless`] writes. (Slice 2 adds hurl here.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportFormat {
+    /// The tab's `yc`: a `curl` command.
+    Curl,
+    /// The tab's `yC`: code in a language.
+    Code(CodeLang),
+}
+
+/// Request `path` in `format`, exactly as the tab's `yc` / `yC` copy it
+/// (`{{KEY}}` resolved - a command to run; a preset's token left out).
+pub fn export_headless(
+    kv: Arc<dyn KvStore>,
+    rt: Handle,
+    req: &HeadlessReq,
+    path: &str,
+    format: ExportFormat,
+) -> Result<String, String> {
+    let mut tab = open_tab(kv, rt, req)?;
+    tab.load_path(path)?;
+    let job = tab.live_job();
+    Ok(match format {
+        ExportFormat::Curl => {
+            crate::curl::to_curl(&job.state, &job.env_vars, &job.cookies, &job.conn)
+        }
+        ExportFormat::Code(lang) => codegen::render(
+            lang.target(),
+            &codegen::resolve(&job.state, &job.env_vars, &job.cookies),
+        ),
+    })
+}
+
+/// One `kludge http history` row.
+#[derive(Clone, Debug, Serialize)]
+pub struct HistoryRow {
+    /// The entry's key (microseconds): `history show <id>`.
+    pub id: i64,
+    /// `YYYY-MM-DD HH:MM:SS` UTC.
+    pub time: String,
+    pub method: String,
+    pub url: String,
+    pub status: u16,
+    pub elapsed_ms: u128,
+    pub size_bytes: usize,
+    /// `collection/name` of the saved request sent.
+    pub request: Option<String>,
+    pub profile: Option<String>,
+    /// Where a full-text match was found (the body, say).
+    pub snippet: Option<String>,
+}
+
+fn history_row(e: &HistoryEntry, snippet: Option<String>) -> HistoryRow {
+    HistoryRow {
+        id: e.ts,
+        time: crate::cookies::date_time(e.ts / 1_000_000),
+        method: e.method.clone(),
+        url: e.url.clone(),
+        status: e.status,
+        elapsed_ms: e.elapsed_ms,
+        size_bytes: e.size_bytes,
+        request: e.request_name.clone(),
+        profile: e.env_name.clone(),
+        snippet,
+    }
+}
+
+/// The newest `n` sends, newest first; with a `query`, those it matches
+/// as the history overlay's `/` does (every word in the line, or the
+/// store's full-text index - response bodies included).
+pub fn history_headless(kv: &dyn KvStore, n: usize, query: &str) -> Vec<HistoryRow> {
+    let entries = history::load(kv);
+    if query.trim().is_empty() {
+        return entries
+            .iter()
+            .take(n)
+            .map(|e| history_row(e, None))
+            .collect();
+    }
+    let hay: Vec<String> = entries.iter().map(history::hay_of).collect();
+    let (shown, snippets) = history::matching(kv, &hay, &entries, query, None);
+    shown
+        .into_iter()
+        .take(n)
+        .map(|i| {
+            let e = &entries[i];
+            history_row(e, snippets.get(&e.ts).cloned())
+        })
+        .collect()
+}
+
+/// One history entry in full (`kludge http history show <id>`).
+#[derive(Clone, Debug, Serialize)]
+pub struct HistoryDetail {
+    #[serde(flatten)]
+    pub row: HistoryRow,
+    pub status_text: String,
+    /// The request as it was sent from the tab (`{{KEY}}` kept): its
+    /// enabled headers and its body.
+    pub request_headers: Vec<(String, String)>,
+    pub request_body: String,
+    pub response_headers: Vec<(String, String)>,
+    /// The kept body (cut at `[http] history_body_kb`).
+    pub body: String,
+    pub body_cut: bool,
+}
+
+/// History entry `id` (its key), or `None`.
+pub fn history_entry_headless(kv: &dyn KvStore, id: i64) -> Option<HistoryDetail> {
+    let bytes = kv.get(crate::TREE_HISTORY, &id.to_be_bytes()).ok()??;
+    let e: HistoryEntry = serde_json::from_slice(&bytes).ok()?;
+    let resp = e.response.clone().unwrap_or_default();
+    let (request_headers, request_body) = e
+        .request
+        .as_ref()
+        .map(|r| {
+            (
+                r.headers
+                    .iter()
+                    .filter(|h| h.enabled && !h.key.is_empty())
+                    .map(|h| (h.key.clone(), h.value.clone()))
+                    .collect(),
+                r.body.clone(),
+            )
+        })
+        .unwrap_or_default();
+    Some(HistoryDetail {
+        row: history_row(&e, None),
+        status_text: resp.status_text,
+        request_headers,
+        request_body,
+        response_headers: resp.headers,
+        body: history::body_of(kv, id),
+        body_cut: resp.body_cut,
+    })
+}
+
+/// One `kludge http providers` row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProviderRow {
+    pub name: String,
+    /// It has a saved entry (`http/providers`; the row's `[x]`).
+    pub saved: bool,
+}
+
+/// The provider names the tab's providers row lists (`SCAN <prefix>*` on
+/// `[http.providers] valkey`, the text after the prefix up to `:` / `/`),
+/// narrowed to those holding `filter` (any case).
+pub fn providers_headless(
+    kv: Arc<dyn KvStore>,
+    rt: Handle,
+    req: &HeadlessReq,
+    filter: &str,
+) -> Result<Vec<ProviderRow>, String> {
+    let mut tab = open_tab(kv, rt, req)?;
+    let needle = filter.to_lowercase();
+    Ok(tab
+        .provider_names_blocking()?
+        .into_iter()
+        .filter(|(n, _)| needle.is_empty() || n.to_lowercase().contains(&needle))
+        .map(|(name, saved)| ProviderRow { name, saved })
+        .collect())
+}
+
+/// The body the tab would fill for provider `name`.
+#[derive(Clone, Debug, Serialize)]
+pub struct ProviderBody {
+    pub name: String,
+    /// `saved` (its entry), `schema` (a JSON Schema's sample), `sample` (a
+    /// sample body, strings blanked), `text` (not JSON) or `empty`.
+    pub source: String,
+    pub body: String,
+}
+
+/// Provider `name`'s body: its saved entry's, else built from its Valkey
+/// schema (`body_from_schema`). A saved entry needs no Valkey.
+pub fn provider_body_headless(
+    kv: Arc<dyn KvStore>,
+    rt: Handle,
+    req: &HeadlessReq,
+    name: &str,
+) -> Result<ProviderBody, String> {
+    let mut tab = open_tab(kv, rt, req)?;
+    let (body, _, source) = tab.provider_body_blocking(name)?;
+    Ok(ProviderBody {
+        name: name.to_string(),
+        source: source.to_string(),
+        body,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{MemKv, net_rt, respond, serve};
+    use kludge_storage::{EnvStore, Section};
+
+    /// A store with profile `dev` and collection `api`: `users/list`,
+    /// `users/get`, `admin/purge` and `ping` at the root.
+    fn store(base: &str) -> Arc<dyn KvStore> {
+        let kv: Arc<dyn KvStore> = Arc::new(MemKv::default());
+        let envs = EnvStore::new(kv.clone());
+        envs.seed_defaults().unwrap();
+        let mut dev = envs.load("dev").unwrap().unwrap();
+        dev.set(Section::Http, "BASE", base);
+        dev.set(Section::Http, "API_KEY", "k-very-secret-1");
+        envs.save(&dev).unwrap();
+        let mut c = crate::Collection {
+            name: "api".into(),
+            folders: vec!["users".into(), "admin".into()],
+            ..crate::Collection::default()
+        };
+        for (folder, name, method, path) in [
+            ("", "ping", "GET", "/ping"),
+            ("users", "list", "GET", "/users?api_key={{API_KEY}}"),
+            ("users", "get", "GET", "/users/1"),
+            ("admin", "purge", "DELETE", "/purge"),
+        ] {
+            let mut r = crate::import::blank_request(name, method);
+            r.folder = folder.into();
+            r.url = format!("{{{{BASE}}}}{path}");
+            if name == "get" {
+                r.headers
+                    .push(crate::curl::header("X-Api-Key", "{{API_KEY}}"));
+            }
+            c.requests.push(r);
+        }
+        crate::import::save_row(&*kv, &c).unwrap();
+        kv
+    }
+
+    fn req() -> HeadlessReq {
+        HeadlessReq {
+            profile: "DEV".into(),
+            cwd: std::env::temp_dir(),
+            ..HeadlessReq::default()
+        }
+    }
+
+    #[test]
+    fn ls_is_tree_order_and_paths_resolve() {
+        let rt = net_rt();
+        let kv = store("http://127.0.0.1:9");
+        let rows = list_headless(kv.clone(), rt.handle().clone(), "").unwrap();
+        let paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "api/users/list",
+                "api/users/get",
+                "api/admin/purge",
+                "api/ping"
+            ]
+        );
+        let rows = list_headless(kv.clone(), rt.handle().clone(), "API/admin").unwrap();
+        assert_eq!(rows[0].method, "DELETE");
+        assert!(list_headless(kv.clone(), rt.handle().clone(), "api/nope").is_err());
+        let tab = open_tab(kv, rt.handle().clone(), &req()).unwrap();
+        // Stored order: ping, list, get, purge.
+        assert_eq!(tab.request_of_path("api/users/get").unwrap(), (0, 2));
+        assert_eq!(tab.request_of_path("/Api/USERS/GET/").unwrap(), (0, 2));
+        let e = tab.request_of_path("api/users/nope").unwrap_err();
+        assert!(e.contains("there are: ping, users/list"), "{e}");
+        assert!(tab.request_of_path("api").is_err());
+    }
+
+    #[test]
+    fn show_resolves_and_masks_unless_revealed() {
+        let rt = net_rt();
+        let kv = store("http://h.test");
+        let s = show_headless(
+            kv.clone(),
+            rt.handle().clone(),
+            &req(),
+            "api/users/get",
+            false,
+        )
+        .unwrap();
+        assert_eq!(s.url, "http://h.test/users/1");
+        assert!(s.headers.contains(&("X-Api-Key".into(), "********".into())));
+        let s = show_headless(
+            kv.clone(),
+            rt.handle().clone(),
+            &req(),
+            "api/users/list",
+            false,
+        )
+        .unwrap();
+        assert_eq!(s.url, "http://h.test/users?api_key=********");
+        let s = show_headless(
+            kv.clone(),
+            rt.handle().clone(),
+            &req(),
+            "api/users/list",
+            true,
+        )
+        .unwrap();
+        assert_eq!(s.url, "http://h.test/users?api_key=k-very-secret-1");
+        // `--var` wins over the profile, in memory only.
+        let mut r = req();
+        r.vars.push(("BASE".into(), "http://other.test".into()));
+        let s = show_headless(kv.clone(), rt.handle().clone(), &r, "api/ping", false).unwrap();
+        assert_eq!(s.url, "http://other.test/ping");
+        let dev = EnvStore::new(kv).load("dev").unwrap().unwrap();
+        assert_eq!(dev.lookup("BASE").unwrap().value, "http://h.test");
+    }
+
+    #[test]
+    fn send_records_history_and_curl_matches_yc() {
+        let rt = net_rt();
+        let base = serve(|_req, s| respond(s, 200, "application/json", r#"{"word":"zebra"}"#));
+        let kv = store(&base);
+        let out = send_headless(kv.clone(), rt.handle().clone(), &req(), "api/ping", None).unwrap();
+        assert_eq!(out.status, 200);
+        assert_eq!(out.body, r#"{"word":"zebra"}"#);
+        assert!(out.pretty.unwrap().contains("\n"));
+        let h = history_headless(&*kv, 10, "");
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].request.as_deref(), Some("api/ping"));
+        assert_eq!(Some(h[0].id), out.history_id);
+        let d = history_entry_headless(&*kv, h[0].id).unwrap();
+        assert_eq!(d.body, r#"{"word":"zebra"}"#);
+        let curl = export_headless(
+            kv.clone(),
+            rt.handle().clone(),
+            &req(),
+            "api/ping",
+            ExportFormat::Curl,
+        )
+        .unwrap();
+        assert!(curl.contains(&format!("{base}/ping")), "{curl}");
+        let py = export_headless(
+            kv,
+            rt.handle().clone(),
+            &req(),
+            "api/ping",
+            ExportFormat::Code(CodeLang::parse("py").unwrap()),
+        )
+        .unwrap();
+        assert!(py.contains("import requests"), "{py}");
+    }
+
+    #[test]
+    fn providers_without_a_reader_need_the_cloud_addon() {
+        let rt = net_rt();
+        let kv = store("http://127.0.0.1:9");
+        let mut r = req();
+        r.providers = Some(ProvidersConfig {
+            valkey: "redis://x".into(),
+            prefix: "adaptv2:dev:".into(),
+            ..ProvidersConfig::default()
+        });
+        let e = providers_headless(kv.clone(), rt.handle().clone(), &r, "").unwrap_err();
+        assert_eq!(e, "providers (needs the Cloud addon)");
+        let e = provider_body_headless(kv, rt.handle().clone(), &r, "x").unwrap_err();
+        assert!(e.ends_with("(needs the Cloud addon)"), "{e}");
+    }
+}

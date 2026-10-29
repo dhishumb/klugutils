@@ -294,6 +294,29 @@ mod tests {
         assert_eq!(parse("e", true, d), Ok(Invocation::Tab("editor")));
     }
 
+    /// Quick access: `kl http` (one word) is the tab; `kl http ls` (two or
+    /// more) is the subcommand, with or without flags.
+    #[test]
+    fn kl_http_is_the_tab_and_kl_http_ls_the_subcommand() {
+        let c = cwd("quick");
+        let d = &c.0;
+        assert_eq!(parse("http", true, d), Ok(Invocation::Tab("http")));
+        for line in [
+            "http ls",
+            "http ls api/users",
+            "http send api/users/list --fail",
+            "http token api/x --json",
+            "http history -n 5",
+        ] {
+            assert_eq!(parse(line, true, d), Ok(Invocation::Dispatch), "kl {line}");
+            assert_eq!(
+                parse(line, false, d),
+                Ok(Invocation::Dispatch),
+                "kludge {line}"
+            );
+        }
+    }
+
     /// Flags and subcommands go to the dispatch; `--tab e` is unchanged.
     #[test]
     fn flags_and_subcommands_are_dispatched() {

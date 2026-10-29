@@ -1356,17 +1356,16 @@ pub fn run_headless(
     rt: tokio::runtime::Handle,
     opts: &HeadlessRun,
 ) -> Result<HeadlessOutcome, String> {
-    let ctx = kludge_tab_api::SessionCtx::new(opts.cwd.clone(), String::new());
-    let mut tab = HttpTab::new(kv, rt.clone(), &ctx);
-    let profile = if opts.profile.trim().is_empty() {
-        kludge_storage::DEFAULT_PROFILES[0].to_string()
-    } else {
-        opts.profile.trim().to_string()
-    };
-    tab.load_profiles_now(&profile)?;
-    if let Some(p) = &opts.providers {
-        tab.providers_fill_headless(p);
-    }
+    let tab = crate::headless::open_tab(
+        kv,
+        rt.clone(),
+        &crate::headless::HeadlessReq {
+            profile: opts.profile.clone(),
+            cwd: opts.cwd.clone(),
+            providers: opts.providers.clone(),
+            ..crate::headless::HeadlessReq::default()
+        },
+    )?;
     let target = tab.resolve_run_target(&opts.target)?;
     let data = match &opts.data {
         Some(p) => {
@@ -1435,6 +1434,24 @@ impl HttpTab {
     /// matched exactly, then in any case).
     pub(crate) fn resolve_run_target(&self, target: &str) -> Result<TreeTarget, String> {
         let t = target.trim().trim_matches('/');
+        let col = self.collection_of_path(t)?;
+        let c = &self.collections[col];
+        let rest = t[c.name.len().min(t.len())..].trim_start_matches('/');
+        if rest.is_empty() {
+            return Ok(TreeTarget::Collection(col));
+        }
+        let folder = c
+            .folders
+            .iter()
+            .find(|f| *f == rest)
+            .or_else(|| c.folders.iter().find(|f| f.eq_ignore_ascii_case(rest)))
+            .ok_or_else(|| format!("no folder `{rest}` in {}", c.name))?;
+        Ok(TreeTarget::Folder(col, folder.clone()))
+    }
+
+    /// The collection a `collection[/...]` path starts with (trimmed of
+    /// `/`): the longest name that prefixes it, exact, then in any case.
+    pub(crate) fn collection_of_path(&self, t: &str) -> Result<usize, String> {
         // The longest collection name that prefixes the target wins (a
         // collection name may hold a `/`).
         let pick = |exact: bool| {
@@ -1452,22 +1469,10 @@ impl HttpTab {
                 .max_by_key(|(_, c)| c.name.len())
                 .map(|(i, _)| i)
         };
-        let col = pick(true).or_else(|| pick(false)).ok_or_else(|| {
+        pick(true).or_else(|| pick(false)).ok_or_else(|| {
             let names: Vec<&str> = self.collections.iter().map(|c| c.name.as_str()).collect();
             format!("no collection `{t}` (there are: {})", names.join(", "))
-        })?;
-        let c = &self.collections[col];
-        let rest = t[c.name.len().min(t.len())..].trim_start_matches('/');
-        if rest.is_empty() {
-            return Ok(TreeTarget::Collection(col));
-        }
-        let folder = c
-            .folders
-            .iter()
-            .find(|f| *f == rest)
-            .or_else(|| c.folders.iter().find(|f| f.eq_ignore_ascii_case(rest)))
-            .ok_or_else(|| format!("no folder `{rest}` in {}", c.name))?;
-        Ok(TreeTarget::Folder(col, folder.clone()))
+        })
     }
 }
 

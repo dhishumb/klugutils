@@ -1541,6 +1541,65 @@ is ≤ 14 and every name is `kludge-*` / tokio / libtest's own. Unnamed
 threads are not counted: they are the libdispatch ones, and macOS adds
 more of them under load (counting them failed the test there).
 
+## Quick access from the shell (`cli_out.rs`, `http_cmd.rs`)
+
+`docs/plans/cli-quick-access.md`. **`cli_out.rs` is the contract every
+`kl <area> <verb>` follows**; a new verb uses it, not its own printing:
+
+- `Out { stdout, notes, failed, usage, value }`: data on stdout, `notes`
+  as stderr lines (verbatim). `Out::data(json, value, text)` picks the
+  JSON or the text; `Out::failure(why)` = exit 1; `Out::usage_error(help,
+  why)` = exit 2 with the verb's help; `Out::note(line)`; `code()`;
+  `emit()` prints (notes first) and returns the code; `cli_out::exit(code)`
+  ends the process for a non-zero one. `EXIT_OK` / `EXIT_FAILED` /
+  `EXIT_USAGE`; `json_text`; `table(rows)` (two-space aligned columns,
+  last unpadded); `stdout_is_tty()`.
+- `Args::new(&args)`: `flag(&[..])`, `value` / `values` (`--x v`,
+  `--x=v`, repeated), `number(&[..], default)`, `common()` -> `Common {
+  json, profile }` (`--json`, `--profile` / `--env`), then
+  `positionals(min, max)` - an unknown flag left is a `Usage` error; `--`
+  ends the flags.
+- The default profile is `config.profiles.starting_profile()` (`[profiles]
+  active`), read once when the area opens its environment.
+- Build gate: only `Out` (minus `usage`) and `json_text` are in every
+  build (`kg` uses them); the rest sits in `mod quick` under
+  `cfg(any(feature = "tab-http"))` so the slim build has no dead code. An
+  area adopting it adds its feature to that `any(..)` (the `usage` field,
+  the `use`, `mod quick`, the tests); a core verb drops the gate.
+- Shape of an area: a pure `parse_verb(verb, args) -> Result<Cmd, Usage>`,
+  an environment struct over an opened store (`http_cmd::CliEnv`: kv, rt,
+  cwd, the config parts, a Valkey reader only when the verb needs one,
+  `tty`), `exec(env, cmd) -> Out`; `run` parses first (a usage error
+  answers before the store opens), then opens and execs. Tests drive
+  `run_verb(env, args)` in-process over a temp store.
+
+**HTTP verbs** (`http_cmd.rs`, feature `tab-http`): `ls`, `show`, `send`,
+`token`, `curl`, `code`, `history [show]`, `providers [show]` over the
+`kludge_tab_http::*_headless` functions (the tab driven without a
+terminal - see that crate's CLAUDE.md). `VERBS` holds each verb's usage
+(`usage_of`, `print_help` / `help_text`). `send_out` draws a send: the
+status line `HTTP 200 OK  12 ms  34 B` and the checks (`ok <line>` / `x
+<line>  <detail>`) on stderr, the body on stdout (`SendOutcome::pretty`
+on a tty, else as received), `-i` puts the status and headers on stdout
+first. The providers verbs and `send --provider` get a
+`CloudValkeyReader` over a `CloudHub::new` of the CLI's own (none
+without `tab-cloud`: `(needs the Cloud addon)`).
+
+Tests: `cli_out::tests` (`args_take_flags_values_and_positionals`,
+`table_aligns_and_codes_follow_the_contract`,
+`every_verb_prints_json_and_a_usage_error_exits_2` - one row per verb,
+later areas add theirs - and the PROBE `probe_cli_latency`, `#[ignore]`,
+release: 20 runs per command against a fixture store with its own
+`KLUDGE_DB_PATH` / `XDG_RUNTIME_DIR` / `HOME`, median, p95, peak RSS via
+`wait4`; rows added per slice), `http_cmd::tests` (`Fixture`: a SQLite
+store in a temp dir, a loopback server counting `/token` calls and
+recording bodies, the Adapt mocks behind a `CloudValkeyReader`;
+`the_verbs_parse`, `ls_lists_the_tree_in_order`, `show_resolves_and_masks`,
+`send_then_history`, `token_is_fetched_once_then_cached`,
+`curl_and_code`, `providers_list_show_and_send`,
+`providers_without_the_cloud_addon`),
+`edit_args::tests::kl_http_is_the_tab_and_kl_http_ls_the_subcommand`.
+
 ## The Valkey reader (`valkey_reader.rs`, feature `tab-cloud`)
 
 `CloudValkeyReader { hub: Arc<CloudHub>, kv, rt, ctx, profile }`

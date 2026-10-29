@@ -6,6 +6,33 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Quick access to the HTTP tab from the shell** (slice 1 of
+  `docs/plans/cli-quick-access.md`): `kl http ls [collection[/folder]]`,
+  `show <path> [--reveal]`, `send <path> [-i] [--fail] [--provider
+  <name>]`, `token <path>`, `curl <path>`, `code <path> --lang
+  py|js|go|rust|httpie`, `history [-n 20] [query]`, `history show <id>`,
+  `providers [filter]`, `providers show <name>`. A path is
+  `collection/folder/name`. Everything goes through the tab itself,
+  headless (`kludge_tab_http::*_headless`): a send is the tab's send
+  (inheritance, scripts, the token preset, checks) and lands in the
+  history; `token` prints the bearer token a request's preset / OAuth /
+  Bearer auth produces, from the shared cache while it is good, for
+  `curl -H "Authorization: Bearer $(kl http token api/users)"`; `show`
+  masks secret values unless `--reveal`; the providers verbs read Valkey
+  as the tab's providers row does. `kl http` alone still opens the tab.
+- **One output contract for the CLI** (`kludge-core/src/cli_out.rs`):
+  data on stdout, messages on stderr, `--json` on every verb, exit 0 ok /
+  1 failed / 2 usage error (with the verb's help), `--profile` / `--env`
+  defaulting to `[profiles] active`. `kg` uses its `Out` too.
+
+### Changed
+
+- `kludge http run`'s scripts now get the profile's `[env]` part, as a
+  session's do (the headless tab is shared with the new verbs).
+- `kludge http --help` lists the quick-access verbs.
+
 ## [5.13.0] — 2026-10-28
 
 **5.13.0** (minor): the editor's go-to keys. `gd` opens the definition,

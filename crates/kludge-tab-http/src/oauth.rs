@@ -359,6 +359,43 @@ pub(crate) async fn manual_cached(kv: Arc<dyn KvStore>, key: String) -> ManualCa
     }
 }
 
+/// A manual OAuth 2.0 config's token for a send (or `kludge http
+/// token`): `Ok(None)` while the request's own token is good (or there is
+/// no token URL), else the shared cache's good token, else one fetched now
+/// ([`ensure_fresh`]; a stale cached row - settled, its access token gone -
+/// still lends its refresh token to an auth that has none, the only way an
+/// authorization-code config gets a new one) and stored back. The flag:
+/// the token came from the shared cache.
+pub(crate) async fn fresh_manual(
+    o: &OAuth2State,
+    vars: &BTreeMap<String, String>,
+    kv: Arc<dyn KvStore>,
+) -> (Result<Option<Refreshed>, String>, bool) {
+    let key = (needs_token(o, now_secs()) && !o.token_url.trim().is_empty())
+        .then(|| manual_cache_key(o, vars));
+    let shared = match &key {
+        Some(k) => manual_cached(kv.clone(), k.clone()).await,
+        None => ManualCache::Missing,
+    };
+    match shared {
+        ManualCache::Good(r) => (Ok(Some(r)), true),
+        other => {
+            let mut o = o.clone();
+            if let ManualCache::Stale { refresh_token } = other
+                && !refresh_token.is_empty()
+                && apply_vars(&o.refresh_token, vars).is_empty()
+            {
+                o.refresh_token = refresh_token;
+            }
+            let res = ensure_fresh(&o, vars).await;
+            if let (Ok(Some(r)), Some(k)) = (&res, &key) {
+                manual_store(kv.clone(), k.clone(), r).await;
+            }
+            (res, false)
+        }
+    }
+}
+
 /// Cache a manual config's refreshed token.
 pub(crate) async fn manual_store(kv: Arc<dyn KvStore>, key: String, r: &Refreshed) {
     let t = CachedToken {

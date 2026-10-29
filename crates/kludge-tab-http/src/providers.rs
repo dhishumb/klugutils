@@ -186,6 +186,67 @@ enum Step {
     },
 }
 
+/// What a schema read does after an answer.
+enum After {
+    /// Read this next.
+    Read(Step),
+    /// The schema text (`None`: there is none).
+    Done(Option<String>),
+}
+
+/// The schema read's order, one answer at a time: `TYPE <base>` -> a hash:
+/// `HGET <base> <field>`; else `GET <base>:<field>`, then (nothing there)
+/// `GET <base>/<field>`. `step` is the read `got` answered.
+fn schema_after(
+    reader: &dyn ValkeyReader,
+    conn: &str,
+    base: &str,
+    field: &str,
+    step: &Step,
+    got: Got,
+) -> After {
+    let first_get = matches!(step, Step::Get { slash: false, .. });
+    match got {
+        Got::Type(t) if t == "hash" => {
+            After::Read(Step::Hget(reader.read(conn, base, Some(field))))
+        }
+        Got::Type(_) => After::Read(Step::Get {
+            slash: false,
+            rx: reader.read(conn, &format!("{base}:{field}"), None),
+        }),
+        Got::Value(None) if first_get => After::Read(Step::Get {
+            slash: true,
+            rx: reader.read(conn, &format!("{base}/{field}"), None),
+        }),
+        Got::Value(v) => After::Done(v),
+    }
+}
+
+/// Provider `name`'s schema text, read in [`schema_after`]'s order,
+/// waiting on each answer (the CLI: `kludge http providers show`).
+pub(crate) fn read_schema_blocking(
+    reader: &dyn ValkeyReader,
+    cfg: &ProvidersConfig,
+    name: &str,
+) -> Result<Option<String>, String> {
+    fn wait<T>(rx: &Reply<T>) -> Result<T, String> {
+        rx.recv().map_err(|_| "the reader stopped".to_string())?
+    }
+    let conn = cfg.valkey.trim();
+    let base = format!("{}{name}", cfg.prefix);
+    let mut step = Step::Type(reader.key_type(conn, &base));
+    loop {
+        let got = match &step {
+            Step::Type(rx) => Got::Type(wait(rx)?),
+            Step::Hget(rx) | Step::Get { rx, .. } => Got::Value(wait(rx)?),
+        };
+        match schema_after(reader, conn, &base, &cfg.schema_field, &step, got) {
+            After::Read(next) => step = next,
+            After::Done(v) => return Ok(v),
+        }
+    }
+}
+
 /// The providers block's per-session state.
 #[derive(Default)]
 pub(crate) struct ProvidersState {
@@ -395,7 +456,7 @@ enum Target {
 }
 
 /// What an apply does to the request's own `<header>`.
-enum HeaderSet {
+pub(crate) enum HeaderSet {
     Keep,
     Set(String),
     Remove,
@@ -602,7 +663,19 @@ impl HttpTab {
     /// shared header on its collection, its own header as `header` says;
     /// marked modified when that changed anything (a hand edit's rule).
     fn apply_provider_body(&mut self, col: usize, body: String, header: HeaderSet) {
-        if self.provider_setup(col) {
+        self.apply_provider_body_to(col, body, header, true);
+    }
+
+    /// [`Self::apply_provider_body`]; `persist` false (the CLI's send)
+    /// changes the collection in memory only - nothing is saved.
+    pub(crate) fn apply_provider_body_to(
+        &mut self,
+        col: usize,
+        body: String,
+        header: HeaderSet,
+        persist: bool,
+    ) {
+        if self.provider_setup(col) && persist {
             if let Err(e) = self.save_collection(col) {
                 self.set_status(format!("providers: save failed: {e}"), StatusKind::Error);
             }
@@ -658,6 +731,67 @@ impl HttpTab {
         }
         let missing = self.providers.cfg.missing();
         (!missing.is_empty()).then(|| format!("set [http.providers] {}", missing.join(", ")))
+    }
+
+    /// The provider names as the row lists them (one `SCAN <prefix>*`,
+    /// waited on: the CLI), each with whether it has a saved entry.
+    pub(crate) fn provider_names_blocking(&mut self) -> Result<Vec<(String, bool)>, String> {
+        if let Some(why) = self.providers_unavailable() {
+            return Err(format!("providers ({why})"));
+        }
+        let Some(reader) = self.providers.reader.clone() else {
+            return Err("providers (needs the Cloud addon)".into());
+        };
+        self.load_provider_entries();
+        let cfg = &self.providers.cfg;
+        reader.set_profile(&self.app_profile);
+        let keys = reader
+            .scan(cfg.valkey.trim(), &format!("{}*", cfg.prefix))
+            .recv()
+            .map_err(|_| "providers: the reader stopped".to_string())?
+            .map_err(|e| format!("providers: {e}"))?;
+        Ok(provider_names(&keys, &cfg.prefix)
+            .into_iter()
+            .map(|n| {
+                let saved = self.providers.entries.contains_key(&n);
+                (n, saved)
+            })
+            .collect())
+    }
+
+    /// The body `Enter` on provider `name` puts in, waited on (the CLI):
+    /// its saved entry's (and that entry's header), else one built from
+    /// its schema. `(body, header, source)`, the source `saved`, `schema`,
+    /// `sample`, `text` or `empty` ([`Filled`]).
+    pub(crate) fn provider_body_blocking(
+        &mut self,
+        name: &str,
+    ) -> Result<(String, HeaderSet, &'static str), String> {
+        self.load_provider_entries();
+        if let Some(e) = self.providers.entries.get(name).cloned() {
+            let header = match e.header {
+                Some(v) => HeaderSet::Set(v),
+                None => HeaderSet::Remove,
+            };
+            return Ok((e.body, header, "saved"));
+        }
+        if let Some(why) = self.providers_unavailable() {
+            return Err(format!("provider {name} ({why})"));
+        }
+        let Some(reader) = self.providers.reader.clone() else {
+            return Err(format!("provider {name} (needs the Cloud addon)"));
+        };
+        reader.set_profile(&self.app_profile);
+        let schema = read_schema_blocking(&*reader, &self.providers.cfg, name)
+            .map_err(|e| format!("provider {name}: {e}"))?;
+        let (body, _, filled) = body_from_schema(name, schema.as_deref());
+        let source = match filled {
+            Filled::Schema => "schema",
+            Filled::Sample => "sample",
+            Filled::Text => "text",
+            Filled::Empty => "empty",
+        };
+        Ok((body, HeaderSet::Keep, source))
     }
 
     /// `m` / `Enter` on the providers row.
@@ -1009,27 +1143,18 @@ impl HttpTab {
         };
         let field = self.providers.cfg.schema_field.clone();
         let conn = self.providers.cfg.valkey.trim().to_string();
-        let first_get = matches!(read.step, Step::Get { slash: false, .. });
         let next = match got {
             Err(e) => {
                 self.set_status(format!("provider {}: {e}", read.name), StatusKind::Error);
                 return true;
             }
-            Ok(Got::Type(t)) if t == "hash" => {
-                Step::Hget(reader.read(&conn, &read.base, Some(&field)))
-            }
-            Ok(Got::Type(_)) => Step::Get {
-                slash: false,
-                rx: reader.read(&conn, &format!("{}:{field}", read.base), None),
+            Ok(got) => match schema_after(&*reader, &conn, &read.base, &field, &read.step, got) {
+                After::Read(step) => step,
+                After::Done(v) => {
+                    self.fill_from_schema(&read.name, v.as_deref());
+                    return true;
+                }
             },
-            Ok(Got::Value(None)) if first_get => Step::Get {
-                slash: true,
-                rx: reader.read(&conn, &format!("{}/{field}", read.base), None),
-            },
-            Ok(Got::Value(v)) => {
-                self.fill_from_schema(&read.name, v.as_deref());
-                return true;
-            }
         };
         read.step = next;
         self.providers.reading = Some(read);

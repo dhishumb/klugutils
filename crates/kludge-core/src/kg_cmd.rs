@@ -20,6 +20,9 @@ use kludge_kg::Symbol;
 use serde_json::json;
 
 use crate::chat::stale_index_line;
+// The `--json` switch and the stdout / stderr split (the shared CLI
+// contract; `kg` keeps its own `kludge: ` prefix on the notes).
+use crate::cli_out::{Out, json_text};
 
 /// The upgrade line while the index is an older build's.
 fn stale_note(index: &Index) -> Option<String> {
@@ -94,24 +97,6 @@ enum KgCmd {
 /// The Notes tab's code-link table: `repo \0 path \0 symbol` -> JSON
 /// `[{id, title, line}]` (K2 section 2; written by the Notes tab).
 const CODE_LINKS_TABLE: &str = "notes/code_links";
-
-/// What a command prints: stdout, notes for stderr, and whether it
-/// failed (exit 1); `value` is the `--json` value whichever was asked.
-#[derive(Debug, Default)]
-pub(crate) struct Out {
-    pub stdout: String,
-    pub notes: Vec<String>,
-    pub failed: bool,
-    value: serde_json::Value,
-}
-
-impl Out {
-    /// `stdout` = the value as JSON with `json`, else `text`.
-    fn print(mut self, json: bool, text: String) -> Self {
-        self.stdout = if json { json_text(&self.value) } else { text };
-        self
-    }
-}
 
 /// Run `kludge kg <args>`.
 pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()> {
@@ -404,12 +389,6 @@ pub(crate) fn run_index(
         .into_iter()
         .map(|(root, res)| (root, res.map(|s| wire_stats(&s))))
         .collect())
-}
-
-fn json_text(v: &serde_json::Value) -> String {
-    let mut s = serde_json::to_string_pretty(v).unwrap_or_default();
-    s.push('\n');
-    s
 }
 
 /// One `kg search` text row: `fused  repo/path:start-end  kind qualname`
