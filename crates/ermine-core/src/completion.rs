@@ -281,7 +281,8 @@ fn build(text: &str, s: &Sources) -> (String, String, Vec<Category>) {
             .first()
             .map(|name| setting_values(s, name))
             .unwrap_or_default(),
-        ("bind", 1) | ("help", 0) => vec![commands(s)],
+        ("bind", 1) => vec![commands(s)],
+        ("help", 0) => vec![help_pages(), commands(s)],
         ("tab-select", 0) => vec![tabs(s, true)],
         ("tab-focus" | "tab-take" | "tab-give", 0) => vec![tabs(s, false)],
         ("open" | "tab-clone", 0) => vec![urls(s), quickmarks(s), bookmarks(s), history(s)],
@@ -541,6 +542,21 @@ fn folders(s: &Sources) -> Category {
                     1 => "1 bookmark".into(),
                     n => format!("{n} bookmarks"),
                 },
+                extra: String::new(),
+            })
+            .collect(),
+    }
+}
+
+/// The user docs `:help` opens (`docs::HELP_PAGES`).
+fn help_pages() -> Category {
+    Category {
+        name: "Guides".into(),
+        items: crate::docs::HELP_PAGES
+            .iter()
+            .map(|(topic, _, title)| Item {
+                text: topic.to_string(),
+                desc: title.to_string(),
                 extra: String::new(),
             })
             .collect(),

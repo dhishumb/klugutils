@@ -21,6 +21,8 @@ a{color:#1a0dab;text-decoration:none}a:hover{text-decoration:underline}p.empty{c
 pre{white-space:pre-wrap;background:#fff;border:1px solid #ddd;padding:1em;font-size:.9em}\
 tr.changed td{background:#fff6d6}nav a{margin-right:1em}code{background:#eee;padding:0 .2em}\
 .desc{color:#555;font-size:.9em}\
+.doc table{table-layout:auto;margin:.6em 0}.doc td,.doc th{border-bottom:1px solid #e4e4e4}\
+.doc th{color:#555}.doc pre code{background:none;padding:0}.doc blockquote{color:#555;margin-left:1em}\
 .search input{width:100%;font-size:1.1em;padding:.5em .8em;border:1px solid #ccc;border-radius:.5em;\
 box-sizing:border-box;margin:.5em 0 1em;background:#fff}\
 .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(9em,1fr));gap:.8em;margin:.6em 0 1.4em}\
@@ -178,6 +180,7 @@ impl Shell {
              <code>f</code> follow a link <code>d</code> close tab <code>J</code>/<code>K</code> \
              next/previous tab <code>H</code>/<code>L</code> back/forward <code>/</code> find \
              <code>:</code> command line <code>Esc</code> back to normal mode; \
+             <a href=\"ermine://help/cheatsheet\">cheat sheet</a>, \
              <a href=\"ermine://bindings\">all bindings</a>, <a href=\"ermine://help\">help</a></p>",
         );
         page("Ermine", &body)
@@ -478,6 +481,9 @@ impl Shell {
 
     fn page_help(&self, topic: &str) -> Page {
         let topic = topic.trim_start_matches(':');
+        if let Some((_, title, html)) = help_doc(topic) {
+            return page(title, &format!("<div class=\"doc\">{html}</div>"));
+        }
         if !topic.is_empty() {
             if let Some(spec) = self.core.registry.get(topic) {
                 let mut body = format!("<h1>:{}</h1><p>{}</p>", esc(&spec.name), esc(&spec.desc));
@@ -515,10 +521,19 @@ impl Shell {
             }
             return Page::not_found(&format!("help topic {topic}"));
         }
-        let mut body = String::from(
-            "<h1>Help</h1><p>Ermine follows qutebrowser's commands, bindings and settings. \
+        let mut body = String::from("<h1>Help</h1><h2 id=\"guides\">Guides</h2>");
+        body.push_str(&rows(ermine_core::docs::HELP_PAGES.iter().map(
+            |(topic, _, title)| {
+                (
+                    format!("<a href=\"ermine://help/{topic}\">{}</a>", esc(title)),
+                    format!("<code>:help {topic}</code>"),
+                )
+            },
+        )));
+        body.push_str(
+            "<p>Ermine follows qutebrowser's commands, bindings and settings. \
              <code>:help :command</code> or <code>:help setting.name</code> opens one topic.</p>\
-             <h2>Commands</h2>",
+             <h2 id=\"commands\">Commands</h2>",
         );
         let mut specs: Vec<_> = self.core.registry.iter().collect();
         specs.sort_by(|a, b| a.name.cmp(&b.name));
@@ -528,7 +543,7 @@ impl Shell {
                 esc(&s.desc),
             )
         })));
-        body.push_str("<h2>Settings</h2>");
+        body.push_str("<h2 id=\"settings\">Settings</h2>");
         body.push_str(&rows(ermine_core::settings::SETTINGS.iter().map(|s| {
             (
                 format!("<a href=\"ermine://help/{0}\">{0}</a>", esc(s.name)),
@@ -553,6 +568,32 @@ impl Shell {
         );
         page("Command output", &body)
     }
+}
+
+/// The user docs bundled for `ermine://help/<topic>` (`docs::HELP_PAGES`).
+const HELP_SOURCES: &[(&str, &str)] = &[
+    ("cheatsheet", include_str!("../../../../docs/CHEATSHEET.md")),
+    ("guide", include_str!("../../../../docs/GUIDE.md")),
+    ("config", include_str!("../../../../docs/CONFIG.md")),
+    (
+        "qutebrowser",
+        include_str!("../../../../docs/QUTEBROWSER.md"),
+    ),
+    (
+        "troubleshooting",
+        include_str!("../../../../docs/TROUBLESHOOTING.md"),
+    ),
+    ("sso", include_str!("../../../../docs/SSO.md")),
+];
+
+/// A bundled doc as `(topic, title, HTML)`, its links pointed at the help pages.
+fn help_doc(topic: &str) -> Option<(&'static str, &'static str, String)> {
+    let (topic, _, title) = ermine_core::docs::HELP_PAGES
+        .iter()
+        .find(|(t, _, _)| *t == topic)?;
+    let (_, src) = HELP_SOURCES.iter().find(|(t, _)| t == topic)?;
+    let html = ermine_core::markdown::to_html_with(src, &ermine_core::docs::help_link);
+    Some((topic, title, html))
 }
 
 /// A link that runs `cmd` through `ermine://bookmarks/do` (`Shell::page_action`).
@@ -794,6 +835,21 @@ fn search_form(template: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every help page in `docs::HELP_PAGES` is bundled and renders.
+    #[test]
+    fn help_docs_are_bundled() {
+        assert_eq!(HELP_SOURCES.len(), ermine_core::docs::HELP_PAGES.len());
+        for (topic, _, title) in ermine_core::docs::HELP_PAGES {
+            let (_, t, html) = help_doc(topic).unwrap_or_else(|| panic!("{topic}"));
+            assert_eq!(t, *title);
+            assert!(html.starts_with("<h1 id="), "{topic}");
+            assert!(
+                !html.contains("href=\"GUIDE.md"),
+                "{topic}: link not rewritten"
+            );
+        }
+    }
 
     #[test]
     fn hosts() {
