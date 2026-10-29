@@ -94,6 +94,33 @@ pub fn chromium_version() -> String {
     )
 }
 
+/// The day the CEF build index (`cef-builds.spotifycdn.com`) published the CEF Ermine is
+/// built with (the macOS arm64 minimal distribution). CEF's headers carry no date, so it
+/// is kept here; `cargo xtask cef-check` fails while it does not match the CEF in use.
+pub const CEF_BUILD_DATE: &str = "2026-10-24";
+
+/// Whole days from `date` (`YYYY-MM-DD`) to `now_secs` (Unix time), or None when `date`
+/// does not parse.
+pub fn days_since(date: &str, now_secs: u64) -> Option<i64> {
+    let mut parts = date.splitn(3, '-').map(|p| p.parse::<i64>());
+    let (y, m, d) = (
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+        parts.next()?.ok()?,
+    );
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    // Days from the civil date (Howard Hinnant's days_from_civil).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(now_secs as i64 / 86400 - days)
+}
+
 /// `--version` / `--help` / `--check-config` answer before CEF is loaded. CEF sub-processes
 /// are launched with `--type=...` as their first argument, so they never match here.
 fn handle_cli_flags() {
@@ -447,4 +474,22 @@ fn main() {
     drop(shell::uninstall());
     rpc::shutdown();
     shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_date_age() {
+        let now = 1_793_253_600; // 2026-10-29T06:00:00Z
+        assert_eq!(days_since("2026-10-24", now), Some(5));
+        assert_eq!(days_since("2026-10-29", now), Some(0));
+        assert_eq!(days_since("2026-09-28", now), Some(31));
+        assert_eq!(days_since("1970-01-01", 86_400 * 3), Some(3));
+        assert_eq!(days_since("2024-02-29", 1_709_251_200), Some(1)); // 2024-03-01
+        assert_eq!(days_since("2026-13-01", now), None);
+        assert_eq!(days_since("soon", now), None);
+        assert!(days_since(CEF_BUILD_DATE, now).is_some());
+    }
 }

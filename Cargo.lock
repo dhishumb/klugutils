@@ -4537,6 +4537,7 @@ dependencies = [
  "libc",
  "objc2-core-graphics",
  "semver",
+ "serde_json",
 ]
 
 [[package]]

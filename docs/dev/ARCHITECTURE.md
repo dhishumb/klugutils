@@ -12,7 +12,7 @@ crates/ermine-core   the brain: keys, modes, commands, settings, config, hints, 
 crates/ermine-app    the browser: CEF, winit, egui/wgpu, the Shell; binaries ermine, ermine-helper
 crates/ermine-rpc    the RPC protocol types, the socket path rule, a blocking Client
 crates/ermine-cli    ermine-cli, a command-line RPC client (bundled next to ermine)
-crates/xtask         cargo xtask bundle / cargo xtask keys
+crates/xtask         cargo xtask bundle / cargo xtask keys / cargo xtask cef-check
 examples/rust        a remote-command script (workspace member ermine-example-tabs)
 sdks/python, sdks/node   dependency-free SDKs; examples/python, examples/node use them
 ```

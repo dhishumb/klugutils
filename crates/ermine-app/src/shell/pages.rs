@@ -373,11 +373,27 @@ impl Shell {
 
     fn page_version(&self) -> Page {
         let dir = crate::ermine_dir();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let age = crate::days_since(crate::CEF_BUILD_DATE, now);
+        let mut cef_date = crate::CEF_BUILD_DATE.to_string();
+        if let Some(days) = age {
+            cef_date.push_str(&format!(" ({days} days ago)"));
+        }
+        // Chromium ships security fixes about weekly; a CEF this old has missed several.
+        if age.is_some_and(|d| d > 30) {
+            cef_date.push_str(
+                "</td></tr><tr><td class=\"k\">warning</td><td>This CEF build is more than \
+                 30 days old and lacks Chromium's newer security fixes: update Ermine.",
+            );
+        }
         let body = format!(
             "<h1>Version</h1><table>\
              <tr><td class=\"k\">ermine</td><td>{}</td></tr>\
              <tr><td class=\"k\">chromium</td><td>{}</td></tr>\
              <tr><td class=\"k\">cef</td><td>{}</td></tr>\
+             <tr><td class=\"k\">cef build date</td><td>{cef_date}</td></tr>\
              <tr><td class=\"k\">platform</td><td>{} {}</td></tr>\
              <tr><td class=\"k\">home</td><td class=\"m\">{}</td></tr>\
              <tr><td class=\"k\">config</td><td class=\"m\">{}</td></tr>\
