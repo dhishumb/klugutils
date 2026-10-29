@@ -6,6 +6,21 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Quick access to the notes from the shell** (slice 3 of
+  `docs/plans/cli-quick-access.md`), read-only, the `cli_out` contract
+  (`--json`, exit 0 / 1 / 2): `kl notes ls [--category c] [-n 20]`
+  (title, category, updated; newest first), `show <title|id> [--raw]`
+  (rendered for the terminal, 80 columns when piped; `--raw` the stored
+  markdown; the title matches exactly, then as an id, then in any case,
+  then as a unique prefix - an ambiguous one lists the candidates and
+  exits 1), `search <query> [--related] [-n 20]` (full text, or the
+  vector search, which embeds the query in the CLI process like `kg
+  search`), `daily` (today's note, else the `daily` template's text) and
+  `links <title>` (backlinks with their lines, and the note's code links).
+  No server needed; `kl notes` alone still opens the tab.
+
 ## [5.14.0] — 2026-10-28
 
 **5.14.0** (minor): kludge's HTTP tab from the shell. `kl http ls`,

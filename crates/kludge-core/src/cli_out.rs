@@ -44,7 +44,7 @@ pub(crate) struct Out {
     /// Exit 1.
     pub failed: bool,
     /// Exit 2 (wins over `failed`).
-    #[cfg(any(feature = "tab-http"))]
+    #[cfg(any(feature = "tab-http", feature = "tab-notes"))]
     pub usage: bool,
     pub value: serde_json::Value,
 }
@@ -64,11 +64,11 @@ pub(crate) fn json_text(v: &serde_json::Value) -> String {
     s
 }
 
-#[cfg(any(feature = "tab-http"))]
+#[cfg(any(feature = "tab-http", feature = "tab-notes"))]
 pub(crate) use quick::*;
 
 /// The verbs' half of the contract (see the build gate above).
-#[cfg(any(feature = "tab-http"))]
+#[cfg(any(feature = "tab-http", feature = "tab-notes"))]
 mod quick {
     use super::Out;
 
@@ -328,7 +328,7 @@ mod quick {
     }
 }
 
-#[cfg(all(test, any(feature = "tab-http")))]
+#[cfg(all(test, any(feature = "tab-http", feature = "tab-notes")))]
 mod tests {
     use std::sync::Arc;
 
@@ -396,6 +396,36 @@ mod tests {
     #[cfg(feature = "tab-http")]
     #[test]
     fn every_verb_prints_json_and_a_usage_error_exits_2() {
+        #[cfg(feature = "tab-notes")]
+        {
+            let fx = crate::notes_cmd::tests::Fixture::new();
+            let rows: &[(&[&str], &[&str])] = &[
+                (&["ls", "--json"], &["ls", "extra"]),
+                (&["show", "Sourdough", "--json"], &["show"]),
+                (&["search", "rye", "--json"], &["search", "--nope", "x"]),
+                (
+                    &["search", "rye", "--related", "--json"],
+                    &["search", "rye", "-n", "many"],
+                ),
+                (&["daily", "--json"], &["daily", "x"]),
+                (&["links", "Sourdough", "--json"], &["links"]),
+            ];
+            for (ok, bad) in rows {
+                let out = fx.run(ok);
+                assert_eq!(out.code(), EXIT_OK, "notes {ok:?}: {:?}", out.notes);
+                serde_json::from_str::<serde_json::Value>(&out.stdout)
+                    .unwrap_or_else(|e| panic!("notes {ok:?}: {e}: {}", out.stdout));
+                let out = fx.run(bad);
+                assert_eq!(out.code(), EXIT_USAGE, "notes {bad:?}: {:?}", out.notes);
+                let usage = crate::notes_cmd::usage_of(bad[0]);
+                let err = out.notes.join("\n");
+                assert!(
+                    err.contains(usage.lines().next().unwrap().trim()),
+                    "notes {bad:?}: the verb's help on stderr: {err}"
+                );
+                assert!(out.stdout.is_empty(), "notes {bad:?}");
+            }
+        }
         let fx = crate::http_cmd::tests::Fixture::new();
         let env = fx.env();
         let run = |args: &[&str]| crate::http_cmd::run_verb(&env, &s(args));
@@ -463,6 +493,8 @@ mod tests {
         let db = dir.join("kludge.db");
         {
             let store = kludge_storage::SqliteStore::open(&db).unwrap();
+            #[cfg(feature = "tab-notes")]
+            fixture_notes(&store);
             let kv: Arc<dyn KvStore> = Arc::new(store);
             fixture_store(&kv);
         }
@@ -470,6 +502,8 @@ mod tests {
         let rows: Vec<(&str, &std::path::Path, Vec<&str>, u128)> = vec![
             ("kludge --version", &bin, vec!["--version"], 0),
             ("kl http ls", &kl, vec!["http", "ls"], 60),
+            ("kl notes ls", &kl, vec!["notes", "ls"], 60),
+            ("kl notes show", &kl, vec!["notes", "show", "note 250"], 60),
         ];
         println!(
             "{:<22} {:>8} {:>8} {:>10} {:>7}",
@@ -534,6 +568,37 @@ mod tests {
             )
             .unwrap();
         }
+    }
+
+    /// The probe's 500 notes (`note 000` .. `note 499`, about 1 KB of
+    /// markdown each, 16-d embeddings - the store never re-embeds on read).
+    #[cfg(feature = "tab-notes")]
+    fn fixture_notes(store: &kludge_storage::SqliteStore) {
+        use kludge_storage::VectorStore;
+        let rows: Vec<kludge_storage::VectorRow> = (0..500)
+            .map(|i| {
+                let mut body = format!("## Context {i}\n\n");
+                for l in 0..12 {
+                    body.push_str(&format!(
+                        "- item {l}: some words about note {i}, see [[note {:03}]]\n",
+                        (i + l) % 500
+                    ));
+                }
+                kludge_storage::VectorRow {
+                    id: format!("{i:016x}"),
+                    embedding: (0..16).map(|d| ((i * 16 + d) % 97) as f32 + 1.0).collect(),
+                    payload: serde_json::json!({
+                        "title": format!("note {i:03}"),
+                        "body_md": body,
+                        "tags": ["probe"],
+                        "category": format!("area{}", i % 7),
+                        "created_at": 1_790_000_000 + i,
+                        "updated_at": 1_790_000_000 + i,
+                    }),
+                }
+            })
+            .collect();
+        store.upsert(kludge_storage::NOTES_TABLE, &rows).unwrap();
     }
 
     /// One run of `prog args` in `dir` against `db`: (wall time in

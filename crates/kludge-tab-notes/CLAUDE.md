@@ -16,7 +16,15 @@ tokio task), `import.rs` (`import_dir`, `ImportReport`), `vault.rs`
 `related.rs`, `graph.rs`, `templates.rs`, `features.rs` (the tab-side
 glue for all of these), `code_links.rs` (the `notes/code_links` writer),
 `hubs.rs` (the repo hub notes, public), `add.rs` (`NewNote` /
-`add_note`: `kludge notes add`), `tab_tests.rs` / `test_support.rs`
+`add_note`: `kludge notes add`), `cli.rs` (public, read-only: what `kl
+notes ls / show / search / daily / links` print - `NoteRecord`,
+`all_notes` newest first over `store::list_payloads`, `find_note` (exact
+title, id, any case, unique prefix; `TitleMatch::Ambiguous`), `search`
+(`fts_notes`), `related` (the caller embeds), `daily` (the tab's
+`open_daily` rule: `Daily/<date>`, else the `daily` template expanded),
+`backlinks` (`features::build_backlink_lines`), `code_links_of`
+(`notes/code_links` rows naming the note); tests `cli::tests`; the verbs'
+tests are kludge-core's `notes_cmd::tests`), `tab_tests.rs` / `test_support.rs`
 (in-memory `MemKv` / `MemVec` with a real cosine search, the fake
 model).
 

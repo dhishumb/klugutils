@@ -12,7 +12,18 @@
 //! The repo hub notes (`kludge_tab_notes::hubs`) are made here too, after
 //! an index run: [`materialise_hubs`] / [`hub_hook`].
 //!
-//! It writes the store directly, server or not: SQLite orders a second
+//! The quick-access verbs (`docs/plans/cli-quick-access.md` section 7;
+//! `kl notes ls` is the subcommand, `kl notes` alone the tab) - `ls`,
+//! `show`, `search [--related]`, `daily`, `links` - are read-only peeks
+//! that follow the `cli_out` contract (data on stdout, messages on
+//! stderr, `--json`, exit 0 / 1 / 2). Each is [`run_verb`] over a
+//! [`NotesEnv`]: the store opened directly (no server needed), the config
+//! read only when the verb needs it (`daily`: `[notes] templates`;
+//! `search --related`: `[router.embeddings]`, which embeds the query in
+//! this process like `kg search`). The rules are the tab's
+//! (`kludge_tab_notes::cli`).
+//!
+//! `import` and `add` write the store directly, server or not: SQLite orders a second
 //! process's writes on its busy timeout, and the notes need no
 //! server-side reload beyond the Notes
 //! list's `R` (each session reads the table when it lists it). Embedding
@@ -25,7 +36,11 @@ use color_eyre::eyre::eyre;
 use kludge_agents::embeddings::EmbeddingClient;
 use kludge_agents::index::Index;
 use kludge_storage::{KvStore, VectorStore};
+use kludge_tab_notes::cli::{NoteRecord, TitleMatch};
 use kludge_tab_notes::{ImportOptions, NewNote, NoteStore, add_note, import_dir};
+use serde_json::json;
+
+use crate::cli_out::{Args, Out, Usage, table};
 
 /// Run `kludge notes <args>`.
 pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()> {
@@ -33,6 +48,19 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
         None | Some("--help") | Some("-h") | Some("help") => {
             print_help();
             Ok(())
+        }
+        Some(verb) if is_verb(verb) && wants_help(&args[1..]) => {
+            eprintln!("{}", usage_of(verb));
+            Ok(())
+        }
+        Some(verb) if is_verb(verb) => {
+            // A usage error answers before the store opens.
+            let cmd = match parse_verb(verb, &args[1..]) {
+                Ok(c) => c,
+                Err(u) => return crate::cli_out::exit(usage(verb, u).emit()),
+            };
+            let env = NotesEnv::open(rt, &cmd)?;
+            crate::cli_out::exit(exec(&env, cmd).emit())
         }
         // `kludge notes add --help` / `import -h`: the help, not an error.
         Some("import") | Some("add") if wants_help(&args[1..]) => {
@@ -50,6 +78,428 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
         Some(other) => {
             print_help();
             Err(eyre!("notes: unknown subcommand `{other}` - see above"))
+        }
+    }
+}
+
+/// The quick-access verbs and their usage lines (`kludge notes <verb>`'s
+/// help on a usage error; `print_help` lists them all).
+const VERBS: &[(&str, &str)] = &[
+    (
+        "ls",
+        "kludge notes ls [--category c] [-n 20] [--json]\n\
+         The notes, newest first: title  category  updated. --category keeps\n\
+         one category and the ones under it; -n 0 lists every note.",
+    ),
+    (
+        "show",
+        "kludge notes show <title|id> [--raw] [--json]\n\
+         One note, rendered for the terminal (80 columns when piped); --raw\n\
+         prints the stored markdown. The title matches exactly, then as an id,\n\
+         then in any case, then as a unique prefix; an ambiguous one lists the\n\
+         candidates and exits 1.",
+    ),
+    (
+        "search",
+        "kludge notes search <query> [--related] [-n 20] [--json]\n\
+         Full text (titles, bodies, tags; every word, best first): title  snippet.\n\
+         --related is the vector search (embeds the query here, with\n\
+         [router.embeddings]): score  title.",
+    ),
+    (
+        "daily",
+        "kludge notes daily [--raw] [--json]\n\
+         Today's note (Daily/YYYY-MM-DD), or the `daily` template's text when\n\
+         there is none yet (exit 1 when there is no template either).",
+    ),
+    (
+        "links",
+        "kludge notes links <title|id> [--json]\n\
+         Who links a note: `back` rows (the linking note and line), then the\n\
+         code links it makes (`code` rows, notes/code_links).",
+    ),
+];
+
+fn is_verb(word: &str) -> bool {
+    VERBS.iter().any(|(v, _)| *v == word)
+}
+
+/// Verb `verb`'s usage lines.
+pub(crate) fn usage_of(verb: &str) -> &'static str {
+    VERBS
+        .iter()
+        .find(|(v, _)| *v == verb)
+        .map_or("", |(_, u)| u)
+}
+
+/// A usage error of `verb` (exit 2, its help on stderr).
+fn usage(verb: &str, u: Usage) -> Out {
+    Out::usage_error(usage_of(verb), format_args!("notes {verb}: {u}"))
+}
+
+/// A parsed quick-access verb.
+#[derive(Debug, Clone, PartialEq)]
+enum Verb {
+    Ls {
+        category: Option<String>,
+        /// 0 = every note.
+        n: usize,
+    },
+    Show {
+        title: String,
+        raw: bool,
+    },
+    Search {
+        query: String,
+        related: bool,
+        n: usize,
+    },
+    Daily {
+        raw: bool,
+    },
+    Links {
+        title: String,
+    },
+}
+
+/// A verb and `--json`.
+#[derive(Debug, Clone, PartialEq)]
+struct Cmd {
+    verb: Verb,
+    json: bool,
+}
+
+impl Cmd {
+    /// It reads the config (`[notes] templates`, `[router.embeddings]`).
+    fn needs_config(&self) -> bool {
+        matches!(
+            self.verb,
+            Verb::Daily { .. } | Verb::Search { related: true, .. }
+        )
+    }
+}
+
+/// `kludge notes <verb> <args>` parsed (pure). A title or a query is
+/// every positional joined by a space (`kl notes show Meeting notes`).
+fn parse_verb(verb: &str, args: &[String]) -> Result<Cmd, Usage> {
+    let mut a = Args::new(args);
+    // `--profile` is accepted like every verb's; notes have none.
+    let json = a.common()?.json;
+    let words = |a: Args| -> Result<String, Usage> { Ok(a.positionals(1, usize::MAX)?.join(" ")) };
+    let verb = match verb {
+        "ls" => {
+            let category = a.value(&["--category", "-c"])?;
+            let n = a.number(&["-n", "--limit"], 20)?;
+            a.positionals(0, 0)?;
+            Verb::Ls { category, n }
+        }
+        "show" => Verb::Show {
+            raw: a.flag(&["--raw"]),
+            title: words(a)?,
+        },
+        "search" => {
+            let related = a.flag(&["--related"]);
+            let n = a.number(&["-n", "--limit"], 20)?;
+            Verb::Search {
+                query: words(a)?,
+                related,
+                n,
+            }
+        }
+        "daily" => {
+            let raw = a.flag(&["--raw"]);
+            a.positionals(0, 0)?;
+            Verb::Daily { raw }
+        }
+        "links" => Verb::Links { title: words(a)? },
+        other => return Err(Usage(format!("unknown verb `{other}`"))),
+    };
+    Ok(Cmd { verb, json })
+}
+
+/// What a verb runs against: the store, `[notes] templates`, an embedder
+/// (only for `search --related`), the width to render at and the time.
+pub(crate) struct NotesEnv {
+    pub kv: Arc<dyn KvStore>,
+    pub vec: Arc<dyn VectorStore>,
+    pub rt: tokio::runtime::Handle,
+    /// `[notes] templates` (the `daily` template's category).
+    pub templates: String,
+    pub embedder: Option<Arc<EmbeddingClient>>,
+    /// Columns a note renders at: the terminal's, 80 when piped.
+    pub width: usize,
+    /// Unix seconds: "today" for `daily`.
+    pub now: i64,
+}
+
+impl NotesEnv {
+    /// The store opened here (no server needed); the config only when
+    /// `cmd` reads it, an embedder only for `search --related`.
+    fn open(rt: tokio::runtime::Handle, cmd: &Cmd) -> color_eyre::Result<Self> {
+        let opened = crate::config_cmd::open_db()?;
+        let mut templates = kludge_config::NotesConfig::default().templates;
+        let mut embedder = None;
+        if cmd.needs_config() {
+            let store = kludge_storage::ConfigStore::new(opened.kv.clone());
+            let snap =
+                crate::config_hub::load_snapshot(&store, &crate::config_hub::Overrides::from_env());
+            templates = snap.config.notes.templates.clone();
+            if matches!(cmd.verb, Verb::Search { related: true, .. }) {
+                embedder = Some(Arc::new(EmbeddingClient::new(
+                    snap.config.router.embeddings.clone(),
+                )));
+            }
+        }
+        let width = if crate::cli_out::stdout_is_tty() {
+            crossterm::terminal::size().map_or(80, |(w, _)| usize::from(w))
+        } else {
+            80
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64);
+        Ok(Self {
+            kv: opened.kv.clone(),
+            vec: opened.vec.clone(),
+            rt,
+            templates,
+            embedder,
+            width,
+            now,
+        })
+    }
+}
+
+/// `kludge notes <verb> <args>` over `env`: parsed, run, printed into an
+/// [`Out`] (a usage error is exit 2 with the verb's help). `run` does the
+/// same in two steps, so a usage error answers before the store opens.
+#[cfg(test)]
+pub(crate) fn run_verb(env: &NotesEnv, args: &[String]) -> Out {
+    let verb = args.first().map(String::as_str).unwrap_or("");
+    match parse_verb(verb, args.get(1..).unwrap_or(&[])) {
+        Ok(cmd) => exec(env, cmd),
+        Err(u) => usage(verb, u),
+    }
+}
+
+/// `s`, ending in a newline (unless empty).
+fn with_newline(mut s: String) -> String {
+    if !s.is_empty() && !s.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}
+
+/// `markdown` laid out for `width` columns, as plain text.
+fn rendered(markdown: &str, width: usize) -> String {
+    let r = kludge_buffer::markdown::layout(markdown, width);
+    let mut out = String::new();
+    for row in r.text.split('\n') {
+        out.push_str(row.trim_end());
+        out.push('\n');
+    }
+    out
+}
+
+/// The note `arg` names, or the failure: not found, or the candidates
+/// of an ambiguous title (on stderr, exit 1).
+fn resolve<'a>(notes: &'a [NoteRecord], verb: &str, arg: &str) -> Result<&'a NoteRecord, Out> {
+    match kludge_tab_notes::cli::find_note(notes, arg) {
+        TitleMatch::One(i) => Ok(&notes[i]),
+        TitleMatch::NotFound => Err(Out::failure(format!("notes {verb}: no note `{arg}`"))),
+        TitleMatch::Ambiguous(ix) => {
+            let mut out = Out::failure(format!(
+                "notes {verb}: `{arg}` matches {} notes - name one (a title or an id):",
+                ix.len()
+            ));
+            out.value = json!({
+                "candidates": ix.iter().map(|&i| json!({"id": notes[i].id, "title": notes[i].title})).collect::<Vec<_>>(),
+            });
+            for &i in &ix {
+                out = out.note(format!("  {}  ({})", notes[i].title, notes[i].id));
+            }
+            Err(out)
+        }
+    }
+}
+
+/// Run a parsed verb.
+fn exec(env: &NotesEnv, cmd: Cmd) -> Out {
+    use kludge_tab_notes::cli;
+    let json = cmd.json;
+    let notes = cli::all_notes(&*env.vec);
+    match cmd.verb {
+        Verb::Ls { category, n } => {
+            let rows: Vec<&NoteRecord> = notes
+                .iter()
+                .filter(|r| {
+                    category
+                        .as_deref()
+                        .is_none_or(|c| cli::in_category(&r.category, c))
+                })
+                .take(if n == 0 { usize::MAX } else { n })
+                .collect();
+            let text = table(
+                &rows
+                    .iter()
+                    .map(|r| {
+                        vec![
+                            r.title.clone(),
+                            r.category.clone(),
+                            cli::local_time(r.updated_at),
+                        ]
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            let value = json!(
+                rows.iter()
+                    .map(|r| json!({
+                        "id": r.id,
+                        "title": r.title,
+                        "category": r.category,
+                        "tags": r.tags,
+                        "pinned": r.pinned,
+                        "created_at": r.created_at,
+                        "updated_at": r.updated_at,
+                        "updated": cli::local_time(r.updated_at),
+                    }))
+                    .collect::<Vec<_>>()
+            );
+            let out = Out::data(json, value, text);
+            match (rows.is_empty(), category) {
+                (false, _) => out,
+                (true, Some(c)) => out.note(format!("notes ls: no notes in category `{c}`")),
+                (true, None) => out.note("notes ls: no notes"),
+            }
+        }
+        Verb::Show { title, raw } => match resolve(&notes, "show", &title) {
+            Err(out) => out,
+            Ok(r) => {
+                let text = if raw {
+                    with_newline(r.body_md.clone())
+                } else {
+                    rendered(&r.document(), env.width)
+                };
+                Out::data(json, json!(r), text)
+            }
+        },
+        Verb::Search { query, related, n } => {
+            if related {
+                related_out(env, &query, n, json)
+            } else {
+                match cli::search(&*env.kv, &notes, &query, n) {
+                    Err(e) => Out::failure(format!("notes search: {e}")),
+                    Ok(hits) => {
+                        let text = table(
+                            &hits
+                                .iter()
+                                .map(|h| vec![h.title.clone(), h.snippet.clone()])
+                                .collect::<Vec<_>>(),
+                        );
+                        let empty = hits.is_empty();
+                        let out = Out::data(json, json!(hits), text);
+                        if empty {
+                            out.note(format!("notes search: nothing matches `{query}`"))
+                        } else {
+                            out
+                        }
+                    }
+                }
+            }
+        }
+        Verb::Daily { raw } => match cli::daily(&notes, &env.templates, env.now) {
+            None => Out::failure(format!(
+                "notes daily: no note for {} yet, and no `daily` template in the `{}` category",
+                cli::local_time(env.now).get(..10).unwrap_or_default(),
+                env.templates
+            )),
+            Some(d) => {
+                let text = if raw {
+                    with_newline(d.body_md.clone())
+                } else {
+                    rendered(&cli::document(&d.title, &d.body_md), env.width)
+                };
+                let out = Out::data(json, json!(d), text);
+                if d.from_template {
+                    out.note(format!(
+                        "notes daily: no note for {} yet - the `daily` template's text \
+                         (<leader> d in the Notes tab makes it)",
+                        d.title
+                    ))
+                } else {
+                    out
+                }
+            }
+        },
+        Verb::Links { title } => match resolve(&notes, "links", &title) {
+            Err(out) => out,
+            Ok(r) => {
+                let back = cli::backlinks(&notes, r);
+                let code = cli::code_links_of(&*env.kv, &r.id);
+                let mut rows: Vec<Vec<String>> = back
+                    .iter()
+                    .map(|b| {
+                        vec![
+                            "back".into(),
+                            b.source_title.clone(),
+                            format!("line {}", b.line),
+                            b.text.clone(),
+                        ]
+                    })
+                    .collect();
+                rows.extend(code.iter().map(|c| {
+                    vec![
+                        "code".into(),
+                        c.target(),
+                        format!("line {}", c.line),
+                        String::new(),
+                    ]
+                }));
+                let value = json!({
+                    "id": r.id,
+                    "title": r.title,
+                    "backlinks": back,
+                    "code_links": code,
+                });
+                let out = Out::data(json, value, table(&rows));
+                if rows.is_empty() {
+                    out.note(format!(
+                        "notes links: no note links `{}` and it links no code",
+                        r.title
+                    ))
+                } else {
+                    out
+                }
+            }
+        },
+    }
+}
+
+/// `search --related`: the query embedded here (the notes' model), then
+/// the nearest notes.
+fn related_out(env: &NotesEnv, query: &str, n: usize, json: bool) -> Out {
+    let fail = |e: String| Out::failure(format!("notes search --related: {e}"));
+    let Some(embedder) = env.embedder.clone() else {
+        return fail("no embedder".into());
+    };
+    if let Some(why) = embedder.unavailable_reason() {
+        return fail(format!("embeddings unavailable: {why}"));
+    }
+    let q = query.to_string();
+    let v = match env.rt.block_on(async move { embedder.embed(&q).await }) {
+        Ok(v) => v,
+        Err(e) => return fail(format!("embed: {e}")),
+    };
+    match kludge_tab_notes::cli::related(&*env.vec, &v, n) {
+        Err(e) => fail(e),
+        Ok(hits) => {
+            let text = table(
+                &hits
+                    .iter()
+                    .map(|h| vec![format!("{:.3}", h.score), h.title.clone()])
+                    .collect::<Vec<_>>(),
+            );
+            Out::data(json, json!(hits), text)
         }
     }
 }
@@ -279,7 +729,33 @@ fn parse_import(args: &[String]) -> color_eyre::Result<(PathBuf, ImportOptions)>
 }
 
 fn print_help() {
-    eprintln!(
+    eprintln!("{}", help_text());
+}
+
+/// `kludge notes --help`: add and import, then the quick-access verbs.
+fn help_text() -> String {
+    let mut verbs = String::from(
+        "\n\nQUICK ACCESS (`kl notes <verb>`; `kl notes` alone opens the tab). Read-only;\n\
+         data goes to stdout, messages to stderr; --json on every verb; exit 0 ok,\n\
+         1 failed (no such note, an ambiguous title), 2 usage:",
+    );
+    for (_, u) in VERBS {
+        for line in u.lines() {
+            let indent = if line.starts_with("kludge notes") {
+                "  "
+            } else {
+                "      "
+            };
+            verbs.push('\n');
+            verbs.push_str(indent);
+            verbs.push_str(line);
+        }
+    }
+    format!("{}{verbs}", import_add_help())
+}
+
+fn import_add_help() -> String {
+    format!(
         "kludge notes - the Notes tab from the command line\n\
          \n\
          USAGE:\n  \
@@ -304,11 +780,11 @@ fn print_help() {
          The report: `+` added, `~` updated, `-` skipped (with the reason), `!` a\n\
          warning (an image not found), then a summary line. The Notes list's `I`\n\
          runs the same import (with the category from the folder path)."
-    );
+    )
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -421,5 +897,304 @@ mod tests {
         assert_eq!(links.len(), 1);
         assert_eq!(links[0].refs[0].id, id);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A temp SQLite store with five notes (the fake embedding model), the
+    /// last one made by `add_note` so `notes/code_links` is the tab's own
+    /// build: `Decision: retries` (newest, links `[[Sourdough|bread]]` and
+    /// `[[kludge:src/a.rs#run]]`), `Meeting notes` (work, links
+    /// `[[Sourdough]]` on line 3), `Meeting agenda` (work/q4), `Sourdough`
+    /// (kitchen), `daily` (templates).
+    pub(crate) struct Fixture {
+        dir: PathBuf,
+        pub env: NotesEnv,
+        embed: Arc<EmbeddingClient>,
+    }
+
+    impl Fixture {
+        pub(crate) fn new() -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static N: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "kludge-notes-cli-{}-{}",
+                std::process::id(),
+                N.fetch_add(1, Ordering::SeqCst)
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let db = Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).unwrap());
+            let rt = crate::app::test_support::runtime();
+            let embed = Arc::new(EmbeddingClient::with_fake_model(
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+            ));
+            let f = Self {
+                dir,
+                env: NotesEnv {
+                    kv: db.clone(),
+                    vec: db.clone(),
+                    rt: rt.clone(),
+                    templates: "templates".into(),
+                    embedder: Some(embed.clone()),
+                    width: 80,
+                    // 2026-10-09 12:00 UTC: the same local date in most zones.
+                    now: 1_791_547_200,
+                },
+                embed: embed.clone(),
+            };
+            f.put(
+                "n1",
+                "Meeting notes",
+                "Agenda for the week\n\nsee [[Sourdough]] for lunch",
+                "work",
+                300,
+            );
+            f.put("n2", "Meeting agenda", "quarterly planning", "work/q4", 200);
+            f.put(
+                "n3",
+                "Sourdough",
+                "feed the starter with rye flour",
+                "kitchen",
+                100,
+            );
+            f.put("n4", "daily", "## Plan for {{date}}", "templates", 50);
+            let store = NoteStore::new(db.clone(), db, embed, rt);
+            let req = NewNote {
+                title: "Decision: retries".into(),
+                template: None,
+                links: vec!["kludge:src/a.rs#run".into()],
+                tags: Vec::new(),
+                category: None,
+                body: Some("Retries are capped. See [[Sourdough|bread]]".into()),
+            };
+            add_note(&store, &req, &kludge_config::NotesConfig::default()).unwrap();
+            f
+        }
+
+        /// One note row, embedded with the fixture's model.
+        pub(crate) fn put(&self, id: &str, title: &str, body: &str, category: &str, at: i64) {
+            let text = format!("{title}\n{body}");
+            let e = self.embed.clone();
+            let embedding = self
+                .env
+                .rt
+                .block_on(async move { e.embed(&text).await })
+                .unwrap();
+            let payload = json!({
+                "title": title, "body_md": body, "tags": [], "pinned": false,
+                "attachments": [], "category": category,
+                "created_at": at, "updated_at": at,
+            });
+            self.env
+                .vec
+                .upsert(
+                    kludge_storage::NOTES_TABLE,
+                    &[kludge_storage::VectorRow {
+                        id: id.into(),
+                        embedding,
+                        payload,
+                    }],
+                )
+                .unwrap();
+        }
+
+        pub(crate) fn run(&self, v: &[&str]) -> Out {
+            run_verb(&self.env, &args(v))
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn titles(out: &Out) -> Vec<String> {
+        out.value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["title"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn the_verbs_parse() {
+        let p = |v: &[&str]| parse_verb(v[0], &args(&v[1..]));
+        assert_eq!(
+            p(&["ls", "--category", "work", "-n", "5", "--json"]).unwrap(),
+            Cmd {
+                verb: Verb::Ls {
+                    category: Some("work".into()),
+                    n: 5
+                },
+                json: true
+            }
+        );
+        assert_eq!(
+            p(&["show", "Meeting", "notes", "--raw"]).unwrap().verb,
+            Verb::Show {
+                title: "Meeting notes".into(),
+                raw: true
+            }
+        );
+        assert_eq!(
+            p(&["search", "rye", "flour", "--related", "-n", "3"])
+                .unwrap()
+                .verb,
+            Verb::Search {
+                query: "rye flour".into(),
+                related: true,
+                n: 3
+            }
+        );
+        assert_eq!(p(&["daily"]).unwrap().verb, Verb::Daily { raw: false });
+        assert_eq!(
+            p(&["links", "Sourdough"]).unwrap().verb,
+            Verb::Links {
+                title: "Sourdough".into()
+            }
+        );
+        assert!(p(&["daily", "x"]).is_err());
+        assert!(p(&["ls", "x"]).is_err());
+        assert!(p(&["show"]).is_err());
+        assert!(p(&["search", "--nope", "x"]).is_err());
+        assert!(p(&["ls", "-n", "many"]).is_err());
+        assert!(p(&["search", "x", "--related"]).unwrap().needs_config());
+        assert!(!p(&["search", "x"]).unwrap().needs_config());
+        assert!(p(&["daily"]).unwrap().needs_config());
+        assert!(!p(&["ls"]).unwrap().needs_config());
+    }
+
+    /// Plan test (Notes): `notes ls` is newest first, `--category` keeps a
+    /// category and the ones under it, `-n` caps.
+    #[test]
+    fn ls_order_and_category() {
+        let f = Fixture::new();
+        let out = f.run(&["ls", "--json"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(
+            titles(&out),
+            [
+                "Decision: retries",
+                "Meeting notes",
+                "Meeting agenda",
+                "Sourdough",
+                "daily"
+            ]
+        );
+        let out = f.run(&["ls", "--category", "Work"]);
+        assert_eq!(titles(&out), ["Meeting notes", "Meeting agenda"]);
+        let first = out.stdout.lines().next().unwrap();
+        assert!(first.starts_with("Meeting notes   work  "), "{first}");
+        assert_eq!(f.run(&["ls", "-n", "2"]).stdout.lines().count(), 2);
+        let none = f.run(&["ls", "--category", "nope"]);
+        assert_eq!((none.code(), none.stdout.as_str()), (0, ""));
+        assert!(none.notes[0].contains("no notes in category `nope`"));
+    }
+
+    /// Plan test (Notes): `notes show` by exact, case-insensitive and
+    /// prefix title (and by id); an ambiguous prefix exits 1 listing both;
+    /// `--raw` is the stored markdown.
+    #[test]
+    fn show_by_title_case_prefix_and_raw() {
+        let f = Fixture::new();
+        for arg in ["Sourdough", "sourDOUGH", "Sour", "n3"] {
+            let out = f.run(&["show", arg, "--json"]);
+            assert_eq!(out.code(), 0, "{arg}: {:?}", out.notes);
+            assert_eq!(out.value["id"], "n3", "{arg}");
+        }
+        let out = f.run(&["show", "Meeting", "notes"]);
+        assert_eq!(out.code(), 0);
+        assert!(out.stdout.starts_with("Meeting notes\n="), "{}", out.stdout);
+        assert!(out.stdout.contains("see [[Sourdough]] for lunch"));
+        let out = f.run(&["show", "Mee"]);
+        assert_eq!(out.code(), 1);
+        assert!(out.stdout.is_empty());
+        let err = out.notes.join("\n");
+        assert!(err.contains("`Mee` matches 2 notes"), "{err}");
+        assert!(err.contains("Meeting agenda  (n2)") && err.contains("Meeting notes  (n1)"));
+        assert_eq!(out.value["candidates"].as_array().unwrap().len(), 2);
+        let raw = f.run(&["show", "Sourdough", "--raw"]);
+        assert_eq!(raw.stdout, "feed the starter with rye flour\n");
+        let none = f.run(&["show", "zzz"]);
+        assert_eq!(none.code(), 1);
+        assert!(none.notes[0].contains("no note `zzz`"));
+    }
+
+    /// Plan test (Notes): `notes search` finds a word from a body
+    /// (`fts_notes`); `--related` ranks the nearest note first.
+    #[test]
+    fn search_full_text_and_related() {
+        let f = Fixture::new();
+        let out = f.run(&["search", "rye", "--json"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(titles(&out), ["Sourdough"]);
+        let text = f.run(&["search", "rye"]).stdout;
+        assert!(text.starts_with("Sourdough  "), "{text}");
+        assert!(text.contains("[rye]"), "{text}");
+        let none = f.run(&["search", "zzzz"]);
+        assert_eq!((none.code(), none.stdout.as_str()), (0, ""));
+        let rel = f.run(&[
+            "search",
+            "Sourdough\nfeed the starter with rye flour",
+            "--related",
+            "--json",
+        ]);
+        assert_eq!(rel.code(), 0, "{:?}", rel.notes);
+        assert_eq!(titles(&rel)[0], "Sourdough");
+        assert!(rel.value[0]["score"].as_f64().unwrap() > 0.99);
+    }
+
+    /// Plan test (Notes): `notes links` lists a backlink with its line,
+    /// and the code links a note makes.
+    #[test]
+    fn links_backlinks_and_code_links() {
+        let f = Fixture::new();
+        let out = f.run(&["links", "Sourdough"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(
+            out.stdout,
+            "back  Decision: retries  line 1  Retries are capped. See [[Sourdough|bread]]\n\
+             back  Meeting notes      line 3  see [[Sourdough]] for lunch\n"
+        );
+        let out = f.run(&["links", "decision", "--json"]);
+        assert_eq!(out.value["code_links"][0]["path"], "src/a.rs");
+        assert_eq!(out.value["code_links"][0]["symbol"], "run");
+        let text = f.run(&["links", "decision"]).stdout;
+        assert!(text.contains("code  kludge:src/a.rs#run  line 4"), "{text}");
+        let lonely = f.run(&["links", "Meeting agenda"]);
+        assert_eq!((lonely.code(), lonely.stdout.as_str()), (0, ""));
+    }
+
+    /// `notes daily`: the `daily` template's text until today's note
+    /// exists, then the note; neither -> exit 1.
+    #[test]
+    fn daily_is_the_template_then_the_note() {
+        let mut f = Fixture::new();
+        let today = kludge_tab_notes::cli::local_time(f.env.now)[..10].to_string();
+        let out = f.run(&["daily", "--raw", "--json"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(out.value["from_template"], true);
+        assert_eq!(out.value["body_md"], format!("## Plan for {today}"));
+        assert!(out.notes[0].contains("the `daily` template's text"));
+        let out = f.run(&["daily"]);
+        assert!(
+            out.stdout.starts_with(&format!("{today}\n=")),
+            "{}",
+            out.stdout
+        );
+        f.put("d1", &today, "- ship the CLI", "Daily", 400);
+        let out = f.run(&["daily", "--raw"]);
+        assert_eq!(out.stdout, "- ship the CLI\n");
+        assert!(out.notes.is_empty());
+        f.env.templates = "none".into();
+        f.env.now += 3 * 86_400;
+        let out = f.run(&["daily"]);
+        assert_eq!(out.code(), 1);
+        assert!(
+            out.notes[0].contains("no `daily` template"),
+            "{:?}",
+            out.notes
+        );
     }
 }

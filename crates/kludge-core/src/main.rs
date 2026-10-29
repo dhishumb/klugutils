@@ -389,6 +389,7 @@ fn help_text() -> String {
              kludge http run <collection[/folder]> [opts]  Run requests headless, as the tab's runner does.\n  \
              kludge http ls|show|send|token|curl|code|history|providers ...  Quick access (`kl http ls`; see `kludge http --help`).\n  \
              kludge notes import <dir> [--category-from-path] [--dry-run]  A folder of markdown into the Notes tab.\n  \
+             kludge notes ls|show|search|daily|links ...  Quick access, read-only (`kl notes ls`; see `kludge notes --help`).\n  \
              kludge notes add --title <t> [--template decision] [--link <repo:path#sym>]... [--tag <t>]... [--category <c>] [--body-file <f>|-]  One note (prints its id).\n  \
              kludge cloud check [profile] [--valkey <name>|--all-valkey]  Resolve cloud credentials, probe S3 / DynamoDB / Valkey (read-only).\n  \
              kludge cloud valkey list|rm <name>  The Cloud tab's Valkey connections.\n  \

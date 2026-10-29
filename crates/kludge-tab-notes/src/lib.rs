@@ -10,6 +10,7 @@
 //! live in the `notes/images` KV table, not in the note row.
 
 mod add;
+pub mod cli;
 mod code_links;
 mod features;
 mod graph;

@@ -1600,6 +1600,31 @@ recording bodies, the Adapt mocks behind a `CloudValkeyReader`;
 `providers_without_the_cloud_addon`),
 `edit_args::tests::kl_http_is_the_tab_and_kl_http_ls_the_subcommand`.
 
+**Notes verbs** (`notes_cmd.rs`, feature `tab-notes`; `cli_out`'s gate is
+`any(tab-http, tab-notes)`): `ls [--category c] [-n 20]`, `show
+<title|id> [--raw]`, `search <query> [--related] [-n 20]`, `daily [--raw]`,
+`links <title|id>`, all read-only over `kludge_tab_notes::cli`
+(`all_notes`, `find_note`, `search`, `related`, `daily`, `backlinks`,
+`code_links_of`). `VERBS` / `usage_of` / `help_text` as in `http_cmd`. A
+title or a query is every positional joined by a space. `NotesEnv` (kv,
+vec, rt, `[notes] templates`, an embedder only for `--related`, `width`,
+`now`): `open` reads the config only for `daily` / `--related`
+(`Cmd::needs_config`), so `ls` / `show` / `search` / `links` are one store
+open; `width` is the terminal's (`crossterm::terminal::size`) when stdout
+is one, else 80. `show` renders `cli::document` (`# Title` + body) through
+`kludge_buffer::markdown::layout` (rows right-trimmed); `--raw` is
+`body_md` verbatim (a newline added when missing). An ambiguous title is
+exit 1 with `  <title>  (<id>)` lines on stderr and `value.candidates`.
+`--related` embeds the query with `[router.embeddings]` in this process
+(`unavailable_reason` first). Tests: `notes_cmd::tests` (`Fixture`: a
+temp SQLite store, five notes on the fake model, the last through
+`add_note` so `notes/code_links` is the tab's build; `the_verbs_parse`,
+`ls_order_and_category`, `show_by_title_case_prefix_and_raw`,
+`search_full_text_and_related`, `links_backlinks_and_code_links`,
+`daily_is_the_template_then_the_note`), the notes rows of
+`cli_out::tests::every_verb_prints_json_and_a_usage_error_exits_2`, and the
+PROBE's `kl notes ls` / `kl notes show` rows (500 notes, `fixture_notes`).
+
 ## The Valkey reader (`valkey_reader.rs`, feature `tab-cloud`)
 
 `CloudValkeyReader { hub: Arc<CloudHub>, kv, rt, ctx, profile }`

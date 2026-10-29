@@ -61,12 +61,7 @@ impl NoteStore {
 
     /// Every live note, `(id, payload)`; rows that don't parse are skipped.
     pub(crate) fn list(&self) -> Vec<(String, NotePayload)> {
-        self.vec
-            .list(NOTES_TABLE, LIST_LIMIT)
-            .unwrap_or_default()
-            .into_iter()
-            .filter_map(|(id, v)| Some((id, serde_json::from_value::<NotePayload>(v).ok()?)))
-            .collect()
+        list_payloads(&*self.vec)
     }
 
     /// The text a note is embedded from.
@@ -215,6 +210,16 @@ impl NoteStore {
             bytes_len: bytes.len() as u64,
         })
     }
+}
+
+/// Every live note in `vec`, `(id, payload)`; rows that don't parse are
+/// skipped (the store's `list`, and the CLI's peeks).
+pub(crate) fn list_payloads(vec: &dyn VectorStore) -> Vec<(String, NotePayload)> {
+    vec.list(NOTES_TABLE, LIST_LIMIT)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(id, v)| Some((id, serde_json::from_value::<NotePayload>(v).ok()?)))
+        .collect()
 }
 
 /// An image's attachment id: the first 8 bytes of its sha256, as hex.
