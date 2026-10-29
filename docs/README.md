@@ -12,6 +12,8 @@ In the browser, `:help` opens these pages; start with `ermine://help/cheatsheet`
 - [QUTEBROWSER.md](QUTEBROWSER.md): what is the same and what differs if you come from
   qutebrowser.
 - [TROUBLESHOOTING.md](TROUBLESHOOTING.md): logs, config checks and common problems.
+- [SECURITY.md](SECURITY.md): what Ermine does for security, how to report a problem, the
+  audit of its own layer.
 
 ## Reference
 

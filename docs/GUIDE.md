@@ -264,9 +264,9 @@ page.
 ## Blocking ads
 
 `:adblock-update` downloads the lists in `content.blocking.adblock.lists` (EasyList,
-EasyPrivacy) and `content.blocking.hosts.lists`; run it once and again when you like. Lists come over
-https only (a plain `http://` list is refused, since it could be swapped on the way); a local
-file works too (`file:///path`, `/path` or `~/path`).
+EasyPrivacy) and `content.blocking.hosts.lists`; run it once and again when you like.
+Lists come over https only (a plain `http://` list is refused, since it could be swapped
+on the way); a local file works too (`file:///path`, `/path` or `~/path`).
 `content.blocking.method` picks `auto`, `adblock`, `hosts` or `both`;
 `content.blocking.whitelist` exempts sites; `content.blocking.enabled = false` turns it off.
 

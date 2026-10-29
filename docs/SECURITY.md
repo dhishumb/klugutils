@@ -1,0 +1,66 @@
+# Security
+
+Ermine is Chromium (through CEF) with a Rust layer on top: keys, commands, the
+`ermine://` pages, the RPC socket, downloads, userscripts. What keeps you safe on the web
+is mostly Chromium's; what Ermine adds must not open holes around it.
+
+## What Ermine does
+
+- **Chromium's sandbox and site isolation.** Renderers run sandboxed, one site per
+  process, so a bug in a page's JavaScript engine is a crashed tab rather than a
+  compromised machine.
+- **Staying on a current CEF.** Chromium ships security fixes about weekly. A newer CEF
+  is released as its own Ermine patch release, smoke-tested like any other.
+- **Less to attack.** Device APIs Ermine has no UI for (WebUSB, WebHID, Web Serial, Web
+  Bluetooth, MIDI with sysex) are denied without a prompt, and no remote-debugging port
+  is opened. (The sandbox check, the CEF routine and these denials are items 1, 2 and 4 of
+  the hardening plan; their rows below are filled as they land.)
+- **An audit of Ermine's own layer** (below), with a test for every fix.
+
+What that means in practice:
+
+- your history, bookmarks, sessions and log are in a 0700 directory;
+- the RPC socket is yours alone: 0600 in a 0700 directory, and a connection from another
+  user is refused on both ends;
+- the `ermine://` pages escape everything they show, and their action links work only
+  from an `ermine://` page with a secret that changes every run;
+- downloads land inside the directory you chose;
+- userscript page dumps and editor files are readable by you only;
+- block lists come over https;
+- the Entra ID sign-in headers go to the configured sign-in hosts over https, and to no
+  other host.
+
+## Reporting a problem
+
+The repository is private: open an issue in `dhishumb/ermine`, or tell the maintainer
+directly if you would rather not write it down where others with access can read it.
+Please say what you did, what happened, and the Ermine version (`ermine --version`,
+`ermine://version`). A problem in Chromium itself is fixed by the next CEF update; say so
+if you know it is one.
+
+## Audit of Ermine's own layer
+
+Item 5 of `docs/plans/security-hardening.md`, done for 1.1.x. Each row says what was
+checked and the commit that fixed what was found.
+
+| Area | Status | Commit |
+|---|---|---|
+| Sandbox and site isolation, CEF update routine, device-API denials | see items 1, 2 and 4 | |
+| RPC socket: directory 0700, socket 0600, no TCP | checked, as described | |
+| RPC socket: peer uid refused unless it is ours (both ends) | fixed | 89e6496 |
+| `ermine://` pages: HTML escaping of every value | fixed (a quickmark name could carry markup; `javascript:`/`data:` bookmarks were links) | 2d3e8e2 |
+| `ermine://` action token: per run, 128 bits from the OS, constant-time compare, `ermine://` frames only | fixed (was hashed from the clock) | 2d3e8e2 |
+| `ermine://` actions: one allowed command, no `;;` smuggled in through a bookmark URL or folder | fixed | 2d3e8e2 |
+| `ermine://` scheme handler: no file access, no path traversal | checked (pages are rendered from memory by name) | |
+| Markdown help pages: raw HTML escaped, links only to http(s), mailto, `ermine://`, relative | fixed | 445d0ab |
+| Downloads: suggested names stay inside the directory; created directories 0700 | fixed | 321525e |
+| Userscripts and editor: FIFO, page dumps and editor files 0600 in a 0700 directory | fixed (dumps and editor files were in `/tmp`) | 8b33588 |
+| Userscripts: `QUTE_*` carries no cookies or passwords; `:spawn` runs no shell | checked | |
+| Hint target `spawn`: a link's URL cannot add a command | fixed | d4f5cf4 |
+| Home directory (`~/.ermine`: history, bookmarks, sessions, log) 0700 | fixed (was 0755 with 0644 files) | a4a2775 |
+| Greasemonkey: scripts never run on `ermine://` pages; `@require` reads only `greasemonkey/requires/` | fixed | 3a2cb12 |
+| Greasemonkey: `@include`/`@match`/`@exclude` matching | checked (globs keep Greasemonkey's meaning: `*` matches anything) | |
+| Block lists: https only (or a local file), also after redirects | fixed | 0233cdb, d406dbd |
+| Entra ID: headers only for the configured hosts, over https, not past a redirect | fixed | 325a92c |
+| Config, sessions, bookmarks, importers: no panics on hostile input | checked, regression tests added | 2bf6ec7 |
+| `ermine URL` hand-off, Apple Events, `instance.open` | checked (same user only; action URLs refused without the token) | |
