@@ -201,9 +201,20 @@ start_pages = ["ermine://start"]       # opened at startup
 default_page = "ermine://start"        # new tabs without a URL (`ga`, `<Meta-t>n`)
 ```
 
-`ermine://start` is a search box using the `DEFAULT` engine and tiles for your quickmarks,
-top-level bookmarks and most visited sites. With `auto_save.session = true` the last
-session comes back instead of the start pages.
+`ermine://start` is a search box using the `DEFAULT` engine, a "Getting around" row with
+the keys for back, forward, find, copy, bookmarks and help (read from your bindings, so a
+rebinding shows there), and tiles for your quickmarks, top-level bookmarks and most
+visited sites. With `auto_save.session = true` the last session comes back instead of the
+start pages.
+
+## PDF files
+
+PDFs always open in the tab, in Chromium's built-in viewer, as in Chrome; Ermine ships no
+pdf.js. `content.pdfjs` is accepted for qutebrowser configs but has no effect (in
+qutebrowser it switches pdf.js on; with it off, QtWebEngine uses the same Chromium viewer
+Ermine always uses). `:prompt-open-download --pdfjs` (`<Ctrl-p>` in the download prompt)
+shows the downloaded file in a new tab. A PDF sent as an attachment
+(`Content-Disposition: attachment`) downloads.
 
 ## Common settings
 

@@ -174,10 +174,32 @@ impl Shell {
     }
 
     /// A `__ermine:` console message from the page script in `browser` (UI thread, via
-    /// `shell_call`): insert-mode signals.
+    /// `shell_call`): insert-mode signals, and `wheel:x:y:dx:dy` from `js/scroll.js` on a
+    /// PDF (Chromium's viewer scrolls in a frame page scripts cannot reach, so the scroll
+    /// commands become a DevTools mouse wheel there). Any page can send these; the worst
+    /// it gets is its own pane scrolled.
     pub(super) fn page_signal(&mut self, browser: i32, signal: &str) {
         self.with_browser_window(Some(browser), |s| {
             if s.current_id() != Some(browser) {
+                return;
+            }
+            if let Some(args) = signal.strip_prefix("wheel:") {
+                let v: Vec<f64> = args
+                    .split(':')
+                    .filter_map(|n| n.parse::<f64>().ok())
+                    .filter(|n| n.is_finite())
+                    .map(|n| n.clamp(-1e6, 1e6))
+                    .collect();
+                if let [x, y, dx, dy] = v[..] {
+                    let params = serde_json::json!({
+                        "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy,
+                    });
+                    s.devtools_call_in(browser, "Input.dispatchMouseEvent", params, |_s, r| {
+                        if let Err(e) = r {
+                            tracing::warn!("PDF scroll: Input.dispatchMouseEvent: {e}");
+                        }
+                    });
+                }
                 return;
             }
             let mode = s.core.modeman.mode;

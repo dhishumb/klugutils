@@ -2,7 +2,7 @@
 //! how `completion-item-focus` moves through it. The shell feeds it the live data
 //! (registry, config, open tabs) and renders `Completion`; this module has no I/O.
 
-use crate::command::CommandRegistry;
+use crate::command::{ArgKind, ArgSpec, CommandRegistry};
 use crate::config::{Config, Value};
 use crate::modeman::KeyMode;
 use crate::settings::SETTINGS;
@@ -216,6 +216,14 @@ impl Completion {
 
 /// Split the command line into (prefix, partial word, categories to offer).
 fn build(text: &str, s: &Sources) -> (String, String, Vec<Category>) {
+    // `:keys` filters by everything typed after it, spaces included ("new tab").
+    if let Some(rest) = text.strip_prefix("keys")
+        && rest.starts_with(char::is_whitespace)
+    {
+        let partial = rest.trim_start();
+        let prefix = text[..text.len() - partial.len()].to_string();
+        return (prefix, partial.to_string(), vec![bindings(s)]);
+    }
     let words: Vec<&str> = text.split_whitespace().collect();
     let ends_with_space = text.ends_with(char::is_whitespace);
     // The word under completion and everything before it.
@@ -288,13 +296,14 @@ fn build(text: &str, s: &Sources) -> (String, String, Vec<Category>) {
         ("open" | "tab-clone", 0) => vec![urls(s), quickmarks(s), bookmarks(s), history(s)],
         ("quickmark-load" | "quickmark-del", 0) => vec![quickmark_names(s)],
         ("bookmark-load" | "bookmark-del" | "bookmark-move", 0) => vec![bookmarks(s)],
-        ("bookmark-move", 1) | ("bookmark-folder-rename", 0 | 1) | ("bookmark-folder-del", 0) => {
+        ("bookmark-move", 1)
+        | ("bookmark-folder-rename", 0 | 1)
+        | ("bookmark-folder-del" | "bookmark-folder-new", 0) => {
             vec![folders(s)]
         }
         ("bookmark-import", 0) => vec![import_formats()],
         ("mode-enter", 0) => vec![modes()],
         ("session-load" | "session-delete" | "session-save", 0) => vec![sessions(s)],
-        ("keys", 0) => vec![bindings(s)],
         _ => Vec::new(),
     };
     (prefix, partial, cats)
@@ -621,13 +630,67 @@ fn sessions(s: &Sources) -> Category {
     }
 }
 
+/// What a binding's command line does, from its command's description, so `:keys` finds
+/// `H` by "back" and `/` by "find". A `cmd-set-text` binding is described by the command
+/// it presets (`o` -> `open`, `/` and `?` -> `search`); a `;;` chain by its first command.
+/// The flags it passes add theirs (`O`: "Open in a new tab.").
+fn binding_desc(registry: &CommandRegistry, command: &str) -> String {
+    let first = command.split(";;").next().unwrap_or("");
+    let mut words = first.split_whitespace();
+    let name = words.next().unwrap_or("");
+    let preset = (name == "cmd-set-text")
+        .then(|| words.find(|w| !w.starts_with('-')))
+        .flatten()
+        .map(|w| match w.chars().next() {
+            Some('/' | '?') => "search",
+            _ => w.trim_start_matches(':'),
+        });
+    let Some(spec) = preset
+        .and_then(|p| registry.get(p))
+        .or_else(|| registry.get(name))
+    else {
+        return String::new();
+    };
+    // `words` now holds what follows the described command's name.
+    let mut desc = spec.desc.clone();
+    for w in words {
+        let flags: Vec<&ArgSpec> = if let Some(long) = w.strip_prefix("--") {
+            spec.args
+                .iter()
+                .filter(|a| a.is_flag() && a.name == long)
+                .collect()
+        } else if let Some(shorts) = w.strip_prefix('-') {
+            shorts
+                .chars()
+                .filter_map(|c| {
+                    spec.args
+                        .iter()
+                        .find(|a| matches!(a.kind, ArgKind::Flag { short: Some(s), .. } if s == c))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for f in flags {
+            if !desc.contains(&f.desc) {
+                desc.push(' ');
+                desc.push_str(&f.desc);
+            }
+        }
+    }
+    desc
+}
+
 fn bindings(s: &Sources) -> Category {
     let items = s
         .bindings
         .iter()
         .map(|(mode, key, command)| Item {
             text: key.clone(),
-            desc: command.clone(),
+            desc: match binding_desc(s.registry, command) {
+                d if d.is_empty() => command.clone(),
+                d => format!("{command} — {d}"),
+            },
             extra: mode.clone(),
         })
         .collect();
@@ -887,6 +950,56 @@ mod tests {
         assert_eq!(c.len(), 1);
         c.focus(Focus::Next);
         assert_eq!(c.selected_item().unwrap().text, "Work/Jira");
+    }
+
+    #[test]
+    fn keys_found_by_everyday_words() {
+        let reg = builtin_commands();
+        let cfg = Config::new();
+        let bindings: Vec<(String, String, String)> = crate::defaults::default_bindings(true)
+            .into_iter()
+            .map(|(m, k, c)| (m.to_string(), k, c.to_string()))
+            .collect();
+        let keys_for = |word: &str| -> Vec<String> {
+            let s = Sources {
+                bindings: &bindings,
+                ..sources(&reg, &cfg, &[])
+            };
+            let c = Completion::for_text(&format!("keys {word}"), &s);
+            c.categories
+                .iter()
+                .flat_map(|cat| cat.items.iter().map(|i| i.text.clone()))
+                .collect()
+        };
+        for (word, key) in [
+            ("back", "H"),
+            ("forward", "L"),
+            ("find", "/"),
+            ("copy", "yy"),
+            ("folder", "gM"),
+            ("bookmark", "M"),
+            ("reload", "r"),
+            ("new tab", "O"),
+        ] {
+            let found = keys_for(word);
+            assert!(
+                found.iter().any(|k| k == key),
+                "{word:?} should find {key}: {found:?}"
+            );
+        }
+        // A preset command line is described by the command it presets.
+        assert_eq!(
+            binding_desc(&reg, "cmd-set-text -s :open -t"),
+            "Open a URL in the current/[count]th tab. Open in a new tab."
+        );
+        assert_eq!(
+            binding_desc(&reg, "cmd-set-text /"),
+            reg.get("search").unwrap().desc
+        );
+        assert_eq!(
+            binding_desc(&reg, "clear-keychain ;; search"),
+            reg.get("clear-keychain").unwrap().desc
+        );
     }
 
     #[test]

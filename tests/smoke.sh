@@ -608,6 +608,25 @@ else
     fail "content.viewer.json = false: $out"
 fi
 
+# --- PDFs: shown in the tab by Chromium's viewer (the document is the viewer's wrapper,
+# contentType application/pdf), nothing downloaded; one sent as an attachment downloads.
+downloads_before=$(grep -c 'download to ' "$log")
+viewer_open doc.pdf
+if retry 15 eval_is 'document.contentType === "application/pdf"' true &&
+    sleep 1 && (($(grep -c 'download to ' "$log") == downloads_before)); then
+    pass "PDF: opens in the tab (Chromium's viewer), no download"
+else
+    fail "PDF: not shown in the tab: $(cli eval 'document.contentType + " " + location.href')"
+fi
+cli ":open $pages/doc.pdf?attach" >/dev/null
+sleep 2
+cli ":prompt-accept $work/doc.pdf" >/dev/null 2>&1
+if retry 15 test -s "$work/doc.pdf" && eval_is 'location.href' "$pages/doc.pdf"; then
+    pass "PDF with Content-Disposition: attachment downloads, the tab stays"
+else
+    fail "PDF attachment: no download in $work/doc.pdf (tab: $(cli eval 'location.href'))"
+fi
+
 # --- a sign-in style popup: window.open returns the child's window, the child (a tab of
 # its own) posts to window.opener and closes itself when answered, its tab goes and the
 # opener is current again. Without a user gesture the popup is still blocked.

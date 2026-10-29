@@ -6,6 +6,11 @@
 use super::*;
 use std::path::{Path, PathBuf};
 
+/// `Download::open_after` for `prompt-open-download --pdfjs` (`Ctrl-P` in the prompt):
+/// show the finished file in a new tab instead of running a program on it. Not a command
+/// line anyone can type (it starts with NUL).
+const VIEW_IN_TAB: &str = "\0view-in-tab";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DlState {
     /// Waiting for the location prompt.
@@ -276,7 +281,18 @@ impl Shell {
                 && let Some(cmdline) = d.open_after.take()
             {
                 let path = d.path.clone();
-                self.open_download_file(&path, &cmdline, false);
+                if cmdline == VIEW_IN_TAB {
+                    // `--pdfjs`: Chromium's own viewer shows the file (PDFs and more).
+                    match url::Url::from_file_path(&path) {
+                        Ok(url) => {
+                            let pos = self.new_tab_index(false);
+                            self.open_tab(url.as_str(), false, pos);
+                        }
+                        Err(()) => self.error(format!("Can't view {}", path.display())),
+                    }
+                } else {
+                    self.open_download_file(&path, &cmdline, false);
+                }
             }
             self.schedule_download_cleanup();
         }
@@ -418,7 +434,11 @@ impl Shell {
                 self.start_download(&d.url);
             }
             "prompt-open-download" => {
-                let cmdline = args.pos(0).unwrap_or("").to_string();
+                let cmdline = if args.flag("pdfjs") {
+                    VIEW_IN_TAB.to_string()
+                } else {
+                    args.pos(0).unwrap_or("").to_string()
+                };
                 let Some(i) = self.downloads.iter().position(|d| d.before.is_some()) else {
                     return self.error("No download is being asked about".into());
                 };

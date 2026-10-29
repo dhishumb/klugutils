@@ -110,7 +110,22 @@
         return largest(axis);
     }
 
+    // Chromium's PDF viewer scrolls inside its own extension frame, out of this script's
+    // reach: ask the browser for a mouse wheel over the middle of the view instead
+    // (`__ermine:wheel:x:y:dx:dy`, `Shell::page_signal`). True when the page is a PDF.
+    function pdf(dx, dy) {
+        if (document.contentType !== "application/pdf") {
+            return false;
+        }
+        console.log("__ermine:wheel:" + Math.round(window.innerWidth / 2) + ":" +
+            Math.round(window.innerHeight / 2) + ":" + Math.round(dx) + ":" + Math.round(dy));
+        return true;
+    }
+
     function by(dx, dy) {
+        if (pdf(dx, dy)) {
+            return "pdf";
+        }
         const el = target(dy !== 0 ? "y" : "x");
         if (el) {
             el.scrollBy(dx, dy);
@@ -122,6 +137,9 @@
 
     // Pages: fx/fy in viewports of the scrolled element.
     function page(fx, fy) {
+        if (pdf(window.innerWidth * fx, window.innerHeight * fy)) {
+            return "pdf";
+        }
         const el = target(fy !== 0 ? "y" : "x");
         const w = el ? el.clientWidth : window.innerWidth;
         const h = el ? el.clientHeight : window.innerHeight;
@@ -135,6 +153,14 @@
 
     // perc: 0..1 of the scrollable range.
     function toPerc(perc, horizontal) {
+        // A PDF's length is unknown here: the ends (gg, G) only, by an oversized wheel.
+        const end = perc <= 0 ? -1e6 : (perc >= 1 ? 1e6 : 0);
+        if (document.contentType === "application/pdf") {
+            if (end !== 0) {
+                pdf(horizontal ? end : 0, horizontal ? 0 : end);
+            }
+            return "pdf";
+        }
         const axis = horizontal ? "x" : "y";
         const el = target(axis);
         if (el) {

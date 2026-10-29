@@ -131,6 +131,20 @@ fn unquote(s: &str) -> String {
     }
 }
 
+/// A bookmark's title for a prompt or message: the URL when it has none, cut at 60
+/// characters.
+fn short_title(title: &str, url: &str) -> String {
+    let t = if title.trim().is_empty() {
+        url
+    } else {
+        title.trim()
+    };
+    match t.char_indices().nth(60) {
+        Some((i, _)) => format!("{}…", &t[..i]),
+        None => t.to_string(),
+    }
+}
+
 /// `Work/Jira`, or `the top level` for the empty path.
 pub fn folder_name(folder: &str) -> &str {
     if folder.is_empty() {
@@ -351,6 +365,66 @@ impl Shell {
         ("Folders".into(), items)
     }
 
+    /// Ask for a bookmark folder (`what` names the bookmark), the existing folders listed
+    /// as completion; `done` gets the answer (`""` is the top level), Escape cancels.
+    fn ask_folder(&mut self, what: String, done: impl FnOnce(&mut Shell, String) + Send + 'static) {
+        let suggest = self.folder_suggestions();
+        // The second line is the answer field's placeholder (`PromptView::hint`).
+        let hint = if suggest.1.is_empty() {
+            "no folders yet: type a name to create one (Work/Jira); Enter alone: top level"
+        } else {
+            "Tab picks a folder, a new name creates one; Enter alone: top level"
+        };
+        self.ask(Prompt {
+            title: format!("{what}:\n{hint}"),
+            kind: PromptKind::Text {
+                default: String::new(),
+                suggest: Some(suggest),
+                on_answer: Box::new(move |s, answer| {
+                    if let Some(folder) = answer {
+                        done(s, folder);
+                    }
+                }),
+            },
+        });
+    }
+
+    /// Ask where to move the bookmark of `url` (`gM` on a bookmarked page, `:bookmark-move
+    /// URL`, the bookmarks page's "move").
+    fn ask_move(&mut self, url: String) {
+        let Some(b) = self.urlmarks.bookmarks.get(&url) else {
+            return self.error(format!("Bookmark '{url}' not found!"));
+        };
+        let what = format!(
+            "Move \"{}\" from {} to folder",
+            short_title(&b.title, &url),
+            folder_name(&b.folder)
+        );
+        self.ask_folder(what, move |s, folder| s.bookmark_move(&url, &folder));
+    }
+
+    fn bookmark_move(&mut self, url: &str, folder: &str) {
+        if self.bookmarks_locked() {
+            return;
+        }
+        match self.urlmarks.bookmarks.move_to(url, folder) {
+            Ok(new_folder) => {
+                if !self.save_bookmarks() {
+                    return;
+                }
+                let folder = urlmarks::normalize_folder(folder);
+                let new = if new_folder { " (new folder)" } else { "" };
+                let title = self.urlmarks.bookmarks.get(url).map_or("", |b| &b.title);
+                self.info(format!(
+                    "Moved \"{}\" to {}{new}",
+                    short_title(title, url),
+                    folder_name(&folder)
+                ));
+            }
+            Err(e) => self.error(e.to_string()),
+        }
+    }
+
     /// Add a bookmark and say where it went.
     pub(super) fn bookmark_add(&mut self, url: &str, title: &str, folder: &str, toggle: bool) {
         if self.bookmarks_locked() {
@@ -367,11 +441,14 @@ impl Shell {
                     return;
                 }
                 let place = match (folder.is_empty(), new_folder) {
-                    (true, _) => String::new(),
+                    (true, _) => match self.first_key("normal", "bookmark-add --ask-folder") {
+                        Some(key) => format!(" at the top level; {key} files it into a folder"),
+                        None => " at the top level".to_string(),
+                    },
                     (false, false) => format!(" in {folder}"),
                     (false, true) => format!(" in {folder} (new folder)"),
                 };
-                self.info(format!("Bookmarked {url}{place}"));
+                self.info(format!("Bookmarked \"{}\"{place}", short_title(title, url)));
             }
             Ok(Added::Removed) => {
                 if self.save_bookmarks() {
@@ -391,6 +468,7 @@ impl Shell {
                 | "bookmark-move"
                 | "bookmark-folder-rename"
                 | "bookmark-folder-del"
+                | "bookmark-folder-new"
                 | "bookmark-import"
         ) || (inv.name == "bookmark-load" && args.flag("delete"));
         if changes_bookmarks && self.bookmarks_locked() {
@@ -411,21 +489,13 @@ impl Shell {
                 }
                 let toggle = args.flag("toggle");
                 if args.flag("ask-folder") && args.value("folder").is_none() {
+                    // `gM` on a page already bookmarked files that bookmark instead.
                     if self.urlmarks.bookmarks.contains(&url) && !toggle {
-                        return self.error(urlmarks::Error::AlreadyExists.to_string());
+                        return self.ask_move(url);
                     }
-                    let suggest = self.folder_suggestions();
-                    return self.ask(Prompt {
-                        title: format!("Bookmark {url} in folder (empty: top level):"),
-                        kind: PromptKind::Text {
-                            default: String::new(),
-                            suggest: Some(suggest),
-                            on_answer: Box::new(move |s, answer| {
-                                if let Some(folder) = answer {
-                                    s.bookmark_add(&url, &title, &folder, toggle);
-                                }
-                            }),
-                        },
+                    let what = format!("Folder for \"{}\"", short_title(&title, &url));
+                    return self.ask_folder(what, move |s, folder| {
+                        s.bookmark_add(&url, &title, &folder, toggle);
                     });
                 }
                 let folder = args.value("folder").unwrap_or("").to_string();
@@ -503,18 +573,25 @@ impl Shell {
                 }
             }
             "bookmark-move" => {
-                let (Some(url), Some(folder)) = (args.pos(0), args.pos(1)) else {
-                    return self.error("bookmark-move: url and folder are required".into());
+                let Some(url) = args.pos(0) else {
+                    return self.error("bookmark-move: url is required".into());
                 };
-                let (url, folder) = (url.to_string(), unquote(folder));
-                match self.urlmarks.bookmarks.move_to(&url, &folder) {
-                    Ok(new_folder) => {
-                        if !self.save_bookmarks() {
-                            return;
+                let url = url.to_string();
+                match args.pos(1) {
+                    Some(folder) => self.bookmark_move(&url, &unquote(folder)),
+                    None => self.ask_move(url),
+                }
+            }
+            "bookmark-folder-new" => {
+                let Some(folder) = args.pos(0) else {
+                    return self.error("bookmark-folder-new: folder is required".into());
+                };
+                let folder = urlmarks::normalize_folder(&unquote(folder));
+                match self.urlmarks.bookmarks.create_folder(&folder) {
+                    Ok(()) => {
+                        if self.save_bookmarks() {
+                            self.info(format!("Created folder {folder}"));
                         }
-                        let folder = urlmarks::normalize_folder(&folder);
-                        let new = if new_folder { " (new folder)" } else { "" };
-                        self.info(format!("Moved {url} to {}{new}", folder_name(&folder)));
                     }
                     Err(e) => self.error(e.to_string()),
                 }
@@ -868,6 +945,13 @@ mod tests {
             PAGE_ACTIONS
         ));
         assert!(one("bookmark-folder-del \"Work stuff\"", PAGE_ACTIONS));
+        // "move" asks for the folder; "new folder" presets the command line.
+        assert!(one("bookmark-move https://a.example/", PAGE_ACTIONS));
+        assert!(!one(
+            "bookmark-move https://evil.example/;;quit",
+            PAGE_ACTIONS
+        ));
+        assert!(one("cmd-set-text -s :bookmark-folder-new ", PAGE_ACTIONS));
         assert!(one("tab-select 2.3", TABS_ACTIONS));
         // A bookmark URL or folder name carrying a second command.
         assert!(!one(

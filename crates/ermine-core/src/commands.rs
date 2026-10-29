@@ -182,7 +182,7 @@ pub fn builtin_commands() -> CommandRegistry {
     r.register(
         CommandSpec::new(
             "bookmark-add",
-            "Save the current page as a bookmark, or a specific url.",
+            "Save the current page as a bookmark, or a specific url; into a folder with --folder, or asked for with --ask-folder (`gM`, which moves a page already bookmarked).",
         )
         .arg(ArgSpec::flag(
             "toggle",
@@ -209,13 +209,21 @@ pub fn builtin_commands() -> CommandRegistry {
     );
     // Ermine-only: bookmark folders and imports.
     r.register(
-        CommandSpec::new("bookmark-move", "Move a bookmark to another folder.")
+        CommandSpec::new("bookmark-move", "Move a bookmark into another folder; asks for the folder when none is given.")
             .arg(ArgSpec::positional("url", "The url of the bookmark."))
-            .arg(ArgSpec::positional(
+            .arg(ArgSpec::optional(
                 "folder",
-                "The folder to move it to (`/` for the top level), created if it does not exist.",
+                "The folder to move it to (`/` for the top level), created if it does not exist. Without it, a prompt asks, listing the folders.",
             ))
             .maxsplit(1),
+    );
+    r.register(
+        CommandSpec::new(
+            "bookmark-folder-new",
+            "Create an empty bookmark folder (a path like `Work/Jira`) to file bookmarks into.",
+        )
+        .arg(ArgSpec::positional("folder", "The folder to create."))
+        .maxsplit(0),
     );
     r.register(
         CommandSpec::new(
@@ -270,15 +278,18 @@ pub fn builtin_commands() -> CommandRegistry {
             .maxsplit(0),
     );
     r.register(
-        CommandSpec::new("bookmark-list", "Show all bookmarks/quickmarks.")
-            .arg(ArgSpec::flag(
-                "jump",
-                'j',
-                "Jump to the \"bookmarks\" header.",
-            ))
-            .arg(ArgSpec::flag("tab", 't', "Open in a new tab."))
-            .arg(ArgSpec::flag("bg", 'b', "Open in a background tab."))
-            .arg(ArgSpec::flag("window", 'w', "Open in a new window.")),
+        CommandSpec::new(
+            "bookmark-list",
+            "Show all bookmarks/quickmarks (ermine://bookmarks, where folders are organized).",
+        )
+        .arg(ArgSpec::flag(
+            "jump",
+            'j',
+            "Jump to the \"bookmarks\" header.",
+        ))
+        .arg(ArgSpec::flag("tab", 't', "Open in a new tab."))
+        .arg(ArgSpec::flag("bg", 'b', "Open in a background tab."))
+        .arg(ArgSpec::flag("window", 'w', "Open in a new window.")),
     );
     r.register(
         CommandSpec::new("bookmark-load", "Load a bookmark.")
@@ -703,7 +714,7 @@ pub fn builtin_commands() -> CommandRegistry {
             .arg(ArgSpec::optional("topic", "The topic to show help for. ")),
     );
     r.register(
-        CommandSpec::new("hint", "Start hinting.")
+        CommandSpec::new("hint", "Start hinting: label the links (or other elements) to follow, open or copy one by typing its label.")
             .arg(ArgSpec::option("mode", Some('m'), "The hinting mode to use. "))
             .arg(ArgSpec::flag("add-history", 'a', "Whether to add the spawned or yanked link to the browsing history."))
             .arg(ArgSpec::flag("rapid", 'r', "Whether to do rapid hinting. With rapid hinting, the hint mode isn't left after a hint is followed, so you can easily"))
@@ -787,7 +798,7 @@ pub fn builtin_commands() -> CommandRegistry {
             .arg(ArgSpec::optional("level", "Include messages with `level` or higher severity. Valid values: vdebug, debug, info, warning, error, critical.")),
     );
     r.register(
-        CommandSpec::new("mode-enter", "Enter a key mode.")
+        CommandSpec::new("mode-enter", "Enter a key mode (caret: select text to copy; insert: type into the page; passthrough: every key to the page).")
             .arg(ArgSpec::positional("mode", "The mode to enter. See `:help bindings.commands` for the available modes, but note that hint/command/yesno/prompt mode")),
     );
     r.register(
@@ -993,7 +1004,7 @@ pub fn builtin_commands() -> CommandRegistry {
     r.register(
         CommandSpec::new(
             "search",
-            "Search for a text on the current page. With no text, clear results.",
+            "Search for (find) a text on the current page. With no text, clear results.",
         )
         .arg(ArgSpec::flag("reverse", 'r', "Reverse search direction."))
         .arg(ArgSpec::optional("text", "The text to search for."))
@@ -1002,14 +1013,14 @@ pub fn builtin_commands() -> CommandRegistry {
     r.register(
         CommandSpec::new(
             "search-next",
-            "Continue the search to the ([count]th) next term.",
+            "Continue the search to the ([count]th) next term (find next).",
         )
         .count(),
     );
     r.register(
         CommandSpec::new(
             "search-prev",
-            "Continue the search to the ([count]th) previous term.",
+            "Continue the search to the ([count]th) previous term (find previous).",
         )
         .count(),
     );
@@ -1501,7 +1512,7 @@ pub fn builtin_commands() -> CommandRegistry {
     );
     r.register(
         CommandSpec::new("prompt-open-download", "Immediately open a download.")
-            .arg(ArgSpec::flag("pdfjs", 'p', "Open the download via PDF.js."))
+            .arg(ArgSpec::flag("pdfjs", 'p', "Show the download in a new tab, in Chromium's PDF viewer (Ermine has no PDF.js)."))
             .arg(ArgSpec::optional("cmdline", "The command which should be used to open the file. A `{}` is expanded to the temporary file name. If no `{}` is"))
             .maxsplit(0)
             .modes(&[KeyMode::Prompt]),

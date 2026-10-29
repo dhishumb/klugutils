@@ -3070,6 +3070,7 @@ impl Shell {
             | "bookmark-move"
             | "bookmark-folder-rename"
             | "bookmark-folder-del"
+            | "bookmark-folder-new"
             | "bookmark-import"
             | "quickmark-add"
             | "quickmark-del"
@@ -3267,8 +3268,14 @@ impl Shell {
             PromptKind::Text { default, .. } => default.clone(),
             _ => String::new(),
         };
+        // A second line of the title is the answer field's placeholder.
+        let (title, hint) = prompt
+            .title
+            .split_once('\n')
+            .unwrap_or((prompt.title.as_str(), ""));
         self.state.prompt = Some(ui::PromptView {
-            title: prompt.title.clone(),
+            title: title.to_string(),
+            hint: hint.to_string(),
             input,
             password,
             yesno,

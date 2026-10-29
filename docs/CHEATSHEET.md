@@ -96,10 +96,15 @@ with Alt on Linux (`<Alt-d>` for `<Meta-d>`). Every binding is in
 |---|---|
 | `m` `b` `B` | save a quickmark (you name it), load one, load one in a new tab |
 | `M` | bookmark the page |
-| `gM` | bookmark the page in a folder (completion lists the folders) |
+| `gM` | bookmark the page in a folder (completion lists the folders); on a bookmarked page, move it |
 | `gb` `gB` | load a bookmark, in a new tab |
 | `Sq` `Sb` | list quickmarks and bookmarks (`ermine://bookmarks`) |
 | `Sh` | history (`ermine://history`) |
+
+Folders: `gM`, type `Work/Jira` (new names are created, `<Tab>` picks an existing one),
+`<Return>`. To file bookmarks you already have, `gM` on the page again or **move** on
+`ermine://bookmarks`. **new folder** there (`:bookmark-folder-new Work`) makes an empty
+folder; **rename** renames or nests one (`Work` to `Archive/Work`).
 
 ## Command line
 

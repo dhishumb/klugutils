@@ -9,7 +9,7 @@ In arguments, the variables `{url}`, `{url:pretty}`, `{url:domain}`, `{url:auth}
 
 ## Index
 
-[`:adblock-update`](#adblock-update) · [`:back`](#back) · [`:bind`](#bind) · [`:bookmark-add`](#bookmark-add) · [`:bookmark-del`](#bookmark-del) · [`:bookmark-folder-del`](#bookmark-folder-del) · [`:bookmark-folder-rename`](#bookmark-folder-rename) · [`:bookmark-import`](#bookmark-import) · [`:bookmark-list`](#bookmark-list) · [`:bookmark-load`](#bookmark-load) · [`:bookmark-move`](#bookmark-move) · [`:bookmarks-reload`](#bookmarks-reload) · [`:clear-keychain`](#clear-keychain) · [`:clear-messages`](#clear-messages) · [`:click-element`](#click-element) · [`:close`](#close) · [`:cmd-edit`](#cmd-edit) · [`:cmd-later`](#cmd-later) · [`:cmd-repeat`](#cmd-repeat) · [`:cmd-repeat-last`](#cmd-repeat-last) · [`:cmd-run-with-count`](#cmd-run-with-count) · [`:cmd-set-text`](#cmd-set-text) · [`:command-accept`](#command-accept) · [`:command-history-next`](#command-history-next) · [`:command-history-prev`](#command-history-prev) · [`:completion-item-del`](#completion-item-del) · [`:completion-item-focus`](#completion-item-focus) · [`:completion-item-yank`](#completion-item-yank) · [`:config-clear`](#config-clear) · [`:config-cycle`](#config-cycle) · [`:config-dict-add`](#config-dict-add) · [`:config-dict-remove`](#config-dict-remove) · [`:config-diff`](#config-diff) · [`:config-edit`](#config-edit) · [`:config-list-add`](#config-list-add) · [`:config-list-remove`](#config-list-remove) · [`:config-source`](#config-source) · [`:config-unset`](#config-unset) · [`:devtools`](#devtools) · [`:download`](#download) · [`:download-cancel`](#download-cancel) · [`:download-clear`](#download-clear) · [`:download-delete`](#download-delete) · [`:download-open`](#download-open) · [`:download-remove`](#download-remove) · [`:download-retry`](#download-retry) · [`:edit-text`](#edit-text) · [`:edit-url`](#edit-url) · [`:fake-key`](#fake-key) · [`:focus-input`](#focus-input) · [`:forward`](#forward) · [`:fullscreen`](#fullscreen) · [`:greasemonkey-reload`](#greasemonkey-reload) · [`:help`](#help) · [`:hint`](#hint) · [`:hint-follow`](#hint-follow) · [`:history`](#history) · [`:history-clear`](#history-clear) · [`:home`](#home) · [`:insert-text`](#insert-text) · [`:jseval`](#jseval) · [`:jump-mark`](#jump-mark) · [`:keys`](#keys) · [`:later`](#later) · [`:macro-record`](#macro-record) · [`:macro-run`](#macro-run) · [`:message-error`](#message-error) · [`:message-info`](#message-info) · [`:message-warning`](#message-warning) · [`:messages`](#messages) · [`:mode-enter`](#mode-enter) · [`:mode-leave`](#mode-leave) · [`:move-to-end-of-document`](#move-to-end-of-document) · [`:move-to-end-of-line`](#move-to-end-of-line) · [`:move-to-end-of-next-block`](#move-to-end-of-next-block) · [`:move-to-end-of-prev-block`](#move-to-end-of-prev-block) · [`:move-to-end-of-word`](#move-to-end-of-word) · [`:move-to-next-char`](#move-to-next-char) · [`:move-to-next-line`](#move-to-next-line) · [`:move-to-next-word`](#move-to-next-word) · [`:move-to-prev-char`](#move-to-prev-char) · [`:move-to-prev-line`](#move-to-prev-line) · [`:move-to-prev-word`](#move-to-prev-word) · [`:move-to-start-of-document`](#move-to-start-of-document) · [`:move-to-start-of-line`](#move-to-start-of-line) · [`:move-to-start-of-next-block`](#move-to-start-of-next-block) · [`:move-to-start-of-prev-block`](#move-to-start-of-prev-block) · [`:navigate`](#navigate) · [`:nop`](#nop) · [`:open`](#open) · [`:pane-break`](#pane-break) · [`:pane-close`](#pane-close) · [`:pane-focus`](#pane-focus) · [`:pane-layout`](#pane-layout) · [`:pane-masters`](#pane-masters) · [`:pane-move`](#pane-move) · [`:pane-new`](#pane-new) · [`:pane-promote`](#pane-promote) · [`:pane-ratio`](#pane-ratio) · [`:pane-rename`](#pane-rename) · [`:pane-zoom`](#pane-zoom) · [`:print`](#print) · [`:prompt-accept`](#prompt-accept) · [`:prompt-fileselect-external`](#prompt-fileselect-external) · [`:prompt-item-focus`](#prompt-item-focus) · [`:prompt-open-download`](#prompt-open-download) · [`:prompt-yank`](#prompt-yank) · [`:quickmark-add`](#quickmark-add) · [`:quickmark-del`](#quickmark-del) · [`:quickmark-load`](#quickmark-load) · [`:quickmark-save`](#quickmark-save) · [`:quickmarks-reload`](#quickmarks-reload) · [`:quit`](#quit) · [`:reload`](#reload) · [`:report`](#report) · [`:restart`](#restart) · [`:rl-backward-char`](#rl-backward-char) · [`:rl-backward-delete-char`](#rl-backward-delete-char) · [`:rl-backward-kill-word`](#rl-backward-kill-word) · [`:rl-backward-word`](#rl-backward-word) · [`:rl-beginning-of-line`](#rl-beginning-of-line) · [`:rl-delete-char`](#rl-delete-char) · [`:rl-end-of-line`](#rl-end-of-line) · [`:rl-filename-rubout`](#rl-filename-rubout) · [`:rl-forward-char`](#rl-forward-char) · [`:rl-forward-word`](#rl-forward-word) · [`:rl-kill-line`](#rl-kill-line) · [`:rl-kill-word`](#rl-kill-word) · [`:rl-rubout`](#rl-rubout) · [`:rl-unix-line-discard`](#rl-unix-line-discard) · [`:rl-yank`](#rl-yank) · [`:save`](#save) · [`:screenshot`](#screenshot) · [`:scroll`](#scroll) · [`:scroll-page`](#scroll-page) · [`:scroll-px`](#scroll-px) · [`:scroll-to-anchor`](#scroll-to-anchor) · [`:scroll-to-perc`](#scroll-to-perc) · [`:search`](#search) · [`:search-next`](#search-next) · [`:search-prev`](#search-prev) · [`:selection-drop`](#selection-drop) · [`:selection-follow`](#selection-follow) · [`:selection-reverse`](#selection-reverse) · [`:selection-toggle`](#selection-toggle) · [`:session-delete`](#session-delete) · [`:session-load`](#session-load) · [`:session-save`](#session-save) · [`:set`](#set) · [`:set-mark`](#set-mark) · [`:spawn`](#spawn) · [`:stop`](#stop) · [`:tab-clone`](#tab-clone) · [`:tab-close`](#tab-close) · [`:tab-focus`](#tab-focus) · [`:tab-give`](#tab-give) · [`:tab-merge`](#tab-merge) · [`:tab-move`](#tab-move) · [`:tab-mute`](#tab-mute) · [`:tab-next`](#tab-next) · [`:tab-only`](#tab-only) · [`:tab-pin`](#tab-pin) · [`:tab-prev`](#tab-prev) · [`:tab-rename`](#tab-rename) · [`:tab-select`](#tab-select) · [`:tab-take`](#tab-take) · [`:unbind`](#unbind) · [`:undo`](#undo) · [`:version`](#version) · [`:view-source`](#view-source) · [`:window-only`](#window-only) · [`:yank`](#yank) · [`:zoom`](#zoom) · [`:zoom-in`](#zoom-in) · [`:zoom-out`](#zoom-out)
+[`:adblock-update`](#adblock-update) · [`:back`](#back) · [`:bind`](#bind) · [`:bookmark-add`](#bookmark-add) · [`:bookmark-del`](#bookmark-del) · [`:bookmark-folder-del`](#bookmark-folder-del) · [`:bookmark-folder-new`](#bookmark-folder-new) · [`:bookmark-folder-rename`](#bookmark-folder-rename) · [`:bookmark-import`](#bookmark-import) · [`:bookmark-list`](#bookmark-list) · [`:bookmark-load`](#bookmark-load) · [`:bookmark-move`](#bookmark-move) · [`:bookmarks-reload`](#bookmarks-reload) · [`:clear-keychain`](#clear-keychain) · [`:clear-messages`](#clear-messages) · [`:click-element`](#click-element) · [`:close`](#close) · [`:cmd-edit`](#cmd-edit) · [`:cmd-later`](#cmd-later) · [`:cmd-repeat`](#cmd-repeat) · [`:cmd-repeat-last`](#cmd-repeat-last) · [`:cmd-run-with-count`](#cmd-run-with-count) · [`:cmd-set-text`](#cmd-set-text) · [`:command-accept`](#command-accept) · [`:command-history-next`](#command-history-next) · [`:command-history-prev`](#command-history-prev) · [`:completion-item-del`](#completion-item-del) · [`:completion-item-focus`](#completion-item-focus) · [`:completion-item-yank`](#completion-item-yank) · [`:config-clear`](#config-clear) · [`:config-cycle`](#config-cycle) · [`:config-dict-add`](#config-dict-add) · [`:config-dict-remove`](#config-dict-remove) · [`:config-diff`](#config-diff) · [`:config-edit`](#config-edit) · [`:config-list-add`](#config-list-add) · [`:config-list-remove`](#config-list-remove) · [`:config-source`](#config-source) · [`:config-unset`](#config-unset) · [`:devtools`](#devtools) · [`:download`](#download) · [`:download-cancel`](#download-cancel) · [`:download-clear`](#download-clear) · [`:download-delete`](#download-delete) · [`:download-open`](#download-open) · [`:download-remove`](#download-remove) · [`:download-retry`](#download-retry) · [`:edit-text`](#edit-text) · [`:edit-url`](#edit-url) · [`:fake-key`](#fake-key) · [`:focus-input`](#focus-input) · [`:forward`](#forward) · [`:fullscreen`](#fullscreen) · [`:greasemonkey-reload`](#greasemonkey-reload) · [`:help`](#help) · [`:hint`](#hint) · [`:hint-follow`](#hint-follow) · [`:history`](#history) · [`:history-clear`](#history-clear) · [`:home`](#home) · [`:insert-text`](#insert-text) · [`:jseval`](#jseval) · [`:jump-mark`](#jump-mark) · [`:keys`](#keys) · [`:later`](#later) · [`:macro-record`](#macro-record) · [`:macro-run`](#macro-run) · [`:message-error`](#message-error) · [`:message-info`](#message-info) · [`:message-warning`](#message-warning) · [`:messages`](#messages) · [`:mode-enter`](#mode-enter) · [`:mode-leave`](#mode-leave) · [`:move-to-end-of-document`](#move-to-end-of-document) · [`:move-to-end-of-line`](#move-to-end-of-line) · [`:move-to-end-of-next-block`](#move-to-end-of-next-block) · [`:move-to-end-of-prev-block`](#move-to-end-of-prev-block) · [`:move-to-end-of-word`](#move-to-end-of-word) · [`:move-to-next-char`](#move-to-next-char) · [`:move-to-next-line`](#move-to-next-line) · [`:move-to-next-word`](#move-to-next-word) · [`:move-to-prev-char`](#move-to-prev-char) · [`:move-to-prev-line`](#move-to-prev-line) · [`:move-to-prev-word`](#move-to-prev-word) · [`:move-to-start-of-document`](#move-to-start-of-document) · [`:move-to-start-of-line`](#move-to-start-of-line) · [`:move-to-start-of-next-block`](#move-to-start-of-next-block) · [`:move-to-start-of-prev-block`](#move-to-start-of-prev-block) · [`:navigate`](#navigate) · [`:nop`](#nop) · [`:open`](#open) · [`:pane-break`](#pane-break) · [`:pane-close`](#pane-close) · [`:pane-focus`](#pane-focus) · [`:pane-layout`](#pane-layout) · [`:pane-masters`](#pane-masters) · [`:pane-move`](#pane-move) · [`:pane-new`](#pane-new) · [`:pane-promote`](#pane-promote) · [`:pane-ratio`](#pane-ratio) · [`:pane-rename`](#pane-rename) · [`:pane-zoom`](#pane-zoom) · [`:print`](#print) · [`:prompt-accept`](#prompt-accept) · [`:prompt-fileselect-external`](#prompt-fileselect-external) · [`:prompt-item-focus`](#prompt-item-focus) · [`:prompt-open-download`](#prompt-open-download) · [`:prompt-yank`](#prompt-yank) · [`:quickmark-add`](#quickmark-add) · [`:quickmark-del`](#quickmark-del) · [`:quickmark-load`](#quickmark-load) · [`:quickmark-save`](#quickmark-save) · [`:quickmarks-reload`](#quickmarks-reload) · [`:quit`](#quit) · [`:reload`](#reload) · [`:report`](#report) · [`:restart`](#restart) · [`:rl-backward-char`](#rl-backward-char) · [`:rl-backward-delete-char`](#rl-backward-delete-char) · [`:rl-backward-kill-word`](#rl-backward-kill-word) · [`:rl-backward-word`](#rl-backward-word) · [`:rl-beginning-of-line`](#rl-beginning-of-line) · [`:rl-delete-char`](#rl-delete-char) · [`:rl-end-of-line`](#rl-end-of-line) · [`:rl-filename-rubout`](#rl-filename-rubout) · [`:rl-forward-char`](#rl-forward-char) · [`:rl-forward-word`](#rl-forward-word) · [`:rl-kill-line`](#rl-kill-line) · [`:rl-kill-word`](#rl-kill-word) · [`:rl-rubout`](#rl-rubout) · [`:rl-unix-line-discard`](#rl-unix-line-discard) · [`:rl-yank`](#rl-yank) · [`:save`](#save) · [`:screenshot`](#screenshot) · [`:scroll`](#scroll) · [`:scroll-page`](#scroll-page) · [`:scroll-px`](#scroll-px) · [`:scroll-to-anchor`](#scroll-to-anchor) · [`:scroll-to-perc`](#scroll-to-perc) · [`:search`](#search) · [`:search-next`](#search-next) · [`:search-prev`](#search-prev) · [`:selection-drop`](#selection-drop) · [`:selection-follow`](#selection-follow) · [`:selection-reverse`](#selection-reverse) · [`:selection-toggle`](#selection-toggle) · [`:session-delete`](#session-delete) · [`:session-load`](#session-load) · [`:session-save`](#session-save) · [`:set`](#set) · [`:set-mark`](#set-mark) · [`:spawn`](#spawn) · [`:stop`](#stop) · [`:tab-clone`](#tab-clone) · [`:tab-close`](#tab-close) · [`:tab-focus`](#tab-focus) · [`:tab-give`](#tab-give) · [`:tab-merge`](#tab-merge) · [`:tab-move`](#tab-move) · [`:tab-mute`](#tab-mute) · [`:tab-next`](#tab-next) · [`:tab-only`](#tab-only) · [`:tab-pin`](#tab-pin) · [`:tab-prev`](#tab-prev) · [`:tab-rename`](#tab-rename) · [`:tab-select`](#tab-select) · [`:tab-take`](#tab-take) · [`:unbind`](#unbind) · [`:undo`](#undo) · [`:version`](#version) · [`:view-source`](#view-source) · [`:window-only`](#window-only) · [`:yank`](#yank) · [`:zoom`](#zoom) · [`:zoom-in`](#zoom-in) · [`:zoom-out`](#zoom-out)
 
 ## Commands
 
@@ -52,7 +52,7 @@ Bind a key to a command.
 
 ### :bookmark-add
 
-Save the current page as a bookmark, or a specific url.
+Save the current page as a bookmark, or a specific url; into a folder with --folder, or asked for with --ask-folder (`gM`, which moves a page already bookmarked).
 
     :bookmark-add [-t] [-f FOLDER] [-F] [url] [title]
 
@@ -86,6 +86,16 @@ Delete a bookmark.
 | `-f`, `--force` | Don't ask, even when the folder is not empty. |
 | `folder` | The folder to delete. |
 
+### :bookmark-folder-new
+
+**Ermine** · Create an empty bookmark folder (a path like `Work/Jira`) to file bookmarks into.
+
+    :bookmark-folder-new folder
+
+| Argument | Description |
+|---|---|
+| `folder` | The folder to create. |
+
 ### :bookmark-folder-rename
 
 **Ermine** · Rename or move a bookmark folder, with its subfolders.
@@ -110,7 +120,7 @@ Delete a bookmark.
 
 ### :bookmark-list
 
-Show all bookmarks/quickmarks.
+Show all bookmarks/quickmarks (ermine://bookmarks, where folders are organized).
 
     :bookmark-list [-j] [-t] [-b] [-w]
 
@@ -137,14 +147,14 @@ Load a bookmark.
 
 ### :bookmark-move
 
-**Ermine** · Move a bookmark to another folder.
+**Ermine** · Move a bookmark into another folder; asks for the folder when none is given.
 
-    :bookmark-move url folder
+    :bookmark-move url [folder]
 
 | Argument | Description |
 |---|---|
 | `url` | The url of the bookmark. |
-| `folder` | The folder to move it to (`/` for the top level), created if it does not exist. |
+| `folder` | The folder to move it to (`/` for the top level), created if it does not exist. Without it, a prompt asks, listing the folders. |
 
 ### :bookmarks-reload
 
@@ -604,7 +614,7 @@ Show help about a command or setting.
 
 ### :hint
 
-Start hinting.
+Start hinting: label the links (or other elements) to follow, open or copy one by typing its label.
 
     :hint [-m MODE] [-a] [-r] [-f] [group] [target] [args ...]
 
@@ -790,7 +800,7 @@ Show a log of past messages.
 
 ### :mode-enter
 
-Enter a key mode.
+Enter a key mode (caret: select text to copy; insert: type into the page; passthrough: every key to the page).
 
     :mode-enter mode
 
@@ -1126,7 +1136,7 @@ Immediately open a download.
 
 | Argument | Description |
 |---|---|
-| `-p`, `--pdfjs` | Open the download via PDF.js. |
+| `-p`, `--pdfjs` | Show the download in a new tab, in Chromium's PDF viewer (Ermine has no PDF.js). |
 | `cmdline` | The command which should be used to open the file. A `{}` is expanded to the temporary file name. If no `{}` is |
 
 Modes: `prompt`.
@@ -1411,7 +1421,7 @@ Takes a count.
 
 ### :search
 
-Search for a text on the current page. With no text, clear results.
+Search for (find) a text on the current page. With no text, clear results.
 
     :search [-r] [text]
 
@@ -1422,7 +1432,7 @@ Search for a text on the current page. With no text, clear results.
 
 ### :search-next
 
-Continue the search to the ([count]th) next term.
+Continue the search to the ([count]th) next term (find next).
 
     :search-next
 
@@ -1430,7 +1440,7 @@ Takes a count.
 
 ### :search-prev
 
-Continue the search to the ([count]th) previous term.
+Continue the search to the ([count]th) previous term (find previous).
 
     :search-prev
 
