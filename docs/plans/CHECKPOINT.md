@@ -4,6 +4,24 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-10-29)
 
+- **1.4.0 published** (v1.4.0 = 5aed48c), from the user's first day of real use: `/` and `?`
+  search (never worked: the command line ran `/foo` as a command), ⌘F/⌘G, `match N of M`,
+  caret copy from a search match; hot-swap `install.sh --upgrade` (save `_upgrade`, quit,
+  replace, relaunch, restore windows/tabs/panes + window geometry; `ERMINE_NO_RESTART`);
+  `ermine-extras` bundled and started by default (`extras.enabled`, keys `<Space>o/p/T`);
+  start-page "Getting around" row, F1 searchable by description, "Coming from Chrome" in
+  the guide; bookmark-folder prompt fixed (was pushed off-screen), `:bookmark-folder-new`,
+  `gM` moves an existing bookmark; PDFs (Chromium viewer, already inline) scroll with keys.
+  megabox 85/85 on Vulkan and GL; macOS live check incl. a real hot swap of a scratch
+  install. **Not installed on the user's Mac by me**: the upgrade now restarts their
+  running browser, so the user runs it (first swap from 1.3.0 restores windows but not
+  their positions).
+  - Open from 1.4.0: "Teardown watchdog expired" (exit 2) on some quits, not in our code
+    (Chromium?), seen by two builders, base not checked; Linux yank may not survive
+    without a clipboard manager (arboard on X11); keys sometimes stopped reaching a
+    background test instance after a prompt (harness artefact?); `:tab-merge` has no key;
+    hints do not reach inside the PDF viewer; with 3+ windows the non-active windows'
+    order rotates after a restore.
 - **1.3.0 published and installed** (v1.3.0 = 51d5738: JSON and Markdown viewers in the
   page's own origin, `content.viewer.json`/`.markdown`; CEF pump stall after a long pump
   fixed; megabox 76/76 on Vulkan and GL). Everything the user ordered on 2026-10-28
