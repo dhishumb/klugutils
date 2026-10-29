@@ -9,19 +9,45 @@ An RPC script that adds three commands to a running Ermine:
 It is an ordinary client of `docs/RPC.md`, built like `examples/rust`: the commands
 exist while it is connected and go when it exits.
 
-## Install
+## Using it
+
+Nothing to install: `ermine-extras` ships inside the Ermine bundle (next to `ermine-cli`)
+and Ermine starts it once the first tab is open. Then:
+
+| Key | Command | What |
+|---|---|---|
+| `<Space>o` | `:jump` | pick a tab, pane or bookmark |
+| `<Space>p` | `:prs` | pick one of your open pull requests |
+| `<Space>T` | `:term` | a terminal in the clone of the repository on the page |
+
+The keys are bound only where nothing binds them already: a default binding, one in
+`config.toml` or from `:bind` wins, and binding a key to `nop` keeps it unused. F1 (`:keys`)
+lists them with the rest, and `:` completion shows each command with what it does.
+
+`:prs` needs the GitHub CLI: `brew install gh` (Linux: your package manager's `gh`,
+`github-cli` on Arch), then `gh auth login` in a terminal. At work, on GitHub Enterprise,
+set `github.host` in `~/.ermine/extras.toml` (below) and run
+`gh auth login --hostname <that host>`. Without either, `:prs` says what to run.
+
+`extras.enabled = false` in `~/.ermine/config.toml` turns the bundled copy off (from the
+next start).
+
+## Development
+
+Build and run your own copy instead of the bundled one:
 
 ```sh
 cargo install --path extras        # ~/.cargo/bin/ermine-extras
 ```
 
-Then start it with Ermine, in `~/.ermine/config.toml`:
-
 ```toml
+# ~/.ermine/config.toml
 startup = ["~/.cargo/bin/ermine-extras"]
 ```
 
-A `startup` entry is split like a shell line and started directly, with no shell:
+A `startup` entry that runs an `ermine-extras` replaces the bundled copy, so the commands
+are not registered twice. A `startup` entry is split like a shell line and started
+directly, with no shell:
 
 - `~` and `~/...` are expanded, in the program and in its arguments. `~user` and `$VARS`
   are not.
@@ -34,7 +60,9 @@ A `startup` entry is split like a shell line and started directly, with no shell
   messages: errors from stderr, information from stdout.
 
 By hand, against a running Ermine: `ermine-extras` (`ERMINE_DIR` selects the browser, as
-for `ermine-cli`). `ermine-extras --help` lists the environment it reads.
+for `ermine-cli`); stop the bundled one first with `extras.enabled = false`, or the
+commands are registered twice and the second registration is refused.
+`ermine-extras --help` lists the environment it reads.
 
 ## Configuration
 
@@ -80,8 +108,9 @@ a new tab.
 `--all-hosts` asks every host `gh auth status` reports a login for, and puts the host in
 front of each row when there is more than one. Without it the host is `github.host`.
 
-If `gh` is missing, or not logged in to the host, the statusbar says what to run:
-`gh is not logged in to HOST: run gh auth login --hostname HOST`.
+If `gh` is missing, or not logged in to the host, the statusbar says what to run: how
+to install it (`brew install gh`), `gh auth login`, and for GitHub Enterprise the
+`github.host` setting and `gh auth login --hostname HOST`.
 
 ### `:term`
 
@@ -138,14 +167,13 @@ Quickmarks are not listed: RPC has no method that lists them.
 
 ## Bindings
 
-In `~/.ermine/config.toml`:
+The script binds `<Space>o` (`jump`), `<Space>p` (`prs`) and `<Space>T` (`term`) in
+normal mode with `keys.bind` and `if_unbound`, so a key something else binds is left
+alone. More keys, in `~/.ermine/config.toml`:
 
 ```toml
 [bindings.normal]
-"gj" = "jump"
-"gp" = "prs"
 "gP" = "prs --review"
-"gT" = "term"
 ```
 
 The commands exist only while the script is connected, so a key pressed before it has

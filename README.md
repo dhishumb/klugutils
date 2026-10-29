@@ -48,6 +48,13 @@ tar xzf ermine-${VERSION}-${TRIPLE}.tar.gz && cd ermine-${VERSION}-${TRIPLE}
 ERMINE_BUNDLE=. ./scripts/install.sh
 ```
 
+To upgrade, run the same script with `--upgrade` (from a tarball, `ERMINE_BUNDLE=.
+./scripts/install.sh --upgrade`). Ermine can stay open: the installer saves its windows,
+restarts it on the new version and reopens them, tabs and panes included.
+
+`:jump` (`<Space>o`), `:prs` (`<Space>p`) and `:term` (`<Space>T`) come with the bundle
+([extras/README.md](extras/README.md)).
+
 Coming from 0.x: run `ermine --check-config`; it lists every name 1.0.0 removed that your
 config still uses, with what to write instead.
 

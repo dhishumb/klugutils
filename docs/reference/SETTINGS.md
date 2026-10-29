@@ -9,7 +9,7 @@ Ermine accepts every qutebrowser setting so a qutebrowser configuration loads, b
 
 ## Sections
 
-[general](#general) · [search](#search) · [session](#session) · [qt](#qt) · [auto_save](#auto_save) · [content](#content) · [completion](#completion) · [downloads](#downloads) · [editor](#editor) · [fileselect](#fileselect) · [hints](#hints) · [input](#input) · [keyhint](#keyhint) · [messages](#messages) · [prompt](#prompt) · [scrolling](#scrolling) · [spellcheck](#spellcheck) · [statusbar](#statusbar) · [tabs](#tabs) · [url](#url) · [window](#window) · [zoom](#zoom) · [colors](#colors) · [fonts](#fonts) · [bindings](#bindings) · [logging](#logging) · [auth](#auth) · [panes](#panes)
+[general](#general) · [search](#search) · [session](#session) · [qt](#qt) · [auto_save](#auto_save) · [content](#content) · [completion](#completion) · [downloads](#downloads) · [editor](#editor) · [fileselect](#fileselect) · [hints](#hints) · [input](#input) · [keyhint](#keyhint) · [messages](#messages) · [prompt](#prompt) · [scrolling](#scrolling) · [spellcheck](#spellcheck) · [statusbar](#statusbar) · [tabs](#tabs) · [url](#url) · [window](#window) · [zoom](#zoom) · [colors](#colors) · [fonts](#fonts) · [bindings](#bindings) · [logging](#logging) · [auth](#auth) · [panes](#panes) · [extras](#extras)
 
 ## general
 
@@ -2886,3 +2886,13 @@ Level for console (stdout/stderr) logs. Ignored if the `--loglevel` or `--debug`
 
 - Type: `Bool`
 - Default: `true`
+
+## extras
+
+### extras.enabled
+
+Start the `ermine-extras` script that ships with Ermine once the first tab exists, as a `startup` entry would be: it adds `:jump` (a fuzzy picker over every tab, pane and bookmark), `:prs` (your open pull requests, through `gh`) and `:term` (a terminal in the local clone of the GitHub repository on the page), bound to `<Space>o`, `<Space>p` and `<Space>T` where those keys are free. Skipped when a `startup` entry runs an `ermine-extras` of its own. Its configuration is `extras.toml` in the Ermine home directory. Applies at the next start.
+
+- Type: `Bool`
+- Default: `true`
+- Needs a restart

@@ -42,6 +42,35 @@ their `Upgrading` part here names each one.
   send a mouse wheel over the page instead. `<Ctrl-p>` in the download prompt
   (`:prompt-open-download --pdfjs`) shows the file in a new tab rather than saving it.
   `content.pdfjs` stays without effect: there is no pdf.js, the viewer is Chromium's.
+- Upgrading no longer means quitting Ermine first. `install.sh` refused to replace a bundle
+  that was running, so an upgrade with Ermine open did nothing until you quit and re-ran
+  it. Now, in both modes, when the installed Ermine runs on your home directory the script
+  asks it over RPC to save every window (session `_upgrade`) and quit, waits for it to
+  exit, installs the new bundle and starts it detached from the terminal, which reopens the
+  same windows with their tabs, panes, layouts and current tabs and deletes `_upgrade`. It
+  then prints `restarted Ermine 1.3.0 → 1.4.0 with 2 windows, 9 tabs`. A browser cannot
+  replace itself in place the way plyterm's daemon does, since Chromium starts its helpers
+  from the bundle, so this is save, quit, replace, relaunch, restore in one step. Private
+  windows are never saved and close (the script says so). If Ermine does not answer or does
+  not exit within 15 s, nothing is killed or replaced and the script stops as before;
+  `ERMINE_NO_RESTART=1` keeps that old behaviour.
+- `:jump`, `:prs` and `:term` work out of the box. They come from `ermine-extras`, which
+  had to be built with `cargo install` and added to `startup` by hand, so they did not
+  exist for anyone who had not. `cargo xtask bundle` now puts `ermine-extras` in the
+  bundle next to `ermine-cli`, and Ermine starts it once the first tab is open, like a
+  `startup` entry. It binds `<Space>o` to `:jump`, `<Space>p` to `:prs` and `<Space>T` to
+  `:term`, each only if nothing binds that key already, so the keys page (F1) lists them.
+  `extras.enabled = false` turns it off; a `startup` entry that runs an `ermine-extras` of
+  your own is used instead of the bundled one. `:prs` without the GitHub CLI, or without a
+  login, now says how to install it (`brew install gh`), how to log in, and for GitHub
+  Enterprise which setting names the host.
+- Sessions remember where each window was. Every window's position and size is saved
+  (`geometry`) and restored by `:session-load`, `:restart`, `auto_save.session` and the
+  upgrade. A window whose place is no longer on any display keeps its size and lets the
+  system place it. Sessions without it load as before.
+- RPC `keys.bind` takes `if_unbound`: the key is bound only when nothing binds it in that
+  mode yet, and the result's new `bound` field says whether it was. `ermine-extras` uses it
+  for its default keys.
 
 ### Changed
 
@@ -79,6 +108,20 @@ their `Upgrading` part here names each one.
   problem with a long file name). The title of a prompt with an answer field now takes at
   most 60% of the bar, the `gM` title names the page by its title, and the empty field
   says what to type ("no folders yet: type a name to create one (Work/Jira)").
+- `:restart` came back with a start page and none of the tabs it had saved: it relaunched
+  with `:session-load _restart`, which is refused without `--force` because `_restart` is
+  an internal session. It now loads it with `--force` and deletes it afterwards, and a
+  first `ermine ':session-load NAME'` argument opens that session in place of the start
+  page (and of `_autosave`), so no extra tab appears.
+
+### Upgrading
+
+- The session file format gains an optional `geometry = {x, y, width, height}` table per
+  window (`docs/INTERFACES.md`); older Ermines ignore it, older files load unchanged.
+- New setting `extras.enabled` (default `true`), new RPC parameter `keys.bind`
+  `if_unbound` and result field `bound`, and the internal session name `_upgrade`.
+- Upgrading from 1.3.0 restores the windows and tabs but not their positions: 1.3.0 does
+  not save them. Later upgrades do.
 
 ## [1.3.0] — 2026-10-29
 

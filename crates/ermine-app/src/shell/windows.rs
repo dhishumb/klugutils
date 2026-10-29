@@ -28,6 +28,75 @@ pub struct PendingWindow {
     pub tabs: Vec<SessionTab>,
     pub current: usize,
     pub private: bool,
+    /// Where a restored window was.
+    pub geometry: Option<session::Geometry>,
+}
+
+thread_local! {
+    /// The window whose page `focus_page` focused last, and when.
+    static PAGE_FOCUSED: std::cell::Cell<Option<(u32, Instant)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(super) fn page_focused(win: u32) {
+    PAGE_FOCUSED.set(Some((win, Instant::now())));
+}
+
+/// A window manager focus for `win` right after another window's page took the
+/// keyboard: handing it to `win`'s page too would start a bounce. On X11, with two
+/// windows restored at once and the pointer over both, each `focus_page` made the window
+/// manager focus the other window, forever (the event loop starved: RPC went unanswered).
+pub(super) fn focus_bounce(win: u32) -> bool {
+    PAGE_FOCUSED
+        .get()
+        .is_some_and(|(w, t)| w != win && t.elapsed() < Duration::from_millis(300))
+}
+
+/// A window's place for a session: outer position and inner size in logical pixels.
+/// `None` where the platform does not tell (Wayland has no global positions).
+pub(super) fn geometry_of(w: &Window) -> Option<session::Geometry> {
+    let scale = w.scale_factor();
+    let pos = w.outer_position().ok()?.to_logical::<f64>(scale);
+    let size = w.inner_size().to_logical::<f64>(scale);
+    Some(session::Geometry {
+        x: pos.x.round() as i32,
+        y: pos.y.round() as i32,
+        width: size.width.round().max(1.0) as u32,
+        height: size.height.round().max(1.0) as u32,
+    })
+}
+
+/// Whether a window at `g` shows on one of `monitors`: its top-left corner, with room for
+/// the title bar, lies on one. A display that was unplugged since would put it out of
+/// reach. No monitors listed (some platforms) counts as yes.
+pub(super) fn on_screen(
+    monitors: impl Iterator<Item = winit::monitor::MonitorHandle>,
+    g: session::Geometry,
+) -> bool {
+    let mut any = false;
+    for m in monitors {
+        any = true;
+        let scale = m.scale_factor();
+        let (x, y) = (g.x as f64 * scale, g.y as f64 * scale);
+        let (mx, my) = (m.position().x as f64, m.position().y as f64);
+        let (mw, mh) = (m.size().width as f64, m.size().height as f64);
+        if x >= mx - 40.0 * scale
+            && x < mx + mw - 100.0 * scale
+            && y >= my - 40.0 * scale
+            && y < my + mh - 100.0 * scale
+        {
+            return true;
+        }
+    }
+    !any
+}
+
+/// Move and resize an open window to `g` (the size alone when the place is off-screen).
+pub(super) fn place_window(w: &Window, g: session::Geometry) {
+    let _ = w.request_inner_size(winit::dpi::LogicalSize::new(g.width, g.height));
+    if on_screen(w.available_monitors(), g) {
+        w.set_outer_position(winit::dpi::LogicalPosition::new(g.x, g.y));
+    }
 }
 
 /// Chrome state that belongs to the shell, not to a window: it follows the active window.
@@ -193,6 +262,21 @@ impl Shell {
             tabs,
             current,
             private,
+            geometry: None,
+        });
+    }
+
+    /// Ask the event loop for a session's window, where it was. Like every new window it
+    /// becomes the active one.
+    pub(super) fn open_session_window(&mut self, w: &session::SessionWindow) {
+        if w.tabs.is_empty() {
+            return;
+        }
+        self.pending_windows.push(PendingWindow {
+            tabs: w.tabs.clone(),
+            current: w.current,
+            private: false,
+            geometry: w.geometry,
         });
     }
 

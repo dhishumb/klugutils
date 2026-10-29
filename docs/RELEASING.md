@@ -139,6 +139,11 @@ ERMINE_BUNDLE=. ./scripts/install.sh --upgrade
 ermine --version          # -> ermine ${VERSION}
 ```
 
+A running Ermine need not be quit first: `--upgrade` saves its windows (session
+`_upgrade`), quits it, installs, and restarts the new version with them, then prints
+`restarted Ermine OLD → ${VERSION} with N windows, M tabs`. Check that line, and that
+`ermine-cli version` names the new version.
+
 ## CEF updates
 
 Chromium ships security fixes about weekly, so a stale CEF is the main real-world risk.

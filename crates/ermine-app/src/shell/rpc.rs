@@ -360,24 +360,32 @@ impl Shell {
         }
     }
 
-    /// `startup = [...]` from config.toml: run each entry with the socket in its
-    /// environment once the first tab exists.
+    /// `startup = [...]` from config.toml, then the bundled `ermine-extras`
+    /// (`bundled_extras`): run each with the socket in its environment once the first tab
+    /// exists.
     pub(super) fn run_startup_scripts(&mut self) {
-        let entries = self.core.config.startup.clone();
-        if entries.is_empty() {
-            return;
-        }
-        let socket = crate::rpc::socket().map(|p| p.display().to_string());
-        for entry in entries {
-            let mut parts = ermine_core::split::split(&entry, false);
+        // (program, arguments, what the log and errors call it)
+        let mut entries: Vec<(String, Vec<String>, String)> = Vec::new();
+        for entry in &self.core.config.startup {
+            let mut parts = ermine_core::split::split(entry, false);
             if parts.is_empty() {
                 continue;
             }
             let cmd = crate::process::expand_user(&parts.remove(0));
-            let args: Vec<String> = parts
+            let args = parts
                 .iter()
                 .map(|a| crate::process::expand_user(a))
                 .collect();
+            entries.push((cmd, args, entry.clone()));
+        }
+        if let Some(extras) = self.bundled_extras(&entries) {
+            entries.push((extras, Vec::new(), "ermine-extras (bundled)".into()));
+        }
+        if entries.is_empty() {
+            return;
+        }
+        let socket = crate::rpc::socket().map(|p| p.display().to_string());
+        for (cmd, args, entry) in entries {
             let mut env = vec![(
                 "ERMINE_DIR".to_string(),
                 crate::ermine_dir().display().to_string(),
@@ -408,6 +416,28 @@ impl Shell {
                 self.error(format!("startup: {entry}: {e}"));
             }
         }
+    }
+
+    /// The `ermine-extras` shipped next to the executable (`cargo xtask bundle` puts it
+    /// there), unless `extras.enabled` is off, a `startup` entry runs an `ermine-extras`
+    /// already (the user's own build wins, and the commands are not registered twice), or
+    /// there is none (a plain `cargo build`).
+    fn bundled_extras(&self, startup: &[(String, Vec<String>, String)]) -> Option<String> {
+        if !self.core.config.get_bool("extras.enabled") {
+            return None;
+        }
+        let own = startup.iter().any(|(cmd, _, _)| {
+            std::path::Path::new(cmd).file_name() == Some(std::ffi::OsStr::new("ermine-extras"))
+        });
+        if own {
+            tracing::debug!("startup runs its own ermine-extras: the bundled one stays off");
+            return None;
+        }
+        let path = std::env::current_exe()
+            .ok()?
+            .parent()?
+            .join("ermine-extras");
+        path.is_file().then(|| path.display().to_string())
     }
 
     pub fn rpc_request(&mut self, conn: u64, req: Request, mut responder: Option<Responder>) {
@@ -1086,10 +1116,24 @@ impl Shell {
                 let key = str_of(&p, "key").ok_or_else(|| invalid("key required"))?;
                 let command = str_of(&p, "command").ok_or_else(|| invalid("command required"))?;
                 let mode = str_of(&p, "mode").unwrap_or_else(|| "normal".into());
-                KeySequence::parse(&key)
+                let seq = KeySequence::parse(&key)
                     .map_err(|e| invalid(&format!("invalid key {key}: {e}")))?;
                 KeyMode::from_name(&mode)
                     .ok_or_else(|| invalid(&format!("unknown mode {mode}")))?;
+                // A script's default binding gives way to whatever binds the key already
+                // (a default, config.toml, `:bind`, another script).
+                if bool_of(&p, "if_unbound")
+                    && let Some((_, bound)) = self
+                        .core
+                        .modeman
+                        .config()
+                        .bindings_for(&mode)
+                        .find(|(k, _)| **k == seq)
+                {
+                    return Ok(
+                        json!({"key": key, "mode": mode, "command": bound.to_string(), "bound": false}),
+                    );
+                }
                 let first = command.split_whitespace().next().unwrap_or("");
                 if self.core.registry.get(first).is_none()
                     && !self.core.parser_config.aliases.contains_key(first)
@@ -1105,7 +1149,7 @@ impl Shell {
                 if !c.binds.contains(&(mode.clone(), key.clone())) {
                     c.binds.push((mode.clone(), key.clone()));
                 }
-                Ok(json!({"key": key, "mode": mode, "command": command}))
+                Ok(json!({"key": key, "mode": mode, "command": command, "bound": true}))
             }
             "keys.unbind" => {
                 let key = str_of(&p, "key").ok_or_else(|| invalid("key required"))?;

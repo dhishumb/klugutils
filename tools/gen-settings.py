@@ -44,8 +44,8 @@ def desc_for(name, desc):
     return desc.replace("qutebrowser", "Ermine")
 
 # Ermine-only settings (the `auth.*` and `panes.*` namespaces, which qutebrowser does not
-# have, `content.javascript.jit` and `content.viewer.*`); same shape as configdata.yml
-# entries.
+# have, `content.javascript.jit`, `content.viewer.*` and `extras.enabled`); same shape
+# as configdata.yml entries.
 EXTRA = {
     "auth.kerberos.server_allowlist": {
         "type": {"name": "List", "valtype": "String"}, "default": [], "restart": True,
@@ -111,6 +111,10 @@ EXTRA = {
     "content.viewer.markdown": {
         "type": "Bool", "default": True, "supports_pattern": True,
         "desc": "Show Markdown documents (`text/markdown`, `text/x-markdown`, and `text/plain` whose path ends in `.md` or `.markdown`, such as raw.githubusercontent.com and `file://` READMEs) rendered: headings, lists, tables, code. Raw HTML in the document is shown as text, and `javascript:`, `data:` and `file:` links as their text. The Raw checkbox at the top shows the text as served. Takes URL patterns. Documents over 1 MB stay raw. Applies to pages loaded after a change.",
+    },
+    "extras.enabled": {
+        "type": "Bool", "default": True, "restart": True,
+        "desc": "Start the `ermine-extras` script that ships with Ermine once the first tab exists, as a `startup` entry would be: it adds `:jump` (a fuzzy picker over every tab, pane and bookmark), `:prs` (your open pull requests, through `gh`) and `:term` (a terminal in the local clone of the GitHub repository on the page), bound to `<Space>o`, `<Space>p` and `<Space>T` where those keys are free. Skipped when a `startup` entry runs an `ermine-extras` of its own. Its configuration is `extras.toml` in the Ermine home directory. Applies at the next start.",
     },
 }
 

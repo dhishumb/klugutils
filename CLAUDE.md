@@ -475,6 +475,22 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   Connections own their commands and `Scope::Temp` bindings; both go on disconnect.
   `startup = [...]` entries run from `open_initial_tab` with `ERMINE_RPC_SOCKET` set.
 
+- Upgrades hot-swap (`install.sh` `swap_out`/`swap_in`): the browser holding ERMINE_DIR's
+  profile (`cache/cef/SingletonLock` -> `host-pid`) is asked over RPC, with 1.3.0-era
+  commands only, to `:session-save --force _upgrade` and `quit`; the new build starts
+  detached with `:session-load --force --temp --delete _upgrade`. A first `:session-load`
+  argument replaces the start page and `_autosave` (`open_initial_tab`; `:restart` relies
+  on it). Never killed: no answer or no exit within 15 s falls back to the refusal.
+  Sessions carry window `geometry`; a tiling window manager (the dev Mac runs one)
+  overrides it, so check geometry on megabox's openbox. A restore that replaces the
+  window's tabs opens the session's active window last (`load_session_tabs`): windows
+  opened behind the active one made openbox and `focus_page` bounce the focus between
+  two windows forever (RPC starved); `windows::focus_bounce` also drops a WM focus that
+  comes within 300 ms of another window's `focus_page`.
+- `ermine-extras` ships in the bundle and starts from `run_startup_scripts`
+  (`bundled_extras`: `extras.enabled`, skipped when a `startup` entry runs one); its keys
+  go through `keys.bind` `if_unbound`.
+
 - Auth: `auth.kerberos.*` and `content.proxy` are Chromium switches, so `early::load`
   reads config.toml/autoconfig.toml before `cef::initialize` (the shell's `Core` does not
   exist yet). CEF's preference managers refuse Chromium's auth prefs (`auth.schemes`

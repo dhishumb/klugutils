@@ -270,8 +270,10 @@ impl Shell {
             return self.error("restart: cannot find the executable".into());
         };
         // `sh` waits for the profile lock to go (main.rs retries for a few seconds too).
+        // `--force` because `_restart` is internal; a first `:session-load` replaces the
+        // start page (`open_initial_tab`); `--delete` leaves no stale `_restart` behind.
         let script = format!(
-            "sleep 1; exec {} ':session-load _restart'",
+            "sleep 1; exec {} ':session-load --force --temp --delete _restart'",
             shell_quote(&exe.display().to_string())
         );
         let mut cmd = std::process::Command::new("sh");

@@ -15,6 +15,15 @@
 #
 #   --upgrade Bundle only: install the bundle and stop. ~/.ermine/ is not touched.
 #
+# A running Ermine is swapped, in both modes: when the Ermine installed here runs on this
+# ERMINE_DIR, the script asks it over RPC (its bundled ermine-cli) to save every window to
+# the session `_upgrade` and quit, waits for it to exit (15 s at most), installs the new
+# bundle and starts it detached from this terminal with `:session-load _upgrade`: the
+# same windows, where they were, with their tabs, panes, layouts and current tabs. Private
+# windows are never saved, so they close. If the running Ermine does not answer or does
+# not exit in time, nothing is replaced (it is never killed) and the script stops as
+# before, with ERMINE_FORCE=1 as the way past it.
+#
 # Sources for the bundle (checked in order):
 #
 #   1. $ERMINE_BUNDLE            directory holding Ermine.app (macOS) or ermine/ (Linux);
@@ -29,6 +38,7 @@
 #   ERMINE_SKIP_CODESIGN=1       ./scripts/install.sh   # macOS: leave the bundle unsigned
 #   ERMINE_CODESIGN_CERT=name    ./scripts/install.sh   # macOS: sign with this identity
 #   ERMINE_FORCE=1               ./scripts/install.sh   # replace the bundle while Ermine runs
+#   ERMINE_NO_RESTART=1          ./scripts/install.sh   # no swap: stop if Ermine runs (as before 1.4)
 #   SKIP_BUILD=1                 ./scripts/install.sh   # reuse bundle/ as it is
 #
 # macOS signs the bundle with a stable self-signed identity (`ermine-codesign`, created in
@@ -69,6 +79,8 @@ PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
 LIB_DIR="$PREFIX/lib"
 ERMINE_DIR="${ERMINE_DIR:-$HOME/.ermine}"
+# ermine-cli and the relaunched Ermine find the socket and profile from it.
+export ERMINE_DIR
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
 info() { printf '\033[36m▸\033[0m %s\n' "$*"; }
@@ -134,6 +146,203 @@ refuse_if_running() {
     fi
 }
 
+# 2b. ...unless it can be swapped (see the header): save, quit, replace, relaunch, restore.
+#     `swap_out` runs before the bundle is replaced and sets SWAPPED=1 when the running
+#     Ermine saved its windows and exited; `swap_in` starts the new one afterwards.
+SWAPPED=0
+SWAP_CLI=""
+SWAP_FROM=""
+SWAP_WINDOWS=0
+SWAP_TABS=0
+SWAP_PRIVATE=0
+
+# Run "$@" (an executable, not a function) for at most $1 seconds. Only the command
+# itself is stopped on a timeout: it is ermine-cli, never the browser.
+with_timeout() {
+    local secs="$1"; shift
+    "$@" &
+    local pid=$! ticks=0
+    while kill -0 "$pid" 2>/dev/null; do
+        if (( ticks >= secs * 10 )); then
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            return 124
+        fi
+        sleep 0.1
+        ticks=$((ticks + 1))
+    done
+    wait "$pid"
+}
+
+# Ask the running Ermine through ermine-cli (ERMINE_DIR picks the socket).
+ask_ermine() { with_timeout "${ASK_SECS:-10}" "$SWAP_CLI" "$@"; }
+
+# Whether process $1 runs the executable $2.
+pid_runs() {
+    local pid="$1" exe="$2"
+    [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null || return 1
+    if [[ -e "/proc/$pid/exe" ]]; then
+        [[ "/proc/$pid/exe" -ef "$exe" ]]
+        return
+    fi
+    local args
+    args="$(ps -o args= -p "$pid" 2>/dev/null)" || return 1
+    [[ "$args" == "$exe" || "$args" == "$exe "* ]]
+}
+
+# Main processes of executable $1 (Linux helpers are the same file with --type=).
+main_pids() {
+    local exe="$1" pid
+    for pid in $(pgrep -f "^${exe}( |\$)" 2>/dev/null); do
+        [[ "$(ps -o args= -p "$pid" 2>/dev/null)" == *" --type="* ]] || echo "$pid"
+    done
+}
+
+# The browser process that holds ERMINE_DIR's Chromium profile: its SingletonLock is a
+# symlink to "host-pid".
+profile_pid() {
+    local lock target
+    for lock in "$ERMINE_DIR/cache/cef/default/SingletonLock" "$ERMINE_DIR/cache/cef/SingletonLock"; do
+        if target="$(readlink "$lock" 2>/dev/null)"; then
+            echo "${target##*-}"
+            return
+        fi
+    done
+}
+
+# Windows, tabs and private windows from `window.list` (compact JSON, one flat object per
+# window), into SWAP_WINDOWS/SWAP_TABS/SWAP_PRIVATE.
+count_windows() {
+    local json="$1" w tabs
+    SWAP_WINDOWS=0 SWAP_TABS=0 SWAP_PRIVATE=0
+    while IFS= read -r w; do
+        [[ -n "$w" ]] || continue
+        if [[ "$w" == *'"private":true'* ]]; then
+            SWAP_PRIVATE=$((SWAP_PRIVATE + 1))
+            continue
+        fi
+        tabs="$(printf '%s' "$w" | sed -n 's/.*"tabs":\([0-9]*\).*/\1/p')"
+        SWAP_WINDOWS=$((SWAP_WINDOWS + 1))
+        SWAP_TABS=$((SWAP_TABS + ${tabs:-0}))
+    done < <(printf '%s' "$json" | grep -o '{[^{}]*}')
+}
+
+plural() { if [[ "$1" == 1 ]]; then echo "$1 $2"; else echo "$1 ${2}s"; fi; }
+
+# $1 the installed executable, then candidate ermine-cli paths (the installed copy's, the
+# new bundle's: RPC protocol 1 since 1.0, so either can talk to either).
+swap_out() {
+    local exe="$1"; shift
+    if [[ "${ERMINE_NO_RESTART:-0}" == "1" ]]; then
+        refuse_if_running "$exe"
+        return
+    fi
+    local pid mains
+    mains="$(main_pids "$exe")"
+    pid="$(profile_pid)"
+    if ! pid_runs "$pid" "$exe"; then
+        # The profile is not held by this copy: Ermine runs from elsewhere (a source tree,
+        # another prefix) or on another ERMINE_DIR. As before: refuse only for this copy.
+        pid=""
+        [[ "$(printf '%s\n' "$mains" | grep -c .)" == 1 ]] && pid="$mains"
+        if [[ -z "$pid" ]]; then
+            refuse_if_running "$exe"
+            return
+        fi
+    fi
+    if [[ "$(printf '%s\n' "$mains" | grep -c .)" -gt 1 ]]; then
+        warn "several Ermines run from $exe (other ERMINE_DIRs): not restarting them."
+        refuse_if_running "$exe"
+        return
+    fi
+    local c
+    for c in "$@"; do
+        if [[ -x "$c" ]]; then SWAP_CLI="$c"; break; fi
+    done
+    local sock version list
+    if [[ -z "$SWAP_CLI" ]] \
+        || ! sock="$("$SWAP_CLI" socket 2>/dev/null)" \
+        || ! version="$(ASK_SECS=5 ask_ermine --json call version 2>/dev/null)"; then
+        warn "Ermine (pid $pid) is running but does not answer on its RPC socket; it is left alone."
+        refuse_if_running "$exe"
+        return
+    fi
+    SWAP_FROM="$(printf '%s' "$version" | sed -n 's/.*"ermine":"\([^"]*\)".*/\1/p')"
+    list="$(ask_ermine --json call window.list 2>/dev/null || true)"
+    count_windows "$list"
+    info "Ermine ${SWAP_FROM:-?} is running (pid $pid, socket $sock): saving its windows to restart it after the upgrade"
+    if [[ "$SWAP_PRIVATE" -gt 0 ]]; then
+        warn "$(plural "$SWAP_PRIVATE" "private window") will close: private windows are never saved."
+    fi
+    if ! ask_ermine ':session-save --force --quiet _upgrade' >/dev/null \
+        || [[ ! -f "$ERMINE_DIR/sessions/_upgrade.toml" ]]; then
+        warn "Ermine could not save its windows (session _upgrade); it is left running."
+        refuse_if_running "$exe"
+        return
+    fi
+    # `quit` closes the socket at once, so its answer may never come; the pid tells.
+    ASK_SECS=5 ask_ermine call quit >/dev/null 2>&1 || true
+    local ticks=0
+    while kill -0 "$pid" 2>/dev/null; do
+        if (( ticks >= 150 )); then
+            warn "Ermine (pid $pid) did not exit within 15 s; nothing was replaced and it was not killed."
+            warn "Its windows are saved: once it is gone, re-run this script, or restore them with"
+            warn "    ermine ':session-load --force --delete _upgrade'"
+            exit 1
+        fi
+        sleep 0.1
+        ticks=$((ticks + 1))
+    done
+    # Chromium's helpers go with the browser; give them a moment before their files do.
+    ticks=0
+    while pgrep -f "^${exe%/*}/" >/dev/null 2>&1 && (( ticks < 50 )); do
+        sleep 0.1
+        ticks=$((ticks + 1))
+    done
+    SWAPPED=1
+    ok "Ermine ${SWAP_FROM:-?} saved $(plural "$SWAP_WINDOWS" window), $(plural "$SWAP_TABS" tab) and quit"
+}
+
+# Start the new Ermine ($1) detached from this terminal, as `:restart` does: by path (Launch
+# Services might pick another copy), its own process group, no inherited bundle id, the
+# log in ERMINE_DIR. It loads `_upgrade` instead of the start page and deletes it. $2 is
+# its ermine-cli, to wait for it and report.
+swap_in() {
+    [[ "$SWAPPED" == 1 ]] || return 0
+    local exe="$1" cli="$2" log="$ERMINE_DIR/ermine.log"
+    (
+        set -m
+        env -u __CFBundleIdentifier ERMINE_NEW_INSTANCE=1 ERMINE_FOREGROUND=1 \
+            "$exe" ':session-load --force --temp --delete _upgrade' \
+            </dev/null >"$log" 2>&1 &
+    ) 2>/dev/null
+    SWAP_CLI="$cli"
+    local ticks=0
+    until ASK_SECS=2 ask_ermine --json call version >/dev/null 2>&1; do
+        if (( ticks >= 30 )); then
+            warn "the new Ermine did not answer within 30 s (log: $log). Your windows are saved:"
+            warn "    ermine ':session-load --force --delete _upgrade'"
+            return 0
+        fi
+        sleep 1
+        ticks=$((ticks + 1))
+    done
+    # The session is deleted once it is loaded; further windows open right after.
+    ticks=0
+    while [[ -f "$ERMINE_DIR/sessions/_upgrade.toml" ]] && (( ticks < 100 )); do
+        sleep 0.1
+        ticks=$((ticks + 1))
+    done
+    sleep 1
+    local before_w="$SWAP_WINDOWS" before_t="$SWAP_TABS" to
+    count_windows "$(ask_ermine --json call window.list 2>/dev/null || true)"
+    to="$("$exe" --version 2>/dev/null | sed 's/^ermine //')"
+    ok "restarted Ermine ${SWAP_FROM:-?} → ${to:-?} with $(plural "$SWAP_WINDOWS" window), $(plural "$SWAP_TABS" tab)"
+    if [[ "$SWAP_WINDOWS" != "$before_w" || "$SWAP_TABS" != "$before_t" ]]; then
+        warn "before the upgrade it had $(plural "$before_w" window), $(plural "$before_t" tab) (log: $log)"
+    fi
+}
+
 # 3. Install the bundle.
 mkdir -p "$BIN_DIR"
 if [[ "$OS" == "Darwin" ]]; then
@@ -144,7 +353,8 @@ if [[ "$OS" == "Darwin" ]]; then
     fi
     mkdir -p "$APP_DIR"
     APP="$APP_DIR/Ermine.app"
-    refuse_if_running "$APP/Contents/MacOS/ermine"
+    swap_out "$APP/Contents/MacOS/ermine" "$APP/Contents/MacOS/ermine-cli" \
+        "$SRC/Ermine.app/Contents/MacOS/ermine-cli"
     rm -rf "$APP"
     # ditto keeps the framework's symlinks and resource layout intact; cp -R is fine too
     # but ditto is what Apple's own tooling uses for bundles.
@@ -172,7 +382,7 @@ LAUNCHER
 else
     mkdir -p "$LIB_DIR"
     DEST="$LIB_DIR/ermine"
-    refuse_if_running "$DEST/ermine"
+    swap_out "$DEST/ermine" "$DEST/ermine-cli" "$SRC/ermine-cli"
     rm -rf "$DEST"
     cp -a "$SRC" "$DEST"
     ok "installed $DEST ($(du -sh "$DEST" | cut -f1))"
@@ -300,6 +510,13 @@ case ":${PATH}:" in
         ;;
 esac
 
+# 5b. The Ermine that swap_out stopped comes back, new version, same windows.
+if [[ "$OS" == "Darwin" ]]; then
+    swap_in "$APP/Contents/MacOS/ermine" "$APP/Contents/MacOS/ermine-cli"
+else
+    swap_in "$DEST/ermine" "$DEST/ermine-cli"
+fi
+
 if [[ "$MODE" == "upgrade" ]]; then
     ok "upgrade done"
     exit 0
@@ -318,5 +535,8 @@ cat <<EOT
   Home dir:    $ERMINE_DIR   (ERMINE_DIR=... to relocate)
   Keys:        qutebrowser's: o / : open the command line, j k scroll, yy yank,
                / search, i insert mode, Esc back to normal, :quit
-  Upgrade:     ERMINE_BUNDLE=. ./scripts/install.sh --upgrade   (from a release tarball)
+  Upgrade:     ERMINE_BUNDLE=. ./scripts/install.sh --upgrade   (from a release tarball;
+               a running Ermine restarts on the new version with its windows)
+  Extras:      :jump (<Space>o), :prs (<Space>p), :term (<Space>T) are built in;
+               extras.enabled = false in config.toml turns them off
 EOT

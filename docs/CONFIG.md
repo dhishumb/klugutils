@@ -169,11 +169,16 @@ gh = "open -t https://github.com/"
 ## Startup scripts
 
 ```toml
-startup = ["python3 ~/.ermine/scripts/tabsearch.py", "~/.cargo/bin/ermine-extras"]
+startup = ["python3 ~/.ermine/scripts/tabsearch.py", "node ~/.ermine/scripts/hello.js"]
 ```
 
 A bare program name is looked up on Ermine's own `$PATH`, which is minimal when Ermine is
 started from the Dock, so give the full path (`~` and `~/` are expanded).
+
+`ermine-extras` (`:jump`, `:prs`, `:term`) ships in the bundle and starts by itself like a
+`startup` entry; `extras.enabled = false` turns it off. A `startup` entry that runs an
+`ermine-extras` of your own (`"~/.cargo/bin/ermine-extras"`, built from `extras/`) takes
+its place.
 
 Each entry is a command line run once the first tab exists, with `ERMINE_RPC_SOCKET` and
 `ERMINE_DIR` set, typically an RPC script that adds commands ([RPC.md](RPC.md)). Commands

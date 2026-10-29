@@ -148,6 +148,17 @@ else
     exit 1
 fi
 
+# --- the bundled ermine-extras starts with the first tab (`extras.enabled`) and binds
+# `<Space>o` to its `:jump` (only where the key is free, and gone when it exits).
+extras_bound() { [[ $(cli ':bind <Space>o' 2>/dev/null) == *"bound to 'jump'"* ]]; }
+if [[ ! -x $bundle/ermine-extras ]]; then
+    fail "no ermine-extras in $bundle"
+elif retry 15 extras_bound; then
+    pass "bundled ermine-extras registered :jump (<Space>o)"
+else
+    fail "bundled ermine-extras: <Space>o is not bound to jump: $(cli ':bind <Space>o' 2>&1)"
+fi
+
 # --- tabs and an ermine:// page
 if cli :open -t ermine://version && retry 10 has_tabs 2 && [[ $(tab_count) -eq 2 ]]; then
     pass "open -t: 2 tabs"
