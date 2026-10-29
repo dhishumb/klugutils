@@ -14,10 +14,18 @@
 //!   `ply attach` itself does from a terminal; `ply attach` run without a
 //!   terminal would run the window in-process and block), else a detached
 //!   `ply attach <s>`. Once `ply ls` lists the session (polled every
-//!   100 ms, up to 3 s) the command is typed in with `ply send`, followed
-//!   by a tail that closes the window and deletes the session when the
-//!   command ends: a dead last pane does not close a Plyterm window, so
-//!   `exec <command>` alone would leave an empty window behind.
+//!   100 ms, up to 3 s), `/bin/sh <script>` is typed in with `ply send`.
+//!   A shell that is still starting can throw typed text away, so the line
+//!   is typed again (at 0, 0.5, 1, 1.5, 2.5 … 10 s) until the script
+//!   starts, which it shows by deleting itself (up to 12 s). The script
+//!   then waits for a `go` file, written once the typing has stopped, and
+//!   flushes the terminal's input so the extra copies never reach the
+//!   command; runs the command under a no-op INT trap (Ctrl+c ends the
+//!   command, not the script); then closes the window and deletes the
+//!   session: a dead last pane does not close a Plyterm window, so `exec
+//!   <command>` alone would leave an empty window behind. The typed line
+//!   is short because a terminal's input queue holds about 1 KiB while the
+//!   shell is not reading, and text past that is lost.
 //! - Ghostty: `open -na Ghostty.app --args -e <argv…>`.
 //! - kitty: `open -na kitty.app --args <argv…>`.
 //! - Terminal.app: `osascript`, `do script "<quoted argv>"`, `activate`.
@@ -25,7 +33,7 @@
 //! Arguments are POSIX shell-quoted wherever a shell sees them.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::command;
 
@@ -205,11 +213,29 @@ fn window_pattern(session: &str) -> String {
     format!("ply attach {session}$")
 }
 
-/// The line typed into the Plyterm session: clear the echo, run the
-/// command, then close the window and delete the session.
-fn plyterm_line(ply: &Path, session: &str, argv: &[String]) -> String {
+/// The script a Plyterm session runs (`sh <script>`, typed in). It
+/// deletes itself first, which tells `open_plyterm` it started and makes
+/// any later copy of the typed line fail harmlessly; waits (up to 5 s) for
+/// `go`, which `open_plyterm` writes once it has stopped typing; then
+/// throws away whatever is still queued on the terminal (the extra copies
+/// typed while the shell was starting, which the command would otherwise
+/// read as its input), clears the echo, runs the command, closes the
+/// window and deletes the session. The no-op INT trap: Ctrl+c still stops
+/// the command (a trapped signal is reset to the default in the child),
+/// but `sh` goes on to the tail.
+fn plyterm_script(ply: &Path, session: &str, script: &Path, go: &Path, argv: &[String]) -> String {
+    let script = shell_quote(&script.to_string_lossy());
+    let go = shell_quote(&go.to_string_lossy());
     format!(
-        " clear; {}; /usr/bin/pkill -f {}; {} delete {} >/dev/null 2>&1",
+        "rm -f {script}\n\
+         i=0; while [ ! -e {go} ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i + 1)); done\n\
+         rm -f {go}\n\
+         [ -x /usr/bin/perl ] && /usr/bin/perl -MPOSIX -e 'POSIX::tcflush(0, POSIX::TCIFLUSH)' 2>/dev/null\n\
+         clear\n\
+         trap : INT\n\
+         {}\n\
+         /usr/bin/pkill -f {}\n\
+         {} delete {} >/dev/null 2>&1\n",
         shell_line(argv),
         shell_quote(&window_pattern(session)),
         shell_quote(&ply.to_string_lossy()),
@@ -217,9 +243,24 @@ fn plyterm_line(ply: &Path, session: &str, argv: &[String]) -> String {
     )
 }
 
+/// What is typed into the session: run the script (a leading space keeps
+/// it out of a history that ignores such lines). Kept short: a terminal's
+/// input queue holds about 1 KiB while the shell is not reading, and text
+/// past that is dropped.
+fn typed_line(script: &Path) -> String {
+    format!(" /bin/sh {}", shell_quote(&script.to_string_lossy()))
+}
+
 const QUICK: Duration = Duration::from_secs(3);
 /// How long Plyterm gets to list the new session.
 const PLYTERM_READY: Duration = Duration::from_secs(3);
+/// How long the session's shell gets to run the typed line (the user's zsh
+/// takes 4–5 s to start; once 9.7 s was seen).
+const SHELL_READY: Duration = Duration::from_secs(12);
+/// When the line is typed again, from the first time: a shell that is
+/// starting can throw typed text away. Ten copies of a ~80-byte line stay
+/// under the input queue's 1 KiB; the copies are flushed by the script.
+const RETYPE_AT_MS: [u64; 10] = [0, 500, 1000, 1500, 2500, 3500, 5000, 6500, 8000, 10000];
 
 /// Open `argv` in the `kind` terminal (from `resolve`), titled after
 /// `title`. Blocking (Plyterm takes a few hundred ms); run it on a
@@ -309,9 +350,60 @@ fn open_plyterm(
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    let line = plyterm_line(ply, &session, argv);
-    command::run(ply, &["send", &session, &line], QUICK)
-        .map_err(|e| format!("ply send {session}: {e}"))?;
+    let send = |text: &str| {
+        command::run(ply, &["send", &session, text], QUICK)
+            .map(|_| ())
+            .map_err(|e| format!("ply send {session}: {e}"))
+    };
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let script = std::env::temp_dir().join(format!(
+        "pk-{:x}",
+        (nanos as u64) ^ (u64::from(std::process::id()) << 40)
+    ));
+    let go = script.with_extension("go");
+    let _ = std::fs::remove_file(&go);
+    std::fs::write(&script, plyterm_script(ply, &session, &script, &go, argv))
+        .map_err(|e| format!("write {}: {e}", script.display()))?;
+    let line = typed_line(&script);
+    let begun = Instant::now();
+    let mut typed = 0;
+    // The script deletes itself when it starts.
+    while script.exists() {
+        let elapsed = begun.elapsed();
+        if elapsed >= SHELL_READY {
+            let _ = std::fs::remove_file(&script);
+            let _ = command::run(
+                Path::new("/usr/bin/pkill"),
+                &["-f", &window_pattern(&session)],
+                QUICK,
+            );
+            let _ = command::run(ply, &["delete", &session], QUICK);
+            return Err(format!(
+                "the shell in Plyterm session {session} did not start within {} s",
+                SHELL_READY.as_secs()
+            ));
+        }
+        if RETYPE_AT_MS
+            .get(typed)
+            .is_some_and(|&ms| elapsed >= Duration::from_millis(ms))
+        {
+            if let Err(e) = send(&line) {
+                let _ = std::fs::remove_file(&script);
+                return Err(e);
+            }
+            typed += 1;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    // Every `ply send` has returned, so nothing more reaches the terminal:
+    // the script may flush it and run the command.
+    std::fs::write(&go, b"").map_err(|e| format!("write {}: {e}", go.display()))?;
+    say!(
+        "terminal: {session} started after {} ms ({typed} typed)",
+        begun.elapsed().as_millis()
+    );
     Ok(session)
 }
 
@@ -436,17 +528,121 @@ mod tests {
     }
 
     #[test]
-    fn the_plyterm_line_runs_then_closes_its_window() {
-        let line = plyterm_line(
+    fn the_typed_line_and_the_script() {
+        let script = Path::new("/var/folders/x y/T/pk-1f");
+        assert_eq!(typed_line(script), " /bin/sh '/var/folders/x y/T/pk-1f'");
+        let text = plyterm_script(
             Path::new("/Users/me/.local/bin/ply"),
             "pluck-searxng",
+            Path::new("/tmp/pk-1f"),
+            Path::new("/tmp/pk-1f.go"),
             &s(&["podman", "exec", "-it", "searxng", "sh"]),
         );
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "rm -f /tmp/pk-1f", "deletes itself first");
+        assert!(lines[1].contains("[ ! -e /tmp/pk-1f.go ]"), "waits for go");
+        assert!(lines[3].contains("tcflush"), "flushes the typed copies");
         assert_eq!(
-            line,
-            " clear; podman exec -it searxng sh; /usr/bin/pkill -f 'ply attach pluck-searxng$'; \
-             /Users/me/.local/bin/ply delete pluck-searxng >/dev/null 2>&1"
+            &lines[4..],
+            [
+                "clear",
+                "trap : INT",
+                "podman exec -it searxng sh",
+                "/usr/bin/pkill -f 'ply attach pluck-searxng$'",
+                "/Users/me/.local/bin/ply delete pluck-searxng >/dev/null 2>&1",
+            ]
         );
+        // Ten copies of a line this long stay under the 1 KiB input queue.
+        let long = std::env::temp_dir().join("pk-ffffffffffffffff");
+        assert!(RETYPE_AT_MS.len() * (typed_line(&long).len() + 1) < 1000);
+    }
+
+    /// The script, run for real with a fake `ply`: it deletes itself,
+    /// waits for `go`, and its tail still runs when Ctrl+c ends the
+    /// command (`sh` with the no-op trap carries on where the command
+    /// died of SIGINT).
+    #[cfg(unix)]
+    #[test]
+    fn the_script_runs_its_tail_after_an_interrupt() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pluck-test-ply-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("log");
+        let ply = dir.join("ply");
+        std::fs::write(
+            &ply,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> {}\n",
+                shell_quote(&log.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ply, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let script = dir.join("pk-test");
+        let go = script.with_extension("go");
+        // Both get SIGINT, as Ctrl+c sends it to the foreground group;
+        // the command dies of it, as `podman logs -f` does.
+        let argv = s(&["/bin/sh", "-c", "kill -INT $PPID $$; sleep 5"]);
+        std::fs::write(
+            &script,
+            plyterm_script(&ply, "pluck-test-zz9", &script, &go, &argv),
+        )
+        .unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg(&script)
+            .env("TERM", "dumb")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let t = Instant::now();
+        while script.exists() && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!script.exists(), "the script deleted itself");
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!log.exists(), "nothing runs before go");
+        std::fs::write(&go, b"").unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "delete pluck-test-zz9\n",
+            "the tail ran"
+        );
+        assert!(!go.exists(), "go is removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Live (macOS with Plyterm, opens a window): the command gets none of
+    /// the extra typed copies as input, and the window and session go when
+    /// it ends. `cargo test --release plyterm_live -- --ignored`.
+    #[test]
+    #[ignore]
+    fn plyterm_live_the_command_reads_only_what_is_typed_to_it() {
+        let inst = Installed::detect();
+        let ply = inst.ply.clone().expect("ply installed");
+        let dir = std::env::temp_dir().join(format!("pluck-test-live-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("stdin");
+        let argv = s(&[
+            "/bin/sh",
+            "-c",
+            &format!("cat > {}", shell_quote(&out.to_string_lossy())),
+        ]);
+        let t = Instant::now();
+        let opened = open(Kind::Plyterm, &inst, "live test", &argv).unwrap();
+        eprintln!("{opened}: started in {} ms", t.elapsed().as_millis());
+        let session = session_name("live test");
+        std::thread::sleep(Duration::from_millis(500));
+        command::run(&ply, &["send", &session, "only this"], QUICK).unwrap();
+        command::run(&ply, &["send", "-n", &session, "\u{4}"], QUICK).unwrap();
+        let t = Instant::now();
+        while parse_ply_ls(&command::run(&ply, &["ls"], QUICK).unwrap()).contains(&session) {
+            assert!(t.elapsed() < Duration::from_secs(5), "session deleted");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "only this\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
