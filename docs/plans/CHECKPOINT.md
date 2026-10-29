@@ -4,6 +4,11 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-10-29)
 
+- **1.2.0 published and installed** (v1.2.0 = 56b6c8f: `content.javascript.jit` per site
+  through Chromium's JAVASCRIPT_JIT content setting, no restart; `fuzz/` with 9 cargo-fuzz
+  targets, 5 core fixes; megabox 71/71 on Vulkan and GL). The security plan's items 1-6
+  are all done; what remains is the standing CEF routine (`cargo xtask cef-check` first in
+  every release).
 - **1.1.3 published and installed** (v1.1.3 = 19f6e92, first security pass: items 1, 2,
   4, 5 of `security-hardening.md`; megabox 70/70 on Vulkan and GL). 1.1.2 = 7f05215 (memory
   pass), 1.1.1 = 094568b, 1.1.0 = 3aa7871. macOS assets only; installed in /Applications
@@ -22,8 +27,7 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 - **Linux uploads** (1.1.0 to 1.1.3 tarballs built on megabox) are blocked by the
   permission check; the user decides whether to drop them from the ritual or run the
   upload themselves.
-- **Security pass, remaining:** two builders running, item 3 (`content.javascript.jit`)
-  and item 6 (`fuzz/`). Then the queued JSON/Markdown viewers.
+- **Next:** the built-in JSON and Markdown viewers (builder running).
 - **Known gaps from 1.1.0:**
   - spellcheck: CEF `set_preference` returns 0 for every pref; Alloy shows no underlines;
   - notifications: permission wired, macOS banner display not verified;
