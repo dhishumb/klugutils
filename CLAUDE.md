@@ -168,6 +168,13 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `cmd-later`/`cmd-repeat`/`cmd-run-with-count`, `config-clear`, renderer crash reload
   (`on_render_process_terminated`) and the periodic autosave (`autosave_tick`).
   `main.rs` waits for Chromium's `SingletonLock` on a quick relaunch.
+- `crates/ermine-app/src/shell/search.rs` — `search`/`search-next`/`search-prev` on CEF find,
+  incremental search from `cmdline_edited`, `FindHandler` results (`match N of M`, not found,
+  wrap messages); `command.run` waits for the result. `ermine_core::search` holds the `/`
+  and `?` prefix rule (applied in `run_command_line`) and smart case. CEF find quirks: a
+  `find_next=0` session only counts and highlights (active match 0), and a `find_next=1`
+  step is dropped while a session is still pending. Caret mode after a search starts from
+  the match (`stop_finding(0)` keeps it as the selection).
 - `crates/ermine-app/src/shell/caret.rs` + `src/js/caret.js` — caret mode on the DOM
   Selection API (`Selection.modify`), drawn caret, `yank selection`, `selection-follow`.
 - `crates/ermine-core/src/viewer.rs` + `crates/ermine-app/src/shell/viewer.rs` +
