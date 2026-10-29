@@ -6,6 +6,64 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.17.0] — 2026-10-29
+
+**5.17.0** (minor): mark several files in the Git tab's Status pane
+and discard (or stage / unstage) them together; the auto-generated PR
+description is written from the diff, with notes for reviewers,
+instead of retelling the commit history; the HTTP tab exports hurl
+(`X` for a collection, `yC` for the request in front).
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.17.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.** The protocol
+is unchanged (v16).
+
+### Added
+
+- **Marks in the Git tab's Status pane.** `m` marks the file under the
+  cursor and moves down, `*` marks every file (again with all marked:
+  clears), `Esc` clears. While anything is marked, `d` discards the
+  marked files after one `y/N` (`discard 7 files (2 untracked deleted)
+  ?`: tracked files restored in one `git restore`, untracked deleted;
+  conflicted ones skipped and said so), and `s` / `u` stage / unstage
+  them. A marked row shows `*` before its status; the title counts
+  them. Marks survive a refresh and drop files that left the list.
+- **hurl from the HTTP tab.** `X` in the Collections tree offers `hurl
+  file` beside Bruno / Postman / OpenAPI: the collection as one `.hurl`
+  file (`{{KEY}}` kept, no profile value written). `yC` offers `hurl`
+  after the five languages: the request in front - an unsaved edit
+  included - on the clipboard. What hurl cannot express (scripts,
+  Digest / NTLM / SigV4, some checks) is counted on the status line
+  with the first one named. Checked against a real hurl 8.1.0: the
+  golden file runs green, and `hurlfmt` parses the export of all 48
+  saved requests of a real store.
+
+### Changed
+
+- **The auto-generated PR description comes from the diff.** Creating
+  a PR (`n`, then `p` in the review) and the ship pipeline's PR step
+  used to hand the model only the commit subjects and a stat, and ask
+  it to narrate them - so the description retold the commit history.
+  The prompt is now a size-capped sample of the diff (80 lines per
+  file, ~12 000 characters, lock / generated / binary files named
+  instead of shown, the whole prompt under 16 KB for an 8k-token
+  context), with the commit subjects last as context only. The model
+  writes a title, a summary of what changed and why, the changes by
+  area, and a `Notes for reviewers:` list (risky spots, what to test).
+  The draft uses the review's own range (merge base to HEAD); merge
+  commits - a merge of the base into the branch - are left out of
+  both.
+
+### Fixed
+
+- **`d` on a file deleted in the work tree** (` D` in Status) did
+  nothing; it restores the file now.
+- **Tests wrote the user's `~/.kludge/draft.log`.** The Git tab's
+  draft log is off until the server or standalone start turns it on,
+  so no test writes it; the file rotates to `draft.log.1` past 1 MB.
+
 ## [5.16.2] — 2026-10-29
 
 **5.16.2** (patch): no test in the gate times itself any more. The Git
