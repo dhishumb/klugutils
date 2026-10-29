@@ -18,7 +18,7 @@ pub fn to_html_with(md: &str, link: &dyn Fn(&str) -> String) -> String {
     blocks(&lines, link)
 }
 
-/// HTML-escape text.
+/// HTML-escape text (also for attribute values, in either kind of quotes).
 pub fn escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -27,9 +27,93 @@ pub fn escape(s: &str) -> String {
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
             _ => out.push(c),
         }
     }
+    out
+}
+
+/// The scheme of `url` as a browser's URL parser reads it: leading and trailing spaces
+/// and control characters dropped, tabs and newlines removed anywhere, lower case. None
+/// for a relative URL or a fragment.
+pub fn url_scheme(url: &str) -> Option<String> {
+    let cleaned: String = url
+        .trim_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let (scheme, _) = cleaned.split_once(':')?;
+    let mut chars = scheme.chars();
+    let first = chars.next()?;
+    let valid = first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    valid.then(|| scheme.to_ascii_lowercase())
+}
+
+/// A URL that runs code or carries a document when followed: `javascript:`, `vbscript:`,
+/// `data:`. Pages that list stored URLs (bookmarks, history) show these as text only.
+pub fn is_script_url(url: &str) -> bool {
+    matches!(
+        url_scheme(&decode_char_refs(url)).as_deref(),
+        Some("javascript" | "vbscript" | "data")
+    ) || matches!(
+        url_scheme(url).as_deref(),
+        Some("javascript" | "vbscript" | "data")
+    )
+}
+
+/// Whether a Markdown link may point at `href`: http(s), `mailto:`, `ermine://` (and its
+/// `qute://` alias), or a relative URL or fragment. Anything else (`javascript:`,
+/// `data:`, `vbscript:`, `file:`, also spelled with odd case, spaces, tabs or character
+/// references) renders as the link's text. Help pages are privileged `ermine://` origins.
+pub fn safe_link(href: &str) -> bool {
+    let ok = |u: &str| match url_scheme(u).as_deref() {
+        None => true,
+        Some(s) => matches!(s, "http" | "https" | "mailto" | "ermine" | "qute"),
+    };
+    ok(href) && ok(&decode_char_refs(href))
+}
+
+/// `&#NN;`, `&#xNN;` and the named references that can spell a scheme (`&colon;`,
+/// `&Tab;`, `&NewLine;`) decoded; everything else is left as it is.
+fn decode_char_refs(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp..];
+        let end = rest[1..].find(';').map(|i| i + 1);
+        let decoded = end.and_then(|end| {
+            let name = &rest[1..end];
+            let c = if let Some(num) = name.strip_prefix('#') {
+                match num.strip_prefix(['x', 'X']) {
+                    Some(hex) => u32::from_str_radix(hex, 16).ok(),
+                    None => num.parse().ok(),
+                }
+                .and_then(char::from_u32)
+            } else {
+                match name.to_ascii_lowercase().as_str() {
+                    "colon" => Some(':'),
+                    "tab" => Some('\t'),
+                    "newline" => Some('\n'),
+                    _ => None,
+                }
+            }?;
+            Some((c, end))
+        });
+        match decoded {
+            Some((c, end)) => {
+                out.push(c);
+                rest = &rest[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &rest[1..];
+            }
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -283,11 +367,16 @@ fn inline(s: &str, link: Link) -> String {
             }
             '[' => match link_at(&c, i) {
                 Some((label, target, next)) => {
-                    out.push_str(&format!(
-                        "<a href=\"{}\">{}</a>",
-                        escape(&link(&target)),
-                        inline(&label, link)
-                    ));
+                    let href = link(&target);
+                    if safe_link(&href) {
+                        out.push_str(&format!(
+                            "<a href=\"{}\">{}</a>",
+                            escape(&href),
+                            inline(&label, link)
+                        ));
+                    } else {
+                        out.push_str(&inline(&label, link));
+                    }
                     i = next;
                 }
                 None => {
@@ -422,6 +511,75 @@ mod tests {
             "<p><a href=\"x\"><code>:open</code></a> *not*</p>\n"
         );
         assert_eq!(html("[no link] `open"), "<p>[no link] `open</p>\n");
+    }
+
+    #[test]
+    fn link_targets_are_restricted() {
+        for ok in [
+            "https://example.org/",
+            "http://example.org/a?b=1&c=2",
+            "mailto:a@example.org",
+            "ermine://help/guide#panes",
+            "qute://settings",
+            "GUIDE.md#panes",
+            "../README.md",
+            "#modes",
+            "/abs/path",
+            "//example.org/x",
+        ] {
+            assert_eq!(
+                to_html(&format!("[x]({ok})")),
+                format!("<p><a href=\"{}\">x</a></p>\n", escape(ok)),
+                "{ok}"
+            );
+        }
+        for bad in [
+            "javascript:alert%281%29",
+            "JavaScript:alert%281%29",
+            " javascript:alert%281%29",
+            "java\tscript:alert%281%29",
+            "\u{1}javascript:alert%281%29",
+            "javascript&#58;alert%281%29",
+            "javascript&colon;alert%281%29",
+            "&#106;avascript:alert%281%29",
+            "&#x6A;avascript:alert%281%29",
+            "java&Tab;script:alert%281%29",
+            "data:text/html,<b>hi</b>",
+            "DATA:text/html;base64,PHNjcmlwdD4=",
+            "vbscript:msgbox",
+            "file:///etc/passwd",
+        ] {
+            let html = to_html(&format!("[click **me**]({bad})"));
+            assert!(!html.contains("<a"), "{bad:?}: {html}");
+            assert!(!html.contains("href"), "{bad:?}: {html}");
+            assert_eq!(html, "<p>click <strong>me</strong></p>\n", "{bad:?}");
+        }
+        // The plan's example: the target ends at the first `)`, the rest is text.
+        assert_eq!(to_html("[x](javascript:alert(1))"), "<p>x)</p>\n");
+        // An image is not Markdown here: `!` stays, the link is judged as any other.
+        assert_eq!(to_html("![i](javascript:x)"), "<p>!i</p>\n");
+        // The caller's mapping is what is checked, so a rewrite cannot smuggle one in.
+        assert_eq!(
+            to_html_with("[x](y)", &|_| "javascript:alert(1)".into()),
+            "<p>x</p>\n"
+        );
+    }
+
+    #[test]
+    fn schemes() {
+        assert_eq!(url_scheme("HTTPS://x").as_deref(), Some("https"));
+        assert_eq!(
+            url_scheme(" \tja\nva\rscript:x").as_deref(),
+            Some("javascript")
+        );
+        assert_eq!(url_scheme("a/b:c"), None);
+        assert_eq!(url_scheme("#x:y"), None);
+        assert_eq!(url_scheme("1http:x"), None);
+        assert!(is_script_url("javascript:alert(1)"));
+        assert!(is_script_url("  Data:text/html,x"));
+        assert!(is_script_url("javascript&#x3a;x"));
+        assert!(!is_script_url("https://example.org/javascript:x"));
+        assert!(!is_script_url("file:///tmp/a.html"));
     }
 
     #[test]
