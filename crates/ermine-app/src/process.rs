@@ -210,7 +210,9 @@ pub fn find_userscript(cmd: &str) -> Result<PathBuf, String> {
     ))
 }
 
-/// Directory for FIFOs (0700), like qutebrowser's runtime dir.
+/// Directory (0700) for the userscript FIFOs, page dumps and editor files, like
+/// qutebrowser's runtime dir. They hold page contents and form text, so they stay out of
+/// a shared `/tmp`.
 fn runtime_dir() -> Result<PathBuf, String> {
     use std::os::unix::fs::PermissionsExt;
     let dir = crate::ermine_dir().join("runtime");
@@ -220,11 +222,24 @@ fn runtime_dir() -> Result<PathBuf, String> {
 }
 
 fn unique_name(prefix: &str) -> String {
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
-    format!("{prefix}{}-{nanos}", std::process::id())
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}{}-{nanos}-{seq}", std::process::id())
+}
+
+/// Write a new file only this user can read (0600, never an existing file or a symlink).
+fn write_private(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    f.write_all(contents.as_bytes())
 }
 
 /// Line that the exit watcher writes into the FIFO so the reader thread stops: the reader
@@ -252,10 +267,10 @@ pub fn run_userscript(
             std::io::Error::last_os_error()
         ));
     }
-    let html_file = std::env::temp_dir().join(unique_name("ermine-userscript-html-"));
-    let text_file = std::env::temp_dir().join(unique_name("ermine-userscript-text-"));
-    std::fs::write(&html_file, html).map_err(|e| format!("Error writing QUTE_HTML: {e}"))?;
-    std::fs::write(&text_file, text).map_err(|e| format!("Error writing QUTE_TEXT: {e}"))?;
+    let html_file = dir.join(unique_name("userscript-html-"));
+    let text_file = dir.join(unique_name("userscript-text-"));
+    write_private(&html_file, &html).map_err(|e| format!("Error writing QUTE_HTML: {e}"))?;
+    write_private(&text_file, &text).map_err(|e| format!("Error writing QUTE_TEXT: {e}"))?;
     env.push(("QUTE_FIFO".into(), fifo.to_string_lossy().into_owned()));
     env.push(("QUTE_HTML".into(), html_file.to_string_lossy().into_owned()));
     env.push(("QUTE_TEXT".into(), text_file.to_string_lossy().into_owned()));
@@ -587,8 +602,10 @@ pub fn edit_text(
     on_update: Arc<dyn Fn(&mut Shell, String) + Send + Sync>,
     on_done: Option<Box<dyn FnOnce(&mut Shell, bool) + Send>>,
 ) -> Result<(), String> {
-    let file = std::env::temp_dir().join(format!("{}.txt", unique_name("ermine-editor-")));
-    std::fs::write(&file, text).map_err(|e| format!("Failed to create initial file: {e}"))?;
+    // In the 0700 runtime directory: an editor that saves through a new file and a
+    // rename gives that file the default mode, which the directory then keeps private.
+    let file = runtime_dir()?.join(format!("{}.txt", unique_name("editor-")));
+    write_private(&file, text).map_err(|e| format!("Failed to create initial file: {e}"))?;
     edit_file(command, file, caret, text, remove_file, on_update, on_done)
 }
 
@@ -625,6 +642,26 @@ mod tests {
         assert_eq!(env.visual, None);
         assert_eq!(env.editor.as_deref(), Some("nvim"));
         assert!(parse_login_env("no marker").editor.is_none());
+    }
+
+    #[test]
+    fn private_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(unique_name("ermine-private-test-"));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("dump");
+        write_private(&file, "page text").unwrap();
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "page text");
+        // Never an existing file, and never through a planted symlink.
+        assert!(write_private(&file, "again").is_err());
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(dir.join("target"), &link).unwrap();
+        assert!(write_private(&link, "x").is_err());
+        assert!(!dir.join("target").exists());
+        assert_ne!(unique_name("a-"), unique_name("a-"));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
