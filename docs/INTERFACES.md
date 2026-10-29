@@ -89,8 +89,9 @@ under [Removed in 1.0.0](#removed-in-100).
 qutebrowser's command names, arguments and flags (`crates/ermine-core/src/commands.rs`,
 generated from qutebrowser's documentation), `:later`, `;;` chaining, the `{url}`-style
 variables (`{url}`, ...) and the default aliases. Ermine's own commands: `keys`,
-`focus-input`, for bookmark folders `bookmark-move`, `bookmark-folder-rename`,
-`bookmark-folder-del`, `bookmark-import` (`chrome`, `firefox-html`, `qutebrowser`) plus
+`focus-input`, for bookmark folders `bookmark-move` (asks for the folder when none is
+given), `bookmark-folder-new`, `bookmark-folder-rename`, `bookmark-folder-del`,
+`bookmark-import` (`chrome`, `firefox-html`, `qutebrowser`) plus
 `bookmark-add`'s `-f/--folder` and `-F/--ask-folder` (bound to `gM`), and the pane
 commands. A tab has one or more panes (one web view each); commands that act on the
 page act on the focused pane of the current tab, `tab-*` commands on whole tabs:

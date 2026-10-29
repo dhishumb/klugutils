@@ -460,6 +460,18 @@ impl Bookmarks {
         self.folders.clear();
     }
 
+    /// Create an empty folder (with its ancestors), to file bookmarks into later.
+    pub fn create_folder(&mut self, path: &str) -> Result<(), Error> {
+        let path = normalize_folder(path);
+        if path.is_empty() {
+            return Err(Error::Invalid("Folder name can't be empty!".into()));
+        }
+        if !self.ensure_folder(&path) {
+            return Err(Error::Invalid(format!("Folder '{path}' already exists!")));
+        }
+        Ok(())
+    }
+
     /// Move a bookmark to `folder` (created when missing); true when the folder is new.
     pub fn move_to(&mut self, url: &str, folder: &str) -> Result<bool, Error> {
         let folder = normalize_folder(folder);
@@ -1156,6 +1168,27 @@ mod tests {
             "Can't move folder 'Archive' into itself!"
         );
         assert!(b.rename_folder("", "X").is_err());
+    }
+
+    #[test]
+    fn create_empty_folder() {
+        let mut b = Bookmarks::default();
+        assert_eq!(b.create_folder(" Work / Jira "), Ok(()));
+        assert_eq!(b.folders(), ["Work", "Work/Jira"]);
+        assert_eq!(b.count_in("Work"), 0);
+        assert_eq!(
+            b.create_folder("Work").unwrap_err().to_string(),
+            "Folder 'Work' already exists!"
+        );
+        assert!(b.create_folder("/").is_err());
+        // An empty folder survives the file.
+        let (back, _) = Bookmarks::from_toml(&b.to_toml()).unwrap();
+        assert_eq!(back.folders(), ["Work", "Work/Jira"]);
+        // Bookmarks file into it like any folder.
+        assert_eq!(
+            b.add("http://j/", "Jira", "Work/Jira", NOW, false),
+            Ok(Added::Added { new_folder: false })
+        );
     }
 
     #[test]

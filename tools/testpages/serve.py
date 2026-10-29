@@ -11,7 +11,8 @@ does not know looks like when it is loaded directly).
 fixtures in `viewer/`), whatever the system's MIME table says. The query `?plain` serves
 a file as `text/plain` (what raw.githubusercontent.com sends), `?csp` adds a strict
 `Content-Security-Policy` with `sandbox` (scripts off, no inline styles), `?nosniff`
-adds `X-Content-Type-Options: nosniff`; they combine (`?plain&csp`).
+adds `X-Content-Type-Options: nosniff`, `?attach` adds `Content-Disposition: attachment`;
+they combine (`?plain&csp`). `doc.pdf` is the PDF fixture (`make-pdf.py` writes it).
 """
 import html
 import http.server
@@ -54,6 +55,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
         if "nosniff" in flags:
             self.send_header("X-Content-Type-Options", "nosniff")
+        if "attach" in flags:
+            self.send_header("Content-Disposition", "attachment")
         super().end_headers()
 
     def do_GET(self):

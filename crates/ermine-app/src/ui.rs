@@ -77,6 +77,8 @@ pub struct DownloadColors {
 #[derive(Clone, Debug, Default)]
 pub struct PromptView {
     pub title: String,
+    /// Greyed in the empty answer field: what to type.
+    pub hint: String,
     /// Text input is taken from `ChromeState::cmdline`.
     pub input: bool,
     pub password: bool,
@@ -605,7 +607,22 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
                     .clone()
                     .filter(|_| matches!(chrome.mode, KeyMode::Prompt | KeyMode::Yesno));
                 if let Some(p) = &prompt {
-                    ui.colored_label(egui::Color32::from_rgb(255, 200, 120), &p.title);
+                    let title_color = egui::Color32::from_rgb(255, 200, 120);
+                    if p.input {
+                        // At most 60% of the bar, so a long title (a URL) never squeezes
+                        // the answer field out of sight. A question (yes/no, alert) keeps
+                        // its whole title: it is all there is to read.
+                        let max = ui.available_width() * 0.6;
+                        ui.scope(|ui| {
+                            ui.set_max_width(max);
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&p.title).color(title_color))
+                                    .truncate(),
+                            );
+                        });
+                    } else {
+                        ui.colored_label(title_color, &p.title);
+                    }
                     if p.yesno {
                         ui.colored_label(egui::Color32::from_rgb(200, 200, 200), "[y/n]");
                     } else if !p.input {
@@ -618,6 +635,7 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
                         .desired_width(f32::INFINITY)
                         .text_color(egui::Color32::WHITE)
                         .password(prompt.as_ref().is_some_and(|p| p.password))
+                        .hint_text(prompt.as_ref().map_or("", |p| p.hint.as_str()))
                         .font(egui::TextStyle::Monospace);
                     let resp = ui.add(edit);
                     if resp.changed() {
@@ -734,7 +752,19 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let width = ui.available_width();
-                let cols = [width * 0.42, width * 0.38, width * 0.20];
+                // Short first and last columns (keys, modes, folder names) give their room to
+                // the description, which is what `:keys` and most lists are searched by.
+                let longest = |col: usize| {
+                    view.categories
+                        .iter()
+                        .flat_map(|(_, rows)| rows.iter().map(move |r| r[col].chars().count()))
+                        .max()
+                        .unwrap_or(0) as f32
+                };
+                let char_w = 7.3; // monospace 12 px
+                let first = ((longest(0) + 2.0) * char_w).clamp(width * 0.12, width * 0.42);
+                let last = ((longest(2) + 2.0) * char_w).clamp(width * 0.08, width * 0.20);
+                let cols = [first, width - first - last, last];
                 // Rows (category headers and items) in one list; scrolled by whole rows so
                 // the selected item stays visible, and by the mouse wheel.
                 let mut flat: Vec<(usize, Option<usize>)> = Vec::new();

@@ -46,12 +46,88 @@ background:#dde3ef;color:#334;border-radius:.5em;font-size:1.3em;font-weight:bol
 background:#fff;border-radius:.5em}\
 .tile .name{font-weight:600;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
 .tile .host{color:#777;font-size:.8em;max-width:100%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}\
-.keys{color:#777;font-size:.85em;margin-top:2em}.keys code{margin-right:.2em}\
+.around{margin:.2em 0 1.2em}.around p{margin:.2em 0}\
+.around h2{font-size:.95em;color:#555;border:0;margin:0 0 .3em;padding:0}\
+.chip{display:inline-block;margin:0 1em .35em 0;font-size:.9em;color:#444;white-space:nowrap}\
+kbd{font-family:monospace;font-size:.95em;background:#fff;border:1px solid #ccc;\
+border-bottom-width:2px;border-radius:.3em;padding:0 .35em;color:#222}\
 @media (prefers-color-scheme: dark){body{color:#ddd;background:#1b1b1f}a{color:#8ab4f8}td.k{color:#aaa}\
 pre{background:#111;border-color:#333}tr.changed td{background:#3a3520}code{background:#2a2a2e}\
 h2{border-color:#444}.search input{background:#26262b;color:#eee;border-color:#444}\
 .tile{background:#26262b;border-color:#3a3a40;color:#ddd}.tile:hover{border-color:#777}\
-.tile .ini{background:#3a4260;color:#dde}.tile .host{color:#999}.desc,.keys{color:#aaa}p.empty{color:#888}}";
+.tile .ini{background:#3a4260;color:#dde}.tile .host{color:#999}.desc{color:#aaa}p.empty{color:#888}\
+.around h2{color:#aaa}.chip{color:#bbb}kbd{background:#26262b;border-color:#444;color:#eee}}";
+
+/// `(mode, command line)` pairs, one per key of a chip.
+type Steps = &'static [(&'static str, &'static str)];
+
+/// The start page's "Getting around" strip: `(word, steps, fallback)`. A step is
+/// `(mode, command line)`; the chip shows the key bound to each step, or the fallback
+/// command when the first step has no key.
+const GETTING_AROUND: &[(&str, Steps, &str)] = &[
+    ("back", &[("normal", "back")], ":back"),
+    ("forward", &[("normal", "forward")], ":forward"),
+    ("open URL", &[("normal", "cmd-set-text -s :open")], ":open"),
+    (
+        "new tab",
+        &[("normal", "cmd-set-text -s :open -t")],
+        ":open -t",
+    ),
+    ("follow a link", &[("normal", "hint")], ":hint"),
+    ("find on page", &[("normal", "cmd-set-text /")], ":search"),
+    (
+        "copy text",
+        &[("normal", "mode-enter caret"), ("caret", "yank selection")],
+        ":mode-enter caret",
+    ),
+    ("bookmark", &[("normal", "bookmark-add")], ":bookmark-add"),
+    (
+        "bookmark into a folder",
+        &[("normal", "bookmark-add --ask-folder")],
+        ":bookmark-add --ask-folder",
+    ),
+    (
+        "bookmarks",
+        &[("normal", "bookmark-list")],
+        ":bookmark-list",
+    ),
+    ("every key", &[("normal", "keys")], ":keys"),
+    ("help", &[("normal", "help")], ":help"),
+];
+
+/// A key as a chip shows it: `<F1>` -> `F1`, `<Ctrl-T>` -> `Ctrl-T`; sequences as they are.
+fn key_label(key: &str) -> &str {
+    match key.strip_prefix('<').and_then(|k| k.strip_suffix('>')) {
+        Some(inner) if !inner.contains(['<', '>']) => inner,
+        _ => key,
+    }
+}
+
+/// The "Getting around" strip: a chip per everyday action with the key bound to it now
+/// (`key_for(mode, command)`); an unbound action shows its command instead.
+fn getting_around(key_for: impl Fn(&str, &str) -> Option<String>) -> String {
+    let mut out = String::from("<div class=\"around\"><h2>Getting around</h2><p>");
+    for (word, steps, fallback) in GETTING_AROUND {
+        let keys: Vec<String> = steps
+            .iter()
+            .map_while(|(mode, command)| key_for(mode, command))
+            .map(|k| format!("<kbd>{}</kbd>", esc(key_label(&k))))
+            .collect();
+        let keys = if keys.is_empty() {
+            format!("<kbd>{}</kbd>", esc(fallback))
+        } else {
+            keys.join(" … ")
+        };
+        out.push_str(&format!("<span class=\"chip\">{keys} {}</span>", esc(word)));
+    }
+    out.push_str(
+        "</p><p class=\"desc\"><kbd>Esc</kbd> leaves a mode, <kbd>:</kbd> opens the command \
+         line. <a href=\"ermine://help/cheatsheet\">Cheat sheet</a> · \
+         <a href=\"ermine://help/guide\">guide</a> · \
+         <a href=\"ermine://bindings\">all bindings</a></p></div>",
+    );
+    out
+}
 
 /// How many top-level bookmarks the start page shows as tiles.
 const START_BOOKMARKS: usize = 24;
@@ -182,18 +258,25 @@ impl Shell {
                  too.</p>",
             );
         }
+        body.push_str(&getting_around(|mode, command| {
+            self.first_key(mode, command)
+        }));
         body.push_str(&tiles("Quickmarks", &quickmarks));
         body.push_str(&tiles("Bookmarks", &bookmarks));
         body.push_str(&tiles("Most visited", &top));
-        body.push_str(
-            "<p class=\"keys\"><code>o</code> open <code>O</code> open in a new tab \
-             <code>f</code> follow a link <code>d</code> close tab <code>J</code>/<code>K</code> \
-             next/previous tab <code>H</code>/<code>L</code> back/forward <code>/</code> find \
-             <code>:</code> command line <code>Esc</code> back to normal mode; \
-             <a href=\"ermine://help/cheatsheet\">cheat sheet</a>, \
-             <a href=\"ermine://bindings\">all bindings</a>, <a href=\"ermine://help\">help</a></p>",
-        );
         page("Ermine", &body)
+    }
+
+    /// The simplest key bound to exactly `command` in `mode` (the live bindings, so a
+    /// rebinding shows): a plain key before a `<...>` one, then the shortest.
+    pub(super) fn first_key(&self, mode: &str, command: &str) -> Option<String> {
+        self.core
+            .modeman
+            .config()
+            .bindings_for(mode)
+            .filter(|(_, c)| c.trim() == command)
+            .map(|(k, _)| k.to_string())
+            .min_by_key(|k| (k.starts_with('<'), k.chars().count(), k.clone()))
     }
 
     /// `ermine://sso`: the Entra device sign-in diagnostics.
@@ -267,24 +350,36 @@ impl Shell {
                 esc(why)
             ));
         }
+        let token = &self.urlmarks.token;
+        let new_folder = action("cmd-set-text -s :bookmark-folder-new ", token, "new folder");
+        let key = |command: &str, fallback: &str| {
+            esc(&self
+                .first_key("normal", command)
+                .unwrap_or_else(|| format!(":{fallback}")))
+        };
+        let (add, add_folder) = (
+            key("bookmark-add", "bookmark-add"),
+            key("bookmark-add --ask-folder", "bookmark-add --ask-folder"),
+        );
         if b.is_empty() && b.folders().is_empty() {
-            body.push_str(
-                "<p class=\"empty\">None yet. <code>M</code> bookmarks the page, \
-                 <code>gM</code> asks for a folder first, <code>:bookmark-import chrome</code> \
-                 brings Chrome's bookmarks with their folders.</p>",
-            );
+            body.push_str(&format!(
+                "<p class=\"empty\">None yet. <code>{add}</code> bookmarks the page, \
+                 <code>{add_folder}</code> asks for a folder first (type a new name to create \
+                 one). <span class=\"acts\">{new_folder}</span></p>",
+            ));
             return page("Bookmarks", &body);
         }
         body.push_str(&format!(
             "<input id=\"filter\" type=\"search\" placeholder=\"Filter by title, URL or folder \
              (gi)\" autocomplete=\"off\"><p class=\"desc\">{} bookmarks in {} folders. \
-             <code>gM</code> bookmarks the page in a folder; <code>:bookmark-move</code>, \
-             <code>:bookmark-folder-rename</code> and <code>:bookmark-folder-del</code> \
-             organize them, as the links here do.</p>",
+             <code>{add}</code> bookmarks a page, <code>{add_folder}</code> into a folder (on a \
+             page already bookmarked it moves it). Here, <b>move</b> asks for a folder \
+             (a new name creates it), <b>rename</b> renames or nests a folder \
+             (<code>Work/Old</code>), <b>delete</b> on a folder moves its bookmarks up. \
+             <span class=\"acts\">{new_folder}</span></p>",
             b.len(),
             b.folders().len()
         ));
-        let token = &self.urlmarks.token;
         body.push_str(&bookmark_rows(b, "", token));
         for f in b.subfolders("") {
             body.push_str(&folder_html(b, f, token));
@@ -622,7 +717,16 @@ impl Shell {
             }
             return Page::not_found(&format!("help topic {topic}"));
         }
-        let mut body = String::from("<h1>Help</h1><h2 id=\"guides\">Guides</h2>");
+        let keys = self
+            .first_key("normal", "keys")
+            .map_or_else(|| ":keys".to_string(), |k| key_label(&k).to_string());
+        let mut body = format!(
+            "<h1>Help</h1><p>Coming from Chrome? <a href=\"ermine://help/guide#coming-from-chrome\">\
+             Chrome's shortcuts and Ermine's</a>, and bookmark folders step by step. \
+             <code>{}</code> searches every key by what it does (back, find, copy, folder).</p>\
+             <h2 id=\"guides\">Guides</h2>",
+            esc(&keys)
+        );
         body.push_str(&rows_html(ermine_core::docs::HELP_PAGES.iter().map(
             |(topic, _, title)| {
                 (
@@ -743,11 +847,7 @@ fn bookmark_rows(b: &ermine_core::urlmarks::Bookmarks, folder: &str, token: &str
             esc(&search),
             link(&m.url, &m.title),
             esc(&m.url),
-            action(
-                &format!("cmd-set-text -s :bookmark-move {}", m.url),
-                token,
-                "move"
-            ),
+            action(&format!("bookmark-move {}", m.url), token, "move"),
             action(&format!("bookmark-del {}", m.url), token, "delete"),
         ));
     }
@@ -1020,6 +1120,35 @@ mod tests {
             "v".into(),
         )));
         assert!(r.contains("<a href=\"ermine://help\">h</a>"));
+    }
+
+    /// The start page's key chips: the bound key, a step per mode, the command when
+    /// unbound, everything escaped.
+    #[test]
+    fn getting_around_chips() {
+        let html = getting_around(|mode, command| match (mode, command) {
+            ("normal", "back") => Some("<Alt-Left>".into()),
+            ("normal", "mode-enter caret") => Some("v".into()),
+            ("caret", "yank selection") => Some("y".into()),
+            ("normal", "keys") => Some("<F1>".into()),
+            ("normal", "hint") => Some("x<b>".into()),
+            _ => None,
+        });
+        assert!(html.contains("<kbd>Alt-Left</kbd> back"), "{html}");
+        assert!(
+            html.contains("<kbd>v</kbd> … <kbd>y</kbd> copy text"),
+            "{html}"
+        );
+        assert!(html.contains("<kbd>F1</kbd> every key"), "{html}");
+        assert!(html.contains("<kbd>:forward</kbd> forward"), "{html}");
+        assert!(
+            html.contains("<kbd>x&lt;b&gt;</kbd> follow a link"),
+            "{html}"
+        );
+        assert!(!html.contains("<b>"));
+        assert_eq!(key_label("<Ctrl-T>"), "Ctrl-T");
+        assert_eq!(key_label("gM"), "gM");
+        assert_eq!(key_label("<Space>?"), "<Space>?");
     }
 
     #[test]

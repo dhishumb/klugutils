@@ -26,6 +26,39 @@ their `Upgrading` part here names each one.
   caret at the top of the page and the match was lost. While in caret mode the statusbar
   says whether a selection is being made (`-- CARET MODE (selection) --`) and lists the keys
   for it (move, select, copy, leave), since nothing said what to press.
+- The start page has a "Getting around" row: back, forward, open a URL, new tab, follow a
+  link, find, copy text, bookmark, bookmark into a folder, the bookmarks page, every key and
+  help, each with its key. Someone coming from Chrome had no way to learn that back is `H`
+  or find is `/` short of reading the cheat sheet. The keys are read from the bindings in
+  effect, so a rebinding shows; an unbound action shows its command.
+- The guide starts with "Coming from Chrome": Chrome's shortcuts next to Ermine's (⌘[ and
+  ⌘] switch tabs here, they do not go back), and bookmark folders step by step. `:help`
+  links to it at the top.
+- `:bookmark-folder-new FOLDER` creates an empty folder, and `ermine://bookmarks` has a
+  **new folder** link. Folders only came into being with their first bookmark.
+- PDFs scroll with the keys. Chromium's PDF viewer already showed PDFs in the tab, but
+  `j`, `k`, `<Ctrl-d>`, `gg`, `G` and the other scroll commands did nothing there: the
+  viewer scrolls inside its own frame, which page scripts cannot reach. On a PDF they now
+  send a mouse wheel over the page instead. `<Ctrl-p>` in the download prompt
+  (`:prompt-open-download --pdfjs`) shows the file in a new tab rather than saving it.
+  `content.pdfjs` stays without effect: there is no pdf.js, the viewer is Chromium's.
+
+### Changed
+
+- Bookmarking into folders is easier to find and to finish. `gM` on a page that is already
+  bookmarked moves that bookmark into the folder you give, where it used to stop at
+  "Bookmark already exists!". The **move** link on `ermine://bookmarks` asks for the folder
+  in the statusbar, with the folders listed, instead of leaving a half-typed command line;
+  `:bookmark-move URL` without a folder asks the same way. `M` says where the bookmark went
+  and that `gM` files it into a folder.
+- `F1` (`:keys`) finds bindings by what they do: each row shows the command's description
+  and those of the flags it passes (`O`: "Open in a new tab."), and the filter searches
+  them, so `back`, `find`, `copy`, `new tab` or `folder` list their keys. It searched the
+  key and the command line only, so typing "find" found nothing, and typing a space
+  emptied the list. The completion menu gives the description the room short keys, modes
+  and folder names do not need. The descriptions of `:search`, `:hint`, `:mode-enter`,
+  `:bookmark-add`, `:bookmark-move` and `:bookmark-list` now say find, follow, copy and
+  folder.
 
 ### Fixed
 
@@ -40,6 +73,12 @@ their `Upgrading` part here names each one.
 - `mode-enter` from RPC or a `;;` chain set the mode up only at the next key, so
   `ermine-cli ':mode-enter caret'` followed by `':yank selection'` yanked before caret mode
   had its selection. It now takes effect at once, as `mode-leave` already did.
+- The folder prompt of `gM` could look empty: its title held the page's whole URL, and on a
+  long URL (most work sites) the title filled the statusbar and pushed the answer field out
+  of sight, so typing showed nothing (the download prompt's "Save file to:" can have the same
+  problem with a long file name). The title of a prompt with an answer field now takes at
+  most 60% of the bar, the `gM` title names the page by its title, and the empty field
+  says what to type ("no folders yet: type a name to create one (Work/Jira)").
 
 ## [1.3.0] — 2026-10-29
 

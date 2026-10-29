@@ -6,6 +6,43 @@ and [QUTEBROWSER.md](QUTEBROWSER.md). The [cheat sheet](CHEATSHEET.md) has the k
 the references list every [command](reference/COMMANDS.md), [setting](reference/SETTINGS.md)
 and [binding](reference/KEYS.md). In the browser, `:help` opens all of this.
 
+## Coming from Chrome
+
+What you did in Chrome, and the key for it here (normal mode; `<Escape>` gets you back to
+it). The start page lists the everyday ones with your own bindings, and `F1` searches
+every key by what it does: type `back`, `find`, `copy` or `folder`.
+
+| In Chrome | In Ermine |
+|---|---|
+| Back, forward (⌘[ ⌘]) | `H`, `L`. ⌘[ and ⌘] switch to the previous and next tab here, like `K` and `J` |
+| Reload (⌘R) | `r`; `R` without the cache |
+| New tab (⌘T) | `O` asks for a URL or search and opens it in a new tab; `<Ctrl-t>` opens the start page |
+| Close tab (⌘W) | `d` or ⌘x. ⌘w closes the pane, which is the whole tab unless you split it; `u` reopens |
+| Address bar (⌘L) | `o` opens a URL or search here, `O` in a new tab, `go` edits the current URL |
+| Find (⌘F) | ⌘F or `/`, type, `<Return>`; then `n` next, `N` previous |
+| Copy text | `v` ([caret mode](#caret-mode)), move to the start (`h` `j` `k` `l` `w` `b`), `v`, move to the end, `y`. Or select with the mouse and ⌘C |
+| Copy the URL | `yy` |
+| Bookmark (⌘D) | `M`; `gM` asks for a folder, `<Tab>` picks one, a new name creates it |
+| Bookmark manager (⌘⌥B) | `Sq` opens `ermine://bookmarks`: **move** files a bookmark into a folder, **rename** renames or nests a folder, **new folder** makes an empty one |
+| History (⌘Y) | `Sh` |
+| Downloads (⌘⇧J) | the downloads bar under the tabs; `gd` downloads the page, `;d` a link, `:download-open` opens the last |
+| Zoom (⌘+ ⌘- ⌘0) | `+`, `-`, `=` |
+| Developer tools (⌘⌥I) | `wi` |
+| Private window (⌘⇧N) | `<Ctrl-Shift-n>` |
+| Click a link | `f` and the letters on its label; `F` opens it in a new tab |
+| Every shortcut | `F1` (or `<Space>?`, ⌘?): type to filter, `<Return>` runs one |
+
+Bookmark folders, step by step:
+
+1. Bookmark a page into a folder: `gM`, type `Work/Jira` (it is created) or pick a folder
+   with `<Tab>`, `<Return>`. `<Return>` alone keeps it at the top level.
+2. File a page you already bookmarked: `gM` on it again, or **move** on `ermine://bookmarks`
+   (or `:bookmark-move URL`), then the folder.
+3. Make an empty folder first: **new folder** on `ermine://bookmarks`, or
+   `:bookmark-folder-new Work/Jira`.
+4. Rename or nest a folder: **rename** on `ermine://bookmarks`, edit the second name
+   (`Work` to `Archive/Work`), `<Return>`. **delete** on a folder moves its bookmarks up a level.
+
 ## Things you might be missing
 
 - `:help` opens the help index; `:help :open` or `:help tabs.position` one topic.
@@ -180,11 +217,12 @@ titles and folders.
 | Key | Command | Does |
 |---|---|---|
 | `M` | `:bookmark-add` | bookmark the page at the top level |
-| `gM` | `:bookmark-add --ask-folder` | ask for a folder, existing ones completed |
+| `gM` | `:bookmark-add --ask-folder` | ask for a folder, existing ones completed; on a page already bookmarked, move it |
 | | `:bookmark-add -f Work/Jira` | bookmark into that folder, created if needed |
 | `gb`, `gB` | `:bookmark-load` | open one; typing a folder name lists what is in it |
-| `Sq` | `:bookmark-list` | `ermine://bookmarks`: folders, filter box, move and delete links |
-| | `:bookmark-move URL Folder` | move a bookmark |
+| `Sq` | `:bookmark-list` | `ermine://bookmarks`: folders, filter box, move, rename, delete and new folder links |
+| | `:bookmark-move URL [Folder]` | move a bookmark; without a folder it asks |
+| | `:bookmark-folder-new Folder` | create an empty folder |
 | | `:bookmark-folder-rename`, `:bookmark-folder-del` | rename or delete a folder |
 | | `:bookmark-import FORMAT [PATH]` | import `firefox-html` (any browser's HTML export), `chrome` or `qutebrowser` |
 
@@ -314,6 +352,16 @@ on the way); a local file works too (`file:///path`, `/path` or `~/path`).
 | `ermine://sso` | corporate sign-in diagnostics ([SSO.md](SSO.md)) |
 
 `qute://` works as an alias for `ermine://`.
+
+## PDF files
+
+A PDF opens in the tab, in Chromium's own viewer (the one Chrome has: page thumbnails,
+zoom, rotate, print and a download button in its toolbar); there is no pdf.js. `j`/`k`,
+`<Ctrl-d>`/`<Ctrl-u>`, `gg` and `G` scroll it, and find (⌘F, `/`, `n`) searches its text.
+Hints (`f`) do not reach inside the viewer: click its links and buttons with the mouse.
+To keep the file, use the viewer's download button or `gd`. A PDF the server sends as an
+attachment downloads instead; in the download prompt `<Ctrl-p>` shows it in a new tab
+rather than saving it. `content.pdfjs` (qutebrowser's switch for pdf.js) has no effect.
 
 ## JSON and Markdown files
 
