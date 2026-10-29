@@ -37,12 +37,12 @@ ermine --version              # -> ermine 1.4.0
 ```
 
 Prerequisites (Rust, CMake, Ninja; libraries on Linux), upgrading, signing on macOS and
-uninstalling are in [docs/INSTALL.md](docs/INSTALL.md). From a release tarball instead (the
-repository is private, so it needs `gh auth login`):
+uninstalling are in [docs/INSTALL.md](docs/INSTALL.md). On macOS, from the release tarball instead (the repository is private, so it needs
+`gh auth login`; Linux builds from source as above):
 
 ```sh
 VERSION=1.4.0
-TRIPLE=aarch64-apple-darwin   # Linux: x86_64-unknown-linux-gnu
+TRIPLE=aarch64-apple-darwin
 gh release download v${VERSION} --repo dhishumb/ermine -p "*${TRIPLE}.tar.gz*"
 tar xzf ermine-${VERSION}-${TRIPLE}.tar.gz && cd ermine-${VERSION}-${TRIPLE}
 ERMINE_BUNDLE=. ./scripts/install.sh

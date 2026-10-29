@@ -135,13 +135,14 @@ ermine --check-config          # names removed or changed in the new version
 `SKIP_BUILD=1 ./scripts/install.sh --upgrade` installs an existing `bundle/` without
 rebuilding. Read the release's `CHANGELOG.md` section, especially its "Upgrading" part.
 
-## A release tarball instead
+## A release tarball instead (macOS)
 
-The repository is private, so downloads need the GitHub CLI logged in (`gh auth login`):
+Releases publish a macOS arm64 tarball only; Linux builds from source as above. The
+repository is private, so downloads need the GitHub CLI logged in (`gh auth login`):
 
 ```sh
 VERSION=$(gh release view --repo dhishumb/ermine --json tagName -q .tagName | tr -d v)
-TRIPLE=aarch64-apple-darwin          # Linux: x86_64-unknown-linux-gnu
+TRIPLE=aarch64-apple-darwin
 gh release download v$VERSION --repo dhishumb/ermine -p "*$TRIPLE.tar.gz*"
 shasum -a 256 -c ermine-$VERSION-$TRIPLE.tar.gz.sha256
 tar xzf ermine-$VERSION-$TRIPLE.tar.gz

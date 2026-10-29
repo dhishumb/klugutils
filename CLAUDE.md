@@ -283,7 +283,7 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `[Unreleased]` entry in the same commit, in the existing voice (what was wrong, what changed,
   why). Releases follow `docs/RELEASING.md` exactly: `release: vX.Y.Z — summary` commit,
   annotated tag, `gh release create` with the CHANGELOG section as notes, `release.sh --upload`
-  per platform (macOS here, Linux on `megabox`).
+  for macOS only (Linux builds from source; `megabox` runs the smoke tests, no tarballs).
 - Commit subjects: `scope: lowercase summary` (`core:`, `shell:`, `ui:`, `linux:`, `mac:`,
   `auth:`, `docs:`, `release:`); the body says why. Commit and push only when asked.
 - License is GPL-3.0-or-later (ermine-core ports qutebrowser's GPL code), unlike the MIT

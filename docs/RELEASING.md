@@ -1,7 +1,7 @@
 # Releasing Ermine
 
-Local-first, the same pipeline as plyterm and kludge: the maintainer builds on the platforms
-they own, uploads with `gh`, and other platforms build from source. No CI minutes are spent
+Local-first, the same pipeline as plyterm and kludge: the maintainer builds and uploads the
+macOS tarball with `gh`; Linux and other platforms build from source. No CI minutes are spent
 on releases; the repository is private, so downloads need a logged-in `gh` anyway.
 
 ## When to bump
@@ -99,30 +99,22 @@ gh release create v${VERSION} \
     --notes "$(awk "/^## \\[${VERSION}\\]/,/^## \\[/" CHANGELOG.md | sed '$d')"
 ```
 
-### 7. Build and upload the platform tarballs
+### 7. Build and upload the macOS tarball
 
 ```sh
-./scripts/release.sh --upload           # macOS (this machine)
-```
-
-Then on the Arch box (`megabox`), from the same tag:
-
-```sh
-git fetch --tags && git checkout v${VERSION}
-./scripts/release.sh --upload           # x86_64-unknown-linux-gnu
+./scripts/release.sh --upload           # aarch64-apple-darwin (this machine)
 ```
 
 `scripts/release.sh` runs `cargo xtask bundle --release`, checks that the bundle reports the
-version, stages `Ermine.app` (macOS) or `ermine/` (Linux) with `scripts/install.sh`, README,
-CHANGELOG, LICENSE and an `INSTALL.txt`, writes the tarball and its SHA-256 to `dist/`, and
-uploads both (`--clobber`). `--skip-build` reuses `bundle/`.
+version, stages `Ermine.app` with `scripts/install.sh`, README, CHANGELOG, LICENSE and an
+`INSTALL.txt`, writes the tarball and its SHA-256 to `dist/`, and uploads both
+(`--clobber`). `--skip-build` reuses `bundle/`.
 
-| Triple                       | Where                      |
-| ---------------------------- | -------------------------- |
-| `aarch64-apple-darwin`       | M-series MacBook           |
-| `x86_64-unknown-linux-gnu`   | `megabox` (Arch)           |
-
-Other triples build from source with `./scripts/install.sh`.
+macOS arm64 is the only published asset. Linux (and every other triple) builds from source
+with `./scripts/install.sh` on the machine it runs on; `release.sh` still works there for a
+local tarball, but releases neither build nor upload one. `megabox` stays a test machine:
+the smoke runs above use a `cargo xtask bundle` there, never `release.sh`. Delete
+`dist/` directories of older versions once their release is published.
 
 ### 8. Verify
 
