@@ -1,0 +1,1 @@
+{"roots":{"bookmark_bar":{"children":[{"type":"url","name":"A","url":"https://a.example","date_added":"13300000000000000"},{"type":"folder","name":"F","children":[{"type":"url","name":"B","url":"https://b.example"}]}],"type":"folder","name":"Bar"},"other":{"children":[],"type":"folder"},"synced":{"children":[],"type":"folder","name":"Mobile"}},"version":1}

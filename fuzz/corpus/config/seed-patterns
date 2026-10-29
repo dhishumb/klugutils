@@ -1,0 +1,9 @@
+[[pattern]]
+match = "<all_urls>"
+content.javascript.enabled = true
+[[pattern]]
+match = "file:///tmp/*"
+zoom.default = "90%"
+[[pattern]]
+match = "https://[::1]:8443/x*"
+colors.webpage.darkmode.enabled = true

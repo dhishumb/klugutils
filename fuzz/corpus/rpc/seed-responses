@@ -1,0 +1,3 @@
+{"jsonrpc":"2.0","id":1,"result":{"messages":[{"level":"info","text":"ok"}]}}
+{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"no","data":{"x":[1,2.5e300,null]}}}
+{"args": ["https://a", ":open -t b"], "target_arg": "window", "protocol_version": 1}

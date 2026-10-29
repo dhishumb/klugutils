@@ -1,0 +1,18 @@
+[[tabs]]
+url = "https://b.example/"
+title = "B"
+name = "work"
+focused = 1
+layout = "monocle"
+ratio = 0.6
+masters = 2
+[[tabs.panes]]
+url = "https://a.example/"
+title = "A"
+[[tabs.panes]]
+url = "https://b.example/"
+title = "B"
+name = "p"
+[[windows]]
+current = 0
+tabs = [{url = "https://c.example/"}]

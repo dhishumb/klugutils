@@ -1,0 +1,89 @@
+# cargo-fuzz targets over the pure crates (ermine-core, ermine-rpc, and the session file
+# format). A dev tool only: it is its own workspace, so `cargo build`/`test`/`clippy` at
+# the root never see it, and nothing here is a dependency of a shipped crate.
+# See docs/dev/TESTING.md ("Fuzzing").
+[package]
+name = "ermine-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ermine-core = { path = "../crates/ermine-core" }
+ermine-rpc = { path = "../crates/ermine-rpc" }
+serde_json = "1"
+toml = "0.9"
+
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "keys"
+path = "fuzz_targets/keys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cmdline"
+path = "fuzz_targets/cmdline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "urlmatch"
+path = "fuzz_targets/urlmatch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bookmarks"
+path = "fuzz_targets/bookmarks.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "importers"
+path = "fuzz_targets/importers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "markdown"
+path = "fuzz_targets/markdown.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rpc"
+path = "fuzz_targets/rpc.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "session"
+path = "fuzz_targets/session.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,9 @@
+[content]
+javascript.enabled = false
+[zoom]
+default = "125%"
+[bindings.commands.normal]
+"<Ctrl-x>" = "tab-close"
+[[pattern]]
+match = "*://*.example.com/*"
+"content.images" = false
