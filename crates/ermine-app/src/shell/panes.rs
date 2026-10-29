@@ -247,7 +247,7 @@ impl Shell {
         if !self.quitting {
             let mut saved = SessionTab::single(&pane.url);
             saved.title = pane.title.clone();
-            self.closed_tabs.push(saved);
+            self.remember_closed(saved);
         }
         self.retire_pane(pane, tab_id);
         if had_focus {

@@ -698,8 +698,9 @@ pub struct Shell {
     user_css: Option<String>,
     /// `hints.dictionary` contents, keyed by path.
     word_hinter: Option<(String, WordHinter)>,
-    /// `Runtime.evaluate` calls waiting for their result, by message id.
-    pending_js: HashMap<i32, JsCallback>,
+    /// DevTools calls waiting for their result, by message id, with the browser they went
+    /// to (failed when it closes: `fail_pending_js`).
+    pending_js: HashMap<i32, (i32, JsCallback)>,
     next_js_id: i32,
 }
 
@@ -1421,7 +1422,7 @@ impl Shell {
         }
         let tab = self.tabs.remove(idx);
         if !self.quitting {
-            self.closed_tabs.push(session_tab(&tab));
+            self.remember_closed(session_tab(&tab));
         }
         let tab_id = tab.id();
         for pane in tab.into_panes() {
@@ -1430,6 +1431,12 @@ impl Shell {
         self.emit_tab_closed(tab_id);
         self.tab_removed(idx);
         true
+    }
+
+    /// Keep a closed tab or pane for `undo`: at most `tabs.undo_stack_size` per window.
+    fn remember_closed(&mut self, tab: SessionTab) {
+        let max = self.core.config.get_int("tabs.undo_stack_size");
+        push_bounded(&mut self.closed_tabs, tab, max);
     }
 
     /// Hide `pane` (of tab `tab`, by id) and ask CEF to close its browser; it waits in
@@ -1489,6 +1496,7 @@ impl Shell {
         } else if let Some((t, p)) = self.locate(id) {
             drop(self.remove_closed_pane(t, p));
         }
+        self.fail_pending_js(id);
         if self.quitting && self.total_browsers() == 0 {
             self.should_exit = true;
         }
@@ -1704,11 +1712,28 @@ impl Shell {
         if host.send_dev_tools_message(Some(&bytes)) == 0 {
             return callback(self, Err("DevTools rejected the message".into()));
         }
-        self.pending_js.insert(id, Box::new(callback));
+        self.pending_js.insert(id, (tab_id, Box::new(callback)));
+    }
+
+    /// Fail the DevTools calls still waiting on browser `id`, which closed: its observer is
+    /// gone, so no answer comes (an RPC `js.eval` would wait forever).
+    fn fail_pending_js(&mut self, id: i32) {
+        let mut ids: Vec<i32> = self
+            .pending_js
+            .iter()
+            .filter(|(_, (browser, _))| *browser == id)
+            .map(|(&m, _)| m)
+            .collect();
+        ids.sort_unstable();
+        for m in ids {
+            if let Some((_, callback)) = self.pending_js.remove(&m) {
+                callback(self, Err("the pane closed".into()));
+            }
+        }
     }
 
     fn js_result(&mut self, _browser: i32, message_id: i32, success: bool, result: &str) {
-        let Some(callback) = self.pending_js.remove(&message_id) else {
+        let Some((_, callback)) = self.pending_js.remove(&message_id) else {
             return;
         };
         let parsed: Result<serde_json::Value, String> =
@@ -4656,6 +4681,17 @@ wrap_load_handler! {
     }
 }
 
+/// Push `item` and drop the oldest entries beyond `max` (qutebrowser's undo stack:
+/// -1 = no maximum, 0 = keep nothing).
+fn push_bounded<T>(stack: &mut Vec<T>, item: T, max: i64) {
+    stack.push(item);
+    if let Ok(max) = usize::try_from(max)
+        && stack.len() > max
+    {
+        stack.drain(..stack.len() - max);
+    }
+}
+
 /// A tab as a session entry: the focused pane's URL and title (what older sessions held),
 /// and every pane with the layout when there is more than one.
 fn session_tab(t: &Tab) -> SessionTab {
@@ -5311,6 +5347,25 @@ mod tests {
             config: Config::new(),
             config_warnings: Vec::new(),
         }
+    }
+
+    /// The undo stack keeps the newest `tabs.undo_stack_size` entries; -1 keeps all.
+    #[test]
+    fn undo_stack_is_bounded() {
+        let mut v = Vec::new();
+        for i in 0..5 {
+            push_bounded(&mut v, i, 3);
+        }
+        assert_eq!(v, [2, 3, 4]);
+        push_bounded(&mut v, 5, 0);
+        assert!(v.is_empty());
+        for i in 0..200 {
+            push_bounded(&mut v, i, -1);
+        }
+        assert_eq!(v.len(), 200);
+        push_bounded(&mut v, 200, 100);
+        assert_eq!(v.len(), 100);
+        assert_eq!((v[0], v[99]), (101, 200));
     }
 
     /// A config that still names what 1.0.0 removed loads: the rest applies, and the
