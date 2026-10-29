@@ -104,6 +104,16 @@ pub(crate) fn write(title: &str, entries: &[(String, SendJob)]) -> Hurl {
     }
 }
 
+/// The status line's tail for `warnings`: `""`, or `, N warning(s): <the
+/// first>` (the tab's `X` export and `yC` copy).
+pub(crate) fn warning_note(warnings: &[String]) -> String {
+    match warnings {
+        [] => String::new(),
+        [one] => format!(", 1 warning: {one}"),
+        [first, ..] => format!(", {} warnings: {first}", warnings.len()),
+    }
+}
+
 #[derive(Default)]
 struct Writer {
     warnings: Vec<String>,

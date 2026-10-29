@@ -1184,6 +1184,62 @@ fn yc_capital_copies_the_request_as_code() {
     assert!(s.clip.0.lock().unwrap().starts_with("package main"));
 }
 
+/// `yC` -> hurl (the row after the languages): the live request - an
+/// unsaved URL edit included - as hurl on the clipboard, `{{KEY}}` kept
+/// and no profile value; a script is named in the status.
+#[test]
+fn yc_capital_hurl_copies_the_live_request() {
+    let rt = net_rt();
+    let mut s = setup(
+        &rt,
+        "https://api.example.com",
+        &[("tok", "t0k-4711")],
+        |c| {
+            let mut r = get("me", "{{base}}/me");
+            r.auth = Auth {
+                kind: AuthKind::Bearer,
+                bearer_token: "{{tok}}".into(),
+                ..Auth::default()
+            };
+            r.pre_script = "bru.setVar('n', 1);".into();
+            c.requests.push(r);
+        },
+    );
+    let t = &mut s.t;
+    open(t, "me");
+    // An unsaved edit: the working copy, not the stored request.
+    t.url = "{{base}}/me/unsaved".into();
+    t.dirty = true;
+    t.focused = Pane::Request;
+    keys(t, "yC");
+    let sc = screen(t, 140, 40);
+    assert!(sc.contains("hurl ({{KEY}} kept"), "{sc}");
+    keys(t, "6");
+    assert!(t.popup.is_none());
+    let text = s.clip.0.lock().unwrap().clone();
+    assert_eq!(text, s.t.live_hurl().text);
+    assert!(text.starts_with("# kludge http hurl api/me\n"), "{text}");
+    assert!(text.contains("GET {{base}}/me/unsaved"), "{text}");
+    assert!(text.contains("Authorization: Bearer"), "{text}");
+    for value in ["t0k-4711", "api.example.com"] {
+        assert!(!text.contains(value), "{value} in {text}");
+    }
+    assert_eq!(s.t.collections[0].requests[0].url, "{{base}}/me");
+    let st = status(&s.t);
+    assert!(st.starts_with("copied as hurl ("), "{st}");
+    assert!(
+        st.ends_with(
+            ", 1 warning: api/me: 1 script(s) exported as comments (hurl runs no scripts)"
+        ),
+        "{st}"
+    );
+    // A request without a script copies with no warning.
+    let t = &mut s.t;
+    t.pre_script.clear();
+    keys(t, "yC6");
+    assert!(!status(t).contains("warning"), "{}", status(t));
+}
+
 /// The help reminder: every key this pass added is in `?` - the Here
 /// section of its state and the tab's help sections.
 #[test]

@@ -7,12 +7,16 @@
 //! time), the jar's cookies. Digest and NTLM need a round trip a snippet
 //! can't precompute: Python and HTTPie get their own auth option, the
 //! others a comment.
+//!
+//! The picker's last row, [`HURL`], is not a language [`render`] knows:
+//! it copies the same live request as hurl (`export/hurl.rs`, `{{KEY}}`
+//! kept, auth over variables), so `render`'s indexes stay [`TARGETS`]'.
 
 use std::collections::BTreeMap;
 
 use crate::{ApiKeyLocation, AuthKind, BodyKind, HttpTab, StatusKind, WorkingState, apply_vars};
 
-/// The languages, in picker order.
+/// The languages, in picker order (the indexes [`render`] takes).
 pub(crate) const TARGETS: [&str; 5] = [
     "fetch (JavaScript)",
     "Python requests",
@@ -20,6 +24,18 @@ pub(crate) const TARGETS: [&str; 5] = [
     "Go net/http",
     "Rust reqwest (blocking)",
 ];
+
+/// The picker's row after [`TARGETS`]: the request as hurl.
+pub(crate) const HURL: &str = "hurl ({{KEY}} kept, auth over variables)";
+
+/// The `yC` picker's rows: [`TARGETS`], then [`HURL`].
+pub(crate) fn picker_rows() -> Vec<String> {
+    TARGETS
+        .iter()
+        .chain([&HURL])
+        .map(|s| s.to_string())
+        .collect()
+}
 
 /// A request body, resolved.
 #[derive(Clone, Debug, PartialEq)]
@@ -602,13 +618,18 @@ impl HttpTab {
         }
         self.popup = Some(crate::popup::Popup::pick(
             "copy the request as code",
-            TARGETS.iter().map(|s| s.to_string()).collect(),
+            picker_rows(),
             crate::popup::PickKind::Codegen,
         ));
     }
 
-    /// The picker's choice: render the live request and copy it.
+    /// The picker's choice: render the live request and copy it (row
+    /// `TARGETS.len()` is [`HURL`]: `copy_as_hurl`).
     pub(crate) fn copy_as_code(&mut self, i: usize) {
+        if i >= TARGETS.len() {
+            self.copy_as_hurl();
+            return;
+        }
         let job = self.live_job();
         let r = resolve(&job.state, &job.env_vars, &job.cookies);
         let text = render(i, &r);
@@ -618,6 +639,24 @@ impl HttpTab {
                 format!(
                     "copied as {} ({lines} lines; vars and secrets resolved)",
                     TARGETS[i.min(TARGETS.len() - 1)]
+                ),
+                StatusKind::Info,
+            ),
+            Err(e) => self.set_status(format!("copy: {e}"), StatusKind::Error),
+        }
+    }
+
+    /// The live request (`live_hurl`: the working copy, as a send or `yc`
+    /// takes it) as hurl on the clipboard; the status names what hurl
+    /// cannot say (scripts, Digest / NTLM / SigV4, some checks).
+    pub(crate) fn copy_as_hurl(&mut self) {
+        let hurl = self.live_hurl();
+        let lines = hurl.text.lines().count();
+        match self.clip.set(&hurl.text) {
+            Ok(()) => self.set_status(
+                format!(
+                    "copied as hurl ({lines} lines; {{{{KEY}}}} kept){}",
+                    crate::export::hurl::warning_note(&hurl.warnings)
                 ),
                 StatusKind::Info,
             ),

@@ -69,7 +69,7 @@ Collections view:
 | `J` / `K` | swap the request (or folder) with its next / previous sibling |
 | `y` / `p` | yank the request into an in-tab slot / paste it at the cursor |
 | `I` | import (form: path, link y/n) - Bruno, Postman, OpenAPI, Insomnia v4, HAR 1.2, curl |
-| `X` | export: a picker (`export::Format`: Bruno folder / Postman v2.1 / OpenAPI 3), then the path |
+| `X` | export: a picker (`export::Format`: Bruno folder / Postman v2.1 / OpenAPI 3 / hurl), then the path |
 | `C` | the Cookies view (`cookies.rs`) |
 | `R` | re-read a linked collection |
 | `v` | the collection's vars grid (below) |
@@ -1062,12 +1062,25 @@ no cookie, profile, collection or strip write. Tests:
 `providers_without_a_reader_need_the_cloud_addon`); the CLI's in
 kludge-core `http_cmd::tests` / `cli_out::tests`.
 
-**Hurl** (`export/hurl.rs`, `kl http hurl`; not in the tree's `X`
-picker). `HttpTab::hurl_plan(target)`: a request path, else a folder /
-collection (`resolve_run_target`, `requests_in_order`), one `job_for`
-per request - the runner's jobs, so inheritance, path params, the
-effective preset and the inherited scripts are the send's - then
-`hurl::write(title, &[(path, job)]) -> Hurl { text, warnings, vars }`.
+**Hurl** (`export/hurl.rs`; `kl http hurl`, the tree's `X` picker and
+the `yC` picker). `HttpTab::hurl_plan(target)`: a request path, else a
+folder / collection (`resolve_run_target`, `requests_in_order`), then
+`hurl_of(title, picks)`: one `job_for` per `(collection, request)` -
+the runner's jobs, so inheritance, path params, the effective preset
+and the inherited scripts are the send's - then `hurl::write(title,
+&[(path, job)]) -> Hurl { text, warnings, vars }`. In the tab: `X` ->
+`Hurl` (`export::Format::Hurl`, the fourth row) -> the path form
+(`<collection>.hurl`) -> `submit_export` builds the text on the key
+path (`hurl_of` over the collection's `requests_in_order`, titled with
+its name - the same text `hurl_plan("<name>")` gives) and `write_new`
+(`create_new`) writes it on the `kludge-http-tree` job; status
+`exported N request(s) to <path>` + `hurl::warning_note` (`, 1 warning:
+<w>` / `, N warnings: <first>`; WebSocket requests are left out of N).
+`yC` -> its last row (`codegen::HURL`) -> `copy_as_hurl`: `live_hurl()`
+= `hurl::write` over `live_job()` (the working copy, an unsaved edit
+included, as a send / `yc` takes it), headed by the request's tree path
+(`request` when unsaved); status `copied as hurl (N lines; {{KEY}}
+kept)` + the same note. Both hold no profile value (the writer's rule).
 `{{KEY}}` kept (`{{$uuid}}` / `$guid` / `$randomUUID` -> hurl's
 `{{newUuid}}`; another `{{$x}}` warns). Auth: a preset / OAuth 2.0 /
 literal Bearer -> `Authorization: Bearer {{kludge_token}}` (one
@@ -1096,13 +1109,22 @@ against `tests/fixtures/hurl/users-create.hurl`, byte for byte -
 `HURL_GOLDEN=1` prints the text; `scripts_and_sigv4_are_comments_and_no_secret_is_written`;
 `the_variables_a_run_fills`; `#[ignore]` `real_hurl_runs_the_golden_file`,
 a real `hurl` against `serve`, skipped without one),
-`asserts::tests::checks_convert_to_hurl`; kludge-core
-`http_cmd::tests::hurl_exports_and_runs_a_fake_hurl`.
+`asserts::tests::checks_convert_to_hurl`,
+`export::tests::x_exports_the_collection_as_hurl_without_a_profile_value`
+(the file equals `hurl_plan`'s text, no profile value or literal
+password, the script's warning in the status, an existing path
+refused), `pass2_tests::yc_capital_hurl_copies_the_live_request` (the
+clipboard is `live_hurl`'s text with the unsaved URL, no profile value,
+the warning in the status); kludge-core
+`http_cmd::tests::hurl_exports_and_runs_a_fake_hurl` and the glyph
+guard's `http:export-picker` / `http:codegen-picker` (each asserts its
+hurl row is drawn).
 
 **Export** (`export/`): `start_export` (`X`) -> the format picker ->
 `ask_export_path` (Bruno: the tree's own form, `start_bruno_export`) ->
-`submit_export` -> `write_file` on a `kludge-http-tree` job
-(`TreeIo::Exported`). `postman::export` (v2.1, round-trips through
+`submit_export` -> `write_file` (hurl: `write_new` over the text built
+on the key path, above) on a `kludge-http-tree` job
+(`TreeIo::Exported { path, result, warnings }`). `postman::export` (v2.1, round-trips through
 `import/postman.rs`, which now also reads path variables, Digest / NTLM /
 AWS v4 / OAuth auth, folder / collection events and `response`
 examples), `openapi::export` (3.0.3; `split_base`, `templated`, security
@@ -1113,6 +1135,9 @@ method, url, headers, body: Body, challenge }` from `live_job()` (SigV4
 signed at copy time), `fetch` / `python` / `httpie` / `go` / `rust`,
 `TARGETS`, `render(i, r)`. `yC` (the global `y` chord and the response
 view's) -> `start_codegen` -> `PickKind::Codegen` -> `copy_as_code`.
+The picker's rows are `picker_rows()` = `TARGETS` then `HURL`; `render`
+knows only `TARGETS`' indexes (the CLI's `CodeLang::target` too), so
+`copy_as_code(i)` sends `i >= TARGETS.len()` to `copy_as_hurl` first.
 
 Keys added (all in Here tables, `help_sections`, `hints`): tree `C`,
 `X` (picker), `H` / `L` (three views), run question `o`, run view `s`,

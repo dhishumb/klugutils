@@ -459,3 +459,94 @@ fn x_exports_postman_and_openapi_files() {
     keys(&mut t, "X1");
     assert!(t.tree.form.is_some());
 }
+
+/// `X` -> hurl: the picker's fourth row, the path form (`<name>.hurl`),
+/// the file written off the key path equal to `hurl_plan`'s text for the
+/// collection, no profile value or literal credential in it, the script's
+/// warning in the status, and an existing path refused.
+#[test]
+fn x_exports_the_collection_as_hurl_without_a_profile_value() {
+    use crate::test_support::{keys, settle};
+    use kludge_storage::{EnvStore, Section};
+    use kludge_tab_api::Tab;
+    const TOKEN: &str = "s3cr3t-tok-4711";
+    const PASSWORD: &str = "hunter2-pw-4711";
+    const BASE: &str = "https://h.example.test/api-4711";
+    let rt = crate::test_support::net_rt();
+    let kv_store: std::sync::Arc<dyn kludge_storage::KvStore> =
+        std::sync::Arc::new(crate::test_support::MemKv::default());
+    let envs = EnvStore::new(kv_store.clone());
+    envs.seed_defaults().unwrap();
+    let mut dev = envs.load("dev").unwrap().unwrap();
+    dev.set(Section::Http, "base", BASE);
+    dev.set(Section::Http, "tok", TOKEN);
+    envs.save(&dev).unwrap();
+    let mut c = Collection {
+        name: "Hurl me".into(),
+        ..Collection::default()
+    };
+    let mut users = blank_request("users", "GET");
+    users.url = "{{base}}/users".into();
+    users.auth = Auth {
+        kind: AuthKind::Bearer,
+        bearer_token: "{{tok}}".into(),
+        ..Auth::default()
+    };
+    let mut login = blank_request("login", "POST");
+    login.url = "{{base}}/login".into();
+    login.auth = Auth {
+        kind: AuthKind::Basic,
+        basic_username: "ada".into(),
+        basic_password: PASSWORD.into(),
+        ..Auth::default()
+    };
+    login.pre_script = "bru.setVar('n', 1);".into();
+    c.requests = vec![users, login];
+    c.normalize();
+    import::save_row(&*kv_store, &c).unwrap();
+    let dir = import::scratch_dir("export-hurl");
+    let ctx = kludge_tab_api::SessionCtx::new(dir.clone(), String::new());
+    let mut t = crate::HttpTab::new(kv_store, rt.handle().clone(), &ctx);
+    t.apply_tree_start(kludge_config::TreeStart::Open);
+    t.profile_changed("dev");
+    assert!(settle(&mut t, |t| !t.env_loading()));
+    // The profile is live: the tab resolves the values the file must not hold.
+    assert_eq!(t.resolve_vars("{{tok}}"), TOKEN);
+
+    keys(&mut t, "X");
+    let sc = crate::test_support::screen(&mut t, 140, 40);
+    assert!(sc.contains("hurl file (.hurl"), "{sc}");
+    keys(&mut t, "4");
+    let Some(crate::popup::Popup::Form { form, .. }) = &t.popup else {
+        panic!("no path form");
+    };
+    assert_eq!(form.value(0), "Hurl-me.hurl");
+    keys(&mut t, "\n");
+    let file = dir.join("Hurl-me.hurl");
+    assert!(settle(&mut t, |t| t.tree.jobs == 0 && t.status.is_some()));
+    let text = std::fs::read_to_string(&file)
+        .unwrap_or_else(|e| panic!("{e}: {:?}", t.status.as_ref().map(|s| s.0.clone())));
+    let (want, _) = t.hurl_plan("Hurl me").unwrap();
+    assert_eq!(text, want.text);
+    assert!(text.contains("GET {{base}}/users"), "{text}");
+    assert!(text.contains("POST {{base}}/login"), "{text}");
+    for secret in [TOKEN, PASSWORD, BASE] {
+        assert!(!text.contains(secret), "{secret} in {text}");
+    }
+    let st = t.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+    assert!(
+        st.starts_with(&format!("exported 2 request(s) to {}", file.display())),
+        "{st}"
+    );
+    assert!(
+        st.contains(", 1 warning: Hurl me/login: 1 script(s)"),
+        "{st}"
+    );
+
+    // Never over a file: the form stays with the reason.
+    keys(&mut t, "X4\n");
+    assert!(matches!(t.popup, Some(crate::popup::Popup::Form { .. })));
+    assert!(t.status.as_ref().is_some_and(|s| s.0.contains("exists")));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), want.text);
+    let _ = std::fs::remove_dir_all(&dir);
+}

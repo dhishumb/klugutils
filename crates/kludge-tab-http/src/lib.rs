@@ -2062,7 +2062,7 @@ impl HttpTab {
             "codegen" => {
                 self.popup = Some(popup::Popup::pick(
                     "copy the request as code",
-                    codegen::TARGETS.iter().map(|s| s.to_string()).collect(),
+                    codegen::picker_rows(),
                     popup::PickKind::Codegen,
                 ));
             }
@@ -5879,7 +5879,7 @@ impl Tab for HttpTab {
                 v.push((".", "JSON filter"));
                 v.push(("x", "extract to profile var"));
                 v.push(("+/D", "save example / diff against history or an example"));
-                v.push(("yC", "copy as code (fetch, Python, HTTPie, Go, Rust)"));
+                v.push(("yC", "copy as code (fetch, Python, HTTPie, Go, Rust, hurl)"));
                 v.push(("Esc", "stop a stream"));
             }
         }
@@ -6013,7 +6013,7 @@ impl Tab for HttpTab {
                     ),
                     (
                         "yC",
-                        "Copy the request as code: a picker of fetch (JS), Python requests, HTTPie, Go net/http, Rust reqwest",
+                        "Copy the request as code: a picker of fetch (JS), Python requests, HTTPie, Go net/http, Rust reqwest, hurl ({{KEY}} kept)",
                     ),
                     (
                         "paste curl",
@@ -6076,7 +6076,7 @@ impl Tab for HttpTab {
                     ),
                     (
                         "X",
-                        "Export the collection: a picker of Bruno folder / Postman v2.1 / OpenAPI 3, then the path",
+                        "Export the collection: a picker of Bruno folder / Postman v2.1 / OpenAPI 3 / hurl, then the path",
                     ),
                     ("C", "The HTTP profile's cookie jar (the Cookies view)"),
                     (
@@ -9377,7 +9377,7 @@ const HTTP_TREE_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "I / X",
         "import / export",
-        "Import Bruno / Postman / OpenAPI / Insomnia / HAR / curl; export as a Bruno folder, Postman v2.1 or OpenAPI 3 (a picker, then the path)",
+        "Import Bruno / Postman / OpenAPI / Insomnia / HAR / curl; export as a Bruno folder, Postman v2.1, OpenAPI 3 or hurl (a picker, then the path)",
     ),
     ("R", "re-read", "Re-read a linked collection"),
     (
@@ -9512,7 +9512,7 @@ const HTTP_RESPONSE_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "yC",
         "copy as code",
-        "Copy the request as fetch, Python requests, HTTPie, Go net/http or Rust reqwest",
+        "Copy the request as fetch, Python requests, HTTPie, Go net/http, Rust reqwest or hurl",
     ),
     ("Esc", "stop", "Stop a streaming response"),
 ];

@@ -99,6 +99,8 @@ pub(crate) enum TreeIo {
     Exported {
         path: PathBuf,
         result: Result<usize, String>,
+        /// What the format could not say (hurl's; empty for the others).
+        warnings: Vec<String>,
     },
     Refreshed {
         name: String,
@@ -881,6 +883,7 @@ impl HttpTab {
                 self.spawn_tree_job(move || TreeIo::Exported {
                     result: import::bruno::export_folder(&c, &path),
                     path,
+                    warnings: Vec::new(),
                 });
                 Ok(())
             }
@@ -1493,11 +1496,19 @@ impl HttpTab {
                         Err(e) => self.set_status(format!("import failed: {e}"), StatusKind::Error),
                     }
                 }
-                TreeIo::Exported { path, result } => {
+                TreeIo::Exported {
+                    path,
+                    result,
+                    warnings,
+                } => {
                     self.tree.jobs = self.tree.jobs.saturating_sub(1);
                     match result {
                         Ok(n) => self.set_status(
-                            format!("exported {n} request(s) to {}", path.display()),
+                            format!(
+                                "exported {n} request(s) to {}{}",
+                                path.display(),
+                                crate::export::hurl::warning_note(&warnings)
+                            ),
                             StatusKind::Info,
                         ),
                         Err(e) => self.set_status(format!("export failed: {e}"), StatusKind::Error),

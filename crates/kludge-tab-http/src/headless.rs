@@ -706,15 +706,42 @@ impl HttpTab {
         if picks.is_empty() {
             return Err(format!("no requests in `{}`", target.trim()));
         }
+        Ok(self.hurl_of(target.trim().trim_matches('/'), &picks))
+    }
+
+    /// The requests `picks` (`(collection, request)` indexes) as one hurl
+    /// file headed `title`, with each one's send job (`job_for`).
+    pub(crate) fn hurl_of(
+        &self,
+        title: &str,
+        picks: &[(usize, usize)],
+    ) -> (crate::export::hurl::Hurl, Vec<crate::SendJob>) {
         let mut entries = Vec::with_capacity(picks.len());
-        for (c, i) in picks {
+        for &(c, i) in picks {
             let col = &self.collections[c];
             let r = &col.requests[i];
             let path = format!("{}/{}", col.name, request_rel(r));
             entries.push((path, self.job_for(Some(c), r)));
         }
-        let hurl = crate::export::hurl::write(target.trim().trim_matches('/'), &entries);
-        Ok((hurl, entries.into_iter().map(|(_, j)| j).collect()))
+        let hurl = crate::export::hurl::write(title, &entries);
+        (hurl, entries.into_iter().map(|(_, j)| j).collect())
+    }
+
+    /// The live request (`live_job`: the working copy, an unsaved edit
+    /// included) as hurl, headed by its tree path (`request` when unsaved).
+    pub(crate) fn live_hurl(&self) -> crate::export::hurl::Hurl {
+        let saved = match self.current {
+            Some(crate::SidebarRef::Request { col, req }) => {
+                self.collections.get(col).and_then(|c| {
+                    c.requests
+                        .get(req)
+                        .map(|r| format!("{}/{}", c.name, request_rel(r)))
+                })
+            }
+            _ => None,
+        };
+        let path = saved.unwrap_or_else(|| "request".to_string());
+        crate::export::hurl::write(&path, &[(path.clone(), self.live_job())])
     }
 }
 
