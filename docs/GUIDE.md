@@ -282,7 +282,7 @@ EasyPrivacy) and `content.blocking.hosts.lists`; run it once and again when you 
 | `ermine://tabs` | tabs and their panes, as links |
 | `ermine://history` | browsing history (`Sh`) |
 | `ermine://log` | the log (`:messages`); `ermine://plainlog` as text |
-| `ermine://version` | versions, platform, home directory, profile, user agent (`:version`) |
+| `ermine://version` | versions, CEF build date, sandbox and site isolation, platform, home directory, profile, user agent (`:version`) |
 | `ermine://spawn-output` | output of the last `:spawn -o` |
 | `ermine://sso` | corporate sign-in diagnostics ([SSO.md](SSO.md)) |
 

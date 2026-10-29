@@ -22,6 +22,7 @@ mod early;
 mod entra;
 mod fetch;
 mod greasemonkey;
+mod hardening;
 mod history;
 mod keymap;
 mod logbuf;

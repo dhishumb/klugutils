@@ -62,6 +62,8 @@ What it checks, in order:
 - Startup: the RPC socket answers, `version` reports this version, a full Chromium
   version and protocol 1; the first tab opens.
 - Tabs and pages: `:open -t`, `eval document.title`, `ermine://version`.
+- The startup line reads `sandbox: on (...)`, `site isolation: on (...)` (`hardening.rs`
+  looks at the renderers: a nested PID namespace and seccomp-bpf on Linux).
 - Panes, by the focused pane's `innerWidth`: `:pane-new`, `:pane-focus left`, `:pane-zoom`
   twice, `:pane-break`, `:pane-move 2`, `:tab-merge 2`, `:pane-close`, the last pane
   closing its tab, a removed `:tile-focus` refused.

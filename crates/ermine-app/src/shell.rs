@@ -845,6 +845,9 @@ impl Shell {
             }
             UserEvent::CefReady => {
                 self.cef_ready = true;
+                // The sandbox verdict once the first renderer runs (`hardening.rs`).
+                crate::hardening::read_switches();
+                crate::hardening::spawn_startup_check();
                 crate::scheme::register();
                 crate::cookies::prune();
                 self.load_greasemonkey(true);

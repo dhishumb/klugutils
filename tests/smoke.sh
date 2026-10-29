@@ -167,6 +167,15 @@ else
     fail "ermine://version does not show $version"
 fi
 
+# --- Chromium's sandbox and site isolation: the startup line looks at the renderers
+# themselves (Linux: nested PID namespace + seccomp-bpf in /proc/PID/status).
+sandbox_line() { grep -m1 -oE 'sandbox: [a-z]+ \(.*\), site isolation: [a-z]+ \(.*\)' "$log"; }
+if retry 35 sandbox_line >/dev/null && [[ $(sandbox_line) == 'sandbox: on ('*'), site isolation: on ('* ]]; then
+    pass "startup: $(sandbox_line)"
+else
+    fail "startup sandbox line: expected sandbox: on, site isolation: on; got: $(sandbox_line)"
+fi
+
 # --- panes: a tab owns its panes (dwm: master left, stack right). Widths tell them apart:
 # the focused pane's innerWidth is the whole tab alone or zoomed, the master column's share
 # when it is the master, the rest when it is in the stack.
