@@ -580,14 +580,23 @@ pub fn list(engines: &Engines, show_all: bool) -> (Listing, Option<String>) {
             Engine::Docker => parse_docker(&out, now),
         }
     };
-    let podman = engines.podman.as_deref().map(|b| ps(Engine::Podman, b));
-    let docker = engines.docker.as_deref().map(|b| ps(Engine::Docker, b));
-    let machines = engines
-        .podman
-        .as_deref()
-        .and_then(|b| command::run(b, &["machine", "list", "--format", "json"], LIST_TIMEOUT).ok())
-        .and_then(|out| parse_machines(&out).ok())
-        .unwrap_or_default();
+    // The three commands run side by side: each takes 0.3-0.7 s (Podman's
+    // go over ssh to its VM), so one after another a stop's result took up
+    // to 3 s to show.
+    let (podman, docker, machines) = std::thread::scope(|s| {
+        let podman = s.spawn(|| engines.podman.as_deref().map(|b| ps(Engine::Podman, b)));
+        let docker = s.spawn(|| engines.docker.as_deref().map(|b| ps(Engine::Docker, b)));
+        let machines = engines
+            .podman
+            .as_deref()
+            .and_then(|b| {
+                command::run(b, &["machine", "list", "--format", "json"], LIST_TIMEOUT).ok()
+            })
+            .and_then(|out| parse_machines(&out).ok())
+            .unwrap_or_default();
+        let join = |h: std::thread::ScopedJoinHandle<'_, _>| h.join().unwrap_or(None);
+        (join(podman), join(docker), machines)
+    });
     let (p_rows, p_err) = match podman {
         Some(Ok(r)) => (r, None),
         Some(Err(e)) => (Vec::new(), Some(e)),
@@ -720,6 +729,8 @@ fn worker_loop(engines: &Engines, cmds: &Receiver<Cmd>, out: &Sender<Update>, re
     let mut next: Option<Instant> = None;
     // Docker's failure, logged once per open while Podman works.
     let mut docker_logged: Option<String> = None;
+    // The footer's error, logged when it changes.
+    let mut error_logged: Option<String> = None;
     loop {
         let cmd = match (watching, next) {
             (None, _) => match cmds.recv() {
@@ -739,6 +750,7 @@ fn worker_loop(engines: &Engines, cmds: &Receiver<Cmd>, out: &Sender<Update>, re
             Some(Cmd::Watch(w)) => {
                 if watching.is_none() {
                     docker_logged = None;
+                    error_logged = None;
                 }
                 watching = w;
                 next = None;
@@ -759,6 +771,14 @@ fn worker_loop(engines: &Engines, cmds: &Receiver<Cmd>, out: &Sender<Update>, re
         {
             say!("containers: docker: {d} (podman works; not shown)");
             docker_logged = Some(d);
+        }
+        if listing.error != error_logged {
+            match &listing.error {
+                Some(e) => say!("containers: {e}"),
+                None if error_logged.is_some() => say!("containers: listing again"),
+                None => {}
+            }
+            error_logged = listing.error.clone();
         }
         if out.send(Update::Listing { show_all, listing }).is_err() {
             return;
@@ -859,14 +879,27 @@ impl ContainersSource {
         for u in updates {
             match u {
                 Update::Listing { show_all, listing } if show_all == self.show_all => {
-                    self.listing = listing;
-                    self.loaded = true;
+                    self.apply(listing);
                 }
                 Update::Listing { .. } => {}
                 Update::Status(s) => status.push(s),
             }
         }
         status
+    }
+
+    /// Take in a listing. One that failed (Podman did not answer in time,
+    /// as happens under load or while a container stops) keeps the rows of
+    /// the last good one and only brings its error to the footer, so the
+    /// list does not flash empty and the highlight does not jump to another
+    /// row under the user's next key. Reopening the source starts afresh.
+    fn apply(&mut self, listing: Listing) {
+        if listing.error.is_some() && listing.containers.is_empty() && self.loaded {
+            self.listing.error = listing.error;
+            return;
+        }
+        self.listing = listing;
+        self.loaded = true;
     }
 
     /// Stop or start (on a thread).
@@ -1423,5 +1456,73 @@ mod tests {
         assert_eq!(a, 0xb25e_7f95_aef9_d8cd);
         assert_ne!(a, machine_row_id("podman-machine-default"));
         assert_ne!(container_row_id("short"), INFO_ROW);
+    }
+
+    /// `list` with fake engines that each take 0.5 s: the three commands
+    /// run side by side, and Docker's copies of Podman's rows are dropped.
+    #[cfg(unix)]
+    #[test]
+    fn list_runs_the_engines_side_by_side() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pluck-test-engines-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixture = |name: &str, text: &str| {
+            let p = dir.join(name);
+            std::fs::write(&p, text).unwrap();
+            crate::terminal::shell_quote(&p.to_string_lossy())
+        };
+        let ps_a = fixture("ps-a.json", PODMAN_PS_A);
+        let machines = fixture("machines.json", MACHINES);
+        let docker_a = fixture("docker.jsonl", DOCKER_PS_A);
+        let exe = |name: &str, body: String| {
+            let p = dir.join(name);
+            std::fs::write(&p, format!("#!/bin/sh\nsleep 0.5\n{body}\n")).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let engines = Engines {
+            podman: Some(exe(
+                "podman",
+                format!("case \"$1\" in ps) cat {ps_a} ;; machine) cat {machines} ;; esac"),
+            )),
+            docker: Some(exe("docker", format!("cat {docker_a}"))),
+        };
+        let t = Instant::now();
+        let (listing, quiet) = list(&engines, true);
+        let took = t.elapsed();
+        assert!(took < Duration::from_millis(1200), "took {took:?}");
+        assert_eq!(listing.error, None);
+        assert_eq!(quiet, None);
+        assert_eq!(listing.machines, ["podman-machine-default"]);
+        let names: Vec<&str> = listing.containers.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names.iter().filter(|n| **n == "searxng").count(), 1);
+        assert!(names.contains(&"redis-cache"), "Docker's own rows stay");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_listing_keeps_the_last_rows() {
+        let mut src = source(podman_only(), false);
+        let before = lines(&src.rows(0, ""));
+        assert!(!before.is_empty());
+        src.apply(Listing {
+            containers: Vec::new(),
+            machines: Vec::new(),
+            error: Some("podman did not answer".into()),
+        });
+        assert_eq!(lines(&src.rows(0, "")), before, "rows kept");
+        assert_eq!(src.error(), Some("podman did not answer"));
+        // The next good listing replaces them and clears the error.
+        src.apply(Listing::default());
+        assert_eq!(src.error(), None);
+        assert!(src.rows(0, "").is_empty());
+        // Before any listing, a failure is shown as it is.
+        src.reset();
+        src.apply(Listing {
+            error: Some("podman is not running".into()),
+            ..Listing::default()
+        });
+        assert!(src.loaded());
+        assert_eq!(src.error(), Some("podman is not running"));
     }
 }
