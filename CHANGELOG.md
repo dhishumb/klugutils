@@ -9,6 +9,30 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.3.0] — 2026-10-29
+
+### Added
+
+- JSON and Markdown files are readable. Chromium showed an API answer as one unbroken line
+  and a README as plain text. A document served as JSON (`application/json`, `text/json`,
+  `*+json`) now shows pretty-printed: indented, coloured, every object and array
+  collapsible, URLs as links, key order and numbers exactly as served. A Markdown document
+  (`text/markdown`, or plain text whose path ends in `.md`, as raw.githubusercontent.com
+  and `file://` READMEs are) shows rendered. Ermine renders both in Rust inside the page
+  itself, in its own origin, so relative links work and nothing gains privileges; raw HTML
+  and `javascript:` links stay text. The **Raw** checkbox at the top shows the text as
+  served, even on pages whose CSP allows no script. `content.viewer.json` and
+  `content.viewer.markdown` turn them off, per site with `[[pattern]]`. JSON over 5 MB and
+  Markdown over 1 MB stay raw.
+
+### Fixed
+
+- One long burst of work could stop Ermine's pumping of Chromium for good: after a CEF
+  step that ran over a second (a 20 MB DevTools message took 1.6 s), pages stopped loading
+  and new tabs stayed blank until quit. CEF does not ask again for work it already has
+  queued, and the shell's heartbeat ended one second after its last request. A long step
+  now keeps the heartbeat going.
+
 ## [1.2.0] — 2026-10-29
 
 The rest of the first security pass: the JavaScript JIT per site, and fuzzing of every
