@@ -64,6 +64,7 @@ hdiutil create \
 rm -rf "$(dirname "$STAGING")"
 
 ok "wrote $DMG"
+echo "    To install: open the dmg, drag ${APP_NAME}.app onto Applications."
 
 # Keep the .dmg, not what it was made from.
 if [[ "$BUILT" == "1" ]]; then
@@ -78,4 +79,3 @@ if [[ "$BUILT" == "1" ]]; then
         fi
     fi
 fi
-echo "    To install: open the dmg, drag ${APP_NAME}.app onto Applications."
