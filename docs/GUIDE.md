@@ -1,0 +1,296 @@
+# Ermine user guide
+
+A tour from the first start to daily use. Ermine is qutebrowser's keyboard model on
+Chromium: if you know qutebrowser, read [Things you might be missing](#things-you-might-be-missing)
+and [QUTEBROWSER.md](QUTEBROWSER.md). The [cheat sheet](CHEATSHEET.md) has the keys by task;
+the references list every [command](reference/COMMANDS.md), [setting](reference/SETTINGS.md)
+and [binding](reference/KEYS.md). In the browser, `:help` opens all of this.
+
+## Things you might be missing
+
+- `:help` opens the help index; `:help :open` or `:help tabs.position` one topic.
+- `<Space>?` (or `F1`) lists every binding, searchable; Enter runs one.
+- Wait after a prefix key (`g`, `;`, `<Meta-p>`) and a sheet shows what can follow.
+- `v` starts [caret mode](#caret-mode): select text with the keyboard, `y` copies it.
+- `;p` opens a link in a [pane](#tabs-and-panes) beside the page.
+- `<Meta-p>b` breaks a pane out into its own tab, `<Meta-p>m` moves it to another tab,
+  `:tab-merge 2` pulls tab 2's panes into this one.
+- `:tab-select 2.3` (or `gt` and completion) focuses pane 3 of tab 2; `ermine://tabs`
+  lists every tab and pane as links.
+- `gM` files a bookmark in a folder (`Work/Jira`); `ermine://bookmarks` moves, renames
+  and deletes them.
+- `gI` focuses the text field of an open dialog, menu or dropdown, where `gi` finds none.
+- `` `a `` saves the scroll position as mark `a`, `'a` jumps back; `A`–`Z` work across pages.
+- `q` then a letter records a macro of the commands you run; `@` and the letter replays it.
+- `.` repeats the last command.
+- `:config-cycle tabs.position top bottom` cycles a setting; bind it to a key.
+- `:config-diff` shows every setting you changed.
+- The `aliases` setting names commands: `:qa` (quit) and `:wq` (save the session and
+  quit) are aliases.
+- `:screenshot ~/shot.png` saves the visible page as an image.
+- `:session-save work`, later `:session-load work`, keeps a set of tabs with their panes.
+- `:spawn --userscript NAME` runs a qutebrowser userscript; `:spawn mpv {url}` any program.
+- `:later 3000 reload` runs a command later.
+- `ermine URL` in a terminal opens the URL in the Ermine that is already running.
+- Scripts in Python, Node or Rust add commands and bindings over the RPC socket
+  ([RPC.md](RPC.md)); `startup = [...]` in the config starts them with Ermine.
+- `ermine --check-config` checks your config without starting the browser.
+- `:adblock-update` once, and ads are blocked from then on.
+
+## First start
+
+Ermine opens `ermine://start`: a search box and tiles for your quickmarks, top-level
+bookmarks and most visited sites. Type `o`, a URL or search words, and Return. Everything
+lives in `~/.ermine/` (or `$ERMINE_DIR`); [CONFIG.md](CONFIG.md) explains the config file.
+
+## Modes
+
+The statusbar shows the mode. Keys mean different things in each.
+
+| Mode | What keys do | Enter with | Leave with |
+|---|---|---|---|
+| normal | run bindings (`j`, `o`, `f`, ...) | `<Escape>` from any mode | |
+| insert | type into the page | `i`, or clicking a text field | `<Escape>` |
+| command | edit the command line | `:`, `o`, `/` and friends | `<Return>` runs, `<Escape>` cancels |
+| hint | type a hint label | `f`, `F`, `;` + a letter | following a hint, `<Escape>` |
+| caret | move a caret and select text | `v`, `V` | `c`, `<Escape>` |
+| passthrough | every key goes to the page | `<Ctrl-v>` | `<Shift-Escape>` |
+| prompt, yesno | answer a question in the statusbar | a sign-in, download or dialog | `<Return>`, `y`/`n`, `<Escape>` cancels |
+
+Insert mode follows the page: clicking a text field enters it
+(`input.insert_mode.auto_enter`), a field the page focuses by itself does not, unless
+`input.insert_mode.auto_load` is on. Leaving the field leaves insert mode
+(`input.insert_mode.auto_leave`). Pane and tab chords (`<Meta-...>`) keep working in insert
+mode, except the ones a text field needs (see [Copy and paste](#copy-and-paste)).
+
+## The command line
+
+`:` opens it. Commands are qutebrowser's (`:open`, `:tab-close`, `:set`, ...), with their
+flags (`:open -t URL`). `<Tab>` and `<Shift-Tab>` walk the completion menu, which offers
+commands, then the arguments each command takes: URLs from bookmarks, quickmarks and
+history, settings and their values, tabs, sessions. `<Up>`/`<Down>` walk the command history.
+
+- `;;` runs several commands: `:open -t example.org ;; tab-pin`.
+- `{url}`, `{title}`, `{url:host}`, `{clipboard}` are replaced in arguments:
+  `:open -t https://web.archive.org/web/{url}`.
+- A count before a key repeats or targets it: `3J` goes three tabs right, `2d` closes tab 2.
+- An unknown command says which one you might have meant.
+
+## Opening, navigating and searching
+
+| Command | Does |
+|---|---|
+| `:open URL` | open here; `-t` new tab, `-b` background tab, `-w` new window, `-p` private window, `-P` new pane |
+| `:open words` | search with the `DEFAULT` engine in `url.searchengines` |
+| `:open gh ermine` | search with the engine named `gh`, if you defined one |
+| `:back`, `:forward` | history of this page; `H`, `L` |
+| `:navigate up` | up one URL level (`gu`); `increment`/`decrement` change the last number |
+| `/text`, `?text` | find forward, backward; `n`/`N` next, previous |
+| `:zoom 125` | zoom; `+`/`-`/`=` |
+
+Search engines are set in [CONFIG.md](CONFIG.md#search-engines). Whether bare words search
+or are taken as a host follows `url.auto_search`.
+
+## Hints
+
+`f` labels every link and button; type a label to click it. Labels reach into web
+components and above open dialogs and popovers. `:hint GROUP TARGET` picks what to label and
+what to do with it:
+
+- groups: `all`, `links`, `images`, `media`, `url`, `inputs`, plus your own in
+  `hints.selectors`;
+- targets: `normal` (click), `current`, `tab`, `tab-fg`, `tab-bg`, `window`, `pane` (a new
+  pane in this tab), `yank`, `yank-primary`, `fill` (put on the command line, e.g.
+  `:hint links fill :open -t {hint-url}`), `hover`, `right-click`, `download`, `run`,
+  `spawn` (`:hint links spawn mpv {hint-url}`), `userscript`, `delete`.
+
+`--rapid` keeps hint mode open after each follow (`;r`), `--first` takes the first match
+(`gi`), `--mode number` numbers the labels and lets you type the link text to narrow them.
+`hints.chars`, `hints.mode` and `hints.uppercase` change the labels.
+
+`gI` (`:focus-input`) focuses the text field of the topmost open dialog, popover, menu or
+dropdown and enters insert mode: the search box of a combobox that hints cannot reach.
+
+## Tabs and panes
+
+A tab is a container with one or more **panes**, each a page of its own, tiled the way
+dwm tiles windows: a master column on the left, a stack on the right. "The page" always
+means the focused pane of the current tab; `tab-*` commands act on whole tabs.
+
+| Key (Linux: Alt for ⌘) | Command | Does |
+|---|---|---|
+| `<Meta-d>`, `<Meta-p>n` | `:pane-new [URL]` | new pane (bottom of the stack; `panes.new_position`) |
+| `<Meta-w>`, `<Meta-p>x` | `:pane-close` | close the pane; the last pane closes the tab |
+| `<Meta-h>` `<Meta-j>` `<Meta-k>` `<Meta-l>` | `:pane-focus left` ... | focus by direction (also ⌘⇧ and the arrows) |
+| `<Meta-n>` | `:pane-focus next` | cycle |
+| `<Meta-z>`, `<Meta-p>z` | `:pane-zoom` | show the pane alone (monocle) and back |
+| `<Meta-p>t` | `:pane-layout toggle` | switch the tab between tile and monocle |
+| `<Meta-Return>`, `<Meta-p>p` | `:pane-promote` | swap the pane with the master |
+| `<Meta-Left>`, `<Meta-Right>` | `:pane-ratio -`, `+` | resize the master column |
+| `<Meta-p>=`, `<Meta-p>-` | `:pane-masters +`, `-` | more, fewer panes in the master column |
+| `<Meta-p>b` | `:pane-break` | move the pane into a new tab |
+| `<Meta-p>m` then a digit | `:pane-move [N\|new]` | move the pane to tab N |
+| | `:tab-merge [N]` | pull every pane of tab N into this tab |
+| `<Meta-r>`, `<Meta-p>c` | `:pane-rename` | name the pane |
+| `;p` | `:hint links pane` | open a link in a new pane |
+
+`<Space>` followed by `h` `j` `k` `l`, `m` (master), `t` (zoom), `<Return>` (promote),
+`,` `.` (resize), `i` `d` (masters) does the same without ⌘. New tabs start with
+`panes.layout`, `panes.ratio` and `panes.masters`.
+
+Tabs work as in qutebrowser: `J`/`K`, `d`, `u`, `gm`, `T`, and the `<Meta-t>` group
+(`n` new, `x` close, `h`/`l` previous/next, `r` rename, `H`/`L` move, `1`–`9`). Panes count
+inside their tab: `:tab-select 2.3` focuses the third pane of tab 2, and the `:tab-select`
+completion (`gt`) lists each tab's panes under it. `ermine://tabs` shows the same list as
+links. `tabs.show` and `tabs.position` (`top` or `bottom`) place the tab bar.
+
+## Windows and private windows
+
+`:open -w URL` (`wo`, `<Ctrl-n>`) opens a window, `:open -p URL` (`<Ctrl-Shift-n>`) a
+private one. A private window keeps cookies and storage in memory, records no history,
+and is left out of saved sessions unless `:session-save -p`. `:close` closes a window,
+`:tab-give` (`gD`) and `:tab-take` move tabs between windows.
+
+## Bookmarks and quickmarks
+
+A quickmark is a short name for a URL (`m` saves one, `b` loads one). Bookmarks have
+titles and folders.
+
+| Key | Command | Does |
+|---|---|---|
+| `M` | `:bookmark-add` | bookmark the page at the top level |
+| `gM` | `:bookmark-add --ask-folder` | ask for a folder, existing ones completed |
+| | `:bookmark-add -f Work/Jira` | bookmark into that folder, created if needed |
+| `gb`, `gB` | `:bookmark-load` | open one; typing a folder name lists what is in it |
+| `Sq` | `:bookmark-list` | `ermine://bookmarks`: folders, filter box, move and delete links |
+| | `:bookmark-move URL Folder` | move a bookmark |
+| | `:bookmark-folder-rename`, `:bookmark-folder-del` | rename or delete a folder |
+| | `:bookmark-import FORMAT [PATH]` | import `firefox-html` (any browser's HTML export), `chrome` or `qutebrowser` |
+
+Quickmarks are `~/.ermine/quickmarks` (qutebrowser's format), bookmarks
+`~/.ermine/bookmarks.toml`. If you edit `bookmarks.toml` by hand and break it, Ermine
+says so and never overwrites it; fix it and run `:bookmarks-reload`.
+
+## History
+
+Every page you visit outside private windows goes into `~/.ermine/history.sqlite`
+(qutebrowser's schema). `:open` completion searches it; `Sh` (`:history`) shows it at
+`ermine://history`; `:history-clear` empties it. `completion.web_history.exclude` keeps
+URLs out of the completion.
+
+## Sessions
+
+| Command | Does |
+|---|---|
+| `:session-save [NAME]` (`:w`) | save the windows, tabs and panes to `~/.ermine/sessions/NAME.toml` |
+| `:session-load NAME` | open a saved session; `-c` closes the current windows first |
+| `:session-delete NAME` | delete one |
+| `:quit --save` (`ZZ`, `:wq`) | save, then quit |
+
+With `auto_save.session = true` Ermine saves `_autosave` every `auto_save.interval`
+milliseconds and at quit, and restores it at the next start. `:restart` keeps the tabs
+across a restart.
+
+## Downloads
+
+`;d` downloads a link, `gd` the page. Ermine asks where to save
+(`downloads.location.prompt`), starting in `downloads.location.directory` (default
+`~/Downloads`); in the prompt `<Ctrl-x>` opens the file when it is done. The downloads bar
+shows progress. `ad` cancels, `cd` clears finished downloads, `:download-open` opens the
+last one, `:download-retry` retries a failed one.
+
+## Editing in your editor
+
+`:edit-text` (`<Ctrl-e>` in insert mode) opens the focused text field in an editor and
+writes it back each time you save. `:edit-url` edits the URL, `:config-edit` (`<Meta-,>`,
+Linux `<Alt-,>`) edits `config.toml` and reloads it.
+
+The editor is `editor.command`. While it is still qutebrowser's default (gvim), Ermine
+picks one:
+
+1. `$VISUAL`, then `$EDITOR`. A GUI editor gets its wait flag (`code`, `cursor`,
+   `zed` get `--wait`, `subl` and `mate` get `-w`). On macOS a terminal editor (`nvim`,
+   `vim`, `hx`) opens in a new Ghostty window when Ghostty is installed; on Linux a
+   terminal editor needs `editor.command` (below).
+2. `gvim`, if installed.
+3. macOS TextEdit (`open -W -n -t`), Linux `xdg-open`.
+
+Started from the Dock, Ermine reads `$VISUAL`, `$EDITOR` and `$PATH` from your login shell.
+To choose yourself, set `editor.command`, for example
+`["kitty", "nvim", "{file}"]`; the command must not return before you close the file.
+
+## Copy and paste
+
+On Linux, Chromium handles `<Ctrl-c>`, `<Ctrl-v>`, `<Ctrl-x>`. On macOS:
+
+| Chord | In a text field (insert mode) | Elsewhere (normal mode) |
+|---|---|---|
+| `<Meta-c>` | copy | copy the selection |
+| `<Meta-v>` | paste | paste |
+| `<Meta-a>` | select all | select all |
+| `<Meta-x>` | cut | closes the tab |
+| `<Meta-z>` | undo | zooms the pane |
+| `<Meta-Shift-z>` | redo | redo |
+
+`yy`, `yt` and `ym` yank the URL, title or a Markdown link; `pp` opens the clipboard's URL.
+
+## Caret mode
+
+`v` puts a caret on the page. Move it with `h` `j` `k` `l`, `w` `b` `e`, `0` `$`, `gg` `G`
+and `[` `]` `{` `}`; `v` (or `<Space>`) starts selecting, `V` selects lines, `o` swaps the
+ends, `<Ctrl-Space>` drops the selection. `y` or `<Return>` yanks it, `c` or `<Escape>`
+returns to normal mode, where `<Return>` follows a link inside the selection and
+`<Ctrl-Return>` opens it in a new tab.
+
+## Userscripts and greasemonkey
+
+`:spawn --userscript NAME [ARGS]` runs a program from `~/.ermine/userscripts/` (then
+qutebrowser's userscript directories) with qutebrowser's `QUTE_*` environment and FIFO, so
+qutebrowser's userscripts work unchanged; `ERMINE_VERSION` is set too. `:hint links
+userscript NAME` runs one on a link. `:spawn CMD` runs any program; `-o` shows its output
+at `ermine://spawn-output`, `-d` detaches it.
+
+Greasemonkey scripts (`*.js` with a `==UserScript==` header) go in `~/.ermine/greasemonkey/`;
+`:greasemonkey-reload` picks up changes. `content.user_stylesheets` adds CSS files to every
+page.
+
+## Blocking ads
+
+`:adblock-update` downloads the lists in `content.blocking.adblock.lists` (EasyList,
+EasyPrivacy) and `content.blocking.hosts.lists`; run it once and again when you like.
+`content.blocking.method` picks `auto`, `adblock`, `hosts` or `both`;
+`content.blocking.whitelist` exempts sites; `content.blocking.enabled = false` turns it off.
+
+## Built-in pages
+
+| Page | Shows |
+|---|---|
+| `ermine://start` | search box and shortcut tiles (the default home page) |
+| `ermine://help` | help index: these docs, every command and setting (`:help`) |
+| `ermine://help/cheatsheet` | the [cheat sheet](CHEATSHEET.md); also `guide`, `config`, `qutebrowser`, `troubleshooting`, `sso` |
+| `ermine://bindings` | every key binding in effect |
+| `ermine://settings` | every setting with its value |
+| `ermine://configdiff` | settings you changed (`:config-diff`) |
+| `ermine://bookmarks` | quickmarks and bookmarks (`Sq`) |
+| `ermine://tabs` | tabs and their panes, as links |
+| `ermine://history` | browsing history (`Sh`) |
+| `ermine://log` | the log (`:messages`); `ermine://plainlog` as text |
+| `ermine://version` | versions, platform, home directory, profile, user agent (`:version`) |
+| `ermine://spawn-output` | output of the last `:spawn -o` |
+| `ermine://sso` | corporate sign-in diagnostics ([SSO.md](SSO.md)) |
+
+`qute://` works as an alias for `ermine://`.
+
+## From a terminal
+
+| Command | Does |
+|---|---|
+| `ermine` | start, detached from the terminal, logging to `~/.ermine/ermine.log` |
+| `ermine -f` | stay in the foreground, log to the terminal |
+| `ermine URL ...` | open URLs; while Ermine runs, they open in it (`new_instance_open_target`) |
+| `ermine URL ':cmd' ':later 3000 cmd'` | run commands once the first tab exists |
+| `ermine --check-config` | check `config.toml` and `autoconfig.toml` |
+| `ermine-cli :open -t URL` | drive the running Ermine; `ermine-cli tabs`, `eval JS` ([RPC.md](RPC.md)) |
+
+`ERMINE_NEW_INSTANCE=1` starts a second, separate Ermine instead of handing over (use it
+with a different `ERMINE_DIR`).

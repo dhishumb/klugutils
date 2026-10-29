@@ -1,0 +1,223 @@
+# Configuring Ermine
+
+Everything is optional; Ermine runs with qutebrowser's defaults. Settings keep
+qutebrowser's names, types and values ([SETTINGS.md](reference/SETTINGS.md) lists all of
+them; `:help NAME` shows one in the browser).
+
+## The files
+
+| File | Who writes it | What |
+|---|---|---|
+| `~/.ermine/config.toml` | you | your settings, bindings, per-site overrides, startup scripts. Ermine never rewrites it. |
+| `~/.ermine/autoconfig.toml` | Ermine | what `:set` and `:bind` change, loaded after `config.toml` |
+
+`ERMINE_DIR` moves the whole directory. A value is looked up in this order: `:set -t`
+(this run only), `autoconfig.toml`, `config.toml`, the default. So a `:set` wins over
+`config.toml` until you `:config-unset` it. `:config-edit` (`<Meta-,>`, Linux `<Alt-,>`)
+opens `config.toml` in your editor and reloads it when you save; `:config-source` reloads
+by hand.
+
+A setting with a wrong name or value is skipped with a warning at startup; the rest of the
+file applies. A file that is not valid TOML is not applied at all.
+`ermine --check-config` lists every problem without starting the browser.
+
+## Writing settings
+
+Dotted keys and nested tables mean the same thing:
+
+```toml
+"tabs.position" = "bottom"
+
+[tabs]
+position = "bottom"
+show = "multiple"
+
+[tabs.new_position]
+unrelated = "last"
+```
+
+| Type in SETTINGS.md | TOML |
+|---|---|
+| `Bool` | `true`, `false` |
+| `Int`, `Float` | `3`, `0.55` |
+| `String` and the named types (`Position`, `FuzzyUrl`, ...) | `"top"` |
+| `Perc` | `"110%"` |
+| `List of ...`, `FlagList`, `ShellCommand` | `["a", "b"]` |
+| `Dict of ...` | a table: `[url.searchengines]` with `key = "value"` lines |
+| may be `null` | `"null"` unsets it |
+
+A dict setting is replaced as a whole: `[aliases]` with one entry drops the default aliases
+unless you list them too.
+
+## Changing settings at runtime
+
+| Command | Does |
+|---|---|
+| `:set tabs.position bottom` | set and save to `autoconfig.toml` |
+| `:set -t tabs.position bottom` | set for this run only |
+| `:set tabs.position?` | show the value |
+| `:set tabs.wrap!` | toggle a boolean |
+| `:set -u '*://*.example.org/*' content.images false` | set for matching sites |
+| `:config-cycle tabs.position top bottom` | step through values (bind it to a key) |
+| `:config-unset tabs.position` | back to `config.toml`'s value or the default |
+| `:config-list-add`, `:config-dict-add` | add to a list or dict setting |
+| `:config-diff` | everything that differs from the defaults (`ermine://configdiff`) |
+| `:config-clear` | drop the `:set -t` changes; `--save` drops the saved ones too |
+
+`ss` puts `:set ` on the command line; completion lists settings and their values.
+
+## Per-site settings
+
+Settings marked "Per-site" in [SETTINGS.md](reference/SETTINGS.md) can differ by URL. Each
+`[[pattern]]` table has a `match` (a Chromium match pattern) and the settings:
+
+```toml
+[[pattern]]
+match = "*://*.example.org/*"
+"content.javascript.enabled" = false
+
+[[pattern]]
+match = "https://intranet.corp.example.com/*"
+"content.images" = false
+```
+
+Patterns are `scheme://host/path` with `*` wildcards: `*://*.example.org/*` covers the
+domain and its subdomains over any scheme.
+
+## Key bindings
+
+```toml
+[bindings.normal]
+",t" = "tab-next"
+"<Ctrl-y>" = "yank"
+"d" = "null"                       # remove a default binding
+",m" = "spawn mpv {url}"
+
+[bindings.insert]
+"<Ctrl-e>" = "edit-text"
+
+[bindings.key_mappings]
+"<Ctrl-[>" = "<Escape>"            # this key acts as that one, in every mode
+```
+
+Modes: `normal`, `insert`, `command`, `hint`, `caret`, `passthrough`, `prompt`, `yesno`,
+`set_mark`, `jump_mark`, `record_macro`, `run_macro`. Your bindings win over the defaults
+([KEYS.md](reference/KEYS.md)). At runtime, `:bind ,x open example.org` and `:unbind ,x`
+change the bindings and save them to `autoconfig.toml`; `:bind --mode insert KEY CMD` for
+another mode; `:bind -d KEY` restores a default.
+
+### Key syntax
+
+| Write | Means |
+|---|---|
+| `x`, `X`, `;` | that character (`X` is Shift+x) |
+| `gg`, `<Meta-p>n` | a sequence: one key after the other |
+| `<Ctrl-x>`, `<Alt-x>`, `<Shift-x>` | chords; modifiers combine: `<Ctrl-Shift-t>` |
+| `<Meta-x>` | ⌘x on macOS, the Super key on Linux; `<Cmd-x>` and `<Super-x>` are the same |
+| `<Return>`, `<Escape>`, `<Tab>`, `<Space>`, `<Backspace>`, `<Up>`, `<PgDown>`, `<F1>` | named keys |
+
+Upper and lower case are the same key inside `<...>`: `<Meta-P>` is ⌘p. Write
+`<Meta-Shift-p>` for ⌘⇧p. Linux has no ⌘ for applications, so Ermine binds its ⌘ chords
+twice, as `<Meta-...>` and `<Alt-...>`; bind your own the same way if you use both systems.
+
+## Aliases
+
+```toml
+[aliases]
+q = "close"
+qa = "quit"
+w = "session-save"
+wq = "quit --save"
+wqa = "quit --save"
+gh = "open -t https://github.com/"
+```
+
+`:gh` now opens GitHub in a new tab. The first five lines are the defaults; keep them.
+
+## Startup scripts
+
+```toml
+startup = ["python3 ~/.ermine/scripts/tabsearch.py"]
+```
+
+Each entry is a command line run once the first tab exists, with `ERMINE_RPC_SOCKET` and
+`ERMINE_DIR` set, typically an RPC script that adds commands ([RPC.md](RPC.md)). Commands
+and bindings a script adds go away when it exits.
+
+## Search engines
+
+```toml
+[url.searchengines]
+DEFAULT = "https://duckduckgo.com/?q={}"
+gh = "https://github.com/search?q={}"
+w = "https://en.wikipedia.org/w/index.php?search={}"
+```
+
+`{}` is replaced by the search terms. `:open rust lifetimes` searches with `DEFAULT`,
+`:open gh ermine` with `gh`. `url.auto_search` decides when input counts as a search:
+`naive` (default) and `schemeless` search unless the input looks like a URL, `never` treats
+everything as a URL.
+
+## Start page
+
+```toml
+[url]
+start_pages = ["ermine://start"]       # opened at startup
+default_page = "ermine://start"        # new tabs without a URL (`ga`, `<Meta-t>n`)
+```
+
+`ermine://start` is a search box using the `DEFAULT` engine and tiles for your quickmarks,
+top-level bookmarks and most visited sites. With `auto_save.session = true` the last
+session comes back instead of the start pages.
+
+## Common settings
+
+```toml
+[tabs]
+position = "bottom"          # top or bottom; left and right are refused
+show = "multiple"            # always, never, multiple, switching
+last_close = "close"         # closing the last tab closes the window
+background = true            # tabs opened by middle-click stay in the background
+
+[auto_save]
+session = true               # restore the open tabs at the next start
+
+[downloads.location]
+directory = "~/Downloads"
+prompt = false               # save without asking
+
+[editor]
+command = ["kitty", "nvim", "{file}"]
+
+[hints]
+chars = "arstdhneio"         # labels from these keys
+mode = "letter"              # letter, number, word
+
+[content.blocking]
+method = "both"              # auto, adblock, hosts, both
+whitelist = ["*://*.example.org/*"]
+
+[colors.webpage]
+preferred_color_scheme = "dark"    # what pages see: auto (follow the desktop), light, dark
+
+[zoom]
+default = "110%"
+
+[keyhint]
+delay = 300                  # ms before the which-key sheet; blacklist = ["*"] turns it off
+
+[panes]
+layout = "tile"              # new tabs: tile or monocle
+ratio = 0.6                  # master column share of the width
+new_position = "stack"       # stack or master
+
+[input.insert_mode]
+auto_load = true             # enter insert mode when a page focuses a field on load
+```
+
+## Checking your config
+
+`ermine --check-config` reads `config.toml` and `autoconfig.toml` as a start would and
+prints parse errors, names removed in 1.0.0 (with what to write instead), unknown settings,
+refused values and bindings to commands that do not exist. It exits 0 when it finds
+nothing, 1 otherwise. Run it after upgrading.

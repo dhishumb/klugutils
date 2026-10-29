@@ -1,0 +1,164 @@
+# Installing Ermine
+
+Build Ermine from source and install it with `scripts/install.sh`. Supported: macOS on
+Apple silicon, and Linux on x86_64 with X11 (Wayland desktops run it through XWayland;
+Arch is the tested distribution).
+
+## Prerequisites
+
+### macOS
+
+```sh
+xcode-select --install                                           # compiler and SDK
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh   # Rust (rustup)
+brew install cmake ninja                                         # CEF's C++ wrapper
+```
+
+### Arch Linux
+
+```sh
+sudo pacman -S --needed base-devel rust cmake ninja
+sudo pacman -S --needed alsa-lib at-spi2-core cairo dbus expat glib2 glibc libcups \
+  libgcc libx11 libxcb libxcomposite libxdamage libxext libxfixes libxkbcommon \
+  libxkbcommon-x11 libxrandr libxcursor libxi mesa nspr nss pango systemd-libs
+```
+
+The second command installs the run-time libraries: the `depends` of
+`packaging/arch/PKGBUILD` (what `libcef.so` links against) plus `libxkbcommon-x11`,
+`libxcursor` and `libxi`, which the window code loads at run time. A desktop install has
+most of them.
+For headless or GPU-less machines add `vulkan-swrast` (see
+[TROUBLESHOOTING.md](TROUBLESHOOTING.md#linux-the-window-stays-black-or-does-not-open)).
+
+### Debian and Ubuntu (untested)
+
+Derived from the Arch list, with Ubuntu 24.04 package names:
+
+```sh
+sudo apt install build-essential cmake ninja-build pkg-config libglib2.0-dev
+sudo apt install libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 libatspi2.0-0t64 \
+  libcups2t64 libdbus-1-3 libasound2t64 libcairo2 libpango-1.0-0 libexpat1 libudev1 \
+  libx11-6 libx11-xcb1 libxcb1 libxcomposite1 libxdamage1 libxext6 libxfixes3 libxrandr2 \
+  libxcursor1 libxi6 libxkbcommon0 libxkbcommon-x11-0 libgbm1
+```
+
+Install Rust with rustup (the distribution's `rustc` is often too old). Ubuntu 24.04
+blocks the user namespaces Chromium's sandbox needs; if pages crash at once, run
+`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`.
+
+Ermine needs a recent stable Rust (edition 2024 with let chains: 1.88 or newer);
+`rustup update` gets one.
+
+## Build and install
+
+```sh
+git clone https://github.com/dhishumb/ermine.git
+cd ermine
+git checkout "$(git tag --sort=-v:refname | head -1)"   # the newest release, or stay on main
+cargo xtask bundle --release   # builds bundle/Ermine.app (macOS) or bundle/ (Linux)
+./scripts/install.sh           # installs it
+ermine --version
+```
+
+`./scripts/install.sh` runs `cargo xtask bundle --release` itself when you skip that step.
+The first build downloads CEF, Chromium as a library (about 200 MB, 1.5 GB unpacked on
+Linux), into `target/`. To keep one download across clones and `cargo clean`, set
+`CEF_PATH` to a directory; the build then uses (and fills)
+`$CEF_PATH/<cef version>/cef_<os>_<arch>`. Keep it set for `cargo xtask bundle` too.
+
+### What gets installed
+
+| Platform | Where | What |
+|---|---|---|
+| macOS | `/Applications/Ermine.app` (or `~/Applications` if that is not writable) | the app with Chromium inside |
+| macOS | `~/.local/bin/ermine`, `~/.local/bin/ermine-cli` | launchers for the terminal |
+| Linux | `~/.local/lib/ermine/` | the binary, `libcef.so`, Chromium's resources |
+| Linux | `~/.local/bin/ermine`, `~/.local/bin/ermine-cli` | symlinks |
+| Linux | `~/.local/share/applications/ermine.desktop` | desktop entry (offers to open http and https links) |
+| both | `~/.ermine/` | your home directory, created empty (first install only) |
+
+The script warns when `~/.local/bin` is not on your `PATH` or when another `ermine` comes
+first. `./scripts/install.sh --help` prints the options:
+
+| Variable | Effect |
+|---|---|
+| `SKIP_BUILD=1` | install `bundle/` as it is, without building |
+| `ERMINE_BUNDLE=DIR` | install the bundle in `DIR` (an extracted release tarball: `.`) |
+| `PREFIX=/usr/local` | launchers in `$PREFIX/bin` (Linux: bundle in `$PREFIX/lib`); default `~/.local` |
+| `ERMINE_APP_DIR=~/Applications` | macOS: where `Ermine.app` goes |
+| `ERMINE_DIR=~/somewhere` | the home directory to create |
+| `ERMINE_SKIP_CODESIGN=1` | macOS: leave the bundle unsigned |
+| `ERMINE_CODESIGN_CERT=NAME` | macOS: sign with this identity instead of `ermine-codesign` |
+| `ERMINE_FORCE=1` | replace the bundle even though that copy of Ermine is running |
+
+### Code signing on macOS
+
+macOS remembers privacy permissions (camera, microphone, the Downloads folder) per code
+signature. An unsigned build looks like a new app after every install and asks again. So
+the installer signs the bundle with a self-signed identity, `ermine-codesign`, which it
+creates in your login keychain on the first install. Creating it asks once for your login
+password (to trust the certificate) and needs a logged-in GUI session; over SSH, sign in at
+the Mac or use `ERMINE_SKIP_CODESIGN=1`. Later installs reuse it.
+`codesign -dv /Applications/Ermine.app 2>&1 | grep Authority` shows the signature.
+
+## Upgrading
+
+Quit Ermine first (`:quit`): Chromium starts helper processes from the installed bundle,
+and the installer refuses to replace a bundle that is running.
+
+```sh
+cd ermine
+git pull                       # or: git fetch && git checkout vX.Y.Z
+./scripts/install.sh --upgrade # build and replace the bundle; ~/.ermine is not touched
+ermine --check-config          # names removed or changed in the new version
+```
+
+`SKIP_BUILD=1 ./scripts/install.sh --upgrade` installs an existing `bundle/` without
+rebuilding. Read the release's `CHANGELOG.md` section, especially its "Upgrading" part.
+
+## A release tarball instead
+
+The repository is private, so downloads need the GitHub CLI logged in (`gh auth login`):
+
+```sh
+VERSION=$(gh release view --repo dhishumb/ermine --json tagName -q .tagName | tr -d v)
+TRIPLE=aarch64-apple-darwin          # Linux: x86_64-unknown-linux-gnu
+gh release download v$VERSION --repo dhishumb/ermine -p "*$TRIPLE.tar.gz*"
+shasum -a 256 -c ermine-$VERSION-$TRIPLE.tar.gz.sha256
+tar xzf ermine-$VERSION-$TRIPLE.tar.gz
+cd ermine-$VERSION-$TRIPLE
+ERMINE_BUNDLE=. ./scripts/install.sh            # or --upgrade
+```
+
+## The Arch package
+
+`packaging/arch/PKGBUILD` builds `ermine-bin`, a package of the release tarball: Ermine in
+`/opt/ermine`, `ermine` and `ermine-cli` in `/usr/bin`, a desktop entry and an icon.
+Download the tarball into `packaging/arch/` first (see `packaging/arch/README.md`), then
+`makepkg -si` there. It conflicts with a source install's `ermine` package, not with
+`scripts/install.sh` (which installs under `~/.local`).
+
+## Where your data lives
+
+Everything Ermine keeps is in `~/.ermine/`, or in `$ERMINE_DIR` if you set it: `config.toml`
+and `autoconfig.toml`, `bookmarks.toml`, `quickmarks`, `history.sqlite`, `sessions/`,
+`userscripts/`, `greasemonkey/`, `ermine.log`, and Chromium's profile (cookies, storage,
+cache) under `cache/`. It is not XDG. Upgrades never touch it.
+
+## Uninstalling
+
+macOS:
+
+```sh
+rm -rf /Applications/Ermine.app ~/.local/bin/ermine ~/.local/bin/ermine-cli
+security delete-identity -c ermine-codesign   # the signing identity, if you want it gone
+```
+
+Linux:
+
+```sh
+rm -rf ~/.local/lib/ermine ~/.local/bin/ermine ~/.local/bin/ermine-cli \
+  ~/.local/share/applications/ermine.desktop
+```
+
+`rm -rf ~/.ermine` removes your settings, bookmarks, history and profile too.

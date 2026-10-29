@@ -47,8 +47,9 @@ voice: what was wrong, what changed, why.
 
 ### 3. Update README.md
 
-The `VERSION=` line under *Install from a release*, the `git checkout v...` line under
-*Build from source*, and the `ermine --version` example.
+The version on the *Status* line (not "interfaces frozen as of 1.0.0"), and under *Build and
+install* the `git checkout v...` line, the `ermine --version` example and the `VERSION=`
+line of the release-tarball block.
 
 ### 4. Commit and push
 

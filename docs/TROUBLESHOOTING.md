@@ -1,0 +1,107 @@
+# Troubleshooting
+
+## Where to look first
+
+| Where | What |
+|---|---|
+| `ermine://log` | the recent log; `?level=error` or `?level=warn` filters it, `:messages` opens it at `info`, `ermine://plainlog` is plain text |
+| `~/.ermine/ermine.log` | the whole log of a run started from a terminal (rewritten at each start) |
+| `RUST_LOG=ermine=debug ermine -f` | run in the foreground with key, mode and command tracing on the terminal; `ermine=trace` adds raw key events |
+| `~/.ermine/cache/cef/cef.log` | Chromium's own warnings and errors |
+| `ermine --check-config` | problems in `config.toml` and `autoconfig.toml` |
+| `ermine://version` | versions, the home directory and the profile in use |
+
+## Config problems
+
+A warning at startup means a setting or binding was skipped; the rest of the file still
+applied. `ermine --check-config` lists every problem without starting the browser and
+says what to write instead of a name 1.0.0 removed. A file that is not valid TOML is not
+applied at all: the check prints the line. `:config-diff` shows what is in effect beyond
+the defaults.
+
+## A key does nothing
+
+- `:keys` (or `<Space>?`) lists what is bound; `:bind KEY` shows one binding.
+- Start with `RUST_LOG=ermine=debug ermine -f` and press the key: the log shows the key
+  as Ermine read it and `definitive match for ...` when a binding fired.
+- In insert mode most keys go to the page; press `<Escape>` first.
+- On macOS a shifted symbol with ⌘ is the symbol: write `<Meta-?>`, not `<Meta-Shift-/>`.
+  For letters write the Shift: `<Meta-Shift-p>` (`<Meta-P>` is ⌘p).
+
+## Slow start or "waiting for the previous instance"
+
+Chromium locks its profile (`~/.ermine/cache/`). Right after a quit or `:restart` the old
+process may still hold it, and Ermine waits up to 8 seconds for it. Do not kill Ermine and
+start it again at once; quit with `:quit` and give it a moment. A second `ermine` on the
+same home directory does not start a second browser: it hands its URLs to the running one.
+`ERMINE_NEW_INSTANCE=1` with another `ERMINE_DIR` runs a separate one.
+
+## macOS: the wrong Ermine starts
+
+`open -a Ermine`, Spotlight and the Dock ask Launch Services, which may pick an
+`Ermine.app` left in a source tree (`bundle/Ermine.app`, same bundle id) over
+`/Applications`. The installer re-registers the installed copy; to do it by hand:
+
+```sh
+/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister -f /Applications/Ermine.app
+```
+
+`ermine` from `~/.local/bin` always runs the installed copy. `ermine --version` tells you
+which version you got.
+
+## macOS: permissions asked again after an upgrade
+
+The bundle was installed unsigned (`ERMINE_SKIP_CODESIGN=1`, or the signing identity could
+not be created over SSH). Run `./scripts/install.sh --upgrade` from a GUI session; see
+[INSTALL.md](INSTALL.md#code-signing-on-macos).
+
+## Linux: the window stays black or does not open
+
+Ermine's tab bar and statusbar draw through Vulkan or OpenGL. Without a GPU driver, Mesa's
+software renderers work:
+
+| Path | Package | Notes |
+|---|---|---|
+| Vulkan, lavapipe | Arch `vulkan-swrast`, Ubuntu `mesa-vulkan-drivers` | preferred when installed |
+| OpenGL, llvmpipe | `mesa` | used when Vulkan is missing; `VK_DRIVER_FILES=/nonexistent ermine` forces it |
+
+`adapter: NotFound` in the log means neither worked. Ermine runs on X11; on Wayland it
+needs XWayland (`DISPLAY` set). Pages that crash at once on Ubuntu 24.04 point to the
+sandbox: see [INSTALL.md](INSTALL.md#debian-and-ubuntu-untested).
+
+## Sign-in prompts and corporate SSO
+
+HTTP and proxy sign-ins ask in the statusbar (and answer from `~/.netrc` first). Kerberos,
+client certificates, staying signed in across restarts and Entra ID device sign-in are in
+[SSO.md](SSO.md); `ermine://sso` shows what the macOS SSO extension answered.
+
+## Bookmarks did not load
+
+If `~/.ermine/bookmarks.toml` cannot be read (a typo after a hand edit), Ermine says why,
+shows the reason on `ermine://bookmarks` and never writes the file while it is broken, so
+nothing is lost. Fix the file and run `:bookmarks-reload`.
+
+## The editor does not open
+
+The statusbar says why (`no editor found`, `nvim not found`). Set `editor.command`, for
+example `["zed", "--wait", "{file}"]`; the command must wait until you close the file. See
+[GUIDE.md](GUIDE.md#editing-in-your-editor).
+
+## Ads are not blocked
+
+Run `:adblock-update` once; the lists are downloaded, not shipped. Check
+`content.blocking.enabled` and that the site is not in `content.blocking.whitelist`.
+
+## The installer refuses
+
+"Ermine is running from ...": quit it (`:quit`) and run the installer again. Chromium
+starts helper processes from the bundle, and a half-replaced bundle breaks the running
+browser. `ERMINE_FORCE=1` replaces it anyway.
+
+## Crashes
+
+A page whose renderer crashes is reloaded, with a message in the statusbar. If Ermine
+itself crashes, the reasons are in `~/.ermine/ermine.log` (or the terminal with `-f`) and
+`~/.ermine/cache/cef/cef.log`; the system keeps a crash report too: on macOS in
+`~/Library/Logs/DiagnosticReports/` (files starting with `ermine`), on Linux with systemd
+in `coredumpctl list ermine`.
