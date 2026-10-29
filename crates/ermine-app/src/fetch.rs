@@ -30,10 +30,9 @@ pub fn in_flight() -> usize {
 fn remote_allowed(url: &str) -> Result<(), String> {
     match ermine_core::markdown::url_scheme(url).as_deref() {
         Some("https") => Ok(()),
-        _ => Err(format!(
-            "{url}: refused, block lists are fetched over https only \
+        _ => Err("refused, block lists are fetched over https only \
              (or give a local file: file:///path, /path, ~/path)"
-        )),
+            .to_string()),
     }
 }
 
@@ -113,7 +112,7 @@ wrap_urlrequest_client! {
                 && !landed.is_empty()
                 && let Err(e) = remote_allowed(&landed)
             {
-                Err(format!("{}: redirected; {e}", self.url))
+                Err(format!("redirected to {landed}: {e}"))
             } else if status == UrlrequestStatus::SUCCESS && (200..300).contains(&http) {
                 Ok(std::mem::take(&mut self.pending.borrow_mut().data))
             } else if status == UrlrequestStatus::SUCCESS {
