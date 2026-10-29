@@ -39,6 +39,7 @@ mod rpc;
 mod scripts;
 mod spawn;
 mod urlmarks;
+mod viewer;
 mod windows;
 use ermine_core::panes::{Layout, NewPosition, Removed};
 use panes::Tab;
@@ -948,6 +949,9 @@ impl Shell {
                         }
                         if !is_loading && self.current_id() == Some(id) {
                             self.apply_pending_mark();
+                        }
+                        if !is_loading {
+                            self.viewer_probe(id);
                         }
                         if let Some(tab) = self.tab_id_of(id) {
                             self.rpc_emit(

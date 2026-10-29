@@ -205,7 +205,10 @@ which becomes `UserEvent::CefWork`. A delay of 0 pumps now; otherwise
 (`next_wakeup`: key-parser timeouts, `:later` commands, the quit deadline, downloads
 cleanup, autosave, the tab bar). Like CEF's reference pump, the shell keeps a 30 Hz
 heartbeat (`CEF_HEARTBEAT`) for one second (`CEF_ACTIVE_WINDOW`) after the last request,
-because CEF does not report leftover work; an idle browser then costs no CPU.
+because CEF does not report leftover work; an idle browser then costs no CPU. A pump that
+itself ran longer than a heartbeat restarts that second (`after_pump`): otherwise a long
+pump (CEF parsing a 20 MB DevTools message) outlived the window and CEF, with work still
+queued, never asked for another.
 
 ## Keys
 
@@ -440,8 +443,9 @@ Fire-and-forget calls use `Frame::execute_java_script` (`eval_js`, `eval_js_in`)
 Two kinds, by how they reach the page:
 
 - **Prepended to every call**: `hints.js` (`__ermine_hints`), `scroll.js`
-  (`__ermine_scroll`), `caret.js` (`__ermine_caret`), `editor.js` (`__ermine_editor`). The
-  Rust side holds the file as a constant (`HINTS_JS`, `SCROLL_JS`, `CARET_JS`, `EDITOR_JS`)
+  (`__ermine_scroll`), `caret.js` (`__ermine_caret`), `editor.js` (`__ermine_editor`),
+  `viewer.js` (`__ermine_viewer`, the JSON and Markdown viewers). The Rust side holds the
+  file as a constant (`HINTS_JS`, `SCROLL_JS`, `CARET_JS`, `EDITOR_JS`, `VIEWER_JS`)
   and sends `"{JS}\n__ermine_x.method(..)"`. Each file starts with a guard
   (`if (window.__ermine_x) return;`), so the first call on a fresh document installs it and
   later calls only run the method. No install step can be missed after a navigation.

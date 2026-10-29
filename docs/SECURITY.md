@@ -77,4 +77,5 @@ checked and the commit that fixed what was found.
 | Entra ID: headers only for the configured hosts, over https, not past a redirect | fixed | 325a92c |
 | Config, sessions, bookmarks, importers: no panics on hostile input | checked, regression tests added | 2bf6ec7 |
 | Fuzzing (`fuzz/`, cargo-fuzz, 10 minutes per target): key strings, command lines, config and URL patterns, bookmarks and importers, Markdown, RPC lines, sessions | fixed: `<Shift-?>` bindings never fired, deep Markdown overflowed the stack, a deeply nested bookmark import ran out of memory and a deep folder in bookmarks.toml took seconds, 50,000 bookmarks took seconds to load | 39ff18a, 988f090, 8f70d4f, c25bb6b |
+| JSON and Markdown viewers: HTML rendered in Rust into the web page's own origin (never an `ermine://` page), every value escaped, links only http(s) (JSON) or the help pages' safe schemes (Markdown), nesting and size bounded, no page script needed | added, fuzzed (`json_view`) | |
 | `ermine URL` hand-off, Apple Events, `instance.open` | checked (same user only; action URLs refused without the token) | |

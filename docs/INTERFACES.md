@@ -77,6 +77,8 @@ Ermine's own settings (`EXTRA` in `tools/gen-settings.py`):
 | `auth.entra.enabled` | bool | `true` |
 | `auth.entra.authorities` | list of hosts | the Entra authorities |
 | `content.javascript.jit` | bool, per-site (V8's JIT compilers; `false` runs the site `--jitless`) | `true` |
+| `content.viewer.json` | bool, per-site (JSON documents shown pretty-printed, Raw toggle) | `true` |
+| `content.viewer.markdown` | bool, per-site (Markdown documents shown rendered, Raw toggle) | `true` |
 
 New settings may arrive in minor releases with defaults that keep the old behaviour.
 `docs/SSO.md` describes the `auth.*` settings. The setting names 1.0.0 removed are listed

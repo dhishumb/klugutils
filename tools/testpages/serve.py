@@ -6,6 +6,12 @@ Any path with a `/land` segment answers 200 with a page titled `landed <raw path
 test can tell which URL a followed link really loaded. Everything else is a static file;
 a missing one is a 404 titled `404 not found <path>` (what an SPA route that the server
 does not know looks like when it is loaded directly).
+
+`.json` is served as `application/json` and `.md` as `text/markdown` (the viewers'
+fixtures in `viewer/`), whatever the system's MIME table says. The query `?plain` serves
+a file as `text/plain` (what raw.githubusercontent.com sends), `?csp` adds a strict
+`Content-Security-Policy` with `sandbox` (scripts off, no inline styles), `?nosniff`
+adds `X-Content-Type-Options: nosniff`; they combine (`?plain&csp`).
 """
 import html
 import http.server
@@ -29,6 +35,26 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def _flags(self):
+        return set(self.path.partition("?")[2].split("&"))
+
+    def guess_type(self, path):
+        if "plain" in self._flags():
+            return "text/plain; charset=utf-8"
+        if path.endswith(".json"):
+            return "application/json"
+        if path.endswith(".md"):
+            return "text/markdown; charset=utf-8"
+        return super().guess_type(path)
+
+    def end_headers(self):
+        flags = self._flags()
+        if "csp" in flags:
+            self.send_header("Content-Security-Policy", "default-src 'none'; sandbox")
+        if "nosniff" in flags:
+            self.send_header("X-Content-Type-Options", "nosniff")
+        super().end_headers()
 
     def do_GET(self):
         if "/land" in self.path.split("?")[0]:

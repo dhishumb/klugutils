@@ -170,6 +170,18 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `main.rs` waits for Chromium's `SingletonLock` on a quick relaunch.
 - `crates/ermine-app/src/shell/caret.rs` + `src/js/caret.js` — caret mode on the DOM
   Selection API (`Selection.modify`), drawn caret, `yank selection`, `selection-follow`.
+- `crates/ermine-core/src/viewer.rs` + `crates/ermine-app/src/shell/viewer.rs` +
+  `src/js/viewer.js` — the JSON and Markdown viewers (`content.viewer.*`). On every load
+  end `viewer_probe` asks the page for `document.contentType` and URL (`PROBE_JS`, which
+  leaves no global; `viewer.js` goes only into documents a viewer takes);
+  `viewer::classify` decides (http(s)/`file:` only, never `ermine://`), the core renders
+  (JSON validated by serde_json, then walked from the text so key order and numbers stay;
+  `<details>` blocks, `MAX_DEPTH`; Markdown through `markdown.rs`) on a worker thread, and
+  the HTML goes back in 1 MB `part` calls plus `show`, into the document's own origin in
+  front of Chromium's `<pre>`, which stays behind a CSS-only Raw checkbox (sandboxed
+  documents run no script). The stylesheet is a constructed one (`adoptedStyleSheets`),
+  which a page's CSP does not block. Fixtures: `tools/testpages/viewer/` (`serve.py`
+  serves `?plain`, `?csp`, `?nosniff`).
 - `crates/ermine-rpc` — the RPC protocol (JSON-RPC 2.0 lines over a Unix socket): types,
   the socket path rule (`$ERMINE_RPC_SOCKET` or `<runtime>/ermine-<uid>/<fnv1a64 of
   ERMINE_DIR>.sock`), a blocking `Client` (the Rust SDK). `crates/ermine-cli` is the CLI.
@@ -283,6 +295,12 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `thread_local` so callbacks can run the mode manager and execute commands immediately. Never
   round-trip a mode change through the event queue; fast key sequences get a stale mode. CEF's pump
   (`do_message_loop_work`) must therefore run with no `Shell` borrow held (`pump()` in shell.rs).
+- CEF does not ask again for work it already has queued (observed: it asks when work arrives).
+  A pump that ran longer than a heartbeat (CEF parsing a 20 MB DevTools message took 1.6 s)
+  restarts the 1 s active window (`after_pump`); before, such a pump outlived the window, the
+  heartbeat stopped with work queued and CEF never asked again (no navigation, no DevTools
+  answers, "0 cef pumps" in the log until quit). Send big payloads to a page in pieces
+  (the viewer's 1 MB `part` calls) so no single pump blocks the UI.
 - Command-line input: on macOS the winit view is first responder in command mode, so keys arrive
   via winit; bound keys (`<Return>` = command-accept, `<Escape>` = mode-leave) are filtered before
   egui sees them. On Linux/X11 the web view keeps X focus (X delivers keys to the focused window's

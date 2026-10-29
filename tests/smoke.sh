@@ -560,6 +560,54 @@ else
     fail "scroll-page: content div did not scroll"
 fi
 
+# --- the JSON and Markdown viewers (content.viewer.*): rendered in the document's own
+# origin, the original text behind a CSS-only Raw toggle, nothing from the document runs
+viewer_js='JSON.stringify({view: !!document.getElementById("ermine-viewer"), details: document.querySelectorAll("#ermine-viewer details").length, links: Array.from(document.querySelectorAll("#ermine-viewer a")).map(a => a.getAttribute("href")), h1: (document.querySelector("#ermine-viewer h1") || {}).textContent || null, pre: getComputedStyle(document.querySelector("body > pre")).display, title: document.title})'
+viewer_open() {
+    cli ":open $pages/$1" >/dev/null
+    retry 15 eval_is "location.href === '$pages/$1' && document.readyState === 'complete'" true
+}
+viewer_open viewer/data.json
+retry 10 eval_is '!!document.getElementById("ermine-viewer")' true
+out=$(cli eval "$viewer_js")
+if [[ $out == '{"view":true,"details":5,"links":["https://example.com/a?b=1&c=%3Cd%3E"],"h1":null,"pre":"none","title":""}' ]]; then
+    pass "JSON viewer: 5 collapsible blocks, one http(s) link, the <script> string inert"
+else
+    fail "JSON viewer: $out"
+fi
+cli :click-element id ermine-viewer-raw >/dev/null
+if retry 5 eval_is 'getComputedStyle(document.querySelector("body > pre")).display !== "none" && getComputedStyle(document.querySelector(".ermine-view")).display === "none" && document.querySelector("body > pre").innerText.startsWith("{\"name\": \"viewer fixture\"")' true; then
+    pass "JSON viewer: Raw shows the text as served"
+else
+    fail "JSON viewer: Raw did not show the original text: $(cli eval "$viewer_js")"
+fi
+viewer_open viewer/readme.md
+retry 10 eval_is '!!document.getElementById("ermine-viewer")' true
+out=$(cli eval "$viewer_js")
+if [[ $out == '{"view":true,"details":0,"links":["../index.html"],"h1":"Viewer fixture","pre":"none","title":""}' ]]; then
+    pass "Markdown viewer (text/markdown): <h1>, the javascript: link and raw <script> stay text"
+else
+    fail "Markdown viewer (text/markdown): $out"
+fi
+# text/plain with a .md path, as raw.githubusercontent.com serves it, with a CSP that
+# blocks inline styles and a sandbox without scripts.
+viewer_open 'viewer/readme.md?plain&csp'
+if retry 10 eval_is 'document.contentType === "text/plain" && !!document.querySelector("#ermine-viewer h1") && getComputedStyle(document.querySelector("#ermine-viewer h1")).borderBottomStyle === "solid"' true; then
+    pass "Markdown viewer (text/plain .md, CSP sandbox): rendered and styled"
+else
+    fail "Markdown viewer (text/plain .md, CSP sandbox): $(cli eval "$viewer_js")"
+fi
+cli :set -t content.viewer.json false >/dev/null
+viewer_open 'viewer/data.json?off'
+sleep 2
+out=$(cli eval "$viewer_js")
+cli :set -t content.viewer.json true >/dev/null
+if [[ $out == *'"view":false'* && $out == *'"pre":"block"'* ]]; then
+    pass "content.viewer.json = false: the JSON stays raw"
+else
+    fail "content.viewer.json = false: $out"
+fi
+
 # --- a sign-in style popup: window.open returns the child's window, the child (a tab of
 # its own) posts to window.opener and closes itself when answered, its tab goes and the
 # opener is current again. Without a user gesture the popup is still blocked.

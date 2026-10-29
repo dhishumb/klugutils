@@ -87,3 +87,10 @@ path = "fuzz_targets/session.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "json_view"
+path = "fuzz_targets/json_view.rs"
+test = false
+doc = false
+bench = false

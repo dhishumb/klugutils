@@ -1,0 +1,3 @@
+[{"https://a.example/": "http:\/\/b.example\/x?y=<z>&w", "k<ey": "line\nbreak \u0000 \"q\" 😀"},
+ "javascript:alert(1)", "JaVaScRiPt:x", "data:text/html,<b>", "https://", "https://a.example/ x",
+ -0.0e+10, 123456789012345678901234567890, true, false, null, [], {}, [[[[[[1]]]]]]]
