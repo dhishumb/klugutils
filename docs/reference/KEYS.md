@@ -383,7 +383,7 @@ Default command aliases (the `aliases` setting): typing the alias on the command
 
 ## Pane and tab chords
 
-Ermine's chords for panes and tabs (the same keys as the plyterm terminal). Each is bound in normal mode twice, with ⌘ (`<Meta-...>`) and with Alt (`<Alt-...>`), so the Alt form is the one to use on Linux. In insert and passthrough mode they are bound with the platform's modifier only (⌘ on macOS, Alt on Linux), except the chords a text field needs, which stay with the page (last column).
+Ermine's chords for panes and tabs (the same keys as the plyterm terminal), with the standalone ones at the end: help, the command line, settings and Chrome's find keys (⌘f opens the `/` search line, ⌘g and ⌘⇧g go to the next and previous match). Each is bound in normal mode twice, with ⌘ (`<Meta-...>`) and with Alt (`<Alt-...>`), so the Alt form is the one to use on Linux. In insert and passthrough mode they are bound with the platform's modifier only (⌘ on macOS, Alt on Linux), except the chords a text field needs, which stay with the page (last column).
 
 `<Meta-p>` and `<Meta-t>` start two-key groups: ⌘p then a letter for panes, ⌘t then a letter for tabs.
 
@@ -450,3 +450,6 @@ Ermine's chords for panes and tabs (the same keys as the plyterm terminal). Each
 | `<Meta-/>` | `<Alt-/>` | `keys` | yes |
 | `<Meta-:>` | `<Alt-:>` | `cmd-set-text :` | yes |
 | `<Meta-,>` | `<Alt-,>` | `config-edit` | yes |
+| `<Meta-f>` | `<Alt-f>` | `cmd-set-text /` | yes |
+| `<Meta-g>` | `<Alt-g>` | `search-next` | yes |
+| `<Meta-Shift-g>` | `<Alt-Shift-g>` | `search-prev` | yes |

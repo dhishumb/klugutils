@@ -264,6 +264,47 @@ pub struct ChromeState {
     /// `downloads.position`: above the web view (else above the statusbar).
     pub downloads_top: bool,
     pub download_colors: DownloadColors,
+    /// Caret mode's selection (set by the shell from the page script's answers).
+    pub caret_selection: CaretSelection,
+}
+
+/// Whether caret mode is selecting, as `src/js/caret.js` reports it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaretSelection {
+    #[default]
+    Off,
+    Chars,
+    Lines,
+}
+
+impl CaretSelection {
+    pub fn from_js(state: &str) -> Self {
+        match state {
+            "chars" => Self::Chars,
+            "lines" => Self::Lines,
+            _ => Self::Off,
+        }
+    }
+
+    /// The mode indicator: qutebrowser's caret mode, with the selection it is making.
+    pub fn mode_label(self) -> &'static str {
+        match self {
+            Self::Off => "-- CARET MODE --",
+            Self::Chars => "-- CARET MODE (selection) --",
+            Self::Lines => "-- CARET MODE (line selection) --",
+        }
+    }
+
+    /// The keys that matter in this state (the defaults), next to the mode indicator.
+    pub fn help(self) -> &'static str {
+        match self {
+            Self::Off => "hjkl/w/b/e move · v select · V select lines · Esc leave",
+            Self::Chars => {
+                "hjkl/w/b/e extend · y copy · o other end · v stop selecting · Esc leave"
+            }
+            Self::Lines => "j/k extend · y copy · o other end · V stop selecting · Esc leave",
+        }
+    }
 }
 
 impl Default for ChromeState {
@@ -299,6 +340,7 @@ impl Default for ChromeState {
             downloads_height: 0.0,
             downloads_top: true,
             download_colors: DownloadColors::default(),
+            caret_selection: CaretSelection::Off,
         }
     }
 }
@@ -616,6 +658,9 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
                     let mode_color = match chrome.mode {
                         KeyMode::Insert => egui::Color32::from_rgb(120, 200, 120),
                         KeyMode::Passthrough => egui::Color32::from_rgb(120, 160, 230),
+                        KeyMode::Caret if chrome.caret_selection != CaretSelection::Off => {
+                            egui::Color32::from_rgb(230, 120, 200)
+                        }
                         KeyMode::Caret => egui::Color32::from_rgb(230, 160, 120),
                         _ => egui::Color32::from_rgb(200, 200, 120),
                     };
@@ -623,7 +668,14 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
                         ui.colored_label(egui::Color32::from_rgb(200, 140, 230), "[private]");
                         ui.separator();
                     }
-                    if chrome.mode != KeyMode::Normal {
+                    if chrome.mode == KeyMode::Caret {
+                        ui.colored_label(mode_color, chrome.caret_selection.mode_label());
+                        ui.label(
+                            egui::RichText::new(chrome.caret_selection.help())
+                                .color(egui::Color32::from_rgb(160, 160, 160)),
+                        );
+                        ui.separator();
+                    } else if chrome.mode != KeyMode::Normal {
                         ui.colored_label(
                             mode_color,
                             format!("-- {} MODE --", chrome.mode.name().to_uppercase()),

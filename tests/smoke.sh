@@ -560,6 +560,52 @@ else
     fail "scroll-page: content div did not scroll"
 fi
 
+# --- find in page: `:/TEXT` runs `search` (command-accept's prefix rule, through
+# command.run), the answer waits for CEF's find result; caret mode starts on the match.
+open_page search.html
+out=$(cli ':/needle' 2>&1)
+if [[ $out == 'match 1 of 4' ]]; then
+    pass "/needle: match 1 of 4 (smart case: Needle counts)"
+else
+    fail "/needle: expected 'match 1 of 4', got: $out"
+fi
+out=$(cli ':search-next' 2>&1)
+if [[ $out == 'match 2 of 4' ]]; then
+    pass "search-next: match 2 of 4"
+else
+    fail "search-next: expected 'match 2 of 4', got: $out"
+fi
+out=$(cli ':/Needle' 2>&1)
+if [[ $out == 'match 1 of 1' ]]; then
+    pass "/Needle: match 1 of 1 (smart case: a capital matches case)"
+else
+    fail "/Needle: expected 'match 1 of 1', got: $out"
+fi
+out=$(cli ':/nothere' 2>&1)
+code=$?
+if [[ $code != 0 && $out == *"Text 'nothere' not found on page!"* ]]; then
+    pass "/nothere: Text 'nothere' not found on page! (exit $code)"
+else
+    fail "/nothere: exit $code, got: $out"
+fi
+cli ':/needle' >/dev/null
+cli ':mode-enter caret' >/dev/null
+if retry 5 eval_is 'String(getSelection()) + "@" + __ermine_caret.state()' 'needle@chars'; then
+    pass "caret mode after /needle starts selecting the match"
+else
+    fail "caret mode after /needle: selection $(cli eval 'String(getSelection())')"
+fi
+yanked=$(grep -c '6 chars yanked to clipboard' "$log")
+cli ':yank selection' >/dev/null
+# The log, not the clipboard: without a clipboard manager (Xvfb) X11 drops the text as soon
+# as arboard's handle goes, so it cannot be read back here.
+if retry 5 eval_is 'String(getSelection())' '' &&
+    retry 5 test "$(grep -c '6 chars yanked to clipboard' "$log")" -gt "$yanked"; then
+    pass "yank selection in caret mode: 6 chars yanked to clipboard, caret mode left"
+else
+    fail "yank selection: no '6 chars yanked' message or the selection stayed"
+fi
+
 # --- the JSON and Markdown viewers (content.viewer.*): rendered in the document's own
 # origin, the original text behind a CSS-only Raw toggle, nothing from the document runs
 viewer_js='JSON.stringify({view: !!document.getElementById("ermine-viewer"), details: document.querySelectorAll("#ermine-viewer details").length, links: Array.from(document.querySelectorAll("#ermine-viewer a")).map(a => a.getAttribute("href")), h1: (document.querySelector("#ermine-viewer h1") || {}).textContent || null, pre: getComputedStyle(document.querySelector("body > pre")).display, title: document.title})'

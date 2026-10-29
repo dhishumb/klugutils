@@ -279,8 +279,14 @@ impl Shell {
         self.rpc_remote_answered(conn, id, messages);
     }
 
-    /// A remote invocation finished: feed the waiting `command.run`, if any.
-    fn rpc_remote_answered(&mut self, conn: u64, id: u64, messages: Vec<(String, String)>) {
+    /// A remote invocation finished: feed the waiting `command.run`, if any. Connection 0
+    /// is the shell itself: a search waits for the page's find result (`search.rs`).
+    pub(super) fn rpc_remote_answered(
+        &mut self,
+        conn: u64,
+        id: u64,
+        messages: Vec<(String, String)>,
+    ) {
         let mut done = Vec::new();
         for (i, w) in self.rpc_waiters.iter_mut().enumerate() {
             if w.remaining.contains(&(conn, id)) {

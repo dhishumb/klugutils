@@ -17,7 +17,9 @@ with Alt on Linux (`<Alt-d>` for `<Meta-d>`). Every binding is in
 | `r` `R` | reload, reload without cache |
 | `o` `O` | open a URL or search, in this tab or a new one |
 | `go` `gO` | edit the current URL, then open it here or in a new tab |
-| `/` `?` then `n` `N` | find on the page, next and previous match |
+| `/` `?` then `n` `N` | find on the page (type, Return), next and previous match |
+| `<Meta-f>` `<Meta-g>` `<Meta-Shift-g>` | the same as in Chrome: find, next, previous match |
+| `<Escape>` | clear the search highlights |
 | `gu` `gU` | up one level of the URL |
 | `<Ctrl-a>` `<Ctrl-x>` | increment, decrement the last number in the URL |
 | `+` `-` `=` | zoom in, out, reset |
@@ -75,9 +77,12 @@ with Alt on Linux (`<Alt-d>` for `<Meta-d>`). Every binding is in
 
 ## Selecting text (caret mode)
 
+To copy a word: `/word` Return, `v` (the match is selected), `y`. The statusbar lists the
+keys while caret mode is on.
+
 | Key | Does |
 |---|---|
-| `v` `V` | enter caret mode, enter it selecting by line |
+| `v` `V` | enter caret mode (selecting the search match, if any), enter it selecting by line |
 | `h` `j` `k` `l` | move by character and line |
 | `w` `b` `e` | next word, previous word, end of word |
 | `0` `$` `gg` `G` | start, end of line; start, end of document |
@@ -85,7 +90,7 @@ with Alt on Linux (`<Alt-d>` for `<Meta-d>`). Every binding is in
 | `v` `<Space>` `V` | start or stop selecting, by line |
 | `o` | swap the selection's ends |
 | `<Ctrl-Space>` | drop the selection |
-| `y` `<Return>` `Y` | yank the selection (`Y`: primary selection) |
+| `y` `<Return>` `Y` | copy the selection and leave caret mode (`Y`: primary selection) |
 | `H` `J` `K` `L` | scroll the page |
 | `c` `<Escape>` | back to normal mode |
 | `<Return>` `<Ctrl-Return>` | in normal mode: follow the link under the selection, in a new tab |

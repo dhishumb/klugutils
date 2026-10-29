@@ -98,6 +98,18 @@ history, settings and their values, tabs, sessions. `<Up>`/`<Down>` walk the com
 Search engines are set in [CONFIG.md](CONFIG.md#search-engines). Whether bare words search
 or are taken as a host follows `url.auto_search`.
 
+### Finding on the page
+
+`/` (or ⌘F, as in Chrome) opens the command line with a `/`: type the text and the page
+highlights matches as you type (`search.incremental`). Return keeps them and the statusbar
+says `match 2 of 7`, or `Text 'foo' not found on page!`. `n` and ⌘G go to the next match,
+`N` and ⌘⇧G to the previous one; at the end the search wraps round and says
+`Search hit BOTTOM, continuing at TOP` (`search.wrap_messages`). `?` searches backwards,
+so its `n` goes up. `<Escape>` in normal mode clears the highlights. Lowercase text
+matches either case; text with a capital matches case exactly (`search.ignore_case =
+"smart"`). `:search TEXT`, and `ermine-cli ':/TEXT'` from a script, do the same. To copy a
+match, press `v` then `y` (see [Caret mode](#caret-mode)).
+
 ## Hints
 
 `f` labels every link and button; type a label to click it. Labels reach into web
@@ -245,11 +257,22 @@ On Linux, Chromium handles `<Ctrl-c>`, `<Ctrl-v>`, `<Ctrl-x>`. On macOS:
 
 ## Caret mode
 
-`v` puts a caret on the page. Move it with `h` `j` `k` `l`, `w` `b` `e`, `0` `$`, `gg` `G`
-and `[` `]` `{` `}`; `v` (or `<Space>`) starts selecting, `V` selects lines, `o` swaps the
-ends, `<Ctrl-Space>` drops the selection. `y` or `<Return>` yanks it, `c` or `<Escape>`
-returns to normal mode, where `<Return>` follows a link inside the selection and
-`<Ctrl-Return>` opens it in a new tab.
+Caret mode copies text without the mouse. The quickest way is through a search:
+
+1. `/word` Return finds the word.
+2. `v` enters caret mode with that match selected.
+3. `w`, `e` or `l` extend the selection if you want more.
+4. `y` copies it ("4 chars yanked to clipboard") and returns to normal mode.
+
+Without a search, `v` puts a caret on the first text in view. Move it with `h` `j` `k`
+`l`, `w` `b` `e`, `0` `$`, `gg` `G` and `[` `]` `{` `}`; `v` (or `<Space>`) starts
+selecting, `V` selects lines, `o` swaps the ends, `<Ctrl-Space>` drops the selection.
+`y` or `<Return>` copies it and leaves caret mode (`:yank selection --keep` stays), `c`
+or `<Escape>` returns to normal mode, where `<Return>` follows a link inside the selection
+and `<Ctrl-Return>` opens it in a new tab. While in caret mode the statusbar shows
+`-- CARET MODE --` or `-- CARET MODE (selection) --` and the keys for that state.
+
+Text selected with the mouse copies with ⌘C on macOS (Ctrl+C on Linux), as in Chrome.
 
 ## Userscripts and greasemonkey
 

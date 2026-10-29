@@ -491,6 +491,10 @@ pub const PANE_CHORDS: &[(&str, &str)] = &[
     ("<Meta-/>", "keys"),
     ("<Meta-:>", "cmd-set-text :"),
     ("<Meta-,>", "config-edit"),
+    // Chrome's find keys: ⌘f opens the `/` search line, ⌘g and ⌘⇧g step through matches.
+    ("<Meta-f>", "cmd-set-text /"),
+    ("<Meta-g>", "search-next"),
+    ("<Meta-Shift-g>", "search-prev"),
 ];
 
 /// Chords a focused text field needs on macOS, so insert and passthrough mode leave them to
@@ -609,6 +613,40 @@ mod tests {
                         *mode != "normal" || !collides,
                         "{keys} collides with {mode} {k} ({cmd})"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chrome_find_chords() {
+        for (mac, m) in [(true, "<Meta-"), (false, "<Alt-")] {
+            let all = default_bindings(mac);
+            for (keys, command) in [
+                ("<Meta-f>", "cmd-set-text /"),
+                ("<Meta-g>", "search-next"),
+                ("<Meta-Shift-g>", "search-prev"),
+            ] {
+                assert_eq!(find(&all, "normal", keys), Some(command), "{keys}");
+                assert_eq!(find(&all, "normal", &alt(keys)), Some(command), "{keys}");
+                let k = keys.replace("<Meta-", m);
+                for mode in ["insert", "passthrough"] {
+                    assert_eq!(find(&all, mode, &k), Some(command), "{mode} {k}");
+                }
+                // Neither form is a prefix of, or prefixed by, another binding in the
+                // modes it is bound in.
+                for form in [keys.to_string(), alt(keys)] {
+                    let seq = KeySequence::parse(&form).unwrap();
+                    for (mode, other, cmd) in &all {
+                        if !["normal", "insert", "passthrough"].contains(mode) {
+                            continue;
+                        }
+                        let other = KeySequence::parse(other).unwrap();
+                        let n = other.len().min(seq.len());
+                        if other.slice(0..n) == seq.slice(0..n) {
+                            assert_eq!(*cmd, command, "{form} collides in {mode}");
+                        }
+                    }
                 }
             }
         }

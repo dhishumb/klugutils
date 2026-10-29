@@ -106,10 +106,12 @@
         return {node: document.body || document.documentElement, offset: 0};
     }
 
-    function enable() {
-        active = true;
-        selecting = false;
-        lineMode = false;
+    function state() {
+        return selecting ? (lineMode ? "lines" : "chars") : "off";
+    }
+
+    // Collapse to the first visible text unless something is selected already.
+    function start() {
         const s = sel();
         if (s.rangeCount === 0 || s.isCollapsed) {
             const p = initialPosition();
@@ -120,7 +122,37 @@
             }
         }
         updateCaret();
-        return true;
+    }
+
+    // fromSearch: the shell just stopped a find keeping its active match as the selection
+    // (CEF's stop_finding(0)); start selecting from it. That selection may land after this
+    // call, so wait for it briefly. Answers the selection state (a Promise when waiting).
+    function enable(fromSearch) {
+        active = true;
+        selecting = false;
+        lineMode = false;
+        if (!fromSearch) {
+            start();
+            return state();
+        }
+        return new Promise(function (resolve) {
+            let tries = 0;
+            (function wait() {
+                const s = sel();
+                if (active && s.rangeCount > 0 && !s.isCollapsed) {
+                    selecting = true;
+                    updateCaret();
+                    resolve(state());
+                } else if (!active || ++tries > 20) {
+                    if (active) {
+                        start();
+                    }
+                    resolve(state());
+                } else {
+                    setTimeout(wait, 15);
+                }
+            })();
+        });
     }
 
     function disable() {
@@ -131,9 +163,11 @@
             caret.remove();
             caret = null;
         }
+        // Collapse rather than clear: nothing stays selected, and a find (`n` after
+        // `/word` `v` `y`) goes on from where the caret was instead of the top.
         const s = sel();
         if (s && s.rangeCount > 0) {
-            s.removeAllRanges();
+            s.collapse(s.focusNode, s.focusOffset);
         }
         return true;
     }
@@ -209,7 +243,7 @@
             }
         }
         updateCaret();
-        return selecting;
+        return state();
     }
 
     function dropSelection() {
@@ -220,7 +254,7 @@
         selecting = false;
         lineMode = false;
         updateCaret();
-        return true;
+        return state();
     }
 
     function reverseSelection() {
@@ -274,6 +308,6 @@
         reverseSelection: reverseSelection,
         selectedText: selectedText,
         selectedLink: selectedLink,
-        selecting: function () { return selecting; },
+        state: state,
     };
 })();

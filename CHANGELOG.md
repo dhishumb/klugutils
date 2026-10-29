@@ -9,6 +9,35 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Added
+
+- Chrome's find keys: ⌘F (`<Meta-f>`) opens the `/` search line, also from a text field,
+  and ⌘G / ⌘⇧G (`<Meta-g>`, `<Meta-Shift-g>`) go to the next and previous match. On Linux
+  they are `<Alt-f>`, `<Alt-g>`, `<Alt-Shift-g>`, as for the other ⌘ chords. Someone coming
+  from Chrome tried ⌘F first and found nothing.
+- Searching says what it found: `match 2 of 7` in the statusbar, qutebrowser's `Text 'foo'
+  not found on page!` when nothing matches, and `Search hit BOTTOM, continuing at TOP` when
+  `n` goes round the end (`search.wrap_messages`). The search highlights as you type after
+  `/` (`search.incremental`), and `search.ignore_case = "smart"` (the default) matches case
+  only when the text has a capital. Ermine read none of the three settings before. Over RPC
+  `command.run` waits for the page's answer, so `ermine-cli ':/foo'` prints it.
+- Copying with the keyboard is one key from a search: `/word` Return `v` starts caret mode
+  with the match selected, `w`/`e`/`l` extend it and `y` copies it. Before, `v` put the
+  caret at the top of the page and the match was lost. While in caret mode the statusbar
+  says whether a selection is being made (`-- CARET MODE (selection) --`) and lists the keys
+  for it (move, select, copy, leave), since nothing said what to press.
+
+### Fixed
+
+- `/` and `?` searched nothing: Return ran `/foo` as a command named `/foo` and failed.
+  qutebrowser's command line turns `/foo` into `search -- foo` and `?foo` into `search -r --
+  foo`; Ermine now does too, wherever a command line runs (the command line, RPC
+  `command.run`, macros, `:cmd-repeat-last`), and the history keeps the `/foo` as typed.
+- `y` in caret mode left caret mode on and said `1 chars yanked` for one character. As in
+  qutebrowser, `yank selection` now leaves caret mode (`--keep` stays) and says `1 char`.
+  Leaving caret mode no longer drops the place on the page, so `n` after a copy goes on to
+  the next match instead of starting again at the top.
+
 ## [1.3.0] — 2026-10-29
 
 ### Added

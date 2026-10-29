@@ -37,6 +37,7 @@ mod panes;
 mod permissions;
 mod rpc;
 mod scripts;
+mod search;
 mod spawn;
 mod urlmarks;
 mod viewer;
@@ -133,6 +134,14 @@ pub enum BrowserEvent {
         success: bool,
         result: String,
     },
+    /// CEF's `FindHandler::on_find_result`; `request` is CEF's per-browser find counter.
+    Find {
+        id: i32,
+        request: i32,
+        count: i32,
+        ordinal: i32,
+        final_update: bool,
+    },
 }
 
 impl BrowserEvent {
@@ -144,7 +153,8 @@ impl BrowserEvent {
             | BrowserEvent::Title { id, .. }
             | BrowserEvent::Url { id, .. }
             | BrowserEvent::Loading { id, .. }
-            | BrowserEvent::JsResult { id, .. } => Some(*id),
+            | BrowserEvent::JsResult { id, .. }
+            | BrowserEvent::Find { id, .. } => Some(*id),
             BrowserEvent::Message(_) => None,
         }
     }
@@ -651,7 +661,9 @@ pub struct Shell {
     /// Whether the last key event reported an editable element focused (for insert auto-enter).
     editable_focused: bool,
     last_command: HashMap<KeyMode, (String, Option<usize>)>,
-    last_search: Option<(String, bool)>,
+    /// The search on the page (`search`, `/`, `?`), for `n`/`N` and the find results.
+    search: Option<search::Search>,
+    next_search_waiter: u64,
     /// The running hint session, if any.
     hinting: Option<Hinting>,
     /// Quickmarks and bookmarks (`~/.ermine/quickmarks`, `~/.ermine/bookmarks/urls`).
@@ -745,7 +757,8 @@ impl Shell {
             winit_modifiers: ModifiersState::empty(),
             editable_focused: false,
             last_command: HashMap::new(),
-            last_search: None,
+            search: None,
+            next_search_waiter: 0,
             hinting: None,
             word_hinter: None,
             urlmarks: Urlmarks::load(),
@@ -819,6 +832,7 @@ impl Shell {
             self.downloads_cleanup_deadline(),
             self.autosave_deadline(),
             self.tabbar_deadline(),
+            self.search_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -831,6 +845,7 @@ impl Shell {
         self.download_tick(now);
         self.autosave_tick(now);
         self.tabbar_tick(now);
+        self.search_tick(now);
         self.process_mode_events();
         if self.quit_deadline.is_some_and(|t| t <= now) {
             tracing::warn!("browser did not close in time; exiting anyway");
@@ -989,6 +1004,13 @@ impl Shell {
                         success,
                         result,
                     } => self.js_result(id, message_id, success, &result),
+                    BrowserEvent::Find {
+                        id,
+                        request,
+                        count,
+                        ordinal,
+                        final_update,
+                    } => self.find_result(id, request, count, ordinal, final_update),
                 };
                 self.sync_chrome();
                 self.request_redraw();
@@ -1115,6 +1137,7 @@ impl Shell {
                 if std::mem::take(&mut self.state.cmdline_edited) {
                     self.history_pos = None;
                     self.update_completion();
+                    self.search_incremental();
                 }
                 if let Some(sel) = self.state.clicked_item.take()
                     && let Some(c) = &mut self.completion
@@ -2179,8 +2202,10 @@ impl Shell {
         self.macro_note(text, count);
         let mode = self.core.modeman.mode;
         let (url, title) = (self.state.url.clone(), self.state.title.clone());
+        // `/TEXT` and `?TEXT` are searches, from the command line, RPC and macros alike.
+        let line = ermine_core::search::command_line(text);
         let parsed = runner::run(
-            text,
+            &line,
             count,
             &self.core.registry,
             &self.core.parser_config,
@@ -2348,7 +2373,7 @@ impl Shell {
             }
             "zoom-in" | "zoom-out" | "zoom" => self.zoom(&inv.name, args.pos(0), count),
             "yank" if args.pos(0) == Some("selection") => {
-                self.yank_selection(args.flag("sel"), args.flag("quiet"))
+                self.yank_selection(args.flag("sel"), args.flag("quiet"), args.flag("keep"))
             }
             "yank" => self.yank(args.pos(0).unwrap_or("url"), args.flag("quiet")),
             "move-to-next-char"
@@ -2372,28 +2397,10 @@ impl Shell {
             "selection-follow" => self.cmd_selection_follow(args.flag("tab")),
             "search" => {
                 let text = args.pos(0).unwrap_or("").to_string();
-                let forward = !args.flag("reverse");
-                if let Some(h) = self.host() {
-                    if text.is_empty() {
-                        h.stop_finding(1);
-                        self.last_search = None;
-                    } else {
-                        h.find(Some(&CefString::from(text.as_str())), forward as i32, 0, 0);
-                        self.last_search = Some((text, forward));
-                    }
-                }
+                self.cmd_search(&text, args.flag("reverse"));
             }
             "search-next" | "search-prev" => {
-                if let (Some(h), Some((text, forward))) = (self.host(), self.last_search.clone()) {
-                    let forward = if inv.name == "search-next" {
-                        forward
-                    } else {
-                        !forward
-                    };
-                    for _ in 0..n {
-                        h.find(Some(&CefString::from(text.as_str())), forward as i32, 0, 1);
-                    }
-                }
+                self.cmd_search_step(inv.name == "search-prev", n.max(1) as usize)
             }
             "jseval" => {
                 let code = args.pos(0).unwrap_or("").to_string();
@@ -4329,6 +4336,33 @@ wrap_client! {
         }
         fn permission_handler(&self) -> Option<PermissionHandler> {
             Some(permissions::ErminePermissionHandler::new())
+        }
+        fn find_handler(&self) -> Option<FindHandler> {
+            Some(ErmineFindHandler::new())
+        }
+    }
+}
+
+wrap_find_handler! {
+    struct ErmineFindHandler;
+
+    impl FindHandler {
+        fn on_find_result(
+            &self,
+            browser: Option<&mut Browser>,
+            identifier: ::std::os::raw::c_int,
+            count: ::std::os::raw::c_int,
+            _selection_rect: Option<&Rect>,
+            active_match_ordinal: ::std::os::raw::c_int,
+            final_update: ::std::os::raw::c_int,
+        ) {
+            send(UserEvent::Browser(BrowserEvent::Find {
+                id: browser_id(browser),
+                request: identifier,
+                count,
+                ordinal: active_match_ordinal,
+                final_update: final_update != 0,
+            }));
         }
     }
 }

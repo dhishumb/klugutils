@@ -44,6 +44,7 @@ fn carry_chrome(from: &mut ui::ChromeState, to: &mut ui::ChromeState) {
     to.downloads_top = from.downloads_top;
     to.download_colors = from.download_colors.clone();
     to.mode = from.mode;
+    to.caret_selection = std::mem::take(&mut from.caret_selection);
 }
 
 impl Shell {

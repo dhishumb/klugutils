@@ -564,7 +564,10 @@ pub fn keys_md() -> String {
     out.push('\n');
     out.push_str(
         "## Pane and tab chords\n\n\
-         Ermine's chords for panes and tabs (the same keys as the plyterm terminal). Each \
+         Ermine's chords for panes and tabs (the same keys as the plyterm terminal), with \
+         the standalone ones at the end: help, the command line, settings and Chrome's \
+         find keys (⌘f opens the `/` search line, ⌘g and ⌘⇧g go to the next and previous \
+         match). Each \
          is bound in normal mode twice, with ⌘ (`<Meta-...>`) and with Alt (`<Alt-...>`), \
          so the Alt form is the one to use on Linux. In insert and passthrough mode they are \
          bound with the platform's modifier only (⌘ on macOS, Alt on Linux), except the \

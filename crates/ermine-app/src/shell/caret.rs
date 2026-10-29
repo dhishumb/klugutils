@@ -12,11 +12,42 @@ impl Shell {
         self.eval_js(&format!("{CARET_JS}\n__ermine_caret.{call}"));
     }
 
+    /// Run a caret call that answers the selection state (`off`/`chars`/`lines`, maybe
+    /// through a Promise) and show it in the mode indicator.
+    fn caret_state_js(&mut self, call: &str) {
+        let Some(id) = self.current_id() else {
+            return;
+        };
+        let code = format!(
+            "{CARET_JS}
+__ermine_caret.{call}"
+        );
+        self.devtools_call_in(
+            id,
+            "Runtime.evaluate",
+            serde_json::json!({"expression": code, "returnByValue": true, "awaitPromise": true}),
+            |s, result| {
+                if s.core.modeman.mode != KeyMode::Caret {
+                    return;
+                }
+                if let Ok(serde_json::Value::String(state)) = result {
+                    s.state.caret_selection = ui::CaretSelection::from_js(&state);
+                }
+            },
+        );
+    }
+
+    /// Entering caret mode while a search match is on the page starts with that match
+    /// selected, so `/word` Return `v` `y` copies it; otherwise at the first visible text
+    /// (or a selection made with the mouse).
     pub(super) fn caret_enter(&mut self) {
-        self.caret_js("enable()");
+        let from_search = self.search_to_selection();
+        self.state.caret_selection = ui::CaretSelection::Off;
+        self.caret_state_js(&format!("enable({from_search})"));
     }
 
     pub(super) fn caret_leave(&mut self) {
+        self.state.caret_selection = ui::CaretSelection::Off;
         self.caret_js("disable()");
     }
 
@@ -49,8 +80,8 @@ impl Shell {
 
     pub(super) fn cmd_selection(&mut self, name: &str, line: bool) {
         match name {
-            "selection-toggle" => self.caret_js(&format!("toggleSelection({line})")),
-            "selection-drop" => self.caret_js("dropSelection()"),
+            "selection-toggle" => self.caret_state_js(&format!("toggleSelection({line})")),
+            "selection-drop" => self.caret_state_js("dropSelection()"),
             "selection-reverse" => self.caret_js("reverseSelection()"),
             other => self.error(format!("{other}: not implemented yet")),
         }
@@ -73,8 +104,9 @@ impl Shell {
         });
     }
 
-    /// `yank selection [-s]`: the page's current selection (any mode).
-    pub(super) fn yank_selection(&mut self, primary: bool, quiet: bool) {
+    /// `yank selection [-s] [--keep]`: the page's current selection (any mode). As in
+    /// qutebrowser, a yank leaves caret mode unless `--keep`.
+    pub(super) fn yank_selection(&mut self, primary: bool, quiet: bool, keep: bool) {
         let code = format!("{CARET_JS}\n__ermine_caret.selectedText()");
         self.eval_js_result(&code, move |s, result| match result {
             Ok(serde_json::Value::String(text)) if !text.is_empty() => {
@@ -86,7 +118,13 @@ impl Shell {
                 match clipboard_set(&text) {
                     Ok(()) => {
                         if !quiet {
-                            s.info(format!("{} chars yanked to {target}", text.chars().count()));
+                            let n = text.chars().count();
+                            let chars = if n == 1 { "char" } else { "chars" };
+                            s.info(format!("{n} {chars} yanked to {target}"));
+                        }
+                        if !keep {
+                            let _ = s.core.modeman.leave(KeyMode::Caret, "yank selected", true);
+                            s.process_mode_events();
                         }
                     }
                     Err(e) => s.error(format!("Clipboard: {e}")),

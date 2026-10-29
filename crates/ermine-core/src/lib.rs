@@ -35,6 +35,7 @@ pub mod panes;
 pub mod permissions;
 pub mod removed;
 pub mod runner;
+pub mod search;
 pub mod settings;
 pub mod split;
 pub mod urlmarks;
