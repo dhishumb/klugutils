@@ -4,11 +4,11 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-10-29)
 
-- **1.1.0 published and installed.** Tag v1.1.0 = 3aa7871 on origin/main.
+- **1.1.1 published and installed** (v1.1.1 = 094568b, sign-in popups keep their opener; megabox 64/64 on both paths). 1.1.0 = 3aa7871.
   - The macOS assets are uploaded; the Linux upload is being attempted by a megabox mechanic.
   - Installed in /Applications (unsigned).
   - Megabox smoke: 62/62 on both Vulkan and GL.
-- **In flight:** the popup fix (CEF-created popups adopted as panes, so `window.opener`
+- **Linux uploads** are blocked by the permission check; the user decides whether to drop them from the ritual or run the upload themselves.
   survives: OAuth, MSAL loginPopup). It ships as 1.1.1.
 - **Known gaps from 1.1.0:**
   - spellcheck: CEF `set_preference` returns 0 for every pref; Alloy shows no underlines;
