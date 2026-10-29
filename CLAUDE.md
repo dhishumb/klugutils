@@ -400,9 +400,14 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   callback on the entry so `prompt-open-download` can take it. Test servers must be
   threaded: Chromium's preconnect holds a single-threaded `http.server` and the download
   never starts.
-- `on_before_popup` cancels every popup and opens a tab instead (`Shell::popup_requested`);
-  a popup without user gesture is dropped unless
-  `content.javascript.can_open_windows_automatically`.
+- Script popups: `on_before_popup` lets CEF create them as child views of the opener's
+  window (`popup_parent`, recorded in `pending_popups` by `popup_id`) and
+  `on_after_created` adopts them as tabs (`popup_created`, `wrap_pane`), so
+  `window.opener` survives (OAuth/MSAL sign-in popups). `window.close()` goes through
+  `do_close` -> `browser_closing`, which retires the pane into `closing_panes`; focus
+  returns to the opener's tab. Requested popup sizes are ignored (always a tab).
+  Without a user gesture Chromium's own blocker refuses `window.open` before CEF asks,
+  whatever `content.javascript.can_open_tabs_automatically` says.
 - `open -a Ermine` resolves through Launch Services and may pick `bundle/Ermine.app` from the
   source tree instead of `/Applications` (same bundle id); the installer runs `lsregister -f`,
   but for tests launch the executable by path.

@@ -9,6 +9,20 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.1.1] — 2026-10-29
+
+### Fixed
+
+- Sign-in popups work. A page's `window.open` used to be cancelled and its URL opened in a
+  fresh tab, so the page got `null` back and the new tab had no `window.opener`: Microsoft
+  365 (MSAL "loginPopup"), "Sign in with GitHub/Google" and payment popups that report back
+  to the page that opened them and then close themselves hung. Chromium now creates the
+  popup, which keeps its link to the opener, and Ermine shows it as a tab; when it closes
+  itself, its tab goes and you are back on the page that opened it. Popups without a click
+  are still blocked. The rule for them now reads the real setting,
+  `content.javascript.can_open_tabs_automatically` (it read a name that does not exist),
+  though Chromium's own blocker still stops those popups.
+
 ## [1.1.0] — 2026-10-29
 
 For switching from Chrome: web calls get the camera, microphone and screen, Ermine can be
