@@ -477,10 +477,14 @@ steps focused it follows the tail.
   runs) - not between steps that write the index (a refresh's `git
   status` takes `index.lock`).
 - Measured (debug build): a step's overhead beyond its process is
-  below the noise floor (`ship_tests::step_overhead_is_a_few_
-  milliseconds`: 7.8 ms per step vs 7.8 ms for the process alone); the
-  review frame with 50 draft markers 6.2 ms vs 6.0 ms without
-  (`review::render::tests::fifty_draft_markers_cost_nothing_measurable`).
+  below the noise floor (PROBE `ship_tests::probe_ship_step_overhead`:
+  7.8 ms per step vs 7.8 ms for the process alone); the review frame
+  with 50 draft markers 6.2 ms vs 6.0 ms without (PROBE
+  `review::render::tests::probe_fifty_draft_markers`). Both are
+  `#[ignore]`; the gate's `ship_tests::a_step_runs_its_command_once_
+  and_no_git` counts instead: one `just test` per step and no `git`
+  between steps (a logging `git` first on the session's `PATH`,
+  `ops::testutil::counting_git`).
 
 Tests: `ship::tests` (order, stops, the testing section, prompts, argv)
 and `ship_tests` over a fixture repo with a Justfile, a local bare

@@ -281,6 +281,36 @@ pub fn fake_loader(delay: Duration, dims: usize) -> Loader {
     })
 }
 
+/// What a [`gated_loader`]'s load waits on: it finishes once
+/// [`LoadGate::open`] is called, so a test holds a load in flight for
+/// as long as it checks things instead of racing a sleep. A gate never
+/// opened lets the load finish after 60 s (a hang-catcher).
+#[derive(Clone, Default)]
+pub struct LoadGate(Arc<(Mutex<bool>, std::sync::Condvar)>);
+
+impl LoadGate {
+    /// Let the held load finish.
+    pub fn open(&self) {
+        let (open, cv) = &*self.0;
+        *open.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_all();
+    }
+
+    fn wait(&self) {
+        let (open, cv) = &*self.0;
+        let guard = open.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = cv.wait_timeout_while(guard, Duration::from_secs(60), |open| !*open);
+    }
+}
+
+/// Loader for [`FakeModel`] that finishes only once `gate` opens.
+pub fn gated_loader(gate: LoadGate, dims: usize) -> Loader {
+    Arc::new(move || {
+        gate.wait();
+        Ok(Arc::new(FakeModel { dims: dims.max(1) }) as Arc<dyn LocalModel>)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,18 +340,19 @@ mod tests {
 
     #[test]
     fn begin_load_returns_loading_without_blocking() {
+        // The load is held until the gate opens: had `begin_load` waited
+        // for it, it would return only at the gate's 60 s hang-catcher,
+        // with the model resident.
+        let gate = LoadGate::default();
         let m = LazyModel::new(
             "fake",
-            fake_loader(Duration::from_millis(400), 8),
+            gated_loader(gate.clone(), 8),
             Duration::from_secs(60),
         );
-        let t0 = Instant::now();
         assert_eq!(m.begin_load(), ModelState::Loading);
         assert_eq!(m.begin_load(), ModelState::Loading);
-        assert!(
-            t0.elapsed() < Duration::from_millis(100),
-            "begin_load must not wait"
-        );
+        assert_eq!(m.state(), ModelState::Loading, "begin_load must not wait");
+        gate.open();
         // Concurrent waiters share the one load.
         let r = rt();
         let (a, b) = r.block_on(async { tokio::join!(m.embed("a"), m.embed("b")) });

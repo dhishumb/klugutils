@@ -1247,10 +1247,13 @@ mod tests {
         }
     }
 
-    /// Measurement: the frame time with 50 draft markers against none
-    /// (printed; the assertion only catches a blow-up).
+    /// PROBE (not a gate): the review frame (160x50, 2000 rows) with 50
+    /// draft markers against none, mean of 50 draws each; the budget is
+    /// "nothing measurable". The markers themselves:
+    /// `draft_rows_carry_the_marker`.
     #[test]
-    fn fifty_draft_markers_cost_nothing_measurable() {
+    #[ignore]
+    fn probe_fifty_draft_markers() {
         let new: String = (1..=2000).map(|i| format!("row {i}\n")).collect();
         let mut ui = review("", &new);
         let time = |ui: &mut ReviewUi| {
@@ -1264,8 +1267,9 @@ mod tests {
         let none = time(&mut ui);
         ui.set_drafts((1..=50).map(draft_at).collect());
         let fifty = time(&mut ui);
-        eprintln!("review frame: {none:?} with no drafts, {fifty:?} with 50 drafts");
-        assert!(fifty < none * 3 + std::time::Duration::from_millis(5));
+        println!(
+            "PROBE review frame 160x50 (mean of 50): {none:?} with no drafts, {fifty:?} with 50 drafts"
+        );
     }
 
     /// A ready commit review listing `paths` (`+3 -1` each), the first

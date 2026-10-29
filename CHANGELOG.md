@@ -6,6 +6,26 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Tests no longer assert on the clock.** Two Git tab tests failed the
+  gate under load (`step_overhead_is_a_few_milliseconds` at 55.7 ms of a
+  50 ms bound; the 200-file review listing at 338 ms of 250). Each now
+  counts instead, through a logging `git` first on the session's `PATH`
+  (`ops::testutil::counting_git`): a ship step runs its command once and
+  no `git` (`a_step_runs_its_command_once_and_no_git`); a 200-file
+  commit lists in one `git diff` and diffs only what is open
+  (`two_hundred_files_list_in_one_git_diff_and_diff_lazily`). The
+  timings moved to `#[ignore]`d PROBEs (`probe_ship_step_overhead`,
+  `probe_two_hundred_file_listing`). The same sweep: the review frame
+  with 50 draft markers, `:%s` on 10k lines, the 1 MB markdown layout
+  and the 3 MB plain open are PROBEs now (the correctness halves stay in
+  the gate); "does not block on the model load" (`begin_load`, `!search`,
+  embeddings routing) holds the fake model's load on a gate
+  (`EmbeddingClient::with_gated_fake_model`) instead of racing a 900 ms
+  sleep; a missing `gh` and a slow `CLOUD_LOGIN_CMD` are proved by their
+  messages, with 60 s / 30 s hang-catchers.
+
 ## [5.16.1] — 2026-10-29
 
 **5.16.1** (patch): shell completion of names with spaces, quotes,

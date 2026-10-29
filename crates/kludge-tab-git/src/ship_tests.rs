@@ -414,12 +414,73 @@ fn through_commit_and_reopening() {
     let _ = std::fs::remove_dir_all(&fx.root);
 }
 
-/// Measurement: a step's overhead beyond its process (spawn through the
-/// worker, the streamed line, the merge in `poll`), against `true` run
-/// directly. Printed; the assertion only catches a blow-up.
+/// A step is its own process and nothing else: each `Enter` on the
+/// tests row runs the step's command once and spawns no `git` (the tab
+/// refreshes after a commit or a push, never between steps - a
+/// refresh's `git status` takes `index.lock`). Counted with a logging
+/// `git` and `just` first on the session's `PATH`; the time a step
+/// costs is `probe_ship_step_overhead`.
 #[test]
-fn step_overhead_is_a_few_milliseconds() {
+fn a_step_runs_its_command_once_and_no_git() {
     let Some(fx) = Fixture::new("overhead") else {
+        return;
+    };
+    let bin = fx.root.join("bin");
+    let git_log = fx.root.join("git.log");
+    crate::ops::testutil::counting_git(&bin, &git_log).expect("a real git");
+    script(
+        &bin.join("just"),
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> {}/steps.log\necho ok\n",
+            fx.root.display()
+        ),
+    );
+    let mut t = fx.tab();
+    assert!(
+        !crate::ops::testutil::git_calls(&git_log).is_empty(),
+        "the tab's git goes through the counting one"
+    );
+    t.set_focus(Pane::Status);
+    press(&mut t, 'W');
+    assert!(wait(&mut t, |t| t
+        .ship
+        .as_ref()
+        .is_some_and(|p| p.commands.is_some())));
+    assert!(settle(&mut t));
+    let before = crate::ops::testutil::git_calls(&git_log);
+    for _ in 0..20 {
+        t.ship.as_mut().unwrap().rows[0].state = ship::State::Pending;
+        code(&mut t, KeyCode::Enter);
+        assert!(wait(&mut t, |t| matches!(
+            state(t, ship::Step::Tests),
+            ship::State::Ok(_)
+        )));
+    }
+    assert!(settle(&mut t));
+    assert_eq!(
+        fx.log("steps.log").lines().collect::<Vec<_>>(),
+        ["test"; 20],
+        "one `just test` per step"
+    );
+    let after = crate::ops::testutil::git_calls(&git_log);
+    assert_eq!(
+        after.len(),
+        before.len(),
+        "no git between steps: {:?}",
+        &after[before.len().min(after.len())..]
+    );
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// PROBE (not a gate): a step's overhead beyond its process - spawn
+/// through the worker, the streamed line, the merge in `poll` - against
+/// the same script run directly, 20 runs each; the budget is a few ms.
+/// `cargo test -p kludge-tab-git probe_ship_step_overhead -- --ignored
+/// --nocapture`.
+#[test]
+#[ignore]
+fn probe_ship_step_overhead() {
+    let Some(fx) = Fixture::new("overhead-probe") else {
         return;
     };
     let mut t = fx.tab();
@@ -451,11 +512,11 @@ fn step_overhead_is_a_few_milliseconds() {
         total += t0.elapsed();
     }
     let step = total / 20;
-    eprintln!(
-        "ship step: {step:?} per step, {direct:?} for the process alone, overhead {:?}",
+    println!(
+        "PROBE ship step (Enter -> `just test` ok merged, mean of 20): {step:?} per step, \
+         {direct:?} for the process alone, overhead {:?} (budget: a few ms)",
         step.saturating_sub(direct)
     );
-    assert!(step.saturating_sub(direct) < Duration::from_millis(50));
     let _ = std::fs::remove_dir_all(&fx.root);
 }
 

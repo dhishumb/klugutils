@@ -280,8 +280,9 @@ Wiring, in `buffer.rs`:
 - `apply_char_edits` / `apply_lsp_edits` / `set_text_undoable` are the
   host's way in for cross-file edits (rename, project replace).
 
-Tests: `daily_tests` (plan tests 1-6, 9; `percent_s_on_ten_thousand_lines_is_fast`
-prints `PROBE :%s`, `auto_edit_probe_typing_p99` is `#[ignore]`d;
+Tests: `daily_tests` (plan tests 1-6, 9; `percent_s_on_ten_thousand_lines`
+checks the result, the PROBE `probe_percent_s_on_ten_thousand_lines` and
+`auto_edit_probe_typing_p99` are `#[ignore]`d;
 5.13: `case_operators_motions_counts_undo_and_dot`, `visual_case_keys`,
 `case_keys_do_nothing_in_a_viewer`,
 `goto_keys_without_a_server_answer_on_the_next_poll`) plus each
@@ -1019,8 +1020,8 @@ autolinks, `![alt](..)` -> `[image: alt]`, `[[wiki]]` kept verbatim
   small).
 - Tests (`markdown/tests.rs`): every construct against expected rows,
   40 vs 120 re-wrap, Rust / JSON fences highlighted, ASCII-or-box-drawing
-  output, `a_megabyte_document_renders_fast` (PROBE: 32 ms in release;
-  the debug bound is a hang-catcher), the view's cache and follow, `V j
+  output, the PROBE `probe_a_megabyte_document_layout` (`#[ignore]`; 32 ms
+  in release, budget 50), the view's cache and follow, `V j
   y`; `a_terminal_viewer_is_a_suspend_and_run_and_a_missing_one_errors`,
   `resolve_viewer_reads_the_child_env_path`,
   `launch_falls_back_to_the_os_opener_when_mdx_is_missing` (fake

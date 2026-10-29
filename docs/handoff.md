@@ -59,9 +59,9 @@ Each prints a value-free line; adapt the parser from it.
   focuses the Links section meanwhile).
 - `ctrl+h = tab.http` in the default keymaps collides with terminals
   that send `^H` for Backspace.
-- `percent_s_on_ten_thousand_lines_is_fast` and
-  `sse_renders_incrementally` are timing-bound tests that can flake
-  under load (the SSE one counts process-wide profile reloads).
+- `sse_renders_incrementally` is a timing-bound test that can flake
+  under load (it counts process-wide profile reloads). The `:%s` one is
+  a PROBE now (`probe_percent_s_on_ten_thousand_lines`).
 - `work/upgrade-to-3.26.0.md` predates 4.0; the steps still hold with
   the newest tag, but the file name is stale.
 

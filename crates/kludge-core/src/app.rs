@@ -7668,23 +7668,32 @@ mod lazy_model_tests {
     //! The bundled model must cost nothing until a semantic query needs
     //! it, load off the chat lock, and unload again when idle. Driven
     //! with `EmbeddingClient::with_fake_model`, a double whose "load"
-    //! is a sleep — the real ONNX files aren't in the test environment.
+    //! is a sleep, or `with_gated_fake_model`, whose load waits for the
+    //! test - the real ONNX files aren't in the test environment.
 
     use std::time::{Duration, Instant};
 
-    use kludge_agents::embeddings::{EmbeddingClient, ModelState};
+    use kludge_agents::embeddings::{EmbeddingClient, ModelState, lazy::LoadGate};
 
     use super::test_support::*;
     use super::*;
 
     const NONE: KeyModifiers = KeyModifiers::NONE;
-    const SLOW_LOAD: Duration = Duration::from_millis(900);
 
     fn fake(load: Duration) -> Arc<EmbeddingClient> {
         Arc::new(EmbeddingClient::with_fake_model(
             load,
             Duration::from_secs(300),
         ))
+    }
+
+    /// A model whose load is held until the gate opens: anything that
+    /// waited for the load would return only at the gate's 60 s
+    /// hang-catcher, with the model resident - so "still loading" after
+    /// a call proves the call did not wait, with no clock involved.
+    fn held() -> (Arc<EmbeddingClient>, LoadGate) {
+        let (client, gate) = EmbeddingClient::with_gated_fake_model(Duration::from_secs(300));
+        (Arc::new(client), gate)
     }
 
     fn quiet_config() -> Config {
@@ -7744,28 +7753,23 @@ mod lazy_model_tests {
 
     #[test]
     fn a_semantic_query_loads_off_the_chat_lock_then_idle_unloads() {
-        let embed = fake(SLOW_LOAD);
+        let (embed, gate) = held();
         let services = test_services_with_embed(quiet_config(), embed.clone());
         let dir = crate::search::test_dir("lazy-search");
         let mut a = test_app(services.clone(), dir.clone());
         let mut b = test_app(services.clone(), dir);
         assert_eq!(embed.load_count(), 0);
 
-        // `!search` in session A needs the model. The handler returns at
-        // once and the chat lock is free while the model loads.
-        let t0 = Instant::now();
+        // `!search` in session A needs the model. The handler returns
+        // while the load is held and the chat lock is free meanwhile.
         a.chat
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .run_command_external("!search lazy model", &mut a.chat_view);
-        assert!(
-            t0.elapsed() < SLOW_LOAD / 3,
-            "the handler must not wait for the load"
-        );
         assert_eq!(
             embed.begin_load(),
             ModelState::Loading,
-            "a request mid-load sees Loading"
+            "the handler did not wait for the load: a request mid-load sees Loading"
         );
         assert!(
             services.chat.try_lock().is_ok(),
@@ -7779,17 +7783,13 @@ mod lazy_model_tests {
             "the search line says the model is loading"
         );
         // Session B keeps rendering and ticking meanwhile.
-        let t1 = Instant::now();
         b.poll_async();
         let _ = snapshot(&mut b, 100, 30);
-        assert!(
-            t1.elapsed() < SLOW_LOAD / 3,
-            "another session still renders mid-load"
-        );
-        assert!(embed.is_loading());
+        assert!(embed.is_loading(), "another session still renders mid-load");
 
+        gate.open();
         assert!(
-            pump_until(&mut a, Duration::from_secs(10), |app| !app
+            pump_until(&mut a, Duration::from_secs(60), |app| !app
                 .chat_view
                 .has_pending_work()),
             "the search lands once the model is up"
@@ -7800,7 +7800,7 @@ mod lazy_model_tests {
         // Resident now, so help may use it.
         press(&mut b, KeyCode::Char('?'), NONE);
         assert!(
-            pump_until(&mut b, Duration::from_secs(10), |app| app
+            pump_until(&mut b, Duration::from_secs(60), |app| app
                 .help_semantic
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -7817,7 +7817,7 @@ mod lazy_model_tests {
 
     #[test]
     fn embeddings_routing_prepares_the_turn_on_a_worker() {
-        let embed = fake(SLOW_LOAD);
+        let (embed, gate) = held();
         let mut config = quiet_config();
         config.router.mode = "embeddings".into();
         config.agents.push(kludge_config::AgentConfig {
@@ -7830,13 +7830,14 @@ mod lazy_model_tests {
         let mut a = test_app(services.clone(), dir.clone());
         let mut b = test_app(services.clone(), dir);
 
-        let t0 = Instant::now();
+        // The load is held: routing under the chat lock would not return
+        // before the gate's hang-catcher, and would have dispatched.
         a.chat
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .submit_for_test("which agent should answer this", &mut a.chat_view);
         assert!(
-            t0.elapsed() < SLOW_LOAD / 3,
+            !embed.is_resident(),
             "routing must not embed under the chat lock"
         );
         assert!(
@@ -7851,16 +7852,16 @@ mod lazy_model_tests {
                 .is_empty(),
             "not dispatched yet"
         );
-        let t1 = Instant::now();
         b.poll_async();
         let _ = snapshot(&mut b, 100, 30);
         assert!(
-            t1.elapsed() < SLOW_LOAD / 3,
+            !embed.is_resident(),
             "another session still renders mid-load"
         );
 
+        gate.open();
         assert!(
-            pump_until(&mut a, Duration::from_secs(10), |app| !app
+            pump_until(&mut a, Duration::from_secs(60), |app| !app
                 .chat_view
                 .has_pending_work()),
             "the turn is dispatched once routing lands"

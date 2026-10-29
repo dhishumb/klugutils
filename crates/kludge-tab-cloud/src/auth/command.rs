@@ -703,15 +703,18 @@ mod tests {
             Duration::from_millis(200),
             Arc::new(SystemTime::now),
         )));
+        // The message names the configured timeout, so it proves which one
+        // fired; the bound is a hang-catcher against waiting for the
+        // killed child (a minute-long sleep), not a speed claim.
         let started = std::time::Instant::now();
         let e = rt()
-            .block_on(src.credentials(&profile("exec sleep 5", &[])))
+            .block_on(src.credentials(&profile("exec sleep 60", &[])))
             .unwrap_err();
         assert_eq!(
             e,
             AuthError::Failed("CLOUD_LOGIN_CMD timed out after 0.2s".into())
         );
-        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[test]

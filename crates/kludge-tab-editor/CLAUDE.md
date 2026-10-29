@@ -370,7 +370,8 @@ leader.
   signs; inlay hints + diagnostic text + the float against a fake
   Python server; the buffer picker and recent files across `:wsave` /
   `:wload`; file tree create / rename / delete with buffers following;
-  the 3 MB plain open (`PROBE large-file open`) and `:set lsp`; auto
+  the 3 MB plain open and `:set lsp` - its time is the `#[ignore]`d
+  PROBE `probe_large_file_open`; auto
   comments with a fake agent; the selection to chat / terminal;
   `5 <leader> =`; `.editorconfig` + trim + `:colorscheme`;
   `help_lists_every_pass_two_key`), `gutter_git::tests`,

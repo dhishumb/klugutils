@@ -304,12 +304,12 @@ fn output_is_ascii_or_box_drawing() {
 
 const FIXTURE: &str = "# Title\n\nSome *text* with **bold**, `code`, ~~x~~, [a link](http://a.b) and ![img](i.png).\n\n## Lists\n\n- one\n  - nested [[Wiki]]\n- [ ] task\n- [x] done\n\n1. first\n2. second\n\n> quote\n> > deeper\n\n```rust\nfn main() { println!(\"hi\"); }\n```\n\n| a | b |\n|---|--:|\n| 1 | 2 |\n\n---\n\nSetext\n======\n";
 
-/// A 1 MB document lays out under 50 ms in release (`cargo test
-/// --release -p kludge-buffer a_megabyte -- --nocapture` prints the
-/// PROBE line: 32 ms). The debug bound is only a hang-catcher - a
-/// wall-clock assertion under a loaded parallel test run is a flake.
+/// PROBE (not a gate): a 1 MB document's layout; the budget is 50 ms
+/// in release (32 ms measured). `cargo test --release -p kludge-buffer
+/// probe_a_megabyte -- --ignored --nocapture`.
 #[test]
-fn a_megabyte_document_renders_fast() {
+#[ignore]
+fn probe_a_megabyte_document_layout() {
     let mut src = String::new();
     let mut n = 0;
     while src.len() < 1024 * 1024 {
@@ -326,13 +326,11 @@ fn a_megabyte_document_renders_fast() {
     let t = Instant::now();
     let r = layout(&src, 100);
     let took = t.elapsed();
-    eprintln!(
-        "PROBE markdown 1MB layout: {:.1} ms, {} rows",
+    println!(
+        "PROBE markdown 1MB layout at 100 cols: {:.1} ms, {} rows (budget 50 ms release)",
         took.as_secs_f64() * 1e3,
         r.rows()
     );
-    let limit = if cfg!(debug_assertions) { 5_000 } else { 50 };
-    assert!(took.as_millis() < limit, "{took:?}");
 }
 
 #[test]

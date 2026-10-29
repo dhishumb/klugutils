@@ -236,6 +236,42 @@ pub(crate) mod testutil {
             .to_string()
     }
 
+    /// A `git` in `bin` that appends its arguments, one line per run, to
+    /// `log` and then execs the real one (the first `git` on the
+    /// process `PATH` outside `bin`). Put `bin` first on a session's
+    /// child-env `PATH` to count the processes an operation spawns.
+    /// `None` without a real git.
+    pub fn counting_git(bin: &Path, log: &Path) -> Option<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::var_os("PATH")?;
+        let real = std::env::split_paths(&path)
+            .filter(|d| d != bin)
+            .map(|d| d.join("git"))
+            .find(|g| g.is_file())?;
+        std::fs::create_dir_all(bin).ok()?;
+        let script = bin.join("git");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> {}\nexec {} \"$@\"\n",
+                super::sh_quote(&log.display().to_string()),
+                super::sh_quote(&real.display().to_string()),
+            ),
+        )
+        .ok()?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).ok()?;
+        Some(())
+    }
+
+    /// The runs a [`counting_git`] logged, one argument line each.
+    pub fn git_calls(log: &Path) -> Vec<String> {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
     /// Short names of the local branches.
     pub fn branches(d: &Path) -> Vec<String> {
         git(

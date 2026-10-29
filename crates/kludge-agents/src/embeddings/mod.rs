@@ -124,6 +124,23 @@ impl EmbeddingClient {
         Self { cfg, backend }
     }
 
+    /// [`Self::with_fake_model`] whose load finishes only when the
+    /// returned gate opens: a test holds the load in flight while it
+    /// checks that nothing waits for it, instead of racing a delay.
+    #[doc(hidden)]
+    pub fn with_gated_fake_model(idle: Duration) -> (Self, lazy::LoadGate) {
+        let gate = lazy::LoadGate::default();
+        let client = Self {
+            cfg: EmbeddingsConfig::default(),
+            backend: Backend::Local(lazy::LazyModel::new(
+                "fake model",
+                lazy::gated_loader(gate.clone(), 16),
+                idle,
+            )),
+        };
+        (client, gate)
+    }
+
     /// A client over a test-double model that "loads" in `load_delay`
     /// and unloads after `idle` (`ZERO` = never). For tests in any crate
     /// that need the lazy-load behaviour without the real ONNX files.
