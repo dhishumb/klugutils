@@ -22,6 +22,8 @@ Commands marked **Ermine** are Ermine's own; everything else is qutebrowser's de
 | `gO` | `cmd-set-text :open -t -r {url:pretty}` |
 | `xo` | `cmd-set-text -s :open -b` |
 | `xO` | `cmd-set-text :open -b -r {url:pretty}` |
+| `xt` | `config-cycle tabs.show always never` |
+| `xb` | `config-cycle panes.borders` |
 | `wo` | `cmd-set-text -s :open -w` |
 | `wO` | `cmd-set-text :open -w {url:pretty}` |
 | `/` | `cmd-set-text /` |

@@ -2855,3 +2855,10 @@ Level for console (stdout/stderr) logs. Ignored if the `--loglevel` or `--debug`
 - Type: `String`
 - Default: `"stack"`
 - Values: `stack`, `master`
+
+### panes.borders
+
+**Ermine** · Draw a border around each pane of a tab, with the focused pane's highlighted. `false` lays panes edge to edge with no gaps.
+
+- Type: `Bool`
+- Default: `true`

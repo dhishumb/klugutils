@@ -62,3 +62,18 @@ exists), and the docs builder's findings: about 257 settings never read; `[[`/`]
 `tab-focus stack-*` and `prompt-fileselect-external` bound but not implemented; per-site JS
 and image toggles applied only at browser creation; PKGBUILD may miss libxkbcommon-x11,
 libxcursor and libxi.
+
+## Ideas parked (the user wants to think on them)
+
+- A local scam/fraud-style risk engine. It would score navigations and page behaviour
+  against the user's own baseline (history and bookmarks):
+  - look-alike domains;
+  - a password field on a new domain;
+  - a Microsoft sign-in page on a host that is not an Entra authority;
+  - clipboard writes without a gesture;
+  - installers from brand-new domains;
+  - threat lists (URLhaus, OpenPhish) through the adblock engine.
+
+  Actions would scale with the score (hint, ask, block), each alert would say why, and alerts
+  would show on `ermine://security` and go out as RPC events. It fills a real gap: CEF has no
+  Safe Browsing. Proposed as security-plan item 7; the user said "lets revisit that".
