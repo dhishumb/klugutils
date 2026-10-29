@@ -1,4 +1,4 @@
-import base64, http.server, json, ssl, sys, threading
+import base64, http.server, json, ssl, sys, threading, urllib.parse
 AUTH = base64.b64encode(b"user:passwd").decode()
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *a): pass
@@ -12,8 +12,12 @@ class H(http.server.BaseHTTPRequestHandler):
                 self.send_response(401); self.send_header("WWW-Authenticate", 'Basic realm="ermine-spike"')
                 self.send_header("Content-Type","text/plain"); self.end_headers(); self.wfile.write(b"need auth"); return
             print(f"SERVER {self.path}: 200 authenticated as user", flush=True)
+        if self.path.startswith("/redirect"):
+            to = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("to", ["/headers"])[0]
+            print(f"SERVER {self.path}: 302 to {to} x-ms-RefreshTokenCredential={self.headers.get('x-ms-RefreshTokenCredential')!r}", flush=True)
+            self.send_response(302); self.send_header("Location", to); self.send_header("Content-Length", "0"); self.end_headers(); return
         body = json.dumps({"path": self.path, "headers": dict(self.headers), "client_cert": cert}, indent=1).encode()
-        print(f"SERVER {self.path}: X-Ermine-Spike={self.headers.get('X-Ermine-Spike')!r} client_cert={(cert or {}).get('subject')!r}", flush=True)
+        print(f"SERVER {self.path}: X-Ermine-Spike={self.headers.get('X-Ermine-Spike')!r} x-ms-RefreshTokenCredential={self.headers.get('x-ms-RefreshTokenCredential')!r} client_cert={(cert or {}).get('subject')!r}", flush=True)
         self.send_response(200); self.send_header("Content-Type","text/plain"); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
 def serve(port, tls):
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)

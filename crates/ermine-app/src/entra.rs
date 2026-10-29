@@ -47,14 +47,76 @@ pub fn authorities() -> Vec<String> {
     CONFIG.read().unwrap().authorities.clone()
 }
 
-/// Whether a navigation to `host` should ask the SSO extension first (any thread).
-pub fn wants(host: &str) -> bool {
-    if !supported() {
+/// Whether a navigation to `url` should ask the SSO extension first (any thread): an
+/// https URL whose host is one of the configured authorities, exactly.
+pub fn wants(url: &url::Url) -> bool {
+    supported() && wanted(&CONFIG.read().unwrap(), url)
+}
+
+fn wanted(c: &Config, url: &url::Url) -> bool {
+    let Some(host) = url.host_str() else {
         return false;
-    }
-    let c = CONFIG.read().unwrap();
+    };
     let host = host.to_ascii_lowercase();
-    c.enabled && c.authorities.iter().any(|a| &host == a)
+    c.enabled && url.scheme() == "https" && c.authorities.iter().any(|a| &host == a)
+}
+
+/// `ERMINE_TEST_ENTRA_AUTHORITY=host`: https navigations to `host` get a fixed
+/// `x-ms-RefreshTokenCredential: ermine-test` header without asking any extension, so
+/// `tools/testserver` can show where the sign-in headers go (also on Linux).
+pub fn test_headers(url: &url::Url) -> Option<Vec<(String, String)>> {
+    static HOST: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let host = HOST.get_or_init(|| std::env::var("ERMINE_TEST_ENTRA_AUTHORITY").ok());
+    let host = host.as_deref()?;
+    (url.scheme() == "https" && url.host_str() == Some(host)).then(|| {
+        vec![(
+            "x-ms-RefreshTokenCredential".to_string(),
+            "ermine-test".to_string(),
+        )]
+    })
+}
+
+/// Lower-case names of the headers the extension handed out this run. Chromium keeps a
+/// request's headers across redirects, so a navigation that left an authority would
+/// carry them on to the next host; `strip_sso_headers` removes them there.
+static INJECTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static ANY_INJECTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Remember the names of headers just attached to a request to an authority.
+pub fn note_injected(headers: &[(String, String)]) {
+    if headers.is_empty() {
+        return;
+    }
+    let mut names = INJECTED.lock().unwrap();
+    for (name, _) in headers {
+        let name = name.to_ascii_lowercase();
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    ANY_INJECTED.store(true, std::sync::atomic::Ordering::Release);
+}
+
+/// The SSO header names to keep away from other hosts; empty (and lock-free) until the
+/// extension has handed out any.
+pub fn injected() -> Vec<String> {
+    if !ANY_INJECTED.load(std::sync::atomic::Ordering::Acquire) {
+        return Vec::new();
+    }
+    INJECTED.lock().unwrap().clone()
+}
+
+/// `headers` without the SSO ones (names compared without case), or None when there was
+/// nothing to remove.
+pub fn strip_sso_headers(
+    headers: &[(String, Vec<String>)],
+    injected: &[String],
+) -> Option<Vec<(String, Vec<String>)>> {
+    let sso = |name: &str| injected.iter().any(|i| i.eq_ignore_ascii_case(name));
+    if !headers.iter().any(|(n, _)| sso(n)) {
+        return None;
+    }
+    Some(headers.iter().filter(|(n, _)| !sso(n)).cloned().collect())
 }
 
 pub fn attempts() -> Vec<Attempt> {
@@ -348,6 +410,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn authorities_only_over_https() {
+        let c = Config {
+            enabled: true,
+            authorities: vec!["login.microsoftonline.com".into()],
+        };
+        let w = |u: &str| wanted(&c, &url::Url::parse(u).unwrap());
+        assert!(w("https://login.microsoftonline.com/common/oauth2"));
+        assert!(w("https://LOGIN.microsoftonline.com/"));
+        assert!(
+            !w("http://login.microsoftonline.com/"),
+            "never in the clear"
+        );
+        assert!(!w("https://login.microsoftonline.com.evil.example/"));
+        assert!(!w("https://evil.example/login.microsoftonline.com"));
+        assert!(!w("https://login.microsoftonline.com@evil.example/"));
+        assert!(!w("https://sub.login.microsoftonline.com/"));
+        let off = Config {
+            enabled: false,
+            ..c
+        };
+        assert!(!wanted(
+            &off,
+            &url::Url::parse("https://login.microsoftonline.com/").unwrap()
+        ));
+    }
+
+    #[test]
+    fn sso_headers_do_not_follow_redirects() {
+        let injected = vec![
+            "x-ms-refreshtokencredential".to_string(),
+            "x-ms-devicecredential".to_string(),
+        ];
+        let h = |n: &str, v: &str| (n.to_string(), vec![v.to_string()]);
+        let headers = vec![
+            h("Accept", "text/html"),
+            h("x-ms-RefreshTokenCredential", "prt"),
+            h("X-MS-DEVICECREDENTIAL", "dev"),
+            h("User-Agent", "ermine"),
+        ];
+        assert_eq!(
+            strip_sso_headers(&headers, &injected),
+            Some(vec![h("Accept", "text/html"), h("User-Agent", "ermine")])
+        );
+        assert_eq!(strip_sso_headers(&[h("Accept", "x")], &injected), None);
+        assert_eq!(strip_sso_headers(&headers, &[]), None);
+    }
+
+    #[test]
     fn sso_cookies() {
         let h = parse_sso_cookies(
             r#"{"prt_headers":[{"header":"x-ms-RefreshTokenCredential","value":"abc"}],"device_headers":[{"name":"x-ms-DeviceCredential","value":"def"},{"header":"","value":"x"}]}"#,
@@ -373,14 +483,15 @@ mod tests {
         )
         .unwrap();
         sync(&c);
-        assert_eq!(wants("login.microsoftonline.com"), supported());
-        assert!(!wants("example.com"));
+        let u = |s: &str| url::Url::parse(s).unwrap();
+        assert_eq!(wants(&u("https://login.microsoftonline.com/")), supported());
+        assert!(!wants(&u("https://example.com/")));
         c.load_toml(
             "[auth.entra]\nenabled = false\n",
             ermine_core::config::Scope::Auto,
         )
         .unwrap();
         sync(&c);
-        assert!(!wants("login.microsoftonline.com"));
+        assert!(!wants(&u("https://login.microsoftonline.com/")));
     }
 }

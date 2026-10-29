@@ -5004,13 +5004,29 @@ wrap_resource_request_handler! {
             let Some(req) = request else { return ReturnValue::CONTINUE };
             let url = userfree(&req.url());
             let kind = req.resource_type();
-            // Entra ID device sign-in: a navigation to an authority host waits for the SSO
-            // extension's headers (asked on the main thread), then continues.
-            if (kind == ResourceType::MAIN_FRAME || kind == ResourceType::SUB_FRAME)
-                && let Some(host) = url::Url::parse(&url).ok().and_then(|u| u.host_str().map(str::to_string))
-                && crate::entra::wants(&host)
+            let navigation = kind == ResourceType::MAIN_FRAME || kind == ResourceType::SUB_FRAME;
+            let parsed = url::Url::parse(&url).ok();
+            if navigation
+                && let Some(headers) = parsed.as_ref().and_then(crate::entra::test_headers)
+            {
+                crate::entra::note_injected(&headers);
+                for (name, value) in &headers {
+                    req.set_header_by_name(
+                        Some(&CefString::from(name.as_str())),
+                        Some(&CefString::from(value.as_str())),
+                        1,
+                    );
+                }
+                return ReturnValue::CONTINUE;
+            }
+            // Entra ID device sign-in: an https navigation to an authority host waits for the
+            // SSO extension's headers (asked on the main thread), then continues.
+            if navigation
+                && let Some(u) = &parsed
+                && crate::entra::wants(u)
                 && let Some(cb) = callback
             {
+                let host = u.host_str().unwrap_or_default().to_string();
                 let cb = ThreadSafe(cb.clone());
                 let req = ThreadSafe(req.clone());
                 let target = url.clone();
@@ -5019,6 +5035,7 @@ wrap_resource_request_handler! {
                     crate::entra::fetch(
                         target,
                         Box::new(move |headers| {
+                            crate::entra::note_injected(&headers);
                             for (name, value) in &headers {
                                 req.0.set_header_by_name(
                                     Some(&CefString::from(name.as_str())),
@@ -5031,6 +5048,25 @@ wrap_resource_request_handler! {
                     );
                 });
                 return ReturnValue::CONTINUE_ASYNC;
+            }
+            // Anywhere else (a redirect away from the authority keeps the request's
+            // headers): the device's sign-in headers must not go along.
+            let injected = crate::entra::injected();
+            if navigation && !injected.is_empty() {
+                let mut map = CefStringMultimap::new();
+                req.header_map(Some(&mut map));
+                let headers: Vec<(String, Vec<String>)> = map.into_iter().collect();
+                if let Some(kept) = crate::entra::strip_sso_headers(&headers, &injected) {
+                    let mut map = CefStringMultimap::new();
+                    for (name, values) in &kept {
+                        for v in values {
+                            map.append(name, v);
+                        }
+                    }
+                    req.set_header_map(Some(&mut map));
+                    let host = parsed.as_ref().and_then(|u| u.host_str()).unwrap_or("");
+                    tracing::info!("entra: kept the SSO headers off a navigation to {host}");
+                }
             }
             if crate::blocking::enabled() {
                 let first_party = userfree(&req.first_party_for_cookies());
