@@ -13,7 +13,10 @@ dont mean to replace commandline but sometimes it is useful to have a
 menu driven thing". So each Kludge group's menu mirrors the verbs its
 `--help` lists (read-only ones acting in the panel, anything
 interactive or long-running in a terminal), and each group has a
-`Help` row. Nested levels in the launcher are new and
+`Help` row. Then: "cloud login and oauth can be their own items right",
+"you generate them and store them before and then rest is fast": a
+Login item for Cloud and a Tokens item for HTTP, which fetch and store
+credentials up front so the other items are quick (decision 8c). Nested levels in the launcher are new and
 generic (the launcher plan reserved them, decision 11). Version becomes
 3.7.0.
 
@@ -164,6 +167,39 @@ root            Kludge               Kludge › HTTP                 Kludge › 
     level also has `Help` (`kludge --help`) and `Open Kludge` (runs `kl`
     in a terminal, `Ctrl+Enter` or `Enter`).
 
+8c. **Profile, Login and Tokens.**
+    - **Profile.** The top Kludge level starts with `Profile: <name>`
+      (`kludge profile list`: local, dev, qa, prod, sandbox here; the
+      `([profiles] active)` one is the default). `Enter` lists the
+      profiles; picking one is saved as config `kludge_profile` (empty =
+      Kludge's active profile) and passed as `--profile` to every HTTP
+      and Cloud verb. The breadcrumb shows it: `Search Kludge (dev) ›
+      Cloud`. Cached children are dropped when the profile changes.
+    - **Cloud › Login** (first row of Cloud). `Enter` runs `kludge cloud
+      check --profile p` in a held terminal: it resolves the profile's
+      credentials, runs the profile's login command when needed (it may
+      prompt or open a browser, hence the terminal) and stores the
+      temporary credentials in Kludge, then probes each service. Its
+      hint shows the stored state when known (`stored, 54m left`, parsed
+      from the last check's output, or `not logged in`). After the
+      terminal closes, the Cloud levels reload. `Cloud › Logout` runs
+      `kludge cloud logout --profile p` (stays in the panel, footer
+      reports). With stored credentials the S3/DynamoDB/Valkey/Vault
+      listings need no login and are fast.
+    - **HTTP › Tokens** (first row of HTTP). Lists the requests whose
+      auth produces a bearer token (OAuth 2.0, a token preset, Bearer;
+      the builder finds how to tell from `http show --json` or Kludge's
+      collection data, read-only), with the hint from `http token <path>
+      --json`: expiry and source (`cache`, `fetched`, `request`), never
+      the token itself. `Enter` fetches and stores it (`http token`),
+      `Ctrl+Enter` runs the same in a held terminal for logins that need
+      a browser or prompt, `Ctrl+c` copies the token (footer `token
+      copied`). A `Fetch all` row fetches every listed token in turn and
+      reports `3 fetched, 1 failed` in the footer. Kludge caches the
+      tokens, so later sends use them.
+    - Neither the credentials nor the tokens are shown in rows, the
+      detail view or the log.
+
 9. **Terminal hold.** `terminal::open` gains a `hold` flag: after the
    command ends, the window prints `[exit N] press Enter to close` and
    waits, then closes as now. Used for HTTP send; Kludge's editor is
@@ -191,7 +227,7 @@ root            Kludge               Kludge › HTTP                 Kludge › 
 - `src/app.rs`: path stack, per-level state, breadcrumb, async level
   loading, query levels, detail view, footer key names.
 - `src/terminal.rs`: `hold`.
-- `src/config.rs`, `src/settings.rs`: `kludge_hotkey`.
+- `src/config.rs`, `src/settings.rs`: `kludge_hotkey`, `kludge_profile`.
 - Docs: README, USER_GUIDE ("Kludge", nested levels in "The launcher"),
   DEVELOPER (tree sources, decisions), CHANGELOG 3.7.0, Cargo.toml.
 
@@ -230,7 +266,12 @@ root            Kludge               Kludge › HTTP                 Kludge › 
   or Kludge function name); first-call and later-call times logged;
   `Ctrl+Enter` opens Kludge at the line in a terminal.
 - Cloud: each group shows the credentials error row (this machine has no
-  AWS login); DB shows the tables of `kludge db list`.
+  AWS login for `local`); Login opens the held terminal and shows what
+  `kl cloud check` prints; try the profile that has credentials, if any,
+  read-only. HTTP › Tokens lists the token requests with expiry and
+  source and fetches one that does not need a browser.
+- Profile switch: picking `dev` changes the breadcrumb and the HTTP and
+  Cloud results to what `--profile dev` gives on the CLI. DB shows the tables of `kludge db list`.
 - Each group's `Help` row shows the same text as `kl <group> --help`.
 - The panel never stalls: no frame waits on a CLI (log timings).
 - Clipboard path and all other sources unchanged.
