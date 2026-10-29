@@ -17,7 +17,7 @@ pluck ls                   # index, kind, age, preview
 
 Press **`Ctrl+Shift+v`** anywhere for the panel: type to filter, `↑↓`, `⏎` pastes.
 Press **`Ctrl+Shift+Space`** for the launcher (Clipboard, Notes, Processes,
-Tatami), **`Ctrl+Shift+n`** to jot a note, and pipe lines into **`pluck
+Tatami, Containers), **`Ctrl+Shift+n`** to jot a note, and pipe lines into **`pluck
 menu`** to pick one from a script, dmenu-style.
 
 ## How it works
@@ -50,6 +50,15 @@ short-lived clients that talk to it over a private Unix socket
   monitor and workspace, like its `Alt+o` overview: `Enter` focuses,
   `Ctrl+1`–`Ctrl+9` sends to a workspace, `Ctrl+Backspace` closes. An
   optional hotkey (off by default) opens it directly.
+- **Containers** — with Podman or Docker installed, the **Containers**
+  source lists the running containers (newest first) and a running
+  Podman machine. `Enter` opens a shell inside the container in a
+  terminal window, like ssh (Plyterm, Ghostty, kitty or Terminal, the
+  first one installed, or the one set in Settings); `Ctrl+l` follows its
+  logs; `Ctrl+s` stops it; `Ctrl+a` shows stopped containers too (it
+  sticks), and `Enter` on a stopped one starts it. `Enter` on the
+  machine row is `podman machine ssh`. The list refreshes every 2 s off
+  the UI thread. An optional hotkey (off by default) opens it directly.
 - **`pluck menu`** — dmenu over the panel: `ls | pluck menu` shows the
   lines, prints the one you pick (exit 0) or nothing on `Esc` (exit 1).
   The lines are never stored or logged.
@@ -95,11 +104,14 @@ starts the LaunchAgent (`pluck daemon install`), and checks that
 `pluck status` says `running`. It signs with a local self-signed
 certificate (`pluck-codesign`, created on the first run with one
 password prompt) so the Accessibility grant and Keychain access survive
-upgrades. `./scripts/install.sh --help` lists the knobs (`PREFIX`,
-`SKIP_BUILD`, `PLUCK_SKIP_CODESIGN`, `PLUCK_SKIP_MACAPP`, …).
+upgrades. Once it is installed, the build is deleted (`cargo clean`, and
+the `dist/Pluck.app` copy): build it, install it, keep nothing else;
+`KEEP_BUILD=1` keeps `target/` for the next build. `./scripts/install.sh
+--help` lists the knobs (`PREFIX`, `SKIP_BUILD`, `KEEP_BUILD`,
+`PLUCK_SKIP_CODESIGN`, `PLUCK_SKIP_MACAPP`, …).
 
 ```bash
-pluck --version       # pluck 3.5.0
+pluck --version       # pluck 3.6.0
 pluck status          # running, pid, items, agent, restarts
 ```
 
@@ -113,7 +125,8 @@ daemon on the new build). Uninstall: `./scripts/uninstall.sh` (keeps
 `~/.pluck`); `--purge` also deletes the data, the old `~/.hoarder`,
 `/Applications/Hoarder.app` and the Secret values in the Keychain (asks
 first; `--yes` skips the question). `./scripts/make-dmg.sh` packs
-`dist/Pluck-<version>.dmg` for a Mac that won't build from source.
+`dist/Pluck-<version>.dmg` for a Mac that won't build from source (only
+the .dmg is kept).
 
 ### Migrating from Hoarder
 
@@ -165,7 +178,7 @@ command line.
 | Key | Where | Action |
 | --- | --- | --- |
 | `Ctrl+Shift+v` | anywhere | Toggle the panel (Clipboard) |
-| `Ctrl+Shift+Space` | anywhere | Open the launcher: Clipboard, Notes, Processes, Tatami |
+| `Ctrl+Shift+Space` | anywhere | Open the launcher: Clipboard, Notes, Processes, Tatami, Containers |
 | `Ctrl+Shift+p` | anywhere | Open Processes directly |
 | `Ctrl+Shift+n` | anywhere | New note (the panel as a note editor) |
 | `Ctrl+Shift+c` | anywhere | Copy in the current app |
@@ -183,6 +196,9 @@ command line.
 | `Ctrl+Enter` · `Esc` | note editor | Save and close (`Esc` from the Notes list: save and back) |
 | `Enter` · `Ctrl+Enter` · `Ctrl+n` · `Ctrl+Backspace` | Notes | Open · paste the body · new · delete |
 | `Enter` · `Ctrl+1`–`Ctrl+9` · `Ctrl+Backspace` | Tatami | Focus · send to workspace N · close the window |
+| `Enter` · `Ctrl+l` · `Ctrl+s` | Containers | Shell in the container (a stopped one: start it) · follow its logs · stop (a stopped one: start) |
+| `Ctrl+a` | Containers | Show stopped containers too, or running only again (saved) |
+| `Enter` | Containers, `podman machine` row | `podman machine ssh` into the VM |
 
 Everything is on Control, also on Windows. Full reference:
 [User Guide](docs/USER_GUIDE.md).
@@ -193,7 +209,8 @@ Open **Pluck** from Spotlight or Finder, run `pluck settings`, or press
 `Ctrl+,` in the panel: a normal window with a Dock icon while it is open.
 General (launch at login, paste on select, trim line breaks), Capture
 (history size, text and image caps, skip password-manager copies,
-pause), Hotkeys, Appearance (theme, colours, panel width and rows),
+pause), Hotkeys, Containers (show stopped containers, the terminal a
+shell opens in), Appearance (theme, colours, panel width and rows),
 Daemon (status, Restart, Quit, Open log), About. Every change applies to
 the running daemon at once.
 

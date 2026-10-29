@@ -10,11 +10,22 @@
 #
 # Usage:
 #   ./scripts/bundle-app.sh              # build release binary + bundle
-#   ./scripts/bundle-app.sh --install    # …and copy into /Applications
+#   ./scripts/bundle-app.sh --install    # …copy into /Applications, then
+#                                        # delete the build (see below)
+#
+# Build it, install it, keep nothing else: after --install the bundle in
+# dist/ (a copy of what is now in /Applications) is removed, with dist/
+# when empty, and when the binary came from target/ so is the build
+# (cargo clean; ~22 GB). Without --install the bundle stays, for
+# make-dmg.sh or whoever asked for it.
 #
 # Knobs:
 #   SKIP_BUILD=1          reuse target/release/pluck instead of building
-#   PLUCK_BIN=<path>      bundle this prebuilt binary instead
+#                         (fails when there is no build to reuse)
+#   KEEP_BUILD=1          keep target/ and dist/Pluck.app after --install
+#                         (for iterating: the next run can use SKIP_BUILD=1)
+#   PLUCK_BIN=<path>      bundle this prebuilt binary instead (target/ is
+#                         then not cleaned, unless the binary is in it)
 #   PLUCK_SKIP_CODESIGN=1 / PLUCK_CODESIGN_CERT=<name>
 #                         see scripts/codesign-lib.sh
 #
@@ -27,7 +38,7 @@ for arg in "$@"; do
     case "$arg" in
         --install) INSTALL=1 ;;
         -h|--help)
-            sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,31p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -67,6 +78,12 @@ if [[ -n "${PLUCK_BIN:-}" ]]; then
     info "using prebuilt binary $BINARY"
 elif [[ "${SKIP_BUILD:-0}" == "1" ]]; then
     BINARY="$REPO_ROOT/target/release/$CLI"
+    if [[ ! -x "$BINARY" || ! -d "$ICONS_DIR" ]]; then
+        warn "SKIP_BUILD=1 but there is no build to reuse (${BINARY} or ${ICONS_DIR} is missing)."
+        warn "An install deletes the build afterwards; run without SKIP_BUILD=1 to build again,"
+        warn "and with KEEP_BUILD=1 to keep it for the next SKIP_BUILD=1."
+        exit 1
+    fi
     info "SKIP_BUILD=1 — reusing $BINARY"
 else
     info "building ${APP_NAME} v${VERSION} (release)…"
@@ -158,9 +175,25 @@ fi
 
 ok "built $APP_DIR (v$VERSION)"
 
-# 5. Optional install.
+# 5. Optional install, then drop the build: /Applications has the app and
+#    ~/.local/bin/pluck links into it, so dist/ and target/ are not needed.
 if [[ "$INSTALL" == "1" ]]; then
     rm -rf "/Applications/${APP_NAME}.app"
     cp -R "$APP_DIR" /Applications/
     ok "installed /Applications/${APP_NAME}.app"
+    if [[ "${KEEP_BUILD:-0}" == "1" ]]; then
+        info "KEEP_BUILD=1 — keeping ${APP_DIR} and target/"
+    else
+        rm -rf "$APP_DIR"
+        rmdir "$DIST" 2>/dev/null || true
+        ok "removed ${APP_DIR}"
+        case "$BINARY" in
+            "$REPO_ROOT/target/"*)
+                if [[ -d "$REPO_ROOT/target" ]]; then
+                    info "removing the build (cargo clean; KEEP_BUILD=1 keeps it)…"
+                    cargo clean
+                fi
+                ;;
+        esac
+    fi
 fi

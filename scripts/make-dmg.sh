@@ -10,6 +10,10 @@
 # Usage:
 #   ./scripts/make-dmg.sh          # builds dist/Pluck.app first if missing
 #
+# Only the .dmg is kept: when this script built dist/Pluck.app itself, it
+# removes the bundle afterwards and runs cargo clean (target/ is ~22 GB).
+# A bundle that was already there is left alone. KEEP_BUILD=1 keeps both.
+#
 # The bundle is signed by bundle-app.sh (stable local cert when available,
 # ad-hoc otherwise). Note that the local cert exists only in YOUR login
 # keychain, so on the recipient's Mac the signature is as good as ad-hoc:
@@ -35,9 +39,11 @@ fi
 APP_NAME="Pluck"
 
 APP="$REPO_ROOT/dist/${APP_NAME}.app"
+BUILT=0
 if [[ ! -d "$APP" ]]; then
     info "dist/${APP_NAME}.app not found — building it first…"
     ./scripts/bundle-app.sh
+    BUILT=1
 fi
 
 VERSION="$(grep -E '^version = ' Cargo.toml | head -1 | sed -E 's/^version = "([^"]+)"/\1/')"
@@ -58,4 +64,18 @@ hdiutil create \
 rm -rf "$(dirname "$STAGING")"
 
 ok "wrote $DMG"
+
+# Keep the .dmg, not what it was made from.
+if [[ "$BUILT" == "1" ]]; then
+    if [[ "${KEEP_BUILD:-0}" == "1" ]]; then
+        info "KEEP_BUILD=1 — keeping ${APP} and target/"
+    else
+        rm -rf "$APP"
+        ok "removed ${APP}"
+        if [[ -d "$REPO_ROOT/target" ]]; then
+            info "removing the build (cargo clean; KEEP_BUILD=1 keeps it)…"
+            cargo clean
+        fi
+    fi
+fi
 echo "    To install: open the dmg, drag ${APP_NAME}.app onto Applications."

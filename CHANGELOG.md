@@ -1,5 +1,58 @@
 # Changelog
 
+## v3.6.0 — 2026-10-29
+
+A fifth launcher source, Containers, and builds that do not stay on disk.
+
+- **Containers.** With Podman or Docker installed (`podman` in `PATH`,
+  `/opt/homebrew/bin`, `/usr/local/bin` or `/opt/podman/bin`; `docker`
+  in `PATH`, `/usr/local/bin`, Docker.app's `Contents/Resources/bin` or
+  `~/.docker/bin`; looked up once at start, macOS only) the launcher
+  lists **Containers** after Tatami. It shows the running containers,
+  newest started first, as the name with the image (no registry, no
+  digest), the status and, when both engines are installed, the engine
+  in grey; a running Podman machine comes last as `podman machine`.
+  The list says `loading…` until the first answer, then refreshes
+  every 2 s on a worker thread (`podman ps`, `docker ps` and `podman
+  machine list` run side by side), keeping the highlight on the same
+  container. A listing that fails (Podman did not answer in 5 s) keeps
+  the last rows and puts the reason in the footer; `podman is not
+  running` when its VM is down. Docker not running while Podman works
+  stays out of the footer and is logged once per open. Docker rows with
+  an id Podman already listed (Docker's `podman` context) are skipped.
+- **Keys.** `Enter` opens a shell inside the container in a terminal
+  window (`<engine> exec -it <name> sh -c 'command -v bash >/dev/null
+  && exec bash || exec sh'`), `Ctrl+l` follows its logs (`logs -f
+  --tail 200`), `Ctrl+s` stops it (the panel stays open; `stopped
+  searxng` in the footer). `Ctrl+a` shows stopped containers too, after
+  the running ones, as `Exited 18 h ago` (`Exited` when the engine has
+  no real exit time), with `Search Containers (all)` in the search
+  field; it is saved as `containers_show_all` and sticks. `Enter` or
+  `Ctrl+s` on a stopped container starts it. `Enter` on the `podman
+  machine` row runs `podman machine ssh <name>`. Footer hints follow
+  the highlighted row.
+- **Terminals** (`terminal.rs`, config `terminal`, Settings →
+  Containers → **Terminal**): `auto` picks the first installed of
+  Plyterm, Ghostty, kitty and Terminal. Plyterm opens a session
+  `pluck-<name>` through Plyterm.app and types ` /bin/sh <script>` into
+  it until its shell runs it (a new zsh with a heavy configuration
+  takes 4–5 s and can drop what is typed meanwhile); the script deletes
+  itself, flushes the extra typed copies, runs the command, then closes
+  the window and deletes the session, after `exit` or after `Ctrl+c`
+  stops the logs. Ghostty and kitty get `open -na … --args`, Terminal
+  an AppleScript `do script`.
+- **Settings.** Hotkeys → **Show containers** (`containers_hotkey`, off
+  by default, registered only when an engine was found) opens the panel
+  straight into Containers. A new **Containers** section has **Show
+  stopped containers too** and **Terminal**.
+- **Builds are not kept.** `scripts/install.sh` (from a build it made)
+  and `scripts/bundle-app.sh --install` delete `dist/Pluck.app` and run
+  `cargo clean` once Pluck is in `/Applications`; `scripts/make-dmg.sh`
+  keeps only the `.dmg`. `KEEP_BUILD=1` keeps the build for iterating.
+  `SKIP_BUILD=1` with no build to reuse now says so and stops.
+- `command.rs`: external commands run with a deadline and both pipes
+  drained on threads.
+
 ## v3.5.0 — 2026-10-28
 
 Two new launcher sources: Notes and Tatami. The root now lists

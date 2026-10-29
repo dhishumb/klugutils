@@ -163,8 +163,10 @@ at most 103 bytes, gotcha 13), and usually `PLUCK_ISOLATED=1`:
 | `ipc.rs`         | `Request`/`Response`/`WireItem`/`WireKind` (serde, base64 image bytes), the daemon's socket server thread and `request()` / `request_timeout(req, Option<Duration>)` for clients; `Menu` waits for the pick with no timeout; `request_cap` (the request-size limit, also checked by `pluck menu`); Windows stubs return "unsupported" |
 | `app.rs`         | `PluckApp`: the centred panel (38 pt header, 30 pt rows, 20 pt footer), show/hide, resize-to-content, keyboard handling, paste flow; `View` (`Root`, `In { source, section, from_root }` or `Note { id, from }`, the note editor), `NoteEdit` (the editor's buffers, focus, autosave clock), `Row` (`Item`, `Secret`, `Line`, `Source`), the root's rows and search (`root_rows`, `root_action`, `root_prefix`), the search hint (`hint_text`), `Action` execution; `rows_on_show(panel_rows, event)` for the native show path |
 | `notes.rs`       | Notes (3.5.0): `Note`, the pure `Notes` model (`create` refuses a blank note, `update` reports `Changed`/`Unchanged`/`Missing` and moves `updated` only on a change, `delete`), `read_file`/`write_file` with the cipher passed in (tests use a fixed key), and the daemon's copy behind a `Mutex` + generation counter; each change is written on a worker thread under a save lock (`crypto::encrypt` → `atomic_write`). An unreadable file goes to `notes.json.corrupt` |
-| `sources/`       | The launcher's sources (see "The launcher" below). `mod.rs`: `Source` trait (`id`, `name`, `sections`, `rows`, `activate`, `hint`), `Action`, `SourceId`, `Registry` (Clipboard, Notes, Processes, Tatami when found, then Menu while one is pending). `notes.rs`: rows from a notes snapshot, ages. `tatami.rs`: `find_binary`/`detect`, `parse` of `list-windows --all --json` + `list-monitors --json`, `run` with a timeout, `act` (focus, then `close` / `move-node-to-workspace`). `clipboard.rs`: `Tab` and the four sections, rows from the store snapshot. `processes.rs`: `ps` parsing (`parse_ps`, `display_name`), refresh, signals via `/bin/kill`, the refusal for our own pid. `menu.rs`: the pending `pluck menu` (`submit`, `answer`, `current`, sequence numbers) and `MenuSource` |
-| `settings.rs`    | The Settings sections General / Capture / Hotkeys / Appearance (egui widgets; every change goes through `config::update` and is reported in `Edits`; hotkey fields are drafts committed when the field is left) |
+| `sources/`       | The launcher's sources (see "The launcher" below). `mod.rs`: `Source` trait (`id`, `name`, `sections`, `rows`, `activate`, `hint`), `Action`, `SourceId`, `Registry` (Clipboard, Notes, Processes, Tatami when found, Containers when Podman or Docker was found, then Menu while one is pending). `notes.rs`: rows from a notes snapshot, ages. `tatami.rs`: `find_binary`/`detect`, `parse` of `list-windows --all --json` + `list-monitors --json`, `run` with a timeout, `act` (focus, then `close` / `move-node-to-workspace`). `clipboard.rs`: `Tab` and the four sections, rows from the store snapshot. `processes.rs`: `ps` parsing (`parse_ps`, `display_name`), refresh, signals via `/bin/kill`, the refusal for our own pid. `menu.rs`: the pending `pluck menu` (`submit`, `answer`, `current`, sequence numbers) and `MenuSource`. `containers.rs` (3.6.0): `find_engine`/`detect`, `parse_podman` / `parse_docker` / `parse_machines`, `merge` (dedupe by full id, order), `short_image`, `list` (the three CLIs side by side), `act` (stop/start), the `Worker` thread and its `Update`s, `ContainersSource` (`apply` keeps the last rows on a failed listing), `ContainerOp` and its terminal argv |
+| `command.rs`     | `run(bin, args, timeout)`: an external command with stdin closed, both pipes drained on threads, killed at the deadline; `Failure` (`Spawn`, `TimedOut`, `Exit(stderr)`); `is_executable` |
+| `terminal.rs`    | Open a command in a terminal window (3.6.0): `Kind`, `Installed::detect`, `choose`/`resolve` (config `terminal`, `auto` order), `shell_quote`/`shell_line`, `session_name`, `open` and the Plyterm recipe (`open_plyterm`, `plyterm_script`, `typed_line`) |
+| `settings.rs`    | The Settings sections General / Capture / Hotkeys / Containers / Appearance (egui widgets; every change goes through `config::update` and is reported in `Edits`; hotkey fields are drafts committed when the field is left) |
 | `settings_app.rs`| `pluck settings`: the `Pluck Settings` window (own eframe process, 520×620, decorated, resizable, Regular activation policy, one at a time via `settings.lock`); draws `settings.rs`'s sections plus Daemon (polled `Status` + agent state + restart count; Start / Restart / Quit / Open log on a worker thread) and About; sends `Reload` after each change (300 ms debounce, at once for hotkeys) |
 | `platform.rs`    | `center_panel_origin` / `panel_height` / `visible_rows` (pure placement); macOS: accessory activation policy, all-Spaces + tiler-proof window (decision 16), cursor monitor, native present, Apple Symbols fallback font. Windows: cursor monitor, native present |
 | `color.rs`       | CSS-ish color string parser for the custom theme                                              |
@@ -230,9 +232,20 @@ machine builds its own binary).
 | `install.sh`      | Build → `/Applications/Pluck.app` (signed) → `~/.local/bin/pluck` symlink → smoke test → retire Hoarder (`hoarder_stop`, `hoarder_remove_cli`, `hoarder_seed_data_dir`) → `pluck daemon install` + `start` → wait ≤ 10 s for `pluck status` = running → `pluck migrate` and the rest of the Hoarder removal (app, data if the marker is clean, keychain entries if nothing remains, certificate) → first-run notes. `--upgrade`: `pluck daemon restart` instead of install, no notes. |
 | `uninstall.sh`    | Bootout + stop + remove the plist, the symlink, the app (Pluck and any Hoarder); `--purge` (asks unless `--yes`) also `~/.pluck`, `~/.hoarder`, the Application Support folder, the `Pluck` / `Hoarder` keychain items and the `hoarder-codesign` certificate. |
 | `hoarder-lib.sh`  | Sourced by both: every path, label, service and certificate a 1.0 … 2.9 Hoarder left behind, and the `hoarder_*` functions that remove them (`hoarder_migration_complete` guards the data). |
-| `bundle-app.sh`   | `dist/Pluck.app` (executable `pluck`, bundle id `com.dhishumb.pluck`, `LSUIElement=true`); `--install` copies to `/Applications`. |
-| `make-dmg.sh`     | `dist/Pluck-<v>.dmg` for a Mac that won't build from source.                         |
+| `bundle-app.sh`   | `dist/Pluck.app` (executable `pluck`, bundle id `com.dhishumb.pluck`, `LSUIElement=true`); `--install` copies to `/Applications`, then removes `dist/Pluck.app` (and an empty `dist/`) and, when the binary came from `target/`, runs `cargo clean`. Without `--install` the bundle stays. |
+| `make-dmg.sh`     | `dist/Pluck-<v>.dmg` for a Mac that won't build from source. Only the `.dmg` is kept: when it built the bundle itself, it removes `dist/Pluck.app` and runs `cargo clean` afterwards. |
 | `codesign-lib.sh` | Sourced by the above. Creates/uses the self-signed cert `pluck-codesign` (3.1.0+; builds up to 3.0.0 used `hoarder-codesign`). The app's identity is bundle id + cert, so changing the cert re-prompts for Accessibility and Keychain once. |
+
+**Build it, install it, keep nothing else.** A release build leaves
+about 22 GB in `target/`, and `dist/Pluck.app` is a second copy of what
+went to `/Applications`; `~/.local/bin/pluck` is a symlink into
+`/Applications/Pluck.app`, so neither is needed once it is installed.
+`install.sh` (after a successful install from a build it made itself or
+reused with `SKIP_BUILD=1`, not with `PLUCK_BIN`), `bundle-app.sh
+--install` and `make-dmg.sh` therefore delete them. `KEEP_BUILD=1`
+skips the cleanup for iterating (`KEEP_BUILD=1 ./scripts/bundle-app.sh
+--install` then `SKIP_BUILD=1 …` reuses the build); `SKIP_BUILD=1`
+with no build left stops with a message saying to build without it.
 
 Signing with one stable self-signed identity is what makes the
 Accessibility (TCC) grant and Keychain ACLs survive upgrades — both key
@@ -503,6 +516,63 @@ each:
     worker thread runs `focus --window-id H` then the follow-up.
     `tatami_hotkey` is off by default (Tatami's overview owns `Alt+o`)
     and `bindings` skips it, with a log line, when no CLI was found.
+13. **Containers (3.6.0, plan `docs/plans/pluck-containers.md`)** list
+    on a worker thread, unlike Processes and Tatami: `podman ps` goes
+    over ssh to the Podman VM and takes 0.2–0.7 s (1.5–3 s with the
+    machine under load), `podman machine list` 0.5 s, `docker ps` 0.3 s.
+    `drive_containers` (called before and after the keys each frame)
+    tells the `Worker` to list every 2 s while the rows can be seen (the
+    source is open, or a root search is typed) and to stop otherwise,
+    takes in its `Update`s and keeps the highlight on the same container
+    id. `list` runs the three commands on scoped threads (one after
+    another, a stop took up to 3 s to show) with a 5 s deadline each
+    (`command::run`). Until the first listing the list is a dim
+    `loading…` line. A failed listing after a good one keeps the rows
+    and shows only the error: a timeout while a container stopped
+    emptied the list once and moved the highlight onto the machine row
+    under the next key. Stop and start run on their own thread and
+    trigger a listing; shell, logs and `podman machine ssh` hide the
+    panel (no focus hand-back) and open a terminal from a thread.
+    Docker's failure is quiet while Podman works (Docker Desktop's
+    socket is usually missing; its `podman` context lists Podman's
+    containers under the same 64-hex ids, so `merge` drops them).
+    `containers_show_all` is config so `Ctrl+a` sticks; `containers_hotkey`
+    is off by default.
+14. **Terminal recipes** (`terminal.rs`). Ghostty `open -na
+    Ghostty.app --args -e <argv…>`, kitty `open -na kitty.app --args
+    <argv…>`, Terminal.app `osascript` `do script "<quoted line>"` +
+    `activate`. Plyterm, measured 2026-10-28 against `ply` 2.5.1 and the
+    user's zsh (oh-my-zsh, powerlevel10k, nvm, thefuck; `zsh -i -c exit`
+    4.2–5.0 s):
+    - `ply attach <s>` without a terminal runs the window in-process and
+      blocks, so the window comes from `open -na Plyterm.app --args
+      attach <s>` (a detached `ply attach` when the app is missing). A
+      session left from an earlier open is closed (`pkill -f 'ply attach
+      <s>$'`) and deleted first, so nothing is typed into a live shell.
+    - `ply ls` lists the new session within ~0.2 s, but its shell reads
+      nothing for 3–9 s. Text typed meanwhile can be lost, and the
+      terminal's input queue holds about 1 KiB while the shell does not
+      read: 25 lines of 144 bytes typed during startup lost 8 (the
+      daemon's `ply send` also blocked while the queue was full). The
+      earlier fix, a `: > marker` probe every 500 ms, overflowed it on a
+      slow start, and each queued probe cost a prompt cycle (~0.4 s), so
+      the shell came 6.7 s after Enter.
+    - So the command goes in a script (`$TMPDIR/pk-<hex>`) and only `
+      /bin/sh <script>` (~75 bytes) is typed, at 0, 0.5, 1, 1.5, 2.5,
+      3.5, 5, 6.5, 8 and 10 s (ten copies stay under 1 KiB) until the
+      script deletes itself (12 s limit; on timeout the window is closed
+      and the session deleted). The script then waits for `<script>.go`,
+      which `open_plyterm` writes after its last `ply send` returned, and
+      calls `tcflush(0, TCIFLUSH)` (`/usr/bin/perl -MPOSIX`), so the
+      extra copies never reach the command; a copy the shell had already
+      read finds no script and fails harmlessly. Then `clear`, `trap :
+      INT`, the command, `pkill -f 'ply attach <s>$'`, `ply delete <s>`:
+      a dead last pane does not close a Plyterm window, and the INT trap
+      lets the tail run after `Ctrl+c` ends `logs -f` (the trap resets
+      to default in the child). Measured: 3.2–8.4 s from Enter to a
+      shell in searxng, five of five, versus 6.7 s before; the ignored
+      test `plyterm_live_the_command_reads_only_what_is_typed_to_it`
+      checks the command's stdin gets only what is typed to it.
 
 ## Gotchas, in the order we hit them
 
@@ -692,7 +762,18 @@ titles, search and ages, the editor's `apply_typed`), Tatami (real
 `list-windows --all --json` / `list-monitors --json` fixtures parsed
 into sorted rows and hints, search on title and monitor name, numeric
 workspace order, the binary lookup order and its absence, the
-not-running message), the registry order with and without Tatami,
+not-running message), Containers (real `podman ps [-a] --format
+json`, `podman machine list` and `docker ps --format '{{json .}}'`
+fixtures: order, image shortening, Docker rows with a Podman id
+skipped, a stopped machine left out, show-all off and on with the
+`292 years` case showing no age, query hits, the action per row kind,
+the empty-list line, failure texts, the engine lookup, `list` with fake
+engines running side by side, a failed listing keeping the last rows),
+`terminal` (shell quoting read back by a real `sh`, the `auto` order,
+session slugs, the Plyterm script and its tail after an interrupt, run
+for real with a fake `ply`), `command::run` (output, stderr's first
+line, the deadline), the registry order with and without Tatami and
+Containers,
 `notes_hotkey`'s default and `tatami_hotkey` staying blank,
 `store::insert` (ordering, cap,
 eviction skipping pinned items, move-to-front dedupe for text / images /
@@ -736,6 +817,17 @@ keychain is manual:
   --all --json` show it `focused`; `Ctrl+3` / `Ctrl+Backspace` on a
   throwaway window move / close it; `tatami list-windows --all --json`
   never lists the panel, in the editor or the lists
+- Containers (Podman running): `loading…` then the rows of `podman
+  ps`; `Ctrl+a` gives `podman ps -a`'s, still after close and reopen,
+  `Ctrl+a` again goes back; `Enter` on a container gives a Plyterm
+  window with a shell inside it (the log: `terminal: pluck-<name>
+  started after N ms (K typed)`), `exit` closes it and `ply ls` has no
+  `pluck-*` left; `Ctrl+l` follows the logs and `Ctrl+c` closes that
+  window; `Enter` on `podman machine` gives a VM shell; `Ctrl+s` on a
+  throwaway (`podman run -d --name pluck-test alpine sleep 600`) stops
+  it and the row leaves; `podman rm -f pluck-test` afterwards.
+  `cargo test --release plyterm_live -- --ignored` opens a Plyterm
+  window and checks the command reads only what is typed to it
 - `printf 'a\nb\n' | pluck menu` → `↓ ⏎` prints `b`, exit 0; `Esc`
   prints nothing, exit 1; the terminal is frontmost again
 - Filter, ↓/↑, Enter — pastes the right item into a target app

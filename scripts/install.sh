@@ -32,9 +32,16 @@
 #   2. target/release/pluck       # when SKIP_BUILD=1
 #   3. cargo build --release      # the default
 #
+# Build it, install it, keep nothing else: after a successful install
+# from target/ (2 or 3) the build is deleted (cargo clean; ~22 GB) and so
+# is dist/Pluck.app, the bundle's staging copy. ~/.local/bin/pluck links
+# into /Applications/Pluck.app, so neither is needed. A prebuilt
+# $PLUCK_BIN leaves target/ alone.
+#
 # Knobs:
 #   PREFIX=/usr/local       ./scripts/install.sh   # link into /usr/local/bin
 #   SKIP_BUILD=1            ./scripts/install.sh   # reuse target/release/pluck
+#   KEEP_BUILD=1            ./scripts/install.sh   # keep target/ and dist/ (iterating)
 #   PLUCK_SKIP_MACAPP=1     ./scripts/install.sh   # no Pluck.app: copy the bare
 #                                                  # binary to $PREFIX/bin, no agent
 #   PLUCK_SKIP_CODESIGN=1   ./scripts/install.sh   # don't create/use the local
@@ -57,7 +64,7 @@ for arg in "$@"; do
         --upgrade) MODE="upgrade" ;;
         --full)    MODE="full" ;;
         -h|--help)
-            sed -n '2,53p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,58p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -97,6 +104,7 @@ source "$REPO_ROOT/scripts/hoarder-lib.sh"
 
 # 1. Locate or build the binary.
 SOURCE_BIN=""
+OWN_BUILD=0   # 1: SOURCE_BIN is in target/, deleted after a successful install
 if [[ -n "${PLUCK_BIN:-}" ]]; then
     if [[ -d "$PLUCK_BIN" && -x "$PLUCK_BIN/$CLI" ]]; then
         SOURCE_BIN="$PLUCK_BIN/$CLI"
@@ -110,9 +118,11 @@ if [[ -n "${PLUCK_BIN:-}" ]]; then
 elif [[ "${SKIP_BUILD:-0}" == "1" ]]; then
     SOURCE_BIN="target/release/$CLI"
     if [[ ! -x "$SOURCE_BIN" ]]; then
-        warn "SKIP_BUILD=1 but $SOURCE_BIN is missing"
+        warn "SKIP_BUILD=1 but there is no build to reuse ($SOURCE_BIN is missing):"
+        warn "an install deletes it afterwards unless KEEP_BUILD=1. Run without SKIP_BUILD=1."
         exit 1
     fi
+    OWN_BUILD=1
     info "SKIP_BUILD=1 — reusing $SOURCE_BIN"
 else
     if ! command -v cargo >/dev/null 2>&1; then
@@ -123,6 +133,7 @@ else
     info "building release binary (the first build takes a few minutes)…"
     cargo build --release --locked
     SOURCE_BIN="target/release/$CLI"
+    OWN_BUILD=1
     ok "built $SOURCE_BIN"
 fi
 if [[ ! -x "$SOURCE_BIN" ]]; then
@@ -136,7 +147,8 @@ fi
 mkdir -p "$BIN_DIR"
 if [[ "$USE_APP" == "1" ]]; then
     info "building ${APP}…"
-    if ! PLUCK_BIN="$REPO_ROOT/$SOURCE_BIN" "$REPO_ROOT/scripts/bundle-app.sh" --install >/dev/null; then
+    # KEEP_BUILD=1: this script cleans up itself, once the install worked.
+    if ! KEEP_BUILD=1 PLUCK_BIN="$REPO_ROOT/$SOURCE_BIN" "$REPO_ROOT/scripts/bundle-app.sh" --install >/dev/null; then
         warn "${APP_NAME}.app build failed (run ./scripts/bundle-app.sh directly to see the error)"
         exit 1
     fi
@@ -287,6 +299,30 @@ path_hint() {
     esac
 }
 
+# 8. Build it, install it, keep nothing else: the app is in /Applications
+#    and the CLI links into it, so the bundle's staging copy and (for a
+#    build made here) target/ go, once the install worked.
+clean_build() {
+    if [[ "${KEEP_BUILD:-0}" == "1" ]]; then
+        info "KEEP_BUILD=1 — keeping target/ and dist/"
+        return 0
+    fi
+    if [[ "$DAEMON_OK" != "1" && "$USE_APP" == "1" ]]; then
+        info "the daemon is not running, so the build is kept for a retry"
+        return 0
+    fi
+    if [[ -d "$REPO_ROOT/dist/${APP_NAME}.app" ]]; then
+        rm -rf "$REPO_ROOT/dist/${APP_NAME}.app"
+        rmdir "$REPO_ROOT/dist" 2>/dev/null || true
+        ok "removed dist/${APP_NAME}.app"
+    fi
+    if [[ "$OWN_BUILD" == "1" && -d "$REPO_ROOT/target" ]]; then
+        info "removing the build (cargo clean; KEEP_BUILD=1 keeps it)…"
+        cargo clean
+    fi
+}
+clean_build
+
 if [[ "$MODE" == "upgrade" ]]; then
     path_hint
     echo
@@ -316,12 +352,15 @@ ${MIGRATED}
 First run:
 
   - Open the panel:         Ctrl+Shift+v  (or: $CLI show)
-  - Launcher:               Ctrl+Shift+Space  (Clipboard, Notes, Processes, Tatami; or: $CLI menu)
+  - Launcher:               Ctrl+Shift+Space  (Clipboard, Notes, Processes, Tatami, Containers;
+                            or: $CLI menu)
   - Processes:              Ctrl+Shift+p  (search, Enter sends TERM)
   - Notes:                  Ctrl+Shift+n  (label, Enter, type; Esc saves; or: $CLI note)
   - Tatami windows:         in the launcher when tatami is installed; Settings → Hotkeys
                             → Show Tatami windows sets a hotkey (off by default)
                             Scripts:  ls | $CLI menu   prints the line you pick
+  - Containers:             in the launcher when Podman or Docker is installed: Enter opens
+                            a shell inside one, Ctrl+l its logs, Ctrl+s stops, Ctrl+a shows all
   - Command line:           $CLI --help   (copy / paste / ls / rm / pin / clear / status)
   - Accessibility:          ${APP_NAME} has a new bundle id, so macOS asks again:
                             the prompt appears when the daemon starts or on the

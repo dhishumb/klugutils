@@ -5,8 +5,9 @@ Every key, setting and flow. Pluck has two faces on one history: the
 and the **command line** (`pluck copy`, `pluck paste`, …) for scripts
 and terminals. Both talk to the same background daemon, which launchd
 keeps running. Since 3.4.0 the same panel is also a small **launcher**
-(`Ctrl+Shift+Space`): a list of sources (Clipboard, Processes) to search and
-act on, and `pluck menu` turns it into a dmenu for shell scripts.
+(`Ctrl+Shift+Space`): a list of sources (Clipboard, Notes, Processes,
+Tatami, Containers) to search and act on, and `pluck menu` turns it into
+a dmenu for shell scripts.
 
 ## The panel
 
@@ -86,12 +87,14 @@ opens the [note editor](#notes).
 │ ▸  Notes                     │
 │ ▸  Processes                 │
 │ ▸  Tatami                    │
+│ ▸  Containers                │
 │ ↵ open   Ctrl+, settings   esc   │
 └──────────────────────────────┘
 ```
 
 **Tatami** is listed only when the `tatami` command is installed (see
-[Tatami](#tatami)).
+[Tatami](#tatami)), **Containers** only when Podman or Docker is (see
+[Containers](#containers)).
 
 - `Enter` or `→` opens the highlighted source; inside it the search
   field says `Search Clipboard` (or `Search Processes`), and the footer
@@ -102,10 +105,10 @@ opens the [note editor](#notes).
   keeps `TEXT · MEDIA · PINNED · SECRETS`, Processes has none.
 - **Typing at the root searches every source**: the sources whose name
   matches, then up to 20 matches from each (the clipboard's TEXT tab,
-  the notes, the processes, Tatami's windows), each after its source's
-  name in grey. `Enter` acts on a match directly: a clip is pasted, a
-  note opens in the editor, a process is sent SIGTERM, a window is
-  focused.
+  the notes, the processes, Tatami's windows, the containers), each
+  after its source's name in grey. `Enter` acts on a match directly: a
+  clip is pasted, a note opens in the editor, a process is sent
+  SIGTERM, a window is focused, a container's shell opens.
 - The clipboard's `Cmd+` keys (`Ctrl+p Ctrl+s Ctrl+n Ctrl+1–9 Ctrl+Backspace`) work only inside the
   Clipboard; `Ctrl+,` works everywhere.
 
@@ -243,6 +246,76 @@ holds `Alt+o`. To let Pluck take `Alt+o`:
 Clearing the field turns the hotkey off again. If the `tatami` command
 is not found, the hotkey is not registered and the log says so.
 
+## Containers
+
+With [Podman](https://podman.io) or Docker installed, the launcher has a
+**Containers** source: your running containers, and a shell inside one
+in a terminal window, like ssh. Pluck looks for `podman` in your `PATH`,
+`/opt/homebrew/bin`, `/usr/local/bin` and `/opt/podman/bin`, and for
+`docker` in your `PATH`, `/usr/local/bin`,
+`/Applications/Docker.app/Contents/Resources/bin` and `~/.docker/bin`,
+once when the daemon starts (macOS only). With neither, the source is
+not in the launcher.
+
+```
+┌────────────────────────────────────────────────────────────────┐
+│ Search Containers                                               │
+│ ▸ searxng          searxng/searxng:latest   Up 16 hours  podman │
+│   podman machine   podman-machine-default   running             │
+│ Enter shell  Ctrl+l logs  Ctrl+s stop  Ctrl+a show all  ← back  │
+└────────────────────────────────────────────────────────────────┘
+```
+
+Each row is the container's name, then in grey its image (without the
+registry and any `@sha256:` digest), its status and, when both Podman
+and Docker are installed, which one runs it. The newest started comes
+first. A running Podman machine is listed last as `podman machine`.
+Typing filters on name, image or the start of the id. The list says
+`loading…` until the first answer and then refreshes every 2 s while it
+is open; the CLIs run in the background, so the panel never waits for
+them. When nothing runs, a grey line says `no running containers`.
+
+| Key | Action |
+| --- | --- |
+| `Enter` | Open a shell inside the container in a terminal window (`bash` if the image has it, else `sh`) |
+| `Ctrl+l` | Follow the container's logs (the last 200 lines, then new ones) in a terminal window |
+| `Ctrl+s` | Stop the container; the panel stays open and the footer says `stopped <name>` |
+| `Ctrl+a` | Show stopped containers too; again: running ones only |
+| `Enter` (on `podman machine`) | `podman machine ssh` into the Podman VM |
+| `Left` `Esc` | Back to the root |
+
+**Stopped containers.** `Ctrl+a` lists them after the running ones,
+newest created first, as `Exited 18 h ago` (or just `Exited` when the
+engine does not know when), and the search field says `Search
+Containers (all)`. The choice is saved (`containers_show_all`, also a
+checkbox in Settings), so it sticks across opens and restarts. On a
+stopped container `Enter` or `Ctrl+s` starts it (`started <name>`);
+`Enter` again once it runs opens the shell.
+
+**The terminal.** A shell, the logs and the machine's ssh open in the
+first installed of Plyterm, Ghostty, kitty and Terminal, or in the one
+picked in Settings → Containers → **Terminal** (`terminal` in
+`config.json`: `auto`, `plyterm`, `ghostty`, `kitty`, `terminal`). The
+panel hides first and the terminal takes the focus. In Plyterm the
+window is a session named `pluck-<name>`; the command is typed into its
+shell once that shell is up (a few seconds with a heavy shell
+configuration), and when the command ends (`exit` in the shell, or
+`Ctrl+c` on the logs) the window closes and the session is deleted.
+`Ctrl+c` in the container's shell stops what runs in the container, as
+over ssh, and leaves the shell open.
+
+**Podman and Docker together.** Docker can have a context that points
+at the Podman socket, which lists the same containers; a container
+Podman already listed (same id) is not listed again from Docker. If
+Podman's VM is down the footer says `podman is not running`; Docker not
+running while Podman works stays out of the footer (the log notes it
+once per open). Only the default connection of each is listed; images,
+pods, volumes and removing containers are not part of it.
+
+**A hotkey for it.** Settings → Hotkeys → **Show containers**
+(`containers_hotkey`) opens the panel straight into this list. It is off
+(empty) by default; for example `Ctrl+Shift+d`.
+
 ## `pluck menu`
 
 dmenu for the panel: pipe lines in, pick one, get it back on stdout.
@@ -275,10 +348,11 @@ git branch --format='%(refname:short)' | pluck menu | xargs git switch
 | --------------- | ----------------------------------------------------------------------- |
 | `Ctrl+Shift+c`   | Copy in the current app (sends Cmd+c / Ctrl+c for you), so the whole flow stays on Control |
 | `Ctrl+Shift+v`   | Toggle the panel, on the Clipboard (rebindable in Settings)             |
-| `Ctrl+Shift+Space` | Open the launcher's root: Clipboard, Processes (rebindable)           |
+| `Ctrl+Shift+Space` | Open the launcher's root: Clipboard, Notes, Processes, Tatami, Containers (rebindable) |
 | `Ctrl+Shift+p`   | Open the panel straight into Processes (rebindable)                    |
 | `Ctrl+Shift+n`   | Open the note editor on a new note (rebindable)                        |
 | (off)            | Open the panel straight into Tatami's windows: set **Show Tatami windows**, e.g. `Alt+o` |
+| (off)            | Open the panel straight into Containers: set **Show containers**, e.g. `Ctrl+Shift+d` |
 | `Ctrl+Shift+1..9`| Copy slot N to the clipboard, no UI (bound item, else positional)      |
 
 ### Inside the panel (input focused)
@@ -314,6 +388,9 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Ctrl+n` · `Ctrl+Backspace` (Notes) | New note · delete the note                                 |
 | `Enter` (Tatami) | Focus the window                                                      |
 | `Ctrl+1`..`Ctrl+9` · `Ctrl+Backspace` (Tatami) | Send the window to workspace N · close it     |
+| `Enter` (Containers) | Shell inside the container in a terminal; on a stopped one: start it; on `podman machine`: `podman machine ssh` |
+| `Ctrl+l` · `Ctrl+s` (Containers) | Follow the logs in a terminal · stop (a stopped one: start) |
+| `Ctrl+a` (Containers) | Show stopped containers too, or running ones only again (saved)  |
 | `Enter` (`pluck menu`) | Print the highlighted line and close; `Esc` cancels (exit 1)     |
 
 ### Naming (after `Ctrl+n`)
@@ -525,6 +602,9 @@ window still edits `config.json`; the daemon reads it when it starts.
 - **Show Tatami windows** — off (empty) by default: straight into
   [Tatami](#tatami)'s window list. Set it to `Alt+o` once Tatami's own
   overview no longer uses that key; clear the field to turn it off.
+- **Show containers** — off (empty) by default: straight into
+  [Containers](#containers). Registered only when Podman or Docker was
+  found.
 - **Copy chord** — default `Ctrl+Shift+c`. Pluck sends the OS copy
   keystroke to the app you're in; plain `Ctrl+c` is deliberately not
   used because it is the interrupt key in terminals.
@@ -536,6 +616,15 @@ A hotkey is applied when you leave its field or press Enter (a
 half-typed chord is never registered): the daemon unregisters every
 global hotkey and registers them again from the new values. There is no
 quit hotkey (2.8.0).
+
+### Containers
+
+- **Show stopped containers too** — off by default: the Containers
+  source lists running containers only. `Ctrl+a` in the panel flips the
+  same setting.
+- **Terminal** — where a container's shell, its logs and the Podman
+  machine's ssh open: **Automatic** (the first installed of Plyterm,
+  Ghostty, kitty, Terminal; the menu says which), or one of them.
 
 ### Appearance
 
