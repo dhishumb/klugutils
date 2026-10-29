@@ -756,12 +756,15 @@ fn single_char_key(c: char, modifiers: Modifiers) -> Result<KeyInfo, String> {
         return Err(format!("Key {c:?} is outside the BMP"));
     }
     let key = Key::from_char(c);
-    // `<Meta-Shift-?>` is `<Meta-?>` (see `drop_symbol_shift`). Only symbols that Shift
-    // types on a US layout: `<Meta-Shift-1>` must not become `<Meta-1>`.
-    let modifiers = if "~!@#$%^&*()_+{}|:\"<>?".contains(c) {
-        drop_symbol_shift(key, modifiers)
-    } else {
+    // `<Meta-Shift-?>` is `<Meta-?>` (see `drop_symbol_shift`), and `<Shift-?>` is `?`, as a
+    // keypress becomes in `append_event`. Only symbols that Shift types on a US layout:
+    // `<Meta-Shift-1>` must not become `<Meta-1>`, nor `<Shift-1>` become `1`.
+    let modifiers = if !"~!@#$%^&*()_+{}|:\"<>?".contains(c) {
         modifiers
+    } else if modifiers == Modifiers::SHIFT {
+        Modifiers::NONE
+    } else {
+        drop_symbol_shift(key, modifiers)
     };
     Ok(KeyInfo::new(key, modifiers))
 }
@@ -1132,6 +1135,16 @@ pub(crate) mod tests {
         assert_eq!(seq("<Meta-Shift-?>"), seq("<Meta-?>"));
         assert_ne!(seq("<Meta-Shift-a>"), seq("<Meta-a>"));
         assert_ne!(seq("<Meta-Shift-1>"), seq("<Meta-1>"));
+        // `<Shift-?>` is `?`: Shift+/ arrives as Shift+'?' and `append_event` drops the lone
+        // Shift, so a binding that kept it could never fire (and printed as `?`). Found by
+        // the `keys` fuzz target. Letters and digits keep it.
+        assert_eq!(seq("<Shift-?>"), seq("?"));
+        assert_eq!(seq("<Shift-:>").to_string(), ":");
+        let typed = KeyEvent::new(Key('?' as u32), Modifiers::SHIFT, "?");
+        let got = seq("").append_event(&typed, Platform::Other).unwrap();
+        assert_eq!(got, seq("<Shift-?>"));
+        assert_ne!(seq("<Shift-a>"), seq("a"));
+        assert_ne!(seq("<Shift-1>"), seq("1"));
         // Invalid keys.
         assert!(
             seq("")
@@ -1253,7 +1266,8 @@ pub(crate) mod tests {
     #[test]
     fn parse_roundtrip_fuzz() {
         // Anything that parses must print without panicking and re-parse successfully.
-        // (Exact round trips do not hold for e.g. "<Shift++>", which prints as "+", as in qutebrowser.)
+        // (Exact round trips do not hold for bare `<`/`>`: "<less><less>" prints as "<<", which
+        // reads as a single `<`, as in qutebrowser.)
         for s in [
             "",
             "a",
