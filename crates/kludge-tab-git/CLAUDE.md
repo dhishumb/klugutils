@@ -469,8 +469,10 @@ steps focused it follows the tail.
   --base` (`ops::pr::create_argv`) as a `ShipRun`, the URL
   (`created_url`) kept for `y`.
 - Prompts: `ship::commit_prompt` (branch, last 5 subjects, staged diff
-  capped at `DIFF_PROMPT_LINES` = 400), `ship::pr_prompt` (the branch's
-  commits over `origin/<base>` or `<base>`, `git diff --stat`). `f`
+  capped at `DIFF_PROMPT_LINES` = 400); the PR step's is `pr_draft`'s
+  (below, "Creating a PR") over the merge base of `origin/<base>` (else
+  `<base>`) and HEAD - without a base, the last 20 subjects and no diff
+  - with `pr_draft::SYSTEM_PROMPT`; `## Testing` stays the suffix. `f`
   posts `TabAction::RunChatCommand("agent Fix the failing ...")` with
   the last 40 output lines (`fix_prompt`).
 - Refresh: after a commit or a push, and on leaving (when nothing
@@ -555,6 +557,16 @@ and every blocking `gh` / `git` helper call (`pr_*_with_file`,
 pool). New spawns: use `spawn_cmd` / `spawn_std`, never
 `Command::new`, outside tests. Test:
 `child_env_tests::git_and_gh_commands_get_the_session_child_env`.
+
+## The draft log
+
+`dlog` appends each step of the LLM draft pipeline to
+`~/.kludge/draft.log`; past 1 MB (`DLOG_MAX`) the file becomes
+`draft.log.1` (replacing the old one) first (`dlog_append`, test
+`dlog_tests::the_draft_log_rotates_past_a_megabyte`). It is off until
+`enable_draft_log()` (kludge-core's `server::startup_services`, the
+daemon's and standalone's start): a `#[cfg(test)]` gate covered only
+this crate's tests, and kludge-core's wrote the user's file.
 
 ## Navigation
 
@@ -673,10 +685,13 @@ progress - Y continue / N abort`.
 
 | Key            | Action                                  |
 | -------------- | --------------------------------------- |
-| `s` / `u`      | Stage / unstage the file at the cursor  |
+| `s` / `u`      | Stage / unstage the file at the cursor; with marks, the marked files (below) |
+| `m`            | Mark / unmark the cursor file, then the next row |
+| `*`            | Mark every file; pressed with every file marked, clear the marks |
+| `Esc`          | Clear the marks (with none, nothing) |
 | `+`            | Stage all (`git add -A`) - was `A` before v3.23; the status line says `staged all (N files)`. A terminal that reports Shift+= as `=` with SHIFT gets `+` too (normalised at the top of `handle_event`) |
 | `U`            | Unstage all (`git restore --staged .`, falls back to `git reset HEAD`, then - no commit yet - `git rm -r --cached .`) |
-| `d`            | Discard (`y/N`). Tracked -> `git restore`; untracked -> delete (the prompt says `delete untracked`) |
+| `d`            | Discard (`y/N`). Tracked -> `git restore`; untracked -> delete (the prompt says `delete untracked`). With marks: the marked files, one `y/N` (below) |
 | `c`            | Commit - an **inline kludge-editor modal** on `.git/COMMIT_EDITMSG` with an LLM draft. `:wq` / `ZZ` runs `git commit -F`; `:q!` / `ZQ` aborts |
 | `W` (any pane but the Preview) | The ship pipeline (below) over the modified files |
 | `a`            | Amend HEAD: the editor opens on HEAD's message (a temp file); `:wq` runs `git commit --amend -F` (takes what is staged); `#` lines and an empty message abort |
@@ -688,6 +703,32 @@ Status pane uses a two-glyph `XY` column (left = staged / index,
 right = unstaged / working tree) backed by `FileStatus.xy`. The
 title bar shows live counts (`staged N | unstaged M`) so the user
 can verify what `git commit` would pick up at a glance.
+
+**Marks (`src/marks.rs`).** `GitTab::marks` is a `BTreeSet` of paths
+(per session). `m` / `*` / `Esc` and, while anything is marked, `d` /
+`s` / `u` are taken by `marks_key` ahead of the rest of `status_key`;
+with no marks those three keys are the cursor file's as before. A
+marked row shows `*` in the gutter before `XY` (the first column is 3
+wide); the title adds ` | N marked` (the narrow form ` *N`). `d` asks
+once - `discard 7 files (2 untracked deleted) ? y/N`, plus `N
+conflicted skipped` (`git restore` refuses an unmerged path) and `N
+staged-only kept` (nothing in the work tree to discard; `restore`
+leaves the index alone, as the single `d`) - then `GitOp::DiscardMany`:
+one `git restore -- <tracked>` (`cmd::discard_paths`; chunks of
+`PATH_BATCH` = 1000 paths) and the untracked files deleted; a failed
+restore deletes nothing. `s` is one `git add -- <paths>`
+(`stage_paths`), `u` one `restore --staged` (else `reset -q HEAD`) of
+the marked files that have something staged (`unstage_paths`). All
+three answer `GitOutcome::MarksDone`: success clears the marks, a
+failure keeps them and goes through `note_error`; either way the panes
+refresh. A refresh drops marks whose path left the list
+(`prune_marks`); `select_repo` clears them. `m`, `*` are in
+`views::STATUS_OWN`, so a custom command can't take them. Tests:
+`marks_tests` (fixture repo through the keys: 3 of 5 marked with one
+untracked, `d` `n` then `d` `y`; `*` / `Esc`; `s` / `u` on the marks;
+a refresh and a vanished path), kludge-core
+`git_status_key_tests::marks_through_the_shell`, the glyph guard's
+`git:status-marked`.
 
 ## Branches pane
 
@@ -1011,19 +1052,55 @@ list or in the PRs pane (`pr_start_range`) dispatches `GitOp::PrRange`
 15 s cap, its failure ignored - offline works), `base_ref` =
 `origin/<base>` when `rev-parse --verify --quiet` finds it else
 `<base>`, `merge-base <base_ref> HEAD`, `rev-parse HEAD`, the commits
-(`log --reverse --format=%h %s <mb>..HEAD`, oldest first; none ->
-`PR: nothing to create - <head> has no commits over <base_ref>`) and the
-`diff --stat` summary line. `GitOutcome::PrRange(Ok)` closes the popup
-and opens `ReviewTarget::Range { base: merge_base, head: head_sha, pr:
-None }` with `ReviewUi::pr_create` set (`PrCreate { base_branch,
-base_ref, head_branch, commits }`; `R` keeps it - `open_review` carries
-it with the folds when the target id is the same); the stat line is the
-review's first message. `p` (`Cmd::CreatePr`) -> `pr_start_create_from`:
-`.git/KLUDGE_PR_CREATE.md` from `pr_create_review_template` (`# Merging
-into:`, `# From branch:`, `# Commits:` and one `#   <sha> <subject>` per
-commit - `parse_pr_create_meta` ignores those, the `#` strip drops them),
-the body modal (drawn and keyed above the review) and the LLM draft
-(`spawn_pr_create_draft`, as before). `:q!` returns to the review
+(`ops::pr::range_log_argv`: `log --reverse --no-merges --format=%h %s
+<mb>..<head_sha>`, oldest first, a merge of the base into the branch
+left out; none -> `PR: nothing to create - <head> has no commits over
+<base_ref>`) and the `diff --stat` summary line.
+`GitOutcome::PrRange(Ok)` closes the popup and opens
+`ReviewTarget::Range { base: merge_base, head: head_sha, pr: None }`
+with `ReviewUi::pr_create` set (`PrCreate { base_branch, base_ref,
+head_branch, merge_base, head_sha, commits }`; `R` keeps it -
+`open_review` carries it with the folds when the target id is the same);
+the stat line is the review's first message. `p` (`Cmd::CreatePr`) ->
+`pr_start_create_from(PrCreate)`: `.git/KLUDGE_PR_CREATE.md` from
+`pr_create_review_template` (`# Merging into:`, `# From branch:`, `#
+Commits:` and one `#   <sha> <subject>` per commit -
+`parse_pr_create_meta` ignores those, the `#` strip drops them), the
+body modal (drawn and keyed above the review) and the LLM draft
+(`spawn_pr_create_draft`) over **the review's range** (`merge_base..
+head_sha`, never recomputed from `origin/<base>`).
+
+**The description's prompt (`src/pr_draft.rs`)** - one builder for this
+draft and the ship pipeline's PR step. `pr_draft::gather(repo, base,
+head, Some((mb, head)))` runs `range_log_argv` (so the prompt's commits
+are the review's list), `git diff --stat=72` and `git -c
+core.quotepath=off diff --no-ext-diff <mb>..<head>` through `ops::run`;
+`build_prompt` lays out: the ask (`describe what the change does and
+why, from the diff`), the stat (40 lines and its summary), `=== DIFF (k
+of n files, at most 80 lines each) ===` - each file's section, `index`
+lines dropped, cut at `FILE_LINES` = 80 lines (lines at 240 chars),
+packed in git's order into `DIFF_BUDGET` = 12 000 chars (less when the
+rest is long) - then `=== CHANGED BUT NOT IN THE DIFF ABOVE ===`
+naming every file it left out with `(+a -d, why)`: a lock / generated
+file (`Cargo.lock`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`,
+`poetry.lock`, `uv.lock`, `*.min.js`, `*.map`, `*.snap` -
+`skipped_reason`), `binary`, `over the size budget`; last the commit
+subjects as `=== COMMIT SUBJECTS (context only, not the outline) ===`
+(30, then `... and N more`). The whole prompt stays under `PROMPT_MAX` =
+16 000 bytes (the work agent's 8k-token context). The system prompt
+`pr_draft::SYSTEM_PROMPT`: title line (<= 72, imperative), blank, a
+summary paragraph (what and why), 3-6 `- ` bullets by area in terms of
+behaviour from the diff (never the commit messages restated), then the
+plain line `Notes for reviewers:` and 2-4 `- ` bullets (risky spots,
+what to test, follow-ups); no `#` line anywhere (the create path drops
+them), no fences, no preamble. Tests: `pr_draft::tests` (a fixture with
+`main` two commits, a branch of three plus a merge of `main`: the real
+file's hunks, not `Cargo.lock`'s, the large file named over budget, no
+`main`-only commit, no merge subject, the review's commits = the
+prompt's; the budget under a 500-commit, 200-file history; the system
+prompt text; `PR_DRAFT_DUMP=1` prints the fixture's prompt) and
+`ship_tests::a_pr_is_created_from_the_review_of_its_branch` (the echo
+agent hands back the new system prompt and the diff). `:q!` returns to the review
 (`PR create aborted` in its footer). `:wq` -> `finalize_pr_action` ->
 `gh pr create --title --body-file --head --base`; success closes the
 review, the URL goes on the footer and the PR pane (and an open popup's
@@ -1099,19 +1176,21 @@ guard's `git:review-conflicts` (and `@160x50` split).
 
 ## Pull request creation
 
-The **create** template starts with two editable comment lines:
+The **create** template (`pr_create_review_template`) starts with
+editable comment lines, then the draft below a blank line:
 
 ```
-# Base: main            ← detected via `git symbolic-ref refs/remotes/origin/HEAD`
-# Head: feature/x       ← current branch
-#
-# … title and body below …
+# Merging into: main      <- the base (`symbolic-ref refs/remotes/origin/HEAD`, else main)
+# From branch:  feature/x <- the current branch
+# Commits:
+#   abc1234 first subject  <- the review's commits, oldest first
 ```
 
-Edit `# Base:` to retarget the PR (e.g. to `develop`); edit
-`# Head:` to PR from a different branch. `parse_pr_create_meta`
+Edit `# Merging into:` to retarget the PR (e.g. to `develop`); edit
+`# From branch:` to PR from a different branch. `parse_pr_create_meta`
 extracts them from the raw text *before* `#`-stripping, so they
-survive the comment filter that the title / body go through.
+survive the comment filter that the title / body go through (it still
+reads the legacy `# Base:` / `# Head:` spellings).
 
 Approve / comment / create all share `start_commit`'s **inline body
 modal** flow — write a template under `.git/` (commit message or PR

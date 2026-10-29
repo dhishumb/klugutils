@@ -790,7 +790,10 @@ fn every_new_key_is_in_here_and_the_help_modal() {
         .flat_map(|s| s.bindings.iter().map(|(k, _)| *k))
         .collect();
     let cases: &[(Pane, &[&str])] = &[
-        (Pane::Status, &["a", "A", "+/U", "y", "o", "P/p"]),
+        (
+            Pane::Status,
+            &["a", "A", "+/U", "y", "o", "P/p", "m", "*", "Esc"],
+        ),
         (
             Pane::Branches,
             &["n", "d", "D", "R", "m", "b", "f", "u", "y", "Enter"],

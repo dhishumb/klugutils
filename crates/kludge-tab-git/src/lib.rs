@@ -42,9 +42,13 @@ mod git;
 #[cfg(test)]
 mod hermetic_tests;
 pub mod layout;
+mod marks;
+#[cfg(test)]
+mod marks_tests;
 mod ops;
 #[cfg(test)]
 mod parity_tests;
+mod pr_draft;
 mod review;
 mod ship;
 #[cfg(test)]
@@ -121,6 +125,9 @@ pub struct GitTab {
     branch_cursor: usize,
     status_cursor: usize,
     log_cursor: usize,
+    /// Status files marked with `m` / `*` (by path): `d` / `s` / `u`
+    /// act on them while any are marked (`marks.rs`).
+    marks: BTreeSet<String>,
 
     focus: Pane,
     /// The left-column pane focused most recently, so `h` from the
@@ -168,8 +175,8 @@ pub struct GitTab {
     /// `body_draft_rx`. Cleared on every new draft spawn.
     body_draft_accum: String,
     /// Text to prepend ahead of the LLM draft when replacing the
-    /// modal buffer. Used by `gh pr create` so its `# Base:` / `# Head:`
-    /// meta lines survive the LLM rewrite. Empty for commit / approve /
+    /// modal buffer. Used by `gh pr create` so its `# Merging into:` /
+    /// `# From branch:` meta lines survive the LLM rewrite. Empty for commit / approve /
     /// comment flows where the LLM owns the whole buffer.
     body_draft_preamble: String,
     /// Debounced auto-load trigger: when the cursor moves in Status or
@@ -733,6 +740,7 @@ impl GitTab {
             branch_cursor: 0,
             status_cursor: 0,
             log_cursor: 0,
+            marks: Default::default(),
             focus: Pane::Status,
             last_left: Pane::Status,
             diff: DiffView::new(
@@ -942,6 +950,7 @@ impl GitTab {
                             }
                             self.load_preview();
                         }
+                        GitOutcome::MarksDone(r) => self.merge_marks_done(r),
                         GitOutcome::ReviewListed { token, result } => {
                             self.merge_review_listing(token, result)
                         }
@@ -971,6 +980,7 @@ impl GitTab {
                             }
                             self.branches = branches;
                             self.status = status;
+                            self.prune_marks();
                             let n_rows = self.branch_rows().len();
                             clamp_cursor(&mut self.branch_cursor, n_rows);
                             clamp_cursor(&mut self.status_cursor, self.status.len());
@@ -1224,6 +1234,18 @@ impl GitTab {
                     });
                 });
             }
+            GitOp::StageMany(paths) => self.spawn_git(async move {
+                let r = gitcmd::stage_paths(repo.path.clone(), paths).await;
+                let _ = tx.send(GitOutcome::MarksDone(r));
+            }),
+            GitOp::UnstageMany(paths) => self.spawn_git(async move {
+                let r = gitcmd::unstage_paths(repo.path.clone(), paths).await;
+                let _ = tx.send(GitOutcome::MarksDone(r));
+            }),
+            GitOp::DiscardMany { tracked, untracked } => self.spawn_git(async move {
+                let r = gitcmd::discard_paths(repo.path.clone(), tracked, untracked).await;
+                let _ = tx.send(GitOutcome::MarksDone(r));
+            }),
             GitOp::Checkout(branch) => {
                 self.spawn_git(async move {
                     let _ = tx.send(match gitcmd::checkout(repo.path.clone(), branch).await {
@@ -1969,8 +1991,8 @@ impl GitTab {
         self.close_prs();
         self.open_review(
             ReviewTarget::Range {
-                base: r.merge_base,
-                head: r.head_sha,
+                base: r.merge_base.clone(),
+                head: r.head_sha.clone(),
                 pr: None,
             },
             None,
@@ -1980,6 +2002,8 @@ impl GitTab {
                 base_branch: r.base_branch,
                 base_ref: r.base_ref,
                 head_branch: r.head_branch,
+                merge_base: r.merge_base,
+                head_sha: r.head_sha,
                 commits: r.commits,
             });
             if !r.stat.is_empty() {
@@ -1992,8 +2016,9 @@ impl GitTab {
     /// `p` in the review of a PR-to-be: the title / body editor for
     /// `gh pr create`, its template naming the base, the head and the
     /// commits. Convention: first non-blank line is the title, the rest
-    /// is the body.
-    fn pr_start_create_from(&mut self, base: String, head: String, commits: &[String]) {
+    /// is the body. The draft is written over the review's own range.
+    fn pr_start_create_from(&mut self, p: review::PrCreate) {
+        let (base, head, commits) = (p.base_branch, p.head_branch, p.commits);
         let Some(repo) = self.current_repo().cloned() else {
             return;
         };
@@ -2002,7 +2027,7 @@ impl GitTab {
             self.review_note(format!(".git not found under {}", repo.path.display()));
             return;
         }
-        let template = pr_create_review_template(&head, &base, commits);
+        let template = pr_create_review_template(&head, &base, &commits);
         let preamble = template.clone();
         let body_file = dotgit.join("KLUDGE_PR_CREATE.md");
         if let Err(e) = std::fs::write(&body_file, template) {
@@ -2020,8 +2045,9 @@ impl GitTab {
             format!("PR | create | {head} into {base}"),
             BodyKind::Pr(action),
         );
-        // LLM draft: title + body, with the Base/Head preamble preserved.
-        self.spawn_pr_create_draft(repo.path.clone(), base, head, preamble);
+        // LLM draft: title + body, with the template preamble preserved.
+        let range = (p.merge_base, p.head_sha);
+        self.spawn_pr_create_draft(repo.path.clone(), base, head, range, preamble);
     }
 
     /// Open `path` in an inline kludge-editor popup. The path must already
@@ -2271,6 +2297,7 @@ impl GitTab {
         self.repo_idx = Some(idx);
         self.branches.clear();
         self.status.clear();
+        self.marks.clear();
         self.commits.clear();
         self.branch_cursor = 0;
         self.status_cursor = 0;
@@ -2642,19 +2669,25 @@ impl GitTab {
         });
     }
 
-    /// Kick off an LLM draft for `gh pr create`. The template (Base /
-    /// Head + blank) is preserved as a preamble so the user can still
-    /// retarget the PR after the model writes the title and body.
+    /// Kick off an LLM draft for `gh pr create` over `range` (`(merge
+    /// base, head sha)`, the review's): the prompt is `pr_draft`'s, built
+    /// from the diff. The template is kept as a preamble above the draft.
     fn spawn_pr_create_draft(
         &mut self,
         repo: PathBuf,
         base: String,
         head: String,
+        range: (String, String),
         preamble: String,
     ) {
         dlog(
             "pr.create.spawn",
-            format!("repo={} base={base} head={head}", repo.display()),
+            format!(
+                "repo={} base={base} head={head} range={}..{}",
+                repo.display(),
+                range.0,
+                range.1
+            ),
         );
         let primary = self.config.agent_with_role("pr_comment").cloned();
         let (fallback_endpoint, fallback_model) = self.fallback_ollama_endpoint();
@@ -2691,8 +2724,10 @@ impl GitTab {
         self.spawn_git(async move {
             dlog("pr.create.task", "task started");
             let _ = tx.send(DraftMsg::Notice("reading branch state...".into()));
-            let user_prompt = match build_pr_create_prompt(&repo, &base, &head).await {
-                Ok(p) => {
+            let range = Some((range.0.as_str(), range.1.as_str()));
+            let user_prompt = match pr_draft::gather(&repo, &base, &head, range).await {
+                Ok(input) => {
+                    let p = pr_draft::build_prompt(&input);
                     dlog("pr.create.task", format!("prompt built: {} bytes", p.len()));
                     p
                 }
@@ -2706,7 +2741,7 @@ impl GitTab {
             let _ = tx.send(DraftMsg::Notice("sending prompt to llm...".into()));
             run_body_draft(
                 user_prompt,
-                PR_CREATE_SYSTEM_PROMPT,
+                pr_draft::SYSTEM_PROMPT,
                 primary,
                 fallback_endpoint,
                 fallback_model,
@@ -3359,7 +3394,7 @@ impl GitTab {
             ReviewCmd::Submit(event) => self.start_review_submit(&repo, event),
             ReviewCmd::CreatePr => {
                 if let Some(p) = self.review.as_ref().and_then(|u| u.pr_create.clone()) {
-                    self.pr_start_create_from(p.base_branch, p.head_branch, &p.commits);
+                    self.pr_start_create_from(p);
                 }
             }
             ReviewCmd::Discard { file, patch, what } => {
@@ -4014,6 +4049,9 @@ impl GitTab {
     }
 
     fn status_key(&mut self, code: KeyCode) -> bool {
+        if self.marks_key(code) {
+            return true;
+        }
         match code {
             KeyCode::Char('a') => self.start_amend(true),
             KeyCode::Char('A') => self.start_amend(false),
@@ -4398,11 +4436,20 @@ const STATUS_KEYS: &[(&str, &str)] = &[
     ("h/l Left/Right", "move between columns / Preview"),
     ("j/k Down/Up", "cursor; past the edge -> pane below / above"),
     ("Enter", "review the file's changes"),
-    ("s/u", "stage / unstage the file"),
+    (
+        "s/u",
+        "stage / unstage the file (the marked files while any are marked)",
+    ),
     (
         "d",
-        "discard the file's changes (untracked: delete it); y/N",
+        "discard the file's changes (untracked: delete it); with marks, every marked file in one y/N",
     ),
+    ("m", "mark / unmark the file, then the next row"),
+    (
+        "*",
+        "mark every file (again, with all marked: clear the marks)",
+    ),
+    ("Esc", "clear the marks"),
     ("+/U", "stage all / unstage all"),
     ("c", "commit (inline editor, LLM draft)"),
     (
@@ -6042,8 +6089,13 @@ impl GitTab {
                     Color::Gray
                 };
                 Row::new(vec![
-                    // [X][Y] — left = index (staged), right = working tree.
+                    // The mark gutter (`m` / `*`), then [X][Y] — left =
+                    // index (staged), right = working tree.
                     Cell::from(Line::from(vec![
+                        Span::styled(
+                            self.mark_glyph(f),
+                            Style::default().fg(Color::LightMagenta).bold(),
+                        ),
                         Span::styled(
                             x_glyph.to_string(),
                             Style::default().fg(x_color).bold(),
@@ -6065,7 +6117,7 @@ impl GitTab {
             })
             .collect();
         let widths = [
-            Constraint::Length(2),
+            Constraint::Length(3),
             Constraint::Length(11),
             Constraint::Fill(1),
         ];
@@ -6114,17 +6166,21 @@ impl GitTab {
             Some((a, b)) => format!(" | ahead {a} behind {b}"),
             None => String::new(),
         };
-        let full =
-            format!(" Status  staged {staged} | unstaged {unstaged} | untracked {untracked}{ab} ");
+        let marked = self.marks_title(false);
+        let full = format!(
+            " Status  staged {staged} | unstaged {unstaged} | untracked {untracked}{ab}{marked} "
+        );
         if full.len() <= width {
             return full;
         }
-        // Narrow pane: the same numbers, compact (`^` ahead, `v` behind).
+        // Narrow pane: the same numbers, compact (`^` ahead, `v` behind,
+        // `*` marked).
         let ab = self
             .ahead_behind
             .map(|(a, b)| format!(" ^{a} v{b}"))
             .unwrap_or_default();
-        format!(" Status  S{staged} U{unstaged} ?{untracked}{ab} ")
+        let marked = self.marks_title(true);
+        format!(" Status  S{staged} U{unstaged} ?{untracked}{ab}{marked} ")
     }
 
     fn render_log(&self, frame: &mut Frame, area: Rect) {
@@ -7559,7 +7615,7 @@ impl GitTab {
                         head,
                     },
                 );
-                self.spawn_ship_draft(PR_CREATE_SYSTEM_PROMPT, prompt, preamble, suffix);
+                self.spawn_ship_draft(pr_draft::SYSTEM_PROMPT, prompt, preamble, suffix);
             }
             Err(e) => {
                 if let Some(p) = self.ship.as_mut() {
@@ -9046,25 +9102,6 @@ const COMMIT_SYSTEM_PROMPT: &str =
      - Skip the body ONLY for genuinely trivial single-file \
      changes (typo fixes, dependency bumps).";
 
-/// PR description for `n` in the PR popup. Slightly longer-form than a
-/// commit message — first line is the PR title, then a description that
-/// reads like a GitHub PR body.
-const PR_CREATE_SYSTEM_PROMPT: &str =
-    "You write GitHub pull-request descriptions. Output ONLY the PR \
-     description itself - nothing else. Never write \"Here is\", \"Below \
-     is\", \"The body could be\", \"Title:\", or any meta-explanation. \
-     Never wrap the message in backticks or code fences. Never use \
-     markdown headings (no `#` titles).\n\n\
-     Format exactly:\n\
-     - Line 1: PR title <=72 chars, imperative mood, no trailing period.\n\
-     - Line 2: blank.\n\
-     - Line 3+: PR body - a brief summary paragraph followed by 3-6 \
-     bullet lines starting with `- ` describing the key changes by \
-     area (e.g. `- git tab: ...`, `- chat: ...`).\n\n\
-     The body should answer: what does this change? why? what should \
-     reviewers focus on? Use the file list and commit log at the top of \
-     the user message to cover every significant area.";
-
 /// Open-ended PR review comment. Constructive, observational, doesn't
 /// claim to be approving anything.
 const PR_COMMENT_SYSTEM_PROMPT: &str =
@@ -9097,18 +9134,78 @@ const PR_APPROVE_SYSTEM_PROMPT: &str =
 /// pipeline. Cheap (open/append/close per call) and self-contained —
 /// no global state, no logger crate. Tail it while reproducing a hang
 /// to see exactly where the pipeline stops emitting.
+/// Off until the binary calls [`enable_draft_log`]: no test - this
+/// crate's or a dependent's - writes the user's `~/.kludge`.
 fn dlog(stage: &str, msg: impl AsRef<str>) {
-    use std::fs::OpenOptions;
-    use std::io::Write;
-    let Ok(home) = std::env::var("HOME") else { return };
-    let path = format!("{home}/.kludge/draft.log");
+    if !DRAFT_LOG.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let Ok(home) = std::env::var("HOME") else {
+        return;
+    };
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let line = format!("{now}  [{stage:<22}] {}\n", msg.as_ref());
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+    dlog_append(
+        &std::path::Path::new(&home).join(".kludge/draft.log"),
+        &line,
+    );
+}
+
+static DRAFT_LOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Turn on the draft log (`~/.kludge/draft.log`); the server and
+/// standalone startup call it, tests never do.
+pub fn enable_draft_log() {
+    DRAFT_LOG.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The log is kept to [`DLOG_MAX`] bytes: past it, it becomes
+/// `<name>.1` (replacing the previous one) before `line` goes in.
+const DLOG_MAX: u64 = 1024 * 1024;
+
+/// Append `line` to `path`, rotating it past [`DLOG_MAX`] first.
+fn dlog_append(path: &std::path::Path, line: &str) {
+    use std::io::Write;
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > DLOG_MAX) {
+        let mut old = path.as_os_str().to_owned();
+        old.push(".1");
+        let _ = std::fs::rename(path, old);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         let _ = f.write_all(line.as_bytes());
+    }
+}
+
+#[cfg(test)]
+mod dlog_tests {
+    use super::*;
+
+    /// Past 1 MB the log becomes `draft.log.1` (replacing the old one)
+    /// and the new line starts a fresh file.
+    #[test]
+    fn the_draft_log_rotates_past_a_megabyte() {
+        let d = ops::scratch_path("dlog");
+        std::fs::create_dir_all(&d).unwrap();
+        let log = d.join("draft.log");
+        let old = d.join("draft.log.1");
+        dlog_append(&log, "one\n");
+        dlog_append(&log, "two\n");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "one\ntwo\n");
+        assert!(!old.exists());
+        std::fs::write(&old, "older").unwrap();
+        let big = "x".repeat(DLOG_MAX as usize + 1);
+        std::fs::write(&log, &big).unwrap();
+        dlog_append(&log, "three\n");
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "three\n");
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), big, "replaced");
+        let _ = std::fs::remove_dir_all(d);
     }
 }
 
@@ -9660,119 +9757,6 @@ async fn build_commit_prompt(repo: &PathBuf) -> Result<String, String> {
          === DIFF ===\n\
          ```diff\n{truncated}\n```{trunc_note}",
         stat_text.lines().count().saturating_sub(1) // last line of --stat is "N files changed, …"
-    ))
-}
-
-/// Build the user-message prompt for `gh pr create`. Sources:
-///   - `git log <remote_base>..<head>` for commit subjects.
-///   - `git diff <remote_base>...<head> --stat` for the file list.
-///
-/// `remote_base` is `origin/<base>` (or whatever remote the base lives
-/// on) — never the bare local ref. Without that, a local `main` that's
-/// behind `origin/main` produces a wildly oversized "fake" diff that
-/// includes commits already merged upstream. We fetch the base first
-/// to make sure tracking is fresh; failures are non-fatal (offline use,
-/// permission issues, etc.) — we proceed with whatever tracking we have.
-/// Run a git subprocess and capture its stdout. Always pins stdin to
-/// `/dev/null` so git can never block waiting on the parent's TTY.
-/// kludge runs the terminal in raw mode while drafting; if git tried
-/// to prompt for credentials or read input, it would freeze the
-/// spawned task with zero visible feedback. Routing stdin to null
-/// makes any such case fail fast with a clear stderr message instead.
-async fn git_capture(repo: &PathBuf, args: &[&str]) -> Result<String, String> {
-    let argline = args.join(" ");
-    dlog("git_capture", format!("→ {argline}"));
-    let out = gitcmd::spawn_cmd("git")
-        .args(args)
-        .current_dir(repo)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| {
-            dlog("git_capture", format!("spawn failed: {argline}: {e}"));
-            format!("spawn git {argline}: {e}")
-        })?;
-    if !out.status.success() {
-        dlog(
-            "git_capture",
-            format!("✗ {argline}: {}", String::from_utf8_lossy(&out.stderr).trim()),
-        );
-        return Err(format!(
-            "git {argline} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    dlog("git_capture", format!("✓ {argline}: {} bytes", out.stdout.len()));
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-async fn build_pr_create_prompt(
-    repo: &PathBuf,
-    base: &str,
-    head: &str,
-) -> Result<String, String> {
-    // Use whatever origin tracking already exists locally — don't
-    // fetch here. Reasons:
-    //   - `git fetch` over HTTPS can prompt for credentials. With
-    //     kludge in raw-TTY mode and stdin inherited, that hangs the
-    //     subprocess silently.
-    //   - On a slow network it can take >10s, blocking the modal with
-    //     no progress feedback.
-    //   - Stale `origin/<base>` is still a much better baseline than
-    //     the local-`<base>` we used to compare against (which could
-    //     be way behind upstream and produce a 16K-line "fake diff").
-    // If the user wants a current view they can `git fetch` from a
-    // real terminal — same advice as for any other repo intelligence
-    // tool.
-    let remote_base = if base.contains('/') {
-        base.to_string() // already qualified (`origin/main`, `upstream/develop`)
-    } else {
-        format!("origin/{base}")
-    };
-    let range = format!("{remote_base}...{head}");
-
-    let log = git_capture(
-        repo,
-        &[
-            "log",
-            "--no-color",
-            "--pretty=format:%h  %s",
-            &format!("{remote_base}..{head}"),
-        ],
-    )
-    .await?;
-    if log.trim().is_empty() {
-        return Err(format!(
-            "no commits between {remote_base} and {head} - nothing to PR"
-        ));
-    }
-    let log_text = log.trim().to_string();
-
-    let stat_text = git_capture(
-        repo,
-        &["diff", "--stat", "--no-color", &range],
-    )
-    .await?
-    .trim()
-    .to_string();
-
-    // NB: PR-create does *not* include the diff. For multi-commit
-    // branches the cumulative diff can be 10K+ lines (we measured
-    // 16,560 on a real workload) and llama3.1:8b's prompt-eval blows
-    // past any reasonable timeout. The model writes a good description
-    // from the commit log + per-file stat alone — diff would be noise
-    // at that scale. Approve/Comment paths *do* sample the diff because
-    // they're per-PR (single-commit-ish granularity in practice).
-    Ok(format!(
-        "Write a GitHub PR description for merging `{head}` -> `{base}`.\n\n\
-         === COMMITS ON `{head}` (not yet on `{base}`) ===\n\
-         {log_text}\n\n\
-         === FILES CHANGED ===\n\
-         {stat_text}\n\n\
-         Use the commit subjects to narrate *what* was done and the file \
-         list to show *where*. Group related changes in the body bullets."
     ))
 }
 

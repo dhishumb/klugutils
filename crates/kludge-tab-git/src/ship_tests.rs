@@ -835,6 +835,20 @@ fn a_pr_is_created_from_the_review_of_its_branch() {
     assert!(first < second, "oldest first: {text}");
     assert!(wait(&mut t, drafted), "the PR draft");
     {
+        // The echo agent says back what it got: the new system prompt and
+        // a prompt over the review's range, built from the diff.
+        let text = t.body_modal.as_ref().unwrap().buffer.text();
+        assert!(text.contains("Notes for reviewers:"), "{text}");
+        assert!(text.contains("merging `feature` into `main`"), "{text}");
+        assert!(text.contains("=== DIFF (2 of 2 files"), "{text}");
+        assert!(text.contains("+++ b/b.txt"), "{text}");
+        let subjects = text.split("=== COMMIT SUBJECTS").nth(1).unwrap_or("");
+        assert!(
+            subjects.contains(" first subject") && subjects.contains(" second subject"),
+            "{text}"
+        );
+    }
+    {
         let m = t.body_modal.as_mut().unwrap();
         let text = m.buffer.text();
         let end = text.find("\n\n").expect("the preamble") + 2;

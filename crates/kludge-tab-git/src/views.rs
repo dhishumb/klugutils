@@ -173,7 +173,7 @@ const GLOBAL_RESERVED: &str = "qi?!~\\`0123456789";
 /// prefix in every list pane, reset in the Log).
 const TAB_WIDE: &str = "rRhlBSLDOZjksu+UdcWPpHTMIYNg";
 /// Each list pane's own keys.
-const STATUS_OWN: &str = "aAyo";
+const STATUS_OWN: &str = "aAyom*";
 const BRANCHES_OWN: &str = "ndDRmbfuywM";
 const LOG_OWN: &str = "gGrcyY/fMCVvtTZBbs";
 const STASHES_OWN: &str = "napdr";

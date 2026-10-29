@@ -5100,6 +5100,18 @@ mod glyph_guard_tests {
                 assert_git_panes_match_layout(&buf);
                 out.push((format!("git:status@{w}x{h}"), buf));
             }
+            // A Status file marked (`m`): the `*` gutter and the title's
+            // count; `Esc` clears the mark.
+            press(&mut app, KeyCode::Char('S'), NONE);
+            press(&mut app, KeyCode::Char('m'), NONE);
+            let buf = snapshot(&mut app, W, H);
+            assert!(
+                screen_text(&buf).contains("1 marked"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("git:status-marked".into(), buf));
+            press(&mut app, KeyCode::Esc, NONE);
 
             // Log focused, second commit selected: the debounced
             // auto-diff fills the Diff pane with `git show`.
@@ -11798,6 +11810,45 @@ mod git_status_key_tests {
         press(&mut app, KeyCode::Char('='), SHIFT);
         settle(&mut app);
         assert_eq!(staged(&dir), ALL, "= with SHIFT");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The Status pane's marks through the shell: `*` (SHIFT-tagged, as
+    /// some terminals send it) marks all, `Esc` clears, `m m` marks two
+    /// and `d` `y` discards exactly those - none of these keys is the
+    /// shell's.
+    #[test]
+    fn marks_through_the_shell() {
+        let Some((mut app, dir)) = on_git("git-marks") else {
+            return;
+        };
+        press(&mut app, KeyCode::Char('*'), SHIFT);
+        settle(&mut app);
+        let s = screen(&mut app);
+        assert!(s.contains("| 3 marked"), "{s}");
+        press(&mut app, KeyCode::Esc, NONE);
+        let s = screen(&mut app);
+        assert!(
+            !s.contains("3 marked") && s.contains("marks cleared"),
+            "{s}"
+        );
+
+        press(&mut app, KeyCode::Char('m'), NONE);
+        press(&mut app, KeyCode::Char('m'), NONE);
+        settle(&mut app);
+        assert!(screen(&mut app).contains("| 2 marked"));
+        press(&mut app, KeyCode::Char('d'), NONE);
+        assert!(screen(&mut app).contains("discard 2 files ?"));
+        press(&mut app, KeyCode::Char('y'), NONE);
+        settle(&mut app);
+        for f in ["a.txt", "b.txt"] {
+            let body = std::fs::read_to_string(dir.join(f)).unwrap();
+            assert!(!body.contains("changed"), "{f}: {body}");
+        }
+        assert!(dir.join("c.txt").exists(), "the unmarked file stays");
+        let s = screen(&mut app);
+        assert!(s.contains("staged 0 | unstaged 0 | untracked 1"), "{s}");
+        assert!(!s.contains("marked"), "{s}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

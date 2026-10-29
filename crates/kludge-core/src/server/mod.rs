@@ -578,6 +578,7 @@ pub struct ServerMeta {
 /// config file unless an override (`$KLUDGE_CONFIG_PATH` & co.) names
 /// one.
 pub fn startup_services() -> color_eyre::Result<Arc<Services>> {
+    kludge_tab_git::enable_draft_log();
     let opened =
         kludge_storage::open().map_err(|e| color_eyre::eyre::eyre!("open the store: {e}"))?;
     startup_services_on(opened)

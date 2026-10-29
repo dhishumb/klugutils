@@ -272,6 +272,16 @@ pub enum GitOp {
     StageAll,
     UnstageAll,
     Discard(String),
+    /// The Status pane's marks: `s` stages them (`git add -- <paths>`).
+    StageMany(Vec<String>),
+    /// The marks' `u`: unstage them (`restore --staged`, else `reset`).
+    UnstageMany(Vec<String>),
+    /// The marks' `d`: restore `tracked` from the index, delete
+    /// `untracked` ([`discard_paths`]).
+    DiscardMany {
+        tracked: Vec<String>,
+        untracked: Vec<String>,
+    },
     Checkout(String),
     /// `P`'s popup: push `branch` in `mode`.
     PushWith {
@@ -524,6 +534,9 @@ pub enum GitOutcome {
     Conflict(String),
     /// A worktree discard landed: refresh and reload the Preview.
     Discarded(Result<String, String>),
+    /// A stage / unstage / discard of the Status pane's marks landed:
+    /// success clears the marks; either way the panes refresh.
+    MarksDone(Result<String, String>),
     /// The review view's file list (numstat + viewed marks). `token`
     /// names the review it was fetched for; stale ones are dropped.
     ReviewListed {
@@ -844,8 +857,79 @@ pub async fn discard(repo: PathBuf, path: String) -> Result<String, String> {
             // Untracked — remove the file outright.
             std::fs::remove_file(&abs).map_err(|e| format!("rm {}: {e}", path))?;
         }
+    } else {
+        // Deleted in the work tree (` D`): restore brings it back.
+        run_git(&repo, &["restore", "--", &path]).await?;
     }
     Ok(format!("discarded {path}"))
+}
+
+/// Paths per `git` call when a command takes many (argv stays well
+/// under the OS limit; one call for any ordinary set of marks).
+const PATH_BATCH: usize = 1000;
+
+/// `git <args> -- <paths>`, one call per [`PATH_BATCH`] paths.
+async fn run_git_paths(repo: &PathBuf, args: &[&str], paths: &[String]) -> Result<(), String> {
+    for chunk in paths.chunks(PATH_BATCH) {
+        let mut argv: Vec<&str> = args.to_vec();
+        argv.push("--");
+        argv.extend(chunk.iter().map(String::as_str));
+        run_git(repo, &argv).await?;
+    }
+    Ok(())
+}
+
+/// `1 file` / `N files`.
+pub fn files_word(n: usize) -> String {
+    format!("{n} file{}", if n == 1 { "" } else { "s" })
+}
+
+/// Stage `paths` in one `git add -- <paths>` (the Status pane's marks).
+pub async fn stage_paths(repo: PathBuf, paths: Vec<String>) -> Result<String, String> {
+    run_git_paths(&repo, &["add"], &paths).await?;
+    Ok(format!("staged {}", files_word(paths.len())))
+}
+
+/// Unstage `paths`: `restore --staged`, else (an old git) `reset HEAD`.
+pub async fn unstage_paths(repo: PathBuf, paths: Vec<String>) -> Result<String, String> {
+    if run_git_paths(&repo, &["restore", "--staged"], &paths)
+        .await
+        .is_err()
+    {
+        run_git_paths(&repo, &["reset", "-q", "HEAD"], &paths).await?;
+    }
+    Ok(format!("unstaged {}", files_word(paths.len())))
+}
+
+/// Discard several files: `tracked` restored from the index in one `git
+/// restore -- <paths>` (staged changes stay staged, as [`discard`]),
+/// then `untracked` deleted. A failed restore deletes nothing; a delete
+/// that fails is named in the error.
+pub async fn discard_paths(
+    repo: PathBuf,
+    tracked: Vec<String>,
+    untracked: Vec<String>,
+) -> Result<String, String> {
+    run_git_paths(&repo, &["restore"], &tracked).await?;
+    let failed: Vec<String> = untracked
+        .iter()
+        .filter_map(|p| match std::fs::remove_file(repo.join(p)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(format!("rm {p}: {e}")),
+            _ => None,
+        })
+        .collect();
+    if !failed.is_empty() {
+        return Err(format!(
+            "discard: {} of {} untracked not deleted\n{}",
+            failed.len(),
+            untracked.len(),
+            failed.join("\n")
+        ));
+    }
+    Ok(format!(
+        "discarded {}",
+        files_word(tracked.len() + untracked.len())
+    ))
 }
 
 pub async fn checkout(repo: PathBuf, branch: String) -> Result<String, String> {
@@ -2017,6 +2101,23 @@ mod failure_tests {
             .unwrap();
         let e = rt.block_on(run_git(&d, &["boom"])).unwrap_err();
         assert_eq!(e, "git boom failed (exit 1)\no1\no2\ne1");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// `d` on a file deleted in the work tree (` D`) brings it back; it
+    /// used to do nothing, since only an existing path was restored.
+    #[test]
+    fn discard_restores_a_file_deleted_in_the_work_tree() {
+        let Some(d) = repo("discard-deleted", 1) else {
+            return;
+        };
+        std::fs::remove_file(d.join("f.txt")).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(discard(d.clone(), "f.txt".into())).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("f.txt")).unwrap(), "line 1\n");
         let _ = std::fs::remove_dir_all(d);
     }
 }

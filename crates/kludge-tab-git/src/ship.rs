@@ -991,18 +991,6 @@ pub fn commit_prompt(branch: &str, subjects: &str, diff: &str) -> String {
     p
 }
 
-/// The PR draft's prompt: the branch's commits and the diff summary.
-pub fn pr_prompt(base: &str, head: &str, commits: &str, stat: &str) -> String {
-    let mut p = format!("Pull request from {head} into {base}.\n\nCommits on the branch:\n");
-    for c in commits.lines().filter(|l| !l.trim().is_empty()) {
-        p.push_str(&format!("- {c}\n"));
-    }
-    p.push_str("\nDiff summary:\n");
-    p.push_str(stat.trim_end());
-    p.push('\n');
-    p
-}
-
 /// The saved PR text: the title (first line that is not a `#` meta line)
 /// and the body. `##` headings (the `## Testing` section) stay; a `#`
 /// line (`# Merging into:` ...) and `<!--` lines go.
@@ -1106,31 +1094,22 @@ pub async fn prepare(step: Step, repo: PathBuf, files: Vec<String>) -> Result<Pr
                 .ok()
                 .and_then(|s| s.trim().strip_prefix("origin/").map(str::to_string))
                 .unwrap_or_else(|| "main".into());
-            let mut range_base = None;
+            // The range the review of a PR-to-be shows: the merge base
+            // with `origin/<base>` (else `<base>`) up to HEAD.
+            let mut merge_base = None;
             for cand in [format!("origin/{base}"), base.clone()] {
                 if git(&["rev-parse", "--verify", "-q", &cand]).await.is_ok() {
-                    range_base = Some(cand);
+                    merge_base = git(&["merge-base", &cand, "HEAD"])
+                        .await
+                        .ok()
+                        .map(|s| s.trim().to_string());
                     break;
                 }
             }
-            let (commits, stat) = match &range_base {
-                Some(b) => (
-                    git(&["log", "--format=%s", &format!("{b}..HEAD")])
-                        .await
-                        .unwrap_or_default(),
-                    git(&["diff", "--stat", &format!("{b}...HEAD")])
-                        .await
-                        .unwrap_or_default(),
-                ),
-                None => (
-                    git(&["log", "-20", "--format=%s"])
-                        .await
-                        .unwrap_or_default(),
-                    String::new(),
-                ),
-            };
+            let range = merge_base.as_deref().map(|mb| (mb, "HEAD"));
+            let input = crate::pr_draft::gather(&repo, &base, &head, range).await?;
             Ok(Prepared::Pr {
-                prompt: pr_prompt(&base, &head, &commits, &stat),
+                prompt: crate::pr_draft::build_prompt(&input),
                 base,
                 head,
             })
@@ -1270,8 +1249,6 @@ mod tests {
         assert!(p.contains("- fix a\n- add b\n"));
         assert!(p.contains("+l399\n") && !p.contains("+l400\n"));
         assert!(p.contains("... (100 more lines)"));
-        let pr = pr_prompt("main", "feat", "c1\nc2\n", " a | 1 +\n");
-        assert!(pr.contains("from feat into main") && pr.contains("- c2"));
     }
 
     #[test]

@@ -50,7 +50,11 @@ pub struct PrCreate {
     pub base_branch: String,
     pub base_ref: String,
     pub head_branch: String,
-    /// `abc1234 subject`, oldest first.
+    /// The range the review shows (`merge_base..head_sha`); the PR
+    /// description's prompt is built over the same one (`pr_draft`).
+    pub merge_base: String,
+    pub head_sha: String,
+    /// `abc1234 subject`, oldest first, no merge commits.
     pub commits: Vec<String>,
 }
 
@@ -2427,6 +2431,8 @@ mod tests {
             base_branch: "main".into(),
             base_ref: "origin/main".into(),
             head_branch: "feature".into(),
+            merge_base: "abc".into(),
+            head_sha: "def".into(),
             commits: vec!["abc1234 one".into(), "def5678 two".into()],
         });
         assert_eq!(ui.label(), "PR from feature into main (2 commits)");

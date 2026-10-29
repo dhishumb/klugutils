@@ -374,14 +374,17 @@ pub fn head_branch_argv() -> Vec<String> {
     argv(&["rev-parse", "--abbrev-ref", "HEAD"])
 }
 
-/// `git log --reverse --format=%h %s <merge_base>..HEAD`: the PR's
-/// commits, oldest first.
-pub fn range_log_argv(merge_base: &str) -> Vec<String> {
+/// `git log --reverse --no-merges --format=%h %s <merge_base>..<head>`:
+/// the PR's commits, oldest first, without merge commits (a merge of the
+/// base into the branch is not the PR's work). The review and the PR
+/// description's prompt (`pr_draft`) both list these.
+pub fn range_log_argv(merge_base: &str, head: &str) -> Vec<String> {
     argv(&[
         "log",
         "--reverse",
+        "--no-merges",
         "--format=%h %s",
-        &format!("{merge_base}..HEAD"),
+        &format!("{merge_base}..{head}"),
     ])
 }
 
@@ -444,7 +447,7 @@ pub async fn pr_range(repo: &Path) -> Result<PrRange, String> {
         .map_err(|e| format!("PR: {e}"))?
         .trim()
         .to_string();
-    let commits: Vec<String> = super::run(repo, &range_log_argv(&merge_base), &[])
+    let commits: Vec<String> = super::run(repo, &range_log_argv(&merge_base, &head_sha), &[])
         .await
         .map_err(|e| format!("PR: {e}"))?
         .lines()
@@ -678,8 +681,14 @@ mod tests {
         assert_eq!(head_sha_argv(), ["rev-parse", "HEAD"]);
         assert_eq!(head_branch_argv(), ["rev-parse", "--abbrev-ref", "HEAD"]);
         assert_eq!(
-            range_log_argv("abc"),
-            ["log", "--reverse", "--format=%h %s", "abc..HEAD"]
+            range_log_argv("abc", "def"),
+            [
+                "log",
+                "--reverse",
+                "--no-merges",
+                "--format=%h %s",
+                "abc..def"
+            ]
         );
         assert_eq!(range_stat_argv("abc"), ["diff", "--stat", "abc..HEAD"]);
     }
