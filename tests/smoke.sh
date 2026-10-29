@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Headless smoke test of a Linux bundle, driven over RPC with ermine-cli (no key events, so
-# no window manager). Run by the CI job `app` and by hand:
+# no window manager). A release gate, run by hand on megabox:
 #
 #   cargo xtask bundle && tests/smoke.sh [BUNDLE_DIR]      # default: bundle/
 #   SMOKE_DISPLAY=:98 tests/smoke.sh                       # when :99 is taken

@@ -6,7 +6,7 @@ major release removes or renames something or changes what it means. Anything no
 here, and everything under [Not promised](#not-promised), may change in any release.
 
 Every change to this list is called out in `CHANGELOG.md`. `tools/check-interfaces.py`
-(run by CI) checks this file and `docs/RPC.md` against the code in both directions.
+(a release gate) checks this file and `docs/RPC.md` against the code in both directions.
 
 ## Home directory
 
