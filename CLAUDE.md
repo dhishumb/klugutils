@@ -783,6 +783,11 @@ them, generalised. Check these before claiming daemon code works.
   the README's `git checkout vX.Y.Z` / `--version` pins, commit
   `release: vX.Y.Z — …`, annotated-tag it, push `main` and the tag.
   Users install by cloning and building, so there's no tarball upload.
+  After the install (`install.sh` copies the binary to `~/.local/bin`)
+  and `kludge server start`, **`cargo clean`**: Cargo never prunes
+  `target/`, and every bump rebuilds the whole workspace under new
+  hashes - it reached 442 GB and filled the disk mid-build (2026-10-28).
+  The next gate starts cold (~6 min of tests); that is the price.
 - Prefer small, focused PRs that touch one crate at a time.
 - Don't add a dependency without flagging it in the PR description.
 - Every crate declares the dependency features it uses: removing the

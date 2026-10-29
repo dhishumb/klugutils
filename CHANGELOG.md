@@ -6,6 +6,21 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.15.0] — 2026-10-29
+
+**5.15.0** (minor): the rest of quick access from the shell, except
+`kg show` and completions. `kl notes ls / show / search / daily /
+links`; `kl http hurl` exports a request, folder or collection as a
+hurl file and `--run`s it; `kl cloud s3 / ddb / valkey / vault` read
+the Cloud tab's services (never a write; Vault prints paths only).
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.15.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.** The protocol
+is unchanged (v16). `kl http hurl --run` needs `hurl` on PATH (`brew
+install hurl`).
+
 ### Added
 
 - **Quick access to the notes from the shell** (slice 3 of
