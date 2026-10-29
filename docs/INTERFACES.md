@@ -16,8 +16,7 @@ Every change to this list is called out in `CHANGELOG.md`. `tools/check-interfac
 |---|---|---|
 | `config.toml` | the user's configuration (below) | never |
 | `autoconfig.toml` | `:set` / `:bind` overrides, loaded after `config.toml` | yes |
-| `sessions/<name>.toml` | sessions; `_autosave` (`auto_save.session`) and `_restart` (`:restart`) are Ermine's | yes |
-| `quickmarks` | qutebrowser format: one `name url` per line | yes |
+| `sessions/<name>.toml` | sessions; `_autosave` (`auto_save.session`), `_restart` (`:restart`) and `_upgrade` (`install.sh --upgrade`) are Ermine's | yes || `quickmarks` | qutebrowser format: one `name url` per line | yes |
 | `bookmarks.toml` | bookmarks with folders (below) | yes |
 | `bookmarks/urls` | qutebrowser's format, read once into the top level while `bookmarks.toml` does not exist | never |
 | `history.sqlite` | browsing history, qutebrowser's schema | yes |
@@ -79,6 +78,7 @@ Ermine's own settings (`EXTRA` in `tools/gen-settings.py`):
 | `content.javascript.jit` | bool, per-site (V8's JIT compilers; `false` runs the site `--jitless`) | `true` |
 | `content.viewer.json` | bool, per-site (JSON documents shown pretty-printed, Raw toggle) | `true` |
 | `content.viewer.markdown` | bool, per-site (Markdown documents shown rendered, Raw toggle) | `true` |
+| `extras.enabled` | bool (start the bundled `ermine-extras`: `:jump`, `:prs`, `:term`) | `true` |
 
 New settings may arrive in minor releases with defaults that keep the old behaviour.
 `docs/SSO.md` describes the `auth.*` settings. The setting names 1.0.0 removed are listed
@@ -109,7 +109,11 @@ page act on the focused pane of the current tab, `tab-*` commands on whole tabs:
 Sessions (`~/.ermine/sessions/*.toml`) keep panes: a tab with more than one pane (or a named
 pane) adds `panes = [{url, title, name?}]`, `focused`, `layout`, `ratio` and `masters`; its
 `url`/`title` stay the focused pane's, and a single-pane tab is written as before, so
-sessions from older versions load as single-pane tabs.
+sessions from older versions load as single-pane tabs. Since 1.4 each window also has
+`geometry = {x, y, width, height}` (outer position and inner size in logical pixels; the
+first window's at the top level, the others' in their `[[windows]]` entry), optional on
+reading. `ermine ':session-load NAME'` with no URL opens that session in place of the
+start page.
 
 Not promised: the commands listed in `NOT_IMPLEMENTED` in `crates/ermine-app/src/shell.rs`
 (hidden from completion; they report that they are not implemented), and the wording of

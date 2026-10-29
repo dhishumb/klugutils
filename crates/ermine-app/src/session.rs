@@ -6,6 +6,11 @@
 //! pane of every tab. A tab with more panes (or a named pane) adds `panes = [{url, title,
 //! name}]`, `focused`, `layout`, `ratio` and `masters`; `url`/`title` stay the focused
 //! pane's.
+//!
+//! Since 1.4 each window also records its place on screen (`geometry = {x, y, width,
+//! height}`: the outer position and the inner size in logical pixels), for the first
+//! window at the top level and for the others in their `[[windows]]` entry. Files without
+//! it load as before, and older Ermines ignore it.
 
 use std::path::PathBuf;
 
@@ -16,12 +21,52 @@ pub struct Session {
     pub current: usize,
     /// Further windows (`[[windows]]`), each with its own tabs; private windows are never saved.
     pub windows: Vec<SessionWindow>,
+    /// Where the first window was.
+    pub geometry: Option<Geometry>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionWindow {
     pub tabs: Vec<SessionTab>,
     pub current: usize,
+    pub geometry: Option<Geometry>,
+}
+
+/// A window's outer position and inner size, in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Geometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Geometry {
+    fn to_toml(self) -> toml::Value {
+        let mut t = toml::Table::new();
+        t.insert("x".into(), toml::Value::Integer(self.x.into()));
+        t.insert("y".into(), toml::Value::Integer(self.y.into()));
+        t.insert("width".into(), toml::Value::Integer(self.width.into()));
+        t.insert("height".into(), toml::Value::Integer(self.height.into()));
+        toml::Value::Table(t)
+    }
+
+    /// `{x, y, width, height}` with every value in range, else nothing: a hand-edited
+    /// file must not make a window zero-sized or put it light years away.
+    fn from_toml(v: Option<&toml::Value>) -> Option<Geometry> {
+        let t = v?.as_table()?;
+        let int = |k: &str, lo: i64, hi: i64| {
+            t.get(k)
+                .and_then(|v| v.as_integer())
+                .filter(|n| (lo..=hi).contains(n))
+        };
+        Some(Geometry {
+            x: int("x", -100_000, 100_000)? as i32,
+            y: int("y", -100_000, 100_000)? as i32,
+            width: int("width", 100, 100_000)? as u32,
+            height: int("height", 100, 100_000)? as u32,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -118,6 +163,9 @@ pub fn to_text(session: &Session) -> String {
     );
     let tabs = tabs_to_toml(&session.tabs);
     doc.insert("tabs".into(), toml::Value::Array(tabs));
+    if let Some(g) = session.geometry {
+        doc.insert("geometry".into(), g.to_toml());
+    }
     if !session.windows.is_empty() {
         let windows: Vec<toml::Value> = session
             .windows
@@ -126,6 +174,9 @@ pub fn to_text(session: &Session) -> String {
                 let mut t = toml::Table::new();
                 t.insert("current".into(), toml::Value::Integer(w.current as i64));
                 t.insert("tabs".into(), toml::Value::Array(tabs_to_toml(&w.tabs)));
+                if let Some(g) = w.geometry {
+                    t.insert("geometry".into(), g.to_toml());
+                }
                 toml::Value::Table(t)
             })
             .collect();
@@ -280,6 +331,7 @@ pub fn from_text(text: &str) -> Result<Session, String> {
                         .and_then(|v| v.as_integer())
                         .unwrap_or(0)
                         .max(0) as usize,
+                    geometry: Geometry::from_toml(w.get("geometry")),
                 })
                 .filter(|w| !w.tabs.is_empty())
                 .collect()
@@ -289,6 +341,7 @@ pub fn from_text(text: &str) -> Result<Session, String> {
         tabs,
         current,
         windows,
+        geometry: Geometry::from_toml(doc.get("geometry")),
     })
 }
 
@@ -334,6 +387,9 @@ mod tests {
             "[[tabs]]\nurl = \"a\"\npanes = [{url = \"b\"}, {url = \"c\"}]\nratio = nan\nmasters = -1",
             "[[tabs]]\nurl = \"a\"\npanes = []\nlayout = \"bogus\"\nratio = inf",
             "[[windows]]\ncurrent = -1\ntabs = [{url = \"a\"}]\n[[windows]]\ntabs = 5",
+            "geometry = 3\n[[tabs]]\nurl = \"a\"",
+            "geometry = {x = 1, y = 2, width = 0, height = -4}\n[[tabs]]\nurl = \"a\"",
+            "[[tabs]]\nurl = \"a\"\n[[windows]]\ngeometry = {x = 9e99}\ntabs = [{url = \"b\"}]",
             "[[tabs]\nurl = ",
         ] {
             if let Ok(s) = from_text(text) {
@@ -375,11 +431,47 @@ mod tests {
             windows: vec![SessionWindow {
                 tabs: vec![SessionTab::single("https://c.example/")],
                 current: 0,
+                geometry: Some(Geometry {
+                    x: -1280,
+                    y: 40,
+                    width: 1200,
+                    height: 800,
+                }),
             }],
+            geometry: Some(Geometry {
+                x: 10,
+                y: 25,
+                width: 900,
+                height: 700,
+            }),
         };
         let text = to_text(&session);
         assert_eq!(from_text(&text).unwrap(), session, "{text}");
         // The single-pane tab is written the old way.
         assert_eq!(text.matches("[[tabs.panes]]").count(), 2, "{text}");
+    }
+
+    /// Geometry is optional, and a value out of range drops it, not the session.
+    #[test]
+    fn geometry_is_optional_and_checked() {
+        let s = from_text("[[tabs]]\nurl = \"a\"\n").unwrap();
+        assert_eq!(s.geometry, None);
+        let s = from_text(
+            "geometry = {x = -50, y = 0, width = 800, height = 600}\n[[tabs]]\nurl = \"a\"\n\
+             [[windows]]\ngeometry = {x = 1, y = 2, width = 50, height = 600}\n\
+             tabs = [{url = \"b\"}]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            s.geometry,
+            Some(Geometry {
+                x: -50,
+                y: 0,
+                width: 800,
+                height: 600
+            })
+        );
+        assert_eq!(s.windows.len(), 1);
+        assert_eq!(s.windows[0].geometry, None, "width 50 is out of range");
     }
 }

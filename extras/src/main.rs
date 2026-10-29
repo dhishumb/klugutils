@@ -1,7 +1,10 @@
 //! ermine-extras: an RPC script that adds `:prs` (your open pull requests, via `gh`),
 //! `:term` (a terminal in the local clone of the GitHub repository on the page) and `:jump`
-//! (one fuzzy picker over every tab, pane and bookmark). Run it from
+//! (one fuzzy picker over every tab, pane and bookmark). It ships inside the Ermine bundle
+//! and Ermine starts it (`extras.enabled`); a build of your own runs from
 //! `startup = ["~/.cargo/bin/ermine-extras"]` in `~/.ermine/config.toml`, or by hand.
+//! It binds `<Space>o`, `<Space>p` and `<Space>T` (`DEFAULT_BINDINGS`) where those keys
+//! are free; the bindings go with it.
 //!
 //! The connection that registered the commands only serves `command.invoke`: each
 //! invocation is answered at once and then runs on a thread with a connection of its own,
@@ -30,9 +33,19 @@ adds :prs, :term and :jump until the browser goes away. Configuration:
 $ERMINE_DIR/extras.toml (default ~/.ermine/extras.toml). ERMINE_EXTRAS_DRY_RUN=1 shows the
 clone, checkout and terminal commands instead of running them.";
 
+/// Normal-mode keys the script binds while it runs, each only if nothing binds it yet
+/// (`keys.bind` with `if_unbound`): a default binding, `config.toml`, `:bind` all win.
+const DEFAULT_BINDINGS: &[(&str, &str)] = &[
+    ("<Space>o", "jump"),
+    ("<Space>p", "prs"),
+    ("<Space>T", "term"),
+];
+
 /// What every invocation shares.
 struct Ctx {
     config: Config,
+    /// `extras.toml`, as messages name it (`~/...`).
+    config_path: String,
     home: PathBuf,
     /// `$PATH` plus the usual install directories: a Dock-launched Ermine starts its
     /// scripts with a bare `$PATH`, where `gh` and `ply` are not.
@@ -111,12 +124,8 @@ impl Ctx {
     }
 
     fn gh(&self) -> Result<PathBuf, String> {
-        self.which("gh").ok_or_else(|| {
-            format!(
-                "gh (GitHub CLI) not found: install it, then run gh auth login --hostname {}",
-                self.config.github.host
-            )
-        })
+        self.which("gh")
+            .ok_or_else(|| gh_missing(&self.config.github.host, &self.config_path))
     }
 
     /// `gh` for `host`: `GH_HOST` selects the account for Enterprise hosts.
@@ -136,7 +145,7 @@ impl Ctx {
             .status()
             .is_ok_and(|s| s.success());
         if !logged_in {
-            return format!("gh is not logged in to {host}: run gh auth login --hostname {host}");
+            return gh_logged_out(host, &self.config_path);
         }
         format!("gh failed: {}", last_line(&out.stderr))
     }
@@ -179,6 +188,53 @@ impl Ctx {
             .map_err(|e| format!("{}: {e}", argv[0]))?;
         std::thread::spawn(move || child.wait());
         Ok(())
+    }
+}
+
+/// How to install gh: the package manager the platform has.
+const GH_INSTALL: &str = if cfg!(target_os = "macos") {
+    "brew install gh"
+} else {
+    "your package manager's gh (github-cli on Arch)"
+};
+
+/// `:prs` without `gh`: how to install it and log in, and for GitHub Enterprise the
+/// setting that names the host.
+fn gh_missing(host: &str, config: &str) -> String {
+    if host == "github.com" {
+        format!(
+            "prs needs the GitHub CLI: install it ({GH_INSTALL}), then run gh auth login in a \
+             terminal. GitHub Enterprise: set github.host in {config}, then gh auth login \
+             --hostname HOST"
+        )
+    } else {
+        format!(
+            "prs needs the GitHub CLI: install it ({GH_INSTALL}), then run gh auth login \
+             --hostname {host} in a terminal (github.host in {config})"
+        )
+    }
+}
+
+/// `gh` is there but has no login for `host`.
+fn gh_logged_out(host: &str, config: &str) -> String {
+    if host == "github.com" {
+        format!(
+            "gh is not logged in to github.com: run gh auth login in a terminal. GitHub \
+             Enterprise: set github.host in {config}, then gh auth login --hostname HOST"
+        )
+    } else {
+        format!(
+            "gh is not logged in to {host}: run gh auth login --hostname {host} in a terminal \
+             (github.host in {config})"
+        )
+    }
+}
+
+/// `path` with the home directory written `~`.
+fn tilde(path: &Path, home: &Path) -> String {
+    match path.strip_prefix(home) {
+        Ok(rest) if !home.as_os_str().is_empty() => format!("~/{}", rest.display()),
+        _ => path.display().to_string(),
     }
 }
 
@@ -683,6 +739,17 @@ fn register(client: &mut Client) -> Result<(), ClientError> {
     Ok(())
 }
 
+/// `DEFAULT_BINDINGS`, each only where the key is free. A key that cannot be bound is
+/// reported and the rest still are.
+fn bind_defaults(client: &mut Client) {
+    for (key, command) in DEFAULT_BINDINGS {
+        let params = json!({"key": key, "command": command, "if_unbound": true});
+        if let Err(e) = client.call("keys.bind", params) {
+            eprintln!("ermine-extras: binding {key} to {command}: {e}");
+        }
+    }
+}
+
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("--help" | "-h") => {
@@ -700,14 +767,15 @@ fn main() {
         None => {}
     }
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-    let config_path = ermine_rpc::ermine_dir().join("extras.toml");
-    let config = Config::load(&config_path).unwrap_or_else(|e| {
+    let config_file = ermine_rpc::ermine_dir().join("extras.toml");
+    let config = Config::load(&config_file).unwrap_or_else(|e| {
         // Started by Ermine, stderr lines show as errors.
         eprintln!("ermine-extras: {e} (using the defaults)");
         Config::default()
     });
     let ctx = Arc::new(Ctx {
         config,
+        config_path: tilde(&config_file, &home),
         path: search_path(&home),
         home,
         dry_run: std::env::var("ERMINE_EXTRAS_DRY_RUN").is_ok_and(|v| !v.is_empty() && v != "0"),
@@ -727,6 +795,7 @@ fn main() {
         eprintln!("ermine-extras: {e}");
         std::process::exit(1);
     }
+    bind_defaults(&mut client);
     // Serve invocations until the connection closes.
     while let Ok(msg) = client.next_message() {
         let Message::Request(Request {
@@ -816,6 +885,71 @@ mod tests {
         assert_eq!(text("work board", None).as_deref(), Some("b1"));
         assert_eq!(text("rustdocs", None).as_deref(), Some("w7:t1"));
         assert_eq!(text("zzzz", None), None);
+    }
+
+    #[test]
+    fn gh_messages_say_what_to_run() {
+        let m = gh_missing("github.com", "~/.ermine/extras.toml");
+        assert!(m.contains(GH_INSTALL), "{m}");
+        assert!(m.contains("gh auth login in a terminal"), "{m}");
+        assert!(m.contains("github.host in ~/.ermine/extras.toml"), "{m}");
+        let m = gh_missing("git.corp.example", "~/.ermine/extras.toml");
+        assert!(
+            m.contains("gh auth login --hostname git.corp.example"),
+            "{m}"
+        );
+        let m = gh_logged_out("github.com", "/x/extras.toml");
+        assert!(m.starts_with("gh is not logged in to github.com"), "{m}");
+        assert!(m.contains("github.host in /x/extras.toml"), "{m}");
+        let m = gh_logged_out("git.corp.example", "/x/extras.toml");
+        assert!(
+            m.contains("gh auth login --hostname git.corp.example"),
+            "{m}"
+        );
+        assert_eq!(
+            tilde(
+                Path::new("/home/u/.ermine/extras.toml"),
+                Path::new("/home/u")
+            ),
+            "~/.ermine/extras.toml"
+        );
+        assert_eq!(
+            tilde(Path::new("/srv/e/extras.toml"), Path::new("/home/u")),
+            "/srv/e/extras.toml"
+        );
+    }
+
+    /// The default keys are distinct and free in Ermine's normal-mode defaults on both
+    /// platforms: neither bound nor a prefix of a binding, nor bound as a prefix of them.
+    #[test]
+    fn default_bindings_are_free() {
+        use ermine_core::keys::{KeySequence, SequenceMatch};
+        let keys: std::collections::HashSet<&str> =
+            DEFAULT_BINDINGS.iter().map(|(k, _)| *k).collect();
+        assert_eq!(keys.len(), DEFAULT_BINDINGS.len());
+        for mac in [true, false] {
+            let defaults = ermine_core::defaults::default_bindings(mac);
+            for (key, command) in DEFAULT_BINDINGS {
+                assert!(["jump", "prs", "term"].contains(command));
+                let ours = KeySequence::parse(key).unwrap();
+                for (mode, k, c) in &defaults {
+                    if *mode != "normal" {
+                        continue;
+                    }
+                    let theirs = KeySequence::parse(k).unwrap();
+                    assert_eq!(
+                        ours.matches(&theirs),
+                        SequenceMatch::NoMatch,
+                        "{key} collides with {k} ({c})"
+                    );
+                    assert_eq!(
+                        theirs.matches(&ours),
+                        SequenceMatch::NoMatch,
+                        "{k} ({c}) is a prefix of {key}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

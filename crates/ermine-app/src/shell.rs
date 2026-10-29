@@ -228,13 +228,21 @@ fn after(event_loop: &ActiveEventLoop) {
     // Windows asked for by commands are created here, where the event loop is at hand.
     let pending = with_shell(|s| s.take_pending_windows()).unwrap_or_default();
     for p in pending {
-        let attrs = Window::default_attributes()
+        let mut attrs = Window::default_attributes()
             .with_title(if p.private {
                 "Ermine (private)"
             } else {
                 "Ermine"
             })
-            .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0));
+            .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0))
+            .with_active(!p.background);
+        // A restored window goes back where it was (session geometry).
+        if let Some(g) = p.geometry {
+            attrs = attrs.with_inner_size(winit::dpi::LogicalSize::new(g.width, g.height));
+            if windows::on_screen(event_loop.available_monitors(), g) {
+                attrs = attrs.with_position(winit::dpi::LogicalPosition::new(g.x, g.y));
+            }
+        }
         match event_loop.create_window(attrs) {
             Ok(window) => {
                 let window = Arc::new(window);
@@ -1174,7 +1182,7 @@ impl Shell {
         }
         // qutebrowser's command line: `ermine [URL] [:command ...]`. Commands run once the
         // first tab exists, in order; `:later <ms> <command>` sequences them.
-        let (commands, mut urls): (Vec<String>, Vec<String>) = std::env::args()
+        let (mut commands, mut urls): (Vec<String>, Vec<String>) = std::env::args()
             .skip(1)
             .filter(|a| !a.starts_with('-'))
             .partition(|a| a.starts_with(':'));
@@ -1182,18 +1190,31 @@ impl Shell {
         let mut urls = urls.into_iter().map(|u| self.fuzzy_url(&u));
         let explicit_url = urls.next();
         let more_urls: Vec<String> = urls.collect();
+        // `ermine ':session-load NAME'` (`:restart`, install.sh's upgrade) opens that
+        // session's tabs and windows instead of the start page and `_autosave`.
+        let mut restored = false;
+        if explicit_url.is_none()
+            && commands
+                .first()
+                .is_some_and(|c| c[1..].split_whitespace().next() == Some("session-load"))
+        {
+            let cmd = commands.remove(0);
+            self.run_command_line(&cmd[1..], None);
+            restored = !self.tabs.is_empty();
+        }
         // auto_save.session: restore what was open when Ermine last quit.
-        let restored = explicit_url.is_none()
-            && self.core.config.get_bool("auto_save.session")
-            && session::exists("_autosave")
-            && match session::load("_autosave") {
-                Ok(s) if !s.tabs.is_empty() => self.load_session_tabs(&s, true),
-                Ok(_) => false,
-                Err(e) => {
-                    self.core.config_warnings.push(e);
-                    false
-                }
-            };
+        let restored = restored
+            || (explicit_url.is_none()
+                && self.core.config.get_bool("auto_save.session")
+                && session::exists("_autosave")
+                && match session::load("_autosave") {
+                    Ok(s) if !s.tabs.is_empty() => self.load_session_tabs(&s, true),
+                    Ok(_) => false,
+                    Err(e) => {
+                        self.core.config_warnings.push(e);
+                        false
+                    }
+                });
         let url = explicit_url.unwrap_or_else(|| self.start_page());
         if restored || self.open_tab(&url, false, 0) {
             // Every further URL gets its own tab, in order, the last one current (as
@@ -3553,12 +3574,14 @@ impl Shell {
             first = Some(session::SessionWindow {
                 tabs: tabs_of(&self.tabs),
                 current: self.current,
+                geometry: self.window.as_deref().and_then(windows::geometry_of),
             });
         }
         for o in self.others.iter().filter(|o| !o.private && !o.closing) {
             let w = session::SessionWindow {
                 tabs: tabs_of(&o.tabs),
                 current: o.current,
+                geometry: o.window.as_deref().and_then(windows::geometry_of),
             };
             if first.is_none() {
                 first = Some(w);
@@ -3571,14 +3594,22 @@ impl Shell {
             tabs: first.tabs,
             current: first.current,
             windows,
+            geometry: first.geometry,
         }
     }
 
     /// Open a session's tabs; with `clear` the existing tabs are closed first. Returns
-    /// whether any tab was opened.
+    /// whether any tab was opened. The session's further windows open behind this one,
+    /// and every window goes back where it was; this one only when the session replaces
+    /// all of its tabs (startup, `--clear`).
     fn load_session_tabs(&mut self, s: &Session, clear: bool) -> bool {
         let old = if clear { self.tabs.len() } else { 0 };
         let first = self.tabs.len();
+        if old == first
+            && let (Some(g), Some(w)) = (s.geometry, self.window.clone())
+        {
+            windows::place_window(&w, g);
+        }
         let mut opened = 0;
         for (i, tab) in s.tabs.iter().enumerate() {
             let background = i != s.current.min(s.tabs.len() - 1);
@@ -3587,7 +3618,7 @@ impl Shell {
             }
         }
         for w in &s.windows {
-            self.open_window_tabs(w.tabs.clone(), w.current, false);
+            self.open_session_window(w);
         }
         // Close the pre-existing tabs now that the session's own are in place (from the
         // end: each one leaves the list at once).

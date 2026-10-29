@@ -35,9 +35,12 @@ and [binding](reference/KEYS.md). In the browser, `:help` opens all of this.
 - `ermine URL` in a terminal opens the URL in the Ermine that is already running.
 - Scripts in Python, Node or Rust add commands and bindings over the RPC socket
   ([RPC.md](RPC.md)); `startup = [...]` in the config starts them with Ermine.
-- `ermine-extras` adds `:jump` (one fuzzy picker over every tab, pane and bookmark),
-  `:prs` (your open pull requests) and `:term` (a terminal in the page's GitHub clone)
-  ([extras/README.md](../extras/README.md)).
+- Built in, from the bundled `ermine-extras`: `:jump` or `<Space>o` (one fuzzy picker over
+  every tab, pane and bookmark), `:prs` or `<Space>p` (your open pull requests, through
+  the GitHub CLI `gh`) and `:term` or `<Space>T` (a terminal in the page's GitHub clone).
+  `extras.enabled = false` turns them off ([extras/README.md](../extras/README.md)).
+- `./scripts/install.sh --upgrade` while Ermine runs restarts it on the new version with
+  the same windows, tabs and panes ([INSTALL.md](INSTALL.md#upgrading)).
 - `auto_save.session = true` reopens your tabs after a crash or restart, as Chrome does.
 - `ermine --check-config` checks your config without starting the browser.
 - `:adblock-update` once, and ads are blocked from then on.

@@ -56,6 +56,10 @@ fn bundle(release: bool) -> Result<()> {
         "ermine-cli",
         "--bin",
         "ermine-cli",
+        "-p",
+        "ermine-extras",
+        "--bin",
+        "ermine-extras",
     ]);
     if release {
         cmd.arg("--release");
@@ -100,12 +104,15 @@ fn bundle(release: bool) -> Result<()> {
     }
     std::fs::rename(&staging, &final_app)?;
     browser_plist(&final_app.join("Contents").join("Info.plist"))?;
-    // The RPC client ships inside the bundle; install.sh puts a launcher on PATH.
-    std::fs::copy(
-        target_path.join("ermine-cli"),
-        final_app.join("Contents").join("MacOS").join("ermine-cli"),
-    )
-    .context("copying ermine-cli")?;
+    // The RPC client ships inside the bundle (install.sh puts a launcher on PATH), and so
+    // does ermine-extras, which Ermine starts itself (`extras.enabled`).
+    for bin in ["ermine-cli", "ermine-extras"] {
+        std::fs::copy(
+            target_path.join(bin),
+            final_app.join("Contents").join("MacOS").join(bin),
+        )
+        .with_context(|| format!("copying {bin}"))?;
+    }
     println!("bundle ready: {}", final_app.display());
     Ok(())
 }
@@ -170,6 +177,10 @@ fn bundle(release: bool) -> Result<()> {
         "ermine-cli",
         "--bin",
         "ermine-cli",
+        "-p",
+        "ermine-extras",
+        "--bin",
+        "ermine-extras",
     ]);
     if release {
         cmd.arg("--release");
@@ -183,11 +194,13 @@ fn bundle(release: bool) -> Result<()> {
         cef::build_util::linux::bundle(&app_dir, &root.join("target").join(profile), "ermine")
             .map_err(|e| anyhow::anyhow!("{e}"))
             .context("assembling bundle")?;
-    std::fs::copy(
-        root.join("target").join(profile).join("ermine-cli"),
-        app_dir.join("ermine-cli"),
-    )
-    .context("copying ermine-cli")?;
+    for bin in ["ermine-cli", "ermine-extras"] {
+        std::fs::copy(
+            root.join("target").join(profile).join(bin),
+            app_dir.join(bin),
+        )
+        .with_context(|| format!("copying {bin}"))?;
+    }
     std::fs::copy(
         root.join("assets").join("ermine.png"),
         app_dir.join("ermine.png"),

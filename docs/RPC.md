@@ -82,7 +82,7 @@ pane unless they are given a `pane`.
 | `prompt.ask` | `kind` (`yesno`, `text`, `alert`, `choice`), `title`, `default?`, `items?` (for `choice`: strings; for `text`: suggestions listed in the completion panel and filtered as the answer is typed, as `gM` filters folders: strings or `{text, desc?, extra?}`) | `{answer}` once answered (`choice`: the index, plus `item`; `text` with `items`: plus `index`, the item whose `text` is the answer, or `null`); `-32002` when dismissed |
 | `command.register` | `name`, `desc?`, `args?: [{name, kind?, short?, desc?, choices?}]` (`kind`: `positional` default, `optional`, `vararg`, `flag`, `option`), `count?`, `modes?`, `maxsplit?` | `{name}`; the command exists until the connection closes; built-in names are refused |
 | `command.unregister` | `name` | `{name}` |
-| `keys.bind` | `key`, `command` (a command line), `mode?` (`normal`) | `{key, mode, command}`; session-only, removed when the connection closes |
+| `keys.bind` | `key`, `command` (a command line), `mode?` (`normal`), `if_unbound?` (bind only when nothing binds the key in that mode yet: a default, `config.toml`, `:bind` or another script) | `{key, mode, command, bound}`; session-only, removed when the connection closes; with `if_unbound` on a bound key, `bound` is `false`, `command` is what the key runs and nothing changes |
 | `keys.unbind` | `key`, `mode?` | `{key, mode}` |
 | `events.subscribe` | `types?: []` (empty = all; `tab.*` matches every `tab.` event, `pane.*` every `pane.` event) | `null` |
 | `events.unsubscribe` | | `null` |

@@ -4516,6 +4516,18 @@ pub static SETTINGS: &[SettingSpec] = &[
         restart: false,
         desc: "Show Markdown documents (`text/markdown`, `text/x-markdown`, and `text/plain` whose path ends in `.md` or `.markdown`, such as raw.githubusercontent.com and `file://` READMEs) rendered: headings, lists, tables, code. Raw HTML in the document is shown as text, and `javascript:`, `data:` and `file:` links as their text. The Raw checkbox at the top shows the text as served. Takes URL patterns. Documents over 1 MB stay raw. Applies to pages loaded after a change.",
     },
+    SettingSpec {
+        name: "extras.enabled",
+        ty: "Bool",
+        elem: "",
+        valid: &[],
+        min: None,
+        max: None,
+        none_ok: false,
+        supports_pattern: false,
+        restart: true,
+        desc: "Start the `ermine-extras` script that ships with Ermine once the first tab exists, as a `startup` entry would be: it adds `:jump` (a fuzzy picker over every tab, pane and bookmark), `:prs` (your open pull requests, through `gh`) and `:term` (a terminal in the local clone of the GitHub repository on the page), bound to `<Space>o`, `<Space>p` and `<Space>T` where those keys are free. Skipped when a `startup` entry runs an `ermine-extras` of its own. Its configuration is `extras.toml` in the Ermine home directory. Applies at the next start.",
+    },
 ];
 
 /// The default value of a setting, or None for an unknown name.
@@ -4892,6 +4904,7 @@ pub fn default_value(name: &str) -> Option<Value> {
         "content.javascript.jit" => Value::Bool(true),
         "content.viewer.json" => Value::Bool(true),
         "content.viewer.markdown" => Value::Bool(true),
+        "extras.enabled" => Value::Bool(true),
         _ => return None,
     })
 }

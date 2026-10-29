@@ -89,7 +89,8 @@ first. `./scripts/install.sh --help` prints the options:
 | `ERMINE_DIR=~/somewhere` | the home directory to create |
 | `ERMINE_SKIP_CODESIGN=1` | macOS: leave the bundle unsigned |
 | `ERMINE_CODESIGN_CERT=NAME` | macOS: sign with this identity instead of `ermine-codesign` |
-| `ERMINE_FORCE=1` | replace the bundle even though that copy of Ermine is running |
+| `ERMINE_FORCE=1` | replace the bundle even though that copy of Ermine is running and could not be restarted |
+| `ERMINE_NO_RESTART=1` | do not restart a running Ermine: stop instead, as before 1.4 |
 
 ### Code signing on macOS
 
@@ -103,8 +104,26 @@ the Mac or use `ERMINE_SKIP_CODESIGN=1`. Later installs reuse it.
 
 ## Upgrading
 
-Quit Ermine first (`:quit`): Chromium starts helper processes from the installed bundle,
-and the installer refuses to replace a bundle that is running.
+Ermine can stay open. When the installed copy is running on your home directory, the
+installer swaps it in one step:
+
+1. it asks the running Ermine (over RPC, with its `ermine-cli`) to save every window to
+   the session `_upgrade` and quit, and waits for it to exit (15 s at most);
+2. it replaces the bundle;
+3. it starts the new version detached from the terminal, which reopens the same windows
+   where they were, with their tabs, panes, layouts and current tabs, and deletes
+   `_upgrade`;
+4. it reports, e.g. `restarted Ermine 1.3.0 → 1.4.0 with 2 windows, 9 tabs`.
+
+Private windows are never saved, so they close (the installer says so). Pages reload, so
+form input that was not submitted is lost, as with `:restart`. Window positions and sizes
+are restored when the running version saved them, which 1.4 and later do; upgrading from
+1.3 restores the windows and tabs at default positions. If the running Ermine does not
+answer or does not exit in time, the installer kills nothing, replaces nothing and stops
+(Chromium starts helper processes from the installed bundle, so it cannot be replaced
+under a running browser); its windows are then still saved in `_upgrade`
+(`ermine ':session-load --force --delete _upgrade'`). `ERMINE_NO_RESTART=1` gives the old
+behaviour: stop when Ermine runs.
 
 ```sh
 cd ermine
