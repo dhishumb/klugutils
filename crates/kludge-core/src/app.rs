@@ -344,6 +344,10 @@ enum TerminalState {
 /// processes, instead of ten of each.
 pub struct Services {
     pub kv: Arc<dyn KvStore>,
+    /// The vector store. Read by the Notes tab, its CLI hooks and tests
+    /// only (the index and the chat get their own clones in
+    /// [`Services::with_embed`]), so a build without `tab-notes` has none.
+    #[cfg(any(test, feature = "tab-notes"))]
     pub vec: Arc<dyn VectorStore>,
     pub rt: tokio::runtime::Handle,
     pub lsp: Arc<LspManager>,
@@ -788,6 +792,7 @@ impl Services {
             #[cfg(feature = "tab-cloud")]
             cloud,
             kv,
+            #[cfg(any(test, feature = "tab-notes"))]
             vec,
             rt,
             lsp,

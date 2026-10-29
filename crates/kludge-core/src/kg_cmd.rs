@@ -760,8 +760,8 @@ pub(crate) fn why_file_card(
 /// The symbols `target` names (`name`, `path#name` or
 /// `repo:path#name`): [`Index::symbol`] (exact qualname, exact name, then
 /// a prefix), narrowed by `repo` (a canonical root) and by the target's
-/// repo name. `kg why` and `kg show` resolve with it.
-fn resolve_symbols(index: &Index, target: &str, repo: Option<&Path>) -> Vec<Symbol> {
+/// repo name. `kg why`, `kg show` and their completion resolve with it.
+pub(crate) fn resolve_symbols(index: &Index, target: &str, repo: Option<&Path>) -> Vec<Symbol> {
     let (repo_name, path, symbol) = parse_code_target(target);
     let query = if symbol.is_empty() {
         path.to_string()

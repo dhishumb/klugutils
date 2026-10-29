@@ -6,6 +6,27 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **Completion of names with spaces, parentheses, `:` or `#`.** Once part
+  of a request path such as `cfaas-aws (REAL AWS ...)/start addition
+  (StartFlowExecution)` or a note title was typed (`cfaas-aws\ \(REAL`,
+  or in quotes), zsh and bash handed `__complete` the word still escaped,
+  nothing matched and the shell fell back to file names. zsh now takes
+  the quoting off (`(Q)`, an open quote closed first); bash splits the
+  line itself, so a word typed with backslashes, `'...'` or `"..."`
+  arrives unquoted and `kl kg show repo:path#sym` is one word (bash's
+  `COMP_WORDS` broke it at the `:` and the reply doubled the `repo:`).
+  The inserted name comes back quoted for where it lands (`printf %q`,
+  or inside the open quote); on bash 3.2 an empty answer now falls back
+  to file names too (`complete -o default`). fish unescapes its current
+  token. `__complete kg show repo:path#sym` / `path#sym` now answers
+  `repo:path#qualname` (it answered nothing). Re-source the script
+  (`source <(kludge completions zsh)` / `bash`) in open shells.
+- The slim build (`--no-default-features`) compiles without the `field
+  vec is never read` warning: `Services::vec` exists only where something
+  reads it (`tab-notes`, tests).
+
 ## [5.16.0] — 2026-10-29
 
 **5.16.0** (minor): the last slice of quick access from the shell (slice 5 of

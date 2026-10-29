@@ -1715,14 +1715,42 @@ on a current-thread runtime) and their folders, saved providers
 Valkey connections (`ConnStore::list` + `profile`), the profile's
 `S3_BUCKETS` / `DYNAMODB_TABLES` (`scoped::configured_*`; the profile is
 `--profile` on the line, else `[profiles] active`), `kg` symbols
-(`Index::symbol` over `lookup_index`) and indexed roots (`--repo`). An
-area this build lacks answers nothing. Tests: `completions::tests`
+(`Index::symbol` over `lookup_index`; a `path#sym` / `repo:path#sym`
+word goes through `kg_cmd::resolve_symbols` and answers `<head as
+typed>#<qualname>`) and indexed roots (`--repo`). An area this build
+lacks answers nothing.
+
+**The scripts hand `__complete` unquoted words**: a request
+path or note title with spaces / parentheses arrives typed as `a\ \(b`
+or `'a (b'`. zsh: `${(@Q)words}`; the current word, when `(Q)` leaves
+`compstate[quote]` in it (an unclosed quote), gets that quote closed
+first (zsh sets `compstate[quote]` after a closed quote too, so it is
+not appended blindly); `compadd -U` without `-Q` quotes the insertion.
+bash: `COMP_WORDS` keeps the quoting and breaks on `COMP_WORDBREAKS`
+(`:` of `repo:path#sym`, `(`), so `__kludge_split` splits `COMP_LINE` up
+to `COMP_POINT` itself (whitespace outside quotes; `\x`, `'...'`,
+`"..."` taken off; no `eval`); a reply replaces readline's word (`$2`,
+after the last unquoted break character or an open quote), so each
+candidate drops the part of its word before `$2` and is `printf %q`'d,
+or escaped for the open quote (readline closes it); `complete -o
+default` falls back to files (bash 3.2 has no `compopt`). fish:
+`commandline -opc` is unescaped already, `-ct` goes through `string
+unescape` (no test drives fish: it was not on the dev machine).
+Tests: `completions::tests`
 (`the_first_word_and_the_verbs_come_from_the_tables`,
 `usage_lines_say_which_flags_take_a_value`,
 `http_send_completes_the_request_paths` over a read-only open of the
 HTTP fixture's store, `notes_show_completes_the_titles`,
 `kg_show_completes_the_symbols`, `the_scripts_parse` - `zsh -n`, `bash
--n`, `fish --no-execute`, each skipped without the shell). PROBE rows
+-n`, `fish --no-execute`, each skipped without the shell;
+`zsh_hands_complete_the_unquoted_words` - `zsh -f` with `compadd` /
+`_files` / `compdef` stubbed, set `words` / `CURRENT` /
+`compstate[quote]` - and
+`bash_hands_complete_the_unquoted_words_and_quotes_the_reply` - set
+`COMP_LINE` / `COMP_POINT` / `$2`, each reply put back on the line and
+re-read by bash - both over `drive`: a fake `kl` first on a sandboxed
+`PATH` logging its argv and printing the fixture names, which hold a
+space, parentheses, `:` and `#`). PROBE rows
 in `cli_out::probe_cli_latency`: `kl kg symbol`, `kl kg show`,
 `__complete http send a` / `col3/`, `__complete notes show`,
 `__complete kg show` (the fixture adds `fixture_repo`: 100 files, 2,000

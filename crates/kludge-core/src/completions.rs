@@ -51,11 +51,20 @@ const USAGE: &str = "kludge completions zsh|bash|fish\n\
      completions bash) in ~/.bashrc; fish: kludge completions fish | source\n\
      in ~/.config/fish/config.fish.";
 
+// zsh's `$words` hold each word as typed (`a\ \(b`, `'a (b'`): `(Q)` takes
+// that quoting off before `__complete` sees them. `(Q)` leaves a word with
+// an unclosed quote (`'a (b`) as it is, so when the result still holds
+// `compstate[quote]` that quote is closed first (`compstate[quote]` is set
+// after a closed one too). `compadd` (no `-Q`) quotes what it inserts, in
+// the style the word was started in.
 const ZSH: &str = r#"#compdef kludge kl
 # kludge / kl completion for zsh: source <(kludge completions zsh)
 _kludge() {
   local -a reply
-  reply=("${(@f)$(command ${words[1]} __complete "${(@)words[2,CURRENT]}" 2>/dev/null)}")
+  local q=${compstate[quote]}
+  local cur=${(Q)words[CURRENT]} t=${words[CURRENT]}$q
+  [[ -n $q && $cur == *$q* ]] && cur=${(Q)t}
+  reply=("${(@f)$(command ${(Q)words[1]} __complete "${(@Q)words[2,CURRENT-1]}" "$cur" 2>/dev/null)}")
   reply=(${reply:#})
   if (( ${#reply} )); then
     compadd -U -- "${reply[@]}"
@@ -66,27 +75,91 @@ _kludge() {
 compdef _kludge kludge kl
 "#;
 
-const BASH: &str = r#"# kludge / kl completion for bash: source <(kludge completions bash)
-_kludge() {
-  local out w
-  out=$(command "${COMP_WORDS[0]}" __complete "${COMP_WORDS[@]:1:COMP_CWORD}" 2>/dev/null)
-  COMPREPLY=()
-  if [[ -z $out ]]; then
-    compopt -o default 2>/dev/null
-    return 0
-  fi
-  local IFS=$'\n'
-  for w in $out; do
-    COMPREPLY+=("$(printf '%q' "$w")")
+// bash's `COMP_WORDS` keep the quoting as typed and break on
+// `COMP_WORDBREAKS` (the `:` of `repo:path#sym`, `(`, quotes), so the
+// script splits `COMP_LINE` up to the cursor itself - on whitespace
+// outside quotes, `\x` / `'...'` / `"..."` taken off, no `eval` - and
+// hands `__complete` those words. A reply replaces readline's word (`$2`:
+// it starts after the last unquoted `COMP_WORDBREAKS` character, or after
+// an open quote), so each candidate drops the part of its word typed
+// before that and is quoted for where it lands: `printf %q`, or as an open
+// quote needs it (readline closes the quote). No candidate: `-o default`,
+// file names (bash 3.2 has no `compopt`).
+const BASH: &str = r##"# kludge / kl completion for bash: source <(kludge completions bash)
+__kludge_split() {
+  local s=$1 n=${#1} i=0 c w= q= in=0
+  __kludge_words=()
+  __kludge_start=$n
+  while (( i < n )); do
+    c=${s:i:1}
+    if [[ $q == "'" ]]; then
+      if [[ $c == "'" ]]; then q=; else w+=$c; fi
+    elif [[ $q == '"' ]]; then
+      case $c in
+        '"') q= ;;
+        '\')
+          case ${s:i+1:1} in
+            '$'|'`'|'"'|'\') i=$((i + 1)); w+=${s:i:1} ;;
+            *) w+=$c ;;
+          esac ;;
+        *) w+=$c ;;
+      esac
+    else
+      case $c in
+        ' '|$'\t'|$'\n')
+          if (( in )); then __kludge_words+=("$w"); w=; in=0; fi
+          i=$((i + 1))
+          continue ;;
+      esac
+      if (( ! in )); then in=1; __kludge_start=$i; fi
+      case $c in
+        "'"|'"') q=$c ;;
+        '\') i=$((i + 1)); w+=${s:i:1} ;;
+        *) w+=$c ;;
+      esac
+    fi
+    i=$((i + 1))
   done
+  (( in )) || __kludge_start=$n
+  __kludge_words+=("$w")
+  __kludge_quote=$q
 }
-complete -F _kludge kludge kl
-"#;
+_kludge() {
+  local line=${COMP_LINE:0:COMP_POINT} cur=$2 out w r pre q start keep
+  local -a words
+  __kludge_split "$line"
+  words=("${__kludge_words[@]}")
+  start=$__kludge_start
+  keep=$(( ${#line} - ${#cur} - start ))
+  (( keep > 0 )) || keep=0
+  __kludge_split "${line:start:keep}"
+  pre=${__kludge_words[${#__kludge_words[@]}-1]}
+  q=$__kludge_quote
+  out=$(command "${words[0]}" __complete "${words[@]:1}" 2>/dev/null)
+  COMPREPLY=()
+  [[ -n $out ]] || return 0
+  while IFS= read -r w; do
+    r=${w:${#pre}}
+    case $q in
+      "'") r=${r//\'/\'\\\'\'} ;;
+      '"') r=${r//\\/\\\\}; r=${r//\"/\\\"}; r=${r//\$/\\\$}; r=${r//\`/\\\`} ;;
+      *) [[ -z $r ]] || printf -v r '%q' "$r" ;;
+    esac
+    COMPREPLY+=("$r")
+  done <<< "$out"
+}
+complete -o default -F _kludge kludge kl
+"##;
 
+// fish: `commandline -opc` gives the words before the cursor unescaped,
+// `-ct` the current one as typed, so it is unescaped here; an unclosed
+// quote fails `string unescape`, which leaves no prefix (fish narrows the
+// list itself). fish quotes what it inserts.
 const FISH: &str = r#"# kludge / kl completion for fish: kludge completions fish | source
 function __kludge_complete
     set -l words (commandline -opc)
-    command $words[1] __complete $words[2..-1] (commandline -ct) 2>/dev/null
+    set -l cur (commandline -ct | string unescape 2>/dev/null)
+    command $words[1] __complete $words[2..-1] "$cur" 2>/dev/null
 end
 complete -c kludge -f -a '(__kludge_complete)'
 complete -c kl -f -a '(__kludge_complete)'
@@ -202,13 +275,26 @@ impl Names {
     }
 
     /// The `kg` symbols whose name or qualname starts with `prefix`
-    /// (`Index::symbol`: exact, then a full-text prefix; at most 50).
+    /// (`Index::symbol`: exact, then a full-text prefix; at most 50). A
+    /// `path#sym` / `repo:path#sym` prefix keeps its head as typed: the
+    /// candidates are `<head>#<qualname>` of the symbols it resolves to
+    /// (`kg show`'s own resolution).
     fn symbols(&self, prefix: &str) -> Vec<String> {
         let Some((kv, vec)) = self.store() else {
             return Vec::new();
         };
         let index = crate::kg_cmd::lookup_index(kv.clone(), vec.clone());
         let mut out = Vec::new();
+        if let Some((head, sym)) = prefix.split_once('#') {
+            if sym.trim().is_empty() {
+                return out;
+            }
+            for s in crate::kg_cmd::resolve_symbols(&index, prefix, None) {
+                out.push(format!("{head}#{}", s.qualname));
+                out.push(format!("{head}#{}", s.name));
+            }
+            return out;
+        }
         for s in index.symbol(None, prefix) {
             out.push(s.name);
             out.push(s.qualname);
@@ -743,6 +829,258 @@ mod tests {
         assert_eq!(got, ["load_user"]);
         let got = candidates(&n, false, &w("kg show UserRepo."));
         assert_eq!(got, ["UserRepo.find"]);
+        // `repo:path#sym` and `path#sym`: the head kept as typed.
+        let repo = crate::kg_cmd::repo_label(_r.to_str().unwrap()).to_string();
+        let got = candidates(&n, false, &w(&format!("kg show {repo}:users.py#lo")));
+        assert_eq!(got, [format!("{repo}:users.py#load_user")]);
+        let got = candidates(&n, false, &w("kg show users.py#UserRepo.f"));
+        assert_eq!(got, ["users.py#UserRepo.find"]);
+        assert!(candidates(&n, false, &w("kg show nosuchrepo:users.py#lo")).is_empty());
+        assert!(candidates(&n, false, &w("kg show users.py#")).is_empty());
+    }
+
+    /// The fake program's candidates: a space, parentheses, `:` and `#`.
+    const FAKE_NAMES: &[&str] = &[
+        "cfaas-aws (REAL AWS - costs money - the AWS step only)/bedrock-addition/start addition (StartFlowExecution)",
+        "repo:src/lib.rs#load_user",
+        "Meeting notes",
+    ];
+
+    /// Drive `shell` (with the args `shell_args`) over its completion
+    /// script and `driver`, with a fake `kl` first on a sandboxed `PATH`:
+    /// it logs its argv (`A:<arg>` lines, then `END`) and prints the
+    /// [`FAKE_NAMES`] starting with its last argument. `(stdout, the fake's
+    /// calls)`, or `None` when the shell is not on PATH.
+    fn drive(shell: &str, shell_args: &[&str], driver: &str) -> Option<(String, Vec<Vec<String>>)> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::search::test_dir(&format!("completions-drive-{shell}"));
+        let bin = dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let kl = bin.join("kl");
+        std::fs::write(
+            &kl,
+            "#!/bin/sh\n\
+             for a in \"$@\"; do printf 'A:%s\\n' \"$a\" >> \"$KL_LOG\"; done\n\
+             printf 'END\\n' >> \"$KL_LOG\"\n\
+             last=\n\
+             for last in \"$@\"; do :; done\n\
+             while IFS= read -r n; do\n\
+               case $n in \"$last\"*) printf '%s\\n' \"$n\" ;; esac\n\
+             done < \"$KL_NAMES\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&kl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let names = dir.join("names");
+        std::fs::write(&names, FAKE_NAMES.join("\n") + "\n").unwrap();
+        let file = dir.join(format!("kludge.{shell}"));
+        std::fs::write(&file, script(shell).unwrap()).unwrap();
+        let log = dir.join("log");
+        let out = match std::process::Command::new(shell)
+            .args(shell_args)
+            .arg(driver)
+            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+            .env("SCRIPT", &file)
+            .env("KL_LOG", &log)
+            .env("KL_NAMES", &names)
+            .output()
+        {
+            Err(_) => {
+                eprintln!("skipped: no {shell}");
+                let _ = std::fs::remove_dir_all(&dir);
+                return None;
+            }
+            Ok(o) => o,
+        };
+        assert!(
+            out.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let mut calls = Vec::new();
+        let mut cur = Vec::new();
+        for l in std::fs::read_to_string(&log).unwrap_or_default().lines() {
+            match l.strip_prefix("A:") {
+                Some(a) => cur.push(a.to_string()),
+                None => calls.push(std::mem::take(&mut cur)),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        Some((String::from_utf8_lossy(&out.stdout).into_owned(), calls))
+    }
+
+    /// `drive`'s stdout split at its `--case` lines (the text before the
+    /// first dropped).
+    fn cases(stdout: &str) -> Vec<Vec<String>> {
+        stdout
+            .split("--case\n")
+            .skip(1)
+            .map(|c| c.lines().map(String::from).collect())
+            .collect()
+    }
+
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// zsh: a word typed escaped (`cfaas-aws\ \(REAL`) or quoted reaches
+    /// `__complete` unquoted, and `compadd` (stubbed: it prints its
+    /// arguments) gets the full name, without `-Q`, so zsh quotes it.
+    #[test]
+    fn zsh_hands_complete_the_unquoted_words() {
+        let driver = r#"
+compdef() { : }
+compadd() { print -r -- "--compadd"; print -rl -- "$@" }
+_files() { print -r -- "--files" }
+source "$SCRIPT"
+c() { CURRENT=$#words; print -r -- "--case"; _kludge }
+words=(kl http send 'cfaas-aws\ \(REAL'); c
+words=(kl http send "'cfaas-aws (REAL'"); c
+words=(kl http send '"cfaas-aws (REAL"'); c
+words=(kl kg show 'repo:src/lib.rs#lo'); c
+words=(kl notes show 'Meeting\ no'); c
+words=(kl http send zzz); c
+typeset -A compstate
+compstate[quote]="'"
+words=(kl http send "'cfaas-aws (REA"); c
+compstate[quote]='"'
+words=(kl http send '"cfaas-aws (REA'); c
+compstate[quote]="'"
+words=(kl http send "'cfaas-aws (REA'"); c
+"#;
+        let Some((stdout, calls)) = drive("zsh", &["-f", "-c"], driver) else {
+            return;
+        };
+        let full = FAKE_NAMES[0];
+        let got = cases(&stdout);
+        let added = |names: &[&str]| {
+            let mut v = argv(&["--compadd", "-U", "--"]);
+            v.extend(argv(names));
+            v
+        };
+        assert_eq!(calls.len(), 9, "{calls:?}");
+        // Inside an open quote (`compstate[quote]`): the quote closed, then
+        // taken off; zsh sets `compstate[quote]` after a closed one too.
+        for i in 6..9 {
+            assert_eq!(
+                calls[i],
+                argv(&["__complete", "http", "send", "cfaas-aws (REA"]),
+                "case {i}"
+            );
+            assert_eq!(got[i], added(&[full]), "case {i}");
+        }
+        for i in 0..3 {
+            assert_eq!(
+                calls[i],
+                argv(&["__complete", "http", "send", "cfaas-aws (REAL"]),
+                "case {i}"
+            );
+            assert_eq!(got[i], added(&[full]), "case {i}");
+        }
+        assert_eq!(
+            calls[3],
+            argv(&["__complete", "kg", "show", "repo:src/lib.rs#lo"])
+        );
+        assert_eq!(got[3], added(&["repo:src/lib.rs#load_user"]));
+        assert_eq!(
+            calls[4],
+            argv(&["__complete", "notes", "show", "Meeting no"])
+        );
+        assert_eq!(got[4], added(&["Meeting notes"]));
+        assert_eq!(got[5], argv(&["--files"]));
+    }
+
+    /// bash: the script splits `COMP_LINE` itself, so an escaped or quoted
+    /// word reaches `__complete` unquoted and `repo:path#sym` is one word
+    /// (`COMP_WORDS` breaks it at the `:`). Each reply replaces readline's
+    /// word (`$2`) and, put back on the line and read by bash again, is
+    /// the full name: `printf %q` outside quotes, raw inside an open quote
+    /// (readline adds the closing one).
+    #[test]
+    fn bash_hands_complete_the_unquoted_words_and_quotes_the_reply() {
+        let driver = r#"
+source "$SCRIPT"
+# t <line> <readline's word: $2> <the closing quote readline adds>
+t() {
+  local line=$1 cur=$2 close=$3 r a
+  COMP_LINE=$line
+  COMP_POINT=${#line}
+  COMPREPLY=()
+  _kludge kl "$cur" ""
+  echo "--case"
+  for r in "${COMPREPLY[@]}"; do
+    printf 'reply:%s\n' "$r"
+    eval "set -- ${line:0:${#line}-${#cur}}$r$close"
+    for a; do :; done
+    printf 'reread:%s\n' "$a"
+  done
+}
+full='cfaas-aws (REAL AWS - costs money - the AWS step only)/bedrock-addition/start addition (StartFlowExecution)'
+printf 'want:%s\n' "$(printf %q "$full")"
+COMP_WORDS=(kl http send 'cfaas-aws\ \(REAL'); COMP_CWORD=3
+t 'kl http send cfaas-aws\ \(REAL' 'cfaas-aws\ \(REAL' ''
+COMP_WORDS=(kl http send "'cfaas-aws (REAL'"); COMP_CWORD=3
+t "kl http send 'cfaas-aws (REAL'" "'cfaas-aws (REAL'" ''
+COMP_WORDS=(kl http send '"cfaas-aws (REAL"'); COMP_CWORD=3
+t 'kl http send "cfaas-aws (REAL"' '"cfaas-aws (REAL"' ''
+COMP_WORDS=(kl http send "'cfaas-aws (REA"); COMP_CWORD=3
+t "kl http send 'cfaas-aws (REA" 'cfaas-aws (REA' "'"
+COMP_WORDS=(kl http send '"cfaas-aws (REA'); COMP_CWORD=3
+t 'kl http send "cfaas-aws (REA' 'cfaas-aws (REA' '"'
+COMP_WORDS=(kl kg show repo : 'src/lib.rs#lo'); COMP_CWORD=5
+t 'kl kg show repo:src/lib.rs#lo' 'src/lib.rs#lo' ''
+COMP_WORDS=(kl notes show 'Meeting\ no'); COMP_CWORD=3
+t 'kl notes show Meeting\ no' 'Meeting\ no' ''
+COMP_WORDS=(kl http send ''); COMP_CWORD=3
+t 'kl http send zzz' 'zzz' ''
+"#;
+        let Some((stdout, calls)) = drive("bash", &["--norc", "--noprofile", "-c"], driver) else {
+            return;
+        };
+        let full = FAKE_NAMES[0];
+        let want = stdout
+            .lines()
+            .find_map(|l| l.strip_prefix("want:"))
+            .unwrap()
+            .to_string();
+        assert!(want.contains("\\ \\("), "{want}");
+        let got = cases(&stdout);
+        let reply = |r: &str, reread: &str| vec![format!("reply:{r}"), format!("reread:{reread}")];
+        assert_eq!(calls.len(), 8, "{calls:?}");
+        // Escaped, closed '...', closed "...": the `%q` full name.
+        for i in 0..3 {
+            assert_eq!(
+                calls[i],
+                argv(&["__complete", "http", "send", "cfaas-aws (REAL"]),
+                "case {i}"
+            );
+            assert_eq!(got[i], reply(&want, full), "case {i}");
+        }
+        // Inside an open quote: as typed, readline closes the quote.
+        for i in 3..5 {
+            assert_eq!(
+                calls[i],
+                argv(&["__complete", "http", "send", "cfaas-aws (REA"]),
+                "case {i}"
+            );
+            assert_eq!(got[i], reply(full, full), "case {i}");
+        }
+        // `repo:path#sym`: one word for `__complete`; the reply is the part
+        // after the `:` (readline's word).
+        assert_eq!(
+            calls[5],
+            argv(&["__complete", "kg", "show", "repo:src/lib.rs#lo"])
+        );
+        assert_eq!(got[5].len(), 2, "{:?}", got[5]);
+        assert!(got[5][0].starts_with("reply:src/lib.rs"), "{:?}", got[5]);
+        assert_eq!(got[5][1], "reread:repo:src/lib.rs#load_user");
+        assert_eq!(
+            calls[6],
+            argv(&["__complete", "notes", "show", "Meeting no"])
+        );
+        assert_eq!(got[6], reply("Meeting\\ notes", "Meeting notes"));
+        // No candidate: no reply (`-o default` lists the files).
+        assert_eq!(calls[7], argv(&["__complete", "http", "send", "zzz"]));
+        assert!(got[7].is_empty(), "{:?}", got[7]);
     }
 
     /// Each script passes its shell's syntax check (`zsh -n`, `bash -n`,
