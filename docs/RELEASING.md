@@ -19,6 +19,20 @@ a major release, with an **Upgrading** part in its CHANGELOG section that names 
 
 ## Steps (about 15 minutes plus the upload)
 
+### 0. Check CEF
+
+```sh
+cargo xtask cef-check
+```
+
+It prints the CEF and `cef` crate Ermine builds with, the newest stable CEF for macOS arm64
+and Linux x86_64 (with the Chromium version behind each), the newest `cef` crate, and
+whether Chrome's stable channel has a newer security release on the same Chromium branch.
+It only reads (network: the CEF build index, crates.io, Google's version history) and
+exits 1 when a newer `cef` crate is out or `CEF_BUILD_DATE` in
+`crates/ermine-app/src/main.rs` does not match the CEF in use. A newer CEF is not folded
+into another release: it ships first, as its own patch release (see *CEF updates* below).
+
 ### 1. Bump the version
 
 Single source of truth: `[workspace.package].version` in `Cargo.toml`. Every crate inherits
@@ -124,6 +138,22 @@ cd ermine-${VERSION}-${TRIPLE}
 ERMINE_BUNDLE=. ./scripts/install.sh --upgrade
 ermine --version          # -> ermine ${VERSION}
 ```
+
+## CEF updates
+
+Chromium ships security fixes about weekly, so a stale CEF is the main real-world risk.
+When `cargo xtask cef-check` reports a newer `cef` crate, release it on its own, as a patch
+("CEF 15x.y.z: Chromium security fixes"), before anything else:
+
+1. `cargo update -p cef -p cef-dll-sys` (a new Chromium major needs the `cef` version in the
+   root `Cargo.toml` raised first). The crate's build metadata names the CEF version
+   (`156.2.0+156.0.14` is CEF 156.0.14); `CEF_PATH` gets a directory per CEF version, so
+   the first build downloads it.
+2. Set `CEF_BUILD_DATE` in `crates/ermine-app/src/main.rs` to the date `cef-check` prints
+   for the new build, and run `cef-check` again: it must exit 0.
+3. Read the cef-rs changelog between the two versions for API changes, build, and run the
+   usual gates, including both smoke runs on megabox.
+4. Release as above. `ermine://version` shows the new CEF, its build date and age.
 
 ## Re-tagging
 

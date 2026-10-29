@@ -1,0 +1,54 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>devices</title>
+<body style="font: 15px sans-serif; margin: 20px">
+<h1>Device APIs Ermine has no UI for</h1>
+<p>WebUSB, WebHID, Web Serial and Web Bluetooth open a device chooser; MIDI with sysex asks
+for a permission. Ermine denies all of them without a prompt. The button needs a user
+gesture (<code>:click-element id all</code>); the title becomes <code>devices done</code> and
+<code>window.__devices</code> holds <code>{api: "ErrorName after N ms" | "unavailable" |
+"resolved"}</code>. <code>devices.html?midi</code> runs the MIDI request on load (it needs
+no gesture).</p>
+<button id="all" onclick="requestAll()">request every device</button>
+<pre id="log"></pre>
+<script src="common.js"></script>
+<script>
+window.__devices = {};
+function attempt(name, make) {
+    const t0 = performance.now();
+    let p;
+    try {
+        p = make();
+    } catch (e) {
+        p = Promise.reject(e);
+    }
+    if (!p) {
+        window.__devices[name] = "unavailable";
+        log(name + ": unavailable");
+        return Promise.resolve();
+    }
+    return p.then(
+        () => { window.__devices[name] = "resolved"; },
+        e => { window.__devices[name] = e.name + " after " + Math.round(performance.now() - t0) + " ms"; }
+    ).then(() => log(name + ": " + window.__devices[name]));
+}
+function midi() {
+    return attempt("midi_sysex", () => navigator.requestMIDIAccess && navigator.requestMIDIAccess({sysex: true}));
+}
+function requestAll() {
+    document.title = "devices running";
+    // All called inside the click: each needs transient user activation. Bluetooth last,
+    // in case its request consumes the activation.
+    Promise.all([
+        attempt("usb", () => navigator.usb && navigator.usb.requestDevice({filters: []})),
+        attempt("hid", () => navigator.hid && navigator.hid.requestDevice({filters: []})),
+        attempt("serial", () => navigator.serial && navigator.serial.requestPort()),
+        midi(),
+        attempt("bluetooth", () => navigator.bluetooth && navigator.bluetooth.requestDevice({acceptAllDevices: true})),
+    ]).then(() => { document.title = "devices done"; });
+}
+if (location.search.slice(1) === "midi") {
+    midi().then(() => { document.title = "midi done"; });
+}
+</script>
+</body>

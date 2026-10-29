@@ -62,6 +62,8 @@ What it checks, in order:
 - Startup: the RPC socket answers, `version` reports this version, a full Chromium
   version and protocol 1; the first tab opens.
 - Tabs and pages: `:open -t`, `eval document.title`, `ermine://version`.
+- The startup line reads `sandbox: on (...)`, `site isolation: on (...)` (`hardening.rs`
+  looks at the renderers: a nested PID namespace and seccomp-bpf on Linux).
 - Panes, by the focused pane's `innerWidth`: `:pane-new`, `:pane-focus left`, `:pane-zoom`
   twice, `:pane-break`, `:pane-move 2`, `:tab-merge 2`, `:pane-close`, the last pane
   closing its tab, a removed `:tile-focus` refused.
@@ -75,6 +77,9 @@ What it checks, in order:
 - Hints on `tools/testpages`: 8 labels in shadow DOM, 4 on a portal menu (and following
   one clicks it), 6 in a modal `<dialog>` with the labels in the top layer, `scroll-page`
   on a scroll-locked page.
+- `devices.html`: WebUSB, WebHID, Web Serial and Web Bluetooth are absent or refused at
+  once, MIDI sysex is denied without a prompt; `frames.html`: a web page cannot frame
+  `ermine://bookmarks` or navigate to `qute://version`.
 - The tab bar: `tabs.show never` gives the page 26 px, `tabs.position bottom`, a vertical
   tab bar refused.
 - Windows: `:open -w`, `:close` closes one window and Ermine keeps running.

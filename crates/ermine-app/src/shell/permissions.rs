@@ -1,12 +1,15 @@
 //! Site permissions: camera, microphone and screen sharing (`getUserMedia`,
 //! `getDisplayMedia`) through `on_request_media_access_permission`, notifications through
-//! `on_show_permission_prompt`. `content.media.*`, `content.desktop_capture` and
-//! `content.notifications.enabled` decide for the requesting origin (`[[pattern]]`
-//! overrides apply); `ask` asks with a yes/no prompt, whose `--save` (`Y`/`N`) keeps the
-//! answer for that origin in autoconfig.toml. Alloy's own handling denies everything.
+//! `on_show_permission_prompt`, which also denies MIDI sysex without a prompt. The device
+//! choosers (WebUSB, WebHID, Web Serial, Web Bluetooth) have no CEF callback; those APIs
+//! are turned off (`hardening::DISABLED_BLINK_FEATURES`). `content.media.*`,
+//! `content.desktop_capture` and `content.notifications.enabled` decide for the requesting
+//! origin (`[[pattern]]` overrides apply); `ask` asks with a yes/no prompt, whose `--save`
+//! (`Y`/`N`) keeps the answer for that origin in autoconfig.toml. Alloy's own handling
+//! ignores the rest (the page's promise stays pending).
 
 use super::*;
-use ermine_core::permissions::{Decision, Feature, decide};
+use ermine_core::permissions::{Decision, Feature, PromptAction, decide, prompt_action};
 
 wrap_permission_handler! {
     pub(super) struct ErminePermissionHandler;
@@ -46,10 +49,17 @@ wrap_permission_handler! {
         ) -> ::std::os::raw::c_int {
             let origin = cef_str(requesting_origin);
             tracing::info!(origin, prompt_id, requested_permissions, "permission prompt");
-            // Only notifications have a setting; the rest keep Alloy's default (ignored).
             let Some(cb) = callback else { return 0 };
-            if requested_permissions != PermissionRequestTypes::NOTIFICATIONS.get_raw() {
-                return 0;
+            match prompt_action(requested_permissions) {
+                // A device API Ermine has no UI for: no prompt, no setting.
+                PromptAction::Deny => {
+                    tracing::info!(origin, requested_permissions, "device permission denied");
+                    cb.cont(PermissionRequestResult::DENY);
+                    return 1;
+                }
+                PromptAction::Notifications => {}
+                // The rest keep Alloy's default (ignored).
+                PromptAction::Default => return 0,
             }
             let cb = ThreadSafe(cb.clone());
             shell_call(move |s| {

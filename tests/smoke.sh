@@ -167,6 +167,15 @@ else
     fail "ermine://version does not show $version"
 fi
 
+# --- Chromium's sandbox and site isolation: the startup line looks at the renderers
+# themselves (Linux: nested PID namespace + seccomp-bpf in /proc/PID/status).
+sandbox_line() { grep -m1 -oE 'sandbox: [a-z]+ \(.*\), site isolation: [a-z]+ \(.*\)' "$log"; }
+if retry 35 sandbox_line >/dev/null && [[ $(sandbox_line) == 'sandbox: on ('*'), site isolation: on ('* ]]; then
+    pass "startup: $(sandbox_line)"
+else
+    fail "startup sandbox line: expected sandbox: on, site isolation: on; got: $(sandbox_line)"
+fi
+
 # --- panes: a tab owns its panes (dwm: master left, stack right). Widths tell them apart:
 # the focused pane's innerWidth is the whole tab alone or zoomed, the master column's share
 # when it is the master, the rest when it is in the stack.
@@ -601,6 +610,44 @@ if retry 10 asked_since "$before" && cli :prompt-accept no >/dev/null &&
     pass "content.media.audio_video_capture ask: prompted, answered no, getUserMedia denied"
 else
     fail "audio_video_capture ask: expected a prompt and gum NotAllowedError after no, got: $(gum_title)"
+fi
+
+# --- device APIs Ermine has no UI for: WebUSB, WebHID, Web Serial and Web Bluetooth are
+# turned off (absent, or refused at once), MIDI sysex is denied without a prompt.
+open_page devices.html
+cli :click-element id all >/dev/null
+if retry 10 eval_is 'document.title' 'devices done'; then
+    out=$(cli eval 'JSON.stringify(window.__devices)')
+    bad=$(python3 -I -B -c '
+import json, sys
+d = json.loads(sys.argv[1])
+bad = [f"{k}: {d.get(k)}" for k in ("usb", "hid", "serial", "bluetooth")
+       if not (d.get(k) == "unavailable" or " after " in (d.get(k) or ""))]
+if not (d.get("midi_sysex") or "").startswith("NotAllowedError"):
+    bad.append("midi_sysex: " + str(d.get("midi_sysex")))
+print(", ".join(bad))' "$out")
+    if [[ -z $bad ]] && grep -q 'device permission denied' "$log"; then
+        pass "device APIs refused without a prompt: $out"
+    else
+        fail "device APIs: ${bad:-no 'device permission denied' in the log}; got $out"
+    fi
+else
+    fail "device APIs: requests did not settle within 10 s (a chooser or prompt waiting?): $(cli eval 'JSON.stringify(window.__devices)')"
+fi
+
+# --- a web page cannot frame or navigate to Ermine's own pages (display-isolated schemes)
+cli ":open $pages/frames.html?frame=ermine://bookmarks" >/dev/null
+if retry 10 eval_is 'document.title' 'frame blocked'; then
+    pass "a web page framing ermine://bookmarks: blocked"
+else
+    fail "a web page framing ermine://bookmarks: $(cli eval 'document.title')"
+fi
+cli ":open $pages/frames.html?nav=qute://version" >/dev/null
+sleep 2
+if [[ $(cli eval 'location.href') == "$pages/frames.html?nav=qute://version" ]]; then
+    pass "a web page navigating to qute://version: stayed on the page"
+else
+    fail "a web page navigating to qute://version: now on $(cli eval 'location.href')"
 fi
 kill "$pages_pid" 2>/dev/null
 
