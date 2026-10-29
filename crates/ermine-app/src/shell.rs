@@ -34,6 +34,7 @@ mod hints;
 mod marks;
 pub mod pages;
 mod panes;
+mod permissions;
 mod rpc;
 mod scripts;
 mod spawn;
@@ -512,6 +513,17 @@ impl std::fmt::Debug for ShellCall {
     }
 }
 
+/// URLs the OS asked to open (macOS open events: a link clicked in another app, an HTML
+/// file from Finder). The launch event comes before the window and CEF are ready, so they
+/// wait here for `open_initial_tab` instead of racing it through the event queue.
+static EXTERNAL_URLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn open_external(urls: Vec<String>) {
+    EXTERNAL_URLS.lock().unwrap().extend(urls);
+    call_on_main(|s| s.open_external_urls());
+}
+
 /// Run `f` on the main thread with the shell, from any thread.
 pub fn call_on_main(f: impl FnOnce(&mut Shell) + Send + 'static) {
     send(UserEvent::Call(ShellCall(Box::new(f))));
@@ -605,6 +617,8 @@ pub struct Shell {
     /// Prompts waiting behind the active one (qutebrowser's PromptQueue).
     prompts: VecDeque<Prompt>,
     active_prompt: Option<Prompt>,
+    /// `prompt-accept --save` is running: a permission prompt keeps its answer.
+    prompt_save: bool,
     /// Name `:session-save` without arguments writes to (`session.default_name`, or the
     /// session last loaded without `--temp`).
     current_session: Option<String>,
@@ -700,6 +714,7 @@ impl Shell {
             history: History::open(crate::ermine_dir().join("history.sqlite")),
             prompts: VecDeque::new(),
             active_prompt: None,
+            prompt_save: false,
             current_session: None,
             cef_ready: false,
             next_cef_work: None,
@@ -1117,15 +1132,18 @@ impl Shell {
 
     /// The first tab: the URL from the command line, else the start page.
     fn open_initial_tab(&mut self) {
-        if !self.tabs.is_empty() || self.quitting {
+        // Runs from both `resumed` and `CefReady`; only the later of the two can open a tab
+        // (and must find the OS's launch URLs still queued).
+        if !self.tabs.is_empty() || self.quitting || !self.cef_ready || self.window.is_none() {
             return;
         }
         // qutebrowser's command line: `ermine [URL] [:command ...]`. Commands run once the
         // first tab exists, in order; `:later <ms> <command>` sequences them.
-        let (commands, urls): (Vec<String>, Vec<String>) = std::env::args()
+        let (commands, mut urls): (Vec<String>, Vec<String>) = std::env::args()
             .skip(1)
             .filter(|a| !a.starts_with('-'))
             .partition(|a| a.starts_with(':'));
+        urls.append(&mut EXTERNAL_URLS.lock().unwrap());
         let mut urls = urls.into_iter().map(|u| self.fuzzy_url(&u));
         let explicit_url = urls.next();
         let more_urls: Vec<String> = urls.collect();
@@ -1156,6 +1174,21 @@ impl Shell {
                 self.run_command_line(&cmd[1..], None);
             }
             self.run_startup_scripts();
+        }
+    }
+
+    /// URLs from the OS (`open_external`): before the first tab they are the command
+    /// line's URLs, afterwards they open as `ermine URL` from another process would
+    /// (`new_instance_open_target`).
+    fn open_external_urls(&mut self) {
+        if !self.cef_ready || self.tabs.is_empty() {
+            return; // open_initial_tab takes them
+        }
+        let urls = std::mem::take(&mut *EXTERNAL_URLS.lock().unwrap());
+        if !urls.is_empty() {
+            let mut p = serde_json::Map::new();
+            p.insert("urls".into(), serde_json::json!(urls));
+            let _ = self.rpc_instance_open(&p);
         }
     }
 
@@ -2619,7 +2652,9 @@ impl Shell {
             }
             "prompt-accept" => {
                 let value = args.pos(0).map(str::to_string);
+                self.prompt_save = args.flag("save");
                 self.prompt_accept(value);
+                self.prompt_save = false;
             }
             "prompt-item-focus" => {
                 let which = args.pos(0).unwrap_or("next").to_string();
@@ -4125,6 +4160,9 @@ wrap_client! {
         }
         fn download_handler(&self) -> Option<DownloadHandler> {
             Some(ErmineDownloadHandler::new())
+        }
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(permissions::ErminePermissionHandler::new())
         }
     }
 }

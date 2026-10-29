@@ -16,6 +16,7 @@ pub mod keyparser;
 pub mod keys;
 pub mod modeman;
 pub mod panes;
+pub mod permissions;
 pub mod removed;
 pub mod runner;
 pub mod settings;

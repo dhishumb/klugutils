@@ -114,8 +114,10 @@ else
     fail "--check-config on an empty home directory: exit $status, output: $out"
 fi
 
-# --- start; the scheduled quit is a safety net should `:quit` below never arrive
-"$bundle/ermine" about:blank ':later 90000 quit' >"$log" 2>&1 &
+# --- start; the scheduled quit is a safety net should `:quit` below never arrive. Chromium's
+# fake camera and microphone stand in for devices (not its fake UI, which would bypass the
+# permission prompt under test).
+"$bundle/ermine" --use-fake-device-for-media-stream about:blank ':later 90000 quit' >"$log" 2>&1 &
 ermine_pid=$!
 
 start=$SECONDS
@@ -500,6 +502,36 @@ if retry 5 eval_is 'document.getElementById("content").scrollTop > 0' true; then
     pass "scroll-page scrolls the content div of an overflow:hidden page"
 else
     fail "scroll-page: content div did not scroll"
+fi
+
+# --- camera and microphone (fake devices, see the start line): the setting decides,
+# `ask` asks with a yes/no prompt, and the answer reaches getUserMedia.
+gum_title() { cli eval 'document.title' 2>/dev/null; }
+gum_is() { [[ $(gum_title) == "$1"* ]]; }
+cli :set -t content.media.audio_video_capture false >/dev/null
+cli ":open $pages/media.html?gum" >/dev/null
+if retry 10 gum_is 'gum NotAllowedError'; then
+    pass "content.media.audio_video_capture false: getUserMedia denied"
+else
+    fail "audio_video_capture false: expected gum NotAllowedError, got: $(gum_title)"
+fi
+cli :set -t content.media.audio_video_capture true >/dev/null
+cli :reload >/dev/null
+if retry 10 gum_is 'gum ok 2'; then
+    pass "content.media.audio_video_capture true: $(gum_title)"
+else
+    fail "audio_video_capture true: expected gum ok 2, got: $(gum_title)"
+fi
+asks() { grep -c 'media access requested' "$log"; }
+asked_since() { (($(asks) > $1)); }
+before=$(asks)
+cli :set -t content.media.audio_video_capture ask >/dev/null
+cli :reload >/dev/null
+if retry 10 asked_since "$before" && cli :prompt-accept no >/dev/null &&
+    retry 10 gum_is 'gum NotAllowedError'; then
+    pass "content.media.audio_video_capture ask: prompted, answered no, getUserMedia denied"
+else
+    fail "audio_video_capture ask: expected a prompt and gum NotAllowedError after no, got: $(gum_title)"
 fi
 kill "$pages_pid" 2>/dev/null
 

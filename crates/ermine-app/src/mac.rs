@@ -5,13 +5,22 @@
 //! swizzles `sendEvent:` on whatever class the shared application has. So we create our own
 //! subclass *before* winit touches `NSApp`, and both cooperate: winit's swizzled `sendEvent:`
 //! calls our original implementation, which maintains the CEF flag and calls `super`.
+//!
+//! It also takes the Apple Events a default browser gets: `GURL` (a link clicked in another
+//! app) and `odoc` (an HTML file opened from Finder). winit's app delegate implements
+//! neither `application:openURLs:` nor `application:openFiles:`, so the handlers are
+//! installed on `NSApplicationWillFinishLaunchingNotification`: after AppKit's defaults,
+//! before it dispatches the launch event (a link that starts Ermine).
 
 use cef::application_mac::{CefAppProtocol, CrAppControlProtocol, CrAppProtocol};
 use objc2::{
-    ClassType, DefinedClass, MainThreadMarker, define_class, extern_methods, msg_send,
+    ClassType, DefinedClass, MainThreadMarker, class, define_class, extern_methods, msg_send,
+    rc::Retained,
     runtime::{AnyObject, Bool, NSObjectProtocol},
+    sel,
 };
-use objc2_app_kit::{NSApp, NSApplication, NSEvent};
+use objc2_app_kit::{NSApp, NSApplication, NSApplicationWillFinishLaunchingNotification, NSEvent};
+use objc2_foundation::{NSString, NSURL};
 use std::cell::Cell;
 
 #[derive(Default)]
@@ -34,6 +43,20 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), sendEvent: event] };
             if !was_sending {
                 self.set_handling_send_event(false);
+            }
+        }
+
+        #[unsafe(method(ermineWillFinishLaunching:))]
+        unsafe fn will_finish_launching(&self, _note: &AnyObject) {
+            install_open_handlers(self);
+        }
+
+        #[unsafe(method(ermineOpenURL:withReplyEvent:))]
+        unsafe fn open_url(&self, event: &AnyObject, _reply: &AnyObject) {
+            let urls = unsafe { event_urls(event) };
+            tracing::info!(?urls, "open event");
+            if !urls.is_empty() {
+                crate::shell::open_external(urls);
             }
         }
 
@@ -82,9 +105,59 @@ impl ErmineApplication {
 /// Must be called on the main thread before anything else (winit included) creates `NSApp`.
 pub fn install_application() {
     let mtm = MainThreadMarker::new().expect("install_application must run on the main thread");
-    let _ = ErmineApplication::shared_application();
+    let app = ErmineApplication::shared_application();
     assert!(
         NSApp(mtm).isKindOfClass(ErmineApplication::class()),
         "NSApp was created before ErmineApplication; CEF protocol conformance would be missing"
     );
+    unsafe {
+        let center: *mut AnyObject = msg_send![class!(NSNotificationCenter), defaultCenter];
+        let _: () = msg_send![center, addObserver: &*app,
+            selector: sel!(ermineWillFinishLaunching:),
+            name: NSApplicationWillFinishLaunchingNotification,
+            object: std::ptr::null::<AnyObject>()];
+    }
+}
+
+const fn four_cc(s: &[u8; 4]) -> u32 {
+    u32::from_be_bytes(*s)
+}
+
+/// `GURL`/`GURL` (kInternetEventClass/kAEGetURL) and `aevt`/`odoc` (kAEOpenDocuments).
+fn install_open_handlers(app: &ErmineApplication) {
+    unsafe {
+        let manager: *mut AnyObject =
+            msg_send![class!(NSAppleEventManager), sharedAppleEventManager];
+        for (class, id) in [(b"GURL", b"GURL"), (b"aevt", b"odoc")] {
+            let _: () = msg_send![manager, setEventHandler: app,
+                andSelector: sel!(ermineOpenURL:withReplyEvent:),
+                forEventClass: four_cc(class),
+                andEventID: four_cc(id)];
+        }
+    }
+}
+
+/// The direct object (`----`) of an open event: the URL string of `GURL`, the file URLs
+/// of `odoc` (a list, 1-based).
+unsafe fn event_urls(event: &AnyObject) -> Vec<String> {
+    unsafe {
+        let direct: Option<Retained<AnyObject>> =
+            msg_send![event, paramDescriptorForKeyword: four_cc(b"----")];
+        let Some(direct) = direct else {
+            return Vec::new();
+        };
+        let id: u32 = msg_send![event, eventID];
+        if id != four_cc(b"odoc") {
+            let url: Option<Retained<NSString>> = msg_send![&*direct, stringValue];
+            return url.map(|u| u.to_string()).into_iter().collect();
+        }
+        let count: isize = msg_send![&*direct, numberOfItems];
+        (1..=count)
+            .filter_map(|i| {
+                let item: Option<Retained<AnyObject>> = msg_send![&*direct, descriptorAtIndex: i];
+                let url: Option<Retained<NSURL>> = msg_send![&*item?, fileURLValue];
+                url?.absoluteString().map(|s| s.to_string())
+            })
+            .collect()
+    }
 }

@@ -594,7 +594,7 @@ impl Shell {
 
     /// `ermine URL...` from another process (or qutebrowser's IPC): open per
     /// `new_instance_open_target`, then run the `:commands`.
-    fn rpc_instance_open(&mut self, p: &Map<String, Json>) -> Result<Json, RpcError> {
+    pub(super) fn rpc_instance_open(&mut self, p: &Map<String, Json>) -> Result<Json, RpcError> {
         let mut urls = list_of(p, "urls");
         let commands = list_of(p, "commands");
         let cwd = str_of(p, "cwd");
