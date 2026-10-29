@@ -352,6 +352,10 @@ impl Gfx {
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .expect("surface config");
         config.present_mode = wgpu::PresentMode::AutoVsync;
+        // Two swapchain images instead of wgpu's three: the chrome redraws only on events,
+        // so a third buffer buys no smoothness and costs a full-window image (15 MB for
+        // 1200x800 points on a Retina display).
+        config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
 
         let ctx = egui::Context::default();
