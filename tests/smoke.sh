@@ -652,6 +652,70 @@ else
     fail ":close: expected 1 window and a running Ermine; windows: $(windows)"
 fi
 
+# --- churn: opening and closing tabs and panes leaves nothing behind (ermine://version's
+# counters), the undo stack keeps tabs.undo_stack_size entries, and a DevTools call whose
+# pane closes is answered instead of waiting forever.
+counts_js='JSON.stringify(Object.fromEntries([...document.querySelectorAll("#counts tr")].map(r => [r.cells[0].textContent, +r.cells[1].textContent])))'
+counts_shown() { [[ $(cli eval 'document.getElementById("counts") !== null' 2>/dev/null) == true ]]; }
+counters() {
+    cli :open about:blank >/dev/null && sleep 0.5 && cli :open ermine://version >/dev/null &&
+        retry 10 counts_shown && cli eval "$counts_js"
+}
+leaked() {
+    python3 -I -B -c '
+import json, sys
+a, b = json.loads(sys.argv[1]), json.loads(sys.argv[2])
+keys = ["tabs", "panes", "closing panes", "pending popups", "devtools observers",
+        "devtools calls pending", "deferred calls", "prompts", "hint sessions",
+        "rpc invocations pending", "rpc waiters", "rpc in flight"]
+print(", ".join(f"{k} {a.get(k)} -> {b.get(k)}" for k in keys if a.get(k) != b.get(k)))' "$1" "$2"
+}
+cli :set -t tabs.undo_stack_size 5 >/dev/null
+before=$(counters)
+for _ in 1 2 3 4; do
+    cli :open -t ermine://start >/dev/null
+    cli :pane-new about:blank >/dev/null
+    sleep 0.5
+    cli :pane-close >/dev/null
+    cli :tab-close >/dev/null
+done
+sleep 2
+after=$(counters)
+diff=$(leaked "$before" "$after")
+undo=$(pyj 'v["closed tabs (undo)"]' <<<"$after")
+if [[ -n $before && -n $after && -z $diff && $undo == 5 ]]; then
+    pass "churn: 4 tabs and 4 panes opened and closed, counters back to baseline, undo stack 5"
+else
+    fail "churn: changed: ${diff:-nothing}; undo stack $undo (expected 5); before $before"
+fi
+cli :open -t about:blank >/dev/null && sleep 1
+victim=$(jcli current | pyj 'v["panes"][0]["id"]')
+cli call js.eval "{\"code\": \"const t = Date.now(); while (Date.now() < t + 3000); 1\", \"pane\": $victim}" \
+    >"$work/eval.out" 2>&1 &
+eval_pid=$!
+sleep 0.5
+cli :tab-close >/dev/null
+deadline=$((SECONDS + 8))
+while kill -0 "$eval_pid" 2>/dev/null && ((SECONDS < deadline)); do
+    sleep 0.2
+done
+if ! kill -0 "$eval_pid" 2>/dev/null && grep -q 'the pane closed' "$work/eval.out"; then
+    pass "js.eval in a pane that closes: answered '$(cat "$work/eval.out")'"
+else
+    kill "$eval_pid" 2>/dev/null
+    fail "js.eval in a pane that closes: no answer within 8 s: $(cat "$work/eval.out")"
+fi
+# Whether Chromium learns that a hidden pane is hidden (macOS: setHidden: reaches it,
+# verified 1.1.1; Linux: unknown). Reported, not checked.
+cli :open -t ermine://version >/dev/null && sleep 1
+read -r htab hpane <<<"$(jcli current | pyj '"%s %s" % (v["id"], v["panes"][0]["id"])')"
+cli :open -t about:blank >/dev/null && sleep 1
+front=$(jcli current | pyj 'v["id"]')
+state=$(jcli call js.eval "{\"code\": \"document.visibilityState\", \"pane\": $hpane}")
+echo "INFO a background tab's document.visibilityState: $state"
+cli close "id:$front" >/dev/null
+cli close "id:$htab" >/dev/null
+
 # --- quit
 cli :quit >/dev/null 2>&1
 deadline=$((SECONDS + 10))

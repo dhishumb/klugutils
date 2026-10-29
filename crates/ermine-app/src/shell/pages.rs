@@ -383,7 +383,9 @@ impl Shell {
              <tr><td class=\"k\">config</td><td class=\"m\">{}</td></tr>\
              <tr><td class=\"k\">profile</td><td class=\"m\">{}</td></tr>\
              <tr><td class=\"k\">user agent</td><td class=\"m\">{}</td></tr>\
-             </table>",
+             </table><h2>Counters</h2><p class=\"desc\">Sizes of the browser's long-lived \
+             state, for finding leaks: after opening and closing tabs they return to where \
+             they were.</p><table id=\"counts\">{}</table>",
             crate::VERSION,
             crate::chromium_version(),
             String::from_utf8_lossy(cef::sys::CEF_VERSION).trim_end_matches('\0'),
@@ -393,8 +395,76 @@ impl Shell {
             esc(&dir.join("config.toml").to_string_lossy()),
             esc(&dir.join("cache").join("cef").to_string_lossy()),
             esc(&self.user_agent()),
+            self.debug_counts()
+                .into_iter()
+                .map(|(k, v)| format!("<tr><td class=\"k\">{k}</td><td>{v}</td></tr>"))
+                .collect::<String>(),
         );
         page("Version", &body)
+    }
+
+    /// `ermine://version`'s counters: the size of every collection that lives as long as
+    /// the browser, across all windows.
+    pub(super) fn debug_counts(&self) -> Vec<(&'static str, usize)> {
+        let windows = || {
+            std::iter::once((&self.tabs, &self.closing_panes, &self.closed_tabs)).chain(
+                self.others
+                    .iter()
+                    .map(|o| (&o.tabs, &o.closing_panes, &o.closed_tabs)),
+            )
+        };
+        let panes = || {
+            windows().flat_map(|(tabs, closing, _)| {
+                tabs.iter().flat_map(|t| t.panes().iter()).chain(closing)
+            })
+        };
+        let (history, history_bytes) = self.history.size();
+        let (log, log_bytes) = crate::logbuf::size();
+        let mut out = vec![
+            ("windows", 1 + self.others.len()),
+            ("pending windows", self.pending_windows.len()),
+            ("tabs", windows().map(|w| w.0.len()).sum()),
+            (
+                "panes",
+                windows()
+                    .map(|w| w.0.iter().map(|t| t.len()).sum::<usize>())
+                    .sum(),
+            ),
+            ("closing panes", windows().map(|w| w.1.len()).sum()),
+            ("closed tabs (undo)", windows().map(|w| w.2.len()).sum()),
+            ("pending popups", self.pending_popups.len()),
+            (
+                "devtools observers",
+                panes().filter(|p| p.devtools.is_some()).count(),
+            ),
+            ("page scripts", panes().map(|p| p.page_scripts.len()).sum()),
+            ("devtools calls pending", self.pending_js.len()),
+            ("deferred calls", DEFERRED.with(|d| d.borrow().len())),
+            ("later commands", self.delayed.len()),
+            (
+                "prompts",
+                self.prompts.len() + self.active_prompt.is_some() as usize,
+            ),
+            ("downloads", self.downloads.len()),
+            ("download destinations", self.pending_dests.len()),
+            ("hint sessions", self.hinting.is_some() as usize),
+            ("marks", self.marks.len()),
+            ("macros", self.macros.len()),
+            ("command history", self.cmd_history.len()),
+            (
+                "completion items",
+                self.completion.as_ref().map_or(0, |c| c.len()),
+            ),
+            ("history entries", history),
+            ("history bytes", history_bytes),
+            ("log lines", log),
+            ("log bytes", log_bytes),
+        ];
+        out.extend(self.rpc_counts());
+        out.push(("rpc writers", crate::rpc::writers()));
+        out.push(("fetches", crate::fetch::in_flight()));
+        out.push(("external urls", EXTERNAL_URLS.lock().map_or(0, |u| u.len())));
+        out
     }
 
     fn page_log(&self, query: &str) -> Page {

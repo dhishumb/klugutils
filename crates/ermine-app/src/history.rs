@@ -122,6 +122,16 @@ impl History {
         v
     }
 
+    /// Entries in the in-memory copy and the bytes of their strings (`ermine://version`).
+    pub fn size(&self) -> (usize, usize) {
+        let bytes = self
+            .entries
+            .iter()
+            .map(|(k, e)| k.len() + e.url.len() + e.title.len())
+            .sum();
+        (self.entries.len(), bytes)
+    }
+
     /// Most visited entries first (ties by recency), at most `limit`. Entries never visited
     /// more than once are skipped so a fresh profile shows nothing rather than noise.
     pub fn top(&self, limit: usize) -> Vec<Entry> {

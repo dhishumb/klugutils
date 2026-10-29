@@ -204,6 +204,22 @@ fn suggest_items(p: &Map<String, Json>) -> Option<Vec<ermine_core::completion::I
 }
 
 impl Shell {
+    /// RPC state sizes for `ermine://version`: connections, subscribed ones, their
+    /// registered commands, bindings and unanswered `command.invoke`s, the waiting
+    /// `command.run`s and the invocations sent during the current one.
+    pub(super) fn rpc_counts(&self) -> [(&'static str, usize); 7] {
+        let sum = |f: fn(&RpcConn) -> usize| self.rpc_conns.values().map(f).sum::<usize>();
+        [
+            ("rpc connections", self.rpc_conns.len()),
+            ("rpc subscribers", sum(|c| c.subscribed as usize)),
+            ("rpc commands", sum(|c| c.commands.len())),
+            ("rpc bindings", sum(|c| c.binds.len())),
+            ("rpc invocations pending", sum(|c| c.pending.len())),
+            ("rpc waiters", self.rpc_waiters.len()),
+            ("rpc in flight", self.rpc_inflight.len()),
+        ]
+    }
+
     pub fn rpc_connected(&mut self, conn: u64) {
         self.rpc_conns.insert(conn, RpcConn::default());
     }

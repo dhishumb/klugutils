@@ -9,6 +9,14 @@ const MAX_LINES: usize = 2000;
 
 static LINES: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 
+/// Lines retained and their bytes (`ermine://version`'s counters).
+pub fn size() -> (usize, usize) {
+    LINES
+        .lock()
+        .map(|l| (l.len(), l.iter().map(String::len).sum()))
+        .unwrap_or_default()
+}
+
 /// The retained log lines, oldest first.
 pub fn lines() -> Vec<String> {
     LINES

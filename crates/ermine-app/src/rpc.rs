@@ -87,6 +87,11 @@ pub fn shutdown() {
     }
 }
 
+/// Connections whose writer is still registered (`ermine://version`).
+pub fn writers() -> usize {
+    WRITERS.lock().map(|w| w.len()).unwrap_or(0)
+}
+
 pub fn socket() -> Option<&'static PathBuf> {
     SOCKET.get()
 }
