@@ -576,8 +576,15 @@ fn call(
     })
 }
 
+/// A detail's text: stdout, or stderr when stdout is empty (Kludge prints
+/// its `--help` on stderr).
 fn text_of(o: Output) -> (String, bool) {
-    (parse::strip_ansi(&o.text), o.truncated)
+    let text = if o.text.trim().is_empty() {
+        &o.stderr
+    } else {
+        &o.text
+    };
+    (parse::strip_ansi(text), o.truncated)
 }
 
 impl KludgeSource {
@@ -1246,7 +1253,7 @@ impl KludgeSource {
             .enumerate()
             .map(|(i, &c)| {
                 let group = !matches!(self.nodes[c].kids, Kids::Leaf);
-                let tag = if group {
+                let tag = if group && !self.nodes[c].item.aside() {
                     self.count(c).map_or(String::new(), |n| n.to_string())
                 } else {
                     String::new()

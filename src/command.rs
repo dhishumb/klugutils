@@ -61,6 +61,8 @@ pub struct Output {
     pub text: String,
     /// Stdout went past the cap; `text` holds its first `cap` bytes.
     pub truncated: bool,
+    /// What it wrote to stderr (some CLIs print their help there).
+    pub stderr: String,
 }
 
 /// `run`, plus: `cancel` (when it turns true the child is killed and the
@@ -135,6 +137,7 @@ pub fn run_with(
         Ok(Output {
             text: String::from_utf8_lossy(&stdout).into_owned(),
             truncated,
+            stderr: String::from_utf8_lossy(&stderr).into_owned(),
         })
     } else {
         Err(Failure::Exit(String::from_utf8_lossy(&stderr).into_owned()))

@@ -30,6 +30,7 @@ impl Runner for Fake {
                 Ok(Output {
                     text: t.to_string(),
                     truncated: false,
+                    stderr: String::new(),
                 }),
             )
         };
@@ -50,6 +51,15 @@ impl Runner for Fake {
             }
             ["kg", "search", ..] => ok(KG_SEARCH),
             ["http", "show", path, ..] => ok(&format!("GET {path}")),
+            // Kludge prints its help on stderr.
+            [_, "--help"] => (
+                Some(0),
+                Ok(Output {
+                    text: String::new(),
+                    truncated: false,
+                    stderr: format!("kludge {} - help", a[0]),
+                }),
+            ),
             ["cloud", ..] => (Some(1), Err(Failure::Exit(NO_CREDS.to_string()))),
             _ => ok(""),
         }
@@ -365,6 +375,32 @@ fn run_verbs_wait_for_enter_and_profiles_reset_what_was_loaded() {
         k.activate(&p[2]),
         Action::Kludge(Op::SetProfile("dev".into()))
     );
+}
+
+#[test]
+fn help_rows_show_what_kludge_prints_on_stderr() {
+    let (mut k, _) = fake();
+    // Code index › Help (the last row).
+    let rows = k.rows_at(&[3], 0, "");
+    let Action::Detail(id) = k.activate(rows.last().unwrap()) else {
+        panic!("Help opens a detail")
+    };
+    k.open_detail(id, &waker());
+    let t = Instant::now();
+    while k.detail(id).unwrap().body == Body::Loading && t.elapsed() < Duration::from_secs(2) {
+        k.visit(&[3], "", &waker());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        k.detail(id).unwrap().body,
+        Body::Text {
+            text: "kludge kg - help".into(),
+            truncated: false
+        }
+    );
+    // The profile row has no count.
+    settle(&mut k, &[], "", |k| k.active.is_some());
+    assert!(matches!(&k.rows_at(&[], 0, "")[0], Row::Node { tag, .. } if tag.is_empty()));
 }
 
 #[test]
