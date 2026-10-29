@@ -446,6 +446,7 @@ mod tests {
                 &["code", "api/users/list", "--lang", "go", "--json"],
                 &["code", "api/users/list", "--lang", "cobol"],
             ),
+            (&["hurl", "api/users/list", "--json"], &["hurl"]),
             (&["history", "--json"], &["history", "-n", "many"]),
             (&["history", "show", &id, "--json"], &["history", "show"]),
             (&["providers", "--json"], &["providers", "a", "b"]),

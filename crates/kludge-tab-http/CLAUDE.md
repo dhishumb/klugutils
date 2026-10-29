@@ -1042,8 +1042,10 @@ persist: false)`; `live_job` -> `execute` -> `append_history`; `Err` for a
 `SendMsg::Error`), `token_headless` (the preset's `preset_token`, else a
 manual OAuth's `oauth::fresh_manual` - the block `execute` now calls too
 - else a Bearer value; `TokenSource::{Cache, Fetched, Request}`; the
-`Debug` masks the token), `export_headless(.., ExportFormat::{Curl,
-Code(CodeLang)})` (`to_curl` / `codegen::render`; slice 2 adds hurl),
+`Debug` masks the token; the body is `token_of_job`, shared with hurl's
+`--run`), `export_headless(.., ExportFormat::{Curl, Code(CodeLang),
+Hurl}) -> Exported { text, warnings }` (`to_curl` / `codegen::render`;
+hurl below),
 `history_headless` (`history::matching`, shared with the overlay's `/`)
 / `history_entry_headless`, `providers_headless` /
 `provider_body_headless` (`provider_names_blocking`: one `SCAN`; the
@@ -1057,6 +1059,43 @@ no cookie, profile, collection or strip write. Tests:
 `send_records_history_and_curl_matches_yc`,
 `providers_without_a_reader_need_the_cloud_addon`); the CLI's in
 kludge-core `http_cmd::tests` / `cli_out::tests`.
+
+**Hurl** (`export/hurl.rs`, `kl http hurl`; not in the tree's `X`
+picker). `HttpTab::hurl_plan(target)`: a request path, else a folder /
+collection (`resolve_run_target`, `requests_in_order`), one `job_for`
+per request - the runner's jobs, so inheritance, path params, the
+effective preset and the inherited scripts are the send's - then
+`hurl::write(title, &[(path, job)]) -> Hurl { text, warnings, vars }`.
+`{{KEY}}` kept (`{{$uuid}}` / `$guid` / `$randomUUID` -> hurl's
+`{{newUuid}}`; another `{{$x}}` warns). Auth: a preset / OAuth 2.0 /
+literal Bearer -> `Authorization: Bearer {{kludge_token}}` (one
+variable per distinct source: `kludge_token_2` ...), Basic ->
+`[BasicAuth]`, an API key a header / query row; a credential already
+`{{KEY}}` stays, a literal one (Basic password, API key, a header /
+query value whose name `is_secret_key`) becomes `{{kludge_password}}` /
+`{{kludge_api_key}}` / `{{kludge_secret}}`; Digest / NTLM / SigV4 a
+`#` comment + one warning. Every script segment (pre, post, tests -
+inherited ones too) a comment, one warning per request. Checks:
+`asserts::to_hurl` (`status`, `duration`, `header`, `jsonpath`, `body`
+only where hurl means the same; `size`, `in`, `between`, `contains` on
+a JSON value -> comment + warning each); `vars:post-response` `res.`
+paths -> `[Captures]` (`asserts::hurl_query`). A JSON body that parses
+is written as is, else a string; GraphQL a ```` ```graphql ```` block with
+`variables`; `[Options] location: true` when the request follows
+redirects (hurl does not by default). `Hurl::vars` lists every variable
+read with its `Fill::{Var, Token, Secret(raw)}`; `hurl_run_headless`
+resolves them (`apply_vars` over that request's map; `token_of_job` for
+a token, the shared cache first), writes them to `variables` (mode 0600)
+in a `PrivateDir` (0700, removed on drop) with the `.hurl` (unless `-o`),
+and runs `hurl --test --variables-file <f> --file-root <cwd> [args]
+<file>` with `ctx.apply_child_env` - nothing secret in argv; `NotFound`
+-> `HURL_MISSING`. Tests: `export::hurl::tests` (`the_golden_file`
+against `tests/fixtures/hurl/users-create.hurl`, byte for byte -
+`HURL_GOLDEN=1` prints the text; `scripts_and_sigv4_are_comments_and_no_secret_is_written`;
+`the_variables_a_run_fills`; `#[ignore]` `real_hurl_runs_the_golden_file`,
+a real `hurl` against `serve`, skipped without one),
+`asserts::tests::checks_convert_to_hurl`; kludge-core
+`http_cmd::tests::hurl_exports_and_runs_a_fake_hurl`.
 
 **Export** (`export/`): `start_export` (`X`) -> the format picker ->
 `ask_export_path` (Bruno: the tree's own form, `start_bruno_export`) ->

@@ -20,6 +20,19 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   search`), `daily` (today's note, else the `daily` template's text) and
   `links <title>` (backlinks with their lines, and the note's code links).
   No server needed; `kl notes` alone still opens the tab.
+- **`kl http hurl <path|collection[/folder]> [-o file] [--run]`** (slice
+  2 of `docs/plans/cli-quick-access.md`): a request, folder or collection
+  as a [hurl](https://hurl.dev) file, built from the tab's own send jobs
+  (inheritance, path params, the token preset). `{{KEY}}` stays a
+  variable, so the file holds no profile value; auth becomes
+  `Authorization: Bearer {{kludge_token}}` / `[BasicAuth]`; checks map to
+  `[Asserts]` (status, duration, header, jsonpath, body) and
+  `vars:post-response` to `[Captures]`; scripts, Digest / NTLM / SigV4
+  auth and checks hurl has no form for become `#` comments with one
+  warning each on stderr. `--run` runs `hurl --test` on it with the
+  profile's values and a fresh token in a 0600 variables file (removed
+  afterwards; nothing secret in argv). Needs `hurl` on PATH (`brew
+  install hurl`).
 
 ## [5.14.0] — 2026-10-28
 

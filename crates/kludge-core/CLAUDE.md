@@ -1574,7 +1574,7 @@ more of them under load (counting them failed the test there).
   `run_verb(env, args)` in-process over a temp store.
 
 **HTTP verbs** (`http_cmd.rs`, feature `tab-http`): `ls`, `show`, `send`,
-`token`, `curl`, `code`, `history [show]`, `providers [show]` over the
+`token`, `curl`, `code`, `hurl`, `history [show]`, `providers [show]` over the
 `kludge_tab_http::*_headless` functions (the tab driven without a
 terminal - see that crate's CLAUDE.md). `VERBS` holds each verb's usage
 (`usage_of`, `print_help` / `help_text`). `send_out` draws a send: the
@@ -1597,7 +1597,9 @@ recording bodies, the Adapt mocks behind a `CloudValkeyReader`;
 `the_verbs_parse`, `ls_lists_the_tree_in_order`, `show_resolves_and_masks`,
 `send_then_history`, `token_is_fetched_once_then_cached`,
 `curl_and_code`, `providers_list_show_and_send`,
-`providers_without_the_cloud_addon`),
+`providers_without_the_cloud_addon`, `hurl_exports_and_runs_a_fake_hurl`
+- a fake `hurl` on the profile's `[env]` `PATH` recording argv, the
+variables file, its mode and the child env),
 `edit_args::tests::kl_http_is_the_tab_and_kl_http_ls_the_subcommand`.
 
 **Notes verbs** (`notes_cmd.rs`, feature `tab-notes`; `cli_out`'s gate is

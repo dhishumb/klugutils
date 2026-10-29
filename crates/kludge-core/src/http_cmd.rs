@@ -38,6 +38,13 @@
 //! HTTP tab headless (`kludge_tab_http::{list,show,send,token,export}
 //! _headless`), so a send is the tab's send. Writes: the OAuth token cache
 //! (as `http run`) and a send's history entry - nothing else.
+//!
+//! `hurl <path|collection[/folder]> [-o file] [--run [-- hurl args]]`
+//! writes the requests as a hurl file (`kludge_tab_http::export_headless`
+//! with `ExportFormat::Hurl`: `{{KEY}}` kept, auth over variables, what
+//! hurl cannot say a comment plus a stderr warning); `--run`
+//! (`hurl_run_headless`) runs `hurl --test` on it with the values in a
+//! 0600 variables file, the profile's `[env]` part applied.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -148,6 +155,15 @@ const VERBS: &[(&str, &str)] = &[
          The request as code (the tab's yC).",
     ),
     (
+        "hurl",
+        "kludge http hurl <path|collection[/folder]> [-o file] [--run [-- hurl args]] [--profile p] [--var K=V]... [--json]\n\
+         The request (or every request in a folder or collection) as a hurl file,\n\
+         {{KEY}} kept and auth over variables ({{kludge_token}}); scripts, Digest /\n\
+         NTLM / SigV4 auth and checks hurl cannot say become comments, one warning\n\
+         each on stderr. --run runs `hurl --test` on it with the profile's values and\n\
+         a fresh token in a 0600 variables file (removed afterwards; never argv).",
+    ),
+    (
         "history",
         "kludge http history [-n 20] [query] [--json]\n\
          kludge http history show <id> [--json]\n\
@@ -206,6 +222,13 @@ enum Verb {
         path: String,
         lang: CodeLang,
     },
+    Hurl {
+        target: String,
+        out: Option<String>,
+        run: bool,
+        /// After `--`: hurl's own arguments (with `--run`).
+        hurl_args: Vec<String>,
+    },
     History {
         n: usize,
         query: String,
@@ -247,6 +270,11 @@ impl Cmd {
 
 /// `kludge http <verb> <args>` parsed (pure).
 fn parse_verb(verb: &str, args: &[String]) -> Result<Cmd, Usage> {
+    // `hurl ... --run -- <args>`: what follows `--` is hurl's.
+    let (args, passed) = match (verb, args.iter().position(|a| a == "--")) {
+        ("hurl", Some(i)) => (&args[..i], args[i + 1..].to_vec()),
+        _ => (args, Vec::new()),
+    };
     let mut a = Args::new(args);
     let common = a.common()?;
     let vars = a
@@ -292,6 +320,19 @@ fn parse_verb(verb: &str, args: &[String]) -> Result<Cmd, Usage> {
             Verb::Code {
                 path: one(a)?,
                 lang,
+            }
+        }
+        "hurl" => {
+            let run = a.flag(&["--run"]);
+            let out = a.value(&["-o", "--output"])?;
+            if !passed.is_empty() && !run {
+                return Err(Usage("hurl's own arguments (after --) need --run".into()));
+            }
+            Verb::Hurl {
+                target: one(a)?,
+                out,
+                run,
+                hurl_args: passed,
             }
         }
         "history" => {
@@ -507,13 +548,22 @@ fn exec(env: &CliEnv, cmd: Cmd) -> Out {
         Verb::Curl { path } => {
             match kludge_tab_http::export_headless(kv, rt, &req, &path, ExportFormat::Curl) {
                 Err(e) => fail("curl", e),
-                Ok(c) => Out::data(json, json!({ "command": c }), with_newline(c.clone())),
+                Ok(c) => {
+                    let c = c.text;
+                    Out::data(json, json!({ "command": c }), with_newline(c.clone()))
+                }
             }
         }
+        Verb::Hurl {
+            target,
+            out,
+            run,
+            hurl_args,
+        } => hurl_out(env, &req, json, &target, out, run, &hurl_args),
         Verb::Code { path, lang } => {
             match kludge_tab_http::export_headless(kv, rt, &req, &path, ExportFormat::Code(lang)) {
                 Err(e) => fail("code", e),
-                Ok(c) => Out::data(
+                Ok(kludge_tab_http::Exported { text: c, .. }) => Out::data(
                     json,
                     json!({ "lang": format!("{lang:?}").to_lowercase(), "code": c }),
                     with_newline(c.clone()),
@@ -619,6 +669,74 @@ fn exec(env: &CliEnv, cmd: Cmd) -> Out {
                     Out::data(json, json!(b), with_newline(b.body.clone())).note(note)
                 }
             }
+        }
+    }
+}
+
+/// `http hurl`: the file on stdout, or written to `out` (relative to the
+/// cwd); with `run`, `hurl --test` on it (its report on stderr, exit 1
+/// when hurl fails). The warnings (what had no hurl form) go to stderr.
+fn hurl_out(
+    env: &CliEnv,
+    req: &HeadlessReq,
+    json: bool,
+    target: &str,
+    out: Option<String>,
+    run: bool,
+    hurl_args: &[String],
+) -> Out {
+    let (kv, rt) = (env.kv.clone(), env.rt.clone());
+    let out = out.map(|o| env.cwd.join(o));
+    let fail = |e: String| Out::failure(format!("http hurl: {e}"));
+    if run {
+        return match kludge_tab_http::hurl_run_headless(
+            kv,
+            rt,
+            req,
+            target,
+            out.as_deref(),
+            hurl_args,
+        ) {
+            Err(e) => fail(e),
+            Ok(r) => {
+                let mut o = Out::data(json, json!(r), String::new());
+                o.notes.extend(r.warnings.iter().cloned());
+                if r.kept {
+                    o.notes
+                        .push(format!("http hurl: wrote {}", r.file.display()));
+                }
+                if r.exit_code != 0 {
+                    o.notes
+                        .push(format!("http hurl: hurl exited {}", r.exit_code));
+                    o.failed = true;
+                }
+                o
+            }
+        };
+    }
+    match kludge_tab_http::export_headless(kv, rt, req, target, ExportFormat::Hurl) {
+        Err(e) => fail(e),
+        Ok(x) => {
+            let value = json!({
+                "target": target,
+                "file": out,
+                "text": x.text,
+                "warnings": x.warnings,
+            });
+            let mut o = match &out {
+                None => Out::data(json, value, x.text.clone()),
+                Some(p) => {
+                    if let Err(e) = std::fs::write(p, &x.text) {
+                        return fail(format!("{}: {e}", p.display()));
+                    }
+                    Out::data(json, value, String::new())
+                }
+            };
+            o.notes.extend(x.warnings);
+            if let Some(p) = &out {
+                o.notes.push(format!("http hurl: wrote {}", p.display()));
+            }
+            o
         }
     }
 }
@@ -1299,6 +1417,25 @@ pub(crate) mod tests {
             Verb::ProviderShow { name: "x".into() }
         );
         assert!(p("ls", &["--reveal"]).is_err());
+        assert_eq!(
+            p(
+                "hurl",
+                &["api", "--run", "-o", "a.hurl", "--", "--verbose", "--json"]
+            )
+            .unwrap()
+            .verb,
+            Verb::Hurl {
+                target: "api".into(),
+                out: Some("a.hurl".into()),
+                run: true,
+                hurl_args: vec!["--verbose".into(), "--json".into()]
+            }
+        );
+        assert_eq!(
+            p("hurl", &["api", "--", "-v"]).unwrap_err(),
+            Usage("hurl's own arguments (after --) need --run".into())
+        );
+        assert!(p("hurl", &[]).is_err());
         // The help names every verb.
         let help = help_text();
         for (v, _) in VERBS {
@@ -1511,6 +1648,131 @@ pub(crate) mod tests {
         let out = verb(&env, &["code", "api/users/get", "--lang", "go", "--json"]);
         assert_eq!(out.value["lang"], "go");
         assert!(out.value["code"].as_str().unwrap().contains("net/http"));
+    }
+
+    /// `http hurl`: the file on stdout (`{{KEY}}` kept, the preset's token a
+    /// variable, no profile secret), `-o` writes it. `--run` with a fake
+    /// `hurl` first on the profile's `PATH` (its `[env]` part - so the
+    /// child got `apply_env`): it gets `--test`, then its own arguments
+    /// after `--`; a 0600 variables file holding the token and `BASE`; no
+    /// secret in argv; the variables file and the temp `.hurl` are gone
+    /// afterwards. hurl failing is exit 1; no hurl says how to get one.
+    #[test]
+    fn hurl_exports_and_runs_a_fake_hurl() {
+        use kludge_storage::Section;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::Ordering;
+        let fx = Fixture::new();
+        let env = fx.env();
+        let out = verb(&env, &["hurl", "api/admin/purge"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert!(
+            out.stdout
+                .contains("DELETE {{BASE}}/fail\nAuthorization: Bearer {{kludge_token}}\n"),
+            "{}",
+            out.stdout
+        );
+        let all = verb(&env, &["hurl", "api"]);
+        for secret in ["k-very-secret-1", "cs-hidden-1"] {
+            assert!(!all.stdout.contains(secret), "{}", all.stdout);
+        }
+        let out = verb(&env, &["hurl", "api", "-o", "api.hurl", "--json"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(
+            std::fs::read_to_string(fx.dir.join("api.hurl")).unwrap(),
+            all.stdout
+        );
+        assert!(
+            out.notes.last().unwrap().ends_with("api.hurl"),
+            "{:?}",
+            out.notes
+        );
+
+        // A fake hurl that records what it got.
+        let bin = fx.dir.join("bin");
+        let seen = fx.dir.join("seen");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&seen).unwrap();
+        let script = format!(
+            "#!/bin/sh\n\
+             d='{}'\n\
+             : > \"$d/argv\"\n\
+             for a in \"$@\"; do printf '%s\\n' \"$a\" >> \"$d/argv\"; done\n\
+             prev=''\n\
+             for a in \"$@\"; do\n\
+             \x20 if [ \"$prev\" = '--variables-file' ]; then\n\
+             \x20   cp \"$a\" \"$d/vars\"\n\
+             \x20   printf '%s\\n' \"$a\" > \"$d/varpath\"\n\
+             \x20   stat -f %Lp \"$a\" > \"$d/mode\" 2>/dev/null || stat -c %a \"$a\" > \"$d/mode\"\n\
+             \x20 fi\n\
+             \x20 prev=\"$a\"\n\
+             done\n\
+             printf '%s\\n' \"$KLUDGE_HURL_PROBE\" > \"$d/env\"\n\
+             exit \"${{FAKE_HURL_EXIT:-0}}\"\n",
+            seen.display()
+        );
+        let hurl = bin.join("hurl");
+        std::fs::write(&hurl, script).unwrap();
+        std::fs::set_permissions(&hurl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let envs = EnvStore::new(fx.kv.clone());
+        let set_env = |pairs: &[(&str, &str)]| {
+            let mut dev = envs.load("dev").unwrap().unwrap();
+            for (k, v) in pairs {
+                dev.set(Section::Env, k, v);
+            }
+            envs.save(&dev).unwrap();
+        };
+        set_env(&[
+            ("PATH", &format!("{}:/usr/bin:/bin", bin.display())),
+            ("KLUDGE_HURL_PROBE", "from-the-profile"),
+        ]);
+        let out = verb(
+            &env,
+            &[
+                "hurl",
+                "api/admin/purge",
+                "--run",
+                "--json",
+                "--",
+                "--very-verbose",
+            ],
+        );
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        let read = |f: &str| std::fs::read_to_string(seen.join(f)).unwrap();
+        let argv: Vec<String> = read("argv").lines().map(String::from).collect();
+        assert_eq!(argv[0], "--test", "{argv:?}");
+        assert_eq!(argv[1], "--variables-file", "{argv:?}");
+        assert!(argv.contains(&"--very-verbose".to_string()), "{argv:?}");
+        let token = "tok-1-zz";
+        for a in &argv {
+            for secret in [token, "k-very-secret-1", "cs-hidden-1"] {
+                assert!(!a.contains(secret), "a secret in argv: {argv:?}");
+            }
+        }
+        let vars = read("vars");
+        assert!(vars.contains(&format!("kludge_token={token}\n")), "{vars}");
+        assert!(vars.contains("BASE=http://127.0.0.1:"), "{vars}");
+        assert_eq!(read("mode").trim(), "600");
+        assert!(!std::path::Path::new(read("varpath").trim()).exists());
+        assert!(!std::path::Path::new(argv.last().unwrap()).exists());
+        assert_eq!(read("env").trim(), "from-the-profile");
+        assert_eq!(out.value["exit_code"], 0);
+        assert_eq!(out.value["variables"], json!(["kludge_token", "BASE"]));
+        assert_eq!(fx.seen.token_calls.load(Ordering::SeqCst), 1);
+
+        // hurl failing: exit 1.
+        set_env(&[("FAKE_HURL_EXIT", "3")]);
+        let out = verb(&env, &["hurl", "api/admin/purge", "--run"]);
+        assert_eq!(out.code(), 1, "{:?}", out.notes);
+        assert_eq!(out.notes.last().unwrap(), "http hurl: hurl exited 3");
+        // No hurl at all.
+        set_env(&[("PATH", "/nonexistent-kludge-bin")]);
+        let out = verb(&env, &["hurl", "api/admin/purge", "--run"]);
+        assert_eq!(out.code(), 1, "{:?}", out.notes);
+        assert_eq!(
+            out.notes,
+            [format!("http hurl: {}", kludge_tab_http::HURL_MISSING)]
+        );
     }
 
     /// Providers over the Adapt mocks: the names under the prefix as the

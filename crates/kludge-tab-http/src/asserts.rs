@@ -329,6 +329,105 @@ pub(crate) fn to_bruno(line: &str) -> Option<String> {
     })
 }
 
+/// A check line as a hurl assert (`export/hurl.rs`): `status == 200`,
+/// `duration < 500`, `header "x" contains "y"`, `jsonpath "$.a" == 1`,
+/// `body contains "x"` - only where hurl's assert tests the same thing;
+/// `None` for the rest (`size`, `in`, `between`, a `contains` on a JSON
+/// value - a substring, a member or a key -, a bad line).
+pub(crate) fn to_hurl(line: &str) -> Option<String> {
+    use crate::export::hurl::{number, quote};
+    let c = parse(line).ok()?;
+    let query = hurl_subject(&c.subject)?;
+    let numeric = matches!(c.subject, Subject::Status | Subject::Time);
+    let json_path = matches!(&c.subject, Subject::Body(p) if !p.is_empty());
+    let sym = match c.op {
+        Op::Eq => "==",
+        Op::Ne => "!=",
+        Op::Lt => "<",
+        Op::Le => "<=",
+        Op::Gt => ">",
+        Op::Ge => ">=",
+        _ => "",
+    };
+    let predicate = match c.op {
+        Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge if numeric => {
+            format!("{sym} {}", number(number_value(&c.raw)?))
+        }
+        Op::Lt | Op::Le | Op::Gt | Op::Ge if json_path => {
+            format!("{sym} {}", number(number_value(&c.raw)?))
+        }
+        Op::Eq | Op::Ne if json_path => {
+            let v = match &c.json {
+                Some(Value::Number(n)) => n.to_string(),
+                Some(Value::Bool(b)) => b.to_string(),
+                Some(Value::Null) => "null".to_string(),
+                Some(Value::String(s)) => quote(s),
+                Some(_) => return None,
+                None => quote(&c.raw),
+            };
+            format!("{sym} {v}")
+        }
+        // A header or the body's text: strings.
+        Op::Eq | Op::Ne => format!("{sym} {}", quote(&c.raw)),
+        Op::Contains if !numeric && !json_path => format!("contains {}", quote(&c.raw)),
+        Op::NotContains if !numeric && !json_path => {
+            format!("not contains {}", quote(&c.raw))
+        }
+        Op::Matches if !numeric => format!("matches {}", quote(&c.raw)),
+        Op::NotMatches if !numeric => format!("not matches {}", quote(&c.raw)),
+        Op::StartsWith if !numeric => format!("startsWith {}", quote(&c.raw)),
+        Op::EndsWith if !numeric => format!("endsWith {}", quote(&c.raw)),
+        Op::Exists if !numeric => "exists".to_string(),
+        Op::Missing if !numeric => "not exists".to_string(),
+        Op::IsNull if json_path => "== null".to_string(),
+        _ => return None,
+    };
+    Some(format!("{query} {predicate}"))
+}
+
+/// A `vars:post-response` path (`res.body.token`, `res.headers.x-id`,
+/// `res.status`, `res.responseTime`) as a hurl capture query; `None` for
+/// plain text.
+pub(crate) fn hurl_query(expr: &str) -> Option<String> {
+    let e = expr.trim();
+    if !e.starts_with("res.") {
+        return None;
+    }
+    hurl_subject(&parse_bruno_subject(e).ok()?)
+}
+
+/// A subject as a hurl query (`size` has none).
+fn hurl_subject(s: &Subject) -> Option<String> {
+    use crate::export::hurl::quote;
+    Some(match s {
+        Subject::Status => "status".to_string(),
+        Subject::Time => "duration".to_string(),
+        Subject::Size => return None,
+        Subject::Header(h) => format!("header {}", quote(h)),
+        Subject::Body(p) if p.is_empty() => "body".to_string(),
+        Subject::Body(p) => {
+            let mut jp = String::from("$");
+            for seg in p {
+                match seg {
+                    Seg::Index(i) => jp.push_str(&format!("[{i}]")),
+                    Seg::Key(k)
+                        if k.chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                            && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+                    {
+                        jp.push('.');
+                        jp.push_str(k);
+                    }
+                    Seg::Key(k) if !k.contains(['\'', '\\']) => jp.push_str(&format!("['{k}']")),
+                    Seg::Key(_) => return None,
+                }
+            }
+            format!("jsonpath {}", quote(&jp))
+        }
+    })
+}
+
 fn path_text(p: &[Seg]) -> String {
     let mut out = String::new();
     for s in p {
@@ -645,6 +744,65 @@ mod tests {
             headers,
             body,
         }
+    }
+
+    /// Checks map to hurl asserts only where hurl tests the same thing.
+    #[test]
+    fn checks_convert_to_hurl() {
+        let h = |l: &str| to_hurl(l);
+        assert_eq!(h("status == 200").as_deref(), Some("status == 200"));
+        assert_eq!(h("res.status: neq 404").as_deref(), Some("status != 404"));
+        assert_eq!(h("time < 2s").as_deref(), Some("duration < 2000"));
+        assert_eq!(
+            h("headers.X-Id matches ^\\d+$").as_deref(),
+            Some("header \"x-id\" matches \"^\\\\d+$\"")
+        );
+        assert_eq!(
+            h("body.items[0][\"a b\"] == 7").as_deref(),
+            Some("jsonpath \"$.items[0]['a b']\" == 7")
+        );
+        assert_eq!(
+            h("body.ok == true").as_deref(),
+            Some("jsonpath \"$.ok\" == true")
+        );
+        assert_eq!(
+            h("body.n == a b").as_deref(),
+            Some("jsonpath \"$.n\" == \"a b\"")
+        );
+        assert_eq!(
+            h("body.n >= 1.5").as_deref(),
+            Some("jsonpath \"$.n\" >= 1.5")
+        );
+        assert_eq!(
+            h("body.n !exists").as_deref(),
+            Some("jsonpath \"$.n\" not exists")
+        );
+        assert_eq!(
+            h("body contains \"ok\"").as_deref(),
+            Some("body contains \"ok\"")
+        );
+        assert_eq!(
+            h("headers.content-type !contains xml").as_deref(),
+            Some("header \"content-type\" not contains \"xml\"")
+        );
+        for none in [
+            "size > 10",
+            "body.tags contains y",
+            "status in 200, 201",
+            "body.m == {\"k\":1}",
+            "nonsense",
+        ] {
+            assert_eq!(h(none), None, "{none}");
+        }
+        assert_eq!(
+            hurl_query("res.body.token").as_deref(),
+            Some("jsonpath \"$.token\"")
+        );
+        assert_eq!(
+            hurl_query("res.headers.x-id").as_deref(),
+            Some("header \"x-id\"")
+        );
+        assert_eq!(hurl_query("plain text"), None);
     }
 
     #[test]

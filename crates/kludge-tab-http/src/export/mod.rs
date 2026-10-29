@@ -5,6 +5,7 @@
 //! thread, never over an existing file, relative to the session's
 //! directory.
 
+pub(crate) mod hurl;
 pub mod openapi;
 pub mod postman;
 

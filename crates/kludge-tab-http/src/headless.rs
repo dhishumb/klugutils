@@ -1,5 +1,5 @@
 //! The tab without a terminal, one request at a time: what `kludge http
-//! ls | show | send | token | curl | code | history | providers` answer
+//! ls | show | send | token | curl | code | hurl | history | providers` answer
 //! (kludge-core's `http_cmd.rs` prints it). Each builds an [`HttpTab`]
 //! over the store ([`open_tab`], shared with [`crate::run_headless`]),
 //! loads the profile, finds the request by its `collection/folder/name`
@@ -504,9 +504,13 @@ pub fn token_headless(
 ) -> Result<TokenOutcome, String> {
     let mut tab = open_tab(kv, rt.clone(), req)?;
     tab.load_path(path)?;
-    let job = tab.live_job();
-    if let Some(p) = job.preset {
-        let cfg = p?;
+    token_of_job(&rt, &tab.live_job())
+}
+
+/// The bearer token `job`'s auth produces (see [`token_headless`]).
+fn token_of_job(rt: &Handle, job: &crate::SendJob) -> Result<TokenOutcome, String> {
+    if let Some(p) = &job.preset {
+        let cfg = p.clone()?;
         let (token, out) = rt
             .block_on(oauth::preset_token(&cfg, job.kv.clone(), false))
             .map_err(|e| format!("preset {}: {e}", cfg.name()))?;
@@ -615,28 +619,48 @@ impl CodeLang {
     }
 }
 
-/// What [`export_headless`] writes. (Slice 2 adds hurl here.)
+/// What [`export_headless`] writes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportFormat {
     /// The tab's `yc`: a `curl` command.
     Curl,
     /// The tab's `yC`: code in a language.
     Code(CodeLang),
+    /// A hurl file (`export/hurl.rs`): `{{KEY}}` kept, auth over
+    /// variables; the path may be a collection or a folder too.
+    Hurl,
 }
 
-/// Request `path` in `format`, exactly as the tab's `yc` / `yC` copy it
-/// (`{{KEY}}` resolved - a command to run; a preset's token left out).
+/// An export: the text, and what had no form in it (one stderr line
+/// each; only hurl has any).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Exported {
+    pub text: String,
+    pub warnings: Vec<String>,
+}
+
+/// Request `path` in `format`: curl and code exactly as the tab's `yc` /
+/// `yC` copy it (`{{KEY}}` resolved - a command to run; a preset's token
+/// left out); hurl with `{{KEY}}` kept, for a request, a folder or a
+/// collection (every request in tree order).
 pub fn export_headless(
     kv: Arc<dyn KvStore>,
     rt: Handle,
     req: &HeadlessReq,
     path: &str,
     format: ExportFormat,
-) -> Result<String, String> {
+) -> Result<Exported, String> {
     let mut tab = open_tab(kv, rt, req)?;
+    if format == ExportFormat::Hurl {
+        let (hurl, _) = tab.hurl_plan(path)?;
+        return Ok(Exported {
+            text: hurl.text,
+            warnings: hurl.warnings,
+        });
+    }
     tab.load_path(path)?;
     let job = tab.live_job();
-    Ok(match format {
+    let text = match format {
         ExportFormat::Curl => {
             crate::curl::to_curl(&job.state, &job.env_vars, &job.cookies, &job.conn)
         }
@@ -644,7 +668,194 @@ pub fn export_headless(
             lang.target(),
             &codegen::resolve(&job.state, &job.env_vars, &job.cookies),
         ),
+        ExportFormat::Hurl => unreachable!("written above"),
+    };
+    Ok(Exported {
+        text,
+        warnings: Vec::new(),
     })
+}
+
+impl HttpTab {
+    /// The requests `target` names - a request, a folder (its requests and
+    /// subfolders' in tree order) or a collection - as a hurl file, with
+    /// each request's send job (`job_for`, as the runner builds them).
+    pub(crate) fn hurl_plan(
+        &self,
+        target: &str,
+    ) -> Result<(crate::export::hurl::Hurl, Vec<crate::SendJob>), String> {
+        let picks: Vec<(usize, usize)> = match self.request_of_path(target) {
+            Ok(one) => vec![one],
+            Err(not_a_request) => match self.resolve_run_target(target) {
+                Ok(crate::tree::TreeTarget::Collection(c)) => {
+                    crate::runner::requests_in_order(&self.collections[c], "")
+                        .into_iter()
+                        .map(|i| (c, i))
+                        .collect()
+                }
+                Ok(crate::tree::TreeTarget::Folder(c, f)) => {
+                    crate::runner::requests_in_order(&self.collections[c], &f)
+                        .into_iter()
+                        .map(|i| (c, i))
+                        .collect()
+                }
+                Ok(crate::tree::TreeTarget::Request(c, r)) => vec![(c, r)],
+                Err(_) => return Err(not_a_request),
+            },
+        };
+        if picks.is_empty() {
+            return Err(format!("no requests in `{}`", target.trim()));
+        }
+        let mut entries = Vec::with_capacity(picks.len());
+        for (c, i) in picks {
+            let col = &self.collections[c];
+            let r = &col.requests[i];
+            let path = format!("{}/{}", col.name, request_rel(r));
+            entries.push((path, self.job_for(Some(c), r)));
+        }
+        let hurl = crate::export::hurl::write(target.trim().trim_matches('/'), &entries);
+        Ok((hurl, entries.into_iter().map(|(_, j)| j).collect()))
+    }
+}
+
+/// A finished `kludge http hurl --run`.
+#[derive(Clone, Debug, Serialize)]
+pub struct HurlRun {
+    /// The `.hurl` file hurl ran (removed afterwards unless `-o` named it).
+    pub file: PathBuf,
+    pub kept: bool,
+    /// hurl's exit code (`-1`: killed by a signal).
+    pub exit_code: i32,
+    /// The variables handed over in the variables file (names only).
+    pub variables: Vec<String>,
+    /// What had no hurl form, and variables the profile does not set.
+    pub warnings: Vec<String>,
+}
+
+/// What `kludge http hurl --run` says when there is no `hurl`.
+pub const HURL_MISSING: &str = "hurl not on PATH (brew install hurl)";
+
+/// Export `target` as hurl (to `out`, kept, or a temp file) and run `hurl
+/// --test` on it: the variables it reads - the profile's `{{KEY}}`s, a
+/// fresh token per token variable (`token_headless`'s path: the shared
+/// cache while good), the literal credentials - go to a variables file of
+/// mode 0600 in a private temp directory, never argv, and that directory
+/// is removed when hurl ends. hurl gets the profile's `[env]` part
+/// (`apply_env`), `--file-root` = `req.cwd` (multipart files resolve as
+/// in the tab), then `hurl_args`; its report goes to this process's
+/// stderr. `Err`: nothing ran (a bad target, a token that could not be
+/// fetched, [`HURL_MISSING`]).
+pub fn hurl_run_headless(
+    kv: Arc<dyn KvStore>,
+    rt: Handle,
+    req: &HeadlessReq,
+    target: &str,
+    out: Option<&std::path::Path>,
+    hurl_args: &[String],
+) -> Result<HurlRun, String> {
+    use crate::export::hurl::Fill;
+    let tab = open_tab(kv, rt.clone(), req)?;
+    let (hurl, jobs) = tab.hurl_plan(target)?;
+    let mut warnings = hurl.warnings.clone();
+    let mut values: Vec<(String, String)> = Vec::new();
+    for v in &hurl.vars {
+        let job = &jobs[v.entry];
+        let value = match &v.fill {
+            Fill::Var => {
+                let t = format!("{{{{{}}}}}", v.name);
+                let got = apply_vars(&t, &job.env_vars);
+                if got == t {
+                    warnings.push(format!(
+                        "variable {}: profile {} does not set it",
+                        v.name,
+                        tab.active_env_name()
+                    ));
+                    continue;
+                }
+                got
+            }
+            Fill::Token => {
+                token_of_job(&rt, job)
+                    .map_err(|e| format!("{}: {e}", v.name))?
+                    .token
+            }
+            Fill::Secret(raw) => apply_vars(raw, &job.env_vars),
+        };
+        values.push((v.name.clone(), value));
+    }
+    let vars_text = crate::export::hurl::variables_file(&values)?;
+    let dir = PrivateDir::new()?;
+    let vars_path = dir.0.join("variables");
+    write_private(&vars_path, &vars_text)?;
+    let (file, kept) = match out {
+        Some(p) => (p.to_path_buf(), true),
+        None => (dir.0.join("run.hurl"), false),
+    };
+    std::fs::write(&file, &hurl.text).map_err(|e| format!("{}: {e}", file.display()))?;
+    let mut cmd = std::process::Command::new("hurl");
+    cmd.arg("--test")
+        .arg("--variables-file")
+        .arg(&vars_path)
+        .arg("--file-root")
+        .arg(&req.cwd)
+        .args(hurl_args)
+        .arg(&file)
+        .current_dir(&req.cwd)
+        .stdin(std::process::Stdio::null());
+    tab.ctx.apply_child_env(&mut cmd);
+    let status = cmd.status().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => HURL_MISSING.to_string(),
+        _ => format!("hurl: {e}"),
+    })?;
+    drop(dir);
+    Ok(HurlRun {
+        file,
+        kept,
+        exit_code: status.code().unwrap_or(-1),
+        variables: values.into_iter().map(|(k, _)| k).collect(),
+        warnings,
+    })
+}
+
+/// A temp directory only this user can enter, removed on drop.
+struct PrivateDir(PathBuf);
+
+impl PrivateDir {
+    fn new() -> Result<Self, String> {
+        use std::os::unix::fs::DirBuilderExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kludge-hurl-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("{}: {e}", dir.display()))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Write `text` to a new file of mode 0600.
+fn write_private(path: &std::path::Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    f.write_all(text.as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// One `kludge http history` row.
@@ -943,7 +1154,8 @@ mod tests {
             "api/ping",
             ExportFormat::Curl,
         )
-        .unwrap();
+        .unwrap()
+        .text;
         assert!(curl.contains(&format!("{base}/ping")), "{curl}");
         let py = export_headless(
             kv,
@@ -952,7 +1164,8 @@ mod tests {
             "api/ping",
             ExportFormat::Code(CodeLang::parse("py").unwrap()),
         )
-        .unwrap();
+        .unwrap()
+        .text;
         assert!(py.contains("import requests"), "{py}");
     }
 
