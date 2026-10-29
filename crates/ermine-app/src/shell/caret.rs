@@ -12,29 +12,36 @@ impl Shell {
         self.eval_js(&format!("{CARET_JS}\n__ermine_caret.{call}"));
     }
 
-    /// Run a caret call that answers the selection state (`off`/`chars`/`lines`, maybe
-    /// through a Promise) and show it in the mode indicator.
-    fn caret_state_js(&mut self, call: &str) {
+    /// Run a caret call and hand its answer to `callback`; the calls answer Promises (they
+    /// wait for `enable`), so DevTools awaits them.
+    fn caret_call(
+        &mut self,
+        call: &str,
+        callback: impl FnOnce(&mut Shell, Result<serde_json::Value, String>) + 'static,
+    ) {
         let Some(id) = self.current_id() else {
-            return;
+            return callback(self, Err("no tab".into()));
         };
-        let code = format!(
-            "{CARET_JS}
-__ermine_caret.{call}"
-        );
+        let code = format!("{CARET_JS}\n__ermine_caret.{call}");
         self.devtools_call_in(
             id,
             "Runtime.evaluate",
             serde_json::json!({"expression": code, "returnByValue": true, "awaitPromise": true}),
-            |s, result| {
-                if s.core.modeman.mode != KeyMode::Caret {
-                    return;
-                }
-                if let Ok(serde_json::Value::String(state)) = result {
-                    s.state.caret_selection = ui::CaretSelection::from_js(&state);
-                }
-            },
+            callback,
         );
+    }
+
+    /// Run a caret call that answers the selection state (`off`/`chars`/`lines`) and
+    /// show it in the mode indicator.
+    fn caret_state_js(&mut self, call: &str) {
+        self.caret_call(call, |s, result| {
+            if s.core.modeman.mode != KeyMode::Caret {
+                return;
+            }
+            if let Ok(serde_json::Value::String(state)) = result {
+                s.state.caret_selection = ui::CaretSelection::from_js(&state);
+            }
+        });
     }
 
     /// Entering caret mode while a search match is on the page starts with that match
@@ -89,8 +96,7 @@ __ermine_caret.{call}"
 
     /// `selection-follow [--tab]`: open the link under the selection.
     pub(super) fn cmd_selection_follow(&mut self, tab: bool) {
-        let code = format!("{CARET_JS}\n__ermine_caret.selectedLink()");
-        self.eval_js_result(&code, move |s, result| match result {
+        self.caret_call("selectedLink()", move |s, result| match result {
             Ok(serde_json::Value::String(url)) => {
                 if tab {
                     let pos = s.new_tab_index(true);
@@ -107,8 +113,7 @@ __ermine_caret.{call}"
     /// `yank selection [-s] [--keep]`: the page's current selection (any mode). As in
     /// qutebrowser, a yank leaves caret mode unless `--keep`.
     pub(super) fn yank_selection(&mut self, primary: bool, quiet: bool, keep: bool) {
-        let code = format!("{CARET_JS}\n__ermine_caret.selectedText()");
-        self.eval_js_result(&code, move |s, result| match result {
+        self.caret_call("selectedText()", move |s, result| match result {
             Ok(serde_json::Value::String(text)) if !text.is_empty() => {
                 let target = if primary {
                     "primary selection"

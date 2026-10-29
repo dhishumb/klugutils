@@ -2412,6 +2412,9 @@ impl Shell {
                 if let Err(e) = self.core.modeman.mode_enter(args.pos(0).unwrap_or("")) {
                     self.error(e.to_string());
                 }
+                // Now, as for mode-leave: from RPC or a `;;` chain, the next command would
+                // otherwise run before the mode's entry (caret mode's selection) is set up.
+                self.process_mode_events();
             }
             "mode-leave" => {
                 if let Err(e) = self.core.modeman.mode_leave() {

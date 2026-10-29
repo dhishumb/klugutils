@@ -37,6 +37,9 @@ their `Upgrading` part here names each one.
   qutebrowser, `yank selection` now leaves caret mode (`--keep` stays) and says `1 char`.
   Leaving caret mode no longer drops the place on the page, so `n` after a copy goes on to
   the next match instead of starting again at the top.
+- `mode-enter` from RPC or a `;;` chain set the mode up only at the next key, so
+  `ermine-cli ':mode-enter caret'` followed by `':yank selection'` yanked before caret mode
+  had its selection. It now takes effect at once, as `mode-leave` already did.
 
 ## [1.3.0] — 2026-10-29
 

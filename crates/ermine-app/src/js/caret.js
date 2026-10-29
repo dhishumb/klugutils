@@ -11,6 +11,9 @@
     let selecting = false;
     let lineMode = false;
     let active = false;
+    // Settles when enable() has its starting selection; every other call runs after it, so
+    // a key or an RPC call right after entering caret mode sees the search match.
+    let ready = Promise.resolve();
 
     function sel() {
         return window.getSelection();
@@ -135,7 +138,7 @@
             start();
             return state();
         }
-        return new Promise(function (resolve) {
+        ready = new Promise(function (resolve) {
             let tries = 0;
             (function wait() {
                 const s = sel();
@@ -153,6 +156,7 @@
                 }
             })();
         });
+        return ready;
     }
 
     function disable() {
@@ -298,16 +302,26 @@
         return a ? a.href : null;
     }
 
+    // The calls the shell makes, each after enable() has settled (they answer Promises).
+    function after(fn) {
+        return function () {
+            const args = arguments;
+            return ready.then(function () {
+                return fn.apply(null, args);
+            });
+        };
+    }
+
     window.__ermine_caret = {
         enable: enable,
         disable: disable,
-        move: move,
-        toBoundary: toBoundary,
-        toggleSelection: toggleSelection,
-        dropSelection: dropSelection,
-        reverseSelection: reverseSelection,
-        selectedText: selectedText,
-        selectedLink: selectedLink,
+        move: after(move),
+        toBoundary: after(toBoundary),
+        toggleSelection: after(toggleSelection),
+        dropSelection: after(dropSelection),
+        reverseSelection: after(reverseSelection),
+        selectedText: after(selectedText),
+        selectedLink: after(selectedLink),
         state: state,
     };
 })();
