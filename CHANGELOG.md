@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.4.0] — 2026-10-29
+
 ### Added
 
 - Chrome's find keys: ⌘F (`<Meta-f>`) opens the `/` search line, also from a text field,
