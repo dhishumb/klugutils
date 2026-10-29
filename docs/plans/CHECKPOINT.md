@@ -4,20 +4,26 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-10-29)
 
-- **1.1.2 published and installed** (v1.1.2 = 7f05215, the memory pass: bounded undo
-  stack, DevTools calls of closed panes fail, two swapchain images, `ermine://version`
-  counters, `tools/memstat.sh`; megabox 66/66 on Vulkan and GL). 1.1.1 = 094568b,
-  1.1.0 = 3aa7871. macOS asset only; installed in /Applications (unsigned).
-  - Memory numbers (release, footprint): idle 226 MB, 10 real sites 1238 MB vs Chrome
-    1325 MB. No per-cycle growth in Ermine state. Not done, proposals only: tab discarding
-    (~70% saving on 10 tabs; needs pane-id indirection over RPC), `--process-per-site`
-    (582 -> 312 MB on 10 same-site tabs) as an opt-in via `qt.chromium.process_model`.
-- **Linux uploads** (1.1.0, 1.1.1, 1.1.2 tarballs built on megabox) are blocked by the
+- **1.1.3 published and installed** (v1.1.3 = 19f6e92, first security pass: items 1, 2,
+  4, 5 of `security-hardening.md`; megabox 70/70 on Vulkan and GL). 1.1.2 = 7f05215 (memory
+  pass), 1.1.1 = 094568b, 1.1.0 = 3aa7871. macOS assets only; installed in /Applications
+  (unsigned).
+  - Sandbox on (macOS Seatbelt; Linux namespaces + seccomp-bpf), site isolation on, now
+    checked at startup. Device APIs off, `ermine://` display-isolated, 13 audit findings
+    fixed (worst: command injection via `ermine://bookmarks` links). `docs/SECURITY.md`.
+  - CEF: already newest (156.0.14, crate 156.2.0), but Chrome's 156 branch is at .75 and
+    CEF has no build past .48. Ship the next CEF build as its own patch release as soon as
+    `cargo xtask cef-check` shows one.
+  - A hung throwaway test instance (pid 15424, scratchpad/sec/Baseline.app, frozen by the
+    Bluetooth bug before the fix) was left for the user to kill.
+  - Memory numbers (1.1.2, release, footprint): idle 226 MB, 10 real sites 1238 MB vs
+    Chrome 1325 MB. Proposals only: tab discarding (~70% saving; needs pane-id indirection
+    over RPC), `--process-per-site` opt-in via `qt.chromium.process_model`.
+- **Linux uploads** (1.1.0 to 1.1.3 tarballs built on megabox) are blocked by the
   permission check; the user decides whether to drop them from the ritual or run the
   upload themselves.
-- **Security pass in progress:** two builders, items 1+2+4 (cef-check, sandbox evidence,
-  device-API denials) and item 5 (Ermine-layer audit, docs/SECURITY.md). Then the CEF
-  upgrade as its own release, then items 3 (JIT) and 6 (fuzzing).
+- **Security pass, remaining:** two builders running, item 3 (`content.javascript.jit`)
+  and item 6 (`fuzz/`). Then the queued JSON/Markdown viewers.
 - **Known gaps from 1.1.0:**
   - spellcheck: CEF `set_preference` returns 0 for every pref; Alloy shows no underlines;
   - notifications: permission wired, macOS banner display not verified;
@@ -29,7 +35,7 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 ## After 1.1.0 (the user's order, 2026-10-28)
 
 1. ~~Memory usage pass~~ (done in 1.1.2).
-2. Security pass: `docs/plans/security-hardening.md`, in this order:
+2. Security pass (items 1, 2, 4, 5 done in 1.1.3): `docs/plans/security-hardening.md`, in this order:
    - the CEF update routine (`xtask cef-check`) and the move to the newest CEF;
    - verifying the sandbox and site isolation;
    - device-API denials;
