@@ -6,6 +6,19 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.16.2] — 2026-10-29
+
+**5.16.2** (patch): no test in the gate times itself any more. The Git
+tab's two load-flaky tests count git processes instead; eight more
+speed assertions became correctness checks plus `#[ignore]` probes.
+No user-visible change.
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.16.2 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.** The protocol
+is unchanged (v16).
+
 ### Fixed
 
 - **Tests no longer assert on the clock.** Two Git tab tests failed the
