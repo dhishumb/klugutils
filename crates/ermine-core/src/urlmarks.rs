@@ -185,12 +185,18 @@ pub struct Bookmarks {
     folders: Vec<String>,
 }
 
-/// `Work//Jira/ ` -> `Work/Jira`: segments trimmed, empty ones dropped. `""` and `"/"` are
-/// the top level.
+/// How deep a folder may nest. Every ancestor of a folder is kept as a full path, so a
+/// path of d levels costs d squared; deeper paths keep their first `MAX_FOLDER_DEPTH`
+/// levels (so deeper folders merge into the deepest one kept).
+pub const MAX_FOLDER_DEPTH: usize = 32;
+
+/// `Work//Jira/ ` -> `Work/Jira`: segments trimmed, empty ones dropped, at most
+/// [`MAX_FOLDER_DEPTH`] of them. `""` and `"/"` are the top level.
 pub fn normalize_folder(path: &str) -> String {
     path.split('/')
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .take(MAX_FOLDER_DEPTH)
         .collect::<Vec<_>>()
         .join("/")
 }
@@ -215,7 +221,8 @@ fn rebase(path: &str, from: &str, to: &str) -> String {
     match (to.is_empty(), rest.is_empty()) {
         (true, _) => rest.to_string(),
         (false, true) => to.to_string(),
-        (false, false) => format!("{to}/{rest}"),
+        // Moved under a deeper folder, it may now nest too deep.
+        (false, false) => normalize_folder(&format!("{to}/{rest}")),
     }
 }
 
@@ -672,10 +679,8 @@ fn segment(name: &str) -> String {
     }
 }
 
-/// How deep an imported folder may nest; deeper ones merge into the deepest one kept.
-/// Every level is a full path, so unbounded nesting is quadratic in memory.
-const MAX_FOLDER_DEPTH: usize = 32;
-
+/// A folder `name` inside `parent`; past [`MAX_FOLDER_DEPTH`] it is `parent` itself, so
+/// an importer's paths stay bounded before they are normalised.
 fn join(parent: &str, name: &str) -> String {
     if !parent.is_empty() && parent.split('/').count() >= MAX_FOLDER_DEPTH {
         return parent.to_string();
@@ -1435,6 +1440,34 @@ mod tests {
         );
         let (q, _) = Quickmarks::parse("a https://1/\nb https://2/\na https://3/\n");
         assert_eq!(q.to_text(), "a https://3/\nb https://2/\n");
+    }
+
+    /// Found by the `bookmarks` fuzz target: a 4 KB bookmarks.toml with a 500-level
+    /// folder path took seconds (every ancestor is stored as a full path, so a path of
+    /// d levels costs d squared), and a 100 KB one would not fit in memory. Every folder
+    /// path, wherever it comes from, keeps at most `MAX_FOLDER_DEPTH` levels.
+    #[test]
+    fn folder_paths_are_capped_everywhere() {
+        let deep = vec!["F"; 20_000].join("/");
+        let kept = vec!["F"; MAX_FOLDER_DEPTH].join("/");
+        assert_eq!(normalize_folder(&deep), kept);
+        let start = std::time::Instant::now();
+        let toml = format!(
+            "[[folder]]\npath = \"{deep}\"\n[[bookmark]]\nurl = \"u\"\nfolder = \"{deep}/G\"\n"
+        );
+        let (mut b, _) = Bookmarks::from_toml(&toml).unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(b.folders().len(), MAX_FOLDER_DEPTH);
+        assert_eq!(b.get("u").unwrap().folder, kept);
+        // A rename into a deep folder cannot get past the cap either.
+        b.add("v", "", "A/B", "", false).unwrap();
+        b.rename_folder("A", &vec!["G"; MAX_FOLDER_DEPTH].join("/"))
+            .unwrap();
+        let depth = |p: &str| p.split('/').count();
+        assert!(b.folders().iter().all(|f| depth(f) <= MAX_FOLDER_DEPTH));
+        assert_eq!(depth(&b.get("v").unwrap().folder), MAX_FOLDER_DEPTH);
+        let (back, _) = Bookmarks::from_toml(&b.to_toml()).unwrap();
+        assert_eq!(back, b);
     }
 
     /// Found by a size sweep after the `importers` fuzz target: a 1 MB Netscape file
