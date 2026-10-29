@@ -495,6 +495,15 @@ pub struct Pane {
     page_scripts: Vec<String>,
 }
 
+/// A popup CEF is creating as a child view of window `window` (`Shell::popup_parent`).
+struct PendingPopup {
+    opener: i32,
+    popup_id: i32,
+    window: WindowId,
+    url: String,
+    background: bool,
+}
+
 /// What `eval_js_result` calls with the value of the expression.
 type JsCallback = Box<dyn FnOnce(&mut Shell, Result<serde_json::Value, String>)>;
 
@@ -597,6 +606,8 @@ pub struct Shell {
     closing_panes: Vec<Pane>,
     /// `tab-close --prev/--opposite`: select the tab before the closed one instead of after.
     select_prev_on_close: bool,
+    /// Popups `on_before_popup` let CEF create, until `on_after_created` (any window).
+    pending_popups: Vec<PendingPopup>,
     /// `:later` queue: command lines to run once their time comes.
     delayed: Vec<(Instant, String)>,
     /// Process start, for the startup budget log lines.
@@ -703,6 +714,7 @@ impl Shell {
             closed_tabs: Vec::new(),
             closing_panes: Vec::new(),
             select_prev_on_close: false,
+            pending_popups: Vec::new(),
             delayed: Vec::new(),
             started: Instant::now(),
             first_frame_logged: false,
@@ -1221,9 +1233,15 @@ impl Shell {
             return None;
         };
         let id = browser.identifier();
-        let host = browser.host();
         tracing::info!(id, url, visible, elapsed = ?self.started.elapsed(), "pane opened");
-        if let Some(h) = &host {
+        Some(self.wrap_pane(browser, url, visible))
+    }
+
+    /// The `Pane` for a new browser (ours or a popup CEF created): default zoom, hidden
+    /// unless `visible`.
+    fn wrap_pane(&self, browser: Browser, url: &str, visible: bool) -> Pane {
+        let id = browser.identifier();
+        if let Some(h) = &browser.host() {
             let zoom = self.zoom_default();
             if zoom != 100 {
                 h.set_zoom_level((zoom as f64 / 100.0).ln() / 1.2f64.ln());
@@ -1232,7 +1250,7 @@ impl Shell {
                 platform::set_child_visible(h.window_handle(), false);
             }
         }
-        Some(Pane {
+        Pane {
             browser,
             id,
             title: String::new(),
@@ -1243,7 +1261,7 @@ impl Shell {
             saved_mode: None,
             devtools: None,
             page_scripts: Vec::new(),
-        })
+        }
     }
 
     /// Open a new tab with one pane for `url` at `position`. Foreground tabs are switched
@@ -1469,27 +1487,60 @@ impl Shell {
         if let Some(i) = self.closing_panes.iter().position(|p| p.id == id) {
             self.closing_panes.remove(i);
         } else if let Some((t, p)) = self.locate(id) {
-            let tab_id = self.tabs[t].id();
-            let had_focus = self.tabs[t].focused() == p;
-            let (pane, removed) = self.tabs[t].remove(p);
-            drop(pane);
-            self.emit_pane_closed(tab_id, id);
-            if removed == Removed::LastPane {
-                self.tabs.remove(t);
-                self.emit_tab_closed(tab_id);
-                self.tab_removed(t);
-            } else {
-                if had_focus {
-                    self.emit_pane_focused(t);
-                }
-                self.relayout();
-            }
+            drop(self.remove_closed_pane(t, p));
         }
         if self.quitting && self.total_browsers() == 0 {
             self.should_exit = true;
         }
         self.sync_chrome();
         self.request_redraw();
+    }
+
+    /// Take pane `p` of tab `t`, whose browser is closing on its own (`window.close()`), out
+    /// of the tab list, dropping the tab with its last pane. A popup's tab gives the focus
+    /// back to its opener's tab, as Chrome does.
+    fn remove_closed_pane(&mut self, t: usize, p: usize) -> Pane {
+        let tab_id = self.tabs[t].id();
+        let had_focus = self.tabs[t].focused() == p;
+        let (pane, removed) = self.tabs[t].remove(p);
+        self.emit_pane_closed(tab_id, pane.id);
+        if removed == Removed::LastPane {
+            self.tabs.remove(t);
+            self.emit_tab_closed(tab_id);
+            let opener = pane.browser.host().map(|h| h.opener_identifier());
+            match opener.filter(|&o| o != 0).and_then(|o| self.locate(o)) {
+                Some((o, _)) if t == self.current && !self.quitting => {
+                    self.current = usize::MAX; // as in `tab_removed`: the old pane is gone
+                    self.switch_to(if o > t { o - 1 } else { o });
+                }
+                _ => self.tab_removed(t),
+            }
+        } else {
+            if had_focus {
+                self.emit_pane_focused(t);
+            }
+            self.relayout();
+        }
+        pane
+    }
+
+    /// CEF is closing browser `id` (`do_close`). One Ermine retired is in `closing_panes`
+    /// already; one whose page closed it (`window.close()`) leaves its tab now and waits
+    /// there too, so nothing lays out or focuses the view CEF is tearing down.
+    fn browser_closing(&mut self, id: i32) {
+        self.with_browser_window(Some(id), |s| {
+            let Some((t, p)) = s.locate(id) else {
+                return;
+            };
+            tracing::debug!(id, "page closed its pane");
+            let pane = s.remove_closed_pane(t, p);
+            if let Some(h) = pane.browser.host() {
+                platform::set_child_visible(h.window_handle(), false);
+            }
+            s.closing_panes.push(pane);
+            s.sync_chrome();
+            s.request_redraw();
+        });
     }
 
     /// Browser id of the current tab's focused pane.
@@ -1700,7 +1751,7 @@ impl Shell {
             && !self
                 .core
                 .config
-                .get_bool("content.javascript.can_open_windows_automatically")
+                .get_bool("content.javascript.can_open_tabs_automatically")
         {
             tracing::debug!("popup without user gesture blocked: {url}");
             return;
@@ -1709,6 +1760,73 @@ impl Shell {
             background || (!user_gesture && self.core.config.get_bool("tabs.background"));
         let pos = self.new_tab_index(true);
         self.open_tab(&url, background, pos);
+    }
+
+    /// `on_before_popup` for a script popup (`window.open`, `target=_blank`): None blocks
+    /// it (no user gesture and `content.javascript.can_open_tabs_automatically` off),
+    /// else CEF creates it as a child view of the opener's window with these bounds and
+    /// settings, so `window.open` returns its window and the popup keeps `window.opener`
+    /// and its name. `popup_created` makes it a tab.
+    fn popup_parent(
+        &mut self,
+        opener: i32,
+        popup_id: i32,
+        url: &str,
+        background: bool,
+        user_gesture: bool,
+    ) -> Option<(cef::sys::cef_window_handle_t, Rect, BrowserSettings)> {
+        if !user_gesture
+            && !self
+                .core
+                .config
+                .get_bool("content.javascript.can_open_tabs_automatically")
+        {
+            tracing::debug!("popup without user gesture blocked: {url}");
+            return None;
+        }
+        let background =
+            background || (!user_gesture && self.core.config.get_bool("tabs.background"));
+        let settings = self.browser_settings_for(url);
+        self.with_browser_window(Some(opener), |s| {
+            let window = s.window.clone()?;
+            s.pending_popups.push(PendingPopup {
+                opener,
+                popup_id,
+                window: window.id(),
+                url: url.to_string(),
+                background,
+            });
+            Some((platform::parent_handle(&window), s.content_rect(), settings))
+        })
+    }
+
+    /// CEF created the popup browser `on_before_popup` allowed: put it in a new tab of the
+    /// window it was parented into, where `popup_requested` would have opened the tab.
+    /// Matched by opener; a popup CEF reports no opener for takes the oldest record.
+    fn popup_created(&mut self, browser: Browser, opener: i32) {
+        let by_opener = self.pending_popups.iter().position(|p| p.opener == opener);
+        let Some(i) = by_opener.or((opener == 0 && !self.pending_popups.is_empty()).then_some(0))
+        else {
+            return;
+        };
+        let p = self.pending_popups.remove(i);
+        let adopted = self.with_window(p.window, |s| {
+            tracing::info!(
+                id = browser.identifier(),
+                opener,
+                url = p.url,
+                "popup opened"
+            );
+            let pane = s.wrap_pane(browser.clone(), &p.url, !p.background);
+            let tab = s.new_tab(pane);
+            let pos = s.new_tab_index(true);
+            s.insert_tab(tab, p.background, pos);
+        });
+        if adopted.is_none()
+            && let Some(h) = browser.host()
+        {
+            h.close_browser(1); // its window is gone
+        }
     }
 
     fn quit(&mut self) {
@@ -4286,19 +4404,32 @@ wrap_life_span_handler! {
 
     impl LifeSpanHandler {
         fn on_after_created(&self, browser: Option<&mut Browser>) {
+            // A popup `on_before_popup` allowed: adopt it as a tab.
+            if let Some(b) = browser.as_deref() {
+                let opener = b.host().map(|h| h.opener_identifier()).unwrap_or(0);
+                if opener != 0 || b.is_popup() != 0 {
+                    let b = b.clone();
+                    shell_call(move |s| s.popup_created(b, opener));
+                }
+            }
             send(UserEvent::Browser(BrowserEvent::Created { id: browser_id(browser) }));
         }
         fn do_close(&self, browser: Option<&mut Browser>) -> ::std::os::raw::c_int {
+            let id = browser.as_deref().map(|b| b.identifier()).unwrap_or(0);
             if cfg!(target_os = "macos") {
                 // Returning 0 would make CEF `performClose:` our top-level window (it only
                 // knows the NSWindow). Take the close over: remove CEF's view from the window
                 // on the next loop turn, which releases it and yields `on_before_close`.
                 if let Some(handle) = browser.and_then(|b| b.host()).map(|h| h.window_handle()) {
-                    shell_call(move |_| platform::destroy_child(handle));
+                    shell_call(move |s| {
+                        s.browser_closing(id);
+                        platform::destroy_child(handle);
+                    });
                 }
                 1
             } else {
                 // X11: CEF owns a child window per browser and destroys it itself.
+                shell_call(move |s| s.browser_closing(id));
                 0
             }
         }
@@ -4307,30 +4438,57 @@ wrap_life_span_handler! {
             tracing::debug!(id, "on_before_close");
             send(UserEvent::Browser(BrowserEvent::Closed { id }));
         }
-        // New windows (target=_blank, window.open, Ctrl/Cmd-click) become tabs: the popup is
-        // cancelled and the shell opens the URL itself.
+        // New windows (target=_blank, window.open) become tabs. CEF creates the browser as
+        // a child view of the opener's window (so `window.open` returns it and it keeps
+        // `window.opener`: sign-in popups post back to their opener and close themselves)
+        // and `on_after_created` adopts it. Ctrl/Cmd-click comes through
+        // `on_open_urlfrom_tab` instead.
         fn on_before_popup(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
-            _popup_id: ::std::os::raw::c_int,
+            popup_id: ::std::os::raw::c_int,
             target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
             target_disposition: WindowOpenDisposition,
             user_gesture: ::std::os::raw::c_int,
             _popup_features: Option<&PopupFeatures>,
-            _window_info: Option<&mut WindowInfo>,
+            window_info: Option<&mut WindowInfo>,
             _client: Option<&mut Option<Client>>,
-            _settings: Option<&mut BrowserSettings>,
+            settings: Option<&mut BrowserSettings>,
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut ::std::os::raw::c_int>,
         ) -> ::std::os::raw::c_int {
             let url = cef_str(target_url);
+            let opener = browser_id(browser);
             let background = target_disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB;
             let gesture = user_gesture != 0;
-            tracing::debug!(url, background, gesture, "popup requested");
-            shell_call(move |s| s.popup_requested(url, background, gesture));
-            1
+            tracing::debug!(url, opener, popup_id, background, gesture, "popup requested");
+            match with_shell(|s| s.popup_parent(opener, popup_id, &url, background, gesture)) {
+                Some(Some((parent, rect, popup_settings))) => {
+                    if let Some(info) = window_info {
+                        *info = WindowInfo::default().set_as_child(parent, &rect);
+                        info.runtime_style = RuntimeStyle::ALLOY;
+                    }
+                    if let Some(settings) = settings {
+                        *settings = popup_settings;
+                    }
+                    0
+                }
+                Some(None) => 1,
+                None => {
+                    // The shell is busy (a re-entrant call): open a plain tab as before.
+                    shell_call(move |s| s.popup_requested(url, background, gesture));
+                    1
+                }
+            }
+        }
+        fn on_before_popup_aborted(
+            &self,
+            _browser: Option<&mut Browser>,
+            popup_id: ::std::os::raw::c_int,
+        ) {
+            shell_call(move |s| s.pending_popups.retain(|p| p.popup_id != popup_id));
         }
     }
 }
