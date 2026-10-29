@@ -19,6 +19,11 @@ thread_local! {
     static REQUESTS: RefCell<Vec<Urlrequest>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Requests in flight (`ermine://version`).
+pub fn in_flight() -> usize {
+    REQUESTS.with(|v| v.borrow().len())
+}
+
 /// GET `url`; `done` gets the body, or an error with the CEF error code / HTTP status.
 /// `file://` paths are read directly.
 pub fn fetch(url: &str, done: Done) {
