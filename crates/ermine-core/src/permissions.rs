@@ -1,5 +1,6 @@
 //! Site permissions (camera, microphone, screen sharing, notifications): which setting
-//! decides a request and what the prompt asks, as qutebrowser's `feature_permission` does.
+//! decides a request and what the prompt asks, as qutebrowser's `feature_permission` does;
+//! device APIs without UI (MIDI sysex) are denied without asking.
 //! The settings are `BoolAsk` with URL patterns, read for the requesting origin.
 
 use crate::config::{Config, Value};
@@ -67,6 +68,35 @@ impl Feature {
     }
 }
 
+/// `CEF_PERMISSION_TYPE_*` bits of `on_show_permission_prompt` that Ermine decides.
+pub const PROMPT_MIDI_SYSEX: u32 = 1 << 13;
+pub const PROMPT_NOTIFICATIONS: u32 = 1 << 15;
+/// Requests for device access Ermine has no UI for (MIDI with sysex: raw access to
+/// instruments, including their firmware). Denied without a prompt, as no setting asks
+/// for them; Alloy's default would leave the page's promise pending forever.
+pub const PROMPT_DENIED: u32 = PROMPT_MIDI_SYSEX;
+
+/// What to do with an `on_show_permission_prompt` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptAction {
+    /// Deny at once (a device API without UI is part of it).
+    Deny,
+    /// `content.notifications.enabled` decides.
+    Notifications,
+    /// Not Ermine's: CEF's default handling (Alloy ignores it).
+    Default,
+}
+
+pub fn prompt_action(requested: u32) -> PromptAction {
+    if requested & PROMPT_DENIED != 0 {
+        PromptAction::Deny
+    } else if requested == PROMPT_NOTIFICATIONS {
+        PromptAction::Notifications
+    } else {
+        PromptAction::Default
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     Allow,
@@ -101,6 +131,22 @@ mod tests {
             "content.media.audio_video_capture"
         );
         assert_eq!(Feature::DesktopAudio.setting(), "content.desktop_capture");
+    }
+
+    #[test]
+    fn prompt_actions() {
+        assert_eq!(prompt_action(PROMPT_MIDI_SYSEX), PromptAction::Deny);
+        // Bundled with something else, the device part still denies the whole request.
+        assert_eq!(
+            prompt_action(PROMPT_MIDI_SYSEX | PROMPT_NOTIFICATIONS),
+            PromptAction::Deny
+        );
+        assert_eq!(
+            prompt_action(PROMPT_NOTIFICATIONS),
+            PromptAction::Notifications
+        );
+        assert_eq!(prompt_action(1 << 8), PromptAction::Default); // geolocation
+        assert_eq!(prompt_action(0), PromptAction::Default);
     }
 
     #[test]

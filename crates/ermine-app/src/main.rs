@@ -197,6 +197,12 @@ wrap_app! {
             // auth.kerberos.*, content.proxy and the colour scheme are command-line switches,
             // read from the config before CEF starts (`early.rs`).
             if _process_type.is_none_or(|t| t.to_string().is_empty()) {
+                // Device APIs without UI (`hardening.rs`); Chromium passes the switch on to
+                // the renderers.
+                cmd.append_switch_with_value(
+                    Some(&CefString::from("disable-blink-features")),
+                    Some(&CefString::from(hardening::DISABLED_BLINK_FEATURES)),
+                );
                 for (name, value) in early::switches(early::load()) {
                     match value {
                         Some(v) => {

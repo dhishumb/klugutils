@@ -1,4 +1,5 @@
-//! Chromium's sandbox and site isolation, verified rather than assumed.
+//! Chromium's sandbox and site isolation, verified rather than assumed, and the web
+//! platform features Ermine turns off.
 //!
 //! The sandbox depends on how the processes are built and started (macOS: the helper calls
 //! `cef_sandbox_initialize` and gets `--seatbelt-client`; Linux: the namespace sandbox,
@@ -12,6 +13,13 @@
 //! `sandbox: on (...), site isolation: on (...)`; `ermine://version` shows the same.
 
 use std::sync::Mutex;
+
+/// Blink features with no UI in Ermine: the device choosers (WebUSB, WebHID, Web Serial,
+/// Web Bluetooth) have none in Alloy style, so Chromium answers "no device selected" at
+/// best, and Web Bluetooth's request blocks the browser's main thread inside IOBluetooth
+/// on macOS (verified 1.1.2). Turned off, the APIs are absent (`navigator.usb` is
+/// undefined) and sites take their no-support path.
+pub const DISABLED_BLINK_FEATURES: &str = "WebBluetooth,WebUSB,WebHID,Serial";
 
 /// The verdict for the log line and `ermine://version`.
 #[derive(Debug, Clone, PartialEq, Eq)]

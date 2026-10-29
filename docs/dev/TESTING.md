@@ -77,6 +77,9 @@ What it checks, in order:
 - Hints on `tools/testpages`: 8 labels in shadow DOM, 4 on a portal menu (and following
   one clicks it), 6 in a modal `<dialog>` with the labels in the top layer, `scroll-page`
   on a scroll-locked page.
+- `devices.html`: WebUSB, WebHID, Web Serial and Web Bluetooth are absent or refused at
+  once, MIDI sysex is denied without a prompt; `frames.html`: a web page cannot frame
+  `ermine://bookmarks` or navigate to `qute://version`.
 - The tab bar: `tabs.show never` gives the page 26 px, `tabs.position bottom`, a vertical
   tab bar refused.
 - Windows: `:open -w`, `:close` closes one window and Ermine keeps running.
