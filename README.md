@@ -15,9 +15,9 @@ pluck copy *.pdf           # files, pasted back into Finder as files
 pluck ls                   # index, kind, age, preview
 ```
 
-Press **`Ctrl+Shift+v`** anywhere for the panel: type to filter, `↑↓`, `⏎` pastes.
+Press **`Ctrl+Shift+v`** anywhere for the panel: type to filter, `Up`/`Down`, `Enter` pastes.
 Press **`Ctrl+Shift+Space`** for the launcher (Clipboard, Notes, Processes,
-Tatami, Containers), **`Ctrl+Shift+n`** to jot a note, and pipe lines into **`pluck
+Tatami, Containers, Kludge), **`Ctrl+Shift+n`** to jot a note, and pipe lines into **`pluck
 menu`** to pick one from a script, dmenu-style.
 
 ## How it works
@@ -36,8 +36,8 @@ short-lived clients that talk to it over a private Unix socket
   their own tab) and a one-line footer of keys.
 - **A launcher, too** — `Ctrl+Shift+Space` opens the panel one level up, on a
   list of sources: **Clipboard** and **Processes** (your own, busiest
-  first; `⏎` sends SIGTERM, `Ctrl+Backspace` SIGKILL, the list refreshes every 2 s).
-  Typing there searches every source at once; `⏎`/`→` opens one, `←`/`Esc`
+  first; `Enter` sends SIGTERM, `Ctrl+Backspace` SIGKILL, the list refreshes every 2 s).
+  Typing there searches every source at once; `Enter`/`Right` opens one, `Left`/`Esc`
   comes back. `Ctrl+Shift+v` still goes straight to the clipboard.
 - **Notes** — `Ctrl+Shift+n` (or `pluck note`) opens the panel as a
   small editor: a label, `Enter`, the body; `Esc` or `Ctrl+Enter` saves,
@@ -59,6 +59,23 @@ short-lived clients that talk to it over a private Unix socket
   sticks), and `Enter` on a stopped one starts it. `Enter` on the
   machine row is `podman machine ssh`. The list refreshes every 2 s off
   the UI thread. An optional hotkey (off by default) opens it directly.
+- **Kludge** — with Kludge installed (`kludge`
+  in `PATH` or `~/.local/bin`), the **Kludge** source puts its command
+  line in menus and submenus: **Profile** (the profile HTTP and Cloud
+  use), **HTTP** (the collections tree; `Enter` shows the request as it
+  would be sent, secrets masked; `Ctrl+Enter` sends it in a terminal
+  that stays open; `Ctrl+c` copies it as curl; **Tokens** fetches and
+  stores bearer tokens), **Notes** (text and related search, the
+  category tree), **Code index (kg)** (search, symbol, show, why,
+  neighbourhood, links, hub, deps, roots, index), **Cloud** (Login,
+  Logout, S3, DynamoDB, Valkey, Vault, read-only), **DB** (`db list`),
+  and a **Help** row in each. Levels load in the background; `Ctrl+r`
+  reloads one. It complements the command line, it does not replace it.
+- **Nested menus** — a source can have levels: `Enter` or `Right` opens
+  a group, `Left` or `Esc` goes back up one level with the row you were
+  on still highlighted, the search field shows where you are (`Search
+  Kludge (local) › HTTP › cfaas-local`), and typing searches everything
+  loaded below the level.
 - **`pluck menu`** — dmenu over the panel: `ls | pluck menu` shows the
   lines, prints the one you pick (exit 0) or nothing on `Esc` (exit 1).
   The lines are never stored or logged.
@@ -178,20 +195,20 @@ command line.
 | Key | Where | Action |
 | --- | --- | --- |
 | `Ctrl+Shift+v` | anywhere | Toggle the panel (Clipboard) |
-| `Ctrl+Shift+Space` | anywhere | Open the launcher: Clipboard, Notes, Processes, Tatami, Containers |
+| `Ctrl+Shift+Space` | anywhere | Open the launcher: Clipboard, Notes, Processes, Tatami, Containers, Kludge |
 | `Ctrl+Shift+p` | anywhere | Open Processes directly |
 | `Ctrl+Shift+n` | anywhere | New note (the panel as a note editor) |
 | `Ctrl+Shift+c` | anywhere | Copy in the current app |
 | `Ctrl+Shift+1`–`Ctrl+Shift+9` | anywhere | Paste slot N without opening the panel |
-| type / `↑↓` / `⏎` | panel | Filter / move / paste the item |
+| type / `Up` `Down` / `Enter` | panel | Filter / move / paste the item |
 | `Tab` | panel | Text → Media → Pinned → Secrets |
 | `Ctrl+p` · `Ctrl+n` · `Ctrl+s` | panel (Clipboard) | Pin · name · save as a Secret |
 | `Ctrl+1`–`Ctrl+9` | panel | Bind the item to slot N |
 | `Ctrl+Backspace` | panel | Delete the item |
 | `Ctrl+,` | panel | Open Settings |
 | `Esc` | panel | Close (in a source opened from the launcher: back) |
-| `⏎` / `→` · `←` | launcher | Open a source · back to the list |
-| `⏎` · `Ctrl+Backspace` | Processes | SIGTERM · SIGKILL the process; the panel stays open |
+| `Enter` / `Right` · `Left` | launcher | Open a source or a group · back one level |
+| `Enter` · `Ctrl+Backspace` | Processes | SIGTERM · SIGKILL the process; the panel stays open |
 | `Enter` / `Tab` · `Shift+Tab` | note editor | Label → body · body → label |
 | `Ctrl+Enter` · `Esc` | note editor | Save and close (`Esc` from the Notes list: save and back) |
 | `Enter` · `Ctrl+Enter` · `Ctrl+n` · `Ctrl+Backspace` | Notes | Open · paste the body · new · delete |
@@ -199,6 +216,10 @@ command line.
 | `Enter` · `Ctrl+l` · `Ctrl+s` | Containers | Shell in the container (a stopped one: start it) · follow its logs · stop (a stopped one: start) |
 | `Ctrl+a` | Containers | Show stopped containers too, or running only again (saved) |
 | `Enter` | Containers, `podman machine` row | `podman machine ssh` into the VM |
+| `Enter` · `Ctrl+Enter` · `Ctrl+c` · `Ctrl+t` | Kludge, HTTP request | Details (`http show`) · send in a terminal · copy as curl · copy its token |
+| `Enter` · `Ctrl+Enter` · `Ctrl+c` | Kludge, code search hit | Its source (`kg show`) · open Kludge at the line · copy `path:line` |
+| `Up` `Down` `PageUp` `PageDown` · `Ctrl+c` · `Left`/`Esc` | detail view | Scroll · copy the text · back |
+| `Ctrl+r` | Kludge | Load the level again |
 
 Everything is on Control, also on Windows. Full reference:
 [User Guide](docs/USER_GUIDE.md).
@@ -210,7 +231,7 @@ Open **Pluck** from Spotlight or Finder, run `pluck settings`, or press
 General (launch at login, paste on select, trim line breaks), Capture
 (history size, text and image caps, skip password-manager copies,
 pause), Hotkeys, Containers (show stopped containers, the terminal a
-shell opens in), Appearance (theme, colours, panel width and rows),
+shell opens in), Kludge (the profile), Appearance (theme, colours, panel width and rows),
 Daemon (status, Restart, Quit, Open log), About. Every change applies to
 the running daemon at once.
 

@@ -20,7 +20,7 @@ It has three parts:
 - the **list**, one row per item: the item's name if it has one, a
   one-line preview, a small thumbnail for images, and the slot hotkey if
   one is bound;
-- a **footer** with the keys: `↵ paste  Ctrl+p pin  Ctrl+s secret  Ctrl+n name
+- a **footer** with the keys: `Enter paste  Ctrl+p pin  Ctrl+s secret  Ctrl+n name
   Ctrl+, settings  esc`.
 
 The panel is as tall as the rows it shows: it shrinks while you type and
@@ -88,19 +88,23 @@ opens the [note editor](#notes).
 │ ▸  Processes                 │
 │ ▸  Tatami                    │
 │ ▸  Containers                │
-│ ↵ open   Ctrl+, settings   esc   │
+│ Enter open   Ctrl+, settings   Esc │
 └──────────────────────────────┘
 ```
 
 **Tatami** is listed only when the `tatami` command is installed (see
 [Tatami](#tatami)), **Containers** only when Podman or Docker is (see
-[Containers](#containers)).
+[Containers](#containers)), **Kludge** only when `kludge` is (see
+[Kludge](#kludge)).
 
-- `Enter` or `→` opens the highlighted source; inside it the search
+- `Enter` or `Right` opens the highlighted source; inside it the search
   field says `Search Clipboard` (or `Search Processes`), and the footer
-  gains `← back`.
-- `←` (with an empty search field; otherwise it moves the cursor) or
+  gains `Left back`.
+- `Left` (with an empty search field; otherwise it moves the cursor) or
   `Esc` goes back to the root; `Esc` at the root closes the panel.
+- A source can have levels of its own (Kludge's menus): `Enter` or
+  `Right` opens a group, `Left` or `Esc` goes back up one level and puts
+  the highlight back where it was. See [Kludge](#kludge).
 - The tab strip appears only for a source with sections: the Clipboard
   keeps `TEXT · MEDIA · PINNED · SECRETS`, Processes has none.
 - **Typing at the root searches every source**: the sources whose name
@@ -113,7 +117,7 @@ opens the [note editor](#notes).
   Clipboard; `Ctrl+,` works everywhere.
 
 `Ctrl+Shift+v` and `pluck show` still open straight into the Clipboard,
-with no root above it and no `← back`: the everyday path has no extra
+with no root above it and no `Left back`: the everyday path has no extra
 step.
 
 ## Processes
@@ -127,7 +131,7 @@ the pid, `% cpu` and `% mem`. Type part of a name or a pid to filter.
 | --------- | ------------------------------------------------------------------- |
 | `Enter`   | Send `SIGTERM` (ask it to quit)                                     |
 | `Ctrl+Backspace`      | Send `SIGKILL` (force quit)                                         |
-| `←` `Esc` | Back to the root                                                    |
+| `Left` `Esc` | Back to the root                                                 |
 
 The panel stays open after a signal so you can stop several in a row;
 the footer says `sent TERM to 1234 Safari` (or why it failed, e.g.
@@ -183,7 +187,7 @@ body.
 | `Ctrl+Enter` | Paste the note's body into the app you came from, as a clip pastes (with "Paste on select" off, it goes to the clipboard) |
 | `Ctrl+n` | A new note |
 | `Ctrl+Backspace` | Delete the note; the footer says `deleted standup` |
-| `←` `Esc` | Back to the root |
+| `Left` `Esc` | Back to the root |
 
 Notes are stored encrypted in `~/.pluck/notes.json`, like the history.
 Their text never goes into the log (it says `note saved (id 7, 42
@@ -202,7 +206,7 @@ It appears when Pluck finds the `tatami` command in your `PATH`,
 │ Search Tatami                                          │
 │ ▸ Plyterm         ply                  1 · CQ32G4  focused │
 │   Google Chrome   dhishumb/hippo: …    2 · ZOWIE RL LCD    │
-│ Enter focus  Ctrl+1–9 to workspace  Ctrl+Backspace close  ← back
+│ Enter focus  Ctrl+1–9 to workspace  Ctrl+Backspace close  Left back
 └────────────────────────────────────────────────────────┘
 ```
 
@@ -217,7 +221,7 @@ open.
 | `Enter` | Focus the window (switching its monitor to its workspace) |
 | `Ctrl+1` … `Ctrl+9` | Send the window to workspace N |
 | `Ctrl+Backspace` | Close the window |
-| `←` `Esc` | Back to the root |
+| `Left` `Esc` | Back to the root |
 
 Each action closes the panel first, then runs `tatami focus --window-id
 <id>` and, for the last two, `tatami move-node-to-workspace N` or
@@ -262,7 +266,7 @@ not in the launcher.
 │ Search Containers                                               │
 │ ▸ searxng          searxng/searxng:latest   Up 16 hours  podman │
 │   podman machine   podman-machine-default   running             │
-│ Enter shell  Ctrl+l logs  Ctrl+s stop  Ctrl+a show all  ← back  │
+│ Enter shell  Ctrl+l logs  Ctrl+s stop  Ctrl+a show all  Left back  │
 └────────────────────────────────────────────────────────────────┘
 ```
 
@@ -316,6 +320,73 @@ pods, volumes and removing containers are not part of it.
 (`containers_hotkey`) opens the panel straight into this list. It is off
 (empty) by default; for example `Ctrl+Shift+d`.
 
+## Kludge
+
+With Kludge installed (Pluck looks for `kludge` in
+your `PATH`, `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin`
+once when the daemon starts; macOS only), the launcher has a **Kludge**
+source: Kludge's command-line quick access as menus and submenus. It
+complements the command line rather than replacing it: anything with
+many flags stays there.
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ Search Kludge (local)                                          │
+│ ▸ Profile: local      Kludge's active profile                  │
+│ ▸ HTTP                                                     48  │
+│ ▸ Notes                                                     3  │
+│ ▸ Code index (kg)                                              │
+│ ▸ Cloud                                                        │
+│ ▸ DB                                                           │
+│   Help                kludge --help                            │
+│   Open Kludge         kl, in a terminal                        │
+│ Enter open   Ctrl+r reload   Left back   Esc                   │
+└──────────────────────────────────────────────────────────────┘
+```
+
+**Levels.** `Enter` or `Right` on a row with `▸` opens it; `Left` (with
+an empty search field) or `Esc` goes back up one level, with the row
+you were on highlighted again; from the top, back to the launcher (or
+closed, when a hotkey opened it). The search field shows the way down,
+`Search Kludge (local) › HTTP › cfaas-local (no AWS)`, cut from the left
+with `…` when it is long. A grey number at the right counts what is
+listed below a group. A level loads the first time you open it (a grey
+`loading…` row meanwhile; the panel never waits for Kludge) and is kept
+while the source stays open; `Ctrl+r` loads it again. When Kludge
+fails, the row shows the first line of its message, and `Enter` on it
+shows all of it.
+
+**Searching.** Typing searches everything loaded below the level you are
+on and lists the matches with their path in grey on the right; clearing
+the search brings back the level with the same row highlighted. Typing
+at the launcher's root also finds Kludge's HTTP requests and note
+titles (prefixed `Kludge`).
+
+**Details.** `Enter` on most rows opens a detail view in the list area:
+Kludge's output, scrollable with `Up`, `Down`, `PageUp` and `PageDown`;
+`Ctrl+c` copies all of it; `Left` or `Esc` goes back. Output over 1 MiB
+is cut, with a grey `… truncated` line.
+
+| Menu | What it does |
+| --- | --- |
+| **Profile: local** | The profile HTTP and Cloud use (`--profile`). `Enter` lists `kludge profile list`; picking one saves it as `kludge_profile`; **Kludge's active** follows Kludge's own `[profiles] active`. The search field then says `Search Kludge (dev)`. |
+| **HTTP** | **Tokens**, then your collections, folders and requests (`kludge http ls`), then **Help**. On a request: `Enter` shows it as it would be sent, `{{KEY}}` resolved and secrets masked (`http show`); `Ctrl+Enter` sends it in a terminal that stays open with `[exit N] press Enter to close` (`http send -i`) — never `Enter`, because some requests cost money; `Ctrl+c` copies it as curl; `Ctrl+t` copies its bearer token. |
+| **HTTP › Tokens** | The requests whose auth gives a bearer token (a token preset or a `Bearer` header). `Enter` fetches the token and Kludge stores it, so later sends are fast; the row then shows its expiry and source (`expires in 54m · cache`). `Ctrl+Enter` does it in a terminal (for a login that opens a browser or asks something); `Ctrl+c` copies the token; **Fetch all** fetches each in turn (`3 fetched, 1 failed`). Tokens never appear in rows, details or the log, and a copied token or curl command is kept out of Pluck's history. |
+| **Notes** | **Search text…** and **Related (vector)…** (type, and `kludge notes search` runs after a short pause), then the category tree (`a/b/c` → nested levels; pinned notes first, then newest), then **Help**. `Enter` on a note shows its markdown (`notes show --raw`); `Ctrl+c` copies it. |
+| **Code index (kg)** | The verbs of `kludge kg --help`, in its order. **Search** and **Symbol**: type, and the hits come back (a newer search stops the older one); `Enter` shows the symbol's source (`kg show`), `Ctrl+Enter` opens Kludge's editor at the line in a terminal, `Ctrl+c` copies `path:line`. **Show**, **Why**, **Neighbourhood**, **Links**: type the argument, `Enter` runs it. **Hub**, **Deps**, **Roots**: lists. **Index**: `Ctrl+Enter` indexes a root (or all) in a terminal. |
+| **Cloud** | **Login** runs `kludge cloud check` in a terminal (it may log in, prompt or open a browser, and stores temporary credentials); **Logout** removes them; **S3** (buckets, then one level per `/`; `Enter` on a key shows it when it is text under 1 MiB), **DynamoDB** (tables, then the first 50 items; `Enter` shows one as JSON), **Valkey** (keys; `Enter` shows a value), **Vault** (paths only; values are never read). All read-only. Without credentials each shows Kludge's message. |
+| **DB** | `kludge db list`: one row per table with its rows and size; `Enter` shows the whole listing. Nothing that deletes is offered. |
+| **Help** | In every group: that group's `kludge <group> --help`. **Open Kludge** runs `kl` in a terminal. |
+
+Every call runs `kludge` directly (no shell) in the background with a
+time limit; the log notes the verb, exit code and time
+(`kludge: http ls exit 0 in 38 ms`), never what it printed. Only
+`Ctrl+Enter`, Login, Logout and token fetches change anything.
+
+**A hotkey for it.** Settings → Hotkeys → **Show Kludge**
+(`kludge_hotkey`) opens the panel straight into Kludge. It is off
+(empty) by default; for example `Ctrl+Shift+k`.
+
 ## `pluck menu`
 
 dmenu for the panel: pipe lines in, pick one, get it back on stdout.
@@ -326,7 +397,7 @@ host=$(grep '^Host ' ~/.ssh/config | cut -d' ' -f2 | pluck menu --prompt 'Pick a
 git branch --format='%(refname:short)' | pluck menu | xargs git switch
 ```
 
-- The panel opens straight into the lines (no root, no `← back`), with
+- The panel opens straight into the lines (no root, no `Left back`), with
   `--prompt TEXT` (or `-p`) as the search field's hint (default
   `Search`). Typing filters (case-insensitive substring).
 - `Enter` prints the highlighted line plus a newline and exits **0**;
@@ -360,7 +431,7 @@ git branch --format='%(refname:short)' | pluck menu | xargs git switch
 | Key             | Action                                                                  |
 | --------------- | ----------------------------------------------------------------------- |
 | Type text       | Filter the list (case-insensitive substring on item text / secret label)|
-| `↑` / `↓`       | Move selection within the filtered list                                 |
+| `Up` / `Down`   | Move selection within the filtered list                                 |
 | `Enter`         | Select the highlighted item: paste it into your app (without Accessibility: copy it; Cmd+v pastes) |
 | `Esc`           | Hide the panel                                                          |
 | `Tab` / `Shift+Tab`  | Cycle through the Text, Media, Pinned and Secrets tabs                  |
@@ -379,8 +450,8 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | Key             | Action                                                                  |
 | --------------- | ----------------------------------------------------------------------- |
 | Type text       | At the root: filter the sources and search every source at once         |
-| `Enter` / `→`   | Open the highlighted source (at the root); act on a search hit          |
-| `←`             | Back to the root (with an empty search field)                           |
+| `Enter` / `Right` | Open the highlighted source (at the root) or group (a tree level); act on a search hit |
+| `Left`          | Up one level, then back to the root (with an empty search field)        |
 | `Esc`           | Back to the root from a source opened there; close at the root          |
 | `Enter` (Processes) | Send `SIGTERM` to the highlighted process; the panel stays open     |
 | `Ctrl+Backspace` (Processes)   | Send `SIGKILL`                                                      |
@@ -392,6 +463,11 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Ctrl+l` · `Ctrl+s` (Containers) | Follow the logs in a terminal · stop (a stopped one: start) |
 | `Ctrl+a` (Containers) | Show stopped containers too, or running ones only again (saved)  |
 | `Enter` (`pluck menu`) | Print the highlighted line and close; `Esc` cancels (exit 1)     |
+| `Enter` · `Right` (Kludge) | Open a group; on a row, its details                          |
+| `Left` · `Esc` (Kludge) | Up one level (`Left` with an empty search field)                |
+| `Ctrl+Enter` (Kludge) | Send the request / open Kludge at the line / index, in a terminal |
+| `Ctrl+c` · `Ctrl+t` (Kludge) | Copy (curl, note text, `path:line`, a detail's text) · copy a request's token |
+| `Ctrl+r` (Kludge) | Load the level again                                                   |
 
 ### Naming (after `Ctrl+n`)
 
@@ -520,7 +596,7 @@ newest-first order.
 ### Secrets
 
 Highlight a clip and press `Ctrl+s` to convert it into a Secret. The search
-field becomes a name field (`Name this secret, then ⏎`); type a label and
+field becomes a name field (`Name this secret, then Enter`); type a label and
 press `Enter`. The secret then shows up on the Secrets tab. The value is removed from the encrypted JSON files and stored in
 the **macOS Keychain** under service `Pluck`, keyed by the entry id.
 Only metadata (id + label + timestamp) lives in `secrets.json`.
@@ -605,6 +681,8 @@ window still edits `config.json`; the daemon reads it when it starts.
 - **Show containers** — off (empty) by default: straight into
   [Containers](#containers). Registered only when Podman or Docker was
   found.
+- **Show Kludge** — off (empty) by default: straight into
+  [Kludge](#kludge). Registered only when `kludge` was found.
 - **Copy chord** — default `Ctrl+Shift+c`. Pluck sends the OS copy
   keystroke to the app you're in; plain `Ctrl+c` is deliberately not
   used because it is the interrupt key in terminals.
@@ -625,6 +703,12 @@ quit hotkey (2.8.0).
 - **Terminal** — where a container's shell, its logs and the Podman
   machine's ssh open: **Automatic** (the first installed of Plyterm,
   Ghostty, kitty, Terminal; the menu says which), or one of them.
+
+### Kludge
+
+- **Profile** — the Kludge profile the HTTP and Cloud menus pass as
+  `--profile` (`kludge_profile`). Empty (the default) follows Kludge's
+  own `[profiles] active`. Kludge › Profile in the panel sets it too.
 
 ### Appearance
 

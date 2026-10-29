@@ -30,6 +30,10 @@
 //! - kitty: `open -na kitty.app --args <argv…>`.
 //! - Terminal.app: `osascript`, `do script "<quoted argv>"`, `activate`.
 //!
+//! With `hold` (3.7.0, Kludge's HTTP send, index and login) the command
+//! runs under `/bin/sh -c HOLD_SCRIPT`, which prints `[exit N] press Enter
+//! to close` and waits, so its output can be read.
+//!
 //! Arguments are POSIX shell-quoted wherever a shell sees them.
 
 use std::path::{Path, PathBuf};

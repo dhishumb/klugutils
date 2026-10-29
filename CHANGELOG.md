@@ -1,5 +1,58 @@
 # Changelog
 
+## v3.7.0 — 2026-10-29
+
+A sixth launcher source, Kludge, and menus with levels.
+
+- **Nested levels.** A source can now be a tree. `Enter` or `Right` on
+  a group (`▸`) opens it, `Left` (with an empty search field) or `Esc`
+  goes back up one level with the row you were on highlighted again
+  (and scrolled to), then to the launcher or closed, as before. The
+  search field is the breadcrumb, `Search Kludge (local) › HTTP ›
+  cfaas-local (no AWS)`, cut from the left with `…` when it does not
+  fit. Typing searches the leaves loaded below the level, each with its
+  path in grey on the right; clearing it brings the level back with the
+  same row. A grey count sits at the right of a group. Levels load on
+  worker threads: a grey `loading…` row, an error row with the first
+  line of the message (`Enter` shows all of it), `Ctrl+r` to reload.
+  A detail view replaces the list for a row's text: `Up`, `Down`,
+  `PageUp`, `PageDown` scroll, `Ctrl+c` copies, `Left` or `Esc` go back.
+  Flat sources (Clipboard, Notes, Processes, Tatami, Containers, `pluck
+  menu`) behave as before.
+- **Kludge.** With `kludge` installed (`PATH`, `~/.local/bin`,
+  `/opt/homebrew/bin`, `/usr/local/bin`), the launcher lists **Kludge**
+  after Containers: Kludge's command-line quick access as menus.
+  **Profile** (pick the profile HTTP and Cloud use, saved as
+  `kludge_profile`), **HTTP** (Tokens, the collections tree, Help;
+  `Enter` shows a request as sent with secrets masked, `Ctrl+Enter`
+  sends it in a terminal that stays open, `Ctrl+c` copies it as curl,
+  `Ctrl+t` its token), **Notes** (text and related search, the category
+  tree, `Enter` shows the markdown), **Code index (kg)** (the verbs of
+  `kludge kg --help`: Search and Symbol run as you type, debounced, a
+  newer call stopping the older one; `Enter` shows the source,
+  `Ctrl+Enter` opens Kludge's editor at the line; Show, Why,
+  Neighbourhood, Links run on `Enter`; Hub, Deps, Roots, Index),
+  **Cloud** (Login and Logout, S3, DynamoDB, Valkey, Vault, read-only),
+  **DB** (`db list`), a **Help** row per group (`kludge <group>
+  --help`), and **Open Kludge**. Typing at the root also finds HTTP
+  requests and note titles. Every call runs `kludge` without a shell,
+  off the UI thread, with a time limit (5 s; 30 s for the first call
+  that embeds, then 10 s), and is logged as verb, exit code and time
+  only. Tokens and a copied curl command never reach Pluck's history.
+- **Terminal hold.** A command opened with `hold` (an HTTP send, an
+  index run, a login) ends with `[exit N] press Enter to close`, so its
+  output can be read.
+- **Keys are spelled out everywhere.** Footers and hints say `Enter
+  TERM`, `Left back`, `Esc`, `Enter save   Esc cancel`, `Name this
+  secret, then Enter`; Settings' panel keys line says `Enter or Right
+  open, Left or Esc back`. A test checks that no hint or footer has
+  ⏎ ↵ ← → ⌘ ⌃ ⇧ ⌫ in it. README and the User Guide follow.
+- **Settings.** Hotkeys → **Show Kludge** (`kludge_hotkey`, off by
+  default, registered only when `kludge` was found). A **Kludge**
+  section with **Profile** (`kludge_profile`, empty = Kludge's active).
+- `command::run_with`: a cancel flag, an output cap, the exit code and
+  stderr. `paste::copy_text` for the launcher's copies.
+
 ## v3.6.0 — 2026-10-29
 
 A fifth launcher source, Containers, and builds that do not stay on disk.

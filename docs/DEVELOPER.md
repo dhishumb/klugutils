@@ -161,11 +161,11 @@ at most 103 bytes, gotcha 13), and usually `PLUCK_ISOLATED=1`:
 | `migrate.rs`     | One-shot `~/.hoarder` → `~/.pluck` (see above): `migrate_dir` (testable on any two dirs), `legacy_items` (`permanent`+`history` or a 2.7+ `items.json`), the marker |
 | `cli.rs`         | Hand-rolled argument parsing (`parse`, pure), role selection for a bare `pluck` (`role`, `Launch`, `BUNDLE_ID`), the usage table (`usage()`, built from `brand`), and the client side of `copy/paste/ls/rm/pin/clear/show/status/daemon …`; `agent_summary` / `restarts_summary` for `status` and Settings |
 | `ipc.rs`         | `Request`/`Response`/`WireItem`/`WireKind` (serde, base64 image bytes), the daemon's socket server thread and `request()` / `request_timeout(req, Option<Duration>)` for clients; `Menu` waits for the pick with no timeout; `request_cap` (the request-size limit, also checked by `pluck menu`); Windows stubs return "unsupported" |
-| `app.rs`         | `PluckApp`: the centred panel (38 pt header, 30 pt rows, 20 pt footer), show/hide, resize-to-content, keyboard handling, paste flow; `View` (`Root`, `In { source, section, from_root }` or `Note { id, from }`, the note editor), `NoteEdit` (the editor's buffers, focus, autosave clock), `Row` (`Item`, `Secret`, `Line`, `Source`), the root's rows and search (`root_rows`, `root_action`, `root_prefix`), the search hint (`hint_text`), `Action` execution; `rows_on_show(panel_rows, event)` for the native show path |
+| `app.rs`         | `PluckApp`: the centred panel (38 pt header, 30 pt rows, 20 pt footer), show/hide, resize-to-content, keyboard handling, paste flow; `View` (`Root`, `In { source, section, from_root, trail }` or `Note { id, from }`, the note editor), `Trail` (a tree source's path and each level's selection), `OpenDetail` (the detail view), `NoteEdit` (the editor's buffers, focus, autosave clock), `Row` (`Item`, `Secret`, `Line`, `Source`, `Node`), tree navigation (`descend`, `ascend`, `track_query`, `drive_trees`), the breadcrumb (`fit_crumbs`), the root's rows and search (`root_rows`, `root_action`, `root_prefix`), the search hint (`hint_text`), `Action` execution; `rows_on_show(panel_rows, event)` for the native show path |
 | `notes.rs`       | Notes (3.5.0): `Note`, the pure `Notes` model (`create` refuses a blank note, `update` reports `Changed`/`Unchanged`/`Missing` and moves `updated` only on a change, `delete`), `read_file`/`write_file` with the cipher passed in (tests use a fixed key), and the daemon's copy behind a `Mutex` + generation counter; each change is written on a worker thread under a save lock (`crypto::encrypt` → `atomic_write`). An unreadable file goes to `notes.json.corrupt` |
-| `sources/`       | The launcher's sources (see "The launcher" below). `mod.rs`: `Source` trait (`id`, `name`, `sections`, `rows`, `activate`, `hint`), `Action`, `SourceId`, `Registry` (Clipboard, Notes, Processes, Tatami when found, Containers when Podman or Docker was found, then Menu while one is pending). `notes.rs`: rows from a notes snapshot, ages. `tatami.rs`: `find_binary`/`detect`, `parse` of `list-windows --all --json` + `list-monitors --json`, `run` with a timeout, `act` (focus, then `close` / `move-node-to-workspace`). `clipboard.rs`: `Tab` and the four sections, rows from the store snapshot. `processes.rs`: `ps` parsing (`parse_ps`, `display_name`), refresh, signals via `/bin/kill`, the refusal for our own pid. `menu.rs`: the pending `pluck menu` (`submit`, `answer`, `current`, sequence numbers) and `MenuSource`. `containers.rs` (3.6.0): `find_engine`/`detect`, `parse_podman` / `parse_docker` / `parse_machines`, `merge` (dedupe by full id, order), `short_image`, `list` (the three CLIs side by side), `act` (stop/start), the `Worker` thread and its `Update`s, `ContainersSource` (`apply` keeps the last rows on a failed listing), `ContainerOp` and its terminal argv |
-| `command.rs`     | `run(bin, args, timeout)`: an external command with stdin closed, both pipes drained on threads, killed at the deadline; `Failure` (`Spawn`, `TimedOut`, `Exit(stderr)`); `is_executable` |
-| `terminal.rs`    | Open a command in a terminal window (3.6.0): `Kind`, `Installed::detect`, `choose`/`resolve` (config `terminal`, `auto` order), `shell_quote`/`shell_line`, `session_name`, `open` and the Plyterm recipe (`open_plyterm`, `plyterm_script`, `typed_line`) |
+| `sources/`       | The launcher's sources (see "The launcher" below). `mod.rs`: `Source` trait (`id`, `name`, `sections`, `rows`, `activate`, `hint`; for trees `is_tree`, `rows_at`, `crumbs`, `detail`, `on_open`, `visit`, `visit_root`, `reload`, `open_detail`, `take_status`), `Action`, `SourceId`, `Detail`/`Body`, `Waker`, `Registry` (Clipboard, Notes, Processes, Tatami when found, Containers when Podman or Docker was found, Kludge when found, then Menu while one is pending; `get_mut`). `kludge/` (3.7.0): `mod.rs` the tree (an arena of `Node`s with `Kids` static, lazy or a query level), the `Runner` (real binary or a test fake), jobs on threads (`spawn`, `receive`, an epoch drops stale work), query levels (`drive_query`: debounce, cancel), `Op`s for the panel (terminal, profile, logout, tokens), `keys`/`ctrl_enter`/`copy`; `parse.rs` the CLI output (`http_tree`, `notes_tree`, `kg_hits`, `db_tables`, `profiles`, `s3_page`, `error_text`, …). `notes.rs`: rows from a notes snapshot, ages. `tatami.rs`: `find_binary`/`detect`, `parse` of `list-windows --all --json` + `list-monitors --json`, `run` with a timeout, `act` (focus, then `close` / `move-node-to-workspace`). `clipboard.rs`: `Tab` and the four sections, rows from the store snapshot. `processes.rs`: `ps` parsing (`parse_ps`, `display_name`), refresh, signals via `/bin/kill`, the refusal for our own pid. `menu.rs`: the pending `pluck menu` (`submit`, `answer`, `current`, sequence numbers) and `MenuSource`. `containers.rs` (3.6.0): `find_engine`/`detect`, `parse_podman` / `parse_docker` / `parse_machines`, `merge` (dedupe by full id, order), `short_image`, `list` (the three CLIs side by side), `act` (stop/start), the `Worker` thread and its `Update`s, `ContainersSource` (`apply` keeps the last rows on a failed listing), `ContainerOp` and its terminal argv |
+| `command.rs`     | `run(bin, args, timeout)`: an external command with stdin closed, both pipes drained on threads, killed at the deadline; `run_with` adds a cancel flag, a stdout cap and returns the exit code (`Output` keeps stderr); `Failure` (`Spawn`, `TimedOut`, `Exit(stderr)`, `Cancelled`); `is_executable` |
+| `terminal.rs`    | Open a command in a terminal window (3.6.0): `Kind`, `Installed::detect`, `choose`/`resolve` (config `terminal`, `auto` order), `shell_quote`/`shell_line`, `session_name`, `open` (with `hold`: `held` wraps the argv so the window ends with `[exit N] press Enter to close`) and the Plyterm recipe (`open_plyterm`, `plyterm_script`, `typed_line`) |
 | `settings.rs`    | The Settings sections General / Capture / Hotkeys / Containers / Appearance (egui widgets; every change goes through `config::update` and is reported in `Edits`; hotkey fields are drafts committed when the field is left) |
 | `settings_app.rs`| `pluck settings`: the `Pluck Settings` window (own eframe process, 520×620, decorated, resizable, Regular activation policy, one at a time via `settings.lock`); draws `settings.rs`'s sections plus Daemon (polled `Status` + agent state + restart count; Start / Restart / Quit / Open log on a worker thread) and About; sends `Reload` after each change (300 ms debounce, at once for hotkeys) |
 | `platform.rs`    | `center_panel_origin` / `panel_height` / `visible_rows` (pure placement); macOS: accessory activation policy, all-Spaces + tiler-proof window (decision 16), cursor monitor, native present, Apple Symbols fallback font. Windows: cursor monitor, native present |
@@ -573,6 +573,43 @@ each:
       shell in searxng, five of five, versus 6.7 s before; the ignored
       test `plyterm_live_the_command_reads_only_what_is_typed_to_it`
       checks the command's stdin gets only what is typed to it.
+
+15. **Tree sources (3.7.0, plan `docs/plans/pluck-kludge.md`).** A
+    source can be a tree: `rows_at(path, …)` for a path of child indices
+    from its top. The panel owns the navigation (`View::In.trail`: the
+    path and the selection of each level above, put back on the way up;
+    a ScrollArea id per path, so each level keeps its offset), the
+    breadcrumb hint (`crumbs`, cut from the left by `fit_crumbs` against
+    the measured width), the search-start memory (`track_query`) and the
+    detail view (`OpenDetail`, drawn in the rows band, title in the
+    header). The source owns loading: `visit` each frame for the open
+    level (and `visit_root` at the root) starts work on threads and takes
+    finished work in; a `Waker` asks for a frame when it lands. Generic
+    so later script sources can nest without new UI; flat sources keep
+    the defaults (`rows_at` = `rows` at the top).
+16. **Kludge's CLI as menus.** The tree is an arena (`Vec<Node>`); a
+    row's id is its node's index, so details, copies and keys find what a
+    row stands for. Lazy levels (`Load::Idle → Loading → Ready/Failed`)
+    are cached for the open; `on_open` drops those older than 60 s, so
+    the root search's HTTP and notes listings are reused by the next
+    drill. A profile change bumps an epoch: work started before it is
+    dropped when it comes back. Query levels debounce (300 ms notes,
+    400 ms kg) and set the previous call's cancel flag, which kills its
+    child (`command::run_with`); an answer for a query that is no longer
+    current is dropped. Measured 2026-10-29 (Kludge 5.16.2): `http ls`
+    18–49 ms, `notes ls` 18–42 ms, `profile list` 29–40 ms, `kg search`
+    86–115 ms (the bundled model loads in each process), `http show`
+    15–70 ms, `db list` 29 ms; Tokens' 48 `http show --json` four at a
+    time take about 350 ms. Kludge prints `--help` on stderr, so a
+    detail falls back to stderr when stdout is empty. Output is never
+    logged; the log has `kludge: <verb> exit N in M ms`.
+17. **Tokens are listed without fetching.** `http token` fetches when
+    the cache is cold, so listing with it would log in to every
+    provider. Tokens lists the requests whose `http show --json` has a
+    `preset` or an `Authorization: Bearer` header, and shows expiry and
+    source only after a fetch. A copied token or curl command goes
+    through `paste::copy_text(_, false)`, which tells the watcher to skip
+    it, so it never lands in history.
 
 ## Gotchas, in the order we hit them
 
