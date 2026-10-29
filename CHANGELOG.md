@@ -9,6 +9,80 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.1.3] — 2026-10-29
+
+The first security pass: Chromium's sandbox and site isolation verified, device APIs
+without UI turned off, `ermine://` pages kept away from web pages, and an audit of
+Ermine's own (Rust) layer. `docs/SECURITY.md` lists every item checked.
+
+### Security
+
+- One click on a web page asking for a Bluetooth device froze the whole browser on macOS,
+  and a page asking for MIDI access with sysex waited forever. Ermine has no UI for any
+  device chooser, so WebUSB, WebHID, Web Serial and Web Bluetooth are now turned off
+  (sites see them as unsupported) and MIDI sysex is denied without a prompt.
+- A web page could load `ermine://bookmarks` in a frame, where clicks on its delete and
+  move links would run, and could send a tab to any `ermine://` page. Ermine's pages now
+  open only from Ermine itself or from other Ermine pages, as Chrome treats `chrome://`.
+- The `ermine://bookmarks` delete and move links checked only the first word of their
+  command line. A bookmark whose URL or folder held `;;` (from an imported file, or
+  bookmarked on a page whose URL ended in `;;quit`) ran a second command when its link was
+  followed. Page actions now run exactly one allowed command, with no `{variables}`, under
+  a per-run 128-bit token from the OS's random source, compared in constant time.
+- `:hint links spawn ... {hint-url}` put the link into the command line before it was
+  split, so a link to `https://x/;;quit` ran `:quit`. The URL is now encoded as for the
+  `run` and `fill` targets.
+- The Entra ID sign-in headers were set on the request, so they followed a redirect from
+  the authority to the next host, and they were also sent over plain http. They now go
+  only to the configured authorities over https, and are removed from any other
+  navigation.
+- The RPC socket now refuses connections from another user on both ends (`SO_PEERCRED` on
+  Linux, `getpeereid` on macOS), and the browser will not serve from a socket directory
+  someone else owns or that is a symlink. Without `$XDG_RUNTIME_DIR`, another user could
+  create `/tmp/ermine-<uid>` first and receive the URLs and commands `ermine URL` and
+  ermine-cli sent.
+- Userscript page dumps (`QUTE_HTML`, `QUTE_TEXT`) and the `edit-text`/`edit-url` files
+  were written to `/tmp` at predictable names, readable by other users on Linux. They now
+  live in `~/.ermine/runtime` (0700), created 0600 and exclusively. `~/.ermine` itself is
+  created 0700, and an existing one that others could read is tightened at startup.
+- Greasemonkey scripts no longer run on `ermine://` pages (which hold the page-action
+  token), and `@require` reads only from `greasemonkey/requires/`: no absolute, `~` or `..`
+  paths.
+
+### Added
+
+- Ermine checks at startup that Chromium's sandbox really holds its renderers (Seatbelt
+  on macOS, namespaces and seccomp-bpf on Linux) and that site isolation is on, logs one
+  `sandbox: ..., site isolation: ...` line and shows both on `ermine://version`. Before,
+  both were assumed; both are on today on macOS and Linux.
+- `ermine://version` shows the CEF build date and its age, with a warning once it is more
+  than 30 days old: a stale Chromium is the main real-world risk. For maintainers,
+  `cargo xtask cef-check` compares the CEF Ermine builds with against the newest stable
+  builds and Chrome's stable releases; every release now runs it first, and a newer CEF
+  ships as its own patch release.
+
+### Changed
+
+- Block lists are fetched over https only; a plain `http://` list (or a redirect that ends
+  outside https) is refused with a message. Local files still work.
+- A download's suggested name is reduced to a plain file name inside the chosen directory
+  (last path segment, no control characters, no leading or trailing dots or spaces), and
+  the directories Ermine creates for downloads are 0700.
+- Links to `javascript:`, `data:`, `vbscript:` and `file:` in the help pages' markdown,
+  and `javascript:`/`data:` bookmarks and history entries on the built-in pages, render as
+  text instead of links.
+
+### Upgrading
+
+- Sites that used WebUSB, WebHID, Web Serial, Web Bluetooth or MIDI sysex now see them as
+  unsupported (none could pick a device in Ermine before).
+- An `http://` block list in `content.blocking.adblock.lists` or
+  `content.blocking.hosts.lists` needs an `https://` URL or a local copy.
+- A greasemonkey `@require` with an absolute or `~` path needs its file copied into
+  `~/.ermine/greasemonkey/requires/`.
+- A bookmark whose URL contains `;;` can no longer be deleted from `ermine://bookmarks`;
+  `:bookmark-del` still removes it.
+
 ## [1.1.2] — 2026-10-29
 
 ### Fixed

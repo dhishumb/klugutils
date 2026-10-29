@@ -184,6 +184,12 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   closed callbacks; `pane.focused` from wherever a tab's focused pane changes
   (`emit_pane_focused`). `rpc_emit` takes a literal event name: the interface audit
   reads them to audit `docs/RPC.md`.
+- `crates/ermine-app/src/hardening.rs` — the startup check that the sandbox holds the
+  renderers (macOS `sandbox_check`; Linux `/proc/PID/status`: nested PID namespace and
+  `Seccomp: 2` for processes below the sandboxed zygote) and that site isolation is on;
+  `DISABLED_BLINK_FEATURES` (WebBluetooth, WebUSB, WebHID, Serial: CEF has no chooser
+  UI, and a Bluetooth request froze the main thread on macOS). `CEF_BUILD_DATE` in
+  `main.rs` is checked by `cargo xtask cef-check` (`crates/xtask/src/cef_check.rs`).
 - `crates/ermine-app/src/early.rs` — config read before `cef::initialize` for the
   command-line switches (auth allowlists, proxy, colour scheme, session-cookie
   persistence); `src/cookies.rs` prunes session cookies outside
@@ -394,6 +400,7 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   the main app and in `bin/ermine_helper.rs`); a helper that misses them makes the network
   service reject every request for that scheme with mojo deserialization errors. The factory
   is registered on `CefReady`. Chromium normalizes standard-scheme URLs (`ermine://settings/`).
+  The schemes are `DISPLAY_ISOLATED`: web pages can neither frame nor navigate to them.
 - Downloads: `on_before_download` cannot refuse; a dismissed prompt continues into
   `cache/downloads/` and cancels at the first progress report. `on_download_updated` may
   precede `on_before_download` (no suggested name yet). The handler returns 1 and parks the
@@ -424,7 +431,7 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
 - `on_select_client_certificate` fires with an empty list when no Keychain identity matches the
   server's issuers; Chromium does not require the identity's CA to be trusted.
 - Request hooks verified with `tools/testserver` (header injection, Basic auth round trip,
-  client cert from a temporary keychain). Env knobs: `ERMINE_TEST_AUTH`, `ERMINE_TEST_CLIENT_CERT`,
+  client cert from a temporary keychain). Env knobs: `ERMINE_TEST_AUTH`, `ERMINE_TEST_CLIENT_CERT`, `ERMINE_TEST_ENTRA_AUTHORITY`,
   `ERMINE_TEST_IGNORE_CERT_ERRORS`, `ERMINE_AUTH_SERVER_ALLOWLIST`.
 
 - RPC: the socket is bound right after the winit proxy exists and before CEF initializes

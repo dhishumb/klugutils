@@ -8,13 +8,17 @@ is mostly Chromium's; what Ermine adds must not open holes around it.
 
 - **Chromium's sandbox and site isolation.** Renderers run sandboxed, one site per
   process, so a bug in a page's JavaScript engine is a crashed tab rather than a
-  compromised machine.
-- **Staying on a current CEF.** Chromium ships security fixes about weekly. A newer CEF
-  is released as its own Ermine patch release, smoke-tested like any other.
-- **Less to attack.** Device APIs Ermine has no UI for (WebUSB, WebHID, Web Serial, Web
-  Bluetooth, MIDI with sysex) are denied without a prompt, and no remote-debugging port
-  is opened. (The sandbox check, the CEF routine and these denials are items 1, 2 and 4 of
-  the hardening plan; their rows below are filled as they land.)
+  compromised machine. Ermine checks this on every start (Seatbelt on macOS, namespaces
+  and seccomp-bpf on Linux), logs `sandbox: ..., site isolation: ...` and shows both on
+  `ermine://version`.
+- **Staying on a current CEF.** Chromium ships security fixes about weekly. Every release
+  starts with `cargo xtask cef-check`, and a newer CEF is released as its own Ermine patch
+  release, smoke-tested like any other. `ermine://version` shows the CEF build date and
+  warns once it is more than 30 days old.
+- **Less to attack.** Device APIs Ermine has no UI for are off: WebUSB, WebHID, Web
+  Serial and Web Bluetooth are not exposed to pages, and MIDI with sysex is denied without
+  a prompt. No remote-debugging port is opened. Web pages cannot frame or navigate to
+  `ermine://`/`qute://` pages, as Chrome treats `chrome://`.
 - **An audit of Ermine's own layer** (below), with a test for every fix.
 
 What that means in practice:
@@ -45,7 +49,11 @@ checked and the commit that fixed what was found.
 
 | Area | Status | Commit |
 |---|---|---|
-| Sandbox and site isolation, CEF update routine, device-API denials | see items 1, 2 and 4 | |
+| CEF update routine (`cargo xtask cef-check`, build date on `ermine://version`) | added | d91371d |
+| Sandbox (macOS Seatbelt; Linux namespaces + seccomp-bpf) and site isolation | checked on, now verified at startup | 8739bf8 |
+| Web Bluetooth request froze the browser (macOS); MIDI sysex hung | fixed: device APIs off, sysex denied | 513c4c3 |
+| Web pages could frame and navigate to `ermine://` pages | fixed: display-isolated schemes | 513c4c3 |
+| Remote-debugging port, `file://` reading other files | checked, none / refused | |
 | RPC socket: directory 0700, socket 0600, no TCP | checked, as described | |
 | RPC socket: peer uid refused unless it is ours (both ends) | fixed | 89e6496 |
 | `ermine://` pages: HTML escaping of every value | fixed (a quickmark name could carry markup; `javascript:`/`data:` bookmarks were links) | 2d3e8e2 |
