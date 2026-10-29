@@ -534,8 +534,10 @@ impl Shell {
                 Err(e) => self.error(e),
             },
             HintTarget::Spawn => {
+                // `hint_spawn` runs `spawn ARGS` as a command line, so the page's URL must
+                // not carry a `;;` into it (`https://x/;;quit` ran `:quit`).
                 let url = elem.url.clone().unwrap_or_default();
-                let args = hint_args(&args, &url);
+                let args = hint_args_for_command_line(&args, &url);
                 self.hint_spawn(&args);
             }
             HintTarget::Userscript => self.hint_userscript(tab, &elem, &args),
@@ -842,6 +844,20 @@ mod tests {
             ),
             vec![":open", "https://x/s?a=1;%3Bb=2"]
         );
+        // The `spawn` target's command line stays one command whatever the link says.
+        let args = hint_args_for_command_line(
+            &["mpv".into(), "{hint-url}".into()],
+            "https://evil.example/v;;quit",
+        );
+        let line = format!("spawn {}", args.join(" "));
+        let reg = ermine_core::commands::builtin_commands();
+        let cfg = ermine_core::command::ParserConfig::default();
+        let parsed = runner::run(&line, None, &reg, &cfg, KeyMode::Normal, |_| {
+            Err(String::new())
+        })
+        .unwrap();
+        assert_eq!(parsed.len(), 1, "{line}");
+        assert_eq!(parsed[0].as_ref().unwrap().name, "spawn");
     }
 
     fn link(href: &str, url: &str) -> HintElem {
