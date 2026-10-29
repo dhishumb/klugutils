@@ -6,6 +6,19 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.14.0] — 2026-10-28
+
+**5.14.0** (minor): kludge's HTTP tab from the shell. `kl http ls`,
+`show`, `send`, `token`, `curl`, `code`, `history` and `providers`
+run the tab's own requests headless, with one output contract for
+every CLI verb (`--json`, exit 0 / 1 / 2).
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.14.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.** The protocol
+is unchanged (v16).
+
 ### Added
 
 - **Quick access to the HTTP tab from the shell** (slice 1 of
