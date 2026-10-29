@@ -518,7 +518,10 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
     // Pane borders show in the gaps between the native web views (which cover the rest).
     if !chrome.panes.is_empty() {
         let painter = ui.ctx().layer_painter(egui::LayerId::background());
-        for p in &chrome.panes {
+        // Neighbours share the gap, so the focused pane is painted last to keep its colour.
+        let (focused, others): (Vec<&PaneFrame>, Vec<_>) =
+            chrome.panes.iter().partition(|p| p.focused);
+        for p in others.into_iter().chain(focused) {
             let rect = egui::Rect::from_min_size(egui::pos2(p.x, p.y), egui::vec2(p.w, p.h));
             let color = if p.focused {
                 egui::Color32::from_rgb(90, 140, 220)

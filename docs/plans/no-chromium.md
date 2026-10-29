@@ -74,7 +74,10 @@ the features that make Ermine Ermine: keys, modes, hints, caret, panes, RPC and 
      below).
    - Ermine builds only Ermine-layer pieces.
    - *Why:* the user cannot maintain a browser engine alone. Servo has a funded team, and work
-     upstream is shared.
+     upstream is shared. The contribute items above total about 6–9 engineer-months, excluding
+     WebRTC. Building our own engine from html5ever, Stylo, Taffy, Vello and Boa is Blitz plus
+     JS: reaching Microsoft 365 compatibility would take a funded team years (Ladybird is
+     still pre-alpha), so: don't.
 5. **Memory safety is not the whole of security.**
    - **Gains:** a Rust engine removes the memory-safety bug classes, which are about 70% of
      Chromium's serious bugs.
@@ -101,10 +104,15 @@ the features that make Ermine Ermine: keys, modes, hints, caret, panes, RPC and 
 | Proxy | contribute | 1 month | hyper / hyper-util |
 | Kerberos/Negotiate | contribute | 2 months | macOS GSS.framework / libgssapi (C) |
 | Trusted clicks, key routing for hints | build (in Ermine, over `notify_input_event`) | weeks | Servo's embedder input API |
-| Custom schemes, private windows, client certs | verify first, then contribute | unknown | Servo's protocol registry, rustls |
-| WebRTC (calls, screen share) | wait | years (webrtc-rs exists; the integration is the work) | webrtc-rs, GStreamer |
+| Client certificates, certificate-error decisions | contribute | 1–2 months, ~1 month | rustls |
+| Custom schemes (if not public), cookie visiting/pruning | contribute | ~1 month each | Servo's protocol registry, `site_data_manager` |
+| Private windows (isolated storage) | contribute | 2–3 months | Servo's storage threads |
+| Per-URL JS/images/storage, mute | contribute | 1–2 months, <1 month | Servo prefs |
+| Rendering into our wgpu surface (Servo is OpenGL/surfman) | contribute, or a child view per pane like CEF today | 1–2 months | surfman, wgpu-hal interop |
+| WebRTC (calls, screen share) | wait (or contribute: 1–2+ engineer-years) | the integration is the work | webrtc-rs (Sans-I/O rewrite in pre-release), ScreenCaptureKit |
+| Media (H.264, MSE) | wait | years in pure Rust | GStreamer (C) today; symphonia covers audio only |
 | DRM (Widevine) | wait (licensing, not code) | n/a | — |
-| A Rust JS engine for the modern web | wait | hundreds of engineer-years for JIT parity | Boa, Nova |
+| A Rust JS engine for the modern web | wait | putting Boa/Nova into Servo is 3–5+ engineer-years (bindings, GC rooting); JIT parity with V8 is far beyond that | Boa (95.6% test262), Nova (~80%) |
 | Process isolation by default | contribute | months | Servo multiprocess + gaol |
 
 ### Stages
@@ -112,12 +120,12 @@ the features that make Ermine Ermine: keys, modes, hints, caret, panes, RPC and 
 | Stage | What | Size | Exit criterion |
 |---|---|---|---|
 | 0 | Spikes (below), no product code | 1–2 weeks | each spike answered yes/no with evidence |
-| 1 | Engine seam, CEF behind it, a fake engine for tests | 2–3 weeks, ~2k lines touched | the smoke suite passes unchanged; the shell compiles without `cef` in its signatures |
+| 1 | Engine seam, CEF behind it, a fake engine for tests | 3–5 weeks, ~2.5k lines touched | the smoke suite passes unchanged; the shell compiles without `cef` in its signatures |
 | 2 | Blitz for `ermine://` pages, Markdown and JSON | 2 weeks | Ermine's own pages render without Chromium |
-| 3 | WKWebView backend (macOS), opt-in per site | 4–6 weeks, 2.5–3.5k lines | the checklist passes on WKWebView for the opted-in sites |
-| 4 | `content.engine` per site/window, mixed panes | 1 week | panes of two engines in one tab |
+| 3 | WKWebView backend (macOS), opt-in per site | 2–3 months, 2.5–3.5k lines | the checklist passes on WKWebView for the opted-in sites |
+| 4 | `content.engine` per site/window, mixed panes | 2–4 weeks | panes of two engines in one tab |
 | 5 | WKWebView default on macOS; CEF removed from the macOS bundle | — | the checklist passes for 2–4 weeks of daily use |
-| 6 | Linux: WPE or WebKitGTK backend | 4–6 weeks after a spike | the same on megabox |
+| 6 | Linux: WPE or WebKitGTK backend | 2–3 months after a spike | the same on megabox |
 | 7 | Servo opt-in per site, then default for sites that pass; WebKit shrinks site by site | ongoing | Servo LTS has the contributed hooks |
 
 ### Spikes (stage 0, in this order)
