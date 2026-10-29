@@ -43,3 +43,16 @@ GUIDE/CHEATSHEET.
 - Built-in viewers, **in Rust** (user: "use rust for all that"): JSON pretty print (serde_json; collapsible, raw toggle) and a Markdown viewer for
   `.md`/`text/markdown` files, reusing `ermine_core::markdown::to_html`. Likely a CEF response filter that rewrites the main-frame body; no
   new deps; a setting to turn it off.
+
+## After 1.1.0 (the user's order, 2026-10-28)
+
+1. Memory usage pass: measure RSS (browser plus helpers) and look for leaks.
+2. Security pass on the browser.
+3. A plan to remove Chromium entirely. Research is running (engine inventory; Servo, Blitz,
+   WKWebView/WebKitGTK, Boa); the plan goes in `docs/plans/no-chromium.md`.
+
+Also queued: the built-in JSON and Markdown viewers, in Rust (`ermine_core::markdown`
+exists), and the docs builder's findings: about 257 settings never read; `[[`/`]]`,
+`tab-focus stack-*` and `prompt-fileselect-external` bound but not implemented; per-site JS
+and image toggles applied only at browser creation; PKGBUILD may miss libxkbcommon-x11,
+libxcursor and libxi.
