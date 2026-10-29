@@ -13,7 +13,13 @@
 //!
 //! Error codes: the JSON-RPC standard ones plus `-32000` (a command reported an error;
 //! `data.messages` lists what it said), `-32001` (the browser is not ready yet), `-32002`
-//! (a prompt was dismissed), `-32003` (no such tab or window).
+//! (a prompt was dismissed), `-32003` (no such tab, pane or window).
+//!
+//! This crate is also the Rust SDK: [`Client`] connects ([`Client::connect`]), calls
+//! methods ([`Client::call`], [`Client::run`]) and reads events and `command.invoke`
+//! requests ([`Client::next_message`]). `docs/RPC.md` is the method and event reference,
+//! `docs/INTERFACES.md` says what is promised, and `docs/dev/ARCHITECTURE.md` describes the
+//! server side in the browser.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};

@@ -5,6 +5,14 @@
 //!   (`external_message_pump`), no polling timers.
 //! - egui/wgpu chrome (tab bar + status bar + command line) drawn in the same window.
 //! - Modal keyboard input: `on_pre_key_event` intercepts keys before the page.
+//! - The shell (`shell.rs`, `shell/*.rs`) lives in a main-thread `thread_local` so CEF
+//!   callbacks can route keys and run commands synchronously; `ermine_core` holds the
+//!   engine-agnostic logic, `rpc.rs` serves the socket described in `docs/RPC.md`.
+//!
+//! The binary must run from the bundle `cargo xtask bundle` assembles (the CEF framework
+//! and resources live next to it). `docs/dev/ARCHITECTURE.md` describes the processes,
+//! threads and the paths of keys, commands and RPC requests through this crate;
+//! `docs/dev/BUILDING.md` covers building and running it.
 
 mod auth;
 mod blocking;

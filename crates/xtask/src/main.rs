@@ -1,6 +1,11 @@
 //! Developer tasks: `cargo xtask bundle [--release]` assembles `bundle/Ermine.app` (macOS) or
 //! `bundle/ermine` + CEF runtime (Linux); `cargo xtask keys --pid N KEYS...` posts key
 //! events to a running Ermine for tests (macOS, `keys.rs`).
+//!
+//! `cargo xtask` is the alias in `.cargo/config.toml` for `cargo run -p xtask --`. The
+//! bundle layout and why the binaries must run from it are in `docs/dev/BUILDING.md`, the
+//! key harness in `docs/dev/TESTING.md`, and the crate's place in the workspace in
+//! `docs/dev/ARCHITECTURE.md`.
 
 mod keys;
 

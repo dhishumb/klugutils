@@ -1,7 +1,20 @@
-//! Engine-agnostic brain of ermine: everything qutebrowser does above the web engine.
+//! Engine-agnostic brain of Ermine: everything qutebrowser does above the web engine.
 //!
 //! Nothing in this crate may touch a window, a web view, a file or a socket. It is driven by
 //! plain values (key events, command strings, config) and produces events for the shell.
+//!
+//! Most modules are ports of qutebrowser modules and carry their ported tests: key
+//! sequences ([`keys`]), the binding trie ([`keyparser`]), modes ([`modeman`]), command
+//! specs and parsing ([`command`], [`commands`], [`runner`], [`split`]), settings and the
+//! layered config ([`settings`], [`config`]), hints ([`hints`]), completion
+//! ([`completion`]). Ermine's own additions follow the same rule: the pane model
+//! ([`panes`]), bookmark folders ([`urlmarks`]), the keyhint sheet ([`keyhint`]), the
+//! editor choice ([`editor`]), `--check-config` ([`check`]) and the names 1.0.0 removed
+//! ([`removed`]). The browser (`crates/ermine-app`) owns all I/O and turns the values and
+//! events returned here into CEF calls.
+//!
+//! The developer documentation starts at `docs/dev/README.md`; `docs/dev/ARCHITECTURE.md`
+//! describes how this crate and the shell fit together.
 
 pub mod check;
 pub mod command;

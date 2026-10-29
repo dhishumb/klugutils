@@ -1,5 +1,11 @@
 //! `ermine-cli`: talk to a running Ermine over its RPC socket (see `ermine-rpc`).
 //! Human-readable output by default, `--json` for the raw results.
+//!
+//! Each subcommand is a thin wrapper over one or two RPC methods (`docs/RPC.md`); the
+//! subcommands, options and exit status are part of the 1.0 interface
+//! (`docs/INTERFACES.md`). `cargo xtask bundle` copies the binary into the bundle next to
+//! `ermine`. Tests drive a running browser with it (`docs/dev/TESTING.md`); the crate's
+//! place in the workspace is in `docs/dev/ARCHITECTURE.md`.
 
 use ermine_rpc::{Client, ClientError, Message};
 use serde_json::{Value, json};

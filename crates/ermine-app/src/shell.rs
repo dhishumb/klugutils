@@ -2980,8 +2980,8 @@ impl Shell {
         }
     }
 
-    /// `tab-move`: `+`/`-` by [count] (wrapping), an absolute 1-based index (negative from the
-    /// end, [count] overrides), or the first position when nothing is given.
+    /// `tab-move`: `+`/`-` by `[count]` (wrapping), an absolute 1-based index (negative from
+    /// the end, `[count]` overrides), or the first position when nothing is given.
     fn tab_move(&mut self, index: Option<&str>, count: Option<usize>) {
         let len = self.tabs.len();
         if len == 0 {
