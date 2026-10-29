@@ -49,9 +49,10 @@ their `Upgrading` part here names each one.
 
 - The folder prompt of `gM` could look empty: its title held the page's whole URL, and on a
   long URL (most work sites) the title filled the statusbar and pushed the answer field out
-  of sight, so typing showed nothing. Prompt titles now take at most 60% of the bar, the
-  `gM` title names the page by its title, and the empty field says what to type ("no
-  folders yet: type a name to create one (Work/Jira)").
+  of sight, so typing showed nothing (the download prompt's "Save file to:" can have the same
+  problem with a long file name). The title of a prompt with an answer field now takes at
+  most 60% of the bar, the `gM` title names the page by its title, and the empty field
+  says what to type ("no folders yet: type a name to create one (Work/Jira)").
 
 ## [1.3.0] — 2026-10-29
 

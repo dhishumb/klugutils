@@ -565,19 +565,22 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
                     .clone()
                     .filter(|_| matches!(chrome.mode, KeyMode::Prompt | KeyMode::Yesno));
                 if let Some(p) = &prompt {
-                    // At most 60% of the bar, so a long title (a URL) never squeezes the
-                    // answer field out of sight.
-                    let max = ui.available_width() * 0.6;
-                    ui.scope(|ui| {
-                        ui.set_max_width(max);
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(&p.title)
-                                    .color(egui::Color32::from_rgb(255, 200, 120)),
-                            )
-                            .truncate(),
-                        );
-                    });
+                    let title_color = egui::Color32::from_rgb(255, 200, 120);
+                    if p.input {
+                        // At most 60% of the bar, so a long title (a URL) never squeezes
+                        // the answer field out of sight. A question (yes/no, alert) keeps
+                        // its whole title: it is all there is to read.
+                        let max = ui.available_width() * 0.6;
+                        ui.scope(|ui| {
+                            ui.set_max_width(max);
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(&p.title).color(title_color))
+                                    .truncate(),
+                            );
+                        });
+                    } else {
+                        ui.colored_label(title_color, &p.title);
+                    }
                     if p.yesno {
                         ui.colored_label(egui::Color32::from_rgb(200, 200, 200), "[y/n]");
                     } else if !p.input {
