@@ -6,6 +6,19 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.16.1] — 2026-10-29
+
+**5.16.1** (patch): shell completion of names with spaces, quotes,
+parentheses and `repo:path#sym`, in zsh and bash; the slim build is
+warning-free.
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.16.1 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.** The protocol
+is unchanged (v16). Open a new shell (or re-source the completion
+line) to pick up the new script.
+
 ### Fixed
 
 - **Completion of names with spaces, parentheses, `:` or `#`.** Once part
