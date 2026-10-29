@@ -3801,7 +3801,8 @@ impl Shell {
     fn after_config_change(&mut self, temp: bool) {
         self.core.apply_config();
         self.sync_blocking_config();
-        // Every window: tabs.show, tabs.position and downloads.position change their layout.
+        // Every window: tabs.show, tabs.position, downloads.position and panes.borders change
+        // their layout.
         self.for_each_window(|s| {
             s.update_tabbar();
             s.relayout();

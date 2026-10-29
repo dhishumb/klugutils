@@ -1308,6 +1308,33 @@ match = "bad pattern with spaces"
     }
 
     #[test]
+    fn pane_borders_setting() {
+        let s = spec("panes.borders").unwrap();
+        assert_eq!(s.ty, "Bool");
+        assert!(!s.supports_pattern && !s.restart);
+        let mut c = Config::new();
+        assert_eq!(c.get("panes.borders"), Value::Bool(true));
+        // `xb` is a bare `config-cycle panes.borders`; the shell cycles a bool through
+        // `true false`, as qutebrowser toggles it.
+        assert_eq!(
+            c.cycle("panes.borders", &["true", "false"], None, Scope::Temp)
+                .unwrap(),
+            Value::Bool(false)
+        );
+        assert!(!c.get_bool("panes.borders"));
+        assert_eq!(
+            c.cycle("panes.borders", &["true", "false"], None, Scope::Temp)
+                .unwrap(),
+            Value::Bool(true)
+        );
+        let pattern = UrlPattern::parse("*://example.com/*").unwrap();
+        assert!(
+            c.set_str("panes.borders", "false", Some(&pattern), Scope::Temp)
+                .is_err()
+        );
+    }
+
+    #[test]
     fn layers() {
         let mut c = Config::new();
         c.load_toml(

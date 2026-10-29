@@ -70,6 +70,10 @@ EXTRA = {
         "type": {"name": "String", "valid_values": ["stack", "master"]}, "default": "stack",
         "desc": "Where `pane-new` puts a pane: `stack` (the bottom of the stack, so the panes on screen keep their places; plyterm's default) or `master` (the master column, dwm's way).",
     },
+    "panes.borders": {
+        "type": "Bool", "default": True,
+        "desc": "Draw a border around each pane of a tab, with the focused pane's highlighted. `false` lays panes edge to edge with no gaps.",
+    },
     "auth.entra.enabled": {
         "type": "Bool", "default": True,
         "desc": "Ask the macOS Enterprise SSO extension (Company Portal, installed by MDM) for the device's Entra ID sign-in cookies when navigating to an Entra authority and attach them to the request, so the sign-in counts as this managed device. `ermine://sso` shows what the extension answered. No effect where no extension is registered.",
