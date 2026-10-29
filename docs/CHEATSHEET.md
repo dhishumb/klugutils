@@ -71,6 +71,7 @@ with Alt on Linux (`<Alt-d>` for `<Meta-d>`). Every binding is in
 | `<Space>` then `h` `j` `k` `l` `m` `t` | the same pane moves without ⌘: focus, master, zoom |
 | `:tab-merge 2` | pull tab 2's panes into this tab |
 | `:tab-select 2.3` | focus pane 3 of tab 2 |
+| `xt` `xb` | hide or show the tab bar, the pane borders |
 
 ## Selecting text (caret mode)
 
@@ -180,6 +181,7 @@ The same list starts the [guide](GUIDE.md#things-you-might-be-missing).
 - `q` then a letter records a macro of the commands you run; `@` and the letter replays it.
 - `.` repeats the last command.
 - `:config-cycle tabs.position top bottom` cycles a setting; bind it to a key.
+- `xt` hides and shows the tab bar, `xb` the borders between panes (`panes.borders`).
 - `:config-diff` shows every setting you changed.
 - The `aliases` setting names commands: `:qa` (quit) and `:wq` (save the session and
   quit) are aliases.
@@ -190,5 +192,9 @@ The same list starts the [guide](GUIDE.md#things-you-might-be-missing).
 - `ermine URL` in a terminal opens the URL in the Ermine that is already running.
 - Scripts in Python, Node or Rust add commands and bindings over the RPC socket
   ([RPC.md](RPC.md)); `startup = [...]` in the config starts them with Ermine.
+- `ermine-extras` adds `:jump` (one fuzzy picker over every tab, pane and bookmark),
+  `:prs` (your open pull requests) and `:term` (a terminal in the page's GitHub clone)
+  ([extras/README.md](../extras/README.md)).
+- `auto_save.session = true` reopens your tabs after a crash or restart, as Chrome does.
 - `ermine --check-config` checks your config without starting the browser.
 - `:adblock-update` once, and ads are blocked from then on.

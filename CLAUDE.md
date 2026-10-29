@@ -68,6 +68,18 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   handler; CEF pump scheduling; key routing into `ModeManager`; command execution (`execute`);
   CEF client/request handlers; `platform` glue (NSView on macOS, X11 via x11rb on Linux);
   `glib_pump` (Linux).
+- `crates/ermine-app/src/shell/permissions.rs` — CEF `PermissionHandler`: media bits
+  (camera/mic/screen) and `on_show_permission_prompt` (notifications) mapped onto the
+  qutebrowser settings by `ermine_core::permissions` (`decide` per origin, `[[pattern]]`
+  aware); `ask` goes through `ask_yesno`, `prompt-accept --save` writes a pattern to
+  autoconfig. `mac.rs` installs `NSAppleEventManager` handlers (GURL, odoc) for links and
+  files from other apps; they queue in `EXTERNAL_URLS` until `open_initial_tab` (which
+  waits for CEF and the window) or go through `rpc_instance_open`. xtask's
+  `browser_plist` adds the URL/document types and usage strings.
+- `crates/ermine-core/src/docs.rs` + `markdown.rs` — the generated `docs/reference/*.md`
+  (`ERMINE_BLESS_DOCS=1 cargo test -p ermine-core docs`), the `ermine://help/<topic>`
+  table and link rewriting, and a small hand-written markdown renderer (raw HTML escaped).
+- `extras/` — `ermine-extras`, a separate RPC script binary (`:prs`, `:term`, `:jump`).
 - `crates/ermine-app/src/shell/hints.rs` — `:hint`/`:hint-follow`, label drawing and the fired
   actions, `focus-input` (`gI`), `synth_mouse` (DevTools mouse events, also used by
   `click-element`); `src/js/hints.js` is the page-side script (element discovery through

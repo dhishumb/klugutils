@@ -24,6 +24,7 @@ and [binding](reference/KEYS.md). In the browser, `:help` opens all of this.
 - `q` then a letter records a macro of the commands you run; `@` and the letter replays it.
 - `.` repeats the last command.
 - `:config-cycle tabs.position top bottom` cycles a setting; bind it to a key.
+- `xt` hides and shows the tab bar, `xb` the borders between panes (`panes.borders`).
 - `:config-diff` shows every setting you changed.
 - The `aliases` setting names commands: `:qa` (quit) and `:wq` (save the session and
   quit) are aliases.
@@ -34,6 +35,10 @@ and [binding](reference/KEYS.md). In the browser, `:help` opens all of this.
 - `ermine URL` in a terminal opens the URL in the Ermine that is already running.
 - Scripts in Python, Node or Rust add commands and bindings over the RPC socket
   ([RPC.md](RPC.md)); `startup = [...]` in the config starts them with Ermine.
+- `ermine-extras` adds `:jump` (one fuzzy picker over every tab, pane and bookmark),
+  `:prs` (your open pull requests) and `:term` (a terminal in the page's GitHub clone)
+  ([extras/README.md](../extras/README.md)).
+- `auto_save.session = true` reopens your tabs after a crash or restart, as Chrome does.
 - `ermine --check-config` checks your config without starting the browser.
 - `:adblock-update` once, and ads are blocked from then on.
 
@@ -142,7 +147,9 @@ Tabs work as in qutebrowser: `J`/`K`, `d`, `u`, `gm`, `T`, and the `<Meta-t>` gr
 (`n` new, `x` close, `h`/`l` previous/next, `r` rename, `H`/`L` move, `1`–`9`). Panes count
 inside their tab: `:tab-select 2.3` focuses the third pane of tab 2, and the `:tab-select`
 completion (`gt`) lists each tab's panes under it. `ermine://tabs` shows the same list as
-links. `tabs.show` and `tabs.position` (`top` or `bottom`) place the tab bar.
+links. `tabs.show` and `tabs.position` (`top` or `bottom`) place the tab bar; `xt` hides
+and shows it. `xb` toggles `panes.borders`: with `false` a tab's panes sit edge to edge,
+with no gaps and no focus border.
 
 ## Windows and private windows
 
@@ -280,6 +287,37 @@ EasyPrivacy) and `content.blocking.hosts.lists`; run it once and again when you 
 | `ermine://sso` | corporate sign-in diagnostics ([SSO.md](SSO.md)) |
 
 `qute://` works as an alias for `ermine://`.
+
+## Camera, microphone and screen sharing
+
+When a site asks for the camera or microphone (a call in Teams, Meet or Zoom) or for your
+screen, the statusbar asks: "Allow the website at https://teams.microsoft.com to access
+your camera and microphone? [y/n]". `y`/`n` answer once; `Y`/`N` answer and remember it
+for that site (`prompt-accept --save`, written to `autoconfig.toml`). The settings are
+`content.media.audio_capture`, `content.media.video_capture`,
+`content.media.audio_video_capture` and `content.desktop_capture`, each `ask` by default,
+`true` or `false` globally or per site:
+
+```toml
+[[pattern]]
+match = "https://teams.microsoft.com/*"
+"content.media.audio_video_capture" = true
+"content.desktop_capture" = true
+```
+
+Screen sharing shares the whole main screen; CEF has no window or tab picker. The first
+time, macOS asks once whether Ermine may use the camera, the microphone and screen
+recording; with the `ermine-codesign` identity (see [INSTALL.md](INSTALL.md)) that answer
+survives upgrades. `content.notifications.enabled` answers notification requests the same
+way.
+
+## Default browser
+
+macOS: choose Ermine in System Settings > Desktop & Dock > Default web browser. Links from
+Slack, Outlook and other apps then open in the running Ermine (per
+`new_instance_open_target`, a new tab by default), or as the first tab when it was not
+running; HTML files opened from Finder open too. Linux:
+`xdg-settings set default-web-browser ermine.desktop`.
 
 ## From a terminal
 

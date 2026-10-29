@@ -137,8 +137,11 @@ gh = "open -t https://github.com/"
 ## Startup scripts
 
 ```toml
-startup = ["python3 ~/.ermine/scripts/tabsearch.py"]
+startup = ["python3 ~/.ermine/scripts/tabsearch.py", "~/.cargo/bin/ermine-extras"]
 ```
+
+A bare program name is looked up on Ermine's own `$PATH`, which is minimal when Ermine is
+started from the Dock, so give the full path (`~` and `~/` are expanded).
 
 Each entry is a command line run once the first tab exists, with `ERMINE_RPC_SOCKET` and
 `ERMINE_DIR` set, typically an RPC script that adds commands ([RPC.md](RPC.md)). Commands

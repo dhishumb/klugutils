@@ -9,6 +9,60 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.1.0] — 2026-10-29
+
+For switching from Chrome: web calls get the camera, microphone and screen, Ermine can be
+the default browser, the tab bar and pane borders hide with a key, and the documentation
+covers what was only in the code.
+
+### Added
+
+- Camera, microphone and screen sharing for web calls (Teams, Meet, Zoom). Every request
+  was denied before, because nothing answered CEF's permission callback.
+  `content.media.audio_capture`, `content.media.video_capture`,
+  `content.media.audio_video_capture` and `content.desktop_capture` now decide for the
+  requesting site, with `[[pattern]]` overrides. `ask` (the default) asks "Allow the website
+  at ORIGIN to access your camera and microphone?". Screen sharing shares the whole main
+  screen; CEF has no picker. `content.notifications.enabled` decides
+  `Notification.requestPermission` the same way.
+- `prompt-accept --save` (`Y`/`N` in a yes/no prompt) keeps the answer to a permission
+  prompt for that site in `autoconfig.toml`. The flag was accepted but did nothing before.
+- macOS: Ermine can be the default web browser. The bundle declares http, https and HTML
+  (PDF as an alternate), and links from other apps open in Ermine: as the first tab when it
+  starts, per `new_instance_open_target` once it runs. HTML files opened from Finder open too.
+- `panes.borders` (default `true`): `false` lays a tab's panes edge to edge, with no gaps and
+  no focus border. The 3 px gaps were fixed until now. It applies at once, in every window.
+- `xt` toggles the tab bar (`config-cycle tabs.show always never`) and `xb` the pane borders
+  (`config-cycle panes.borders`), the `x` toggles qutebrowser users tend to bind themselves.
+- RPC `prompt.ask` with `kind: "text"` takes optional `items` (strings or
+  `{text, desc?, extra?}`), listed in the completion panel and filtered as the answer is
+  typed, as `gM`'s folders are; the answer adds `index`, the item it names, or `null`. Both
+  SDKs get `pick(title, items, default)`.
+- `extras/`, the `ermine-extras` script (a separate program; nothing of it is in the browser):
+  `:jump` (one fuzzy picker over every tab, pane and bookmark), `:prs` (your open pull
+  requests through `gh`, opened in a pane beside the page; `github.host` for Enterprise) and
+  `:term` (a terminal in the page's GitHub clone, offering clone and PR checkout). Install
+  with `cargo install --path extras` and `startup = ["~/.cargo/bin/ermine-extras"]`.
+- Documentation. There was none beyond the README, the SSO and RPC references and `:help`'s
+  bare command list. `docs/` now has an install guide, a user guide that opens with the
+  features people miss, a one-page cheat sheet, a configuration guide, notes for qutebrowser
+  users and a troubleshooting page; command, setting and key references generated from the
+  code (a test fails when they drift); and `docs/dev/` for developers (architecture, building,
+  testing, contributing, a cookbook). The guides are built into the browser: `:help` lists
+  them first, `ermine://help/cheatsheet` shows the keys by task, and the start page links it.
+
+### Fixed
+
+- The focused pane's border was painted grey where it met a neighbour: both panes stroke the
+  shared gap and the later, unfocused one won. The focused pane is painted last.
+- macOS: the camera and microphone dialogs named the executable ("ermine"); they now say what
+  the access is for.
+
+### Upgrading
+
+Nothing breaks. The new `prompt.ask` parameter and result field are a compatible addition
+within protocol 1. `xt` and `xb` were unbound; a binding of yours on either still wins.
+
 ## [1.0.0] — 2026-10-28
 
 1.0.0: the interfaces in `docs/INTERFACES.md` are frozen under semver. It removes the names
