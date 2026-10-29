@@ -6,6 +6,7 @@ mod cli_out;
 mod client;
 #[cfg(feature = "tab-cloud")]
 mod cloud_cmd;
+mod completions;
 mod config_cmd;
 mod config_hub;
 mod db_cmd;
@@ -132,6 +133,9 @@ fn main() -> color_eyre::Result<()> {
             ));
         }
         Some("server") => return run_server_cmd(&args[1..]),
+        Some("completions") => return completions::script_cmd(&args[1..]),
+        // Hidden: what the completion scripts call.
+        Some("__complete") => return completions::complete_cmd(kl, &args[1..]),
         Some("--list") | Some("-l") => {
             return exit_with(client::run(client::ClientMode::List));
         }
@@ -384,6 +388,7 @@ fn help_text() -> String {
              kludge kg hub [<root>|--all] [--json]  A repo's hub: languages, layout, entry points, deps, who depends on it.\n  \
              kludge kg deps [--json]       Every `depends` edge between indexed repos.\n  \
              kludge kg links <repo:path#sym> [--json]  The notes linking to a symbol or file.\n  \
+             kludge kg show <name|repo:path#sym> [--notes] [--json]  A symbol's source (its indexed lines), the linking notes.\n  \
              kludge http import <path> [--link]  Import a Bruno folder / Postman v2.1 / OpenAPI 3 into the HTTP tab.\n  \
              kludge http import --curl <cmd|->   Add a curl command as a request (the `curl` collection).\n  \
              kludge http run <collection[/folder]> [opts]  Run requests headless, as the tab's runner does.\n  \
@@ -396,6 +401,7 @@ fn help_text() -> String {
              kludge cloud valkey add <name> --aws|--manual --host <h> [--port <p>] [--user <u>] [--password-stdin] [--tls|--no-tls] [--timeout <ms>]\n  \
              kludge cloud valkey add <name> <url> [--aws|--manual]  The same from a redis[s]:// url.\n  \
              kludge cloud logout [profile|--all]  Remove stored temporary cloud credentials.\n  \
+             kludge completions zsh|bash|fish  A completion script for kludge and kl: source <(kludge completions zsh).\n  \
              kludge migrate-sled [opts]    Copy data from a sled directory into kludge.db.\n  \
              {migrate}\n  \
              kludge fetch-models [opts]    Download the bundled-embedder model from GitHub Releases.\n  \

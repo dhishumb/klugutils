@@ -6,6 +6,46 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+The last slice of quick access from the shell (slice 5 of
+`docs/plans/cli-quick-access.md`): `kl kg show` and shell completion.
+
+### Added
+
+- **`kl kg show <name|path#name|repo:path#symbol> [--notes]`**: a
+  symbol's source - exactly the lines the index holds for it, read from
+  disk, ready to pipe (its location goes to stderr). `--notes` appends
+  the titles of the notes linking it (`notes/code_links`, as `kg why`
+  reads them). Several matches list the candidates and exit 1; `--json`
+  carries the location, the source and the notes. It reads the store
+  directly - no server, no embedding model.
+- **Shell completion for `kludge` and `kl`**: `kludge completions
+  zsh|bash|fish` prints a script that completes subcommands, verbs,
+  flags and live names from your store - HTTP request and folder paths,
+  saved providers, note titles and categories, profiles, Valkey
+  connections, the profile's `S3_BUCKETS` / `DYNAMODB_TABLES`, `kg`
+  symbols. It reads the store read-only and never the network (the
+  Valkey provider listing is not completed; saved provider entries
+  are). One script covers both names, since `kl` is the same binary.
+  Enable it once:
+  - zsh, in `~/.zshrc` after `compinit`: `source <(kludge completions zsh)`
+  - bash, in `~/.bashrc`: `source <(kludge completions bash)`
+  - fish, in `~/.config/fish/config.fish`: `kludge completions fish | source`
+
+### Upgrading
+
+Nothing to run; add the completion line above to your shell's startup
+file to get completion.
+
+### Measured
+
+`cli_out::probe_cli_latency` (release, 20 runs after a warm-up, a
+fixture store of 300 requests, 500 notes and an indexed repo of 2,000
+symbols): `kludge --version` 8.2 ms median (the baseline), `kl kg show`
+10.6 ms (target < 80), `kl kg symbol` 15.9 ms, `kludge __complete http
+send a` 11.6 ms (target < 50), `__complete notes show` 10.8 ms,
+`__complete kg show` 11.1 ms; peak RSS 14.6-15.9 MB for the completer
+(11.2 MB for `--version`).
+
 ## [5.15.0] — 2026-10-29
 
 **5.15.0** (minor): the rest of quick access from the shell, except

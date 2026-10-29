@@ -710,3 +710,22 @@ fn prefix_iteration_and_batched_writes() {
     assert_eq!(KvStore::len(&s, "t").unwrap(), 5);
     cleanup(&s);
 }
+
+/// `open_read_only` reads what another connection wrote, refuses every
+/// write, and never creates a missing file.
+#[test]
+fn a_read_only_open_reads_and_refuses_writes() {
+    let s = store("ro");
+    s.put("t", b"k", b"v").unwrap();
+    let p = s.path().unwrap().to_path_buf();
+    let ro = SqliteStore::open_read_only(&p).unwrap();
+    assert_eq!(ro.get("t", b"k").unwrap().as_deref(), Some(&b"v"[..]));
+    assert_eq!(KvStore::iter_prefix(&ro, "t", b"").unwrap().len(), 1);
+    assert!(ro.put("t", b"k2", b"v").is_err());
+    assert_eq!(s.get("t", b"k2").unwrap(), None);
+    let missing = p.with_file_name("none.db");
+    assert!(SqliteStore::open_read_only(&missing).is_err());
+    assert!(!missing.exists());
+    drop(ro);
+    cleanup(&s);
+}

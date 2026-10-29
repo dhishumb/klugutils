@@ -201,6 +201,31 @@ impl SqliteStore {
         })
     }
 
+    /// Open an existing database file for reading only: one `query_only`
+    /// connection, no schema work, nothing created (a missing file is an
+    /// error, not a new store). Every write fails. Shell completion
+    /// (`kludge __complete`) reads through it.
+    pub fn open_read_only(path: impl Into<PathBuf>) -> StorageResult<Self> {
+        use rusqlite::OpenFlags;
+        register_vec();
+        let path = path.into();
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI;
+        let conn = Connection::open_with_flags(&path, flags)
+            .map_err(|e| format!("sqlite: open {}: {e}", path.display()))?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(sql_err("busy_timeout"))?;
+        conn.pragma_update(None, "query_only", "ON")
+            .map_err(sql_err("query_only"))?;
+        Ok(Self {
+            path: Some(path),
+            writer: Mutex::new(conn),
+            readers: Vec::new(),
+            next_reader: AtomicUsize::new(0),
+        })
+    }
+
     /// A private in-memory store (one connection): tests, and the
     /// migrator's `--verify-only`.
     pub fn open_in_memory() -> StorageResult<Self> {

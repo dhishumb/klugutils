@@ -42,6 +42,13 @@ paths, notes, log }` - `notes` are lines for the log *and* the chat
 pane (`store: ...` system lines), `log` for the log only. On the first
 4.0 start it migrates the 3.x store (below).
 
+The one exception is `SqliteStore::open_read_only(path)`: an
+existing file only (a missing one is an error, never created), one
+`query_only` connection, no schema work, no migration - every write
+fails. Shell completion (`kludge __complete`, kludge-core
+`completions.rs`) reads through it. Test:
+`sqlite_store::tests::a_read_only_open_reads_and_refuses_writes`.
+
 ## Schema (version 1, `meta.schema_version`)
 
 ```sql

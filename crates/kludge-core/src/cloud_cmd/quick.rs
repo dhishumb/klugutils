@@ -37,7 +37,7 @@ use crate::cli_out::{Args, Out, Usage, json_text, table};
 use crate::valkey_reader;
 
 /// The verbs (`<service> <verb>`) and their usage lines.
-const VERBS: &[(&str, &str)] = &[
+pub(crate) const VERBS: &[(&str, &str)] = &[
     (
         "s3 ls",
         "kludge cloud s3 ls [bucket[/prefix]] [--all] [--profile p] [--json]\n\

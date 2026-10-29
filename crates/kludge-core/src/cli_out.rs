@@ -26,14 +26,13 @@
 //! checks every verb's `--json` and usage error in one table; later areas
 //! add their rows there).
 //!
-//! **Build gate.** `Out` and `json_text` are in every build (`kg` uses
-//! them). The rest (`mod quick`, re-exported here) exists only in a build
-//! with an area that uses it - `any(feature = "tab-http", feature =
-//! "tab-notes", feature = "tab-cloud")` today; the slim build has none, and the code would be
-//! dead there. An area that
-//! adopts it adds its feature to the `any(..)` (four places: the `usage`
-//! field, the `use`, `mod quick`, the tests); a core verb (`kg show`,
-//! completions) drops the gate.
+//! **Build gate.** The contract is in every build: `kg show` (a core
+//! verb) uses `Out`'s exits, `Args` and `Usage` in the slim build too.
+//! Only what no core verb uses - [`table`], [`stdout_is_tty`],
+//! [`Args::number`], [`Args::common`] / [`Common`] - sits behind
+//! `any(feature = "tab-http", feature = "tab-notes", feature =
+//! "tab-cloud")`, so the slim build has no dead code; a core verb that
+//! starts using one of them drops its gate.
 
 /// What a command prints: `stdout` (data), `notes` (stderr lines, printed
 /// as they are), and how it ends. `value` is the `--json` value, built
@@ -45,7 +44,6 @@ pub(crate) struct Out {
     /// Exit 1.
     pub failed: bool,
     /// Exit 2 (wins over `failed`).
-    #[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
     pub usage: bool,
     pub value: serde_json::Value,
 }
@@ -65,11 +63,9 @@ pub(crate) fn json_text(v: &serde_json::Value) -> String {
     s
 }
 
-#[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
 pub(crate) use quick::*;
 
 /// The verbs' half of the contract (see the build gate above).
-#[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
 mod quick {
     use super::Out;
 
@@ -160,6 +156,7 @@ mod quick {
     /// `rows` as aligned columns: two spaces between, the last column
     /// unpadded, one row per line (character widths: callers keep cells
     /// ASCII).
+    #[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
     pub(crate) fn table(rows: &[Vec<String>]) -> String {
         let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
         let mut width = vec![0usize; cols];
@@ -188,6 +185,7 @@ mod quick {
     }
 
     /// Whether stdout is a terminal (a body is pretty-printed only then).
+    #[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
     pub(crate) fn stdout_is_tty() -> bool {
         use std::io::IsTerminal;
         std::io::stdout().is_terminal()
@@ -204,6 +202,7 @@ mod quick {
     }
 
     /// `--json` and `--profile` / `--env`, which every verb reads.
+    #[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
     pub(crate) struct Common {
         pub json: bool,
@@ -281,6 +280,7 @@ mod quick {
         }
 
         /// The number given to `names`, else `default`.
+        #[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
         pub(crate) fn number(&mut self, names: &[&str], default: usize) -> Result<usize, Usage> {
             match self.value(names)? {
                 None => Ok(default),
@@ -291,6 +291,7 @@ mod quick {
         }
 
         /// `--json`, and `--profile <name>` / `--env <name>`.
+        #[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
         pub(crate) fn common(&mut self) -> Result<Common, Usage> {
             Ok(Common {
                 json: self.flag(&["--json"]),
@@ -329,10 +330,12 @@ mod quick {
     }
 }
 
-#[cfg(all(test, any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud")))]
+#[cfg(test)]
 mod tests {
+    #[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
     use std::sync::Arc;
 
+    #[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
     use kludge_storage::KvStore;
 
     use super::*;
@@ -341,6 +344,7 @@ mod tests {
         v.iter().map(|x| x.to_string()).collect()
     }
 
+    #[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
     #[test]
     fn args_take_flags_values_and_positionals() {
         let mut a = Args::new(&s(&[
@@ -371,6 +375,7 @@ mod tests {
         assert!(Args::new(&s(&["-n", "x"])).number(&["-n"], 1).is_err());
     }
 
+    #[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
     #[test]
     fn table_aligns_and_codes_follow_the_contract() {
         let t = table(&[
@@ -483,15 +488,27 @@ mod tests {
         let run = |args: &[&str]| crate::cloud_cmd::quick::run_verb(&env, &s(args));
         let rows: &[(&[&str], &[&str])] = &[
             (&["s3", "ls", "--json"], &["s3", "ls", "a", "b"]),
-            (&["s3", "ls", "logs/2024/", "--json"], &["s3", "ls", "--nope"]),
-            (&["s3", "get", "logs/readme.txt", "--json"], &["s3", "get", "logs"]),
+            (
+                &["s3", "ls", "logs/2024/", "--json"],
+                &["s3", "ls", "--nope"],
+            ),
+            (
+                &["s3", "get", "logs/readme.txt", "--json"],
+                &["s3", "get", "logs"],
+            ),
             (&["ddb", "ls", "--json"], &["ddb", "ls", "x"]),
             (
                 &["ddb", "scan", "users", "-n", "2", "--json"],
                 &["ddb", "scan", "users", "-n", "many"],
             ),
             (
-                &["ddb", "get", "users", r#"{"pk":"user#1","sk":"profile"}"#, "--json"],
+                &[
+                    "ddb",
+                    "get",
+                    "users",
+                    r#"{"pk":"user#1","sk":"profile"}"#,
+                    "--json",
+                ],
                 &["ddb", "get", "users", "not json"],
             ),
             (
@@ -523,11 +540,44 @@ mod tests {
 
     /// PROBE: quick access must be quick. Runs the release binary 20 times
     /// per command (one warm-up discarded) against a fixture store - 300
-    /// HTTP requests (later slices add 500 notes and an indexed repo) -
+    /// HTTP requests, 500 notes and an indexed repo of 2,000 symbols -
     /// with its own `KLUDGE_DB_PATH`, `XDG_RUNTIME_DIR` and `HOME`, and
     /// prints median / p95 wall time and the peak RSS of one run.
     /// `cargo build --release -p kludge-core && cargo test --release -p
     /// kludge-core probe_cli_latency -- --ignored --nocapture`
+    /// The contract over the `kg` verb that follows it (`show`, a core
+    /// verb: this runs in the slim build too), over an indexed fixture.
+    #[test]
+    fn every_kg_verb_prints_json_and_a_usage_error_exits_2() {
+        let (_root, db) = crate::kg_cmd::tests::indexed_fixture("contract-kg");
+        let env = crate::kg_cmd::KgEnv::over(db.clone(), db);
+        let run = |args: &[&str]| crate::kg_cmd::run_verb(&env, &s(args));
+        let rows: &[(&[&str], &[&str])] = &[
+            (&["show", "load_user", "--json"], &["show"]),
+            (
+                &["show", "users.py#load_user", "--notes", "--json"],
+                &["show", "load_user", "--nope"],
+            ),
+            (&["show", "UserRepo.find", "--json"], &["show", "a", "b"]),
+        ];
+        for (ok, bad) in rows {
+            let out = run(ok);
+            assert_eq!(out.code(), EXIT_OK, "kg {ok:?}: {:?}", out.notes);
+            serde_json::from_str::<serde_json::Value>(&out.stdout)
+                .unwrap_or_else(|e| panic!("kg {ok:?}: {e}: {}", out.stdout));
+            let out = run(bad);
+            assert_eq!(out.code(), EXIT_USAGE, "kg {bad:?}: {:?}", out.notes);
+            let err = out.notes.join("\n");
+            let usage = crate::kg_cmd::usage_of(bad[0]);
+            assert!(
+                err.contains(usage.lines().next().unwrap().trim()),
+                "kg {bad:?}: the verb's help on stderr: {err}"
+            );
+            assert!(out.stdout.is_empty(), "kg {bad:?}");
+        }
+    }
+
+    #[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
     #[test]
     #[ignore]
     fn probe_cli_latency() {
@@ -542,11 +592,12 @@ mod tests {
         std::os::unix::fs::symlink(&bin, &kl).unwrap();
         let db = dir.join("kludge.db");
         {
-            let store = kludge_storage::SqliteStore::open(&db).unwrap();
+            let store = Arc::new(kludge_storage::SqliteStore::open(&db).unwrap());
             #[cfg(feature = "tab-notes")]
             fixture_notes(&store);
-            let kv: Arc<dyn KvStore> = Arc::new(store);
+            let kv: Arc<dyn KvStore> = store.clone();
             fixture_store(&kv);
+            fixture_repo(&dir.join("repo"), store);
         }
         // (label, program, args, target median ms; 0 = the baseline).
         let rows: Vec<(&str, &std::path::Path, Vec<&str>, u128)> = vec![
@@ -554,9 +605,35 @@ mod tests {
             ("kl http ls", &kl, vec!["http", "ls"], 60),
             ("kl notes ls", &kl, vec!["notes", "ls"], 60),
             ("kl notes show", &kl, vec!["notes", "show", "note 250"], 60),
+            ("kl kg symbol", &kl, vec!["kg", "symbol", "func_050_07"], 80),
+            ("kl kg show", &kl, vec!["kg", "show", "func_050_07"], 80),
+            (
+                "__complete http send a",
+                &bin,
+                vec!["__complete", "http", "send", "a"],
+                50,
+            ),
+            (
+                "__complete http send c",
+                &bin,
+                vec!["__complete", "http", "send", "col3/"],
+                50,
+            ),
+            (
+                "__complete notes show",
+                &bin,
+                vec!["__complete", "notes", "show", "note 2"],
+                50,
+            ),
+            (
+                "__complete kg show",
+                &bin,
+                vec!["__complete", "kg", "show", "func_05"],
+                50,
+            ),
         ];
         println!(
-            "{:<22} {:>8} {:>8} {:>10} {:>7}",
+            "{:<24} {:>8} {:>8} {:>10} {:>7}",
             "command", "median", "p95", "peak RSS", "target"
         );
         for (label, prog, args, target) in rows {
@@ -578,7 +655,7 @@ mod tests {
                 format!("<{target}")
             };
             println!(
-                "{label:<22} {:>6.1}ms {:>6.1}ms {:>8.1}MB {tgt:>7}",
+                "{label:<24} {:>6.1}ms {:>6.1}ms {:>8.1}MB {tgt:>7}",
                 med as f64 / 1000.0,
                 p95 as f64 / 1000.0,
                 rss as f64 / (1024.0 * 1024.0),
@@ -587,8 +664,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The probe's indexed repo: 100 Python files of 20 functions each
+    /// (2,000 symbols, `func_000_00` .. `func_099_19`) at `root`, indexed
+    /// into `store` with the hash embedder.
+    #[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
+    fn fixture_repo(root: &std::path::Path, store: Arc<kludge_storage::SqliteStore>) {
+        std::fs::create_dir_all(root).unwrap();
+        for f in 0..100 {
+            let mut text = String::from("import os\n\n");
+            for i in 0..20 {
+                text.push_str(&format!(
+                    "\ndef func_{f:03}_{i:02}(a, b):\n    \"\"\"Add {i} to a.\"\"\"\n    c = a + b + {i}\n    return os.path.join(str(c), \"x\")\n\n"
+                ));
+            }
+            std::fs::write(root.join(format!("mod_{f:03}.py")), text).unwrap();
+        }
+        let root = kludge_agents::index::canonical_root(root);
+        let ix = kludge_kg::Index::new(
+            store.clone(),
+            store,
+            Arc::new(kludge_kg::HashEmbedder),
+            kludge_config::CoderIndexConfig::default(),
+        );
+        let runs = crate::kg_cmd::run_index(&ix, &[root], false).unwrap();
+        let st = runs[0].1.as_ref().unwrap();
+        assert!(st.symbols >= 2000, "{st:?}");
+    }
+
     /// The probe's store: the seeded profiles and 300 HTTP requests (6
     /// collections x 5 folders x 10).
+    #[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
     fn fixture_store(kv: &Arc<dyn KvStore>) {
         kludge_storage::EnvStore::new(kv.clone())
             .seed_defaults()
@@ -653,6 +758,7 @@ mod tests {
 
     /// One run of `prog args` in `dir` against `db`: (wall time in
     /// microseconds, peak RSS in bytes - `wait4`'s, this child only).
+    #[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
     fn timed_run(
         prog: &std::path::Path,
         args: &[&str],

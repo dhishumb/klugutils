@@ -36,29 +36,35 @@ pub(crate) fn disk_kind(p: &Path) -> Option<PathKind> {
     })
 }
 
-/// The first words `main` dispatches itself: every subcommand (built in
-/// this build or not - a slim build's `http` still answers with its
-/// error) and every flag (`-...`).
+/// The subcommands `main` dispatches itself, built in this build or not (a
+/// slim build's `http` still answers with its error). `env` is the
+/// hidden pre-v3.11 name of `profile`, `__complete` the hidden completer;
+/// shell completion offers the rest (`completions::top_words`).
+pub(crate) const DISPATCH_WORDS: &[&str] = &[
+    "kg",
+    "http",
+    "notes",
+    "cloud",
+    "config",
+    "profile",
+    "db",
+    "debug",
+    "server",
+    "init",
+    "models",
+    "fetch-models",
+    "migrate-sled",
+    "completions",
+    "env",
+    "__complete",
+];
+
+/// The first words `main` dispatches itself: every subcommand
+/// ([`DISPATCH_WORDS`], the migrator's) and every flag (`-...`).
 fn is_dispatch_word(word: &str) -> bool {
     word.starts_with('-')
         || crate::migrate::is_migrate_command(word)
-        || matches!(
-            word,
-            "migrate-sled"
-                | "fetch-models"
-                | "init"
-                | "models"
-                | "config"
-                | "db"
-                | "debug"
-                | "kg"
-                | "profile"
-                | "env"
-                | "http"
-                | "notes"
-                | "cloud"
-                | "server"
-        )
+        || DISPATCH_WORDS.contains(&word)
 }
 
 /// Read a command line. `args` are the arguments after `argv[0]`, `kl`
@@ -307,6 +313,28 @@ mod tests {
             "http send api/users/list --fail",
             "http token api/x --json",
             "http history -n 5",
+        ] {
+            assert_eq!(parse(line, true, d), Ok(Invocation::Dispatch), "kl {line}");
+            assert_eq!(
+                parse(line, false, d),
+                Ok(Invocation::Dispatch),
+                "kludge {line}"
+            );
+        }
+    }
+
+    /// `kl kg show x` is the subcommand (not a file `kg`), and so are the
+    /// completion words, under either name.
+    #[test]
+    fn kl_kg_show_and_the_completion_words_are_subcommands() {
+        let c = cwd("quick-kg");
+        let d = &c.0;
+        for line in [
+            "kg show x",
+            "kg show api:users.py#load_user --notes",
+            "completions zsh",
+            "__complete http send a",
+            "__complete",
         ] {
             assert_eq!(parse(line, true, d), Ok(Invocation::Dispatch), "kl {line}");
             assert_eq!(

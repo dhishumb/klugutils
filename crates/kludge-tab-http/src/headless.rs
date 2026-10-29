@@ -970,6 +970,12 @@ pub struct ProviderRow {
     pub saved: bool,
 }
 
+/// The saved provider entries' names (`http/providers`), sorted - a store
+/// read only, never Valkey (shell completion offers them).
+pub fn saved_provider_names(kv: &dyn KvStore) -> Vec<String> {
+    crate::providers::load_entries(kv).into_keys().collect()
+}
+
 /// The provider names the tab's providers row lists (`SCAN <prefix>*` on
 /// `[http.providers] valkey`, the text after the prefix up to `:` / `/`),
 /// narrowed to those holding `filter` (any case).

@@ -1050,7 +1050,9 @@ hurl below),
 / `history_entry_headless`, `providers_headless` /
 `provider_body_headless` (`provider_names_blocking`: one `SCAN`; the
 listing is the row's - `adaptv2:dev:not-a-provider` is a name under the
-prefix, so it is listed as the row lists it). The schema read's order
+prefix, so it is listed as the row lists it), `saved_provider_names(kv)`
+(the `http/providers` entries' names, sorted: a store read only, never
+Valkey - kludge-core's shell completion offers them). The schema read's order
 is one function, `schema_after`, for `poll_schema` and the blocking
 read. Writes: the token cache (as any send) and a send's history row;
 no cookie, profile, collection or strip write. Tests:

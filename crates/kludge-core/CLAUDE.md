@@ -1561,12 +1561,14 @@ more of them under load (counting them failed the test there).
   ends the flags.
 - The default profile is `config.profiles.starting_profile()` (`[profiles]
   active`), read once when the area opens its environment.
-- Build gate: only `Out` (minus `usage`) and `json_text` are in every
-  build (`kg` uses them); the rest sits in `mod quick` under
-  `cfg(any(feature = "tab-http", feature = "tab-cloud"))` so the slim
-  build has no dead code. An
-  area adopting it adds its feature to that `any(..)` (the `usage` field,
-  the `use`, `mod quick`, the tests); a core verb drops the gate.
+- Build gate: the contract is in every build (`kg show` is a core verb:
+  `Out`'s exits, `Args`, `Usage` run in the slim build). Only what no
+  core verb uses - `table`, `stdout_is_tty`, `Args::number`,
+  `Args::common` / `Common` - sits behind `cfg(any(feature = "tab-http",
+  feature = "tab-notes", feature = "tab-cloud"))`, so the slim build has
+  no dead code; a core verb that starts using one drops its gate. The
+  tests module is `cfg(test)`, its addon tests and the PROBE gated the
+  same way.
 - Shape of an area: a pure `parse_verb(verb, args) -> Result<Cmd, Usage>`,
   an environment struct over an opened store (`http_cmd::CliEnv`: kv, rt,
   cwd, the config parts, a Valkey reader only when the verb needs one,
@@ -1667,6 +1669,64 @@ checked against stdout and stderr; the fake's request log has no
 `/data/` read), `no_verb_writes_even_with_allow_writes`
 (`MockS3::writes` / `MockDynamo::writes` stay 0); and the contract row
 `cli_out::tests::every_cloud_verb_prints_json_and_a_usage_error_exits_2`.
+
+**`kg show`** (`kg_cmd.rs`, core: no feature): `kl kg show
+<name|path#name|repo:path#symbol> [--notes] [--repo <root>] [--json]`
+prints exactly the symbol's indexed lines (`Symbol::start..=end`, read
+from `<repo>/<path>` as in the file - `line_range`), the location
+(`repo/path:a-b  kind qualname`) on stderr; a file shorter than the index
+says is a note (`changed since it was indexed`). `--notes` appends `--
+notes linking repo:path#qualname:` and `  <title>  (line n[, the
+file])` - `notes/code_links` through `kludge_kg::code_links::lookup`,
+symbol links then file links, as `kg why` reads them. Resolution is
+`resolve_symbols` (shared with `why_out`: `Index::symbol` - exact
+qualname, exact name, then the full-text prefix - narrowed by `--repo`
+and the target's repo name); none is exit 1, several print the
+candidates `repo:path#qualname` and exit 1. It is the `cli_out`
+contract inside `kg`: `parse_verb` (pure) -> `KgEnv` (the store opened
+directly, `lookup_index`: an `Index` with `NoEmbedder` and the default
+index config - no config read, no model, no HTTP client) -> `exec` ->
+`Out`; `run` routes `show` before the old `parse`. `kg_cmd::VERBS` holds
+every `kg` subcommand's usage (`usage_of`, `help_text` builds `kg --help`
+from it). Tests: `kg_cmd::tests::{show_parses,
+show_prints_the_indexed_lines_and_the_linking_notes,
+the_help_lists_every_verb}` (`indexed_fixture`: the `repo` fixture indexed
+into a store of its own), `cli_out::tests::every_kg_verb_prints_json_and_a_usage_error_exits_2`
+(ungated: runs in the slim build), `edit_args::tests::kl_kg_show_and_the_completion_words_are_subcommands`.
+
+**Completions** (`completions.rs`, core): `kludge completions
+zsh|bash|fish` prints a script (`script`) that completes both names,
+`kludge` and `kl`, by running the hidden `kludge __complete <word>...`
+(the words after the program name, the last the word being completed;
+one candidate per line, narrowed by prefix in any case; none -> the
+script falls back to file names). `candidates(names, kl, words)` is
+pure over `Names` (the store opened read-only on the first live name -
+`SqliteStore::open_read_only`: one `query_only` connection, no schema
+work, a missing file is no names - so completing a verb opens nothing).
+Verbs come from the areas' tables (`kg_cmd::VERBS`, `http_cmd::VERBS`,
+`notes_cmd::VERBS`, `cloud_cmd::quick::VERBS`, plus each area's older
+subcommands), the first word from `edit_args::DISPATCH_WORDS` (minus
+`env` / `__complete`, the areas this build lacks) and under `kl` the
+tabs; flags and whether they take a value from the verb's usage line
+(`flags_of`). Live names: request paths (`kludge_tab_http::list_headless`
+on a current-thread runtime) and their folders, saved providers
+(`saved_provider_names`, never Valkey), note titles / categories
+(`kludge_tab_notes::cli::all_notes`), profiles (`EnvStore::list`),
+Valkey connections (`ConnStore::list` + `profile`), the profile's
+`S3_BUCKETS` / `DYNAMODB_TABLES` (`scoped::configured_*`; the profile is
+`--profile` on the line, else `[profiles] active`), `kg` symbols
+(`Index::symbol` over `lookup_index`) and indexed roots (`--repo`). An
+area this build lacks answers nothing. Tests: `completions::tests`
+(`the_first_word_and_the_verbs_come_from_the_tables`,
+`usage_lines_say_which_flags_take_a_value`,
+`http_send_completes_the_request_paths` over a read-only open of the
+HTTP fixture's store, `notes_show_completes_the_titles`,
+`kg_show_completes_the_symbols`, `the_scripts_parse` - `zsh -n`, `bash
+-n`, `fish --no-execute`, each skipped without the shell). PROBE rows
+in `cli_out::probe_cli_latency`: `kl kg symbol`, `kl kg show`,
+`__complete http send a` / `col3/`, `__complete notes show`,
+`__complete kg show` (the fixture adds `fixture_repo`: 100 files, 2,000
+symbols, indexed with the hash embedder).
 
 ## The Valkey reader (`valkey_reader.rs`, feature `tab-cloud`)
 

@@ -1,5 +1,5 @@
-//! `kludge kg search | symbol | neighbourhood | why | index | roots | hub
-//! | deps | links` - the code index from the command line.
+//! `kludge kg search | symbol | show | neighbourhood | why | index | roots
+//! | hub | deps | links` - the code index from the command line.
 //!
 //! Everything but `index` opens the store directly (SQLite in WAL
 //! mode: reads never wait on a running server) and embed in this process
@@ -22,7 +22,7 @@ use serde_json::json;
 use crate::chat::stale_index_line;
 // The `--json` switch and the stdout / stderr split (the shared CLI
 // contract; `kg` keeps its own `kludge: ` prefix on the notes).
-use crate::cli_out::{Out, json_text};
+use crate::cli_out::{Args, Out, Usage, json_text};
 
 /// The upgrade line while the index is an older build's.
 fn stale_note(index: &Index) -> Option<String> {
@@ -101,6 +101,20 @@ const CODE_LINKS_TABLE: &str = "notes/code_links";
 /// Run `kludge kg <args>`.
 pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()> {
     let cwd = std::env::current_dir()?;
+    // `show` follows the `cli_out` contract (exit 0 / 1 / 2, notes as
+    // they are); a usage error answers before the store opens.
+    if let Some(verb @ "show") = args.first().map(String::as_str) {
+        if args[1..].iter().any(|a| a == "--help" || a == "-h") {
+            eprintln!("{}", usage_of(verb));
+            return Ok(());
+        }
+        let cmd = match parse_verb(verb, &args[1..], &cwd) {
+            Ok(c) => c,
+            Err(u) => return crate::cli_out::exit(usage(verb, u).emit()),
+        };
+        let env = KgEnv::open()?;
+        return crate::cli_out::exit(exec(&env, cmd).emit());
+    }
     let cmd = match parse(args, &cwd) {
         Ok(c) => c,
         Err(e) => {
@@ -743,12 +757,11 @@ pub(crate) fn why_file_card(
     text
 }
 
-/// `kg why`: the card for a symbol (`name`, `path#name` or
-/// `repo:path#name`) - the notes linking it, the notes naming it, its
-/// `uses` both ways, `git log -S` on its name. Several symbols match: the
-/// candidates, and exit 1.
-pub(crate) fn why_out(index: &Index, target: &str, repo: Option<&Path>, json: bool) -> Out {
-    let mut out = Out::default();
+/// The symbols `target` names (`name`, `path#name` or
+/// `repo:path#name`): [`Index::symbol`] (exact qualname, exact name, then
+/// a prefix), narrowed by `repo` (a canonical root) and by the target's
+/// repo name. `kg why` and `kg show` resolve with it.
+fn resolve_symbols(index: &Index, target: &str, repo: Option<&Path>) -> Vec<Symbol> {
     let (repo_name, path, symbol) = parse_code_target(target);
     let query = if symbol.is_empty() {
         path.to_string()
@@ -758,11 +771,20 @@ pub(crate) fn why_out(index: &Index, target: &str, repo: Option<&Path>, json: bo
         format!("{path}#{symbol}")
     };
     let repo_s = repo.map(|r| r.display().to_string());
-    let found: Vec<Symbol> = index
+    index
         .symbol(repo_s.as_deref(), &query)
         .into_iter()
         .filter(|s| repo_name.is_none_or(|r| repo_label(&s.repo).eq_ignore_ascii_case(r)))
-        .collect();
+        .collect()
+}
+
+/// `kg why`: the card for a symbol (`name`, `path#name` or
+/// `repo:path#name`) - the notes linking it, the notes naming it, its
+/// `uses` both ways, `git log -S` on its name. Several symbols match: the
+/// candidates, and exit 1.
+pub(crate) fn why_out(index: &Index, target: &str, repo: Option<&Path>, json: bool) -> Out {
+    let mut out = Out::default();
+    let found = resolve_symbols(index, target, repo);
     match found.as_slice() {
         [] => {
             out.notes.push(format!("why: no symbol `{target}`"));
@@ -1142,51 +1164,355 @@ fn links_out(kv: &dyn kludge_storage::KvStore, target: &str, json: bool) -> Out 
     out
 }
 
-fn print_help() {
-    eprintln!(
-        "kludge kg - the code index from the command line\n\
-         \n\
-         USAGE:\n  \
-             kludge kg search <query> [--repo <root>] [--k n] [--json]\n      \
-                 Hybrid search (vectors, full text, the symbols the query names),\n      \
-                 best first: `score  repo/path:start-end  kind qualname`. --repo\n      \
-                 keeps the hits under one root; --k how many (default 10).\n  \
-             kludge kg symbol <name|path#name> [--repo <root>] [--json]\n      \
-                 Where a symbol is declared: exact qualname, else exact name, else\n      \
-                 a prefix; `path#name` narrows to files ending in `path`.\n  \
-             kludge kg neighbourhood <text> [--budget <tokens>] [--k n] [--repo <root>] [--json]\n      \
-                 What the graph knows around a question, packed to a token budget\n      \
-                 (default 2000; 0 = no cap), cheapest first: decision notes, other\n      \
-                 notes, one signature per symbol, each repo's hub, then the code.\n      \
-                 Ends with `-- N left out, per repo: ...`. --k: code hits (8).\n  \
-             kludge kg why <symbol|repo:path#symbol> [--repo <root>] [--json]\n      \
-                 Why a symbol is the way it is: the notes linking it, the notes\n      \
-                 naming it, what uses it and what it uses, and `git log -S` on its\n      \
-                 name. Several matches: the candidates, exit 1.\n  \
-             kludge kg index [<path>|--all] [--reset] [--json]\n      \
-                 Index a root (default: this directory) or every root (--all: the\n      \
-                 indexed ones and [coder.index] roots); --reset empties the index\n      \
-                 first. Through the server when one runs, else here.\n  \
-             kludge kg roots [--json]\n      \
-                 What --all covers.\n  \
-             kludge kg hub [<root>|--all] [--json]\n      \
-                 A repo's hub (default: this directory's root): languages, layout,\n      \
-                 entry points, the manifests' dependencies, who depends on it.\n  \
-             kludge kg deps [--json]\n      \
-                 Every `depends` edge: a repo whose dependency is another indexed\n      \
-                 repo's package.\n  \
-             kludge kg links <repo:path#symbol> [--json]\n      \
-                 The notes linking there (`[[repo:path#symbol]]`; the repo and the\n      \
-                 symbol optional - a file lists every link into it).\n\
-         \n\
-         Everything but index reads the store directly; search and\n\
-         neighbourhood embed in this process from [router.embeddings] (the\n\
-         bundled model loads here)."
+/// An embedder for an index that only looks symbols up (`kg show`, shell
+/// completion): [`Index::symbol`] never embeds, so neither the config nor
+/// a model is read for one.
+struct NoEmbedder;
+
+impl kludge_kg::Embedder for NoEmbedder {
+    fn embed(&self, _: &str) -> Result<Vec<f32>, String> {
+        Err("a lookup index does not embed".into())
+    }
+    fn embed_if_resident(&self, text: &str) -> Result<Vec<f32>, String> {
+        self.embed(text)
+    }
+    fn is_resident(&self) -> bool {
+        false
+    }
+    fn unavailable_reason(&self) -> Option<String> {
+        Some("a lookup index does not embed".into())
+    }
+}
+
+/// An [`Index`] over `kv` / `vec` for symbol lookups only (no embedder,
+/// the default index config).
+pub(crate) fn lookup_index(
+    kv: Arc<dyn kludge_storage::KvStore>,
+    vec: Arc<dyn kludge_storage::VectorStore>,
+) -> Index {
+    Index::new(
+        kv,
+        vec,
+        Arc::new(NoEmbedder),
+        kludge_config::CoderIndexConfig::default(),
+    )
+}
+
+/// A parsed `kg show` (the `cli_out` contract's verb in `kg`).
+#[derive(Debug, Clone, PartialEq)]
+struct ShowCmd {
+    target: String,
+    /// `--repo`, canonical.
+    repo: Option<PathBuf>,
+    /// `--notes`.
+    notes: bool,
+    json: bool,
+}
+
+/// `kludge kg <verb> <args>` for the `cli_out` verbs (`show`), parsed
+/// (pure; `--repo` resolved against `cwd`).
+fn parse_verb(verb: &str, args: &[String], cwd: &Path) -> Result<ShowCmd, Usage> {
+    if verb != "show" {
+        return Err(Usage(format!("unknown verb `{verb}`")));
+    }
+    let mut a = Args::new(args);
+    let json = a.flag(&["--json"]);
+    let notes = a.flag(&["--notes"]);
+    let repo = a.value(&["--repo"])?.map(|v| canonical_root(&cwd.join(v)));
+    let target = a.positionals(1, 1)?.remove(0);
+    Ok(ShowCmd {
+        target,
+        repo,
+        notes,
+        json,
+    })
+}
+
+/// A usage error of `verb` (exit 2, its help on stderr).
+fn usage(verb: &str, u: Usage) -> Out {
+    Out::usage_error(usage_of(verb), format_args!("kg {verb}: {u}"))
+}
+
+/// What `kg show` runs against: the store (opened directly) and a lookup
+/// index over it.
+pub(crate) struct KgEnv {
+    pub kv: Arc<dyn kludge_storage::KvStore>,
+    pub index: Index,
+}
+
+impl KgEnv {
+    /// Over an opened store.
+    pub(crate) fn over(
+        kv: Arc<dyn kludge_storage::KvStore>,
+        vec: Arc<dyn kludge_storage::VectorStore>,
+    ) -> Self {
+        Self {
+            index: lookup_index(kv.clone(), vec),
+            kv,
+        }
+    }
+
+    fn open() -> color_eyre::Result<Self> {
+        let opened = crate::config_cmd::open_db()?;
+        Ok(Self::over(opened.kv.clone(), opened.vec.clone()))
+    }
+}
+
+/// `kludge kg <verb> <args>` over `env` (a usage error is exit 2 with the
+/// verb's help; `--repo` against this process's cwd); `run` does the same
+/// in two steps.
+#[cfg(test)]
+pub(crate) fn run_verb(env: &KgEnv, args: &[String]) -> Out {
+    let verb = args.first().map(String::as_str).unwrap_or("");
+    let cwd = std::env::current_dir().unwrap_or_default();
+    match parse_verb(verb, args.get(1..).unwrap_or(&[]), &cwd) {
+        Ok(cmd) => exec(env, cmd),
+        Err(u) => usage(verb, u),
+    }
+}
+
+/// Run a parsed `kg show`: none -> exit 1; several -> the candidates
+/// (`repo:path#qualname`) and exit 1; one -> [`show_out`].
+fn exec(env: &KgEnv, cmd: ShowCmd) -> Out {
+    let found = resolve_symbols(&env.index, &cmd.target, cmd.repo.as_deref());
+    match found.as_slice() {
+        [] => {
+            let mut out = Out::failure(format!("kg show: no symbol `{}`", cmd.target));
+            out.value = json!({ "error": format!("no symbol `{}`", cmd.target), "candidates": [] });
+            out.print(cmd.json, String::new())
+        }
+        [one] => show_out(env.kv.as_ref(), one, cmd.notes, cmd.json),
+        many => {
+            let cands: Vec<String> = many
+                .iter()
+                .map(|s| format!("{}:{}#{}", repo_label(&s.repo), s.path, s.qualname))
+                .collect();
+            let mut out = Out::failure(format!(
+                "kg show: `{}` names {} symbols - say which: repo:path#qualname",
+                cmd.target,
+                many.len()
+            ));
+            out.value = json!({ "error": "ambiguous", "candidates": cands });
+            let text: String = cands.iter().map(|c| format!("  {c}\n")).collect();
+            out.print(cmd.json, text)
+        }
+    }
+}
+
+/// Lines `start..=end` (1-based) of `text`, each as in the file (a last
+/// line without one gets a newline), and how many there were.
+fn line_range(text: &str, start: u32, end: u32) -> (String, u32) {
+    let mut out = String::new();
+    let mut got = 0;
+    for (i, line) in text.split_inclusive('\n').enumerate() {
+        let n = i as u32 + 1;
+        if n > end {
+            break;
+        }
+        if n >= start {
+            out.push_str(line);
+            got += 1;
+        }
+    }
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    (out, got)
+}
+
+/// The notes linking `sym` (`notes/code_links`, as `kg why` reads them:
+/// links to the symbol, then to its file), each with whether it links
+/// the file.
+fn linking_notes(
+    kv: &dyn kludge_storage::KvStore,
+    sym: &Symbol,
+) -> Vec<(kludge_kg::code_links::LinkRef, bool)> {
+    use kludge_kg::code_links;
+    let rows = code_links::rows_from(kv.iter_prefix(code_links::TABLE, b"").unwrap_or_default());
+    let repo = repo_label(&sym.repo);
+    let on_file = code_links::lookup(&rows, repo, &sym.path, None);
+    code_links::lookup(&rows, repo, &sym.path, Some((&sym.name, &sym.qualname)))
+        .into_iter()
+        .map(|r| {
+            let file = on_file.contains(&r);
+            (r, file)
+        })
+        .collect()
+}
+
+/// `kg show` for one symbol: its indexed lines from disk on stdout, the
+/// location on stderr; `notes` appends the linking notes' titles.
+fn show_out(kv: &dyn kludge_storage::KvStore, sym: &Symbol, notes: bool, json: bool) -> Out {
+    let file = Path::new(&sym.repo).join(&sym.path);
+    let where_ = format!(
+        "{}/{}:{}-{}  {}",
+        repo_label(&sym.repo),
+        sym.path,
+        sym.start,
+        sym.end,
+        kludge_agents::index::kind_label(Some(sym.kind.as_str()), &sym.qualname)
     );
+    let text = match std::fs::read(&file) {
+        Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        Err(e) => {
+            return Out::failure(format!(
+                "kg show: {where_}: cannot read {}: {e}",
+                file.display()
+            ));
+        }
+    };
+    let (source, got) = line_range(&text, sym.start, sym.end);
+    let mut notes_err: Vec<String> = Vec::new();
+    if !json {
+        notes_err.push(where_);
+    }
+    let want = sym.end.saturating_sub(sym.start) + 1;
+    if got < want {
+        notes_err.push(format!(
+            "kg show: the file has changed since it was indexed ({got} of {want} lines) - kludge kg index"
+        ));
+    }
+    let mut value = json!({
+        "repo": sym.repo,
+        "path": sym.path,
+        "file": file.display().to_string(),
+        "start": sym.start,
+        "end": sym.end,
+        "kind": sym.kind.as_str(),
+        "name": sym.name,
+        "qualname": sym.qualname,
+        "signature": sym.signature,
+        "source": source,
+    });
+    let mut text = source;
+    if notes {
+        let found = linking_notes(kv, sym);
+        let target = format!("{}:{}#{}", repo_label(&sym.repo), sym.path, sym.qualname);
+        if found.is_empty() {
+            notes_err.push(format!("kg show: no notes link to {target}"));
+        } else {
+            text.push_str(&format!("\n-- notes linking {target}:\n"));
+            for (r, on_file) in &found {
+                let what = if *on_file { ", the file" } else { "" };
+                text.push_str(&format!("  {}  (line {}{what})\n", r.title, r.line));
+            }
+        }
+        value["notes"] = serde_json::Value::Array(
+            found
+                .iter()
+                .map(|(r, on_file)| {
+                    json!({ "id": r.id, "title": r.title, "line": r.line, "file": on_file })
+                })
+                .collect(),
+        );
+    }
+    notes_err
+        .into_iter()
+        .fold(Out::data(json, value, text), Out::note)
+}
+
+fn print_help() {
+    eprintln!("{}", help_text());
+}
+
+/// Every `kg` subcommand and its usage lines (`kludge kg --help`, a
+/// verb's usage error, shell completion's verb list).
+pub(crate) const VERBS: &[(&str, &str)] = &[
+    (
+        "search",
+        "kludge kg search <query> [--repo <root>] [--k n] [--json]\n\
+         Hybrid search (vectors, full text, the symbols the query names),\n\
+         best first: `score  repo/path:start-end  kind qualname`. --repo\n\
+         keeps the hits under one root; --k how many (default 10).",
+    ),
+    (
+        "symbol",
+        "kludge kg symbol <name|path#name> [--repo <root>] [--json]\n\
+         Where a symbol is declared: exact qualname, else exact name, else\n\
+         a prefix; `path#name` narrows to files ending in `path`.",
+    ),
+    (
+        "show",
+        "kludge kg show <name|path#name|repo:path#symbol> [--notes] [--repo <root>] [--json]\n\
+         The symbol's source: exactly the lines the index holds for it, read\n\
+         from disk (its location on stderr). --notes appends the titles of\n\
+         the notes linking it. Several matches: the candidates, exit 1.",
+    ),
+    (
+        "neighbourhood",
+        "kludge kg neighbourhood <text> [--budget <tokens>] [--k n] [--repo <root>] [--json]\n\
+         What the graph knows around a question, packed to a token budget\n\
+         (default 2000; 0 = no cap), cheapest first: decision notes, other\n\
+         notes, one signature per symbol, each repo's hub, then the code.\n\
+         Ends with `-- N left out, per repo: ...`. --k: code hits (8).",
+    ),
+    (
+        "why",
+        "kludge kg why <symbol|repo:path#symbol> [--repo <root>] [--json]\n\
+         Why a symbol is the way it is: the notes linking it, the notes\n\
+         naming it, what uses it and what it uses, and `git log -S` on its\n\
+         name. Several matches: the candidates, exit 1.",
+    ),
+    (
+        "index",
+        "kludge kg index [<path>|--all] [--reset] [--json]\n\
+         Index a root (default: this directory) or every root (--all: the\n\
+         indexed ones and [coder.index] roots); --reset empties the index\n\
+         first. Through the server when one runs, else here.",
+    ),
+    ("roots", "kludge kg roots [--json]\nWhat --all covers."),
+    (
+        "hub",
+        "kludge kg hub [<root>|--all] [--json]\n\
+         A repo's hub (default: this directory's root): languages, layout,\n\
+         entry points, the manifests' dependencies, who depends on it.",
+    ),
+    (
+        "deps",
+        "kludge kg deps [--json]\n\
+         Every `depends` edge: a repo whose dependency is another indexed\n\
+         repo's package.",
+    ),
+    (
+        "links",
+        "kludge kg links <repo:path#symbol> [--json]\n\
+         The notes linking there (`[[repo:path#symbol]]`; the repo and the\n\
+         symbol optional - a file lists every link into it).",
+    ),
+];
+
+/// Subcommand `verb`'s usage lines.
+pub(crate) fn usage_of(verb: &str) -> &'static str {
+    VERBS
+        .iter()
+        .find(|(v, _)| *v == verb)
+        .map_or("", |(_, u)| u)
+}
+
+/// `kludge kg --help`: every subcommand's usage from [`VERBS`].
+fn help_text() -> String {
+    let mut s = String::from("kludge kg - the code index from the command line\n\nUSAGE:");
+    for (_, u) in VERBS {
+        for line in u.lines() {
+            s.push('\n');
+            s.push_str(if line.starts_with("kludge kg") {
+                "  "
+            } else {
+                "      "
+            });
+            s.push_str(line);
+        }
+    }
+    s.push_str(
+        "\n\nEverything but index reads the store directly; search and\n\
+         neighbourhood embed in this process from [router.embeddings] (the\n\
+         bundled model loads here); show reads the source from disk.",
+    );
+    s
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use kludge_config::CoderIndexConfig;
 
@@ -1216,6 +1542,150 @@ mod tests {
 
     fn args(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// The fixture repo (`users.py`: `UserRepo`, `UserRepo.find`,
+    /// `load_user`; `main.py`: `main`) indexed into a store of its own:
+    /// (the canonical root, the store).
+    pub(crate) fn indexed_fixture(tag: &str) -> (PathBuf, Arc<kludge_storage::SqliteStore>) {
+        let r = repo(&format!("{tag}-repo"));
+        let db = Arc::new(
+            kludge_storage::SqliteStore::open(tmp(&format!("{tag}-store")).join("kludge.db"))
+                .unwrap(),
+        );
+        let ix = Index::new(
+            db.clone(),
+            db.clone(),
+            Arc::new(kludge_kg::HashEmbedder),
+            CoderIndexConfig::default(),
+        );
+        run_index(&ix, std::slice::from_ref(&r), false).unwrap();
+        (r, db)
+    }
+
+    #[test]
+    fn show_parses() {
+        let cwd = canonical_root(&tmp("kg-show-parse"));
+        assert_eq!(
+            parse_verb(
+                "show",
+                &args(&["users.py#find", "--notes", "--repo", "."]),
+                &cwd
+            ),
+            Ok(ShowCmd {
+                target: "users.py#find".into(),
+                repo: Some(cwd.clone()),
+                notes: true,
+                json: false,
+            })
+        );
+        for bad in [&[][..], &["a", "b"], &["a", "--nope"], &["a", "--repo"]] {
+            assert!(parse_verb("show", &args(bad), &cwd).is_err(), "{bad:?}");
+        }
+    }
+
+    /// The plan's test: `kg show` prints exactly the symbol's indexed line
+    /// range (the location on stderr), `--notes` appends a linking note's
+    /// title, `--json` carries both; none is exit 1, a file shorter than
+    /// the index says is a note.
+    #[test]
+    fn show_prints_the_indexed_lines_and_the_linking_notes() {
+        use kludge_kg::code_links;
+        use kludge_storage::KvStore;
+        let (r, db) = indexed_fixture("kg-show");
+        let env = KgEnv::over(db.clone(), db.clone());
+        let sym = env.index.symbol(None, "load_user").remove(0);
+        let file = std::fs::read_to_string(r.join("users.py")).unwrap();
+        let want: String = file
+            .lines()
+            .skip(sym.start as usize - 1)
+            .take((sym.end - sym.start + 1) as usize)
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(
+            want,
+            "def load_user(uid):\n    return UserRepo().find(uid)\n"
+        );
+
+        let out = run_verb(&env, &args(&["show", "load_user"]));
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(out.stdout, want);
+        let name = repo_label(&sym.repo).to_string();
+        assert_eq!(
+            out.notes,
+            [format!(
+                "{name}/users.py:{}-{}  function load_user",
+                sym.start, sym.end
+            )]
+        );
+        // The same symbol by path#name and by repo:path#name.
+        for t in ["users.py#load_user", &format!("{name}:users.py#load_user")] {
+            assert_eq!(run_verb(&env, &args(&["show", t])).stdout, want, "{t}");
+        }
+        // A method: its lines only, the class's other lines left out.
+        let m = run_verb(&env, &args(&["show", "UserRepo.find"])).stdout;
+        assert_eq!(
+            m,
+            "    def find(self, uid):\n        return self.rows[uid]\n"
+        );
+
+        // --notes with none: the source alone, a note on stderr.
+        let out = run_verb(&env, &args(&["show", "load_user", "--notes"]));
+        assert_eq!(out.stdout, want);
+        assert!(
+            out.notes.iter().any(|n| n.contains("no notes link")),
+            "{:?}",
+            out.notes
+        );
+        db.put(
+            code_links::TABLE,
+            &code_links::key(&name, "users.py", "load_user"),
+            &code_links::encode_refs(&[code_links::LinkRef {
+                id: "n1".into(),
+                title: "Decision: cache users".into(),
+                line: 3,
+            }]),
+        )
+        .unwrap();
+        let out = run_verb(&env, &args(&["show", "load_user", "--notes"]));
+        assert_eq!(
+            out.stdout,
+            format!(
+                "{want}\n-- notes linking {name}:users.py#load_user:\n  Decision: cache users  (line 3)\n"
+            )
+        );
+        let out = run_verb(&env, &args(&["show", "load_user", "--notes", "--json"]));
+        let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(v["source"], want.as_str());
+        assert_eq!(v["start"], sym.start);
+        assert_eq!(v["notes"][0]["title"], "Decision: cache users");
+        assert!(out.notes.is_empty(), "{:?}", out.notes);
+
+        let out = run_verb(&env, &args(&["show", "no_such_thing"]));
+        assert_eq!(out.code(), 1);
+        assert!(out.stdout.is_empty());
+        assert_eq!(run_verb(&env, &args(&["show"])).code(), 2);
+
+        // The file shrank since it was indexed: what is left, and a note.
+        std::fs::write(r.join("users.py"), "x = 1\n").unwrap();
+        let out = run_verb(&env, &args(&["show", "load_user"]));
+        assert_eq!(out.stdout, "");
+        assert!(
+            out.notes
+                .iter()
+                .any(|n| n.contains("changed since it was indexed")),
+            "{:?}",
+            out.notes
+        );
+    }
+
+    #[test]
+    fn the_help_lists_every_verb() {
+        let h = help_text();
+        for (v, _) in VERBS {
+            assert!(h.contains(&format!("  kludge kg {v}")), "{v} in\n{h}");
+        }
+        assert!(usage_of("show").starts_with("kludge kg show <name"));
     }
 
     #[test]

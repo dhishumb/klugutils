@@ -117,7 +117,7 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
 
 /// The quick-access verbs and their usage lines (`kludge http <verb>`'s
 /// help on a usage error; `print_help` lists them all).
-const VERBS: &[(&str, &str)] = &[
+pub(crate) const VERBS: &[(&str, &str)] = &[
     (
         "ls",
         "kludge http ls [collection[/folder]] [--json]\n\
