@@ -1,0 +1,26 @@
+[
+  {
+    "end": 28,
+    "fused": 1.0322580337524414,
+    "kind": "function",
+    "path": "main.py",
+    "repo": "/Users/vgupta/source/python",
+    "score": 0.6175835132598877,
+    "snippet": "def main() -> None:\n    numbers = [1, 5, 10, 15, 20]\n    total = 0\n    for n in numbers:\n        fib = fibonacci(n)\n        label = classify(fib)\n        print(f\"fib({n}) = {fib} [{label}]\")\n        total += fib\n    print(f\"total = {total}\")\n",
+    "start": 20,
+    "symbol": "main",
+    "symbol_lines": null
+  },
+  {
+    "end": 32,
+    "fused": 0.032786883413791656,
+    "kind": null,
+    "path": "main.py",
+    "repo": "/Users/vgupta/source/python",
+    "score": 0.7030996680259705,
+    "snippet": "if __name__ == \"__main__\":\n    main()\n",
+    "start": 31,
+    "symbol": null,
+    "symbol_lines": null
+  }
+]

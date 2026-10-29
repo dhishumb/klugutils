@@ -75,6 +75,24 @@ pub fn put_on_clipboard(item: &Item) -> Result<(), String> {
     .map_err(|e| format!("clipboard write: {e:?}"))
 }
 
+/// Put `text` on the system clipboard (no paste, no focus change): the
+/// launcher's `Ctrl+c` copies (3.7.0). With `history` off the clipboard
+/// watcher is told to skip it (a token, a curl command with credentials
+/// in it), so it never lands in Pluck's history. A no-op in an isolated
+/// daemon, like `put_on_clipboard`.
+pub fn copy_text(text: &str, history: bool) -> Result<(), String> {
+    if store::isolated() {
+        say!("isolated; not writing the system clipboard");
+        return Ok(());
+    }
+    let ctx = ClipboardContext::new().map_err(|e| format!("clipboard: {e:?}"))?;
+    if !history {
+        store::suppress_capture_of(Fingerprint::Text(text.to_string()));
+    }
+    ctx.set_text(text.to_string())
+        .map_err(|e| format!("clipboard write: {e:?}"))
+}
+
 /// How long a secret stays on the clipboard waiting for the user's own
 /// ⌘v when the paste keystroke is not synthesized.
 const SECRET_LINGER: Duration = Duration::from_secs(30);

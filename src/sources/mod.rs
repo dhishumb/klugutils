@@ -5,12 +5,19 @@
 //! The clipboard (four sections), notes (3.5.0, flat, from `notes.rs`),
 //! running processes (flat, refreshed while open), Tatami's windows (3.5.0,
 //! macOS, only when the `tatami` CLI is found), containers (3.6.0, macOS,
-//! only when `podman` or `docker` is found) and a transient `pluck menu`
-//! (flat, lines from stdin, present only while one is pending). The
-//! panel's root lists them in `Registry` order.
+//! only when `podman` or `docker` is found), Kludge (3.7.0, a tree: nested
+//! levels loaded from Kludge's CLI, only when `kludge` is found) and a
+//! transient `pluck menu` (flat, lines from stdin, present only while one
+//! is pending). The panel's root lists them in `Registry` order.
+//!
+//! A tree source (decision 1 of the Kludge plan) answers `rows_at(path, …)`
+//! for a path of child indices from its top; the panel keeps the path, the
+//! selection of each level and the breadcrumb. Flat sources are trees of
+//! depth one: the default `rows_at` is `rows` at the top and nothing below.
 
 pub mod clipboard;
 pub mod containers;
+pub mod kludge;
 pub mod menu;
 pub mod notes;
 pub mod processes;
@@ -20,6 +27,7 @@ use crate::app::Row;
 
 pub use clipboard::ClipboardSource;
 pub use containers::{ContainerOp, ContainersSource};
+pub use kludge::KludgeSource;
 pub use menu::MenuSource;
 pub use notes::NotesSource;
 pub use processes::ProcessSource;
@@ -32,6 +40,7 @@ pub enum SourceId {
     Processes,
     Tatami,
     Containers,
+    Kludge,
     Menu,
 }
 
@@ -44,6 +53,7 @@ impl SourceId {
             SourceId::Processes => "processes",
             SourceId::Tatami => "tatami",
             SourceId::Containers => "containers",
+            SourceId::Kludge => "kludge",
             SourceId::Menu => "menu",
         }
     }
@@ -73,11 +83,40 @@ pub enum Action {
     /// A container's shell, logs, stop or start, or ssh into the Podman
     /// machine.
     Container(ContainerOp),
+    /// Open child `n` of the current level (a tree source's group row).
+    Descend(usize),
+    /// Show the detail view of this row (`id` names it to its source).
+    Detail(u64),
+    /// Something only Kludge does: a terminal, a profile, a token fetch.
+    Kludge(kludge::Op),
     /// Stay open and rebuild the rows. Nothing returns it in phase one; a
     /// phase-two `Run` item with `keep_open` will.
     #[allow(dead_code)]
     Refresh,
     Nothing,
+}
+
+/// Asks the panel for a frame from a worker thread (a level finished
+/// loading).
+pub type Waker = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// What a detail view shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Detail {
+    /// Drawn in the header.
+    pub title: String,
+    pub body: Body,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Body {
+    Loading,
+    /// `truncated`: the output went past the cap (a dim `… truncated` line).
+    Text {
+        text: String,
+        truncated: bool,
+    },
+    Failed(String),
 }
 
 pub trait Source {
@@ -93,11 +132,49 @@ pub trait Source {
     fn hint(&self) -> String {
         format!("Search {}", self.name())
     }
+
+    // ── tree sources (3.7.0); a flat source keeps the defaults ──
+
+    /// Whether this source has levels (the panel then keeps a path).
+    fn is_tree(&self) -> bool {
+        false
+    }
+    /// The rows at `path` (child indices from the top) for `query`.
+    fn rows_at(&self, path: &[usize], section: usize, query: &str) -> Vec<Row> {
+        if path.is_empty() {
+            self.rows(section, query)
+        } else {
+            Vec::new()
+        }
+    }
+    /// The breadcrumb: this source's label, then the groups along `path`.
+    fn crumbs(&self, _path: &[usize]) -> Vec<String> {
+        vec![self.name().to_string()]
+    }
+    /// The detail view of row `id` (after `Action::Detail`).
+    fn detail(&self, _id: u64) -> Option<Detail> {
+        None
+    }
+    /// The source was opened (a tree drops what it loaded long ago).
+    fn on_open(&mut self) {}
+    /// Each frame while the source shows `path`: take in finished work,
+    /// start loading what the level needs, run a query level's command.
+    fn visit(&mut self, _path: &[usize], _query: &str, _wake: &Waker) {}
+    /// Each frame while the root shows (its search lists our rows).
+    fn visit_root(&mut self, _query: &str, _wake: &Waker) {}
+    /// `Ctrl+r` at `path`: load the level again.
+    fn reload(&mut self, _path: &[usize]) {}
+    /// Start whatever the detail view of `id` needs.
+    fn open_detail(&mut self, _id: u64, _wake: &Waker) {}
+    /// A line for the footer from finished work (`copied`, an error).
+    fn take_status(&mut self) -> Option<String> {
+        None
+    }
 }
 
 /// The sources in root order: Clipboard, Notes, Processes, Tatami (when its
-/// CLI was found), Containers (when Podman or Docker was found), then Menu
-/// while one is pending. The fields are typed because the panel drives a few
+/// CLI was found), Containers (when Podman or Docker was found), Kludge
+/// (when its CLI was found), then Menu while one is pending. The fields are typed because the panel drives a few
 /// source-specific things (the clipboard's snapshot, the process refresh,
 /// the menu's answer); everything else goes through `Source`.
 pub struct Registry {
@@ -106,12 +183,15 @@ pub struct Registry {
     pub processes: ProcessSource,
     pub tatami: Option<TatamiSource>,
     pub containers: Option<ContainersSource>,
+    pub kludge: Option<KludgeSource>,
     pub menu: Option<MenuSource>,
 }
 
 impl Registry {
     pub fn new() -> Registry {
-        Registry::with_tools(tatami::detect(), containers::detect())
+        let mut r = Registry::with_tools(tatami::detect(), containers::detect());
+        r.kludge = kludge::detect().map(KludgeSource::new);
+        r
     }
 
     /// The registry with the `tatami` CLI at `bin` (None: no Tatami source)
@@ -133,6 +213,7 @@ impl Registry {
             processes: ProcessSource::new(),
             tatami: tatami.map(TatamiSource::new),
             containers: engines.any().then(|| ContainersSource::new(engines)),
+            kludge: None,
             menu: None,
         }
     }
@@ -146,6 +227,9 @@ impl Registry {
         if let Some(c) = &self.containers {
             v.push(c);
         }
+        if let Some(k) = &self.kludge {
+            v.push(k);
+        }
         if let Some(m) = &self.menu {
             v.push(m);
         }
@@ -155,6 +239,18 @@ impl Registry {
     pub fn get(&self, id: SourceId) -> Option<&dyn Source> {
         self.sources().into_iter().find(|s| s.id() == id)
     }
+
+    pub fn get_mut(&mut self, id: SourceId) -> Option<&mut dyn Source> {
+        match id {
+            SourceId::Clipboard => Some(&mut self.clipboard),
+            SourceId::Notes => Some(&mut self.notes),
+            SourceId::Processes => Some(&mut self.processes),
+            SourceId::Tatami => self.tatami.as_mut().map(|s| s as &mut dyn Source),
+            SourceId::Containers => self.containers.as_mut().map(|s| s as &mut dyn Source),
+            SourceId::Kludge => self.kludge.as_mut().map(|s| s as &mut dyn Source),
+            SourceId::Menu => self.menu.as_mut().map(|s| s as &mut dyn Source),
+        }
+    }
 }
 
 /// Rows the root lists when the panel opens on it (no query: one per
@@ -162,6 +258,7 @@ impl Registry {
 pub fn root_len_on_show() -> usize {
     3 + usize::from(tatami::detect().is_some())
         + usize::from(containers::detect().any())
+        + usize::from(kludge::detect().is_some())
         + usize::from(menu::pending_len().is_some())
 }
 

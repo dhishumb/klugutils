@@ -411,6 +411,7 @@ impl eframe::App for SettingsApp {
                     settings::capture(ui, &mut self.cfg, &mut edits);
                     self.form.hotkeys(ui, &mut self.cfg, &mut edits);
                     settings::containers(ui, &mut self.cfg, &mut edits);
+                    self.form.kludge(ui, &mut self.cfg, &mut edits);
                     settings::appearance(ui, &mut self.cfg, &mut edits);
                     op = self.daemon_section(ui, &v);
                     about_section(ui);

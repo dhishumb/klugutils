@@ -265,7 +265,40 @@ const RETYPE_AT_MS: [u64; 10] = [0, 500, 1000, 1500, 2500, 3500, 5000, 6500, 800
 /// Open `argv` in the `kind` terminal (from `resolve`), titled after
 /// `title`. Blocking (Plyterm takes a few hundred ms); run it on a
 /// thread. Returns where it opened, for the log.
-pub fn open(kind: Kind, inst: &Installed, title: &str, argv: &[String]) -> Result<String, String> {
+/// The tail `hold` adds after the command: the exit status, then a wait
+/// for Enter, so a command's output can be read before the window closes.
+pub const HOLD_SCRIPT: &str =
+    "\"$@\"; s=$?; printf '\\n[exit %d] press Enter to close' \"$s\"; read _ignored";
+
+/// `argv` under `/bin/sh -c HOLD_SCRIPT`: run it, then print `[exit N]
+/// press Enter to close` and wait.
+pub fn held(argv: &[String]) -> Vec<String> {
+    let mut v = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        HOLD_SCRIPT.to_string(),
+        "pluck-hold".to_string(),
+    ];
+    v.extend(argv.iter().cloned());
+    v
+}
+
+/// Open `argv` in a terminal window of `kind`; with `hold` the window
+/// stays until Enter after the command ends (`held`).
+pub fn open(
+    kind: Kind,
+    inst: &Installed,
+    title: &str,
+    argv: &[String],
+    hold: bool,
+) -> Result<String, String> {
+    let held_argv;
+    let argv = if hold {
+        held_argv = held(argv);
+        &held_argv[..]
+    } else {
+        argv
+    };
     let open_app = |app: &Option<PathBuf>, args: &[&str]| -> Result<(), String> {
         let app = app.as_ref().ok_or("not installed")?;
         let app = app.to_string_lossy();
@@ -433,6 +466,25 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn the_hold_tail_reports_the_exit_status_and_waits_for_enter() {
+        use std::io::Write;
+        let argv = held(&s(&["/bin/sh", "-c", "echo out; exit 3"]));
+        assert_eq!(argv[..2], s(&["/bin/sh", "-c"]));
+        let mut child = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Without the Enter it would wait; give it one.
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(text, "out\n\n[exit 3] press Enter to close");
+        assert!(out.status.success(), "the tail itself exits 0");
     }
 
     #[test]
@@ -630,7 +682,7 @@ mod tests {
             &format!("cat > {}", shell_quote(&out.to_string_lossy())),
         ]);
         let t = Instant::now();
-        let opened = open(Kind::Plyterm, &inst, "live test", &argv).unwrap();
+        let opened = open(Kind::Plyterm, &inst, "live test", &argv, false).unwrap();
         eprintln!("{opened}: started in {} ms", t.elapsed().as_millis());
         let session = session_name("live test");
         std::thread::sleep(Duration::from_millis(500));

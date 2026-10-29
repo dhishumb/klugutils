@@ -45,6 +45,13 @@ pub struct Config {
     /// Opens the panel straight into the Containers source. Empty (the
     /// default) means off, and a blank value stays blank.
     pub containers_hotkey: String,
+    /// Opens the panel straight into the Kludge source. Empty (the
+    /// default) means off, and a blank value stays blank.
+    pub kludge_hotkey: String,
+    /// The Kludge profile the HTTP and Cloud menus pass as `--profile`;
+    /// empty (the default) follows Kludge's own `[profiles] active`.
+    /// Picked in the panel (Kludge › Profile) or set here.
+    pub kludge_profile: String,
     /// The Containers source lists stopped containers too (`Ctrl+a` in
     /// the panel flips it; it sticks across opens and restarts).
     pub containers_show_all: bool,
@@ -104,6 +111,8 @@ impl Default for Config {
             notes_hotkey: "Ctrl+Shift+n".into(),
             tatami_hotkey: String::new(),
             containers_hotkey: String::new(),
+            kludge_hotkey: String::new(),
+            kludge_profile: String::new(),
             containers_show_all: false,
             terminal: "auto".into(),
             copy_hotkey: "Ctrl+Shift+c".into(),
@@ -301,6 +310,7 @@ impl Config {
         if self.notes_hotkey.trim().is_empty() {
             self.notes_hotkey = d.notes_hotkey;
         }
+        self.kludge_profile = self.kludge_profile.trim().to_string();
         let term = self.terminal.trim().to_lowercase();
         self.terminal = if crate::terminal::CONFIG_VALUES.contains(&term.as_str()) {
             term
@@ -398,6 +408,20 @@ mod tests {
         let (odd, rewrite) = parse(r#"{"terminal": "xterm"}"#).unwrap();
         assert_eq!(odd.terminal, "auto", "unknown → auto");
         assert!(rewrite, "and config.json is rewritten to say so");
+    }
+
+    #[test]
+    fn the_kludge_hotkey_is_off_unless_set() {
+        let (cfg, rewrite) = parse(r#"{"toggle_hotkey": "Ctrl+Shift+v"}"#).unwrap();
+        assert_eq!(cfg.kludge_hotkey, "", "missing → off");
+        assert_eq!(cfg.kludge_profile, "", "missing → Kludge's active profile");
+        assert!(!rewrite);
+        let (blank, _) = parse(r#"{"kludge_hotkey": "  "}"#).unwrap();
+        assert_eq!(blank.kludge_hotkey.trim(), "", "blank → still off");
+        let (set, _) =
+            parse(r#"{"kludge_hotkey": "Ctrl+Shift+k", "kludge_profile": " dev "}"#).unwrap();
+        assert_eq!(set.kludge_hotkey, "Ctrl+Shift+k");
+        assert_eq!(set.kludge_profile, "dev", "trimmed");
     }
 
     #[test]

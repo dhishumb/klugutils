@@ -5,9 +5,13 @@
 //! `pluck menu` arrives on the event channel.
 //!
 //! Two levels (3.4.0): the root lists the sources (`sources::Registry`),
-//! Enter or → opens one, ← or Esc comes back. ⌃⇧v and `pluck show` open
-//! straight into the clipboard with no root above it; the launcher hotkey
-//! opens the root; `pluck menu` opens straight into its lines.
+//! Enter or Right opens one, Left or Esc comes back. Ctrl+Shift+v and
+//! `pluck show` open straight into the clipboard with no root above it;
+//! the launcher hotkey opens the root; `pluck menu` opens straight into its
+//! lines. A tree source (3.7.0, Kludge) has levels of its own: Enter or
+//! Right opens a group, Left or Esc goes back up one level, and each level
+//! keeps its selection (`Trail`). A leaf can open a detail view (`Detail`)
+//! in the rows band.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -46,15 +50,17 @@ enum Mode {
 }
 
 /// Where the panel is: the list of sources, or inside one.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum View {
     Root,
     In {
         source: SourceId,
         /// Index into the source's `sections()` (0 for a flat source).
         section: usize,
-        /// Reached from the root: ← and Esc go back up instead of closing.
+        /// Reached from the root: Left and Esc go back up instead of closing.
         from_root: bool,
+        /// A tree source's level (empty for a flat source: its top).
+        trail: Trail,
     },
     /// The note editor (3.5.0): a label field and a multi-line body.
     /// `id` is None until a new note has something in it.
@@ -62,6 +68,54 @@ enum View {
         id: Option<u64>,
         from: NoteFrom,
     },
+}
+
+impl View {
+    /// Inside `source` at its top.
+    fn open(source: SourceId, section: usize, from_root: bool) -> View {
+        View::In {
+            source,
+            section,
+            from_root,
+            trail: Trail::default(),
+        }
+    }
+
+    fn trail(&self) -> Option<&Trail> {
+        match self {
+            View::In { trail, .. } => Some(trail),
+            _ => None,
+        }
+    }
+}
+
+/// Where a tree source is (3.7.0): the groups opened from its top (child
+/// indices) and the highlighted row of each level above, put back when
+/// that level shows again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Trail {
+    path: Vec<usize>,
+    above: Vec<usize>,
+}
+
+impl Trail {
+    fn descend(&mut self, child: usize, selected: usize) {
+        self.path.push(child);
+        self.above.push(selected);
+    }
+
+    /// Up one level: the selection to put back (None at the top).
+    fn ascend(&mut self) -> Option<usize> {
+        self.path.pop()?;
+        self.above.pop()
+    }
+}
+
+/// An open detail view: whose row, and where the list was.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OpenDetail {
+    source: SourceId,
+    id: u64,
 }
 
 /// Where the note editor was opened from, which decides where Esc goes.
@@ -123,6 +177,20 @@ pub enum Row {
     },
     /// A source, at the root: Enter opens it.
     Source(SourceId),
+    /// A row of a tree source (3.7.0): a group when `child` is set (Enter
+    /// or Right opens child `child` of the level), else a leaf that `id`
+    /// names to its source. `tag` is drawn dim at the right (a group's
+    /// count, a search hit's path); a `dim` row is a note (loading…, an
+    /// error, what to type).
+    Node {
+        source: SourceId,
+        text: String,
+        hint: String,
+        tag: String,
+        id: u64,
+        child: Option<usize>,
+        dim: bool,
+    },
 }
 
 impl Row {
@@ -130,7 +198,7 @@ impl Row {
     fn source(&self) -> SourceId {
         match self {
             Row::Item(_) | Row::Secret(_) => SourceId::Clipboard,
-            Row::Line { source, .. } | Row::Source(source) => *source,
+            Row::Line { source, .. } | Row::Source(source) | Row::Node { source, .. } => *source,
         }
     }
 
@@ -215,6 +283,8 @@ pub fn rows_on_show(panel_rows: usize, event: Event) -> usize {
         Event::ShowProcesses | Event::NewNote | Event::ShowTatami => usize::MAX,
         // One dim `loading…` line until the worker's first listing.
         Event::ShowContainers => 1,
+        // Kludge's top level: Profile … Open Kludge.
+        Event::ShowKludge => sources::kludge::TOP_ROWS,
         Event::Menu => menu::pending_len().unwrap_or(0),
         _ => {
             let c = store::counts();
@@ -271,22 +341,49 @@ fn root_prefix<'a>(reg: &'a Registry, row: &Row) -> Option<&'a str> {
 }
 
 /// The search field's hint: `Search` at the root, `Search <name>` inside
-/// a source (a menu's `--prompt` instead), or what the edit mode wants.
-fn hint_text(view: View, reg: &Registry, mode: Mode) -> String {
+/// a source (a menu's `--prompt` instead), the breadcrumb in a tree
+/// source (`Search Kludge › HTTP › cfaas-local`), or what the edit mode
+/// wants.
+fn hint_text(view: &View, reg: &Registry, mode: Mode) -> String {
     match mode {
-        Mode::SaveSecret { .. } => "Name this secret, then ⏎".into(),
+        Mode::SaveSecret { .. } => "Name this secret, then Enter".into(),
         Mode::Rename {
             is_secret: true, ..
-        } => "Rename secret, then ⏎".into(),
-        Mode::Rename { .. } => "Name this item (empty clears), then ⏎".into(),
+        } => "Rename secret, then Enter".into(),
+        Mode::Rename { .. } => "Name this item (empty clears), then Enter".into(),
         Mode::Search => match view {
             View::Root => "Search".into(),
-            View::In { source, .. } => reg
-                .get(source)
-                .map_or_else(|| "Search".into(), |s| s.hint()),
+            View::In { source, trail, .. } => match reg.get(*source) {
+                Some(s) if s.is_tree() => format!("Search {}", s.crumbs(&trail.path).join(" › ")),
+                Some(s) => s.hint(),
+                None => "Search".into(),
+            },
             View::Note { .. } => "Label".into(),
         },
     }
+}
+
+/// The breadcrumb hint cut to what `fits`: whole crumbs go from the left
+/// first (`Search … › Editor › Folding`), then characters of the last.
+fn fit_crumbs(crumbs: &[String], fits: impl Fn(&str) -> bool) -> String {
+    let full = format!("Search {}", crumbs.join(" › "));
+    if fits(&full) {
+        return full;
+    }
+    for skip in 1..crumbs.len() {
+        let t = format!("Search … › {}", crumbs[skip..].join(" › "));
+        if fits(&t) {
+            return t;
+        }
+    }
+    let last: Vec<char> = crumbs.last().map_or(Vec::new(), |c| c.chars().collect());
+    for start in 1..last.len() {
+        let t = format!("Search …{}", last[start..].iter().collect::<String>());
+        if fits(&t) {
+            return t;
+        }
+    }
+    "Search …".into()
 }
 
 /// After showing, the window reports "unfocused" for a frame or two until
@@ -361,6 +458,16 @@ pub struct PluckApp {
     tatami_at: Option<Instant>,
     /// The last signal's result, shown in the footer for `STATUS_FOR`.
     status: Option<(String, Instant)>,
+    /// A detail view over the rows band (a tree source's leaf).
+    detail: Option<OpenDetail>,
+    /// The detail's scroll offset last frame, and one asked for by a key.
+    detail_offset: f32,
+    detail_scroll: Option<f32>,
+    /// In a tree source, the highlighted row when typing started: put back
+    /// when the search is cleared.
+    search_from: Option<usize>,
+    /// Asks for a frame from a tree source's worker threads.
+    waker: Option<sources::Waker>,
     /// The note editor's fields (meaningful in `View::Note`).
     note: NoteEdit,
     notes_gen: u64,
@@ -420,7 +527,13 @@ impl PluckApp {
             monitor: None,
             applied: None,
             view: clipboard_view(),
-            registry: Registry::new(),
+            registry: {
+                let mut r = Registry::new();
+                if let Some(k) = r.kludge.as_mut() {
+                    k.set_profile(&cfg.kludge_profile);
+                }
+                r
+            },
             mode: Mode::Search,
             query: String::new(),
             selected: 0,
@@ -429,11 +542,58 @@ impl PluckApp {
             processes_at: None,
             tatami_at: None,
             status: None,
+            detail: None,
+            detail_offset: 0.0,
+            detail_scroll: None,
+            search_from: None,
+            waker: None,
             note: NoteEdit::new(String::new(), String::new()),
             notes_gen: u64::MAX,
             snap_gen: u64::MAX,
             cfg_gen: config::generation(),
             cfg,
+            theme_pref: None,
+            thumbs: HashMap::new(),
+            thumb_req,
+            thumb_rx,
+        }
+    }
+
+    /// A panel for unit tests: no window, no threads, default config,
+    /// the given sources, visible.
+    #[cfg(test)]
+    fn for_test(registry: Registry) -> PluckApp {
+        let (_tx, rx) = mpsc::channel();
+        let (thumb_req, _) = mpsc::channel();
+        let (_, thumb_rx) = mpsc::channel();
+        PluckApp {
+            rx,
+            visible: true,
+            accessibility_ok: true,
+            shown_at: None,
+            window_configured: true,
+            monitor: None,
+            applied: None,
+            view: View::Root,
+            registry,
+            mode: Mode::Search,
+            query: String::new(),
+            selected: 0,
+            scroll_to_selected: false,
+            focus_search: false,
+            processes_at: None,
+            tatami_at: None,
+            status: None,
+            detail: None,
+            detail_offset: 0.0,
+            detail_scroll: None,
+            search_from: None,
+            waker: None,
+            note: NoteEdit::new(String::new(), String::new()),
+            notes_gen: u64::MAX,
+            snap_gen: u64::MAX,
+            cfg_gen: 0,
+            cfg: Config::default(),
             theme_pref: None,
             thumbs: HashMap::new(),
             thumb_req,
@@ -450,6 +610,9 @@ impl PluckApp {
             let c = config::get();
             if c != self.cfg {
                 self.cfg = c;
+            }
+            if let Some(k) = self.registry.kludge.as_mut() {
+                k.set_profile(&self.cfg.kludge_profile);
             }
         }
         let pref = match self.cfg.theme {
@@ -582,7 +745,11 @@ impl PluckApp {
     /// The list length the panel sizes for: the editor always takes the
     /// full panel.
     fn list_len(&self, rows: usize) -> usize {
-        if self.in_note() { usize::MAX } else { rows }
+        if self.in_note() || self.detail.is_some() {
+            usize::MAX
+        } else {
+            rows
+        }
     }
 
     fn opened_from_root(&self) -> bool {
@@ -609,14 +776,17 @@ impl PluckApp {
             Mode::Search => self.query.trim(),
             Mode::SaveSecret { .. } | Mode::Rename { .. } => "",
         };
-        match self.view {
+        match &self.view {
             View::Root => root_rows(&self.registry, q),
             View::In {
-                source, section, ..
+                source,
+                section,
+                trail,
+                ..
             } => self
                 .registry
-                .get(source)
-                .map(|s| s.rows(section, q))
+                .get(*source)
+                .map(|s| s.rows_at(&trail.path, *section, q))
                 .unwrap_or_default(),
             View::Note { .. } => Vec::new(),
         }
@@ -628,7 +798,7 @@ impl PluckApp {
         // Leaving (or replacing) the editor saves it.
         self.commit_note();
         self.view = view;
-        if let View::Note { id, .. } = view {
+        if let View::Note { id, .. } = self.view {
             let (label, body) = id
                 .and_then(notes::get)
                 .map_or_else(Default::default, |n| (n.label, n.text));
@@ -638,7 +808,7 @@ impl PluckApp {
             source: SourceId::Clipboard,
             section,
             ..
-        } = view
+        } = self.view
         {
             CLIP_SECTION.store(section as u8, Ordering::Relaxed);
         }
@@ -648,33 +818,234 @@ impl PluckApp {
         self.scroll_to_selected = true;
         self.focus_search = true;
         self.status = None;
-        if matches!(
-            view,
-            View::In {
-                source: SourceId::Processes,
-                ..
-            }
-        ) {
+        self.detail = None;
+        self.search_from = None;
+        let opened = self.open_source();
+        if opened == Some(SourceId::Processes) {
             self.refresh_processes(false);
         }
-        if matches!(
-            view,
-            View::In {
-                source: SourceId::Tatami,
-                ..
-            }
-        ) {
+        if opened == Some(SourceId::Tatami) {
             self.refresh_tatami(false);
         }
-        if matches!(
-            view,
-            View::In {
-                source: SourceId::Containers,
-                ..
-            }
-        ) && let Some(c) = self.registry.containers.as_mut()
+        if opened == Some(SourceId::Containers)
+            && let Some(c) = self.registry.containers.as_mut()
         {
             c.reset();
+        }
+        // A tree source drops what it loaded long ago.
+        if let Some(id) = opened
+            && let Some(s) = self.registry.get_mut(id)
+            && s.is_tree()
+        {
+            s.on_open();
+        }
+    }
+
+    // ───────────────────────── tree levels ─────────────────────────
+
+    /// The open source when it is a tree.
+    fn open_tree(&self) -> Option<SourceId> {
+        self.open_source()
+            .filter(|id| self.registry.get(*id).is_some_and(|s| s.is_tree()))
+    }
+
+    /// How many levels below its top the open source is.
+    fn depth(&self) -> usize {
+        self.view.trail().map_or(0, |t| t.path.len())
+    }
+
+    /// Enter or Right on a group: one level down, with a fresh search.
+    fn descend(&mut self, child: usize) {
+        let selected = self.search_from.take().unwrap_or(self.selected);
+        if let View::In { trail, .. } = &mut self.view {
+            trail.descend(child, selected);
+        }
+        self.query.clear();
+        self.selected = 0;
+        self.scroll_to_selected = true;
+        self.focus_search = true;
+        self.status = None;
+    }
+
+    /// Up one level, the selection put back. False at the source's top.
+    fn ascend(&mut self) -> bool {
+        let Some(selected) = (match &mut self.view {
+            View::In { trail, .. } => trail.ascend(),
+            _ => None,
+        }) else {
+            return false;
+        };
+        self.query.clear();
+        self.search_from = None;
+        self.selected = selected;
+        self.scroll_to_selected = true;
+        self.focus_search = true;
+        self.status = None;
+        true
+    }
+
+    /// In a tree source, typing remembers the highlighted row and starts
+    /// at the first hit; clearing the search puts the row back.
+    fn track_query(&mut self) {
+        if self.open_tree().is_none() || !matches!(self.mode, Mode::Search) {
+            self.search_from = None;
+            return;
+        }
+        let empty = self.query.trim().is_empty();
+        match (self.search_from, empty) {
+            (None, false) => {
+                self.search_from = Some(self.selected);
+                self.selected = 0;
+                self.scroll_to_selected = true;
+            }
+            (Some(s), true) => {
+                self.search_from = None;
+                self.selected = s;
+                self.scroll_to_selected = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn waker(&mut self, ctx: &egui::Context) -> sources::Waker {
+        self.waker
+            .get_or_insert_with(|| {
+                let c = ctx.clone();
+                Arc::new(move || c.request_repaint())
+            })
+            .clone()
+    }
+
+    /// Let tree sources load what the view shows (the open level, or the
+    /// root's search), and take their footer messages.
+    fn drive_trees(&mut self, ctx: &egui::Context) {
+        if !self.visible {
+            return;
+        }
+        let wake = self.waker(ctx);
+        let query = self.query.trim().to_string();
+        let ids: Vec<SourceId> = match &self.view {
+            View::Root => self
+                .registry
+                .sources()
+                .iter()
+                .filter(|s| s.is_tree())
+                .map(|s| s.id())
+                .collect(),
+            View::In { .. } => self.open_tree().into_iter().collect(),
+            View::Note { .. } => Vec::new(),
+        };
+        let path = self
+            .view
+            .trail()
+            .map(|t| t.path.clone())
+            .unwrap_or_default();
+        let at_root = self.view == View::Root;
+        for id in ids {
+            let Some(s) = self.registry.get_mut(id) else {
+                continue;
+            };
+            if at_root {
+                s.visit_root(&query, &wake);
+            } else {
+                s.visit(&path, &query, &wake);
+            }
+            if let Some(msg) = s.take_status() {
+                self.status = Some((msg, Instant::now()));
+            }
+        }
+    }
+
+    /// Show `id`'s detail view (its source starts loading it).
+    fn open_detail(&mut self, ctx: &egui::Context, source: SourceId, id: u64) {
+        let wake = self.waker(ctx);
+        if let Some(s) = self.registry.get_mut(source) {
+            s.open_detail(id, &wake);
+        }
+        self.detail = Some(OpenDetail { source, id });
+        self.detail_offset = 0.0;
+        self.detail_scroll = Some(0.0);
+    }
+
+    fn close_detail(&mut self) {
+        self.detail = None;
+        self.focus_search = true;
+    }
+
+    /// The open detail's content.
+    fn detail_content(&self) -> Option<sources::Detail> {
+        let d = self.detail.as_ref()?;
+        self.registry.get(d.source)?.detail(d.id)
+    }
+
+    /// Something only Kludge does.
+    fn kludge_op(&mut self, ctx: &egui::Context, op: sources::kludge::Op) {
+        use sources::kludge::Op;
+        let wake = self.waker(ctx);
+        let Some(k) = self.registry.kludge.as_mut() else {
+            return;
+        };
+        match op {
+            Op::Terminal {
+                title,
+                argv,
+                hold,
+                reload_cloud,
+            } => {
+                if reload_cloud {
+                    k.reset_cloud();
+                }
+                match terminal::resolve(&self.cfg.terminal) {
+                    Err(e) => {
+                        say!("kludge: {title}: {e}");
+                        self.status = Some((e, Instant::now()));
+                    }
+                    Ok((kind, inst)) => {
+                        self.hide(ctx);
+                        std::thread::spawn(move || {
+                            match terminal::open(kind, &inst, &title, &argv, hold) {
+                                Ok(w) => say!("kludge: {title} opened in {w}"),
+                                Err(e) => say!("kludge: {title}: {e}"),
+                            }
+                        });
+                    }
+                }
+            }
+            Op::SetProfile(p) => {
+                k.set_profile(&p);
+                self.cfg.kludge_profile = p.clone();
+                config::update(|c| c.kludge_profile = p.clone());
+                let shown = if p.is_empty() {
+                    "Kludge's active profile".to_string()
+                } else {
+                    format!("profile {p}")
+                };
+                say!("kludge: using {shown}");
+                // Back to the top, where the Profile row names it.
+                if let View::In { trail, .. } = &mut self.view {
+                    *trail = Trail::default();
+                }
+                self.query.clear();
+                self.selected = 0;
+                self.scroll_to_selected = true;
+                self.status = Some((format!("using {shown}"), Instant::now()));
+            }
+            other => k.background(&other, &wake),
+        }
+    }
+
+    /// Ctrl+r in a tree source: load the level again.
+    fn reload_level(&mut self) {
+        let Some(id) = self.open_tree() else {
+            return;
+        };
+        let path = self
+            .view
+            .trail()
+            .map(|t| t.path.clone())
+            .unwrap_or_default();
+        if let Some(s) = self.registry.get_mut(id) {
+            s.reload(&path);
         }
     }
 
@@ -685,11 +1056,7 @@ impl PluckApp {
         } else {
             0
         };
-        self.enter_view(View::In {
-            source: id,
-            section,
-            from_root: true,
-        });
+        self.enter_view(View::open(id, section, true));
     }
 
     /// Back up to the root, with the source we came from highlighted.
@@ -709,16 +1076,12 @@ impl PluckApp {
         if let View::In {
             source,
             section: cur,
-            from_root,
-        } = self.view
-            && cur != section
+            ..
+        } = &mut self.view
+            && *cur != section
         {
-            self.view = View::In {
-                source,
-                section,
-                from_root,
-            };
-            if source == SourceId::Clipboard {
+            *cur = section;
+            if *source == SourceId::Clipboard {
                 CLIP_SECTION.store(section as u8, Ordering::Relaxed);
             }
             self.selected = 0;
@@ -904,7 +1267,7 @@ impl PluckApp {
                     Ok((kind, inst)) => {
                         self.hide(ctx);
                         std::thread::spawn(move || {
-                            match terminal::open(kind, &inst, &title, &argv) {
+                            match terminal::open(kind, &inst, &title, &argv, false) {
                                 Ok(w) => say!("containers: {title} opened in {w}"),
                                 Err(e) => say!("containers: {title}: {e}"),
                             }
@@ -956,7 +1319,7 @@ impl PluckApp {
         self.enter_view(view);
         let rows = self.wanted_rows(self.list_len(self.rows().len()));
         self.reposition(ctx, rows);
-        let what = match view {
+        let what = match &self.view {
             View::Root => "root",
             View::In { source, .. } => source.log_name(),
             View::Note { .. } => "note",
@@ -1032,41 +1395,27 @@ impl PluckApp {
                     },
                 );
             }
-            Event::ShowProcesses => self.show(
-                ctx,
-                View::In {
-                    source: SourceId::Processes,
-                    section: 0,
-                    from_root: false,
-                },
-            ),
+            Event::ShowProcesses => self.show(ctx, View::open(SourceId::Processes, 0, false)),
             Event::ShowTatami if self.registry.tatami.is_none() => {
                 say!("tatami hotkey: no tatami CLI was found; nothing to show");
             }
             Event::ShowTatami => {
                 self.cancel_menu();
-                self.show(
-                    ctx,
-                    View::In {
-                        source: SourceId::Tatami,
-                        section: 0,
-                        from_root: false,
-                    },
-                );
+                self.show(ctx, View::open(SourceId::Tatami, 0, false));
+            }
+            Event::ShowKludge if self.registry.kludge.is_none() => {
+                say!("kludge hotkey: no kludge CLI was found; nothing to show");
+            }
+            Event::ShowKludge => {
+                self.cancel_menu();
+                self.show(ctx, View::open(SourceId::Kludge, 0, false));
             }
             Event::ShowContainers if self.registry.containers.is_none() => {
                 say!("containers hotkey: no podman or docker was found; nothing to show");
             }
             Event::ShowContainers => {
                 self.cancel_menu();
-                self.show(
-                    ctx,
-                    View::In {
-                        source: SourceId::Containers,
-                        section: 0,
-                        from_root: false,
-                    },
-                );
+                self.show(ctx, View::open(SourceId::Containers, 0, false));
             }
             Event::Menu => {
                 // `submit` has already cancelled any earlier menu; None
@@ -1075,14 +1424,7 @@ impl PluckApp {
                     return;
                 };
                 self.registry.menu = Some(m);
-                self.show(
-                    ctx,
-                    View::In {
-                        source: SourceId::Menu,
-                        section: 0,
-                        from_root: false,
-                    },
-                );
+                self.show(ctx, View::open(SourceId::Menu, 0, false));
             }
             // The Settings window is its own process (main::open_settings
             // has already spawned it); just get out of its way.
@@ -1097,11 +1439,11 @@ impl PluckApp {
 
     /// Enter (or a click) on `row`: ask its source what to do, then do it.
     fn activate_row(&mut self, ctx: &egui::Context, row: Row) {
-        let action = match self.view {
+        let action = match &self.view {
             View::Root => root_action(&self.registry, &row),
             View::In { source, .. } => self
                 .registry
-                .get(source)
+                .get(*source)
                 .map_or(Action::Nothing, |s| s.activate(&row)),
             View::Note { .. } => Action::Nothing,
         };
@@ -1119,6 +1461,9 @@ impl PluckApp {
             Action::Signal { pid, force } => self.signal(pid, force),
             Action::Tatami { handle, then } => self.tatami_action(ctx, handle, then),
             Action::Container(op) => self.container_op(ctx, op),
+            Action::Descend(child) => self.descend(child),
+            Action::Detail(id) => self.open_detail(ctx, row.source(), id),
+            Action::Kludge(op) => self.kludge_op(ctx, op),
             Action::Refresh => self.refresh_processes(true),
             Action::Nothing => {}
         }
@@ -1161,11 +1506,7 @@ impl PluckApp {
             NoteFrom::Root => self.enter_view(View::Root),
             NoteFrom::List { from_root } => {
                 self.sync_notes();
-                self.enter_view(View::In {
-                    source: SourceId::Notes,
-                    section: 0,
-                    from_root,
-                });
+                self.enter_view(View::open(SourceId::Notes, 0, from_root));
                 if let Some(id) = id {
                     self.selected = self
                         .rows()
@@ -1365,6 +1706,49 @@ impl PluckApp {
         });
     }
 
+    /// The rows band as a detail view: the text, scrolling inside.
+    fn draw_detail(&mut self, ui: &mut Ui, pal: &Palette) {
+        let Some(d) = self.detail.clone() else {
+            return;
+        };
+        let content = self.detail_content();
+        let rect = ui.max_rect().shrink2(egui::vec2(PAD, 6.0));
+        ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+            let mut area = egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .id_salt(("pluck-detail", d.source, d.id));
+            if let Some(off) = self.detail_scroll.take() {
+                area = area.vertical_scroll_offset(off);
+            }
+            let out = area.show(ui, |ui| {
+                ui.set_width(rect.width());
+                let mono = FontId::monospace(12.0);
+                match content.map(|c| c.body) {
+                    None | Some(sources::Body::Loading) => {
+                        ui.label(RichText::new("loading…").color(pal.dim));
+                    }
+                    Some(sources::Body::Text { text, truncated }) => {
+                        let text = if text.trim().is_empty() {
+                            "(no output)".to_string()
+                        } else {
+                            text
+                        };
+                        ui.add(
+                            egui::Label::new(RichText::new(text).font(mono).color(pal.fg)).wrap(),
+                        );
+                        if truncated {
+                            ui.label(RichText::new("… truncated").color(pal.dim));
+                        }
+                    }
+                    Some(sources::Body::Failed(e)) => {
+                        ui.add(egui::Label::new(RichText::new(e).font(mono).color(pal.dim)).wrap());
+                    }
+                }
+            });
+            self.detail_offset = out.state.offset.y;
+        });
+    }
+
     fn note_footer_text(&self) -> String {
         let m = MOD_LABEL;
         let close = match self.view {
@@ -1400,7 +1784,7 @@ impl PluckApp {
                 Ok(v) => paste::paste_secret(v, true),
                 Err(e) => say!("secret fetch failed: {e}"),
             },
-            Row::Line { .. } | Row::Source(_) => {}
+            Row::Line { .. } | Row::Source(_) | Row::Node { .. } => {}
         });
     }
 
@@ -1412,9 +1796,17 @@ impl PluckApp {
         paste_slot_direct_with(slot, true);
     }
 
-    /// Esc with nothing being named: up to the root when we came from
-    /// there; otherwise close (a menu is answered "cancelled").
+    /// Esc with nothing being named: out of a detail view, up one level of
+    /// a tree source, up to the root when we came from there; otherwise
+    /// close (a menu is answered "cancelled").
     fn back_or_close(&mut self, ctx: &egui::Context) {
+        if self.detail.is_some() {
+            self.close_detail();
+            return;
+        }
+        if self.ascend() {
+            return;
+        }
         match self.view {
             View::In {
                 from_root: true, ..
@@ -1427,9 +1819,108 @@ impl PluckApp {
         }
     }
 
+    /// A detail view's keys: scroll, copy, back.
+    fn handle_detail_keys(&mut self, ctx: &egui::Context) {
+        let consume = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        let chord = |k: Key| {
+            (cfg!(target_os = "macos") && consume(Modifiers::COMMAND, k))
+                || consume(Modifiers::CTRL, k)
+        };
+        if consume(Modifiers::NONE, Key::Escape) || consume(Modifiers::NONE, Key::ArrowLeft) {
+            self.close_detail();
+            return;
+        }
+        let page = (self.cfg.panel_rows as f32 * ROW_HEIGHT - 24.0).max(60.0);
+        let step = |k: Key| match k {
+            Key::ArrowDown => 40.0,
+            Key::ArrowUp => -40.0,
+            Key::PageDown => page,
+            Key::PageUp => -page,
+            _ => 0.0,
+        };
+        for k in [Key::ArrowDown, Key::ArrowUp, Key::PageDown, Key::PageUp] {
+            if consume(Modifiers::NONE, k) {
+                self.detail_scroll = Some((self.detail_offset + step(k)).max(0.0));
+            }
+        }
+        if chord(Key::Comma) {
+            self.hide(ctx);
+            crate::open_settings();
+            return;
+        }
+        if chord(Key::C) {
+            let msg = match self.detail_content().map(|d| d.body) {
+                Some(sources::Body::Text { text, .. }) | Some(sources::Body::Failed(text)) => {
+                    match paste::copy_text(&text, true) {
+                        Ok(()) => "copied".to_string(),
+                        Err(e) => e,
+                    }
+                }
+                _ => "nothing to copy yet".to_string(),
+            };
+            self.status = Some((msg, Instant::now()));
+        }
+        // Ctrl+Enter on a Kludge row's detail does what it does on the row.
+        if let Some(OpenDetail {
+            source: SourceId::Kludge,
+            id,
+        }) = self.detail
+            && chord(Key::Enter)
+            && let Some(op) = self.registry.kludge.as_ref().and_then(|k| k.ctrl_enter(id))
+        {
+            self.kludge_op(ctx, op);
+        }
+    }
+
+    /// Kludge's keys on a row (in the source, or a root search hit).
+    /// True when one acted.
+    fn kludge_chords(
+        &mut self,
+        ctx: &egui::Context,
+        row: Option<&Row>,
+        chord: &impl Fn(Key) -> bool,
+    ) -> bool {
+        let Some(Row::Node {
+            source: SourceId::Kludge,
+            id,
+            child: None,
+            dim: false,
+            ..
+        }) = row
+        else {
+            return false;
+        };
+        let id = *id;
+        if chord(Key::Enter) {
+            if let Some(op) = self.registry.kludge.as_ref().and_then(|k| k.ctrl_enter(id)) {
+                self.kludge_op(ctx, op);
+            }
+            return true;
+        }
+        for (key, token) in [(Key::C, false), (Key::T, true)] {
+            if chord(key) {
+                let wake = self.waker(ctx);
+                if let Some(msg) = self
+                    .registry
+                    .kludge
+                    .as_mut()
+                    .and_then(|k| k.copy(id, token, &wake))
+                {
+                    self.status = Some((msg, Instant::now()));
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     fn handle_keys(&mut self, ctx: &egui::Context, items: &[Row]) {
         if self.in_note() {
             self.handle_note_keys(ctx);
+            return;
+        }
+        if self.detail.is_some() {
+            self.handle_detail_keys(ctx);
             return;
         }
         let consume = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
@@ -1460,21 +1951,32 @@ impl PluckApp {
                 self.selected -= 1;
                 self.scroll_to_selected = true;
             }
-            // ← goes back up, but only with an empty search: otherwise it
-            // moves the caret, as in any text field.
-            if self.opened_from_root()
+            // Left goes back up (a tree level, then the root), but only with
+            // an empty search: otherwise it moves the caret, as in any text
+            // field.
+            if (self.opened_from_root() || self.depth() > 0)
                 && self.query.is_empty()
                 && consume(Modifiers::NONE, Key::ArrowLeft)
             {
-                self.go_root();
+                if !self.ascend() {
+                    self.go_root();
+                }
                 return;
             }
-            // → opens the highlighted source (root rows only).
-            if let Some(Row::Source(id)) = items.get(self.selected)
-                && consume(Modifiers::NONE, Key::ArrowRight)
-            {
-                self.drill(*id);
-                return;
+            // Right opens the highlighted source (root rows) or group (a
+            // tree level).
+            match items.get(self.selected) {
+                Some(Row::Source(id)) if consume(Modifiers::NONE, Key::ArrowRight) => {
+                    self.drill(*id);
+                    return;
+                }
+                Some(Row::Node { child: Some(c), .. })
+                    if consume(Modifiers::NONE, Key::ArrowRight) =>
+                {
+                    self.descend(*c);
+                    return;
+                }
+                _ => {}
             }
             let n = self.sections().len();
             let section = match self.view {
@@ -1496,6 +1998,13 @@ impl PluckApp {
                 self.clipboard_chords(items, &chord);
             } else {
                 let selected = items.get(self.selected);
+                if self.open_tree().is_some() && chord(Key::R) {
+                    self.reload_level();
+                    return;
+                }
+                if self.kludge_chords(ctx, selected, &chord) {
+                    return;
+                }
                 if self.open_source() == Some(SourceId::Containers) {
                     if chord(Key::A) {
                         self.toggle_show_all();
@@ -1654,19 +2163,51 @@ impl PluckApp {
     /// 38 pt: the search field, then the open source's sections at the
     /// right (when it has any).
     fn draw_header(&mut self, ui: &mut Ui, pal: &Palette) {
-        let hint = hint_text(self.view, &self.registry, self.mode);
+        // A detail view: its title in place of the search field.
+        if let Some(d) = self.detail_content() {
+            let title = d.title;
+            let job = LayoutJob {
+                wrap: TextWrapping::truncate_at_width(ui.available_width()),
+                ..LayoutJob::single_section(
+                    title,
+                    egui::TextFormat::simple(FontId::proportional(15.0), pal.fg),
+                )
+            };
+            ui.label(job);
+            return;
+        }
         let strip = !self.sections().is_empty();
+        let width = if strip {
+            (ui.available_width() - TABS_WIDTH).max(60.0)
+        } else {
+            ui.available_width()
+        };
+        let hint = match (&self.view, self.mode) {
+            (View::In { source, trail, .. }, Mode::Search)
+                if self.registry.get(*source).is_some_and(|s| s.is_tree()) =>
+            {
+                let crumbs = self
+                    .registry
+                    .get(*source)
+                    .map(|s| s.crumbs(&trail.path))
+                    .unwrap_or_default();
+                let font = FontId::proportional(15.0);
+                fit_crumbs(&crumbs, |t| {
+                    ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), font.clone(), pal.dim))
+                        .size()
+                        .x
+                        <= width - 8.0
+                })
+            }
+            _ => hint_text(&self.view, &self.registry, self.mode),
+        };
         let edit = egui::TextEdit::singleline(&mut self.query)
             .hint_text(RichText::new(hint).color(pal.dim))
             .text_color(pal.fg)
             .font(FontId::proportional(15.0))
             .frame(egui::Frame::NONE)
             .lock_focus(true)
-            .desired_width(if strip {
-                (ui.available_width() - TABS_WIDTH).max(60.0)
-            } else {
-                ui.available_width()
-            });
+            .desired_width(width);
         let resp = ui.add(edit);
         // The search box owns keyboard focus whenever the list is
         // showing; nothing else in this view takes input.
@@ -1760,10 +2301,35 @@ impl PluckApp {
         }
         let m = MOD_LABEL;
         if !matches!(self.mode, Mode::Search) {
-            return "↵ save   esc cancel".to_string();
+            return "Enter save   Esc cancel".to_string();
+        }
+        if let Some(d) = &self.detail {
+            let mut hints = vec!["Up Down scroll".to_string(), format!("{m}c copy")];
+            if d.source == SourceId::Kludge
+                && let Some(k) = self.registry.kludge.as_ref()
+                && k.ctrl_enter(d.id).is_some()
+            {
+                let row = Row::Node {
+                    source: SourceId::Kludge,
+                    text: String::new(),
+                    hint: String::new(),
+                    tag: String::new(),
+                    id: d.id,
+                    child: None,
+                    dim: false,
+                };
+                hints.extend(
+                    k.keys(&row)
+                        .into_iter()
+                        .filter(|h| h.starts_with(&format!("{m}Enter"))),
+                );
+            }
+            hints.push("Left back".into());
+            hints.push("Esc".into());
+            return hints.join("   ");
         }
         let mut hints: Vec<String> = match self.open_source() {
-            None => vec!["↵ open".into(), format!("{m}, settings")],
+            None => vec!["Enter open".into(), format!("{m}, settings")],
             Some(SourceId::Clipboard) => {
                 let enter = if self.cfg.paste_on_select {
                     "paste"
@@ -1771,14 +2337,21 @@ impl PluckApp {
                     "copy"
                 };
                 vec![
-                    format!("↵ {enter}"),
+                    format!("Enter {enter}"),
                     format!("{m}p pin"),
                     format!("{m}s secret"),
                     format!("{m}n name"),
                     format!("{m}, settings"),
                 ]
             }
-            Some(SourceId::Menu) => vec!["↵ pick".into()],
+            Some(SourceId::Menu) => vec!["Enter pick".into()],
+            Some(SourceId::Kludge) => match (
+                self.registry.kludge.as_ref(),
+                self.rows().get(self.selected),
+            ) {
+                (Some(k), Some(row)) => k.keys(row),
+                _ => Vec::new(),
+            },
             Some(SourceId::Notes) => vec![
                 "Enter open".into(),
                 format!("{m}Enter paste"),
@@ -1786,7 +2359,7 @@ impl PluckApp {
                 format!("{m}Backspace delete"),
             ],
             Some(SourceId::Processes) => {
-                vec!["↵ TERM".into(), format!("{m}Backspace KILL")]
+                vec!["Enter TERM".into(), format!("{m}Backspace KILL")]
             }
             Some(SourceId::Containers) => {
                 let Some(c) = self.registry.containers.as_ref() else {
@@ -1830,10 +2403,10 @@ impl PluckApp {
                 ]
             }
         };
-        if self.opened_from_root() {
-            hints.push("← back".into());
+        if self.opened_from_root() || self.depth() > 0 {
+            hints.push("Left back".into());
         }
-        hints.push("esc".into());
+        hints.push("Esc".into());
         hints.join("   ")
     }
 
@@ -1911,132 +2484,217 @@ impl PluckApp {
             }
         );
         let at_root = self.view == View::Root;
-        egui::ScrollArea::vertical()
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                for (i, item) in items.iter().enumerate() {
-                    let selected = i == self.selected;
-                    let image = match item {
-                        Row::Item(it) if matches!(it.kind, Kind::Image { .. }) => Some(it),
-                        _ => None,
-                    };
-                    let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width(), ROW_HEIGHT),
-                        Sense::click(),
+        // Each level of a tree keeps its own scroll offset.
+        let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+        if self.open_tree().is_some()
+            && let Some(t) = self.view.trail()
+        {
+            area = area.id_salt(("pluck-level", self.open_source(), t.path.clone()));
+        }
+        // Node rows of one list share a key column.
+        let key_col = node_key_column(ui, items, &font, ui.available_width());
+        area.show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            for (i, item) in items.iter().enumerate() {
+                let selected = i == self.selected;
+                let image = match item {
+                    Row::Item(it) if matches!(it.kind, Kind::Image { .. }) => Some(it),
+                    _ => None,
+                };
+                let (rect, resp) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), ROW_HEIGHT),
+                    Sense::click(),
+                );
+                let bg = rect.shrink2(egui::vec2(6.0, 2.0));
+                if selected {
+                    ui.painter().rect_filled(bg, 6.0, pal.selection);
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(bg, 6.0, pal.hover);
+                }
+                let (label, slot, pinned) = match item {
+                    Row::Item(e) => (e.label.as_deref(), e.slot, e.pinned),
+                    Row::Secret(r) => (None, r.slot, false),
+                    Row::Line { .. } | Row::Source(_) | Row::Node { .. } => (None, None, false),
+                };
+                let cy = rect.center().y;
+                // Pin marker column (TEXT and MEDIA tabs).
+                if mark_pinned && pinned {
+                    ui.painter().circle_filled(
+                        egui::pos2(rect.left() + PAD + 3.0, cy),
+                        3.0,
+                        pal.accent,
                     );
-                    let bg = rect.shrink2(egui::vec2(6.0, 2.0));
-                    if selected {
-                        ui.painter().rect_filled(bg, 6.0, pal.selection);
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(bg, 6.0, pal.hover);
-                    }
-                    let (label, slot, pinned) = match item {
-                        Row::Item(e) => (e.label.as_deref(), e.slot, e.pinned),
-                        Row::Secret(r) => (None, r.slot, false),
-                        Row::Line { .. } | Row::Source(_) => (None, None, false),
-                    };
-                    let cy = rect.center().y;
-                    // Pin marker column (TEXT and MEDIA tabs).
-                    if mark_pinned && pinned {
-                        ui.painter().circle_filled(
-                            egui::pos2(rect.left() + PAD + 3.0, cy),
+                }
+                let mut left = rect.left() + PAD + 12.0;
+                if let Some(it) = image {
+                    let cell = egui::Rect::from_min_size(
+                        egui::pos2(left, cy - THUMB_PT / 2.0),
+                        egui::vec2(THUMB_PT, THUMB_PT),
+                    );
+                    if let Some(tex) = self.thumb(it) {
+                        let sz = tex.size_vec2();
+                        let scale = THUMB_PT / sz.x.max(sz.y).max(1.0);
+                        let fit = egui::Rect::from_center_size(cell.center(), sz * scale);
+                        ui.painter().image(
+                            tex.id(),
+                            fit,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    } else {
+                        ui.painter().rect_stroke(
+                            cell,
                             3.0,
-                            pal.accent,
+                            Stroke::new(1.0, pal.border),
+                            egui::StrokeKind::Inside,
                         );
                     }
-                    let mut left = rect.left() + PAD + 12.0;
-                    if let Some(it) = image {
-                        let cell = egui::Rect::from_min_size(
-                            egui::pos2(left, cy - THUMB_PT / 2.0),
-                            egui::vec2(THUMB_PT, THUMB_PT),
-                        );
-                        if let Some(tex) = self.thumb(it) {
-                            let sz = tex.size_vec2();
-                            let scale = THUMB_PT / sz.x.max(sz.y).max(1.0);
-                            let fit = egui::Rect::from_center_size(cell.center(), sz * scale);
-                            ui.painter().image(
-                                tex.id(),
-                                fit,
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.0),
-                                    egui::pos2(1.0, 1.0),
-                                ),
-                                Color32::WHITE,
-                            );
+                    left += THUMB_PT + 8.0;
+                }
+                let tag = match item {
+                    Row::Node { tag, .. } if !tag.is_empty() => Some(ui.fonts_mut(|f| {
+                        f.layout_no_wrap(tag.clone(), FontId::proportional(11.0), pal.dim)
+                    })),
+                    _ => None,
+                };
+                let tag_width = tag.as_ref().map_or(0.0, |g| g.size().x.min(220.0) + 12.0);
+                let text_width = rect.right()
+                    - PAD
+                    - left
+                    - tag_width
+                    - if slot.is_some() { BADGE_WIDTH } else { 0.0 };
+                let mut job = LayoutJob {
+                    wrap: TextWrapping::truncate_at_width(text_width.max(10.0)),
+                    ..Default::default()
+                };
+                let fg = egui::TextFormat::simple(font.clone(), pal.fg);
+                let dim = egui::TextFormat::simple(font.clone(), pal.dim);
+                // A root search hit says which source it is from.
+                if at_root && let Some(prefix) = root_prefix(&self.registry, item) {
+                    job.append(prefix, 0.0, dim.clone());
+                    job.append("   ", 0.0, dim.clone());
+                }
+                match item {
+                    Row::Source(id) => {
+                        job.append("▸  ", 0.0, dim.clone());
+                        let name = self.registry.get(*id).map_or("", |s| s.name());
+                        job.append(name, 0.0, fg.clone());
+                    }
+                    Row::Node {
+                        text,
+                        hint,
+                        child,
+                        dim: note,
+                        ..
+                    } => {
+                        if *note {
+                            job.append(hint, 0.0, dim.clone());
                         } else {
-                            ui.painter().rect_stroke(
-                                cell,
-                                3.0,
-                                Stroke::new(1.0, pal.border),
-                                egui::StrokeKind::Inside,
-                            );
-                        }
-                        left += THUMB_PT + 8.0;
-                    }
-                    let text_width =
-                        rect.right() - PAD - left - if slot.is_some() { BADGE_WIDTH } else { 0.0 };
-                    let mut job = LayoutJob {
-                        wrap: TextWrapping::truncate_at_width(text_width.max(10.0)),
-                        ..Default::default()
-                    };
-                    let fg = egui::TextFormat::simple(font.clone(), pal.fg);
-                    let dim = egui::TextFormat::simple(font.clone(), pal.dim);
-                    // A root search hit says which source it is from.
-                    if at_root && let Some(prefix) = root_prefix(&self.registry, item) {
-                        job.append(prefix, 0.0, dim.clone());
-                        job.append("   ", 0.0, dim.clone());
-                    }
-                    match item {
-                        Row::Source(id) => {
-                            job.append("▸  ", 0.0, dim.clone());
-                            let name = self.registry.get(*id).map_or("", |s| s.name());
-                            job.append(name, 0.0, fg.clone());
-                        }
-                        Row::Line { text, hint, .. } => {
+                            if child.is_some() {
+                                job.append("▸  ", 0.0, dim.clone());
+                            }
                             job.append(&one_line(text), 0.0, fg.clone());
                             if !hint.is_empty() {
-                                // A row with only a hint is a dim note
-                                // (Containers' "no running containers").
-                                if !text.is_empty() {
-                                    job.append("   ", 0.0, dim.clone());
-                                }
-                                job.append(hint, 0.0, dim.clone());
+                                // Leaves line their hints up after the
+                                // widest key of the list (capped).
+                                let pad = match (child, key_col) {
+                                    (None, Some(col)) => {
+                                        let w = ui
+                                            .fonts_mut(|f| {
+                                                f.layout_no_wrap(
+                                                    one_line(text),
+                                                    font.clone(),
+                                                    pal.fg,
+                                                )
+                                            })
+                                            .size()
+                                            .x;
+                                        (col - w).max(12.0)
+                                    }
+                                    _ => 12.0,
+                                };
+                                job.append(hint, pad, dim.clone());
                             }
                         }
-                        Row::Item(_) | Row::Secret(_) => {
-                            if let Some(label) = label {
-                                job.append(label, 0.0, fg.clone());
-                                job.append("  ", 0.0, dim.clone());
-                                job.append(&preview(item), 0.0, dim.clone());
-                            } else {
-                                job.append(&preview(item), 0.0, fg.clone());
+                    }
+                    Row::Line { text, hint, .. } => {
+                        job.append(&one_line(text), 0.0, fg.clone());
+                        if !hint.is_empty() {
+                            // A row with only a hint is a dim note
+                            // (Containers' "no running containers").
+                            if !text.is_empty() {
+                                job.append("   ", 0.0, dim.clone());
                             }
+                            job.append(hint, 0.0, dim.clone());
                         }
                     }
-                    let galley = ui.fonts_mut(|f| f.layout_job(job));
-                    let pos = egui::pos2(left, cy - galley.size().y / 2.0);
-                    ui.painter().galley(pos, galley, pal.fg);
-                    if let Some(n) = slot {
-                        ui.painter().text(
-                            egui::pos2(rect.right() - PAD, cy),
-                            egui::Align2::RIGHT_CENTER,
-                            platform::accel_label(&format!("{}+{n}", self.cfg.slot_modifier)),
-                            FontId::proportional(10.5),
-                            pal.dim,
-                        );
-                    }
-                    if selected && self.scroll_to_selected {
-                        resp.scroll_to_me(None);
-                    }
-                    if resp.clicked() {
-                        clicked = Some(i);
+                    Row::Item(_) | Row::Secret(_) => {
+                        if let Some(label) = label {
+                            job.append(label, 0.0, fg.clone());
+                            job.append("  ", 0.0, dim.clone());
+                            job.append(&preview(item), 0.0, dim.clone());
+                        } else {
+                            job.append(&preview(item), 0.0, fg.clone());
+                        }
                     }
                 }
-            });
+                let galley = ui.fonts_mut(|f| f.layout_job(job));
+                let pos = egui::pos2(left, cy - galley.size().y / 2.0);
+                ui.painter().galley(pos, galley, pal.fg);
+                if let Some(g) = tag {
+                    let at = egui::pos2(
+                        rect.right() - PAD - g.size().x.min(220.0),
+                        cy - g.size().y / 2.0,
+                    );
+                    ui.painter().with_clip_rect(rect).galley(at, g, pal.dim);
+                }
+                if let Some(n) = slot {
+                    ui.painter().text(
+                        egui::pos2(rect.right() - PAD, cy),
+                        egui::Align2::RIGHT_CENTER,
+                        platform::accel_label(&format!("{}+{n}", self.cfg.slot_modifier)),
+                        FontId::proportional(10.5),
+                        pal.dim,
+                    );
+                }
+                if selected && self.scroll_to_selected {
+                    resp.scroll_to_me(None);
+                }
+                if resp.clicked() {
+                    clicked = Some(i);
+                }
+            }
+        });
         self.scroll_to_selected = false;
         clicked
     }
+}
+
+/// Where leaf hints start in a list of tree rows: after the widest key
+/// (at most 40% of the width), so `za   Toggle…` lines up. None when the
+/// list has no leaf with a hint.
+fn node_key_column(ui: &Ui, items: &[Row], font: &FontId, width: f32) -> Option<f32> {
+    let widths: Vec<f32> = items
+        .iter()
+        .filter_map(|r| match r {
+            Row::Node {
+                text,
+                hint,
+                child: None,
+                dim: false,
+                ..
+            } if !hint.is_empty() => Some(
+                ui.fonts_mut(|f| f.layout_no_wrap(one_line(text), font.clone(), Color32::WHITE))
+                    .size()
+                    .x,
+            ),
+            _ => None,
+        })
+        .collect();
+    let widest = widths
+        .into_iter()
+        .fold(None, |m: Option<f32>, w| Some(m.map_or(w, |m| m.max(w))))?;
+    Some((widest + 16.0).min(width * 0.4))
 }
 
 /// The note editor's text fields have fixed ids so focus can be moved
@@ -2077,11 +2735,7 @@ fn apply_typed(field: &mut String, events: &[egui::Event]) -> bool {
 /// ⌃⇧v and `pluck show`: the clipboard, on the section last used, with no
 /// root above it.
 fn clipboard_view() -> View {
-    View::In {
-        source: SourceId::Clipboard,
-        section: clip_section(),
-        from_root: false,
-    }
+    View::open(SourceId::Clipboard, clip_section(), false)
 }
 
 /// Slot hotkeys (⌃⇧1–9 by default) paste without the panel: slot 1 is the first
@@ -2136,7 +2790,7 @@ fn preview(row: &Row) -> String {
             Kind::Files(f) => store::basenames(f).join(", "),
         },
         Row::Secret(s) => s.label.clone(),
-        Row::Line { text, .. } => one_line(text),
+        Row::Line { text, .. } | Row::Node { text, .. } => one_line(text),
         Row::Source(_) => String::new(),
     }
 }
@@ -2204,12 +2858,15 @@ impl eframe::App for PluckApp {
             self.refresh_tatami(true);
         }
         self.drive_containers(&ctx);
+        self.track_query();
+        self.drive_trees(&ctx);
 
         let items = self.rows();
         self.selected = self.selected.min(items.len().saturating_sub(1));
         self.handle_keys(&ctx, &items);
         // Keys can hide the panel or leave the source: stop listing now.
         self.drive_containers(&ctx);
+        self.drive_trees(&ctx);
         // Keys can change what the list shows (view, section, mode, Settings).
         let items = if self.visible { self.rows() } else { items };
         self.selected = self.selected.min(items.len().saturating_sub(1));
@@ -2260,6 +2917,9 @@ impl eframe::App for PluckApp {
                     .scope_builder(UiBuilder::new().max_rect(list), |ui| {
                         if in_note {
                             self.draw_note_body(ui, &pal);
+                            None
+                        } else if self.detail.is_some() {
+                            self.draw_detail(ui, &pal);
                             None
                         } else {
                             self.draw_list(ui, &pal, &items)
@@ -2349,6 +3009,7 @@ mod tests {
             ),
             tatami: None,
             containers: None,
+            kludge: None,
             menu: Some(MenuSource::new(
                 7,
                 vec!["alpha".into(), "beta".into()],
@@ -2433,35 +3094,371 @@ mod tests {
     #[test]
     fn hint_text() {
         let reg = registry();
-        let inside = |source| View::In {
-            source,
-            section: 0,
-            from_root: false,
-        };
-        assert_eq!(super::hint_text(View::Root, &reg, Mode::Search), "Search");
+        let inside = |source| View::open(source, 0, false);
+        assert_eq!(super::hint_text(&View::Root, &reg, Mode::Search), "Search");
         assert_eq!(
-            super::hint_text(inside(SourceId::Clipboard), &reg, Mode::Search),
+            super::hint_text(&inside(SourceId::Clipboard), &reg, Mode::Search),
             "Search Clipboard"
         );
         assert_eq!(
-            super::hint_text(inside(SourceId::Processes), &reg, Mode::Search),
+            super::hint_text(&inside(SourceId::Processes), &reg, Mode::Search),
             "Search Processes"
         );
         assert_eq!(
-            super::hint_text(inside(SourceId::Notes), &reg, Mode::Search),
+            super::hint_text(&inside(SourceId::Notes), &reg, Mode::Search),
             "Search Notes"
         );
         assert_eq!(
-            super::hint_text(inside(SourceId::Menu), &reg, Mode::Search),
+            super::hint_text(&inside(SourceId::Menu), &reg, Mode::Search),
             "Pick a host"
         );
         assert_eq!(
             super::hint_text(
-                inside(SourceId::Clipboard),
+                &inside(SourceId::Clipboard),
                 &reg,
                 Mode::SaveSecret { entry_id: 1 }
             ),
-            "Name this secret, then ⏎"
+            "Name this secret, then Enter"
         );
+    }
+
+    // ───────── tree levels (3.7.0) ─────────
+
+    use crate::sources::kludge::tests::{fake, settle};
+
+    /// The test registry plus a Kludge source on a fake CLI, with HTTP
+    /// (top row 1) loaded.
+    fn tree_app() -> PluckApp {
+        let mut reg = registry();
+        let (mut k, _) = fake();
+        settle(&mut k, &[1], "", |k| k.rows_at(&[1], 0, "").len() > 1);
+        reg.kludge = Some(k);
+        PluckApp::for_test(reg)
+    }
+
+    fn press(app: &mut PluckApp, ctx: &egui::Context, key: Key, mods: Modifiers) {
+        app.track_query();
+        let items = app.rows();
+        app.selected = app.selected.min(items.len().saturating_sub(1));
+        ctx.begin_pass(egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: mods,
+            }],
+            ..Default::default()
+        });
+        app.handle_keys(ctx, &items);
+        let _ = ctx.end_pass();
+    }
+
+    fn key(app: &mut PluckApp, ctx: &egui::Context, k: Key) {
+        press(app, ctx, k, Modifiers::NONE);
+    }
+
+    fn texts(app: &PluckApp) -> Vec<String> {
+        app.rows()
+            .iter()
+            .map(|r| match r {
+                Row::Node {
+                    text, hint, dim, ..
+                } if *dim => format!("({hint})"),
+                Row::Node { text, .. } | Row::Line { text, .. } => text.clone(),
+                Row::Source(id) => format!("[{}]", id.log_name()),
+                Row::Item(_) | Row::Secret(_) => "item".into(),
+            })
+            .collect()
+    }
+
+    fn path(app: &PluckApp) -> Vec<usize> {
+        app.view.trail().map(|t| t.path.clone()).unwrap_or_default()
+    }
+
+    /// Drive the open level's loads until `done` (2 s at most).
+    fn settle_app(app: &mut PluckApp, ctx: &egui::Context, done: impl Fn(&PluckApp) -> bool) {
+        let t = Instant::now();
+        while !done(app) && t.elapsed() < Duration::from_secs(2) {
+            app.drive_trees(ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn descend_two_levels_and_back_with_each_selection_restored() {
+        let ctx = egui::Context::default();
+        let mut app = tree_app();
+        app.enter_view(View::Root);
+        let at = app
+            .rows()
+            .iter()
+            .position(|r| matches!(r, Row::Source(SourceId::Kludge)))
+            .unwrap();
+        app.selected = at;
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.open_source(), Some(SourceId::Kludge));
+        assert!(app.opened_from_root());
+        assert_eq!(texts(&app)[1], "HTTP");
+        key(&mut app, &ctx, Key::ArrowDown);
+        key(&mut app, &ctx, Key::Enter); // into HTTP
+        assert_eq!(path(&app), [1]);
+        assert_eq!(texts(&app)[2], "cfaas-local (no AWS)");
+        key(&mut app, &ctx, Key::ArrowDown);
+        key(&mut app, &ctx, Key::ArrowDown);
+        key(&mut app, &ctx, Key::ArrowRight); // into cfaas-local
+        assert_eq!(path(&app), [1, 2]);
+        assert_eq!(texts(&app), ["agentcore-addition", "bedrock-sim-addition"]);
+        assert_eq!(
+            super::hint_text(&app.view, &app.registry, app.mode),
+            "Search Kludge (local) › HTTP › cfaas-local (no AWS)"
+        );
+        assert!(
+            app.footer_text().ends_with("Left back   Esc"),
+            "{}",
+            app.footer_text()
+        );
+        key(&mut app, &ctx, Key::ArrowDown);
+        key(&mut app, &ctx, Key::ArrowLeft); // back to HTTP
+        assert_eq!(
+            (path(&app), app.selected),
+            (vec![1], 2),
+            "cfaas-local again"
+        );
+        key(&mut app, &ctx, Key::Escape); // back to the top
+        assert_eq!((path(&app), app.selected), (vec![], 1), "HTTP again");
+        key(&mut app, &ctx, Key::Escape); // opened from the root: back there
+        assert_eq!(app.view, View::Root);
+        assert_eq!(app.selected, at, "Kludge highlighted");
+        assert!(app.visible);
+    }
+
+    #[test]
+    fn a_tree_opened_by_its_hotkey_closes_from_its_top() {
+        let ctx = egui::Context::default();
+        let mut app = tree_app();
+        app.enter_view(View::open(SourceId::Kludge, 0, false));
+        app.selected = 1;
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(path(&app), [1]);
+        key(&mut app, &ctx, Key::ArrowLeft);
+        assert_eq!(path(&app), Vec::<usize>::new());
+        key(&mut app, &ctx, Key::ArrowLeft);
+        assert!(
+            app.visible,
+            "Left at the top of a hotkey-opened source does nothing"
+        );
+        key(&mut app, &ctx, Key::Escape);
+        assert!(!app.visible, "Esc at its top hides");
+    }
+
+    #[test]
+    fn a_loading_level_then_its_rows_and_an_error_level_with_its_detail() {
+        let ctx = egui::Context::default();
+        let mut app = tree_app();
+        app.enter_view(View::open(SourceId::Kludge, 0, true));
+        app.selected = 2;
+        key(&mut app, &ctx, Key::Enter); // Notes, not loaded yet
+        assert_eq!(texts(&app), ["(loading…)"]);
+        settle_app(&mut app, &ctx, |a| texts(a).len() > 1);
+        assert_eq!(texts(&app)[..2], ["Search text…", "Related (vector)…"]);
+        key(&mut app, &ctx, Key::Escape);
+        app.selected = 4;
+        key(&mut app, &ctx, Key::Enter); // Cloud
+        app.selected = 2;
+        key(&mut app, &ctx, Key::Enter); // S3: no credentials here
+        settle_app(&mut app, &ctx, |a| texts(a) != ["(loading…)"]);
+        let rows = texts(&app);
+        assert_eq!(rows.len(), 1);
+        assert!(
+            rows[0].starts_with("(cloud s3 ls: profile local has no AWS credentials"),
+            "{rows:?}"
+        );
+        key(&mut app, &ctx, Key::Enter);
+        let d = app.detail_content().expect("the error's detail");
+        assert_eq!(d.title, "S3 failed");
+        assert!(
+            app.footer_text().contains("Ctrl+c copy"),
+            "{}",
+            app.footer_text()
+        );
+        key(&mut app, &ctx, Key::Escape);
+        assert!(app.detail.is_none());
+        assert_eq!(path(&app), [4, 2], "Esc leaves the detail, not the level");
+    }
+
+    #[test]
+    fn search_at_a_middle_level_lists_its_leaves_and_clearing_restores_the_row() {
+        let ctx = egui::Context::default();
+        let mut app = tree_app();
+        app.enter_view(View::open(SourceId::Kludge, 0, true));
+        app.selected = 1;
+        key(&mut app, &ctx, Key::Enter); // HTTP
+        app.selected = 2;
+        key(&mut app, &ctx, Key::Enter); // cfaas-local
+        app.selected = 1;
+        app.query = "ping".into();
+        app.track_query();
+        assert_eq!(app.selected, 0, "a search starts at its first hit");
+        let hits: Vec<(String, String)> = app
+            .rows()
+            .iter()
+            .map(|r| match r {
+                Row::Node { text, tag, .. } => (text.clone(), tag.clone()),
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(
+            hits,
+            [
+                ("GET ping".to_string(), "agentcore-addition".to_string()),
+                ("GET ping".to_string(), "bedrock-sim-addition".to_string())
+            ]
+        );
+        // Left moves the caret while something is typed.
+        key(&mut app, &ctx, Key::ArrowLeft);
+        assert_eq!(path(&app), [1, 2]);
+        app.query.clear();
+        app.track_query();
+        assert_eq!(app.selected, 1, "the row from before the search");
+    }
+
+    #[test]
+    fn a_flat_source_is_unchanged() {
+        let ctx = egui::Context::default();
+        let mut app = tree_app();
+        app.enter_view(View::Root);
+        app.selected = app
+            .rows()
+            .iter()
+            .position(|r| matches!(r, Row::Source(SourceId::Processes)))
+            .unwrap();
+        key(&mut app, &ctx, Key::ArrowRight);
+        assert_eq!(app.open_source(), Some(SourceId::Processes));
+        assert_eq!(path(&app), Vec::<usize>::new());
+        assert_eq!(
+            app.footer_text(),
+            "Enter TERM   Ctrl+Backspace KILL   Left back   Esc"
+        );
+        assert_eq!(
+            super::hint_text(&app.view, &app.registry, app.mode),
+            "Search Processes"
+        );
+        key(&mut app, &ctx, Key::ArrowRight);
+        assert_eq!(
+            app.open_source(),
+            Some(SourceId::Processes),
+            "Right does nothing here"
+        );
+        key(&mut app, &ctx, Key::ArrowLeft);
+        assert_eq!(app.view, View::Root);
+        app.enter_view(View::open(SourceId::Processes, 0, false));
+        assert_eq!(app.footer_text(), "Enter TERM   Ctrl+Backspace KILL   Esc");
+        key(&mut app, &ctx, Key::Escape);
+        assert!(!app.visible);
+    }
+
+    #[test]
+    fn breadcrumbs_are_cut_from_the_left() {
+        let crumbs: Vec<String> = [
+            "Kludge (dev)",
+            "HTTP",
+            "cfaas-local (no AWS)",
+            "agentcore-addition",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let fits = |n: usize| move |t: &str| t.chars().count() <= n;
+        assert_eq!(
+            fit_crumbs(&crumbs, fits(100)),
+            "Search Kludge (dev) › HTTP › cfaas-local (no AWS) › agentcore-addition"
+        );
+        assert_eq!(
+            fit_crumbs(&crumbs, fits(60)),
+            "Search … › HTTP › cfaas-local (no AWS) › agentcore-addition"
+        );
+        assert_eq!(
+            fit_crumbs(&crumbs, fits(40)),
+            "Search … › agentcore-addition"
+        );
+        assert_eq!(fit_crumbs(&crumbs, fits(15)), "Search …ddition");
+        assert_eq!(fit_crumbs(&crumbs, fits(3)), "Search …");
+    }
+
+    /// Glyphs the user reads as keys of their own (decision 10).
+    const GLYPHS: [char; 8] = ['⏎', '↵', '←', '→', '⌘', '⌃', '⇧', '⌫'];
+
+    #[test]
+    fn no_hint_or_footer_names_a_key_with_a_glyph() {
+        let mut app = tree_app();
+        let mut seen = Vec::new();
+        let mut views = vec![View::Root];
+        for id in [
+            SourceId::Clipboard,
+            SourceId::Notes,
+            SourceId::Processes,
+            SourceId::Menu,
+            SourceId::Kludge,
+        ] {
+            views.push(View::open(id, 0, true));
+            views.push(View::open(id, 0, false));
+        }
+        for v in views {
+            for mode in [
+                Mode::Search,
+                Mode::SaveSecret { entry_id: 1 },
+                Mode::Rename {
+                    id: 1,
+                    is_secret: false,
+                },
+                Mode::Rename {
+                    id: 1,
+                    is_secret: true,
+                },
+            ] {
+                app.enter_view(v.clone());
+                app.mode = mode;
+                let n = app.rows().len();
+                for sel in 0..n.max(1) {
+                    app.selected = sel;
+                    seen.push(app.footer_text());
+                }
+                seen.push(super::hint_text(&app.view, &app.registry, mode));
+                seen.push(app.empty_message());
+            }
+        }
+        // Every Kludge row's keys, at a few levels.
+        app.enter_view(View::open(SourceId::Kludge, 0, true));
+        for p in [vec![], vec![1], vec![1, 2, 0], vec![3], vec![4]] {
+            if let View::In { trail, .. } = &mut app.view {
+                trail.path = p.clone();
+            }
+            for r in app.rows() {
+                seen.extend(app.registry.kludge.as_ref().unwrap().keys(&r));
+            }
+        }
+        app.detail = Some(OpenDetail {
+            source: SourceId::Kludge,
+            id: 3,
+        });
+        seen.push(app.footer_text());
+        app.detail = None;
+        app.view = View::Note {
+            id: None,
+            from: NoteFrom::Hotkey,
+        };
+        app.note.field = NoteField::Label;
+        seen.push(app.footer_text());
+        app.note.field = NoteField::Body;
+        seen.push(app.footer_text());
+        seen.push(crate::settings::panel_keys_note());
+        for s in &seen {
+            assert!(
+                !s.chars().any(|c| GLYPHS.contains(&c)),
+                "a key glyph in {s:?}"
+            );
+        }
+        assert!(seen.len() > 50, "{} strings checked", seen.len());
     }
 }

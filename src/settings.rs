@@ -34,6 +34,8 @@ pub struct Form {
     notes: Option<String>,
     tatami: Option<String>,
     containers: Option<String>,
+    kludge: Option<String>,
+    kludge_profile: Option<String>,
     copy: Option<String>,
     slot: Option<String>,
 }
@@ -258,6 +260,17 @@ impl Form {
             cfg.containers_hotkey = v.clone();
             commit_hotkey(e, |c| c.containers_hotkey = v);
         }
+        if let Some(v) = hotkey_row_inner(
+            ui,
+            "Show Kludge",
+            &mut self.kludge,
+            &cfg.kludge_hotkey,
+            "empty = off · Ctrl+Shift+k  (needs the kludge CLI)",
+            true,
+        ) {
+            cfg.kludge_hotkey = v.clone();
+            commit_hotkey(e, |c| c.kludge_hotkey = v);
+        }
         if let Some(v) = hotkey_row(
             ui,
             "Copy chord",
@@ -283,13 +296,39 @@ impl Form {
             "A hotkey applies when you leave the field or press Enter; the daemon \
              re-registers its shortcuts without a restart.",
         );
+        note(ui, panel_keys_note());
+    }
+}
+
+/// The Hotkeys section's last line: the keys inside the panel, spelled
+/// out (no ⌘ ⌃ ⇧ ⏎ glyphs: the user reads them as keys of their own).
+pub fn panel_keys_note() -> String {
+    format!(
+        "In the panel: {MOD_LABEL}p pin · {MOD_LABEL}s save as secret · {MOD_LABEL}n name · \
+         {MOD_LABEL}1–9 assign slot · {MOD_LABEL}Backspace delete · {MOD_LABEL}, settings · Tab switch tabs · \
+         in the launcher: Enter or Right open, Left or Esc back"
+    )
+}
+
+impl Form {
+    /// Kludge: the profile its HTTP and Cloud menus use.
+    pub fn kludge(&mut self, ui: &mut Ui, cfg: &mut Config, e: &mut Edits) {
+        heading(ui, "Kludge");
+        if let Some(v) = hotkey_row_inner(
+            ui,
+            "Profile",
+            &mut self.kludge_profile,
+            &cfg.kludge_profile,
+            "empty = Kludge's active profile · dev · sandbox",
+            true,
+        ) {
+            cfg.kludge_profile = v.clone();
+            save(e, |c| c.kludge_profile = v);
+        }
         note(
             ui,
-            format!(
-                "In the panel: {MOD_LABEL}p pin · {MOD_LABEL}s save as secret · {MOD_LABEL}n name · \
-                 {MOD_LABEL}1–9 assign slot · {MOD_LABEL}Backspace delete · {MOD_LABEL}, settings · Tab switch tabs · \
-                 in the launcher: ↵ or → open, ← or esc back"
-            ),
+            "Passed as --profile to Kludge's HTTP and Cloud verbs. The panel's \
+             Kludge › Profile row picks one too.",
         );
     }
 }

@@ -1,0 +1,38 @@
+[
+  {
+    "chunks": 7,
+    "deps": [],
+    "entry_points": [
+      [
+        "main.py",
+        "def main() -> None:"
+      ],
+      [
+        "main.py",
+        "if __name__ == \"__main__\":"
+      ]
+    ],
+    "indexed_at": 1792716229,
+    "languages": [
+      [
+        "python",
+        1,
+        32
+      ],
+      [
+        "toml",
+        1,
+        6
+      ]
+    ],
+    "layout": [
+      "main.py",
+      "pyproject.toml",
+      "uv.lock"
+    ],
+    "name": "python",
+    "package": "debug-demo",
+    "root": "/Users/vgupta/source/python",
+    "symbols": 3
+  }
+]

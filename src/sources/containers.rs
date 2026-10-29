@@ -536,6 +536,8 @@ pub fn failure_text(engine: Engine, f: &Failure) -> String {
     let e = engine.name();
     match f {
         Failure::TimedOut => format!("{e} did not answer"),
+        // Containers never cancels a call (`command::run_with` only).
+        Failure::Cancelled => format!("{e}: cancelled"),
         Failure::Spawn(err) => format!("{e}: {err}"),
         Failure::Exit(err) => {
             let lower = err.to_lowercase();

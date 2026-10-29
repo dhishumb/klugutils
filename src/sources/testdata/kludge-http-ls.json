@@ -1,0 +1,57 @@
+[
+  {
+    "method": "POST",
+    "path": "cfaas-aws (REAL AWS - costs money - the AWS step only)/bedrock-addition/start addition (StartFlowExecution)",
+    "url": "https://bedrock-agent-runtime.{{region}}.amazonaws.com/flows/{{additionFlowId}}/aliases/{{additionAliasId}}/executions"
+  },
+  {
+    "method": "GET",
+    "path": "cfaas-aws (REAL AWS - costs money - the AWS step only)/bedrock-addition/get addition result (events)",
+    "url": "https://bedrock-agent-runtime.{{region}}.amazonaws.com/flows/{{additionFlowId}}/aliases/{{additionAliasId}}/executions/{{additionBedrockExecution}}/events"
+  },
+  {
+    "method": "POST",
+    "path": "cfaas-aws (REAL AWS - costs money - the AWS step only)/bedrock-react-agent/start ReAct agent (StartFlowExecution)",
+    "url": "https://bedrock-agent-runtime.{{region}}.amazonaws.com/flows/{{reactFlowId}}/aliases/{{reactAliasId}}/executions"
+  },
+  {
+    "method": "GET",
+    "path": "cfaas-local (no AWS)/agentcore-addition/ping",
+    "url": "{{agentcoreAddition}}/ping"
+  },
+  {
+    "method": "POST",
+    "path": "cfaas-local (no AWS)/agentcore-addition/invoke 2 + 3",
+    "url": "{{agentcoreAddition}}/invocations"
+  },
+  {
+    "method": "GET",
+    "path": "cfaas-local (no AWS)/agentcore-addition/graph (json)",
+    "url": "{{agentcoreAddition}}/graph"
+  },
+  {
+    "method": "POST",
+    "path": "cfaas-local (no AWS)/agentcore-addition/the old body is refused (400)",
+    "url": "{{agentcoreAddition}}/invocations"
+  },
+  {
+    "method": "GET",
+    "path": "cfaas-local (no AWS)/agentcore-addition/agent card (A2A)",
+    "url": "{{agentcoreAddition}}/.well-known/agent-card.json"
+  },
+  {
+    "method": "POST",
+    "path": "cfaas-local (no AWS)/agentcore-addition/A2A SendMessage 2 + 3",
+    "url": "{{agentcoreAddition}}/"
+  },
+  {
+    "method": "GET",
+    "path": "cfaas-local (no AWS)/bedrock-sim-addition/ping",
+    "url": "{{bedrockSimAddition}}/ping"
+  },
+  {
+    "method": "GET",
+    "path": "MyTestCollection/Testrequest",
+    "url": "{{ADAPT_HOST}}/mytest"
+  }
+]

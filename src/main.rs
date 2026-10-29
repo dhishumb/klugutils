@@ -54,6 +54,8 @@ pub enum Event {
     ShowTatami,
     /// Open the panel straight into Containers (`containers_hotkey`).
     ShowContainers,
+    /// Open the panel straight into Kludge (`kludge_hotkey`).
+    ShowKludge,
     /// Open the pending `pluck menu` (`sources::menu::submit` holds it).
     Menu,
     ShowSettings,
@@ -245,6 +247,7 @@ fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
         | Event::NewNote
         | Event::ShowTatami
         | Event::ShowContainers
+        | Event::ShowKludge
         | Event::Menu
             if !visible =>
         {
@@ -313,6 +316,7 @@ pub fn reload_config() {
         || old.notes_hotkey != new.notes_hotkey
         || old.tatami_hotkey != new.tatami_hotkey
         || old.containers_hotkey != new.containers_hotkey
+        || old.kludge_hotkey != new.kludge_hotkey
         || old.copy_hotkey != new.copy_hotkey
         || old.slot_modifier != new.slot_modifier;
     // Also retry when registration had failed (another app held a chord).
@@ -484,6 +488,15 @@ fn bindings(cfg: &config::Config) -> Vec<(String, Event)> {
             out.push((normalize_accel(containers), Event::ShowContainers));
         } else {
             say!("containers_hotkey {containers} not registered: no podman or docker was found");
+        }
+    }
+    // Off unless set; and only with a Kludge CLI to run.
+    let kludge = cfg.kludge_hotkey.trim();
+    if !kludge.is_empty() {
+        if sources::kludge::detect().is_some() {
+            out.push((normalize_accel(kludge), Event::ShowKludge));
+        } else {
+            say!("kludge_hotkey {kludge} not registered: no kludge CLI was found");
         }
     }
     let slot_mod = normalize_accel(&cfg.slot_modifier);
