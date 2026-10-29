@@ -138,6 +138,7 @@ fi
 # Commands need CEF up and the first tab open (`-32001` until then).
 tab_count() { cli tabs 2>/dev/null | grep -c 'id:'; }
 has_tabs() { [[ $(tab_count) -ge "$1" ]]; }
+tab_count_is() { [[ $(tab_count) -eq "$1" ]]; }
 if retry 60 has_tabs 1; then
     pass "first tab open after $((SECONDS - start)) s"
 else
@@ -170,15 +171,31 @@ fi
 width() { cli eval 'innerWidth' 2>/dev/null; }
 width_is() { [[ $(width) == "$1" ]]; }
 width_below() { local w; w=$(width) && [[ -n $w ]] && ((w < $1)); }
+width_not() { local w; w=$(width) && [[ -n $w && $w != "$1" ]]; }
+# The renderer learns a pane's new size after the resize, so a read right after a layout
+# change can see an in-between width on a slow machine (CI read the master's 658 px as the
+# new stack pane's). settled_width waits until two reads a second apart agree.
+settled_width() {
+    local a b deadline=$((SECONDS + 10))
+    a=$(width)
+    while ((SECONDS < deadline)); do
+        sleep 1
+        b=$(width)
+        [[ -n $b && $a == "$b" ]] && break
+        a=$b
+    done
+    echo "$b"
+}
 full=$(width)
 if cli :pane-new ermine://version && retry 10 width_below "$full" && [[ $(tab_count) -eq 2 ]]; then
-    stack=$(width)
+    stack=$(settled_width)
     pass ":pane-new: still 2 tabs, focused pane in the stack ($stack of $full px)"
 else
     fail ":pane-new: expected 2 tabs and a narrower pane; tabs: $(cli tabs); width $(width) of $full"
 fi
 cli :pane-focus left
-master=$(width)
+retry 5 width_not "$stack"
+master=$(settled_width)
 if [[ -n $master && -n ${stack:-} ]] && ((master > stack && master < full)); then
     pass ":pane-focus left: the master ($master px)"
 else
@@ -199,7 +216,7 @@ if cli :pane-break && retry 5 has_tabs 3 && retry 5 width_is "$full"; then
 else
     fail ":pane-break: expected 3 tabs and $full px; tabs: $(cli tabs); width $(width)"
 fi
-if cli :pane-move 2 && [[ $(tab_count) -eq 2 ]] && retry 5 width_is "$stack"; then
+if cli :pane-move 2 && retry 5 tab_count_is 2 && retry 5 width_is "$stack"; then
     pass ":pane-move 2: back in tab 2, at the bottom of the stack"
 else
     fail ":pane-move 2: expected 2 tabs and $stack px; tabs: $(cli tabs); width $(width)"
