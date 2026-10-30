@@ -4,6 +4,26 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-10-30)
 
+- **1.6.0 published and installed** (v1.6.0 = da5225d), from the user's second day of use
+  and "our thread management, memory and being snippy is key":
+  - Threads (release A/B vs 1.5.1): 1 tab 132 -> 111, 2 tabs/3 panes 159 -> 138, 10 tabs
+    265 -> 233; browser process 53-55 -> 43-45; Ermine's own idle threads 7 -> 2 (one
+    poll-based `rpc-io`, history worker exits after 20 s idle, one thread per watched
+    process). Chromium: HangWatcher, stack profiler, WebUSB detection off. Processes
+    unchanged (7/9/16): the spare renderer stays (new tab 21 -> 125+ ms without it).
+    perf.py counts processes/threads per kind; GUIDE explains the processes.
+  - Escape in normal mode also reaches the page (menus close); Escape clears every search
+    highlight; caret mode: arrows = hjkl, Shift-arrows select, sensible start, `;c` and
+    `f` (in caret) jump by hint, `/` inside caret; `V` fixed (chains mode-checked per
+    command); the Chromium alert says "Nothing to do".
+  - megabox 97/97 vk+gl; macOS live check (menu Escape, search clear, caret arrows, hint
+    follow, hot swap).
+  - Decision pending with the user: default `qt.chromium.process_model`
+    (process-per-site, user's shape 9 -> 8 processes, 139 -> 126 threads, 308 -> 282 MiB;
+    article page 10 -> 8, 148 -> 125, 325 -> 270), tradeoff: same-site tabs share a crash
+    and a heavy tab slows its siblings.
+  - Open: idle CPU 0.73% (target 0.5%) and new tab 28 ms (target 25) in this A/B; caret in
+    frames/shadow roots; search stop across windows (`find_host` active window only).
 - **1.5.1 published and installed** (v1.5.1 = 31a819b, docs after it): hints answer with
   a count, the page keeps the element table, `fire(id)` gets description + click point in
   one call, labels from one constructed stylesheet, followed hint's labels stay until the
