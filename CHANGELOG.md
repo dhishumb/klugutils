@@ -9,6 +9,19 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Added
+
+- Caret mode works without the mouse. The arrow keys did nothing useful in caret mode
+  (they scrolled the page under the caret); they now move as `h` `j` `k` `l` do, and with
+  Shift they start a selection and extend it, as in a text field (`selection-toggle --on`,
+  new flag, starts one and never stops it). `;c` (`:hint text caret`) labels every block
+  of text on the screen and puts the caret at the start of the one you pick, entering
+  caret mode; `f` does the same from caret mode. `text` is a new built-in hint group
+  (elements with text of their own) and `caret` a new hint target. `/` and `?` in caret
+  mode search, and Return puts the caret on the match, selected, still in caret mode
+  (they used to drop you into normal mode). The statusbar's caret mode help lists the
+  arrows, `f` and `/`.
+
 ### Changed
 
 - The Chromium update alert at startup says what to do about it: nothing. It read
@@ -16,6 +29,48 @@ their `Upgrading` part here names each one.
   question of how to update open; Chromium comes inside Ermine, so the update arrives with
   the next Ermine release, once a CEF build of that Chromium exists. The line now ends
   "Nothing to do: the next Ermine release brings it (ermine://version)".
+- `<Escape>` in normal mode now also reaches the page. A menu, dropdown or popover that
+  opened on a click stayed open whatever you pressed: the binding (`clear-keychain ;;
+  search ;; fullscreen --leave`) took the key, and pages close those on an Escape keydown.
+  The binding still runs first. Other modes keep their Escape: in insert mode it leaves
+  the mode and the field never sees it, as in qutebrowser, so a menu that focused its own
+  search field closes on the second Escape (or `<Shift-Escape>`).
+- Caret mode starts where you are. It put the caret on the first text node in view, which
+  on most sites is the navigation bar, and a selection made with the mouse was dropped on
+  the first move. It now starts, in this order: from a mouse selection (selecting on from
+  it), at the search match, where you clicked, at the focused link or element, else at the
+  start of the first line of readable text in view, skipping navigation, headers, footers,
+  sidebars and bars pinned to the top. The caret was a thin black bar, invisible on dark
+  pages and under dialogs, and it did not follow text inside a scrolling box; it is now
+  orange with a white and a black ring, drawn above dialogs, and scrolls into view inside
+  scrolling boxes as well as the page.
+
+### Fixed
+
+- `<Escape>` left a search's box on the page in two cases. Cancelling the `/` line (or
+  ⌘F) with Escape left the matches it had highlighted while you typed: the Escape only
+  left the command line, and the next Escape found nothing to clear; cancelling now
+  clears them, as closing Chrome's find bar does. A search continued in another tab or
+  pane (`n` there) left the first page's active match highlighted for good, since the
+  search now belonged to the other page; moving a search to another page now clears it
+  on the old one. After `/word` Return `v`, Chromium focused a link that held the match,
+  and the focus stayed after caret mode; caret mode now drops it.
+- `V` (caret mode selecting by line) only entered caret mode and said "selection-toggle:
+  This command is only allowed in caret mode, not normal": every command of a `;;` chain
+  was checked against the mode the chain started in. Each is now checked in the mode it
+  runs in, as qutebrowser does.
+
+### Upgrading
+
+- `<Escape>` in normal mode reaches the page after its binding runs (see Changed), whatever
+  it is bound to: a page that handles Escape itself (closing its dialog, leaving an
+  editor's mode) now sees it, as it does in Chrome. There is no setting to turn it off.
+
+### Development
+
+- `tools/testpages`: `menu.html` (click-to-open menus that close on an Escape keydown,
+  one focusing its filter field) and `caret.html` (a sticky nav bar, a dark section, a
+  scrolling box, a match inside a link).
 
 ## [1.5.1] — 2026-10-30
 

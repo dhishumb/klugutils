@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>caret</title>
+<!-- (o) Caret mode: a sticky nav bar whose text comes first in the document, an article
+     (the readable text caret mode should start in), a link with "needle" in it (find
+     focuses a link that holds the match), a dark section (the caret must show on it) and a
+     scrolling box (the caret must scroll it). -->
+<style>
+  body { font: 16px Georgia, serif; margin: 0; }
+  nav { position: sticky; top: 0; background: #234; color: #fff; padding: 10px 20px; }
+  nav a { color: #fff; margin-right: 14px; }
+  main { margin: 20px; max-width: 42em; }
+  .dark { background: #111; color: #ddd; padding: 12px; }
+  #box { height: 80px; overflow: auto; border: 1px solid #aaa; padding: 4px; }
+</style>
+<nav><a href="#home">Home</a><a href="#docs">Docs</a><a href="#blog">Blog</a> Menu text</nav>
+<main>
+  <h1 id="title">Caret test article</h1>
+  <p id="lead">Alpha bravo charlie delta echo foxtrot golf hotel india juliet.</p>
+  <p id="second">Kilo lima mike november oscar papa quebec romeo sierra tango.</p>
+  <p id="linked">Read the <a id="needlelink" href="#needle">needle in a link</a> here.</p>
+  <p class="dark" id="dark">Uniform victor whiskey xray yankee zulu on a dark background.</p>
+  <div id="box">
+    <p>Box line one.</p><p>Box line two.</p><p>Box line three.</p><p>Box line four.</p>
+    <p>Box line five.</p><p id="boxlast">Box line six, the last one.</p>
+  </div>
+  <div id="fill"></div>
+</main>
+<script src="common.js"></script>
+<script>filler(document.getElementById("fill"), 30);</script>

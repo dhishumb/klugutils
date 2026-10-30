@@ -31,12 +31,68 @@ pub(super) struct Search {
     waiter: Option<(u64, Instant)>,
     /// Select the first match once the session has counted them (not while typing).
     select: bool,
+    /// Typed in caret mode: go back to caret mode at the match once it is selected.
+    to_caret: bool,
 }
 
 impl Shell {
     fn find_host(&self, browser: i32) -> Option<BrowserHost> {
         let (t, p) = self.locate(browser)?;
         self.tabs[t].get(p)?.browser.as_ref()?.host()
+    }
+
+    /// A search moves to another pane: its highlights in the old one go. They stayed
+    /// there, active match box and all, and `<Escape>` no longer reached them (it clears
+    /// the current search only).
+    fn search_leave_pane(&mut self, browser: i32) {
+        let Some(old) = self.search.take() else {
+            return;
+        };
+        if old.shown
+            && old.browser != browser
+            && let Some(h) = self.find_host(old.browser)
+        {
+            h.stop_finding(1);
+        }
+        self.search_answer(old.waiter, Vec::new());
+    }
+
+    /// Command mode is being left (the command line still holds its text). A `/` or `?`
+    /// line left without Return clears what incremental search highlighted, as closing
+    /// Chrome's find bar does; one typed in caret mode goes back to caret mode, at the
+    /// match when it was accepted.
+    pub(super) fn search_left_cmdline(&mut self) {
+        let accepted = std::mem::take(&mut self.cmdline_accepted);
+        let from_caret = std::mem::take(&mut self.cmdline_from_caret);
+        if search::typed(&self.state.cmdline).is_none() {
+            return;
+        }
+        if !accepted {
+            // Back to caret mode: keep the selection, `Unselect` would race the caret.
+            self.search_clear(from_caret);
+            if from_caret {
+                self.core
+                    .modeman
+                    .enter(KeyMode::Caret, "search abandoned", true);
+            }
+            return;
+        }
+        if !from_caret {
+            return;
+        }
+        // `command-accept` ran the search already: settled on a match, or waiting for it.
+        match self.search.as_mut() {
+            Some(s) if s.shown && s.count > 0 && s.ordinal > 0 => {
+                self.core
+                    .modeman
+                    .enter(KeyMode::Caret, "search in caret mode", true);
+            }
+            Some(s) if s.shown => s.to_caret = true,
+            _ => self
+                .core
+                .modeman
+                .enter(KeyMode::Caret, "search in caret mode", true),
+        }
     }
 
     /// A `command.run` is running: make it wait for the page's answer.
@@ -78,6 +134,24 @@ impl Shell {
         }
     }
 
+    /// Take the highlights off the page (the text stays for `n`/`N`). `keep_selection`
+    /// leaves the page's selection as it is (Chromium then selects the active match, if
+    /// there is one and nothing else is selected); otherwise it is cleared too.
+    fn search_clear(&mut self, keep_selection: bool) {
+        if let Some(s) = self.search.as_mut()
+            && s.shown
+        {
+            s.shown = false;
+            s.ordinal = 0;
+            s.to_caret = false;
+            let (browser, waiter) = (s.browser, s.waiter.take());
+            if let Some(h) = self.find_host(browser) {
+                h.stop_finding(!keep_selection as i32);
+            }
+            self.search_answer(waiter, Vec::new());
+        }
+    }
+
     /// CEF's find: `find_next = 0` starts a session that counts and highlights the
     /// matches (its results carry active match 0); `find_next = 1` selects the next match.
     /// A step is dropped while a session is still pending (Chromium delays the find for
@@ -86,18 +160,7 @@ impl Shell {
     /// the session has answered (`find_result`).
     fn search_start(&mut self, text: &str, reverse: bool, highlight_only: bool) {
         if text.is_empty() {
-            if let Some(s) = self.search.as_mut()
-                && s.shown
-            {
-                s.shown = false;
-                s.ordinal = 0;
-                let (browser, waiter) = (s.browser, s.waiter.take());
-                if let Some(h) = self.find_host(browser) {
-                    h.stop_finding(1);
-                }
-                self.search_answer(waiter, Vec::new());
-            }
-            return;
+            return self.search_clear(false);
         }
         let Some(browser) = self.current_id() else {
             return;
@@ -139,8 +202,7 @@ impl Shell {
             self.search_answer(old, Vec::new());
             return;
         }
-        let old = self.search.take().and_then(|s| s.waiter);
-        self.search_answer(old, Vec::new());
+        self.search_leave_pane(browser);
         let waiter = self.search_waiter();
         host.find(Some(&cef_text), !reverse as i32, match_case as i32, 0);
         self.search = Some(Search {
@@ -154,6 +216,7 @@ impl Shell {
             shown: true,
             waiter,
             select: !highlight_only,
+            to_caret: false,
         });
     }
 
@@ -168,7 +231,7 @@ impl Shell {
             return;
         };
         if s.browser != browser {
-            self.search = None;
+            self.search_leave_pane(browser);
             return self.cmd_search(&text, reverse);
         }
         let Some(host) = self.find_host(browser) else {
@@ -266,9 +329,17 @@ impl Shell {
             .step
             .and_then(|fwd| search::wrap_message(fwd, prev, ordinal));
         let (text, waiter) = (s.text.clone(), s.waiter.take());
+        let to_caret = std::mem::take(&mut s.to_caret);
         let wrapped = wrapped.filter(|_| self.core.config.get_bool("search.wrap_messages"));
         let msg = self.search_report(&text, count, ordinal, wrapped);
         self.search_answer(waiter, vec![msg]);
+        if to_caret {
+            // Searched in caret mode: back to it, at the match (or where the caret was).
+            self.core
+                .modeman
+                .enter(KeyMode::Caret, "search in caret mode", true);
+            self.process_mode_events();
+        }
     }
 
     pub(super) fn search_deadline(&self) -> Option<Instant> {

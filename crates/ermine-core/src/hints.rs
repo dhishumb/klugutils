@@ -28,10 +28,12 @@ pub enum HintTarget {
     Delete,
     /// Ermine: open the link in a new pane of the current tab (`pane-new`).
     Pane,
+    /// Ermine: put the caret at the start of the element's text and enter caret mode.
+    Caret,
 }
 
 impl HintTarget {
-    pub const ALL: [HintTarget; 17] = [
+    pub const ALL: [HintTarget; 18] = [
         HintTarget::Normal,
         HintTarget::Current,
         HintTarget::Tab,
@@ -49,6 +51,7 @@ impl HintTarget {
         HintTarget::Spawn,
         HintTarget::Delete,
         HintTarget::Pane,
+        HintTarget::Caret,
     ];
 
     pub fn name(self) -> &'static str {
@@ -70,6 +73,7 @@ impl HintTarget {
             HintTarget::Spawn => "spawn",
             HintTarget::Delete => "delete",
             HintTarget::Pane => "pane",
+            HintTarget::Caret => "caret",
         }
     }
 
@@ -97,6 +101,7 @@ impl HintTarget {
             HintTarget::Spawn => "Spawn command via hint",
             HintTarget::Delete => "Delete an element",
             HintTarget::Pane => "Follow hint in new pane",
+            HintTarget::Caret => "Place the caret at a hint",
         }
     }
 
@@ -1115,5 +1120,10 @@ mod tests {
         assert!(HintTarget::Tab.allows_rapid(true));
         assert!(!HintTarget::Tab.allows_rapid(false));
         assert!(!HintTarget::Fill.allows_rapid(true));
+        // `caret` acts on the element (no URL, no arguments) and leaves hint mode.
+        assert_eq!(HintTarget::parse("caret"), Some(HintTarget::Caret));
+        assert!(!HintTarget::Caret.needs_url());
+        assert!(!HintTarget::Caret.takes_args());
+        assert!(!HintTarget::Caret.allows_rapid(true));
     }
 }

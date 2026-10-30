@@ -44,13 +44,17 @@ impl Shell {
         });
     }
 
-    /// Entering caret mode while a search match is on the page starts with that match
-    /// selected, so `/word` Return `v` `y` copies it; otherwise at the first visible text
-    /// (or a selection made with the mouse).
+    /// Where caret mode starts: the text of the hint the caret target fired; else the
+    /// active search match, selected, so `/word` Return `v` `y` copies it; else what the
+    /// page script picks (`caret.js` `start`: a selection, the focused element, the first
+    /// line of readable text in view).
     pub(super) fn caret_enter(&mut self) {
-        let from_search = self.search_to_selection();
+        let start = match self.caret_hint.take() {
+            Some(id) => format!("{{hint:{id}}}"),
+            None => self.search_to_selection().to_string(),
+        };
         self.state.caret_selection = ui::CaretSelection::Off;
-        self.caret_state_js(&format!("enable({from_search})"));
+        self.caret_state_js(&format!("enable({start})"));
     }
 
     pub(super) fn caret_leave(&mut self) {
@@ -85,9 +89,11 @@ impl Shell {
         self.caret_js(&call);
     }
 
-    pub(super) fn cmd_selection(&mut self, name: &str, line: bool) {
+    /// `selection-toggle [--line] [--on]` (`--on`: only start one, for the Shift-arrows),
+    /// `selection-drop`, `selection-reverse`.
+    pub(super) fn cmd_selection(&mut self, name: &str, line: bool, on: bool) {
         match name {
-            "selection-toggle" => self.caret_state_js(&format!("toggleSelection({line})")),
+            "selection-toggle" => self.caret_state_js(&format!("toggleSelection({line}, {on})")),
             "selection-drop" => self.caret_state_js("dropSelection()"),
             "selection-reverse" => self.caret_js("reverseSelection()"),
             other => self.error(format!("{other}: not implemented yet")),

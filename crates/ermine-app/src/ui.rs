@@ -304,11 +304,16 @@ impl CaretSelection {
     /// The keys that matter in this state (the defaults), next to the mode indicator.
     pub fn help(self) -> &'static str {
         match self {
-            Self::Off => "hjkl/w/b/e move · v select · V select lines · Esc leave",
-            Self::Chars => {
-                "hjkl/w/b/e extend · y copy · o other end · v stop selecting · Esc leave"
+            Self::Off => {
+                "hjkl/arrows/w/b/e move · f jump · / search · v or Shift-arrows select · \
+                 V select lines · Esc leave"
             }
-            Self::Lines => "j/k extend · y copy · o other end · V stop selecting · Esc leave",
+            Self::Chars => {
+                "hjkl/arrows/w/b/e extend · y copy · o other end · v stop selecting · Esc leave"
+            }
+            Self::Lines => {
+                "j/k/arrows extend · y copy · o other end · V stop selecting · Esc leave"
+            }
         }
     }
 }

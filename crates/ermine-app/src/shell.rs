@@ -741,6 +741,14 @@ pub struct Shell {
     /// The search on the page (`search`, `/`, `?`), for `n`/`N` and the find results.
     search: Option<search::Search>,
     next_search_waiter: u64,
+    /// The command line was accepted (`command-accept`), not abandoned: read when command
+    /// mode is left, where an abandoned `/` line clears its highlights.
+    cmdline_accepted: bool,
+    /// Command mode was entered from caret mode: a search typed there returns to caret
+    /// mode at the match.
+    cmdline_from_caret: bool,
+    /// The hint the caret target fired: caret mode starts at its text.
+    caret_hint: Option<u32>,
     /// The running hint session, if any.
     hinting: Option<Hinting>,
     /// Quickmarks and bookmarks (`~/.ermine/quickmarks`, `~/.ermine/bookmarks/urls`).
@@ -848,6 +856,9 @@ impl Shell {
             last_command: HashMap::new(),
             search: None,
             next_search_waiter: 0,
+            cmdline_accepted: false,
+            cmdline_from_caret: false,
+            caret_hint: None,
             hinting: None,
             word_hinter: None,
             urlmarks: Urlmarks::load(),
@@ -2348,6 +2359,7 @@ impl Shell {
                             serde_json::json!({"mode": mode.to_string(), "new_mode": new_mode.to_string()}),
                         );
                         if mode == KeyMode::Command {
+                            self.search_left_cmdline();
                             self.state.cmdline.clear();
                             self.completion = None;
                             self.completion_cache = None;
@@ -2362,6 +2374,7 @@ impl Shell {
                             self.hint_stop();
                         }
                         if mode == KeyMode::Caret {
+                            self.cmdline_from_caret = new_mode == KeyMode::Command;
                             self.caret_leave();
                         }
                         if matches!(mode, KeyMode::Prompt | KeyMode::Yesno)
@@ -2448,12 +2461,13 @@ impl Shell {
         let (url, title) = (self.state.url.clone(), self.state.title.clone());
         // `/TEXT` and `?TEXT` are searches, from the command line, RPC and macros alike.
         let line = ermine_core::search::command_line(text);
-        let parsed = runner::run(
+        // Each command is checked in the mode it runs in: `V` enters caret mode, then
+        // runs a caret-mode command.
+        let parsed = runner::run_deferred(
             &line,
             count,
             &self.core.registry,
             &self.core.parser_config,
-            mode,
             |name| Self::resolve_variable(&url, &title, name),
         );
         let invocations = match parsed {
@@ -2470,6 +2484,10 @@ impl Shell {
             .map(|i| i.name.clone())
             .collect();
         for inv in invocations {
+            let inv = inv.and_then(|inv| {
+                runner::check_mode(&self.core.registry, &inv.name, self.core.modeman.mode)
+                    .map(|()| inv)
+            });
             match inv {
                 Ok(inv) => self.execute(inv),
                 Err(e) => self.error(e.to_string()),
@@ -2636,7 +2654,7 @@ impl Shell {
             | "move-to-start-of-document"
             | "move-to-end-of-document" => self.cmd_move_to(&inv.name, n.max(1) as usize),
             "selection-toggle" | "selection-drop" | "selection-reverse" => {
-                self.cmd_selection(&inv.name, args.flag("line"))
+                self.cmd_selection(&inv.name, args.flag("line"), args.flag("on"))
             }
             "selection-follow" => self.cmd_selection_follow(args.flag("tab")),
             "search" => {
@@ -2703,6 +2721,7 @@ impl Shell {
                     }
                 }
                 if !rapid {
+                    self.cmdline_accepted = self.core.modeman.mode == KeyMode::Command;
                     let _ = self
                         .core
                         .modeman

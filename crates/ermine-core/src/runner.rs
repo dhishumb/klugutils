@@ -27,6 +27,44 @@ pub fn run(
     registry: &CommandRegistry,
     config: &ParserConfig,
     mode: KeyMode,
+    resolve_var: impl FnMut(&str) -> Result<String, String>,
+) -> Result<Vec<Result<Invocation, CommandError>>, CommandError> {
+    parse(text, count, registry, config, Some(mode), resolve_var)
+}
+
+/// [`run`] without the mode check: the caller checks each command with [`check_mode`] in
+/// the mode it runs in. qutebrowser parses a `;;` chain lazily, so a command after
+/// `mode-enter` is checked in the mode just entered; checked up front, `V`
+/// (`mode-enter caret ;; selection-toggle --line`) failed with "only allowed in caret
+/// mode".
+pub fn run_deferred(
+    text: &str,
+    count: Option<usize>,
+    registry: &CommandRegistry,
+    config: &ParserConfig,
+    resolve_var: impl FnMut(&str) -> Result<String, String>,
+) -> Result<Vec<Result<Invocation, CommandError>>, CommandError> {
+    parse(text, count, registry, config, None, resolve_var)
+}
+
+/// Whether the command `name` may run in `mode`.
+pub fn check_mode(
+    registry: &CommandRegistry,
+    name: &str,
+    mode: KeyMode,
+) -> Result<(), CommandError> {
+    match registry.get(name) {
+        Some(spec) => spec.validate_mode(mode),
+        None => Ok(()),
+    }
+}
+
+fn parse(
+    text: &str,
+    count: Option<usize>,
+    registry: &CommandRegistry,
+    config: &ParserConfig,
+    mode: Option<KeyMode>,
     mut resolve_var: impl FnMut(&str) -> Result<String, String>,
 ) -> Result<Vec<Result<Invocation, CommandError>>, CommandError> {
     let parser = CommandParser::new(false, true);
@@ -37,7 +75,9 @@ pub fn run(
             .get(&r.name)
             .expect("parse_all only returns known commands");
         out.push((|| {
-            spec.validate_mode(mode)?;
+            if let Some(mode) = mode {
+                spec.validate_mode(mode)?;
+            }
             let raw_args = if spec.no_replace_variables {
                 r.args.clone()
             } else {
@@ -154,6 +194,26 @@ mod tests {
         .unwrap();
         let inv = out[0].as_ref().unwrap();
         assert_eq!(inv.raw_args, ["--userscript", "foo {url}"]);
+    }
+
+    #[test]
+    fn chain_checks_each_command_in_the_mode_it_runs_in() {
+        let reg = builtin_commands();
+        let cfg = ParserConfig::default();
+        let line = "mode-enter caret ;; selection-toggle --line";
+        // Checked up front in normal mode, the second command fails.
+        let eager = run(line, None, &reg, &cfg, KeyMode::Normal, resolve).unwrap();
+        assert!(eager[1].is_err());
+        // Deferred: both parse; each is checked when it runs.
+        let out = run_deferred(line, None, &reg, &cfg, resolve).unwrap();
+        let names: Vec<&str> = out
+            .iter()
+            .map(|i| i.as_ref().unwrap().name.as_str())
+            .collect();
+        assert_eq!(names, ["mode-enter", "selection-toggle"]);
+        assert!(check_mode(&reg, "mode-enter", KeyMode::Normal).is_ok());
+        assert!(check_mode(&reg, "selection-toggle", KeyMode::Normal).is_err());
+        assert!(check_mode(&reg, "selection-toggle", KeyMode::Caret).is_ok());
     }
 
     #[test]

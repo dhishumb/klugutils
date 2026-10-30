@@ -351,9 +351,33 @@
         }
     }
 
+    // Tags whose text is not page text a caret can sit in.
+    const NO_TEXT_TAGS = new Set([
+        "script", "style", "noscript", "template", "title", "option", "select", "textarea",
+        "input", "button",
+    ]);
+
+    // An element with a non-blank text node of its own (the `text` group: one hint per
+    // block of text, at its start).
+    function ownsText(elem) {
+        if (NO_TEXT_TAGS.has(tagName(elem)) || elem.isContentEditable) {
+            return false;
+        }
+        for (let n = elem.firstChild; n; n = n.nextSibling) {
+            if (n.nodeType === 3 && n.nodeValue.trim()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Find elements matching `selector` in the page, its open shadow roots and its
     // same-origin frames. `extra` adds elements whose cursor is a pointer and that have no
-    // matched or pointer ancestor (divs with click handlers, as vimium finds them). Resets
+    // matched or pointer ancestor (divs with click handlers, as vimium finds them); with
+    // `"text"` it adds the elements of the top document that own text and have no matched
+    // ancestor (the `text` group, for the caret target; caret mode works on the top
+    // document's selection, so neither frames nor shadow roots). An empty `selector`
+    // matches nothing. Resets
     // the element table (ids 0..n in document order) and answers by `detail`: 0 the count,
     // 1 the texts (number mode filters on them), 2 every element's description (word hints
     // read attributes); {error} for a bad selector. `sess` names the shell's hint session.
@@ -361,7 +385,9 @@
         elements = [];
         session = sess || 0;
         try {
-            document.createDocumentFragment().querySelector(selector);
+            if (selector) {
+                document.createDocumentFragment().querySelector(selector);
+            }
         } catch (e) {
             return {error: "Invalid selector: " + e.message};
         }
@@ -379,9 +405,33 @@
                     // :modal unsupported: treat as non-modal.
                 }
             }
-            for (const elem of root.querySelectorAll(selector)) {
-                matched.add(elem);
-                found.push({elem: elem, doc: doc, win: win, offset: offset});
+            if (selector) {
+                for (const elem of root.querySelectorAll(selector)) {
+                    matched.add(elem);
+                    found.push({elem: elem, doc: doc, win: win, offset: offset});
+                }
+            }
+            if (extra === "text") {
+                if (root !== document) {
+                    return;
+                }
+                for (const elem of all) {
+                    if (matched.has(elem) || !ownsText(elem)) {
+                        continue;
+                    }
+                    let covered = false;
+                    for (let a = elem.parentElement; a; a = a.parentElement) {
+                        if (matched.has(a)) {
+                            covered = true;
+                            break;
+                        }
+                    }
+                    if (!covered) {
+                        matched.add(elem);
+                        found.push({elem: elem, doc: doc, win: win, offset: offset});
+                    }
+                }
+                return;
             }
             if (!extra) {
                 return;
@@ -907,5 +957,7 @@
         remove: remove,
         html: html,
         center: center,
+        // The element behind a hint (the caret target puts the caret in it).
+        element: get,
     };
 })();

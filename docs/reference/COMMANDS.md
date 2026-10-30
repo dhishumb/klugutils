@@ -630,8 +630,8 @@ Start hinting: label the links (or other elements) to follow, open or copy one b
 | `-a`, `--add-history` | Whether to add the spawned or yanked link to the browsing history. |
 | `-r`, `--rapid` | Whether to do rapid hinting. With rapid hinting, the hint mode isn't left after a hint is followed, so you can easily |
 | `-f`, `--first` | Click the first hinted element without prompting. |
-| `group` | The element types to hint. |
-| `target` | What to do with the selected element. |
+| `group` | The element types to hint: a `hints.selectors` group; `text` (Ermine) hints blocks of text when `hints.selectors` does not define it. |
+| `target` | What to do with the selected element. Ermine adds `pane` (open the link in a new pane) and `caret` (put the caret at the start of its text and enter caret mode). |
 | `args` | Arguments for spawn/userscript/run/fill. |
 
 ### :hint-follow
@@ -1482,11 +1482,12 @@ Modes: `caret`.
 
 Toggle caret selection mode.
 
-    :selection-toggle [-l]
+    :selection-toggle [-l] [-o]
 
 | Argument | Description |
 |---|---|
 | `-l`, `--line` | Enables line-selection. |
+| `-o`, `--on` | **Ermine** · Only start selecting: does nothing while a selection is being made. |
 
 Modes: `caret`.
 
