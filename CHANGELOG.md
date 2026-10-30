@@ -9,8 +9,59 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.5.0] — 2026-10-29
+
 ### Added
 
+- Background tabs give their memory back. Most of Ermine's
+  memory was the renderer processes of tabs nobody was looking at: ten pages took 1.1 GB,
+  and every one of them kept its renderer for as long as it stayed open. A background tab
+  unused for `tabs.discard.after` minutes (new setting, default 30, `0` never) is now
+  discarded: its page closes and its renderer exits, the tab keeps its place, title and
+  name (dimmed in the tab bar, "discarded" in `ermine://tabs`), and selecting it loads the
+  URL again. Under memory pressure (macOS's memory-pressure notification; on Linux less
+  than 10% of memory available) the least recently used background tab goes at once,
+  then the next, until it eases. Tabs that are current in a window, pinned, private,
+  capturing the camera, microphone or screen, playing media, holding typed form input,
+  downloading or with DevTools open are kept; `tabs.discard.after` takes URL patterns, so
+  `0` keeps a site. `:tab-discard [N]` discards a tab now and `:tab-discard --all` every
+  background tab the rules allow. Measured (macOS footprint, release build) with ten
+  local test pages: 1103 MB loaded, 232 MB once the nine background tabs were discarded;
+  with ten real sites 2065 MB, then 529 MB. A discarded tab comes back without its
+  back/forward history, which Chromium cannot hand to a new page; `ermine://history`
+  keeps everything.
+- Sessions restore lazily: at startup, `:restart`, an upgrade and `:session-load`, only
+  each window's current tab loads; the others load when first selected. A 20-tab session
+  of test pages started with every page loading at once (2.4 GB, 21 renderers); it now
+  starts with one (0.3 GB, 2 renderers), and its first page shows as soon as before.
+- `qt.chromium.process_model = "process-per-site"` gives the tabs of one site a single
+  renderer: ten tabs of two sites took 366 MiB instead of 619 MiB on macOS (3 renderers
+  instead of 12). `qt.chromium.low_end_device_mode = "always"` runs Chromium's mode for
+  small machines (586 MiB; both together 330 MiB). Ermine accepted both settings from
+  qutebrowser configs but did nothing with them. They are Chromium switches, read before
+  it starts, so they need a restart. Site isolation stays on: a renderer still holds one
+  site, and a cross-site frame still gets its own process. `single-process` is refused
+  with a warning, since CEF does not support it. [CONFIG.md](docs/CONFIG.md#memory-and-speed)
+  has the numbers and the trade-offs.
+- `tools/perf.py` measures Ermine's own numbers on local pages, the same way for every
+  release: startup, new tab, a heavy page with blocking on and off, memory per process
+  kind, idle CPU, busy background tabs, key-to-screen latency for the command line,
+  completion, scrolling, hints, tab switches and the statusbar, and the process models.
+  It prints a table and compares with an earlier run (`--json`, `--compare`).
+  [PERFORMANCE.md](docs/PERFORMANCE.md) has the method, the targets and the numbers for
+  1.4.0 and now. `tools/memstat.sh` now tells renderers and the GPU process apart on
+  Linux, where they keep the zygote's command line.
+- Ermine tells you when the Chromium it runs on is behind. Only `cargo xtask cef-check`
+  knew, and only when someone ran it. Once a day, ten seconds after the first page has
+  loaded, Ermine asks Google's version history API for the Chrome stable releases on your
+  platform newer than its Chromium (an answer of under a kilobyte; the CEF build index is
+  10 MB, so it is not fetched). When there are, the statusbar says so, at most once a day:
+  `Chromium security update: 156.0.8078.80 is out, Ermine runs 156.0.8078.48`, or `Chromium
+  157 is out`. `ermine://version` shows the latest stable release, when it was checked and
+  whether Ermine is behind, and the `version` RPC result gains an optional
+  `chromium_stable`. The answer is kept in `cache/chromium-check.json`, so restarts do not
+  ask again; being offline shows nothing. `chromium.update_check.enabled = false` turns it
+  off. The comparison is shared with `cargo xtask cef-check` (`ermine_core::chromium`).
 - `[[` and `]]` go to the previous and next page, as in qutebrowser: a `rel=prev`/`rel=next`
   link (or Hugo's `nav-prev`/`nav-next` class) wins, otherwise the first link whose text
   matches `hints.prev_regexes` / `hints.next_regexes` ("Next ›", "‹ Older posts"). `{{` and
@@ -55,7 +106,6 @@ their `Upgrading` part here names each one.
   description with "(no effect in Ermine)". A setting silently ignored looked like a bug.
   The list is `ermine_core::support`; a test fails when the code reads a listed setting or
   stops reading an unlisted one.
-
 - `spellcheck.languages` sets Chromium's spell-check dictionaries (`["en-US", "de-DE"]`);
   an empty list, the default, keeps Chromium's own choice. Ermine accepted the setting and
   ignored it. Spell checking itself was never off: misspelled words in a field are
@@ -64,74 +114,11 @@ their `Upgrading` part here names each one.
   list shows no difference there; on Linux it decides which Hunspell dictionaries are used.
   The preference writes failed before because the `cef` crate passes an empty error string
   as a null pointer, which CEF refuses; they now pass one.
-- Ermine tells you when the Chromium it runs on is behind. Only `cargo xtask cef-check`
-  knew, and only when someone ran it. Once a day, ten seconds after the first page has
-  loaded, Ermine asks Google's version history API for the Chrome stable releases on your
-  platform newer than its Chromium (an answer of under a kilobyte; the CEF build index is
-  10 MB, so it is not fetched). When there are, the statusbar says so, at most once a day:
-  `Chromium security update: 156.0.8078.80 is out, Ermine runs 156.0.8078.48`, or `Chromium
-  157 is out`. `ermine://version` shows the latest stable release, when it was checked and
-  whether Ermine is behind, and the `version` RPC result gains an optional
-  `chromium_stable`. The answer is kept in `cache/chromium-check.json`, so restarts do not
-  ask again; being offline shows nothing. `chromium.update_check.enabled = false` turns it
-  off. The comparison is shared with `cargo xtask cef-check` (`ermine_core::chromium`).
-
-- Background tabs give their memory back. Most of Ermine's
-  memory was the renderer processes of tabs nobody was looking at: ten pages took 1.1 GB,
-  and every one of them kept its renderer for as long as it stayed open. A background tab
-  unused for `tabs.discard.after` minutes (new setting, default 30, `0` never) is now
-  discarded: its page closes and its renderer exits, the tab keeps its place, title and
-  name (dimmed in the tab bar, "discarded" in `ermine://tabs`), and selecting it loads the
-  URL again. Under memory pressure (macOS's memory-pressure notification; on Linux less
-  than 10% of memory available) the least recently used background tab goes at once,
-  then the next, until it eases. Tabs that are current in a window, pinned, private,
-  capturing the camera, microphone or screen, playing media, holding typed form input,
-  downloading or with DevTools open are kept; `tabs.discard.after` takes URL patterns, so
-  `0` keeps a site. `:tab-discard [N]` discards a tab now and `:tab-discard --all` every
-  background tab the rules allow. Measured (macOS footprint, release build) with ten
-  local test pages: 1103 MB loaded, 232 MB once the nine background tabs were discarded;
-  with ten real sites 2065 MB, then 529 MB. A discarded tab comes back without its
-  back/forward history, which Chromium cannot hand to a new page; `ermine://history`
-  keeps everything.
-- Sessions restore lazily: at startup, `:restart`, an upgrade and `:session-load`, only
-  each window's current tab loads; the others load when first selected. A 20-tab session
-  of test pages started with every page loading at once (2.4 GB, 21 renderers); it now
-  starts with one (0.3 GB, 2 renderers), and its first page shows as soon as before.
 - `ermine://version` counts discarded panes; RPC `tab` and `pane` objects have a
   `discarded` field.
-- `qt.chromium.process_model = "process-per-site"` gives the tabs of one site a single
-  renderer: ten tabs of two sites took 366 MiB instead of 619 MiB on macOS (3 renderers
-  instead of 12). `qt.chromium.low_end_device_mode = "always"` runs Chromium's mode for
-  small machines (586 MiB; both together 330 MiB). Ermine accepted both settings from
-  qutebrowser configs but did nothing with them. They are Chromium switches, read before
-  it starts, so they need a restart. Site isolation stays on: a renderer still holds one
-  site, and a cross-site frame still gets its own process. `single-process` is refused
-  with a warning, since CEF does not support it. [CONFIG.md](docs/CONFIG.md#memory-and-speed)
-  has the numbers and the trade-offs.
-- `tools/perf.py` measures Ermine's own numbers on local pages, the same way for every
-  release: startup, new tab, a heavy page with blocking on and off, memory per process
-  kind, idle CPU, busy background tabs, key-to-screen latency for the command line,
-  completion, scrolling, hints, tab switches and the statusbar, and the process models.
-  It prints a table and compares with an earlier run (`--json`, `--compare`).
-  [PERFORMANCE.md](docs/PERFORMANCE.md) has the method, the targets and the numbers for
-  1.4.0 and now. `tools/memstat.sh` now tells renderers and the GPU process apart on
-  Linux, where they keep the zygote's command line.
 
 ### Changed
 
-- The Arch package (`packaging/arch/PKGBUILD`, `ermine-bin`) is gone: it packaged the
-  Linux release tarball, and releases publish the macOS tarball only. Linux installs from
-  source with `scripts/install.sh`; `docs/INSTALL.md` lists the Arch packages to install
-  first.
-
-- Per-site JavaScript, images and cookies apply on the next load: `:set -u PATTERN
-  content.javascript.enabled false` and `:reload` stop the site's scripts in the tab that is
-  open, and `tsh`/`tsu`/`tih` take effect with their reload. They are Chromium content
-  settings now, written before each navigation; before, a tab
-  kept what it was created with until it was closed. `ermine://` pages follow
-  `content.javascript.enabled` as before.
-- Hyperlink auditing (`<a ping>`) is off (`content.hyperlink_auditing = false`, the default
-  Ermine now applies).
 - Ermine starts in half a second on macOS instead of three and a half (to the first page's
   load end, cold 3.5 s → 0.56 s, warm 3.5 s → 0.51 s). Chromium's profile setup asked
   macOS's passkey agent, synchronously on the main thread, whether the device is set up
@@ -159,8 +146,21 @@ their `Upgrading` part here names each one.
   `scrolling.smooth = true` brings the animation back (after a restart).
 - The blocked-hosts list takes a third of the memory: 1.8 MiB for StevenBlack's 77,000
   hosts instead of 5.1 MiB.
+- The Arch package (`packaging/arch/PKGBUILD`, `ermine-bin`) is gone: it packaged the
+  Linux release tarball, and releases publish the macOS tarball only. Linux installs from
+  source with `scripts/install.sh`; `docs/INSTALL.md` lists the Arch packages to install
+  first.
+- Per-site JavaScript, images and cookies apply on the next load: `:set -u PATTERN
+  content.javascript.enabled false` and `:reload` stop the site's scripts in the tab that is
+  open, and `tsh`/`tsu`/`tih` take effect with their reload. They are Chromium content
+  settings now, written before each navigation; before, a tab
+  kept what it was created with until it was closed. `ermine://` pages follow
+  `content.javascript.enabled` as before.
+- Hyperlink auditing (`<a ping>`) is off (`content.hyperlink_auditing = false`, the default
+  Ermine now applies).
 
 ### Fixed
+
 - Linux: tabs in the background kept rendering at full speed. Chromium on X11 learns that
   a view is hidden when something covers it, not when it is unmapped, so a tab opened in
   the background (or switched away from, unless a newer tab happened to cover it) stayed
@@ -170,6 +170,7 @@ their `Upgrading` part here names each one.
   in them, as on macOS.
 
 ### Upgrading
+
 - `tph`, `tPh`, `tpH`, `tPH`, `tpu` and `tPu` are unbound: they toggled `content.plugins`,
   and Chromium has no plugins. A binding of yours on them still wins.
 - `ermine --check-config` exits 1 when a config sets a setting without effect (finding kind
