@@ -4,7 +4,7 @@
 //! gets back whether to swallow the key plus a list of events (mode changes, commands to run).
 
 use crate::keyparser::{ForwardUnboundKeys, InputConfig, KeyParser, ParserEvent, ParserKind};
-use crate::keys::{KeyEvent, KeySequence, SequenceMatch};
+use crate::keys::{Key, KeyEvent, KeySequence, Modifiers, SequenceMatch};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -261,7 +261,9 @@ impl ModeManager {
             (parser.handle(ev, dry_run, now, config), parser.passthrough)
         };
         let is_non_alnum = KeyParser::is_non_alnum(ev);
-        let filter_this = if m != SequenceMatch::NoMatch {
+        let filter_this = if Self::escape_reaches_page(mode, ev) {
+            false
+        } else if m != SequenceMatch::NoMatch {
             true
         } else {
             !(passthrough
@@ -285,6 +287,15 @@ impl ModeManager {
             }
         }
         filter_this
+    }
+
+    /// Ermine: a bare `<Escape>` in normal mode runs its binding (`clear-keychain ;;
+    /// search ;; fullscreen --leave`) and also reaches the page, as it does in Chrome:
+    /// dropdowns, popovers and menus a click opened close on Escape keydown, and a
+    /// consumed Escape left them open. Every other mode keeps it (insert mode's Escape
+    /// leaves the mode and the field never sees it, as in qutebrowser).
+    pub fn escape_reaches_page(mode: KeyMode, ev: &KeyEvent) -> bool {
+        mode == KeyMode::Normal && ev.key == Key::ESCAPE && ev.modifiers == Modifiers::NONE
     }
 
     // --- keyhint clock ------------------------------------------------------------------------
@@ -484,7 +495,7 @@ impl ModeManager {
 mod tests {
     use super::*;
     use crate::keyparser::key_event;
-    use crate::keys::{Key, Modifiers, Platform};
+    use crate::keys::Platform;
 
     fn seq(s: &str) -> KeySequence {
         KeySequence::parse(s).unwrap()
@@ -567,6 +578,43 @@ mod tests {
         cfg.forward_unbound_keys = ForwardUnboundKeys::None;
         let mut mm = ModeManager::new(cfg);
         assert!(mm.handle_keypress(&key_event(Key::LEFT, NONE), false, Instant::now()));
+    }
+
+    #[test]
+    fn normal_mode_escape_runs_its_binding_and_reaches_the_page() {
+        let mut mm = ModeManager::new(config());
+        assert!(!mm.handle_keypress(&key_event(Key::ESCAPE, NONE), false, Instant::now()));
+        assert_eq!(
+            significant(&mut mm),
+            vec![ModeEvent::Execute {
+                command: "clear-keychain".into(),
+                count: None
+            }]
+        );
+        // Its release goes to the page too, once.
+        assert!(!mm.handle_keyrelease(&key_event(Key::ESCAPE, NONE)));
+        assert!(mm.handle_keyrelease(&key_event(Key::ESCAPE, NONE)));
+        // With a pending keychain it still clears it and still reaches the page.
+        assert!(mm.handle_keypress(&key_event(B, NONE), false, Instant::now()));
+        assert!(!mm.handle_keypress(&key_event(Key::ESCAPE, NONE), false, Instant::now()));
+        assert_eq!(mm.parser(KeyMode::Normal).sequence().len(), 0);
+        // A modified Escape is an ordinary key.
+        let shift = key_event(Key::ESCAPE, Modifiers::SHIFT);
+        assert!(!ModeManager::escape_reaches_page(KeyMode::Normal, &shift));
+        // Insert and prompt mode keep it: it leaves the mode, the page never sees it.
+        mm.enter(KeyMode::Insert, "test", false);
+        assert!(mm.handle_keypress(&key_event(Key::ESCAPE, NONE), false, Instant::now()));
+        mm.mode_leave().unwrap();
+        mm.enter(KeyMode::Prompt, "test", false);
+        assert!(mm.handle_keypress(&key_event(Key::ESCAPE, NONE), false, Instant::now()));
+        for mode in KeyMode::ALL {
+            let esc = key_event(Key::ESCAPE, NONE);
+            assert_eq!(
+                ModeManager::escape_reaches_page(mode, &esc),
+                mode == KeyMode::Normal,
+                "{mode}"
+            );
+        }
     }
 
     #[test]

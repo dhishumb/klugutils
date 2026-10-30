@@ -737,8 +737,8 @@ pub fn builtin_commands() -> CommandRegistry {
             .arg(ArgSpec::flag("add-history", 'a', "Whether to add the spawned or yanked link to the browsing history."))
             .arg(ArgSpec::flag("rapid", 'r', "Whether to do rapid hinting. With rapid hinting, the hint mode isn't left after a hint is followed, so you can easily"))
             .arg(ArgSpec::flag("first", 'f', "Click the first hinted element without prompting."))
-            .arg(ArgSpec::optional("group", "The element types to hint. "))
-            .arg(ArgSpec::optional("target", "What to do with the selected element. "))
+            .arg(ArgSpec::optional("group", "The element types to hint: a `hints.selectors` group; `text` (Ermine) hints blocks of text when `hints.selectors` does not define it."))
+            .arg(ArgSpec::optional("target", "What to do with the selected element. Ermine adds `pane` (open the link in a new pane) and `caret` (put the caret at the start of its text and enter caret mode)."))
             .arg(ArgSpec::vararg("args", "Arguments for spawn/userscript/run/fill. ", true))
             .maxsplit(2),
     );
@@ -1627,6 +1627,13 @@ pub fn builtin_commands() -> CommandRegistry {
     r.register(
         CommandSpec::new("selection-toggle", "Toggle caret selection mode.")
             .arg(ArgSpec::flag("line", 'l', "Enables line-selection."))
+            // Ermine-only: Shift-arrows start a selection and never stop one.
+            .arg(ArgSpec::flag(
+                "on",
+                'o',
+                "Only start selecting: does nothing while a selection is being made.",
+            ))
+            // Ermine-only end.
             .modes(&[KeyMode::Caret]),
     );
     r.register(

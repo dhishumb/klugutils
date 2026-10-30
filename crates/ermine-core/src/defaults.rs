@@ -71,6 +71,8 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
             (";R", "hint --rapid links window"),
             (";d", "hint links download"),
             (";t", "hint inputs"),
+            // Ermine: put the caret at the start of a text block and enter caret mode.
+            (";c", "hint text caret"),
             ("gi", "hint inputs --first"),
             ("gI", "focus-input"),
             ("h", "scroll left"),
@@ -395,6 +397,23 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
             ("K", "scroll up"),
             ("L", "scroll right"),
             ("<Escape>", "mode-leave"),
+            // Ermine: the arrows move as `h` `j` `k` `l` do; with Shift they start a
+            // selection (if none is on) and extend it, as in a text editor.
+            ("<Left>", "move-to-prev-char"),
+            ("<Down>", "move-to-next-line"),
+            ("<Up>", "move-to-prev-line"),
+            ("<Right>", "move-to-next-char"),
+            ("<Shift-Left>", "selection-toggle --on ;; move-to-prev-char"),
+            ("<Shift-Down>", "selection-toggle --on ;; move-to-next-line"),
+            ("<Shift-Up>", "selection-toggle --on ;; move-to-prev-line"),
+            (
+                "<Shift-Right>",
+                "selection-toggle --on ;; move-to-next-char",
+            ),
+            // Ermine: jump the caret to a hinted text block, or to a search match.
+            ("f", "hint text caret"),
+            ("/", "cmd-set-text /"),
+            ("?", "cmd-set-text ?"),
         ],
     ),
     ("register", &[("<Escape>", "mode-leave")]),
@@ -720,6 +739,57 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn caret_arrows_do_what_hjkl_do() {
+        for mac in [true, false] {
+            let all = default_bindings(mac);
+            for (arrow, letter) in [
+                ("<Left>", "h"),
+                ("<Down>", "j"),
+                ("<Up>", "k"),
+                ("<Right>", "l"),
+            ] {
+                let command = find(&all, "caret", letter).expect(letter);
+                assert_eq!(find(&all, "caret", arrow), Some(command), "{arrow}");
+                // Shift starts a selection, then moves the same way.
+                let shifted = arrow.replace('<', "<Shift-");
+                assert_eq!(
+                    find(&all, "caret", &shifted),
+                    Some(format!("selection-toggle --on ;; {command}").as_str()),
+                    "{shifted}"
+                );
+            }
+            // qutebrowser's caret keys are as they were.
+            for (keys, command) in [
+                ("h", "move-to-prev-char"),
+                ("j", "move-to-next-line"),
+                ("k", "move-to-prev-line"),
+                ("l", "move-to-next-char"),
+                ("v", "selection-toggle"),
+                ("y", "yank selection"),
+                ("<Escape>", "mode-leave"),
+            ] {
+                assert_eq!(find(&all, "caret", keys), Some(command), "{keys}");
+            }
+        }
+    }
+
+    #[test]
+    fn caret_jump_keys() {
+        for mac in [true, false] {
+            let all = default_bindings(mac);
+            assert_eq!(find(&all, "normal", ";c"), Some("hint text caret"));
+            assert_eq!(find(&all, "caret", "f"), Some("hint text caret"));
+            assert_eq!(find(&all, "caret", "/"), Some("cmd-set-text /"));
+            assert_eq!(find(&all, "caret", "?"), Some("cmd-set-text ?"));
+            let bad: Vec<String> = collisions(&all)
+                .into_iter()
+                .filter(|c| c.starts_with("caret:") || c.contains(";c "))
+                .collect();
+            assert!(bad.is_empty(), "{bad:#?}");
         }
     }
 

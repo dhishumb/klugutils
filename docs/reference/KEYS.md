@@ -77,6 +77,7 @@ Commands marked **Ermine** are Ermine's own; everything else is qutebrowser's de
 | `;R` | `hint --rapid links window` |
 | `;d` | `hint links download` |
 | `;t` | `hint inputs` |
+| `;c` | `hint text caret` |
 | `gi` | `hint inputs --first` |
 | `gI` | `focus-input` **Ermine** |
 | `h` | `scroll left` |
@@ -356,6 +357,17 @@ Commands marked **Ermine** are Ermine's own; everything else is qutebrowser's de
 | `K` | `scroll up` |
 | `L` | `scroll right` |
 | `<Escape>` | `mode-leave` |
+| `<Left>` | `move-to-prev-char` |
+| `<Down>` | `move-to-next-line` |
+| `<Up>` | `move-to-prev-line` |
+| `<Right>` | `move-to-next-char` |
+| `<Shift-Left>` | `selection-toggle --on ;; move-to-prev-char` |
+| `<Shift-Down>` | `selection-toggle --on ;; move-to-next-line` |
+| `<Shift-Up>` | `selection-toggle --on ;; move-to-prev-line` |
+| `<Shift-Right>` | `selection-toggle --on ;; move-to-next-char` |
+| `f` | `hint text caret` |
+| `/` | `cmd-set-text /` |
+| `?` | `cmd-set-text ?` |
 
 ## register
 

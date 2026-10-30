@@ -266,6 +266,10 @@ Other key rules:
   `focus_on_editable_field`; the page script's focus signals decide (see
   [JavaScript](#javascript)). A site that auto-focuses a field therefore does not take the
   bindings away.
+- A bare `<Escape>` in normal mode runs its binding and is still reported unfiltered
+  (`ModeManager::escape_reaches_page`), so `on_pre_key_event` returns 0 and CEF delivers
+  it to the page (menus close on its keydown); its key-up passes too. Same path as any
+  forwarded unbound key, on macOS and X11.
 
 ### The command line: macOS and Linux differ
 

@@ -107,6 +107,11 @@ page act on the focused pane of the current tab, `tab-*` commands on whole tabs:
   shown); without an index the least recently used tab the discard rules allow;
 - `open --pane` (`-P`) opens in a new pane of the current tab; the hint target `pane`
   (`;p`, `hint links pane`) opens a link's resolved URL the same way;
+- the hint target `caret` puts the caret at the start of the element's text and enters
+  caret mode; the hint group `text` (built in unless `hints.selectors` defines one)
+  labels each element that has text of its own (`;c`, `hint text caret`);
+- `selection-toggle --on` (`-o`) starts a selection and never stops one (caret mode's
+  Shift-arrows);
 - `tab-select TAB.PANE` (`2.3`: the third pane of tab 2) focuses that pane and its tab,
   as the tab completion and `ermine://tabs` list them; a substring focuses the first pane
   whose title or URL contains it.

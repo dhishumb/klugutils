@@ -20,7 +20,7 @@ every key by what it does: type `back`, `find`, `copy` or `folder`.
 | Close tab (⌘W) | `d` or ⌘x. ⌘w closes the pane, which is the whole tab unless you split it; `u` reopens |
 | Address bar (⌘L) | `o` opens a URL or search here, `O` in a new tab, `go` edits the current URL |
 | Find (⌘F) | ⌘F or `/`, type, `<Return>`; then `n` next, `N` previous |
-| Copy text | `v` ([caret mode](#caret-mode)), move to the start (`h` `j` `k` `l` `w` `b`), `v`, move to the end, `y`. Or select with the mouse and ⌘C |
+| Copy text | `v` ([caret mode](#caret-mode)) or `;c` and a label, move to the start (`h` `j` `k` `l`, the arrows, `w` `b`), `v` or Shift+arrows, move to the end, `y`. Or select with the mouse and ⌘C |
 | Copy the URL | `yy` |
 | Bookmark (⌘D) | `M`; `gM` asks for a folder, `<Tab>` picks one, a new name creates it |
 | Bookmark manager (⌘⌥B) | `Sq` opens `ermine://bookmarks`: **move** files a bookmark into a folder, **rename** renames or nests a folder, **new folder** makes an empty one |
@@ -103,7 +103,7 @@ The statusbar shows the mode. Keys mean different things in each.
 | insert | type into the page | `i`, or clicking a text field | `<Escape>` |
 | command | edit the command line | `:`, `o`, `/` and friends | `<Return>` runs, `<Escape>` cancels |
 | hint | type a hint label | `f`, `F`, `;` + a letter | following a hint, `<Escape>` |
-| caret | move a caret and select text | `v`, `V` | `c`, `<Escape>` |
+| caret | move a caret and select text | `v`, `V`, `;c` | `c`, `<Escape>` |
 | passthrough | every key goes to the page | `<Ctrl-v>` | `<Shift-Escape>` |
 | prompt, yesno | answer a question in the statusbar | a sign-in, download or dialog | `<Return>`, `y`/`n`, `<Escape>` cancels |
 
@@ -112,6 +112,12 @@ Insert mode follows the page: clicking a text field enters it
 `input.insert_mode.auto_load` is on. Leaving the field leaves insert mode
 (`input.insert_mode.auto_leave`). Pane and tab chords (`<Meta-...>`) keep working in insert
 mode, except the ones a text field needs (see [Copy and paste](#copy-and-paste)).
+
+`<Escape>` in normal mode runs its binding (clear the keychain and the search highlights,
+leave fullscreen) and then reaches the page too, so a menu, dropdown or popover a click
+opened closes, as in Chrome. In the other modes it only leaves the mode: in insert mode
+the field never sees it, so a menu that focused its own search field takes two
+(`<Shift-Escape>` sends one to the page without leaving insert mode).
 
 ## The command line
 
@@ -149,7 +155,8 @@ highlights matches as you type (`search.incremental`). Return keeps them and the
 says `match 2 of 7`, or `Text 'foo' not found on page!`. `n` and ⌘G go to the next match,
 `N` and ⌘⇧G to the previous one; at the end the search wraps round and says
 `Search hit BOTTOM, continuing at TOP` (`search.wrap_messages`). `?` searches backwards,
-so its `n` goes up. `<Escape>` in normal mode clears the highlights. Lowercase text
+so its `n` goes up. `<Escape>` clears the highlights: in normal mode, and when it cancels
+the `/` line before Return, as closing Chrome's find bar does. Lowercase text
 matches either case; text with a capital matches case exactly (`search.ignore_case =
 "smart"`). `:search TEXT`, and `ermine-cli ':/TEXT'` from a script, do the same. To copy a
 match, press `v` then `y` (see [Caret mode](#caret-mode)).
@@ -161,11 +168,14 @@ components and above open dialogs and popovers. `:hint GROUP TARGET` picks what 
 what to do with it:
 
 - groups: `all`, `links`, `images`, `media`, `url`, `inputs`, plus your own in
-  `hints.selectors`;
+  `hints.selectors`; `text` labels each block of text (unless `hints.selectors` defines
+  a `text` group of its own);
 - targets: `normal` (click), `current`, `tab`, `tab-fg`, `tab-bg`, `window`, `pane` (a new
   pane in this tab), `yank`, `yank-primary`, `fill` (put on the command line, e.g.
   `:hint links fill :open -t {hint-url}`), `hover`, `right-click`, `download`, `run`,
-  `spawn` (`:hint links spawn mpv {hint-url}`), `userscript`, `delete`.
+  `spawn` (`:hint links spawn mpv {hint-url}`), `userscript`, `delete`, `caret` (put the
+  caret at the start of the element's text and enter caret mode: `;c` is
+  `:hint text caret`).
 
 `--rapid` keeps hint mode open after each follow (`;r`), `--first` takes the first match
 (`gi`), `--mode number` numbers the labels and lets you type the link text to narrow them.
@@ -335,9 +345,17 @@ Caret mode copies text without the mouse. The quickest way is through a search:
 3. `w`, `e` or `l` extend the selection if you want more.
 4. `y` copies it ("4 chars yanked to clipboard") and returns to normal mode.
 
-Without a search, `v` puts a caret on the first text in view. Move it with `h` `j` `k`
-`l`, `w` `b` `e`, `0` `$`, `gg` `G` and `[` `]` `{` `}`; `v` (or `<Space>`) starts
-selecting, `V` selects lines, `o` swaps the ends, `<Ctrl-Space>` drops the selection.
+Without a search, `v` starts from text you selected with the mouse (selecting on from
+it), from where you clicked, from the focused link or element, or else at the start of
+the first line of text in view, skipping navigation bars, headers and sidebars. To put
+the caret anywhere on the screen, press `;c` (or `f` in caret mode) and a label: every
+block of text gets one, and the caret goes to the start of its text. `/word` Return in
+caret mode puts the caret on the match and stays in caret mode.
+
+Move the caret with `h` `j` `k` `l` or the arrow keys, `w` `b` `e`, `0` `$`, `gg` `G`
+and `[` `]` `{` `}`; it scrolls into view, also inside a scrolling box. `v` (or `<Space>`)
+starts selecting, Shift with an arrow starts and extends a selection as in a text field,
+`V` selects lines, `o` swaps the ends, `<Ctrl-Space>` drops the selection.
 `y` or `<Return>` copies it and leaves caret mode (`:yank selection --keep` stays), `c`
 or `<Escape>` returns to normal mode, where `<Return>` follows a link inside the selection
 and `<Ctrl-Return>` opens it in a new tab. While in caret mode the statusbar shows

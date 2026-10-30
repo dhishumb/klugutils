@@ -20,7 +20,7 @@ with Alt on Linux (`<Alt-d>` for `<Meta-d>`). Every binding is in
 | `go` `gO` | edit the current URL, then open it here or in a new tab |
 | `/` `?` then `n` `N` | find on the page (type, Return), next and previous match |
 | `<Meta-f>` `<Meta-g>` `<Meta-Shift-g>` | the same as in Chrome: find, next, previous match |
-| `<Escape>` | clear the search highlights |
+| `<Escape>` | clear the search highlights; the page gets it too, so an open menu closes |
 | `gu` `gU` | up one level of the URL |
 | `<Ctrl-a>` `<Ctrl-x>` | increment, decrement the last number in the URL |
 | `+` `-` `=` | zoom in, out, reset |
@@ -46,6 +46,7 @@ with Alt on Linux (`<Alt-d>` for `<Meta-d>`). Every binding is in
 | `;r` `;R` | rapid: open many links in background tabs (or windows) until `<Escape>` |
 | `;t` `gi` | hint text fields, focus the first one |
 | `gI` | focus the text field of an open dialog, menu or dropdown |
+| `;c` | put the caret at the start of a block of text ([caret mode](#selecting-text-caret-mode)) |
 | `<Escape>` | leave hint mode |
 
 ## Tabs and panes
@@ -79,13 +80,17 @@ with Alt on Linux (`<Alt-d>` for `<Meta-d>`). Every binding is in
 
 ## Selecting text (caret mode)
 
-To copy a word: `/word` Return, `v` (the match is selected), `y`. The statusbar lists the
-keys while caret mode is on.
+To copy a word: `/word` Return, `v` (the match is selected), `y`. To start anywhere else
+on the screen: `;c` and a label. The statusbar lists the keys while caret mode is on.
 
 | Key | Does |
 |---|---|
 | `v` `V` | enter caret mode (selecting the search match, if any), enter it selecting by line |
-| `h` `j` `k` `l` | move by character and line |
+| `;c` | enter caret mode at the start of a hinted block of text |
+| `h` `j` `k` `l`, the arrows | move by character and line |
+| `<Shift-Left>` `<Shift-Right>` ... | start selecting (if not yet) and extend, as in a text field |
+| `f` | jump to another block of text by its hint label |
+| `/` `?` | search; Return puts the caret on the match, still in caret mode |
 | `w` `b` `e` | next word, previous word, end of word |
 | `0` `$` `gg` `G` | start, end of line; start, end of document |
 | `[` `]` `{` `}` | previous, next block start; previous, next block end |

@@ -59,6 +59,9 @@ pub struct Hinting {
     dirty: bool,
 }
 
+/// Ermine's built-in hint group: elements that own text (`hint text caret`, `;c`).
+const TEXT_GROUP: &str = "text";
+
 /// Numbers for `Hinting::seq`.
 static HINT_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -121,13 +124,26 @@ impl Shell {
             Value::Dict(d) => d.into_iter().find(|(k, _)| *k == group).map(|(_, v)| v),
             _ => None,
         };
+        // Ermine's `text` group (blocks of text, for the caret target) when
+        // `hints.selectors` has no group of that name: no selector, the page finds the
+        // elements that own text.
+        let selectors = match selectors {
+            None if group == TEXT_GROUP => Some(Value::Str(String::new())),
+            other => other,
+        };
         let Some(selectors) = selectors else {
             return self.error(format!("No hint group {group}!"));
         };
         // The `all` group at its default also gets elements that only have a pointer
         // cursor (click handlers on divs), as vimium finds them; a user's own `all` list is
         // taken as is.
-        let pointer_rule = group == "all" && is_default_all_group(&selectors);
+        let rule = if group == "all" && is_default_all_group(&selectors) {
+            "true"
+        } else if group == TEXT_GROUP && selectors == Value::Str(String::new()) {
+            "\"text\""
+        } else {
+            "false"
+        };
         let selector = match selectors {
             Value::List(l) => l
                 .iter()
@@ -159,7 +175,7 @@ impl Shell {
         };
         let seq = HINT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let code = format!(
-            "{HINTS_JS}\n__ermine_hints.find({}, true, {pointer_rule}, {detail}, {seq})",
+            "{HINTS_JS}\n__ermine_hints.find({}, true, {rule}, {detail}, {seq})",
             js_string(&selector),
         );
         self.eval_js_result(&code, move |s, result| match result {
@@ -688,6 +704,12 @@ impl Shell {
                 self.hint_spawn(&args);
             }
             HintTarget::Userscript => self.hint_userscript(tab, &elem, args),
+            // Caret mode starts at the element's text (`caret_enter` asks the page).
+            HintTarget::Caret => {
+                self.caret_hint = Some(elem.id);
+                self.core.modeman.enter(KeyMode::Caret, "caret hint", false);
+                self.process_mode_events();
+            }
         }
         self.hint_labels_off(labels);
     }
