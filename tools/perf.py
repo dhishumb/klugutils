@@ -5,9 +5,9 @@
                              [--compare PREV.json] [--adblock-cache DIR] [--idle-secs S]
                              [--ab OTHER --rounds N]
 
-Sections (default all): startup, session (memory, new tab, idle CPU, heavy page, busy
-background tabs), latency (keys -> screen), pages (ermine:// pages), models (process
-model and low-end mode: renderers and memory for 10 tabs of two sites).
+Sections (default all): startup, session (memory, processes and threads, new tab, idle CPU,
+heavy page, busy background tabs), latency (keys -> screen), pages (ermine:// pages),
+models (process model and low-end mode: renderers and memory for 10 tabs of two sites).
 
 Every instance runs with a throwaway ERMINE_DIR (seeded with 5000 history entries) and
 its own RPC socket, against a threaded server on 127.0.0.1 that this script runs; it is
@@ -355,17 +355,20 @@ class Instance:
         return times.get(self.proc.pid, 0.0), sum(times.get(p, 0.0) for p in tree)
 
     def memory(self):
-        """{kind: (count, footprint MiB)} plus 'total' and 'main', from tools/memstat.sh."""
+        """{kind: (processes, footprint MiB, threads)} plus 'total' and 'main', from
+        tools/memstat.sh (a release before its threads column reports 0 threads)."""
         out = subprocess.run([os.path.join(REPO, "tools", "memstat.sh"), str(self.proc.pid)],
                              capture_output=True, text=True).stdout
         kinds = {}
+        threads_col = "threads" in out.splitlines()[0] if out else False
         for line in out.splitlines()[1:]:
             parts = line.split()
             if len(parts) < 4 or not parts[0].isdigit():
                 continue
-            n, mib = kinds.get(parts[1], (0, 0))
-            kinds[parts[1]] = (n + 1, mib + int(parts[-1]))
-        kinds["total"] = (sum(n for n, _ in kinds.values()), sum(m for _, m in kinds.values()))
+            n, mib, t = kinds.get(parts[1], (0, 0, 0))
+            kinds[parts[1]] = (n + 1, mib + int(parts[-1]),
+                               t + (int(parts[2]) if threads_col else 0))
+        kinds["total"] = tuple(sum(v[i] for v in kinds.values()) for i in range(3))
         return kinds
 
 
@@ -484,6 +487,21 @@ def section_session(opts, srv, res):
     mem = inst.memory()
     res.add("memory 1 tab: total", "MiB", mem["total"][1])
     res.add("memory 1 tab: main process", "MiB", mem.get("main", (0, 0))[1])
+    processes_threads(res, "1 tab", mem)
+    # The shape of a report from a user: two tabs, the first split into two panes (three
+    # pages, two sites), then back to one tab for the rest.
+    first = inst.rpc.current()["id"]
+    k1, k2 = "shape-pane-%d" % time.time_ns(), "shape-tab-%d" % time.time_ns()
+    pane = inst.rpc.pane_open(url=srv.url("/p?k=" + k1, "localhost"))
+    srv.wait(k1)
+    inst.run("open -t " + srv.url("/p?k=" + k2))
+    srv.wait(k2)
+    settle(8)
+    processes_threads(res, "2 tabs, 3 panes", inst.memory())
+    inst.run("tab-close")
+    inst.rpc.pane_close(pane["id"])
+    inst.rpc.focus(id=first)
+    settle(3)
     # New tabs, five on each site.
     for i in range(9):
         host = "localhost" if i % 2 else "127.0.0.1"
@@ -500,6 +518,7 @@ def section_session(opts, srv, res):
         if kind in mem:
             res.add("memory 10 tabs: %s" % kind, "MiB", mem[kind][1])
     res.add("memory 10 tabs: renderers", "count", mem.get("renderer", (0, 0))[0])
+    processes_threads(res, "10 tabs", mem)
     # Idle CPU with the 10 tabs.
     m0 = inst.mark()
     main0, tree0 = inst.cpu()
@@ -550,6 +569,15 @@ def section_session(opts, srv, res):
     res.add("1 busy tab visible (+10 background): all", "%", (tree1 - tree0) / secs * 100)
     inst.quit()
     inst.discard()
+
+
+def processes_threads(res, label, mem):
+    """Process and thread counts, all processes and per kind (`Instance.memory`)."""
+    res.add("processes %s" % label, "count", mem["total"][0])
+    res.add("threads %s: total" % label, "count", mem["total"][2] or None)
+    for kind in ("main", "renderer", "gpu", "network", "storage", "ermine-extras"):
+        if kind in mem and mem["total"][2]:
+            res.add("threads %s: %s" % (label, kind), "count", mem[kind][2])
 
 
 def update_lists(inst, opts):
