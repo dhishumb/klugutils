@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.6.0] — 2026-10-30
+
 ### Added
 
 - Caret mode works without the mouse. The arrow keys did nothing useful in caret mode
