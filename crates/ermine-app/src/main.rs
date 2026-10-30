@@ -504,9 +504,15 @@ fn main() {
 
     // Drop the shell (tabs, egui, the window) before CEF goes away and before thread-local
     // destruction: dropping it during TLS teardown panics inside winit/objc2 destructors.
+    let quit_started = std::time::Instant::now();
     drop(shell::uninstall());
     rpc::shutdown();
+    // Chromium 156's teardown watchdog (`chrome/browser/shutdown_watchdog_mac.cc`) ends the
+    // process with status 2 and "Teardown watchdog expired" when its part of `shutdown`
+    // takes more than 10 s; these two lines tell such a quit from a slow one of ours.
+    tracing::debug!("cef shutdown");
     shutdown();
+    tracing::info!(elapsed = ?quit_started.elapsed(), "shut down");
 }
 
 #[cfg(test)]

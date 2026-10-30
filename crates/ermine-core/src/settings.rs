@@ -4540,6 +4540,18 @@ pub static SETTINGS: &[SettingSpec] = &[
         restart: true,
         desc: "Start the `ermine-extras` script that ships with Ermine once the first tab exists, as a `startup` entry would be: it adds `:jump` (a fuzzy picker over every tab, pane and bookmark), `:prs` (your open pull requests, through `gh`) and `:term` (a terminal in the local clone of the GitHub repository on the page), bound to `<Space>o`, `<Space>p` and `<Space>T` where those keys are free. Skipped when a `startup` entry runs an `ermine-extras` of its own. Its configuration is `extras.toml` in the Ermine home directory. Applies at the next start.",
     },
+    SettingSpec {
+        name: "chromium.update_check.enabled",
+        ty: "Bool",
+        elem: "",
+        valid: &[],
+        min: None,
+        max: None,
+        none_ok: false,
+        supports_pattern: false,
+        restart: false,
+        desc: "Once a day, some seconds after the first page has loaded, ask Google's version history API (`versionhistory.googleapis.com`, a request of under a kilobyte) which Chrome stable releases for this platform are newer than the Chromium Ermine runs on. When there are, the statusbar says so once a day (a security update of the same major, or a newer major) and `ermine://version` shows the latest stable release: the cue to update Ermine, or to ask for a release that carries it. Nothing else is sent; the answer is kept in `cache/chromium-check.json`. Failures (offline, a timeout) are logged at debug level only.",
+    },
 ];
 
 /// The default value of a setting, or None for an unknown name.
@@ -4918,6 +4930,7 @@ pub fn default_value(name: &str) -> Option<Value> {
         "content.viewer.markdown" => Value::Bool(true),
         "tabs.discard.after" => Value::Int(30),
         "extras.enabled" => Value::Bool(true),
+        "chromium.update_check.enabled" => Value::Bool(true),
         _ => return None,
     })
 }

@@ -47,8 +47,8 @@ def desc_for(name, desc):
     return desc.replace("qutebrowser", "Ermine")
 
 # Ermine-only settings (the `auth.*` and `panes.*` namespaces, which qutebrowser does not
-# have, `content.javascript.jit`, `content.viewer.*`, `tabs.discard.*` and `extras.enabled`);
-# same shape as configdata.yml entries.
+# have, `content.javascript.jit`, `content.viewer.*`, `tabs.discard.*`, `extras.enabled` and
+# `chromium.update_check.enabled`); same shape as configdata.yml entries.
 EXTRA = {
     "auth.kerberos.server_allowlist": {
         "type": {"name": "List", "valtype": "String"}, "default": [], "restart": True,
@@ -122,6 +122,10 @@ EXTRA = {
     "extras.enabled": {
         "type": "Bool", "default": True, "restart": True,
         "desc": "Start the `ermine-extras` script that ships with Ermine once the first tab exists, as a `startup` entry would be: it adds `:jump` (a fuzzy picker over every tab, pane and bookmark), `:prs` (your open pull requests, through `gh`) and `:term` (a terminal in the local clone of the GitHub repository on the page), bound to `<Space>o`, `<Space>p` and `<Space>T` where those keys are free. Skipped when a `startup` entry runs an `ermine-extras` of its own. Its configuration is `extras.toml` in the Ermine home directory. Applies at the next start.",
+    },
+    "chromium.update_check.enabled": {
+        "type": "Bool", "default": True,
+        "desc": "Once a day, some seconds after the first page has loaded, ask Google's version history API (`versionhistory.googleapis.com`, a request of under a kilobyte) which Chrome stable releases for this platform are newer than the Chromium Ermine runs on. When there are, the statusbar says so once a day (a security update of the same major, or a newer major) and `ermine://version` shows the latest stable release: the cue to update Ermine, or to ask for a release that carries it. Nothing else is sent; the answer is kept in `cache/chromium-check.json`. Failures (offline, a timeout) are logged at debug level only.",
     },
 }
 

@@ -16,6 +16,7 @@
 //! downloads go through `curl`, so xtask needs no HTTP client.
 
 use anyhow::{Context, Result, bail};
+use ermine_core::chromium::{self, newer, version_key};
 use serde_json::Value;
 use std::path::Path;
 use std::process::Command;
@@ -145,30 +146,20 @@ fn chrome_stable(platform: &str) -> Result<Vec<String>> {
 
 /// The `version` of each entry of a version-history answer, newest first.
 pub fn chrome_versions(v: &Value) -> Vec<String> {
-    let mut out: Vec<String> = v["versions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|e| e["version"].as_str().map(str::to_string))
-        .collect();
-    out.sort_by_key(|s| std::cmp::Reverse(version_key(s)));
-    out
+    chromium::stable_versions(v).unwrap_or_default()
 }
 
 /// What Chrome's stable releases say about `chromium` (the one Ermine's CEF is built from):
-/// the newest on its branch (same major) and overall.
+/// the newest on its branch (same major) and overall. The comparison is the browser's own
+/// (`ermine_core::chromium`, behind the Chromium update alert).
 pub fn chrome_verdict(chromium: &str, latest_cef_chromium: &str, stable: &[String]) -> String {
     let major = chromium.split('.').next().unwrap_or("");
     let Some(newest) = stable.first() else {
         return "Chrome stable releases: none listed".into();
     };
-    let branch = stable
-        .iter()
-        .find(|v| v.split('.').next() == Some(major))
-        .cloned();
     let mut text = format!("Chrome stable {newest}");
-    match branch {
-        Some(b) if newer(&b, chromium) => {
+    match chromium::compare(chromium, stable).branch {
+        Some(b) => {
             text.push_str(&format!(
                 "; the {major} branch is at {b}: Chromium {chromium} lacks its security fixes"
             ));
@@ -176,9 +167,9 @@ pub fn chrome_verdict(chromium: &str, latest_cef_chromium: &str, stable: &[Strin
                 text.push_str(" (no CEF build has them yet)");
             }
         }
-        Some(_) => text.push_str(&format!(
-            "; Chromium {chromium} is current on the {major} branch"
-        )),
+        None if stable.iter().any(|v| v.split('.').next() == Some(major)) => text.push_str(
+            &format!("; Chromium {chromium} is current on the {major} branch"),
+        ),
         None => text.push_str(&format!("; Chrome no longer lists a {major} release")),
     }
     text
@@ -220,16 +211,6 @@ pub fn parse_build_date(src: &str) -> Option<String> {
     let start = line.find('"')? + 1;
     let end = line[start..].find('"')? + start;
     Some(line[start..end].to_string())
-}
-
-/// Numeric parts of a dotted version (`156.0.8078.48` -> [156, 0, 8078, 48]).
-fn version_key(v: &str) -> Vec<u64> {
-    v.split(['.', '+']).map_while(|p| p.parse().ok()).collect()
-}
-
-/// `a` is a newer version than `b`.
-fn newer(a: &str, b: &str) -> bool {
-    version_key(a) > version_key(b)
 }
 
 fn build_of(entry: &Value) -> Option<Build> {

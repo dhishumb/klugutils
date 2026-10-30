@@ -9,7 +9,7 @@ Ermine accepts every qutebrowser setting so a qutebrowser configuration loads, b
 
 ## Sections
 
-[general](#general) · [search](#search) · [session](#session) · [qt](#qt) · [auto_save](#auto_save) · [content](#content) · [completion](#completion) · [downloads](#downloads) · [editor](#editor) · [fileselect](#fileselect) · [hints](#hints) · [input](#input) · [keyhint](#keyhint) · [messages](#messages) · [prompt](#prompt) · [scrolling](#scrolling) · [spellcheck](#spellcheck) · [statusbar](#statusbar) · [tabs](#tabs) · [url](#url) · [window](#window) · [zoom](#zoom) · [colors](#colors) · [fonts](#fonts) · [bindings](#bindings) · [logging](#logging) · [auth](#auth) · [panes](#panes) · [extras](#extras)
+[general](#general) · [search](#search) · [session](#session) · [qt](#qt) · [auto_save](#auto_save) · [content](#content) · [completion](#completion) · [downloads](#downloads) · [editor](#editor) · [fileselect](#fileselect) · [hints](#hints) · [input](#input) · [keyhint](#keyhint) · [messages](#messages) · [prompt](#prompt) · [scrolling](#scrolling) · [spellcheck](#spellcheck) · [statusbar](#statusbar) · [tabs](#tabs) · [url](#url) · [window](#window) · [zoom](#zoom) · [colors](#colors) · [fonts](#fonts) · [bindings](#bindings) · [logging](#logging) · [auth](#auth) · [panes](#panes) · [extras](#extras) · [chromium](#chromium)
 
 ## general
 
@@ -3326,3 +3326,12 @@ Start the `ermine-extras` script that ships with Ermine once the first tab exist
 - Type: `Bool`
 - Default: `true`
 - Needs a restart
+
+## chromium
+
+### chromium.update_check.enabled
+
+Once a day, some seconds after the first page has loaded, ask Google's version history API (`versionhistory.googleapis.com`, a request of under a kilobyte) which Chrome stable releases for this platform are newer than the Chromium Ermine runs on. When there are, the statusbar says so once a day (a security update of the same major, or a newer major) and `ermine://version` shows the latest stable release: the cue to update Ermine, or to ask for a release that carries it. Nothing else is sent; the answer is kept in `cache/chromium-check.json`. Failures (offline, a timeout) are logged at debug level only.
+
+- Type: `Bool`
+- Default: `true`

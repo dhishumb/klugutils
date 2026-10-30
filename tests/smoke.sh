@@ -25,6 +25,10 @@ failures=0
 ermine_pid=
 xvfb_pid=
 events_pid=
+# The test pages server runs until the end (cleanup stops it): it used to be stopped after
+# the per-site JavaScript checks, so a later check on a 127.0.0.1 page got Chromium's
+# connection-refused page (and CEF's "Timeout of new browser info response" in the log).
+pages_pid=
 
 pass() { echo "PASS $*"; }
 fail() {
@@ -45,6 +49,7 @@ retry() {
 
 cleanup() {
     [[ -n $events_pid ]] && kill "$events_pid" 2>/dev/null
+    [[ -n $pages_pid ]] && kill "$pages_pid" 2>/dev/null
     [[ -n $ermine_pid ]] && kill "$ermine_pid" 2>/dev/null
     [[ -n $xvfb_pid ]] && kill "$xvfb_pid" 2>/dev/null
     if ((failures > 0)) && [[ -f $log ]]; then
@@ -949,7 +954,6 @@ if retry 10 eval_is "document.readyState === 'complete' && document.title" "js o
 else
     fail "per-site JavaScript on again: title $(cli eval document.title)"
 fi
-kill "$pages_pid" 2>/dev/null
 
 # --- tab bar: hiding it gives the page its 26 px; a vertical tab bar is refused
 height() { cli eval 'innerHeight' 2>/dev/null; }

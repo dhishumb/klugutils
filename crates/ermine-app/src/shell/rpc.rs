@@ -739,13 +739,20 @@ impl Shell {
     ) -> Result<Json, RpcError> {
         let p = req.params();
         match req.method.as_str() {
-            "version" => Ok(json!({
-                "ermine": crate::VERSION,
-                "chromium": crate::chromium_version(),
-                "cef": String::from_utf8_lossy(cef::sys::CEF_VERSION).trim_end_matches('\0'),
-                "protocol": PROTOCOL_VERSION,
-                "socket": crate::rpc::socket().map(|p| p.display().to_string()),
-            })),
+            "version" => {
+                let mut v = json!({
+                    "ermine": crate::VERSION,
+                    "chromium": crate::chromium_version(),
+                    "cef": String::from_utf8_lossy(cef::sys::CEF_VERSION).trim_end_matches('\0'),
+                    "protocol": PROTOCOL_VERSION,
+                    "socket": crate::rpc::socket().map(|p| p.display().to_string()),
+                });
+                // Since 1.5: the Chromium update check's last result, once there is one.
+                if let Some(c) = self.chromium_check_json() {
+                    v["chromium_stable"] = c;
+                }
+                Ok(v)
+            }
             "command.run" => {
                 let command = str_of(&p, "command").ok_or_else(|| invalid("command required"))?;
                 let count = p.get("count").and_then(|v| v.as_u64()).map(|c| c as usize);

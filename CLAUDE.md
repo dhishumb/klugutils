@@ -260,6 +260,17 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   domain (Chromium looks it up by site, or by origin once it isolates one with an
   exception; verified per subdomain, same-tab, private windows). `CEF_BUILD_DATE` in
   `main.rs` is checked by `cargo xtask cef-check` (`crates/xtask/src/cef_check.rs`).
+- `crates/ermine-app/src/shell/chromium_check.rs` — the Chromium update alert
+  (`chromium.update_check.enabled`): armed by the first `Loading { false }`, runs 10 s later
+  and then daily (`next_wakeup` deadline, no thread), GETs Google's version history API
+  with `filter=version>RUNNING` through `fetch.rs` (~50 bytes when current; the CEF index
+  is 10 MB and is not fetched), keeps `cache/chromium-check.json` (`ermine_core::chromium::
+  Record`: checked, latest, branch/major, when the message was last shown), shows an info
+  message at most daily, the `chrome stable` row of `ermine://version` and `version`'s
+  `chromium_stable`. Failures log one debug line. Test knobs: `ERMINE_CHROMIUM_CHECK_URL`
+  (a `file://` path works, `fetch` reads it directly; http is refused), and
+  `ERMINE_CHROMIUM_CHECK_NOW=1` (1 s after the first load, ignores the daily memory).
+  `ermine_core::chromium` (version compare, API parsing) is shared with `cef-check`.
 - `crates/ermine-app/src/early.rs` — config read before `cef::initialize` for the
   command-line switches (auth allowlists, proxy, colour scheme, session-cookie
   persistence, `content_switches`: autoplay, smooth scrolling, reduced motion, WebRTC IP
@@ -403,6 +414,19 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   its tabs and closing panes are gone. Closing removes the tab from the list immediately, so
   loops that close several tabs go from the highest index down. A 3 s `quit_deadline` exits anyway. The CloseRequested-while-quitting fallback
   that drops the window is kept.
+- "Teardown watchdog expired; recording dump and terminating." (exit status 2) is
+  Chromium 156's `chrome/browser/shutdown_watchdog_mac.cc`: armed in
+  `BrowserProcessImpl::StartTearDown`, disarmed in `~ChromeBrowserMainParts`, both inside
+  `cef::shutdown()`; it `_exit(RESULT_CODE_HUNG)`s when that part takes over 10 s. Time
+  after `shutdown()` returns does not count (verified with a 13 s sleep there: exit 0).
+  Measured (1.4.x, `shut down elapsed=` in the log): 40-100 ms idle, ~0.5 s with 20 CPU
+  spinners; not reproduced in 25+ quits (`:quit`, RPC `quit`, several windows, private
+  window, DevTools, busy renderer, 5 min uptime). 16 of 141 builder logs from 0.24-1.3
+  have it, all on macOS, uptimes 26-300 s; the cause inside Chromium's teardown is open.
+- Linux clipboard: arboard on X11 serves a copy from a thread that lives while any
+  `arboard::Clipboard` exists; egui-winit's `State` holds one per window, and the shell
+  keeps its own (`CLIPBOARD` in shell.rs, dropped in `uninstall`). Verified on megabox (no
+  clipboard manager): `xclip -o` reads a yank 3 s later; it is gone after quit.
 - Cmd-Q is handled in `platform_shortcut` before the mode manager: Cocoa's menu key equivalent
   is unreliable with Chromium's view as first responder.
 - macOS edit chords: Ermine has no Edit menu, so `⌘x/c/v/a/z/⇧z` reach a parented CEF view

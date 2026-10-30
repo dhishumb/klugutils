@@ -38,10 +38,6 @@ into another release: it ships first, as its own patch release (see *CEF updates
 Single source of truth: `[workspace.package].version` in `Cargo.toml`. Every crate inherits
 it and `ermine --version` prints it.
 
-The Arch package (`packaging/arch/PKGBUILD`) follows it: set `pkgver` to the new version
-in the same commit. It checks the downloaded tarball against the release's `.sha256` asset,
-so there is no checksum to edit.
-
 ```sh
 $EDITOR Cargo.toml          # bump
 cargo update -w             # refresh Cargo.lock
