@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.7.0] — 2026-10-30
+
 ### Changed
 
 - Tabs of the same site share one renderer process by default
