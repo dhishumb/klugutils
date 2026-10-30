@@ -51,8 +51,9 @@ promised interface broke.
 The gates are local; no CI run is required (`.github/workflows/ci.yml` exists, but the
 private repository spends no Actions minutes and nothing waits for it). Before tagging,
 on this machine: `cargo fmt --check`, `cargo clippy -p ermine-core -p ermine-rpc -p
-ermine-cli -p xtask --all-targets -- -D warnings`, `cargo test -p ermine-core`, `cargo test -p ermine-app -p ermine-rpc` and the
-audit above. On `megabox`, from the release commit: `cargo xtask bundle && tests/smoke.sh`,
+ermine-cli -p ermine-extras -p ermine-app -p xtask --all-targets -- -D warnings` (ermine-app
+has been warning-free since 1.5), `cargo test -p ermine-core -p ermine-app -p ermine-rpc -p
+ermine-extras -p xtask` and the audit above. On `megabox`, from the release commit: `cargo xtask bundle && tests/smoke.sh`,
 then `VK_DRIVER_FILES=/nonexistent tests/smoke.sh` for the GL path (`SMOKE_DISPLAY=:98`
 when `:99` is taken). `docs/dev/TESTING.md` describes them.
 
