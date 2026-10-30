@@ -449,6 +449,10 @@ Two kinds, by how they reach the page:
   and sends `"{JS}\n__ermine_x.method(..)"`. Each file starts with a guard
   (`if (window.__ermine_x) return;`), so the first call on a fresh document installs it and
   later calls only run the method. No install step can be missed after a navigation.
+  The exception is a hint session's own calls after `find` (`draw`, `update`, `stop`,
+  `fire`, the click fallbacks; `hint_js`): they use `find`'s element table, so they mean
+  nothing on another document and go without the prefix, as
+  `window.__ermine_hints && __ermine_hints.method(..)`.
 - **Installed into every document**: `insert.js` (`INSERT_JS` in `shell/marks.rs`), the
   greasemonkey bundle (`greasemonkey.rs` + `js/greasemonkey.js`) and
   `content.user_stylesheets`. `install_page_scripts` (`shell/scripts.rs`) sends
@@ -475,15 +479,16 @@ sequenceDiagram
   participant P as page: hints.js
   participant C as HintSession (core)
   U->>S: cmd_hint
-  S->>P: eval_js_result: __ermine_hints.find(selector)
-  P-->>S: elements (id, rects, attributes)
+  S->>P: eval_js_result: __ermine_hints.find(selector, .., detail, seq)
+  P-->>S: the count (texts for number mode, descriptions for word hints)
   S->>C: HintSession::new -> labels, HintEffect::Bindings
   S->>S: modeman.set_hint_strings, enter KeyMode::Hint
-  S->>P: hint_draw: labels in the page's top layer
+  S->>P: hint_draw: label texts by element index, drawn in the page's top layer
   Note over S,C: typed keys: KeystringUpdated -> handle_partial_key / HintFilter -> filter_hints
-  C-->>S: HintEffect::Fire {elem, target}
-  S->>P: __ermine_hints.prepare(id): where is it now, is it topmost?
+  C-->>S: HintEffect::Leave, HintEffect::Fire {elem (index), target}
+  S->>P: __ermine_hints.fire(id): its description; where is it now, is it topmost?
   S->>S: synth_mouse: DevTools Input.dispatchMouseEvent
+  S->>P: stop(seq) once the click is handled: the labels go
 ```
 
 - The decisions (labels, letter/number/word modes, filtering, auto-follow, rapid mode) are
@@ -492,11 +497,24 @@ sequenceDiagram
   `apply_hint_effects`. The hint key parser is `ParserKind::Hint` in the core's
   `keyparser`; `ModeEvent::KeystringUpdated` drives `hint_partial_key`,
   `ModeEvent::HintFilter` drives `hint_filter`, and leaving hint mode calls `hint_stop`,
-  which removes the labels.
+  which removes the labels. Their label changes are pushed once the key's mode events are
+  done (`hint_flush`): a completed hint first clears the keystring, which would show every
+  label again just before `hint-follow` leaves the mode. `hint_draw` sends only the labels
+  whose text, match or visibility changed (`Hinting::drawn`).
+- The page keeps the elements. `find` answers with the count, or the texts when number
+  mode (or `hints.auto_follow = full-match`) needs them, or full descriptions for word
+  hints; the session's `HintElem`s are indexes until a hint fires, when `fire(id)` returns
+  the element's description and, for the clicking targets, its click point (`prepare`) in
+  one round trip. The 130 KB answer for 500 links took longer to arrive than discovery.
+- A followed hint (`HintEffect::Leave` then `Fire`) keeps its labels up until its click is
+  handled (`Hinting::keep_labels`, `LabelsUp`, removed by `stop(seq)`): they take no
+  pointer events, and removing them first made the page lay out again before the
+  click-time hit test. `seq` keeps a late `stop` from removing a newer session's labels.
 - `hints.js` finds elements (through open shadow roots and same-origin frames, dropping
   what a modal, `inert` or `aria-hidden` makes unclickable), draws the labels in a
-  top-layer popover so `<dialog>` and popover menus do not cover them, and at click time
-  re-measures the element (`prepare`).
+  top-layer popover so `<dialog>` and popover menus do not cover them (styled by one
+  constructed stylesheet, which a `style-src` CSP allows, with each label setting only
+  `left`/`top`), and at click time re-measures the element (`prepare`).
 - `hint_fire` acts per `HintTarget`. Clicks (`hint_click`) are a synthesized mouse event
   through DevTools `Input.dispatchMouseEvent` (`synth_mouse`, CSS pixels): a JS
   `el.click()` has no user activation, so `target=_blank` links would be popup-blocked.

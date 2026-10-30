@@ -96,7 +96,8 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `click-element`); `src/js/hints.js` is the page-side script (element discovery through
   open shadow roots and same-origin frames, modal/`inert`/`aria-hidden` filtering, the label
   layer as a top-layer popover, the click-time `prepare` hit test, `focusInput`), prepended
-  to every call so a fresh page installs it. `src/js/scroll.js` (`__ermine_scroll`) is the
+  to `find`/`focusInput` so a fresh page installs it; a session's later calls (`hint_js`)
+  are guarded with `window.__ermine_hints &&` instead. `src/js/scroll.js` (`__ermine_scroll`) is the
   scroller behind `scroll`/`scroll-px`/`scroll-page`/`scroll-to-perc`.
 - `crates/ermine-app/src/shell/urlmarks.rs` — `~/.ermine/quickmarks` (qutebrowser format)
   and `bookmarks.toml` (`bookmarks/urls` is migrated once, never written; a file that fails
@@ -486,10 +487,15 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   popup-blocked. Never CEF's `send_mouse_click_event` on a parented view: from the second
   document of a tab on, such a click that leads to `history.pushState` plus a DOM change
   crashes the renderer (CEF 156 macOS, `EXC_BREAKPOINT`; the crash recovery then reloaded
-  SPAs at the pushed URL, a 404 where the server does not know the route). Labels are drawn
-  from the discovery-time rects; the click point is re-measured at fire time (`prepare`):
+  SPAs at the pushed URL, a 404 where the server does not know the route). The page keeps
+  the element table: `find` answers with the count (texts for number mode, descriptions
+  for word hints; a 130 KB answer for 500 links cost more than discovery), labels are drawn
+  page-side from the discovery-time rects, and `fire(id)` returns the element's
+  description and its click point, re-measured at fire time (`prepare`), in one round trip:
   if the element is not topmost there, a plain click falls back to `el.click()` and a tab
-  click opens the resolved `href`. Tab targets are a Cmd (macOS) / Ctrl click (+Shift for
+  click opens the resolved `href`. A followed hint's labels stay up (no pointer events)
+  until its click is handled, then `stop(seq)`; keystring label changes wait for
+  `hint_flush`, since a completed hint first clears the keystring. Tab targets are a Cmd (macOS) / Ctrl click (+Shift for
   the foreground), so page handlers decide the target as in Chrome; Alloy CEF loads such
   clicks in the same tab unless `on_open_urlfrom_tab` turns them into tabs (it does).
 - Processes: `process::start` pipes stdout/stderr and waits on a thread; the userscript FIFO

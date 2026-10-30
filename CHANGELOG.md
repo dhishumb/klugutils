@@ -9,6 +9,21 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Changed
+
+- Hints are snappy. On a page of 500 links, `f` took 22.5 ms to put the labels up and a
+  hint key 18.3 ms to start the navigation; they now take 10.4 ms and 3.3 ms (release
+  bundles, 1.5.0 and this change run in turn, four rounds of eight). The page sent the
+  browser a 130 KB description of every element, which took longer to arrive than finding
+  them; it now answers with the count (the texts in number mode, descriptions for word
+  hints), keeps the elements, and a fired hint asks for its own element's description and
+  click point in one call. The labels are drawn from a list of texts with one shared
+  stylesheet instead of a long inline style each. Following a hint first showed every
+  label again (a completed hint clears the keystring before `hint-follow` runs), removed
+  them all and then had the page lay itself out again to find the click point; the labels
+  now stay as they are until the click has been handled, and only labels that changed are
+  sent to the page. What hints find, label and do is unchanged.
+
 ### Development
 
 - `tools/perf.py --ab OTHER.app --rounds N` measures two bundles in turn, A B A B, and

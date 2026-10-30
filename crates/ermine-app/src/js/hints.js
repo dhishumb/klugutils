@@ -3,6 +3,11 @@
 // labels are drawn in the page because the web view covers the chrome. The shell decides
 // which labels exist and when one fires; this file only finds elements, draws and acts.
 //
+// The element table stays here: `find` answers with the count (plus the texts or the full
+// descriptions only when the label mode needs them), the shell's labels come back in
+// element order, and a fired hint asks for its element's description by index (`fire`).
+// A 130 KB answer for 500 links took longer to cross DevTools than the discovery itself.
+//
 // Beyond qutebrowser: discovery walks open shadow roots, adds `cursor: pointer` elements
 // for the `all` group, drops what a modal dialog, `inert` or a modal's `aria-hidden` makes
 // unclickable; the labels live in the top layer (a manual popover) so `<dialog>` and popover
@@ -20,6 +25,13 @@
     // id -> {elem, rect (viewport CSS px, frame offset applied)}
     let elements = [];
     let container = null;
+    // id -> label span, and the shell's number for the session that drew them (a stop
+    // sent after a click must not remove the labels of a session started since).
+    let spans = [];
+    let session = 0;
+    // The label style as one constructed sheet (CSSOM, so a `style-src` CSP allows it, as
+    // it does not a <style> element); a label itself only sets `left` and `top`.
+    let sheet = null;
 
     const EDITABLE_INPUT_TYPES = [
         "text", "email", "url", "tel", "number", "password", "search", "date", "time",
@@ -209,19 +221,9 @@
 
     const ATTRS = ["href", "src", "alt", "name", "title", "placeholder", "type", "target", "role"];
 
-    function serialize(elem, offset, doc) {
-        const id = elements.length;
-        const rect = elemRect(elem, offset);
-        elements.push({elem: elem, rect: rect});
-        const attrs = {};
-        if (elem.getAttribute) {
-            for (const a of ATTRS) {
-                const v = elem.getAttribute(a);
-                if (v !== null && v !== undefined) {
-                    attrs[a] = v;
-                }
-            }
-        }
+    // The text the number-mode filter matches (qutebrowser's `str(elem)`): the text
+    // content, else the value, aria-label or title; whitespace collapsed, 200 chars at most.
+    function textOf(elem) {
         let text = "";
         if (typeof elem.textContent === "string") {
             text = elem.textContent;
@@ -234,15 +236,26 @@
         if (!text.trim() && elem.getAttribute) {
             text = elem.getAttribute("aria-label") || elem.getAttribute("title") || "";
         }
-        text = text.replace(/\s+/g, " ").trim().slice(0, 200);
+        return text.replace(/\s+/g, " ").trim().slice(0, 200);
+    }
+
+    // What the shell knows of an element (its `HintElem`, without the rect).
+    function describe(elem) {
+        const attrs = {};
+        if (elem.getAttribute) {
+            for (const a of ATTRS) {
+                const v = elem.getAttribute(a);
+                if (v !== null && v !== undefined) {
+                    attrs[a] = v;
+                }
+            }
+        }
         const tag = tagName(elem);
         return {
-            id: id,
             tag: tag,
-            text: text,
+            text: textOf(elem),
             attrs: attrs,
-            url: resolvedUrl(elem, doc),
-            rect: rect,
+            url: resolvedUrl(elem, elem.ownerDocument || document),
             editable: isEditable(elem),
             link: tag === "a" || tag === "area" || tag === "link" || attrs.role === "link",
         };
@@ -340,10 +353,13 @@
 
     // Find elements matching `selector` in the page, its open shadow roots and its
     // same-origin frames. `extra` adds elements whose cursor is a pointer and that have no
-    // matched or pointer ancestor (divs with click handlers, as vimium finds them). Returns
-    // the serialized list, or {error} for a bad selector. Resets the element table.
-    function find(selector, onlyVisible, extra) {
+    // matched or pointer ancestor (divs with click handlers, as vimium finds them). Resets
+    // the element table (ids 0..n in document order) and answers by `detail`: 0 the count,
+    // 1 the texts (number mode filters on them), 2 every element's description (word hints
+    // read attributes); {error} for a bad selector. `sess` names the shell's hint session.
+    function find(selector, onlyVisible, extra, detail, sess) {
         elements = [];
+        session = sess || 0;
         try {
             document.createDocumentFragment().querySelector(selector);
         } catch (e) {
@@ -351,7 +367,18 @@
         }
         const found = [];
         const matched = new Set();
+        // The open modal dialogs (what `modalDialogs` finds), on the same walk.
+        const modals = [];
         walkRoots(function (root, doc, win, offset, all) {
+            for (const el of root.querySelectorAll("dialog[open]")) {
+                try {
+                    if (el.matches(":modal")) {
+                        modals.push(el);
+                    }
+                } catch (e) {
+                    // :modal unsupported: treat as non-modal.
+                }
+            }
             for (const elem of root.querySelectorAll(selector)) {
                 matched.add(elem);
                 found.push({elem: elem, doc: doc, win: win, offset: offset});
@@ -388,7 +415,6 @@
                 found.push({elem: elem, doc: doc, win: win, offset: offset});
             }
         });
-        const modals = modalDialogs();
         const modal = modals.length ? modals[modals.length - 1] : null;
         let candidates = found.filter(function (f) {
             if (onlyVisible && !isVisible(f.elem, f.win, f.offset)) {
@@ -408,16 +434,24 @@
             candidates = shown;
         }
         // Document order across roots is the walk order; keep it.
-        return candidates.map(function (f) {
-            return serialize(f.elem, f.offset, f.doc);
-        });
+        for (const f of candidates) {
+            elements.push({elem: f.elem, rect: elemRect(f.elem, f.offset)});
+        }
+        if (detail === 2) {
+            return elements.map(function (e) {
+                return describe(e.elem);
+            });
+        }
+        if (detail === 1) {
+            return elements.map(function (e) {
+                return textOf(e.elem);
+            });
+        }
+        return elements.length;
     }
 
-    function ensureContainer() {
-        if (container && container.isConnected) {
-            return container;
-        }
-        container = document.createElement("div");
+    function newContainer() {
+        const container = document.createElement("div");
         container.id = "ermine-hints";
         // Viewport coordinates: the container is fixed, and in the top layer when shown as
         // a popover (above modal dialogs, popovers and any z-index).
@@ -428,8 +462,38 @@
         if (typeof container.showPopover === "function") {
             container.setAttribute("popover", "manual");
         }
-        (document.documentElement || document.body).appendChild(container);
         return container;
+    }
+
+    const LABEL_CSS = "position:absolute !important;white-space:nowrap !important;" +
+        "line-height:normal !important;box-sizing:border-box !important;";
+
+    // `css`: a label's declarations (`!important`, so page rules do not restyle it).
+    function adoptSheet(css) {
+        try {
+            if (!sheet) {
+                sheet = new CSSStyleSheet();
+            }
+            sheet.replaceSync("#ermine-hints > span[data-ermine-hint] {" + css + "}");
+            if (!document.adoptedStyleSheets.includes(sheet)) {
+                document.adoptedStyleSheets = document.adoptedStyleSheets.concat([sheet]);
+            }
+            return true;
+        } catch (e) {
+            return false;
+        }
+    }
+
+    function dropSheet() {
+        try {
+            if (sheet && document.adoptedStyleSheets.includes(sheet)) {
+                document.adoptedStyleSheets = document.adoptedStyleSheets.filter(function (s) {
+                    return s !== sheet;
+                });
+            }
+        } catch (e) {
+            // No constructed sheets: nothing was adopted.
+        }
     }
 
     // Put the label layer last in the top layer (again: a dialog opened since is above it).
@@ -448,6 +512,12 @@
     }
 
     function setLabelText(span, text, matched, matchColor) {
+        span.__ermineText = text;
+        span.__ermineMatched = matched;
+        if (!(matched > 0)) {
+            span.textContent = text;
+            return;
+        }
         while (span.firstChild) {
             span.removeChild(span.firstChild);
         }
@@ -460,57 +530,66 @@
         span.appendChild(document.createTextNode(text.slice(matched)));
     }
 
-    // labels: [{id, text, matched, visible}]; css: label style; matchColor: typed prefix.
-    function draw(labels, css, matchColor) {
+    // texts[id]: the label of element `id`, drawn visible with nothing matched (`update`
+    // changes that); css: a label's declarations; matchColor: the typed prefix's colour.
+    // The labels are built off the document and attached in one go.
+    function draw(texts, css, matchColor) {
         stop();
-        const c = ensureContainer();
-        for (const label of labels) {
-            const entry = elements[label.id];
+        const c = newContainer();
+        // Without constructed sheets the declarations go on every label.
+        const decl = LABEL_CSS + css;
+        const inline = adoptSheet(decl) ? "" : decl;
+        spans = [];
+        for (let id = 0; id < texts.length; id++) {
+            const entry = elements[id];
             if (!entry) {
                 continue;
             }
             const span = document.createElement("span");
-            span.setAttribute("data-ermine-hint", String(label.id));
-            span.style.cssText =
-                "position:absolute;white-space:nowrap;line-height:normal;box-sizing:border-box;" +
-                "left:" + Math.max(0, entry.rect.x) + "px;top:" + Math.max(0, entry.rect.y) +
-                "px;" + css;
-            setLabelText(span, label.text, label.matched, matchColor);
-            if (!label.visible) {
-                span.style.display = "none";
-            }
+            span.setAttribute("data-ermine-hint", String(id));
+            span.style.cssText = inline + "left:" + Math.max(0, entry.rect.x) + "px;top:" +
+                Math.max(0, entry.rect.y) + "px";
+            setLabelText(span, texts[id], 0, matchColor);
+            spans[id] = span;
             c.appendChild(span);
         }
+        (document.documentElement || document.body).appendChild(c);
+        container = c;
         raise();
-        return labels.length;
+        return texts.length;
     }
 
+    // labels: [[id, text, matched, visible]], the labels that changed since the last call.
     function update(labels, matchColor) {
         if (!container) {
             return 0;
         }
-        const byId = {};
-        for (const span of container.children) {
-            byId[span.getAttribute("data-ermine-hint")] = span;
-        }
         let n = 0;
-        for (const label of labels) {
-            const span = byId[String(label.id)];
+        for (const [id, text, matched, visible] of labels) {
+            const span = spans[id];
             if (!span) {
                 continue;
             }
-            setLabelText(span, label.text, label.matched, matchColor);
-            span.style.display = label.visible ? "" : "none";
+            if (span.__ermineText !== text || span.__ermineMatched !== matched) {
+                setLabelText(span, text, matched, matchColor);
+            }
+            span.style.display = visible ? "" : "none";
             n += 1;
         }
         return n;
     }
 
-    function stop() {
+    // Remove the labels; with `sess`, only while they are still that session's.
+    function stop(sess) {
+        if (sess !== undefined && sess !== session) {
+            return;
+        }
         if (container) {
             container.remove();
             container = null;
         }
+        spans = [];
+        dropSheet();
         const stale = document.getElementById("ermine-hints");
         if (stale) {
             stale.remove();
@@ -600,6 +679,25 @@
             }
         }
         return {x: points[0][0], y: points[0][1], hit: false};
+    }
+
+    // A hint fired: the element's description and, with `measure` ("always", or "click":
+    // not for a text field, which is focused instead), where to click it now (`prepare`,
+    // as `point`). `removeBlank` (target `current`) retargets a `_blank` link once the
+    // description is taken. null when the id names no element.
+    function fire(id, measure, removeBlank) {
+        const elem = get(id);
+        if (!elem) {
+            return null;
+        }
+        const d = describe(elem);
+        if (removeBlank) {
+            removeBlankTarget(id);
+        }
+        if (measure === "always" || (measure === "click" && !d.editable)) {
+            d.point = prepare(id);
+        }
+        return d;
     }
 
     // Actions on a found element.
@@ -802,6 +900,7 @@
         click: click,
         clickModified: clickModified,
         prepare: prepare,
+        fire: fire,
         focus: focus,
         focusInput: focusInput,
         removeBlankTarget: removeBlankTarget,

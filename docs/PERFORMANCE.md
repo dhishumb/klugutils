@@ -76,7 +76,8 @@ says more about the machine than about the change.
 | 10 busy background tabs, all processes | ≤ 2.5% | 3.7% (Linux 83%) | 1.5% (Linux 0.2%) |
 | browser process, 10 tabs | ≤ 100 MiB | 113 MiB | 104 MiB |
 | any key to the screen, slowest (hints aside) | ≤ 4 ms | 8.9 ms (completion; dev build) | 3.7 ms (keyhint, after its delay) |
-| hint labels on 500 links | ≤ 16 ms (a 60 Hz frame) | 10 ms (dev build) | 20–23 ms: **missed** |
+| hint labels on 500 links | ≤ 16 ms (a 60 Hz frame) | 10 ms (dev build) | 20–23 ms: **missed** (unreleased: 10.4 ms) |
+| hint key to navigation start | ≤ 10 ms | 11.9 ms (dev build) | 17–18 ms: **missed** (unreleased: 3.3 ms) |
 
 ## Results
 
@@ -123,7 +124,8 @@ in one run and near 20 ms in the next (the speed work's own five runs of `f`: 23
 9.3, 18.2, 10.9 ms). Run interleaved, A B A B, the speed work alone and the merged tree
 measure the same: `f` 22.0 against 22.8 ms, following 17.8 against 17.5 ms, a new tab 28
 against 28 ms. The page side follows the CPU's state: the hint discovery script took 5.6 ms
-on an idle machine and 2.9 ms with one other core busy. See "Not done yet" below.
+on an idle machine and 2.9 ms with one other core busy. The hint work after 1.5.0 ("What
+was found", "After 1.5.0") brought both rows under their targets.
 
 Linux, megabox (Arch, x86_64, Xvfb, software rendering), 1.5.0 before the final merges, three runs: a
 release bundle before the X11 visibility fix gave startup 219 ms cold and 218 ms warm,
@@ -179,20 +181,45 @@ Measured and left alone:
   of 336 MiB (site isolation keeps the sites apart anyway); `process-per-site` took 102 MiB.
 - The CEF pump at idle, 7 to 16 wake-ups a second with 10 tabs, is CEF asking for work;
   the browser process's remaining 0.7% idle CPU is mostly Chromium's own.
-- Hint labels (12 ms for 385 visible links) are one DevTools round trip for discovery (3
-  ms of page script) and the labels drawn by the page.
 - A chrome change made on a timer (the keyhint after `keyhint.delay`) is drawn after the
   CEF pump that runs in the same loop iteration: 2.6 to 9 ms seen, 3 ms median.
 
+After 1.5.0:
+
+- **Hints on 500 links, `f` 22.5 ms to 10.4 ms and following one 18.3 ms to 3.3 ms**
+  (key to the labels' insertion, and last hint key to the next page's navigation start;
+  1.5.0 against the change, interleaved, 4 rounds of 8 runs, medians of the round
+  medians, load average 3 to 6.6; per round `f` 21.3–24.4 against 9.2–10.6 ms and
+  following 16.2–19.3 against 3.1–3.5 ms). From an instrumented build, `f` spent: the
+  discovery script 5–6 ms, its 130 KB answer back to the browser process 4.7 ms (V8
+  serialisation and CEF's JSON parse), building the session 2.3 ms, the label script
+  1.7 ms, 500 labels drawn 6 ms. Following spent 3 ms in the key handler, 10 ms in the
+  click-time `prepare` round trip and 5 ms from the mouse events to the navigation. What
+  changed:
+  - `find` answers with the count (the texts in number mode, descriptions for word hints)
+    and keeps the elements page-side; a fired hint gets its element's description and its
+    click point by index in one call (`fire`). The answer is 60 bytes instead of 130 KB.
+  - The labels come back as an array of texts by element index, styled by one
+    constructed stylesheet (CSSOM, so a `style-src` CSP allows it) instead of a long
+    inline style per label, and built off the document before they are attached: 2.7 ms
+    for 385 labels instead of 6. They are still drawn in a second call: letter labels
+    depend on the count (scattered labels are not a prefix of a longer list), so drawing
+    them in the discovery call would mean the core's label logic in JavaScript.
+  - Following showed every label again before it clicked: a completed hint clears the
+    keystring (all labels visible) before `hint-follow` runs, and that redraw, the label
+    removal and the `prepare` hit test, which then had to lay the page out again, ran
+    back to back in the page (the 10 ms). Keystring label changes are now pushed once the
+    key's mode events are done, only changed labels are sent, a redraw right before
+    leaving the mode is skipped, and a followed hint's labels stay up until its click is
+    handled (they take no pointer events). The key handler takes 0.15 ms, `fire` 0.3 to
+    1 ms in the page.
+  - Calls on a running session are no longer prefixed with the 28 KB script: they only
+    mean something on the document `find` ran in, so they are guarded instead.
+  Measured with `perf.py --ab`, which this work added: the earlier single runs of one
+  bundle ranged from 9 to 24 ms for `f`.
+
 ## Not done yet
 
-- **Hints miss their 16 ms target**, at 20 to 23 ms for 500 links when measured
-  interleaved. Where `f` spends it, from an instrumented build: the key to the DevTools
-  request 0.2 ms, to the page 1 ms, the discovery script 5 to 6 ms, its 130 KB answer back
-  to the browser process 4.7 ms (V8 serialisation and CEF's JSON parse), building the hint
-  session 2.3 ms, entering hint mode and building the label script 1.7 ms, the page drawing
-  500 labels about 6 ms. Following a hint: 3 ms in the key handler, 10 ms for the
-  click-time `prepare` round trip (the labels are removed just before it), 5 ms for three
-  `Input.dispatchMouseEvent` calls to the navigation. Next: a much smaller answer per
-  element, the labels drawn in the same evaluation as discovery, the labels removed after
-  the click instead of before `prepare`.
+- No key row is over its target any more. A new tab is: 33.7 ms (1.5.0) and 34.1 ms
+  (after the hint work) to load end, interleaved, 3 rounds, load average 2 to 9.5, against
+  a target of 25 ms; it was 20 to 29 ms in the 1.5.0 runs above.

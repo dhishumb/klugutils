@@ -46,7 +46,24 @@ struct ClickPoint {
 pub struct Hinting {
     pub session: HintSession,
     pub tab: i32,
+    /// The page's name for this session (`find`'s `sess`): a `stop` sent after a click
+    /// leaves the labels of a session started since alone.
+    seq: u32,
+    /// Each label as the page shows it (text as drawn, matched bytes, visible), so
+    /// `hint_draw` sends only what changed.
+    drawn: Vec<(String, usize, bool)>,
+    /// Leaving hint mode leaves the labels up: a followed hint removes them after its
+    /// click (`HintEffect::Leave` followed by `Fire`).
+    keep_labels: bool,
+    /// Label changes not pushed yet (`hint_flush`).
+    dirty: bool,
 }
+
+/// Numbers for `Hinting::seq`.
+static HINT_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The labels of a followed hint, still drawn: browser id and `Hinting::seq`.
+type LabelsUp = Option<(i32, u32)>;
 
 impl Shell {
     /// `:hint [--rapid] [--first] [--mode m] [--add-history] [group] [target] [args...]`.
@@ -131,12 +148,22 @@ impl Shell {
         let Some(tab) = self.current_id() else {
             return self.error("No tab to hint in".into());
         };
+        // The page keeps the elements; the answer carries only what the labels need: the
+        // count, the texts for number mode's filter (and `full-match`, which compares them),
+        // every element's description for word hints.
+        let detail = match settings.mode {
+            HintMode::Word => 2,
+            HintMode::Number => 1,
+            HintMode::Letter if settings.auto_follow == AutoFollow::FullMatch => 1,
+            HintMode::Letter => 0,
+        };
+        let seq = HINT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let code = format!(
-            "{HINTS_JS}\n__ermine_hints.find({}, true, {pointer_rule})",
+            "{HINTS_JS}\n__ermine_hints.find({}, true, {pointer_rule}, {detail}, {seq})",
             js_string(&selector),
         );
         self.eval_js_result(&code, move |s, result| match result {
-            Ok(value) => s.hint_start(tab, ctx, settings, value),
+            Ok(value) => s.hint_start(tab, seq, ctx, settings, value),
             Err(e) => s.error(format!("hint: {e}")),
         });
     }
@@ -163,7 +190,7 @@ impl Shell {
             return self.error("No hint to follow".into());
         };
         match h.session.follow_hint(select, keystring) {
-            Ok(effects) => self.apply_hint_effects(effects),
+            Ok(effects) => self.apply_hint_effects(effects, false),
             Err(e) => self.error(e),
         }
     }
@@ -203,6 +230,7 @@ impl Shell {
     fn hint_start(
         &mut self,
         tab: i32,
+        seq: u32,
         ctx: HintContext,
         settings: HintSettings,
         value: serde_json::Value,
@@ -214,10 +242,7 @@ impl Shell {
         if let Some(e) = value.get("error").and_then(|e| e.as_str()) {
             return self.error(format!("hint: {e}"));
         }
-        let elems: Vec<HintElem> = value
-            .as_array()
-            .map(|a| a.iter().filter_map(elem_from_json).collect())
-            .unwrap_or_default();
+        let elems = elems_from_find(&value);
         let words = if settings.mode == HintMode::Word {
             self.word_hinter().cloned()
         } else {
@@ -231,9 +256,16 @@ impl Shell {
                     "hints started"
                 );
                 let text = session.status_text();
-                self.hinting = Some(Hinting { session, tab });
+                self.hinting = Some(Hinting {
+                    session,
+                    tab,
+                    seq,
+                    drawn: Vec::new(),
+                    keep_labels: false,
+                    dirty: false,
+                });
                 // The labels are drawn for the first time here (full draw), the bindings set.
-                self.apply_hint_effects(effects);
+                self.apply_hint_effects(effects, false);
                 self.state.message = Some(text);
                 self.core
                     .modeman
@@ -241,7 +273,7 @@ impl Shell {
                 self.process_mode_events();
                 if let Some(h) = &mut self.hinting {
                     let effects = h.session.after_enter();
-                    self.apply_hint_effects(effects);
+                    self.apply_hint_effects(effects, false);
                 }
             }
             Err(e) => self.error(e),
@@ -252,29 +284,42 @@ impl Shell {
     pub(super) fn hint_partial_key(&mut self, keystr: &str) {
         let Some(h) = &mut self.hinting else { return };
         let effects = h.session.handle_partial_key(keystr);
-        self.apply_hint_effects(effects);
+        self.apply_hint_effects(effects, true);
     }
 
     /// Number mode: the element-text filter changed.
     pub(super) fn hint_filter(&mut self, filter: &str) {
         let Some(h) = &mut self.hinting else { return };
         let effects = h.session.filter_hints(Some(filter));
-        self.apply_hint_effects(effects);
+        self.apply_hint_effects(effects, true);
     }
 
-    /// Hint mode was left: remove the labels and forget the session.
+    /// Hint mode was left: remove the labels (unless a followed hint removes them after
+    /// its click) and forget the session.
     pub(super) fn hint_stop(&mut self) {
         if let Some(h) = self.hinting.take() {
-            self.eval_js_in(h.tab, &format!("{HINTS_JS}\n__ermine_hints.stop()"));
+            if !h.keep_labels {
+                self.hint_js(h.tab, "stop()");
+            }
             if self.state.message.as_deref() == Some(h.session.status_text().as_str()) {
                 self.state.message = None;
             }
         }
     }
 
-    fn apply_hint_effects(&mut self, effects: Vec<HintEffect>) {
+    /// Remove the labels a followed hint left up (`LabelsUp`).
+    fn hint_labels_off(&self, labels: LabelsUp) {
+        if let Some((tab, seq)) = labels {
+            self.hint_js(tab, &format!("stop({seq})"));
+        }
+    }
+
+    /// `defer`: leave a trailing label redraw to `hint_flush` (key-driven changes).
+    fn apply_hint_effects(&mut self, effects: Vec<HintEffect>, defer: bool) {
         let mut redraw = false;
-        for effect in effects {
+        let mut labels_up: LabelsUp = None;
+        let mut effects = effects.into_iter().peekable();
+        while let Some(effect) = effects.next() {
             match effect {
                 HintEffect::Bindings {
                     strings,
@@ -293,12 +338,24 @@ impl Shell {
                 }
                 HintEffect::Labels => redraw = true,
                 HintEffect::Leave(reason) => {
-                    if redraw {
-                        self.hint_draw(false);
-                        redraw = false;
+                    // Leaving removes the labels: redrawing them first is wasted work.
+                    redraw = false;
+                    // A followed hint keeps them until its click is sent: they take no
+                    // pointer events, and removing 500 of them first made the page lay out
+                    // again before the click-time hit test.
+                    if matches!(effects.peek(), Some(HintEffect::Fire { .. }))
+                        && let Some(h) = &mut self.hinting
+                    {
+                        h.keep_labels = true;
+                        labels_up = Some((h.tab, h.seq));
                     }
                     let _ = self.core.modeman.leave(KeyMode::Hint, &reason, true);
                     self.process_mode_events();
+                    if let Some(h) = &mut self.hinting {
+                        // Still hinting (the mode was not left): the labels stay its own.
+                        h.keep_labels = false;
+                        labels_up = None;
+                    }
                 }
                 HintEffect::InhibitNormal(ms) => {
                     if ms > 0 {
@@ -313,29 +370,58 @@ impl Shell {
                     rapid,
                     add_history,
                     args,
-                    baseurl,
+                    baseurl: _,
                     first_run,
                 } => {
                     if redraw {
                         self.hint_draw(false);
                         redraw = false;
                     }
-                    self.hint_fire(elem, target, rapid, add_history, &args, &baseurl, first_run);
+                    let fired = HintFired {
+                        target,
+                        rapid,
+                        add_history,
+                        args,
+                        first_run,
+                        labels: labels_up.take(),
+                    };
+                    self.hint_fire(elem.id, fired);
                 }
                 HintEffect::Error(e) => self.error(e),
             }
         }
         if redraw {
+            match &mut self.hinting {
+                Some(h) if defer => h.dirty = true,
+                _ => self.hint_draw(false),
+            }
+        }
+    }
+
+    /// Push the label changes `hint_partial_key` and `hint_filter` left (`Hinting::dirty`):
+    /// run after a key's mode events, so a completed hint does not first show every label
+    /// again (its keystring is cleared before `hint-follow` runs and leaves the mode).
+    pub(super) fn hint_flush(&mut self) {
+        if self.hinting.as_ref().is_some_and(|h| h.dirty) {
             self.hint_draw(false);
         }
     }
 
-    /// Push the labels to the page: `full` recreates them (new strings or positions),
-    /// otherwise only text and visibility change.
+    /// Push the labels to the page: `full` recreates them (new strings), otherwise only
+    /// the labels whose text, match or visibility changed since the last push are sent.
     fn hint_draw(&mut self, full: bool) {
-        let Some(h) = &self.hinting else { return };
         let uppercase = self.core.config.get_bool("hints.uppercase");
-        let labels: Vec<serde_json::Value> = h
+        let match_fg = js_string(&self.core.config.get_string("colors.hints.match.fg"));
+        let css = full.then(|| js_string(&self.hint_label_css()));
+        let Some(h) = &mut self.hinting else { return };
+        h.dirty = false;
+        let ids: Vec<u32> = h
+            .session
+            .labels()
+            .iter()
+            .map(|l| h.session.elems()[l.elem].id)
+            .collect();
+        let now: Vec<(String, usize, bool)> = h
             .session
             .labels()
             .iter()
@@ -345,24 +431,40 @@ impl Shell {
                 } else {
                     l.string.clone()
                 };
-                serde_json::json!({
-                    "id": h.session.elems()[l.elem].id,
-                    "text": text,
-                    "matched": l.matched,
-                    "visible": l.active && l.visible,
-                })
+                (text, l.matched, l.active && l.visible)
             })
             .collect();
-        let labels = serde_json::Value::Array(labels).to_string();
-        let match_fg = js_string(&self.core.config.get_string("colors.hints.match.fg"));
+        let mut code = String::new();
+        if let Some(css) = css {
+            // `draw` takes the texts by element id and shows them all, nothing matched.
+            let mut texts = vec![String::new(); ids.iter().max().map_or(0, |&m| m as usize + 1)];
+            for (&id, (text, _, _)) in ids.iter().zip(&now) {
+                texts[id as usize] = text.clone();
+            }
+            let texts = serde_json::Value::from(texts);
+            code = format!("__ermine_hints.draw({texts}, {css}, {match_fg});");
+            h.drawn = now.iter().map(|(t, _, _)| (t.clone(), 0, true)).collect();
+        }
+        let changed: Vec<serde_json::Value> = now
+            .iter()
+            .enumerate()
+            .filter(|(i, label)| h.drawn.get(*i) != Some(label))
+            .map(|(i, (text, matched, visible))| {
+                serde_json::json!([ids[i], text, matched, visible])
+            })
+            .collect();
+        if !changed.is_empty() {
+            let changed = serde_json::Value::Array(changed);
+            code.push_str(&format!("__ermine_hints.update({changed}, {match_fg});"));
+        }
+        h.drawn = now;
+        if code.is_empty() {
+            return;
+        }
         let tab = h.tab;
-        let code = if full {
-            let css = js_string(&self.hint_label_css());
-            format!("{HINTS_JS}\n__ermine_hints.draw({labels}, {css}, {match_fg})")
-        } else {
-            format!("{HINTS_JS}\n__ermine_hints.update({labels}, {match_fg})")
-        };
-        self.eval_js_in(tab, &code);
+        // The script was installed by `find` on this document; after a navigation there
+        // are no elements to label.
+        self.eval_js_in(tab, &format!("if (window.__ermine_hints) {{ {code} }}"));
     }
 
     /// CSS for a label from `hints.*`, `colors.hints.*` and `fonts.hints`.
@@ -402,8 +504,12 @@ impl Shell {
             }
             _ => "0 3px".into(),
         };
+        // `!important`: the page script puts these in a stylesheet rule, which (unlike the
+        // inline style before it) page rules for `span` could otherwise beat.
         format!(
-            "font:{font};color:{fg};background:{bg};border:{border};padding:{padding};border-radius:{radius}px;",
+            "font:{font} !important;color:{fg} !important;background:{bg} !important;\
+             border:{border} !important;padding:{padding} !important;\
+             border-radius:{radius}px !important;",
             fg = cfg.get_string("colors.hints.fg"),
             bg = css_background(&cfg.get_string("colors.hints.bg")),
             border = cfg.get_string("hints.border"),
@@ -411,19 +517,64 @@ impl Shell {
         )
     }
 
-    /// Act on a fired hint (`HintActions`).
-    #[allow(clippy::too_many_arguments)]
-    fn hint_fire(
-        &mut self,
-        elem: HintElem,
-        target: HintTarget,
-        rapid: bool,
-        add_history: bool,
-        args: &[String],
-        baseurl: &str,
-        first_run: bool,
-    ) {
-        let Some(tab) = self.current_id() else { return };
+    /// Act on a fired hint (`HintActions`). The session only has the element's index:
+    /// one call (`__ermine_hints.fire`) gets its description and, for the targets that
+    /// click or hover, where it is now (`prepare`).
+    fn hint_fire(&mut self, id: u32, fired: HintFired) {
+        let Some(tab) = self.current_id() else {
+            return self.hint_labels_off(fired.labels);
+        };
+        if fired.target == HintTarget::Delete {
+            tracing::info!(target = fired.target.name(), id, "hint fired");
+            self.hint_js(tab, &format!("remove({id})"));
+            return self.hint_labels_off(fired.labels);
+        }
+        let measure = match fired.target {
+            // A text field is focused, not clicked.
+            HintTarget::Normal | HintTarget::Current => "\"click\"",
+            HintTarget::Tab
+            | HintTarget::TabFg
+            | HintTarget::TabBg
+            | HintTarget::Window
+            | HintTarget::Hover
+            | HintTarget::RightClick => "\"always\"",
+            _ => "false",
+        };
+        let remove_blank = fired.target == HintTarget::Current;
+        let code = format!(
+            "window.__ermine_hints ? __ermine_hints.fire({id}, {measure}, {remove_blank}) : null"
+        );
+        self.eval_js_result_in(tab, &code, move |s, result| {
+            let described = match result {
+                Ok(v) if v.is_object() => Some(v),
+                Ok(_) => None,
+                Err(e) => {
+                    tracing::warn!("hint: fire: {e}");
+                    None
+                }
+            };
+            let Some(v) = described else {
+                s.hint_labels_off(fired.labels);
+                return s.error("The element is gone from the page.".into());
+            };
+            let mut elem = elem_from_json(&v);
+            elem.id = id;
+            let point = v.get("point").and_then(point_from_json);
+            s.hint_act(tab, elem, point, fired);
+        });
+    }
+
+    /// `hint_fire` once the page described the element (`point`: where to click it, for
+    /// the targets that measure). Removes labels left up for this follow when done.
+    fn hint_act(&mut self, tab: i32, elem: HintElem, point: Option<ClickPoint>, fired: HintFired) {
+        let HintFired {
+            target,
+            rapid,
+            add_history,
+            ref args,
+            first_run,
+            labels,
+        } = fired;
         tracing::info!(target = target.name(), tag = elem.tag, url = ?elem.url, rapid, "hint fired");
         let url_for = |elem: &HintElem| -> Result<String, String> {
             match &elem.url {
@@ -431,12 +582,8 @@ impl Shell {
                 _ => Err("No suitable link found for this element.".into()),
             }
         };
-        let _ = baseurl;
         match target {
             HintTarget::Normal | HintTarget::Current => {
-                if target == HintTarget::Current {
-                    self.hint_js(tab, &format!("removeBlankTarget({})", elem.id));
-                }
                 if elem.editable {
                     self.hint_js(tab, &format!("focus({})", elem.id));
                     if self.core.config.get_bool("input.insert_mode.auto_enter") {
@@ -446,7 +593,7 @@ impl Shell {
                         self.process_mode_events();
                     }
                 } else {
-                    self.hint_click(tab, elem, 0);
+                    return self.hint_click(tab, elem, 0, point, labels);
                 }
             }
             HintTarget::Tab | HintTarget::TabFg | HintTarget::TabBg | HintTarget::Window => {
@@ -456,18 +603,16 @@ impl Shell {
                     _ => false,
                 };
                 let modifiers = MOD_NEW_TAB | if background { 0 } else { MOD_SHIFT };
-                self.hint_click(tab, elem, modifiers);
+                return self.hint_click(tab, elem, modifiers, point, labels);
             }
-            HintTarget::Hover => self.hint_prepare(tab, elem.id, move |s, point| {
+            HintTarget::Hover | HintTarget::RightClick => {
                 if let Some(p) = point {
-                    s.synth_mouse(tab, p.x, p.y, 0, None);
+                    let button = (target == HintTarget::RightClick).then_some(Button::Right);
+                    return self.synth_mouse_then(tab, p.x, p.y, 0, button, move |s| {
+                        s.hint_labels_off(labels)
+                    });
                 }
-            }),
-            HintTarget::RightClick => self.hint_prepare(tab, elem.id, move |s, point| {
-                if let Some(p) = point {
-                    s.synth_mouse(tab, p.x, p.y, 0, Some(Button::Right));
-                }
-            }),
+            }
             HintTarget::Yank | HintTarget::YankPrimary => match url_for(&elem) {
                 Ok(url) => {
                     let url = strip_password(&url);
@@ -504,20 +649,22 @@ impl Shell {
                 Ok(url) => {
                     let text = hint_args_for_command_line(args, &url).join(" ");
                     if !text.starts_with(':') {
-                        return self.error(format!("Invalid command text '{text}'."));
+                        self.error(format!("Invalid command text '{text}'."));
+                    } else {
+                        self.state.cmdline = text;
+                        self.state.focus_cmdline = true;
+                        self.core
+                            .modeman
+                            .enter(KeyMode::Command, "hint fill", false);
+                        self.history_pos = None;
+                        self.update_completion();
+                        self.process_mode_events();
                     }
-                    self.state.cmdline = text;
-                    self.state.focus_cmdline = true;
-                    self.core
-                        .modeman
-                        .enter(KeyMode::Command, "hint fill", false);
-                    self.history_pos = None;
-                    self.update_completion();
-                    self.process_mode_events();
                 }
                 Err(e) => self.error(e),
             },
-            HintTarget::Delete => self.hint_js(tab, &format!("remove({})", elem.id)),
+            // Handled in `hint_fire` without a description.
+            HintTarget::Delete => {}
             // The resolved `href`, also for links whose real target a script decides: a
             // pane cannot take a modified click the way a tab does.
             HintTarget::Pane => match url_for(&elem) {
@@ -542,39 +689,22 @@ impl Shell {
             }
             HintTarget::Userscript => self.hint_userscript(tab, &elem, args),
         }
+        self.hint_labels_off(labels);
     }
 
+    /// A call on the page's hint script for the running (or just followed) session. Not
+    /// prefixed with `HINTS_JS`: the call is only meaningful on the document `find`
+    /// installed it in, whose element table it uses.
     fn hint_js(&self, tab: i32, call: &str) {
-        self.eval_js_in(tab, &format!("{HINTS_JS}\n__ermine_hints.{call}"));
+        self.eval_js_in(
+            tab,
+            &format!("window.__ermine_hints && __ermine_hints.{call}"),
+        );
     }
 
-    /// Click time: ask the page where the element is now (menus animate in, pages scroll)
-    /// and whether it is the topmost element there. `then` gets None when it is gone.
-    fn hint_prepare(
-        &mut self,
-        tab: i32,
-        id: u32,
-        then: impl FnOnce(&mut Shell, Option<ClickPoint>) + 'static,
-    ) {
-        let code = format!("{HINTS_JS}\n__ermine_hints.prepare({id})");
-        self.eval_js_result_in(tab, &code, move |s, result| {
-            let point = match result {
-                Ok(v) => v.get("x").and_then(|x| x.as_f64()).map(|x| ClickPoint {
-                    x,
-                    y: v.get("y").and_then(|y| y.as_f64()).unwrap_or(0.0),
-                    hit: v.get("hit").and_then(|h| h.as_bool()).unwrap_or(false),
-                }),
-                Err(e) => {
-                    tracing::warn!("hint: prepare: {e}");
-                    None
-                }
-            };
-            then(s, point)
-        });
-    }
-
-    /// Click a hinted element, plainly (`modifiers` 0) or to open it in a new tab
-    /// (`MOD_NEW_TAB`, plus `MOD_SHIFT` for the foreground).
+    /// Click a hinted element at `point`, measured at fire time (`prepare`: menus animate
+    /// in, pages scroll), plainly (`modifiers` 0) or to open it in a new tab (`MOD_NEW_TAB`,
+    /// plus `MOD_SHIFT` for the foreground). `point` is None when the element is gone.
     ///
     /// When the element is the topmost element at its point, the click is a synthesized
     /// mouse click: it carries user activation (`target=_blank` and `window.open` are not
@@ -583,7 +713,15 @@ impl Shell {
     /// instead of opening a placeholder `href`. When something covers it, a plain click falls
     /// back to the element's `click()`, and a tab click opens the resolved `href` (or, for
     /// `#`/`javascript:` links and non-links, dispatches a modified click from script).
-    fn hint_click(&mut self, tab: i32, elem: HintElem, modifiers: u32) {
+    /// The labels left up for this follow go once the click is sent.
+    fn hint_click(
+        &mut self,
+        tab: i32,
+        elem: HintElem,
+        modifiers: u32,
+        point: Option<ClickPoint>,
+        labels: LabelsUp,
+    ) {
         // A `javascript:` link has nothing to open in a tab, and Chromium ignores a
         // modified click on it: run it in place.
         let modifiers = if is_javascript_link(&elem) {
@@ -591,52 +729,54 @@ impl Shell {
         } else {
             modifiers
         };
-        self.hint_prepare(tab, elem.id, move |s, point| {
-            let Some(p) = point else {
-                return s.error("The element is gone from the page.".into());
-            };
-            tracing::debug!(
-                id = elem.id,
-                x = p.x,
-                y = p.y,
-                hit = p.hit,
-                modifiers,
-                "hint click"
-            );
-            if p.hit {
-                return s.synth_mouse(tab, p.x, p.y, modifiers, Some(Button::Left));
-            }
-            let url = elem
-                .url
-                .clone()
-                .filter(|_| elem.is_link && opens_href(&elem));
-            if modifiers == 0 {
-                match url {
-                    // A covered `target=_blank` link: `click()` would be popup-blocked.
-                    Some(url) if elem.attr("target") == Some("_blank") => {
-                        s.popup_requested(url, false, true)
-                    }
-                    _ => s.hint_js(tab, &format!("click({})", elem.id)),
+        let Some(p) = point else {
+            self.hint_labels_off(labels);
+            return self.error("The element is gone from the page.".into());
+        };
+        tracing::debug!(
+            id = elem.id,
+            x = p.x,
+            y = p.y,
+            hit = p.hit,
+            modifiers,
+            "hint click"
+        );
+        if p.hit {
+            return self.synth_mouse_then(tab, p.x, p.y, modifiers, Some(Button::Left), move |s| {
+                s.hint_labels_off(labels)
+            });
+        }
+        let url = elem
+            .url
+            .clone()
+            .filter(|_| elem.is_link && opens_href(&elem));
+        if modifiers == 0 {
+            match url {
+                // A covered `target=_blank` link: `click()` would be popup-blocked.
+                Some(url) if elem.attr("target") == Some("_blank") => {
+                    self.popup_requested(url, false, true)
                 }
-            } else {
-                match url {
-                    Some(url) => {
-                        let pos = s.new_tab_index(true);
-                        s.open_tab(&url, modifiers & MOD_SHIFT == 0, pos);
-                    }
-                    None => s.hint_js(
-                        tab,
-                        &format!(
-                            "clickModified({}, {}, {}, {})",
-                            elem.id,
-                            modifiers & MOD_META != 0,
-                            modifiers & MOD_CTRL != 0,
-                            modifiers & MOD_SHIFT != 0
-                        ),
+                _ => self.hint_js(tab, &format!("click({})", elem.id)),
+            }
+        } else {
+            match url {
+                Some(url) => {
+                    let pos = self.new_tab_index(true);
+                    self.open_tab(&url, modifiers & MOD_SHIFT == 0, pos);
+                }
+                None => self.hint_js(
+                    tab,
+                    &format!(
+                        "clickModified({}, {}, {}, {})",
+                        elem.id,
+                        modifiers & MOD_META != 0,
+                        modifiers & MOD_CTRL != 0,
+                        modifiers & MOD_SHIFT != 0
                     ),
-                }
+                ),
             }
-        });
+        }
+        self.hint_labels_off(labels);
     }
 
     /// A mouse event at a point of tab `tab`'s viewport (CSS px), through DevTools
@@ -653,6 +793,19 @@ impl Shell {
         modifiers: u32,
         button: Option<Button>,
     ) {
+        self.synth_mouse_then(tab, x, y, modifiers, button, |_| {});
+    }
+
+    /// `synth_mouse`, then `then` once the last event was handled (or failed).
+    fn synth_mouse_then(
+        &mut self,
+        tab: i32,
+        x: f64,
+        y: f64,
+        modifiers: u32,
+        button: Option<Button>,
+        then: impl FnOnce(&mut Shell) + 'static,
+    ) {
         let mut events = vec![serde_json::json!({
             "type": "mouseMoved", "x": x, "y": y, "modifiers": modifiers, "buttons": 0,
         })];
@@ -668,14 +821,31 @@ impl Shell {
                 }));
             }
         }
-        for params in events {
-            self.devtools_call_in(tab, "Input.dispatchMouseEvent", params, |_s, result| {
+        let mut then = Some(then);
+        let last = events.len() - 1;
+        for (i, params) in events.into_iter().enumerate() {
+            let then = if i == last { then.take() } else { None };
+            self.devtools_call_in(tab, "Input.dispatchMouseEvent", params, move |s, result| {
                 if let Err(e) = result {
                     tracing::warn!("Input.dispatchMouseEvent: {e}");
+                }
+                if let Some(then) = then {
+                    then(s);
                 }
             });
         }
     }
+}
+
+/// What a fired hint carries besides its element (`HintEffect::Fire`), plus the labels
+/// left up for it.
+struct HintFired {
+    target: HintTarget,
+    rapid: bool,
+    add_history: bool,
+    args: Vec<String>,
+    first_run: bool,
+    labels: LabelsUp,
 }
 
 /// Whether following a link means loading its `href`: not for `href="#"`, an empty
@@ -769,11 +939,49 @@ fn css_background(value: &str) -> String {
     format!("linear-gradient({direction}, {})", stops.join(", "))
 }
 
-fn elem_from_json(v: &serde_json::Value) -> Option<HintElem> {
-    let rect = v.get("rect")?;
-    let f = |k: &str| rect.get(k).and_then(|x| x.as_f64()).unwrap_or(0.0);
-    Some(HintElem {
-        id: v.get("id")?.as_u64()? as u32,
+/// The session's elements from `__ermine_hints.find`'s answer: a count, the texts, or
+/// full descriptions; ids are the page's table indexes. The rest of an element is
+/// described when its hint fires.
+fn elems_from_find(value: &serde_json::Value) -> Vec<HintElem> {
+    match value {
+        serde_json::Value::Number(n) => (0..n.as_u64().unwrap_or(0).min(u32::MAX as u64) as u32)
+            .map(|id| HintElem {
+                id,
+                ..Default::default()
+            })
+            .collect(),
+        serde_json::Value::Array(a) => a
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let mut elem = match v {
+                    serde_json::Value::String(text) => HintElem {
+                        text: text.clone(),
+                        ..Default::default()
+                    },
+                    v => elem_from_json(v),
+                };
+                elem.id = i as u32;
+                elem
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Where `prepare` found the element (`{x, y, hit}`; null when it is gone).
+fn point_from_json(v: &serde_json::Value) -> Option<ClickPoint> {
+    Some(ClickPoint {
+        x: v.get("x")?.as_f64()?,
+        y: v.get("y").and_then(|y| y.as_f64()).unwrap_or(0.0),
+        hit: v.get("hit").and_then(|h| h.as_bool()).unwrap_or(false),
+    })
+}
+
+/// An element's description (`describe` in the page script); the id is the caller's.
+fn elem_from_json(v: &serde_json::Value) -> HintElem {
+    HintElem {
+        id: 0,
         tag: v
             .get("tag")
             .and_then(|t| t.as_str())
@@ -794,15 +1002,11 @@ fn elem_from_json(v: &serde_json::Value) -> Option<HintElem> {
             })
             .unwrap_or_default(),
         url: v.get("url").and_then(|u| u.as_str()).map(str::to_string),
-        rect: ermine_core::hints::ElemRect {
-            x: f("x"),
-            y: f("y"),
-            width: f("width"),
-            height: f("height"),
-        },
+        // The labels are placed by the page, from its own table.
+        rect: Default::default(),
         editable: v.get("editable").and_then(|e| e.as_bool()).unwrap_or(false),
         is_link: v.get("link").and_then(|e| e.as_bool()).unwrap_or(false),
-    })
+    }
 }
 
 #[cfg(test)]
@@ -868,6 +1072,37 @@ mod tests {
             is_link: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn find_answers_by_detail() {
+        // A count: ids only, the page keeps the rest.
+        let elems = elems_from_find(&serde_json::json!(3));
+        assert_eq!(
+            elems.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert!(elems.iter().all(|e| e.text.is_empty() && e.url.is_none()));
+        // Texts for number mode.
+        let elems = elems_from_find(&serde_json::json!(["one", "two"]));
+        assert_eq!((elems[1].id, elems[1].text.as_str()), (1, "two"));
+        // Descriptions for word hints, and what `fire` answers with.
+        let v = serde_json::json!([{"tag": "a", "text": "Docs", "attrs": {"href": "/d", "title": "Read"},
+            "url": "https://x/d", "editable": false, "link": true}]);
+        let elems = elems_from_find(&v);
+        assert_eq!(elems[0].attr("title"), Some("Read"));
+        assert_eq!(elems[0].url.as_deref(), Some("https://x/d"));
+        assert!(elems[0].is_link && !elems[0].editable);
+        assert!(elems_from_find(&serde_json::json!({"error": "x"})).is_empty());
+        assert_eq!(
+            point_from_json(&serde_json::json!({"x": 3.5, "y": 4, "hit": true})),
+            Some(ClickPoint {
+                x: 3.5,
+                y: 4.0,
+                hit: true
+            })
+        );
+        assert_eq!(point_from_json(&serde_json::Value::Null), None);
     }
 
     #[test]

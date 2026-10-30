@@ -2391,6 +2391,10 @@ impl Shell {
                 }
             }
         }
+        // Label changes from the keystring go to the page once the key's events are done:
+        // a completed hint first clears the keystring (all labels shown again), then runs
+        // `hint-follow`, which leaves the mode.
+        self.hint_flush();
         // Only when something changed: `tick` runs this at every wake-up, which is every
         // CEF heartbeat (30 Hz) while Chromium is busy, and redrew the chrome each time.
         if any || self.state.mode != self.core.modeman.mode {
