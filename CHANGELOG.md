@@ -6,6 +6,66 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.18.0] — 2026-10-30
+
+**5.18.0** (minor): `:wa` saves every buffer in the Editor; the Git tab
+shows a file saved elsewhere as soon as you come back to it; a profile
+that names its buckets or tables never lists the account's (whichever
+key names them); new `kludge cloud login`, `kl http presets` and `kl
+http token --preset` for scripts (Pluck's Kludge menu).
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.18.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Nothing to run.** The protocol
+is unchanged (v16).
+
+### Added
+
+- **`:wa` / `:wall`, `:wqa` / `:xa`, `:qa` / `:qa!` in the Editor.**
+  `:wa` writes every changed file the Editor holds, shown in a pane or
+  not, through the same save as `:w` (`wrote 3 files`; scratch buffers
+  are skipped and counted; one failed write is named and the rest still
+  land). `:wqa` writes all, then closes all when every write succeeded;
+  `:qa` refuses while anything is unsaved, `:qa!` discards. In an edit
+  session (`kludge` as `$GIT_EDITOR`) `:wqa` and `:qa!` end it with 0.
+- **`kludge cloud login [profile] [--vault] [--json]`.** The profile's
+  credentials only - a stored set while valid, else `CLOUD_LOGIN_CMD`,
+  stored - with no AWS call: `logged in: stored, 54m left`; JSON
+  `{profile, source, expires_at}`. `--vault` adds Vault's IAM login
+  (the lease, never the token). No terminal needed.
+- **`kl http presets [--json]`.** The profile's token presets: prefix,
+  grant, the token host, a cached token's expiry. Never fetches, no
+  secret.
+- **`kl http token --preset <PREFIX>`.** A preset's token without a
+  request, the same cache and lock as `kl http token <path>`.
+
+### Fixed
+
+- **`:wa` saved nothing.** It was not an editor command: the status line
+  said so in red and nothing was written.
+- **The Git tab never noticed changes made elsewhere.** It re-read the
+  status only on `r` (or a new session), so a file saved in the Editor
+  stayed missing from Status no matter how often you came back. Every
+  tab switch now tells the tab in front (`Tab::activated`), and so does
+  a client reattaching; Git refreshes then (not when one is already
+  running), and an open staged / unstaged review reloads too, the
+  cursor kept on its file.
+- **A profile naming its buckets / tables could still list the
+  account's.** `AWS_S3_BUCKET_PREFIXES` and the legacy
+  `AWS_DYNAMODB_TABLES` applied only after a refused `ListBuckets` /
+  `ListTables`, and `kludge cloud check` ignored the prefixes and called
+  `ListBuckets`. Any of `S3_BUCKETS`, `AWS_S3_BUCKET_PREFIXES`,
+  `DYNAMODB_TABLES`, `AWS_DYNAMODB_TABLES` now scopes the profile up
+  front - the panes, Adapt, `check` (its line names the key), `kl cloud
+  s3 ls` / `ddb ls`, completions; only a profile naming none lists.
+- **A timed-out login command lost its output.** `CLOUD_LOGIN_CMD`
+  waiting on a prompt (an MFA code on the terminal) failed with only
+  `timed out after 60s`; the message now carries what it printed
+  (redacted), e.g. `...: signing in with ******** | Enter MFA code:`.
+- **A Git test raced the clock under the full gate** (it waited for a
+  quiet second rather than the Log it checks); it waits on the state.
+
 ## [5.17.0] — 2026-10-29
 
 **5.17.0** (minor): mark several files in the Git tab's Status pane

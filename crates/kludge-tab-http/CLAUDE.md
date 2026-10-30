@@ -1043,7 +1043,15 @@ persist: false)`; `live_job` -> `execute` -> `append_history`; `Err` for a
 manual OAuth's `oauth::fresh_manual` - the block `execute` now calls too
 - else a Bearer value; `TokenSource::{Cache, Fetched, Request}`; the
 `Debug` masks the token; the body is `token_of_job`, shared with hurl's
-`--run`), `export_headless(.., ExportFormat::{Curl, Code(CodeLang),
+`--run`), `token_preset_headless` (`kl http token --preset`: a preset's
+token with no request - `preset_config_for`, `cache_key`,
+`oauth::preset_token`, so the same cache and in-flight lock; the body
+`preset_outcome`, shared with `token_of_job`; an unknown prefix names
+the presets), `presets_headless -> Vec<PresetInfo { prefix, name,
+grant, host, expires_at }>` (`kl http presets`: `discover` order, the
+tab picker's; `host` is `url_host` of the resolved token URL, empty
+while a `{{KEY}}` remains; `expires_at` a still-good cached token's
+expiry, else 0; reads the cache only, never fetches; no secret), `export_headless(.., ExportFormat::{Curl, Code(CodeLang),
 Hurl}) -> Exported { text, warnings }` (`to_curl` / `codegen::render`;
 hurl below),
 `history_headless` (`history::matching`, shared with the overlay's `/`)

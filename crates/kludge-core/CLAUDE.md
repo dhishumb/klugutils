@@ -1636,7 +1636,12 @@ PROBE's `kl notes ls` / `kl notes show` rows (500 notes, `fixture_notes`).
 cli-quick-access.md` section 8): `s3 ls [bucket[/prefix]] [--all]`, `s3
 get <bucket/key> [-o file]`, `ddb ls`, `ddb scan <table> [-n 50]
 [--raw]`, `ddb get <table> '<key json>' [--raw]`, `valkey keys [pattern]
-[-n 200] [--conn c]`, `valkey get <key> [--conn c]`, `vault ls [path]`.
+[-n 200] [--conn c]`, `valkey get <key> [--conn c]`, `vault ls [path]`,
+`login [profile] [--vault]` (`parse_login` / `run_login`: credentials
+only through `CloudCli::creds_for` - the hub's `CredCache`, the path
+`check` and every verb use - no AWS call; `--vault` `VaultHub::token(..,
+fresh)`, only the lease leaves it). `s3 ls` / `ddb ls` name the key a
+scoped list came from (`the buckets named in AWS_S3_BUCKET_PREFIXES`).
 `cloud_cmd::run` routes `s3` / `ddb` / `vault` and `valkey keys | get`
 (`quick::is_verb`) here; `valkey list | add | rm` stay the connection
 manager. `VERBS` holds the usage lines (`usage_of`; `help_lines` feeds

@@ -94,7 +94,7 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
   error (so the status / auth note says it) and `kludge cloud check`'s
   credentials `skip` line all use it.
 - **`CommandExchange`** runs `CLOUD_LOGIN_CMD` through `sh -c` on a
-  worker (stdin null, `kill_on_drop`, 60 s timeout, the profile's env
+  worker (stdin null, `kill_on_drop`, 60 s timeout - both pipes drained as they fill (`drain`), so a timeout keeps the redacted stderr printed so far, e.g. an MFA prompt waiting on /dev/tty; `auth::source_timed` takes another timeout - the profile's env
   part applied, the five resolved values also exported as `CLOUD_*` /
   `AWS_REGION` env vars) with `{user} {password} {region} {role}
   {account}` single-quoted in one pass. stdout must be the AWS
@@ -323,19 +323,22 @@ All three traits return `BoxFut` (they're used as `dyn`), take an
 ## Resource-scoped browsing (`scoped.rs`)
 
 For a role that may read some buckets / tables but not list them.
-`Job::S3Buckets` runs `scoped::list_buckets`: `S3_BUCKETS` (comma or
-newline separated, `split_names`; `bucket_name` drops `s3://` and `/`;
-repeats dropped) is the list, `ListBuckets` never called; else
-`ListBuckets`, and on `AccessDenied` (`is_access_denied`: the code, or
-an `s3 403`) with `AWS_S3_BUCKET_PREFIXES` each prefix becomes
-`<prefix>-<account>-<region>` (`ACCOUNT_KEYS` = `AWS_S3_ACCOUNT`,
-`AWS_SAML_ACCOUNT`, `CLOUD_ACCOUNT`, the first set, dashes / spaces
-dropped; region `AWS_S3_REGION`, else `us-east-1`; no account -> the
-error plus which keys); `AccessDenied` without prefixes -> the error
-plus `- hint: ... S3_BUCKETS`; any other error as is.
-`Job::DdbTables` -> `scoped::list_tables`: `DYNAMODB_TABLES`, else
-`ListTables` (20 pages), `AccessDenied` -> `AWS_DYNAMODB_TABLES`, else
-the error plus a `DYNAMODB_TABLES` hint. The outcomes are
+`named_buckets` / `named_tables` (`Named { names, key }`) is the one
+resolver: `S3_BUCKETS` (comma or newline separated, `split_names`;
+`bucket_name` drops `s3://` and `/`; repeats dropped), else
+`AWS_S3_BUCKET_PREFIXES` expanded - each prefix `<prefix>-<account>-
+<region>` (`ACCOUNT_KEYS` = `AWS_S3_ACCOUNT`, `AWS_SAML_ACCOUNT`,
+`CLOUD_ACCOUNT`, the first set, dashes / spaces dropped; region
+`AWS_S3_REGION`, else `us-east-1`); a prefix that cannot expand is the
+error, never a listing. Tables: `DYNAMODB_TABLES`, else
+`AWS_DYNAMODB_TABLES`. Only a profile naming none gets `ListBuckets` /
+`ListTables` (20 pages); refused, `bucket_listing_error` /
+`table_listing_error` name both keys (v5.18.0: the prefixes and the
+legacy tables used to apply only after a refused listing, and a work
+role must never list). Every caller goes through it:
+`scoped::list_buckets` / `list_tables` (the `S3Buckets` / `DdbTables`
+jobs - the panes - and Adapt's table discovery), `check`, `kl cloud s3
+ls` / `ddb ls`, completions. The outcomes are
 `Outcome::S3Buckets { buckets, configured }` / `DdbTables { page,
 configured }`; the views keep `configured` and the left title reads
 `buckets N (configured)` / `tables N (configured)` (one space: the
@@ -347,11 +350,11 @@ access refusal only): `S3List` `s3:ListBucket` on the bucket, `S3Open`
 `dynamodb:Scan`. A refused `DescribeTable` in `DdbOpen` is not fatal:
 a `TableDesc` with no keys (status `?`, `raw` names the refusal) and
 the scan goes on; another describe error stops it. `kludge cloud
-check` (`check::run_with`): `S3_BUCKETS` set -> `ObjectStore::probe`
-on the first (`ListObjectsV2 s3://<b> (S3_BUCKETS, first of N): K
-key(s)`), `DYNAMODB_TABLES` -> `describe` of the first
-(`DescribeTable <t> (DYNAMODB_TABLES, first of N): <status>, <n>
-items`), failures hinted. The keys are profile keys (`PROFILE_KEYS`)
+check` (`check::run_with`): named buckets -> `ObjectStore::probe`
+on the first (`ListObjectsV2 s3://<b> (<KEY>, first of N): K
+key(s)`, `<KEY>` the key that named them), named tables -> `describe`
+of the first (`DescribeTable <t> (<KEY>, first of N): <status>, <n>
+items`), failures hinted; a bad prefix fails the s3 line. The keys are profile keys (`PROFILE_KEYS`)
 and `S3_BUCKETS` / `DYNAMODB_TABLES` are seeded empty
 (`CLOUD_SEED_KEYS`; `EnvStore::seed_cloud_keys`' `cloud_keys_v3`
 marker adds them to older profiles once). `MockDynamo::describe` logs
