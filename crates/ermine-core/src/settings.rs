@@ -2079,7 +2079,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         none_ok: true,
         supports_pattern: false,
         restart: false,
-        desc: "Languages to use for spell checking. You can check for available languages and install dictionaries using scripts/dictcli.py. Run the script with -h/--help for instructions.",
+        desc: "Languages to use for spell checking, as Chromium's dictionaries. Empty: Chromium's default (checking on). macOS checks with the system spell checker, which detects the language itself; Linux uses a Hunspell dictionary per language.",
     },
     SettingSpec {
         name: "statusbar.show",

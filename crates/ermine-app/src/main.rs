@@ -33,6 +33,8 @@ mod rpc;
 mod scheme;
 mod session;
 mod shell;
+mod site_settings;
+mod spellcheck;
 mod ui;
 
 use cef::{args::Args, *};
@@ -463,6 +465,7 @@ fn main() {
         cache_path: CefString::from(cache.join("default").to_str().unwrap()),
         log_file: CefString::from(cache.join("cef.log").to_str().unwrap()),
         log_severity: LogSeverity::WARNING,
+        accept_language_list: CefString::from(early::load().accept_languages.as_str()),
         ..Default::default()
     };
     #[cfg(target_os = "linux")]

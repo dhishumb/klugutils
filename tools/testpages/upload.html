@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>upload</title>
+<!-- `fileselect.handler = external`: clicking an input runs the configured picker;
+     `window.__files()` lists what each input got. -->
+<body style="font: 15px sans-serif; margin: 20px">
+<h1>File inputs</h1>
+<p><label>one file <input id="one" type="file"></label></p>
+<p><label>several <input id="many" type="file" multiple></label></p>
+<p><label>a folder <input id="dir" type="file" webkitdirectory></label></p>
+<p><a id="dl" href="pixel.svg?attach" download>download pixel.svg</a></p>
+<script>
+window.__files = () => JSON.stringify(Object.fromEntries(
+    ["one", "many", "dir"].map((id) => [id,
+        Array.from(document.getElementById(id).files).map((f) => f.name)])));
+</script>
+</body>

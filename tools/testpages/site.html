@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>js off</title>
+<body style="font: 15px sans-serif; margin: 20px">
+<h1>Per-site content settings</h1>
+<p>The title says <code>js on</code> once the page's script ran; without JavaScript it stays
+<code>js off</code>. <code>document.getElementById("img").naturalWidth</code> is 0 when images
+are blocked. <code>document.cookie</code> holds <code>site=1</code> when cookies are allowed.
+Try <code>:set -t -u *://localhost/* content.javascript.enabled false</code> then
+<code>:reload</code>.</p>
+<p><img id="img" src="pixel.svg" width="40" height="40" alt="pixel"></p>
+<p id="out">no script</p>
+<script>
+document.cookie = "site=1; path=/";
+document.title = "js on";
+document.getElementById("out").textContent = "script ran";
+</script>
+</body>

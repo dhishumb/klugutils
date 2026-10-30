@@ -204,12 +204,6 @@ Commands marked **Ermine** are Ermine's own; everything else is qutebrowser's de
 | `tSH` | `config-cycle -p -u *://*.{url:host}/* content.javascript.enabled` |
 | `tsu` | `config-cycle -p -t -u {url} content.javascript.enabled ;; reload` |
 | `tSu` | `config-cycle -p -u {url} content.javascript.enabled ;; reload` |
-| `tph` | `config-cycle -p -t -u *://{url:host}/* content.plugins ;; reload` |
-| `tPh` | `config-cycle -p -u *://{url:host}/* content.plugins ;; reload` |
-| `tpH` | `config-cycle -p -t -u *://*.{url:host}/* content.plugins ;; reload` |
-| `tPH` | `config-cycle -p -u *://*.{url:host}/* content.plugins ;; reload` |
-| `tpu` | `config-cycle -p -t -u {url} content.plugins ;; reload` |
-| `tPu` | `config-cycle -p -u {url} content.plugins ;; reload` |
 | `tih` | `config-cycle -p -t -u *://{url:host}/* content.images ;; reload` |
 | `tIh` | `config-cycle -p -u *://{url:host}/* content.images ;; reload` |
 | `tiH` | `config-cycle -p -t -u *://*.{url:host}/* content.images ;; reload` |
@@ -415,6 +409,7 @@ Ermine's chords for panes and tabs (the same keys as the plyterm terminal), with
 | `<Meta-p>-` | `<Alt-p>-` | `pane-masters -` | yes |
 | `<Meta-p>b` | `<Alt-p>b` | `pane-break` | yes |
 | `<Meta-p>m` | `<Alt-p>m` | `pane-move` | yes |
+| `<Meta-p>M` | `<Alt-p>M` | `tab-merge` | yes |
 | `<Meta-p>t` | `<Alt-p>t` | `pane-layout toggle` | yes |
 | `<Meta-r>` | `<Alt-r>` | `pane-rename` | yes |
 | `<Meta-p>c` | `<Alt-p>c` | `pane-rename` | yes |

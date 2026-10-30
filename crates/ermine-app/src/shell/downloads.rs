@@ -11,6 +11,10 @@ use std::path::{Path, PathBuf};
 /// line anyone can type (it starts with NUL).
 const VIEW_IN_TAB: &str = "\0view-in-tab";
 
+/// The download location prompt's title starts with this (`prompt-fileselect-external`
+/// answers only that prompt).
+pub(super) const LOCATION_PROMPT: &str = "Save file to:";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DlState {
     /// Waiting for the location prompt.
@@ -168,7 +172,7 @@ impl Shell {
         };
         let dir_for_answer = dir.clone();
         self.ask(Prompt {
-            title: format!("Save file to: ({name})"),
+            title: format!("{LOCATION_PROMPT} ({name})"),
             kind: PromptKind::Text {
                 default: suggestion,
                 suggest: None,

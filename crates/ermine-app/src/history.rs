@@ -29,6 +29,9 @@ enum Op {
         title: String,
     },
     Clear,
+    Delete {
+        url: String,
+    },
 }
 
 pub struct History {
@@ -110,6 +113,14 @@ impl History {
     pub fn clear(&mut self) {
         self.entries.clear();
         let _ = self.tx.send(Op::Clear);
+    }
+
+    /// Forget every visit of `url` (`completion-item-del`).
+    pub fn delete(&mut self, url: &str) {
+        self.entries.remove(url);
+        let _ = self.tx.send(Op::Delete {
+            url: url.to_string(),
+        });
     }
 
     /// Entries most recent first, at most `limit` (0 = all).
@@ -206,6 +217,11 @@ fn worker(path: PathBuf, rx: mpsc::Receiver<Op>) {
             Op::Clear => conn
                 .execute("DELETE FROM History", [])
                 .and_then(|_| conn.execute("DELETE FROM CompletionHistory", [])),
+            Op::Delete { url } => conn
+                .execute("DELETE FROM History WHERE url = ?1", params![url])
+                .and_then(|_| {
+                    conn.execute("DELETE FROM CompletionHistory WHERE url = ?1", params![url])
+                }),
         };
         if let Err(e) = result {
             tracing::warn!("history: {e}");

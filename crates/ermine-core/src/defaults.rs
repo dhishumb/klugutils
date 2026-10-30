@@ -219,27 +219,8 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
                 "tSu",
                 "config-cycle -p -u {url} content.javascript.enabled ;; reload",
             ),
-            (
-                "tph",
-                "config-cycle -p -t -u *://{url:host}/* content.plugins ;; reload",
-            ),
-            (
-                "tPh",
-                "config-cycle -p -u *://{url:host}/* content.plugins ;; reload",
-            ),
-            (
-                "tpH",
-                "config-cycle -p -t -u *://*.{url:host}/* content.plugins ;; reload",
-            ),
-            (
-                "tPH",
-                "config-cycle -p -u *://*.{url:host}/* content.plugins ;; reload",
-            ),
-            (
-                "tpu",
-                "config-cycle -p -t -u {url} content.plugins ;; reload",
-            ),
-            ("tPu", "config-cycle -p -u {url} content.plugins ;; reload"),
+            // qutebrowser's `tp*`/`tP*` toggle `content.plugins`: Chromium has no plugins
+            // (its PDF viewer is built in), so Ermine leaves them unbound.
             (
                 "tih",
                 "config-cycle -p -t -u *://{url:host}/* content.images ;; reload",
@@ -454,6 +435,8 @@ pub const PANE_CHORDS: &[(&str, &str)] = &[
     ("<Meta-p>-", "pane-masters -"),
     ("<Meta-p>b", "pane-break"),
     ("<Meta-p>m", "pane-move"),
+    // Ermine: the other way round, every pane of another tab into this one.
+    ("<Meta-p>M", "tab-merge"),
     ("<Meta-p>t", "pane-layout toggle"),
     ("<Meta-r>", "pane-rename"),
     ("<Meta-p>c", "pane-rename"),
@@ -582,6 +565,94 @@ mod tests {
         // dwm has no per-row size: the vertical resize chords stay unbound.
         assert_eq!(find(&all, "normal", "<Meta-Up>"), None);
         assert_eq!(find(&all, "normal", "<Meta-Down>"), None);
+    }
+
+    /// `(mode, keys, command)` pairs whose key sequences collide in one mode: equal, or one
+    /// a prefix of the other (the shorter would shadow the longer, or wait for it).
+    fn collisions(all: &[(&str, String, &str)]) -> Vec<String> {
+        let mut out = Vec::new();
+        for (i, (m1, k1, c1)) in all.iter().enumerate() {
+            let s1 = KeySequence::parse(k1).unwrap();
+            for (m2, k2, c2) in &all[i + 1..] {
+                if m1 != m2 {
+                    continue;
+                }
+                let s2 = KeySequence::parse(k2).unwrap();
+                let n = s1.len().min(s2.len());
+                if s1.slice(0..n) == s2.slice(0..n) {
+                    out.push(format!("{m1}: {k1} ({c1}) and {k2} ({c2})"));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn tab_merge_chord() {
+        for (mac, m) in [(true, "<Meta-"), (false, "<Alt-")] {
+            let all = default_bindings(mac);
+            assert_eq!(find(&all, "normal", "<Meta-p>M"), Some("tab-merge"));
+            assert_eq!(find(&all, "normal", "<Alt-p>M"), Some("tab-merge"));
+            let k = format!("{m}p>M");
+            for mode in ["insert", "passthrough"] {
+                assert_eq!(find(&all, mode, &k), Some("tab-merge"), "{mode} {k}");
+            }
+            // Shift makes it another key than `<Meta-p>m` (pane-move).
+            assert_eq!(find(&all, "normal", "<Meta-p>m"), Some("pane-move"));
+            let bad: Vec<String> = collisions(&all)
+                .into_iter()
+                .filter(|c| c.contains("tab-merge"))
+                .collect();
+            assert!(bad.is_empty(), "{bad:#?}");
+        }
+    }
+
+    /// A key that does nothing reads as broken: every default binding names a command the
+    /// shell runs. None is in the shell's `NOT_IMPLEMENTED` (crates/ermine-app/src/shell.rs,
+    /// as `docs.rs` reads it) and each has an arm in its `execute` (the `rl-*` edits share
+    /// one).
+    #[test]
+    fn default_bindings_run_implemented_commands() {
+        let path =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../ermine-app/src/shell.rs");
+        let src = std::fs::read_to_string(&path).expect("read shell.rs");
+        let section = |from: &str, to: &str| -> String {
+            let start = src
+                .find(from)
+                .unwrap_or_else(|| panic!("{from} in shell.rs"));
+            let len = src[start..]
+                .find(to)
+                .unwrap_or_else(|| panic!("{to} in shell.rs"));
+            src[start..start + len].to_string()
+        };
+        let not_implemented = section("const NOT_IMPLEMENTED: &[&str] = &[", "];");
+        let execute = section(
+            "fn execute(&mut self, inv: Invocation)",
+            "other => self.error(format!(\"{other}: not implemented yet\"))",
+        );
+        let registry = crate::commands::builtin_commands();
+        let mut bad = Vec::new();
+        for mac in [true, false] {
+            for (mode, keys, line) in default_bindings(mac) {
+                for part in line.split(";;") {
+                    let name = part.split_whitespace().next().unwrap_or("");
+                    let quoted = format!("\"{name}\"");
+                    if registry.get(name).is_none() {
+                        bad.push(format!("{mode} {keys}: {name} is no command"));
+                    } else if not_implemented.contains(&quoted) {
+                        bad.push(format!("{mode} {keys}: {name} is not implemented"));
+                    } else if !name.starts_with("rl-") && !execute.contains(&quoted) {
+                        bad.push(format!("{mode} {keys}: execute has no arm for {name}"));
+                    }
+                }
+            }
+        }
+        bad.dedup();
+        assert!(bad.is_empty(), "{bad:#?}");
+        // Arguments that used to answer "not implemented yet".
+        for gone in ["the tab stack is not implemented", "needs page link scan"] {
+            assert!(!src.contains(gone), "shell.rs still says {gone:?}");
+        }
     }
 
     #[test]

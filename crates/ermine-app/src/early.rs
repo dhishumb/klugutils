@@ -18,6 +18,12 @@ pub struct Early {
     /// `content.cookies.store` and a non-empty `auth.cookies.persist_session`: session
     /// cookies are written to disk at all (and pruned to the patterns by `cookies.rs`).
     pub store_cookies: bool,
+    /// Page behaviour that only a switch sets (`content_switches`).
+    pub content: Vec<(&'static str, Option<String>)>,
+    /// `content.headers.accept_language` as CEF's `accept_language_list` (empty: CEF's
+    /// default from the system locale). CEF rewrites Chromium's preference from it, so
+    /// it cannot change at runtime.
+    pub accept_languages: String,
 }
 
 static EARLY: OnceLock<Early> = OnceLock::new();
@@ -45,6 +51,10 @@ pub fn load() -> &'static Early {
                 && !config
                     .get_str_list("auth.cookies.persist_session")
                     .is_empty(),
+            content: content_switches(&config),
+            accept_languages: crate::site_settings::accept_languages(
+                &config.get_string("content.headers.accept_language"),
+            ),
         }
     })
 }
@@ -108,6 +118,45 @@ pub fn switches(early: &Early) -> Vec<(&'static str, Option<String>)> {
     if early.darkmode {
         out.push(("enable-features", Some("WebContentsForceDark".into())));
     }
+    out.extend(early.content.iter().cloned());
+    out
+}
+
+/// Settings Chromium only takes as a switch, so they need a restart (qutebrowser's
+/// `qtargs.py` mapping): `content.autoplay`, `scrolling.smooth`,
+/// `content.prefers_reduced_motion`, `content.webrtc_ip_handling_policy`,
+/// `content.cache.size` and `content.hyperlink_auditing`. Global values only.
+pub fn content_switches(config: &Config) -> Vec<(&'static str, Option<String>)> {
+    let mut out = Vec::new();
+    if !config.get_bool("content.autoplay") {
+        out.push(("autoplay-policy", Some("user-gesture-required".into())));
+    }
+    out.push(if config.get_bool("scrolling.smooth") {
+        ("enable-smooth-scrolling", None)
+    } else {
+        ("disable-smooth-scrolling", None)
+    });
+    if config.get_bool("content.prefers_reduced_motion") {
+        out.push(("force-prefers-reduced-motion", None));
+    }
+    let policy = match config
+        .get_string("content.webrtc_ip_handling_policy")
+        .as_str()
+    {
+        "default-public-and-private-interfaces" => Some("default_public_and_private_interfaces"),
+        "default-public-interface-only" => Some("default_public_interface_only"),
+        "disable-non-proxied-udp" => Some("disable_non_proxied_udp"),
+        _ => None, // all-interfaces: Chromium's default
+    };
+    if let Some(p) = policy {
+        out.push(("force-webrtc-ip-handling-policy", Some(p.into())));
+    }
+    if let Some(bytes) = config.get("content.cache.size").as_int() {
+        out.push(("disk-cache-size", Some(bytes.max(0).to_string())));
+    }
+    if !config.get_bool("content.hyperlink_auditing") {
+        out.push(("no-pings", None));
+    }
     out
 }
 
@@ -124,6 +173,8 @@ mod tests {
             darkmode: false,
             system_dark,
             store_cookies: true,
+            content: vec![],
+            accept_languages: String::new(),
         }
     }
 
@@ -162,6 +213,43 @@ mod tests {
         assert_eq!(
             switches(&e),
             vec![("enable-features", Some("WebContentsForceDark".into()))]
+        );
+    }
+
+    #[test]
+    fn content_switch_list() {
+        let config = |toml: &str| {
+            let mut c = Config::new();
+            c.load_toml(toml, Scope::File).unwrap();
+            c
+        };
+        // qutebrowser's defaults: smooth scrolling and hyperlink auditing off.
+        assert_eq!(
+            content_switches(&config("")),
+            vec![("disable-smooth-scrolling", None), ("no-pings", None)]
+        );
+        let all = config(
+            r#"
+"content.autoplay" = false
+"scrolling.smooth" = true
+"content.prefers_reduced_motion" = true
+"content.webrtc_ip_handling_policy" = "default-public-interface-only"
+"content.cache.size" = 52428800
+"content.hyperlink_auditing" = true
+"#,
+        );
+        assert_eq!(
+            content_switches(&all),
+            vec![
+                ("autoplay-policy", Some("user-gesture-required".into())),
+                ("enable-smooth-scrolling", None),
+                ("force-prefers-reduced-motion", None),
+                (
+                    "force-webrtc-ip-handling-policy",
+                    Some("default_public_interface_only".into())
+                ),
+                ("disk-cache-size", Some("52428800".into())),
+            ]
         );
     }
 }

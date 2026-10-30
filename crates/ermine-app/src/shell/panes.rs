@@ -316,6 +316,7 @@ impl Shell {
             && self.current != idx
         {
             self.last_tab = Some(t.focused_pane().id);
+            self.push_focus_stack();
         }
         self.current = idx;
         self.relayout();

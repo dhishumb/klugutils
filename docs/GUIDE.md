@@ -51,7 +51,7 @@ Bookmark folders, step by step:
 - `v` starts [caret mode](#caret-mode): select text with the keyboard, `y` copies it.
 - `;p` opens a link in a [pane](#tabs-and-panes) beside the page.
 - `<Meta-p>b` breaks a pane out into its own tab, `<Meta-p>m` moves it to another tab,
-  `:tab-merge 2` pulls tab 2's panes into this one.
+  `<Meta-p>M 2` (`:tab-merge 2`) pulls tab 2's panes into this one.
 - `:tab-select 2.3` (or `gt` and completion) focuses pane 3 of tab 2; `ermine://tabs`
   lists every tab and pane as links.
 - `gM` files a bookmark in a folder (`Work/Jira`); `ermine://bookmarks` moves, renames
@@ -130,8 +130,9 @@ history, settings and their values, tabs, sessions. `<Up>`/`<Down>` walk the com
 | `:open URL` | open here; `-t` new tab, `-b` background tab, `-w` new window, `-p` private window, `-P` new pane |
 | `:open words` | search with the `DEFAULT` engine in `url.searchengines` |
 | `:open gh ermine` | search with the engine named `gh`, if you defined one |
-| `:back`, `:forward` | history of this page; `H`, `L` |
-| `:navigate up` | up one URL level (`gu`); `increment`/`decrement` change the last number |
+| `:back`, `:forward` | history of this page; `H`, `L`; with `-t` in a new tab (`th`, `tl`) |
+| `:navigate next`, `prev` | the next, previous page (`]]`, `[[`): a `rel=next` link, else a link reading "Next", "More", "Older" (`hints.next_regexes`, `prev_regexes`) |
+| `:navigate up` | up one URL level (`gu`); `increment`/`decrement` change the last number (in `url.incdec_segments`) |
 | `/text`, `?text` | find forward, backward; `n`/`N` next, previous |
 | `:zoom 125` | zoom; `+`/`-`/`=` |
 
@@ -189,7 +190,7 @@ means the focused pane of the current tab; `tab-*` commands act on whole tabs.
 | `<Meta-p>=`, `<Meta-p>-` | `:pane-masters +`, `-` | more, fewer panes in the master column |
 | `<Meta-p>b` | `:pane-break` | move the pane into a new tab |
 | `<Meta-p>m` then a digit | `:pane-move [N\|new]` | move the pane to tab N |
-| | `:tab-merge [N]` | pull every pane of tab N into this tab |
+| `<Meta-p>M` then a digit | `:tab-merge [N]` | pull every pane of tab N into this tab |
 | `<Meta-r>`, `<Meta-p>c` | `:pane-rename` | name the pane |
 | `;p` | `:hint links pane` | open a link in a new pane |
 

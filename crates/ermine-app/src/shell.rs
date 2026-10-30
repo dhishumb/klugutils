@@ -29,9 +29,11 @@ mod caret;
 mod chrome;
 mod downloads;
 mod extra;
+mod fileselect;
 pub use downloads::DOWNLOAD_ROW_H;
 mod hints;
 mod marks;
+mod nav;
 pub mod pages;
 mod panes;
 mod permissions;
@@ -237,6 +239,9 @@ fn pump() {
 fn after(event_loop: &ActiveEventLoop) {
     // Windows asked for by commands are created here, where the event loop is at hand.
     let pending = with_shell(|s| s.take_pending_windows()).unwrap_or_default();
+    // `window.hide_decoration`: no title bar or frame (new windows).
+    let decorated =
+        !with_shell(|s| s.core.config.get_bool("window.hide_decoration")).unwrap_or(false);
     for p in pending {
         let mut attrs = Window::default_attributes()
             .with_title(if p.private {
@@ -244,6 +249,7 @@ fn after(event_loop: &ActiveEventLoop) {
             } else {
                 "Ermine"
             })
+            .with_decorations(decorated)
             .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0));
         // A restored window goes back where it was (session geometry).
         if let Some(g) = p.geometry {
@@ -406,6 +412,9 @@ impl Core {
         crate::auth::sync(cfg);
         crate::entra::sync(cfg);
         crate::hardening::sync_jit(cfg);
+        crate::site_settings::sync(cfg);
+        fileselect::sync(cfg);
+        crate::spellcheck::sync(cfg);
         crate::cookies::configure(
             cfg.get_str_list("auth.cookies.persist_session")
                 .iter()
@@ -479,7 +488,6 @@ const NOT_IMPLEMENTED: &[&str] = &[
     "debug-set-fake-clipboard",
     "debug-trace",
     "debug-webaction",
-    "devtools-focus",
     "process",
 ];
 
@@ -621,6 +629,8 @@ pub struct Shell {
     current: usize,
     /// Browser id of the previously focused tab (`tab-focus last`).
     last_tab: Option<i32>,
+    /// The tabs the focus left, for `tab-focus stack-prev`/`stack-next` (per window).
+    focus_stack: ermine_core::focusstack::FocusStack<u64>,
     /// Closed tabs and panes, most recent last (`undo`).
     closed_tabs: Vec<SessionTab>,
     /// Panes whose browsers are closing (see `Pane`), until `on_before_close`.
@@ -735,6 +745,7 @@ impl Shell {
             tabs: Vec::new(),
             current: 0,
             last_tab: None,
+            focus_stack: ermine_core::focusstack::FocusStack::new(10),
             closed_tabs: Vec::new(),
             closing_panes: Vec::new(),
             select_prev_on_close: false,
@@ -886,6 +897,8 @@ impl Shell {
                 crate::hardening::read_switches();
                 crate::hardening::spawn_startup_check();
                 crate::hardening::jit_ready();
+                crate::site_settings::ready();
+                crate::spellcheck::ready();
                 crate::scheme::register();
                 crate::cookies::prune();
                 self.load_greasemonkey(true);
@@ -1037,6 +1050,7 @@ impl Shell {
         }
         let attrs = Window::default_attributes()
             .with_title("Ermine")
+            .with_decorations(!self.core.config.get_bool("window.hide_decoration"))
             .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0));
         let window = Arc::new(event_loop.create_window(attrs).expect("window"));
         self.gfx = Some(ui::Gfx::new(window.clone()));
@@ -1106,7 +1120,7 @@ impl Shell {
                     self.gfx = None;
                     self.window = None;
                 } else {
-                    self.quit();
+                    self.quit_confirmed(None);
                 }
             }
             WindowEvent::Resized(size) => {
@@ -1317,13 +1331,23 @@ impl Shell {
                 platform::set_child_visible(h.window_handle(), false);
             }
         }
+        // `content.mute`: a new pane starts muted (`tab-mute` unmutes it).
+        let muted = self
+            .core
+            .config
+            .get_for("content.mute", Some(url))
+            .as_bool()
+            == Some(true);
+        if muted && let Some(h) = browser.host() {
+            h.set_audio_muted(1);
+        }
         Pane {
             browser,
             id,
             title: String::new(),
             url: url.to_string(),
             loading: true,
-            muted: false,
+            muted,
             name: None,
             saved_mode: None,
             devtools: None,
@@ -1410,6 +1434,7 @@ impl Shell {
             && let Some(id) = from
         {
             self.last_tab = Some(id);
+            self.push_focus_stack();
         }
         self.current = idx;
         self.tabbar_switched();
@@ -2061,7 +2086,7 @@ impl Shell {
             && ev.modifiers == Modifiers::META
             && ev.key == Key(b'Q' as u32)
         {
-            self.quit();
+            self.quit_confirmed(None);
             return true;
         }
         false
@@ -2319,8 +2344,7 @@ impl Shell {
                 let url = self.start_page();
                 self.navigate(&url);
             }
-            "back" => self.eval_js(&format!("history.go(-{n})")),
-            "forward" => self.eval_js(&format!("history.go({n})")),
+            "back" | "forward" => self.cmd_history(inv.name == "back", n, nav::Target::of(args)),
             "reload" => {
                 if let Some(b) = self.current_browser() {
                     if args.flag("force") {
@@ -2340,6 +2364,7 @@ impl Shell {
                     h.print();
                 }
             }
+            "devtools-focus" => self.cmd_devtools_focus(),
             "devtools" => {
                 if let Some(h) = self.host() {
                     h.show_dev_tools(None, None, None, None);
@@ -2471,15 +2496,13 @@ impl Shell {
                 let text = self.state.cmdline.clone();
                 let rapid = args.flag("rapid");
                 let entry = text.trim_start_matches(':').trim().to_string();
-                if !entry.is_empty() && self.cmd_history.last() != Some(&entry) {
+                // `completion.cmd_history_max_items`: 0 keeps none, -1 keeps all.
+                let max = self.core.config.get_int("completion.cmd_history_max_items");
+                if max != 0 && !entry.is_empty() && self.cmd_history.last() != Some(&entry) {
                     self.cmd_history.push(entry);
-                    let max = self
-                        .core
-                        .config
-                        .get_int("completion.cmd_history_max")
-                        .max(0) as usize;
-                    if max > 0 && self.cmd_history.len() > max {
-                        self.cmd_history.remove(0);
+                    if let Ok(max) = usize::try_from(max) {
+                        let extra = self.cmd_history.len().saturating_sub(max);
+                        self.cmd_history.drain(..extra);
                     }
                 }
                 if !rapid {
@@ -2523,9 +2546,7 @@ impl Shell {
                     None => self.error("No completion item selected".into()),
                 }
             }
-            "completion-item-del" => {
-                self.info("completion-item-del: nothing to delete here yet (no history)".into())
-            }
+            "completion-item-del" => self.cmd_completion_item_del(),
             "cmd-repeat-last" => {
                 if let Some((text, c)) = self.last_command.get(&self.core.modeman.mode).cloned() {
                     self.run_command_line(&text, count.or(c));
@@ -2573,11 +2594,11 @@ impl Shell {
                     w.set_fullscreen(on.then_some(Fullscreen::Borderless(None)));
                 }
             }
-            "navigate" => self.navigate_cmd(args.pos(0).unwrap_or(""), n),
-            "quit" => self.quit(),
+            "navigate" => self.cmd_navigate(args.pos(0).unwrap_or(""), n, nav::Target::of(args)),
+            "quit" => self.cmd_quit(args.flag("save"), args.pos(0)),
             "close" => match self.window.as_ref().map(|w| w.id()) {
                 Some(id) => self.close_window_or_quit(id),
-                None => self.quit(),
+                None => self.quit_confirmed(None),
             },
             "tab-next" => self.tab_step(n),
             "tab-prev" => self.tab_step(-n),
@@ -2678,6 +2699,8 @@ impl Shell {
                     }
                 }
             }
+            // qutebrowser's `:set` without an option: the settings page.
+            "set" if args.pos(0).is_none() => self.navigate("ermine://settings"),
             "set" => self.cmd_set(
                 args.pos(0),
                 args.pos(1),
@@ -2780,6 +2803,7 @@ impl Shell {
                         if args.flag("print") {
                             self.info(format!("{option} = {v}"));
                         }
+                        self.setting_note(&option);
                     }
                     Err(e) => self.error(e.to_string()),
                 }
@@ -2875,9 +2899,7 @@ impl Shell {
                     None => self.error("No prompt active".into()),
                 }
             }
-            "prompt-fileselect-external" => {
-                self.error(format!("{}: not implemented yet", inv.name))
-            }
+            "prompt-fileselect-external" => self.cmd_prompt_fileselect_external(),
             "download"
             | "download-cancel"
             | "download-clear"
@@ -3152,9 +3174,7 @@ impl Shell {
                     None => self.error("The last tab was closed!".into()),
                 }
             }
-            "stack-next" | "stack-prev" => self.error(format!(
-                "tab-focus {index}: the tab stack is not implemented yet"
-            )),
+            "stack-next" | "stack-prev" => self.tab_focus_stack(index == "stack-next"),
             _ => match index.parse::<i64>() {
                 Ok(i) => self.tab_focus_index(i),
                 Err(_) => self.error(format!("Invalid tab index: {index}")),
@@ -3919,7 +3939,8 @@ impl Shell {
                 Err(e) => return self.error(e.to_string()),
             }
             let msg = show(self, name);
-            return self.info(msg);
+            self.info(msg);
+            return self.setting_note(name);
         }
         let Some(value) = value else {
             if ermine_core::config::spec(option).is_none() {
@@ -3939,8 +3960,22 @@ impl Shell {
                     let msg = show(self, option);
                     self.info(msg);
                 }
+                self.setting_note(option);
             }
             Err(e) => self.error(e.to_string()),
+        }
+    }
+
+    /// A setting was just changed: say so when Ermine accepts it but does not act on it,
+    /// or applies it only later (`ermine_core::support`).
+    fn setting_note(&mut self, name: &str) {
+        if let Some(msg) = ermine_core::support::warning(name) {
+            tracing::warn!("{msg}");
+            self.message_shown("warning", &msg);
+            self.state.message = Some(msg);
+            self.request_redraw();
+        } else if let Some(when) = ermine_core::support::applies(name) {
+            self.info(format!("{name} takes effect {when}"));
         }
     }
 
@@ -4048,7 +4083,10 @@ impl Shell {
             }
         };
         match self.core.config.set(&option, value, None, scope_of(temp)) {
-            Ok(()) => self.after_config_change(temp),
+            Ok(()) => {
+                self.after_config_change(temp);
+                self.setting_note(&option);
+            }
             Err(e) => self.error(e.to_string()),
         }
     }
@@ -4150,19 +4188,38 @@ impl Shell {
         }
     }
 
-    /// Per-site content settings applied when a tab's browser is created.
+    /// The settings a tab's browser is created with (CEF fixes them for its life): WebGL,
+    /// clipboard access, `window.close()`, the background colour and local storage, per
+    /// site where they support patterns. JavaScript, images and cookies are content
+    /// settings instead, applied at each navigation, and fonts are preferences
+    /// (`site_settings.rs`).
     fn browser_settings_for(&self, url: &str) -> BrowserSettings {
+        let cfg = &self.core.config;
+        let get = |name: &str| cfg.get_for(name, Some(url));
         let state = |name: &str| -> State {
-            match self.core.config.get_for(name, Some(url)).as_bool() {
+            match get(name).as_bool() {
                 Some(true) => State::ENABLED,
                 Some(false) => State::DISABLED,
                 None => State::DEFAULT,
             }
         };
+        let (access, paste) = match get("content.javascript.clipboard").as_str() {
+            Some("none") => (State::DISABLED, State::DISABLED),
+            Some("access") => (State::ENABLED, State::DISABLED),
+            Some("access-paste") => (State::ENABLED, State::ENABLED),
+            _ => (State::DEFAULT, State::DEFAULT),
+        };
+        let bg = ui::parse_color(&cfg.get_string("colors.webpage.bg"), egui::Color32::WHITE);
         BrowserSettings {
-            javascript: state("content.javascript.enabled"),
-            image_loading: state("content.images"),
+            javascript_close_windows: match get("content.javascript.can_close_tabs").as_bool() {
+                Some(true) => State::ENABLED,
+                _ => State::DEFAULT,
+            },
+            javascript_access_clipboard: access,
+            javascript_dom_paste: paste,
             local_storage: state("content.local_storage"),
+            webgl: state("content.webgl"),
+            background_color: u32::from_be_bytes([0xFF, bg.r(), bg.g(), bg.b()]),
             ..Default::default()
         }
     }
@@ -4193,6 +4250,14 @@ impl Shell {
         }
         let engines = self.core.config.get("url.searchengines");
         let auto_search = self.core.config.get_string("url.auto_search");
+        // `url.open_base_url`: a search engine's name alone opens the engine's site.
+        if input != "DEFAULT"
+            && self.core.config.get_bool("url.open_base_url")
+            && let Some(template) = engines.get(input).and_then(|v| v.as_str())
+            && let Ok(u) = url::Url::parse(&template.replace("{}", ""))
+        {
+            return format!("{}/", u.origin().ascii_serialization());
+        }
         let (engine, term) = match input.split_once(char::is_whitespace) {
             Some((e, rest)) if engines.get(e).is_some() => (e.to_string(), rest.trim().to_string()),
             _ => ("DEFAULT".to_string(), input.to_string()),
@@ -4246,7 +4311,24 @@ impl Shell {
     fn yank(&mut self, what: &str, quiet: bool) {
         let url = self.state.url.clone();
         let (label, text) = match what {
-            "url" | "pretty-url" => ("URL", url.clone()),
+            // Without the tracking parameters (`url.yank_ignored_parameters`).
+            "url" | "pretty-url" => {
+                let ignored = self
+                    .core
+                    .config
+                    .get_for("url.yank_ignored_parameters", Some(&url));
+                let ignored: Vec<String> = match ignored {
+                    Value::List(v) => v
+                        .iter()
+                        .filter_map(|p| p.as_str().map(str::to_string))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                (
+                    "URL",
+                    ermine_core::navigate::strip_query_params(&url, &ignored),
+                )
+            }
             "title" => ("title", self.state.title.clone()),
             "domain" => (
                 "domain",
@@ -4264,61 +4346,6 @@ impl Shell {
                 }
             }
             Err(e) => self.error(format!("Clipboard: {e}")),
-        }
-    }
-
-    fn navigate_cmd(&mut self, what: &str, n: i64) {
-        let Ok(mut u) = url::Url::parse(&self.state.url) else {
-            return self.error("Current URL is invalid!".into());
-        };
-        match what {
-            "up" => {
-                let mut segments: Vec<String> = u
-                    .path_segments()
-                    .map(|s| s.map(str::to_string).collect())
-                    .unwrap_or_default();
-                for _ in 0..n {
-                    if segments.last().is_some_and(|s| s.is_empty()) {
-                        segments.pop();
-                    }
-                    segments.pop();
-                }
-                u.set_query(None);
-                u.set_fragment(None);
-                let path = if segments.is_empty() {
-                    "/".to_string()
-                } else {
-                    format!("/{}/", segments.join("/"))
-                };
-                u.set_path(&path);
-                self.navigate(u.as_str());
-            }
-            "strip" => {
-                u.set_query(None);
-                u.set_fragment(None);
-                self.navigate(u.as_str());
-            }
-            "increment" | "decrement" => {
-                let s = u.to_string();
-                let Some(m) = s.rfind(|c: char| c.is_ascii_digit()) else {
-                    return self.error("No number found in URL!".into());
-                };
-                let start = s[..=m]
-                    .rfind(|c: char| !c.is_ascii_digit())
-                    .map_or(0, |i| i + 1);
-                let num: i64 = s[start..=m].parse().unwrap_or(0);
-                let new = if what == "increment" {
-                    num + n
-                } else {
-                    (num - n).max(0)
-                };
-                let width = m + 1 - start;
-                self.navigate(&format!("{}{:0width$}{}", &s[..start], new, &s[m + 1..]));
-            }
-            "prev" | "next" => self.error(format!(
-                "navigate {what}: not implemented yet (needs page link scan)"
-            )),
-            other => self.error(format!("navigate: Invalid value {other}")),
         }
     }
 }
@@ -4395,6 +4422,9 @@ wrap_client! {
         }
         fn find_handler(&self) -> Option<FindHandler> {
             Some(ErmineFindHandler::new())
+        }
+        fn dialog_handler(&self) -> Option<DialogHandler> {
+            Some(fileselect::ErmineDialogHandler::new())
         }
     }
 }
@@ -4871,7 +4901,8 @@ wrap_request_handler! {
         }
 
         /// Every navigation of every frame, redirects included, on the UI thread before
-        /// Chromium picks the renderer: `content.javascript.jit` for the URL's site.
+        /// Chromium picks the renderer: `content.javascript.jit` for the URL's site, and
+        /// the per-site content settings (`site_settings.rs`) for its origin.
         fn on_before_browse(
             &self,
             browser: Option<&mut Browser>,
@@ -4882,7 +4913,9 @@ wrap_request_handler! {
         ) -> ::std::os::raw::c_int {
             let context = browser.and_then(|b| b.host()).and_then(|h| h.request_context());
             if let (Some(context), Some(request)) = (context, request) {
-                crate::hardening::jit_navigation(&context, &userfree(&request.url()));
+                let url = userfree(&request.url());
+                crate::hardening::jit_navigation(&context, &url);
+                crate::site_settings::navigation(&context, &url);
             }
             0
         }

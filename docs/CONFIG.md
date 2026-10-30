@@ -84,6 +84,28 @@ match = "https://intranet.corp.example.com/*"
 Patterns are `scheme://host/path` with `*` wildcards: `*://*.example.org/*` covers the
 domain and its subdomains over any scheme.
 
+`content.javascript.enabled`, `content.images` and `content.cookies.accept` change on the
+next load of a matching page, as Chrome's site settings do: `:set -u '*://*.example.org/*'
+content.javascript.enabled false` then `:reload` (`tsh` and `tsu` toggle it for the current
+site). Settings a tab's browser is made with (`content.webgl`, `content.local_storage`,
+`content.javascript.clipboard`, ...) apply to tabs opened after the change; `:set` says so.
+
+### File pickers
+
+`fileselect.handler = "external"` hands a page's file input to a command instead of the
+system panel. The command writes the chosen paths, one per line, to the file `{}` stands
+for, or prints them when there is no `{}`. On macOS, AppleScript's chooser can stand in
+for the system panel:
+
+```toml
+"fileselect.handler" = "external"
+"fileselect.single_file.command" = ["osascript", "-e", "POSIX path of (choose file)"]
+```
+
+`fileselect.multiple_files.command` takes any command that prints one path per line.
+Folder uploads keep the system panel. In a download location prompt, `<Alt-e>`
+(`:prompt-fileselect-external`) picks the folder with `fileselect.folder.command`.
+
 ### The JavaScript JIT
 
 `content.javascript.jit = false` runs a site's JavaScript in V8's interpreter only, as
