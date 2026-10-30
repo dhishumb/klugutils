@@ -81,6 +81,9 @@ Bookmark folders, step by step:
 - `auto_save.session = true` reopens your tabs after a crash or restart, as Chrome does.
 - `ermine --check-config` checks your config without starting the browser.
 - `:adblock-update` once, and ads are blocked from then on.
+- Many tabs of the same few sites? `qt.chromium.process_model = "process-per-site"` lets
+  them share renderers: ten such tabs took 40% less memory on macOS
+  ([CONFIG.md](CONFIG.md#memory-and-speed)).
 - JSON and Markdown files show [pretty-printed and rendered](#json-and-markdown-files);
   the Raw checkbox at the top shows the text as served.
 

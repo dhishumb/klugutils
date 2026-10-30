@@ -1,0 +1,164 @@
+# Performance
+
+Ermine is Chromium plus a Rust layer, and it is measured against itself, release by
+release: how fast it starts, how much memory and CPU it takes, and how long a key takes
+to change the screen. `tools/perf.py` takes every number below; rerun it for each
+release and add a column.
+
+## Running it
+
+```sh
+cargo xtask bundle --release
+python3 -I tools/perf.py --adblock-cache ~/.cache/ermine-perf --json perf-new.json \
+    --compare perf-old.json          # --app OTHER.app measures another bundle
+```
+
+It takes about 15 minutes. `--only startup,session,latency,pages,models` picks
+sections, `--runs N` (default 5) the repeats, `--keep` keeps the throwaway profiles and
+their logs. Every instance gets a fresh `ERMINE_DIR` with 5000 history entries, its own RPC
+socket and local pages from a server inside the script, and is ended with RPC `quit`.
+`--adblock-cache DIR` copies the block lists into each profile (an empty DIR is filled by
+one `:adblock-update`, the only network use).
+
+- **Release builds only.** The dev profile builds `ermine-app` at `opt-level = 1`: a
+  blocking decision took 131 µs there and 3 µs in a release build.
+- **Noise.** Close other heavy work (builds, video), stay on one display, and keep the
+  machine on power. The table header prints the load average. Repeat a section and take
+  the median of the repeats: memory and idle CPU are one sample per session, and two
+  sessions minutes apart differed by 10 MiB and 1% CPU. The first launch of a newly
+  built bundle is not measured (macOS scans a new executable, 2 s).
+- **Keys.** macOS posts them with `cargo xtask keys --pid` (the terminal needs the
+  Accessibility permission); Linux uses `xdotool`, which needs a window manager. The other
+  sections run under a bare Xvfb.
+- **Latency** is read from Ermine's log (`ermine_perf` lines: `key in`, `key done`,
+  `frame`, `completion`, `address`, `loading`) and from wall-clock stamps the test pages
+  take (scroll and visibility events, hint labels added, navigation start), one clock.
+  A release without those log lines prints `-` for them.
+- `ERMINE_BENCH_LISTS=DIR cargo test --release -p ermine-app should_block_cost --
+  --ignored --nocapture` times one blocking decision against real lists.
+
+## The metrics
+
+| Metric | What |
+|---|---|
+| startup cold / warm | process start to the first page's load end; fresh profile / second start |
+| new tab | `:open -t` of a local page to its load end |
+| heavy page | 300 images, 65 scripts (5 of them EasyList blocks), 20 stylesheets: load time with blocking off and on |
+| memory | footprint (macOS) or PSS (Linux) of every process, with 1 tab and with 10, per process kind (`tools/memstat.sh`) |
+| idle CPU | 10 tabs, 60 s untouched: the browser process and all processes; CEF pumps and chrome redraws per second |
+| busy tabs | 10 background tabs running a 60 Hz `setInterval` animation, then one of them visible |
+| key latency | key event to the screen change: command line, typed character with the completion, scrolling, keyhint, hints, following a hint, `o` URL, statusbar URL, tab switch |
+| pages | `ermine://start`, `keys`, `bookmarks` and a local page to load end; an RPC `js.eval` round trip |
+| process models | renderers and memory for 10 tabs of two sites in each model; a page with a cross-site iframe (site isolation) |
+
+## Targets
+
+| Metric | Target | 1.4.0 | Unreleased |
+|---|---|---|---|
+| startup, warm (macOS) | ≤ 600 ms | 3509 ms | 511 ms |
+| new tab | ≤ 25 ms | 23 ms | 22 ms |
+| blocking on, heavy page | ≤ 3% slower than off | within noise | within noise |
+| idle CPU, 10 tabs, browser process | ≤ 0.5% | 2.5% | 0.7% |
+| chrome redraws at idle | 0 | 9–11/s | 0.15/s |
+| 10 busy background tabs, all processes | ≤ 2.5% | 3.7% (Linux 83%) | 2.1% (Linux 0.2%) |
+| browser process, 10 tabs | ≤ 100 MiB | 113 MiB | 100 MiB |
+| any key to the screen, slowest (hints aside) | ≤ 4 ms | 8.9 ms (completion; dev build) | 3.0 ms (keyhint, after its delay) |
+| hint labels on 500 links | ≤ 16 ms (a 60 Hz frame) | 10 ms (dev build) | 12 ms |
+
+## Results
+
+macOS 27.0, M1 Max, 64 GB, release bundles, 1.4.0 and Unreleased run back to back (load
+average 3 to 5 from other work on the machine; the session section three times, startup
+twice, five runs each; medians):
+
+| Metric | 1.4.0 | Unreleased |
+|---|---|---|
+| startup cold | 3544 ms | 561 ms |
+| startup warm | 3509 ms | 511 ms |
+| new tab | 23 ms | 22 ms |
+| heavy page, blocking off / on | 227 / 218 ms | 224 / 221 ms |
+| memory, 1 tab, all / browser process | 242 / 94 MiB | 239 / 89 MiB |
+| memory, 10 tabs, all / browser process | 597 / 113 MiB | 587 / 100 MiB |
+| idle CPU, 10 tabs, browser process / all | 2.48 / 3.10% | 0.72 / 1.43% |
+| 10 busy background tabs, browser process / all | 2.00 / 3.67% | 0.57 / 2.10% |
+| one busy tab visible, browser process / all | 6.4 / 31% | 1.2 / 23% |
+| RPC `js.eval` round trip | 1.45 ms | 1.06 ms |
+| 10 tabs `process-per-site` | 621 MiB (setting ignored) | 366 MiB |
+
+Key latency, macOS. 1.4.0 has no `ermine_perf` lines, so its column is a dev build of
+1.4.0 with only those lines added, against a dev build of the changes; the last column
+is the Unreleased release bundle:
+
+| Key | 1.4.0 (dev) | Unreleased (dev) | Unreleased |
+|---|---|---|---|
+| `:` to the command line | 5.6 ms | 3.3 ms | 2.6 ms |
+| typed character, completion filtered | 1.0 ms, list 8.9 ms | 3.1 ms, same frame | 2.8 ms |
+| completion rebuild per key (CPU) | 2.5 ms | 0.3 ms | 0.4 ms |
+| `j` `k` `<Ctrl-d>` `gg` `G` to the scroll | 0.7–1.0 ms | 0.7–1.0 ms | 0.7–1.1 ms |
+| `<Down>` (Chromium's own) to the scroll; its animation | 10.5 ms; 133 ms | 0.7 ms; none | 0.6 ms; none |
+| key handled in Ermine (CPU) | 0.08 ms | 0.08 ms | 0.08 ms |
+| keyhint, after `keyhint.delay` | 1.8 ms | 3.8 ms | 3.0 ms |
+| `f` to hint labels (500 links) | 10.0 ms | 10.1 ms | 12.4 ms |
+| hint key to navigation start | 11.9 ms | 7.0 ms | 9.4 ms |
+| `o` URL Return to navigation start | 1.2 ms | 1.2 ms | 1.2 ms |
+| URL change to statusbar frame | 5.1 ms | 2.7 ms | 2.4 ms |
+| `J` `K` `<Meta-3>` to the page's next frame | 2.1–2.3 ms | 2.3–2.6 ms | 2.3–2.5 ms |
+
+Linux, megabox (Arch, x86_64, Xvfb, software rendering), Unreleased, three runs: a
+release bundle before the X11 visibility fix gave startup 219 ms cold and 218 ms warm,
+`ermine://` pages 12 to 14 ms, and 634 MiB for 10 tabs (567 MiB with `process-per-site`);
+a dev bundle with it gave a new tab in 14 ms, the heavy page in 98 ms (blocking off) and
+105 ms (on), idle CPU 0.13% (browser) and 0.53% (all), and 0.2% for 10 busy background
+tabs, which took 83% before the fix.
+
+## What was found
+
+Fixed:
+
+- **Startup (macOS), 3.5 s to 0.5 s.** Creating the profile inside `cef::initialize`
+  asked macOS's passkey agent over a synchronous XPC whether the device is set up for
+  passkeys (the default of Chrome's "create passkeys in iCloud Keychain" preference): 2.1
+  to 2.9 s on the main thread, found by sampling the start and symbolizing the stack with
+  CEF's release symbols. `--disable-features=WebAuthnICloudKeychainUseDeviceConfiguredForPasskeys`
+  (`early::MAC_DISABLED_FEATURES`) makes Chromium ask iCloud Drive's token instead.
+  The harness this was measured in may make that XPC slower than a desktop session does.
+- **The chrome redrew 10 times a second.** `tick` runs at every wake-up, which is every
+  CEF heartbeat (30 Hz) while Chromium works, and its `process_mode_events` asked for a
+  redraw each time. It now redraws only when a mode event happened.
+- **A frame drawn within a refresh of the previous one blocked the main thread** in
+  `get_current_texture` until the display took the last one (two swapchain images), with
+  CEF's pump, keys and RPC waiting: a burst of `js.eval` calls was answered one per 16 ms,
+  and the statusbar showed a new URL 13 ms late. Such a frame is now drawn when an image
+  is free (`Gfx::not_before`), the main thread free meanwhile.
+- **Completion one frame behind the typed character, and 2.5 ms of work per key.** The list
+  is refiltered before the frame is painted (egui runs a second pass), its history,
+  sessions and bindings are copied once per command line instead of per key, and the
+  panel no longer clones every row each frame.
+- **Chromium's own scrolling animated** (arrow keys, Space, the wheel) over 130 ms though
+  `scrolling.smooth` is off; it is passed as `--disable-smooth-scrolling`, as qutebrowser
+  does.
+- **Background tabs on Linux were never hidden to Chromium**, so they rendered every frame:
+  X11 tells Chromium a view is hidden when it is covered, not when it is unmapped.
+  `relayout` raises the shown panes before it unmaps the others, and a pane created
+  hidden starts one pixel small. Ten busy background tabs: 83% of a core to 0.2%.
+- **Blocked hosts in a third of the memory**: 77,000 hostnames as one sorted string with
+  offsets (1.8 MiB) instead of a `HashSet<String>` (5.1 MiB), and no allocation per
+  lookup. The adblock engine itself takes 5.9 MiB.
+
+Measured and left alone:
+
+- Blocking costs 3 µs per request in a release build (1 ms for the heavy page's 380
+  requests); with blocking on, every request getting a `ResourceRequestHandler` made no
+  difference that showed above the noise.
+- `BrowserHost::was_hidden` does nothing for windowed browsers (CEF documents it for
+  windowless rendering only; on Linux it changed neither `document.visibilityState` nor
+  the CPU). macOS's `setHidden:` already hides a pane to Chromium: 10 busy background tabs
+  cost 2% together, one visible one 20%.
+- `--renderer-process-limit=2`: 10 tabs of two sites took 312 MiB of renderers instead
+  of 336 MiB (site isolation keeps the sites apart anyway); `process-per-site` took 102 MiB.
+- The CEF pump at idle, 7 to 16 wake-ups a second with 10 tabs, is CEF asking for work;
+  the browser process's remaining 0.7% idle CPU is mostly Chromium's own.
+- Hint labels (12 ms for 385 visible links) are one DevTools round trip for discovery (3
+  ms of page script) and the labels drawn by the page.
+- A chrome change made on a timer (the keyhint after `keyhint.delay`) is drawn after the
+  CEF pump that runs in the same loop iteration: 2.6 to 9 ms seen, 3 ms median.

@@ -34,3 +34,5 @@ Generated from the code (`ERMINE_BLESS_DOCS=1 cargo test -p ermine-core docs`).
 
 - [dev/README.md](dev/README.md): working on Ermine itself.
 - [RELEASING.md](RELEASING.md): versions and the release steps.
+- [PERFORMANCE.md](PERFORMANCE.md): Ermine's speed and memory numbers, release by
+  release, and how `tools/perf.py` takes them.

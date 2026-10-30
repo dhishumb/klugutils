@@ -9,6 +9,72 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Added
+
+- `qt.chromium.process_model = "process-per-site"` gives the tabs of one site a single
+  renderer: ten tabs of two sites took 366 MiB instead of 619 MiB on macOS (3 renderers
+  instead of 12). `qt.chromium.low_end_device_mode = "always"` runs Chromium's mode for
+  small machines (586 MiB; both together 330 MiB). Ermine accepted both settings from
+  qutebrowser configs but did nothing with them. They are Chromium switches, read before
+  it starts, so they need a restart. Site isolation stays on: a renderer still holds one
+  site, and a cross-site frame still gets its own process. `single-process` is refused
+  with a warning, since CEF does not support it. [CONFIG.md](docs/CONFIG.md#memory-and-speed)
+  has the numbers and the trade-offs.
+- `tools/perf.py` measures Ermine's own numbers on local pages, the same way for every
+  release: startup, new tab, a heavy page with blocking on and off, memory per process
+  kind, idle CPU, busy background tabs, key-to-screen latency for the command line,
+  completion, scrolling, hints, tab switches and the statusbar, and the process models.
+  It prints a table and compares with an earlier run (`--json`, `--compare`).
+  [PERFORMANCE.md](docs/PERFORMANCE.md) has the method, the targets and the numbers for
+  1.4.0 and now. `tools/memstat.sh` now tells renderers and the GPU process apart on
+  Linux, where they keep the zygote's command line.
+
+### Changed
+
+- Ermine starts in half a second on macOS instead of three and a half (to the first page's
+  load end, cold 3.5 s → 0.56 s, warm 3.5 s → 0.51 s). Chromium's profile setup asked
+  macOS's passkey agent, synchronously on the main thread, whether the device is set up
+  for passkeys, to pick the default of a Chrome preference Ermine has no use for; that
+  took 2 to 3 seconds of every start. The feature that asks
+  (`WebAuthnICloudKeychainUseDeviceConfiguredForPasskeys`) is off.
+- The browser process idles: with 10 tabs open and nothing happening it took 2.5% of a
+  core, now 0.7%. The chrome redrew itself 10 times a second whenever Chromium had work,
+  because every timer wake-up asked for a frame; it now draws only when something it
+  shows changed. Ten busy background tabs cost the browser process 0.6% instead of 2%,
+  one busy visible tab 1.2% instead of 6%.
+- Typing on the command line updates the completion in the same frame as the character
+  (2.8 ms after the key, the list came 9 ms after it before), and refiltering costs 0.4 ms
+  a key instead of 2.5 ms: the history, sessions and bindings it lists are read once per
+  command line instead of copied and sorted at every key, and drawing the list no longer
+  copies every row.
+- Nothing waits for the display any more. A frame drawn within one refresh of the last
+  one blocked the main thread until the screen took the previous frame, holding up CEF,
+  keys and scripts with it: a burst of `ermine-cli eval` calls was answered one per
+  16 ms, and the statusbar showed a new URL 13 ms late (now 2.4 ms). Such a frame is drawn
+  as soon as the display is ready, with the main thread free in between.
+- Chromium's own scrolling no longer animates: arrow keys, Space and the mouse wheel moved
+  the page over 130 ms although `scrolling.smooth` is off, as in qutebrowser; a scroll
+  now lands at once (0.6 ms after the key), like `j` and `k` always did.
+  `scrolling.smooth = true` brings the animation back (after a restart).
+- The blocked-hosts list takes a third of the memory: 1.8 MiB for StevenBlack's 77,000
+  hosts instead of 5.1 MiB.
+
+### Fixed
+
+- Linux: tabs in the background kept rendering at full speed. Chromium on X11 learns that
+  a view is hidden when something covers it, not when it is unmapped, so a tab opened in
+  the background (or switched away from, unless a newer tab happened to cover it) stayed
+  "visible": ten busy background tabs took 83% of a core. The current tab's panes are now
+  raised over the others before those are unmapped, and a tab opened in the background
+  starts hidden: the same ten tabs take 0.2%. `document.visibilityState` says `hidden`
+  in them, as on macOS.
+
+### Upgrading
+
+- The mouse wheel, arrow keys and Space scroll without animation, as qutebrowser does by
+  default. Set `scrolling.smooth = true` and restart for the animated scrolling Chromium
+  did before.
+
 ## [1.4.0] — 2026-10-29
 
 ### Added

@@ -266,6 +266,43 @@ new_position = "stack"       # stack or master
 auto_load = true             # enter insert mode when a page focuses a field on load
 ```
 
+## Memory and speed
+
+Most of Ermine's memory is Chromium's, and most of that is renderer processes: by
+default every tab gets its own (qutebrowser's and Chrome's `process-per-site-instance`).
+Two settings trade some of that away. Both are Chromium switches, read once before
+Chromium starts, so they take effect at the next start (`:restart`), not with `:set`.
+
+```toml
+[qt.chromium]
+process_model = "process-per-site"   # one renderer per site instead of one per tab
+low_end_device_mode = "always"       # smaller renderers, no spare one; auto, always, never
+```
+
+What they did for 10 tabs of two local sites (all of Ermine's and Chromium's processes,
+`tools/perf.py --only models`; macOS footprint, Linux PSS):
+
+| | renderers (macOS) | macOS | Linux |
+|---|---|---|---|
+| default (`process-per-site-instance`) | 12 | 619 MiB | 634 MiB |
+| `process_model = "process-per-site"` | 3 | 366 MiB | 567 MiB |
+| `low_end_device_mode = "always"` | 11 | 586 MiB | 629 MiB |
+| both | 2 | 330 MiB | 560 MiB |
+
+`process-per-site` saves the most when many tabs show the same sites (a wiki, a ticket
+tracker, mail); tabs of one site then share a process, so one heavy page slows its
+siblings, and a crash takes them all down together. Site isolation stays on: a renderer
+still holds pages of one site only, and a cross-site frame still gets a process of its
+own. `low_end_device_mode = "always"` is Chromium's mode for small machines: it drops
+the spare renderer Chromium keeps ready for the next tab (new tabs start a little
+slower) and runs pages with less memory and less caching. `single-process` is refused
+with a warning: CEF does not support it, and it would run every site inside the browser.
+
+`scrolling.smooth` (off by default, as in qutebrowser) decides whether Chromium animates
+the scrolling it does itself (arrow keys, Space, the mouse wheel); off, a scroll lands at
+once instead of over a dozen frames. Ermine's own scroll commands (`j`, `k`, `<Ctrl-d>`,
+`gg`, `G`) always jump. It is a start-up switch too.
+
 ## Checking your config
 
 `ermine --check-config` reads `config.toml` and `autoconfig.toml` as a start would and
