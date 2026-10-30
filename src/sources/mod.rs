@@ -87,7 +87,7 @@ pub enum Action {
     Descend(usize),
     /// Show the detail view of this row (`id` names it to its source).
     Detail(u64),
-    /// Something only Kludge does: a terminal, a profile, a token fetch.
+    /// Something only Kludge does: a run, a profile, a Ply session.
     Kludge(kludge::Op),
     /// Stay open and rebuild the rows. Nothing returns it in phase one; a
     /// phase-two `Run` item with `keep_open` will.
@@ -117,6 +117,88 @@ pub enum Body {
         truncated: bool,
     },
     Failed(String),
+    /// Text in pieces (3.8.0): dim ones (a run's stderr) and secret ones,
+    /// drawn masked until `Ctrl+e` reveals them. `run`: a run view's
+    /// state line.
+    Rich {
+        spans: Vec<Span>,
+        truncated: bool,
+        run: Option<RunState>,
+    },
+}
+
+/// A piece of a `Body::Rich`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Span {
+    pub text: String,
+    pub dim: bool,
+    /// Masked (`mask`) unless the view is revealed.
+    pub secret: bool,
+}
+
+impl Span {
+    pub fn plain(t: impl Into<String>) -> Span {
+        Span {
+            text: t.into(),
+            dim: false,
+            secret: false,
+        }
+    }
+    pub fn dim(t: impl Into<String>) -> Span {
+        Span {
+            text: t.into(),
+            dim: true,
+            secret: false,
+        }
+    }
+    pub fn secret(t: impl Into<String>) -> Span {
+        Span {
+            text: t.into(),
+            dim: false,
+            secret: true,
+        }
+    }
+}
+
+/// A run view's state: a spinner and the time so far, then the end line
+/// (`exit 0 · 1.2 s`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunState {
+    Running { since: std::time::Instant },
+    Done(String),
+}
+
+/// What a secret looks like until revealed: eight dots and its last four
+/// characters, or only the dots when it is shorter than 12.
+pub fn mask(s: &str) -> String {
+    const DOTS: &str = "••••••••";
+    let n = s.chars().count();
+    if n < 12 {
+        DOTS.to_string()
+    } else {
+        let tail: String = s.chars().skip(n - 4).collect();
+        format!("{DOTS}{tail}")
+    }
+}
+
+impl Body {
+    /// The real text (secrets as they are), and whether any part is
+    /// secret: what `Ctrl+c` copies, and whether history may keep it.
+    pub fn copy_text(&self) -> Option<(String, bool)> {
+        match self {
+            Body::Text { text, .. } | Body::Failed(text) => Some((text.clone(), false)),
+            Body::Rich { spans, .. } => Some((
+                spans.iter().map(|s| s.text.as_str()).collect(),
+                spans.iter().any(|s| s.secret),
+            )),
+            Body::Loading => None,
+        }
+    }
+
+    /// Whether it holds a secret span (the footer offers `Ctrl+e`).
+    pub fn has_secret(&self) -> bool {
+        matches!(self, Body::Rich { spans, .. } if spans.iter().any(|s| s.secret))
+    }
 }
 
 pub trait Source {
@@ -166,6 +248,28 @@ pub trait Source {
     fn reload(&mut self, _path: &[usize]) {}
     /// Start whatever the detail view of `id` needs.
     fn open_detail(&mut self, _id: u64, _wake: &Waker) {}
+    /// The detail view of `id` closed (or the panel hid): drop what it
+    /// held (a token, a revealed request, a secret's value).
+    fn close_detail(&mut self, _id: u64) {}
+    /// `Ctrl+e` in the detail of `id` (`on`: revealed). Masked spans need
+    /// nothing from the source; a view Kludge masks itself (`http show`)
+    /// is fetched again revealed.
+    fn reveal(&mut self, _id: u64, _on: bool, _wake: &Waker) {}
+    /// `Ctrl+c` in the detail of `id` when the source copies something
+    /// other than the text shown: Some(footer line). None: the panel
+    /// copies the body's real text.
+    fn copy_detail(&mut self, _id: u64, _wake: &Waker) -> Option<String> {
+        None
+    }
+    /// Whether `Ctrl+e` means something in the detail of `id` beyond its
+    /// secret spans (a view the source masks itself).
+    fn can_reveal(&self, _id: u64) -> bool {
+        false
+    }
+    /// Keys the detail of `id` adds to the footer (after `Ctrl+c copy`).
+    fn detail_keys(&self, _id: u64) -> Vec<String> {
+        Vec::new()
+    }
     /// A line for the footer from finished work (`copied`, an error).
     fn take_status(&mut self) -> Option<String> {
         None
@@ -278,6 +382,25 @@ mod tests {
                 _ => panic!("menu rows are lines"),
             })
             .collect()
+    }
+
+    #[test]
+    fn secrets_show_eight_dots_and_their_last_four() {
+        assert_eq!(mask("short"), "••••••••");
+        assert_eq!(mask("abcdefghijk"), "••••••••", "11 characters: all dots");
+        assert_eq!(mask("abcdefghijkl"), "••••••••ijkl");
+        assert_eq!(mask("ünïcödé-tökén-ÿz"), "••••••••n-ÿz");
+        let b = Body::Rich {
+            spans: vec![
+                Span::plain("token  "),
+                Span::secret("s3cr3t-value"),
+                Span::dim("\n"),
+            ],
+            truncated: false,
+            run: None,
+        };
+        assert_eq!(b.copy_text(), Some(("token  s3cr3t-value\n".into(), true)));
+        assert!(b.has_secret());
     }
 
     #[test]

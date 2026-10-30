@@ -1,0 +1,81 @@
+kludge cloud - the Cloud tab's services from the command line
+
+USAGE:
+  kludge cloud check [profile] [--valkey <name> | --all-valkey]
+      Resolve the profile's credentials (default: the [profiles] active
+      profile), then probe each configured service read-only: S3
+      ListBuckets, DynamoDB ListTables, Valkey PING + INFO server (the
+      profile's own VALKEY_URL / VALKEY_HOST, else the first stored
+      connection; --valkey picks one, --all-valkey probes each). Prints
+      ok / fail: <error> / skip per service with timings; exits 1 when a
+      configured service fails or nothing is configured. No server needed.
+      Stored temporary credentials are used while valid (`stored, 54m
+      left`); else the login runs and its set is stored. With S3_BUCKETS /
+      DYNAMODB_TABLES set, the first configured bucket (ListObjectsV2,
+      one key) / table (DescribeTable) is probed instead of the list.
+      A lambda line: ListFunctions (the count), or with LAMBDA_FUNCTIONS
+      GetFunction of each named function; a refused list is a skip.
+      With VAULT_ADDRESS set, a vault line: the AWS IAM login and a LIST
+      of the KV top level (never a secret read) - address, role, lease.
+  kludge cloud valkey list | add <name> <url> [--aws|--manual] | rm <name>
+      The Valkey connections the Cloud tab lists, in two sections.
+      --manual (alias --url): a [manual] row, the credentials in the url
+      (redis[s]://user:pass@host:port/db). --aws --iam: an ElastiCache
+      cache, written to the active profile's ELASTICACHE_CACHES as
+      <name>=host:port (--cache <name> names the cache the IAM token is
+      signed for; --user sets VALKEY_USER when the profile has none;
+      serverless is read from the host). --aws with a password (the
+      cluster's auth token): a [manual] row with TLS. The Cloud tab also
+      lists the caches the profile's credentials can describe. Field form:
+      add <name> --aws|--manual --host <h> [--port] [--user]
+      [--password-stdin] [--iam [--cache <name>] [--serverless]]. No flag: the url
+      decides (user:pass@ or no user = manual, a bare host or user@ = aws).
+      Passwords are never printed.
+  kludge cloud logout [profile] | --all
+      Remove the stored temporary credentials of the profile (default: the
+      active one) or of every profile; the next use logs in again.
+
+Credentials come from the profile: AWS_REGION plus either static keys
+(AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN) or a login
+command, CLOUD_LOGIN_CMD, that prints AWS credential-process JSON. Its
+{user} {password} {region} {role} {account} come from CLOUD_USER,
+CLOUD_PASSWORD, AWS_REGION, CLOUD_ROLE, CLOUD_ACCOUNT. Values are never
+printed. See docs/guides/cloud.md.
+
+QUICK ACCESS (read-only, whatever [cloud] allow_writes says; `kl cloud s3 ls`
+is the subcommand, `kl cloud` the tab; --json on each, exit 1 when it failed):
+  kludge cloud s3 ls [bucket[/prefix]] [--all] [--profile p] [--json]
+      The buckets (the profile's S3_BUCKETS when set), or one page of a
+      bucket's keys under the prefix, grouped at `/`: size, modified, key
+      (PRE for a prefix); --all follows every continuation token.
+  kludge cloud s3 get <bucket/key> [-o file] [--profile p] [--json]
+      The object's bytes to stdout, or to the file with -o; --json prints
+      its size, type and body (text, or body_base64 when not UTF-8).
+  kludge cloud ddb ls [--profile p] [--json]
+      The DynamoDB tables (the profile's DYNAMODB_TABLES when set).
+  kludge cloud ddb scan <table> [-n 50] [--raw] [--profile p] [--json]
+      The first n items, one JSON line each (plain values; --raw keeps
+      DynamoDB JSON).
+  kludge cloud ddb get <table> '<key json>' [--raw] [--profile p] [--json]
+      One item by its key: {"pk": "user#1", "sk": "profile"} (a string
+      is S, a number N) or DynamoDB JSON ({"pk": {"S": "user#1"}}).
+      Exit 1 when there is no such item.
+  kludge cloud valkey keys [pattern] [-n 200] [--conn <c>] [--profile p] [--json]
+      The keys matching the pattern (SCAN MATCH, default *), sorted, at most
+      n. --conn: a stored connection's name, aws:<cache>, profile, or a
+      redis[s]:// URL; default [http.providers] valkey, else profile.
+  kludge cloud valkey get <key> [--conn <c>] [--profile p] [--json]
+      The value by its type: a string as stored, a hash's fields, a list's,
+      set's or zset's first 200 elements, a stream's newest 100 entries.
+      Exit 1 when there is no such key.
+  kludge cloud vault ls [path] [--profile p] [--json]
+      The secret paths under the path (the top level when none), folders
+      ending in /. Never a value: Vault is read-only, with no export.
+Error: 
+   0: [91mcloud: unknown or malformed subcommand - see above[0m
+
+Location:
+   [35mcrates/kludge-core/src/cloud_cmd.rs[0m:[35m669[0m
+
+Backtrace omitted. Run with RUST_BACKTRACE=1 environment variable to display it.
+Run with RUST_BACKTRACE=full to include source snippets.

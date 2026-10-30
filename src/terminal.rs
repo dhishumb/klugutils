@@ -30,9 +30,17 @@
 //! - kitty: `open -na kitty.app --args <argv…>`.
 //! - Terminal.app: `osascript`, `do script "<quoted argv>"`, `activate`.
 //!
-//! With `hold` (3.7.0, Kludge's HTTP send, index and login) the command
-//! runs under `/bin/sh -c HOLD_SCRIPT`, which prints `[exit N] press Enter
-//! to close` and waits, so its output can be read.
+//! Leftovers (3.8.0): a `pluck-*` session whose window was closed while
+//! its command still ran stays on Ply's daemon. `reap` deletes the ones
+//! `ply ls` shows without a window (only `pluck-` names, which only
+//! `session_name` makes); it runs at daemon start, before each Plyterm
+//! open and when the Containers source opens. (3.7.0's `hold`, a window
+//! waiting for Enter, went with Kludge's terminals: Kludge runs in the
+//! panel now.)
+//!
+//! `type_into` (3.8.0, Kludge's Open Kludge) types a line into one of the
+//! user's own sessions with `ply send` and brings Plyterm forward; it
+//! never creates a session.
 //!
 //! Arguments are POSIX shell-quoted wherever a shell sees them.
 
@@ -200,11 +208,97 @@ pub fn session_name(title: &str) -> String {
 
 /// The session names `ply ls` prints (`* name` marks attached ones).
 pub fn parse_ply_ls(out: &str) -> Vec<String> {
-    out.lines()
-        .map(|l| l.trim().trim_start_matches('*').trim())
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
+    parse_ply_sessions(out)
+        .into_iter()
+        .map(|(n, _)| n)
         .collect()
+}
+
+/// `ply ls`: each session and whether it is attached (a window shows it).
+pub fn parse_ply_sessions(out: &str) -> Vec<(String, bool)> {
+    out.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| match l.strip_prefix('*') {
+            Some(rest) => (rest.trim().to_string(), true),
+            None => (l.to_string(), false),
+        })
+        .filter(|(n, _)| !n.is_empty())
+        .collect()
+}
+
+/// A session `open` made (`session_name`): the only ones `reap` touches.
+pub fn is_pluck_session(name: &str) -> bool {
+    name.starts_with("pluck-")
+}
+
+/// Delete the `pluck-*` sessions `ply ls` lists without a window: their
+/// window was closed while the command ran (or waited). Never any other
+/// session. Returns the names deleted.
+pub fn reap(ply: &Path) -> Vec<String> {
+    let Ok(out) = command::run(ply, &["ls"], QUICK) else {
+        return Vec::new();
+    };
+    let mut gone = Vec::new();
+    for (name, attached) in parse_ply_sessions(&out) {
+        if attached || !is_pluck_session(&name) {
+            continue;
+        }
+        match command::run(ply, &["delete", &name], QUICK) {
+            Ok(_) => {
+                say!("terminal: deleted leftover Ply session {name}");
+                gone.push(name);
+            }
+            Err(e) => say!("terminal: ply delete {name}: {e}"),
+        }
+    }
+    gone
+}
+
+/// `reap` on a thread, when `ply` is installed.
+pub fn reap_in_background() {
+    if let Some(ply) = Installed::detect().ply {
+        std::thread::spawn(move || reap(&ply));
+    }
+}
+
+/// Type `argv` (as a shell line) into Ply session `session`'s focused
+/// pane, then bring Plyterm forward: activated when a window shows the
+/// session, else a window attached to it (`attach` on a session that
+/// exists only attaches). Never creates a session: one `ply ls` no longer
+/// lists is an error. Blocking; run it on a thread.
+pub fn type_into(
+    inst: &Installed,
+    session: &str,
+    attached: bool,
+    argv: &[String],
+) -> Result<(), String> {
+    let ply = inst.ply.as_deref().ok_or("Plyterm is not installed")?;
+    let listed = command::run(ply, &["ls"], QUICK)
+        .map(|out| parse_ply_ls(&out).iter().any(|s| s == session))
+        .map_err(|e| format!("ply ls: {e}"))?;
+    if !listed {
+        return Err(format!("Ply session {session} is gone"));
+    }
+    command::run(ply, &["send", session, &shell_line(argv)], QUICK)
+        .map_err(|e| format!("ply send {session}: {e}"))?;
+    let app = inst
+        .plyterm_app
+        .as_ref()
+        .map(|a| a.to_string_lossy().into_owned());
+    let r = match (&app, attached) {
+        (Some(app), true) => command::run(Path::new("/usr/bin/open"), &["-a", app], QUICK),
+        (Some(app), false) => command::run(
+            Path::new("/usr/bin/open"),
+            &["-na", app, "--args", "attach", session],
+            QUICK,
+        ),
+        (None, true) => Ok(String::new()),
+        (None, false) => spawn_detached(ply, &["attach", session])
+            .map(|_| String::new())
+            .map_err(|e| command::Failure::Spawn(e.to_string())),
+    };
+    r.map(|_| ()).map_err(|e| format!("open Plyterm: {e}"))
 }
 
 /// `s` as an AppleScript string literal.
@@ -269,40 +363,7 @@ const RETYPE_AT_MS: [u64; 10] = [0, 500, 1000, 1500, 2500, 3500, 5000, 6500, 800
 /// Open `argv` in the `kind` terminal (from `resolve`), titled after
 /// `title`. Blocking (Plyterm takes a few hundred ms); run it on a
 /// thread. Returns where it opened, for the log.
-/// The tail `hold` adds after the command: the exit status, then a wait
-/// for Enter, so a command's output can be read before the window closes.
-pub const HOLD_SCRIPT: &str =
-    "\"$@\"; s=$?; printf '\\n[exit %d] press Enter to close' \"$s\"; read _ignored";
-
-/// `argv` under `/bin/sh -c HOLD_SCRIPT`: run it, then print `[exit N]
-/// press Enter to close` and wait.
-pub fn held(argv: &[String]) -> Vec<String> {
-    let mut v = vec![
-        "/bin/sh".to_string(),
-        "-c".to_string(),
-        HOLD_SCRIPT.to_string(),
-        "pluck-hold".to_string(),
-    ];
-    v.extend(argv.iter().cloned());
-    v
-}
-
-/// Open `argv` in a terminal window of `kind`; with `hold` the window
-/// stays until Enter after the command ends (`held`).
-pub fn open(
-    kind: Kind,
-    inst: &Installed,
-    title: &str,
-    argv: &[String],
-    hold: bool,
-) -> Result<String, String> {
-    let held_argv;
-    let argv = if hold {
-        held_argv = held(argv);
-        &held_argv[..]
-    } else {
-        argv
-    };
+pub fn open(kind: Kind, inst: &Installed, title: &str, argv: &[String]) -> Result<String, String> {
     let open_app = |app: &Option<PathBuf>, args: &[&str]| -> Result<(), String> {
         let app = app.as_ref().ok_or("not installed")?;
         let app = app.to_string_lossy();
@@ -354,6 +415,8 @@ fn open_plyterm(
     argv: &[String],
 ) -> Result<String, String> {
     let session = session_name(title);
+    // Sessions whose window was closed earlier go first.
+    reap(ply);
     let listed = || -> Result<bool, String> {
         command::run(ply, &["ls"], QUICK)
             .map(|out| parse_ply_ls(&out).contains(&session))
@@ -473,25 +536,6 @@ mod tests {
     }
 
     #[test]
-    fn the_hold_tail_reports_the_exit_status_and_waits_for_enter() {
-        use std::io::Write;
-        let argv = held(&s(&["/bin/sh", "-c", "echo out; exit 3"]));
-        assert_eq!(argv[..2], s(&["/bin/sh", "-c"]));
-        let mut child = std::process::Command::new(&argv[0])
-            .args(&argv[1..])
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        // Without the Enter it would wait; give it one.
-        child.stdin.take().unwrap().write_all(b"\n").unwrap();
-        let out = child.wait_with_output().unwrap();
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert_eq!(text, "out\n\n[exit 3] press Enter to close");
-        assert!(out.status.success(), "the tail itself exits 0");
-    }
-
-    #[test]
     fn shell_quoting() {
         assert_eq!(shell_quote("searxng"), "searxng");
         assert_eq!(
@@ -581,6 +625,76 @@ mod tests {
             parse_ply_ls("* claude-dev\n  editor\n* pluck-searxng\n"),
             ["claude-dev", "editor", "pluck-searxng"]
         );
+        assert_eq!(
+            parse_ply_sessions("* claude-dev\n  editor\n\n"),
+            [
+                ("claude-dev".to_string(), true),
+                ("editor".to_string(), false)
+            ]
+        );
+        assert!(is_pluck_session(&session_name("searxng logs")));
+        assert!(!is_pluck_session("claude-dev"));
+        assert!(!is_pluck_session("my-pluck-notes"));
+    }
+
+    /// A fake `ply` that lists a few sessions and records the rest.
+    #[cfg(unix)]
+    fn fake_ply(dir: &Path, ls: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let log = dir.join("log");
+        let ply = dir.join("ply");
+        std::fs::write(
+            &ply,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = ls ]; then printf '{ls}'; exit 0; fi\necho \"$@\" >> {}\n",
+                shell_quote(&log.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ply, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (ply, log)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_deletes_only_pluck_sessions_without_a_window() {
+        let dir = std::env::temp_dir().join(format!("pluck-test-reap-{}", std::process::id()));
+        let (ply, log) = fake_ply(
+            &dir,
+            "* claude-dev\\n  editor\\n* pluck-searxng\\n  pluck-kludge-http-send\\n  pluck-searxng-logs\\n",
+        );
+        assert_eq!(reap(&ply), ["pluck-kludge-http-send", "pluck-searxng-logs"]);
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "delete pluck-kludge-http-send\ndelete pluck-searxng-logs\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn type_into_sends_the_quoted_line_and_never_creates_a_session() {
+        let dir = std::env::temp_dir().join(format!("pluck-test-type-{}", std::process::id()));
+        let (ply, log) = fake_ply(&dir, "* scratch\\n");
+        let inst = Installed {
+            ply: Some(ply),
+            ..Installed::default()
+        };
+        let argv = s(&["/u/bin/kludge", "/src/my repo/main.py:20"]);
+        type_into(&inst, "scratch", true, &argv).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "send scratch /u/bin/kludge '/src/my repo/main.py:20'\n"
+        );
+        let e = type_into(&inst, "gone-one", true, &argv).unwrap_err();
+        assert_eq!(e, "Ply session gone-one is gone");
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap().lines().count(),
+            1,
+            "nothing sent to a session that is not there"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -686,7 +800,7 @@ mod tests {
             &format!("cat > {}", shell_quote(&out.to_string_lossy())),
         ]);
         let t = Instant::now();
-        let opened = open(Kind::Plyterm, &inst, "live test", &argv, false).unwrap();
+        let opened = open(Kind::Plyterm, &inst, "live test", &argv).unwrap();
         eprintln!("{opened}: started in {} ms", t.elapsed().as_millis());
         let session = session_name("live test");
         std::thread::sleep(Duration::from_millis(500));
@@ -699,6 +813,69 @@ mod tests {
         }
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "only this\n");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Live (macOS with Plyterm, opens two windows): `type_into` types
+    /// into a throwaway session; `reap` keeps every session that is not
+    /// Pluck's or still has a window. Touches no session it did not
+    /// create. (Plyterm's windows live in one `ply` process, so a test
+    /// cannot close one; a closed window's session is the fake-`ply`
+    /// test's.) `cargo test plyterm_live_reap -- --ignored`.
+    #[test]
+    #[ignore]
+    fn plyterm_live_reap_and_type_into_throwaway_sessions() {
+        let inst = Installed::detect();
+        let ply = inst.ply.clone().expect("ply installed");
+        let app = inst.plyterm_app.clone().expect("Plyterm.app");
+        let ls = || parse_ply_sessions(&command::run(&ply, &["ls"], QUICK).unwrap());
+        let before = ls();
+        let wait = |what: &str, ok: &dyn Fn() -> bool, secs: u64| {
+            let t = Instant::now();
+            while !ok() {
+                assert!(t.elapsed() < Duration::from_secs(secs), "{what}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        let open_window = |name: &str| {
+            command::run(
+                Path::new("/usr/bin/open"),
+                &["-na", &app.to_string_lossy(), "--args", "attach", name],
+                QUICK,
+            )
+            .unwrap();
+        };
+        let state = |name: &str| ls().into_iter().find(|(n, _)| n == name).map(|(_, a)| a);
+        let pid = std::process::id();
+        let mine = format!("zz-live-{pid}");
+        let ours = format!("pluck-zz-live-{pid}");
+        assert!(state(&mine).is_none() && state(&ours).is_none());
+        open_window(&mine);
+        open_window(&ours);
+        wait(
+            "the sessions open",
+            &|| state(&mine) == Some(true) && state(&ours) == Some(true),
+            5,
+        );
+        std::thread::sleep(Duration::from_secs(8)); // the shell starts
+        let marker = std::env::temp_dir().join(format!("pluck-typed-{pid}"));
+        let _ = std::fs::remove_file(&marker);
+        let argv = vec!["touch".to_string(), marker.to_string_lossy().into_owned()];
+        type_into(&inst, &mine, true, &argv).unwrap();
+        wait("the typed line ran", &|| marker.exists(), 10);
+        let _ = std::fs::remove_file(&marker);
+        let gone = reap(&ply);
+        let kept = |n: &String| !gone.contains(n);
+        assert!(kept(&mine) && kept(&ours), "{gone:?}");
+        for (n, attached) in &before {
+            assert!(
+                kept(n) || (!attached && is_pluck_session(n)),
+                "{n} was not Pluck's leftover"
+            );
+        }
+        command::run(&ply, &["delete", &mine], QUICK).unwrap();
+        command::run(&ply, &["delete", &ours], QUICK).unwrap();
+        assert!(state(&mine).is_none() && state(&ours).is_none());
+        eprintln!("before {before:?}, reaped {gone:?}, after {:?}", ls());
     }
 
     #[test]

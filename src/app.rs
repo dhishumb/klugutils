@@ -90,22 +90,23 @@ impl View {
 }
 
 /// Where a tree source is (3.7.0): the groups opened from its top (child
-/// indices) and the highlighted row of each level above, put back when
-/// that level shows again.
+/// indices) and the highlighted row and typed text of each level above,
+/// put back when that level shows again (a query level's search survives
+/// a trip into the Ply sessions a hit opens).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Trail {
     path: Vec<usize>,
-    above: Vec<usize>,
+    above: Vec<(usize, String)>,
 }
 
 impl Trail {
-    fn descend(&mut self, child: usize, selected: usize) {
+    fn descend(&mut self, child: usize, selected: usize, typed: String) {
         self.path.push(child);
-        self.above.push(selected);
+        self.above.push((selected, typed));
     }
 
-    /// Up one level: the selection to put back (None at the top).
-    fn ascend(&mut self) -> Option<usize> {
+    /// Up one level: the selection and text to put back (None at the top).
+    fn ascend(&mut self) -> Option<(usize, String)> {
         self.path.pop()?;
         self.above.pop()
     }
@@ -460,6 +461,8 @@ pub struct PluckApp {
     status: Option<(String, Instant)>,
     /// A detail view over the rows band (a tree source's leaf).
     detail: Option<OpenDetail>,
+    /// The detail's secrets are shown (`Ctrl+e`); off when it closes.
+    revealed: bool,
     /// The detail's scroll offset last frame, and one asked for by a key.
     detail_offset: f32,
     detail_scroll: Option<f32>,
@@ -499,6 +502,8 @@ impl PluckApp {
             s.spacing.button_padding = egui::vec2(8.0, 3.0);
         });
         install_symbol_font(ctx);
+        // Plyterm sessions an earlier run left behind (their window closed).
+        terminal::reap_in_background();
         let cfg = config::get();
         let (thumb_tx, thumb_rx) = mpsc::channel::<(u64, Option<egui::ColorImage>)>();
         let (thumb_req, thumb_work) = mpsc::channel::<(u64, Kind)>();
@@ -543,6 +548,7 @@ impl PluckApp {
             tatami_at: None,
             status: None,
             detail: None,
+            revealed: false,
             detail_offset: 0.0,
             detail_scroll: None,
             search_from: None,
@@ -585,6 +591,7 @@ impl PluckApp {
             tatami_at: None,
             status: None,
             detail: None,
+            revealed: false,
             detail_offset: 0.0,
             detail_scroll: None,
             search_from: None,
@@ -818,7 +825,7 @@ impl PluckApp {
         self.scroll_to_selected = true;
         self.focus_search = true;
         self.status = None;
-        self.detail = None;
+        self.drop_detail();
         self.search_from = None;
         let opened = self.open_source();
         if opened == Some(SourceId::Processes) {
@@ -831,6 +838,7 @@ impl PluckApp {
             && let Some(c) = self.registry.containers.as_mut()
         {
             c.reset();
+            terminal::reap_in_background();
         }
         // A tree source drops what it loaded long ago.
         if let Some(id) = opened
@@ -857,8 +865,9 @@ impl PluckApp {
     /// Enter or Right on a group: one level down, with a fresh search.
     fn descend(&mut self, child: usize) {
         let selected = self.search_from.take().unwrap_or(self.selected);
+        let typed = std::mem::take(&mut self.query);
         if let View::In { trail, .. } = &mut self.view {
-            trail.descend(child, selected);
+            trail.descend(child, selected, typed);
         }
         self.query.clear();
         self.selected = 0;
@@ -869,14 +878,15 @@ impl PluckApp {
 
     /// Up one level, the selection put back. False at the source's top.
     fn ascend(&mut self) -> bool {
-        let Some(selected) = (match &mut self.view {
+        let Some((selected, typed)) = (match &mut self.view {
             View::In { trail, .. } => trail.ascend(),
             _ => None,
         }) else {
             return false;
         };
-        self.query.clear();
-        self.search_from = None;
+        // Text put back is not a new search: the row stays highlighted.
+        self.search_from = (!typed.trim().is_empty()).then_some(0);
+        self.query = typed;
         self.selected = selected;
         self.scroll_to_selected = true;
         self.focus_search = true;
@@ -958,6 +968,9 @@ impl PluckApp {
 
     /// Show `id`'s detail view (its source starts loading it).
     fn open_detail(&mut self, ctx: &egui::Context, source: SourceId, id: u64) {
+        if self.detail != Some(OpenDetail { source, id }) {
+            self.drop_detail();
+        }
         let wake = self.waker(ctx);
         if let Some(s) = self.registry.get_mut(source) {
             s.open_detail(id, &wake);
@@ -968,8 +981,19 @@ impl PluckApp {
     }
 
     fn close_detail(&mut self) {
-        self.detail = None;
+        self.drop_detail();
         self.focus_search = true;
+    }
+
+    /// The detail goes: masked again, and its source drops what it held
+    /// for it (a token, a revealed request, a secret's value).
+    fn drop_detail(&mut self) {
+        self.revealed = false;
+        if let Some(d) = self.detail.take()
+            && let Some(s) = self.registry.get_mut(d.source)
+        {
+            s.close_detail(d.id);
+        }
     }
 
     /// The open detail's content.
@@ -986,30 +1010,35 @@ impl PluckApp {
             return;
         };
         match op {
-            Op::Terminal {
-                title,
+            Op::Run(n) => {
+                if let Some(id) = k.start_run(n, &wake) {
+                    self.open_detail(ctx, SourceId::Kludge, id);
+                }
+            }
+            Op::LastRun(n) => {
+                if k.has_run(n) {
+                    self.open_detail(ctx, SourceId::Kludge, sources::kludge::RUN_ID | n as u64);
+                }
+            }
+            Op::FetchAll => k.fetch_all(&wake),
+            Op::Pick(argv) => {
+                k.set_picker(argv);
+                self.drop_detail();
+                self.descend(sources::kludge::PICK);
+            }
+            Op::TypeInto {
+                session,
+                attached,
                 argv,
-                hold,
-                reload_cloud,
             } => {
-                if reload_cloud {
-                    k.reset_cloud();
-                }
-                match terminal::resolve(&self.cfg.terminal) {
-                    Err(e) => {
-                        say!("kludge: {title}: {e}");
-                        self.status = Some((e, Instant::now()));
+                let inst = terminal::Installed::detect();
+                self.hide(ctx);
+                std::thread::spawn(move || {
+                    match terminal::type_into(&inst, &session, attached, &argv) {
+                        Ok(()) => say!("kludge: typed into Ply session {session}"),
+                        Err(e) => say!("kludge: Ply session {session}: {e}"),
                     }
-                    Ok((kind, inst)) => {
-                        self.hide(ctx);
-                        std::thread::spawn(move || {
-                            match terminal::open(kind, &inst, &title, &argv, hold) {
-                                Ok(w) => say!("kludge: {title} opened in {w}"),
-                                Err(e) => say!("kludge: {title}: {e}"),
-                            }
-                        });
-                    }
-                }
+                });
             }
             Op::SetProfile(p) => {
                 k.set_profile(&p);
@@ -1030,7 +1059,6 @@ impl PluckApp {
                 self.scroll_to_selected = true;
                 self.status = Some((format!("using {shown}"), Instant::now()));
             }
-            other => k.background(&other, &wake),
         }
     }
 
@@ -1267,7 +1295,7 @@ impl PluckApp {
                     Ok((kind, inst)) => {
                         self.hide(ctx);
                         std::thread::spawn(move || {
-                            match terminal::open(kind, &inst, &title, &argv, false) {
+                            match terminal::open(kind, &inst, &title, &argv) {
                                 Ok(w) => say!("containers: {title} opened in {w}"),
                                 Err(e) => say!("containers: {title}: {e}"),
                             }
@@ -1338,6 +1366,8 @@ impl PluckApp {
     fn hide(&mut self, ctx: &egui::Context) {
         // Every way out of the editor saves it (Esc, Ctrl+Enter, focus lost).
         self.commit_note();
+        // A detail's token or secret does not outlive the panel.
+        self.drop_detail();
         if self.visible {
             say!("panel hidden");
         }
@@ -1743,6 +1773,38 @@ impl PluckApp {
                     Some(sources::Body::Failed(e)) => {
                         ui.add(egui::Label::new(RichText::new(e).font(mono).color(pal.dim)).wrap());
                     }
+                    Some(sources::Body::Rich {
+                        spans,
+                        truncated,
+                        run,
+                    }) => {
+                        match &run {
+                            Some(sources::RunState::Running { since }) => {
+                                ui.horizontal(|ui| {
+                                    ui.add(egui::Spinner::new().size(12.0).color(pal.dim));
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "running · {:.1} s",
+                                            since.elapsed().as_secs_f64()
+                                        ))
+                                        .color(pal.dim),
+                                    );
+                                });
+                            }
+                            Some(sources::RunState::Done(end)) => {
+                                ui.label(RichText::new(end).color(pal.dim));
+                            }
+                            None => {}
+                        }
+                        if !spans.is_empty() {
+                            ui.add(egui::Label::new(rich_job(&spans, self.revealed, pal)).wrap());
+                        } else if run.is_none() {
+                            ui.label(RichText::new("(no output)").color(pal.dim));
+                        }
+                        if truncated {
+                            ui.label(RichText::new("… truncated").color(pal.dim));
+                        }
+                    }
                 }
             });
             self.detail_offset = out.state.offset.y;
@@ -1848,17 +1910,49 @@ impl PluckApp {
             crate::open_settings();
             return;
         }
+        let Some(OpenDetail { source, id }) = self.detail.clone() else {
+            return;
+        };
+        let wake = self.waker(ctx);
+        // Ctrl+e: the secrets shown or masked again.
+        if chord(Key::E) {
+            let body = self.detail_content().map(|d| d.body);
+            let can = body.as_ref().is_some_and(sources::Body::has_secret)
+                || self.registry.get(source).is_some_and(|s| s.can_reveal(id));
+            if can {
+                self.revealed = !self.revealed;
+                let on = self.revealed;
+                if let Some(s) = self.registry.get_mut(source) {
+                    s.reveal(id, on, &wake);
+                }
+            }
+        }
+        // Ctrl+c copies the real values, revealed or not; with a secret in
+        // it the clipboard history skips it.
         if chord(Key::C) {
-            let msg = match self.detail_content().map(|d| d.body) {
-                Some(sources::Body::Text { text, .. }) | Some(sources::Body::Failed(text)) => {
-                    match paste::copy_text(&text, true) {
+            let msg = match self
+                .registry
+                .get_mut(source)
+                .and_then(|s| s.copy_detail(id, &wake))
+            {
+                Some(msg) => msg,
+                None => match self.detail_content().and_then(|d| d.body.copy_text()) {
+                    Some((text, secret)) => match paste::copy_text(&text, !secret) {
                         Ok(()) => "copied".to_string(),
                         Err(e) => e,
-                    }
-                }
-                _ => "nothing to copy yet".to_string(),
+                    },
+                    None => "nothing to copy yet".to_string(),
+                },
             };
             self.status = Some((msg, Instant::now()));
+        }
+        // Ctrl+k stops a running run view.
+        if source == SourceId::Kludge
+            && chord(Key::K)
+            && let Some(k) = self.registry.kludge.as_mut()
+            && k.stop(id)
+        {
+            self.status = Some(("stopping…".into(), Instant::now()));
         }
         // Ctrl+Enter on a Kludge row's detail does what it does on the row.
         if let Some(OpenDetail {
@@ -1894,6 +1988,13 @@ impl PluckApp {
         if chord(Key::Enter) {
             if let Some(op) = self.registry.kludge.as_ref().and_then(|k| k.ctrl_enter(id)) {
                 self.kludge_op(ctx, op);
+            }
+            return true;
+        }
+        if chord(Key::O) {
+            match self.registry.kludge.as_ref().and_then(|k| k.ctrl_o(id)) {
+                Some(op) => self.kludge_op(ctx, op),
+                None => self.status = Some(("no run here yet".into(), Instant::now())),
             }
             return true;
         }
@@ -1995,6 +2096,14 @@ impl PluckApp {
                 return;
             }
             if self.open_source() == Some(SourceId::Clipboard) {
+                // Ctrl+o on a secret: its value, masked until Ctrl+e.
+                if let Some(Row::Secret(r)) = items.get(self.selected)
+                    && chord(Key::O)
+                {
+                    let id = r.id;
+                    self.open_detail(ctx, SourceId::Clipboard, id);
+                    return;
+                }
                 self.clipboard_chords(items, &chord);
             } else {
                 let selected = items.get(self.selected);
@@ -2305,25 +2414,16 @@ impl PluckApp {
         }
         if let Some(d) = &self.detail {
             let mut hints = vec!["Up Down scroll".to_string(), format!("{m}c copy")];
-            if d.source == SourceId::Kludge
-                && let Some(k) = self.registry.kludge.as_ref()
-                && k.ctrl_enter(d.id).is_some()
-            {
-                let row = Row::Node {
-                    source: SourceId::Kludge,
-                    text: String::new(),
-                    hint: String::new(),
-                    tag: String::new(),
-                    id: d.id,
-                    child: None,
-                    dim: false,
-                };
-                hints.extend(
-                    k.keys(&row)
-                        .into_iter()
-                        .filter(|h| h.starts_with(&format!("{m}Enter"))),
-                );
+            let src = self.registry.get(d.source);
+            let secret = self.detail_content().is_some_and(|c| c.body.has_secret());
+            if secret || src.is_some_and(|s| s.can_reveal(d.id)) {
+                hints.push(if self.revealed {
+                    format!("{m}e hide")
+                } else {
+                    format!("{m}e reveal")
+                });
             }
+            hints.extend(src.map(|s| s.detail_keys(d.id)).unwrap_or_default());
             hints.push("Left back".into());
             hints.push("Esc".into());
             return hints.join("   ");
@@ -2336,13 +2436,26 @@ impl PluckApp {
                 } else {
                     "copy"
                 };
-                vec![
-                    format!("Enter {enter}"),
-                    format!("{m}p pin"),
-                    format!("{m}s secret"),
-                    format!("{m}n name"),
-                    format!("{m}, settings"),
-                ]
+                let secrets = matches!(
+                    self.view,
+                    View::In { section, .. } if Tab::from_index(section) == Tab::Secrets
+                );
+                if secrets {
+                    vec![
+                        format!("Enter {enter}"),
+                        format!("{m}o view"),
+                        format!("{m}n name"),
+                        format!("{m}, settings"),
+                    ]
+                } else {
+                    vec![
+                        format!("Enter {enter}"),
+                        format!("{m}p pin"),
+                        format!("{m}s secret"),
+                        format!("{m}n name"),
+                        format!("{m}, settings"),
+                    ]
+                }
             }
             Some(SourceId::Menu) => vec!["Enter pick".into()],
             Some(SourceId::Kludge) => match (
@@ -2673,6 +2786,27 @@ impl PluckApp {
 /// Where leaf hints start in a list of tree rows: after the widest key
 /// (at most 40% of the width), so `za   Toggle…` lines up. None when the
 /// list has no leaf with a hint.
+/// A rich detail's text: dim spans in the dim colour, secret spans
+/// masked unless `revealed`, all monospace.
+fn rich_job(spans: &[sources::Span], revealed: bool, pal: &Palette) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    let font = FontId::monospace(12.0);
+    for s in spans {
+        let color = if s.dim || (s.secret && !revealed) {
+            pal.dim
+        } else {
+            pal.fg
+        };
+        let text = if s.secret && !revealed {
+            sources::mask(&s.text)
+        } else {
+            s.text.clone()
+        };
+        job.append(&text, 0.0, egui::TextFormat::simple(font.clone(), color));
+    }
+    job
+}
+
 fn node_key_column(ui: &Ui, items: &[Row], font: &FontId, width: f32) -> Option<f32> {
     let widths: Vec<f32> = items
         .iter()
@@ -2946,7 +3080,18 @@ impl eframe::App for PluckApp {
         if self.visible {
             // Poll the clipboard/config generations while showing; when
             // hidden, frames only run on request_repaint from main::dispatch.
-            ctx.request_repaint_after(Duration::from_millis(250));
+            // A run view ticks faster: its spinner, its time, its output.
+            let running = self.detail_content().is_some_and(|d| {
+                matches!(
+                    d.body,
+                    sources::Body::Rich {
+                        run: Some(sources::RunState::Running { .. }),
+                        ..
+                    }
+                )
+            });
+            let every = if running { 100 } else { 250 };
+            ctx.request_repaint_after(Duration::from_millis(every));
         }
     }
 }
@@ -3151,7 +3296,9 @@ mod tests {
             ..Default::default()
         });
         app.handle_keys(ctx, &items);
-        let _ = ctx.end_pass();
+        // Nothing is painted: the font atlas the pass made is dropped
+        // (a debug build panics on an unapplied texture delta).
+        ctx.end_pass().textures_delta.clear();
     }
 
     fn key(app: &mut PluckApp, ctx: &egui::Context, k: Key) {
@@ -3443,6 +3590,25 @@ mod tests {
             id: 3,
         });
         seen.push(app.footer_text());
+        // A run view, running and done.
+        let k = app.registry.kludge.as_mut().unwrap();
+        let login = k
+            .rows_at(&[4], 0, "")
+            .iter()
+            .find_map(|r| match r {
+                Row::Node { id, text, .. } if text == "Login" => Some(*id as usize),
+                _ => None,
+            })
+            .unwrap();
+        let wake: sources::Waker = Arc::new(|| {});
+        let run = k.start_run(login, &wake).unwrap();
+        app.detail = Some(OpenDetail {
+            source: SourceId::Kludge,
+            id: run,
+        });
+        seen.push(app.footer_text());
+        std::thread::sleep(Duration::from_millis(50));
+        seen.push(app.footer_text());
         app.detail = None;
         app.view = View::Note {
             id: None,
@@ -3460,5 +3626,85 @@ mod tests {
             );
         }
         assert!(seen.len() > 50, "{} strings checked", seen.len());
+    }
+
+    #[test]
+    fn ctrl_e_reveals_a_secret_and_closing_the_view_masks_and_drops_it() {
+        let ctx = egui::Context::default();
+        let mut app = tree_app();
+        app.enter_view(View::open(SourceId::Clipboard, 3, false));
+        app.registry
+            .clipboard
+            .view_with(7, "work token", "fake-secret-value-9876");
+        app.detail = Some(OpenDetail {
+            source: SourceId::Clipboard,
+            id: 7,
+        });
+        let footer = app.footer_text();
+        assert!(footer.contains("Ctrl+e reveal"), "{footer}");
+        let body = app.detail_content().unwrap().body;
+        assert!(body.has_secret());
+        assert_eq!(
+            body.copy_text(),
+            Some(("fake-secret-value-9876".into(), true)),
+            "Ctrl+c copies the real value, kept out of history"
+        );
+        press(&mut app, &ctx, Key::E, Modifiers::CTRL);
+        assert!(app.revealed);
+        assert!(app.footer_text().contains("Ctrl+e hide"));
+        press(&mut app, &ctx, Key::E, Modifiers::CTRL);
+        assert!(!app.revealed, "Ctrl+e again masks it");
+        press(&mut app, &ctx, Key::E, Modifiers::CTRL);
+        key(&mut app, &ctx, Key::Escape);
+        assert!(app.detail.is_none());
+        assert!(!app.revealed, "revealed does not outlive the view");
+        assert!(
+            !app.registry.clipboard.holds_secret(),
+            "the value is dropped"
+        );
+        // Hiding drops it too.
+        app.registry.clipboard.view_with(7, "work token", "x");
+        app.detail = Some(OpenDetail {
+            source: SourceId::Clipboard,
+            id: 7,
+        });
+        app.revealed = true;
+        app.hide(&ctx);
+        assert!(!app.revealed && !app.registry.clipboard.holds_secret());
+    }
+
+    #[test]
+    fn ctrl_e_does_nothing_in_a_view_without_secrets() {
+        let ctx = egui::Context::default();
+        let mut app = tree_app();
+        app.enter_view(View::open(SourceId::Kludge, 0, true));
+        // DB's Help: plain text.
+        app.detail = Some(OpenDetail {
+            source: SourceId::Kludge,
+            id: 3,
+        });
+        assert!(!app.footer_text().contains("reveal"));
+        press(&mut app, &ctx, Key::E, Modifiers::CTRL);
+        assert!(!app.revealed);
+    }
+
+    #[test]
+    fn a_query_level_keeps_its_search_across_the_ply_session_level() {
+        let ctx = egui::Context::default();
+        let mut app = tree_app();
+        app.enter_view(View::open(SourceId::Kludge, 0, true));
+        if let View::In { trail, .. } = &mut app.view {
+            trail.path = vec![3, 0];
+        }
+        app.query = "main".into();
+        app.kludge_op(
+            &ctx,
+            sources::kludge::Op::Pick(vec!["/x/kludge".into(), "/a.py:1".into()]),
+        );
+        assert_eq!(path(&app), [3, 0, sources::kludge::PICK]);
+        assert!(app.query.is_empty());
+        key(&mut app, &ctx, Key::Escape);
+        assert_eq!(path(&app), [3, 0]);
+        assert_eq!(app.query, "main", "the search is back");
     }
 }

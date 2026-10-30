@@ -10,7 +10,8 @@
 //!   Code index (kg)     the verbs of `kg --help`: Search … Index, Help
 //!   Cloud               Login, Logout, S3, DynamoDB, Valkey, Vault, Help
 //!   DB                  `db list`, Help
-//!   Help, Open Kludge
+//!   Help
+//!   Open Kludge         the Ply sessions to type `kludge` into
 //! ```
 //!
 //! Every call runs `kludge` (found like Tatami) on a thread, never through
@@ -19,26 +20,36 @@
 //! shown and are kept for this open of the source (`Ctrl+r` reloads).
 //! Query levels (Code search, note search) run their verb on the typed
 //! text, debounced, killing the call they replace. Everything is
-//! read-only except what the user asks for explicitly: `Ctrl+Enter` sends,
-//! indexes or opens a terminal; Login, Logout and token fetches.
+//! read-only except what the user asks for explicitly: `Ctrl+Enter` sends
+//! or indexes; Login, Logout and token fetches; typing `kludge` into a Ply
+//! session.
+//!
+//! Since 3.8.0 nothing opens a terminal: a send, a token fetch, Login,
+//! Logout and an index run captured (stdin null, no TTY) and stream into a
+//! run view in the panel (`Run`), which outlives the view; tokens and
+//! credentials in it are masked until `Ctrl+e` (`Span::secret`) and the
+//! token is dropped when its view closes.
 //!
 //! The tree is an arena of nodes; a row's `id` is its node's index, so a
 //! detail view, a copy or a key can find what the row stands for.
 
 mod parse;
+mod run;
 
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use super::{Action, Body, Detail, Source, SourceId, Waker};
+use super::{Action, Body, Detail, RunState, Source, SourceId, Span, Waker};
 use crate::app::Row;
-use crate::command::{self, Failure, Output};
+use crate::command::{self, Failure, Output, Pipe};
 use crate::platform::MOD_LABEL;
+pub use parse::NEEDS_NEWER;
+use run::{Run, RunKind, RunOut, lock, run_tag, run_thread};
 
 /// The root entry, the breadcrumb's first crumb, the root-search prefix.
 pub const NAME: &str = "Kludge";
@@ -61,8 +72,24 @@ pub const KG_DEBOUNCE: Duration = Duration::from_millis(400);
 const ERROR_ID: u64 = 1 << 63;
 /// A dim note (loading…, what to type): nothing to open.
 pub const INFO_ID: u64 = u64::MAX;
+/// A run view's detail id: this bit plus the row's node.
+pub const RUN_ID: u64 = 1 << 62;
+/// Where a revealed `http show` is kept (`details`): this bit plus the node.
+const REVEAL_ID: u64 = 1 << 61;
+/// The child index of the Ply session level a code hit opens (`Op::Pick`).
+pub const PICK: usize = usize::MAX;
+/// The Ply session level with nothing to pick.
+pub const NO_SESSION: &str = "no Ply session open: start one in Plyterm first";
+/// Run limits: an HTTP send and a token fetch (OAuth can be slow), a
+/// login (its login command gives up at 60 s), a logout (a file), an index.
+const SEND_TIMEOUT: Duration = Duration::from_secs(120);
+const TOKEN_TIMEOUT: Duration = Duration::from_secs(120);
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(90);
+const LOGOUT_TIMEOUT: Duration = Duration::from_secs(10);
+const INDEX_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// Runs `kludge args…`: the real binary, or a fake in tests.
+/// Runs `kludge args…` (or `ply args…`): the real binary, or a fake in
+/// tests.
 pub trait Runner: Send + Sync {
     fn run(
         &self,
@@ -70,6 +97,30 @@ pub trait Runner: Send + Sync {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> (Option<i32>, Result<Output, Failure>);
+
+    /// `run`, handing the output to `sink` as it comes (a run view). The
+    /// default hands it over at the end, stdout then stderr (the fakes).
+    fn stream(
+        &self,
+        args: &[String],
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+        sink: &mut dyn FnMut(Pipe, &[u8]),
+    ) -> (Option<i32>, Result<(), Failure>) {
+        let (code, r) = self.run(args, timeout, cancel);
+        match r {
+            Ok(o) => {
+                sink(Pipe::Out, o.text.as_bytes());
+                sink(Pipe::Err, o.stderr.as_bytes());
+                (code, Ok(()))
+            }
+            Err(Failure::Exit(e)) => {
+                sink(Pipe::Err, e.as_bytes());
+                (code, Err(Failure::Exit(String::new())))
+            }
+            Err(f) => (code, Err(f)),
+        }
+    }
 }
 
 struct Bin(PathBuf);
@@ -83,6 +134,17 @@ impl Runner for Bin {
     ) -> (Option<i32>, Result<Output, Failure>) {
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         command::run_with(&self.0, &a, timeout, cancel, CAP)
+    }
+
+    fn stream(
+        &self,
+        args: &[String],
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+        sink: &mut dyn FnMut(Pipe, &[u8]),
+    ) -> (Option<i32>, Result<(), Failure>) {
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        command::stream(&self.0, &a, timeout, cancel, sink)
     }
 }
 
@@ -202,8 +264,9 @@ impl QueryKind {
     }
 }
 
-/// What a node stands for.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What a node stands for (also what a run is kept under, so a level
+/// loaded again finds its rows' runs).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Item {
     Top,
     ProfileMenu,
@@ -217,8 +280,9 @@ pub enum Item {
     },
     Tokens,
     FetchAll,
-    Token {
-        path: String,
+    /// A token preset (`http presets`).
+    Preset {
+        prefix: String,
     },
     Notes,
     Category,
@@ -291,7 +355,15 @@ pub enum Item {
     Help {
         group: Option<&'static str>,
     },
-    OpenKludge,
+    /// The Ply sessions to type `argv` into (Open Kludge, a code hit).
+    Sessions {
+        argv: Vec<String>,
+    },
+    Session {
+        name: String,
+        attached: bool,
+        argv: Vec<String>,
+    },
 }
 
 impl Item {
@@ -315,7 +387,10 @@ impl Item {
 
     /// A subtree the count and the search skip (it repeats other rows).
     fn aside(&self) -> bool {
-        matches!(self, Item::Tokens | Item::IndexMenu | Item::ProfileMenu)
+        matches!(
+            self,
+            Item::Tokens | Item::IndexMenu | Item::ProfileMenu | Item::Sessions { .. }
+        )
     }
 }
 
@@ -439,19 +514,21 @@ enum DetailState {
 /// Something the panel does for a Kludge row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Op {
-    /// Open `argv` in a terminal; `hold` keeps the window until Enter;
-    /// `reload_cloud` drops the Cloud levels (a login changes them).
-    Terminal {
-        title: String,
-        argv: Vec<String>,
-        hold: bool,
-        reload_cloud: bool,
-    },
     /// Use this profile ("" = Kludge's active one); saved as config.
     SetProfile(String),
-    Logout,
-    FetchToken(String),
+    /// Start node `n`'s run (unless it is running) and show its view.
+    Run(usize),
+    /// Show node `n`'s last run.
+    LastRun(usize),
     FetchAll,
+    /// Open the Ply session level for typing `argv` (a code hit).
+    Pick(Vec<String>),
+    /// Type `argv` into Ply session `session`, then bring Plyterm forward.
+    TypeInto {
+        session: String,
+        attached: bool,
+        argv: Vec<String>,
+    },
 }
 
 enum Target {
@@ -459,6 +536,7 @@ enum Target {
     Detail(u64),
     Query { node: usize, q: String },
     Status,
+    Run(Item),
 }
 
 /// `profile list`: (name, hint) per profile, and Kludge's active one.
@@ -467,9 +545,20 @@ type ProfileList = (Vec<(String, String)>, Option<String>);
 enum Payload {
     Kids(Result<Vec<Built>, String>),
     Profiles(Result<ProfileList, String>),
+    Presets(Result<Vec<parse::Preset>, String>),
     Text(Result<(String, bool), String>),
     Status(String),
-    Tokens(Vec<(String, Result<TokenInfo, String>)>),
+    /// Tokens fetched (by preset prefix); `copied`: one, for `Ctrl+c`.
+    Tokens {
+        list: Vec<(String, Result<TokenInfo, String>)>,
+        copied: bool,
+    },
+    /// A run ended: the footer line, and a fetched token's expiry.
+    Ran {
+        ok: bool,
+        status: String,
+        token: Option<TokenInfo>,
+    },
 }
 
 struct Done {
@@ -488,7 +577,20 @@ pub struct KludgeSource {
     active: Option<String>,
     details: HashMap<u64, DetailState>,
     queries: HashMap<usize, QueryState>,
+    /// Fetched in this open, by preset prefix (never the token).
     tokens: HashMap<String, TokenInfo>,
+    /// `http presets`, by prefix (the rows' hints).
+    presets: HashMap<String, parse::Preset>,
+    runs: HashMap<Item, Run>,
+    /// `ply`, when found: the Ply session level lists `ply ls`.
+    pub(crate) ply: Option<Arc<dyn Runner>>,
+    /// The Ply session level a code hit opened (child `PICK`).
+    picker: Option<usize>,
+    /// The `http show` detail shown revealed.
+    revealed: Option<u64>,
+    /// The level `visit` saw last (a Ply session level lists again when
+    /// it is entered).
+    last_level: Option<usize>,
     status: Vec<String>,
     /// Bumped when the profile changes or the tree resets: work started
     /// before is dropped when it comes back.
@@ -500,7 +602,7 @@ pub struct KludgeSource {
     pub debounce_scale: f32,
 }
 
-fn top() -> Built {
+fn top(bin: &str) -> Built {
     let kg = vec![
         Built::query("Search", QueryKind::KgSearch),
         Built::query("Symbol", QueryKind::KgSymbol),
@@ -511,11 +613,19 @@ fn top() -> Built {
         Built::lazy("Hub", "kludge kg hub --all", Item::Hubs),
         Built::lazy("Deps", "kludge kg deps", Item::Deps),
         Built::lazy("Roots", "kludge kg roots", Item::Roots),
-        Built::lazy("Index", "Ctrl+Enter runs kludge kg index", Item::IndexMenu),
+        Built::lazy(
+            "Index",
+            "Ctrl+Enter runs kludge kg index here",
+            Item::IndexMenu,
+        ),
         Built::help(Some("kg")),
     ];
     let cloud = vec![
-        Built::leaf("Login", "kludge cloud check, in a terminal", Item::Login),
+        Built::leaf(
+            "Login",
+            "kludge cloud login: stores credentials, no AWS calls",
+            Item::Login,
+        ),
         Built::leaf("Logout", "kludge cloud logout", Item::Logout),
         Built::lazy("S3", "", Item::S3),
         Built::lazy("DynamoDB", "", Item::Ddb),
@@ -535,7 +645,13 @@ fn top() -> Built {
             Built::group("Cloud", "", Item::Cloud, cloud),
             Built::lazy("DB", "", Item::Db),
             Built::help(None),
-            Built::leaf("Open Kludge", "kl, in a terminal", Item::OpenKludge),
+            Built::lazy(
+                "Open Kludge",
+                "in one of your Ply sessions",
+                Item::Sessions {
+                    argv: vec![bin.to_string()],
+                },
+            ),
         ],
     )
 }
@@ -569,6 +685,7 @@ fn call(
         (_, None) => say!("kludge: {verb} did not run ({ms} ms)"),
     }
     r.map_err(|f| match f {
+        Failure::Exit(err) if parse::needs_newer(&err) => NEEDS_NEWER.into(),
         Failure::Exit(err) => parse::error_text(&err),
         Failure::TimedOut => format!("kludge {verb} did not answer in {} s", timeout.as_secs()),
         Failure::Cancelled => "cancelled".into(),
@@ -589,7 +706,11 @@ fn text_of(o: Output) -> (String, bool) {
 
 impl KludgeSource {
     pub fn new(bin: PathBuf) -> KludgeSource {
-        KludgeSource::with_runner(Arc::new(Bin(bin.clone())), bin)
+        let mut k = KludgeSource::with_runner(Arc::new(Bin(bin.clone())), bin);
+        k.ply = crate::terminal::Installed::detect()
+            .ply
+            .map(|p| Arc::new(Bin(p)) as Arc<dyn Runner>);
+        k
     }
 
     pub fn with_runner(runner: Arc<dyn Runner>, bin: PathBuf) -> KludgeSource {
@@ -603,6 +724,12 @@ impl KludgeSource {
             details: HashMap::new(),
             queries: HashMap::new(),
             tokens: HashMap::new(),
+            presets: HashMap::new(),
+            runs: HashMap::new(),
+            ply: None,
+            picker: None,
+            revealed: None,
+            last_level: None,
             status: Vec::new(),
             epoch: 0,
             tx,
@@ -610,7 +737,8 @@ impl KludgeSource {
             warm: Arc::new(AtomicBool::new(false)),
             debounce_scale: 1.0,
         };
-        k.insert(top());
+        let top = top(&k.bin.to_string_lossy());
+        k.insert(top);
         k
     }
 
@@ -663,13 +791,29 @@ impl KludgeSource {
         }
     }
 
-    /// The node at `path` (child indices from the top).
+    /// The node at `path` (child indices from the top; `PICK` is the Ply
+    /// session level a code hit opened).
     fn resolve(&self, path: &[usize]) -> Option<usize> {
         let mut at = 0;
         for &i in path {
-            at = *self.kids_of(at)?.get(i)?;
+            at = self.child(at, i)?;
         }
         Some(at)
+    }
+
+    fn child(&self, at: usize, i: usize) -> Option<usize> {
+        if i == PICK {
+            self.picker
+        } else {
+            self.kids_of(at)?.get(i).copied()
+        }
+    }
+
+    /// A code hit's `Ctrl+Enter`: the Ply session level for typing `argv`,
+    /// reached as child `PICK` of the level the panel shows.
+    pub fn set_picker(&mut self, argv: Vec<String>) {
+        let n = self.insert(Built::lazy("Open in Kludge", "", Item::Sessions { argv }));
+        self.picker = Some(n);
     }
 
     fn kids_of(&self, n: usize) -> Option<&Vec<usize>> {
@@ -714,6 +858,11 @@ impl KludgeSource {
         if older.is_none() {
             self.epoch += 1;
             self.tokens.clear();
+            self.presets.clear();
+            // Runs of another profile that are over; a running one stays
+            // (its end is still reported).
+            self.runs.retain(|_, r| r.running());
+            self.revealed = None;
         }
         self.details.clear();
         for q in self.queries.values() {
@@ -749,7 +898,16 @@ impl KludgeSource {
         wake: &Waker,
         f: impl FnOnce(&dyn Runner) -> Payload + Send + 'static,
     ) {
-        let runner = self.runner.clone();
+        self.spawn_with(self.runner.clone(), target, wake, f);
+    }
+
+    fn spawn_with(
+        &self,
+        runner: Arc<dyn Runner>,
+        target: Target,
+        wake: &Waker,
+        f: impl FnOnce(&dyn Runner) -> Payload + Send + 'static,
+    ) {
         let tx = self.tx.clone();
         let wake = wake.clone();
         let epoch = self.epoch;
@@ -767,6 +925,12 @@ impl KludgeSource {
     /// Take in what the worker threads finished.
     fn receive(&mut self) {
         while let Ok(d) = self.rx.try_recv() {
+            // A run's end is reported whatever happened since it started.
+            if let (Target::Run(item), Payload::Ran { ok, status, token }) = (&d.target, &d.payload)
+            {
+                self.ran(item, *ok, status.clone(), token.clone());
+                continue;
+            }
             if d.epoch != self.epoch {
                 continue;
             }
@@ -787,20 +951,34 @@ impl KludgeSource {
                     });
                     self.loaded(n, r);
                 }
-                (Target::Kids(n), Payload::Tokens(list)) => {
-                    let mut rows = vec![Built::leaf("Fetch all", "", Item::FetchAll)];
-                    for (path, auth) in list {
-                        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-                        let hint = match auth {
-                            Ok(i) => i.source,
-                            Err(e) => e,
-                        };
-                        rows.push(Built::leaf(&name, &hint, Item::Token { path }));
-                    }
-                    if rows.len() == 1 {
-                        rows.clear();
-                    }
-                    self.loaded(n, Ok(rows));
+                (Target::Kids(n), Payload::Presets(r)) => {
+                    let r = r.map(|list| {
+                        let mut rows = Vec::new();
+                        if !list.is_empty() {
+                            rows.push(Built::leaf(
+                                "Fetch all",
+                                "fetch each preset's token (Kludge caches them)",
+                                Item::FetchAll,
+                            ));
+                        }
+                        for p in list {
+                            let name = if p.name.trim().is_empty() {
+                                p.prefix.clone()
+                            } else {
+                                p.name.trim().to_string()
+                            };
+                            rows.push(Built::leaf(
+                                &name,
+                                "",
+                                Item::Preset {
+                                    prefix: p.prefix.clone(),
+                                },
+                            ));
+                            self.presets.insert(p.prefix.clone(), p);
+                        }
+                        rows
+                    });
+                    self.loaded(n, r);
                 }
                 (Target::Detail(id), Payload::Text(r)) => {
                     let st = match r {
@@ -824,21 +1002,43 @@ impl KludgeSource {
                     }
                 }
                 (_, Payload::Status(msg)) => self.status.push(msg),
-                (_, Payload::Tokens(list)) => {
-                    let (mut ok, mut bad) = (0, 0);
-                    for (path, r) in list {
+                (_, Payload::Tokens { list, copied }) => {
+                    let (mut ok, mut bad, mut newer) = (0, 0, false);
+                    for (prefix, r) in list {
                         match r {
                             Ok(info) => {
                                 ok += 1;
-                                self.tokens.insert(path, info);
+                                self.tokens.insert(prefix, info);
                             }
-                            Err(_) => bad += 1,
+                            Err(e) => {
+                                newer |= e == NEEDS_NEWER;
+                                bad += 1;
+                            }
                         }
                     }
-                    self.status.push(format!("{ok} fetched, {bad} failed"));
+                    self.status.push(if newer {
+                        NEEDS_NEWER.to_string()
+                    } else if copied {
+                        "copied the token".to_string()
+                    } else {
+                        format!("{ok} fetched, {bad} failed")
+                    });
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// A run ended: the footer says so; a login or logout reloads Cloud, a
+    /// token's expiry goes into its row's hint.
+    fn ran(&mut self, item: &Item, ok: bool, status: String, token: Option<TokenInfo>) {
+        self.status.push(status);
+        let kind = self.runs.get(item).map(|r| r.kind);
+        if ok && matches!(kind, Some(RunKind::Login | RunKind::Logout)) {
+            self.reset_cloud();
+        }
+        if let (Item::Preset { prefix }, Some(info)) = (item, token) {
+            self.tokens.insert(prefix.clone(), info);
         }
     }
 
@@ -854,7 +1054,7 @@ impl KludgeSource {
                     Item::Http => {
                         v.insert(
                             0,
-                            Built::lazy("Tokens", "requests with a bearer token", Item::Tokens),
+                            Built::lazy("Tokens", "the profile's token presets", Item::Tokens),
                         );
                         v.push(Built::help(Some("http")));
                     }
@@ -960,17 +1160,46 @@ impl KludgeSource {
                 });
             }
             Item::Tokens => {
-                let ls = with_p(a(&["http", "ls", "--json"]));
-                let p = p.clone();
+                let args = with_p(a(&["http", "presets", "--json"]));
                 self.spawn(target, wake, move |r| {
-                    let Ok(o) = call(r, &ls, LIST_TIMEOUT, None) else {
-                        return Payload::Kids(Err("http ls failed".into()));
+                    Payload::Presets(
+                        call(r, &args, LIST_TIMEOUT, None).and_then(|o| parse::presets(&o.text)),
+                    )
+                });
+            }
+            Item::Sessions { argv } => {
+                let Some(ply) = self.ply.clone() else {
+                    self.nodes[n].kids = Kids::Lazy(Load::Ready {
+                        kids: Vec::new(),
+                        at: Instant::now(),
+                    });
+                    return;
+                };
+                let line = crate::terminal::shell_line(&argv);
+                self.spawn_with(ply, target, wake, move |r| {
+                    let (_, out) = r.run(&a(&["ls"]), LIST_TIMEOUT, None);
+                    let sessions = match out {
+                        Ok(o) => crate::terminal::parse_ply_sessions(&o.text),
+                        Err(e) => {
+                            // No Ply daemon is the same as no session.
+                            say!("kludge: ply ls: {e}");
+                            Vec::new()
+                        }
                     };
-                    let paths = match parse::http_tree(&o.text) {
-                        Ok(t) => request_paths(&t),
-                        Err(e) => return Payload::Kids(Err(e)),
-                    };
-                    Payload::Tokens(token_requests(r, &paths, &p))
+                    Payload::Kids(Ok(sessions
+                        .into_iter()
+                        .filter(|(name, _)| !crate::terminal::is_pluck_session(name))
+                        .map(|(name, attached)| {
+                            let window = if attached { "window open" } else { "no window" };
+                            let hint = format!("types `{line}` into its focused pane · {window}");
+                            let item = Item::Session {
+                                name: name.clone(),
+                                attached,
+                                argv: argv.clone(),
+                            };
+                            Built::leaf(&name, &hint, item)
+                        })
+                        .collect()))
                 });
             }
             Item::S3 => self.spawn(
@@ -1205,11 +1434,16 @@ impl KludgeSource {
             Item::ProfileMenu => "chosen here (config kludge_profile)".into(),
             Item::Profile(p) if *p == self.profile => format!("{}  · in use", node.hint),
             Item::ProfileFollow if self.profile.is_empty() => "in use".into(),
-            Item::Token { path } => match self.tokens.get(path) {
-                Some(i) => parse::token_hint(i, now_secs()),
+            Item::Preset { prefix } => match self.presets.get(prefix) {
+                Some(p) => parse::preset_hint(p, self.tokens.get(prefix), now_secs()),
                 None => node.hint.clone(),
             },
             _ => node.hint.clone(),
+        };
+        // A leaf with a run says how it is going.
+        let tag = match self.runs.get(&node.item) {
+            Some(r) if tag.is_empty() && matches!(node.kids, Kids::Leaf) => run_tag(r),
+            _ => tag,
         };
         Row::Node {
             source: SourceId::Kludge,
@@ -1240,6 +1474,9 @@ impl KludgeSource {
             Kids::Leaf => return Vec::new(),
             Kids::Query => return Vec::new(),
             Kids::Lazy(Load::Idle | Load::Loading) => return vec![Self::info("loading…", INFO_ID)],
+            Kids::Lazy(Load::Failed(e)) if e == NEEDS_NEWER => {
+                return vec![Self::info(NEEDS_NEWER, INFO_ID)];
+            }
             Kids::Lazy(Load::Failed(e)) => {
                 let first = e.lines().next().unwrap_or("failed");
                 return vec![Self::info(first, ERROR_ID | n as u64)];
@@ -1309,12 +1546,25 @@ impl KludgeSource {
         }
     }
 
-    /// The node a row stands for (None for dim notes and error rows).
-    fn node_of(&self, id: u64) -> Option<&Node> {
+    /// The node a row (or its run view) stands for (None for dim notes
+    /// and error rows).
+    fn node_index(&self, id: u64) -> Option<usize> {
         if id & ERROR_ID != 0 {
             return None;
         }
-        self.nodes.get(id as usize)
+        let n = (id & !RUN_ID) as usize;
+        (n < self.nodes.len()).then_some(n)
+    }
+
+    fn node_of(&self, id: u64) -> Option<&Node> {
+        self.node_index(id).map(|n| &self.nodes[n])
+    }
+
+    /// Whether node `n` has a run (going or done) in this open.
+    pub fn has_run(&self, n: usize) -> bool {
+        self.nodes
+            .get(n)
+            .is_some_and(|node| self.runs.contains_key(&node.item))
     }
 
     /// Footer words for the highlighted row.
@@ -1336,18 +1586,19 @@ impl KludgeSource {
         let Some(node) = self.node_of(*id) else {
             return Vec::new();
         };
-        match &node.item {
+        let last = |what: &str| {
+            self.runs
+                .contains_key(&node.item)
+                .then(|| format!("{m}o last {what}"))
+        };
+        let mut v: Vec<String> = match &node.item {
             Item::Request { .. } => vec![
                 "Enter details".into(),
-                format!("{m}Enter send in terminal"),
+                format!("{m}Enter send"),
                 format!("{m}c copy curl"),
                 format!("{m}t copy token"),
             ],
-            Item::Token { .. } => vec![
-                "Enter fetch".into(),
-                format!("{m}Enter fetch in terminal"),
-                format!("{m}c copy token"),
-            ],
+            Item::Preset { .. } => vec!["Enter fetch and show".into(), format!("{m}c copy token")],
             Item::FetchAll => vec!["Enter fetch every token".into()],
             Item::Note { .. } => vec!["Enter details".into(), format!("{m}c copy text")],
             Item::Hit { .. } => vec![
@@ -1355,100 +1606,258 @@ impl KludgeSource {
                 format!("{m}Enter open in Kludge"),
                 format!("{m}c copy path:line"),
             ],
-            Item::IndexAll | Item::IndexRoot { .. } => {
-                vec![
-                    "Enter details".into(),
-                    format!("{m}Enter index in terminal"),
-                ]
+            Item::IndexAll | Item::IndexRoot { .. } if self.runs.contains_key(&node.item) => {
+                vec!["Enter last run".into(), format!("{m}Enter index again")]
             }
-            Item::Login => vec!["Enter log in, in a terminal".into()],
+            Item::IndexAll | Item::IndexRoot { .. } => {
+                vec!["Enter details".into(), format!("{m}Enter index")]
+            }
+            Item::Login => vec!["Enter log in".into()],
             Item::Logout => vec!["Enter log out".into()],
             Item::Profile(_) | Item::ProfileFollow => vec!["Enter use it".into()],
-            Item::OpenKludge => vec!["Enter open Kludge".into()],
+            Item::Session { .. } => vec!["Enter type it there".into()],
             Item::Run { .. } => vec!["Enter run".into()],
             _ => vec!["Enter details".into()],
+        };
+        let what = match &node.item {
+            Item::Request { .. } => "send",
+            Item::Preset { .. } => "fetch",
+            Item::Login | Item::Logout => "run",
+            _ => "",
+        };
+        if !what.is_empty() {
+            v.extend(last(what));
         }
+        v
     }
 
-    /// `Ctrl+Enter` on a row: what to run in a terminal.
+    /// `Ctrl+Enter` on a row (or in its detail or run view): send, index,
+    /// run again, or pick a Ply session for a code hit.
     pub fn ctrl_enter(&self, id: u64) -> Option<Op> {
-        let node = self.node_of(id)?;
-        let bin = self.bin.to_string_lossy().into_owned();
-        let p = self.pflag();
-        let term = |title: &str, args: Vec<String>, hold: bool| {
-            let mut argv = vec![bin.clone()];
-            argv.extend(args);
-            Some(Op::Terminal {
-                title: title.into(),
-                argv,
-                hold,
-                reload_cloud: false,
-            })
-        };
-        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        match &node.item {
-            Item::Request { path } => {
-                let mut args = s(&["http", "send", path, "-i"]);
-                args.extend(p);
-                term("kludge http send", args, true)
-            }
-            Item::Hit { file, line, .. } => term("kludge", vec![format!("{file}:{line}")], false),
-            Item::IndexAll => term("kludge kg index", s(&["kg", "index", "--all"]), true),
-            Item::IndexRoot { root } => term("kludge kg index", s(&["kg", "index", root]), true),
-            Item::Token { path } => {
-                // The token goes to /dev/null: a terminal must not show it.
-                let mut argv = s(&[
-                    "/bin/sh",
-                    "-c",
-                    "\"$@\" >/dev/null && echo 'token fetched and stored by Kludge'",
-                    "pluck-token",
-                    &bin,
-                    "http",
-                    "token",
-                    path,
-                ]);
-                argv.extend(p);
-                Some(Op::Terminal {
-                    title: "kludge http token".into(),
-                    argv,
-                    hold: true,
-                    reload_cloud: false,
-                })
-            }
-            Item::Login | Item::OpenKludge => match self.activate_node(id as usize) {
-                Action::Kludge(op) => Some(op),
-                _ => None,
-            },
+        let n = self.node_index(id)?;
+        match &self.nodes[n].item {
+            Item::Request { .. }
+            | Item::IndexAll
+            | Item::IndexRoot { .. }
+            | Item::Login
+            | Item::Logout
+            | Item::Preset { .. } => Some(Op::Run(n)),
+            Item::Hit { file, line, .. } => Some(Op::Pick(vec![
+                self.bin.to_string_lossy().into_owned(),
+                format!("{file}:{line}"),
+            ])),
             _ => None,
         }
     }
 
+    /// `Ctrl+o` on a row: its last run.
+    pub fn ctrl_o(&self, id: u64) -> Option<Op> {
+        let n = self.node_index(id)?;
+        self.has_run(n).then_some(Op::LastRun(n))
+    }
+
     fn activate_node(&self, n: usize) -> Action {
-        let bin = self.bin.to_string_lossy().into_owned();
-        match &self.nodes[n].item {
+        let item = &self.nodes[n].item;
+        match item {
             Item::Profile(p) => Action::Kludge(Op::SetProfile(p.clone())),
             Item::ProfileFollow => Action::Kludge(Op::SetProfile(String::new())),
-            Item::Login => {
-                let mut argv = vec![bin, "cloud".into(), "check".into()];
-                argv.extend(self.effective_profile().map(str::to_string));
-                Action::Kludge(Op::Terminal {
-                    title: "kludge cloud check".into(),
-                    argv,
-                    hold: true,
-                    reload_cloud: true,
-                })
-            }
-            Item::Logout => Action::Kludge(Op::Logout),
-            Item::Token { path } => Action::Kludge(Op::FetchToken(path.clone())),
+            Item::Login | Item::Logout | Item::Preset { .. } => Action::Kludge(Op::Run(n)),
             Item::FetchAll => Action::Kludge(Op::FetchAll),
-            Item::OpenKludge => Action::Kludge(Op::Terminal {
-                title: "kludge".into(),
-                argv: vec![bin],
-                hold: false,
-                reload_cloud: false,
+            Item::IndexAll | Item::IndexRoot { .. } if self.runs.contains_key(item) => {
+                Action::Kludge(Op::LastRun(n))
+            }
+            Item::Session {
+                name,
+                attached,
+                argv,
+            } => Action::Kludge(Op::TypeInto {
+                session: name.clone(),
+                attached: *attached,
+                argv: argv.clone(),
             }),
             _ => Action::Detail(n as u64),
         }
+    }
+
+    /// Start node `n`'s run unless it is running; the id of its run view.
+    /// The output streams into the run while it goes; leaving the view
+    /// does not stop it (`stop` does).
+    pub fn start_run(&mut self, n: usize, wake: &Waker) -> Option<u64> {
+        let node = self.nodes.get(n)?;
+        let item = node.item.clone();
+        let id = RUN_ID | n as u64;
+        if let Some(r) = self.runs.get(&item)
+            && r.running()
+        {
+            lock(&r.out).viewing = true;
+            return Some(id);
+        }
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let p = self.pflag();
+        let profile: Vec<String> = self
+            .effective_profile()
+            .map(str::to_string)
+            .into_iter()
+            .collect();
+        let (kind, title, mut args, timeout) = match &item {
+            Item::Request { path } => (
+                RunKind::Send,
+                format!("kludge http send {}", node.text),
+                s(&["http", "send", path, "-i"]),
+                SEND_TIMEOUT,
+            ),
+            Item::Preset { prefix } => (
+                RunKind::Token,
+                format!("token: {}", node.text),
+                s(&["http", "token", "--preset", prefix, "--json"]),
+                TOKEN_TIMEOUT,
+            ),
+            Item::Login => {
+                let mut a = s(&["cloud", "login"]);
+                a.extend(profile);
+                a.push("--json".into());
+                (
+                    RunKind::Login,
+                    "kludge cloud login".into(),
+                    a,
+                    LOGIN_TIMEOUT,
+                )
+            }
+            Item::Logout => {
+                let mut a = s(&["cloud", "logout"]);
+                a.extend(profile);
+                (
+                    RunKind::Logout,
+                    "kludge cloud logout".into(),
+                    a,
+                    LOGOUT_TIMEOUT,
+                )
+            }
+            Item::IndexAll => (
+                RunKind::Index,
+                "kludge kg index --all".into(),
+                s(&["kg", "index", "--all"]),
+                INDEX_TIMEOUT,
+            ),
+            Item::IndexRoot { root } => (
+                RunKind::Index,
+                format!("kludge kg index {root}"),
+                s(&["kg", "index", root]),
+                INDEX_TIMEOUT,
+            ),
+            _ => return None,
+        };
+        if matches!(kind, RunKind::Send | RunKind::Token) {
+            args.extend(p);
+        }
+        let out = Arc::new(Mutex::new(RunOut {
+            viewing: true,
+            ..RunOut::default()
+        }));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let run = Run {
+            title: title.clone(),
+            kind,
+            since: Instant::now(),
+            cancel: cancel.clone(),
+            out: out.clone(),
+        };
+        self.runs.insert(item.clone(), run);
+        let runner = self.runner.clone();
+        let tx = self.tx.clone();
+        let wake = wake.clone();
+        let epoch = self.epoch;
+        std::thread::spawn(move || {
+            let payload = run_thread(&*runner, &args, timeout, &cancel, &out, kind, &title);
+            let _ = tx.send(Done {
+                epoch,
+                target: Target::Run(item),
+                payload,
+            });
+            wake();
+        });
+        Some(id)
+    }
+
+    /// `Ctrl+k` in a run view: stop it. False when nothing runs.
+    pub fn stop(&mut self, id: u64) -> bool {
+        let Some(node) = self.node_of(id) else {
+            return false;
+        };
+        match self.runs.get(&node.item) {
+            Some(r) if id & RUN_ID != 0 && r.running() => {
+                r.cancel.store(true, Ordering::Relaxed);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `id` is a run view that is still going.
+    pub fn running(&self, id: u64) -> bool {
+        id & RUN_ID != 0
+            && id != INFO_ID
+            && self
+                .node_of(id)
+                .and_then(|n| self.runs.get(&n.item))
+                .is_some_and(Run::running)
+    }
+
+    /// The run view of node `n`.
+    fn run_detail(&self, n: usize) -> Option<Detail> {
+        let node = self.nodes.get(n)?;
+        let run = self.runs.get(&node.item)?;
+        let o = lock(&run.out);
+        let mut spans = Vec::new();
+        if o.newer {
+            spans.push(Span::plain(format!("{NEEDS_NEWER}\n")));
+        } else {
+            if o.ok {
+                if run.kind == RunKind::Token {
+                    spans.push(Span::dim("token    "));
+                    match &o.token {
+                        Some(t) => {
+                            spans.push(Span::secret(t.clone()));
+                            spans.push(Span::plain("\n"));
+                        }
+                        None => spans.push(Span::dim(
+                            "dropped when its view closed; Enter fetches it again\n",
+                        )),
+                    }
+                }
+                for l in &o.summary {
+                    spans.push(Span::plain(format!("{l}\n")));
+                }
+            }
+            for (err, line) in &o.lines {
+                let secret = if run.kind == RunKind::Send {
+                    parse::secret_span(line)
+                } else {
+                    None
+                };
+                let piece = |t: &str| if *err { Span::dim(t) } else { Span::plain(t) };
+                match secret {
+                    Some(r) => {
+                        spans.push(piece(&line[..r.start]));
+                        spans.push(Span::secret(&line[r.clone()]));
+                        spans.push(piece(&format!("{}\n", &line[r.end..])));
+                    }
+                    None => spans.push(piece(&format!("{line}\n"))),
+                }
+            }
+        }
+        let state = match &o.end {
+            None => RunState::Running { since: run.since },
+            Some(e) => RunState::Done(e.clone()),
+        };
+        Some(Detail {
+            title: run.title.clone(),
+            body: Body::Rich {
+                spans,
+                truncated: o.truncated,
+                run: Some(state),
+            },
+        })
     }
 
     /// `Ctrl+c` (or `Ctrl+t`, `token`) on a row: copy what it stands for.
@@ -1459,17 +1868,27 @@ impl KludgeSource {
         let p = self.pflag();
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         match (&node.item, token) {
-            (Item::Request { path } | Item::Token { path }, true)
-            | (Item::Token { path }, false) => {
-                let mut args = s(&["http", "token", path, "--json"]);
+            (Item::Request { path }, true) | (Item::Preset { prefix: path }, _) => {
+                let preset = matches!(node.item, Item::Preset { .. });
+                let mut args = if preset {
+                    s(&["http", "token", "--preset", path, "--json"])
+                } else {
+                    s(&["http", "token", path, "--json"])
+                };
                 args.extend(p);
                 let path = path.clone();
                 self.spawn(Target::Status, wake, move |r| {
                     let got =
-                        call(r, &args, LIST_TIMEOUT, None).and_then(|o| parse::token(&o.text));
+                        call(r, &args, TOKEN_TIMEOUT, None).and_then(|o| parse::token(&o.text));
                     match got {
+                        // The token goes to the clipboard (history skips
+                        // it) and is dropped here.
                         Ok((tok, info)) => match crate::paste::copy_text(&tok, false) {
-                            Ok(()) => Payload::Tokens(vec![(path, Ok(info))]),
+                            Ok(()) if preset => Payload::Tokens {
+                                list: vec![(path, Ok(info))],
+                                copied: true,
+                            },
+                            Ok(()) => Payload::Status("copied the token".into()),
                             Err(e) => Payload::Status(e),
                         },
                         Err(e) => Payload::Status(e.lines().next().unwrap_or("").to_string()),
@@ -1514,49 +1933,27 @@ impl KludgeSource {
         }
     }
 
-    /// Run an `Op` that stays in the panel (Logout, token fetches).
-    pub fn background(&mut self, op: &Op, wake: &Waker) {
+    /// `Fetch all`: each preset's token in turn, in the background; the
+    /// tokens are dropped (Kludge caches them), the expiries kept.
+    pub fn fetch_all(&mut self, wake: &Waker) {
         let p = self.pflag();
-        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        match op {
-            Op::Logout => {
-                let mut args = s(&["cloud", "logout"]);
-                args.extend(self.effective_profile().map(str::to_string));
-                self.spawn(Target::Status, wake, move |r| {
-                    Payload::Status(match call(r, &args, LIST_TIMEOUT, None) {
-                        Ok(_) => "logged out (stored credentials removed)".into(),
-                        Err(e) => e.lines().next().unwrap_or("").to_string(),
+        let prefixes: Vec<String> = self
+            .find(&Item::Tokens)
+            .and_then(|t| self.kids_of(t))
+            .map(|k| {
+                k.iter()
+                    .filter_map(|&c| match &self.nodes[c].item {
+                        Item::Preset { prefix } => Some(prefix.clone()),
+                        _ => None,
                     })
-                });
-                self.reset_cloud();
-            }
-            Op::FetchToken(path) => {
-                let paths = vec![path.clone()];
-                self.spawn(Target::Status, wake, move |r| {
-                    Payload::Tokens(fetch_tokens(r, &paths, &p))
-                });
-                self.status.push("fetching…".into());
-            }
-            Op::FetchAll => {
-                let paths: Vec<String> = self
-                    .find(&Item::Tokens)
-                    .and_then(|t| self.kids_of(t))
-                    .map(|k| {
-                        k.iter()
-                            .filter_map(|&c| match &self.nodes[c].item {
-                                Item::Token { path } => Some(path.clone()),
-                                _ => None,
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                self.spawn(Target::Status, wake, move |r| {
-                    Payload::Tokens(fetch_tokens(r, &paths, &p))
-                });
-                self.status.push("fetching every token…".into());
-            }
-            Op::Terminal { .. } | Op::SetProfile(_) => {}
-        }
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.spawn(Target::Status, wake, move |r| Payload::Tokens {
+            list: fetch_tokens(r, &prefixes, &p),
+            copied: false,
+        });
+        self.status.push("fetching every token…".into());
     }
 
     #[cfg(test)]
@@ -1565,75 +1962,25 @@ impl KludgeSource {
     }
 }
 
-/// Every request path in an `http_tree`.
-fn request_paths(t: &[Built]) -> Vec<String> {
-    let mut out = Vec::new();
-    for b in t {
-        match (&b.item, &b.kids) {
-            (Item::Request { path }, _) => out.push(path.clone()),
-            (_, BuiltKids::Static(k)) => out.extend(request_paths(k)),
-            _ => {}
-        }
-    }
-    out
-}
-
-/// The requests whose auth gives a bearer token (`http show --json`, four
-/// at a time), with what kind of auth (the hint until a fetch).
-fn token_requests(
-    r: &dyn Runner,
-    paths: &[String],
-    p: &[String],
-) -> Vec<(String, Result<TokenInfo, String>)> {
-    let found = std::sync::Mutex::new(Vec::new());
-    std::thread::scope(|s| {
-        for chunk in paths.chunks(paths.len().div_ceil(4).max(1)) {
-            let found = &found;
-            s.spawn(move || {
-                for path in chunk {
-                    let mut args: Vec<String> = ["http", "show", path, "--json"]
-                        .iter()
-                        .map(|x| x.to_string())
-                        .collect();
-                    args.extend(p.iter().cloned());
-                    if let Ok(o) = call(r, &args, LIST_TIMEOUT, None)
-                        && let Some(auth) = parse::token_auth(&o.text)
-                    {
-                        found.lock().unwrap().push((
-                            path.clone(),
-                            Ok(TokenInfo {
-                                source: auth,
-                                expires_at: 0,
-                            }),
-                        ));
-                    }
-                }
-            });
-        }
-    });
-    let mut v = found.into_inner().unwrap_or_default();
-    v.sort_by_key(|(p, _)| paths.iter().position(|x| x == p));
-    v
-}
-
-/// `http token <path> --json` for each path, in turn; the tokens are
-/// dropped at once (Kludge caches them; that is what makes later sends fast).
+/// `http token --preset <prefix> --json` for each prefix, in turn; the
+/// tokens are dropped at once (Kludge caches them; that is what makes
+/// later sends fast).
 fn fetch_tokens(
     r: &dyn Runner,
-    paths: &[String],
+    prefixes: &[String],
     p: &[String],
 ) -> Vec<(String, Result<TokenInfo, String>)> {
-    paths
+    prefixes
         .iter()
-        .map(|path| {
-            let mut args: Vec<String> = ["http", "token", path, "--json"]
+        .map(|prefix| {
+            let mut args: Vec<String> = ["http", "token", "--preset", prefix, "--json"]
                 .iter()
                 .map(|x| x.to_string())
                 .collect();
             args.extend(p.iter().cloned());
             let got =
                 call(r, &args, Duration::from_secs(30), None).and_then(|o| parse::token(&o.text));
-            (path.clone(), got.map(|(_, info)| info))
+            (prefix.clone(), got.map(|(_, info)| info))
         })
         .collect()
 }
@@ -1641,7 +1988,8 @@ fn fetch_tokens(
 fn empty_line(item: &Item) -> &'static str {
     match item {
         Item::Http => "no requests",
-        Item::Tokens => "no request here has a token preset or a Bearer token",
+        Item::Tokens => "no token presets in this profile",
+        Item::Sessions { .. } => NO_SESSION,
         Item::Notes | Item::Category => "no notes",
         Item::Hubs | Item::Roots | Item::IndexMenu => "nothing indexed yet",
         Item::Deps => "no dependencies between indexed repos",
@@ -1737,7 +2085,7 @@ impl Source for KludgeSource {
         }];
         let mut at = 0;
         for &i in path {
-            let Some(&c) = self.kids_of(at).and_then(|k| k.get(i)) else {
+            let Some(c) = self.child(at, i) else {
                 break;
             };
             v.push(self.nodes[c].text.clone());
@@ -1747,7 +2095,13 @@ impl Source for KludgeSource {
     }
 
     fn detail(&self, id: u64) -> Option<Detail> {
-        if id & ERROR_ID != 0 && id != INFO_ID {
+        if id == INFO_ID {
+            return None;
+        }
+        if id & ERROR_ID == 0 && id & RUN_ID != 0 {
+            return self.run_detail(self.node_index(id)?);
+        }
+        if id & ERROR_ID != 0 {
             let n = (id & !ERROR_ID) as usize;
             let Kids::Lazy(Load::Failed(e)) = &self.nodes.get(n)?.kids else {
                 return None;
@@ -1770,19 +2124,24 @@ impl Source for KludgeSource {
                 "{path}\n\nVault values are never read here (Kludge's Vault view is read-only too)."
             )),
             Item::IndexAll => local(
-                "Ctrl+Enter runs `kludge kg index --all` in a terminal: it indexes every root \
-                 `kludge kg roots` lists (long; it writes the index)."
+                "Ctrl+Enter runs `kludge kg index --all` here: it indexes every root \
+                 `kludge kg roots` lists (long; it writes the index). Its output streams in; \
+                 Esc leaves it running."
                     .into(),
             ),
             Item::IndexRoot { root } => local(format!(
-                "Ctrl+Enter runs `kludge kg index {root}` in a terminal (long; it writes the index)."
+                "Ctrl+Enter runs `kludge kg index {root}` here (long; it writes the index). \
+                 Its output streams in; Esc leaves it running."
             )),
             Item::Hit {
                 show: None,
                 snippet,
                 ..
             } => local(snippet.clone()),
-            _ => match self.details.get(&id) {
+            _ => match self.details.get(&match self.revealed {
+                Some(r) if r == id => REVEAL_ID | id,
+                _ => id,
+            }) {
                 None | Some(DetailState::Loading) => Body::Loading,
                 Some(DetailState::Ready(t, trunc)) => Body::Text {
                     text: t.clone(),
@@ -1791,10 +2150,12 @@ impl Source for KludgeSource {
                 Some(DetailState::Failed(e)) => Body::Failed(e.clone()),
             },
         };
-        Some(Detail {
-            title: node.text.clone(),
-            body,
-        })
+        let title = if self.revealed == Some(id) {
+            format!("{} (revealed)", node.text)
+        } else {
+            node.text.clone()
+        };
+        Some(Detail { title, body })
     }
 
     fn on_open(&mut self) {
@@ -1811,6 +2172,15 @@ impl Source for KludgeSource {
         let Some(n) = self.resolve(path) else {
             return;
         };
+        // The Ply sessions are listed afresh each time the level is entered.
+        if self.last_level != Some(n) {
+            self.last_level = Some(n);
+            if matches!(self.nodes[n].item, Item::Sessions { .. })
+                && !matches!(self.nodes[n].kids, Kids::Lazy(Load::Loading))
+            {
+                self.nodes[n].kids = Kids::Lazy(Load::Idle);
+            }
+        }
         if let Item::Query(kind) = self.nodes[n].item {
             self.drive_query(n, kind, query.trim(), wake);
         } else {
@@ -1847,6 +2217,12 @@ impl Source for KludgeSource {
     }
 
     fn open_detail(&mut self, id: u64, wake: &Waker) {
+        if id & ERROR_ID == 0 && id & RUN_ID != 0 {
+            if let Some(r) = self.node_of(id).and_then(|n| self.runs.get(&n.item)) {
+                lock(&r.out).viewing = true;
+            }
+            return;
+        }
         if id & ERROR_ID != 0 || self.details.contains_key(&id) {
             return;
         }
@@ -1914,6 +2290,131 @@ impl Source for KludgeSource {
     fn take_status(&mut self) -> Option<String> {
         self.receive();
         self.status.pop()
+    }
+
+    /// A token view drops its token; a revealed `http show` goes.
+    fn close_detail(&mut self, id: u64) {
+        if self.revealed == Some(id) {
+            self.revealed = None;
+        }
+        self.details.remove(&(REVEAL_ID | id));
+        if id & ERROR_ID == 0
+            && id & RUN_ID != 0
+            && let Some(r) = self.node_of(id).and_then(|n| self.runs.get(&n.item))
+        {
+            let mut o = lock(&r.out);
+            o.viewing = false;
+            o.token = None;
+        }
+    }
+
+    fn can_reveal(&self, id: u64) -> bool {
+        id & (ERROR_ID | RUN_ID) == 0
+            && self
+                .node_of(id)
+                .is_some_and(|n| matches!(n.item, Item::Request { .. }))
+    }
+
+    /// `http show` masks secrets itself: revealed, it runs again with
+    /// `--reveal` (kept until the view closes or is hidden again).
+    fn reveal(&mut self, id: u64, on: bool, wake: &Waker) {
+        if !self.can_reveal(id) {
+            return;
+        }
+        if !on {
+            self.revealed = None;
+            self.details.remove(&(REVEAL_ID | id));
+            return;
+        }
+        self.revealed = Some(id);
+        let key = REVEAL_ID | id;
+        if self.details.contains_key(&key) {
+            return;
+        }
+        let Some(args) = self.reveal_args(id) else {
+            return;
+        };
+        self.details.insert(key, DetailState::Loading);
+        self.spawn(Target::Detail(key), wake, move |r| {
+            Payload::Text(call(r, &args, LIST_TIMEOUT, None).map(text_of))
+        });
+    }
+
+    /// The token view copies the token; `http show` copies the request
+    /// revealed (fetched when it is not here). Through the copy that
+    /// history skips.
+    fn copy_detail(&mut self, id: u64, wake: &Waker) -> Option<String> {
+        let n = self.node_index(id)?;
+        if id & RUN_ID != 0 {
+            let run = self.runs.get(&self.nodes[n].item)?;
+            if run.kind != RunKind::Token {
+                return None;
+            }
+            let tok = lock(&run.out).token.clone();
+            return Some(match tok {
+                Some(t) => match crate::paste::copy_text(&t, false) {
+                    Ok(()) => "copied the token".into(),
+                    Err(e) => e,
+                },
+                None => {
+                    self.copy(n as u64, true, wake);
+                    "fetching the token…".into()
+                }
+            });
+        }
+        if !self.can_reveal(id) {
+            return None;
+        }
+        if let Some(DetailState::Ready(t, _)) = self.details.get(&(REVEAL_ID | id)) {
+            return Some(match crate::paste::copy_text(t, false) {
+                Ok(()) => "copied the request (revealed)".into(),
+                Err(e) => e,
+            });
+        }
+        let args = self.reveal_args(id)?;
+        self.spawn(Target::Status, wake, move |r| {
+            Payload::Status(
+                match call(r, &args, LIST_TIMEOUT, None)
+                    .and_then(|o| crate::paste::copy_text(&text_of(o).0, false))
+                {
+                    Ok(()) => "copied the request (revealed)".into(),
+                    Err(e) => e.lines().next().unwrap_or("").to_string(),
+                },
+            )
+        });
+        Some("fetching the request…".into())
+    }
+
+    fn detail_keys(&self, id: u64) -> Vec<String> {
+        let m = MOD_LABEL;
+        if id & ERROR_ID == 0 && id & RUN_ID != 0 {
+            return if self.running(id) {
+                vec![format!("{m}k stop")]
+            } else {
+                vec![format!("{m}Enter run again")]
+            };
+        }
+        match self.node_of(id).map(|n| &n.item) {
+            Some(Item::Request { .. }) => vec![format!("{m}Enter send")],
+            Some(Item::IndexAll | Item::IndexRoot { .. }) => vec![format!("{m}Enter index")],
+            Some(Item::Hit { .. }) => vec![format!("{m}Enter open in Kludge")],
+            _ => Vec::new(),
+        }
+    }
+}
+
+impl KludgeSource {
+    /// `http show <path> --reveal` for request row `id`.
+    fn reveal_args(&self, id: u64) -> Option<Vec<String>> {
+        let Item::Request { path } = &self.node_of(id)?.item else {
+            return None;
+        };
+        let mut a: Vec<String> = ["http", "show", path, "--reveal"]
+            .iter()
+            .map(|x| x.to_string())
+            .collect();
+        a.extend(self.pflag());
+        Some(a)
     }
 }
 

@@ -1,6 +1,9 @@
 //! Kludge's CLI output (5.16.2, measured 2026-10-29) turned into menu
 //! levels. Every parser is pure; the fixtures under `../testdata/` are
-//! real output from this machine.
+//! real output from this machine, except the 3.8.0 verbs (`http presets`,
+//! `http token --preset`, `cloud login`), written from the shapes Kludge
+//! 5.18.0 announced, with fake values; `kludge-old-*.txt` are what 5.17.0
+//! says to them.
 
 use std::collections::BTreeMap;
 
@@ -8,6 +11,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{Built, Item, RunVerb, TokenInfo};
+
+/// What an older Kludge's usage error turns into.
+pub const NEEDS_NEWER: &str = "needs a newer Kludge (update Kludge)";
 
 /// `kludge http ls --json`: `[{method, path, url}]`, `path` =
 /// `collection/folder/…/name`. Collections, then folders, then requests,
@@ -50,29 +56,6 @@ pub fn http_tree(json: &str) -> Result<Vec<Built>, String> {
     Ok(top)
 }
 
-/// The auth a request's `http show --json` says will produce a bearer
-/// token: its token preset, or an `Authorization: Bearer …` header (the
-/// value is masked and never kept). None: no token from this request.
-pub fn token_auth(json: &str) -> Option<String> {
-    let v: Value = serde_json::from_str(json).ok()?;
-    if let Some(p) = v.get("preset").and_then(Value::as_str) {
-        return Some(format!("preset {p}"));
-    }
-    let bearer = v
-        .get("headers")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .any(|h| {
-            let pair = h.as_array();
-            let name = pair.and_then(|p| p.first()).and_then(Value::as_str);
-            let val = pair.and_then(|p| p.get(1)).and_then(Value::as_str);
-            name.is_some_and(|n| n.eq_ignore_ascii_case("authorization"))
-                && val.is_some_and(|v| v.trim_start().to_lowercase().starts_with("bearer"))
-        });
-    bearer.then(|| "bearer".to_string())
-}
-
 /// `http token <path> --json`: the expiry and source, and the token
 /// itself (the caller copies it and drops it; it is never shown or logged).
 pub fn token(json: &str) -> Result<(String, TokenInfo), String> {
@@ -93,22 +76,205 @@ pub fn token(json: &str) -> Result<(String, TokenInfo), String> {
     ))
 }
 
-/// A token's hint: `expires in 54m · cache`, `expired · fetched`, `no
-/// expiry known · request`.
-pub fn token_hint(info: &TokenInfo, now: i64) -> String {
-    let when = if info.expires_at <= 0 {
-        "no expiry known".to_string()
-    } else if info.expires_at <= now {
+/// `expires in 54m`, `expires in 2h 5m`, `expired`, or `none` (0 or
+/// less: no expiry known).
+pub fn expiry_words(expires_at: i64, now: i64, none: &str) -> String {
+    if expires_at <= 0 {
+        none.to_string()
+    } else if expires_at <= now {
         "expired".to_string()
     } else {
-        let left = info.expires_at - now;
+        let left = expires_at - now;
         if left < 3600 {
             format!("expires in {}m", (left + 59) / 60)
         } else {
             format!("expires in {}h {}m", left / 3600, (left % 3600) / 60)
         }
+    }
+}
+
+/// One of `http presets --json`: a token preset of the profile.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Preset {
+    pub prefix: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub grant: String,
+    #[serde(default)]
+    pub host: String,
+    /// 0: no token cached.
+    #[serde(default, deserialize_with = "int_or_null")]
+    pub expires_at: i64,
+}
+
+fn int_or_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<i64, D::Error> {
+    Ok(Option::<i64>::deserialize(d)?.unwrap_or(0))
+}
+
+/// `http presets --json`: `[{prefix, name, grant, host, expires_at}]`.
+pub fn presets(json: &str) -> Result<Vec<Preset>, String> {
+    serde_json::from_str(json).map_err(|e| format!("http presets: {e}"))
+}
+
+/// A preset's hint: `expires in 54m · client_credentials · host`, or `no
+/// token cached · …`; a fetch in this open (`fetched`) knows better than
+/// the listing.
+pub fn preset_hint(p: &Preset, fetched: Option<&TokenInfo>, now: i64) -> String {
+    let at = fetched.map_or(p.expires_at, |i| i.expires_at);
+    let when = match fetched {
+        Some(_) => expiry_words(at, now, "no expiry known"),
+        None => expiry_words(at, now, "no token cached"),
     };
-    format!("{when} · {}", info.source)
+    [when.as_str(), p.grant.as_str(), p.host.as_str()]
+        .iter()
+        .filter(|s| !s.is_empty())
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" · ")
+}
+
+/// `cloud login [profile] --json`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Login {
+    pub profile: String,
+    /// `stored`, `login` or `static`.
+    pub source: String,
+    #[serde(default, deserialize_with = "int_or_null")]
+    pub expires_at: i64,
+    #[serde(default)]
+    pub vault: Option<VaultLogin>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct VaultLogin {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub lease_secs: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+pub fn login(json: &str) -> Result<Login, String> {
+    serde_json::from_str(json).map_err(|e| format!("cloud login: {e}"))
+}
+
+/// What the run view says after a login: `logged in: dev · stored ·
+/// expires in 54m` (`static keys` for static ones), then a vault line
+/// when the answer has one.
+pub fn login_lines(l: &Login, now: i64) -> Vec<String> {
+    let mut first = format!("logged in: {}", l.profile);
+    if l.source == "static" {
+        first.push_str(" · static keys");
+    } else {
+        first.push_str(&format!(
+            " · {} · {}",
+            l.source,
+            expiry_words(l.expires_at, now, "no expiry known")
+        ));
+    }
+    let mut v = vec![first];
+    if let Some(vault) = &l.vault {
+        v.push(match (vault.ok, vault.lease_secs, &vault.error) {
+            (true, Some(s), _) => format!("vault: ok · lease {s} s"),
+            (true, None, _) => "vault: ok".to_string(),
+            (false, _, Some(e)) => format!("vault: failed: {}", one_line(e)),
+            (false, _, None) => "vault: failed".to_string(),
+        });
+    }
+    v
+}
+
+/// An older Kludge's answer to a verb or flag it does not know: a
+/// usage error (`unknown subcommand`, `unknown or malformed subcommand`,
+/// `unknown flag`) after the usage text. Not a bare `unknown`: an unknown
+/// preset prefix is an ordinary error.
+pub fn needs_newer(stderr: &str) -> bool {
+    let t = strip_ansi(stderr).to_lowercase();
+    [
+        "unknown subcommand",
+        "unknown or malformed subcommand",
+        "unknown flag",
+    ]
+    .iter()
+    .any(|m| t.contains(m))
+}
+
+/// Where the secret is in one line of `http send -i` output, as a byte
+/// range: the value of an `Authorization`, `Proxy-Authorization`,
+/// `Cookie` or `Set-Cookie` header, or of any header whose name has
+/// `token`, `secret` or `key`; or the value of a JSON string field whose
+/// name has `token`, `secret` or `password` (a token endpoint's body).
+pub fn secret_span(line: &str) -> Option<std::ops::Range<usize>> {
+    secret_header(line).or_else(|| secret_json(line))
+}
+
+fn secret_header(line: &str) -> Option<std::ops::Range<usize>> {
+    let (name, rest) = line.split_once(':')?;
+    let n = name.trim();
+    if n.is_empty() || n != name || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    let n = n.to_ascii_lowercase();
+    let named = [
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+    ]
+    .contains(&n.as_str());
+    if !named && !["token", "secret", "key"].iter().any(|w| n.contains(w)) {
+        return None;
+    }
+    let value = rest.trim();
+    if value.is_empty() {
+        return None;
+    }
+    let start = line.len() - rest.len() + (rest.len() - rest.trim_start().len());
+    Some(start..start + value.len())
+}
+
+/// The first `"…name…": "value"` in `line` whose name says secret.
+fn secret_json(line: &str) -> Option<std::ops::Range<usize>> {
+    let mut at = 0;
+    while let Some(q) = line[at..].find('"') {
+        let ks = at + q + 1;
+        let ke = ks + line[ks..].find('"')?;
+        let after = &line[ke + 1..];
+        let colon = after.trim_start();
+        if let Some(v) = colon.strip_prefix(':') {
+            let v = v.trim_start();
+            let name = line[ks..ke].to_ascii_lowercase();
+            if let Some(body) = v.strip_prefix('"') {
+                let vs = line.len() - body.len();
+                let mut end = None;
+                let mut esc = false;
+                for (i, c) in body.char_indices() {
+                    match c {
+                        '\\' if !esc => esc = true,
+                        '"' if !esc => {
+                            end = Some(vs + i);
+                            break;
+                        }
+                        _ => esc = false,
+                    }
+                }
+                let ve = end?;
+                if ["token", "secret", "password"]
+                    .iter()
+                    .any(|w| name.contains(w))
+                    && ve > vs
+                {
+                    return Some(vs..ve);
+                }
+                at = ve + 1;
+                continue;
+            }
+        }
+        at = ke + 1;
+    }
+    None
 }
 
 /// `http curl <path> --json`: `{"command": …}`.
@@ -826,37 +992,118 @@ mod tests {
         assert_eq!(error_text(""), "failed");
     }
 
+    const PRESETS: &str = include_str!("../testdata/kludge-http-presets.json");
+    const TOKEN_PRESET: &str = include_str!("../testdata/kludge-http-token-preset.json");
+    const LOGIN: &str = include_str!("../testdata/kludge-cloud-login.json");
+    const LOGIN_STATIC: &str = include_str!("../testdata/kludge-cloud-login-static.json");
+    const LOGIN_VAULT: &str = include_str!("../testdata/kludge-cloud-login-vault.json");
+    const SEND_I: &str = include_str!("../testdata/kludge-http-send-i.txt");
+    const OLD_PRESETS: &str = include_str!("../testdata/kludge-old-http-presets.txt");
+    const OLD_LOGIN: &str = include_str!("../testdata/kludge-old-cloud-login.txt");
+    const OLD_TOKEN: &str = include_str!("../testdata/kludge-old-token-preset.txt");
+
     #[test]
     fn tokens_are_read_but_never_kept_in_a_hint() {
-        assert_eq!(
-            token_auth(r#"{"preset":"okta","headers":[]}"#).as_deref(),
-            Some("preset okta")
-        );
-        assert_eq!(
-            token_auth(r#"{"preset":null,"headers":[["Authorization","Bearer ****"]]}"#).as_deref(),
-            Some("bearer")
-        );
-        assert_eq!(
-            token_auth(r#"{"preset":null,"headers":[["Content-Type","x"]]}"#),
-            None
-        );
-        let (tok, info) =
-            token(r#"{"token":"abc","source":"cache","expires_at":1000,"preset":null}"#).unwrap();
-        assert_eq!(tok, "abc");
-        let hint = token_hint(&info, 1000 - 54 * 60 + 10);
-        assert_eq!(hint, "expires in 54m · cache");
-        assert!(!hint.contains("abc"));
-        assert_eq!(token_hint(&info, 2000), "expired · cache");
-        assert_eq!(
-            token_hint(
-                &TokenInfo {
-                    source: "request".into(),
-                    expires_at: 0
-                },
-                5
-            ),
-            "no expiry known · request"
-        );
+        let (tok, info) = token(TOKEN_PRESET).unwrap();
+        assert_eq!(tok, "fake-preset-token-0000-wxyz");
+        assert_eq!(info.source, "fetched");
+        let hint = expiry_words(info.expires_at, 1000 - 54 * 60 + 10, "none");
+        assert_eq!(hint, "expires in 54m");
+        assert_eq!(expiry_words(info.expires_at, 2000, "none"), "expired");
+        assert_eq!(expiry_words(0, 5, "no expiry known"), "no expiry known");
+        assert_eq!(expiry_words(1000 + 7500, 1000, "x"), "expires in 2h 5m");
         assert_eq!(curl(r#"{"command":"curl x"}"#).unwrap(), "curl x");
+    }
+
+    #[test]
+    fn presets_list_name_expiry_grant_and_host() {
+        let p = presets(PRESETS).unwrap();
+        assert_eq!(
+            p.iter().map(|x| x.prefix.as_str()).collect::<Vec<_>>(),
+            ["OKTA", "AUTH0_DEV"]
+        );
+        let now = 1000 - 54 * 60 + 10;
+        assert_eq!(
+            preset_hint(&p[0], None, now),
+            "expires in 54m · client_credentials · example.okta.test"
+        );
+        assert_eq!(
+            preset_hint(&p[1], None, now),
+            "no token cached · password · dev.auth0.test"
+        );
+        // A fetch in this open knows the new expiry.
+        let fetched = TokenInfo {
+            source: "fetched".into(),
+            expires_at: now + 3600,
+        };
+        assert!(preset_hint(&p[1], Some(&fetched), now).starts_with("expires in 1h 0m"));
+        // Missing fields and a null expiry are tolerated.
+        let p = presets(r#"[{"prefix":"X","expires_at":null}]"#).unwrap();
+        assert_eq!(preset_hint(&p[0], None, now), "no token cached");
+        assert!(presets("{}").is_err());
+    }
+
+    #[test]
+    fn login_says_who_how_and_until_when() {
+        let now = 1000 - 54 * 60 + 10;
+        assert_eq!(
+            login_lines(&login(LOGIN).unwrap(), now),
+            ["logged in: dev · stored · expires in 54m"]
+        );
+        assert_eq!(
+            login_lines(&login(LOGIN_STATIC).unwrap(), now),
+            ["logged in: local · static keys"]
+        );
+        assert_eq!(
+            login_lines(&login(LOGIN_VAULT).unwrap(), now),
+            [
+                "logged in: qa · login · expires in 54m",
+                "vault: ok · lease 3600 s"
+            ]
+        );
+        assert!(login("not json").is_err());
+    }
+
+    #[test]
+    fn an_older_kludge_is_told_from_an_ordinary_error() {
+        for old in [OLD_PRESETS, OLD_LOGIN, OLD_TOKEN] {
+            assert!(needs_newer(old), "{}", &old[..60]);
+        }
+        assert!(!needs_newer(NO_CREDS));
+        assert!(!needs_newer(
+            "http token: unknown preset prefix `NOPE`; the profile has OKTA, AUTH0_DEV"
+        ));
+        assert!(!needs_newer(""));
+    }
+
+    #[test]
+    fn secret_header_and_json_values_are_found() {
+        let found: Vec<(&str, &str)> = SEND_I
+            .lines()
+            .filter_map(|l| secret_span(l).map(|r| (l.split(':').next().unwrap(), &l[r])))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("set-cookie", "sid=fake-cookie-value-5678; Path=/"),
+                ("x-api-key", "fake-api-key-abcd"),
+                ("{\"status\"", "fake-not-a-real-token-1234"),
+            ]
+        );
+        assert_eq!(
+            secret_span("Authorization: Bearer abc.def")
+                .map(|r| &"Authorization: Bearer abc.def"[r]),
+            Some("Bearer abc.def")
+        );
+        assert_eq!(secret_span("content-type: application/json"), None);
+        assert_eq!(secret_span("HTTP 200 OK  12 ms  64 B"), None);
+        assert_eq!(
+            secret_span(r#"  "key": "app/readme.txt","#),
+            None,
+            "key alone is not a JSON secret"
+        );
+        let l = r#"  "client_secret": "a\"b", "n": 1"#;
+        assert_eq!(secret_span(l).map(|r| &l[r]), Some(r#"a\"b"#));
+        assert_eq!(secret_span(r#""password": """#), None);
     }
 }

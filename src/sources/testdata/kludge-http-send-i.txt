@@ -1,0 +1,9 @@
+HTTP 200 OK  12 ms  64 B
+server: BaseHTTP/0.6 Python/3.13.5
+date: Fri, 30 Oct 2026 20:15:40 GMT
+content-type: application/json
+set-cookie: sid=fake-cookie-value-5678; Path=/
+x-api-key: fake-api-key-abcd
+content-length: 64
+
+{"status":"Healthy","access_token":"fake-not-a-real-token-1234"}

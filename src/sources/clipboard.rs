@@ -2,10 +2,24 @@
 //! sections, `TEXT · MEDIA · PINNED · SECRETS`. Its rows and what Enter
 //! does are exactly the panel's pre-3.4 behaviour; the ⌘ chords stay in
 //! `app.rs` and fire only while this source is open.
+//!
+//! A secret's detail view (3.8.0, `Ctrl+o`): its value, fetched from the
+//! keychain on a thread, masked until `Ctrl+e`, dropped when the view
+//! closes.
 
-use super::{Action, Source, SourceId};
+use std::sync::{Arc, Mutex};
+
+use super::{Action, Body, Detail, Source, SourceId, Span, Waker};
 use crate::app::Row;
 use crate::store::{self, Item, Kind, Snapshot};
+
+/// The secret a detail view shows, while it is open.
+struct SecretView {
+    id: u64,
+    label: String,
+    /// None while the keychain answers.
+    value: Arc<Mutex<Option<Result<String, String>>>>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tab {
@@ -48,12 +62,29 @@ const SECTIONS: [&str; 4] = ["TEXT", "MEDIA", "PINNED", "SECRETS"];
 #[derive(Default)]
 pub struct ClipboardSource {
     pub snap: Snapshot,
+    view: Option<SecretView>,
 }
 
 impl ClipboardSource {
     #[cfg(test)]
     pub fn new(snap: Snapshot) -> ClipboardSource {
-        ClipboardSource { snap }
+        ClipboardSource { snap, view: None }
+    }
+
+    /// The secret view of `id` with `value` already fetched (tests).
+    #[cfg(test)]
+    pub fn view_with(&mut self, id: u64, label: &str, value: &str) {
+        self.view = Some(SecretView {
+            id,
+            label: label.into(),
+            value: Arc::new(Mutex::new(Some(Ok(value.into())))),
+        });
+    }
+
+    /// Whether a secret's value is held (its view is open).
+    #[cfg(test)]
+    pub fn holds_secret(&self) -> bool {
+        self.view.is_some()
     }
 
     /// Items (or secrets) a section holds before any search, for its
@@ -111,6 +142,53 @@ impl Source for ClipboardSource {
                 .cloned()
                 .map(Row::Secret)
                 .collect(),
+        }
+    }
+
+    fn detail(&self, id: u64) -> Option<Detail> {
+        let v = self.view.as_ref().filter(|v| v.id == id)?;
+        let body = match &*v.value.lock().unwrap_or_else(|e| e.into_inner()) {
+            None => Body::Loading,
+            Some(Ok(value)) => Body::Rich {
+                spans: vec![Span::secret(value.clone())],
+                truncated: false,
+                run: None,
+            },
+            Some(Err(e)) => Body::Failed(format!("the keychain did not give it: {e}")),
+        };
+        Some(Detail {
+            title: v.label.clone(),
+            body,
+        })
+    }
+
+    fn open_detail(&mut self, id: u64, wake: &Waker) {
+        if self.view.as_ref().is_some_and(|v| v.id == id) {
+            return;
+        }
+        let Some(r) = self.snap.secrets.iter().find(|s| s.id == id).cloned() else {
+            return;
+        };
+        let value = Arc::new(Mutex::new(None));
+        self.view = Some(SecretView {
+            id,
+            label: r.label.clone(),
+            value: value.clone(),
+        });
+        let wake = wake.clone();
+        std::thread::spawn(move || {
+            let got = store::fetch_secret(&r);
+            if let Err(e) = &got {
+                say!("secret fetch failed: {e}");
+            }
+            *value.lock().unwrap_or_else(|e| e.into_inner()) = Some(got);
+            wake();
+        });
+    }
+
+    fn close_detail(&mut self, id: u64) {
+        if self.view.as_ref().is_some_and(|v| v.id == id) {
+            self.view = None;
         }
     }
 
