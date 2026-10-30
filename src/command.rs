@@ -2,12 +2,14 @@
 //! and `terminal.rs` shell out to `podman`, `docker` and `ply`, any of
 //! which can hang (a wedged VM, a daemon that never answers). Both pipes
 //! are drained on threads so a large listing cannot fill a pipe and stall
-//! the child while we wait for it.
+//! the child while we wait for it. `stream` (3.8.0) hands the output over
+//! as it arrives, for the Kludge run view.
 
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// Why a command did not succeed.
@@ -145,6 +147,108 @@ pub fn run_with(
     (status.code(), result)
 }
 
+/// The pipe a `stream` chunk came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pipe {
+    Out,
+    Err,
+}
+
+/// How long `stream` keeps reading after the child is gone (a grandchild
+/// can hold the pipes open).
+const DRAIN: Duration = Duration::from_secs(2);
+
+/// `run_with`, streaming: each chunk of stdout or stderr goes to `sink` in
+/// the order it arrived, while the child runs. Stdin is closed. The exit
+/// code comes first, as in `run_with`; a non-zero exit is
+/// `Failure::Exit` with an empty text (the sink has seen stderr).
+pub fn stream(
+    bin: &Path,
+    args: &[&str],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    sink: &mut dyn FnMut(Pipe, &[u8]),
+) -> (Option<i32>, Result<(), Failure>) {
+    let mut child = match Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(e) => return (None, Err(Failure::Spawn(e.to_string()))),
+    };
+    let (tx, rx) = mpsc::channel::<(Pipe, Vec<u8>)>();
+    let reader = |r: Option<Box<dyn Read + Send>>, pipe: Pipe| {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let Some(mut r) = r else { return };
+            let mut buf = [0u8; 8192];
+            loop {
+                match r.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if tx.send((pipe, buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    };
+    reader(
+        child
+            .stdout
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        Pipe::Out,
+    );
+    reader(
+        child
+            .stderr
+            .take()
+            .map(|s| Box::new(s) as Box<dyn Read + Send>),
+        Pipe::Err,
+    );
+    drop(tx);
+    let deadline = Instant::now() + timeout;
+    let ended = loop {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            break Err(Failure::Cancelled);
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => break Ok(st),
+            Ok(None) if Instant::now() < deadline => {
+                if let Ok((pipe, b)) = rx.recv_timeout(Duration::from_millis(5)) {
+                    sink(pipe, &b);
+                }
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(Failure::TimedOut);
+            }
+            Err(e) => break Err(Failure::Spawn(e.to_string())),
+        }
+    };
+    // What is still in the pipes (both readers end at EOF).
+    let until = Instant::now() + DRAIN;
+    while let Some(left) = until.checked_duration_since(Instant::now()) {
+        match rx.recv_timeout(left) {
+            Ok((pipe, b)) => sink(pipe, &b),
+            Err(_) => break,
+        }
+    }
+    match ended {
+        Ok(st) if st.success() => (st.code(), Ok(())),
+        Ok(st) => (st.code(), Err(Failure::Exit(String::new()))),
+        Err(f) => (None, Err(f)),
+    }
+}
+
 /// Whether `p` is an executable file.
 pub fn is_executable(p: &Path) -> bool {
     #[cfg(unix)]
@@ -203,5 +307,47 @@ mod tests {
         let (code, e) = run_with(sh, &["-c", "exit 2"], t, None, 4);
         assert_eq!(code, Some(2));
         assert!(matches!(e, Err(Failure::Exit(_))));
+    }
+
+    #[test]
+    fn stream_hands_over_both_pipes_in_order_and_stops_on_cancel() {
+        let sh = Path::new("/bin/sh");
+        let t = Duration::from_secs(5);
+        let mut got: Vec<(Pipe, String)> = Vec::new();
+        let (code, r) = stream(
+            sh,
+            &[
+                "-c",
+                "echo one; sleep 0.1; echo two >&2; sleep 0.1; echo three; exit 4",
+            ],
+            t,
+            None,
+            &mut |p, b| got.push((p, String::from_utf8_lossy(b).into_owned())),
+        );
+        assert_eq!(code, Some(4));
+        assert!(matches!(r, Err(Failure::Exit(_))));
+        assert_eq!(
+            got,
+            [
+                (Pipe::Out, "one\n".to_string()),
+                (Pipe::Err, "two\n".to_string()),
+                (Pipe::Out, "three\n".to_string())
+            ]
+        );
+        let stop = AtomicBool::new(true);
+        let started = Instant::now();
+        let (code, r) = stream(sh, &["-c", "sleep 5"], t, Some(&stop), &mut |_, _| {});
+        assert_eq!((code, r), (None, Err(Failure::Cancelled)));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        let (_, r) = stream(
+            sh,
+            &["-c", "sleep 5"],
+            Duration::from_millis(100),
+            None,
+            &mut |_, _| {},
+        );
+        assert_eq!(r, Err(Failure::TimedOut));
+        let (code, r) = stream(sh, &["-c", "printf x"], t, None, &mut |_, _| {});
+        assert_eq!((code, r), (Some(0), Ok(())));
     }
 }
