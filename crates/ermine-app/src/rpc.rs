@@ -1,45 +1,97 @@
-//! The RPC server's thread side: a Unix socket listener, one reader thread and one writer
-//! thread per connection. Every request becomes a `call_on_main` closure, so the shell
-//! handles it on the main thread (`shell/rpc.rs`); answers travel back through the
-//! connection's channel. Protocol and socket location: the `ermine-rpc` crate.
+//! The RPC server's thread side: one thread (`rpc-io`) accepts connections and reads and
+//! writes all of them, waiting in `poll`. Every request becomes a `call_on_main` closure,
+//! so the shell handles it on the main thread (`shell/rpc.rs`); answers and events from any
+//! thread are queued in `QUEUE` and a byte on the wake-up socket makes the thread write
+//! them. Protocol and socket location: the `ermine-rpc` crate.
 
 use ermine_rpc::{Message, Request, Response, RpcError};
 use serde_json::Value;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock};
 
 static SOCKET: OnceLock<PathBuf> = OnceLock::new();
 static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
-/// Connection ids whose writer is still alive, with the sender to it.
-static WRITERS: Mutex<Vec<(u64, Sender<String>)>> = Mutex::new(Vec::new());
+static QUEUE: Mutex<Queue> = Mutex::new(Queue {
+    lines: Vec::new(),
+    live: Vec::new(),
+    responders: Vec::new(),
+});
+/// The write end of the I/O thread's wake-up socket (non-blocking).
+static WAKE: OnceLock<UnixStream> = OnceLock::new();
+
+/// What other threads hand the I/O thread.
+struct Queue {
+    /// Lines to write, by connection, in order.
+    lines: Vec<(u64, String)>,
+    /// Connections still reading: events and requests go to these (`send_to`).
+    live: Vec<u64>,
+    /// Unanswered `Responder`s per connection: a connection whose client stopped sending
+    /// stays open until they have answered.
+    responders: Vec<(u64, usize)>,
+}
+
+fn queue_line(conn: u64, line: String) {
+    QUEUE.lock().unwrap().lines.push((conn, line));
+    wake();
+}
+
+fn wake() {
+    if let Some(mut w) = WAKE.get() {
+        let _ = w.write(&[1]); // a full buffer already wakes the thread
+    }
+}
 
 /// Answers one request; may be used from any thread, now or later.
 pub struct Responder {
     conn: u64,
     id: Value,
-    tx: Sender<String>,
 }
 
 impl Responder {
+    fn new(conn: u64, id: Value) -> Self {
+        let mut q = QUEUE.lock().unwrap();
+        match q.responders.iter_mut().find(|(c, _)| *c == conn) {
+            Some((_, n)) => *n += 1,
+            None => q.responders.push((conn, 1)),
+        }
+        Self { conn, id }
+    }
+
     pub fn ok(self, result: Value) {
-        let _ = self
-            .tx
-            .send(ermine_rpc::line(&Response::ok(self.id, result)));
+        queue_line(
+            self.conn,
+            ermine_rpc::line(&Response::ok(self.id.clone(), result)),
+        );
     }
 
     pub fn err(self, error: RpcError) {
-        let _ = self
-            .tx
-            .send(ermine_rpc::line(&Response::err(self.id, error)));
+        queue_line(
+            self.conn,
+            ermine_rpc::line(&Response::err(self.id.clone(), error)),
+        );
     }
 
     pub fn conn(&self) -> u64 {
         self.conn
+    }
+}
+
+impl Drop for Responder {
+    fn drop(&mut self) {
+        let mut q = QUEUE.lock().unwrap();
+        if let Some(i) = q.responders.iter().position(|(c, _)| *c == self.conn) {
+            q.responders[i].1 -= 1;
+            if q.responders[i].1 == 0 {
+                q.responders.swap_remove(i);
+            }
+        }
+        drop(q);
+        wake();
     }
 }
 
@@ -76,23 +128,14 @@ pub fn serve() -> std::io::Result<PathBuf> {
     let listener = UnixListener::bind(&path)?;
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
     SOCKET.set(path.clone()).ok();
+    listener.set_nonblocking(true)?;
+    let (wake_rx, wake_tx) = UnixStream::pair()?;
+    wake_rx.set_nonblocking(true)?;
+    wake_tx.set_nonblocking(true)?;
+    let _ = WAKE.set(wake_tx);
     std::thread::Builder::new()
-        .name("rpc-accept".into())
-        .spawn(move || {
-            for stream in listener.incoming() {
-                match stream {
-                    // Only our own user may drive the browser (`ermine_rpc::peer_allowed`).
-                    Ok(s) => match ermine_rpc::check_peer(&s) {
-                        Ok(()) => connection(s),
-                        Err(e) => tracing::warn!("rpc: connection refused: {e}"),
-                    },
-                    Err(e) => {
-                        tracing::warn!("rpc accept: {e}");
-                        break;
-                    }
-                }
-            }
-        })?;
+        .name("rpc-io".into())
+        .spawn(move || io_loop(listener, wake_rx))?;
     tracing::info!("rpc listening on {}", path.display());
     Ok(path)
 }
@@ -104,9 +147,9 @@ pub fn shutdown() {
     }
 }
 
-/// Connections whose writer is still registered (`ermine://version`).
+/// Connections still open for events and requests (`ermine://version`).
 pub fn writers() -> usize {
-    WRITERS.lock().map(|w| w.len()).unwrap_or(0)
+    QUEUE.lock().map(|q| q.live.len()).unwrap_or(0)
 }
 
 pub fn socket() -> Option<&'static PathBuf> {
@@ -115,81 +158,241 @@ pub fn socket() -> Option<&'static PathBuf> {
 
 /// Send a line to connection `conn` (an event or a request to a client); false if gone.
 pub fn send_to(conn: u64, line: String) -> bool {
-    let writers = WRITERS.lock().unwrap();
-    match writers.iter().find(|(c, _)| *c == conn) {
-        Some((_, tx)) => tx.send(line).is_ok(),
-        None => false,
+    let mut q = QUEUE.lock().unwrap();
+    if !q.live.contains(&conn) {
+        return false;
     }
+    q.lines.push((conn, line));
+    drop(q);
+    wake();
+    true
 }
 
-fn connection(stream: UnixStream) {
-    let conn = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
-    let (tx, rx) = mpsc::channel::<String>();
-    WRITERS.lock().unwrap().push((conn, tx.clone()));
-    let mut writer = match stream.try_clone() {
-        Ok(w) => w,
-        Err(e) => {
-            tracing::warn!("rpc: {e}");
+/// One connection, as the I/O thread holds it.
+struct Conn {
+    id: u64,
+    stream: UnixStream,
+    /// Bytes read that are not a whole line yet.
+    input: Vec<u8>,
+    /// Bytes queued that are not written yet.
+    output: Vec<u8>,
+    /// The client has not closed its end: it is in `Queue::live`.
+    reading: bool,
+    /// Broken (a read or write failed): dropped at once.
+    dead: bool,
+}
+
+impl Conn {
+    /// The client is gone for requests and events (its end closed, or the socket broke).
+    fn stop_reading(&mut self) {
+        if !self.reading {
             return;
         }
-    };
-    let _ = std::thread::Builder::new()
-        .name(format!("rpc-write-{conn}"))
-        .spawn(move || {
-            for line in rx {
-                if writer.write_all(line.as_bytes()).is_err() {
+        self.reading = false;
+        let id = self.id;
+        QUEUE.lock().unwrap().live.retain(|c| *c != id);
+        tracing::debug!(conn = id, "rpc client disconnected");
+        crate::shell::call_on_main(move |s| s.rpc_disconnected(id));
+    }
+
+    fn read(&mut self, buf: &mut [u8]) {
+        loop {
+            match self.stream.read(buf) {
+                Ok(0) => {
+                    self.stop_reading();
+                    break;
+                }
+                Ok(n) => self.input.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(_) => {
+                    self.dead = true;
                     break;
                 }
             }
-            let _ = writer.shutdown(std::net::Shutdown::Both);
-        });
-    let _ = std::thread::Builder::new()
-        .name(format!("rpc-read-{conn}"))
-        .spawn(move || {
-            tracing::debug!(conn, "rpc client connected");
-            crate::shell::call_on_main(move |s| s.rpc_connected(conn));
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {}
-                }
-                let text = line.trim();
-                if text.is_empty() {
+        }
+        loop {
+            let line: Vec<u8> = match self.input.iter().position(|&b| b == b'\n') {
+                Some(end) => self.input.drain(..=end).collect(),
+                // The client closed its end after a last line without a newline.
+                None if !self.reading && !self.input.is_empty() => std::mem::take(&mut self.input),
+                None => break,
+            };
+            let text = String::from_utf8_lossy(&line);
+            if let Some(answer) = message(self.id, text.trim()) {
+                self.output.extend_from_slice(answer.as_bytes());
+            }
+        }
+    }
+
+    fn flush(&mut self) {
+        while !self.output.is_empty() {
+            match self.stream.write(&self.output) {
+                Ok(0) => self.dead = true,
+                Ok(n) => {
+                    self.output.drain(..n);
                     continue;
                 }
-                match Message::parse(text) {
-                    Ok(Message::Request(req)) => {
-                        let responder = req.id.clone().map(|id| Responder {
-                            conn,
-                            id,
-                            tx: tx.clone(),
-                        });
-                        crate::shell::call_on_main(move |s| s.rpc_request(conn, req, responder));
-                    }
-                    Ok(Message::Response(resp)) => {
-                        crate::shell::call_on_main(move |s| s.rpc_response(conn, resp));
-                    }
-                    Err(e) => {
-                        // qutebrowser's IPC JSON (`{"args": [...], "protocol_version": 1}`)
-                        // is accepted too, so tools written for it keep working.
-                        if let Some(req) = legacy_request(text) {
-                            crate::shell::call_on_main(move |s| s.rpc_request(conn, req, None));
-                        } else {
-                            let _ = tx.send(ermine_rpc::line(&Response::err(
-                                Value::Null,
-                                RpcError::new(ermine_rpc::ERR_PARSE, e),
-                            )));
-                        }
-                    }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => self.dead = true,
+            }
+            break;
+        }
+    }
+}
+
+/// The `rpc-io` thread: accept, read and write every connection; sleeps in `poll` while
+/// nothing happens. A connection stays open after its client closed its end until the
+/// requests it sent are answered (`Queue::responders`) and written.
+fn io_loop(listener: UnixListener, mut wake: UnixStream) {
+    let mut conns: Vec<Conn> = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        {
+            let mut q = QUEUE.lock().unwrap();
+            for (id, line) in q.lines.drain(..) {
+                if let Some(c) = conns.iter_mut().find(|c| c.id == id && !c.dead) {
+                    c.output.extend_from_slice(line.as_bytes());
                 }
             }
-            tracing::debug!(conn, "rpc client disconnected");
-            WRITERS.lock().unwrap().retain(|(c, _)| *c != conn);
-            crate::shell::call_on_main(move |s| s.rpc_disconnected(conn));
+        }
+        for c in &mut conns {
+            c.flush();
+        }
+        for c in conns.iter_mut().filter(|c| c.dead) {
+            c.stop_reading();
+        }
+        {
+            let q = QUEUE.lock().unwrap();
+            conns.retain(|c| {
+                !c.dead
+                    && (c.reading
+                        || !c.output.is_empty()
+                        || q.responders.iter().any(|(id, _)| *id == c.id))
+            });
+        }
+        let pfd = |fd: i32, events: i16| libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        let mut fds = vec![
+            pfd(wake.as_raw_fd(), libc::POLLIN),
+            pfd(listener.as_raw_fd(), libc::POLLIN),
+        ];
+        // Connections with nothing to wait for (closed by the client, answers pending) are
+        // left out: a hung-up socket would report POLLHUP at once, over and over.
+        let mut polled = Vec::new();
+        for (i, c) in conns.iter().enumerate() {
+            let mut events = 0;
+            if c.reading {
+                events |= libc::POLLIN;
+            }
+            if !c.output.is_empty() {
+                events |= libc::POLLOUT;
+            }
+            if events != 0 {
+                fds.push(pfd(c.stream.as_raw_fd(), events));
+                polled.push(i);
+            }
+        }
+        // SAFETY: `fds` is a valid array of `fds.len()` pollfd structs for the call.
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            tracing::warn!("rpc poll: {e}");
+            return;
+        }
+        if fds[0].revents != 0 {
+            while matches!(wake.read(&mut buf), Ok(n) if n > 0) {}
+        }
+        if fds[1].revents != 0 {
+            accept(&listener, &mut conns);
+        }
+        for (k, &i) in polled.iter().enumerate() {
+            let revents = fds[2 + k].revents;
+            if revents == 0 {
+                continue;
+            }
+            let c = &mut conns[i];
+            if revents & libc::POLLNVAL != 0 {
+                c.dead = true;
+            } else if c.reading && revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                c.read(&mut buf);
+            } else if revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                c.dead = true;
+            }
+        }
+    }
+}
+
+fn accept(listener: &UnixListener, conns: &mut Vec<Conn>) {
+    loop {
+        let stream = match listener.accept() {
+            Ok((s, _)) => s,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => {
+                tracing::warn!("rpc accept: {e}");
+                return;
+            }
+        };
+        // Only our own user may drive the browser (`ermine_rpc::peer_allowed`).
+        if let Err(e) = ermine_rpc::check_peer(&stream) {
+            tracing::warn!("rpc: connection refused: {e}");
+            continue;
+        }
+        if let Err(e) = stream.set_nonblocking(true) {
+            tracing::warn!("rpc: {e}");
+            continue;
+        }
+        let id = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
+        QUEUE.lock().unwrap().live.push(id);
+        tracing::debug!(conn = id, "rpc client connected");
+        crate::shell::call_on_main(move |s| s.rpc_connected(id));
+        conns.push(Conn {
+            id,
+            stream,
+            input: Vec::new(),
+            output: Vec::new(),
+            reading: true,
+            dead: false,
         });
+    }
+}
+
+/// One line from connection `conn`: hand it to the main thread; a line that is not a
+/// message is answered at once (the returned line).
+fn message(conn: u64, text: &str) -> Option<String> {
+    if text.is_empty() {
+        return None;
+    }
+    match Message::parse(text) {
+        Ok(Message::Request(req)) => {
+            let responder = req.id.clone().map(|id| Responder::new(conn, id));
+            crate::shell::call_on_main(move |s| s.rpc_request(conn, req, responder));
+        }
+        Ok(Message::Response(resp)) => {
+            crate::shell::call_on_main(move |s| s.rpc_response(conn, resp));
+        }
+        Err(e) => {
+            // qutebrowser's IPC JSON (`{"args": [...], "protocol_version": 1}`) is accepted
+            // too, so tools written for it keep working.
+            if let Some(req) = legacy_request(text) {
+                crate::shell::call_on_main(move |s| s.rpc_request(conn, req, None));
+            } else {
+                return Some(ermine_rpc::line(&Response::err(
+                    Value::Null,
+                    RpcError::new(ermine_rpc::ERR_PARSE, e),
+                )));
+            }
+        }
+    }
+    None
 }
 
 /// qutebrowser IPC message -> `instance.open` notification.
@@ -220,6 +423,66 @@ fn legacy_request(text: &str) -> Option<Request> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
+
+    /// The one I/O thread: events reach a live connection, a bad line is answered at once,
+    /// and a request's answer still reaches a client that closed its end after sending.
+    #[test]
+    fn io_thread() {
+        let path = PathBuf::from(format!("/tmp/ermine-rpc-test-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let (wake_rx, wake_tx) = UnixStream::pair().unwrap();
+        wake_rx.set_nonblocking(true).unwrap();
+        wake_tx.set_nonblocking(true).unwrap();
+        WAKE.set(wake_tx).unwrap();
+        std::thread::spawn(move || io_loop(listener, wake_rx));
+
+        let client = UnixStream::connect(&path).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut lines = BufReader::new(client.try_clone().unwrap());
+        let mut line = String::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let id = loop {
+            if let Some(&id) = QUEUE.lock().unwrap().live.first() {
+                break id;
+            }
+            assert!(std::time::Instant::now() < deadline, "never accepted");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(writers(), 1);
+        assert!(send_to(id, "event\n".into()));
+        lines.read_line(&mut line).unwrap();
+        assert_eq!(line, "event\n");
+
+        (&client).write_all(b"garbage\n").unwrap();
+        line.clear();
+        lines.read_line(&mut line).unwrap();
+        assert!(line.contains("\"error\""), "{line}");
+
+        let pending = Responder::new(id, Value::from(7));
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while writers() != 0 {
+            assert!(std::time::Instant::now() < deadline, "still live after EOF");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(!send_to(id, "late event\n".into()));
+        pending.ok(Value::from(1));
+        line.clear();
+        lines.read_line(&mut line).unwrap();
+        assert!(line.contains("\"id\":7"), "{line}");
+        line.clear();
+        assert_eq!(
+            lines.read_line(&mut line).unwrap(),
+            0,
+            "connection not closed"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn legacy() {

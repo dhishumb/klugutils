@@ -224,6 +224,8 @@ wrap_app! {
                     Some(&CefString::from(hardening::DISABLED_BLINK_FEATURES)),
                 );
                 let mut switches = early::switches(early::load());
+                switches.push(("disable-features", Some(early::DISABLED_FEATURES.into())));
+                switches.extend(early::LEAN_SWITCHES.iter().map(|s| (*s, None)));
                 if cfg!(target_os = "macos") {
                     switches.push(("disable-features", Some(early::MAC_DISABLED_FEATURES.into())));
                 }

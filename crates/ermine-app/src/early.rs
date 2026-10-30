@@ -42,6 +42,25 @@ static EARLY: OnceLock<Early> = OnceLock::new();
 /// which answers at once; Ermine has no passkey UI the preference would steer.
 pub const MAC_DISABLED_FEATURES: &str = "WebAuthnICloudKeychainUseDeviceConfiguredForPasskeys";
 
+/// Chromium features Ermine turns off everywhere (`--disable-features`): each runs a process
+/// or threads Ermine has no use for (docs/PERFORMANCE.md, "Processes and threads").
+/// - `EnableHangWatcher`, `EnableHangWatcherOnGpuProcess`: a thread in every process that
+///   reports hangs to crash reporting and metrics, which CEF does not have. The GPU
+///   watchdog, which recovers from a hung GPU, is separate and stays.
+/// - `WebUsbDeviceDetection`: a libusb hot-plug listener (two browser threads) that offers
+///   a WebUSB device's landing page; WebUSB is off (`hardening::DISABLED_BLINK_FEATURES`).
+///
+/// Kept on purpose: the spare renderer (`SpareRendererForSitePerProcess`; one idle
+/// process, 13 threads, 25 MiB). Without it every new tab and cross-site navigation waits
+/// for a renderer to start: a new tab took 125 to 240 ms instead of 20 to 37 ms.
+pub const DISABLED_FEATURES: &str =
+    "EnableHangWatcher,EnableHangWatcherOnGpuProcess,WebUsbDeviceDetection";
+
+/// Bare switches Ermine always passes. `disable-stack-profiler`: Chromium samples the main
+/// threads' stacks for its metrics (a thread in four processes, and the sampling), which
+/// CEF never reports.
+pub const LEAN_SWITCHES: &[&str] = &["disable-stack-profiler"];
+
 pub fn load() -> &'static Early {
     EARLY.get_or_init(|| {
         let dir = crate::ermine_dir();
