@@ -163,9 +163,9 @@ at most 103 bytes, gotcha 13), and usually `PLUCK_ISOLATED=1`:
 | `ipc.rs`         | `Request`/`Response`/`WireItem`/`WireKind` (serde, base64 image bytes), the daemon's socket server thread and `request()` / `request_timeout(req, Option<Duration>)` for clients; `Menu` waits for the pick with no timeout; `request_cap` (the request-size limit, also checked by `pluck menu`); Windows stubs return "unsupported" |
 | `app.rs`         | `PluckApp`: the centred panel (38 pt header, 30 pt rows, 20 pt footer), show/hide, resize-to-content, keyboard handling, paste flow; `View` (`Root`, `In { source, section, from_root, trail }` or `Note { id, from }`, the note editor), `Trail` (a tree source's path and each level's selection), `OpenDetail` (the detail view), `NoteEdit` (the editor's buffers, focus, autosave clock), `Row` (`Item`, `Secret`, `Line`, `Source`, `Node`), tree navigation (`descend`, `ascend`, `track_query`, `drive_trees`), the breadcrumb (`fit_crumbs`), the root's rows and search (`root_rows`, `root_action`, `root_prefix`), the search hint (`hint_text`), `Action` execution; `rows_on_show(panel_rows, event)` for the native show path |
 | `notes.rs`       | Notes (3.5.0): `Note`, the pure `Notes` model (`create` refuses a blank note, `update` reports `Changed`/`Unchanged`/`Missing` and moves `updated` only on a change, `delete`), `read_file`/`write_file` with the cipher passed in (tests use a fixed key), and the daemon's copy behind a `Mutex` + generation counter; each change is written on a worker thread under a save lock (`crypto::encrypt` → `atomic_write`). An unreadable file goes to `notes.json.corrupt` |
-| `sources/`       | The launcher's sources (see "The launcher" below). `mod.rs`: `Source` trait (`id`, `name`, `sections`, `rows`, `activate`, `hint`; for trees `is_tree`, `rows_at`, `crumbs`, `detail`, `on_open`, `visit`, `visit_root`, `reload`, `open_detail`, `take_status`), `Action`, `SourceId`, `Detail`/`Body`, `Waker`, `Registry` (Clipboard, Notes, Processes, Tatami when found, Containers when Podman or Docker was found, Kludge when found, then Menu while one is pending; `get_mut`). `kludge/` (3.7.0): `mod.rs` the tree (an arena of `Node`s with `Kids` static, lazy or a query level), the `Runner` (real binary or a test fake), jobs on threads (`spawn`, `receive`, an epoch drops stale work), query levels (`drive_query`: debounce, cancel), `Op`s for the panel (terminal, profile, logout, tokens), `keys`/`ctrl_enter`/`copy`; `parse.rs` the CLI output (`http_tree`, `notes_tree`, `kg_hits`, `db_tables`, `profiles`, `s3_page`, `error_text`, …). `notes.rs`: rows from a notes snapshot, ages. `tatami.rs`: `find_binary`/`detect`, `parse` of `list-windows --all --json` + `list-monitors --json`, `run` with a timeout, `act` (focus, then `close` / `move-node-to-workspace`). `clipboard.rs`: `Tab` and the four sections, rows from the store snapshot. `processes.rs`: `ps` parsing (`parse_ps`, `display_name`), refresh, signals via `/bin/kill`, the refusal for our own pid. `menu.rs`: the pending `pluck menu` (`submit`, `answer`, `current`, sequence numbers) and `MenuSource`. `containers.rs` (3.6.0): `find_engine`/`detect`, `parse_podman` / `parse_docker` / `parse_machines`, `merge` (dedupe by full id, order), `short_image`, `list` (the three CLIs side by side), `act` (stop/start), the `Worker` thread and its `Update`s, `ContainersSource` (`apply` keeps the last rows on a failed listing), `ContainerOp` and its terminal argv |
-| `command.rs`     | `run(bin, args, timeout)`: an external command with stdin closed, both pipes drained on threads, killed at the deadline; `run_with` adds a cancel flag, a stdout cap and returns the exit code (`Output` keeps stderr); `Failure` (`Spawn`, `TimedOut`, `Exit(stderr)`, `Cancelled`); `is_executable` |
-| `terminal.rs`    | Open a command in a terminal window (3.6.0): `Kind`, `Installed::detect`, `choose`/`resolve` (config `terminal`, `auto` order), `shell_quote`/`shell_line`, `session_name`, `open` (with `hold`: `held` wraps the argv so the window ends with `[exit N] press Enter to close`) and the Plyterm recipe (`open_plyterm`, `plyterm_script`, `typed_line`) |
+| `sources/`       | The launcher's sources (see "The launcher" below). `mod.rs`: `Source` trait (`id`, `name`, `sections`, `rows`, `activate`, `hint`; for trees `is_tree`, `rows_at`, `crumbs`, `detail`, `on_open`, `visit`, `visit_root`, `reload`, `open_detail`, `take_status`; 3.8.0: `close_detail`, `can_reveal`, `reveal`, `copy_detail`, `detail_keys`), `Action`, `SourceId`, `Detail`/`Body` (`Body::Rich`: `Span`s, dim or secret, and a run's `RunState`; `mask`), `Waker`, `Registry` (Clipboard, Notes, Processes, Tatami when found, Containers when Podman or Docker was found, Kludge when found, then Menu while one is pending; `get_mut`). `kludge/` (3.7.0): `mod.rs` the tree (an arena of `Node`s with `Kids` static, lazy or a query level), the `Runner` (real binary or a test fake), jobs on threads (`spawn`, `receive`, an epoch drops stale work), query levels (`drive_query`: debounce, cancel), `Op`s for the panel (a run, the last run, a profile, Fetch all, the Ply session level, typing into a session), `keys`/`ctrl_enter`/`ctrl_o`/`copy`, `start_run`/`stop`/`run_detail`, the Ply session level (`Item::Sessions`, child `PICK` for a code hit); `run.rs` (3.8.0) a run's output (`RunOut`: lines per pipe, `\r` and ANSI cleaned, the cap, a JSON verb's stdout aside, the token while its view is open) and its thread (`run_thread`); `parse.rs` the CLI output (`http_tree`, `notes_tree`, `kg_hits`, `db_tables`, `profiles`, `s3_page`, `presets`, `token`, `login`, `needs_newer`, `secret_span`, `error_text`, …). `clipboard.rs` also holds a secret's detail view (3.8.0). `notes.rs`: rows from a notes snapshot, ages. `tatami.rs`: `find_binary`/`detect`, `parse` of `list-windows --all --json` + `list-monitors --json`, `run` with a timeout, `act` (focus, then `close` / `move-node-to-workspace`). `clipboard.rs`: `Tab` and the four sections, rows from the store snapshot. `processes.rs`: `ps` parsing (`parse_ps`, `display_name`), refresh, signals via `/bin/kill`, the refusal for our own pid. `menu.rs`: the pending `pluck menu` (`submit`, `answer`, `current`, sequence numbers) and `MenuSource`. `containers.rs` (3.6.0): `find_engine`/`detect`, `parse_podman` / `parse_docker` / `parse_machines`, `merge` (dedupe by full id, order), `short_image`, `list` (the three CLIs side by side), `act` (stop/start), the `Worker` thread and its `Update`s, `ContainersSource` (`apply` keeps the last rows on a failed listing), `ContainerOp` and its terminal argv |
+| `command.rs`     | `run(bin, args, timeout)`: an external command with stdin closed, both pipes drained on threads, killed at the deadline; `run_with` adds a cancel flag, a stdout cap and returns the exit code (`Output` keeps stderr); `stream` (3.8.0) hands each stdout / stderr chunk to a sink as it arrives (`Pipe`); `Failure` (`Spawn`, `TimedOut`, `Exit(stderr)`, `Cancelled`); `is_executable` |
+| `terminal.rs`    | Open a command in a terminal window (3.6.0): `Kind`, `Installed::detect`, `choose`/`resolve` (config `terminal`, `auto` order), `shell_quote`/`shell_line`, `session_name`, `open` and the Plyterm recipe (`open_plyterm`, `plyterm_script`, `typed_line`); 3.8.0: `parse_ply_sessions` (attached marks), `is_pluck_session`, `reap` / `reap_in_background` (delete `pluck-` sessions without a window), `type_into` (`ply send` into a user's session, then Plyterm forward; never creates one). 3.7.0's `hold` is gone |
 | `settings.rs`    | The Settings sections General / Capture / Hotkeys / Containers / Appearance (egui widgets; every change goes through `config::update` and is reported in `Edits`; hotkey fields are drafts committed when the field is left) |
 | `settings_app.rs`| `pluck settings`: the `Pluck Settings` window (own eframe process, 520×620, decorated, resizable, Regular activation policy, one at a time via `settings.lock`); draws `settings.rs`'s sections plus Daemon (polled `Status` + agent state + restart count; Start / Restart / Quit / Open log on a worker thread) and About; sends `Reload` after each change (300 ms debounce, at once for hotkeys) |
 | `platform.rs`    | `center_panel_origin` / `panel_height` / `visible_rows` (pure placement); macOS: accessory activation policy, all-Spaces + tiler-proof window (decision 16), cursor monitor, native present, Apple Symbols fallback font. Windows: cursor monitor, native present |
@@ -603,13 +603,71 @@ each:
     time take about 350 ms. Kludge prints `--help` on stderr, so a
     detail falls back to stderr when stdout is empty. Output is never
     logged; the log has `kludge: <verb> exit N in M ms`.
-17. **Tokens are listed without fetching.** `http token` fetches when
-    the cache is cold, so listing with it would log in to every
-    provider. Tokens lists the requests whose `http show --json` has a
-    `preset` or an `Authorization: Bearer` header, and shows expiry and
-    source only after a fetch. A copied token or curl command goes
-    through `paste::copy_text(_, false)`, which tells the watcher to skip
-    it, so it never lands in history.
+17. **Tokens are the presets, listed without fetching (3.8.0).** `http
+    token` fetches when the cache is cold, so listing with it would log
+    in to every provider. Tokens lists `http presets --json` (Kludge
+    5.18.0; it never fetches): name, cached expiry, grant, host. A fetch
+    (`http token --preset X --json`) is a run; its expiry replaces the
+    listed one in the hint. (3.7.0 scanned every request's `http show
+    --json`; that is gone.) A copied token or curl command goes through
+    `paste::copy_text(_, false)`, which tells the watcher to skip it, so
+    it never lands in history.
+18. **Runs in the panel, not terminals (3.8.0).** The user had a pile of
+    `pluck-*` Ply sessions from 3.7.0's held terminals. A send, a token
+    fetch, Login, Logout and an index run through `Runner::stream`
+    (`command::stream`: stdin null, no TTY, both pipes read on threads
+    and handed over in arrival order) into a `Run` kept per `Item`, so a
+    level loaded again (a new node) finds its row's run; the view is
+    `RUN_ID | node`. The run's thread writes `RunOut` under a mutex; the
+    panel reads it each frame (100 ms repaints while it runs) and the
+    end comes back as `Payload::Ran` (handled whatever the epoch, so a
+    profile change still reports it). JSON verbs' stdout is kept aside
+    and parsed at the end: Login shows `logged in: …`, a token view the
+    token (secret span), source and expiry. The token is stored only
+    while `viewing`; `close_detail` drops it. Limits: send and token 120
+    s, Login 90 s (Kludge's own login command gives up at 60 s), Logout
+    10 s, index 600 s. Login is `cloud login [profile] --json` (no AWS
+    calls); 3.7.0's `cloud check` probed ListBuckets, which the user's
+    role cannot do, and is never used.
+19. **Secrets masked until `Ctrl+e` (3.8.0).** `Body::Rich` spans can be
+    secret; the panel draws `sources::mask` (8 dots and the last 4
+    characters, only dots under 12) unless `PluckApp::revealed`, which
+    `drop_detail` resets (closing, another detail, hiding). `Ctrl+c`
+    copies `Body::copy_text` (the real text) with history off when a span
+    is secret, unless the source copies something else (`copy_detail`:
+    the token; `http show --reveal` for a request). Secret spans: a run
+    of `http send -i` marks header values (`parse::secret_span`:
+    Authorization, Proxy-Authorization, Cookie, Set-Cookie, any name
+    with token / secret / key) and JSON string fields named with token /
+    secret / password. `http show` is masked by Kludge; `reveal` runs it
+    again with `--reveal` into `details[REVEAL_ID | id]`, removed on
+    close. A clipboard Secret's view fetches the keychain value on a
+    thread and drops it on close.
+20. **Open Kludge types into the user's Ply session (3.8.0).** "dont use
+    existing ply terminal. use your own renedered. lastly when it says
+    open kludge it should ask for in what ply session and only open if
+    one is open otherwise not." The level lists `ply ls` (a `FakePly`
+    in tests), `pluck-*` left out; `Enter` is `terminal::type_into`.
+    `ply` has no way to tell what a pane runs (checked `ply --help`,
+    2026-10-30), so the hint warns that it types into the focused pane;
+    `*` (attached) becomes `window open`. A code hit reaches the same
+    level as child `PICK` of its query level; the panel's `Trail` keeps
+    each level's typed text, so `Esc` brings the search back.
+21. **Leftover sessions (3.8.0).** The Plyterm script deletes its
+    session when the command ends; leftovers were sessions whose window
+    was closed first. Plyterm's windows all live in one `ply` process,
+    so the script's `pkill -f 'ply attach <s>$'` finds nothing; Pluck
+    cannot close a window, but it can see that a session has none.
+    `terminal::reap` deletes `pluck-*` sessions `ply ls` shows without
+    `*`, at daemon start (`PluckApp::new`), before each Plyterm open and
+    when Containers opens; any other name is never touched.
+22. **Feature detection (3.8.0).** An older Kludge answers a verb or
+    flag it does not know with its usage text and `unknown subcommand`,
+    `unknown or malformed subcommand` or `unknown flag` (exit 1 or 2;
+    fixtures `kludge-old-*.txt` from 5.17.0). `parse::needs_newer`
+    matches those, not a bare `unknown` (an unknown preset prefix is an
+    ordinary error), and `call` turns them into `NEEDS_NEWER`, shown as
+    a dim row that does nothing, or as a run view's one line.
 
 ## Gotchas, in the order we hit them
 
@@ -808,8 +866,17 @@ the empty-list line, failure texts, the engine lookup, `list` with fake
 engines running side by side, a failed listing keeping the last rows),
 `terminal` (shell quoting read back by a real `sh`, the `auto` order,
 session slugs, the Plyterm script and its tail after an interrupt, run
-for real with a fake `ply`), `command::run` (output, stderr's first
-line, the deadline), the registry order with and without Tatami and
+for real with a fake `ply`; `reap` deleting only windowless `pluck-`
+sessions and `type_into` sending the quoted line only to a listed
+session, both with a fake `ply`), `command::run` (output, stderr's first
+line, the deadline) and `command::stream` (pipes in arrival order,
+cancel, the deadline), Kludge 3.8.0 (fixtures of the announced 5.18.0
+shapes with fake values and 5.17.0's usage errors: presets, the token
+view masked and dropped on close, Login's lines and its call never
+being `cloud check`, a send's secret spans, a run stopped with its key,
+the Ply session level with and without sessions, `http show
+--reveal`; `RunOut`'s lines, `\r`, ANSI and cap; `Ctrl+e` and its reset
+in `app::tests`), the registry order with and without Tatami and
 Containers,
 `notes_hotkey`'s default and `tatami_hotkey` staying blank,
 `store::insert` (ordering, cap,
@@ -864,7 +931,16 @@ keychain is manual:
   throwaway (`podman run -d --name pluck-test alpine sleep 600`) stops
   it and the row leaves; `podman rm -f pluck-test` afterwards.
   `cargo test --release plyterm_live -- --ignored` opens a Plyterm
-  window and checks the command reads only what is typed to it
+  window and checks the command reads only what is typed to it;
+  `cargo test plyterm_live_reap -- --ignored` opens two throwaway
+  sessions (`zz-live-<pid>`, `pluck-zz-live-<pid>`), types a `touch`
+  into the first with `type_into`, checks `reap` keeps every session
+  with a window or another name, and deletes both; never point it at
+  your own sessions
+- `cargo test kludge_live -- --ignored --nocapture` (the installed
+  `kludge`, with a server on 127.0.0.1:8080 for the `cfaas-local` ping):
+  Tokens and Login on Kludge 5.17.0 say `needs a newer Kludge`, the ping
+  send streams with `set-cookie` and the like masked
 - `printf 'a\nb\n' | pluck menu` → `↓ ⏎` prints `b`, exit 0; `Esc`
   prints nothing, exit 1; the terminal is frontmost again
 - Filter, ↓/↑, Enter — pastes the right item into a target app

@@ -1,5 +1,56 @@
 # Changelog
 
+## v3.8.0 — 2026-10-30
+
+Kludge after a day at work: tokens are the presets, Login only logs in,
+nothing opens a terminal, and secrets stay hidden until you ask.
+
+- **Tokens are the presets.** HTTP › Tokens lists the profile's token
+  presets (`kludge http presets`), each with its cached expiry, grant
+  and host (`no token cached` when there is none). `Enter` fetches one
+  (`http token --preset`) and shows it; `Ctrl+c` fetches and copies it;
+  **Fetch all** stays. 3.7.0 listed every request that used a token.
+- **Login only logs in.** Cloud › Login runs `kludge cloud login
+  --json`: it resolves and stores the profile's credentials with no AWS
+  call, then says `logged in: dev · stored · expires in 54m` (`static
+  keys` for fixed keys) and Cloud reloads. 3.7.0 ran `cloud check`,
+  which lists all buckets, which the user's role may not do; Pluck never
+  calls it now. S3 and DynamoDB come only from Kludge's `cloud s3 ls` /
+  `cloud ddb ls`, which list the profile's own buckets and tables.
+- **Runs in the panel, not in terminals.** A send (`Ctrl+Enter`), a
+  token fetch, Login, Logout and an index run with no terminal and
+  stream into a run view: a spinner and the time, then `exit 0 · 1.2
+  s`; stderr grey, colours stripped, capped at 1 MiB. `Esc` leaves it
+  running (the row's tag says `running 12 s`, the footer says when it
+  ends); `Ctrl+o` on the row shows the last run; `Ctrl+k` stops one;
+  `Ctrl+Enter` in a finished one runs it again.
+- **Hidden until you reveal.** Tokens, the values of `Authorization`,
+  `Cookie`, `Set-Cookie` and other token, secret or key headers, and
+  token, secret or password fields in a response show as `••••••••`
+  plus the last four characters. `Ctrl+e` reveals them in that view
+  (and hides them again); leaving the view or closing the panel hides
+  them. `Ctrl+c` copies the real value, and the history never records
+  it. A request's `Enter` view is masked by Kludge; `Ctrl+e` there shows
+  `http show --reveal`, and `Ctrl+c` copies that. Clipboard Secrets get
+  a view too: `Ctrl+o` on one shows it, hidden until `Ctrl+e`. Tokens
+  are dropped when their view closes and never logged.
+- **Open Kludge picks a Ply session.** Open Kludge, and `Ctrl+Enter` on
+  a code search hit, list your Ply sessions; `Enter` types `kludge`
+  (with `<file>:<line>` from a hit) into that session's focused pane and
+  brings Plyterm forward. No session open: `no Ply session open: start
+  one in Plyterm first`, and nothing opens. Pluck never starts one.
+- **No leftover Ply sessions.** A `pluck-…` session whose window was
+  closed while its command ran (Containers' shell or logs) is deleted
+  the next time Pluck starts, opens Containers or opens a terminal.
+  Other sessions are never touched. 3.7.0's held terminal (`press Enter
+  to close`) is gone with Kludge's terminals.
+- **An older Kludge says so.** Presets, `cloud login` and `--preset` are
+  new in Kludge 5.18.0; with an older one, Tokens and Login show `needs
+  a newer Kludge (update Kludge)` and do nothing else.
+- `command::stream` (output as it arrives), `terminal::reap` and
+  `terminal::type_into`; the panel's levels keep their typed text, so a
+  code search comes back after the Ply session level.
+
 ## v3.7.0 — 2026-10-29
 
 A sixth launcher source, Kludge, and menus with levels.

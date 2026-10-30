@@ -304,7 +304,10 @@ panel hides first and the terminal takes the focus. In Plyterm the
 window is a session named `pluck-<name>`; the command is typed into its
 shell once that shell is up (a few seconds with a heavy shell
 configuration), and when the command ends (`exit` in the shell, or
-`Ctrl+c` on the logs) the window closes and the session is deleted.
+`Ctrl+c` on the logs) the window closes and the session is deleted. A
+`pluck-…` session whose window you closed while it still ran is deleted
+the next time Pluck starts, opens Containers or opens a terminal;
+sessions with other names are never touched.
 `Ctrl+c` in the container's shell stops what runs in the container, as
 over ssh, and leaves the shell open.
 
@@ -339,7 +342,7 @@ many flags stays there.
 │ ▸ Cloud                                                        │
 │ ▸ DB                                                           │
 │   Help                kludge --help                            │
-│   Open Kludge         kl, in a terminal                        │
+│ ▸ Open Kludge         in one of your Ply sessions              │
 │ Enter open   Ctrl+r reload   Left back   Esc                   │
 └──────────────────────────────────────────────────────────────┘
 ```
@@ -367,21 +370,45 @@ Kludge's output, scrollable with `Up`, `Down`, `PageUp` and `PageDown`;
 `Ctrl+c` copies all of it; `Left` or `Esc` goes back. Output over 1 MiB
 is cut, with a grey `… truncated` line.
 
+**Runs, in the panel.** Nothing in Kludge opens a terminal. A send, a
+token fetch, Login, Logout and an index run in the background with no
+terminal attached, and their output streams into a run view in the
+list area: a spinner and the time while it runs, then `exit 0 · 1.2 s`;
+what Kludge prints on stderr is grey, colours are stripped. `Esc` goes
+back without stopping it: the row's grey tag says `running 12 s`, then
+how it ended, the footer tells you when it is done, and `Ctrl+o` on the
+row (or `Enter` on Login, Logout and Index) shows it again. `Ctrl+k`
+stops a run; `Ctrl+Enter` in a finished one runs it again. Time limits:
+2 minutes for a send or a token, 90 s for Login, 10 minutes for an
+index.
+
+**Hidden until you reveal.** A token, the value of an `Authorization`,
+`Cookie` or `Set-Cookie` header (or any header named with `token`,
+`secret` or `key`), and a JSON field named with `token`, `secret` or
+`password` in a response are shown as `••••••••` and their last four
+characters (only dots when shorter than 12). `Ctrl+e` reveals them in
+that view and hides them again; leaving the view or closing the panel
+hides them. `Ctrl+c` copies the real values whether revealed or not,
+and Pluck's history skips anything copied with a secret in it. A token
+is dropped when its view closes; none is ever written to the log.
+
 | Menu | What it does |
 | --- | --- |
 | **Profile: local** | The profile HTTP and Cloud use (`--profile`). `Enter` lists `kludge profile list`; picking one saves it as `kludge_profile`; **Kludge's active** follows Kludge's own `[profiles] active`. The search field then says `Search Kludge (dev)`. |
-| **HTTP** | **Tokens**, then your collections, folders and requests (`kludge http ls`), then **Help**. On a request: `Enter` shows it as it would be sent, `{{KEY}}` resolved and secrets masked (`http show`); `Ctrl+Enter` sends it in a terminal that stays open with `[exit N] press Enter to close` (`http send -i`) — never `Enter`, because some requests cost money; `Ctrl+c` copies it as curl; `Ctrl+t` copies its bearer token. |
-| **HTTP › Tokens** | The requests whose auth gives a bearer token (a token preset or a `Bearer` header). `Enter` fetches the token and Kludge stores it, so later sends are fast; the row then shows its expiry and source (`expires in 54m · cache`). `Ctrl+Enter` does it in a terminal (for a login that opens a browser or asks something); `Ctrl+c` copies the token; **Fetch all** fetches each in turn (`3 fetched, 1 failed`). Tokens never appear in rows, details or the log, and a copied token or curl command is kept out of Pluck's history. |
+| **HTTP** | **Tokens**, then your collections, folders and requests (`kludge http ls`), then **Help**. On a request: `Enter` shows it as it would be sent, `{{KEY}}` resolved and secrets masked (`http show`); `Ctrl+e` there shows it with the secrets (`http show --reveal`), and `Ctrl+c` copies it that way; `Ctrl+Enter` sends it (`http send -i`) into a run view, the headers and body as received with auth headers and cookies hidden — never `Enter`, because some requests cost money; `Ctrl+o` shows the last send; `Ctrl+c` copies it as curl; `Ctrl+t` copies its bearer token. |
+| **HTTP › Tokens** | The profile's token presets (`kludge http presets`): each with its expiry, grant and host (`expires in 54m · client_credentials · login.example.com`, or `no token cached`). `Enter` fetches the token (`http token --preset`, Kludge caches it so later sends are fast) and shows it, hidden until `Ctrl+e`, with its source and expiry; `Ctrl+c` fetches it and copies it; **Fetch all** fetches each in turn (`3 fetched, 1 failed`). A copied token or curl command is kept out of Pluck's history. With a Kludge older than 5.18.0 the level says `needs a newer Kludge (update Kludge)`. |
 | **Notes** | **Search text…** and **Related (vector)…** (type, and `kludge notes search` runs after a short pause), then the category tree (`a/b/c` → nested levels; pinned notes first, then newest), then **Help**. `Enter` on a note shows its markdown (`notes show --raw`); `Ctrl+c` copies it. |
-| **Code index (kg)** | The verbs of `kludge kg --help`, in its order. **Search** and **Symbol**: type, and the hits come back (a newer search stops the older one); `Enter` shows the symbol's source (`kg show`), `Ctrl+Enter` opens Kludge's editor at the line in a terminal, `Ctrl+c` copies `path:line`. **Show**, **Why**, **Neighbourhood**, **Links**: type the argument, `Enter` runs it. **Hub**, **Deps**, **Roots**: lists. **Index**: `Ctrl+Enter` indexes a root (or all) in a terminal. |
-| **Cloud** | **Login** runs `kludge cloud check` in a terminal (it may log in, prompt or open a browser, and stores temporary credentials); **Logout** removes them; **S3** (buckets, then one level per `/`; `Enter` on a key shows it when it is text under 1 MiB), **DynamoDB** (tables, then the first 50 items; `Enter` shows one as JSON), **Valkey** (keys; `Enter` shows a value), **Vault** (paths only; values are never read). All read-only. Without credentials each shows Kludge's message. |
+| **Code index (kg)** | The verbs of `kludge kg --help`, in its order. **Search** and **Symbol**: type, and the hits come back (a newer search stops the older one); `Enter` shows the symbol's source (`kg show`), `Ctrl+Enter` opens Kludge's editor at the line in one of your Ply sessions (see **Open Kludge**), `Ctrl+c` copies `path:line`. **Show**, **Why**, **Neighbourhood**, **Links**: type the argument, `Enter` runs it. **Hub**, **Deps**, **Roots**: lists. **Index**: `Ctrl+Enter` indexes a root (or all) in a run view. |
+| **Cloud** | **Login** runs `kludge cloud login` in a run view: it gets the profile's credentials (stored ones while they are valid, else the login command) and stores them, with no AWS call, then says `logged in: dev · stored · expires in 54m` (`static keys` for fixed keys) and the Cloud levels reload. A login command that asks for something (MFA) fails there with its message; use the command line for it. **Logout** removes the stored credentials; S3 and DynamoDB list only the buckets and tables the profile names (Kludge's `cloud s3 ls` and `cloud ddb ls`); **S3** (buckets, then one level per `/`; `Enter` on a key shows it when it is text under 1 MiB), **DynamoDB** (tables, then the first 50 items; `Enter` shows one as JSON), **Valkey** (keys; `Enter` shows a value), **Vault** (paths only; values are never read). All read-only. Without credentials each shows Kludge's message. |
 | **DB** | `kludge db list`: one row per table with its rows and size; `Enter` shows the whole listing. Nothing that deletes is offered. |
-| **Help** | In every group: that group's `kludge <group> --help`. **Open Kludge** runs `kl` in a terminal. |
+| **Help** | In every group: that group's `kludge <group> --help`. |
+| **Open Kludge** | Your Ply sessions (`ply ls`; Pluck's own `pluck-…` ones left out), each marked `window open` or `no window`. `Enter` types `kludge` (or, from a code hit, `kludge <file>:<line>`) into that session's focused pane with `ply send` and brings Plyterm forward. It types into whatever runs there, so pick a session at a shell prompt. With no session open (or no Plyterm) the level says `no Ply session open: start one in Plyterm first` and nothing opens; Pluck never starts a session for it. |
 
 Every call runs `kludge` directly (no shell) in the background with a
 time limit; the log notes the verb, exit code and time
 (`kludge: http ls exit 0 in 38 ms`), never what it printed. Only
-`Ctrl+Enter`, Login, Logout and token fetches change anything.
+`Ctrl+Enter`, Login, Logout, token fetches and Open Kludge change
+anything.
 
 **A hotkey for it.** Settings → Hotkeys → **Show Kludge**
 (`kludge_hotkey`) opens the panel straight into Kludge. It is off
@@ -440,6 +467,7 @@ git branch --format='%(refname:short)' | pluck menu | xargs git switch
 | `Ctrl+1`..`Ctrl+9`      | Bind the highlighted pinned item or secret to slot N (`Ctrl+Shift+N`)   |
 | `Ctrl+s`            | Convert the highlighted clip into a Secret (enter Save-Secret mode)     |
 | `Ctrl+Backspace`            | Delete the highlighted clip, pinned item or secret (also `Cmd+` + forward delete) |
+| `Ctrl+o`            | On a secret: view it, hidden until `Ctrl+e`                             |
 | `Ctrl+,`            | Close the panel and open the Settings window                            |
 
 The `Ctrl+p Ctrl+n Ctrl+1–9 Ctrl+s Ctrl+Backspace` rows apply inside the
@@ -465,9 +493,12 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Enter` (`pluck menu`) | Print the highlighted line and close; `Esc` cancels (exit 1)     |
 | `Enter` · `Right` (Kludge) | Open a group; on a row, its details                          |
 | `Left` · `Esc` (Kludge) | Up one level (`Left` with an empty search field)                |
-| `Ctrl+Enter` (Kludge) | Send the request / open Kludge at the line / index, in a terminal |
-| `Ctrl+c` · `Ctrl+t` (Kludge) | Copy (curl, note text, `path:line`, a detail's text) · copy a request's token |
+| `Ctrl+Enter` (Kludge) | Send the request / index, in a run view; on a code hit: open Kludge at the line in a Ply session |
+| `Ctrl+c` · `Ctrl+t` (Kludge) | Copy (curl, note text, `path:line`, a token, a detail's text) · copy a request's token |
+| `Ctrl+o` (Kludge) | The row's last run (send, token, Login, Logout, index)              |
 | `Ctrl+r` (Kludge) | Load the level again                                                   |
+| `Ctrl+e` (detail view) | Reveal its hidden values, or hide them again                     |
+| `Ctrl+k` (run view) | Stop the run                                                        |
 
 ### Naming (after `Ctrl+n`)
 
@@ -604,6 +635,10 @@ Only metadata (id + label + timestamp) lives in `secrets.json`.
 Pasting a Secret (press `Enter` or use the slot hotkey) fetches the value
 from the keychain on demand and synthesizes `Cmd+v` into the previously
 focused app.
+
+`Ctrl+o` on a Secret shows it: the value as `••••••••` and its last four
+characters until `Ctrl+e`; `Ctrl+c` copies it without it entering the
+history; leaving the view drops the value again.
 
 `Ctrl+Backspace` (or `Cmd+` + forward delete) on a highlighted Secret removes
 both the keychain entry and the metadata.
@@ -757,6 +792,11 @@ LaunchAgent's label and plist path.
   clears it) after 30 s or as soon as you copy something else; with
   "Paste on select" that happens half a second after the paste. Pluck
   does not record the secret while it passes through.
+- **Hidden values stay hidden until you ask.** Kludge tokens, auth
+  headers and cookies, and a Secret you view (`Ctrl+o`) are masked until
+  `Ctrl+e`, never logged, and dropped when their view closes. `Ctrl+c`
+  on one puts the real value on the clipboard without recording it; it
+  stays there until you copy something else.
 - **Sensitive clipboard payloads are skipped at the source.** Password
   managers tag their clipboard items with community UTIs; Pluck
   respects them before the text ever enters memory.

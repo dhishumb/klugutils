@@ -63,14 +63,22 @@ short-lived clients that talk to it over a private Unix socket
   in `PATH` or `~/.local/bin`), the **Kludge** source puts its command
   line in menus and submenus: **Profile** (the profile HTTP and Cloud
   use), **HTTP** (the collections tree; `Enter` shows the request as it
-  would be sent, secrets masked; `Ctrl+Enter` sends it in a terminal
-  that stays open; `Ctrl+c` copies it as curl; **Tokens** fetches and
-  stores bearer tokens), **Notes** (text and related search, the
-  category tree), **Code index (kg)** (search, symbol, show, why,
-  neighbourhood, links, hub, deps, roots, index), **Cloud** (Login,
-  Logout, S3, DynamoDB, Valkey, Vault, read-only), **DB** (`db list`),
-  and a **Help** row in each. Levels load in the background; `Ctrl+r`
-  reloads one. It complements the command line, it does not replace it.
+  would be sent, secrets masked; `Ctrl+Enter` sends it; `Ctrl+c` copies
+  it as curl; **Tokens** lists the profile's token presets and fetches
+  them), **Notes** (text and related search, the category tree), **Code
+  index (kg)** (search, symbol, show, why, neighbourhood, links, hub,
+  deps, roots, index), **Cloud** (Login, which only stores credentials,
+  Logout, S3, DynamoDB, Valkey, Vault, read-only), **DB** (`db list`), a
+  **Help** row in each, and **Open Kludge** (in one of your Ply
+  sessions). Sends, token fetches, Login, Logout and indexing run inside
+  the panel, no terminal: their output streams into a run view
+  (`Ctrl+k` stops one, `Esc` leaves it running). Levels load in the
+  background; `Ctrl+r` reloads one. It complements the command line, it
+  does not replace it.
+- **Hidden until you reveal** — tokens, auth headers and cookies in a
+  response, a request's secrets and your clipboard Secrets show as
+  `••••••••abcd` until `Ctrl+e`; `Ctrl+c` copies the real value, and
+  Pluck's history never records it.
 - **Nested menus** — a source can have levels: `Enter` or `Right` opens
   a group, `Left` or `Esc` goes back up one level with the row you were
   on still highlighted, the search field shows where you are (`Search
@@ -216,9 +224,12 @@ command line.
 | `Enter` · `Ctrl+l` · `Ctrl+s` | Containers | Shell in the container (a stopped one: start it) · follow its logs · stop (a stopped one: start) |
 | `Ctrl+a` | Containers | Show stopped containers too, or running only again (saved) |
 | `Enter` | Containers, `podman machine` row | `podman machine ssh` into the VM |
-| `Enter` · `Ctrl+Enter` · `Ctrl+c` · `Ctrl+t` | Kludge, HTTP request | Details (`http show`) · send in a terminal · copy as curl · copy its token |
-| `Enter` · `Ctrl+Enter` · `Ctrl+c` | Kludge, code search hit | Its source (`kg show`) · open Kludge at the line · copy `path:line` |
-| `Up` `Down` `PageUp` `PageDown` · `Ctrl+c` · `Left`/`Esc` | detail view | Scroll · copy the text · back |
+| `Enter` · `Ctrl+Enter` · `Ctrl+c` · `Ctrl+t` | Kludge, HTTP request | Details (`http show`) · send, in the panel · copy as curl · copy its token |
+| `Enter` · `Ctrl+c` | Kludge, HTTP › Tokens preset | Fetch it and show it (hidden) · fetch and copy it |
+| `Enter` · `Ctrl+Enter` · `Ctrl+c` | Kludge, code search hit | Its source (`kg show`) · open Kludge at the line in a Ply session · copy `path:line` |
+| `Ctrl+o` | Kludge row · Clipboard secret | The row's last run · view the secret (hidden) |
+| `Up` `Down` `PageUp` `PageDown` · `Ctrl+c` · `Left`/`Esc` | detail view | Scroll · copy the text (the real values) · back |
+| `Ctrl+e` · `Ctrl+k` | detail view | Reveal or hide its secrets · stop a running run |
 | `Ctrl+r` | Kludge | Load the level again |
 
 Everything is on Control, also on Windows. Full reference:
