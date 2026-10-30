@@ -78,6 +78,11 @@ their `Upgrading` part here names each one.
 
 ### Changed
 
+- The Arch package (`packaging/arch/PKGBUILD`, `ermine-bin`) is gone: it packaged the
+  Linux release tarball, and releases publish the macOS tarball only. Linux installs from
+  source with `scripts/install.sh`; `docs/INSTALL.md` lists the Arch packages to install
+  first.
+
 - Per-site JavaScript, images and cookies apply on the next load: `:set -u PATTERN
   content.javascript.enabled false` and `:reload` stop the site's scripts in the tab that is
   open, and `tsh`/`tsu`/`tih` take effect with their reload. Like Chrome's site settings

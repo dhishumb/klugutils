@@ -23,9 +23,8 @@ sudo pacman -S --needed alsa-lib at-spi2-core cairo dbus expat glib2 glibc libcu
   libxkbcommon-x11 libxrandr libxcursor libxi mesa nspr nss pango systemd-libs
 ```
 
-The second command installs the run-time libraries: the `depends` of
-`packaging/arch/PKGBUILD` (what `libcef.so` links against) plus `libxkbcommon-x11`,
-`libxcursor` and `libxi`, which the window code loads at run time. A desktop install has
+The second command installs the run-time libraries: what `libcef.so` links against, plus
+`libxkbcommon-x11`, `libxcursor` and `libxi`, which the window code loads at run time. A desktop install has
 most of them.
 For headless or GPU-less machines add `vulkan-swrast` (see
 [TROUBLESHOOTING.md](TROUBLESHOOTING.md#linux-the-window-stays-black-or-does-not-open)).
@@ -149,14 +148,6 @@ tar xzf ermine-$VERSION-$TRIPLE.tar.gz
 cd ermine-$VERSION-$TRIPLE
 ERMINE_BUNDLE=. ./scripts/install.sh            # or --upgrade
 ```
-
-## The Arch package
-
-`packaging/arch/PKGBUILD` builds `ermine-bin`, a package of the release tarball: Ermine in
-`/opt/ermine`, `ermine` and `ermine-cli` in `/usr/bin`, a desktop entry and an icon.
-Download the tarball into `packaging/arch/` first (see `packaging/arch/README.md`), then
-`makepkg -si` there. It conflicts with a source install's `ermine` package, not with
-`scripts/install.sh` (which installs under `~/.local`).
 
 ## Where your data lives
 
