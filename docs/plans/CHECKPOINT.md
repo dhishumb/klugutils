@@ -2,6 +2,30 @@
 
 Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedback.
 
+## State (2026-10-30)
+
+- **1.5.0 published and installed** (v1.5.0 = 281ef6f, docs 99fc908; "memory and speed",
+  the user's goals of 2026-10-29). Tab discarding (`tabs.discard.after`, `:tab-discard`,
+  lazy session restore, pane ids over RPC), `qt.chromium.process_model` /
+  `low_end_device_mode` (10 tabs 576 -> 316 / 282 MiB), startup 3.5 s -> 0.59 s (passkey
+  XPC), no idle redraws, idle CPU 1.28 -> 0.23%, completion in the key's frame, frame
+  pacing, no scroll animation, compact blocked hosts; the Chromium update alert
+  (`chromium.update_check.enabled`, `ermine://version`, `cargo xtask cef-check`); rough
+  edges (dead keys, per-site JS/images/cookies at navigation, 39 settings implemented, 210
+  listed as having no effect in `support::UNSUPPORTED`); ermine-app clippy-clean (gate is
+  now `-D warnings`); Linux tarballs and `packaging/arch` dropped. megabox 97/97 on Vulkan
+  and GL; macOS live check incl. hot swap; `docs/PERFORMANCE.md` has the 1.5.0 column.
+  - **Next: hints miss their 16 ms target** (20-23 ms for 500 links, follow 17 ms). Not a
+    regression: interleaved A/B of the speed tip and the merged tree match; single runs
+    swing 10-24 ms. Breakdown and the three fixes are in PERFORMANCE.md "Not done yet";
+    `scratchpad/hintperf/diag.patch` is the instrumented build. New tab (20-29 ms) is the
+    same noise. perf.py should run the latency section interleaved / more runs so one
+    lucky run is not a reference.
+  - Then: the security revisit with the user (parked risk engine etc.).
+  - CEF: 156 branch at .80 (macOS), no CEF build past .48; ship it as its own release.
+  - Unverified: macOS memory-pressure discard (`sudo memory_pressure -S -l warn`), the
+    teardown watchdog (`_exit(2)` when `cef::shutdown` > 10 s; timing now logged).
+
 ## State (2026-10-29)
 
 - **1.4.0 published** (v1.4.0 = 5aed48c), from the user's first day of real use: `/` and `?`
