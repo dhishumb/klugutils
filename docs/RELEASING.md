@@ -61,14 +61,21 @@ when `:99` is taken). `docs/dev/TESTING.md` describes them.
 
 ```sh
 cargo xtask bundle --release
-python3 tools/perf.py --json perf-<NEW>.json --compare perf-<PREVIOUS>.json
+python3 -I tools/perf.py --app PREVIOUS.app --ab bundle/Ermine.app --rounds 4 \
+    --adblock-cache ~/.cache/ermine-perf --json perf-<NEW>-ab.json
 ```
 
 `tools/perf.py` measures startup, new tab, a heavy page, memory per process kind, idle CPU
-and key-to-screen latency on local pages, with a throwaway home directory. Add the
-release's column to `docs/PERFORMANCE.md`; a number that got worse against the previous
-release is fixed or explained in the CHANGELOG before the release goes out. Ermine is
-compared with its own earlier versions only.
+and key-to-screen latency on local pages, with a throwaway home directory. Compare against
+the previous release's bundle (`gh release download` it, or keep the last one) with
+`--ab`: it runs the two bundles in turn, A B A B, and prints the median of the round
+medians of both. One bundle's runs minutes apart differ by up to 2x (hints 9 to 24 ms), so
+a comparison with an old `--json` file (`--compare`) proves little. `--only latency` with
+`--runs 8` for the key rows, then `--only session,pages --rounds 1` for memory, new tab and
+idle CPU, keeps it under half an hour. Note the load average it prints. Add the release's
+column to `docs/PERFORMANCE.md`; a number that got worse against the previous release is
+fixed or explained in the CHANGELOG before the release goes out. Ermine is compared with
+its own earlier versions only.
 
 ### 2. Update CHANGELOG.md
 

@@ -3,6 +3,7 @@
 
     python3 -I tools/perf.py [--app PATH] [--runs N] [--only SECTIONS] [--json OUT]
                              [--compare PREV.json] [--adblock-cache DIR] [--idle-secs S]
+                             [--ab OTHER --rounds N]
 
 Sections (default all): startup, session (memory, new tab, idle CPU, heavy page, busy
 background tabs), latency (keys -> screen), pages (ermine:// pages), models (process
@@ -22,7 +23,9 @@ events, hint labels, navigation start), on the same clock. Keys are posted with
 reports `-` for them.
 
 The table prints the median, min and max of the runs; `--json` saves it and `--compare`
-adds the previous file's medians and the change.
+adds the previous file's medians and the change. `--ab OTHER` measures --app (A) and OTHER
+(B) in turn, `--rounds` times, and prints the median of the round medians of both: the way
+to compare two bundles, since one bundle's runs minutes apart differ by up to 2x.
 """
 
 import argparse
@@ -858,6 +861,61 @@ SECTIONS = {"startup": section_startup, "session": section_session,
             "latency": section_latency, "pages": section_pages, "models": section_models}
 
 
+def version_of(app):
+    return subprocess.run([exe_of(app), "--version"], capture_output=True,
+                          text=True).stdout.strip()
+
+
+def load_avg():
+    return os.getloadavg()[0] if hasattr(os, "getloadavg") else 0
+
+
+def main_ab(opts, srv):
+    """--ab: the sections for A (--app) then B, `--rounds` times; one round's medians are
+    one sample, and the table shows the median of the rounds per bundle. Two runs of one
+    bundle minutes apart differed by 2x, so a comparison with an old file proves little."""
+    apps = [opts.app, os.path.abspath(opts.ab)]
+    rounds = {app: [] for app in apps}
+    loads = []
+    order = []
+    started = time.time()
+    for r in range(opts.rounds):
+        for app in apps:
+            print("perf: round %d/%d, %s" % (r + 1, opts.rounds, app), file=sys.stderr)
+            opts.app = app
+            res = Results()
+            for name in opts.only.split(","):
+                SECTIONS[name](opts, srv, res)
+            order += [n for n in res.order if n not in order]
+            rounds[app].append(res.medians())
+            loads.append(load_avg())
+
+    def median_of(app, name):
+        vals = [m[name] for m in rounds[app] if m.get(name) is not None]
+        return statistics.median(vals) if vals else None
+
+    a, b = apps
+    print("A %s\nB %s" % (version_of(a), version_of(b)))
+    print("%s %s, %d rounds of %d runs, %.0f s, load %s, adblock lists %s" % (
+        platform.system(), platform.machine(), opts.rounds, opts.runs, time.time() - started,
+        " ".join("%.1f" % x for x in loads), "yes" if opts.adblock_cache else "no"))
+    head = "%-40s %9s %9s %7s" % ("metric (median of round medians)", "A", "B", "change")
+    print(head + "\n" + "-" * len(head))
+    medians = {app: {} for app in apps}
+    for name in order:
+        ma, mb = median_of(a, name), median_of(b, name)
+        medians[a][name], medians[b][name] = ma, mb
+        change = "%+.0f%%" % ((mb - ma) / ma * 100) if ma and mb is not None else "-"
+        print("%-40s %9s %9s %7s" % (name, fmt(ma), fmt(mb), change))
+    if opts.json:
+        with open(opts.json, "w") as f:
+            json.dump({"date": dt.date.today().isoformat(), "rounds": opts.rounds,
+                       "runs": opts.runs, "loads": loads,
+                       "system": "%s %s" % (platform.system(), platform.machine()),
+                       "bundles": {app: {"version": version_of(app), "medians": medians[app],
+                                         "rounds": rounds[app]} for app in apps}}, f, indent=1)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     default_app = os.path.join(REPO, "bundle", "Ermine.app" if MAC else "")
@@ -874,19 +932,23 @@ def main():
                     help="RUST_LOG for the instances")
     ap.add_argument("--json", help="save the results here")
     ap.add_argument("--compare", help="a previous --json file to compare with")
+    ap.add_argument("--ab", metavar="OTHER", help="also measure bundle OTHER, alternating "
+                    "with --app (A B A B ...), and compare the medians of the round medians")
+    ap.add_argument("--rounds", type=int, default=4, help="--ab rounds (default 4)")
     opts = ap.parse_args()
     opts.app = os.path.abspath(opts.app)
     if opts.workdir:
         os.makedirs(opts.workdir, exist_ok=True)
     srv = Server()
+    if opts.ab:
+        return main_ab(opts, srv)
     res = Results()
     started = time.time()
     for name in opts.only.split(","):
         print("perf: %s" % name, file=sys.stderr)
         SECTIONS[name](opts, srv, res)
-    version = subprocess.run([exe_of(opts.app), "--version"], capture_output=True,
-                             text=True).stdout.strip()
-    load = os.getloadavg()[0] if hasattr(os, "getloadavg") else 0
+    version = version_of(opts.app)
+    load = load_avg()
     print("%s on %s %s, %d runs, %.0f s, load %.1f, adblock lists %s" % (
         version, platform.system(), platform.machine(), opts.runs, time.time() - started, load,
         "yes" if opts.adblock_cache else "no"))

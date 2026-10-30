@@ -9,6 +9,13 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Development
+
+- `tools/perf.py --ab OTHER.app --rounds N` measures two bundles in turn, A B A B, and
+  prints the median of the round medians of both with the change. Single runs of one
+  bundle ranged from 9 to 24 ms for the hint row, so releases now compare interleaved
+  against the previous bundle (`docs/RELEASING.md`, step 1b; `docs/PERFORMANCE.md`).
+
 ## [1.5.0] — 2026-10-29
 
 ### Added

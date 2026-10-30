@@ -20,6 +20,19 @@ socket and local pages from a server inside the script, and is ended with RPC `q
 `--adblock-cache DIR` copies the block lists into each profile (an empty DIR is filled by
 one `:adblock-update`, the only network use).
 
+To compare two bundles, run them interleaved:
+
+```sh
+python3 -I tools/perf.py --app OLD.app --ab NEW.app --rounds 4 --only latency --runs 8 \
+    --adblock-cache ~/.cache/ermine-perf --json ab.json
+```
+
+`--ab` measures A (`--app`) and B in turn, `--rounds` times (default 4), takes each
+round's medians as one sample and prints the median of the round medians for both, with
+the change and the load average after every round. That is the comparison to trust: one
+bundle's runs minutes apart differ by up to 2x, so a new run against an old `--json` file
+says more about the machine than about the change.
+
 - **Release builds only.** The dev profile builds `ermine-app` at `opt-level = 1`: a
   blocking decision took 131 µs there and 3 µs in a release build.
 - **Noise.** Close other heavy work (builds, video), stay on one display, and keep the
