@@ -411,6 +411,9 @@ impl Shell {
             if t.pinned() {
                 notes.push("pinned".into());
             }
+            if t.panes().iter().all(|p| p.browser.is_none()) {
+                notes.push("discarded".into());
+            }
             let notes = if notes.is_empty() {
                 String::new()
             } else {
@@ -428,10 +431,11 @@ impl Shell {
             for (j, pane) in t.panes().iter().enumerate() {
                 let title = pane.name.as_deref().unwrap_or(&pane.title);
                 let title = if title.is_empty() { &pane.url } else { title };
-                let focused = if j == t.focused() {
-                    " <span class=\"count\">focused</span>"
-                } else {
-                    ""
+                let focused = match (j == t.focused(), pane.browser.is_none()) {
+                    (true, false) => " <span class=\"count\">focused</span>",
+                    (true, true) => " <span class=\"count\">focused, discarded</span>",
+                    (false, true) => " <span class=\"count\">discarded</span>",
+                    (false, false) => "",
                 };
                 body.push_str(&format!(
                     "<tr class=\"pane\"><td class=\"k\">{}.{}</td><td class=\"p\">{}{focused}</td>\
@@ -555,6 +559,13 @@ impl Shell {
                 windows()
                     .map(|w| w.0.iter().map(|t| t.len()).sum::<usize>())
                     .sum(),
+            ),
+            (
+                "discarded panes",
+                windows()
+                    .flat_map(|w| w.0.iter().flat_map(|t| t.panes()))
+                    .filter(|p| p.browser.is_none())
+                    .count(),
             ),
             ("closing panes", windows().map(|w| w.1.len()).sum()),
             ("closed tabs (undo)", windows().map(|w| w.2.len()).sum()),

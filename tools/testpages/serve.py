@@ -70,9 +70,15 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         return super().send_error(code, message, explain)
 
 
+class Server(http.server.ThreadingHTTPServer):
+    # The default listen backlog of 5 refuses connections when a restored session loads
+    # 20 tabs at once (the pages fail with chrome-error://).
+    request_queue_size = 128
+
+
 def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 8790
-    srv = http.server.ThreadingHTTPServer(
+    srv = Server(
         ("127.0.0.1", port), partial(Handler, directory=ROOT))
     print("serving %s on http://127.0.0.1:%d/" % (ROOT, port), flush=True)
     srv.serve_forever()

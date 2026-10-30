@@ -47,8 +47,8 @@ def desc_for(name, desc):
     return desc.replace("qutebrowser", "Ermine")
 
 # Ermine-only settings (the `auth.*` and `panes.*` namespaces, which qutebrowser does not
-# have, `content.javascript.jit`, `content.viewer.*` and `extras.enabled`); same shape
-# as configdata.yml entries.
+# have, `content.javascript.jit`, `content.viewer.*`, `tabs.discard.*` and `extras.enabled`);
+# same shape as configdata.yml entries.
 EXTRA = {
     "auth.kerberos.server_allowlist": {
         "type": {"name": "List", "valtype": "String"}, "default": [], "restart": True,
@@ -114,6 +114,10 @@ EXTRA = {
     "content.viewer.markdown": {
         "type": "Bool", "default": True, "supports_pattern": True,
         "desc": "Show Markdown documents (`text/markdown`, `text/x-markdown`, and `text/plain` whose path ends in `.md` or `.markdown`, such as raw.githubusercontent.com and `file://` READMEs) rendered: headings, lists, tables, code. Raw HTML in the document is shown as text, and `javascript:`, `data:` and `file:` links as their text. The Raw checkbox at the top shows the text as served. Takes URL patterns. Documents over 1 MB stay raw. Applies to pages loaded after a change.",
+    },
+    "tabs.discard.after": {
+        "type": {"name": "Int", "minval": 0}, "default": 30, "supports_pattern": True,
+        "desc": "Minutes a background pane may go unused before Ermine discards it to give its memory back: its web view and renderer process close, it keeps its place, title and name in the tab bar (dimmed) and `ermine://tabs`, and showing it again reloads its URL. Under memory pressure the least recently used background pane goes at once. Never discarded: the panes of a window's current tab, pinned tabs, private windows, pages using the camera, microphone or screen, playing media or holding form edits, downloading, or with DevTools open. `0` never discards (also under pressure); takes URL patterns, so `0` for a site exempts it. Back/forward history does not survive a discard.",
     },
     "extras.enabled": {
         "type": "Bool", "default": True, "restart": True,

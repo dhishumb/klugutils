@@ -372,12 +372,13 @@ fn command_section(out: &mut String, spec: &CommandSpec, ermine: &ErmineOnly) {
     }
 }
 
-/// Ermine's own settings: the `auth.*`, `panes.*` and `content.viewer.*` namespaces and
-/// `content.javascript.jit` (`EXTRA` in `tools/gen-settings.py`).
+/// Ermine's own settings: the `auth.*`, `panes.*`, `content.viewer.*` and `tabs.discard.*`
+/// namespaces and `content.javascript.jit` (`EXTRA` in `tools/gen-settings.py`).
 pub fn is_ermine_setting(name: &str) -> bool {
     name.starts_with("auth.")
         || name.starts_with("panes.")
         || name.starts_with("content.viewer.")
+        || name.starts_with("tabs.discard.")
         || name == "content.javascript.jit"
 }
 

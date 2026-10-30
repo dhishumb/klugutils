@@ -13,6 +13,8 @@ pub struct TabLabel {
     pub loading: bool,
     pub pinned: bool,
     pub muted: bool,
+    /// The focused pane is discarded (`tabs.discard.after`): the title is dimmed.
+    pub discarded: bool,
     /// How many panes the tab has; more than one shows as ` ·N`.
     pub panes: usize,
 }
@@ -892,6 +894,11 @@ fn draw_tabbar(
                     (
                         egui::Color32::from_rgb(240, 240, 240),
                         egui::Color32::from_rgb(70, 70, 76),
+                    )
+                } else if tab.discarded {
+                    (
+                        egui::Color32::from_rgb(110, 110, 110),
+                        egui::Color32::TRANSPARENT,
                     )
                 } else {
                     (

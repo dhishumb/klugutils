@@ -4517,6 +4517,18 @@ pub static SETTINGS: &[SettingSpec] = &[
         desc: "Show Markdown documents (`text/markdown`, `text/x-markdown`, and `text/plain` whose path ends in `.md` or `.markdown`, such as raw.githubusercontent.com and `file://` READMEs) rendered: headings, lists, tables, code. Raw HTML in the document is shown as text, and `javascript:`, `data:` and `file:` links as their text. The Raw checkbox at the top shows the text as served. Takes URL patterns. Documents over 1 MB stay raw. Applies to pages loaded after a change.",
     },
     SettingSpec {
+        name: "tabs.discard.after",
+        ty: "Int",
+        elem: "",
+        valid: &[],
+        min: Some(0.0),
+        max: None,
+        none_ok: false,
+        supports_pattern: true,
+        restart: false,
+        desc: "Minutes a background pane may go unused before Ermine discards it to give its memory back: its web view and renderer process close, it keeps its place, title and name in the tab bar (dimmed) and `ermine://tabs`, and showing it again reloads its URL. Under memory pressure the least recently used background pane goes at once. Never discarded: the panes of a window's current tab, pinned tabs, private windows, pages using the camera, microphone or screen, playing media or holding form edits, downloading, or with DevTools open. `0` never discards (also under pressure); takes URL patterns, so `0` for a site exempts it. Back/forward history does not survive a discard.",
+    },
+    SettingSpec {
         name: "extras.enabled",
         ty: "Bool",
         elem: "",
@@ -4904,6 +4916,7 @@ pub fn default_value(name: &str) -> Option<Value> {
         "content.javascript.jit" => Value::Bool(true),
         "content.viewer.json" => Value::Bool(true),
         "content.viewer.markdown" => Value::Bool(true),
+        "tabs.discard.after" => Value::Int(30),
         "extras.enabled" => Value::Bool(true),
         _ => return None,
     })

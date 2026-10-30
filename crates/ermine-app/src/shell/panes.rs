@@ -41,6 +41,17 @@ impl Shell {
             .find_map(|(t, tab)| tab.panes().iter().position(|p| p.id == id).map(|p| (t, p)))
     }
 
+    /// `(tab, pane)` of the pane with pane id `pane_id` (`Pane::pane_id`, which RPC uses
+    /// and which outlives a discard) in the active window.
+    pub(super) fn locate_pane(&self, pane_id: u64) -> Option<(usize, usize)> {
+        self.tabs.iter().enumerate().find_map(|(t, tab)| {
+            tab.panes()
+                .iter()
+                .position(|p| p.pane_id == pane_id)
+                .map(|p| (t, p))
+        })
+    }
+
     pub(super) fn pane_by_id(&self, id: i32) -> Option<&Pane> {
         self.locate(id).map(|(t, p)| &self.tabs[t].panes()[p])
     }
@@ -83,6 +94,14 @@ impl Shell {
         } else {
             0
         };
+        // A discarded pane coming into view gets its browser back first.
+        if let Some(tab) = self.tabs.get(self.current).filter(|_| !self.restoring) {
+            let shown: Vec<usize> = tab.rects(area, gap).into_iter().map(|(i, _)| i).collect();
+            let cur = self.current;
+            for pi in shown {
+                self.wake_pane(cur, pi);
+            }
+        }
         for (ti, tab) in self.tabs.iter().enumerate() {
             let rects = if ti == self.current {
                 tab.rects(area, gap)
@@ -90,7 +109,7 @@ impl Shell {
                 Vec::new()
             };
             for (pi, pane) in tab.panes().iter().enumerate() {
-                let Some(h) = pane.browser.host() else {
+                let Some(h) = pane.browser.as_ref().and_then(|b| b.host()) else {
                     continue;
                 };
                 match rects.iter().find(|(i, _)| *i == pi) {
@@ -315,7 +334,7 @@ impl Shell {
         if let Some(t) = self.tabs.get(self.current)
             && self.current != idx
         {
-            self.last_tab = Some(t.focused_pane().id);
+            self.last_tab = Some(t.focused_pane().pane_id);
             self.push_focus_stack();
         }
         self.current = idx;
@@ -399,7 +418,7 @@ impl Shell {
     }
 
     /// A 1-based tab index from the count or the argument.
-    fn tab_index_arg(
+    pub(super) fn tab_index_arg(
         &mut self,
         what: &str,
         arg: Option<&str>,

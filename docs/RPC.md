@@ -51,9 +51,13 @@ pane unless they are given a `pane`.
   from the end). A method that takes a tab and gets neither uses the current tab. The
   `pane.*` methods name the tab `tab` instead of `id`. Naming a tab by id in another window
   makes that window the active one.
-- A **pane** is named by `pane`, its pane id (the Chromium browser id, unique across
-  windows, stable for the pane's life). Naming a pane in another window makes that window
-  the active one.
+- A **pane** is named by `pane`, its pane id (a counter starting at 1, unique across
+  windows, stable for the pane's life, also while it is discarded and when it loads
+  again). Naming a pane in another window makes that window the active one.
+- A **discarded** pane (`tabs.discard.after`, `:tab-discard`, a restored session's
+  background tabs) has no page loaded; it is listed with `discarded: true` and keeps its
+  id, URL and title. `pane.focus`, `tab.focus` or `:tab-select` load it again. `js.eval`
+  and `page.*` on it answer `-32602` ("pane N is discarded") instead of loading it.
 - Tab ids and pane ids are separate: a pane id where a tab id is expected names no tab
   (`-32003`), even when it is the id of a pane in that tab.
 
@@ -70,7 +74,7 @@ pane unless they are given a `pane`.
 | `tab.open` | `url`, `background?`, `related?`, `window?: "new"`, `private?` | `tab` (`null` for a new window) |
 | `tab.close` | tab, `force?` | `{closed}`; every pane of the tab closes |
 | `tab.focus` | tab | `tab` (and raises its window) |
-| `js.eval` | `code`, tab, `pane?` | the value of the expression in `pane`, else in the tab's focused pane (DevTools `Runtime.evaluate`, by value); a thrown error is `-32603` |
+| `js.eval` | `code`, tab, `pane?` | the value of the expression in `pane`, else in the tab's focused pane (DevTools `Runtime.evaluate`, by value); a thrown error is `-32603`, a discarded pane `-32602` |
 | `page.text` / `page.html` / `page.selection` | tab, `pane?` | string, from `pane` or the tab's focused pane |
 | `pane.list` | `tab?` (or `index?`) | `[pane]` of that tab (default the current one), in layout order: masters, then the stack |
 | `pane.open` | `url?` (default `url.default_page`), `tab?` (or `index?`), `position?` (`stack` or `master`; default `panes.new_position`) | `pane`; it becomes its tab's focused pane, and the current tab stays current |
@@ -92,12 +96,14 @@ pane unless they are given a `pane`.
 | `window.raise` | | `null` |
 | `quit` | | `null` |
 
-A `tab` is `{index, id, window, url, title, loading, pinned, current, private, name,
-layout, pane_count, panes}`: `url`, `title` and `loading` are its focused pane's, `name`
+A `tab` is `{index, id, window, url, title, loading, discarded, pinned, current, private,
+name, layout, pane_count, panes}`: `url`, `title`, `loading` and `discarded` are its
+focused pane's, `name`
 is its `:tab-rename` name or `null`, `layout` is `tile` or `monocle`, and `panes` lists
-its panes as `pane` objects. A `pane` is `{id, tab, url, title, loading, focused, name}`:
-`id` is the pane id, `tab` its tab's id, `focused` whether it is the tab's focused pane and
-`name` its `:pane-rename` name or `null`. A
+its panes as `pane` objects. A `pane` is `{id, tab, url, title, loading, focused, name,
+discarded}`: `id` is the pane id, `tab` its tab's id, `focused` whether it is the tab's
+focused pane, `name` its `:pane-rename` name or `null` and `discarded` whether its page is
+unloaded (it loads when shown). A
 `bookmark` is `{url, title, folder, added}`: `folder` `""` is the top level, `added` is
 RFC 3339 (`""` when unknown).
 

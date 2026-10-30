@@ -572,7 +572,8 @@ sequenceDiagram
   bindings go when it disconnects (`rpc_disconnected`).
 - `startup = [...]` entries run from `open_initial_tab` (`run_startup_scripts`) with
   `ERMINE_RPC_SOCKET` set.
-- Over RPC a tab is `Tab::id()` and a pane its browser id (`tab_json`, `pane_json`).
+- Over RPC a tab is `Tab::id()` and a pane its `Pane::pane_id` (`tab_json`, `pane_json`),
+  not its browser id, which changes when a discarded pane loads again (`shell/discard.rs`).
 
 ## Subsystems
 

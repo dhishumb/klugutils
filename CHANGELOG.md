@@ -65,6 +65,30 @@ their `Upgrading` part here names each one.
   The preference writes failed before because the `cef` crate passes an empty error string
   as a null pointer, which CEF refuses; they now pass one.
 
+- Background tabs give their memory back. Most of Ermine's
+  memory was the renderer processes of tabs nobody was looking at: ten pages took 1.1 GB,
+  and every one of them kept its renderer for as long as it stayed open. A background tab
+  unused for `tabs.discard.after` minutes (new setting, default 30, `0` never) is now
+  discarded: its page closes and its renderer exits, the tab keeps its place, title and
+  name (dimmed in the tab bar, "discarded" in `ermine://tabs`), and selecting it loads the
+  URL again. Under memory pressure (macOS's memory-pressure notification; on Linux less
+  than 10% of memory available) the least recently used background tab goes at once,
+  then the next, until it eases. Tabs that are current in a window, pinned, private,
+  capturing the camera, microphone or screen, playing media, holding typed form input,
+  downloading or with DevTools open are kept; `tabs.discard.after` takes URL patterns, so
+  `0` keeps a site. `:tab-discard [N]` discards a tab now and `:tab-discard --all` every
+  background tab the rules allow. Measured (macOS footprint, release build) with ten
+  local test pages: 1103 MB loaded, 232 MB once the nine background tabs were discarded;
+  with ten real sites 2065 MB, then 529 MB. A discarded tab comes back without its
+  back/forward history, which Chromium cannot hand to a new page; `ermine://history`
+  keeps everything.
+- Sessions restore lazily: at startup, `:restart`, an upgrade and `:session-load`, only
+  each window's current tab loads; the others load when first selected. A 20-tab session
+  of test pages started with every page loading at once (2.4 GB, 21 renderers); it now
+  starts with one (0.3 GB, 2 renderers), and its first page shows as soon as before.
+- `ermine://version` counts discarded panes; RPC `tab` and `pane` objects have a
+  `discarded` field.
+
 ### Changed
 
 - Per-site JavaScript, images and cookies apply on the next load: `:set -u PATTERN
@@ -86,6 +110,13 @@ their `Upgrading` part here names each one.
   `no effect`); remove the line or ignore the finding.
 - `quit`, `close`, ⌘Q and the window's close button ask first when `confirm_quit` says so;
   the default (`never`) does not.
+- RPC pane ids are no longer Chromium's browser ids but a counter of their own (from 1,
+  unique across windows), because a discarded pane gets a new browser when it loads
+  again and its id must not change. Scripts that took ids from `tab.list`, `pane.list`
+  and the events, as `docs/RPC.md` says, need nothing; an id saved by a script across a
+  restart never stayed valid and still does not. `js.eval` and `page.*` on a discarded
+  pane answer `-32602` instead of a value: focus the pane first.
+
 
 ## [1.4.0] — 2026-10-29
 

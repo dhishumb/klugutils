@@ -160,6 +160,22 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   the `ermine://tabs` links, RPC `pane.focus`); `add_pane_to`/`close_pane_at` are the
   any-tab forms RPC `pane.open`/`pane.close` use. Cmd chords reach `on_pre_key_event` before Cocoa's menu (verified
   0.26 with `cargo xtask keys`: `<Meta-h>` runs `pane-focus left`, the app does not hide).
+- `crates/ermine-app/src/shell/discard.rs` — tab discarding (Chrome's Memory Saver;
+  policy in `ermine_core::discard`): a background pane unused for `tabs.discard.after`
+  minutes, or the LRU one under memory pressure (macOS: a GCD memory-pressure source,
+  `watch_memory_pressure`; Linux: `/proc/meminfo` on each check), closes its browser and
+  stays in its tab with `browser: None`; `relayout` wakes a discarded pane coming into view
+  (`wake_pane`, a new browser on its URL). `PROBE_JS` asks the page (media playing, form
+  edits; not `onbeforeunload`, which bbc.com sets on every page) before a non-explicit
+  discard. Session loads open background tabs discarded (`open_session_tab`;
+  `Shell::restoring` keeps `relayout` from waking a background tab that is briefly current
+  while a session opens). A pane has two ids:
+  `pane_id` (`ermine_core::panes::next_pane_id`, kept for life: RPC, `last_tab`) and `id`,
+  its current browser's id (CEF routing, `locate`), which is `-pane_id` while discarded
+  (`discard::placeholder_id`) and changes when it wakes. Never keep a browser id across a
+  tab switch where a pane id will do; never assume `Pane::browser` is `Some` outside the
+  current tab (`retire_pane` and `quit` skip discarded panes, `total_browsers` counts live
+  ones).
 - `crates/ermine-app/src/shell/chrome.rs` — chrome that comes and goes: the keyhint sheet
   (drawn in the completion panel's slot above the statusbar; the web view shrinks for it),
   `tabs.show` (`switching` keeps a per-window `ChromeState::tabbar_until`) and
@@ -225,7 +241,8 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   threads; requests become `call_on_main` closures. `src/shell/rpc.rs` dispatches the
   methods on the shell (`rpc_dispatch`), captures statusbar messages for `command.run`
   (`rpc_capture`) and emits events (`rpc_emit`) from the places where state changes.
-  Over RPC a tab is `Tab::id()` and a pane its browser id (`tab_json`/`pane_json`);
+  Over RPC a tab is `Tab::id()` and a pane its `Pane::pane_id` (`tab_json`/`pane_json`,
+  `rpc_ids_of`, `locate_pane`), never its browser id;
   `rpc_tab_by_id` takes only tab ids (the 0.28 pane-id fallback is gone since 1.0.0).
   `tab.opened`/`pane.opened`/`tab.closed`/`pane.closed` are sent when the tab list
   changes (`insert_tab`, `add_pane_to`, `retire_pane`, moves), not from CEF's created and

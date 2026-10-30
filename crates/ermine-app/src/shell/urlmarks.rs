@@ -323,8 +323,11 @@ impl Shell {
             .iter()
             .chain(self.others.iter().flat_map(|w| w.tabs.iter()))
             .flat_map(|t| t.panes());
-        for p in panes.filter(|p| is_page(&p.url)) {
-            p.browser.reload();
+        for p in panes
+            .filter(|p| is_page(&p.url))
+            .filter_map(|p| p.browser.as_ref())
+        {
+            p.reload();
         }
     }
 
