@@ -4,6 +4,18 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-10-30)
 
+- **1.5.1 published and installed** (v1.5.1 = 31a819b, docs after it): hints answer with
+  a count, the page keeps the element table, `fire(id)` gets description + click point in
+  one call, labels from one constructed stylesheet, followed hint's labels stay until the
+  click is acked (`stop(seq)`). Release A/B (`perf.py --ab`, 3x8): `f` 21.1 -> 9.8 ms,
+  follow 19.3 -> 3.4 ms. megabox 97/97 vk+gl; macOS live check incl. keyed `f` follow and
+  hot swap. `tools/perf.py --ab` is now step 1b of RELEASING.md.
+  - Next key-latency work: typed character (4.8-4.9 ms) and keyhint (4.5-5.6 ms) are over
+    the 4 ms target in both bundles; new tab 33 ms in A/B (target 25).
+  - Found, not fixed (same on 1.5.0): after a rapid hint opens a background tab, harness
+    keys stop reaching Ermine (RPC still works; maybe the hidden browser takes first
+    responder); `click-element`'s first click sometimes lost right after a load.
+  - Then: the security revisit with the user.
 - **1.5.0 published and installed** (v1.5.0 = 281ef6f, docs 99fc908; "memory and speed",
   the user's goals of 2026-10-29). Tab discarding (`tabs.discard.after`, `:tab-discard`,
   lazy session restore, pane ids over RPC), `qt.chromium.process_model` /
@@ -15,7 +27,7 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
   listed as having no effect in `support::UNSUPPORTED`); ermine-app clippy-clean (gate is
   now `-D warnings`); Linux tarballs and `packaging/arch` dropped. megabox 97/97 on Vulkan
   and GL; macOS live check incl. hot swap; `docs/PERFORMANCE.md` has the 1.5.0 column.
-  - **Next: hints miss their 16 ms target** (20-23 ms for 500 links, follow 17 ms). Not a
+  - (Done in 1.5.1) hints missed their 16 ms target (20-23 ms for 500 links, follow 17 ms). Not a
     regression: interleaved A/B of the speed tip and the merged tree match; single runs
     swing 10-24 ms. Breakdown and the three fixes are in PERFORMANCE.md "Not done yet";
     `scratchpad/hintperf/diag.patch` is the instrumented build. New tab (20-29 ms) is the
