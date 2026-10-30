@@ -840,9 +840,11 @@ def section_pages(opts, srv, res):
 
 def section_models(opts, srv, res):
     configs = [
-        ("process-per-site-instance", ""),
+        ("process-per-site-instance",
+         '"qt.chromium.process_model" = "process-per-site-instance"\n'),
         ("process-per-site", '"qt.chromium.process_model" = "process-per-site"\n'),
-        ("low-end mode on", '"qt.chromium.low_end_device_mode" = "always"\n'),
+        ("low-end mode on", '"qt.chromium.process_model" = "process-per-site-instance"\n'
+                            '"qt.chromium.low_end_device_mode" = "always"\n'),
         ("per-site + low-end", '"qt.chromium.process_model" = "process-per-site"\n'
                                '"qt.chromium.low_end_device_mode" = "always"\n'),
     ]

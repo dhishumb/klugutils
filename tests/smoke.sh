@@ -631,7 +631,9 @@ fi
 
 # --- tab discarding (tabs.discard.after, :tab-discard): a discarded background tab gives
 # its renderer back and keeps its tab and pane ids; showing it loads the same URL again;
-# js.eval refuses it; a session opens its background tabs discarded.
+# js.eval refuses it; a session opens its background tabs discarded. The tab is on localhost,
+# a site no other tab shows: tabs of one site share a renderer (process-per-site), which a
+# discard of one of them cannot give back.
 renderers() { # renderer processes under Ermine, the rule of hardening::renderers_below
     ps -A -o pid=,ppid=,args= | python3 -I -B -c '
 import sys
@@ -659,9 +661,9 @@ print(n)' "$ermine_pid"
 }
 renderers_are() { [[ $(renderers) == "$1" ]]; }
 renderers_at_least() { (($(renderers) >= $1)); }
-cli :open -t "$pages/links.html" >/dev/null
+cli :open -t "http://localhost:$pages_port/links.html" >/dev/null
 if ! retry 15 eval_is "document.readyState === 'complete' && location.pathname === '/links.html'" true; then
-    fail "tab discarding: $pages/links.html did not load in a new tab"
+    fail "tab discarding: localhost:$pages_port/links.html did not load in a new tab"
 fi
 read -r dtab dpane didx <<<"$(jcli current | pyj '"%s %s %s" % (v["id"], v["panes"][0]["id"], v["index"])')"
 cli :open -t ermine://version >/dev/null
@@ -1133,9 +1135,9 @@ read -r per_instance _ <<<"$(renderers process-per-site-instance)"
 read -r per_site per_site_iso <<<"$(renderers process-per-site)"
 kill "$model_pages_pid" 2>/dev/null
 if ((per_site > 0 && per_site < per_instance)) && [[ $per_site_iso == on ]]; then
-    pass "process-per-site: $per_site renderers for two tabs of one site (default model: $per_instance), site isolation on"
+    pass "process-per-site: $per_site renderers for two tabs of one site (process-per-site-instance: $per_instance), site isolation on"
 else
-    fail "process-per-site: $per_site renderers (default model: $per_instance), site isolation $per_site_iso"
+    fail "process-per-site: $per_site renderers (process-per-site-instance: $per_instance), site isolation $per_site_iso"
 fi
 
 if ((failures > 0)); then

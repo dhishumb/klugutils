@@ -11,16 +11,20 @@ skipped: the bindings live in defaults.rs.
 import subprocess, sys, yaml
 
 SKIP = {"bindings.default"}
-# Defaults that Ermine changes on purpose: the home screen is the shortcuts page.
+# Defaults that Ermine changes on purpose: the home screen is the shortcuts page, and tabs
+# of one site share a renderer (fewer processes, threads and memory; 1.7.0).
 OVERRIDES = {
     "url.default_page": "ermine://start",
     "url.start_pages": ["ermine://start"],
+    "qt.chromium.process_model": "process-per-site",
 }
 # Descriptions say "Ermine" where qutebrowser's say "qutebrowser" for the running app
 # (`desc_for`). These are rewritten first, where the plain replacement would be wrong:
 # (setting, text in qutebrowser's description, Ermine's text). A missing text fails the run,
 # so an upstream rewording is noticed.
 DESC_FIXES = [
+    ("qt.chromium.process_model", None,
+     "Which Chromium process model to use, read at start. `process-per-site` (Ermine's default): the tabs of one site share a renderer process, so fewer processes, threads and memory; a crash or a busy page there affects that site's other tabs. `process-per-site-instance`: a renderer per tab, the default before 1.7.0. Site isolation stays on in both: a renderer only ever holds pages of one site. `single-process` is refused (CEF does not support it)."),
     ("backend", None,
      "Backend to use to display websites. Accepted so qutebrowser configs load; Ermine always renders with Chromium (CEF) and ignores it."),
     ("content.cookies.accept",

@@ -81,9 +81,9 @@ Bookmark folders, step by step:
 - `auto_save.session = true` reopens your tabs after a crash or restart, as Chrome does.
 - `ermine --check-config` checks your config without starting the browser.
 - `:adblock-update` once, and ads are blocked from then on.
-- Many tabs of the same few sites? `qt.chromium.process_model = "process-per-site"` lets
-  them share renderers: ten such tabs took 40% less memory on macOS
-  ([CONFIG.md](CONFIG.md#memory-and-speed)).
+- Tabs of the same site share one renderer process (`qt.chromium.process_model`, since
+  1.7.0): ten such tabs take 40% less memory. Two busy panes of one web app side by side
+  run smoother with `"process-per-site-instance"` ([CONFIG.md](CONFIG.md#memory-and-speed)).
 - JSON and Markdown files show [pretty-printed and rendered](#json-and-markdown-files);
   the Raw checkbox at the top shows the text as served.
 
@@ -256,7 +256,7 @@ session of two tabs, the first split into two panes:
 | `ermine Helper (GPU)` | draws the pages and the window with the graphics card |
 | `ermine Helper` (network service) | every network request, in a process of its own |
 | `ermine Helper` (storage service) | sites' local storage, IndexedDB and cache storage |
-| `ermine Helper (Renderer)`, one per page | runs a page's HTML, CSS and JavaScript in the sandbox; a frame from another site (a video player, a sign-in box) gets one of its own |
+| `ermine Helper (Renderer)`, one per site | runs a page's HTML, CSS and JavaScript in the sandbox; a frame from another site (a video player, a sign-in box) gets one of its own |
 | one more `ermine Helper (Renderer)` | an empty one Chromium keeps ready, so the next tab or site opens without waiting for a process to start |
 | `ermine Helper` (audio service) | only while a page plays sound |
 | `ermine-extras` | the bundled `:jump`, `:prs` and `:term` |
@@ -270,9 +270,10 @@ is two threads while idle: one for the RPC socket and one watching `ermine-extra
 What you can turn down (each in `config.toml`; the first two are read at start, so
 `:restart`):
 
-- `qt.chromium.process_model = "process-per-site"`: one renderer per site instead of
-  one per page. Fewer processes and less memory with many pages of the same sites, but a
-  crash or a heavy page then takes that site's other tabs with it ([CONFIG.md](CONFIG.md#memory-and-speed)).
+- `qt.chromium.process_model`: `"process-per-site"` (the default) gives the pages of one
+  site one renderer; `"process-per-site-instance"` gives every page its own, more
+  processes and memory, but a crash or a busy page stays in its own tab
+  ([CONFIG.md](CONFIG.md#memory-and-speed)).
 - `qt.chromium.low_end_device_mode = "always"`: smaller renderers with less caching.
 - `tabs.discard.after`: minutes before an unused background tab gives its renderer back
   (above).

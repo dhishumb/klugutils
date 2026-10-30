@@ -264,7 +264,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         none_ok: false,
         supports_pattern: false,
         restart: true,
-        desc: "Which Chromium process model to use. Alternative process models use less resources, but decrease security and robustness. See the following pages for more details:",
+        desc: "Which Chromium process model to use, read at start. `process-per-site` (Ermine's default): the tabs of one site share a renderer process, so fewer processes, threads and memory; a crash or a busy page there affects that site's other tabs. `process-per-site-instance`: a renderer per tab, the default before 1.7.0. Site isolation stays on in both: a renderer only ever holds pages of one site. `single-process` is refused (CEF does not support it).",
     },
     SettingSpec {
         name: "qt.chromium.low_end_device_mode",
@@ -4576,7 +4576,7 @@ pub fn default_value(name: &str) -> Option<Value> {
         "qt.force_software_rendering" => Value::Str("none".into()),
         "qt.force_platform" => Value::Null,
         "qt.force_platformtheme" => Value::Null,
-        "qt.chromium.process_model" => Value::Str("process-per-site-instance".into()),
+        "qt.chromium.process_model" => Value::Str("process-per-site".into()),
         "qt.chromium.low_end_device_mode" => Value::Str("auto".into()),
         "qt.chromium.sandboxing" => Value::Str("enable-all".into()),
         "qt.chromium.experimental_web_platform_features" => Value::Str("auto".into()),

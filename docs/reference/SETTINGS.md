@@ -184,10 +184,10 @@ Force a Qt platformtheme to use. This sets the `QT_QPA_PLATFORMTHEME` environmen
 
 ### qt.chromium.process_model
 
-Which Chromium process model to use. Alternative process models use less resources, but decrease security and robustness. See the following pages for more details:
+Which Chromium process model to use, read at start. `process-per-site` (Ermine's default): the tabs of one site share a renderer process, so fewer processes, threads and memory; a crash or a busy page there affects that site's other tabs. `process-per-site-instance`: a renderer per tab, the default before 1.7.0. Site isolation stays on in both: a renderer only ever holds pages of one site. `single-process` is refused (CEF does not support it).
 
 - Type: `String`
-- Default: `"process-per-site-instance"`
+- Default: `"process-per-site"`
 - Values: `process-per-site-instance`, `process-per-site`, `single-process`
 - Needs a restart
 

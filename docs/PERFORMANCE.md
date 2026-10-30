@@ -326,7 +326,9 @@ Measured and left:
   processes, 126 threads and 282 MiB instead of 9, 139 and 308 (the article: 8, 125 and
   270 MiB instead of 10, 148 and 325): tabs of one site share a renderer, so it pays when
   pages share sites, and one crash or heavy page then takes its same-site siblings with
-  it. The default stays `process-per-site-instance`.
+  it. 1.7.0 makes `process-per-site` the default: memory and fewer processes are what
+  Ermine is for, and a shared crash or a brief slowdown between busy same-site tabs is the
+  smaller cost.
 
 ## Not done yet
 

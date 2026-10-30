@@ -9,6 +9,24 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Changed
+
+- Tabs of the same site share one renderer process by default
+  (`qt.chromium.process_model = "process-per-site"`; it was `process-per-site-instance`,
+  a renderer per tab, as in qutebrowser). Two tabs, the first split into two panes, now
+  run in 8 processes and 126 threads instead of 9 and 139, in 282 MiB instead of 308; with
+  a news page that embeds another site, 8 processes and 270 MiB instead of 10 and 325.
+  Ten tabs of two sites took 366 MiB instead of 619. Sites stay apart (site isolation is
+  on: a renderer only ever holds pages of one site). What it costs: a crash reloads that
+  site's other tabs with it, and two busy pages of one site take turns on one renderer,
+  so they can stutter briefly while both work.
+
+### Upgrading
+
+- `qt.chromium.process_model` defaults to `process-per-site`. For a renderer per tab as
+  before (two busy panes of one web app side by side are smoother that way), set
+  `"qt.chromium.process_model" = "process-per-site-instance"` and `:restart`.
+
 ## [1.6.0] — 2026-10-30
 
 ### Added
