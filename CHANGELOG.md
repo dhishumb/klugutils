@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.5.1] — 2026-10-30
+
 ### Changed
 
 - Hints are snappy. On a page of 500 links, `f` took 22.5 ms to put the labels up and a
