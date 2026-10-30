@@ -234,6 +234,40 @@ history (`ermine://history`) keeps every page as before. Sessions open the same 
 Ermine restores a session (at startup, `:restart`, an upgrade, `:session-load`) only each
 window's current tab loads, and the others load when you first select them.
 
+### Why does Ermine show several processes?
+
+Ermine is Chromium inside, and Chromium splits a browser into processes so that a crashed
+or hostile page stays inside one of them. Activity Monitor (or `ps`) shows these for a
+session of two tabs, the first split into two panes:
+
+| Process | What it does |
+|---|---|
+| `ermine` | the browser itself: the window, keys and commands, the tab bar, `ermine://` pages, the RPC socket, history; Chromium's navigation, downloads and profile |
+| `ermine Helper (GPU)` | draws the pages and the window with the graphics card |
+| `ermine Helper` (network service) | every network request, in a process of its own |
+| `ermine Helper` (storage service) | sites' local storage, IndexedDB and cache storage |
+| `ermine Helper (Renderer)`, one per page | runs a page's HTML, CSS and JavaScript in the sandbox; a frame from another site (a video player, a sign-in box) gets one of its own |
+| one more `ermine Helper (Renderer)` | an empty one Chromium keeps ready, so the next tab or site opens without waiting for a process to start |
+| `ermine Helper` (audio service) | only while a page plays sound |
+| `ermine-extras` | the bundled `:jump`, `:prs` and `:term` |
+
+That makes nine processes for three pages of two sites, about 300 MiB in all. Each
+Chromium process runs 11 to 20 threads, the browser process about 45: most are Chromium's
+worker pools, which grow as work comes and then sleep without using the CPU, so the
+count is mostly a high-water mark, not a cost. Ermine's own part of the browser process
+is two threads while idle: one for the RPC socket and one watching `ermine-extras`.
+
+What you can turn down (each in `config.toml`; the first two are read at start, so
+`:restart`):
+
+- `qt.chromium.process_model = "process-per-site"`: one renderer per site instead of
+  one per page. Fewer processes and less memory with many pages of the same sites, but a
+  crash or a heavy page then takes that site's other tabs with it ([CONFIG.md](CONFIG.md#memory-and-speed)).
+- `qt.chromium.low_end_device_mode = "always"`: smaller renderers with less caching.
+- `tabs.discard.after`: minutes before an unused background tab gives its renderer back
+  (above).
+- `extras.enabled = false`: no `ermine-extras` process.
+
 ## Windows and private windows
 
 `:open -w URL` (`wo`, `<Ctrl-n>`) opens a window, `:open -p URL` (`<Ctrl-Shift-n>`) a
