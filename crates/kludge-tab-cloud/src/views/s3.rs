@@ -25,8 +25,8 @@ pub enum Entry {
 pub struct S3View {
     pub base: Base,
     pub buckets: Vec<Bucket>,
-    /// The bucket list came from the profile (`S3_BUCKETS` or the
-    /// prefixes), not `ListBuckets`.
+    /// The bucket list came from the profile (`S3_BUCKETS`, else
+    /// `AWS_S3_BUCKET_PREFIXES`), not `ListBuckets`.
     pub configured: bool,
     /// The bucket the middle pane lists.
     pub bucket: Option<String>,

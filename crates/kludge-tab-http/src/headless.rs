@@ -507,23 +507,151 @@ pub fn token_headless(
     token_of_job(&rt, &tab.live_job())
 }
 
+/// The token preset `prefix`'s token (any case), exactly as a request
+/// using it gets it: the same resolution (`preset_config_for` over the
+/// profile, `--var`s applied), cache key, cache and in-flight lock as
+/// [`token_headless`] and the tab. An unknown prefix is an error naming
+/// the profile's presets. No request is sent.
+pub fn token_preset_headless(
+    kv: Arc<dyn KvStore>,
+    rt: Handle,
+    req: &HeadlessReq,
+    prefix: &str,
+) -> Result<TokenOutcome, String> {
+    let tab = open_tab(kv, rt.clone(), req)?;
+    let found = tab.discovered_presets();
+    let want = kludge_oauth::normalize_prefix(prefix);
+    let Some(p) = found
+        .iter()
+        .find(|p| want.as_deref() == Some(p.prefix.as_str()))
+    else {
+        return Err(format!(
+            "no token preset `{prefix}` in profile {}: {}",
+            tab.env_active,
+            preset_list(&found)
+        ));
+    };
+    let cfg = match tab.preset_config_for(&p.prefix) {
+        Some(c) => c?,
+        None => return Err(format!("no token preset `{prefix}`")),
+    };
+    preset_outcome(&rt, &cfg, tab.kv.clone())
+}
+
+/// `the presets are A, B` / `it defines no token preset`.
+fn preset_list(found: &[kludge_oauth::PresetId]) -> String {
+    if found.is_empty() {
+        "it defines no token preset (<PREFIX>_OAUTH_CLIENT_ID ...)".into()
+    } else {
+        let names: Vec<&str> = found.iter().map(|p| p.prefix.as_str()).collect();
+        format!("the presets are {}", names.join(", "))
+    }
+}
+
+/// A token preset the profile defines, as `kludge http presets` lists
+/// it: never a secret, a token or a full URL.
+#[derive(Clone, Debug, Serialize)]
+pub struct PresetInfo {
+    pub prefix: String,
+    /// The display name (`_OAUTH_NAME`, else the prefix title-cased).
+    pub name: String,
+    /// `client_credentials` / `password`; empty when the preset does not
+    /// resolve.
+    pub grant: String,
+    /// The token endpoint's host (no scheme, user, port or path; `{{KEY}}`
+    /// resolved); empty when it does not resolve.
+    pub host: String,
+    /// The cached token's expiry (Unix seconds) while it is still good; 0
+    /// when none is cached.
+    pub expires_at: i64,
+    /// Why the preset cannot be used (`preset JWT: set JWT_OAUTH_CLIENT_ID
+    /// in the HTTP profile`), for a stderr note.
+    #[serde(skip)]
+    pub problem: Option<String>,
+}
+
+/// Every token preset `req`'s profile defines, in the order the tab's
+/// picker shows them (`kludge_oauth::discover`), with its cached token's
+/// expiry. Reads the token cache only: nothing is fetched or written.
+pub fn presets_headless(
+    kv: Arc<dyn KvStore>,
+    rt: Handle,
+    req: &HeadlessReq,
+) -> Result<Vec<PresetInfo>, String> {
+    let tab = open_tab(kv, rt, req)?;
+    let vars = tab.active_env_vars_map();
+    let now = crate::now_secs();
+    Ok(tab
+        .discovered_presets()
+        .into_iter()
+        .map(|p| {
+            let mut info = PresetInfo {
+                prefix: p.prefix.clone(),
+                name: p.name.clone(),
+                grant: String::new(),
+                host: String::new(),
+                expires_at: 0,
+                problem: None,
+            };
+            match tab.preset_config_for(&p.prefix) {
+                Some(Ok(cfg)) => {
+                    info.grant = cfg.grant().grant_type().to_string();
+                    info.host = url_host(&apply_vars(cfg.url(), &vars));
+                    info.expires_at = oauth::cached_token(&*tab.kv, &cfg.cache_key())
+                        .filter(|t| t.still_good(now))
+                        .map_or(0, |t| t.expires_at);
+                }
+                Some(Err(e)) => info.problem = Some(e),
+                None => {}
+            }
+            info
+        })
+        .collect())
+}
+
+/// `url`'s host alone: no scheme, user info, port, path or query; empty
+/// when a `{{KEY}}` is left in it.
+pub(crate) fn url_host(url: &str) -> String {
+    if url.contains("{{") {
+        return String::new();
+    }
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host.split(':').next().unwrap_or(""),
+    };
+    host.to_string()
+}
+
+/// The preset `cfg`'s token through the shared cache and lock
+/// ([`oauth::preset_token`]), as [`TokenOutcome`].
+fn preset_outcome(
+    rt: &Handle,
+    cfg: &kludge_oauth::PresetConfig,
+    kv: Arc<dyn KvStore>,
+) -> Result<TokenOutcome, String> {
+    let (token, out) = rt
+        .block_on(oauth::preset_token(cfg, kv, false))
+        .map_err(|e| format!("preset {}: {e}", cfg.name()))?;
+    Ok(TokenOutcome {
+        token,
+        source: if out.fetched {
+            TokenSource::Fetched
+        } else {
+            TokenSource::Cache
+        },
+        expires_at: out.expires_at,
+        preset: Some(out.name),
+    })
+}
+
 /// The bearer token `job`'s auth produces (see [`token_headless`]).
 fn token_of_job(rt: &Handle, job: &crate::SendJob) -> Result<TokenOutcome, String> {
     if let Some(p) = &job.preset {
         let cfg = p.clone()?;
-        let (token, out) = rt
-            .block_on(oauth::preset_token(&cfg, job.kv.clone(), false))
-            .map_err(|e| format!("preset {}: {e}", cfg.name()))?;
-        return Ok(TokenOutcome {
-            token,
-            source: if out.fetched {
-                TokenSource::Fetched
-            } else {
-                TokenSource::Cache
-            },
-            expires_at: out.expires_at,
-            preset: Some(out.name),
-        });
+        return preset_outcome(rt, &cfg, job.kv.clone());
     }
     let auth = &job.state.auth;
     match auth.kind {
@@ -1216,5 +1344,25 @@ mod tests {
         assert_eq!(e, "providers (needs the Cloud addon)");
         let e = provider_body_headless(kv, rt.handle().clone(), &r, "x").unwrap_err();
         assert!(e.ends_with("(needs the Cloud addon)"), "{e}");
+    }
+
+    /// `kludge http presets`' host column: the host alone, never the
+    /// scheme, user info, port, path or query; nothing for an unresolved
+    /// `{{KEY}}`.
+    #[test]
+    fn the_token_host_is_the_host_alone() {
+        for (url, host) in [
+            ("https://auth.example.com/oauth2/token", "auth.example.com"),
+            (
+                "https://u:pw@auth.example.com:8443/t?x=1",
+                "auth.example.com",
+            ),
+            ("http://127.0.0.1:9/token", "127.0.0.1"),
+            ("https://[::1]:443/t", "::1"),
+            ("auth.example.com", "auth.example.com"),
+            ("https://{{HOST}}/token", ""),
+        ] {
+            assert_eq!(url_host(url), host, "{url}");
+        }
     }
 }

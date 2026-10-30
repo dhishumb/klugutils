@@ -429,9 +429,19 @@ pub fn source_for(env: &CloudEnv) -> Option<Arc<dyn CredentialSource>> {
 /// [`source_for`], with a login command run in `cwd` (the session's
 /// directory: under the daemon the process cwd is the server's).
 pub fn source_in(env: &CloudEnv, cwd: &std::path::Path) -> Option<Arc<dyn CredentialSource>> {
+    source_timed(env, cwd, command::LOGIN_TIMEOUT)
+}
+
+/// [`source_in`] with the login command's timeout `timeout` (tests give
+/// a short one; everything else [`command::LOGIN_TIMEOUT`]).
+pub fn source_timed(
+    env: &CloudEnv,
+    cwd: &std::path::Path,
+    timeout: std::time::Duration,
+) -> Option<Arc<dyn CredentialSource>> {
     if env.get("AWS_ACCESS_KEY_ID").is_none() && env.get(command::LOGIN_CMD).is_some() {
         return Some(Arc::new(AccountLogin::with_exchange(Arc::new(
-            CommandExchange::new().in_dir(cwd.to_path_buf()),
+            CommandExchange::with(timeout, Arc::new(SystemTime::now)).in_dir(cwd.to_path_buf()),
         ))));
     }
     source_for(env)

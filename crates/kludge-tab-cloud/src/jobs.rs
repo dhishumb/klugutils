@@ -147,7 +147,7 @@ pub enum AdaptTag {
     /// `A` (or `R`) on a Valkey key: its hash, read to find
     /// `metadata.provider_id` (`request`: a newer `A` drops an older one).
     Open { key: String, request: u64 },
-    /// The DynamoDB table list (`DYNAMODB_TABLES`, else `ListTables`),
+    /// The DynamoDB table list (`scoped::named_tables`, else `ListTables`),
     /// for discovering the stores by suffix.
     Tables,
     /// A store's answer for the open provider (`generation`: the open).
@@ -424,7 +424,7 @@ pub enum Outcome {
         cancelled: bool,
     },
     /// The bucket list; `configured` when it came from the profile
-    /// (`S3_BUCKETS`, or the prefixes after an `AccessDenied`).
+    /// (`S3_BUCKETS`, else `AWS_S3_BUCKET_PREFIXES`: never listed).
     S3Buckets {
         buckets: Vec<Bucket>,
         configured: bool,
@@ -443,8 +443,7 @@ pub enum Outcome {
         ranged: Option<Ranged>,
     },
     /// The table list; `configured` when it came from the profile
-    /// (`DYNAMODB_TABLES`, or `AWS_DYNAMODB_TABLES` after an
-    /// `AccessDenied`).
+    /// (`DYNAMODB_TABLES`, else `AWS_DYNAMODB_TABLES`: never listed).
     DdbTables { page: TablesPage, configured: bool },
     DdbTable {
         desc: TableDesc,

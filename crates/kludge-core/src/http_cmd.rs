@@ -27,7 +27,8 @@
 //!
 //! The quick-access verbs (`docs/plans/cli-quick-access.md`; `kl http ls`
 //! is the subcommand, `kl http` alone the tab) - `ls`, `show`, `send`,
-//! `token`, `curl`, `code`, `history [show]`, `providers [show]` - follow
+//! `token <path> | --preset <PREFIX>`, `presets`, `curl`, `code`,
+//! `history [show]`, `providers [show]` - follow
 //! the `cli_out` contract (data on stdout, messages on stderr, `--json`,
 //! exit 0 / 1 / 2, `--profile` / `--env`, default the `[profiles] active`
 //! one). Each is [`run_verb`] over a [`CliEnv`]: the store opened
@@ -140,9 +141,18 @@ pub(crate) const VERBS: &[(&str, &str)] = &[
     (
         "token",
         "kludge http token <path> [--profile p] [--var K=V]... [--json]\n\
+         kludge http token --preset <PREFIX> [--profile p] [--var K=V]... [--json]\n\
          The bearer token the request's auth produces (its token preset, OAuth\n\
-         2.0 or Bearer), alone on stdout; --json adds the expiry and the source\n\
-         (cache / fetched / request).",
+         2.0 or Bearer), or token preset PREFIX's (no request needed), alone on\n\
+         stdout; --json adds the expiry and the source (cache / fetched /\n\
+         request). The same cache as the tab: a good token is reused.",
+    ),
+    (
+        "presets",
+        "kludge http presets [--profile p] [--var K=V]... [--json]\n\
+         The token presets the profile defines, in the tab's order: PREFIX,\n\
+         grant, the token endpoint's host, and the cached token's expiry\n\
+         (cached, 12m left / -). Reads the token cache only: nothing is fetched.",
     ),
     (
         "curl",
@@ -215,6 +225,11 @@ enum Verb {
     Token {
         path: String,
     },
+    /// `token --preset <PREFIX>`.
+    TokenPreset {
+        prefix: String,
+    },
+    Presets,
     Curl {
         path: String,
     },
@@ -305,7 +320,25 @@ fn parse_verb(verb: &str, args: &[String]) -> Result<Cmd, Usage> {
                 provider,
             }
         }
-        "token" => Verb::Token { path: one(a)? },
+        "token" => {
+            let preset = a.value(&["--preset"])?;
+            match (a.positionals(0, 1)?.pop(), preset) {
+                (Some(_), Some(_)) => {
+                    return Err(Usage(
+                        "<path> and --preset are mutually exclusive: give one".into(),
+                    ));
+                }
+                (Some(path), None) => Verb::Token { path },
+                (None, Some(prefix)) if !prefix.trim().is_empty() => Verb::TokenPreset {
+                    prefix: prefix.trim().to_string(),
+                },
+                (None, _) => return Err(Usage("needs <path> or --preset <PREFIX>".into())),
+            }
+        }
+        "presets" => {
+            a.positionals(0, 0)?;
+            Verb::Presets
+        }
         "curl" => Verb::Curl { path: one(a)? },
         "code" => {
             let lang = a
@@ -545,6 +578,16 @@ fn exec(env: &CliEnv, cmd: Cmd) -> Out {
             Err(e) => fail("token", e),
             Ok(t) => Out::data(json, json!(t), format!("{}\n", t.token)),
         },
+        Verb::TokenPreset { prefix } => {
+            match kludge_tab_http::token_preset_headless(kv, rt, &req, &prefix) {
+                Err(e) => fail("token", e),
+                Ok(t) => Out::data(json, json!(t), format!("{}\n", t.token)),
+            }
+        }
+        Verb::Presets => match kludge_tab_http::presets_headless(kv, rt, &req) {
+            Err(e) => fail("presets", e),
+            Ok(list) => presets_out(&list, &req.profile, json),
+        },
         Verb::Curl { path } => {
             match kludge_tab_http::export_headless(kv, rt, &req, &path, ExportFormat::Curl) {
                 Err(e) => fail("curl", e),
@@ -742,6 +785,45 @@ fn hurl_out(
 }
 
 /// `s`, ending in a newline.
+/// `http presets`: `PREFIX  grant  host  expiry` a line each (`-` for an
+/// unknown cell), the JSON array; a preset that does not resolve is a
+/// stderr note naming the key it needs.
+fn presets_out(list: &[kludge_tab_http::PresetInfo], profile: &str, json: bool) -> Out {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let dash = |s: &str| {
+        if s.is_empty() {
+            "-".to_string()
+        } else {
+            s.to_string()
+        }
+    };
+    let rows: Vec<Vec<String>> = list
+        .iter()
+        .map(|p| {
+            let expiry = match p.expires_at - now {
+                _ if p.expires_at == 0 => "-".to_string(),
+                left if left >= 60 => format!("cached, {}m left", left / 60),
+                left => format!("cached, {}s left", left.max(0)),
+            };
+            vec![p.prefix.clone(), dash(&p.grant), dash(&p.host), expiry]
+        })
+        .collect();
+    let mut out = Out::data(json, json!(list), table(&rows));
+    for p in list {
+        if let Some(why) = &p.problem {
+            out = out.note(format!("http presets: {why}"));
+        }
+    }
+    if list.is_empty() {
+        out = out.note(format!(
+            "http presets: profile {profile} defines no token preset (add <PREFIX>_OAUTH_CLIENT_ID)"
+        ));
+    }
+    out
+}
+
 fn with_newline(mut s: String) -> String {
     if !s.ends_with('\n') {
         s.push('\n');
@@ -1631,6 +1713,153 @@ pub(crate) mod tests {
             "{:?}",
             out.notes
         );
+    }
+
+    /// `token <path>` and `token --preset` are one or the other (exit 2
+    /// with the verb's help); `presets` takes no positional.
+    #[test]
+    fn token_preset_and_path_are_mutually_exclusive() {
+        let p = |v: &str, a: &[&str]| parse_verb(v, &args(a));
+        assert_eq!(
+            p("token", &["--preset", "jwt", "--var", "A=1"])
+                .unwrap()
+                .verb,
+            Verb::TokenPreset {
+                prefix: "jwt".into()
+            }
+        );
+        assert_eq!(
+            p("token", &["api/x"]).unwrap().verb,
+            Verb::Token {
+                path: "api/x".into()
+            }
+        );
+        assert_eq!(p("presets", &["--json"]).unwrap().verb, Verb::Presets);
+        assert!(p("presets", &["x"]).is_err());
+        assert!(p("token", &[]).is_err());
+        let fx = Fixture::new();
+        let env = fx.env();
+        for line in [
+            &["token", "api/admin/purge", "--preset", "JWT"][..],
+            &["token"][..],
+            &["token", "--preset"][..],
+        ] {
+            let out = verb(&env, line);
+            assert_eq!(out.code(), crate::cli_out::EXIT_USAGE, "{line:?}");
+            assert!(out.stdout.is_empty());
+            assert!(
+                out.notes.iter().any(|n| n.contains("--preset <PREFIX>")),
+                "the verb's help: {:?}",
+                out.notes
+            );
+        }
+        assert_eq!(
+            fx.seen
+                .token_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
+
+    /// `http presets` lists the profile's presets (prefix, display name,
+    /// grant, the token host - never a secret, the full URL or a token);
+    /// it reads the cache for the expiry and fetches nothing.
+    #[test]
+    fn presets_list_the_profiles_presets_without_a_secret() {
+        use std::sync::atomic::Ordering;
+        let fx = Fixture::new();
+        let env = fx.env();
+        let out = verb(&env, &["presets", "--json"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(
+            out.value,
+            json!([{
+                "prefix": "JWT", "name": "JWT", "grant": "client_credentials",
+                "host": "127.0.0.1", "expires_at": 0
+            }])
+        );
+        let text = verb(&env, &["presets"]);
+        assert_eq!(text.stdout, "JWT  client_credentials  127.0.0.1  -\n");
+        for o in [&out, &text] {
+            let all = format!("{}{}", o.stdout, o.notes.join("\n"));
+            for secret in ["cs-hidden-1", "client-1", "/token", "tok-"] {
+                assert!(!all.contains(secret), "{secret} in {all}");
+            }
+        }
+        assert_eq!(fx.seen.token_calls.load(Ordering::SeqCst), 0, "no fetch");
+
+        // Once a token is cached, its expiry shows; still no fetch.
+        assert_eq!(verb(&env, &["token", "--preset", "jwt"]).code(), 0);
+        let out = verb(&env, &["presets", "--json"]);
+        let exp = out.value[0]["expires_at"].as_i64().unwrap();
+        assert!(exp > 0);
+        let text = verb(&env, &["presets"]);
+        assert!(
+            text.stdout
+                .starts_with("JWT  client_credentials  127.0.0.1  cached, ")
+                && text.stdout.ends_with("m left\n"),
+            "{}",
+            text.stdout
+        );
+        assert!(!text.stdout.contains("tok-1-zz"));
+        assert_eq!(fx.seen.token_calls.load(Ordering::SeqCst), 1);
+
+        // A preset that does not resolve: listed, the missing key on stderr.
+        let out = verb(&env, &["presets", "--var", "B2B_OAUTH_HOST=login.example"]);
+        assert_eq!(out.code(), 0);
+        let b2b: Vec<&str> = out
+            .stdout
+            .lines()
+            .find(|l| l.starts_with("B2B"))
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect();
+        assert_eq!(b2b, ["B2B", "-", "-", "-"], "{}", out.stdout);
+        assert!(
+            out.notes.iter().any(|n| n.contains("B2B_OAUTH_CLIENT_ID")),
+            "{:?}",
+            out.notes
+        );
+    }
+
+    /// `token --preset` is the same token as `token <path>` for a request
+    /// using that preset: one cache, one cache key - the second call
+    /// fetches nothing. An unknown prefix names the profile's presets.
+    #[test]
+    fn token_preset_reuses_the_paths_cached_token() {
+        use std::sync::atomic::Ordering;
+        let fx = Fixture::new();
+        let env = fx.env();
+        let out = verb(&env, &["token", "api/admin/purge"]);
+        assert_eq!(out.stdout, "tok-1-zz\n");
+        let out = verb(&env, &["token", "--preset", "jwt", "--json"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(out.value["token"], "tok-1-zz");
+        assert_eq!(out.value["source"], "cache");
+        assert!(out.value["expires_at"].as_i64().unwrap() > 0);
+        let out = verb(&env, &["token", "--preset", "JWT"]);
+        assert_eq!(out.stdout, "tok-1-zz\n");
+        assert_eq!(
+            fx.seen.token_calls.load(Ordering::SeqCst),
+            1,
+            "one fetch for the path and both preset calls"
+        );
+        let out = verb(&env, &["token", "--preset", "AZURE"]);
+        assert_eq!(out.code(), crate::cli_out::EXIT_FAILED);
+        assert!(out.stdout.is_empty());
+        assert!(
+            out.notes[0].contains("no token preset `AZURE`")
+                && out.notes[0].contains("the presets are JWT"),
+            "{:?}",
+            out.notes
+        );
+        // --var reaches the preset's inputs: a new cache key, a new fetch.
+        let out = verb(
+            &env,
+            &["token", "--preset", "JWT", "--var", "JWT_OAUTH_SCOPE=api"],
+        );
+        assert_eq!(out.stdout, "tok-2-zz\n");
+        assert_eq!(fx.seen.token_calls.load(Ordering::SeqCst), 2);
     }
 
     /// `http curl` / `http code` are the tab's `yc` / `yC`.

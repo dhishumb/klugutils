@@ -392,7 +392,7 @@ fn help_text() -> String {
              kludge http import <path> [--link]  Import a Bruno folder / Postman v2.1 / OpenAPI 3 into the HTTP tab.\n  \
              kludge http import --curl <cmd|->   Add a curl command as a request (the `curl` collection).\n  \
              kludge http run <collection[/folder]> [opts]  Run requests headless, as the tab's runner does.\n  \
-             kludge http ls|show|send|token|curl|code|history|providers ...  Quick access (`kl http ls`; see `kludge http --help`).\n  \
+             kludge http ls|show|send|token|presets|curl|code|history|providers ...  Quick access (`kl http ls`; see `kludge http --help`).\n  \
              kludge notes import <dir> [--category-from-path] [--dry-run]  A folder of markdown into the Notes tab.\n  \
              kludge notes ls|show|search|daily|links ...  Quick access, read-only (`kl notes ls`; see `kludge notes --help`).\n  \
              kludge notes add --title <t> [--template decision] [--link <repo:path#sym>]... [--tag <t>]... [--category <c>] [--body-file <f>|-]  One note (prints its id).\n  \
@@ -400,6 +400,7 @@ fn help_text() -> String {
              kludge cloud valkey list|rm <name>  The Cloud tab's Valkey connections.\n  \
              kludge cloud valkey add <name> --aws|--manual --host <h> [--port <p>] [--user <u>] [--password-stdin] [--tls|--no-tls] [--timeout <ms>]\n  \
              kludge cloud valkey add <name> <url> [--aws|--manual]  The same from a redis[s]:// url.\n  \
+             kludge cloud login [profile] [--vault] [--json]  Resolve the credentials only (stored set or the login; no AWS call).\n  \
              kludge cloud logout [profile|--all]  Remove stored temporary cloud credentials.\n  \
              kludge completions zsh|bash|fish  A completion script for kludge and kl: source <(kludge completions zsh).\n  \
              kludge migrate-sled [opts]    Copy data from a sled directory into kludge.db.\n  \

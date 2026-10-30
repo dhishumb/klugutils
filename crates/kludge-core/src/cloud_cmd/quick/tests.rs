@@ -560,3 +560,300 @@ fn no_verb_writes_even_with_allow_writes() {
         .unwrap();
     assert_eq!(fx.mocks.s3.writes(), 1);
 }
+
+impl Fixture {
+    /// Profile `name`'s env part gets `vars` (created when missing).
+    fn set_vars(&self, name: &str, vars: &[(&str, &str)]) {
+        let envs = EnvStore::new(self.kv.clone());
+        let mut p = envs
+            .load(name)
+            .unwrap()
+            .unwrap_or_else(|| kludge_storage::EnvProfile::new(name));
+        for (k, v) in vars {
+            p.set(Section::Env, k, v);
+        }
+        envs.save(&p).unwrap();
+    }
+
+    /// The verbs' environment over a credential cache backed by this
+    /// store (`cloud/creds`, as the CLI's own hub has it; its own logout
+    /// counter, never the process-wide one) and a login timeout.
+    fn env_with_store(&self, timeout: std::time::Duration) -> CloudCli {
+        let cache = CredCache::new()
+            .with_store(kludge_tab_cloud::auth::CredStore::new(self.kv.clone()))
+            .with_generation(|| 0);
+        let mut env = CloudCli::over(
+            self.kv.clone(),
+            &crate::config_hub::Overrides::default(),
+            self.rt.handle().clone(),
+            kludge_tab_cloud::hub::CloudHub::with_parts(Arc::new(cache), self.mocks.backends()),
+            self.dir.clone(),
+            self.tty,
+        );
+        env.login_timeout = timeout;
+        env
+    }
+}
+
+/// `kl cloud s3 ls` / `ddb ls` on a profile that names its buckets or
+/// tables in any of the four keys: the names, a note naming the key, and
+/// no `ListBuckets` / `ListTables` call (the mocks record every call). A
+/// profile naming none still lists.
+#[test]
+fn named_buckets_and_tables_are_never_listed() {
+    let cases: &[(&[(&str, &str)], &str, &str, &str)] = &[
+        (
+            &[("S3_BUCKETS", "logs, assets")],
+            "s3",
+            "S3_BUCKETS",
+            "logs",
+        ),
+        (
+            &[
+                ("AWS_S3_BUCKET_PREFIXES", "app"),
+                ("AWS_SAML_ACCOUNT", "123"),
+            ],
+            "s3",
+            "AWS_S3_BUCKET_PREFIXES",
+            "app-123-us-east-1",
+        ),
+        (
+            &[("DYNAMODB_TABLES", "users")],
+            "ddb",
+            "DYNAMODB_TABLES",
+            "users",
+        ),
+        (
+            &[("AWS_DYNAMODB_TABLES", "legacy-1,legacy-2")],
+            "ddb",
+            "AWS_DYNAMODB_TABLES",
+            "legacy-1",
+        ),
+    ];
+    for (vars, svc, key, first) in cases {
+        let fx = Fixture::new();
+        fx.set_vars("dev", vars);
+        let r = fx.run(&[svc, "ls", "--json"]);
+        assert_eq!(r.out.code(), EXIT_OK, "{key}: {:?}", r.out.notes);
+        let shown = r.out.value[0].clone();
+        let name = shown.get("name").unwrap_or(&shown).as_str().unwrap_or("");
+        assert_eq!(name, *first, "{key}: {}", r.out.stdout);
+        assert!(
+            r.out
+                .notes
+                .iter()
+                .any(|n| n.ends_with(&format!("named in {key}"))),
+            "{key}: {:?}",
+            r.out.notes
+        );
+        let s3 = fx.mocks.s3.calls.lock().unwrap().clone();
+        let ddb = fx.mocks.ddb.calls.lock().unwrap().clone();
+        assert!(!s3.iter().any(|c| c == "ListBuckets"), "{key}: {s3:?}");
+        assert!(!ddb.iter().any(|c| c == "ListTables"), "{key}: {ddb:?}");
+    }
+    // A prefix with no account: the error, still no listing.
+    let fx = Fixture::new();
+    fx.set_vars("dev", &[("AWS_S3_BUCKET_PREFIXES", "app")]);
+    let r = fx.run(&["s3", "ls"]);
+    assert_eq!(r.out.code(), EXIT_FAILED);
+    assert!(r.out.notes[0].contains("AWS_S3_BUCKET_PREFIXES needs an account"));
+    assert!(fx.mocks.s3.calls.lock().unwrap().is_empty());
+    // None of them: the account's listing.
+    let fx = Fixture::new();
+    assert_eq!(fx.run(&["s3", "ls"]).out.code(), EXIT_OK);
+    assert_eq!(fx.run(&["ddb", "ls"]).out.code(), EXIT_OK);
+    assert_eq!(*fx.mocks.s3.calls.lock().unwrap(), ["ListBuckets"]);
+    assert_eq!(*fx.mocks.ddb.calls.lock().unwrap(), ["ListTables"]);
+}
+
+/// `cloud login` with static keys: no AWS call, the JSON shape, the
+/// human line; `--vault` logs in to the fake Vault and reports the lease.
+/// No key, secret or token is printed.
+#[test]
+fn login_with_static_keys_and_vault_prints_no_secret() {
+    let fx = Fixture::new();
+    let r = fx.run(&["login", "--json"]);
+    assert_eq!(r.out.code(), EXIT_OK, "{:?}", r.out.notes);
+    assert_eq!(
+        r.out.value,
+        json!({ "profile": "dev", "source": "static", "expires_at": 0 })
+    );
+    let r = fx.run(&["login"]);
+    assert_eq!(r.out.stdout, "logged in: static keys\n");
+    let before = fx.vault.logins();
+    let r = fx.run(&["login", "dev", "--vault", "--json"]);
+    assert_eq!(r.out.code(), EXIT_OK, "{:?}", r.out.notes);
+    assert_eq!(
+        r.out.value,
+        json!({
+            "profile": "dev", "source": "static", "expires_at": 0,
+            "vault": { "ok": true, "lease_secs": 3600 }
+        })
+    );
+    let r2 = fx.run(&["login", "--profile", "DEV", "--vault"]);
+    assert_eq!(
+        r2.out.stdout,
+        "logged in: static keys\nvault: ok, lease 3600s\n"
+    );
+    assert_eq!(fx.vault.logins(), before + 2, "a new Vault login each time");
+    for r in [&r, &r2] {
+        let all = all_text(r);
+        for secret in ["mock-secret-do-not-show", "AKIAMOCK", "hvs."] {
+            assert!(!all.contains(secret), "{secret} in {all}");
+        }
+    }
+    // No AWS service was called.
+    assert!(fx.mocks.s3.calls.lock().unwrap().is_empty());
+    assert!(fx.mocks.ddb.calls.lock().unwrap().is_empty());
+
+    // --vault without VAULT_ADDRESS: the AWS line stays, exit 1.
+    fx.set_vars("dev", &[("VAULT_ADDRESS", "")]);
+    let r = fx.run(&["login", "--vault", "--json"]);
+    assert_eq!(r.out.code(), EXIT_FAILED);
+    assert_eq!(
+        r.out.value["vault"],
+        json!({ "ok": false, "lease_secs": 0 })
+    );
+    assert!(
+        r.out
+            .notes
+            .iter()
+            .any(|n| n.contains("sets no VAULT_ADDRESS")),
+        "{:?}",
+        r.out.notes
+    );
+    // Profiles: unknown, and a positional that disagrees with --profile.
+    let r = fx.run(&["login", "nope"]);
+    assert_eq!(r.out.code(), EXIT_FAILED);
+    assert!(
+        r.out.notes[0].contains("no profile `nope`"),
+        "{:?}",
+        r.out.notes
+    );
+    assert_eq!(
+        fx.run(&["login", "dev", "--profile", "qa"]).out.code(),
+        EXIT_USAGE
+    );
+}
+
+/// `cloud login` with `CLOUD_LOGIN_CMD`: the first run logs in (the
+/// command runs once, its set stored); a second process over the same
+/// store reuses the stored set - the command does not run again. Never
+/// a credential value in the output.
+#[test]
+fn login_runs_the_command_once_then_reuses_the_stored_set() {
+    let fx = Fixture::new();
+    let (script, counter) = kludge_tab_cloud::mock::login_script(&fx.dir.join("login"), "0", 0);
+    fx.set_vars(
+        "work",
+        &[
+            ("AWS_REGION", "us-east-1"),
+            ("CLOUD_LOGIN_CMD", script.to_str().unwrap()),
+        ],
+    );
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let timeout = std::time::Duration::from_secs(60);
+    let env = fx.env_with_store(timeout);
+    let r = run_reply(&env, &s(&["login", "work", "--json"]));
+    assert_eq!(r.out.code(), EXIT_OK, "{:?}", r.out.notes);
+    assert_eq!(r.out.value["profile"], "work");
+    assert_eq!(r.out.value["source"], "login");
+    let exp = r.out.value["expires_at"].as_u64().unwrap();
+    assert!(
+        exp > now + 50 * 60 && exp <= now + 56 * 60,
+        "{exp} vs {now}"
+    );
+    assert_eq!(kludge_tab_cloud::mock::script_runs(&counter), 1);
+    let first = all_text(&r);
+
+    // Another process: a fresh cache over the same store.
+    let env = fx.env_with_store(timeout);
+    let r = run_reply(&env, &s(&["login", "--profile", "work"]));
+    assert_eq!(r.out.code(), EXIT_OK, "{:?}", r.out.notes);
+    assert!(
+        r.out.stdout.starts_with("logged in: stored, 5") && r.out.stdout.ends_with("m left\n"),
+        "{}",
+        r.out.stdout
+    );
+    let r2 = run_reply(&env, &s(&["login", "work", "--json"]));
+    assert_eq!(r2.out.value["source"], "stored");
+    assert_eq!(r2.out.value["expires_at"].as_u64(), Some(exp));
+    assert_eq!(
+        kludge_tab_cloud::mock::script_runs(&counter),
+        1,
+        "the stored set was used: no second run"
+    );
+    for all in [first, all_text(&r), all_text(&r2)] {
+        for secret in ["tab-secret-do-not-show", "ASIA1", "tok1"] {
+            assert!(!all.contains(secret), "{secret} in {all}");
+        }
+    }
+}
+
+/// A login command that prompts (MFA) reads EOF from the null stdin and
+/// fails, or hangs until the timeout: either way exit 1 with one readable
+/// stderr line (the password masked), nothing on stdout, nothing stored.
+#[test]
+fn a_prompting_or_hanging_login_command_fails_with_exit_1() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new();
+    let prompt = fx.dir.join("mfa.sh");
+    std::fs::write(
+        &prompt,
+        "#!/bin/sh\necho \"signing in as svc with $CLOUD_PASSWORD\" >&2\n\
+         printf 'Enter MFA code: ' >&2\n\
+         read code || { echo 'no MFA code (stdin closed)' >&2; exit 3; }\n\
+         echo '{}'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&prompt, std::fs::Permissions::from_mode(0o755)).unwrap();
+    fx.set_vars(
+        "mfa",
+        &[
+            ("AWS_REGION", "us-east-1"),
+            ("CLOUD_PASSWORD", "pw-do-not-show"),
+            ("CLOUD_LOGIN_CMD", prompt.to_str().unwrap()),
+        ],
+    );
+    let env = fx.env_with_store(std::time::Duration::from_secs(60));
+    let r = run_reply(&env, &s(&["login", "mfa", "--json"]));
+    assert_eq!(r.out.code(), EXIT_FAILED);
+    assert!(r.out.stdout.is_empty(), "{}", r.out.stdout);
+    assert_eq!(r.out.notes.len(), 1, "{:?}", r.out.notes);
+    let line = &r.out.notes[0];
+    assert!(!line.contains('\n'), "one line: {line}");
+    assert!(
+        line.starts_with("cloud login: credentials: CLOUD_LOGIN_CMD exited with code 3: ")
+            && line.contains("Enter MFA code:")
+            && line.contains("no MFA code (stdin closed)"),
+        "{line}"
+    );
+    assert!(!line.contains("pw-do-not-show"), "{line}");
+
+    // A command that never answers: the (injected) timeout ends it.
+    fx.set_vars(
+        "hang",
+        &[
+            ("AWS_REGION", "us-east-1"),
+            ("CLOUD_LOGIN_CMD", "exec sleep 30"),
+        ],
+    );
+    let env = fx.env_with_store(std::time::Duration::from_millis(200));
+    let r = run_reply(&env, &s(&["login", "hang"]));
+    assert_eq!(r.out.code(), EXIT_FAILED);
+    assert!(r.out.stdout.is_empty());
+    assert_eq!(
+        r.out.notes,
+        ["cloud login: credentials: CLOUD_LOGIN_CMD timed out after 0.2s"]
+    );
+    assert!(
+        kludge_tab_cloud::auth::CredStore::new(fx.kv.clone())
+            .list()
+            .unwrap()
+            .is_empty(),
+        "nothing stored"
+    );
+}

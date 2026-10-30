@@ -3485,7 +3485,7 @@ const CLOUD_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "j / k",
         "move",
-        "Buckets / tables (S3_BUCKETS / DYNAMODB_TABLES when set: configured)",
+        "Buckets / tables (named by S3_BUCKETS or AWS_S3_BUCKET_PREFIXES / DYNAMODB_TABLES or AWS_DYNAMODB_TABLES: configured, never listed)",
     ),
     ("Enter / l", "open", "List its objects / items"),
     ("/", "filter", "Filter live"),

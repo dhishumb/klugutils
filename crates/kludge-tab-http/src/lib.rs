@@ -131,10 +131,11 @@ mod test_support;
 mod tree;
 pub use headless::{
     CheckRow, CodeLang, ExportFormat, Exported, HURL_MISSING, HeadlessReq, HistoryDetail,
-    HistoryRow, HurlRun, ProviderBody, ProviderRow, RequestRow, SendOutcome, ShownRequest,
-    TokenOutcome, TokenSource, export_headless, history_entry_headless, history_headless,
-    hurl_run_headless, list_headless, provider_body_headless, providers_headless,
-    saved_provider_names, send_headless, show_headless, token_headless,
+    HistoryRow, HurlRun, PresetInfo, ProviderBody, ProviderRow, RequestRow, SendOutcome,
+    ShownRequest, TokenOutcome, TokenSource, export_headless, history_entry_headless,
+    history_headless, hurl_run_headless, list_headless, presets_headless,
+    provider_body_headless, providers_headless, saved_provider_names, send_headless,
+    show_headless, token_headless, token_preset_headless,
 };
 pub use oauth::{Pruned, prune_expired};
 pub use runner::{HeadlessOutcome, HeadlessRun, run_headless};

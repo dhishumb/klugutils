@@ -90,7 +90,7 @@ impl std::fmt::Debug for CachedToken {
 impl CachedToken {
     /// Not stale: an access token whose expiry (less [`EARLY_SECS`]) is
     /// ahead, or, with no expiry known, fetched under a minute ago.
-    fn still_good(&self, now: i64) -> bool {
+    pub(crate) fn still_good(&self, now: i64) -> bool {
         !self.access_token.is_empty()
             && if self.expires_at > 0 {
                 self.expires_at - EARLY_SECS > now

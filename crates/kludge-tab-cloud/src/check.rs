@@ -1,13 +1,16 @@
 //! `kludge cloud check`: resolve a profile's credentials, then one
-//! read-only probe per configured service - S3 `ListBuckets`, DynamoDB
-//! `ListTables`, Valkey `PING` + `INFO server` - through the same
-//! [`Backends`] the tab uses (real clients from the CLI, mocks in tests).
+//! read-only probe per configured service - S3, DynamoDB, Valkey `PING` +
+//! `INFO server` - through the same [`Backends`] the tab uses (real
+//! clients from the CLI, mocks in tests).
 //! Valkey is the profile's own connection or a stored one
 //! ([`ValkeyPick`]); `--all-valkey` probes every one, a line each.
-//! A resource-scoped profile (`S3_BUCKETS` / `DYNAMODB_TABLES`) is
-//! probed on its first configured bucket (`ListObjectsV2`, one key) /
-//! table (`DescribeTable`) instead of the account-wide listing, and the
-//! line says so.
+//! A profile that names its buckets / tables ([`scoped::named_buckets`] /
+//! [`scoped::named_tables`]: `S3_BUCKETS`, else `AWS_S3_BUCKET_PREFIXES`;
+//! `DYNAMODB_TABLES`, else `AWS_DYNAMODB_TABLES`) is probed on the first
+//! named bucket (`ListObjectsV2`, one key) / table (`DescribeTable`) -
+//! the line names the key - and never listed; a prefix that cannot expand
+//! is the S3 failure. Only a profile naming none gets `ListBuckets` /
+//! `ListTables`.
 //! The profile's `ELASTICACHE_CACHES` entries (and `shared`'s) are Valkey
 //! connections too (`aws:<name>`, IAM auth as `VALKEY_USER`); nothing
 //! calls ElastiCache itself.
@@ -274,27 +277,29 @@ pub async fn run_with(
         Some(_) => Status::Fail("no credentials (see above)".into()),
     };
 
-    // S3: the first configured bucket, else the account's list.
+    // S3: the first bucket the profile names, else the account's list.
     if creds_ok.is_some() {
         let t = Instant::now();
-        let status = match scoped::configured_buckets(env) {
-            Some(names) => {
+        let status = match scoped::named_buckets(env) {
+            Some(Err(why)) => Status::Fail(why),
+            Some(Ok(n)) => {
+                let first = &n.names[0];
                 let what = format!(
-                    "ListObjectsV2 s3://{} (S3_BUCKETS, first of {})",
-                    names[0],
-                    names.len()
+                    "ListObjectsV2 s3://{first} ({}, first of {})",
+                    n.key,
+                    n.names.len()
                 );
-                match b.s3.probe(&access, &names[0]).await {
-                    Ok(n) => Status::Ok(format!("{what}: {}", plural(n, "key"))),
+                match b.s3.probe(&access, first).await {
+                    Ok(k) => Status::Ok(format!("{what}: {}", plural(k, "key"))),
                     Err(e) => Status::Fail(format!(
                         "{what}: {}",
-                        scoped::hint(e, "s3:ListBucket", &names[0])
+                        scoped::hint(e, "s3:ListBucket", first)
                     )),
                 }
             }
             None => match b.s3.list_buckets(&access).await {
                 Ok(v) => Status::Ok(format!("ListBuckets: {}", plural(v.len(), "bucket"))),
-                Err(e) => Status::Fail(e),
+                Err(e) => Status::Fail(scoped::bucket_listing_error(e)),
             },
         };
         lines.push(Line {
@@ -310,13 +315,15 @@ pub async fn run_with(
         });
     }
 
-    // DynamoDB: the first configured table, else every page of names
-    // (bounded).
-    if let (Some(names), true) = (scoped::configured_tables(env), creds_ok.is_some()) {
+    // DynamoDB: the first table the profile names, else every page of
+    // names (bounded).
+    if let (Some(n), true) = (scoped::named_tables(env), creds_ok.is_some()) {
         let t = Instant::now();
+        let names = &n.names;
         let what = format!(
-            "DescribeTable {} (DYNAMODB_TABLES, first of {})",
+            "DescribeTable {} ({}, first of {})",
             names[0],
+            n.key,
             names.len()
         );
         let status = match b.ddb.describe(&access, &names[0]).await {
@@ -350,7 +357,7 @@ pub async fn run_with(
                     }
                 }
                 Err(e) => {
-                    status = Some(Status::Fail(e));
+                    status = Some(Status::Fail(scoped::table_listing_error(e)));
                     break;
                 }
             }
@@ -874,7 +881,9 @@ mod tests {
         assert_eq!(r.exit_code(), 1);
         let t = untimed(&r.render());
         assert!(
-            t.contains("s3           fail: s3: AccessDenied: no\n"),
+            t.contains(
+                "s3           fail: s3: AccessDenied: no - hint: a role that cannot list buckets can name them in S3_BUCKETS or AWS_S3_BUCKET_PREFIXES\n"
+            ),
             "{t}"
         );
         assert!(t.contains("dynamodb     ok"), "the others still run: {t}");
@@ -1191,5 +1200,60 @@ mod tests {
         );
         assert_eq!(r.exit_code(), 1);
         assert!(!t.contains("mock-secret"), "{t}");
+    }
+
+    /// `AWS_S3_BUCKET_PREFIXES` / `AWS_DYNAMODB_TABLES` scope the check up
+    /// front too: the first named bucket / table is probed, the line names
+    /// the key, and neither `ListBuckets` nor `ListTables` is called - a
+    /// prefix with no account is the S3 failure, still without a listing.
+    #[test]
+    fn the_prefixes_and_the_legacy_tables_are_probed_without_a_listing() {
+        let m = Mocks::sample();
+        let env = configured_env("dev").with_overrides(
+            &[],
+            vec![
+                ("AWS_S3_BUCKET_PREFIXES".into(), "app, data".into()),
+                ("AWS_SAML_ACCOUNT".into(), "123".into()),
+                ("AWS_DYNAMODB_TABLES".into(), "legacy-1,legacy-2".into()),
+            ],
+        );
+        let r = rt().block_on(run(
+            &env,
+            &m.backends(),
+            &CredCache::new(),
+            SystemTime::now(),
+        ));
+        let t = untimed(&r.render());
+        assert!(
+            t.contains("ListObjectsV2 s3://app-123-us-east-1 (AWS_S3_BUCKET_PREFIXES, first of 2)"),
+            "{t}"
+        );
+        assert!(
+            t.contains("DescribeTable legacy-1 (AWS_DYNAMODB_TABLES, first of 2)"),
+            "{t}"
+        );
+        let s3 = m.s3.calls.lock().unwrap().clone();
+        assert!(!s3.iter().any(|c| c == "ListBuckets"), "{s3:?}");
+        assert_eq!(s3, ["List app-123-us-east-1 "]);
+        let ddb = m.ddb.calls.lock().unwrap().clone();
+        assert_eq!(ddb, ["DescribeTable legacy-1"], "no ListTables");
+
+        // No account to expand with: the S3 line fails, nothing listed.
+        let m = Mocks::sample();
+        let env = configured_env("dev")
+            .with_overrides(&[], vec![("AWS_S3_BUCKET_PREFIXES".into(), "app".into())]);
+        let r = rt().block_on(run(
+            &env,
+            &m.backends(),
+            &CredCache::new(),
+            SystemTime::now(),
+        ));
+        let t = untimed(&r.render());
+        assert!(
+            t.contains("s3           fail: AWS_S3_BUCKET_PREFIXES needs an account"),
+            "{t}"
+        );
+        assert!(m.s3.calls.lock().unwrap().is_empty());
+        assert_eq!(r.exit_code(), 1);
     }
 }

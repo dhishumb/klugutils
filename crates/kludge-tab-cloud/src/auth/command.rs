@@ -193,6 +193,22 @@ fn stderr_line(raw: &[u8], secret: Option<&str>) -> String {
     format!("...{}", &joined[cut..])
 }
 
+/// Read `pipe` to its end into `buf`, chunk by chunk: what was read stays
+/// in `buf` when the read is dropped (a timeout).
+async fn drain<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>, buf: &mut Vec<u8>) {
+    use tokio::io::AsyncReadExt;
+    let Some(mut pipe) = pipe else {
+        return;
+    };
+    let mut chunk = [0u8; 4096];
+    while let Ok(n) = pipe.read(&mut chunk).await {
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
 /// The credentials a credential process printed.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Printed {
@@ -403,34 +419,54 @@ impl TokenExchange for CommandExchange {
                     cmd.env(key, v);
                 }
             }
-            let child = cmd
+            let mut child = cmd
                 .spawn()
                 .map_err(|e| AuthError::Failed(format!("{LOGIN_CMD}: could not start sh: {e}")))?;
-            let out = match tokio::time::timeout(self.timeout, child.wait_with_output()).await {
-                Ok(Ok(o)) => o,
+            // Both pipes are read as they fill, into buffers that outlive
+            // the timeout: a command that prompts and then waits (an MFA
+            // code on /dev/tty) is killed with what it printed so far.
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            let (out_pipe, err_pipe) = (child.stdout.take(), child.stderr.take());
+            let run = async {
+                let (status, _, _) = tokio::join!(
+                    child.wait(),
+                    drain(out_pipe, &mut stdout),
+                    drain(err_pipe, &mut stderr)
+                );
+                status
+            };
+            let status = match tokio::time::timeout(self.timeout, run).await {
+                Ok(Ok(s)) => s,
                 Ok(Err(e)) => {
                     return Err(AuthError::Failed(format!("{LOGIN_CMD}: {e}")));
                 }
                 Err(_) => {
-                    return Err(AuthError::Failed(format!(
+                    let _ = child.start_kill();
+                    let err = stderr_line(&stderr, password);
+                    let after = format!(
                         "{LOGIN_CMD} timed out after {}s",
                         self.timeout.as_secs_f32()
-                    )));
+                    );
+                    return Err(AuthError::Failed(if err.is_empty() {
+                        after
+                    } else {
+                        format!("{after}: {err}")
+                    }));
                 }
             };
-            if !out.status.success() {
-                let how = match out.status.code() {
+            if !status.success() {
+                let how = match status.code() {
                     Some(c) => format!("exited with code {c}"),
                     None => "was killed by a signal".to_string(),
                 };
-                let err = stderr_line(&out.stderr, password);
+                let err = stderr_line(&stderr, password);
                 return Err(AuthError::Failed(if err.is_empty() {
                     format!("{LOGIN_CMD} {how} (no stderr)")
                 } else {
                     format!("{LOGIN_CMD} {how}: {err}")
                 }));
             }
-            let p = parse_output(&out.stdout).map_err(AuthError::Failed)?;
+            let p = parse_output(&stdout).map_err(AuthError::Failed)?;
             Ok(Creds {
                 access_key_id: p.access_key_id,
                 secret_access_key: p.secret_access_key,
@@ -715,6 +751,32 @@ mod tests {
             AuthError::Failed("CLOUD_LOGIN_CMD timed out after 0.2s".into())
         );
         assert!(started.elapsed() < Duration::from_secs(30));
+    }
+
+    /// A command that prompts (an MFA code it would read from /dev/tty)
+    /// and then waits is killed at the timeout with what it printed: one
+    /// line, the password masked. (The prompt is written at once; the 2 s
+    /// timeout is only how long the test waits for the kill.)
+    #[test]
+    fn a_timed_out_prompt_keeps_its_stderr() {
+        let src = AccountLogin::with_exchange(Arc::new(CommandExchange::with(
+            Duration::from_secs(2),
+            Arc::new(SystemTime::now),
+        )));
+        let cmd = "echo \"signing in with $CLOUD_PASSWORD\" >&2; \
+                   printf 'Enter MFA code: ' >&2; exec sleep 60";
+        let e = rt()
+            .block_on(src.credentials(&profile(cmd, &[])))
+            .unwrap_err();
+        let AuthError::Failed(msg) = e else {
+            panic!("{e:?}")
+        };
+        assert!(
+            msg.starts_with("CLOUD_LOGIN_CMD timed out after 2s: signing in with ")
+                && msg.ends_with(" | Enter MFA code:"),
+            "{msg}"
+        );
+        assert!(!msg.contains(PW) && !msg.contains('\n'), "{msg}");
     }
 
     #[test]

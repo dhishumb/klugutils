@@ -447,6 +447,11 @@ mod tests {
                 &["send", "--nope", "x"],
             ),
             (&["token", "api/admin/purge", "--json"], &["token"]),
+            (
+                &["token", "--preset", "JWT", "--json"],
+                &["token", "api/admin/purge", "--preset", "JWT"],
+            ),
+            (&["presets", "--json"], &["presets", "x"]),
             (&["curl", "api/users/list", "--json"], &["curl", "a", "b"]),
             (
                 &["code", "api/users/list", "--lang", "go", "--json"],
@@ -520,6 +525,11 @@ mod tests {
                 &["valkey", "get"],
             ),
             (&["vault", "ls", "--json"], &["vault", "ls", "--conn", "x"]),
+            (&["login", "--json"], &["login", "a", "b"]),
+            (
+                &["login", "dev", "--vault", "--json"],
+                &["login", "dev", "--profile", "qa"],
+            ),
         ];
         for (ok, bad) in rows {
             let out = run(ok);
@@ -529,7 +539,11 @@ mod tests {
             let out = run(bad);
             assert_eq!(out.code(), EXIT_USAGE, "{bad:?}: {:?}", out.notes);
             let err = out.notes.join("\n");
-            let usage = crate::cloud_cmd::quick::usage_of(&format!("{} {}", bad[0], bad[1]));
+            let name = match bad[0] {
+                "login" => "login".to_string(),
+                svc => format!("{svc} {}", bad[1]),
+            };
+            let usage = crate::cloud_cmd::quick::usage_of(&name);
             assert!(
                 err.contains(usage.lines().next().unwrap().trim()),
                 "{bad:?}: the verb's help on stderr: {err}"

@@ -43,7 +43,7 @@ pub const QUERY_LIMIT: u32 = 100;
 pub struct DynamoView {
     pub base: Base,
     pub tables: Vec<String>,
-    /// The table list came from the profile (`DYNAMODB_TABLES` or the
+    /// The table list came from the profile (`DYNAMODB_TABLES`, else the
     /// legacy `AWS_DYNAMODB_TABLES`), not `ListTables`.
     pub configured: bool,
     /// The table the middle pane lists.

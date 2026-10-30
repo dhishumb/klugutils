@@ -1,7 +1,9 @@
 //! The quick-access cloud reads (`docs/plans/cli-quick-access.md`
 //! section 8; `kl cloud s3 ls` is the subcommand, `kl cloud` alone the
-//! tab): `s3 ls` / `s3 get`, `ddb ls` / `ddb scan` / `ddb get`, `valkey
-//! keys` / `valkey get`, `vault ls`. They follow the `cli_out` contract
+//! tab): `login [--vault]`, `s3 ls` / `s3 get`, `ddb ls` / `ddb scan` /
+//! `ddb get`, `valkey keys` / `valkey get`, `vault ls`. `login` resolves
+//! the credentials and nothing else (no AWS call); its `--vault` Vault
+//! login keeps the token in this process only. They follow the `cli_out` contract
 //! (data on stdout, messages on stderr, `--json`, exit 0 / 1 / 2,
 //! `--profile` / `--env`, default the `[profiles] active` one).
 //!
@@ -36,14 +38,27 @@ use serde_json::{Value, json};
 use crate::cli_out::{Args, Out, Usage, json_text, table};
 use crate::valkey_reader;
 
-/// The verbs (`<service> <verb>`) and their usage lines.
+/// The verbs (`<service> <verb>`, and `login` alone) and their usage
+/// lines.
 pub(crate) const VERBS: &[(&str, &str)] = &[
+    (
+        "login",
+        "kludge cloud login [profile] [--vault] [--profile p] [--json]\n\
+         Resolve the profile's AWS credentials only (default: the [profiles]\n\
+         active profile), as cloud check does: a stored set while it is valid,\n\
+         else the login (CLOUD_LOGIN_CMD / the Ping login) runs and its set is\n\
+         stored. No AWS call, no probe. Prints the source and the time left,\n\
+         never a value. --vault also logs in to Vault (AWS IAM auth, when\n\
+         VAULT_ADDRESS is set) and prints the lease; that token is never\n\
+         printed or stored. Exit 1 when a login fails.",
+    ),
     (
         "s3 ls",
         "kludge cloud s3 ls [bucket[/prefix]] [--all] [--profile p] [--json]\n\
-         The buckets (the profile's S3_BUCKETS when set), or one page of a\n\
-         bucket's keys under the prefix, grouped at `/`: size, modified, key\n\
-         (PRE for a prefix); --all follows every continuation token.",
+         The buckets (the profile's S3_BUCKETS, else AWS_S3_BUCKET_PREFIXES,\n\
+         when set - never listed then), or one page of a bucket's keys under\n\
+         the prefix, grouped at `/`: size, modified, key (PRE for a prefix);\n\
+         --all follows every continuation token.",
     ),
     (
         "s3 get",
@@ -54,7 +69,8 @@ pub(crate) const VERBS: &[(&str, &str)] = &[
     (
         "ddb ls",
         "kludge cloud ddb ls [--profile p] [--json]\n\
-         The DynamoDB tables (the profile's DYNAMODB_TABLES when set).",
+         The DynamoDB tables (the profile's DYNAMODB_TABLES, else\n\
+         AWS_DYNAMODB_TABLES, when set - never listed then).",
     ),
     (
         "ddb scan",
@@ -130,6 +146,10 @@ fn usage(name: &str, u: Usage) -> Out {
 /// A parsed verb.
 #[derive(Debug, Clone, PartialEq)]
 enum Verb {
+    /// `login [--vault]`: the credentials only (and a Vault login).
+    Login {
+        vault: bool,
+    },
     S3Ls {
         bucket: String,
         prefix: String,
@@ -296,6 +316,30 @@ fn parse_verb(service: &str, verb: &str, args: &[String]) -> Result<Cmd, Usage> 
     })
 }
 
+/// `kludge cloud login [profile] [--vault] [--profile p] [--json]` parsed
+/// (pure): the profile positional or `--profile` / `--env` (both only
+/// when they agree).
+fn parse_login(args: &[String]) -> Result<Cmd, Usage> {
+    let mut a = Args::new(args);
+    let common = a.common()?;
+    let vault = a.flag(&["--vault"]);
+    let positional = a.positionals(0, 1)?.pop();
+    let profile = match (positional, common.profile) {
+        (Some(p), Some(f)) if !p.eq_ignore_ascii_case(&f) => {
+            return Err(Usage(format!(
+                "two profiles (`{p}` and --profile `{f}`): give one"
+            )));
+        }
+        (p, f) => p.or(f),
+    };
+    Ok(Cmd {
+        name: "login".into(),
+        verb: Verb::Login { vault },
+        json: common.json,
+        profile,
+    })
+}
+
 /// What a verb runs against: the store, the runtime, the Cloud hub (its
 /// clients and credential cache), this process's cwd and the config parts
 /// it reads.
@@ -310,6 +354,9 @@ pub(crate) struct CloudCli {
     pub providers_valkey: String,
     /// stdout is a terminal: a binary object is refused there.
     pub tty: bool,
+    /// How long `CLOUD_LOGIN_CMD` may run (`auth::command::LOGIN_TIMEOUT`;
+    /// the tests' is short).
+    pub login_timeout: std::time::Duration,
 }
 
 impl CloudCli {
@@ -347,6 +394,7 @@ impl CloudCli {
             default_profile: snap.config.profiles.starting_profile(),
             providers_valkey: snap.config.http.providers.valkey.clone(),
             tty,
+            login_timeout: auth::command::LOGIN_TIMEOUT,
         }
     }
 
@@ -361,20 +409,27 @@ impl CloudCli {
     /// resolves them).
     fn aws_access(&self, name: &str) -> Result<Access, String> {
         let env = self.env_of(name)?;
-        let Some(src) = auth::source_in(&env, &self.cwd) else {
-            return Err(format!(
-                "profile {name} has no AWS credentials: {}",
-                auth::not_configured_reason(&env)
-            ));
-        };
-        let creds = self
-            .rt
-            .block_on(self.hub.creds().get(&env, &*src))
-            .map_err(|e| e.to_string())?;
+        let creds = self.creds_for(name, &env)?;
         Ok(Access {
             env,
             creds: Some(creds),
         })
+    }
+
+    /// `env`'s credentials through the hub's `CredCache` over the
+    /// `cloud/creds` store (`kludge cloud check`'s resolution): a valid
+    /// stored set, else the source runs (the login command in this
+    /// process's cwd, within `login_timeout`) and its set is stored.
+    fn creds_for(&self, name: &str, env: &CloudEnv) -> Result<auth::Creds, String> {
+        let Some(src) = auth::source_timed(env, &self.cwd, self.login_timeout) else {
+            return Err(format!(
+                "profile {name} has no AWS credentials: {}",
+                auth::not_configured_reason(env)
+            ));
+        };
+        self.rt
+            .block_on(self.hub.creds().get(env, &*src))
+            .map_err(|e| e.to_string())
     }
 
     fn env_of(&self, name: &str) -> Result<CloudEnv, String> {
@@ -429,9 +484,27 @@ pub(crate) fn run(
     crate::cli_out::exit(exec(&env, cmd).emit())
 }
 
-/// `kludge cloud <service> <verb> <args>` over `env` (the tests').
+/// Run `kludge cloud login <args>` (a usage error answers before the
+/// store opens).
+pub(crate) fn run_login(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()> {
+    let cmd = match parse_login(args) {
+        Ok(c) => c,
+        Err(u) => return crate::cli_out::exit(usage("login", u).emit()),
+    };
+    let env = CloudCli::open(rt)?;
+    crate::cli_out::exit(exec(&env, cmd).emit())
+}
+
+/// `kludge cloud <service> <verb> <args>` (or `login <args>`) over `env`
+/// (the tests').
 #[cfg(test)]
 pub(crate) fn run_reply(env: &CloudCli, args: &[String]) -> Reply {
+    if args.first().map(String::as_str) == Some("login") {
+        return match parse_login(&args[1..]) {
+            Ok(cmd) => exec(env, cmd),
+            Err(u) => usage("login", u).into(),
+        };
+    }
     let (service, verb) = (
         args.first().map(String::as_str).unwrap_or(""),
         args.get(1).map(String::as_str).unwrap_or(""),
@@ -456,6 +529,7 @@ fn exec(env: &CloudCli, cmd: Cmd) -> Reply {
     let json = cmd.json;
     let aws = || env.aws_access(&profile);
     match cmd.verb {
+        Verb::Login { vault } => login(env, &profile, vault, json).into(),
         Verb::S3Ls {
             bucket,
             prefix,
@@ -471,16 +545,18 @@ fn exec(env: &CloudCli, cmd: Cmd) -> Reply {
         },
         Verb::DdbLs => {
             let r = aws().and_then(|a| {
+                let named = scoped::named_tables(&a.env).map(|n| n.key);
                 env.rt
                     .block_on(scoped::list_tables(&env.hub.backends(), &a))
+                    .map(|(page, _)| (page, named))
             });
             match r {
                 Err(e) => fail(e).into(),
-                Ok((page, configured)) => {
+                Ok((page, named)) => {
                     let text: String = page.names.iter().map(|n| format!("{n}\n")).collect();
                     let mut out = Out::data(json, json!(page.names), text);
-                    if configured {
-                        out = out.note("cloud ddb ls: the tables named in DYNAMODB_TABLES");
+                    if let Some(key) = named {
+                        out = out.note(format!("cloud ddb ls: the tables named in {key}"));
                     }
                     out.into()
                 }
@@ -584,6 +660,78 @@ fn exec(env: &CloudCli, cmd: Cmd) -> Reply {
     }
 }
 
+/// `login`: the profile's credentials only - `cloud check`'s resolution
+/// ([`CloudCli::creds_for`]: a valid stored set, else the login, stored),
+/// no AWS call - and with `vault` Vault's AWS IAM login, whose token is
+/// dropped when this returns. Prints the source and the expiry, never a
+/// value.
+fn login(env: &CloudCli, profile: &str, vault: bool, json: bool) -> Out {
+    let fail = |e: String| Out::failure(format!("cloud login: {e}"));
+    let cenv = match env.env_of(profile) {
+        Ok(e) => e,
+        Err(e) => return fail(e),
+    };
+    let creds = match env.creds_for(profile, &cenv) {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    let info = creds.info();
+    let source = match (info.kind, info.stored) {
+        (auth::CredKind::Static, _) => "static",
+        (auth::CredKind::Token, true) => "stored",
+        (auth::CredKind::Token, false) => "login",
+    };
+    let expires_at = info
+        .expires_at
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    let mut text = match (info.kind, info.left(env.hub.creds().now())) {
+        (auth::CredKind::Static, _) => "logged in: static keys\n".to_string(),
+        (_, Some(left)) => format!("logged in: {source}, {left}\n"),
+        (_, None) => format!("logged in: {source}\n"),
+    };
+    let mut value = json!({ "profile": profile, "source": source, "expires_at": expires_at });
+    let mut vault_failed = None;
+    if vault {
+        match vault_login(env, cenv, creds) {
+            Ok(lease) => {
+                text.push_str(&format!("vault: ok, lease {lease}s\n"));
+                value["vault"] = json!({ "ok": true, "lease_secs": lease });
+            }
+            Err(e) => {
+                value["vault"] = json!({ "ok": false, "lease_secs": 0 });
+                vault_failed = Some(format!("cloud login: vault: {e}"));
+            }
+        }
+    }
+    let out = Out::data(json, value, text);
+    match vault_failed {
+        Some(why) => Out {
+            failed: true,
+            ..out.note(why)
+        },
+        None => out,
+    }
+}
+
+/// Vault's AWS IAM login with `creds` (always a new one); the lease in
+/// seconds. The token never leaves this function.
+fn vault_login(env: &CloudCli, cenv: CloudEnv, creds: auth::Creds) -> Result<u64, String> {
+    let cfg = match vault::VaultConfig::from_env(&cenv) {
+        None => return Err(format!("profile {} sets no VAULT_ADDRESS", cenv.profile)),
+        Some(c) => c?,
+    };
+    let a = Access {
+        env: cenv,
+        creds: Some(creds),
+    };
+    let tok = env
+        .rt
+        .block_on(env.hub.vault().token(&cfg, &a, true))
+        .map_err(|e| e.text)?;
+    Ok(tok.lease.as_secs())
+}
+
 /// `s3 ls`: the buckets, or the keys under `bucket/prefix`.
 fn s3_ls(
     env: &CloudCli,
@@ -606,7 +754,10 @@ fn s3_ls(
             .collect();
         let out = Out::data(json, Value::Array(value), table(&rows));
         return Ok(if configured {
-            out.note("cloud s3 ls: the buckets named in S3_BUCKETS")
+            let key = scoped::named_buckets(&a.env)
+                .and_then(Result::ok)
+                .map_or("the profile", |n| n.key);
+            out.note(format!("cloud s3 ls: the buckets named in {key}"))
         } else {
             out
         });

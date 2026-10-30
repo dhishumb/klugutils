@@ -6,6 +6,10 @@
 //! needed): stored temporary credentials (`cloud/creds`) are used while
 //! valid, else the login runs and its set is stored - the only write.
 //!
+//! `kludge cloud login [profile] [--vault]` (`quick::run_login`) resolves
+//! the credentials the same way and stops there (no probe, no AWS call);
+//! `--vault` adds Vault's AWS IAM login, its token kept in memory only.
+//!
 //! `kludge cloud logout [profile] | --all` removes stored credentials
 //! (and compacts the table, handing the freed pages back - the rows are
 //! zeroed on delete);
@@ -618,6 +622,7 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
             }
             Ok(())
         }
+        (Some("login"), rest) => quick::run_login(rt, rest),
         (Some(service @ ("s3" | "ddb" | "vault")), rest) => quick::run(rt, service, rest),
         (Some("valkey"), rest) if rest.first().is_some_and(|v| quick::is_verb("valkey", v)) => {
             quick::run(rt, "valkey", rest)
@@ -685,9 +690,11 @@ fn print_help() {
                  ok / fail: <error> / skip per service with timings; exits 1 when a\n      \
                  configured service fails or nothing is configured. No server needed.\n      \
                  Stored temporary credentials are used while valid (`stored, 54m\n      \
-                 left`); else the login runs and its set is stored. With S3_BUCKETS /\n      \
-                 DYNAMODB_TABLES set, the first configured bucket (ListObjectsV2,\n      \
-                 one key) / table (DescribeTable) is probed instead of the list.\n      \
+                 left`); else the login runs and its set is stored. A profile that\n      \
+                 names its buckets (S3_BUCKETS, else AWS_S3_BUCKET_PREFIXES) / tables\n      \
+                 (DYNAMODB_TABLES, else AWS_DYNAMODB_TABLES) is never listed: the\n      \
+                 first named bucket (ListObjectsV2, one key) / table (DescribeTable)\n      \
+                 is probed instead.\n      \
                  A lambda line: ListFunctions (the count), or with LAMBDA_FUNCTIONS\n      \
                  GetFunction of each named function; a refused list is a skip.\n      \
                  With VAULT_ADDRESS set, a vault line: the AWS IAM login and a LIST\n      \

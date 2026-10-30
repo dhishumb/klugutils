@@ -1,16 +1,23 @@
 //! Resource-scoped browsing: a role that may read some buckets / tables
 //! but not list the account's still browses the ones it knows.
 //!
+//! **A profile that names its buckets or tables never lists them.** The
+//! one resolver is [`named_buckets`] / [`named_tables`]; every caller -
+//! the Cloud tab's panes and the Adapt discovery (through
+//! [`list_buckets`] / [`list_tables`]), `kludge cloud check`, `kl cloud
+//! s3 ls` / `ddb ls` and the shell completion - goes through it.
+//!
 //! - **S3**: `S3_BUCKETS` (comma- or newline-separated; an `s3://` prefix
-//!   and a trailing `/` are dropped) is the bucket list - `ListBuckets`
-//!   is never called. Without it `ListBuckets` runs; when that is
-//!   `AccessDenied` and `AWS_S3_BUCKET_PREFIXES` is set, each prefix
-//!   becomes `<prefix>-<account>-<region>` (account: the first of
+//!   and a trailing `/` are dropped) is the bucket list; else
+//!   `AWS_S3_BUCKET_PREFIXES`, each prefix becoming
+//!   `<prefix>-<account>-<region>` (account: the first of
 //!   `AWS_S3_ACCOUNT`, `AWS_SAML_ACCOUNT`, `CLOUD_ACCOUNT`; region:
-//!   `AWS_S3_REGION`, else `us-east-1`). Any other failure is shown as is.
-//! - **DynamoDB**: `DYNAMODB_TABLES` is the table list (no `ListTables`);
-//!   without it, an `AccessDenied` `ListTables` falls back to the legacy
-//!   `AWS_DYNAMODB_TABLES`.
+//!   `AWS_S3_REGION`, else `us-east-1`) - a prefix that cannot expand (no
+//!   account) is the error, still without a listing. Only with neither
+//!   key set does `ListBuckets` run; refused, its error names both keys.
+//! - **DynamoDB**: `DYNAMODB_TABLES`, else the legacy
+//!   `AWS_DYNAMODB_TABLES`, is the table list. Only with neither does
+//!   `ListTables` run; refused, its error names both keys.
 //!
 //! A list that came from the profile is `configured` (the pane header
 //! says so). Opening a bucket / object / table that then fails with
@@ -102,6 +109,74 @@ pub fn prefix_buckets(env: &CloudEnv) -> Option<Result<Vec<String>, String>> {
         .collect()))
 }
 
+/// A list the profile names, and the key that named it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Named {
+    pub names: Vec<String>,
+    /// `S3_BUCKETS`, `AWS_S3_BUCKET_PREFIXES`, `DYNAMODB_TABLES` or
+    /// `AWS_DYNAMODB_TABLES`.
+    pub key: &'static str,
+}
+
+/// The buckets the profile names: `S3_BUCKETS`, else
+/// `AWS_S3_BUCKET_PREFIXES` expanded (an error when a prefix cannot
+/// expand). `None` = neither is set: only then may `ListBuckets` run.
+pub fn named_buckets(env: &CloudEnv) -> Option<Result<Named, String>> {
+    if let Some(names) = configured_buckets(env) {
+        return Some(Ok(Named {
+            names,
+            key: "S3_BUCKETS",
+        }));
+    }
+    prefix_buckets(env).map(|r| {
+        r.map(|names| Named {
+            names,
+            key: "AWS_S3_BUCKET_PREFIXES",
+        })
+    })
+}
+
+/// The tables the profile names: `DYNAMODB_TABLES`, else the legacy
+/// `AWS_DYNAMODB_TABLES`. `None` = neither is set: only then may
+/// `ListTables` run.
+pub fn named_tables(env: &CloudEnv) -> Option<Named> {
+    if let Some(names) = configured_tables(env) {
+        return Some(Named {
+            names,
+            key: "DYNAMODB_TABLES",
+        });
+    }
+    let legacy = split_names(env.get("AWS_DYNAMODB_TABLES")?);
+    (!legacy.is_empty()).then_some(Named {
+        names: legacy,
+        key: "AWS_DYNAMODB_TABLES",
+    })
+}
+
+/// A refused `ListBuckets`' error plus where a scoped role names its
+/// buckets (any other error as is).
+pub fn bucket_listing_error(e: String) -> String {
+    if is_access_denied(&e) {
+        format!(
+            "{e} - hint: a role that cannot list buckets can name them in S3_BUCKETS or AWS_S3_BUCKET_PREFIXES"
+        )
+    } else {
+        e
+    }
+}
+
+/// A refused `ListTables`' error plus where a scoped role names its
+/// tables (any other error as is).
+pub fn table_listing_error(e: String) -> String {
+    if is_access_denied(&e) {
+        format!(
+            "{e} - hint: a role that cannot list tables can name them in DYNAMODB_TABLES or AWS_DYNAMODB_TABLES"
+        )
+    } else {
+        e
+    }
+}
+
 /// Is `err` an AWS access refusal (`AccessDenied`,
 /// `AccessDeniedException`, an S3 403)?
 pub fn is_access_denied(err: &str) -> bool {
@@ -130,57 +205,44 @@ fn buckets_of(names: Vec<String>) -> Vec<Bucket> {
 }
 
 /// The bucket list for `a`'s profile and whether it came from the
-/// profile (`S3_BUCKETS`, or the prefixes after an `AccessDenied`).
+/// profile ([`named_buckets`]; `ListBuckets` only when it names none).
 pub async fn list_buckets(b: &Backends, a: &Access) -> CloudResult<(Vec<Bucket>, bool)> {
-    if let Some(names) = configured_buckets(&a.env) {
-        return Ok((buckets_of(names), true));
-    }
-    match b.s3.list_buckets(a).await {
-        Ok(v) => Ok((v, false)),
-        Err(e) if is_access_denied(&e) => match prefix_buckets(&a.env) {
-            Some(Ok(names)) => Ok((buckets_of(names), true)),
-            Some(Err(why)) => Err(format!("{e} ({why})")),
-            None => Err(format!(
-                "{e} - hint: a role that cannot list buckets can name them in S3_BUCKETS"
-            )),
-        },
-        Err(e) => Err(e),
+    match named_buckets(&a.env) {
+        Some(Ok(n)) => Ok((buckets_of(n.names), true)),
+        Some(Err(why)) => Err(why),
+        None => {
+            b.s3.list_buckets(a)
+                .await
+                .map(|v| (v, false))
+                .map_err(bucket_listing_error)
+        }
     }
 }
 
 /// The table list for `a`'s profile and whether it came from the
-/// profile (`DYNAMODB_TABLES`, or `AWS_DYNAMODB_TABLES` after an
-/// `AccessDenied`).
+/// profile ([`named_tables`]; `ListTables` only when it names none).
 pub async fn list_tables(b: &Backends, a: &Access) -> CloudResult<(TablesPage, bool)> {
-    let page = |names| TablesPage { names, next: None };
-    if let Some(names) = configured_tables(&a.env) {
-        return Ok((page(names), true));
+    if let Some(n) = named_tables(&a.env) {
+        return Ok((
+            TablesPage {
+                names: n.names,
+                next: None,
+            },
+            true,
+        ));
     }
     let mut all = TablesPage::default();
     let mut start: Option<String> = None;
     for _ in 0..TABLE_PAGES {
-        match b.ddb.list_tables(a, start.as_deref()).await {
-            Ok(p) => {
-                all.names.extend(p.names);
-                start = p.next;
-                if start.is_none() {
-                    break;
-                }
-            }
-            Err(e) if is_access_denied(&e) => {
-                let legacy = a
-                    .env
-                    .get("AWS_DYNAMODB_TABLES")
-                    .map(split_names)
-                    .filter(|t| !t.is_empty());
-                return match legacy {
-                    Some(names) => Ok((page(names), true)),
-                    None => Err(format!(
-                        "{e} - hint: a role that cannot list tables can name them in DYNAMODB_TABLES"
-                    )),
-                };
-            }
-            Err(e) => return Err(e),
+        let p = b
+            .ddb
+            .list_tables(a, start.as_deref())
+            .await
+            .map_err(table_listing_error)?;
+        all.names.extend(p.names);
+        start = p.next;
+        if start.is_none() {
+            break;
         }
     }
     all.next = start;
@@ -270,10 +332,7 @@ mod tests {
         assert!(prefix_buckets(&env_with(&[])).is_none());
     }
 
-    /// `S3_BUCKETS` / `DYNAMODB_TABLES` are the lists: the account-wide
-    /// listing is never called.
-    #[test]
-    fn configured_lists_never_call_the_listing() {
+    fn mock_backends() -> (Backends, Arc<MockS3>, Arc<MockDynamo>) {
         let s3 = Arc::new(MockS3::sample());
         let ddb = Arc::new(MockDynamo::sample());
         let b = Backends {
@@ -285,38 +344,117 @@ mod tests {
             once: Default::default(),
             lambda: Arc::new(crate::mock::MockLambda::default()),
         };
-        let a = Access {
-            env: env_with(&[
-                ("S3_BUCKETS", "s3://scoped-a/,scoped-b"),
-                ("DYNAMODB_TABLES", "t1\nt2"),
-            ]),
-            creds: None,
-        };
-        let (buckets, configured) = rt().block_on(list_buckets(&b, &a)).unwrap();
-        assert!(configured);
-        let names: Vec<&str> = buckets.iter().map(|b| b.name.as_str()).collect();
-        assert_eq!(names, ["scoped-a", "scoped-b"]);
-        let (tables, configured) = rt().block_on(list_tables(&b, &a)).unwrap();
-        assert!(configured);
-        assert_eq!(tables.names, ["t1", "t2"]);
-        assert!(!calls(&s3.calls).contains(&"ListBuckets".to_string()));
-        assert!(!calls(&ddb.calls).contains(&"ListTables".to_string()));
+        (b, s3, ddb)
+    }
 
-        // Without them: the listing, not configured.
+    /// Each of the four keys is the list, named by the resolver: the
+    /// account-wide listing is never called (the mocks record every call).
+    #[test]
+    fn every_naming_key_skips_the_listing() {
+        let cases: &[(&[(&str, &str)], &str, &[&str])] = &[
+            (
+                &[("S3_BUCKETS", "s3://scoped-a/,scoped-b")],
+                "S3_BUCKETS",
+                &["scoped-a", "scoped-b"],
+            ),
+            (
+                &[
+                    ("AWS_S3_BUCKET_PREFIXES", "app"),
+                    ("AWS_SAML_ACCOUNT", "123"),
+                ],
+                "AWS_S3_BUCKET_PREFIXES",
+                &["app-123-us-east-1"],
+            ),
+            (
+                // S3_BUCKETS wins over the prefixes.
+                &[
+                    ("S3_BUCKETS", "named"),
+                    ("AWS_S3_BUCKET_PREFIXES", "app"),
+                    ("AWS_SAML_ACCOUNT", "123"),
+                ],
+                "S3_BUCKETS",
+                &["named"],
+            ),
+        ];
+        for (vars, key, want) in cases {
+            let (b, s3, ddb) = mock_backends();
+            let a = Access {
+                env: env_with(vars),
+                creds: None,
+            };
+            let n = named_buckets(&a.env).unwrap().unwrap();
+            assert_eq!(
+                (n.key, n.names.as_slice()),
+                (
+                    *key,
+                    &want.iter().map(|s| s.to_string()).collect::<Vec<_>>()[..]
+                )
+            );
+            let (buckets, configured) = rt().block_on(list_buckets(&b, &a)).unwrap();
+            assert!(configured, "{key}");
+            let names: Vec<&str> = buckets.iter().map(|b| b.name.as_str()).collect();
+            assert_eq!(names, *want);
+            assert!(calls(&s3.calls).is_empty(), "{key}: {:?}", calls(&s3.calls));
+            assert!(calls(&ddb.calls).is_empty());
+        }
+        let cases: &[(&[(&str, &str)], &str, &[&str])] = &[
+            (
+                &[("DYNAMODB_TABLES", "t1\nt2")],
+                "DYNAMODB_TABLES",
+                &["t1", "t2"],
+            ),
+            (
+                &[("AWS_DYNAMODB_TABLES", "legacy-1,legacy-2")],
+                "AWS_DYNAMODB_TABLES",
+                &["legacy-1", "legacy-2"],
+            ),
+            (
+                &[
+                    ("DYNAMODB_TABLES", "t1"),
+                    ("AWS_DYNAMODB_TABLES", "legacy-1"),
+                ],
+                "DYNAMODB_TABLES",
+                &["t1"],
+            ),
+        ];
+        for (vars, key, want) in cases {
+            let (b, s3, ddb) = mock_backends();
+            let a = Access {
+                env: env_with(vars),
+                creds: None,
+            };
+            assert_eq!(named_tables(&a.env).unwrap().key, *key);
+            let (tables, configured) = rt().block_on(list_tables(&b, &a)).unwrap();
+            assert!(configured, "{key}");
+            assert_eq!(tables.names, *want);
+            assert!(
+                calls(&ddb.calls).is_empty(),
+                "{key}: {:?}",
+                calls(&ddb.calls)
+            );
+            assert!(calls(&s3.calls).is_empty());
+        }
+
+        // None of them: the listing, not configured.
+        let (b, s3, ddb) = mock_backends();
         let a = Access {
             env: env_with(&[]),
             creds: None,
         };
+        assert!(named_buckets(&a.env).is_none() && named_tables(&a.env).is_none());
         let (buckets, configured) = rt().block_on(list_buckets(&b, &a)).unwrap();
         assert!(!configured && buckets.len() == 2);
         let (tables, configured) = rt().block_on(list_tables(&b, &a)).unwrap();
         assert!(!configured && tables.names.len() == 2);
+        assert_eq!(calls(&s3.calls), ["ListBuckets"]);
+        assert_eq!(calls(&ddb.calls), ["ListTables"]);
     }
 
-    /// `AccessDenied` falls back to the prefixes / the legacy table list;
-    /// any other failure is the error, never replaced.
+    /// A prefix with no account is the error - and still no listing. A
+    /// refused listing (nothing named) names both keys; any other failure
+    /// is shown as is.
     #[test]
-    fn access_denied_falls_back_and_other_errors_surface() {
+    fn a_bad_prefix_is_the_error_and_a_refusal_names_both_keys() {
         let denied = |msg: &str| {
             let d = Arc::new(Down::new(msg));
             (
@@ -334,39 +472,31 @@ mod tests {
         };
         let (b, d) = denied("s3 403 GET /: AccessDenied: Access Denied (request id R1)");
         let a = Access {
-            env: env_with(&[
-                ("AWS_S3_BUCKET_PREFIXES", "app"),
-                ("AWS_SAML_ACCOUNT", "123"),
-                ("AWS_DYNAMODB_TABLES", "legacy-1,legacy-2"),
-            ]),
+            env: env_with(&[("AWS_S3_BUCKET_PREFIXES", "app")]),
             creds: None,
         };
-        let (buckets, configured) = rt().block_on(list_buckets(&b, &a)).unwrap();
-        assert!(configured);
-        assert_eq!(buckets[0].name, "app-123-us-east-1");
-        let (tables, configured) = rt().block_on(list_tables(&b, &a)).unwrap();
-        assert!(configured);
-        assert_eq!(tables.names, ["legacy-1", "legacy-2"]);
-        assert_eq!(calls(&d.calls).len(), 2, "one listing each was tried");
+        let e = rt().block_on(list_buckets(&b, &a)).unwrap_err();
+        assert!(e.contains("AWS_S3_BUCKET_PREFIXES needs an account"), "{e}");
+        assert!(calls(&d.calls).is_empty(), "{:?}", calls(&d.calls));
 
-        // AccessDenied without a fallback: the error plus the hint.
         let none = Access {
             env: env_with(&[]),
             creds: None,
         };
         let e = rt().block_on(list_buckets(&b, &none)).unwrap_err();
         assert!(
-            e.contains("AccessDenied") && e.contains("S3_BUCKETS"),
+            e.contains("AccessDenied") && e.contains("S3_BUCKETS or AWS_S3_BUCKET_PREFIXES"),
             "{e}"
         );
         let e = rt().block_on(list_tables(&b, &none)).unwrap_err();
-        assert!(e.contains("DYNAMODB_TABLES"), "{e}");
+        assert!(e.contains("DYNAMODB_TABLES or AWS_DYNAMODB_TABLES"), "{e}");
+        assert_eq!(calls(&d.calls).len(), 2, "one listing each was tried");
 
-        // Another failure: shown as is, the fallbacks unused.
+        // Another failure: shown as is.
         let (b, _) = denied("s3 500 GET /: InternalError: boom");
-        let e = rt().block_on(list_buckets(&b, &a)).unwrap_err();
+        let e = rt().block_on(list_buckets(&b, &none)).unwrap_err();
         assert_eq!(e, "s3 500 GET /: InternalError: boom");
-        let e = rt().block_on(list_tables(&b, &a)).unwrap_err();
+        let e = rt().block_on(list_tables(&b, &none)).unwrap_err();
         assert_eq!(e, "s3 500 GET /: InternalError: boom");
     }
 

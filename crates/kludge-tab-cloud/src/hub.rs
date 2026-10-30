@@ -47,7 +47,8 @@ pub enum Listed {
     /// `ListBuckets` (or the configured / prefixed names) and whether the
     /// profile named them.
     Buckets(Vec<Bucket>, bool),
-    /// `ListTables` (or `DYNAMODB_TABLES`) and whether configured.
+    /// `ListTables` (or the tables the profile names) and whether
+    /// configured.
     Tables(Vec<String>, bool),
     /// `ListFunctions` (or `LAMBDA_FUNCTIONS`) and whether configured.
     Functions(Vec<crate::lambda::FunctionSummary>, bool),

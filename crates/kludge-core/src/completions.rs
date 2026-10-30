@@ -22,8 +22,11 @@
 //!   `collection/folder` paths, saved provider entries (`http/providers`;
 //!   the Valkey listing is a network read, so not here), note titles and
 //!   categories (`kludge_tab_notes::cli::all_notes`), profile names, the
-//!   Cloud tab's Valkey connections (plus `profile`), the active profile's
-//!   `S3_BUCKETS` / `DYNAMODB_TABLES`, `kg` symbol names
+//!   Cloud tab's Valkey connections (plus `profile`), the buckets / tables
+//!   the active profile names (`scoped::named_buckets` / `named_tables`:
+//!   `S3_BUCKETS` or `AWS_S3_BUCKET_PREFIXES`, `DYNAMODB_TABLES` or
+//!   `AWS_DYNAMODB_TABLES`), the HTTP token presets' prefixes (`http token
+//!   --preset`), `kg` symbol names
 //!   (`Index::symbol`'s exact-then-prefix lookup) and indexed roots
 //!   (`--repo`), `--lang` / `--tab` / shell names. An area this build
 //!   lacks answers nothing.
@@ -263,7 +266,7 @@ impl Names {
     }
 
     /// The `[profiles] active` profile (`--profile` absent).
-    #[cfg(feature = "tab-cloud")]
+    #[cfg(any(feature = "tab-cloud", feature = "tab-http"))]
     fn default_profile(&self) -> String {
         let Some(kv) = self.kv() else {
             return String::new();
@@ -370,8 +373,11 @@ impl Names {
         out
     }
 
-    /// The profile's scoped S3 buckets / DynamoDB tables (`S3_BUCKETS` /
-    /// `DYNAMODB_TABLES`): what the store knows without a request.
+    /// The S3 buckets / DynamoDB tables the profile names (the Cloud
+    /// tab's resolver, `scoped::named_buckets` / `named_tables`:
+    /// `S3_BUCKETS`, else `AWS_S3_BUCKET_PREFIXES` expanded;
+    /// `DYNAMODB_TABLES`, else `AWS_DYNAMODB_TABLES`): what the store
+    /// knows without a request.
     #[cfg(feature = "tab-cloud")]
     fn scoped(&self, profile: Option<&str>, tables: bool) -> Vec<String> {
         let Some(kv) = self.kv() else {
@@ -382,11 +388,33 @@ impl Names {
             return Vec::new();
         };
         if tables {
-            kludge_tab_cloud::scoped::configured_tables(&env)
+            kludge_tab_cloud::scoped::named_tables(&env).map(|n| n.names)
         } else {
-            kludge_tab_cloud::scoped::configured_buckets(&env)
+            kludge_tab_cloud::scoped::named_buckets(&env)
+                .and_then(Result::ok)
+                .map(|n| n.names)
         }
         .unwrap_or_default()
+    }
+
+    /// The token presets' prefixes `profile` (else `[profiles] active`)
+    /// defines, in the tab's order (`kludge_tab_http::presets_headless`:
+    /// the store only, never the network).
+    #[cfg(feature = "tab-http")]
+    fn presets(&self, profile: Option<&str>) -> Vec<String> {
+        let Some(kv) = self.kv() else {
+            return Vec::new();
+        };
+        let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() else {
+            return Vec::new();
+        };
+        let req = kludge_tab_http::HeadlessReq {
+            profile: profile.map_or_else(|| self.default_profile(), str::to_string),
+            ..kludge_tab_http::HeadlessReq::default()
+        };
+        kludge_tab_http::presets_headless(kv, rt.handle().clone(), &req)
+            .map(|v| v.into_iter().map(|p| p.prefix).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -570,7 +598,7 @@ fn after_verb(
 }
 
 /// The value given to `--profile` / `--env` in `rest`, if any.
-#[cfg(feature = "tab-cloud")]
+#[cfg(any(feature = "tab-cloud", feature = "tab-http"))]
 fn profile_in(rest: &[String]) -> Option<&str> {
     rest.windows(2)
         .rev()
@@ -585,6 +613,7 @@ fn http_words(n: &Names, rest: &[String], cur: &str) -> Vec<String> {
         v.extend(["import", "run"].map(String::from));
         return v;
     };
+    let profile = profile_in(rest);
     after_verb(
         crate::http_cmd::usage_of(verb),
         rest,
@@ -596,6 +625,7 @@ fn http_words(n: &Names, rest: &[String], cur: &str) -> Vec<String> {
                 .map(|s| s.to_string())
                 .collect(),
             "--provider" => n.providers(),
+            "--preset" => n.presets(profile),
             _ => Vec::new(),
         },
         |i, pos| match (verb.as_str(), i) {
@@ -642,9 +672,19 @@ fn cloud_words(n: &Names, rest: &[String], cur: &str) -> Vec<String> {
     match rest {
         [] => {
             let mut v: Vec<String> = verbs.iter().filter_map(|(v, _)| service_of(v)).collect();
-            v.extend(["check", "logout"].map(String::from));
+            v.extend(["check", "login", "logout"].map(String::from));
             v
         }
+        [login, rest @ ..] if login == "login" => after_verb(
+            crate::cloud_cmd::quick::usage_of("login"),
+            rest,
+            cur,
+            |flag| match flag {
+                "--profile" | "--env" => n.profiles(),
+                _ => Vec::new(),
+            },
+            |i, _| if i == 0 { n.profiles() } else { Vec::new() },
+        ),
         [svc] if svc == "check" || svc == "logout" => n.profiles(),
         [svc] => {
             let mut v: Vec<String> = verbs
@@ -732,7 +772,11 @@ mod tests {
         {
             assert_eq!(
                 candidates(&n, false, &w("cloud ")),
-                ["s3", "ddb", "valkey", "vault", "check", "logout"]
+                ["s3", "ddb", "valkey", "vault", "check", "login", "logout"]
+            );
+            assert_eq!(
+                candidates(&n, false, &w("cloud login -")),
+                ["--vault", "--profile", "--json"]
             );
             assert_eq!(
                 candidates(&n, false, &w("cloud ddb ")),
@@ -800,6 +844,44 @@ mod tests {
             candidates(&n, false, &w("http send --profile dev api/p")),
             ["api/ping"]
         );
+        // `token --preset`: the profile's preset prefixes (read-only).
+        assert_eq!(
+            candidates(&n, false, &w("http token --profile dev --preset ")),
+            ["JWT"]
+        );
+        assert!(candidates(&n, false, &w("http token -")).contains(&"--preset".to_string()));
+        assert_eq!(candidates(&n, false, &w("http pre")), ["presets"]);
+    }
+
+    /// `kl cloud s3 ls` / `ddb scan` complete the names the profile
+    /// gives in any of the four keys (the resolver; no request).
+    #[cfg(feature = "tab-cloud")]
+    #[test]
+    fn cloud_completes_the_named_buckets_and_tables() {
+        let fx = crate::cloud_cmd::quick::tests::Fixture::new();
+        let envs = kludge_storage::EnvStore::new(fx.kv.clone());
+        let mut dev = envs.load("dev").unwrap().unwrap();
+        for (k, v) in [
+            ("AWS_S3_BUCKET_PREFIXES", "app, data"),
+            ("AWS_SAML_ACCOUNT", "123"),
+            ("AWS_DYNAMODB_TABLES", "legacy-1,legacy-2"),
+        ] {
+            dev.set(kludge_storage::Section::Env, k, v);
+        }
+        envs.save(&dev).unwrap();
+        let ro = Arc::new(
+            kludge_storage::SqliteStore::open_read_only(fx.dir.join("kludge.db")).unwrap(),
+        );
+        let n = Names::over(ro.clone(), ro);
+        assert_eq!(
+            candidates(&n, false, &w("cloud s3 ls ")),
+            ["app-123-us-east-1", "data-123-us-east-1"]
+        );
+        assert_eq!(
+            candidates(&n, false, &w("cloud ddb scan --profile dev l")),
+            ["legacy-1", "legacy-2"]
+        );
+        assert!(candidates(&n, false, &w("cloud login ")).contains(&"dev".to_string()));
     }
 
     /// The plan's test: `__complete notes show Mee` lists the matching
