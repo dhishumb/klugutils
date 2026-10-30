@@ -7591,33 +7591,25 @@ mod follow_root_tests {
         );
         assert_eq!(app.active, git_tab);
 
-        // Tick the way `App::run` does until the refresh merges.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        // Tick the way `App::run` does - no key - until both the status
+        // and the Log page (which lands as its own outcome) have merged.
+        // `render` is pure (it drains nothing), so reading a snapshot
+        // between ticks cannot do the merging for us. The deadline only
+        // catches a hang; the state is what is waited on.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         let mut merged = false;
-        while std::time::Instant::now() < deadline {
+        let text = loop {
             merged |= app.poll_async();
-            if merged {
-                break;
+            let buf = snapshot(&mut app, 200, 50);
+            let text: String = buf.content().iter().map(|c| c.symbol()).collect();
+            if (text.contains("polled-subject-xyz") && text.contains("untracked-poll.txt"))
+                || std::time::Instant::now() >= deadline
+            {
+                break text;
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        };
         assert!(merged, "a loop tick reported the merged refresh");
-        // The stash list / ahead-behind land as their own outcomes and
-        // can beat the refresh, so keep ticking (still no key, no
-        // render) until the channel has been quiet for a moment.
-        let mut quiet_since = std::time::Instant::now();
-        while std::time::Instant::now() < deadline
-            && quiet_since.elapsed() < std::time::Duration::from_millis(1000)
-        {
-            if app.poll_async() {
-                quiet_since = std::time::Instant::now();
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-
-        // Render is pure now, so one snapshot shows what the ticks merged.
-        let buf = snapshot(&mut app, 200, 50);
-        let text: String = buf.content().iter().map(|c| c.symbol()).collect();
         assert!(text.contains("polled-subject-xyz"), "log populated");
         assert!(text.contains("untracked-poll.txt"), "status populated");
         let _ = std::fs::remove_dir_all(dir);
