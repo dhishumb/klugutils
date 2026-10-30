@@ -53,58 +53,66 @@ one `:adblock-update`, the only network use).
 
 ## Targets
 
-| Metric | Target | 1.4.0 | Unreleased |
+| Metric | Target | 1.4.0 | 1.5.0 |
 |---|---|---|---|
-| startup, warm (macOS) | ≤ 600 ms | 3509 ms | 511 ms |
-| new tab | ≤ 25 ms | 23 ms | 22 ms |
+| startup, warm (macOS) | ≤ 600 ms | 3509 ms | 585 ms |
+| new tab | ≤ 25 ms | 23 ms | 20–29 ms (noisy, see below) |
 | blocking on, heavy page | ≤ 3% slower than off | within noise | within noise |
-| idle CPU, 10 tabs, browser process | ≤ 0.5% | 2.5% | 0.7% |
-| chrome redraws at idle | 0 | 9–11/s | 0.15/s |
-| 10 busy background tabs, all processes | ≤ 2.5% | 3.7% (Linux 83%) | 2.1% (Linux 0.2%) |
-| browser process, 10 tabs | ≤ 100 MiB | 113 MiB | 100 MiB |
-| any key to the screen, slowest (hints aside) | ≤ 4 ms | 8.9 ms (completion; dev build) | 3.0 ms (keyhint, after its delay) |
-| hint labels on 500 links | ≤ 16 ms (a 60 Hz frame) | 10 ms (dev build) | 12 ms |
+| idle CPU, 10 tabs, browser process | ≤ 0.5% | 2.5% | 0.23% |
+| chrome redraws at idle | 0 | 9–11/s | 0 |
+| 10 busy background tabs, all processes | ≤ 2.5% | 3.7% (Linux 83%) | 1.5% (Linux 0.2%) |
+| browser process, 10 tabs | ≤ 100 MiB | 113 MiB | 104 MiB |
+| any key to the screen, slowest (hints aside) | ≤ 4 ms | 8.9 ms (completion; dev build) | 3.7 ms (keyhint, after its delay) |
+| hint labels on 500 links | ≤ 16 ms (a 60 Hz frame) | 10 ms (dev build) | 20–23 ms: **missed** |
 
 ## Results
 
-macOS 27.0, M1 Max, 64 GB, release bundles, 1.4.0 and Unreleased run back to back (load
-average 3 to 5 from other work on the machine; the session section three times, startup
-twice, five runs each; medians):
+macOS 27.0, M1 Max, 64 GB, release bundles, medians of five runs. "1.5.0 (speed)" is
+the speed work alone, run back to back with 1.4.0 (load average 3 to 5 from other work on
+the machine; the session section three times, startup twice); "1.5.0" is the published
+bundle with everything else in the release merged (one full run, load average 3.9):
 
-| Metric | 1.4.0 | Unreleased |
-|---|---|---|
-| startup cold | 3544 ms | 561 ms |
-| startup warm | 3509 ms | 511 ms |
-| new tab | 23 ms | 22 ms |
-| heavy page, blocking off / on | 227 / 218 ms | 224 / 221 ms |
-| memory, 1 tab, all / browser process | 242 / 94 MiB | 239 / 89 MiB |
-| memory, 10 tabs, all / browser process | 597 / 113 MiB | 587 / 100 MiB |
-| idle CPU, 10 tabs, browser process / all | 2.48 / 3.10% | 0.72 / 1.43% |
-| 10 busy background tabs, browser process / all | 2.00 / 3.67% | 0.57 / 2.10% |
-| one busy tab visible, browser process / all | 6.4 / 31% | 1.2 / 23% |
-| RPC `js.eval` round trip | 1.45 ms | 1.06 ms |
-| 10 tabs `process-per-site` | 621 MiB (setting ignored) | 366 MiB |
+| Metric | 1.4.0 | 1.5.0 (speed) | 1.5.0 |
+|---|---|---|---|
+| startup cold | 3544 ms | 561 ms | 647 ms |
+| startup warm | 3509 ms | 511 ms | 585 ms |
+| new tab | 23 ms | 22 ms | 29 ms |
+| heavy page, blocking off / on | 227 / 218 ms | 224 / 221 ms | 206 / 224 ms |
+| memory, 1 tab, all / browser process | 242 / 94 MiB | 239 / 89 MiB | 233 / 93 MiB |
+| memory, 10 tabs, all / browser process | 597 / 113 MiB | 587 / 100 MiB | 548 / 104 MiB |
+| idle CPU, 10 tabs, browser process / all | 2.48 / 3.10% | 0.72 / 1.43% | 0.23 / 1.03% |
+| 10 busy background tabs, browser process / all | 2.00 / 3.67% | 0.57 / 2.10% | 0.40 / 1.53% |
+| one busy tab visible, browser process / all | 6.4 / 31% | 1.2 / 23% | 1.1 / 30% |
+| RPC `js.eval` round trip | 1.45 ms | 1.06 ms | 1.29 ms |
+| 10 tabs `process-per-site` | 621 MiB (setting ignored) | 366 MiB | 316 MiB (282 MiB with `low_end_device_mode`) |
 
 Key latency, macOS. 1.4.0 has no `ermine_perf` lines, so its column is a dev build of
-1.4.0 with only those lines added, against a dev build of the changes; the last column
-is the Unreleased release bundle:
+1.4.0 with only those lines added, against a dev build of the speed work; then the speed
+work's release bundle, and the published 1.5.0 bundle:
 
-| Key | 1.4.0 (dev) | Unreleased (dev) | Unreleased |
-|---|---|---|---|
-| `:` to the command line | 5.6 ms | 3.3 ms | 2.6 ms |
-| typed character, completion filtered | 1.0 ms, list 8.9 ms | 3.1 ms, same frame | 2.8 ms |
-| completion rebuild per key (CPU) | 2.5 ms | 0.3 ms | 0.4 ms |
-| `j` `k` `<Ctrl-d>` `gg` `G` to the scroll | 0.7–1.0 ms | 0.7–1.0 ms | 0.7–1.1 ms |
-| `<Down>` (Chromium's own) to the scroll; its animation | 10.5 ms; 133 ms | 0.7 ms; none | 0.6 ms; none |
-| key handled in Ermine (CPU) | 0.08 ms | 0.08 ms | 0.08 ms |
-| keyhint, after `keyhint.delay` | 1.8 ms | 3.8 ms | 3.0 ms |
-| `f` to hint labels (500 links) | 10.0 ms | 10.1 ms | 12.4 ms |
-| hint key to navigation start | 11.9 ms | 7.0 ms | 9.4 ms |
-| `o` URL Return to navigation start | 1.2 ms | 1.2 ms | 1.2 ms |
-| URL change to statusbar frame | 5.1 ms | 2.7 ms | 2.4 ms |
-| `J` `K` `<Meta-3>` to the page's next frame | 2.1–2.3 ms | 2.3–2.6 ms | 2.3–2.5 ms |
+| Key | 1.4.0 (dev) | speed (dev) | 1.5.0 (speed) | 1.5.0 |
+|---|---|---|---|---|
+| `:` to the command line | 5.6 ms | 3.3 ms | 2.6 ms | 2.8 ms |
+| typed character, completion filtered | 1.0 ms, list 8.9 ms | 3.1 ms, same frame | 2.8 ms | 3.0 ms |
+| completion rebuild per key (CPU) | 2.5 ms | 0.3 ms | 0.4 ms | 0.4 ms |
+| `j` `k` `<Ctrl-d>` `gg` `G` to the scroll | 0.7–1.0 ms | 0.7–1.0 ms | 0.7–1.1 ms | 0.6–1.1 ms |
+| `<Down>` (Chromium's own) to the scroll; its animation | 10.5 ms; 133 ms | 0.7 ms; none | 0.6 ms; none | 0.5 ms; none |
+| key handled in Ermine (CPU) | 0.08 ms | 0.08 ms | 0.08 ms | 0.08 ms |
+| keyhint, after `keyhint.delay` | 1.8 ms | 3.8 ms | 3.0 ms | 3.7 ms |
+| `f` to hint labels (500 links) | 10.0 ms | 10.1 ms | 12.4 ms | 22.8 ms |
+| hint key to navigation start | 11.9 ms | 7.0 ms | 9.4 ms | 16.5 ms |
+| `o` URL Return to navigation start | 1.2 ms | 1.2 ms | 1.2 ms | 1.3 ms |
+| URL change to statusbar frame | 5.1 ms | 2.7 ms | 2.4 ms | 2.0 ms |
+| `J` `K` `<Meta-3>` to the page's next frame | 2.1–2.3 ms | 2.3–2.6 ms | 2.3–2.5 ms | 2.3–3.5 ms |
 
-Linux, megabox (Arch, x86_64, Xvfb, software rendering), Unreleased, three runs: a
+The two hint rows and new tab are noise, not a slowdown: the same bundle lands near 10 ms
+in one run and near 20 ms in the next (the speed work's own five runs of `f`: 23.8, 12.4,
+9.3, 18.2, 10.9 ms). Run interleaved, A B A B, the speed work alone and the merged tree
+measure the same: `f` 22.0 against 22.8 ms, following 17.8 against 17.5 ms, a new tab 28
+against 28 ms. The page side follows the CPU's state: the hint discovery script took 5.6 ms
+on an idle machine and 2.9 ms with one other core busy. See "Not done yet" below.
+
+Linux, megabox (Arch, x86_64, Xvfb, software rendering), 1.5.0 before the final merges, three runs: a
 release bundle before the X11 visibility fix gave startup 219 ms cold and 218 ms warm,
 `ermine://` pages 12 to 14 ms, and 634 MiB for 10 tabs (567 MiB with `process-per-site`);
 a dev bundle with it gave a new tab in 14 ms, the heavy page in 98 ms (blocking off) and
@@ -162,3 +170,16 @@ Measured and left alone:
   ms of page script) and the labels drawn by the page.
 - A chrome change made on a timer (the keyhint after `keyhint.delay`) is drawn after the
   CEF pump that runs in the same loop iteration: 2.6 to 9 ms seen, 3 ms median.
+
+## Not done yet
+
+- **Hints miss their 16 ms target**, at 20 to 23 ms for 500 links when measured
+  interleaved. Where `f` spends it, from an instrumented build: the key to the DevTools
+  request 0.2 ms, to the page 1 ms, the discovery script 5 to 6 ms, its 130 KB answer back
+  to the browser process 4.7 ms (V8 serialisation and CEF's JSON parse), building the hint
+  session 2.3 ms, entering hint mode and building the label script 1.7 ms, the page drawing
+  500 labels about 6 ms. Following a hint: 3 ms in the key handler, 10 ms for the
+  click-time `prepare` round trip (the labels are removed just before it), 5 ms for three
+  `Input.dispatchMouseEvent` calls to the navigation. Next: a much smaller answer per
+  element, the labels drawn in the same evaluation as discovery, the labels removed after
+  the click instead of before `prepare`.
