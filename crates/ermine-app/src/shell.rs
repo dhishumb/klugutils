@@ -177,6 +177,7 @@ pub fn install(shell: Shell) {
 
 /// Take the shell out of its thread-local so it drops at a time of our choosing.
 pub fn uninstall() -> Option<Shell> {
+    drop(CLIPBOARD.with(|c| c.borrow_mut().take()));
     SHELL.with(|s| s.borrow_mut().take())
 }
 
@@ -4376,16 +4377,34 @@ fn urlencode(s: &str) -> String {
     out
 }
 
+thread_local! {
+    /// One `Clipboard` for the life of the shell, made at the first yank or paste. On X11
+    /// the copied text lives in the process that owns the selection: arboard serves it
+    /// from a thread that stops when the last `Clipboard` is dropped, so a `Clipboard`
+    /// per yank kept the text only because egui-winit's `State` holds one per window.
+    /// Dropped by `uninstall` (which hands the text to a clipboard manager, if one runs),
+    /// not during thread-local teardown.
+    static CLIPBOARD: RefCell<Option<arboard::Clipboard>> = const { RefCell::new(None) };
+}
+
+fn with_clipboard<R>(
+    f: impl FnOnce(&mut arboard::Clipboard) -> Result<R, arboard::Error>,
+) -> Result<R, String> {
+    CLIPBOARD.with(|c| {
+        let mut c = c.borrow_mut();
+        if c.is_none() {
+            *c = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
+        }
+        f(c.as_mut().expect("clipboard just made")).map_err(|e| e.to_string())
+    })
+}
+
 fn clipboard_get() -> Result<String, String> {
-    arboard::Clipboard::new()
-        .and_then(|mut c| c.get_text())
-        .map_err(|e| e.to_string())
+    with_clipboard(|c| c.get_text())
 }
 
 fn clipboard_set(text: &str) -> Result<(), String> {
-    arboard::Clipboard::new()
-        .and_then(|mut c| c.set_text(text.to_string()))
-        .map_err(|e| e.to_string())
+    with_clipboard(|c| c.set_text(text.to_string()))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -5505,12 +5524,12 @@ mod glib_pump {
     }
 
     fn poller(shared: Arc<Shared>) {
-        let mut seen = 0u64;
         loop {
-            let mut fds = {
+            // `seen`: the generation of the set being polled. The waits below block until the
+            // main thread publishes a newer one; a poll timeout re-polls without waiting.
+            let (mut fds, seen) = {
                 let guard = shared.fds.lock().unwrap();
-                seen = guard.1;
-                guard.0.clone()
+                (guard.0.clone(), guard.1)
             };
             if fds.is_empty() {
                 // Nothing to watch yet: wait for the main thread to publish a set.
