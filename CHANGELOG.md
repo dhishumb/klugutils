@@ -7,6 +7,29 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [1.3.1] — 2026-10-30
+
+**1.3.1** (patch): the story API's bearer token is fetched once and
+reused until it expires.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.3.1 && ./scripts/install.sh
+--upgrade`. **Nothing to run**: the store migrates itself (v4 adds the
+`tokens` table).
+
+### Fixed
+- **The token endpoint was asked on every call.** The token was only
+  held in memory, so each `issei story add`, and each start of the
+  TUI, took a new one. It now lives in the store's `tokens` table
+  (keyed by endpoint, client, scope and audience, masked in the store
+  tab like every secret) and is reused by every call, in this process
+  and the next, until 30 s before its `expires_in`; a token without
+  one is reused for a minute. A 401 from the API drops it, and an
+  expired row is deleted the moment it is found. The shape is kludge's
+  HTTP-tab token table. Two fetches at once are serialised, so the
+  second finds the first one's token.
+
 ## [1.3.0] — 2026-10-27
 
 **1.3.0** (minor): the install knows a machine without aalpaca or
