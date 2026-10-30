@@ -18,6 +18,13 @@ pub struct Early {
     /// `content.cookies.store` and a non-empty `auth.cookies.persist_session`: session
     /// cookies are written to disk at all (and pruned to the patterns by `cookies.rs`).
     pub store_cookies: bool,
+    /// `qt.chromium.process_model`: process-per-site-instance | process-per-site |
+    /// single-process (refused, see `warnings`).
+    pub process_model: String,
+    /// `qt.chromium.low_end_device_mode`: auto | always | never.
+    pub low_end: String,
+    /// `scrolling.smooth`: Chromium's animated keyboard and wheel scrolling.
+    pub smooth_scrolling: bool,
 }
 
 static EARLY: OnceLock<Early> = OnceLock::new();
@@ -45,6 +52,9 @@ pub fn load() -> &'static Early {
                 && !config
                     .get_str_list("auth.cookies.persist_session")
                     .is_empty(),
+            process_model: config.get_string("qt.chromium.process_model"),
+            low_end: config.get_string("qt.chromium.low_end_device_mode"),
+            smooth_scrolling: config.get_bool("scrolling.smooth"),
         }
     })
 }
@@ -108,6 +118,36 @@ pub fn switches(early: &Early) -> Vec<(&'static str, Option<String>)> {
     if early.darkmode {
         out.push(("enable-features", Some("WebContentsForceDark".into())));
     }
+    // One renderer per site instead of one per tab (site isolation stays: a process still
+    // hosts one site). `single-process` is refused (`warnings`): CEF does not support it
+    // and it puts every site in the browser process.
+    if early.process_model == "process-per-site" {
+        out.push(("process-per-site", None));
+    }
+    match early.low_end.as_str() {
+        "always" => out.push(("enable-low-end-device-mode", None)),
+        "never" => out.push(("disable-low-end-device-mode", None)),
+        _ => {} // auto: Chromium decides by the machine's memory
+    }
+    // qutebrowser's default: keyboard and wheel scrolling jump, as Ermine's own scroll
+    // commands do, instead of animating over several frames.
+    if !early.smooth_scrolling {
+        out.push(("disable-smooth-scrolling", None));
+    }
+    out
+}
+
+/// Early settings Ermine refuses, as statusbar warnings once the first tab is open.
+pub fn warnings(early: &Early) -> Vec<String> {
+    let mut out = Vec::new();
+    if early.process_model == "single-process" {
+        out.push(
+            "qt.chromium.process_model: single-process is not supported (CEF does not \
+             support it, and it runs every site inside the browser process); using \
+             process-per-site-instance"
+                .to_string(),
+        );
+    }
     out
 }
 
@@ -124,6 +164,9 @@ mod tests {
             darkmode: false,
             system_dark,
             store_cookies: true,
+            process_model: "process-per-site-instance".into(),
+            low_end: "auto".into(),
+            smooth_scrolling: true,
         }
     }
 
@@ -163,5 +206,38 @@ mod tests {
             switches(&e),
             vec![("enable-features", Some("WebContentsForceDark".into()))]
         );
+    }
+
+    #[test]
+    fn memory_and_scrolling_switches() {
+        let with = |model: &str, low_end: &str, smooth: bool| {
+            let mut e = early("system", "light", false);
+            e.process_model = model.into();
+            e.low_end = low_end.into();
+            e.smooth_scrolling = smooth;
+            (switches(&e), warnings(&e))
+        };
+        // qutebrowser's defaults, except scrolling.smooth: nothing to pass.
+        assert_eq!(
+            with("process-per-site-instance", "auto", true),
+            (vec![], vec![])
+        );
+        assert_eq!(
+            with("process-per-site", "always", false).0,
+            vec![
+                ("process-per-site", None),
+                ("enable-low-end-device-mode", None),
+                ("disable-smooth-scrolling", None)
+            ]
+        );
+        assert_eq!(
+            with("process-per-site-instance", "never", true).0,
+            vec![("disable-low-end-device-mode", None)]
+        );
+        // single-process is refused with a warning, not passed on.
+        let (s, w) = with("single-process", "auto", true);
+        assert!(s.is_empty(), "{s:?}");
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("single-process is not supported"), "{w:?}");
     }
 }

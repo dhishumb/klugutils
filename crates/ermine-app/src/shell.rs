@@ -922,6 +922,10 @@ impl Shell {
                 });
                 #[cfg(target_os = "linux")]
                 glib_pump::init();
+                // Early settings Ermine refused (shown with the config warnings).
+                self.core
+                    .config_warnings
+                    .extend(crate::early::warnings(crate::early::load()));
                 self.open_initial_tab();
             }
             UserEvent::Browser(ev) => {

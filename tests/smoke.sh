@@ -946,6 +946,42 @@ else
     pass "no panic in the log"
 fi
 
+# --- qt.chromium.process_model (a Chromium switch, read before CEF starts): with
+# process-per-site two tabs of one site share a renderer, and site isolation stays on (a
+# process still hosts one site). Each model in a fresh home directory of its own.
+model_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+python3 -I "$root/tools/testpages/serve.py" "$model_port" >"$work/model-pages.log" 2>&1 &
+model_pages_pid=$!
+# renderers MODEL: "<renderer processes with two tabs of one site> <site isolation state>"
+renderers() {
+    local home=$work/model-$1 pid n iso
+    mkdir -p "$home"
+    printf '"qt.chromium.process_model" = "%s"\n' "$1" >"$home/config.toml"
+    ERMINE_DIR=$home "$bundle/ermine" "http://127.0.0.1:$model_port/land/a" ':later 60000 quit' \
+        >"$home/ermine.log" 2>&1 &
+    pid=$!
+    ERMINE_DIR=$home retry 60 has_tabs 1 &&
+        ERMINE_DIR=$home cli ":open -t http://127.0.0.1:$model_port/land/b" >/dev/null &&
+        ERMINE_DIR=$home retry 15 has_tabs 2
+    sleep 3
+    n=$("$root/tools/memstat.sh" "$pid" 2>/dev/null | grep -c ' renderer ')
+    iso=$(grep -m1 -oE 'site isolation: [a-z]+' "$home/ermine.log" | sed 's/site isolation: //')
+    ERMINE_DIR=$home cli :quit >/dev/null 2>&1
+    local deadline=$((SECONDS + 10))
+    while kill -0 "$pid" 2>/dev/null && ((SECONDS < deadline)); do
+        sleep 0.2
+    done
+    echo "$n ${iso:-unknown}"
+}
+read -r per_instance _ <<<"$(renderers process-per-site-instance)"
+read -r per_site per_site_iso <<<"$(renderers process-per-site)"
+kill "$model_pages_pid" 2>/dev/null
+if ((per_site > 0 && per_site < per_instance)) && [[ $per_site_iso == on ]]; then
+    pass "process-per-site: $per_site renderers for two tabs of one site (default model: $per_instance), site isolation on"
+else
+    fail "process-per-site: $per_site renderers (default model: $per_instance), site isolation $per_site_iso"
+fi
+
 if ((failures > 0)); then
     echo "$failures check(s) failed"
     exit 1

@@ -101,6 +101,10 @@ pub fn read_switches() -> Switches {
 }
 
 /// The switch that turns site isolation off, from `has(switch)` and the feature lists.
+/// `--process-per-site` (`qt.chromium.process_model`) is not one: it shares a process
+/// between the tabs of one site, and a cross-site frame still gets a process of its own
+/// (`tools/perf.py --only models`: a page with a cross-site iframe runs in two renderers
+/// in both models).
 pub fn site_isolation_off(
     has: impl Fn(&str) -> bool,
     disable_features: &str,
@@ -110,7 +114,6 @@ pub fn site_isolation_off(
         "disable-site-isolation-trials",
         "single-process",
         "process-per-tab",
-        "process-per-site",
     ] {
         if has(switch) {
             return Some(format!("--{switch}"));
@@ -609,6 +612,10 @@ mod tests {
         assert_eq!(
             site_isolation_off(|s| s == "single-process", "", "").as_deref(),
             Some("--single-process")
+        );
+        assert_eq!(
+            site_isolation_off(|s| s == "process-per-site", "", ""),
+            None
         );
         assert_eq!(site_isolation_off(none, "", "WebContentsForceDark"), None);
     }

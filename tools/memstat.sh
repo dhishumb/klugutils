@@ -40,6 +40,24 @@ kind() {
         *--utility-sub-type=network.mojom.NetworkService*) echo network ;;
         *--utility-sub-type=storage.mojom.StorageService*) echo storage ;;
         *--type=utility*) echo utility ;;
+        *--type=zygote*)
+            # Linux: renderers and the GPU process are forked from a zygote and keep its
+            # command line. A zygote's leaf children are those processes: under the
+            # sandboxed zygote renderers, under the --no-zygote-sandbox one the GPU.
+            if awk -v p="$1" '$2 == p { found = 1 } END { exit !found }' <<<"$table"; then
+                echo zygote
+            else
+                local top=$1 parent
+                while parent=$(awk -v p="$top" '$1 == p { print $2 }' <<<"$table") &&
+                    [ -n "$parent" ] && [ "$parent" != "$root" ]; do
+                    top=$parent
+                done
+                case "$(ps -o args= -p "$top" 2>/dev/null)" in
+                    *--no-zygote-sandbox*) echo gpu ;;
+                    *) echo renderer ;;
+                esac
+            fi
+            ;;
         *--type=*) echo "$(sed -E 's/.*--type=([^ ]+).*/\1/' <<<"$args")" ;;
         *) if [ "$1" = "$root" ]; then echo main; else echo other; fi ;;
     esac
