@@ -397,6 +397,19 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   its tabs and closing panes are gone. Closing removes the tab from the list immediately, so
   loops that close several tabs go from the highest index down. A 3 s `quit_deadline` exits anyway. The CloseRequested-while-quitting fallback
   that drops the window is kept.
+- "Teardown watchdog expired; recording dump and terminating." (exit status 2) is
+  Chromium 156's `chrome/browser/shutdown_watchdog_mac.cc`: armed in
+  `BrowserProcessImpl::StartTearDown`, disarmed in `~ChromeBrowserMainParts`, both inside
+  `cef::shutdown()`; it `_exit(RESULT_CODE_HUNG)`s when that part takes over 10 s. Time
+  after `shutdown()` returns does not count (verified with a 13 s sleep there: exit 0).
+  Measured (1.4.x, `shut down elapsed=` in the log): 40-100 ms idle, ~0.5 s with 20 CPU
+  spinners; not reproduced in 25+ quits (`:quit`, RPC `quit`, several windows, private
+  window, DevTools, busy renderer, 5 min uptime). 16 of 141 builder logs from 0.24-1.3
+  have it, all on macOS, uptimes 26-300 s; the cause inside Chromium's teardown is open.
+- Linux clipboard: arboard on X11 serves a copy from a thread that lives while any
+  `arboard::Clipboard` exists; egui-winit's `State` holds one per window, and the shell
+  keeps its own (`CLIPBOARD` in shell.rs, dropped in `uninstall`). Verified on megabox (no
+  clipboard manager): `xclip -o` reads a yank 3 s later; it is gone after quit.
 - Cmd-Q is handled in `platform_shortcut` before the mode manager: Cocoa's menu key equivalent
   is unreliable with Chromium's view as first responder.
 - macOS edit chords: Ermine has no Edit menu, so `⌘x/c/v/a/z/⇧z` reach a parented CEF view
