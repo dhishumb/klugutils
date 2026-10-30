@@ -170,8 +170,12 @@ impl Shell {
         {
             tracing::debug!("chromium update check: {}: {e}", path.display());
         }
+        // Ermine bundles its Chromium (CEF), so there is nothing to update by hand: say so,
+        // or the alert reads as a request to the user.
         if let Some(msg) = msg {
-            self.info(msg);
+            self.info(format!(
+                "{msg}. Nothing to do: the next Ermine release brings it (ermine://version)"
+            ));
         }
     }
 

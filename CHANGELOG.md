@@ -9,6 +9,14 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Changed
+
+- The Chromium update alert at startup says what to do about it: nothing. It read
+  "Chromium security update: 156.0.8078.80 is out, Ermine runs 156.0.8078.48" and left the
+  question of how to update open; Chromium comes inside Ermine, so the update arrives with
+  the next Ermine release, once a CEF build of that Chromium exists. The line now ends
+  "Nothing to do: the next Ermine release brings it (ermine://version)".
+
 ## [1.5.1] — 2026-10-30
 
 ### Changed
