@@ -4,6 +4,20 @@ All notable changes to plyterm will be documented here. Format adapted from
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); plyterm follows
 [semantic versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A pane comes back whole after the screen locks.** While a display
+  goes away, macOS can report the window as a sliver a few pixels wide
+  rather than zero, and only zero was being ignored. The shells were
+  resized to a column or two, the scrollback reflowed into dozens of
+  rows per line, the history cap evicted most of it, and when the real
+  size returned there was too little left to fill the screen: old
+  output on the top half, blank below, new output landing in the
+  middle. A window too small to hold a 20×4 grid is now treated like a
+  zero-sized one, and the shells keep the last real size.
+
 ## [2.5.1] — 2026-10-23
 
 ### Fixed

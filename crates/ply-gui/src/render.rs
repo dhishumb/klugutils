@@ -1350,13 +1350,22 @@ impl Renderer {
     }
 
     pub fn grid_size(&self) -> (u16, u16) {
-        let reserved_top = self.title_strip_height();
-        let usable_w = (self.config.width as f32 - self.padding * 2.0).max(self.cell_width);
-        let usable_h =
-            (self.config.height as f32 - self.padding * 2.0 - reserved_top).max(self.line_height);
-        let cols = (usable_w / self.cell_width).floor().max(1.0) as u16;
-        let rows = (usable_h / self.line_height).floor().max(1.0) as u16;
-        (cols, rows)
+        let (cols, rows) = self.cells_in(self.config.width, self.config.height);
+        (cols.max(1), rows.max(1))
+    }
+
+    /// The grid a window of `size` would hold, or `None` when it is too
+    /// small to be a terminal at all (see `MIN_GRID`).
+    pub fn usable_grid(&self, size: winit::dpi::PhysicalSize<u32>) -> Option<(u16, u16)> {
+        usable_grid(self.cells_in(size.width, size.height))
+    }
+
+    fn cells_in(&self, width: u32, height: u32) -> (u16, u16) {
+        let chrome = (
+            self.padding * 2.0,
+            self.padding * 2.0 + self.title_strip_height(),
+        );
+        cells_in(width, height, chrome, (self.cell_width, self.line_height))
     }
 
     /// Drop the buffer for a pane that no longer exists in the layout.
@@ -4031,6 +4040,52 @@ fn effective_image_cells(dec: &DecodedImage, cell_w: f32, line_h: f32) -> (u16, 
 fn strip_row(strip_h: f32, row_h: f32) -> (f32, f32) {
     let row_h = row_h.min(strip_h);
     (row_h, ((strip_h - row_h) * 0.5).floor())
+}
+
+/// Whole cells in a `width` × `height` px window once `chrome` (padding,
+/// title strip) is taken off. Zero when not even one fits.
+fn cells_in(width: u32, height: u32, chrome: (f32, f32), cell: (f32, f32)) -> (u16, u16) {
+    let cols = ((width as f32 - chrome.0) / cell.0).floor().max(0.0) as u16;
+    let rows = ((height as f32 - chrome.1) / cell.1).floor().max(0.0) as u16;
+    (cols, rows)
+}
+
+/// The smallest grid a window resize is passed on to the shells at.
+/// Below it the window isn't a terminal but a transient sliver — a
+/// display going away on lock or sleep reports zero or a few pixels
+/// before the real size returns — and resizing to it destroys the
+/// scrollback: reflowing to a column or two wraps every line into
+/// dozens of rows, the history cap evicts most of them, and when the
+/// real size comes back too little is left to fill the screen.
+const MIN_GRID: (u16, u16) = (20, 4);
+
+fn usable_grid((cols, rows): (u16, u16)) -> Option<(u16, u16)> {
+    (cols >= MIN_GRID.0 && rows >= MIN_GRID.1).then_some((cols, rows))
+}
+
+#[cfg(test)]
+mod grid_tests {
+    use super::{cells_in, usable_grid};
+
+    const CHROME: (f32, f32) = (8.0, 34.0);
+    const CELL: (f32, f32) = (8.4, 18.0);
+
+    #[test]
+    fn a_sliver_of_a_window_is_not_a_grid() {
+        let grid = |w, h| usable_grid(cells_in(w, h, CHROME, CELL));
+        assert_eq!(grid(1728, 1117), Some((204, 60)));
+        // What a locked display reports: nothing, or a few pixels.
+        assert_eq!(grid(0, 0), None);
+        assert_eq!(
+            grid(1, 1117),
+            None,
+            "one column would wrap away the history"
+        );
+        assert_eq!(grid(30, 1117), None);
+        assert_eq!(grid(1728, 1), None);
+        // A small but real window still resizes the shells.
+        assert_eq!(grid(400, 300), Some((46, 14)));
+    }
 }
 
 #[cfg(test)]

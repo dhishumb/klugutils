@@ -1706,13 +1706,15 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CloseRequested => event_loop.exit(),
 
             WindowEvent::Resized(size) => {
-                // A zero-sized window (a display going away on lock or
-                // sleep, a minimise) is not a size the shells should
-                // hear about: it would round to a 1×1 PTY and every TUI
-                // would rewrap itself into nonsense. The real size follows.
-                if size.width > 0 && size.height > 0 {
+                // A window too small to hold a terminal (a display going
+                // away on lock or sleep reports zero or a sliver, a
+                // minimise) is not a size the shells should hear about:
+                // every TUI would rewrap itself into nonsense, and the
+                // reflow to a column or two evicts the scrollback, so the
+                // pane came back from a lock half blank. The real size
+                // follows.
+                if let Some((cols, rows)) = state.renderer.usable_grid(size) {
                     state.renderer.resize(size);
-                    let (cols, rows) = state.renderer.grid_size();
                     let _ = state.commands.send(ClientMsg::ResizeWindow { cols, rows });
                     state.window.request_redraw();
                 }
