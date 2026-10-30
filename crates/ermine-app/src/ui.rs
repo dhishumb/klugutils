@@ -238,6 +238,8 @@ pub struct ChromeState {
     /// `tabs.show = switching`: the tab bar stays up until then after a tab switch
     /// (shell-owned; per window).
     pub tabbar_until: Option<std::time::Instant>,
+    /// A redraw put off until the swapchain has a free image (`Gfx::not_before`).
+    pub redraw_at: Option<std::time::Instant>,
     /// First row of the completion menu that is drawn (kept across frames).
     pub completion_scroll: usize,
     /// Set by the menu when a row was clicked; the shell applies it after rendering.
@@ -322,6 +324,7 @@ impl Default for ChromeState {
             tabbar_shown: true,
             tabbar_bottom: false,
             tabbar_until: None,
+            redraw_at: None,
             completion_scroll: 0,
             clicked_item: None,
             cmdline_edited: false,
@@ -357,6 +360,9 @@ pub struct Gfx {
     state: egui_winit::State,
     pub egui_requested_redraws: u32,
     pub event_requested_redraws: u32,
+    /// When the last frame was presented, and the display's refresh interval.
+    last_present: Option<std::time::Instant>,
+    refresh: std::time::Duration,
 }
 
 impl Gfx {
@@ -430,13 +436,27 @@ impl Gfx {
             state,
             egui_requested_redraws: 0,
             event_requested_redraws: 0,
+            last_present: None,
+            refresh: refresh_interval(&window),
         }
+    }
+
+    /// When a frame can be drawn without waiting, if not now. With two swapchain images
+    /// the one to draw into is free only once the last frame is on screen: a frame drawn
+    /// within a refresh of the previous one blocked in `get_current_texture` until then,
+    /// and the main thread with it (CEF's pump, keys, RPC: a burst of `js.eval` calls was
+    /// answered one per 16 ms). The shell draws such a frame at this time instead.
+    pub fn not_before(&self) -> Option<std::time::Instant> {
+        let at = self.last_present? + self.refresh;
+        (at > std::time::Instant::now()).then_some(at)
     }
 
     pub fn resize(&mut self, size: PhysicalSize<u32>) {
         if size.width == 0 || size.height == 0 {
             return;
         }
+        // Fresh images: the resized chrome is drawn at once.
+        self.last_present = None;
         self.config.width = size.width;
         self.config.height = size.height;
         self.surface.configure(&self.device, &self.config);
@@ -458,16 +478,37 @@ impl Gfx {
         self.state.egui_input_mut().events.extend(events);
     }
 
-    pub fn render(&mut self, window: &Window, chrome: &mut ChromeState) {
+    /// Lay out the chrome with the input that arrived since the last frame; `paint` shows
+    /// the result. The shell may react to what the input changed and `rerun` first.
+    pub fn run(&mut self, window: &Window, chrome: &mut ChromeState) -> egui::FullOutput {
         let mut raw_input = self.state.take_egui_input(window);
         // The chrome is always "focused" from egui's point of view: on X11 the web view owns
         // keyboard focus and forwards command-line keys to us, and egui would otherwise drop
         // the text edit's focus whenever winit reports the window as unfocused.
         raw_input.focused = true;
-
-        let mut full_output = self.ctx.run_ui(raw_input, |ui| draw_chrome(ui, chrome));
+        let mut out = self.ctx.run_ui(raw_input, |ui| draw_chrome(ui, chrome));
         self.state
-            .handle_platform_output(window, full_output.platform_output);
+            .handle_platform_output(window, std::mem::take(&mut out.platform_output));
+        out
+    }
+
+    /// Lay out again, without new input, for state the shell changed after `run` (the
+    /// completion a command-line edit filtered): it shows in this frame instead of the
+    /// next one. The earlier pass's texture changes are kept.
+    pub fn rerun(
+        &mut self,
+        window: &Window,
+        chrome: &mut ChromeState,
+        earlier: egui::FullOutput,
+    ) -> egui::FullOutput {
+        let mut textures = earlier.textures_delta;
+        let mut out = self.run(window, chrome);
+        textures.append(std::mem::take(&mut out.textures_delta));
+        out.textures_delta = textures;
+        out
+    }
+
+    pub fn paint(&mut self, window: &Window, mut full_output: egui::FullOutput) {
         let mut textures_delta = std::mem::take(&mut full_output.textures_delta);
 
         let pixels_per_point = full_output.pixels_per_point;
@@ -550,6 +591,7 @@ impl Gfx {
                 .chain(std::iter::once(encoder.finish())),
         );
         self.queue.present(frame);
+        self.last_present = Some(std::time::Instant::now());
 
         if let Some(vp) = full_output.viewport_output.get(&egui::ViewportId::ROOT) {
             if vp.repaint_delay.is_zero() {
@@ -560,6 +602,16 @@ impl Gfx {
             }
         }
     }
+}
+
+/// The refresh interval of the window's display (60 Hz when unknown).
+fn refresh_interval(window: &Window) -> std::time::Duration {
+    let mhz = window
+        .current_monitor()
+        .and_then(|m| m.refresh_rate_millihertz())
+        .filter(|&mhz| mhz >= 20_000)
+        .unwrap_or(60_000);
+    std::time::Duration::from_micros(1_000_000_000 / mhz as u64)
 }
 
 fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
@@ -742,113 +794,121 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
 
     // The completion menu sits above the statusbar (panels nest inward, so a second bottom
     // panel lands on top of the first). The web view is shrunk by the shell to make room.
+    // Taken out while drawn (and put back below) rather than cloned: with the history
+    // listed it holds thousands of rows, and cloning them cost a millisecond a frame.
     if matches!(chrome.mode, KeyMode::Command | KeyMode::Prompt)
-        && let Some(view) = chrome.completion.clone()
-        && view.height > 0.0
+        && let Some(view) = chrome.completion.take()
     {
-        egui::Panel::bottom("completion")
-            .exact_size(view.height)
-            .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(24, 24, 27)))
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let width = ui.available_width();
-                // Short first and last columns (keys, modes, folder names) give their room to
-                // the description, which is what `:keys` and most lists are searched by.
-                let longest = |col: usize| {
-                    view.categories
-                        .iter()
-                        .flat_map(|(_, rows)| rows.iter().map(move |r| r[col].chars().count()))
-                        .max()
-                        .unwrap_or(0) as f32
-                };
-                let char_w = 7.3; // monospace 12 px
-                let first = ((longest(0) + 2.0) * char_w).clamp(width * 0.12, width * 0.42);
-                let last = ((longest(2) + 2.0) * char_w).clamp(width * 0.08, width * 0.20);
-                let cols = [first, width - first - last, last];
-                // Rows (category headers and items) in one list; scrolled by whole rows so
-                // the selected item stays visible, and by the mouse wheel.
-                let mut flat: Vec<(usize, Option<usize>)> = Vec::new();
-                for (ci, (_, rows)) in view.categories.iter().enumerate() {
-                    flat.push((ci, None));
-                    for ri in 0..rows.len() {
-                        flat.push((ci, Some(ri)));
-                    }
-                }
-                let visible = (view.height / COMPLETION_ROW_H).floor().max(1.0) as usize;
-                let max_start = flat.len().saturating_sub(visible);
-                let mut start = chrome.completion_scroll.min(max_start);
-                if let Some(sel) = view.selected
-                    && let Some(idx) = flat.iter().position(|r| *r == (sel.0, Some(sel.1)))
-                {
-                    if idx < start {
-                        start = idx.saturating_sub(1); // keep the header above in view
-                    } else if idx >= start + visible {
-                        start = idx + 1 - visible;
-                    }
-                }
-                let wheel = ui.input(|i| i.smooth_scroll_delta.y);
-                if wheel != 0.0 && ui.rect_contains_pointer(ui.max_rect()) {
-                    let rows = (-wheel / COMPLETION_ROW_H).round() as i64;
-                    start = (start as i64 + rows).clamp(0, max_start as i64) as usize;
-                }
-                chrome.completion_scroll = start;
-                for &(ci, ri) in flat.iter().skip(start).take(visible) {
-                    let (name, rows) = &view.categories[ci];
-                    let Some(ri) = ri else {
-                        let (rect, _) = ui.allocate_exact_size(
-                            egui::vec2(width, COMPLETION_ROW_H),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter()
-                            .rect_filled(rect, 0.0, egui::Color32::from_rgb(45, 45, 52));
-                        ui.painter().text(
-                            rect.left_center() + egui::vec2(6.0, 0.0),
-                            egui::Align2::LEFT_CENTER,
-                            name,
-                            egui::FontId::proportional(12.0),
-                            egui::Color32::from_rgb(200, 200, 120),
-                        );
-                        continue;
-                    };
-                    let row = &rows[ri];
-                    let selected = view.selected == Some((ci, ri));
-                    let (rect, resp) = ui.allocate_exact_size(
-                        egui::vec2(width, COMPLETION_ROW_H),
-                        egui::Sense::click(),
-                    );
-                    if selected {
-                        ui.painter()
-                            .rect_filled(rect, 0.0, egui::Color32::from_rgb(70, 90, 130));
-                    } else if resp.hovered() {
-                        ui.painter()
-                            .rect_filled(rect, 0.0, egui::Color32::from_rgb(36, 36, 42));
-                    }
-                    let colors = [
-                        egui::Color32::from_rgb(235, 235, 235),
-                        egui::Color32::from_rgb(170, 170, 170),
-                        egui::Color32::from_rgb(140, 170, 200),
-                    ];
-                    let mut x = rect.left() + 6.0;
-                    for (col, text) in row.iter().enumerate() {
-                        let clip = egui::Rect::from_min_max(
-                            egui::pos2(x, rect.top()),
-                            egui::pos2(x + cols[col] - 8.0, rect.bottom()),
-                        );
-                        ui.painter().with_clip_rect(clip).text(
-                            egui::pos2(x, rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            text,
-                            egui::FontId::monospace(12.0),
-                            colors[col],
-                        );
-                        x += cols[col];
-                    }
-                    if resp.clicked() {
-                        chrome.clicked_item = Some((ci, ri));
-                    }
-                }
-            });
+        if view.height > 0.0 {
+            draw_completion(ui, chrome, &view);
+        }
+        chrome.completion = Some(view);
     }
+}
+
+/// The completion menu (`chrome.completion`, passed as `view`).
+fn draw_completion(ui: &mut egui::Ui, chrome: &mut ChromeState, view: &CompletionView) {
+    egui::Panel::bottom("completion")
+        .exact_size(view.height)
+        .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(24, 24, 27)))
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let width = ui.available_width();
+            // Short first and last columns (keys, modes, folder names) give their room to
+            // the description, which is what `:keys` and most lists are searched by.
+            // In bytes: counting characters of every history row took longer.
+            let longest = |col: usize| {
+                view.categories
+                    .iter()
+                    .flat_map(|(_, rows)| rows.iter().map(move |r| r[col].len()))
+                    .max()
+                    .unwrap_or(0) as f32
+            };
+            let char_w = 7.3; // monospace 12 px
+            let first = ((longest(0) + 2.0) * char_w).clamp(width * 0.12, width * 0.42);
+            let last = ((longest(2) + 2.0) * char_w).clamp(width * 0.08, width * 0.20);
+            let cols = [first, width - first - last, last];
+            // Rows (category headers and items) in one list; scrolled by whole rows so
+            // the selected item stays visible, and by the mouse wheel.
+            let mut flat: Vec<(usize, Option<usize>)> = Vec::new();
+            for (ci, (_, rows)) in view.categories.iter().enumerate() {
+                flat.push((ci, None));
+                for ri in 0..rows.len() {
+                    flat.push((ci, Some(ri)));
+                }
+            }
+            let visible = (view.height / COMPLETION_ROW_H).floor().max(1.0) as usize;
+            let max_start = flat.len().saturating_sub(visible);
+            let mut start = chrome.completion_scroll.min(max_start);
+            if let Some(sel) = view.selected
+                && let Some(idx) = flat.iter().position(|r| *r == (sel.0, Some(sel.1)))
+            {
+                if idx < start {
+                    start = idx.saturating_sub(1); // keep the header above in view
+                } else if idx >= start + visible {
+                    start = idx + 1 - visible;
+                }
+            }
+            let wheel = ui.input(|i| i.smooth_scroll_delta.y);
+            if wheel != 0.0 && ui.rect_contains_pointer(ui.max_rect()) {
+                let rows = (-wheel / COMPLETION_ROW_H).round() as i64;
+                start = (start as i64 + rows).clamp(0, max_start as i64) as usize;
+            }
+            chrome.completion_scroll = start;
+            for &(ci, ri) in flat.iter().skip(start).take(visible) {
+                let (name, rows) = &view.categories[ci];
+                let Some(ri) = ri else {
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(width, COMPLETION_ROW_H),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter()
+                        .rect_filled(rect, 0.0, egui::Color32::from_rgb(45, 45, 52));
+                    ui.painter().text(
+                        rect.left_center() + egui::vec2(6.0, 0.0),
+                        egui::Align2::LEFT_CENTER,
+                        name,
+                        egui::FontId::proportional(12.0),
+                        egui::Color32::from_rgb(200, 200, 120),
+                    );
+                    continue;
+                };
+                let row = &rows[ri];
+                let selected = view.selected == Some((ci, ri));
+                let (rect, resp) = ui
+                    .allocate_exact_size(egui::vec2(width, COMPLETION_ROW_H), egui::Sense::click());
+                if selected {
+                    ui.painter()
+                        .rect_filled(rect, 0.0, egui::Color32::from_rgb(70, 90, 130));
+                } else if resp.hovered() {
+                    ui.painter()
+                        .rect_filled(rect, 0.0, egui::Color32::from_rgb(36, 36, 42));
+                }
+                let colors = [
+                    egui::Color32::from_rgb(235, 235, 235),
+                    egui::Color32::from_rgb(170, 170, 170),
+                    egui::Color32::from_rgb(140, 170, 200),
+                ];
+                let mut x = rect.left() + 6.0;
+                for (col, text) in row.iter().enumerate() {
+                    let clip = egui::Rect::from_min_max(
+                        egui::pos2(x, rect.top()),
+                        egui::pos2(x + cols[col] - 8.0, rect.bottom()),
+                    );
+                    ui.painter().with_clip_rect(clip).text(
+                        egui::pos2(x, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        text,
+                        egui::FontId::monospace(12.0),
+                        colors[col],
+                    );
+                    x += cols[col];
+                }
+                if resp.clicked() {
+                    chrome.clicked_item = Some((ci, ri));
+                }
+            }
+        });
 }
 
 pub const COMPLETION_ROW_H: f32 = 18.0;
