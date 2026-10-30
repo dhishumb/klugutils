@@ -36,8 +36,54 @@ pub struct Config {
 #[derive(Default)]
 struct State {
     config: Config,
-    hosts: HashSet<String>,
+    hosts: Hosts,
     engine: Option<adblock::Engine>,
+}
+
+/// The blocked hostnames, sorted and packed into one string, found by binary search.
+/// StevenBlack's list (77,000 hosts) takes 1.8 MiB of the browser process this way, 5.1 MiB
+/// as a `HashSet<String>`.
+#[derive(Default)]
+pub struct Hosts {
+    text: String,
+    /// Where each host starts in `text`, plus the end.
+    starts: Vec<u32>,
+}
+
+impl Hosts {
+    pub fn new(mut hosts: Vec<String>) -> Self {
+        hosts.sort_unstable();
+        hosts.dedup();
+        let mut text = String::with_capacity(hosts.iter().map(String::len).sum());
+        let mut starts = Vec::with_capacity(hosts.len() + 1);
+        for h in &hosts {
+            starts.push(text.len() as u32);
+            text.push_str(h);
+        }
+        starts.push(text.len() as u32);
+        Self { text, starts }
+    }
+
+    pub fn len(&self) -> usize {
+        self.starts.len().saturating_sub(1)
+    }
+
+    fn get(&self, i: usize) -> &str {
+        &self.text[self.starts[i] as usize..self.starts[i + 1] as usize]
+    }
+
+    pub fn contains(&self, host: &str) -> bool {
+        let (mut lo, mut hi) = (0, self.len());
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match self.get(mid).cmp(host) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
+    }
 }
 
 static STATE: LazyLock<RwLock<State>> = LazyLock::new(|| RwLock::new(State::default()));
@@ -69,17 +115,14 @@ fn adblock_cache() -> PathBuf {
     crate::ermine_dir().join("adblock-cache.dat")
 }
 
-/// Hostnames to look up for `host`: itself, then each parent domain when
-/// `content.blocking.hosts.block_subdomains` (qutebrowser's `blockutils.hostnames`).
-fn hostnames(host: &str, subdomains: bool) -> Vec<String> {
-    let mut out = vec![host.to_string()];
-    if subdomains {
-        let parts: Vec<&str> = host.split('.').collect();
-        for i in 1..parts.len().saturating_sub(1) {
-            out.push(parts[i..].join("."));
-        }
-    }
-    out
+/// Hostnames to look up for `host`: itself, then each parent domain of two labels or more
+/// when `content.blocking.hosts.block_subdomains` (qutebrowser's `blockutils.hostnames`).
+fn hostnames(host: &str, subdomains: bool) -> impl Iterator<Item = &str> {
+    let parents = host
+        .match_indices('.')
+        .map(move |(i, _)| &host[i + 1..])
+        .filter(|rest| rest.contains('.'));
+    std::iter::once(host).chain(parents.take_while(move |_| subdomains))
 }
 
 /// Map CEF's resource type to the adblock engine's request type.
@@ -128,9 +171,7 @@ pub fn should_block(url: &str, first_party: &str, request_type: &str) -> bool {
     let method = s.config.method.unwrap_or(Method::Both);
     if matches!(method, Method::Hosts | Method::Both)
         && let Some(host) = parsed.host_str()
-        && hostnames(host, s.config.block_subdomains)
-            .iter()
-            .any(|h| s.hosts.contains(h))
+        && hostnames(host, s.config.block_subdomains).any(|h| s.hosts.contains(h))
     {
         return true;
     }
@@ -190,10 +231,13 @@ pub fn load_caches(report: impl FnOnce(Result<(usize, bool), String>) + Send + '
         .spawn(move || {
             let hosts = std::fs::read_to_string(hosts_cache())
                 .map(|t| {
-                    t.lines()
-                        .map(|l| l.trim().to_string())
-                        .filter(|l| !l.is_empty())
-                        .collect::<HashSet<_>>()
+                    Hosts::new(
+                        t.lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .map(str::to_string)
+                            .collect(),
+                    )
                 })
                 .unwrap_or_default();
             let engine = std::fs::read(adblock_cache()).ok().and_then(|bytes| {
@@ -239,11 +283,9 @@ pub fn rebuild(
                 }
                 Some(adblock::Engine::new_with_filter_set(set))
             };
-            let mut lines: Vec<&String> = hosts.iter().collect();
-            lines.sort();
-            let text = lines
-                .iter()
-                .map(|s| s.as_str())
+            let hosts = Hosts::new(hosts.into_iter().collect());
+            let text = (0..hosts.len())
+                .map(|i| hosts.get(i))
                 .collect::<Vec<_>>()
                 .join("\n");
             if let Err(e) = std::fs::write(hosts_cache(), text) {
@@ -284,6 +326,9 @@ pub type SharedUpdate = Arc<std::sync::Mutex<Update>>;
 mod tests {
     use super::*;
 
+    /// The tests that set the global `STATE` take turns.
+    static STATE_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn hosts_parsing() {
         let hosts = parse_hosts(
@@ -299,17 +344,81 @@ mod tests {
         assert_eq!(hosts.len(), 4);
     }
 
+    /// The cost of one decision with real lists (docs/PERFORMANCE.md):
+    /// `ERMINE_BENCH_LISTS=DIR cargo test --release -p ermine-app should_block_cost --
+    /// --ignored --nocapture`, DIR holding the caches `:adblock-update` wrote.
+    #[test]
+    #[ignore]
+    fn should_block_cost() {
+        let _state = STATE_TESTS.lock().unwrap();
+        let dir = PathBuf::from(std::env::var("ERMINE_BENCH_LISTS").unwrap());
+        let text = std::fs::read_to_string(dir.join("blocked-hosts")).unwrap();
+        let mut engine = adblock::Engine::default();
+        engine
+            .deserialize(&std::fs::read(dir.join("adblock-cache.dat")).unwrap())
+            .unwrap();
+        {
+            let mut s = STATE.write().unwrap();
+            s.config = Config {
+                enabled: true,
+                method: Some(Method::Both),
+                block_subdomains: true,
+                whitelist: vec![],
+            };
+            s.hosts = Hosts::new(text.lines().map(str::to_string).collect());
+            s.engine = Some(engine);
+        }
+        let urls: Vec<String> = (0..2000)
+            .map(|i| format!("https://cdn{}.example.org/assets/{i}.png?v={i}", i % 7))
+            .collect();
+        let t = std::time::Instant::now();
+        let blocked = urls
+            .iter()
+            .filter(|u| should_block(u, "https://www.example.org/", "image"))
+            .count();
+        eprintln!(
+            "should_block: {:?} per request ({blocked} of {} blocked)",
+            t.elapsed() / urls.len() as u32,
+            urls.len()
+        );
+        assert!(should_block(
+            "https://cdn.example.org/prebid.js",
+            "https://www.example.org/",
+            "script"
+        ));
+    }
+
     #[test]
     fn hostname_chain() {
+        let names = |h, sub| hostnames(h, sub).collect::<Vec<_>>();
         assert_eq!(
-            hostnames("a.b.example.com", true),
+            names("a.b.example.com", true),
             vec!["a.b.example.com", "b.example.com", "example.com"]
         );
-        assert_eq!(hostnames("a.b.example.com", false), vec!["a.b.example.com"]);
+        assert_eq!(names("a.b.example.com", false), vec!["a.b.example.com"]);
+        assert_eq!(names("localhost", true), vec!["localhost"]);
+    }
+
+    #[test]
+    fn packed_hosts() {
+        let hosts = Hosts::new(
+            ["b.example", "a.example", "c.example", "a.example"]
+                .map(String::from)
+                .to_vec(),
+        );
+        assert_eq!(hosts.len(), 3);
+        for h in ["a.example", "b.example", "c.example"] {
+            assert!(hosts.contains(h), "{h}");
+        }
+        for h in ["", "a", "a.exampl", "a.examplee", "d.example", "example"] {
+            assert!(!hosts.contains(h), "{h}");
+        }
+        assert!(!Hosts::default().contains("a.example"));
     }
 
     #[test]
     fn blocking_decisions() {
+        let _state = STATE_TESTS.lock().unwrap();
         {
             let mut s = STATE.write().unwrap();
             s.config = Config {
@@ -318,7 +427,7 @@ mod tests {
                 block_subdomains: true,
                 whitelist: vec![UrlPattern::parse("*://ok.ads.example.com/*").unwrap()],
             };
-            s.hosts = ["ads.example.com".to_string()].into_iter().collect();
+            s.hosts = Hosts::new(vec!["ads.example.com".to_string()]);
         }
         assert!(should_block(
             "https://ads.example.com/x.js",
