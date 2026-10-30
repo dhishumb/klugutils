@@ -20,6 +20,15 @@ pub struct Report {
     pub output: bool,
 }
 
+/// Runs on the main thread when a process exits, with its exit code (None if killed).
+pub type OnExit = Box<dyn FnOnce(&mut Shell, Option<i32>) + Send>;
+
+/// Runs on the main thread each time the editor saved a new text.
+pub type OnEdit = Arc<dyn Fn(&mut Shell, String) + Send + Sync>;
+
+/// Runs on the main thread once the editor exited, told whether it exited cleanly.
+pub type OnEditDone = Box<dyn FnOnce(&mut Shell, bool) + Send>;
+
 pub struct Spec {
     pub what: &'static str,
     pub cmd: String,
@@ -27,7 +36,7 @@ pub struct Spec {
     pub env: Vec<(String, String)>,
     pub report: Report,
     /// Runs on the main thread after the process exits, with the exit code (None if killed).
-    pub on_exit: Option<Box<dyn FnOnce(&mut Shell, Option<i32>) + Send>>,
+    pub on_exit: Option<OnExit>,
 }
 
 pub fn expand_user(path: &str) -> String {
@@ -300,7 +309,7 @@ pub fn run_userscript(
         .map_err(|e| e.to_string())?;
 
     let cleanup_fifo = fifo.clone();
-    let on_exit: Box<dyn FnOnce(&mut Shell, Option<i32>) + Send> = Box::new(move |_s, _code| {
+    let on_exit: OnExit = Box::new(move |_s, _code| {
         // Stop the reader, then remove the pipe and the dump files.
         let fifo = cleanup_fifo;
         std::thread::spawn(move || {
@@ -322,9 +331,8 @@ pub fn run_userscript(
         on_exit: Some(on_exit),
     })
     .map(|_| ())
-    .map_err(|e| {
+    .inspect_err(|_| {
         let _ = std::fs::remove_file(&fifo);
-        e
     })
 }
 
@@ -483,8 +491,8 @@ pub fn edit_file(
     caret: Option<usize>,
     initial_text: &str,
     remove_file: bool,
-    on_update: Arc<dyn Fn(&mut Shell, String) + Send + Sync>,
-    on_done: Option<Box<dyn FnOnce(&mut Shell, bool) + Send>>,
+    on_update: OnEdit,
+    on_done: Option<OnEditDone>,
 ) -> Result<(), String> {
     let (line, column) = line_column(initial_text, caret.unwrap_or(0));
     let Some((cmd, args)) = command.split_first() else {
@@ -599,8 +607,8 @@ pub fn edit_text(
     text: &str,
     caret: Option<usize>,
     remove_file: bool,
-    on_update: Arc<dyn Fn(&mut Shell, String) + Send + Sync>,
-    on_done: Option<Box<dyn FnOnce(&mut Shell, bool) + Send>>,
+    on_update: OnEdit,
+    on_done: Option<OnEditDone>,
 ) -> Result<(), String> {
     // In the 0700 runtime directory: an editor that saves through a new file and a
     // rename gives that file the default mode, which the directory then keeps private.

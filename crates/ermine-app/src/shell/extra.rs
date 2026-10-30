@@ -91,7 +91,7 @@ impl Shell {
             Ok(c) => c,
             Err(e) => return self.error(e),
         };
-        let on_update: Arc<dyn Fn(&mut Shell, String) + Send + Sync> = Arc::new(|s, t| {
+        let on_update: crate::process::OnEdit = Arc::new(|s, t| {
             let line = t.trim_end_matches('\n').to_string();
             if s.core.modeman.mode == KeyMode::Command {
                 s.state.cmdline = format!(":{line}");
@@ -100,12 +100,12 @@ impl Shell {
                 s.request_redraw();
             }
         });
-        let on_done: Option<Box<dyn FnOnce(&mut Shell, bool) + Send>> = run.then(|| {
+        let on_done: Option<crate::process::OnEditDone> = run.then(|| {
             Box::new(|s: &mut Shell, ok: bool| {
                 if ok && s.core.modeman.mode == KeyMode::Command {
                     s.run_command_line("command-accept", None);
                 }
-            }) as Box<dyn FnOnce(&mut Shell, bool) + Send>
+            }) as crate::process::OnEditDone
         });
         if let Err(e) =
             crate::process::edit_text(command, &text, Some(text.len()), true, on_update, on_done)

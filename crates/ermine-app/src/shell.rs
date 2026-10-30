@@ -184,9 +184,12 @@ impl BrowserEvent {
 // ---------------------------------------------------------------------------------------------
 // Thread-local shell instance and the winit handler that drives it.
 
+/// A closure queued for the shell, run once it is no longer borrowed.
+type Deferred = Box<dyn FnOnce(&mut Shell)>;
+
 thread_local! {
     static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) };
-    static DEFERRED: RefCell<Vec<Box<dyn FnOnce(&mut Shell)>>> = const { RefCell::new(Vec::new()) };
+    static DEFERRED: RefCell<Vec<Deferred>> = const { RefCell::new(Vec::new()) };
 }
 
 pub fn install(shell: Shell) {
@@ -600,12 +603,27 @@ pub fn call_on_main(f: impl FnOnce(&mut Shell) + Send + 'static) {
     send(UserEvent::Call(ShellCall(Box::new(f))));
 }
 
+/// Answers a yes/no prompt.
+pub type YesNoAnswer = Box<dyn FnOnce(&mut Shell, bool) + Send>;
+
+/// Answers a text prompt; `None` when it was cancelled.
+pub type TextAnswer = Box<dyn FnOnce(&mut Shell, Option<String>) + Send>;
+
+/// Answers a user and password prompt; `None` when it was cancelled.
+pub type UserPassAnswer = Box<dyn FnOnce(&mut Shell, Option<(String, String)>) + Send>;
+
+/// Answers a choice prompt with the picked index; `None` when it was cancelled.
+pub type ChoiceAnswer = Box<dyn FnOnce(&mut Shell, Option<usize>) + Send>;
+
+/// Completion panel suggestions of a text prompt: (category name, items).
+pub type Suggestions = (String, Vec<ermine_core::completion::Item>);
+
 /// What a prompt asks for and what to do with the answer. Answer closures run on the main
 /// thread with the shell borrowed, after the prompt has been removed.
 pub enum PromptKind {
     YesNo {
         default_yes: bool,
-        on_answer: Box<dyn FnOnce(&mut Shell, bool) + Send>,
+        on_answer: YesNoAnswer,
     },
     Alert {
         on_close: Box<dyn FnOnce(&mut Shell) + Send>,
@@ -614,17 +632,17 @@ pub enum PromptKind {
         default: String,
         /// Suggestions listed in the completion panel, filtered as the answer is typed
         /// (category name, items); Tab/Up/Down pick one.
-        suggest: Option<(String, Vec<ermine_core::completion::Item>)>,
-        on_answer: Box<dyn FnOnce(&mut Shell, Option<String>) + Send>,
+        suggest: Option<Suggestions>,
+        on_answer: TextAnswer,
     },
     UserPass {
         username: Option<String>,
-        on_answer: Box<dyn FnOnce(&mut Shell, Option<(String, String)>) + Send>,
+        on_answer: UserPassAnswer,
     },
     Choice {
         items: Vec<String>,
         selected: usize,
-        on_answer: Box<dyn FnOnce(&mut Shell, Option<usize>) + Send>,
+        on_answer: ChoiceAnswer,
     },
 }
 
@@ -654,6 +672,9 @@ impl Prompt {
         }
     }
 }
+
+/// Command lines of a macro: (line, count).
+type MacroLines = Vec<(String, Option<usize>)>;
 
 pub struct Shell {
     window: Option<Arc<Window>>,
@@ -744,8 +765,8 @@ pub struct Shell {
     /// A mark jump waiting for the page it navigated to.
     pending_mark: Option<(f64, f64)>,
     /// `macro-record` in progress: register and the command lines so far.
-    macro_recording: Option<(String, Vec<(String, Option<usize>)>)>,
-    macros: HashMap<String, Vec<(String, Option<usize>)>>,
+    macro_recording: Option<(String, MacroLines)>,
+    macros: HashMap<String, MacroLines>,
     /// Count given to `macro-run` while it waits for the register key.
     macro_pending_count: Option<usize>,
     /// Periodic session autosave (`auto_save.interval`).
@@ -3459,12 +3480,7 @@ impl Shell {
         }
     }
 
-    fn ask_yesno(
-        &mut self,
-        title: String,
-        default_yes: bool,
-        on_answer: Box<dyn FnOnce(&mut Shell, bool) + Send>,
-    ) {
+    fn ask_yesno(&mut self, title: String, default_yes: bool, on_answer: YesNoAnswer) {
         self.ask(Prompt {
             title,
             kind: PromptKind::YesNo {

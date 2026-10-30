@@ -202,21 +202,20 @@ impl Shell {
             let text = v["value"].as_str().unwrap_or("").to_string();
             let caret = v["caret"].as_u64().map(|c| c as usize);
             let tab = s.current_id();
-            let on_update: Arc<dyn Fn(&mut Shell, String) + Send + Sync> =
-                Arc::new(move |s: &mut Shell, text: String| {
-                    let Some(tab) = tab else { return };
-                    let code = format!(
-                        "{EDITOR_JS}\n__ermine_editor.set({})",
-                        serde_json::to_string(&text).unwrap_or_default()
-                    );
-                    s.eval_js_result_in(tab, &code, |s, result| {
-                        if let Ok(serde_json::Value::String(r)) = result {
-                            if r == "vanished" {
-                                s.error("Element vanished while editing!".into());
-                            }
-                        }
-                    });
+            let on_update: process::OnEdit = Arc::new(move |s: &mut Shell, text: String| {
+                let Some(tab) = tab else { return };
+                let code = format!(
+                    "{EDITOR_JS}\n__ermine_editor.set({})",
+                    serde_json::to_string(&text).unwrap_or_default()
+                );
+                s.eval_js_result_in(tab, &code, |s, result| {
+                    if let Ok(serde_json::Value::String(r)) = result
+                        && r == "vanished"
+                    {
+                        s.error("Element vanished while editing!".into());
+                    }
                 });
+            });
             let remove = s.core.config.get_bool("editor.remove_file");
             if let Err(e) = s.editor_command("edit-text").and_then(|command| {
                 process::edit_text(command, &text, caret, remove, on_update, None)
@@ -240,26 +239,25 @@ impl Shell {
             args.flag("related"),
         );
         let old = url.clone();
-        let on_update: Arc<dyn Fn(&mut Shell, String) + Send + Sync> =
-            Arc::new(move |s: &mut Shell, text: String| {
-                let new = text.trim().to_string();
-                if new.is_empty() || new == old {
-                    return;
-                }
-                let flags = [
-                    (bg, "--bg"),
-                    (tab, "--tab"),
-                    (window, "--window"),
-                    (private, "--private"),
-                    (related, "--related"),
-                ]
-                .iter()
-                .filter(|(on, _)| *on)
-                .map(|(_, f)| *f)
-                .collect::<Vec<_>>()
-                .join(" ");
-                s.run_command_line(&format!("open {flags} {new}"), None);
-            });
+        let on_update: process::OnEdit = Arc::new(move |s: &mut Shell, text: String| {
+            let new = text.trim().to_string();
+            if new.is_empty() || new == old {
+                return;
+            }
+            let flags = [
+                (bg, "--bg"),
+                (tab, "--tab"),
+                (window, "--window"),
+                (private, "--private"),
+                (related, "--related"),
+            ]
+            .iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, f)| *f)
+            .collect::<Vec<_>>()
+            .join(" ");
+            s.run_command_line(&format!("open {flags} {new}"), None);
+        });
         let remove = self.core.config.get_bool("editor.remove_file");
         if let Err(e) = self
             .editor_command("edit-url")
@@ -272,24 +270,23 @@ impl Shell {
     /// `config-edit`: open `config.toml` in the editor; re-source on save unless `--no-source`.
     pub(super) fn cmd_config_edit(&mut self, no_source: bool) {
         let path = crate::ermine_dir().join("config.toml");
-        if !path.exists() {
-            if let Err(e) = std::fs::write(
+        if !path.exists()
+            && let Err(e) = std::fs::write(
                 &path,
                 "# Ermine configuration. Setting names follow qutebrowser; see README.md.\n",
-            ) {
-                return self.error(format!(
-                    "config-edit: cannot create {}: {e}",
-                    path.display()
-                ));
-            }
+            )
+        {
+            return self.error(format!(
+                "config-edit: cannot create {}: {e}",
+                path.display()
+            ));
         }
         let initial = std::fs::read_to_string(&path).unwrap_or_default();
-        let on_update: Arc<dyn Fn(&mut Shell, String) + Send + Sync> =
-            Arc::new(move |s: &mut Shell, _text: String| {
-                if !no_source {
-                    s.run_command_line("config-source", None);
-                }
-            });
+        let on_update: process::OnEdit = Arc::new(move |s: &mut Shell, _text: String| {
+            if !no_source {
+                s.run_command_line("config-source", None);
+            }
+        });
         if let Err(e) = self.editor_command("config-edit").and_then(|command| {
             process::edit_file(command, path, None, &initial, false, on_update, None)
         }) {

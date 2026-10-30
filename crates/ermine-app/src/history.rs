@@ -126,7 +126,7 @@ impl History {
     /// Entries most recent first, at most `limit` (0 = all).
     pub fn recent(&self, limit: usize) -> Vec<Entry> {
         let mut v: Vec<Entry> = self.entries.values().cloned().collect();
-        v.sort_by(|a, b| b.atime.cmp(&a.atime));
+        v.sort_by_key(|e| std::cmp::Reverse(e.atime));
         if limit > 0 {
             v.truncate(limit);
         }

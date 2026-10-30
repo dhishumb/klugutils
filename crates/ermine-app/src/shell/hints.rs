@@ -540,7 +540,7 @@ impl Shell {
                 let args = hint_args_for_command_line(args, &url);
                 self.hint_spawn(&args);
             }
-            HintTarget::Userscript => self.hint_userscript(tab, &elem, &args),
+            HintTarget::Userscript => self.hint_userscript(tab, &elem, args),
         }
     }
 
