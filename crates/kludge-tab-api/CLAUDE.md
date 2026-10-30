@@ -181,6 +181,12 @@ tab crates don't have to learn the whole app shell to compile.
   the palette and `TabAction::SwitchTab` / `CycleTab` all follow.
   Default is a no-op; keep implementations to cheap stats — it runs on
   the key path.
+- **`Tab::activated()`** — called at the end of every `App::activate`
+  (after `follow_root`) for the tab now in front, and by
+  `App::tick_attach` when a client reattaches (or a session switch
+  lands) with the tab in front. Default no-op; Git dispatches a status
+  refresh unless one is already out and re-lists a work-tree review.
+  Key path: dispatch work, never do it here.
 - **`Tab::config_changed(&Arc<Config>)`** — the shared config was
   reloaded (`!reload`, a CLI import, a Settings-tab save). Called on
   every session, from `App::sync_config`, when the hub's generation

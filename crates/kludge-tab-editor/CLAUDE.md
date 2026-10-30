@@ -32,6 +32,10 @@ highlighted.
 | `:wq` / `:x`              | Save then close active buffer           |
 | `:close` / `:close!`      | Close the active **pane** (buffer kept "hidden" — `:b N` brings it back) |
 | `:bdl` / `:bdr` / `:bdo`  | Close all buffers to the left / right / except active |
+| `:wa` / `:wall`           | Write every dirty file buffer the tab holds, in a pane or not, each through `Buffer::write_file` (the `:w` path: save rules, shared-store publish, format on save); scratch buffers are skipped. One status line: `wrote 3 files`, `nothing to write`, `wrote 2 files, skipped 1 scratch`; a failure doesn't stop the rest: `wrote 2, failed 1: <name>: <error>` (Error) (`all_buffers.rs`) |
+| `:wqa` / `:xa` (`:wqall` / `:xall`) | `:wa`, then - only when every write landed and no dirty scratch is left - close every buffer as `:q` closes one (an edit session ends with 0) |
+| `:qa` / `:qall`           | Close every buffer when none is dirty, else refuse: `2 buffers have unsaved edits: :wqa writes, :qa! discards` |
+| `:qa!` / `:qall!`         | Close every buffer, discarding (an edit session ends with 0, like `:q!`; outside one the text stays in the shared store, as with `:q!`) |
 | `:cq` / `:cquit`          | Edit session only (`kludge <file>`): close every buffer without saving and end the session with exit code 1, so the commit that started kludge as its editor aborts; elsewhere a status line says so and nothing closes |
 | Append `!`                | Force form for any of the above (`bdl!`, `bdr!`, `bdo!`) |
 | `K` (normal)              | LSP hover at the cursor                 |
@@ -589,7 +593,8 @@ so the project's real workspace comes back untouched next time.
 `take_pending_action` (drained every loop) posts `TabAction::EndSession
 { code: 0 }` once no buffer of the edit set is left, or no pane shows
 anything - so `:q`, `:q!`, `:wq`, `:x`, `ZZ`, `ZQ`, `:bd`, `:bdo`, the
-tree's `d` and `:close` on the last pane all count; buffers opened
+tree's `d`, `:close` on the last pane, `:wqa` / `:xa` and `:qa` / `:qa!`
+all count; buffers opened
 meanwhile (`:e other`) do not keep the session alive. A dirty edit-set
 file refuses `:q` as always, and `:close` on the last pane while one is
 dirty is refused too (`edit_close_refused`) instead of ending with the
@@ -598,7 +603,11 @@ discarded dirty edit-set file (`:q!`, `:cq`) also drops its shared
 document entry (`forget_discarded_edit` -> `Buffer::forget_shared`), so
 the next open of that path (the next commit message) starts from disk.
 Esc never closes an Editor buffer, so it is not a close path here.
-Tests: `edit_session_tests`.
+Tests: `edit_session_tests`; the every-buffer commands `all_buffers_tests`
+(`wa_writes_every_dirty_file_and_skips_the_scratch`,
+`a_failed_write_is_named_and_the_rest_still_land`,
+`qa_refuses_a_dirty_buffer_qa_bang_and_wqa_close_all`,
+`wqa_and_qa_bang_end_an_edit_session_with_zero`).
 
 ## Project search (`:grep`)
 

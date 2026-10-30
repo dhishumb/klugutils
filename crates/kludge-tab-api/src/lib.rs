@@ -658,6 +658,9 @@ pub trait Tab {
     /// Called when the shell brings this tab forward, with the previous tab's `search_root()`; default no-op.
     fn follow_root(&mut self, _root: &Path) {}
 
+    /// Called each time the tab is brought forward (after `follow_root`), and when a client reattaches with it in front; default no-op.
+    fn activated(&mut self) {}
+
     /// The tab's most-used keys, shown in the `?` modal as "<Tab> - most
     /// used". Order matters — most useful first. Keep it tight.
     fn hints(&self) -> Vec<(&'static str, &'static str)> {

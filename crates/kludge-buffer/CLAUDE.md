@@ -233,6 +233,12 @@ Wiring, in `buffer.rs`:
   `EditorState::capture_undo()` snapshot (the vendor patch below), so it
   undoes in one step; macro replay feeds `handle_event` with
   `macro_playing` set (no `.` recording, no re-recording).
+- **Writing**: `Buffer::write_file() -> Result<(), String>` is the `:w`
+  path (`save` is `write_file().is_ok()`), public so the Editor's `:wa`
+  writes each buffer exactly as `:w` would. `:wa` / `:wqa` / `:xa` /
+  `:qa` / `:qa!` (and the `-all` spellings) are never the buffer's: they
+  come back as `EditOutcome::Command`, host-persisted buffers included
+  (`all_buffer_command_tests`).
 - **Ex commands**: `:reg`; anything else that parses as `:s` runs
   `try_substitute` (rebuilds the text once, `commit_text_change` does
   the bookkeeping). `:'<,'>` is filled in by `:` from visual mode.

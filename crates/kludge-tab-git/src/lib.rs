@@ -152,6 +152,10 @@ pub struct GitTab {
     tx: mpsc::Sender<GitOutcome>,
     rx: mpsc::Receiver<GitOutcome>,
     in_flight: usize,
+    /// `GitOp::Refresh`es whose branches / status haven't landed yet
+    /// (`Refreshed` / `RefreshFailed`): `activated` adds none while one is
+    /// out, so flipping tabs quickly doesn't pile them up.
+    refreshing: usize,
     last_status_msg: Option<String>,
     /// The last failure's whole text (`ge` reopens it) and the popup
     /// showing it (`error_view.rs`); a `g` waiting for its `e`.
@@ -756,6 +760,7 @@ impl GitTab {
             tx,
             rx,
             in_flight: 0,
+            refreshing: 0,
             last_status_msg: None,
             last_error: None,
             error_ui: None,
@@ -969,6 +974,7 @@ impl GitTab {
                             mut branches,
                             status,
                         } => {
+                            self.refreshing = self.refreshing.saturating_sub(1);
                             // Pin the current branch to the top of the
                             // list. Rest stays in the order git emits
                             // (which is mostly alphabetical).
@@ -991,6 +997,13 @@ impl GitTab {
                             self.diff.set(label, &body);
                         }
                         GitOutcome::Error(msg) => {
+                            self.note_error(msg);
+                            if std::mem::take(&mut self.preview_awaits_refresh) {
+                                self.diff.set("(preview)", NOTHING_TO_PREVIEW);
+                            }
+                        }
+                        GitOutcome::RefreshFailed(msg) => {
+                            self.refreshing = self.refreshing.saturating_sub(1);
                             self.note_error(msg);
                             if std::mem::take(&mut self.preview_awaits_refresh) {
                                 self.diff.set("(preview)", NOTHING_TO_PREVIEW);
@@ -1132,6 +1145,7 @@ impl GitTab {
         self.in_flight = self.in_flight.saturating_add(1);
         match op {
             GitOp::Refresh => {
+                self.refreshing = self.refreshing.saturating_add(1);
                 self.refresh_side_panes(&repo, false);
                 let (query, limit) = (self.log_query.clone(), self.log_limit);
                 // The Log page runs beside branches + status and lands on
@@ -1155,7 +1169,7 @@ impl GitTab {
                     );
                     let outcome = match (b, s) {
                         (Ok(branches), Ok(status)) => GitOutcome::Refreshed { branches, status },
-                        (Err(e), _) | (_, Err(e)) => GitOutcome::Error(e),
+                        (Err(e), _) | (_, Err(e)) => GitOutcome::RefreshFailed(e),
                     };
                     let _ = tx.send(outcome);
                 });
@@ -3116,6 +3130,22 @@ impl GitTab {
         self.last_status_msg = Some("refreshing...".into());
     }
 
+    /// Re-list and re-diff the open review (`R`, and `activated` for a
+    /// work-tree / conflicts one): the cursor stays on its file, each
+    /// file keeps its fold state.
+    fn reload_review(&mut self) {
+        let Some(ui) = self.review.as_ref() else {
+            return;
+        };
+        let target = ui.target.clone();
+        let select = ui
+            .doc
+            .sections
+            .get(ui.current_section())
+            .map(|s| s.entry.path.clone());
+        self.open_review(target, select);
+    }
+
     /// Open the review view on `target`, with the cursor on `select`.
     fn open_review(&mut self, target: ReviewTarget, select: Option<String>) {
         let Some(repo) = self.current_repo().cloned() else {
@@ -3341,18 +3371,7 @@ impl GitTab {
                 self.rt
                     .spawn_blocking(move || review::viewed::save(&*kv, &repo, &id, &set));
             }
-            ReviewCmd::Reload => {
-                let Some(ui) = self.review.as_ref() else {
-                    return;
-                };
-                let target = ui.target.clone();
-                let select = ui
-                    .doc
-                    .sections
-                    .get(ui.current_section())
-                    .map(|s| s.entry.path.clone());
-                self.open_review(target, select);
-            }
+            ReviewCmd::Reload => self.reload_review(),
             ReviewCmd::StageFile { paths, unstage } => self.run_review_stage(async move {
                 let mut msg = String::new();
                 for p in paths {
@@ -4888,6 +4907,21 @@ impl Tab for GitTab {
     /// session's list (not the config) when it isn't configured.
     fn follow_root(&mut self, root: &std::path::Path) {
         self.follow_repo_of(root);
+    }
+
+    /// Brought forward: re-read the status (a file saved in the Editor
+    /// shows) unless a refresh is already out - the first build's, a repo
+    /// switch's from `follow_root`, the last visit's - and re-list a
+    /// work-tree or conflicts review. The PR pane keeps its own throttle.
+    fn activated(&mut self) {
+        if self.refreshing == 0 && self.current_repo().is_some() {
+            self.dispatch(GitOp::Refresh);
+        }
+        let on_disk =
+            |t: &ReviewTarget| matches!(t, ReviewTarget::Worktree { .. } | ReviewTarget::Conflicts);
+        if self.review.as_ref().is_some_and(|r| on_disk(&r.target)) {
+            self.reload_review();
+        }
     }
 
     /// Merge async git results, streamed commit drafts and the debounced
@@ -11282,6 +11316,130 @@ mod review_tab_tests {
     }
 
     const ALL: [&str; 3] = ["a.txt", "b.txt", "c.txt"];
+
+    /// Bringing the tab forward (`Tab::activated`) re-reads the status
+    /// once: a call while that refresh is out - the first build's, or the
+    /// previous call's - dispatches none. Counted with a logging `git`
+    /// first on the session's `PATH`, never timed.
+    #[test]
+    fn activated_refreshes_once_while_one_is_in_flight() {
+        let Some(d) = repo("activated") else {
+            return;
+        };
+        let counter = crate::ops::scratch_path("count-activated");
+        let (bin, log) = (counter.join("bin"), counter.join("git.log"));
+        crate::ops::testutil::counting_git(&bin, &log).expect("a real git");
+        let ctx = SessionCtx::new(d.clone(), "sh".into());
+        ctx.set_child_env(vec![(
+            "PATH".into(),
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )]);
+        let mut t = GitTab::new(
+            rt(),
+            Arc::new(crate::test_config()),
+            ctx,
+            Arc::new(MemKv::default()),
+        );
+        t.gh_program = "kludge-test-no-such-gh";
+        let statuses = || {
+            crate::ops::testutil::git_calls(&log)
+                .iter()
+                .filter(|c| c.starts_with("status --porcelain"))
+                .count()
+        };
+        // The first build refreshed: the first activation adds nothing.
+        assert_eq!(t.refreshing, 1);
+        t.activated();
+        assert_eq!(t.refreshing, 1, "no second refresh on the first visit");
+        assert!(wait(&mut t, 60, |t| t.settled()));
+        assert_eq!(t.refreshing, 0);
+        assert_eq!(statuses(), 1);
+        assert!(t.status.is_empty(), "a clean tree");
+
+        // A file written while another tab was in front; two quick visits.
+        std::fs::write(d.join("new.txt"), "n\n").unwrap();
+        t.activated();
+        t.activated();
+        assert_eq!(t.refreshing, 1, "one refresh out, not two");
+        assert!(wait(&mut t, 60, |t| t.settled()));
+        assert_eq!(statuses(), 2, "two activations, one git status");
+        assert!(t.status.iter().any(|f| f.path == "new.txt"));
+
+        // Once it landed, the next visit refreshes again.
+        t.activated();
+        assert!(wait(&mut t, 60, |t| t.settled()));
+        assert_eq!(statuses(), 3);
+        let _ = std::fs::remove_dir_all(d);
+        let _ = std::fs::remove_dir_all(counter);
+    }
+
+    /// A work-tree review re-lists on `activated`: a file changed on disk
+    /// shows its new text, the cursor stays on its file. A commit review
+    /// is left alone (it cannot change).
+    #[test]
+    fn activated_reloads_a_work_tree_review_but_not_a_commit_review() {
+        let Some((d, mut t)) = three_changes("activated-review") else {
+            return;
+        };
+        let new_text = |t: &GitTab, path: &str| {
+            t.review.as_ref().and_then(|r| {
+                r.doc
+                    .sections
+                    .iter()
+                    .find(|s| s.entry.path == path)
+                    .and_then(|s| s.diff.as_ref())
+                    .map(|d| d.new.src.to_string())
+            })
+        };
+        let current = |t: &GitTab| {
+            t.review.as_ref().and_then(|r| {
+                r.doc
+                    .sections
+                    .get(r.current_section())
+                    .map(|s| s.entry.path.clone())
+            })
+        };
+        // `j` to b.txt, then `Enter`: the unstaged review on b.txt.
+        press(&mut t, 'j');
+        enter(&mut t);
+        assert!(wait(&mut t, 60, |t| idle(t)
+            && new_text(t, "b.txt").as_deref() == Some("b changed\n")));
+        assert_eq!(
+            t.review.as_ref().unwrap().target,
+            ReviewTarget::Worktree { staged: false }
+        );
+        assert_eq!(current(&t).as_deref(), Some("b.txt"));
+
+        std::fs::write(d.join("b.txt"), "b changed again on disk\n").unwrap();
+        t.activated();
+        assert!(wait(&mut t, 60, |t| idle(t)
+            && new_text(t, "b.txt").as_deref()
+                == Some("b changed again on disk\n")));
+        assert_eq!(
+            current(&t).as_deref(),
+            Some("b.txt"),
+            "the cursor kept its file"
+        );
+
+        // A commit review: `activated` leaves it (same token).
+        press(&mut t, 'q');
+        press(&mut t, 'L');
+        enter(&mut t);
+        assert!(wait(&mut t, 60, |t| review_ready(t) && idle(t)));
+        assert!(matches!(
+            t.review.as_ref().unwrap().target,
+            ReviewTarget::Commit(_)
+        ));
+        let token = t.review.as_ref().unwrap().token;
+        t.activated();
+        assert_eq!(t.review.as_ref().unwrap().token, token, "not re-listed");
+        assert!(wait(&mut t, 60, idle));
+        let _ = std::fs::remove_dir_all(d);
+    }
 
     /// `+` stages everything and says how much, `U` unstages it, the
     /// Status title counts follow; SHIFT-tagged and `=`-with-SHIFT

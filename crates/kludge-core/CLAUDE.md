@@ -1510,7 +1510,9 @@ screen rows / unused fold ranges; the Files tab drops its preview and
 reloads it on the next render) and the search modal. The image
 `Picker` is kept — it is a few bytes and rebuilding it needs the
 client's tty. Standalone (`LocalFrontend`) is always attached, so it
-never sheds. Tests: `diet_tests::detached_sessions_shed_once_and_rebuild_on_reattach`,
+never sheds. The detached -> attached edge (a reattach, a session switch
+landing here) calls `Tab::activated` on the tab in front, as `activate`
+does for every tab switch: Git re-reads its status. Tests: `diet_tests::detached_sessions_shed_once_and_rebuild_on_reattach`,
 `zero_minutes_never_sheds`.
 
 ## Threads

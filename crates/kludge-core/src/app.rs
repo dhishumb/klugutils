@@ -1093,7 +1093,15 @@ impl App {
             self.process_watch = want_watch.then(|| self.sysmon.watch());
         }
         if attached {
-            self.detached_since = None;
+            // A client came back (a reattach, a session switch landing
+            // here): the tab in front is brought forward again, so it
+            // hears `activated` (Git re-reads a status that may have
+            // moved while nobody watched).
+            if self.detached_since.take().is_some()
+                && let Some(tab) = self.tabs.get_mut(self.active).and_then(|s| s.get_mut())
+            {
+                tab.activated();
+            }
             self.shed_done = false;
             return false;
         }
@@ -1220,7 +1228,8 @@ impl App {
     /// Bring tab `idx` forward, building it on its first visit. Every tab
     /// switch goes through here, so a Git tab reached from anywhere
     /// follows the repo of the tab the user came from (`Tab::follow_root`
-    /// with its `search_root()`).
+    /// with its `search_root()`), and every tab hears `Tab::activated`
+    /// (Git refreshes its status: a file saved in the Editor shows).
     fn activate(&mut self, idx: usize) {
         if idx >= self.tabs.len() || idx == self.active {
             return;
@@ -1233,6 +1242,7 @@ impl App {
         {
             self.tabs[idx].follow_root(&root);
         }
+        self.tabs[idx].activated();
     }
 
     /// `TabAction::OpenAt`: open in the Editor tab (by role, so feature
@@ -11810,6 +11820,50 @@ mod git_status_key_tests {
         press(&mut app, KeyCode::Char('='), SHIFT);
         settle(&mut app);
         assert_eq!(staged(&dir), ALL, "= with SHIFT");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The report: a file saved while the Editor was in front never showed
+    /// in Status until the client restarted. Coming back to the Git tab
+    /// through the real `activate` (not `set_active`) re-reads the status;
+    /// so does a client reattaching with Git in front.
+    #[test]
+    fn coming_back_to_git_shows_a_file_written_meanwhile() {
+        let dir = crate::search::test_dir("git-come-back");
+        if git(&dir, &["init", "-q", "-b", "main"]).is_none() {
+            eprintln!("skipped: no git");
+            return;
+        }
+        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
+        git(&dir, &["add", "."]).unwrap();
+        git(&dir, &["commit", "-q", "-m", "init"]).unwrap();
+        let mut app = test_app(test_services(), dir.clone());
+        let (git_idx, ed) = (app.roles[&TabRole::Git], app.roles[&TabRole::Editor]);
+        app.activate(ed);
+        app.activate(git_idx);
+        settle(&mut app);
+        let s = screen(&mut app);
+        assert!(s.contains("staged 0 | unstaged 0 | untracked 0"), "{s}");
+
+        app.activate(ed);
+        assert_eq!(app.active, ed);
+        std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+        settle(&mut app);
+        app.activate(git_idx);
+        settle(&mut app);
+        let s = screen(&mut app);
+        assert!(s.contains("untracked 1"), "{s}");
+        assert!(s.contains("new.txt"), "{s}");
+
+        // Detached, a file written, a client back: Status follows.
+        std::fs::write(dir.join("later.txt"), "l\n").unwrap();
+        let now = Instant::now();
+        app.tick_attach(false, now);
+        app.tick_attach(true, now);
+        settle(&mut app);
+        let s = screen(&mut app);
+        assert!(s.contains("untracked 2"), "{s}");
+        assert!(s.contains("later.txt"), "{s}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

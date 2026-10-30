@@ -531,6 +531,26 @@ way the "unavailable / no repos" error clears. A path outside any repo
 changes nothing. Selection goes through `select_repo`, so the refresh
 runs on the usual async `dispatch` path.
 
+## Refreshing when brought forward (`Tab::activated`)
+
+The shell calls `Tab::activated` at the end of every `App::activate`
+(after `follow_root`) and when a client reattaches with the tab in front
+(`App::tick_attach`, detached -> attached: a reattach or a session
+switch landing here). The tab dispatches `GitOp::Refresh` unless one is
+already out - `refreshing` counts the refreshes whose branches / status
+haven't landed (`Refreshed`, or `RefreshFailed`, the refresh's own
+`Error`) - so the first build (its constructor refreshed), a repo switch
+from `follow_root` (`select_repo` refreshed) and quick tab flips add
+none. The PR pane keeps its throttle (`refresh_side_panes(.., false)`).
+An open work-tree or conflicts review (`ReviewTarget::Worktree` /
+`Conflicts`) is re-listed like `R` (`reload_review`: the cursor's file
+selected again, fold state by path); a commit / range / stash review
+can't change and is left. Through 5.17.0 only `r` / `R` refreshed, so a
+file saved in the Editor never showed in Status until a new session
+built the tab. Tests: `review_tab_tests::activated_refreshes_once_while_one_is_in_flight`
+(a counting `git`), `activated_reloads_a_work_tree_review_but_not_a_commit_review`,
+kludge-core `git_status_key_tests::coming_back_to_git_shows_a_file_written_meanwhile`.
+
 ## Async results
 
 Every `git` / `gh` call runs on the tokio runtime and reports a

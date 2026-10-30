@@ -478,6 +478,9 @@ pub enum GitOutcome {
     /// The Git tab follows up with a Refresh.
     Done(String),
     Error(String),
+    /// A `Refresh`'s branches / status failed: an `Error` that also ends
+    /// the refresh in flight.
+    RefreshFailed(String),
     PrList(Vec<Pr>),
     PrDetail(PrDetail),
     StashList(Vec<Stash>),

@@ -2246,16 +2246,23 @@ impl Buffer {
     }
 
     fn save(&mut self) -> bool {
+        self.write_file().is_ok()
+    }
+
+    /// Write the buffer to its file exactly as `:w` does (save rules, the
+    /// shared-document publish, format on save); `Err` is the reason, also
+    /// left on the status line. The host's `:wa` calls it per buffer.
+    pub fn write_file(&mut self) -> Result<(), String> {
         if self.readonly {
             self.status = Some(("read-only buffer".into(), StatusKind::Error));
-            return false;
+            return Err("read-only buffer".into());
         }
         if self.is_scratch() {
             self.status = Some((
                 "scratch buffer - use `:w <path>` to save it under a name".into(),
                 StatusKind::Error,
             ));
-            return false;
+            return Err("scratch buffer".into());
         }
         // `[editor] trim_trailing` / `.editorconfig`: trimmed in the buffer
         // (one undo step); the final newline and line endings only on disk.
@@ -2276,11 +2283,11 @@ impl Buffer {
                     StatusKind::Info,
                 ));
                 self.after_save();
-                true
+                Ok(())
             }
             Err(e) => {
                 self.status = Some((format!("write failed: {e}"), StatusKind::Error));
-                false
+                Err(e.to_string())
             }
         }
     }
@@ -3649,6 +3656,36 @@ fn vertical_key(key: &KeyEvent, letters: bool) -> Option<bool> {
         KeyCode::Char('j') if letters => Some(true),
         KeyCode::Char('k') if letters => Some(false),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod all_buffer_command_tests {
+    use super::*;
+
+    /// `:wa` / `:wqa` / `:qa` and friends are the host's (the Editor
+    /// writes / closes every buffer): neither a plain nor a host-persisted
+    /// buffer takes them as its own `:w` / `:q`, and nothing is written.
+    #[test]
+    fn all_buffer_commands_pass_up_to_the_host() {
+        let cmds = [
+            ":wa", ":wall", ":wqa", ":wqall", ":xa", ":xall", ":qa", ":qall", ":qa!", ":qall!",
+        ];
+        for host in [false, true] {
+            for cmd in cmds {
+                let mut b = if host {
+                    Buffer::scratch_host_persisted("[note]".into(), "x\n".into())
+                } else {
+                    Buffer::scratch("[scratch]".into())
+                };
+                b.dirty = true;
+                assert!(
+                    matches!(b.execute_command(cmd), EditOutcome::Command(c) if c == cmd),
+                    "{cmd} (host-persisted: {host})"
+                );
+                assert!(b.dirty, "{cmd} wrote nothing (host-persisted: {host})");
+            }
+        }
     }
 }
 

@@ -38,6 +38,7 @@ use kludge_buffer::{
     shared::SharedDocs,
 };
 
+mod all_buffers;
 mod daily;
 mod dap_actions;
 mod dap_console;
@@ -1431,6 +1432,10 @@ impl EditorTab {
             )
         {
             self.close_preview();
+            return;
+        }
+        // Every buffer at once: `:wa`, `:wqa` / `:xa`, `:qa` (`all_buffers.rs`).
+        if self.all_buffers_command(cmd) {
             return;
         }
         if cmd == ":preview" || cmd == ":pre" {
@@ -3232,6 +3237,9 @@ impl Tab for EditorTab {
                     (":q! / :bd!", "Force close - discard unsaved changes"),
                     (":close / :close!", "Close active pane (buffer stays in list)"),
                     (":bdl / :bdr / :bdo", "Close left / right / others"),
+                    (":wa / :wall", "Write every changed file buffer, shown in a pane or not (scratch buffers are skipped)"),
+                    (":wqa / :xa", "Write every changed file buffer, then close them all (nothing closes when a write fails)"),
+                    (":qa / :qa!", "Close every buffer (refused while one has unsaved edits) / discard them all"),
                     (":cq", "Edit session (kludge <file> as $EDITOR): close everything unsaved, exit 1 (a commit aborts)"),
                     (":help / :h", "Pop up the global `?` help overlay"),
                 ],
@@ -3935,7 +3943,7 @@ const EDITOR_NORMAL_HERE: &[kludge_tab_api::HereKey] = &[
     (
         ":w / :q",
         "save / close",
-        "Write the buffer / close it (:q! discards, :wq both)",
+        "Write the buffer / close it (:q! discards, :wq both; :wa writes every buffer, :wqa / :qa all)",
     ),
     (
         "u / U",
@@ -4221,7 +4229,7 @@ const EDITOR_COMMAND_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "type",
         "command",
-        "An ex command: :e <path>, :enew, :vsp, :grep <pat>, :wsave <name>, :tab N",
+        "An ex command: :e <path>, :enew, :vsp, :grep <pat>, :wa, :qa, :wsave <name>, :tab N",
     ),
     ("Enter", "run", "Run it"),
     ("Esc", "cancel", "Back without running"),
@@ -8678,3 +8686,6 @@ mod explorer_focus_tests;
 
 #[cfg(test)]
 mod edit_session_tests;
+
+#[cfg(test)]
+mod all_buffers_tests;
