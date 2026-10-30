@@ -12,14 +12,15 @@
 //! editor choice ([`editor`]), `--check-config` ([`check`]), the JSON and Markdown viewers
 //! ([`viewer`]), the names 1.0.0 removed ([`removed`]), the settings accepted without
 //! effect ([`support`]), the tab focus stack ([`focusstack`]), URL arithmetic
-//! ([`navigate`]) and the external file picker's command ([`fileselect`]). The browser
-//! (`crates/ermine-app`) owns all I/O and turns the values and events returned here into
-//! CEF calls.
+//! ([`navigate`]), the external file picker's command ([`fileselect`]) and the Chromium
+//! update comparison ([`chromium`]). The browser (`crates/ermine-app`) owns all I/O and
+//! turns the values and events returned here into CEF calls.
 //!
 //! The developer documentation starts at `docs/dev/README.md`; `docs/dev/ARCHITECTURE.md`
 //! describes how this crate and the shell fit together.
 
 pub mod check;
+pub mod chromium;
 pub mod command;
 pub mod commands;
 pub mod completion;

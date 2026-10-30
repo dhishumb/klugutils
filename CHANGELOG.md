@@ -64,6 +64,17 @@ their `Upgrading` part here names each one.
   list shows no difference there; on Linux it decides which Hunspell dictionaries are used.
   The preference writes failed before because the `cef` crate passes an empty error string
   as a null pointer, which CEF refuses; they now pass one.
+- Ermine tells you when the Chromium it runs on is behind. Only `cargo xtask cef-check`
+  knew, and only when someone ran it. Once a day, ten seconds after the first page has
+  loaded, Ermine asks Google's version history API for the Chrome stable releases on your
+  platform newer than its Chromium (an answer of under a kilobyte; the CEF build index is
+  10 MB, so it is not fetched). When there are, the statusbar says so, at most once a day:
+  `Chromium security update: 156.0.8078.80 is out, Ermine runs 156.0.8078.48`, or `Chromium
+  157 is out`. `ermine://version` shows the latest stable release, when it was checked and
+  whether Ermine is behind, and the `version` RPC result gains an optional
+  `chromium_stable`. The answer is kept in `cache/chromium-check.json`, so restarts do not
+  ask again; being offline shows nothing. `chromium.update_check.enabled = false` turns it
+  off. The comparison is shared with `cargo xtask cef-check` (`ermine_core::chromium`).
 
 ### Changed
 

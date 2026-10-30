@@ -498,6 +498,7 @@ impl Shell {
             "<h1>Version</h1><table>\
              <tr><td class=\"k\">ermine</td><td>{}</td></tr>\
              <tr><td class=\"k\">chromium</td><td>{}</td></tr>\
+             <tr><td class=\"k\">chrome stable</td><td>{}</td></tr>\
              <tr><td class=\"k\">cef</td><td>{}</td></tr>\
              <tr><td class=\"k\">cef build date</td><td>{cef_date}</td></tr>\
              <tr><td class=\"k\">sandbox</td><td>{}</td></tr>\
@@ -512,6 +513,7 @@ impl Shell {
              they were.</p><table id=\"counts\">{}</table>",
             crate::VERSION,
             crate::chromium_version(),
+            esc(&self.chromium_check_text()),
             String::from_utf8_lossy(cef::sys::CEF_VERSION).trim_end_matches('\0'),
             esc(&hardening.sandbox_text()),
             esc(&hardening.site_isolation_text()),

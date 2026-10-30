@@ -243,6 +243,17 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   domain (Chromium looks it up by site, or by origin once it isolates one with an
   exception; verified per subdomain, same-tab, private windows). `CEF_BUILD_DATE` in
   `main.rs` is checked by `cargo xtask cef-check` (`crates/xtask/src/cef_check.rs`).
+- `crates/ermine-app/src/shell/chromium_check.rs` — the Chromium update alert
+  (`chromium.update_check.enabled`): armed by the first `Loading { false }`, runs 10 s later
+  and then daily (`next_wakeup` deadline, no thread), GETs Google's version history API
+  with `filter=version>RUNNING` through `fetch.rs` (~50 bytes when current; the CEF index
+  is 10 MB and is not fetched), keeps `cache/chromium-check.json` (`ermine_core::chromium::
+  Record`: checked, latest, branch/major, when the message was last shown), shows an info
+  message at most daily, the `chrome stable` row of `ermine://version` and `version`'s
+  `chromium_stable`. Failures log one debug line. Test knobs: `ERMINE_CHROMIUM_CHECK_URL`
+  (a `file://` path works, `fetch` reads it directly; http is refused), and
+  `ERMINE_CHROMIUM_CHECK_NOW=1` (1 s after the first load, ignores the daily memory).
+  `ermine_core::chromium` (version compare, API parsing) is shared with `cef-check`.
 - `crates/ermine-app/src/early.rs` — config read before `cef::initialize` for the
   command-line switches (auth allowlists, proxy, colour scheme, session-cookie
   persistence, `content_switches`: autoplay, smooth scrolling, reduced motion, WebRTC IP

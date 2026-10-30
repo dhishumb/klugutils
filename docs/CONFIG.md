@@ -243,6 +243,24 @@ Ermine always uses). `:prompt-open-download --pdfjs` (`<Ctrl-p>` in the download
 shows the downloaded file in a new tab. A PDF sent as an attachment
 (`Content-Disposition: attachment`) downloads.
 
+## Chromium updates
+
+Once a day, ten seconds after the first page has loaded, Ermine asks Google's version
+history API (`versionhistory.googleapis.com`) for the Chrome stable releases on your
+platform that are newer than the Chromium it runs on; the request and the answer are each
+under a kilobyte. When Chrome has a security update of the same major (`Chromium security
+update: 156.0.8078.80 is out, Ermine runs 156.0.8078.48`) or a newer major (`Chromium 157
+is out`), the statusbar says so, at most once a day, and `ermine://version` shows the latest
+stable release, when it was checked, and that Ermine is behind: time to update Ermine, or to
+ask for a release with the new Chromium. The last answer is kept in
+`cache/chromium-check.json`, so a restart does not ask again. Being offline shows nothing.
+Turn it off with
+
+```toml
+[chromium.update_check]
+enabled = false
+```
+
 ## Common settings
 
 ```toml

@@ -27,6 +27,7 @@ use urlmarks::Urlmarks;
 
 mod caret;
 mod chrome;
+mod chromium_check;
 mod downloads;
 mod extra;
 mod fileselect;
@@ -735,6 +736,8 @@ pub struct Shell {
     /// to (failed when it closes: `fail_pending_js`).
     pending_js: HashMap<i32, (i32, JsCallback)>,
     next_js_id: i32,
+    /// The Chromium update alert (`chromium_check.rs`); the shell's, not a window's.
+    chromium_check: chromium_check::ChromiumCheck,
 }
 
 impl Shell {
@@ -807,6 +810,7 @@ impl Shell {
             window_closing: false,
             pending_js: HashMap::new(),
             next_js_id: 0,
+            chromium_check: Default::default(),
         }
     }
 
@@ -851,6 +855,7 @@ impl Shell {
             self.autosave_deadline(),
             self.tabbar_deadline(),
             self.search_deadline(),
+            self.chromium_check_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -864,6 +869,7 @@ impl Shell {
         self.autosave_tick(now);
         self.tabbar_tick(now);
         self.search_tick(now);
+        self.chromium_check_tick(now);
         self.process_mode_events();
         if self.quit_deadline.is_some_and(|t| t <= now) {
             tracing::warn!("browser did not close in time; exiting anyway");
@@ -987,6 +993,7 @@ impl Shell {
                         }
                         if !is_loading {
                             self.viewer_probe(id);
+                            self.chromium_check_arm();
                         }
                         if let Some(tab) = self.tab_id_of(id) {
                             self.rpc_emit(
@@ -4102,6 +4109,7 @@ impl Shell {
     fn after_config_change(&mut self, temp: bool) {
         self.core.apply_config();
         self.sync_blocking_config();
+        self.chromium_check_config_changed();
         // Every window: tabs.show, tabs.position, downloads.position and panes.borders change
         // their layout.
         self.for_each_window(|s| {
