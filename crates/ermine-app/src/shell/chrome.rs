@@ -124,6 +124,28 @@ impl Shell {
         }
     }
 
+    /// The earliest put-off redraw of any window (`Gfx::not_before`).
+    pub(super) fn redraw_deadline(&self) -> Option<Instant> {
+        std::iter::once(self.state.redraw_at)
+            .chain(self.others.iter().map(|o| o.state.redraw_at))
+            .flatten()
+            .min()
+    }
+
+    /// Ask again for the redraws that were put off until now.
+    pub(super) fn redraw_tick(&mut self, now: Instant) {
+        let slots = std::iter::once((&self.window, &mut self.state))
+            .chain(self.others.iter_mut().map(|o| (&o.window, &mut o.state)));
+        for (window, state) in slots {
+            if state.redraw_at.is_some_and(|t| t <= now) {
+                state.redraw_at = None;
+                if let Some(w) = window {
+                    w.request_redraw();
+                }
+            }
+        }
+    }
+
     // --- every window -----------------------------------------------------------------------
 
     /// Run `f` once per window, each swapped in as the active one (`with_window`), the

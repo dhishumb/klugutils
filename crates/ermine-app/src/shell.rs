@@ -76,10 +76,20 @@ pub const STATUSBAR_H: f32 = 22.0;
 /// Used when `url.start_pages` is empty or invalid.
 const FALLBACK_PAGE: &str = "ermine://start";
 
-/// Debug counters, reported every 5 s at debug level (`RUST_LOG=debug`).
+/// `Shell::completion_cache`.
+#[derive(Default)]
+struct CompletionCache {
+    history: Vec<(String, String)>,
+    sessions: Vec<String>,
+    bindings: Vec<(String, String, String)>,
+}
+
+/// Counters reported every 5 s (`RUST_LOG=ermine_perf=debug`, read by `tools/perf.py`).
 struct Stats {
     pumps: u32,
     redraws: u32,
+    /// CEF events handled (each one syncs the chrome).
+    events: u32,
     since: Instant,
 }
 
@@ -88,20 +98,27 @@ impl Default for Stats {
         Self {
             pumps: 0,
             redraws: 0,
+            events: 0,
             since: Instant::now(),
         }
     }
 }
 
 impl Stats {
-    fn report(&mut self) {
+    /// `egui` gives the redraws egui asked for: (after a frame, for window events).
+    fn report(&mut self, egui: impl FnOnce() -> (u32, u32)) {
         let elapsed = self.since.elapsed();
         if elapsed >= Duration::from_secs(5) {
+            let (output, input) = egui();
             tracing::debug!(
-                "last {:.1}s: {} cef pumps, {} redraws",
+                target: "ermine_perf",
+                "last {:.1}s: {} cef pumps, {} redraws, {} browser events, egui asked {} + {}",
                 elapsed.as_secs_f32(),
                 self.pumps,
-                self.redraws
+                self.redraws,
+                self.events,
+                output,
+                input
             );
             *self = Self::default();
         }
@@ -660,8 +677,14 @@ pub struct Shell {
     /// Process start, for the startup budget log lines.
     started: Instant,
     first_frame_logged: bool,
+    /// A frame is being drawn: what changes now is in it, so no further redraw is asked.
+    painting: bool,
     /// The completion menu for the current command line, in command mode.
     completion: Option<Completion>,
+    /// What the completion draws from that does not change while the command line is
+    /// open (history most recent first, sessions, bindings): built on the first edit and
+    /// dropped when command mode ends, instead of copied, sorted and re-read every key.
+    completion_cache: Option<CompletionCache>,
     /// The active text prompt's suggestions filtered by what was typed (`PromptKind::Text`
     /// with `suggest`).
     prompt_completion: Option<Completion>,
@@ -778,7 +801,9 @@ impl Shell {
             delayed: Vec::new(),
             started: Instant::now(),
             first_frame_logged: false,
+            painting: false,
             completion: None,
+            completion_cache: None,
             prompt_completion: None,
             cmd_history: Vec::new(),
             history_pos: None,
@@ -845,7 +870,7 @@ impl Shell {
     fn after_pump(&mut self, took: Duration) {
         self.next_cef_work = None;
         self.stats.pumps += 1;
-        self.stats.report();
+        self.report_stats();
         // A pump that ran for longer than a heartbeat found work, and CEF does not ask
         // again for work it already has queued: without this, a pump busy past the active
         // window (a 20 MB DevTools message takes seconds) ended the heartbeat with work
@@ -879,6 +904,7 @@ impl Shell {
             self.downloads_cleanup_deadline(),
             self.autosave_deadline(),
             self.tabbar_deadline(),
+            self.redraw_deadline(),
             self.search_deadline(),
             self.discard_at,
             self.chromium_check_deadline(),
@@ -894,6 +920,7 @@ impl Shell {
         self.download_tick(now);
         self.autosave_tick(now);
         self.tabbar_tick(now);
+        self.redraw_tick(now);
         self.search_tick(now);
         self.discard_tick(now);
         self.chromium_check_tick(now);
@@ -942,6 +969,10 @@ impl Shell {
                 });
                 #[cfg(target_os = "linux")]
                 glib_pump::init();
+                // Early settings Ermine refused (shown with the config warnings).
+                self.core
+                    .config_warnings
+                    .extend(crate::early::warnings(crate::early::load()));
                 self.open_initial_tab();
             }
             UserEvent::Browser(ev) => {
@@ -961,8 +992,25 @@ impl Shell {
         pump_now
     }
 
+    fn report_stats(&mut self) {
+        let gfx = &mut self.gfx;
+        self.stats.report(|| {
+            gfx.as_mut().map_or((0, 0), |g| {
+                (
+                    std::mem::take(&mut g.egui_requested_redraws),
+                    std::mem::take(&mut g.event_requested_redraws),
+                )
+            })
+        });
+    }
+
     /// A CEF browser event, with the owning window swapped in.
     fn browser_event(&mut self, ev: BrowserEvent) {
+        self.stats.events += 1;
+        tracing::trace!(target: "ermine_perf", "browser event {}", {
+            let s = format!("{ev:?}");
+            s.chars().take(80).collect::<String>()
+        });
         {
             {
                 let _: () = match ev {
@@ -971,6 +1019,10 @@ impl Shell {
                     // not when CEF reports the browser.
                     BrowserEvent::Created { id } => {
                         tracing::trace!(id, "browser created");
+                        // X11: a pane created hidden is hidden now (`create_pane`).
+                        if cfg!(target_os = "linux") {
+                            self.relayout();
+                        }
                     }
                     BrowserEvent::Closed { id } => {
                         tracing::debug!(id, quitting = self.quitting, "browser closed");
@@ -1073,7 +1125,12 @@ impl Shell {
         }
     }
 
+    #[track_caller]
     fn request_redraw(&self) {
+        tracing::trace!(target: "ermine_perf", at = %std::panic::Location::caller(), "redraw asked");
+        if self.painting {
+            return;
+        }
         if let Some(w) = &self.window {
             w.request_redraw();
         }
@@ -1121,6 +1178,7 @@ impl Shell {
             WindowEvent::KeyboardInput {
                 event: key_event, ..
             } if key_event.state == ElementState::Pressed => {
+                tracing::debug!(target: "ermine_perf", key = ?key_event.logical_key, "key in (chrome)");
                 // Chrome keyboard path (macOS: the winit view is first responder in command
                 // mode). Bound keys run commands; the rest reach egui's text edit.
                 let core_ev = keymap::from_winit(key_event, self.winit_modifiers);
@@ -1175,12 +1233,39 @@ impl Shell {
                 }
             }
             WindowEvent::RedrawRequested => {
-                self.stats.redraws += 1;
-                self.stats.report();
-                self.state.mode = self.core.modeman.mode;
-                if let Some(g) = &mut self.gfx {
-                    g.render(&window, &mut self.state);
+                // Too soon after the last frame: drawing now would wait in the swapchain
+                // with the main thread blocked; draw when an image is free instead.
+                if let Some(at) = self.gfx.as_ref().and_then(|g| g.not_before()) {
+                    self.state.redraw_at = Some(at);
+                    return;
                 }
+                self.state.redraw_at = None;
+                self.stats.redraws += 1;
+                self.report_stats();
+                self.state.mode = self.core.modeman.mode;
+                let started = Instant::now();
+                if let Some(mut out) = self.gfx.as_mut().map(|g| g.run(&window, &mut self.state)) {
+                    // A command-line edit refilters the completion before this frame is
+                    // painted, so the list changes with the typed character (it used to
+                    // follow one frame later).
+                    if std::mem::take(&mut self.state.cmdline_edited) {
+                        let started = Instant::now();
+                        self.history_pos = None;
+                        self.painting = true;
+                        self.update_completion();
+                        self.search_incremental();
+                        self.painting = false;
+                        tracing::debug!(target: "ermine_perf", us = started.elapsed().as_micros() as u64, "completion");
+                        if let Some(g) = &mut self.gfx {
+                            out = g.rerun(&window, &mut self.state, out);
+                        }
+                    }
+                    if let Some(g) = &mut self.gfx {
+                        g.paint(&window, out);
+                    }
+                }
+                // The chrome presented a frame (`tools/perf.py`).
+                tracing::debug!(target: "ermine_perf", us = started.elapsed().as_micros() as u64, "frame");
                 if !self.first_frame_logged {
                     self.first_frame_logged = true;
                     tracing::info!(
@@ -1190,11 +1275,6 @@ impl Shell {
                 }
                 if let Some(idx) = self.state.clicked_tab.take() {
                     self.switch_to(idx);
-                }
-                if std::mem::take(&mut self.state.cmdline_edited) {
-                    self.history_pos = None;
-                    self.update_completion();
-                    self.search_incremental();
                 }
                 if let Some(sel) = self.state.clicked_item.take()
                     && let Some(c) = &mut self.completion
@@ -1328,7 +1408,17 @@ impl Shell {
             return None;
         }
         let window = self.window.clone()?;
-        let rect = self.content_rect();
+        let mut rect = self.content_rect();
+        // X11: Chromium learns that a view is hidden when another window covers it, not
+        // when it is unmapped (`platform::set_child_visible`). A pane hidden from the start
+        // is created one pixel small and left mapped; `relayout` (again once CEF reports
+        // it created) raises the current tab's panes over it, then unmaps it. Unmapped
+        // right away, it stayed "visible" to Chromium and rendered every frame: ten busy
+        // background tabs took 70% of a core, as much as visible ones.
+        if cfg!(target_os = "linux") && !visible {
+            rect.width = 1;
+            rect.height = 1;
+        }
         let parent = platform::parent_handle(&window);
         let mut window_info = WindowInfo::default().set_as_child(parent, &rect);
         // One runtime style everywhere: macOS can only do Alloy for parented views, so Linux
@@ -1362,7 +1452,8 @@ impl Shell {
             if zoom != 100 {
                 h.set_zoom_level((zoom as f64 / 100.0).ln() / 1.2f64.ln());
             }
-            if !visible {
+            // X11 hides it in `relayout`, covered first (`create_pane`).
+            if !visible && !cfg!(target_os = "linux") {
                 platform::set_child_visible(h.window_handle(), false);
             }
         }
@@ -2190,11 +2281,13 @@ impl Shell {
     }
 
     fn process_mode_events(&mut self) {
+        let mut any = false;
         loop {
             let events = self.core.modeman.take_events();
             if events.is_empty() {
                 break;
             }
+            any = true;
             for ev in events {
                 match ev {
                     ModeEvent::Execute { command, count } => self.run_command_line(&command, count),
@@ -2236,6 +2329,7 @@ impl Shell {
                         if mode == KeyMode::Command {
                             self.state.cmdline.clear();
                             self.completion = None;
+                            self.completion_cache = None;
                             self.history_pos = None;
                             self.set_completion_view();
                             self.focus_page();
@@ -2276,8 +2370,12 @@ impl Shell {
                 }
             }
         }
-        self.state.mode = self.core.modeman.mode;
-        self.request_redraw();
+        // Only when something changed: `tick` runs this at every wake-up, which is every
+        // CEF heartbeat (30 Hz) while Chromium is busy, and redrew the chrome each time.
+        if any || self.state.mode != self.core.modeman.mode {
+            self.state.mode = self.core.modeman.mode;
+            self.request_redraw();
+        }
     }
 
     // --- commands --------------------------------------------------------------------------
@@ -3774,6 +3872,7 @@ impl Shell {
         }
         if self.core.modeman.mode != KeyMode::Command {
             self.completion = None;
+            self.completion_cache = None;
             if self.active_prompt.is_none() {
                 self.set_completion_view();
             }
@@ -3806,34 +3905,43 @@ impl Shell {
                 }
             })
             .collect();
-        let max_items = self.core.config.get_int("completion.web_history.max_items");
-        let history: Vec<(String, String)> = if max_items == 0 {
-            Vec::new()
-        } else {
-            self.history
-                .recent(max_items.max(0) as usize)
-                .into_iter()
-                .map(|e| (e.url, e.title))
-                .collect()
-        };
-        let sessions = session::list();
+        // While the command name is typed only commands are listed: no cache needed yet.
+        let naming = !text.trim_start().contains(char::is_whitespace);
+        if self.completion_cache.is_none() && !naming {
+            let max_items = self.core.config.get_int("completion.web_history.max_items");
+            let history = if max_items == 0 {
+                Vec::new()
+            } else {
+                self.history
+                    .recent(max_items.max(0) as usize)
+                    .into_iter()
+                    .map(|e| (e.url, e.title))
+                    .collect()
+            };
+            self.completion_cache = Some(CompletionCache {
+                history,
+                sessions: session::list(),
+                bindings: self.all_bindings(),
+            });
+        }
+        let none = CompletionCache::default();
+        let cache = self.completion_cache.as_ref().unwrap_or(&none);
         let quickmarks: Vec<(String, String)> = self
             .urlmarks
             .quickmarks
             .iter()
             .map(|(n, u)| (n.to_string(), u.to_string()))
             .collect();
-        let bindings = self.all_bindings();
         let sources = Sources {
             registry: &self.core.registry,
             config: &self.core.config,
             tabs: &tabs,
-            history: &history,
-            sessions: &sessions,
+            history: &cache.history,
+            sessions: &cache.sessions,
             quickmarks: &quickmarks,
             bookmarks: self.urlmarks.bookmarks.as_slice(),
             folders: self.urlmarks.bookmarks.folders(),
-            bindings: &bindings,
+            bindings: &cache.bindings,
         };
         let completion = Completion::for_text(&text, &sources);
         tracing::debug!(
@@ -4630,6 +4738,9 @@ wrap_keyboard_handler! {
             let ev = event.clone();
             match event.type_ {
                 KeyEventType::RAWKEYDOWN | KeyEventType::KEYDOWN => {
+                    // `tools/perf.py` measures interaction latency from here.
+                    tracing::debug!(target: "ermine_perf", code = ev.windows_key_code, "key in");
+                    let started = Instant::now();
                     let bid = browser_id(_browser);
                     let consumed = with_shell(|s| {
                         s.activate_browser_window(bid);
@@ -4638,6 +4749,7 @@ wrap_keyboard_handler! {
                     })
                     .unwrap_or(false);
                     SWALLOW_CHAR.with(|c| c.set(consumed));
+                    tracing::debug!(target: "ermine_perf", us = started.elapsed().as_micros() as u64, "key done");
                     consumed as i32
                 }
                 // macOS still delivers the CHAR of a consumed key-down; Linux does not.
@@ -4913,6 +5025,7 @@ wrap_display_handler! {
         fn on_address_change(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, url: Option<&CefString>) {
             if frame.map(|f| f.is_main() != 0).unwrap_or(false) {
                 let url = url.map(CefString::to_string).unwrap_or_default();
+                tracing::debug!(target: "ermine_perf", %url, "address");
                 send(UserEvent::Browser(BrowserEvent::Url { id: browser_id(browser), url }));
             }
         }
@@ -4924,6 +5037,7 @@ wrap_load_handler! {
 
     impl LoadHandler {
         fn on_loading_state_change(&self, browser: Option<&mut Browser>, is_loading: ::std::os::raw::c_int, _can_go_back: ::std::os::raw::c_int, _can_go_forward: ::std::os::raw::c_int) {
+            tracing::debug!(target: "ermine_perf", is_loading, "loading");
             send(UserEvent::Browser(BrowserEvent::Loading { id: browser_id(browser), is_loading: is_loading != 0 }));
         }
     }
@@ -5421,7 +5535,7 @@ mod platform {
     use winit::window::Window;
     use x11rb::{
         connection::Connection,
-        protocol::xproto::{ConfigureWindowAux, ConnectionExt},
+        protocol::xproto::{ConfigureWindowAux, ConnectionExt, StackMode},
         rust_connection::RustConnection,
     };
 
@@ -5470,10 +5584,19 @@ mod platform {
     /// instead of moving focus around.
     pub fn focus_window_view(_window: &Window) {}
 
+    /// A shown view is also raised above its siblings: Chromium on X11 learns that a view is
+    /// hidden from it being fully covered (a VisibilityNotify), not from it being unmapped,
+    /// so `relayout` shows the current tab's panes over the others before it unmaps them.
     pub fn set_child_visible(handle: cef_window_handle_t, visible: bool) {
         with_x11(|conn| {
             let r = if visible {
-                conn.map_window(handle as u32).map(|c| c.check())
+                let above = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+                conn.map_window(handle as u32)
+                    .map(|c| c.check())
+                    .and_then(|_| {
+                        conn.configure_window(handle as u32, &above)
+                            .map(|c| c.check())
+                    })
             } else {
                 conn.unmap_window(handle as u32).map(|c| c.check())
             };

@@ -213,8 +213,9 @@ wrap_app! {
                     Some(&CefString::from("x11")),
                 );
             }
-            // auth.kerberos.*, content.proxy and the colour scheme are command-line switches,
-            // read from the config before CEF starts (`early.rs`).
+            // auth.kerberos.*, content.proxy, the colour scheme, the process model, low-end
+            // mode and smooth scrolling are command-line switches, read from the config
+            // before CEF starts (`early.rs`).
             if _process_type.is_none_or(|t| t.to_string().is_empty()) {
                 // Device APIs without UI (`hardening.rs`); Chromium passes the switch on to
                 // the renderers.
@@ -222,17 +223,29 @@ wrap_app! {
                     Some(&CefString::from("disable-blink-features")),
                     Some(&CefString::from(hardening::DISABLED_BLINK_FEATURES)),
                 );
-                for (name, value) in early::switches(early::load()) {
+                let mut switches = early::switches(early::load());
+                if cfg!(target_os = "macos") {
+                    switches.push(("disable-features", Some(early::MAC_DISABLED_FEATURES.into())));
+                }
+                for (name, value) in switches {
                     match value {
-                        Some(v) => {
-                            tracing::info!("auth: --{name}={v}");
+                        Some(mut v) => {
+                            // Feature lists add to what the command line already names.
+                            let key = CefString::from(name);
+                            if name.ends_with("-features") && cmd.has_switch(Some(&key)) != 0 {
+                                let had = CefString::from(&cmd.switch_value(Some(&key))).to_string();
+                                if !had.is_empty() {
+                                    v = format!("{had},{v}");
+                                }
+                            }
+                            tracing::info!("switch: --{name}={v}");
                             cmd.append_switch_with_value(
                                 Some(&CefString::from(name)),
                                 Some(&CefString::from(v.as_str())),
                             )
                         }
                         None => {
-                            tracing::info!("auth: --{name}");
+                            tracing::info!("switch: --{name}");
                             cmd.append_switch(Some(&CefString::from(name)))
                         }
                     }

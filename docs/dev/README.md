@@ -14,6 +14,7 @@ changing Ermine; the user-facing reference is [`docs/RPC.md`](../RPC.md),
 | [CONTRIBUTING.md](CONTRIBUTING.md) | commits, versions and the CHANGELOG, the 1.0 interface freeze, porting from qutebrowser, code style |
 | [COOKBOOK.md](COOKBOOK.md) | recipes: a command, a setting, a binding, an RPC method or event, an `ermine://` page, a hint target, a page script, a smoke check |
 | [../RELEASING.md](../RELEASING.md) | cutting a release |
+| [../PERFORMANCE.md](../PERFORMANCE.md) | `tools/perf.py`: startup, memory, CPU and key latency, the targets and the numbers per release |
 
 [`CLAUDE.md`](../../CLAUDE.md) at the repository root is the dense internal map that
 these pages are written from: every module in a line or two and the hard-won rules. Read

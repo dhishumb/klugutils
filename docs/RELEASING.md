@@ -56,6 +56,19 @@ audit above. On `megabox`, from the release commit: `cargo xtask bundle && tests
 then `VK_DRIVER_FILES=/nonexistent tests/smoke.sh` for the GL path (`SMOKE_DISPLAY=:98`
 when `:99` is taken). `docs/dev/TESTING.md` describes them.
 
+### 1b. Measure
+
+```sh
+cargo xtask bundle --release
+python3 tools/perf.py --json perf-<NEW>.json --compare perf-<PREVIOUS>.json
+```
+
+`tools/perf.py` measures startup, new tab, a heavy page, memory per process kind, idle CPU
+and key-to-screen latency on local pages, with a throwaway home directory. Add the
+release's column to `docs/PERFORMANCE.md`; a number that got worse against the previous
+release is fixed or explained in the CHANGELOG before the release goes out. Ermine is
+compared with its own earlier versions only.
+
 ### 2. Update CHANGELOG.md
 
 Move the `[Unreleased]` items into a new dated section at the top, with an **Upgrading**

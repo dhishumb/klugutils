@@ -186,8 +186,6 @@ Force a Qt platformtheme to use. This sets the `QT_QPA_PLATFORMTHEME` environmen
 
 Which Chromium process model to use. Alternative process models use less resources, but decrease security and robustness. See the following pages for more details:
 
-**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
-
 - Type: `String`
 - Default: `"process-per-site-instance"`
 - Values: `process-per-site-instance`, `process-per-site`, `single-process`
@@ -196,8 +194,6 @@ Which Chromium process model to use. Alternative process models use less resourc
 ### qt.chromium.low_end_device_mode
 
 When to use Chromium's low-end device mode. This improves the RAM usage of renderer processes, at the expense of performance.
-
-**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
 
 - Type: `String`
 - Default: `"auto"`

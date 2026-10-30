@@ -317,6 +317,11 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   ermine-core and mapped to ANSI `kVK_*` codes.
 - `scripts/install.sh`, `scripts/release.sh`, `docs/RELEASING.md` — install and release flow,
   same shape as plyterm and kludge (see below).
+- `tools/perf.py` — Ermine's own speed and memory numbers (startup, new tab, heavy page,
+  memory per process kind, idle CPU, key-to-screen latency from the `ermine_perf` log
+  points); `docs/PERFORMANCE.md` keeps a column per release. Compare Ermine with its
+  earlier versions only, never with Chrome. Measure with release bundles (blocking costs
+  40× more in a dev build).
 - `tools/testserver` — local HTTP/TLS server for header injection, Basic auth, client certs.
 - `tools/testpages` — hint/menu/link fixtures (portal menu, `<dialog>`, popover, shadow DOM,
   combobox, link zoo, scroll-locked page) and `serve.py` (threaded; `/land/...` answers 200
@@ -461,7 +466,11 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   to the shell (prompt, cmdline, downloads, message) is carried over on activation.
 - Tabs: one CEF browser per pane, all parented to the window; only the current tab's panes
   are visible (`platform::set_child_visible`: `setHidden:` / X11 map/unmap; monocle shows
-  only the focused pane). Events from CEF carry
+  only the focused pane). On X11 Chromium marks a view hidden when it is covered, not when
+  it is unmapped: `relayout` shows and raises the shown panes first, then unmaps the rest,
+  and a pane created hidden starts 1×1 and mapped and is hidden at `BrowserEvent::Created`
+  (otherwise background tabs keep rendering; `visibilityState` stays `visible`). CEF's
+  `was_hidden` does nothing for windowed browsers. Events from CEF carry
   `Browser::identifier()` and are routed by id. Browser creation is synchronous
   (`browser_host_create_browser_sync`).
 - JavaScript with a result: CEF's browser process has no evaluate-with-value, so

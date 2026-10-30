@@ -1056,14 +1056,24 @@ else
     kill "$eval_pid" 2>/dev/null
     fail "js.eval in a pane that closes: no answer within 8 s: $(cat "$work/eval.out")"
 fi
-# Whether Chromium learns that a hidden pane is hidden (macOS: setHidden: reaches it,
-# verified 1.1.1; Linux: unknown). Reported, not checked.
+# Chromium learns that a hidden pane is hidden, so it throttles it (macOS: setHidden:;
+# X11: covered by the shown panes before it is unmapped, `relayout`). Both a tab switched
+# away from and one opened in the background, which X11 never reported hidden before.
 cli :open -t ermine://version >/dev/null && sleep 1
 read -r htab hpane <<<"$(jcli current | pyj '"%s %s" % (v["id"], v["panes"][0]["id"])')"
 cli :open -t about:blank >/dev/null && sleep 1
 front=$(jcli current | pyj 'v["id"]')
+read -r btab bpane <<<"$(jcli call tab.open '{"url": "ermine://version", "background": true}' |
+    pyj '"%s %s" % (v["id"], v["panes"][0]["id"])')"
+sleep 1
 state=$(jcli call js.eval "{\"code\": \"document.visibilityState\", \"pane\": $hpane}")
-echo "INFO a background tab's document.visibilityState: $state"
+bstate=$(jcli call js.eval "{\"code\": \"document.visibilityState\", \"pane\": $bpane}")
+if [[ $state == '"hidden"' && $bstate == '"hidden"' ]]; then
+    pass "hidden panes are hidden to the page: switched away $state, opened in the background $bstate"
+else
+    fail "hidden panes: switched away $state, opened in the background $bstate (expected \"hidden\")"
+fi
+cli close "id:$btab" >/dev/null
 cli close "id:$front" >/dev/null
 cli close "id:$htab" >/dev/null
 
@@ -1090,6 +1100,42 @@ if grep -q 'panicked' "$log"; then
     fail "log has a panic: $(grep -m1 'panicked' "$log")"
 else
     pass "no panic in the log"
+fi
+
+# --- qt.chromium.process_model (a Chromium switch, read before CEF starts): with
+# process-per-site two tabs of one site share a renderer, and site isolation stays on (a
+# process still hosts one site). Each model in a fresh home directory of its own.
+model_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+python3 -I "$root/tools/testpages/serve.py" "$model_port" >"$work/model-pages.log" 2>&1 &
+model_pages_pid=$!
+# renderers MODEL: "<renderer processes with two tabs of one site> <site isolation state>"
+renderers() {
+    local home=$work/model-$1 pid n iso
+    mkdir -p "$home"
+    printf '"qt.chromium.process_model" = "%s"\n' "$1" >"$home/config.toml"
+    ERMINE_DIR=$home "$bundle/ermine" "http://127.0.0.1:$model_port/land/a" ':later 60000 quit' \
+        >"$home/ermine.log" 2>&1 &
+    pid=$!
+    ERMINE_DIR=$home retry 60 has_tabs 1 &&
+        ERMINE_DIR=$home cli ":open -t http://127.0.0.1:$model_port/land/b" >/dev/null &&
+        ERMINE_DIR=$home retry 15 has_tabs 2
+    sleep 3
+    n=$("$root/tools/memstat.sh" "$pid" 2>/dev/null | grep -c ' renderer ')
+    iso=$(grep -m1 -oE 'site isolation: [a-z]+' "$home/ermine.log" | sed 's/site isolation: //')
+    ERMINE_DIR=$home cli :quit >/dev/null 2>&1
+    local deadline=$((SECONDS + 10))
+    while kill -0 "$pid" 2>/dev/null && ((SECONDS < deadline)); do
+        sleep 0.2
+    done
+    echo "$n ${iso:-unknown}"
+}
+read -r per_instance _ <<<"$(renderers process-per-site-instance)"
+read -r per_site per_site_iso <<<"$(renderers process-per-site)"
+kill "$model_pages_pid" 2>/dev/null
+if ((per_site > 0 && per_site < per_instance)) && [[ $per_site_iso == on ]]; then
+    pass "process-per-site: $per_site renderers for two tabs of one site (default model: $per_instance), site isolation on"
+else
+    fail "process-per-site: $per_site renderers (default model: $per_instance), site isolation $per_site_iso"
 fi
 
 if ((failures > 0)); then

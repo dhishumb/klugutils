@@ -24,9 +24,23 @@ pub struct Early {
     /// default from the system locale). CEF rewrites Chromium's preference from it, so
     /// it cannot change at runtime.
     pub accept_languages: String,
+    /// `qt.chromium.process_model`: process-per-site-instance | process-per-site |
+    /// single-process (refused, see `warnings`).
+    pub process_model: String,
+    /// `qt.chromium.low_end_device_mode`: auto | always | never.
+    pub low_end: String,
 }
 
 static EARLY: OnceLock<Early> = OnceLock::new();
+
+/// Chromium features Ermine turns off on macOS (`--disable-features`). Creating the
+/// profile, inside `cef::initialize`, computes the default of Chrome's "create passkeys in
+/// iCloud Keychain" preference by asking the passkey agent over a synchronous XPC
+/// (`isDeviceConfiguredForPasskeys`, macOS 26.2 on) on the main thread: 2.1 to 2.9 s of a
+/// 3.6 s start, cold or warm (`tools/perf.py`; the stack symbolized with CEF's release
+/// symbols). With the feature off Chromium asks iCloud Drive's identity token instead,
+/// which answers at once; Ermine has no passkey UI the preference would steer.
+pub const MAC_DISABLED_FEATURES: &str = "WebAuthnICloudKeychainUseDeviceConfiguredForPasskeys";
 
 pub fn load() -> &'static Early {
     EARLY.get_or_init(|| {
@@ -55,6 +69,8 @@ pub fn load() -> &'static Early {
             accept_languages: crate::site_settings::accept_languages(
                 &config.get_string("content.headers.accept_language"),
             ),
+            process_model: config.get_string("qt.chromium.process_model"),
+            low_end: config.get_string("qt.chromium.low_end_device_mode"),
         }
     })
 }
@@ -119,6 +135,17 @@ pub fn switches(early: &Early) -> Vec<(&'static str, Option<String>)> {
         out.push(("enable-features", Some("WebContentsForceDark".into())));
     }
     out.extend(early.content.iter().cloned());
+    // One renderer per site instead of one per tab (site isolation stays: a process still
+    // hosts one site). `single-process` is refused (`warnings`): CEF does not support it
+    // and it puts every site in the browser process.
+    if early.process_model == "process-per-site" {
+        out.push(("process-per-site", None));
+    }
+    match early.low_end.as_str() {
+        "always" => out.push(("enable-low-end-device-mode", None)),
+        "never" => out.push(("disable-low-end-device-mode", None)),
+        _ => {} // auto: Chromium decides by the machine's memory
+    }
     out
 }
 
@@ -160,6 +187,20 @@ pub fn content_switches(config: &Config) -> Vec<(&'static str, Option<String>)> 
     out
 }
 
+/// Early settings Ermine refuses, as statusbar warnings once the first tab is open.
+pub fn warnings(early: &Early) -> Vec<String> {
+    let mut out = Vec::new();
+    if early.process_model == "single-process" {
+        out.push(
+            "qt.chromium.process_model: single-process is not supported (CEF does not \
+             support it, and it runs every site inside the browser process); using \
+             process-per-site-instance"
+                .to_string(),
+        );
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,6 +216,8 @@ mod tests {
             store_cookies: true,
             content: vec![],
             accept_languages: String::new(),
+            process_model: "process-per-site-instance".into(),
+            low_end: "auto".into(),
         }
     }
 
@@ -251,5 +294,33 @@ mod tests {
                 ("disk-cache-size", Some("52428800".into())),
             ]
         );
+    }
+
+    #[test]
+    fn memory_switches() {
+        let with = |model: &str, low_end: &str| {
+            let mut e = early("system", "light", false);
+            e.process_model = model.into();
+            e.low_end = low_end.into();
+            (switches(&e), warnings(&e))
+        };
+        // qutebrowser's defaults: nothing to pass.
+        assert_eq!(with("process-per-site-instance", "auto"), (vec![], vec![]));
+        assert_eq!(
+            with("process-per-site", "always").0,
+            vec![
+                ("process-per-site", None),
+                ("enable-low-end-device-mode", None)
+            ]
+        );
+        assert_eq!(
+            with("process-per-site-instance", "never").0,
+            vec![("disable-low-end-device-mode", None)]
+        );
+        // single-process is refused with a warning, not passed on.
+        let (s, w) = with("single-process", "auto");
+        assert!(s.is_empty(), "{s:?}");
+        assert_eq!(w.len(), 1);
+        assert!(w[0].contains("single-process is not supported"), "{w:?}");
     }
 }

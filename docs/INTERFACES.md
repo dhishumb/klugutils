@@ -198,8 +198,8 @@ not promised.
 
 Not promised: `ERMINE_TEST_AUTH`, `ERMINE_TEST_CLIENT_CERT`,
 `ERMINE_TEST_IGNORE_CERT_ERRORS`, `ERMINE_TEST_ENTRA_AUTHORITY`, `ERMINE_AUTH_SERVER_ALLOWLIST`,
-`ERMINE_CHROMIUM_CHECK_URL`, `ERMINE_CHROMIUM_CHECK_NOW` (test knobs), and
-`RUST_LOG` filters.
+`ERMINE_CHROMIUM_CHECK_URL`, `ERMINE_CHROMIUM_CHECK_NOW` (test knobs),
+`ERMINE_BENCH_LISTS` (a benchmark's input), and `RUST_LOG` filters.
 
 ## Pages
 
@@ -241,7 +241,8 @@ use the tab's `id` from `tab.list`, or `pane` to name a page.
 - The page scripts in `crates/ermine-app/src/js` and the globals they install.
 - The `__ermine:` console-message protocol between page scripts and the browser.
 - How Ermine uses DevTools and CEF internally.
-- The log format (`ermine.log`, `ermine://log`) and statusbar wording.
+- The log format (`ermine.log`, `ermine://log`) and statusbar wording, including the
+  `ermine_perf` lines `tools/perf.py` reads, and that script's metrics.
 - The egui chrome: how the tab bar, statusbar, completion and prompts look.
 - `cache/` and the other private files named above.
 

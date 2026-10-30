@@ -102,6 +102,9 @@ impl Shell {
                 self.wake_pane(cur, pi);
             }
         }
+        // The panes shown first, then the others hidden: on X11 the shown ones are raised
+        // over the rest, which is how Chromium learns that those are hidden.
+        let mut hidden = Vec::new();
         for (ti, tab) in self.tabs.iter().enumerate() {
             let rects = if ti == self.current {
                 tab.rects(area, gap)
@@ -117,9 +120,12 @@ impl Shell {
                         platform::set_child_bounds(h.window_handle(), &from_core(*r));
                         platform::set_child_visible(h.window_handle(), true);
                     }
-                    None => platform::set_child_visible(h.window_handle(), false),
+                    None => hidden.push(h.window_handle()),
                 }
             }
+        }
+        for handle in hidden {
+            platform::set_child_visible(handle, false);
         }
     }
 

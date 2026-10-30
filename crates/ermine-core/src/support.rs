@@ -16,8 +16,6 @@ pub const UNSUPPORTED: &[(&str, &[&str])] = &[
             "qt.force_software_rendering",
             "qt.force_platform",
             "qt.force_platformtheme",
-            "qt.chromium.process_model",
-            "qt.chromium.low_end_device_mode",
             "qt.chromium.sandboxing",
             "qt.chromium.experimental_web_platform_features",
             "qt.highdpi",
@@ -264,6 +262,8 @@ pub const AT_STARTUP: &[&str] = &[
     "content.cache.size",
     "content.hyperlink_auditing",
     "content.headers.accept_language",
+    "qt.chromium.process_model",
+    "qt.chromium.low_end_device_mode",
 ];
 
 /// Settings a tab's browser takes when it is created (CEF's `BrowserSettings` are fixed
