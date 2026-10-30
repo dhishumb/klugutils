@@ -221,7 +221,11 @@ wrap_app! {
                     Some(&CefString::from("disable-blink-features")),
                     Some(&CefString::from(hardening::DISABLED_BLINK_FEATURES)),
                 );
-                for (name, value) in early::switches(early::load()) {
+                let mut switches = early::switches(early::load());
+                if cfg!(target_os = "macos") {
+                    switches.push(("disable-features", Some(early::MAC_DISABLED_FEATURES.into())));
+                }
+                for (name, value) in switches {
                     match value {
                         Some(mut v) => {
                             // Feature lists add to what the command line already names.

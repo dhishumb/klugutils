@@ -29,6 +29,15 @@ pub struct Early {
 
 static EARLY: OnceLock<Early> = OnceLock::new();
 
+/// Chromium features Ermine turns off on macOS (`--disable-features`). Creating the
+/// profile, inside `cef::initialize`, computes the default of Chrome's "create passkeys in
+/// iCloud Keychain" preference by asking the passkey agent over a synchronous XPC
+/// (`isDeviceConfiguredForPasskeys`, macOS 26.2 on) on the main thread: 2.1 to 2.9 s of a
+/// 3.6 s start, cold or warm (`tools/perf.py`; the stack symbolized with CEF's release
+/// symbols). With the feature off Chromium asks iCloud Drive's identity token instead,
+/// which answers at once; Ermine has no passkey UI the preference would steer.
+pub const MAC_DISABLED_FEATURES: &str = "WebAuthnICloudKeychainUseDeviceConfiguredForPasskeys";
+
 pub fn load() -> &'static Early {
     EARLY.get_or_init(|| {
         let dir = crate::ermine_dir();
