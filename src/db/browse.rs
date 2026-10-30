@@ -68,6 +68,8 @@ enum MaskRule {
     KeyNamesSecret(usize),
     /// An env var whose `secret` flag (this column) is set.
     Flagged(usize),
+    /// Every row (the `tokens` table).
+    Always,
 }
 
 impl MaskRule {
@@ -77,6 +79,7 @@ impl MaskRule {
         match table {
             "settings" => at("key").map(Self::KeyNamesSecret),
             "env_vars" => at("secret").map(Self::Flagged),
+            "tokens" => Some(Self::Always),
             _ => None,
         }
     }
@@ -85,6 +88,7 @@ impl MaskRule {
         match *self {
             Self::KeyNamesSecret(key) => names_secret(&row[key]),
             Self::Flagged(secret) => row[secret] == "1",
+            Self::Always => true,
         }
     }
 }
@@ -218,7 +222,8 @@ mod tests {
                 "stories",
                 "story_repos",
                 "story_turns",
-                "profiles"
+                "profiles",
+                "tokens"
             ]
         );
         assert_eq!(t[0], ("settings".into(), 2));
@@ -325,6 +330,30 @@ mod tests {
         // The store itself is untouched.
         let stored = db.env_get(1, EnvName::Dev, "API_KEY").unwrap().unwrap();
         assert_eq!(stored.value, "sk-123");
+    }
+
+    #[test]
+    fn tokens_are_always_masked() {
+        let (_d, db) = db();
+        db.token_set(
+            "https://login/token|cid||",
+            &crate::db::CachedToken {
+                access_token: "eyJ.secret".into(),
+                expires_at: 10,
+                fetched_at: 1,
+            },
+        )
+        .unwrap();
+        let got = rows(&db, "tokens", 10).unwrap();
+        assert_eq!(
+            got,
+            vec![vec![
+                "https://login/token|cid||".to_string(),
+                MASK.to_string(),
+                "10".to_string(),
+                "1".to_string()
+            ]]
+        );
     }
 
     #[test]

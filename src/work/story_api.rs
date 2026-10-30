@@ -8,6 +8,8 @@
 //! this API when *work: story api url* is set, else Jira's REST API when
 //! a site and a token are, else not at all (the story is pasted).
 
+use std::path::Path;
+
 use anyhow::Context;
 
 use crate::config::WorkConfig;
@@ -87,17 +89,29 @@ pub fn body_for(template: &str, key: &str) -> String {
         .replace("{KEY}", &escaped)
 }
 
-/// Fetch `key` the way [`source`] says.
-pub async fn fetch(cfg: &WorkConfig, src: &Source, key: &str) -> anyhow::Result<Fetched> {
+/// Fetch `key` the way [`source`] says. `store` is the store root the
+/// API's bearer token is kept in (see [`oauth::token`]).
+pub async fn fetch(
+    cfg: &WorkConfig,
+    src: &Source,
+    key: &str,
+    store: Option<&Path>,
+) -> anyhow::Result<Fetched> {
     match src {
         Source::Jira(site) => jira::fetch(cfg, site, key).await,
-        Source::Api(site) => fetch_api(cfg, site, key).await,
+        Source::Api(site) => fetch_api(cfg, site, key, store).await,
     }
 }
 
 /// Call the story API for `key` with a bearer token (when a token
-/// endpoint is set) and read the issue out of the reply.
-pub async fn fetch_api(cfg: &WorkConfig, site: &str, key: &str) -> anyhow::Result<Fetched> {
+/// endpoint is set; the store's, else a fresh one kept there) and read
+/// the issue out of the reply.
+pub async fn fetch_api(
+    cfg: &WorkConfig,
+    site: &str,
+    key: &str,
+    store: Option<&Path>,
+) -> anyhow::Result<Fetched> {
     let url = cfg.story_api_url.trim();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
@@ -110,7 +124,7 @@ pub async fn fetch_api(cfg: &WorkConfig, site: &str, key: &str) -> anyhow::Resul
     };
     let token = match &tc {
         Some(tc) => Some(
-            oauth::token(&client, tc)
+            oauth::token(&client, tc, store)
                 .await
                 .map_err(anyhow::Error::msg)?
                 .0,
@@ -148,7 +162,7 @@ pub async fn fetch_api(cfg: &WorkConfig, site: &str, key: &str) -> anyhow::Resul
         if status.as_u16() == 401
             && let Some(tc) = &tc
         {
-            oauth::forget(tc);
+            oauth::forget(tc, store);
         }
         let hint = match status.as_u16() {
             401 | 403 => "the story API refused the token: check the token: … settings",

@@ -22,6 +22,8 @@ pub struct Engine {
     rt: tokio::runtime::Runtime,
     sup: Supervisor,
     tx: UiSender<Msg>,
+    /// The store root (the story API's token is kept there).
+    store_root: PathBuf,
 }
 
 impl Engine {
@@ -34,7 +36,7 @@ impl Engine {
         let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel::<RunEvent>();
         let sup = {
             let _g = rt.enter();
-            spawn_supervisor(store_root, etx)
+            spawn_supervisor(store_root.clone(), etx)
         };
         let tx2 = tx.clone();
         rt.spawn(async move {
@@ -42,14 +44,20 @@ impl Engine {
                 tx2.app(Msg::Run(ev));
             }
         });
-        Ok(Self { rt, sup, tx })
+        Ok(Self {
+            rt,
+            sup,
+            tx,
+            store_root,
+        })
     }
 
     /// Fetch `key` from `src` (the story API or Jira) in the background.
     pub fn fetch_story(&self, cfg: WorkConfig, src: crate::work::story_api::Source, key: String) {
         let tx = self.tx.clone();
+        let store = self.store_root.clone();
         self.rt.spawn(async move {
-            let result = crate::work::story_api::fetch(&cfg, &src, &key)
+            let result = crate::work::story_api::fetch(&cfg, &src, &key, Some(&store))
                 .await
                 .map_err(|e| format!("{e:#}"));
             tx.app(Msg::Work(WorkEvent::Fetched { key, result }));

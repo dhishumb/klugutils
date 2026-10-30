@@ -235,8 +235,9 @@ call, and the *token: …* settings get its bearer token from an OAuth
 endpoint first: *token: url*, *client id* and *client secret* (the
 client credentials grant); *scope*, *audience*, *payload* (`form` or
 `json`) and *extra* (`k=v,k2=v2`, which also renames `grant_type` for
-an endpoint that wants its own) when it wants them. The token is kept in memory
-until it expires and fetched again after a 401. The reply is read as a
+an endpoint that wants its own) when it wants them. The token is kept in
+the store until it expires (every call, and the next start, reuses it)
+and fetched again after a 401. The reply is read as a
 Jira issue document wherever it sits (top level, `issue`, `data`,
 `issues[0]`); anything else lands in the story's text as it came, so
 you can see what the API said. The token and secret are masked in

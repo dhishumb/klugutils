@@ -1,22 +1,25 @@
 //! An OAuth 2 token for the story API: the client credentials grant
-//! against a token endpoint, the token cached in memory until it
-//! expires. The request shapes and the response reader are copied from
-//! kludge's `kludge-oauth` crate (MIT), minus its profile-key presets
-//! and its password grant: issei has one endpoint, set in Settings
-//! (*token: …*), with a client id and secret. An endpoint that wants
-//! another `grant_type` or more fields gets them from *token: extra*.
+//! against a token endpoint, the token kept in the store's `tokens`
+//! table until it expires, so one token serves every call, in this
+//! process and the next ([`token`]; the staleness rule is
+//! [`CachedToken::still_good`]). The request shapes and the response
+//! reader are copied from kludge's `kludge-oauth` crate (MIT), minus
+//! its profile-key presets and its password grant, and the cache is
+//! kludge's HTTP-tab token table in SQLite: issei has one endpoint, set
+//! in Settings (*token: …*), with a client id and secret. An endpoint
+//! that wants another `grant_type` or more fields gets them from
+//! *token: extra*.
 //!
 //! Nothing here logs or prints a secret or a token: `Debug` masks them,
 //! and an error the server echoed is scrubbed of the client secret
 //! before it is shown.
 
-use std::{
-    fmt,
-    sync::Mutex,
-    time::{Duration, Instant},
-};
+use std::{fmt, path::Path};
 
-use crate::config::WorkConfig;
+use crate::{
+    config::WorkConfig,
+    db::{CachedToken, Db, now_secs},
+};
 
 /// What a secret or a token is drawn as.
 pub const MASK: &str = "********";
@@ -256,9 +259,9 @@ impl TokenConfig {
         out
     }
 
-    /// What the in-memory cache keys a token by: everything but the
-    /// secrets, which change the token only along with these.
-    fn cache_key(&self) -> String {
+    /// What the store's `tokens` table keys a token by: everything but
+    /// the secrets, which change the token only along with these.
+    pub fn cache_key(&self) -> String {
         format!(
             "{}|{}|{}|{}",
             self.url, self.client_id, self.scope, self.audience
@@ -350,51 +353,63 @@ async fn send(
     Ok(bytes)
 }
 
-struct Cached {
-    access_token: String,
-    expires: Instant,
-}
+/// One fetch at a time: a second call that arrives while a token is
+/// being fetched waits and finds the first one's token in the store.
+static IN_FLIGHT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// The tokens fetched so far by endpoint and client, reused while they
-/// have at least a minute left.
-static CACHE: Mutex<Vec<(String, Cached)>> = Mutex::new(Vec::new());
-
-/// A bearer token for `cfg`: the cached one while it is good, else a
-/// fresh one from the endpoint. Returns the token and whether it was
-/// fetched now.
-pub async fn token(client: &reqwest::Client, cfg: &TokenConfig) -> Result<(String, bool), String> {
+/// A bearer token for `cfg`: the one in the store under `store` while
+/// it is good ([`CachedToken::still_good`]), else a fresh one from the
+/// endpoint, written to the store. Without a store (headless tests)
+/// every call fetches. Returns the token and whether it was fetched
+/// now.
+pub async fn token(
+    client: &reqwest::Client,
+    cfg: &TokenConfig,
+    store: Option<&Path>,
+) -> Result<(String, bool), String> {
+    let _one = IN_FLIGHT.lock().await;
     let key = cfg.cache_key();
-    if let Some((_, c)) = CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|(k, _)| *k == key)
-        && c.expires > Instant::now() + Duration::from_secs(60)
+    let db = match store {
+        Some(root) => Some(Db::open(root).map_err(|e| format!("open the store: {e:#}"))?),
+        None => None,
+    };
+    if let Some(db) = &db
+        && let Some(t) = db
+            .token_take(&key, now_secs())
+            .map_err(|e| format!("read the token: {e:#}"))?
     {
-        return Ok((c.access_token.clone(), false));
+        return Ok((t.access_token, false));
     }
     let bytes = send(client, cfg, cfg.request()).await?;
     let t = cfg.parse_response(&bytes)?;
-    let ttl = t.expires_in.unwrap_or(cfg.ttl_secs);
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    cache.retain(|(k, _)| *k != key);
-    cache.push((
-        key,
-        Cached {
-            access_token: t.access_token.clone(),
-            expires: Instant::now() + Duration::from_secs(ttl),
-        },
-    ));
-    Ok((t.access_token, true))
+    let now = now_secs();
+    let cached = CachedToken {
+        access_token: t.access_token,
+        expires_at: t
+            .expires_in
+            .map(|s| now + i64::try_from(s).unwrap_or(i64::MAX - now))
+            .unwrap_or(0),
+        fetched_at: now,
+    };
+    if let Some(db) = &db
+        && let Err(e) = db.token_set(&key, &cached)
+    {
+        tracing::warn!("the token was not kept: {e:#}");
+    }
+    Ok((cached.access_token, true))
 }
 
-/// Forget the cached token for `cfg` (a 401 from the API).
-pub fn forget(cfg: &TokenConfig) {
-    let key = cfg.cache_key();
-    CACHE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(k, _)| *k != key);
+/// Drop the stored token for `cfg` (a 401 from the API).
+pub fn forget(cfg: &TokenConfig, store: Option<&Path>) {
+    let Some(root) = store else { return };
+    match Db::open(root) {
+        Ok(db) => {
+            if let Err(e) = db.token_forget(&cfg.cache_key()) {
+                tracing::warn!("the token was not dropped: {e:#}");
+            }
+        }
+        Err(e) => tracing::warn!("open the store: {e:#}"),
+    }
 }
 
 #[cfg(test)]

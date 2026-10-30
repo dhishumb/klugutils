@@ -645,7 +645,12 @@ fn story(cmd: StoryCmd) -> anyhow::Result<()> {
                 s.source = StorySource::Manual;
             } else if let Ok(src) = crate::work::story_api::source(&cfg.work, &r) {
                 let rt = tokio::runtime::Runtime::new()?;
-                let f = rt.block_on(crate::work::story_api::fetch(&cfg.work, &src, &r.key))?;
+                let f = rt.block_on(crate::work::story_api::fetch(
+                    &cfg.work,
+                    &src,
+                    &r.key,
+                    Some(db.root()),
+                ))?;
                 s.summary = f.summary;
                 s.description = f.description;
                 s.status = f.status;

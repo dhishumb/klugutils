@@ -12,6 +12,7 @@ mod profiles;
 mod projects;
 mod settings;
 mod stories;
+mod tokens;
 
 use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -23,10 +24,11 @@ use rusqlite::Connection;
 
 pub use envs::LintRow;
 pub use journal::{Backup, OpenRun};
+pub use tokens::{CachedToken, EARLY_SECS, NO_EXPIRY_REUSE_SECS, now_secs};
 
 /// Schema version this binary writes. Bump with every entry added to
 /// [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i32 = 3;
+pub const SCHEMA_VERSION: i32 = 4;
 
 /// One SQL script per schema version, applied in order on open.
 const MIGRATIONS: &[&str] = &[
@@ -142,6 +144,17 @@ CREATE TABLE profiles (
     mode       TEXT NOT NULL,
     apps_json  TEXT NOT NULL,
     created_at TEXT NOT NULL
+);
+"#,
+    // v4: the story API's bearer tokens, kept until they expire so one
+    // token serves every call (and the next start). `value` so the
+    // store tab masks it.
+    r#"
+CREATE TABLE tokens (
+    key        TEXT PRIMARY KEY,
+    value      TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    fetched_at INTEGER NOT NULL
 );
 "#,
 ];
@@ -378,7 +391,8 @@ mod tests {
                 "settings",
                 "stories",
                 "story_repos",
-                "story_turns"
+                "story_turns",
+                "tokens"
             ]
         );
     }
