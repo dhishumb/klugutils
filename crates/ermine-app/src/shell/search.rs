@@ -36,7 +36,7 @@ pub(super) struct Search {
 impl Shell {
     fn find_host(&self, browser: i32) -> Option<BrowserHost> {
         let (t, p) = self.locate(browser)?;
-        self.tabs[t].get(p)?.browser.host()
+        self.tabs[t].get(p)?.browser.as_ref()?.host()
     }
 
     /// A `command.run` is running: make it wait for the page's answer.

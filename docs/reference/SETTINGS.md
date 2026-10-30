@@ -1667,6 +1667,15 @@ Show tooltips on tabs. Note this setting only affects windows opened after it ha
 - Type: `Bool`
 - Default: `true`
 
+### tabs.discard.after
+
+**Ermine** · Minutes a background pane may go unused before Ermine discards it to give its memory back (Chrome's Memory Saver): its web view and renderer process close, it keeps its place, title and name in the tab bar (dimmed) and `ermine://tabs`, and showing it again reloads its URL. Under memory pressure the least recently used background pane goes at once. Never discarded: the panes of a window's current tab, pinned tabs, private windows, pages using the camera, microphone or screen, playing media or holding form edits, downloading, or with DevTools open. `0` never discards (also under pressure); takes URL patterns, so `0` for a site exempts it. Back/forward history does not survive a discard.
+
+- Type: `Int`
+- Default: `30`
+- Minimum: 0
+- Per-site (`[[pattern]]`, `:set -u`)
+
 ## url
 
 ### url.auto_search

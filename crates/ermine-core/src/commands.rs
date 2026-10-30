@@ -153,6 +153,24 @@ pub fn builtin_commands() -> CommandRegistry {
         "Focus the first text field of the topmost open dialog, popover, menu or dropdown (else of the page) and enter insert mode.",
     ));
     // Ermine-only end.
+    // Ermine-only: tab discarding (Chrome's Memory Saver, `tabs.discard.after`).
+    r.register(
+        CommandSpec::new(
+            "tab-discard",
+            "Discard a background tab now: its pages close and give their memory back, and selecting the tab loads them again. Without an index, the least recently used tab the discard rules allow.",
+        )
+        .arg(ArgSpec::optional(
+            "index",
+            "The 1-based tab index (count takes precedence); discarded even if the rules would keep it, unless it is the current tab.",
+        ))
+        .arg(ArgSpec::flag(
+            "all",
+            'a',
+            "Every background tab the discard rules allow.",
+        ))
+        .count(),
+    );
+    // Ermine-only end.
     r.register(
         CommandSpec::new("back", "Go back in the history of the current tab.")
             .arg(ArgSpec::flag("tab", 't', "Go back in a new tab."))

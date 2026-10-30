@@ -205,6 +205,31 @@ links. `tabs.show` and `tabs.position` (`top` or `bottom`) place the tab bar; `x
 and shows it. `xb` toggles `panes.borders`: with `false` a tab's panes sit edge to edge,
 with no gaps and no focus border.
 
+## Memory
+
+Most of a browser's memory is the pages of background tabs nobody is looking at. Ermine
+gives it back the way Chrome's Memory Saver does: a background tab unused for
+`tabs.discard.after` minutes (30 by default) is **discarded**. Its page closes and its
+renderer process exits, but the tab keeps its place, title and name; its title is dimmed
+in the tab bar and `ermine://tabs` says "discarded". Selecting it loads the page again.
+When the system runs short of memory (macOS memory pressure; on Linux less than 10% of
+memory available), the least recently used background tab goes at once, then the next,
+until the pressure eases.
+
+A tab is never discarded while it is the current tab of a window, pinned, in a private
+window, using the camera, microphone or screen, playing sound, holding form input you
+have typed, downloading, or with DevTools open. `:tab-discard [N]` discards a tab now
+(without N, the least recently used one the rules allow; with N even one they would
+keep); `:tab-discard --all` discards every background tab the rules allow. To keep a
+site's tabs loaded, set `tabs.discard.after` to `0` for it (`docs/CONFIG.md`); `0` as the
+global value turns discarding off.
+
+A discarded page comes back at its URL, scrolled to the top, without its back/forward
+history (Chromium cannot hand a closed tab's navigation entries to a new one); your
+history (`ermine://history`) keeps every page as before. Sessions open the same way: when
+Ermine restores a session (at startup, `:restart`, an upgrade, `:session-load`) only each
+window's current tab loads, and the others load when you first select them.
+
 ## Windows and private windows
 
 `:open -w URL` (`wo`, `<Ctrl-n>`) opens a window, `:open -p URL` (`<Ctrl-Shift-n>`) a
@@ -251,7 +276,8 @@ URLs out of the completion.
 
 With `auto_save.session = true` Ermine saves `_autosave` every `auto_save.interval`
 milliseconds and at quit, and restores it at the next start. `:restart` keeps the tabs
-across a restart.
+across a restart. A restored session loads each window's current tab only; the others
+load when you select them (see [Memory](#memory)).
 
 ## Downloads
 

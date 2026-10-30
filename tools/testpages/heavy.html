@@ -1,0 +1,34 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>heavy</title>
+<!-- A page with a known weight, for memory measurements (tools/memstat.sh): `?mb=N` keeps N
+     MiB of JavaScript arrays alive (every page written, so none stays lazily unmapped) and
+     `?nodes=N` builds N DOM elements with text. The title says "heavy N MB done" once both
+     exist. Defaults: 40 MiB, 20000 nodes. -->
+<style>
+  body { font: 12px monospace; }
+  .cell { display: inline-block; width: 7em; }
+</style>
+<h1>heavy</h1>
+<div id="grid"></div>
+<script>
+  const q = new URLSearchParams(location.search);
+  const mb = Number(q.get("mb") || 40);
+  const nodes = Number(q.get("nodes") || 20000);
+  window.__heavy = [];
+  for (let i = 0; i < mb; i++) {
+    const a = new Float64Array(131072); // 1 MiB
+    a.fill(i + 0.5);
+    window.__heavy.push(a);
+  }
+  const grid = document.getElementById("grid");
+  const frag = document.createDocumentFragment();
+  for (let i = 0; i < nodes; i++) {
+    const d = document.createElement("span");
+    d.className = "cell";
+    d.textContent = "cell " + i;
+    frag.appendChild(d);
+  }
+  grid.appendChild(frag);
+  document.title = "heavy " + mb + " MB done";
+</script>

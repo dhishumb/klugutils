@@ -9,6 +9,39 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Added
+
+- Background tabs give their memory back, as with Chrome's Memory Saver. Most of Ermine's
+  memory was the renderer processes of tabs nobody was looking at: ten pages took 1.1 GB,
+  and every one of them kept its renderer for as long as it stayed open. A background tab
+  unused for `tabs.discard.after` minutes (new setting, default 30, `0` never) is now
+  discarded: its page closes and its renderer exits, the tab keeps its place, title and
+  name (dimmed in the tab bar, "discarded" in `ermine://tabs`), and selecting it loads the
+  URL again. Under memory pressure (macOS's memory-pressure notification; on Linux less
+  than 10% of memory available) the least recently used background tab goes at once,
+  then the next, until it eases. Tabs that are current in a window, pinned, private,
+  capturing the camera, microphone or screen, playing media, holding typed form input,
+  downloading or with DevTools open are kept; `tabs.discard.after` takes URL patterns, so
+  `0` keeps a site. `:tab-discard [N]` discards a tab now and `:tab-discard --all` every
+  background tab the rules allow. Measured with ten local test pages: 1105 MB loaded,
+  238 MB after `:tab-discard --all`. A discarded tab comes back without its back/forward
+  history, which Chromium cannot hand to a new page; `ermine://history` keeps everything.
+- Sessions restore lazily: at startup, `:restart`, an upgrade and `:session-load`, only
+  each window's current tab loads; the others load when first selected. A 20-tab session
+  started with every page loading at once (2.4 GB); it now starts with one (0.3 GB) and
+  its first page shows no later.
+- `ermine://version` counts discarded panes; RPC `tab` and `pane` objects have a
+  `discarded` field.
+
+### Upgrading
+
+- RPC pane ids are no longer Chromium's browser ids but a counter of their own (from 1,
+  unique across windows), because a discarded pane gets a new browser when it loads
+  again and its id must not change. Scripts that took ids from `tab.list`, `pane.list`
+  and the events, as `docs/RPC.md` says, need nothing; an id saved by a script across a
+  restart never stayed valid and still does not. `js.eval` and `page.*` on a discarded
+  pane answer `-32602` instead of a value: focus the pane first.
+
 ## [1.4.0] — 2026-10-29
 
 ### Added

@@ -19,6 +19,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// windows and never reused, whatever happens to the tab list.
 static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Pane ids, the same way: one counter for the process. A pane keeps its id while its web
+/// view is discarded and recreated (`ermine_core::discard`), which is why it is not the
+/// browser's own id.
+static NEXT_PANE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A new pane id, unique across windows and never reused.
+pub fn next_pane_id() -> u64 {
+    NEXT_PANE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Parse a `TAB.PANE` reference (`2.3`: tab 2, its third pane; both 1-based), the form
 /// the tab completion inserts for a pane. Plain numbers and anything else are `None`.
 pub fn parse_tab_pane(s: &str) -> Option<(i64, usize)> {

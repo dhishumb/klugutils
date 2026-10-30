@@ -23,6 +23,9 @@ pub enum DlState {
 
 pub struct Download {
     pub id: u32,
+    /// Id of the browser that started it (from its progress reports; 0 before the first):
+    /// CEF cancels a download when that browser closes, so its pane is not discarded.
+    pub browser: i32,
     pub url: String,
     pub name: String,
     pub path: PathBuf,
@@ -45,7 +48,7 @@ pub struct Download {
 }
 
 impl Download {
-    fn finished(&self) -> bool {
+    pub(super) fn finished(&self) -> bool {
         matches!(
             self.state,
             DlState::Done | DlState::Canceled | DlState::Error(_)
@@ -56,6 +59,8 @@ impl Download {
 /// Snapshot of a CEF `DownloadItem`, taken inside the callback.
 pub struct DlUpdate {
     pub id: u32,
+    /// The browser the download came from.
+    pub browser: i32,
     pub url: String,
     pub name: String,
     pub path: String,
@@ -127,6 +132,7 @@ impl Shell {
             None => {
                 self.downloads.push(Download {
                     id,
+                    browser: 0,
                     url: url.clone(),
                     name: name.clone(),
                     path: PathBuf::new(),
@@ -226,6 +232,7 @@ impl Shell {
             None => {
                 self.downloads.push(Download {
                     id: u.id,
+                    browser: u.browser,
                     url: u.url.clone(),
                     name: safe_filename(&u.name),
                     path: PathBuf::from(&u.path),
@@ -245,6 +252,7 @@ impl Shell {
             }
         };
         let d = &mut self.downloads[idx];
+        d.browser = u.browser;
         d.control = Some(cb.clone());
         if d.cancel_requested {
             d.cancel_requested = false;

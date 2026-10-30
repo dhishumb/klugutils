@@ -84,6 +84,24 @@ match = "https://intranet.corp.example.com/*"
 Patterns are `scheme://host/path` with `*` wildcards: `*://*.example.org/*` covers the
 domain and its subdomains over any scheme.
 
+### Keeping a site's tabs loaded
+
+`tabs.discard.after` (minutes; see [the guide](GUIDE.md#memory)) takes patterns too.
+`0` keeps a site's background tabs loaded, a smaller number frees a heavy site sooner:
+
+```toml
+[tabs.discard]
+after = 30                   # background tabs unused this long are discarded; 0: never
+
+[[pattern]]
+match = "*://mail.example.com/*"
+"tabs.discard.after" = 0     # never discarded
+
+[[pattern]]
+match = "*://*.youtube.com/*"
+"tabs.discard.after" = 5
+```
+
 ### The JavaScript JIT
 
 `content.javascript.jit = false` runs a site's JavaScript in V8's interpreter only, as
@@ -229,6 +247,7 @@ position = "bottom"          # top or bottom; left and right are refused
 show = "multiple"            # always, never, multiple, switching
 last_close = "close"         # closing the last tab closes the window
 background = true            # tabs opened by middle-click stay in the background
+discard.after = 30           # minutes before a background tab gives its memory back; 0: never
 
 [auto_save]
 session = true               # restore the open tabs at the next start

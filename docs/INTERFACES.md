@@ -78,6 +78,7 @@ Ermine's own settings (`EXTRA` in `tools/gen-settings.py`):
 | `content.javascript.jit` | bool, per-site (V8's JIT compilers; `false` runs the site `--jitless`) | `true` |
 | `content.viewer.json` | bool, per-site (JSON documents shown pretty-printed, Raw toggle) | `true` |
 | `content.viewer.markdown` | bool, per-site (Markdown documents shown rendered, Raw toggle) | `true` |
+| `tabs.discard.after` | int, minutes, per-site (background tabs unused this long are discarded; `0` never) | `30` |
 | `extras.enabled` | bool (start the bundled `ermine-extras`: `:jump`, `:prs`, `:term`) | `true` |
 
 New settings may arrive in minor releases with defaults that keep the old behaviour.
@@ -101,6 +102,8 @@ page act on the focused pane of the current tab, `tab-*` commands on whole tabs:
   `pane-ratio [N|+|-]`, `pane-masters [N|+|-]`, `pane-break`, `pane-move [INDEX|new]`
   (asks without an index), `pane-rename [NAME]`;
 - `tab-merge [INDEX]` (asks without an index), `tab-rename [NAME]`;
+- `tab-discard [INDEX] [-a/--all]`: unload a background tab's pages (they load again when
+  shown); without an index the least recently used tab the discard rules allow;
 - `open --pane` (`-P`) opens in a new pane of the current tab; the hint target `pane`
   (`;p`, `hint links pane`) opens a link's resolved URL the same way;
 - `tab-select TAB.PANE` (`2.3`: the third pane of tab 2) focuses that pane and its tab,
@@ -114,7 +117,7 @@ sessions from older versions load as single-pane tabs. Since 1.4 each window als
 `geometry = {x, y, width, height}` (outer position and inner size in logical pixels; the
 first window's at the top level, the others' in their `[[windows]]` entry), optional on
 reading. `ermine ':session-load NAME'` with no URL opens that session in place of the
-start page.
+start page. A loaded session's background tabs open discarded and load when first shown.
 
 Not promised: the commands listed in `NOT_IMPLEMENTED` in `crates/ermine-app/src/shell.rs`
 (hidden from completion; they report that they are not implemented), and the wording of
@@ -138,9 +141,10 @@ all of it is promised:
 - every method in the table, with its parameters and result fields, and the `tab`, `pane`
   and `bookmark` objects;
 - the pane model as RPC shows it: a tab has its own id (a counter from 1, unique across
-  windows) and one or more panes; a pane's id is its browser id. A `tab` object's `url`,
-  `title` and `loading` are its focused pane's, and methods that act on a page take
-  `pane` and default to the tab's focused pane;
+  windows) and one or more panes; a pane has its own id too (a counter from 1, unique
+  across windows, kept while the pane is discarded and loaded again). A `tab` object's
+  `url`, `title`, `loading` and `discarded` are its focused pane's, and methods that act
+  on a page take `pane` and default to the tab's focused pane;
 - the method namespaces as they are (`tab.*`, `pane.*`, `window.*`, `command.*`,
   `page.*`, `js.*`, `prompt.*`, `message.*`, `config.*`, `instance.*`, `bookmark.*`, and the
   plural `keys.*` and `events.*`), `version` and `quit`;

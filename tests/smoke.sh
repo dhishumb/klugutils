@@ -288,8 +288,8 @@ else
 fi
 cli :pane-close >/dev/null
 
-# --- panes over RPC: a tab has an id of its own, a pane's id is its browser id. An event
-# subscriber (the Python SDK) records what the browser announces.
+# --- panes over RPC: a tab has an id of its own, and so has a pane (kept across a
+# discard). An event subscriber (the Python SDK) records what the browser announces.
 pyj() { python3 -I -B -c 'import json, sys; v = json.load(sys.stdin); print(eval(sys.argv[1]))' "$1"; }
 jcli() { cli --json "$@" 2>/dev/null; }
 events=$work/events.jsonl
@@ -920,6 +920,86 @@ state=$(jcli call js.eval "{\"code\": \"document.visibilityState\", \"pane\": $h
 echo "INFO a background tab's document.visibilityState: $state"
 cli close "id:$front" >/dev/null
 cli close "id:$htab" >/dev/null
+
+# --- tab discarding (tabs.discard.after, :tab-discard): a discarded background tab gives
+# its renderer back and keeps its tab and pane ids; showing it loads the same URL again;
+# js.eval refuses it; a session opens its background tabs discarded.
+renderers() { # renderer processes under Ermine (Linux: children of the zygote)
+    ps -A -o pid=,ppid=,args= | python3 -I -B -c '
+import sys
+kids = {}
+for line in sys.stdin:
+    r = line.split(None, 2)
+    kids.setdefault(r[1], []).append(r)
+todo, n = [sys.argv[1]], 0
+while todo:
+    for r in kids.get(todo.pop(), []):
+        todo.append(r[0])
+        n += len(r) > 2 and "--type=renderer" in r[2]
+print(n)' "$ermine_pid"
+}
+renderers_are() { [[ $(renderers) == "$1" ]]; }
+renderers_at_least() { (($(renderers) >= $1)); }
+cli :open -t "$pages/links.html" >/dev/null
+retry 15 eval_is "document.readyState === 'complete' && location.pathname === '/links.html'" true
+read -r dtab dpane didx <<<"$(jcli current | pyj '"%s %s %s" % (v["id"], v["panes"][0]["id"], v["index"])')"
+cli :open -t ermine://version >/dev/null
+sleep 2
+live=$(renderers)
+cli ":tab-discard $didx" >/dev/null
+discarded() { jcli tabs | pyj "[(t['id'], t['discarded'], [(p['id'], p['discarded']) for p in t['panes']]) for t in v if t['id'] == $dtab]"; }
+if retry 10 renderers_are $((live - 1)) &&
+    [[ $(discarded) == "[($dtab, True, [($dpane, True)])]" ]]; then
+    pass ":tab-discard $didx: renderers $live -> $((live - 1)), tab $dtab / pane $dpane listed discarded"
+else
+    fail ":tab-discard $didx: renderers $live -> $(renderers); $(discarded)"
+fi
+err=$(cli call js.eval "{\"code\": \"1\", \"pane\": $dpane}" 2>&1 >/dev/null)
+code=$?
+if ((code == 1)) && [[ $err == *"pane $dpane is discarded"* ]]; then
+    pass "js.eval on the discarded pane: exit $code, ${err#ermine-cli: }"
+else
+    fail "js.eval on the discarded pane: exit $code, stderr: $err"
+fi
+cli ":tab-select $didx" >/dev/null
+reloaded() {
+    [[ $(jcli current | pyj '(v["id"], v["panes"][0]["id"], v["discarded"])') == "($dtab, $dpane, False)" &&
+        $(cli call js.eval "{\"code\": \"location.pathname + ' ' + document.readyState\", \"pane\": $dpane}" 2>/dev/null) == '"/links.html complete"' ]]
+}
+if retry 15 reloaded && retry 10 renderers_at_least "$live"; then
+    pass ":tab-select $didx: pane $dpane loaded /links.html again, $(renderers) renderers"
+else
+    fail ":tab-select $didx: $(jcli current); renderers $(renderers)"
+fi
+cli close "id:$dtab" >/dev/null
+cli :tab-close >/dev/null
+cat >"$ERMINE_DIR/sessions/smoke-lazy.toml" <<TOML
+current = 2
+[[tabs]]
+url = "$pages/links.html?1"
+title = "one"
+[[tabs]]
+url = "$pages/links.html?2"
+title = "two"
+[[tabs]]
+url = "$pages/links.html?3"
+title = "three"
+TOML
+before=$(tab_count)
+cli :session-load smoke-lazy >/dev/null
+lazy() { jcli tabs | pyj "[(t['title'] if t['discarded'] else t['url'].split('?')[1], t['discarded'], t['current']) for t in v if 'links.html?' in t['url']]"; }
+if retry 10 eval_is "location.search" '"?3"' &&
+    [[ $(lazy) == "[('one', True, False), ('two', True, False), ('3', False, True)]" ]]; then
+    pass ":session-load: the current tab loaded, the other two discarded with their titles"
+else
+    fail ":session-load: expected tabs one and two discarded; $(lazy)"
+fi
+for _ in 1 2 3; do cli :tab-close >/dev/null; done
+if [[ $(tab_count) == "$before" ]]; then
+    pass "closing the session's tabs (two discarded) leaves $before tabs"
+else
+    fail "closing the session's tabs: $(tab_count) tabs, expected $before"
+fi
 
 # --- quit
 cli :quit >/dev/null 2>&1

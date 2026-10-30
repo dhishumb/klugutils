@@ -27,6 +27,7 @@ use urlmarks::Urlmarks;
 
 mod caret;
 mod chrome;
+mod discard;
 mod downloads;
 mod extra;
 pub use downloads::DOWNLOAD_ROW_H;
@@ -499,9 +500,22 @@ fn file_name(path: &std::path::Path) -> String {
 /// browser was asked to close leaves its tab at once and waits in `Shell::closing_panes`
 /// for `on_before_close`: its native view may be detached or gone, so nothing may show,
 /// lay out or focus it again.
+///
+/// A pane has two ids. `pane_id` is its own (`ermine_core::panes::next_pane_id`), kept for
+/// its whole life: RPC names panes by it. `id` is its current browser's id, which CEF
+/// events carry and `locate` routes by. A discarded pane (`discard.rs`) has no browser and
+/// a placeholder `id` no browser can have (`-pane_id`); showing it again gives it a new
+/// browser and that browser's id.
 pub struct Pane {
-    browser: Browser,
+    browser: Option<Browser>,
     id: i32,
+    pane_id: u64,
+    /// When the pane was last in its window's current tab (`discard.rs`).
+    last_used: Instant,
+    /// The page has camera, microphone or screen access (`on_media_access_change`).
+    capturing: bool,
+    /// The discard probe found media playing or form input; not asked again before this.
+    busy_until: Option<Instant>,
     title: String,
     url: String,
     loading: bool,
@@ -619,8 +633,8 @@ pub struct Shell {
     gfx: Option<ui::Gfx>,
     tabs: Vec<Tab>,
     current: usize,
-    /// Browser id of the previously focused tab (`tab-focus last`).
-    last_tab: Option<i32>,
+    /// Pane id of the previously focused tab's focused pane (`tab-focus last`).
+    last_tab: Option<u64>,
     /// Closed tabs and panes, most recent last (`undo`).
     closed_tabs: Vec<SessionTab>,
     /// Panes whose browsers are closing (see `Pane`), until `on_before_close`.
@@ -725,6 +739,13 @@ pub struct Shell {
     /// to (failed when it closes: `fail_pending_js`).
     pending_js: HashMap<i32, (i32, JsCallback)>,
     next_js_id: i32,
+    /// Next discard check (`discard.rs`); None while there is nothing to discard.
+    discard_at: Option<Instant>,
+    /// The system reported memory pressure and it has not eased yet.
+    memory_pressure: bool,
+    /// A session is being opened: its background tabs stay discarded even while one of
+    /// them is momentarily the current tab (`relayout` wakes nothing).
+    restoring: bool,
 }
 
 impl Shell {
@@ -796,6 +817,9 @@ impl Shell {
             window_closing: false,
             pending_js: HashMap::new(),
             next_js_id: 0,
+            discard_at: None,
+            memory_pressure: false,
+            restoring: false,
         }
     }
 
@@ -840,6 +864,7 @@ impl Shell {
             self.autosave_deadline(),
             self.tabbar_deadline(),
             self.search_deadline(),
+            self.discard_at,
         ]
         .into_iter()
         .flatten()
@@ -853,6 +878,7 @@ impl Shell {
         self.autosave_tick(now);
         self.tabbar_tick(now);
         self.search_tick(now);
+        self.discard_tick(now);
         self.process_mode_events();
         if self.quit_deadline.is_some_and(|t| t <= now) {
             tracing::warn!("browser did not close in time; exiting anyway");
@@ -882,6 +908,7 @@ impl Shell {
             }
             UserEvent::CefReady => {
                 self.cef_ready = true;
+                discard::watch_memory_pressure();
                 // The sandbox verdict once the first renderer runs (`hardening.rs`).
                 crate::hardening::read_switches();
                 crate::hardening::spawn_startup_check();
@@ -940,10 +967,10 @@ impl Shell {
                         {
                             self.history.set_title(&url, &title);
                         }
-                        if let Some(tab) = self.tab_id_of(id) {
+                        if let Some((tab, pane)) = self.rpc_ids_of(id) {
                             self.rpc_emit(
                                 "tab.title",
-                                serde_json::json!({"id": tab, "pane": id, "title": title}),
+                                serde_json::json!({"id": tab, "pane": pane, "title": title}),
                             );
                         }
                     }
@@ -957,11 +984,11 @@ impl Shell {
                             self.history.visit(&url, "");
                         }
                         if changed == Some(true)
-                            && let Some(tab) = self.tab_id_of(id)
+                            && let Some((tab, pane)) = self.rpc_ids_of(id)
                         {
                             self.rpc_emit(
                                 "tab.url",
-                                serde_json::json!({"id": tab, "pane": id, "url": url}),
+                                serde_json::json!({"id": tab, "pane": pane, "url": url}),
                             );
                         }
                     }
@@ -975,10 +1002,10 @@ impl Shell {
                         if !is_loading {
                             self.viewer_probe(id);
                         }
-                        if let Some(tab) = self.tab_id_of(id) {
+                        if let Some((tab, pane)) = self.rpc_ids_of(id) {
                             self.rpc_emit(
                                 "tab.loading",
-                                serde_json::json!({"id": tab, "pane": id, "loading": is_loading}),
+                                serde_json::json!({"id": tab, "pane": pane, "loading": is_loading}),
                             );
                         }
                         if is_loading
@@ -1318,16 +1345,10 @@ impl Shell {
             }
         }
         Pane {
-            browser,
             id,
-            title: String::new(),
-            url: url.to_string(),
+            browser: Some(browser),
             loading: true,
-            muted: false,
-            name: None,
-            saved_mode: None,
-            devtools: None,
-            page_scripts: Vec::new(),
+            ..Pane::discarded(url)
         }
     }
 
@@ -1342,11 +1363,22 @@ impl Shell {
         true
     }
 
-    /// Open a saved tab (a session, `undo`, `tab-give`) with every pane it had.
+    /// Open a saved tab (a session, `undo`, `tab-give`) with every pane it had. A
+    /// background tab opens discarded (lazy restore, as Chrome restores sessions): its
+    /// pages load when it is first shown, so a session's background tabs cost no renderer
+    /// and no startup time.
     fn open_session_tab(&mut self, saved: &SessionTab, background: bool, position: usize) -> bool {
+        if !self.cef_ready {
+            return false;
+        }
         let mut panes = Vec::new();
         for p in saved.pane_list() {
-            if let Some(mut pane) = self.create_pane(&p.url, false) {
+            let pane = if background {
+                Some(Pane::discarded(&p.url))
+            } else {
+                self.create_pane(&p.url, false)
+            };
+            if let Some(mut pane) = pane {
                 pane.title = p.title.clone();
                 pane.name = p.name.clone();
                 panes.push(pane);
@@ -1378,14 +1410,21 @@ impl Shell {
 
     /// Put a new tab into the list at `position` and show it unless `background`.
     fn insert_tab(&mut self, tab: Tab, background: bool, position: usize) -> usize {
-        let ids: Vec<i32> = tab.panes().iter().map(|p| p.id).collect();
+        let ids: Vec<(i32, bool)> = tab
+            .panes()
+            .iter()
+            .map(|p| (p.id, p.browser.is_some()))
+            .collect();
         let idx = position.min(self.tabs.len());
         self.tabs.insert(idx, tab);
         self.emit_tab_opened(idx);
-        for id in ids {
-            self.install_page_scripts(id);
+        for (id, live) in ids {
+            if live {
+                self.install_page_scripts(id);
+            }
             self.emit_pane_opened(id);
         }
+        self.arm_discard();
         if self.tabs.len() > 1 && idx <= self.current {
             self.current += 1;
         }
@@ -1407,9 +1446,11 @@ impl Shell {
         }
         let from = self.current_id();
         if idx != self.current
-            && let Some(id) = from
+            && let Some(p) = self.cur_pane()
         {
-            self.last_tab = Some(id);
+            self.last_tab = Some(p.pane_id);
+            self.touch_current();
+            self.arm_discard();
         }
         self.current = idx;
         self.tabbar_switched();
@@ -1509,8 +1550,17 @@ impl Shell {
     /// `closing_panes` for `on_before_close`. Hiding first keeps a dying view from covering
     /// its neighbours.
     fn retire_pane(&mut self, pane: Pane, tab: u64) {
-        self.emit_pane_closed(tab, pane.id);
-        if let Some(h) = pane.browser.host() {
+        self.emit_pane_closed(tab, pane.pane_id);
+        // A discarded pane has no browser to wait for.
+        if pane.browser.is_some() {
+            self.close_pane_browser(pane);
+        }
+    }
+
+    /// Hide `pane`'s view, ask CEF to close its browser and park it in `closing_panes`
+    /// until `on_before_close`.
+    fn close_pane_browser(&mut self, pane: Pane) {
+        if let Some(h) = pane.browser.as_ref().and_then(|b| b.host()) {
             platform::set_child_visible(h.window_handle(), false);
             h.close_browser(1);
         }
@@ -1539,7 +1589,7 @@ impl Shell {
             let last_used = (policy == "last-used" && !flip)
                 .then_some(self.last_tab)
                 .flatten()
-                .and_then(|id| self.locate(id))
+                .and_then(|id| self.locate_pane(id))
                 .map(|(t, _)| t);
             let neighbour = if prefer_prev && idx > 0 {
                 idx - 1
@@ -1577,11 +1627,15 @@ impl Shell {
         let tab_id = self.tabs[t].id();
         let had_focus = self.tabs[t].focused() == p;
         let (pane, removed) = self.tabs[t].remove(p);
-        self.emit_pane_closed(tab_id, pane.id);
+        self.emit_pane_closed(tab_id, pane.pane_id);
         if removed == Removed::LastPane {
             self.tabs.remove(t);
             self.emit_tab_closed(tab_id);
-            let opener = pane.browser.host().map(|h| h.opener_identifier());
+            let opener = pane
+                .browser
+                .as_ref()
+                .and_then(|b| b.host())
+                .map(|h| h.opener_identifier());
             match opener.filter(|&o| o != 0).and_then(|o| self.locate(o)) {
                 Some((o, _)) if t == self.current && !self.quitting => {
                     self.current = usize::MAX; // as in `tab_removed`: the old pane is gone
@@ -1608,7 +1662,7 @@ impl Shell {
             };
             tracing::debug!(id, "page closed its pane");
             let pane = s.remove_closed_pane(t, p);
-            if let Some(h) = pane.browser.host() {
+            if let Some(h) = pane.browser.as_ref().and_then(|b| b.host()) {
                 platform::set_child_visible(h.window_handle(), false);
             }
             s.closing_panes.push(pane);
@@ -1623,7 +1677,7 @@ impl Shell {
     }
 
     fn current_browser(&self) -> Option<&Browser> {
-        self.cur_pane().map(|p| &p.browser)
+        self.cur_pane().and_then(|p| p.browser.as_ref())
     }
 
     /// Mirror the tab list and the current tab into the chrome state.
@@ -1659,6 +1713,7 @@ impl Shell {
                     loading: p.loading,
                     pinned: t.pinned(),
                     muted: t.panes().iter().any(|p| p.muted),
+                    discarded: p.browser.is_none(),
                     panes: t.len(),
                 }
             })
@@ -1714,7 +1769,11 @@ impl Shell {
 
     /// Run JavaScript in the pane with browser id `id` (fire and forget).
     fn eval_js_in(&self, id: i32, code: &str) {
-        if let Some(frame) = self.pane_by_id(id).and_then(|t| t.browser.main_frame()) {
+        if let Some(frame) = self
+            .pane_by_id(id)
+            .and_then(|t| t.browser.as_ref())
+            .and_then(|b| b.main_frame())
+        {
             frame.execute_java_script(Some(&CefString::from(code)), None, 0);
         }
     }
@@ -1761,7 +1820,10 @@ impl Shell {
         let Some(tab) = self.pane_mut(tab_id) else {
             return callback(self, Err("no tab".into()));
         };
-        let Some(host) = tab.browser.host() else {
+        let Some(browser) = &tab.browser else {
+            return callback(self, Err(discard::DISCARDED.into()));
+        };
+        let Some(host) = browser.host() else {
             return callback(self, Err("no browser host".into()));
         };
         if tab.devtools.is_none() {
@@ -1958,7 +2020,10 @@ impl Shell {
                 .into_iter()
                 .flat_map(Tab::into_panes)
             {
-                if let Some(host) = pane.browser.host() {
+                let Some(browser) = &pane.browser else {
+                    continue; // discarded: nothing to close
+                };
+                if let Some(host) = browser.host() {
                     host.close_browser(1);
                 }
                 o.closing_panes.push(pane);
@@ -2648,7 +2713,7 @@ impl Shell {
                     let muted = !t.focused_pane().muted;
                     for p in t.panes_mut() {
                         p.muted = muted;
-                        if let Some(h) = p.browser.host() {
+                        if let Some(h) = p.browser.as_ref().and_then(|b| b.host()) {
                             h.set_audio_muted(muted as i32);
                         }
                     }
@@ -3062,6 +3127,7 @@ impl Shell {
             "pane-new" | "pane-close" | "pane-focus" | "pane-zoom" | "pane-layout"
             | "pane-promote" | "pane-ratio" | "pane-masters" | "pane-break" | "pane-move"
             | "tab-merge" | "pane-rename" | "tab-rename" => self.cmd_pane(&inv),
+            "tab-discard" => self.cmd_tab_discard(&inv),
             "insert-text" => {
                 let text = args.pos(0).unwrap_or("").to_string();
                 self.cmd_insert_text(&text);
@@ -3146,7 +3212,7 @@ impl Shell {
                 let Some(id) = self.last_tab else {
                     return self.error("No last tab to focus!".into());
                 };
-                match self.locate(id).map(|(t, _)| t) {
+                match self.locate_pane(id).map(|(t, _)| t) {
                     Some(idx) if idx == self.current && no_last => {}
                     Some(idx) => self.switch_to(idx),
                     None => self.error("The last tab was closed!".into()),
@@ -3643,12 +3709,15 @@ impl Shell {
             }
         }
         let mut opened = 0;
+        self.restoring = true;
         for (i, tab) in here.tabs.iter().enumerate() {
             let background = i != here.current.min(here.tabs.len() - 1);
             if self.open_session_tab(tab, background, first + opened) {
                 opened += 1;
             }
         }
+        self.restoring = false;
+        self.relayout();
         for w in &windows {
             self.open_session_window(w);
         }
@@ -4454,7 +4523,7 @@ wrap_download_handler! {
 
         fn on_download_updated(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             download_item: Option<&mut DownloadItem>,
             callback: Option<&mut DownloadItemCallback>,
         ) {
@@ -4466,6 +4535,7 @@ wrap_download_handler! {
             };
             let update = DlUpdate {
                 id: item.id(),
+                browser: browser_id(browser),
                 url: userfree(&item.url()),
                 name: userfree(&item.suggested_file_name()),
                 path: userfree(&item.full_path()),
@@ -4768,6 +4838,14 @@ wrap_display_handler! {
             let signal = signal.to_string();
             shell_call(move |s| s.page_signal(id, &signal));
             1
+        }
+
+        /// Camera, microphone or screen capture started or stopped: such a pane is not
+        /// discarded.
+        fn on_media_access_change(&self, browser: Option<&mut Browser>, has_video_access: ::std::os::raw::c_int, has_audio_access: ::std::os::raw::c_int) {
+            let id = browser_id(browser);
+            let capturing = has_video_access != 0 || has_audio_access != 0;
+            shell_call(move |s| s.media_access_changed(id, capturing));
         }
 
         fn on_title_change(&self, browser: Option<&mut Browser>, title: Option<&CefString>) {

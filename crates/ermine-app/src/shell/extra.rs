@@ -342,7 +342,9 @@ impl Shell {
             "Renderer process for tab {} ({title}) {status}; reloading",
             idx + 1
         ));
-        self.tabs[idx].panes()[pane].browser.reload();
+        if let Some(b) = &self.tabs[idx].panes()[pane].browser {
+            b.reload();
+        }
     }
 
     /// `auto_save.session` with `auto_save.interval`: write `_autosave` when the open

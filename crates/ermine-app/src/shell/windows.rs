@@ -13,7 +13,7 @@ pub struct WindowSlot {
     pub gfx: Option<ui::Gfx>,
     pub tabs: Vec<Tab>,
     pub current: usize,
-    pub last_tab: Option<i32>,
+    pub last_tab: Option<u64>,
     pub closed_tabs: Vec<SessionTab>,
     pub closing_panes: Vec<Pane>,
     pub state: ui::ChromeState,
@@ -325,21 +325,29 @@ impl Shell {
             });
         }
         tracing::info!(win = self.win_id, private = self.private, "window opened");
+        self.restoring = true;
         for (n, tab) in p.tabs.iter().enumerate() {
             let background = n != p.current;
             let pos = self.tabs.len();
             self.open_session_tab(tab, background, pos);
         }
+        self.restoring = false;
+        self.relayout();
         self.sync_chrome();
         self.request_redraw();
     }
 
     // --- closing -----------------------------------------------------------------------------
 
-    /// Browsers alive in every window: the panes of the tabs and those still closing.
+    /// Browsers alive in every window: the panes of the tabs that are not discarded and
+    /// those still closing.
     pub(super) fn total_browsers(&self) -> usize {
         let count = |tabs: &[Tab], closing: &[Pane]| {
-            tabs.iter().map(|t| t.len()).sum::<usize>() + closing.len()
+            tabs.iter()
+                .flat_map(|t| t.panes())
+                .filter(|p| p.browser.is_some())
+                .count()
+                + closing.len()
         };
         count(&self.tabs, &self.closing_panes)
             + self

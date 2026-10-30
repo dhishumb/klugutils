@@ -516,9 +516,11 @@ impl Shell {
 
     // --- events about tabs and panes --------------------------------------------------------
 
-    /// The id of the tab holding pane (browser) `pane` in the active window.
-    pub(super) fn tab_id_of(&self, pane: i32) -> Option<u64> {
-        self.locate(pane).map(|(t, _)| self.tabs[t].id())
+    /// `(tab id, pane id)` of the pane showing browser `browser` in the active window: what
+    /// RPC calls it.
+    pub(super) fn rpc_ids_of(&self, browser: i32) -> Option<(u64, u64)> {
+        self.locate(browser)
+            .map(|(t, p)| (self.tabs[t].id(), self.tabs[t].panes()[p].pane_id))
     }
 
     pub(super) fn emit_tab_opened(&mut self, idx: usize) {
@@ -535,15 +537,16 @@ impl Shell {
         }
     }
 
-    pub(super) fn emit_pane_opened(&mut self, pane: i32) {
-        if let Some(tab) = self.tab_id_of(pane)
+    /// A pane (by browser id, or a discarded pane's placeholder id) joined the tab list.
+    pub(super) fn emit_pane_opened(&mut self, browser: i32) {
+        if let Some((tab, pane)) = self.rpc_ids_of(browser)
             && !self.quitting
         {
             self.rpc_emit("pane.opened", json!({"tab": tab, "pane": pane}));
         }
     }
 
-    pub(super) fn emit_pane_closed(&mut self, tab: u64, pane: i32) {
+    pub(super) fn emit_pane_closed(&mut self, tab: u64, pane: u64) {
         if !self.quitting {
             self.rpc_emit("pane.closed", json!({"tab": tab, "pane": pane}));
         }
@@ -555,7 +558,7 @@ impl Shell {
             return;
         }
         if let Some(tab) = self.tabs.get(t).filter(|t| !t.is_empty()) {
-            let data = json!({"tab": tab.id(), "pane": tab.focused_pane().id});
+            let data = json!({"tab": tab.id(), "pane": tab.focused_pane().pane_id});
             self.rpc_emit("pane.focused", data);
         }
     }
@@ -617,28 +620,29 @@ impl Shell {
         self.rpc_tab_param(p, "id")
     }
 
-    /// `(tab, pane)` of the pane a request names with `pane` (a browser id, any window;
+    /// `(tab, pane)` of the pane a request names with `pane` (a pane id, any window;
     /// that window becomes active).
     fn rpc_pane_param(&mut self, p: &Map<String, Json>) -> Result<(usize, usize), RpcError> {
         let id = p
             .get("pane")
-            .and_then(|v| v.as_i64())
+            .and_then(|v| v.as_u64())
             .ok_or_else(|| invalid("pane required (a pane id)"))?;
-        let gone = || RpcError::new(ERR_NO_SUCH_TAB, format!("no pane with id {id}"));
-        let id = i32::try_from(id).map_err(|_| gone())?;
-        if self.locate(id).is_none()
-            && self
+        if self.locate_pane(id).is_none()
+            && let Some(browser) = self
                 .others
                 .iter()
-                .any(|o| o.tabs.iter().any(|t| t.panes().iter().any(|p| p.id == id)))
+                .flat_map(|o| o.tabs.iter().flat_map(|t| t.panes()))
+                .find(|p| p.pane_id == id)
+                .map(|p| p.id)
         {
-            self.activate_browser_window(id);
+            self.activate_browser_window(browser);
         }
-        self.locate(id).ok_or_else(gone)
+        self.locate_pane(id)
+            .ok_or_else(|| RpcError::new(ERR_NO_SUCH_TAB, format!("no pane with id {id}")))
     }
 
     /// The browser a page method acts on: `pane` if given, else the focused pane of the
-    /// tab the request names.
+    /// tab the request names. A discarded pane has none, and is not loaded for this.
     fn rpc_page_target(&mut self, p: &Map<String, Json>) -> Result<i32, RpcError> {
         let (t, pane) = if p.get("pane").is_some_and(|v| !v.is_null()) {
             self.rpc_pane_param(p)?
@@ -646,7 +650,17 @@ impl Shell {
             let t = self.rpc_tab_index(p)?;
             (t, self.tabs[t].focused())
         };
-        Ok(self.tabs[t].panes()[pane].id)
+        let pane = &self.tabs[t].panes()[pane];
+        if pane.browser.is_none() {
+            return Err(RpcError::new(
+                ERR_INVALID_PARAMS,
+                format!(
+                    "pane {} is discarded; focus it (pane.focus) to load it again",
+                    pane.pane_id
+                ),
+            ));
+        }
+        Ok(pane.id)
     }
 
     fn rpc_windows(&self) -> Vec<Json> {
@@ -923,10 +937,10 @@ impl Shell {
             }
             "pane.focus" => {
                 let (t, i) = self.rpc_pane_param(&p)?;
-                let id = self.tabs[t].panes()[i].id;
+                let id = self.tabs[t].panes()[i].pane_id;
                 self.select_pane(t, i);
                 self.rpc_raise_window();
-                let (t, i) = self.locate(id).unwrap_or((t, i));
+                let (t, i) = self.locate_pane(id).unwrap_or((t, i));
                 Ok(self.rpc_pane(t, i))
             }
             "pane.move" => {
@@ -1249,23 +1263,25 @@ fn tab_json(tab: &Tab, idx: usize, current: bool, window: u32, private: bool) ->
         "private": private,
         "name": tab.name(),
         "layout": tab.layout().name(),
+        "discarded": p.browser.is_none(),
         "pane_count": tab.len(),
         "panes": (0..tab.len()).map(|i| pane_json(tab, i)).collect::<Vec<_>>(),
     })
 }
 
-/// Pane `i` of `tab`: `{id, tab, url, title, loading, focused, name}`; `id` is the
-/// pane's browser id, `tab` its tab's id.
+/// Pane `i` of `tab`: `{id, tab, url, title, loading, focused, name, discarded}`; `id` is
+/// the pane id (stable across a discard, unlike its browser's), `tab` its tab's id.
 fn pane_json(tab: &Tab, i: usize) -> Json {
     let p = &tab.panes()[i];
     json!({
-        "id": p.id,
+        "id": p.pane_id,
         "tab": tab.id(),
         "url": p.url,
         "title": p.title,
         "loading": p.loading,
         "focused": i == tab.focused(),
         "name": p.name,
+        "discarded": p.browser.is_none(),
     })
 }
 

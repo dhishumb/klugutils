@@ -8,9 +8,10 @@
 //! specs and parsing ([`command`], [`commands`], [`runner`], [`split`]), settings and the
 //! layered config ([`settings`], [`config`]), hints ([`hints`]), completion
 //! ([`completion`]). Ermine's own additions follow the same rule: the pane model
-//! ([`panes`]), bookmark folders ([`urlmarks`]), the keyhint sheet ([`keyhint`]), the
-//! editor choice ([`editor`]), `--check-config` ([`check`]), the JSON and Markdown viewers
-//! ([`viewer`]) and the names 1.0.0 removed ([`removed`]). The browser
+//! ([`panes`]), which background panes give their memory back ([`discard`]), bookmark
+//! folders ([`urlmarks`]), the keyhint sheet ([`keyhint`]), the editor choice
+//! ([`editor`]), `--check-config` ([`check`]), the JSON and Markdown viewers ([`viewer`])
+//! and the names 1.0.0 removed ([`removed`]). The browser
 //! (`crates/ermine-app`) owns all I/O and turns the values and events returned here into
 //! CEF calls.
 //!
@@ -23,6 +24,7 @@ pub mod commands;
 pub mod completion;
 pub mod config;
 pub mod defaults;
+pub mod discard;
 pub mod docs;
 pub mod editor;
 pub mod hints;
