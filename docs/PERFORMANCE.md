@@ -66,18 +66,18 @@ says more about the machine than about the change.
 
 ## Targets
 
-| Metric | Target | 1.4.0 | 1.5.0 |
-|---|---|---|---|
-| startup, warm (macOS) | ≤ 600 ms | 3509 ms | 585 ms |
-| new tab | ≤ 25 ms | 23 ms | 20–29 ms (noisy, see below) |
-| blocking on, heavy page | ≤ 3% slower than off | within noise | within noise |
-| idle CPU, 10 tabs, browser process | ≤ 0.5% | 2.5% | 0.23% |
-| chrome redraws at idle | 0 | 9–11/s | 0 |
-| 10 busy background tabs, all processes | ≤ 2.5% | 3.7% (Linux 83%) | 1.5% (Linux 0.2%) |
-| browser process, 10 tabs | ≤ 100 MiB | 113 MiB | 104 MiB |
-| any key to the screen, slowest (hints aside) | ≤ 4 ms | 8.9 ms (completion; dev build) | 3.7 ms (keyhint, after its delay) |
-| hint labels on 500 links | ≤ 16 ms (a 60 Hz frame) | 10 ms (dev build) | 20–23 ms: **missed** (unreleased: 10.4 ms) |
-| hint key to navigation start | ≤ 10 ms | 11.9 ms (dev build) | 17–18 ms: **missed** (unreleased: 3.3 ms) |
+| Metric | Target | 1.4.0 | 1.5.0 | 1.5.1 |
+|---|---|---|---|---|
+| startup, warm (macOS) | ≤ 600 ms | 3509 ms | 585 ms | not remeasured (path untouched) |
+| new tab | ≤ 25 ms | 23 ms | 20–29 ms (noisy, see below) | unchanged |
+| blocking on, heavy page | ≤ 3% slower than off | within noise | within noise | unchanged |
+| idle CPU, 10 tabs, browser process | ≤ 0.5% | 2.5% | 0.23% | unchanged |
+| chrome redraws at idle | 0 | 9–11/s | 0 | unchanged |
+| 10 busy background tabs, all processes | ≤ 2.5% | 3.7% (Linux 83%) | 1.5% (Linux 0.2%) | unchanged |
+| browser process, 10 tabs | ≤ 100 MiB | 113 MiB | 104 MiB | unchanged |
+| any key to the screen, slowest (hints aside) | ≤ 4 ms | 8.9 ms (completion; dev build) | 3.7 ms (keyhint, after its delay) | 4.9 ms (typed character; 1.5.0 4.8 ms in the same A/B) |
+| hint labels on 500 links | ≤ 16 ms (a 60 Hz frame) | 10 ms (dev build) | 20–23 ms: **missed** | 9.8 ms |
+| hint key to navigation start | ≤ 10 ms | 11.9 ms (dev build) | 17–18 ms: **missed** | 3.4 ms |
 
 ## Results
 
@@ -184,7 +184,14 @@ Measured and left alone:
 - A chrome change made on a timer (the keyhint after `keyhint.delay`) is drawn after the
   CEF pump that runs in the same loop iteration: 2.6 to 9 ms seen, 3 ms median.
 
-After 1.5.0:
+1.5.1 (the release bundles, `--ab --rounds 3 --runs 8 --only latency`, load average 1.8
+to 3.3): `f` 21.1 to 9.8 ms, following 19.3 to 3.4 ms; command line 2.7 and 2.7 ms, typed
+character 4.8 and 4.9 ms, statusbar 1.9 and 1.7 ms, tab switch 3.0 and 2.7 ms. Keyhint
+4.5 and 5.6 ms, with its rounds overlapping (3.6–5.5 against 5.4–5.7 ms): it is drawn on a
+timer after the CEF pump, which hints do not touch. The two rows above 4 ms in both
+bundles, the typed character and the keyhint, are the next key-latency work.
+
+Found for 1.5.1:
 
 - **Hints on 500 links, `f` 22.5 ms to 10.4 ms and following one 18.3 ms to 3.3 ms**
   (key to the labels' insertion, and last hint key to the next page's navigation start;
