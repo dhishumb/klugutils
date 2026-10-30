@@ -5,6 +5,8 @@
 //! `autoconfig.toml` into one `Config`), so the check and a real start agree. On top of the
 //! load warnings it looks at the command of every binding: a binding to a command 1.0.0
 //! removed, or to an unknown one, would otherwise only say so when its key is pressed.
+//! Settings Ermine accepts but does not act on (`support::UNSUPPORTED`) are listed too,
+//! with the reason.
 
 use crate::command::{CommandError, CommandParser, CommandRegistry, ParserConfig};
 use crate::commands::builtin_commands;
@@ -28,6 +30,8 @@ pub enum Kind {
     UnknownCommand,
     /// A binding with an unparsable key or for a mode that does not exist.
     BadBinding,
+    /// A setting Ermine accepts for qutebrowser compatibility but ignores.
+    NoEffect,
 }
 
 impl Kind {
@@ -39,6 +43,7 @@ impl Kind {
             Kind::Invalid => "invalid value",
             Kind::UnknownCommand => "unknown command",
             Kind::BadBinding => "bad binding",
+            Kind::NoEffect => "no effect",
         }
     }
 }
@@ -93,6 +98,11 @@ pub fn check(files: &[(&str, &str)]) -> Vec<Finding> {
         }
         let mut alone = Config::new();
         let _ = alone.load_toml(text, scope_of(name));
+        for setting in crate::support::names().filter(|n| alone.is_customized(n)) {
+            if let Some(w) = crate::support::warning(setting) {
+                out.push(finding(Kind::NoEffect, w));
+            }
+        }
         own.push((name, alone));
     }
     let parser = ParserConfig {
@@ -224,6 +234,23 @@ gg2 = "scroll top"
             report("/h", &[], &[]),
             "no config.toml or autoconfig.toml in /h: nothing to check\n"
         );
+    }
+
+    #[test]
+    fn settings_without_effect_are_listed() {
+        let text = r#"
+"qt.args" = ["--foo"]
+"tabs.position" = "bottom"
+[[pattern]]
+match = "*://example.com/*"
+"content.geolocation" = true
+"#;
+        let f = check(&[("config.toml", text)]);
+        assert_eq!(kinds(&f), vec![Kind::NoEffect, Kind::NoEffect], "{f:#?}");
+        assert!(f[0].to_string().starts_with(
+            "config.toml: no effect: qt.args is accepted for qutebrowser compatibility"
+        ));
+        assert!(f.iter().any(|f| f.text.starts_with("content.geolocation ")));
     }
 
     #[test]

@@ -404,8 +404,10 @@ pub fn settings_md() -> String {
          Ermine's own. Write them in `~/.ermine/config.toml` or change them with `:set` \
          (`docs/CONFIG.md`). Defaults are shown as TOML; `null` means unset.\n\n\
          Ermine accepts every qutebrowser setting so a qutebrowser configuration loads, but \
-         it does not act on all of them: the `qt.*` settings and `backend` describe \
-         QtWebEngine and have no effect, and some others are accepted and ignored. \
+         it does not act on all of them: those marked **No effect in Ermine** are accepted \
+         and ignored (the `qt.*` settings and `backend` describe QtWebEngine; others are \
+         not implemented yet), and `:set` and `ermine --check-config` say so. Settings \
+         that say \"needs a restart\" or \"applies in new tabs\" take effect then, not at once. \
          `:help SETTING` and `ermine://settings` show the same descriptions in the browser.\n\n",
     );
     let mut sections: Vec<&str> = Vec::new();
@@ -439,6 +441,9 @@ fn setting_section(out: &mut String, s: &SettingSpec) {
         out.push_str("**Ermine** · ");
     }
     let _ = writeln!(out, "{}\n", text(s.desc, false));
+    if let Some(why) = crate::support::reason(s.name) {
+        let _ = writeln!(out, "**No effect in Ermine**: {why}.\n");
+    }
     let ty = if s.elem.is_empty() {
         s.ty.to_string()
     } else {
@@ -474,8 +479,11 @@ fn setting_section(out: &mut String, s: &SettingSpec) {
     if s.supports_pattern {
         flags.push("per-site (`[[pattern]]`, `:set -u`)");
     }
-    if s.restart {
+    if s.restart || crate::support::AT_STARTUP.contains(&s.name) {
         flags.push("needs a restart");
+    }
+    if crate::support::NEW_TABS.contains(&s.name) {
+        flags.push("applies in new tabs");
     }
     if !flags.is_empty() {
         let _ = writeln!(out, "- {}", capitalize(&flags.join("; ")));

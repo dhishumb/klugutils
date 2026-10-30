@@ -1,0 +1,369 @@
+//! Per-site settings that are Chromium content settings, applied on the next navigation
+//! or reload instead of when a tab's browser is created (`BrowserSettings` is fixed for a
+//! browser's life, so a `:set -u PATTERN content.javascript.enabled false` used to need a
+//! new tab). The mechanism is `content.javascript.jit`'s (`hardening.rs`): the global value
+//! is the request context's default for the content type, and before every navigation
+//! (`on_before_browse`, UI thread, so the write is in place when the document commits)
+//! the URL's origin gets an exception when its pattern value differs, none otherwise.
+//! Private windows' in-memory contexts get the value written every time, since they do
+//! not share the global context's defaults.
+//!
+//! The same module keeps the Chromium preferences behind `content.headers.do_not_track`
+//! and third-party cookies in step, set at runtime on the global request context. (Not
+//! `intl.accept_languages`: CEF rewrites it from `accept_language_list`, so
+//! `content.headers.accept_language` is a startup setting, `early.rs`.)
+
+use cef::{
+    CefString, ContentSettingTypes, ContentSettingValues, ImplPreferenceManager,
+    ImplRequestContext, ImplValue, RequestContext,
+};
+use ermine_core::config::{Config, Value};
+use std::sync::{Mutex, RwLock};
+
+/// A setting that maps onto a content type, and whether a value allows it.
+struct Mapped {
+    setting: &'static str,
+    ty: ContentSettingTypes,
+    allow: fn(&Value) -> bool,
+}
+
+fn truthy(v: &Value) -> bool {
+    v.as_bool().unwrap_or(true)
+}
+
+/// `content.cookies.accept`: only `never` refuses a site's own cookies; the third-party
+/// values are the global preference (`third_party_cookies`).
+fn cookies_allowed(v: &Value) -> bool {
+    v.as_str() != Some("never")
+}
+
+const MAPPED: &[Mapped] = &[
+    Mapped {
+        setting: "content.javascript.enabled",
+        ty: ContentSettingTypes::JAVASCRIPT,
+        allow: truthy,
+    },
+    Mapped {
+        setting: "content.images",
+        ty: ContentSettingTypes::IMAGES,
+        allow: truthy,
+    },
+    Mapped {
+        setting: "content.cookies.accept",
+        ty: ContentSettingTypes::COOKIES,
+        allow: cookies_allowed,
+    },
+];
+
+/// The config `navigation` reads: `on_before_browse` can run while the shell is borrowed
+/// (a browser created synchronously starts navigating), so it keeps a copy.
+static CONFIG: RwLock<Option<Config>> = RwLock::new(None);
+/// What was last written to the global context, per `MAPPED` entry and preference; empty
+/// until CEF runs.
+static WRITTEN: Mutex<Option<Written>> = Mutex::new(None);
+
+#[derive(Default, PartialEq)]
+struct Written {
+    defaults: Vec<bool>,
+    prefs: Vec<(&'static str, Pref)>,
+}
+
+/// A Chromium profile preference's value; `Default` restores Chromium's own.
+#[derive(Clone, Debug, PartialEq)]
+enum Pref {
+    Bool(bool),
+    Int(i32),
+    Str(String),
+    Default,
+}
+
+/// `fonts.web.family.*` and the common-script (`Zyyy`) font preferences behind them.
+const FONT_FAMILIES: &[(&str, &str)] = &[
+    (
+        "fonts.web.family.standard",
+        "webkit.webprefs.fonts.standard.Zyyy",
+    ),
+    ("fonts.web.family.fixed", "webkit.webprefs.fonts.fixed.Zyyy"),
+    ("fonts.web.family.serif", "webkit.webprefs.fonts.serif.Zyyy"),
+    (
+        "fonts.web.family.sans_serif",
+        "webkit.webprefs.fonts.sansserif.Zyyy",
+    ),
+    (
+        "fonts.web.family.cursive",
+        "webkit.webprefs.fonts.cursive.Zyyy",
+    ),
+    (
+        "fonts.web.family.fantasy",
+        "webkit.webprefs.fonts.fantasy.Zyyy",
+    ),
+];
+
+/// `fonts.web.size.*` (CSS pixels) and their preferences.
+const FONT_SIZES: &[(&str, &str)] = &[
+    (
+        "fonts.web.size.default",
+        "webkit.webprefs.default_font_size",
+    ),
+    (
+        "fonts.web.size.default_fixed",
+        "webkit.webprefs.default_fixed_font_size",
+    ),
+    (
+        "fonts.web.size.minimum",
+        "webkit.webprefs.minimum_font_size",
+    ),
+    (
+        "fonts.web.size.minimum_logical",
+        "webkit.webprefs.minimum_logical_font_size",
+    ),
+];
+
+/// The config changed (or was loaded): keep a copy and, once CEF runs, the defaults.
+pub fn sync(config: &Config) {
+    if let Ok(mut g) = CONFIG.write() {
+        *g = Some(config.clone());
+    }
+    let ready = WRITTEN.lock().is_ok_and(|w| w.is_some());
+    if ready {
+        write_globals(config);
+    }
+}
+
+/// CEF is up: write the defaults and preferences for the first time.
+pub fn ready() {
+    if let Ok(mut w) = WRITTEN.lock() {
+        w.get_or_insert_with(Written::default);
+    }
+    let config = CONFIG.read().ok().and_then(|g| g.clone());
+    if let Some(config) = config {
+        write_globals(&config);
+    }
+}
+
+/// `content.headers.accept_language` as CEF's `accept_language_list`: the language list
+/// without the `q` weights, which Chromium adds itself.
+pub fn accept_languages(header: &str) -> String {
+    header
+        .split(',')
+        .map(|l| l.split(';').next().unwrap_or("").trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The preferences Ermine keeps in step with its settings. Fonts and the default encoding
+/// are preferences rather than `BrowserSettings`, which Chrome-bootstrapped CEF ignores for
+/// fonts (verified 1.4: `minimum_font_size` and `default_font_size` had no effect); as
+/// preferences they also apply to open tabs at once. Global values only.
+fn prefs(config: &Config) -> Vec<(&'static str, Pref)> {
+    let mut out = vec![
+        (
+            "enable_do_not_track",
+            Pref::Bool(config.get_bool("content.headers.do_not_track")),
+        ),
+        // Chromium's `CookieControlsMode`: 0 off, 1 block third-party cookies.
+        (
+            "profile.cookie_controls_mode",
+            Pref::Int(matches!(
+                config.get_string("content.cookies.accept").as_str(),
+                "no-3rdparty" | "no-unknown-3rdparty"
+            ) as i32),
+        ),
+    ];
+    for (setting, pref) in FONT_FAMILIES {
+        out.push((
+            pref,
+            match config.get(setting) {
+                Value::Str(f) if !f.is_empty() => Pref::Str(f),
+                _ => Pref::Default,
+            },
+        ));
+    }
+    for (setting, pref) in FONT_SIZES {
+        out.push((
+            pref,
+            match config.get(setting).as_int() {
+                Some(n) => Pref::Int(n.clamp(0, 1000) as i32),
+                None => Pref::Default,
+            },
+        ));
+    }
+    out.push((
+        "intl.charset_default",
+        match config.get_string("content.default_encoding") {
+            e if e.is_empty() => Pref::Default,
+            e => Pref::Str(e),
+        },
+    ));
+    out
+}
+
+fn write_globals(config: &Config) {
+    let Some(ctx) = cef::request_context_get_global_context() else {
+        return;
+    };
+    let want = Written {
+        defaults: MAPPED
+            .iter()
+            .map(|m| (m.allow)(&config.get(m.setting)))
+            .collect(),
+        prefs: prefs(config),
+    };
+    let Ok(mut guard) = WRITTEN.lock() else {
+        return;
+    };
+    let had = guard.take().unwrap_or_default();
+    for (i, m) in MAPPED.iter().enumerate() {
+        if had.defaults.get(i) != Some(&want.defaults[i]) {
+            ctx.set_content_setting(None, None, m.ty, value(want.defaults[i]));
+            tracing::info!("{}: {} by default", m.setting, want.defaults[i]);
+        }
+    }
+    for (i, (name, pref)) in want.prefs.iter().enumerate() {
+        if had.prefs.get(i).map(|(_, p)| p) != Some(pref) {
+            set_pref(&ctx, name, pref);
+        }
+    }
+    *guard = Some(want);
+}
+
+fn set_pref(ctx: &RequestContext, name: &str, pref: &Pref) {
+    let mut value = match pref {
+        Pref::Default => None,
+        _ => cef::value_create(),
+    };
+    if let Some(v) = &value {
+        match pref {
+            Pref::Bool(b) => v.set_bool(*b as i32),
+            Pref::Int(n) => v.set_int(*n),
+            Pref::Str(s) => v.set_string(Some(&CefString::from(s.as_str()))),
+            Pref::Default => 0,
+        };
+    }
+    let name_s = CefString::from(name);
+    // A non-empty error string: the cef crate passes an empty one as a null pointer, and
+    // CEF refuses the call without a place to put its error.
+    let mut error = CefString::from(" ");
+    if ctx.set_preference(Some(&name_s), value.as_mut(), Some(&mut error)) != 0 {
+        tracing::info!("preference {name} = {pref:?}");
+    } else {
+        tracing::warn!("preference {name}: not set: {}", error.to_string().trim());
+    }
+}
+
+fn value(allow: bool) -> ContentSettingValues {
+    if allow {
+        ContentSettingValues::ALLOW
+    } else {
+        ContentSettingValues::BLOCK
+    }
+}
+
+/// Before a navigation of any frame: for every mapped setting, an exception for `url`'s
+/// origin when its pattern value differs from the global one, none otherwise (so the
+/// profile does not collect the hosts visited). Ermine's own pages (`ermine://`) follow
+/// the defaults: Chromium takes no exception for a custom scheme (verified 1.4: an ALLOW
+/// for `ermine://bookmarks/` left its script off while JavaScript was off globally).
+pub fn navigation(ctx: &RequestContext, url: &str) {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return;
+    };
+    let Some(site) = origin_url(&parsed) else {
+        return;
+    };
+    // The lock is not held across the CEF calls.
+    let Some(values) = CONFIG.read().ok().and_then(|g| {
+        let config = g.as_ref()?;
+        Some(
+            MAPPED
+                .iter()
+                .map(|m| {
+                    let global = (m.allow)(&config.get(m.setting));
+                    (global, (m.allow)(&config.get_for(m.setting, Some(url))))
+                })
+                .collect::<Vec<_>>(),
+        )
+    }) else {
+        return;
+    };
+    let global_ctx = ctx.is_global() != 0;
+    let site = CefString::from(site.as_str());
+    for (m, (global, here)) in MAPPED.iter().zip(values) {
+        let setting = if here == global && global_ctx {
+            ContentSettingValues::DEFAULT
+        } else {
+            value(here)
+        };
+        ctx.set_content_setting(Some(&site), Some(&site), m.ty, setting);
+        if here != global {
+            tracing::debug!(url, "{}: {here} here", m.setting);
+        }
+    }
+}
+
+/// The URL a content setting exception is stored under: the origin (`scheme://host:port/`)
+/// of a web page, the file itself for `file:` (Chromium's patterns for files are paths);
+/// `None` for the rest (`about:`, `data:`, `ermine:`, ...), which follow the defaults.
+pub fn origin_url(url: &url::Url) -> Option<String> {
+    match url.scheme() {
+        "http" | "https" => {
+            let host = url.host_str()?;
+            Some(match url.port() {
+                Some(p) => format!("{}://{host}:{p}/", url.scheme()),
+                None => format!("{}://{host}/", url.scheme()),
+            })
+        }
+        "file" => {
+            let mut u = url.clone();
+            u.set_query(None);
+            u.set_fragment(None);
+            Some(u.to_string())
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origins() {
+        let o = |u: &str| origin_url(&url::Url::parse(u).unwrap());
+        assert_eq!(
+            o("http://localhost:8790/js.html?x#y").as_deref(),
+            Some("http://localhost:8790/")
+        );
+        assert_eq!(
+            o("https://www.example.com/a/b").as_deref(),
+            Some("https://www.example.com/")
+        );
+        assert_eq!(o("ermine://start"), None);
+        assert_eq!(
+            o("file:///tmp/a.html?q").as_deref(),
+            Some("file:///tmp/a.html")
+        );
+        assert_eq!(o("about:blank"), None);
+        assert_eq!(o("data:text/html,x"), None);
+    }
+
+    #[test]
+    fn accept_language_list() {
+        assert_eq!(accept_languages("en-US,en;q=0.9"), "en-US,en");
+        assert_eq!(accept_languages(" de-DE , de;q=0.8,,en "), "de-DE,de,en");
+        assert_eq!(accept_languages(""), "");
+    }
+
+    #[test]
+    fn cookie_values() {
+        for (v, allow) in [
+            ("all", true),
+            ("no-3rdparty", true),
+            ("no-unknown-3rdparty", true),
+            ("never", false),
+        ] {
+            assert_eq!(cookies_allowed(&Value::Str(v.into())), allow, "{v}");
+        }
+    }
+}

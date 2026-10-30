@@ -9,6 +9,75 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Added
+
+- `[[` and `]]` go to the previous and next page, as in qutebrowser: a `rel=prev`/`rel=next`
+  link (or Hugo's `nav-prev`/`nav-next` class) wins, otherwise the first link whose text
+  matches `hints.prev_regexes` / `hints.next_regexes` ("Next ›", "‹ Older posts"). `{{` and
+  `}}` open it in a new tab. Both keys were bound and answered "not implemented yet".
+  `navigate up`, `strip`, `increment` and `decrement` now honour `-t`/`-b`/`-w` too, and
+  `increment`/`decrement` change the last number in the parts `url.incdec_segments` names
+  (path and query by default), skipping `%20`-style escapes and keeping zero padding.
+- `tab-focus stack-prev` and `stack-next` walk back and forth through the tabs you visited,
+  per window, like a browser's back and forward for tabs (qutebrowser's focus stack,
+  `tabs.focus_stack_size`, closed tabs skipped). They answered "not implemented yet".
+- `fileselect.handler = "external"`: a page's file input runs the command in
+  `fileselect.single_file.command` or `fileselect.multiple_files.command` instead of the
+  system panel, and takes the paths it writes to `{}` (or prints). On macOS,
+  `["osascript", "-e", "POSIX path of (choose file)"]` is a working single-file picker. In a
+  download location prompt, `<Alt-e>` (`prompt-fileselect-external`) picks the folder with
+  `fileselect.folder.command`. Folder uploads keep the system panel: answered with a folder,
+  Chromium's folder upload never finished and left the page's input dead.
+- `⌘p M` (`<Alt-p>M` on Linux) runs `tab-merge`: every pane of another tab joins this one,
+  the reverse of `⌘p m`. The command had no key.
+- `completion-item-del` (`<Ctrl-d>` in the command line) deletes the focused history entry,
+  quickmark or bookmark, or closes the focused tab. It only said there was nothing to delete.
+- `devtools-focus` (`wIf`) brings the open DevTools window to the front; `:set` without an
+  option opens `ermine://settings` (`Ss`), as in qutebrowser. Both keys did nothing useful.
+- `back -t`/`-b`/`-w` and `forward -t`/`-b`/`-w` (`th`, `wh`, `tl`, `wl`) open the previous
+  or next page of this tab's history in a new tab or window; they went back in the same tab.
+- 38 qutebrowser settings Ermine accepted and ignored now act: `confirm_quit` (asks
+  "Really quit?" for `always`, `multiple-tabs`, `downloads`), `content.autoplay`,
+  `content.cookies.accept` (`never` per site, third-party blocking globally),
+  `content.headers.accept_language`, `content.headers.do_not_track`,
+  `content.hyperlink_auditing`, `content.prefers_reduced_motion`, `scrolling.smooth`,
+  `content.webrtc_ip_handling_policy`, `content.cache.size`, `content.webgl`,
+  `content.javascript.clipboard`, `content.javascript.can_close_tabs`, `content.mute`,
+  `content.default_encoding`, `colors.webpage.bg`, the ten `fonts.web.family.*` and
+  `fonts.web.size.*`, `url.yank_ignored_parameters` (`yy` drops `utm_*` and `ref`),
+  `url.open_base_url`, `window.hide_decoration`, `completion.cmd_history_max_items` (Ermine
+  read a misspelt name, so the command history never had a limit), plus the ones above.
+  `:set` says when a change waits for a restart or a new tab.
+- The settings Ermine still ignores (211, from `qt.*` to tab bar colours) say so: `:set` of
+  one warns that it "is accepted for qutebrowser compatibility but has no effect in Ermine"
+  with the reason, `ermine --check-config` lists the ones a config sets (`no effect`),
+  `docs/reference/SETTINGS.md` marks each, and the `:set` completion starts their
+  description with "(no effect in Ermine)". A setting silently ignored looked like a bug.
+  The list is `ermine_core::support`; a test fails when the code reads a listed setting or
+  stops reading an unlisted one.
+
+### Changed
+
+- Per-site JavaScript, images and cookies apply on the next load: `:set -u PATTERN
+  content.javascript.enabled false` and `:reload` stop the site's scripts in the tab that is
+  open, and `tsh`/`tsu`/`tih` take effect with their reload. Like Chrome's site settings
+  they are Chromium content settings now, written before each navigation; before, a tab
+  kept what it was created with until it was closed. `ermine://` pages follow
+  `content.javascript.enabled` as before.
+- Smooth scrolling is off by default (`scrolling.smooth = false`, qutebrowser's default),
+  so Space and PageDown jump like `j`/`k` instead of gliding; set it to `true` for
+  Chromium's animation. Hyperlink auditing (`<a ping>`) is off (`content.hyperlink_auditing
+  = false`, the default Ermine now applies).
+
+### Upgrading
+
+- `tph`, `tPh`, `tpH`, `tPH`, `tpu` and `tPu` are unbound: they toggled `content.plugins`,
+  and Chromium has no plugins. A binding of yours on them still wins.
+- `ermine --check-config` exits 1 when a config sets a setting without effect (finding kind
+  `no effect`); remove the line or ignore the finding.
+- `quit`, `close`, ⌘Q and the window's close button ask first when `confirm_quit` says so;
+  the default (`never`) does not.
+
 ## [1.4.0] — 2026-10-29
 
 ### Added

@@ -5,7 +5,7 @@ Regenerate with `ERMINE_BLESS_DOCS=1 cargo test -p ermine-core docs`.
 
 Every setting, with qutebrowser's names, types and defaults (Ermine's start page `ermine://start` is the one changed default). Settings marked **Ermine** are Ermine's own. Write them in `~/.ermine/config.toml` or change them with `:set` (`docs/CONFIG.md`). Defaults are shown as TOML; `null` means unset.
 
-Ermine accepts every qutebrowser setting so a qutebrowser configuration loads, but it does not act on all of them: the `qt.*` settings and `backend` describe QtWebEngine and have no effect, and some others are accepted and ignored. `:help SETTING` and `ermine://settings` show the same descriptions in the browser.
+Ermine accepts every qutebrowser setting so a qutebrowser configuration loads, but it does not act on all of them: those marked **No effect in Ermine** are accepted and ignored (the `qt.*` settings and `backend` describe QtWebEngine; others are not implemented yet), and `:set` and `ermine --check-config` say so. Settings that say "needs a restart" or "applies in new tabs" take effect then, not at once. `:help SETTING` and `ermine://settings` show the same descriptions in the browser.
 
 ## Sections
 
@@ -33,12 +33,16 @@ Require a confirmation before quitting the application.
 
 Maximum time (in minutes) between two history items for them to be considered being from the same browsing session. Items with less time between them are grouped when being displayed in `:history`. Use -1 to disable separation.
 
+**No effect in Ermine**: not implemented in Ermine yet.
+
 - Type: `Int`
 - Default: `30`
 
 ### changelog_after_upgrade
 
 When to show a changelog after Ermine was upgraded.
+
+**No effect in Ermine**: not implemented in Ermine yet.
 
 - Type: `String`
 - Default: `"minor"`
@@ -56,6 +60,8 @@ How to open links in an existing instance if a new one is launched. This happens
 
 Which window to choose when opening links as new tabs. When `new_instance_open_target` is set to `window`, this is ignored.
 
+**No effect in Ermine**: not implemented in Ermine yet.
+
 - Type: `String`
 - Default: `"last-focused"`
 - Values: `first-opened`, `last-opened`, `last-focused`, `last-visible`
@@ -63,6 +69,8 @@ Which window to choose when opening links as new tabs. When `new_instance_open_t
 ### backend
 
 Backend to use to display websites. Accepted so qutebrowser configs load; Ermine always renders with Chromium (CEF) and ignores it.
+
+**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
 
 - Type: `String`
 - Default: `"webengine"`
@@ -90,6 +98,8 @@ Find text on a page incrementally, renewing the search for each typed character.
 
 Wrap around at the top and bottom of the page when advancing through text matches using `:search-next` and `:search-prev`.
 
+**No effect in Ermine**: not implemented in Ermine yet.
+
 - Type: `Bool`
 - Default: `true`
 
@@ -114,6 +124,8 @@ Name of the session to save by default. If this is set to null, the session whic
 
 Load a restored tab as soon as it takes focus.
 
+**No effect in Ermine**: not implemented in Ermine yet.
+
 - Type: `Bool`
 - Default: `false`
 
@@ -123,6 +135,8 @@ Load a restored tab as soon as it takes focus.
 
 Additional arguments to pass to Qt, without leading `--`. With QtWebEngine, some Chromium arguments (see https://peter.sh/experiments/chromium-command-line-switches/ for a list) will work.
 
+**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
+
 - Type: `List of String`
 - Default: `[]`
 - May be `null`; needs a restart
@@ -131,6 +145,8 @@ Additional arguments to pass to Qt, without leading `--`. With QtWebEngine, some
 
 Additional environment variables to set. Setting an environment variable to null/None will unset it.
 
+**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
+
 - Type: `Dict of String`
 - Default: `{}`
 - May be `null`; needs a restart
@@ -138,6 +154,8 @@ Additional environment variables to set. Setting an environment variable to null
 ### qt.force_software_rendering
 
 Force software rendering for QtWebEngine. This is needed for QtWebEngine to work with Nouveau drivers and can be useful in other scenarios related to graphic issues.
+
+**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
 
 - Type: `String`
 - Default: `"none"`
@@ -148,6 +166,8 @@ Force software rendering for QtWebEngine. This is needed for QtWebEngine to work
 
 Force a Qt platform to use. This sets the `QT_QPA_PLATFORM` environment variable and is useful to force using the XCB plugin when running QtWebEngine on Wayland.
 
+**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
+
 - Type: `String`
 - Default: `null`
 - May be `null`; needs a restart
@@ -156,6 +176,8 @@ Force a Qt platform to use. This sets the `QT_QPA_PLATFORM` environment variable
 
 Force a Qt platformtheme to use. This sets the `QT_QPA_PLATFORMTHEME` environment variable which controls dialogs like the filepicker. By default, Qt determines the platform theme based on the desktop environment.
 
+**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
+
 - Type: `String`
 - Default: `null`
 - May be `null`; needs a restart
@@ -163,6 +185,8 @@ Force a Qt platformtheme to use. This sets the `QT_QPA_PLATFORMTHEME` environmen
 ### qt.chromium.process_model
 
 Which Chromium process model to use. Alternative process models use less resources, but decrease security and robustness. See the following pages for more details:
+
+**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
 
 - Type: `String`
 - Default: `"process-per-site-instance"`
@@ -173,6 +197,8 @@ Which Chromium process model to use. Alternative process models use less resourc
 
 When to use Chromium's low-end device mode. This improves the RAM usage of renderer processes, at the expense of performance.
 
+**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
+
 - Type: `String`
 - Default: `"auto"`
 - Values: `always`, `auto`, `never`
@@ -181,6 +207,8 @@ When to use Chromium's low-end device mode. This improves the RAM usage of rende
 ### qt.chromium.sandboxing
 
 What sandboxing mechanisms in Chromium to use. Chromium has various sandboxing layers, which should be enabled for normal browser usage. Mainly for testing and development, it's possible to disable individual sandboxing layers via this setting. Open `chrome://sandbox` to see the current sandbox status. Changing this setting is only recommended if you know what you're doing, as it **disables one of Chromium's security layers**. To avoid sandboxing being accidentally disabled persistently, this setting can only be set via `config.py`, not via `:set`. See the Chromium documentation for more details: - https://chromium.googlesource.com/chromium/src/\+/HEAD/sandbox/linux/README.md[Linux] - https://chromium.googlesource.com/chromium/src/\+/HEAD/docs/design/sandbox.md[Windows] - https://chromium.googlesource.com/chromium/src/\+/HEAD/sandbox/mac/README.md[Mac] - https://chromium.googlesource.com/chromium/src/\+/HEAD/docs/design/sandbox_faq.md[FAQ (Windows-centric)]
+
+**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
 
 - Type: `String`
 - Default: `"enable-all"`
@@ -191,6 +219,8 @@ What sandboxing mechanisms in Chromium to use. Chromium has various sandboxing l
 
 Enables Web Platform features that are in development. This passes the `--enable-experimental-web-platform-features` flag to Chromium. By default, this is enabled with Qt 5 to maximize compatibility despite an aging Chromium base.
 
+**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
+
 - Type: `String`
 - Default: `"auto"`
 - Values: `always`, `auto`, `never`
@@ -200,6 +230,8 @@ Enables Web Platform features that are in development. This passes the `--enable
 
 Turn on Qt HighDPI scaling. This is equivalent to setting QT_ENABLE_HIGHDPI_SCALING=1 (Qt &gt;= 5.14) in the environment. It's off by default as it can cause issues with some bitmap fonts. As an alternative to this, it's possible to set font sizes and the `zoom.default` setting.
 
+**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
+
 - Type: `Bool`
 - Default: `false`
 - Needs a restart
@@ -208,6 +240,8 @@ Turn on Qt HighDPI scaling. This is equivalent to setting QT_ENABLE_HIGHDPI_SCAL
 
 Delete the QtWebEngine Service Worker directory on every start. This workaround can help with certain crashes caused by an unknown QtWebEngine bug related to Service Workers. Those crashes happen seemingly immediately on Windows; after one hour of operation on other systems. Note however that enabling this option *can lead to data loss* on some pages (as Service Worker data isn't persisted) and will negatively impact start-up time.
 
+**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
+
 - Type: `Bool`
 - Default: `false`
 
@@ -215,12 +249,16 @@ Delete the QtWebEngine Service Worker directory on every start. This workaround 
 
 Work around locale parsing issues in QtWebEngine 5.15.3. With some locales, QtWebEngine 5.15.3 is unusable without this workaround. In affected scenarios, QtWebEngine will log "Network service crashed, restarting service." and only display a blank page. However, It is expected that distributions shipping QtWebEngine 5.15.3 follow up with a proper fix soon, so it is disabled by default.
 
+**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
+
 - Type: `Bool`
 - Default: `false`
 
 ### qt.workarounds.disable_accelerated_2d_canvas
 
 Disable accelerated 2d canvas to avoid graphical glitches. On some setups graphical issues can occur on sites like Google sheets and PDF.js. These don't occur when accelerated 2d canvas is turned off, so we do that by default. So far these glitches only occur on some Intel graphics devices.
+
+**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
 
 - Type: `String`
 - Default: `"auto"`
@@ -231,6 +269,8 @@ Disable accelerated 2d canvas to avoid graphical glitches. On some setups graphi
 
 Disable the Hangouts extension. The Hangouts extension provides additional APIs for Google domains only. Hangouts has been replaced with Meet, which appears to work without this extension. Note this setting gets ignored and the Hangouts extension is always disabled to avoid crashes on Qt 6.5.0 to 6.5.3 if dark mode is enabled, as well as on Qt 6.6.0 and Qt 6.11.0.
 
+**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
+
 - Type: `Bool`
 - Default: `false`
 - Needs a restart
@@ -238,6 +278,8 @@ Disable the Hangouts extension. The Hangouts extension provides additional APIs 
 ### qt.workarounds.disable_accessibility
 
 Disable accessibility to avoid crashes on Qt 6.10.1.
+
+**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
 
 - Type: `String`
 - Default: `"auto"`
@@ -269,7 +311,7 @@ Automatically start playing `<video>` elements.
 
 - Type: `Bool`
 - Default: `true`
-- Per-site (`[[pattern]]`, `:set -u`)
+- Per-site (`[[pattern]]`, `:set -u`); needs a restart
 
 ### content.cache.size
 
@@ -278,11 +320,13 @@ Size (in bytes) of the HTTP network cache. Null to use the default value. With Q
 - Type: `Int`
 - Default: `null`
 - Minimum: 0
-- May be `null`
+- May be `null`; needs a restart
 
 ### content.canvas_reading
 
 Allow websites to read canvas elements. Note this is needed for some websites to work properly. On QtWebEngine &lt; 6.6, this setting requires a restart and does not support URL patterns, only the global setting is applied.
+
+**No effect in Ermine**: not implemented in Ermine yet.
 
 - Type: `Bool`
 - Default: `true`
@@ -292,6 +336,8 @@ Allow websites to read canvas elements. Note this is needed for some websites to
 
 Maximum number of pages to hold in the global memory page cache. The page cache allows for a nicer user experience when navigating forth or back to pages in the forward/back history, by pausing and resuming up to _n_ pages. For more information about the feature, please refer to: https://webkit.org/blog/427/webkit-page-cache-i-the-basics/
 
+**No effect in Ermine**: QtWebKit only.
+
 - Type: `Int`
 - Default: `0`
 - Minimum: 0
@@ -299,6 +345,8 @@ Maximum number of pages to hold in the global memory page cache. The page cache 
 ### content.cache.appcache
 
 Enable support for the HTML 5 web application cache feature. An application cache acts like an HTTP cache in some sense. For documents that use the application cache via JavaScript, the loader engine will first ask the application cache for the contents, before hitting the network.
+
+**No effect in Ermine**: Chromium no longer has the feature.
 
 - Type: `Bool`
 - Default: `true`
@@ -331,6 +379,8 @@ Default encoding to use for websites. The encoding must be a string describing a
 
 How navigation requests to URLs with unknown schemes are handled.
 
+**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
+
 - Type: `String`
 - Default: `"allow-from-user-interaction"`
 - Values: `disallow`, `allow-from-user-interaction`, `allow-all`
@@ -340,12 +390,16 @@ How navigation requests to URLs with unknown schemes are handled.
 
 Limit fullscreen to the browser window (does not expand to fill the screen).
 
+**No effect in Ermine**: not implemented in Ermine yet.
+
 - Type: `Bool`
 - Default: `false`
 
 ### content.fullscreen.overlay_timeout
 
 Set fullscreen notification overlay timeout in milliseconds. If set to 0, no overlay will be displayed.
+
+**No effect in Ermine**: not implemented in Ermine yet.
 
 - Type: `Int`
 - Default: `3000`
@@ -363,6 +417,8 @@ Allow websites to share screen content.
 
 Try to pre-fetch DNS entries to speed up browsing.
 
+**No effect in Ermine**: not implemented in Ermine yet.
+
 - Type: `Bool`
 - Default: `true`
 - Per-site (`[[pattern]]`, `:set -u`)
@@ -370,6 +426,8 @@ Try to pre-fetch DNS entries to speed up browsing.
 ### content.frame_flattening
 
 Expand each subframe to its contents. This will flatten all the frames to become one scrollable page.
+
+**No effect in Ermine**: QtWebKit only.
 
 - Type: `Bool`
 - Default: `false`
@@ -387,6 +445,8 @@ Request websites to minimize non-essentials animations and motion. This results 
 
 Enable quirks (such as faked user agent headers) needed to get specific sites to work properly.
 
+**No effect in Ermine**: qutebrowser's own machinery, which Ermine does not have.
+
 - Type: `Bool`
 - Default: `true`
 - Needs a restart
@@ -394,6 +454,8 @@ Enable quirks (such as faked user agent headers) needed to get specific sites to
 ### content.site_specific_quirks.skip
 
 Disable a list of named quirks.
+
+**No effect in Ermine**: qutebrowser's own machinery, which Ermine does not have.
 
 - Type: `FlagList`
 - Default: `[]`
@@ -404,6 +466,8 @@ Disable a list of named quirks.
 
 Allow websites to request geolocations.
 
+**No effect in Ermine**: not implemented in Ermine yet.
+
 - Type: `BoolAsk`
 - Default: `"ask"`
 - Per-site (`[[pattern]]`, `:set -u`)
@@ -411,6 +475,8 @@ Allow websites to request geolocations.
 ### content.mouse_lock
 
 Allow websites to lock your mouse pointer.
+
+**No effect in Ermine**: not implemented in Ermine yet.
 
 - Type: `BoolAsk`
 - Default: `"ask"`
@@ -422,11 +488,13 @@ Value to send in the `Accept-Language` header. Note that the value read from Jav
 
 - Type: `String`
 - Default: `"en-US,en;q=0.9"`
-- May be `null`; per-site (`[[pattern]]`, `:set -u`)
+- May be `null`; per-site (`[[pattern]]`, `:set -u`); needs a restart
 
 ### content.headers.custom
 
 Custom headers for Ermine HTTP requests.
+
+**No effect in Ermine**: not implemented in Ermine yet.
 
 - Type: `Dict of String`
 - Default: `{}`
@@ -443,6 +511,8 @@ Value to send in the `DNT` header. When this is set to true, Ermine asks website
 ### content.headers.referer
 
 When to send the Referer header. The Referer header tells websites from which website you were coming from when visiting them. Note that with QtWebEngine, websites can override this preference by setting the `Referrer-Policy:` header, so that any websites visited from them get the full referer. No restart is needed with QtWebKit.
+
+**No effect in Ermine**: not implemented in Ermine yet.
 
 - Type: `String`
 - Default: `"same-domain"`
@@ -510,7 +580,7 @@ Enable hyperlink auditing (`<a ping>`).
 
 - Type: `Bool`
 - Default: `false`
-- Per-site (`[[pattern]]`, `:set -u`)
+- Per-site (`[[pattern]]`, `:set -u`); needs a restart
 
 ### content.images
 
@@ -534,7 +604,7 @@ Allow JavaScript to read from or write to the clipboard. With QtWebEngine, writi
 - Type: `JSClipboardPermission`
 - Default: `"ask"`
 - Values: `none`, `access`, `access-paste`, `ask`
-- Per-site (`[[pattern]]`, `:set -u`)
+- Per-site (`[[pattern]]`, `:set -u`); applies in new tabs
 
 ### content.javascript.can_close_tabs
 
@@ -542,7 +612,7 @@ Allow JavaScript to close tabs.
 
 - Type: `Bool`
 - Default: `false`
-- Per-site (`[[pattern]]`, `:set -u`)
+- Per-site (`[[pattern]]`, `:set -u`); applies in new tabs
 
 ### content.javascript.can_open_tabs_automatically
 
@@ -564,6 +634,8 @@ Enable JavaScript.
 
 Log levels to use for JavaScript console logging messages. When a JavaScript message with the level given in the dictionary key is logged, the corresponding dictionary value selects the Ermine logger to use. On QtWebKit, the "unknown" setting is always used. The following levels are valid: `none`, `debug`, `info`, `warning`, `error`.
 
+**No effect in Ermine**: not implemented in Ermine yet.
+
 - Type: `Dict of String`
 - Default: `{ error = "debug", info = "debug", unknown = "debug", warning = "debug" }`
 - Values: `none`, `debug`, `info`, `warning`, `error`
@@ -571,6 +643,8 @@ Log levels to use for JavaScript console logging messages. When a JavaScript mes
 ### content.javascript.log_message.levels
 
 Javascript message sources/levels to show in the Ermine UI. When a JavaScript message is logged from a location matching the glob pattern given in the key, and is from one of the levels listed as value, it's surfaced as a message in the Ermine UI. By default, errors happening in Ermine internally are shown to the user.
+
+**No effect in Ermine**: not implemented in Ermine yet.
 
 - Type: `Dict of FlagList`
 - Default: `{ "qute:*" = ["error"], "userscript:*" = ["error"], "userscript:GM-*" = [] }`
@@ -581,6 +655,8 @@ Javascript message sources/levels to show in the Ermine UI. When a JavaScript me
 
 Javascript messages to *not* show in the UI, despite a corresponding `content.javascript.log_message.levels` setting. Both keys and values are glob patterns, with the key matching the location of the error, and the value matching the error message. By default, the https://web.dev/csp/[Content security policy] violations triggered by Ermine's stylesheet handling are excluded, as those errors are to be expected and can't be easily handled by the underlying code.
 
+**No effect in Ermine**: not implemented in Ermine yet.
+
 - Type: `Dict of List`
 - Default: `{ "userscript:_qute_stylesheet" = ["*Refused to apply inline style because it violates the following Content Security Policy directive: *"] }`
 - May be `null`
@@ -588,6 +664,8 @@ Javascript messages to *not* show in the UI, despite a corresponding `content.ja
 ### content.javascript.modal_dialog
 
 Use the standard JavaScript modal dialog for `alert()` and `confirm()`.
+
+**No effect in Ermine**: QtWebKit only.
 
 - Type: `Bool`
 - Default: `false`
@@ -603,6 +681,8 @@ Show javascript prompts.
 
 Enables the legacy touch event feature. This affects JS APIs such as: - ontouch* members on window, document, Element - document.createTouch, document.createTouchList - document.createEvent("TouchEvent") Newer Chromium versions have those disabled by default: https://bugs.chromium.org/p/chromium/issues/detail?id=392584 https://groups.google.com/a/chromium.org/g/blink-dev/c/KV6kqDJpYiE
 
+**No effect in Ermine**: not implemented in Ermine yet.
+
 - Type: `String`
 - Default: `"never"`
 - Values: `always`, `auto`, `never`
@@ -612,6 +692,8 @@ Enables the legacy touch event feature. This affects JS APIs such as: - ontouch*
 
 Allow locally loaded documents to access remote URLs.
 
+**No effect in Ermine**: not implemented in Ermine yet.
+
 - Type: `Bool`
 - Default: `false`
 - Per-site (`[[pattern]]`, `:set -u`)
@@ -619,6 +701,8 @@ Allow locally loaded documents to access remote URLs.
 ### content.local_content_can_access_file_urls
 
 Allow locally loaded documents to access other local URLs.
+
+**No effect in Ermine**: not implemented in Ermine yet.
 
 - Type: `Bool`
 - Default: `true`
@@ -630,7 +714,7 @@ Enable support for HTML 5 local storage and Web SQL.
 
 - Type: `Bool`
 - Default: `true`
-- Per-site (`[[pattern]]`, `:set -u`)
+- Per-site (`[[pattern]]`, `:set -u`); applies in new tabs
 
 ### content.media.audio_capture
 
@@ -676,6 +760,8 @@ Allow websites to show notifications.
 
 What notification presenter to use for web notifications. Note that not all implementations support all features of notifications: - The `qt` and `systray` options only support showing one notification at the time   and ignore the `tag` option to replace existing notifications. - The `herbe` option only supports showing one notification at the time and doesn't   show icons. - The `messages` option doesn't show icons and doesn't support the `click` and   `close` events.
 
+**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
+
 - Type: `String`
 - Default: `"auto"`
 - Values: `auto`, `qt`, `libnotify`, `systray`, `messages`, `herbe`
@@ -683,6 +769,8 @@ What notification presenter to use for web notifications. Note that not all impl
 ### content.notifications.show_origin
 
 Whether to show the origin URL for notifications. Note that URL patterns with this setting only get matched against the origin part of the URL, so e.g. paths in patterns will never match. Note that with the `qt` presenter, origins are never shown.
+
+**No effect in Ermine**: not implemented in Ermine yet.
 
 - Type: `Bool`
 - Default: `true`
@@ -692,6 +780,8 @@ Whether to show the origin URL for notifications. Note that URL patterns with th
 
 Display PDF files via PDF.js in the browser without showing a download prompt. Note that the files can still be downloaded by clicking the download button in the pdf.js viewer. With this set to `false`, the `:prompt-open-download --pdfjs` command (bound to `<Ctrl-p>` by default) can be used in the download prompt.
 
+**No effect in Ermine**: qutebrowser's own machinery, which Ermine does not have.
+
 - Type: `Bool`
 - Default: `false`
 - Per-site (`[[pattern]]`, `:set -u`)
@@ -699,6 +789,8 @@ Display PDF files via PDF.js in the browser without showing a download prompt. N
 ### content.persistent_storage
 
 Allow websites to request persistent storage quota via `navigator.webkitPersistentStorage.requestQuota`.
+
+**No effect in Ermine**: not implemented in Ermine yet.
 
 - Type: `BoolAsk`
 - Default: `"ask"`
@@ -708,6 +800,8 @@ Allow websites to request persistent storage quota via `navigator.webkitPersiste
 
 Enable plugins in Web pages.
 
+**No effect in Ermine**: Chromium no longer has the feature.
+
 - Type: `Bool`
 - Default: `false`
 - Per-site (`[[pattern]]`, `:set -u`)
@@ -716,6 +810,8 @@ Enable plugins in Web pages.
 
 Draw the background color and images also when the page is printed.
 
+**No effect in Ermine**: not implemented in Ermine yet.
+
 - Type: `Bool`
 - Default: `true`
 - Per-site (`[[pattern]]`, `:set -u`)
@@ -723,6 +819,8 @@ Draw the background color and images also when the page is printed.
 ### content.private_browsing
 
 Open new windows in private browsing mode which does not record visited pages.
+
+**No effect in Ermine**: not implemented in Ermine yet.
 
 - Type: `Bool`
 - Default: `false`
@@ -738,12 +836,16 @@ Proxy to use. In addition to the listed values, you can use a `socks://...` or `
 
 Send DNS requests over the configured proxy.
 
+**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
+
 - Type: `Bool`
 - Default: `true`
 
 ### content.register_protocol_handler
 
 Allow websites to register protocol handlers via `navigator.registerProtocolHandler`.
+
+**No effect in Ermine**: not implemented in Ermine yet.
 
 - Type: `BoolAsk`
 - Default: `"ask"`
@@ -772,7 +874,7 @@ Enable WebGL.
 
 - Type: `Bool`
 - Default: `true`
-- Per-site (`[[pattern]]`, `:set -u`)
+- Per-site (`[[pattern]]`, `:set -u`); applies in new tabs
 
 ### content.webrtc_ip_handling_policy
 
@@ -787,6 +889,8 @@ Which interfaces to expose via WebRTC.
 
 Monitor load requests for cross-site scripting attempts. Suspicious scripts will be blocked and reported in the devtools JavaScript console. Note that bypasses for the XSS auditor are widely known and it can be abused for cross-site info leaks in some scenarios, see: https://www.chromium.org/developers/design-documents/xss-auditor
 
+**No effect in Ermine**: Chromium no longer has the feature.
+
 - Type: `Bool`
 - Default: `false`
 - Per-site (`[[pattern]]`, `:set -u`)
@@ -797,7 +901,7 @@ Automatically mute tabs. Note that if the `:tab-mute` command is used, the mute 
 
 - Type: `Bool`
 - Default: `false`
-- Per-site (`[[pattern]]`, `:set -u`)
+- Per-site (`[[pattern]]`, `:set -u`); applies in new tabs
 
 ### content.javascript.jit
 
@@ -844,6 +948,8 @@ Height (in pixels or as percentage of the window) of the completion.
 
 Move on to the next part when there's only one possible completion left.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `Bool`
 - Default: `true`
 
@@ -866,6 +972,8 @@ Shrink the completion to be smaller than the configured size if there are no scr
 
 Width (in pixels) of the scrollbar in the completion window.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `Int`
 - Default: `12`
 - Minimum: 0
@@ -874,6 +982,8 @@ Width (in pixels) of the scrollbar in the completion window.
 
 Padding (in pixels) of the scrollbar handle in the completion window.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `Int`
 - Default: `2`
 - Minimum: 0
@@ -881,6 +991,8 @@ Padding (in pixels) of the scrollbar handle in the completion window.
 ### completion.timestamp_format
 
 Format of timestamps (e.g. for the history completion). See https://sqlite.org/lang_datefunc.html and https://docs.python.org/3/library/datetime.html#strftime-strptime-behavior for allowed substitutions.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `String`
 - Default: `"%Y-%m-%d %H:%M"`
@@ -906,6 +1018,8 @@ Number of URLs to show in the web history. 0: no history / -1: unlimited
 
 Delay (in milliseconds) before updating completions after typing a character.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `Int`
 - Default: `0`
 - Minimum: 0
@@ -913,6 +1027,8 @@ Delay (in milliseconds) before updating completions after typing a character.
 ### completion.min_chars
 
 Minimum amount of characters needed to update completions.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `Int`
 - Default: `1`
@@ -929,6 +1045,8 @@ Execute the best-matching command on a partial match.
 
 Which categories to show (in which order) in the :open completion.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `FlagList`
 - Default: `["searchengines", "quickmarks", "bookmarks", "history", "filesystem"]`
 - Values: `searchengines`, `quickmarks`, `bookmarks`, `history`, `filesystem`
@@ -937,6 +1055,8 @@ Which categories to show (in which order) in the :open completion.
 ### completion.favorite_paths
 
 Default filesystem autocomplete suggestions for :open. The elements of this list show up in the completion window under the Filesystem category when the command line contains `:open` but no argument.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `List of String`
 - Default: `[]`
@@ -994,6 +1114,8 @@ Where to show the downloaded files.
 
 Automatically abort insecure (HTTP) downloads originating from secure (HTTPS) pages. For per-domain settings, the relevant URL is the URL initiating the download, not the URL the download itself is coming from. It's not recommended to set this setting to false globally.
 
+**No effect in Ermine**: not implemented in Ermine yet.
+
 - Type: `Bool`
 - Default: `true`
 - Per-site (`[[pattern]]`, `:set -u`)
@@ -1018,6 +1140,8 @@ Editor (and arguments) to use for the `edit-*` commands. The following placehold
 ### editor.encoding
 
 Encoding to use for the editor.
+
+**No effect in Ermine**: not implemented in Ermine yet.
 
 - Type: `Encoding`
 - Default: `"utf-8"`
@@ -1117,6 +1241,8 @@ Dictionary file to be used by the word hints.
 
 Which implementation to use to find elements to hint.
 
+**No effect in Ermine**: qutebrowser's own machinery, which Ermine does not have.
+
 - Type: `String`
 - Default: `"python"`
 - Values: `javascript`, `python`
@@ -1193,6 +1319,8 @@ Leave hint mode when starting a new page load.
 
 Allow Escape to quit the crash reporter.
 
+**No effect in Ermine**: qutebrowser's own machinery, which Ermine does not have.
+
 - Type: `Bool`
 - Default: `true`
 
@@ -1229,6 +1357,8 @@ Leave insert mode if a non-editable element is clicked.
 
 Switch to insert mode when clicking flash and other plugins.
 
+**No effect in Ermine**: Chromium no longer has the feature.
+
 - Type: `Bool`
 - Default: `false`
 
@@ -1244,6 +1374,8 @@ Leave insert mode when starting a new page load. Patterns may be unreliable on t
 
 Include hyperlinks in the keyboard focus chain when tabbing.
 
+**No effect in Ermine**: not implemented in Ermine yet.
+
 - Type: `Bool`
 - Default: `true`
 - Per-site (`[[pattern]]`, `:set -u`)
@@ -1252,12 +1384,16 @@ Include hyperlinks in the keyboard focus chain when tabbing.
 
 Enable back and forward buttons on the mouse.
 
+**No effect in Ermine**: not implemented in Ermine yet.
+
 - Type: `Bool`
 - Default: `true`
 
 ### input.mouse.rocker_gestures
 
 Enable Opera-like mouse rocker gestures. This disables the context menu.
+
+**No effect in Ermine**: not implemented in Ermine yet.
 
 - Type: `Bool`
 - Default: `false`
@@ -1274,6 +1410,8 @@ Timeout (in milliseconds) for partially typed key bindings. If the current input
 
 Enable spatial navigation. Spatial navigation consists in the ability to navigate between focusable elements, such as hyperlinks and form controls, on a web page by using the Left, Right, Up and Down arrow keys. For example, if a user presses the Right key, heuristics determine whether there is an element they might be trying to reach towards the right and which element they probably want.
 
+**No effect in Ermine**: not implemented in Ermine yet.
+
 - Type: `Bool`
 - Default: `false`
 - Per-site (`[[pattern]]`, `:set -u`)
@@ -1281,6 +1419,8 @@ Enable spatial navigation. Spatial navigation consists in the ability to navigat
 ### input.media_keys
 
 Whether the underlying Chromium should handle media keys. On Linux, disabling this also disables Chromium's MPRIS integration.
+
+**No effect in Ermine**: not implemented in Ermine yet.
 
 - Type: `Bool`
 - Default: `true`
@@ -1296,6 +1436,8 @@ Interpret number prefixes as counts for bindings. This enables for vi-like bindi
 ### input.mode_override
 
 Mode to change to when focusing on a tab/URL changes.
+
+**No effect in Ermine**: not implemented in Ermine yet.
 
 - Type: `String`
 - Default: `null`
@@ -1316,6 +1458,8 @@ Keychains that shouldn't be shown in the keyhint dialog. Globs are supported, so
 
 Rounding radius (in pixels) for the edges of the keyhint dialog.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `Int`
 - Default: `6`
 - Minimum: 0
@@ -1334,6 +1478,8 @@ Time (in milliseconds) from pressing a key to seeing the keyhint dialog.
 
 Duration (in milliseconds) to show messages in the statusbar for. Set to 0 to never clear messages.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `Int`
 - Default: `3000`
 - Minimum: 0
@@ -1344,12 +1490,16 @@ Duration (in milliseconds) to show messages in the statusbar for. Set to 0 to ne
 
 Show a filebrowser in download prompts.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `Bool`
 - Default: `true`
 
 ### prompt.radius
 
 Rounding radius (in pixels) for the edges of prompts.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `Int`
 - Default: `8`
@@ -1361,6 +1511,8 @@ Rounding radius (in pixels) for the edges of prompts.
 
 When/how to show the scrollbar.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `String`
 - Default: `"overlay"`
 - Values: `always`, `never`, `when-searching`, `overlay`
@@ -1371,13 +1523,15 @@ Enable smooth scrolling for web pages. Note smooth scrolling does not work with 
 
 - Type: `Bool`
 - Default: `false`
-- Per-site (`[[pattern]]`, `:set -u`)
+- Per-site (`[[pattern]]`, `:set -u`); needs a restart
 
 ## spellcheck
 
 ### spellcheck.languages
 
 Languages to use for spell checking. You can check for available languages and install dictionaries using scripts/dictcli.py. Run the script with -h/--help for instructions.
+
+**No effect in Ermine**: not implemented in Ermine yet.
 
 - Type: `List of String`
 - Default: `[]`
@@ -1390,6 +1544,8 @@ Languages to use for spell checking. You can check for available languages and i
 
 When to show the statusbar.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `String`
 - Default: `"always"`
 - Values: `always`, `never`, `in-mode`
@@ -1398,12 +1554,16 @@ When to show the statusbar.
 
 Padding (in pixels) for the statusbar.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `Padding`
 - Default: `{ bottom = 1, left = 0, right = 0, top = 1 }`
 
 ### statusbar.position
 
 Position of the status bar.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `VerticalPosition`
 - Default: `"bottom"`
@@ -1412,6 +1572,8 @@ Position of the status bar.
 ### statusbar.widgets
 
 List of widgets displayed in the statusbar.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `List of StatusbarWidget`
 - Default: `["keypress", "search_match", "url", "scroll", "history", "tabs", "progress"]`
@@ -1431,6 +1593,8 @@ Open new tabs (middleclick/ctrl+click) in the background.
 
 Mouse button with which to close tabs.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `String`
 - Default: `"middle"`
 - Values: `right`, `middle`, `none`
@@ -1438,6 +1602,8 @@ Mouse button with which to close tabs.
 ### tabs.close_mouse_button_on_bar
 
 How to behave when the close mouse button is pressed on the tab bar.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `String`
 - Default: `"new-tab"`
@@ -1447,6 +1613,8 @@ How to behave when the close mouse button is pressed on the tab bar.
 
 Scaling factor for favicons in the tab bar. The tab size is unchanged, so big favicons also require extra `tabs.padding`.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `Float`
 - Default: `1.0`
 - Minimum: 0
@@ -1454,6 +1622,8 @@ Scaling factor for favicons in the tab bar. The tab size is unchanged, so big fa
 ### tabs.favicons.show
 
 When to show favicons in the tab bar. When switching this from never to always/pinned, note that favicons might not be loaded yet, thus tabs might require a reload to display them.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `String`
 - Default: `"always"`
@@ -1470,6 +1640,8 @@ How to behave when the last tab is closed. If the `tabs.tabs_are_windows` settin
 ### tabs.mousewheel_switching
 
 Switch between tabs using the mouse wheel.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `Bool`
 - Default: `true`
@@ -1494,12 +1666,16 @@ Position of new tabs which are not opened from another tab. See `tabs.new_positi
 
 Stack related tabs on top of each other when opened consecutively. Only applies for `next` and `prev` values of `tabs.new_position.related` and `tabs.new_position.unrelated`.
 
+**No effect in Ermine**: not implemented in Ermine yet.
+
 - Type: `Bool`
 - Default: `true`
 
 ### tabs.padding
 
 Padding (in pixels) around text for tabs.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `Padding`
 - Default: `{ bottom = 0, left = 5, right = 5, top = 0 }`
@@ -1550,12 +1726,16 @@ Duration (in milliseconds) to show the tab bar before hiding it when tabs.show i
 
 Open a new window for every tab.
 
+**No effect in Ermine**: not implemented in Ermine yet.
+
 - Type: `Bool`
 - Default: `false`
 
 ### tabs.title.alignment
 
 Alignment of the text inside of tabs.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `TextAlignment`
 - Default: `"left"`
@@ -1565,6 +1745,8 @@ Alignment of the text inside of tabs.
 
 Position of ellipsis in truncated title of tabs.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `ElidePosition`
 - Default: `"right"`
 - Values: `left`, `right`, `middle`, `none`
@@ -1572,6 +1754,8 @@ Position of ellipsis in truncated title of tabs.
 ### tabs.title.format
 
 Format to use for the tab title. The following placeholders are defined:
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `FormatString`
 - Default: `"{audio}{index}: {current_title}"`
@@ -1581,6 +1765,8 @@ Format to use for the tab title. The following placeholders are defined:
 
 Format to use for the tab title for pinned tabs. The same placeholders like for `tabs.title.format` are defined.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `FormatString`
 - Default: `"{index}"`
 - May be `null`
@@ -1589,12 +1775,16 @@ Format to use for the tab title for pinned tabs. The same placeholders like for 
 
 Width (in pixels or as percentage of the window) of the tab bar if it's vertical.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `PercOrInt`
 - Default: `"15%"`
 
 ### tabs.min_width
 
 Minimum width (in pixels) of tabs (-1 for the default minimum size behavior). This setting only applies when tabs are horizontal. This setting does not apply to pinned tabs, unless `tabs.pinned.shrink` is False.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `Int`
 - Default: `-1`
@@ -1604,6 +1794,8 @@ Minimum width (in pixels) of tabs (-1 for the default minimum size behavior). Th
 
 Maximum width (in pixels) of tabs (-1 for no maximum). This setting only applies when tabs are horizontal. This setting does not apply to pinned tabs, unless `tabs.pinned.shrink` is False. This setting may not apply properly if max_width is smaller than the minimum size of tab contents, or smaller than tabs.min_width.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `Int`
 - Default: `-1`
 - Minimum: -1
@@ -1611,6 +1803,8 @@ Maximum width (in pixels) of tabs (-1 for no maximum). This setting only applies
 ### tabs.indicator.width
 
 Width (in pixels) of the progress indicator (0 to disable).
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `Int`
 - Default: `3`
@@ -1620,6 +1814,8 @@ Width (in pixels) of the progress indicator (0 to disable).
 
 Padding (in pixels) for tab indicators.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `Padding`
 - Default: `{ bottom = 2, left = 0, right = 4, top = 2 }`
 
@@ -1627,12 +1823,16 @@ Padding (in pixels) for tab indicators.
 
 Shrink pinned tabs down to their contents.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `Bool`
 - Default: `true`
 
 ### tabs.pinned.frozen
 
 Force pinned tabs to stay at fixed URL.
+
+**No effect in Ermine**: not implemented in Ermine yet.
 
 - Type: `Bool`
 - Default: `true`
@@ -1663,6 +1863,8 @@ Maximum stack size to remember for tab switches (-1 for no maximum).
 ### tabs.tooltips
 
 Show tooltips on tabs. Note this setting only affects windows opened after it has been set.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `Bool`
 - Default: `true`
@@ -1729,10 +1931,13 @@ Hide the window decoration.
 
 - Type: `Bool`
 - Default: `false`
+- Applies in new tabs
 
 ### window.title_format
 
 Format to use for the window title. The same placeholders like for `tabs.title.format` are defined.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `FormatString`
 - Default: `"{perc}{current_title}{title_sep}qutebrowser"`
@@ -1740,6 +1945,8 @@ Format to use for the window title. The same placeholders like for `tabs.title.f
 ### window.transparent
 
 Set the main window background to transparent.
+
+**No effect in Ermine**: Qt only: Ermine runs Chromium through CEF, not QtWebEngine.
 
 - Type: `Bool`
 - Default: `false`
@@ -1765,6 +1972,8 @@ Available zoom levels.
 
 Number of zoom increments to divide the mouse wheel movements to.
 
+**No effect in Ermine**: not implemented in Ermine yet.
+
 - Type: `Int`
 - Default: `512`
 - Minimum: 0
@@ -1772,6 +1981,8 @@ Number of zoom increments to divide the mouse wheel movements to.
 ### zoom.text_only
 
 Apply the zoom factor on a frame only to the text or to all content.
+
+**No effect in Ermine**: QtWebKit only.
 
 - Type: `Bool`
 - Default: `false`
@@ -1783,12 +1994,16 @@ Apply the zoom factor on a frame only to the text or to all content.
 
 Text color of the completion widget. May be a single color to use for all columns or a list of three colors, one for each column.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `ListOrValue of QtColor`
 - Default: `["white", "white", "white"]`
 
 ### colors.completion.odd.bg
 
 Background color of the completion widget for odd rows.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"#444444"`
@@ -1797,12 +2012,16 @@ Background color of the completion widget for odd rows.
 
 Background color of the completion widget for even rows.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"#333333"`
 
 ### colors.completion.category.fg
 
 Foreground color of completion widget category headers.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"white"`
@@ -1811,12 +2030,16 @@ Foreground color of completion widget category headers.
 
 Background color of the completion widget category headers.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #888888, stop:1 #505050)"`
 
 ### colors.completion.category.border.top
 
 Top border color of the completion widget category headers.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"black"`
@@ -1825,12 +2048,16 @@ Top border color of the completion widget category headers.
 
 Bottom border color of the completion widget category headers.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"black"`
 
 ### colors.completion.item.selected.fg
 
 Foreground color of the selected completion item.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"black"`
@@ -1839,12 +2066,16 @@ Foreground color of the selected completion item.
 
 Background color of the selected completion item.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"#e8c000"`
 
 ### colors.completion.item.selected.border.top
 
 Top border color of the selected completion item.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"#bbbb00"`
@@ -1853,12 +2084,16 @@ Top border color of the selected completion item.
 
 Bottom border color of the selected completion item.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"#bbbb00"`
 
 ### colors.completion.item.selected.match.fg
 
 Foreground color of the matched text in the selected completion item.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"#ff4444"`
@@ -1867,12 +2102,16 @@ Foreground color of the matched text in the selected completion item.
 
 Foreground color of the matched text in the completion.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QtColor`
 - Default: `"#ff4444"`
 
 ### colors.completion.scrollbar.fg
 
 Color of the scrollbar handle in the completion view.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -1881,12 +2120,16 @@ Color of the scrollbar handle in the completion view.
 
 Color of the scrollbar in the completion view.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"#333333"`
 
 ### colors.tooltip.bg
 
 Background color of tooltips. If set to null, the Qt default is used.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `null`
@@ -1896,6 +2139,8 @@ Background color of tooltips. If set to null, the Qt default is used.
 
 Foreground color of tooltips. If set to null, the Qt default is used.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `null`
 - May be `null`
@@ -1903,6 +2148,8 @@ Foreground color of tooltips. If set to null, the Qt default is used.
 ### colors.contextmenu.menu.bg
 
 Background color of the context menu. If set to null, the Qt default is used.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `null`
@@ -1912,6 +2159,8 @@ Background color of the context menu. If set to null, the Qt default is used.
 
 Foreground color of the context menu. If set to null, the Qt default is used.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `null`
 - May be `null`
@@ -1919,6 +2168,8 @@ Foreground color of the context menu. If set to null, the Qt default is used.
 ### colors.contextmenu.selected.bg
 
 Background color of the context menu's selected item. If set to null, the Qt default is used.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `null`
@@ -1928,6 +2179,8 @@ Background color of the context menu's selected item. If set to null, the Qt def
 
 Foreground color of the context menu's selected item. If set to null, the Qt default is used.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `null`
 - May be `null`
@@ -1936,6 +2189,8 @@ Foreground color of the context menu's selected item. If set to null, the Qt def
 
 Background color of disabled items in the context menu. If set to null, the Qt default is used.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `null`
 - May be `null`
@@ -1943,6 +2198,8 @@ Background color of disabled items in the context menu. If set to null, the Qt d
 ### colors.contextmenu.disabled.fg
 
 Foreground color of disabled items in the context menu. If set to null, the Qt default is used.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `null`
@@ -2038,12 +2295,16 @@ Font color for the matched part of hints.
 
 Text color for the keyhint widget.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"#FFFFFF"`
 
 ### colors.keyhint.suffix.fg
 
 Highlight color for keys to complete the current keychain.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"#FFFF00"`
@@ -2052,12 +2313,16 @@ Highlight color for keys to complete the current keychain.
 
 Background color of the keyhint widget.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"rgba(0, 0, 0, 80%)"`
 
 ### colors.messages.error.fg
 
 Foreground color of an error message.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2066,12 +2331,16 @@ Foreground color of an error message.
 
 Background color of an error message.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"red"`
 
 ### colors.messages.error.border
 
 Border color of an error message.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"#bb0000"`
@@ -2080,12 +2349,16 @@ Border color of an error message.
 
 Foreground color of a warning message.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"black"`
 
 ### colors.messages.warning.bg
 
 Background color of a warning message.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"darkorange"`
@@ -2094,12 +2367,16 @@ Background color of a warning message.
 
 Border color of a warning message.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"#d47300"`
 
 ### colors.messages.info.fg
 
 Foreground color of an info message.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2108,12 +2385,16 @@ Foreground color of an info message.
 
 Background color of an info message.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"black"`
 
 ### colors.messages.info.border
 
 Border color of an info message.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"#333333"`
@@ -2122,12 +2403,16 @@ Border color of an info message.
 
 Foreground color for prompts.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"white"`
 
 ### colors.prompts.border
 
 Border used around UI elements in prompts.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `String`
 - Default: `"1px solid gray"`
@@ -2136,12 +2421,16 @@ Border used around UI elements in prompts.
 
 Background color for prompts.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"#444444"`
 
 ### colors.prompts.selected.fg
 
 Foreground color for the selected item in filename prompts.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2150,12 +2439,16 @@ Foreground color for the selected item in filename prompts.
 
 Background color for the selected item in filename prompts.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"grey"`
 
 ### colors.statusbar.normal.fg
 
 Foreground color of the statusbar.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2164,12 +2457,16 @@ Foreground color of the statusbar.
 
 Background color of the statusbar.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"black"`
 
 ### colors.statusbar.insert.fg
 
 Foreground color of the statusbar in insert mode.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2178,12 +2475,16 @@ Foreground color of the statusbar in insert mode.
 
 Background color of the statusbar in insert mode.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"darkgreen"`
 
 ### colors.statusbar.passthrough.fg
 
 Foreground color of the statusbar in passthrough mode.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2192,12 +2493,16 @@ Foreground color of the statusbar in passthrough mode.
 
 Background color of the statusbar in passthrough mode.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"darkblue"`
 
 ### colors.statusbar.private.fg
 
 Foreground color of the statusbar in private browsing mode.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2206,12 +2511,16 @@ Foreground color of the statusbar in private browsing mode.
 
 Background color of the statusbar in private browsing mode.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"#666666"`
 
 ### colors.statusbar.command.fg
 
 Foreground color of the statusbar in command mode.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2220,12 +2529,16 @@ Foreground color of the statusbar in command mode.
 
 Background color of the statusbar in command mode.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"black"`
 
 ### colors.statusbar.command.private.fg
 
 Foreground color of the statusbar in private browsing + command mode.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2234,12 +2547,16 @@ Foreground color of the statusbar in private browsing + command mode.
 
 Background color of the statusbar in private browsing + command mode.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"darkslategray"`
 
 ### colors.statusbar.caret.fg
 
 Foreground color of the statusbar in caret mode.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2248,12 +2565,16 @@ Foreground color of the statusbar in caret mode.
 
 Background color of the statusbar in caret mode.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"purple"`
 
 ### colors.statusbar.caret.selection.fg
 
 Foreground color of the statusbar in caret mode with a selection.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2262,12 +2583,16 @@ Foreground color of the statusbar in caret mode with a selection.
 
 Background color of the statusbar in caret mode with a selection.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"#a12dff"`
 
 ### colors.statusbar.progress.bg
 
 Background color of the progress bar.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2276,12 +2601,16 @@ Background color of the progress bar.
 
 Default foreground color of the URL in the statusbar.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"white"`
 
 ### colors.statusbar.url.error.fg
 
 Foreground color of the URL in the statusbar on error.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"orange"`
@@ -2290,12 +2619,16 @@ Foreground color of the URL in the statusbar on error.
 
 Foreground color of the URL in the statusbar for hovered links.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"aqua"`
 
 ### colors.statusbar.url.success.http.fg
 
 Foreground color of the URL in the statusbar on successful load (http).
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2304,12 +2637,16 @@ Foreground color of the URL in the statusbar on successful load (http).
 
 Foreground color of the URL in the statusbar on successful load (https).
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"lime"`
 
 ### colors.statusbar.url.warn.fg
 
 Foreground color of the URL in the statusbar when there's a warning.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"yellow"`
@@ -2318,12 +2655,16 @@ Foreground color of the URL in the statusbar when there's a warning.
 
 Background color of the tab bar.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QssColor`
 - Default: `"#555555"`
 
 ### colors.tabs.indicator.start
 
 Color gradient start for the tab indicator.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"#0000aa"`
@@ -2332,6 +2673,8 @@ Color gradient start for the tab indicator.
 
 Color gradient end for the tab indicator.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QtColor`
 - Default: `"#00aa00"`
 
@@ -2339,12 +2682,16 @@ Color gradient end for the tab indicator.
 
 Color for the tab indicator on errors.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QtColor`
 - Default: `"#ff0000"`
 
 ### colors.tabs.indicator.system
 
 Color gradient interpolation system for the tab indicator.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `ColorSystem`
 - Default: `"rgb"`
@@ -2354,12 +2701,16 @@ Color gradient interpolation system for the tab indicator.
 
 Foreground color of unselected odd tabs.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QtColor`
 - Default: `"white"`
 
 ### colors.tabs.odd.bg
 
 Background color of unselected odd tabs.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"grey"`
@@ -2368,12 +2719,16 @@ Background color of unselected odd tabs.
 
 Foreground color of unselected even tabs.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QtColor`
 - Default: `"white"`
 
 ### colors.tabs.even.bg
 
 Background color of unselected even tabs.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"darkgrey"`
@@ -2382,12 +2737,16 @@ Background color of unselected even tabs.
 
 Foreground color of selected odd tabs.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QtColor`
 - Default: `"white"`
 
 ### colors.tabs.selected.odd.bg
 
 Background color of selected odd tabs.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"black"`
@@ -2396,12 +2755,16 @@ Background color of selected odd tabs.
 
 Foreground color of selected even tabs.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QtColor`
 - Default: `"white"`
 
 ### colors.tabs.selected.even.bg
 
 Background color of selected even tabs.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"black"`
@@ -2410,12 +2773,16 @@ Background color of selected even tabs.
 
 Foreground color of pinned unselected odd tabs.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QtColor`
 - Default: `"white"`
 
 ### colors.tabs.pinned.odd.bg
 
 Background color of pinned unselected odd tabs.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"seagreen"`
@@ -2424,12 +2791,16 @@ Background color of pinned unselected odd tabs.
 
 Foreground color of pinned unselected even tabs.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QtColor`
 - Default: `"white"`
 
 ### colors.tabs.pinned.even.bg
 
 Background color of pinned unselected even tabs.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"darkseagreen"`
@@ -2438,12 +2809,16 @@ Background color of pinned unselected even tabs.
 
 Foreground color of pinned selected odd tabs.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QtColor`
 - Default: `"white"`
 
 ### colors.tabs.pinned.selected.odd.bg
 
 Background color of pinned selected odd tabs.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"black"`
@@ -2452,12 +2827,16 @@ Background color of pinned selected odd tabs.
 
 Foreground color of pinned selected even tabs.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `QtColor`
 - Default: `"white"`
 
 ### colors.tabs.pinned.selected.even.bg
 
 Background color of pinned selected even tabs.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"black"`
@@ -2468,7 +2847,7 @@ Background color for webpages if unset (or empty to use the theme's color).
 
 - Type: `QtColor`
 - Default: `"white"`
-- May be `null`
+- May be `null`; applies in new tabs
 
 ### colors.webpage.preferred_color_scheme
 
@@ -2491,6 +2870,8 @@ Render all web contents using a dark theme. On QtWebEngine &lt; 6.7, this settin
 
 Which algorithm to use for modifying how colors are rendered with dark mode. The `lightness-cielab` value was added with QtWebEngine 5.14 and is treated like `lightness-hsl` with older QtWebEngine versions.
 
+**No effect in Ermine**: Chromium's forced dark mode runs with its own defaults.
+
 - Type: `String`
 - Default: `"lightness-cielab"`
 - Values: `lightness-cielab`, `lightness-hsl`, `brightness-rgb`
@@ -2499,6 +2880,8 @@ Which algorithm to use for modifying how colors are rendered with dark mode. The
 ### colors.webpage.darkmode.contrast
 
 Contrast for dark mode. This only has an effect when `colors.webpage.darkmode.algorithm` is set to `lightness-hsl` or `brightness-rgb`.
+
+**No effect in Ermine**: Chromium's forced dark mode runs with its own defaults.
 
 - Type: `Float`
 - Default: `0.0`
@@ -2509,6 +2892,8 @@ Contrast for dark mode. This only has an effect when `colors.webpage.darkmode.al
 
 Which images to apply dark mode to.
 
+**No effect in Ermine**: Chromium's forced dark mode runs with its own defaults.
+
 - Type: `String`
 - Default: `"smart"`
 - Values: `always`, `never`, `smart`, `smart-simple`
@@ -2517,6 +2902,8 @@ Which images to apply dark mode to.
 ### colors.webpage.darkmode.policy.page
 
 Which pages to apply dark mode to. The underlying Chromium setting has been removed in QtWebEngine 5.15.3, thus this setting is ignored there. Instead, every element is now classified individually.
+
+**No effect in Ermine**: Chromium's forced dark mode runs with its own defaults.
 
 - Type: `String`
 - Default: `"smart"`
@@ -2527,6 +2914,8 @@ Which pages to apply dark mode to. The underlying Chromium setting has been remo
 
 Threshold for inverting text with dark mode. Text colors with brightness below this threshold will be inverted, and above it will be left as in the original, non-dark-mode page. Set to 256 to always invert text color or to 0 to never invert text color.
 
+**No effect in Ermine**: Chromium's forced dark mode runs with its own defaults.
+
 - Type: `Int`
 - Default: `256`
 - Range: 0 to 256
@@ -2535,6 +2924,8 @@ Threshold for inverting text with dark mode. Text colors with brightness below t
 ### colors.webpage.darkmode.threshold.background
 
 Threshold for inverting background elements with dark mode. Background elements with brightness above this threshold will be inverted, and below it will be left as in the original, non-dark-mode page. Set to 256 to never invert the color or to 0 to always invert it. Note: This behavior is the opposite of `colors.webpage.darkmode.threshold.foreground`!
+
+**No effect in Ermine**: Chromium's forced dark mode runs with its own defaults.
 
 - Type: `Int`
 - Default: `0`
@@ -2562,6 +2953,8 @@ Default font size to use. Whenever "default_size" is used in a font setting, it'
 
 Font used in the completion widget.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `Font`
 - Default: `"default_size default_family"`
 
@@ -2569,12 +2962,16 @@ Font used in the completion widget.
 
 Font used in the completion categories.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `Font`
 - Default: `"bold default_size default_family"`
 
 ### fonts.tooltip
 
 Font used for tooltips. If set to null, the Qt default is used.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `Font`
 - Default: `null`
@@ -2584,6 +2981,8 @@ Font used for tooltips. If set to null, the Qt default is used.
 
 Font used for the context menu. If set to null, the Qt default is used.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `Font`
 - Default: `null`
 - May be `null`
@@ -2592,12 +2991,16 @@ Font used for the context menu. If set to null, the Qt default is used.
 
 Font used for the debugging console.
 
+**No effect in Ermine**: qutebrowser's own machinery, which Ermine does not have.
+
 - Type: `Font`
 - Default: `"default_size default_family"`
 
 ### fonts.downloads
 
 Font used for the downloadbar.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `Font`
 - Default: `"default_size default_family"`
@@ -2613,12 +3016,16 @@ Font used for the hints.
 
 Font used in the keyhint widget.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `Font`
 - Default: `"default_size default_family"`
 
 ### fonts.messages.error
 
 Font used for error messages.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `Font`
 - Default: `"default_size default_family"`
@@ -2627,12 +3034,16 @@ Font used for error messages.
 
 Font used for info messages.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `Font`
 - Default: `"default_size default_family"`
 
 ### fonts.messages.warning
 
 Font used for warning messages.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `Font`
 - Default: `"default_size default_family"`
@@ -2641,12 +3052,16 @@ Font used for warning messages.
 
 Font used for prompts.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `Font`
 - Default: `"default_size sans-serif"`
 
 ### fonts.statusbar
 
 Font used in the statusbar.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `Font`
 - Default: `"default_size default_family"`
@@ -2655,12 +3070,16 @@ Font used in the statusbar.
 
 Font used for selected tabs.
 
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+
 - Type: `Font`
 - Default: `"default_size default_family"`
 
 ### fonts.tabs.unselected
 
 Font used for unselected tabs.
+
+**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `Font`
 - Default: `"default_size default_family"`
@@ -2773,6 +3192,8 @@ Keybindings mapping keys to commands in different modes. While it's possible to 
 
 Level for in-memory logs.
 
+**No effect in Ermine**: qutebrowser's own machinery, which Ermine does not have.
+
 - Type: `LogLevel`
 - Default: `"debug"`
 - Values: `vdebug`, `debug`, `info`, `warning`, `error`, `critical`
@@ -2780,6 +3201,8 @@ Level for in-memory logs.
 ### logging.level.console
 
 Level for console (stdout/stderr) logs. Ignored if the `--loglevel` or `--debug` CLI flags are used.
+
+**No effect in Ermine**: qutebrowser's own machinery, which Ermine does not have.
 
 - Type: `LogLevel`
 - Default: `"info"`

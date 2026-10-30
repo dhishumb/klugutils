@@ -361,7 +361,11 @@ fn settings(s: &Sources) -> Category {
         .iter()
         .map(|spec| Item {
             text: spec.name.to_string(),
-            desc: spec.desc.to_string(),
+            // Settings Ermine accepts without acting on them say so first.
+            desc: match crate::support::reason(spec.name) {
+                Some(_) => format!("(no effect in Ermine) {}", spec.desc),
+                None => spec.desc.to_string(),
+            },
             extra: s.config.get(spec.name).to_string(),
         })
         .collect();

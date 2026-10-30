@@ -14,6 +14,7 @@ pub struct WindowSlot {
     pub tabs: Vec<Tab>,
     pub current: usize,
     pub last_tab: Option<i32>,
+    pub focus_stack: ermine_core::focusstack::FocusStack<u64>,
     pub closed_tabs: Vec<SessionTab>,
     pub closing_panes: Vec<Pane>,
     pub state: ui::ChromeState,
@@ -126,6 +127,7 @@ impl Shell {
         std::mem::swap(&mut self.tabs, &mut o.tabs);
         std::mem::swap(&mut self.current, &mut o.current);
         std::mem::swap(&mut self.last_tab, &mut o.last_tab);
+        std::mem::swap(&mut self.focus_stack, &mut o.focus_stack);
         std::mem::swap(&mut self.closed_tabs, &mut o.closed_tabs);
         std::mem::swap(&mut self.closing_panes, &mut o.closing_panes);
         std::mem::swap(&mut self.state, &mut o.state);
@@ -291,6 +293,15 @@ impl Shell {
             let settings = RequestContextSettings {
                 size: std::mem::size_of::<RequestContextSettings>(),
                 persist_session_cookies: 0,
+                accept_language_list: CefString::from(
+                    crate::site_settings::accept_languages(
+                        &self
+                            .core
+                            .config
+                            .get_string("content.headers.accept_language"),
+                    )
+                    .as_str(),
+                ),
                 ..Default::default()
             };
             request_context_create_context(Some(&settings), None)
@@ -305,6 +316,7 @@ impl Shell {
             tabs: Vec::new(),
             current: 0,
             last_tab: None,
+            focus_stack: ermine_core::focusstack::FocusStack::new(10),
             closed_tabs: Vec::new(),
             closing_panes: Vec::new(),
             state: ui::ChromeState::default(),
@@ -359,7 +371,7 @@ impl Shell {
             tracing::debug!(win = self.win_id, "closing the window");
             self.close_window(id);
         } else {
-            self.quit();
+            self.quit_confirmed(None);
         }
     }
 

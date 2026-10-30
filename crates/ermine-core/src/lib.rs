@@ -10,7 +10,9 @@
 //! ([`completion`]). Ermine's own additions follow the same rule: the pane model
 //! ([`panes`]), bookmark folders ([`urlmarks`]), the keyhint sheet ([`keyhint`]), the
 //! editor choice ([`editor`]), `--check-config` ([`check`]), the JSON and Markdown viewers
-//! ([`viewer`]) and the names 1.0.0 removed ([`removed`]). The browser
+//! ([`viewer`]), the names 1.0.0 removed ([`removed`]), the settings accepted without
+//! effect ([`support`]), the tab focus stack ([`focusstack`]), URL arithmetic
+//! ([`navigate`]) and the external file picker's command ([`fileselect`]). The browser
 //! (`crates/ermine-app`) owns all I/O and turns the values and events returned here into
 //! CEF calls.
 //!
@@ -25,12 +27,15 @@ pub mod config;
 pub mod defaults;
 pub mod docs;
 pub mod editor;
+pub mod fileselect;
+pub mod focusstack;
 pub mod hints;
 pub mod keyhint;
 pub mod keyparser;
 pub mod keys;
 pub mod markdown;
 pub mod modeman;
+pub mod navigate;
 pub mod panes;
 pub mod permissions;
 pub mod removed;
@@ -38,6 +43,7 @@ pub mod runner;
 pub mod search;
 pub mod settings;
 pub mod split;
+pub mod support;
 pub mod urlmarks;
 pub mod urlmatch;
 pub mod viewer;

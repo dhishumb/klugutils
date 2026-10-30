@@ -1,6 +1,7 @@
 //! The last batch of qutebrowser commands: `fake-key`, the `rl-*` command-line edits,
 //! `cmd-edit`, macros, `click-element`, `save`, `restart`, the `cmd-*` helpers, `report`,
-//! `config-clear`; plus renderer crash recovery and the periodic session autosave.
+//! `config-clear`, `quit` with `confirm_quit` and `--save`, `devtools-focus`,
+//! `completion-item-del`; plus renderer crash recovery and the periodic session autosave.
 
 use super::*;
 use crate::ui::CmdlineOp;
@@ -468,6 +469,131 @@ pub fn parse_duration_ms(s: &str) -> Option<u64> {
         return None;
     }
     Some(total)
+}
+
+impl Shell {
+    /// `:quit`, `:close` of the last window, ⌘Q and the window's close button: ask first
+    /// when `confirm_quit` says so (qutebrowser's "Really quit?", default yes), save the
+    /// session with `--save`, then quit.
+    pub(super) fn quit_confirmed(&mut self, save: Option<String>) {
+        if self.quitting {
+            return self.quit();
+        }
+        let when = self.core.config.get_str_list("confirm_quit");
+        let tabs = self.tabs.len() + self.others.iter().map(|o| o.tabs.len()).sum::<usize>();
+        let running = self
+            .downloads
+            .iter()
+            .filter(|d| matches!(d.state, downloads::DlState::Running))
+            .count();
+        let mut why = Vec::new();
+        if when.iter().any(|w| w == "multiple-tabs") && tabs > 1 {
+            why.push(format!("{tabs} tabs are open."));
+        }
+        if when.iter().any(|w| w == "downloads") && running > 0 {
+            why.push(if running == 1 {
+                "1 download is running.".to_string()
+            } else {
+                format!("{running} downloads are running.")
+            });
+        }
+        let then = move |s: &mut Shell| {
+            if let Some(name) = save {
+                let snapshot = s.snapshot_session();
+                if let Err(e) = session::save(&name, &snapshot) {
+                    s.error(format!("Error while saving session: {e}"));
+                }
+            }
+            s.quit();
+        };
+        if why.is_empty() && !when.iter().any(|w| w == "always") {
+            return then(self);
+        }
+        let title = if why.is_empty() {
+            "Really quit?".to_string()
+        } else {
+            format!("Really quit? {}", why.join(" "))
+        };
+        self.ask_yesno(
+            title,
+            true,
+            Box::new(move |s, yes| {
+                if yes {
+                    then(s)
+                }
+            }),
+        );
+    }
+
+    /// `quit [--save] [SESSION]`: the session name `--save` writes (`session.default_name`
+    /// unless given).
+    pub(super) fn cmd_quit(&mut self, save: bool, session: Option<&str>) {
+        let name = match (save, session) {
+            (_, Some(n)) if !session::valid_name(n) => {
+                return self.error(format!("Invalid session name: {n}"));
+            }
+            (true, Some(n)) => Some(n.to_string()),
+            (true, None) => Some(self.default_session_name()),
+            (false, Some(_)) => {
+                return self.error("Session name given without --save!".into());
+            }
+            (false, None) => None,
+        };
+        self.quit_confirmed(name);
+    }
+
+    /// `devtools-focus` (`wIf`): bring the open DevTools window to the front. Alloy style
+    /// opens DevTools as a window of its own, which keeps the keyboard until it is left.
+    pub(super) fn cmd_devtools_focus(&mut self) {
+        match self.host() {
+            Some(h) if h.has_dev_tools() != 0 => {
+                // CEF focuses the DevTools browser that is already open for this one.
+                h.show_dev_tools(None, None, None, None);
+            }
+            _ => self.error("No DevTools open for this page (wi opens them)".into()),
+        }
+    }
+
+    /// `completion-item-del` (`<Ctrl-d>` in the command line): forget the focused item: a
+    /// history entry, a quickmark, a bookmark, or close an open tab.
+    pub(super) fn cmd_completion_item_del(&mut self) {
+        let picked = self.completion.as_ref().and_then(|c| {
+            let (ci, ii) = c.selected?;
+            let cat = c.categories.get(ci)?;
+            Some((cat.name.clone(), cat.items.get(ii)?.clone()))
+        });
+        let Some((category, item)) = picked else {
+            return self.error("No item selected!".into());
+        };
+        let quoted = |s: &str| format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""));
+        match category.as_str() {
+            "History" => {
+                self.history.delete(&item.text);
+                self.info(format!("Deleted {} from the history", item.text));
+            }
+            "Quickmarks" => {
+                // The `open` completion lists the URL with the name as description, the
+                // `quickmark-load` one the name.
+                let name = if self.urlmarks.quickmarks.get(&item.text).is_ok() {
+                    item.text.clone()
+                } else {
+                    item.desc.clone()
+                };
+                self.run_command_line(&format!("quickmark-del {}", quoted(&name)), None);
+            }
+            "Bookmarks" => {
+                self.run_command_line(&format!("bookmark-del {}", quoted(&item.text)), None)
+            }
+            "Tabs" => match item.text.parse::<usize>() {
+                Ok(n) if n >= 1 => {
+                    self.close_tab(n - 1, false);
+                }
+                _ => return self.error("Cannot delete this item.".into()),
+            },
+            _ => return self.error("Cannot delete this item.".into()),
+        }
+        self.update_completion();
+    }
 }
 
 #[cfg(test)]

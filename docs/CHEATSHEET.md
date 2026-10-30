@@ -13,7 +13,8 @@ with Alt on Linux (`<Alt-d>` for `<Meta-d>`). Every binding is in
 | `gg` `G` | top, bottom of the page |
 | `<Ctrl-d>` `<Ctrl-u>` | half a page down, up |
 | `<Ctrl-f>` `<Ctrl-b>` | a page down, up |
-| `H` `L` | back, forward |
+| `H` `L` | back, forward (`th` `tl`: in a new tab) |
+| `[[` `]]` | previous, next page: the page's prev/next link (`{{` `}}`: in a new tab) |
 | `r` `R` | reload, reload without cache |
 | `o` `O` | open a URL or search, in this tab or a new one |
 | `go` `gO` | edit the current URL, then open it here or in a new tab |
@@ -56,6 +57,7 @@ with Alt on Linux (`<Alt-d>` for `<Meta-d>`). Every binding is in
 | `g0` `g$` | first, last tab |
 | `T` `gt` | pick a tab by number, by title or URL |
 | `<Ctrl-^>` | the tab you were on before |
+| `:tab-focus stack-prev`, `stack-next` | back and forth through the tabs you visited |
 | `d` `u` | close the tab, undo the close |
 | `D` `co` | close the tab selecting the other neighbour, close all other tabs |
 | `gm` `gJ` `gK` | move the tab (to the count's position), right, left |
@@ -69,9 +71,9 @@ with Alt on Linux (`<Alt-d>` for `<Meta-d>`). Every binding is in
 | `<Meta-Left>` `<Meta-Right>` | narrower, wider master column |
 | `<Meta-p>` then `n` `x` `z` `p` `t` | pane group: new, close, zoom, promote, tile or monocle |
 | `<Meta-p>` then `=` `-` | one more, one fewer master pane |
-| `<Meta-p>` then `b` `m` `c` | break the pane out to a tab, move it to another tab, rename it |
+| `<Meta-p>` then `b` `m` `M` `c` | break the pane out to a tab, move it to another tab, pull another tab's panes in, rename it |
 | `<Space>` then `h` `j` `k` `l` `m` `t` | the same pane moves without ⌘: focus, master, zoom |
-| `:tab-merge 2` | pull tab 2's panes into this tab |
+| `<Meta-p>M` then a digit, `:tab-merge 2` | pull tab 2's panes into this tab |
 | `:tab-select 2.3` | focus pane 3 of tab 2 |
 | `xt` `xb` | hide or show the tab bar, the pane borders |
 
@@ -181,7 +183,7 @@ The same list starts the [guide](GUIDE.md#things-you-might-be-missing).
 - `v` starts [caret mode](GUIDE.md#caret-mode): select text with the keyboard, `y` copies it.
 - `;p` opens a link in a [pane](GUIDE.md#tabs-and-panes) beside the page.
 - `<Meta-p>b` breaks a pane out into its own tab, `<Meta-p>m` moves it to another tab,
-  `:tab-merge 2` pulls tab 2's panes into this one.
+  `<Meta-p>M 2` (`:tab-merge 2`) pulls tab 2's panes into this one.
 - `:tab-select 2.3` (or `gt` and completion) focuses pane 3 of tab 2; `ermine://tabs`
   lists every tab and pane as links.
 - `gM` files a bookmark in a folder (`Work/Jira`); `ermine://bookmarks` moves, renames

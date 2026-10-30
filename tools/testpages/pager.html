@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>pager</title>
+<!-- `]]` / `[[` (navigate next / prev): a rel=next/prev <link> wins over any link text;
+     pager.html?text drops the <link>s so the "Next ›" / "‹ Older" texts decide. -->
+<link rel="next" href="/land/rel-next">
+<link rel="prev" href="/land/rel-prev">
+<body style="font: 15px sans-serif; margin: 20px">
+<h1>Pager</h1>
+<p><a href="/land/decoy">nextdoor neighbours</a> (no match: <code>\bnext\b</code> wants a whole word)</p>
+<p><a id="older" href="/land/text-prev">‹ Older posts</a> ·
+   <a id="next" href="/land/text-next">Next ›</a></p>
+<script>
+if (location.search.includes("text")) {
+    for (const l of document.querySelectorAll("link[rel]")) l.remove();
+}
+</script>
+</body>

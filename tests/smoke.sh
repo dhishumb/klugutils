@@ -496,6 +496,13 @@ if ((code != 0)) && [[ $err == *'tabs.layout was removed in 1.0.0; use panes.lay
 else
     fail "config.get tabs.layout: exit $code, stderr: $err"
 fi
+# A qutebrowser setting Ermine accepts but ignores says so (ermine_core::support).
+out=$(cli :set -t tabs.favicons.show never 2>&1)
+if [[ $out == *'tabs.favicons.show is accepted for qutebrowser compatibility but has no effect in Ermine'* ]]; then
+    pass ":set tabs.favicons.show warns: ${out#warning: }"
+else
+    fail ":set tabs.favicons.show: expected the no-effect warning, got: $out"
+fi
 
 # --- hints on local test pages (tools/testpages): shadow DOM, a portal menu, a modal
 # dialog, a scroll-locked page. Served offline on a free port.
@@ -806,6 +813,47 @@ if [[ -z $bad ]]; then
     pass "content.javascript.jit false, on for localhost: no WebAssembly, loop $(pyj 'v["ms"]' <<<"$jit_off") ms; with the JIT $(pyj 'v["ms"]' <<<"$jit_on") ms"
 else
     fail "content.javascript.jit: $bad; off $jit_off, on $jit_on"
+fi
+
+# --- `]]` / `[[` (navigate next/prev, through the key binding): a rel=next <link> wins,
+# then the link texts (hints.next_regexes / prev_regexes).
+open_page pager.html
+cli ':fake-key --global ]]' >/dev/null
+if retry 10 eval_is 'location.pathname' /land/rel-next; then
+    pass "]] follows the rel=next link"
+else
+    fail "]]: expected /land/rel-next, got $(cli eval location.href)"
+fi
+cli ":open $pages/pager.html?text" >/dev/null
+retry 15 eval_is "location.search === '?text' && document.readyState === 'complete'" true
+cli ':fake-key --global [[' >/dev/null
+if retry 10 eval_is 'location.pathname' /land/text-prev; then
+    pass "[[ follows the link whose text matches hints.prev_regexes"
+else
+    fail "[[ on pager.html?text: expected /land/text-prev, got $(cli eval location.href)"
+fi
+
+# --- per-site JavaScript, live: off for this site and a reload, the page's script does
+# not run (a content setting written before the navigation, site_settings.rs); back on
+# after the next reload.
+open_page site.html
+before=$(cli eval document.title)
+cli ":set -t -u *://127.0.0.1/* content.javascript.enabled false" >/dev/null
+cli :reload >/dev/null
+sleep 1
+if retry 10 eval_is "document.readyState === 'complete' && document.getElementById('out').textContent" "no script" &&
+    [[ $before == 'js on' && $(cli eval document.title) == 'js off' ]]; then
+    pass ":set -u content.javascript.enabled false + reload: the script did not run"
+else
+    fail "per-site JavaScript off: title before $before, now $(cli eval document.title), #out $(cli eval "document.getElementById('out').textContent")"
+fi
+cli ":config-unset -t -u *://127.0.0.1/* content.javascript.enabled" >/dev/null
+cli :reload >/dev/null
+sleep 1
+if retry 10 eval_is "document.readyState === 'complete' && document.title" "js on"; then
+    pass "per-site JavaScript back on after a reload"
+else
+    fail "per-site JavaScript on again: title $(cli eval document.title)"
 fi
 kill "$pages_pid" 2>/dev/null
 
