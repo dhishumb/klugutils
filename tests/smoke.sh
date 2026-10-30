@@ -910,14 +910,24 @@ else
     kill "$eval_pid" 2>/dev/null
     fail "js.eval in a pane that closes: no answer within 8 s: $(cat "$work/eval.out")"
 fi
-# Whether Chromium learns that a hidden pane is hidden (macOS: setHidden: reaches it,
-# verified 1.1.1; Linux: unknown). Reported, not checked.
+# Chromium learns that a hidden pane is hidden, so it throttles it (macOS: setHidden:;
+# X11: covered by the shown panes before it is unmapped, `relayout`). Both a tab switched
+# away from and one opened in the background, which X11 never reported hidden before.
 cli :open -t ermine://version >/dev/null && sleep 1
 read -r htab hpane <<<"$(jcli current | pyj '"%s %s" % (v["id"], v["panes"][0]["id"])')"
 cli :open -t about:blank >/dev/null && sleep 1
 front=$(jcli current | pyj 'v["id"]')
+read -r btab bpane <<<"$(jcli call tab.open '{"url": "ermine://version", "background": true}' |
+    pyj '"%s %s" % (v["id"], v["panes"][0]["id"])')"
+sleep 1
 state=$(jcli call js.eval "{\"code\": \"document.visibilityState\", \"pane\": $hpane}")
-echo "INFO a background tab's document.visibilityState: $state"
+bstate=$(jcli call js.eval "{\"code\": \"document.visibilityState\", \"pane\": $bpane}")
+if [[ $state == '"hidden"' && $bstate == '"hidden"' ]]; then
+    pass "hidden panes are hidden to the page: switched away $state, opened in the background $bstate"
+else
+    fail "hidden panes: switched away $state, opened in the background $bstate (expected \"hidden\")"
+fi
+cli close "id:$btab" >/dev/null
 cli close "id:$front" >/dev/null
 cli close "id:$htab" >/dev/null
 

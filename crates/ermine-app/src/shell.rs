@@ -972,6 +972,10 @@ impl Shell {
                     // not when CEF reports the browser.
                     BrowserEvent::Created { id } => {
                         tracing::trace!(id, "browser created");
+                        // X11: a pane created hidden is hidden now (`create_pane`).
+                        if cfg!(target_os = "linux") {
+                            self.relayout();
+                        }
                     }
                     BrowserEvent::Closed { id } => {
                         tracing::debug!(id, quitting = self.quitting, "browser closed");
@@ -1355,7 +1359,17 @@ impl Shell {
             return None;
         }
         let window = self.window.clone()?;
-        let rect = self.content_rect();
+        let mut rect = self.content_rect();
+        // X11: Chromium learns that a view is hidden when another window covers it, not
+        // when it is unmapped (`platform::set_child_visible`). A pane hidden from the start
+        // is created one pixel small and left mapped; `relayout` (again once CEF reports
+        // it created) raises the current tab's panes over it, then unmaps it. Unmapped
+        // right away, it stayed "visible" to Chromium and rendered every frame: ten busy
+        // background tabs took 70% of a core, as much as visible ones.
+        if cfg!(target_os = "linux") && !visible {
+            rect.width = 1;
+            rect.height = 1;
+        }
         let parent = platform::parent_handle(&window);
         let mut window_info = WindowInfo::default().set_as_child(parent, &rect);
         // One runtime style everywhere: macOS can only do Alloy for parented views, so Linux
@@ -1389,7 +1403,8 @@ impl Shell {
             if zoom != 100 {
                 h.set_zoom_level((zoom as f64 / 100.0).ln() / 1.2f64.ln());
             }
-            if !visible {
+            // X11 hides it in `relayout`, covered first (`create_pane`).
+            if !visible && !cfg!(target_os = "linux") {
                 platform::set_child_visible(h.window_handle(), false);
             }
         }
@@ -5381,7 +5396,7 @@ mod platform {
     use winit::window::Window;
     use x11rb::{
         connection::Connection,
-        protocol::xproto::{ConfigureWindowAux, ConnectionExt},
+        protocol::xproto::{ConfigureWindowAux, ConnectionExt, StackMode},
         rust_connection::RustConnection,
     };
 
@@ -5430,10 +5445,19 @@ mod platform {
     /// instead of moving focus around.
     pub fn focus_window_view(_window: &Window) {}
 
+    /// A shown view is also raised above its siblings: Chromium on X11 learns that a view is
+    /// hidden from it being fully covered (a VisibilityNotify), not from it being unmapped,
+    /// so `relayout` shows the current tab's panes over the others before it unmaps them.
     pub fn set_child_visible(handle: cef_window_handle_t, visible: bool) {
         with_x11(|conn| {
             let r = if visible {
-                conn.map_window(handle as u32).map(|c| c.check())
+                let above = ConfigureWindowAux::new().stack_mode(StackMode::ABOVE);
+                conn.map_window(handle as u32)
+                    .map(|c| c.check())
+                    .and_then(|_| {
+                        conn.configure_window(handle as u32, &above)
+                            .map(|c| c.check())
+                    })
             } else {
                 conn.unmap_window(handle as u32).map(|c| c.check())
             };
