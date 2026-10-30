@@ -414,6 +414,7 @@ impl Core {
         crate::hardening::sync_jit(cfg);
         crate::site_settings::sync(cfg);
         fileselect::sync(cfg);
+        crate::spellcheck::sync(cfg);
         crate::cookies::configure(
             cfg.get_str_list("auth.cookies.persist_session")
                 .iter()
@@ -897,6 +898,7 @@ impl Shell {
                 crate::hardening::spawn_startup_check();
                 crate::hardening::jit_ready();
                 crate::site_settings::ready();
+                crate::spellcheck::ready();
                 crate::scheme::register();
                 crate::cookies::prune();
                 self.load_greasemonkey(true);

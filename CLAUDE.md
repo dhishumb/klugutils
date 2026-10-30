@@ -540,7 +540,17 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `__CFBundleIdentifier`, e.g. plyterm's from a shell inside it), so tests that need a terminal
   launch go through a real pty (`pty.fork` in Python; `script` cannot allocate one here).
 - DevTools: `js_result` hands the method's own dictionary to the callback when there is
-  no `result` key (`Page.captureScreenshot` -> `{data}`).
+  no `result` key (`Page.captureScreenshot` -> `{data}`). Results of a flat child session
+  (`Target.attachToTarget` with `flatten`, `sessionId` in the message) never reach
+  `on_dev_tools_method_result`; only `on_dev_tools_message` sees them.
+- Preferences: profile prefs (`spellcheck.*`, `enable_do_not_track`, `intl.*`) live on the
+  global `RequestContext`, not `preference_manager_get_global()` (local state). Pass
+  `set_preference` an initialised error string (`CefString::from(" ")`): a default
+  `CefString` goes out as a null pointer and CEF refuses the call (returns 0). CEF
+  rewrites `intl.accept_languages` from its own `accept_language_list` (a runtime write
+  lasts until the next navigation); `enable_do_not_track` sticks (`DNT: 1` verified).
+- Spell checking works in Alloy style but Blink only checks while the window is active:
+  a background test instance never shows underlines (`spellcheck.rs`).
 
 - Content settings (`site_settings.rs`): `JAVASCRIPT`, `IMAGES` and `COOKIES` written
   in `on_before_browse` apply to that navigation (verified 1.4: a reload after a

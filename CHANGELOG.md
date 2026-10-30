@@ -48,13 +48,22 @@ their `Upgrading` part here names each one.
   `url.open_base_url`, `window.hide_decoration`, `completion.cmd_history_max_items` (Ermine
   read a misspelt name, so the command history never had a limit), plus the ones above.
   `:set` says when a change waits for a restart or a new tab.
-- The settings Ermine still ignores (211, from `qt.*` to tab bar colours) say so: `:set` of
+- The settings Ermine still ignores (210, from `qt.*` to tab bar colours) say so: `:set` of
   one warns that it "is accepted for qutebrowser compatibility but has no effect in Ermine"
   with the reason, `ermine --check-config` lists the ones a config sets (`no effect`),
   `docs/reference/SETTINGS.md` marks each, and the `:set` completion starts their
   description with "(no effect in Ermine)". A setting silently ignored looked like a bug.
   The list is `ermine_core::support`; a test fails when the code reads a listed setting or
   stops reading an unlisted one.
+
+- `spellcheck.languages` sets Chromium's spell-check dictionaries (`["en-US", "de-DE"]`);
+  an empty list, the default, keeps Chromium's own choice. Ermine accepted the setting and
+  ignored it. Spell checking itself was never off: misspelled words in a field are
+  underlined while the window is active (the earlier "no underlines" came from testing an
+  inactive window). On macOS the system spell checker picks the language itself, so the
+  list shows no difference there; on Linux it decides which Hunspell dictionaries are used.
+  The preference writes failed before because the `cef` crate passes an empty error string
+  as a null pointer, which CEF refuses; they now pass one.
 
 ### Changed
 

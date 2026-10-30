@@ -1529,9 +1529,7 @@ Enable smooth scrolling for web pages. Note smooth scrolling does not work with 
 
 ### spellcheck.languages
 
-Languages to use for spell checking. You can check for available languages and install dictionaries using scripts/dictcli.py. Run the script with -h/--help for instructions.
-
-**No effect in Ermine**: not implemented in Ermine yet.
+Languages to use for spell checking, as Chromium's dictionaries. Empty: Chromium's default (checking on). macOS checks with the system spell checker, which detects the language itself; Linux uses a Hunspell dictionary per language.
 
 - Type: `List of String`
 - Default: `[]`

@@ -246,7 +246,6 @@ pub const UNSUPPORTED: &[(&str, &[&str])] = &[
             "input.spatial_navigation",
             "input.media_keys",
             "input.mode_override",
-            "spellcheck.languages",
             "tabs.new_position.stacking",
             "tabs.tabs_are_windows",
             "tabs.pinned.frozen",
