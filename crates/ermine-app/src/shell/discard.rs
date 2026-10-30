@@ -27,13 +27,13 @@ const BUSY_AGAIN: Duration = Duration::from_secs(600);
 const PROBING: Duration = Duration::from_secs(30);
 
 /// Whether the page would lose something a reload cannot give back: playing media
-/// (not muted), a `beforeunload` handler property, or a form field whose value differs
-/// from what the page loaded with. `""` when nothing.
+/// (not muted), or a form field whose value differs from what the page loaded with. `""`
+/// when nothing. An `onbeforeunload` handler is no sign: news sites (bbc.com) set one on
+/// every page, which would keep them loaded forever.
 const PROBE_JS: &str = r#"(() => {
   for (const m of document.querySelectorAll("video, audio")) {
     if (!m.paused && !m.ended && !m.muted && m.volume > 0) return "media";
   }
-  if (typeof window.onbeforeunload === "function") return "beforeunload";
   for (const el of document.querySelectorAll("input, textarea, select")) {
     if (el.disabled) continue;
     if (el.tagName === "SELECT") {

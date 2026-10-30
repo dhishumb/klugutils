@@ -159,9 +159,10 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `watch_memory_pressure`; Linux: `/proc/meminfo` on each check), closes its browser and
   stays in its tab with `browser: None`; `relayout` wakes a discarded pane coming into view
   (`wake_pane`, a new browser on its URL). `PROBE_JS` asks the page (media playing, form
-  edits, `onbeforeunload`) before a non-explicit discard. Session loads open background
-  tabs discarded (`open_session_tab`; `Shell::restoring` keeps `relayout` from waking a
-  background tab that is briefly current while a session opens). A pane has two ids:
+  edits; not `onbeforeunload`, which bbc.com sets on every page) before a non-explicit
+  discard. Session loads open background tabs discarded (`open_session_tab`;
+  `Shell::restoring` keeps `relayout` from waking a background tab that is briefly current
+  while a session opens). A pane has two ids:
   `pane_id` (`ermine_core::panes::next_pane_id`, kept for life: RPC, `last_tab`) and `id`,
   its current browser's id (CEF routing, `locate`), which is `-pane_id` while discarded
   (`discard::placeholder_id`) and changes when it wakes. Never keep a browser id across a
