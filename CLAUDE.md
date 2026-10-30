@@ -52,6 +52,13 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   error texts), `panes` (a tab's panes: dwm layout with nmaster, focus by direction,
   promote, zoom/monocle, break out / move / merge across tabs; generic over the pane;
   `Tab::id` from a process-wide counter, `parse_tab_pane` for `tab-select 2.3`),
+  `support` (the settings Ermine accepts but ignores, `UNSUPPORTED` with a reason each,
+  and the ones that apply only after a restart or in new tabs; `:set` warns, `--check-config`
+  lists, SETTINGS.md and the `:set` completion mark them; a test scans the sources so a
+  setting is either read somewhere or listed, never both), `focusstack` (qutebrowser's
+  `TabDeque` for `tab-focus stack-prev/next`), `navigate` (`navigate increment/decrement`
+  by `url.incdec_segments`, `url.yank_ignored_parameters`), `fileselect` (the external
+  picker's argv and output for `fileselect.*`),
   `editor` (which argv `editor.command` runs: the setting, or while it is
   qutebrowser's `gvim` default `$VISUAL`/`$EDITOR` with GUI wait flags, a terminal editor in
   Ghostty, gvim, `open -W -n -t`/`xdg-open`; pure, the shell passes env and `which`),
@@ -166,8 +173,26 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   recorded in `run_command_line`, `q`/`@` through the record/run_macro modes),
   `click-element`, `save`, `restart` (session `_restart` + a detached relaunch),
   `cmd-later`/`cmd-repeat`/`cmd-run-with-count`, `config-clear`, renderer crash reload
-  (`on_render_process_terminated`) and the periodic autosave (`autosave_tick`).
+  (`on_render_process_terminated`) and the periodic autosave (`autosave_tick`),
+  `quit` with `confirm_quit`/`--save` (`quit_confirmed`, also ⌘Q and the close button),
+  `devtools-focus`, `completion-item-del`.
   `main.rs` waits for Chromium's `SingletonLock` on a quick relaunch.
+- `crates/ermine-app/src/shell/nav.rs` + `src/js/prevnext.js` — `navigate` (prev/next
+  links found in the page, up, strip, increment/decrement; `-t`/`-b`/`-w`), `back`/`forward`
+  into a new tab or window (the tab's `NavigationEntry` list), and the per-window tab focus
+  stack (`Shell::focus_stack`, swapped with the window slot; `switch_to` and
+  `show_moved_pane` push the tab the focus leaves).
+- `crates/ermine-app/src/shell/fileselect.rs` — `fileselect.handler = external`: CEF's
+  `DialogHandler::on_file_dialog` answered with the picker's paths (single and multiple
+  files; folder uploads and save dialogs return 0 for the system panel), and
+  `prompt-fileselect-external` for the download location prompt.
+- `crates/ermine-app/src/site_settings.rs` — per-site settings applied live, like
+  `content.javascript.jit`: `content.javascript.enabled`, `content.images` and
+  `content.cookies.accept` are Chromium content settings (the global value is the request
+  context's default; `on_before_browse` writes or removes the exception for the URL's
+  origin before every navigation, explicit values in private contexts). The profile
+  preferences Ermine keeps in step: `enable_do_not_track`, `profile.cookie_controls_mode`,
+  the `webkit.webprefs.*` fonts and sizes, `intl.charset_default`.
 - `crates/ermine-app/src/shell/search.rs` — `search`/`search-next`/`search-prev` on CEF find,
   incremental search from `cmdline_edited`, `FindHandler` results (`match N of M`, not found,
   wrap messages); `command.run` waits for the result. `ermine_core::search` holds the `/`
@@ -220,7 +245,8 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `main.rs` is checked by `cargo xtask cef-check` (`crates/xtask/src/cef_check.rs`).
 - `crates/ermine-app/src/early.rs` — config read before `cef::initialize` for the
   command-line switches (auth allowlists, proxy, colour scheme, session-cookie
-  persistence); `src/cookies.rs` prunes session cookies outside
+  persistence, `content_switches`: autoplay, smooth scrolling, reduced motion, WebRTC IP
+  policy, disk cache size, `--no-pings`) and CEF's `accept_language_list`; `src/cookies.rs` prunes session cookies outside
   `auth.cookies.persist_session` at startup and quit (a `CookieVisitor` on the IO thread).
 - `crates/ermine-app/src/shell/marks.rs` — scroll marks, `:screenshot` (DevTools
   `Page.captureScreenshot`), `:insert-text`, and the insert-mode signals from
@@ -516,6 +542,17 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
 - DevTools: `js_result` hands the method's own dictionary to the callback when there is
   no `result` key (`Page.captureScreenshot` -> `{data}`).
 
+- Content settings (`site_settings.rs`): `JAVASCRIPT`, `IMAGES` and `COOKIES` written
+  in `on_before_browse` apply to that navigation (verified 1.4: a reload after a
+  per-site JavaScript-off ran no script, images had `naturalWidth` 0, `document.cookie`
+  stayed empty; all came back on the next reload). An exception for a custom scheme
+  (`ermine://bookmarks/`) has no effect. `BrowserSettings` fonts and font sizes are
+  ignored (Chrome-bootstrapped CEF takes the profile's `webkit.webprefs.*` instead, which
+  also update open tabs); its `webgl` and `local_storage` do apply at creation.
+- `on_file_dialog` answered with a folder for `FILE_DIALOG_OPEN_FOLDER` (`webkitdirectory`)
+  never fills the input and leaves the page's chooser busy (later clicks open nothing), so
+  folder uploads keep the system panel.
+
 - Sandbox caveat: inside this sandboxed harness, after a tab has loaded
   `login.microsoftonline.com` the test process becomes invisible to `ps`/`kill -0`, its
   RPC socket "disappears" and new `ermine://` tabs stay blank, while the process itself
@@ -542,3 +579,14 @@ The terminal running the harness needs the Accessibility permission. Linux: `xdo
 xdotool type --delay 30 "open ..."; xdotool key Return`. Launch the executable by path, not
 `open -a` (Launch Services may pick another copy). `screencapture -x a.png b.png c.png` captures
 every display; the window position varies per launch.
+
+Keys posted with `--pid` reach a background instance only while its window is still the
+app's key window. Once Ermine has been active and another app took the front, `keyDown`
+has no key window and AppKit drops it: nothing is logged, not even the key parser's debug
+lines (seen 1.4 after RPC `:open`, after leaving a prompt, after `:keys`; the same sequences
+frontmost all worked). That is the harness, not a focus bug: a fresh instance takes
+background keys until it is deactivated, `--front` works always. Two more traps here:
+rebuilding the bundle while a test instance runs rewrites the signed executable in place,
+and every later launch of it is killed at once (exit 137, empty log) until the file is
+removed and rebuilt; and `lsappinfo front` may name another builder's (even an exited)
+"Ermine", since test bundles have no bundle id, so check the pid it prints.
