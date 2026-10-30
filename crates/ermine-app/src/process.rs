@@ -6,7 +6,7 @@ use crate::shell::{Shell, call_on_main};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How `:spawn` reports on a process.
@@ -93,50 +93,28 @@ pub fn start(spec: Spec) -> Result<u32, String> {
     }
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
-    let out_buf: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-    let err_buf: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
-    let readers = [
-        (
-            Box::new(stdout) as Box<dyn std::io::Read + Send>,
-            out_buf.clone(),
-            false,
-        ),
-        (
-            Box::new(stderr) as Box<dyn std::io::Read + Send>,
-            err_buf.clone(),
-            true,
-        ),
-    ]
-    .into_iter()
-    .map(|(reader, buf, is_err)| {
-        std::thread::spawn(move || {
-            for line in BufReader::new(reader).lines().map_while(Result::ok) {
-                buf.lock().unwrap().push_str(&line);
-                buf.lock().unwrap().push('\n');
-                if report.output_messages {
-                    let text = line.clone();
-                    call_on_main(move |s| {
-                        if is_err {
-                            s.show_error(text)
-                        } else {
-                            s.show_info(text)
-                        }
-                    });
-                }
-            }
-        })
-    })
-    .collect::<Vec<_>>();
+    // One thread per process: it reads both pipes to their ends, then reaps the process.
     std::thread::Builder::new()
         .name(format!("{what}-{pid}"))
         .spawn(move || {
+            let mut out = [String::new(), String::new()];
+            read_lines(stdout, stderr, |is_err, line| {
+                let buf = &mut out[usize::from(is_err)];
+                buf.push_str(&line);
+                buf.push('\n');
+                if report.output_messages {
+                    call_on_main(move |s| {
+                        if is_err {
+                            s.show_error(line)
+                        } else {
+                            s.show_info(line)
+                        }
+                    });
+                }
+            });
             let status = child.wait();
-            for r in readers {
-                let _ = r.join();
-            }
+            let [stdout, stderr] = out;
             let code = status.ok().and_then(|s| s.code());
-            let stdout = std::mem::take(&mut *out_buf.lock().unwrap());
-            let stderr = std::mem::take(&mut *err_buf.lock().unwrap());
             tracing::debug!(pid, ?code, "{what} exited");
             call_on_main(move |s| {
                 match code {
@@ -163,6 +141,72 @@ pub fn start(spec: Spec) -> Result<u32, String> {
         })
         .map_err(|e| e.to_string())?;
     Ok(pid)
+}
+
+/// Read a process's stdout and stderr to their ends on the calling thread (`poll` on both),
+/// handing over each line (lossy UTF-8, without its line ending) and whether it came from
+/// stderr.
+fn read_lines(
+    stdout: std::process::ChildStdout,
+    stderr: std::process::ChildStderr,
+    mut each: impl FnMut(bool, String),
+) {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, OwnedFd};
+    let mut files = [
+        std::fs::File::from(OwnedFd::from(stdout)),
+        std::fs::File::from(OwnedFd::from(stderr)),
+    ];
+    let mut bufs = [Vec::new(), Vec::new()];
+    let mut open = [true, true];
+    let mut chunk = [0u8; 8192];
+    let mut emit = |is_err: bool, mut line: Vec<u8>| {
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        each(is_err, String::from_utf8_lossy(&line).into_owned());
+    };
+    while open.iter().any(|o| *o) {
+        let which: Vec<usize> = (0..2).filter(|&i| open[i]).collect();
+        let mut fds: Vec<libc::pollfd> = which
+            .iter()
+            .map(|&i| libc::pollfd {
+                fd: files[i].as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            })
+            .collect();
+        // SAFETY: `fds` is a valid array of `fds.len()` pollfd structs for the call.
+        let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+        if n < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        for (&i, p) in which.iter().zip(&fds) {
+            if p.revents == 0 {
+                continue;
+            }
+            match files[i].read(&mut chunk) {
+                Ok(0) => open[i] = false,
+                Ok(k) => bufs[i].extend_from_slice(&chunk[..k]),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => open[i] = false,
+            }
+            while let Some(end) = bufs[i].iter().position(|&b| b == b'\n') {
+                let rest = bufs[i].split_off(end + 1);
+                let mut line = std::mem::replace(&mut bufs[i], rest);
+                line.pop();
+                emit(i == 1, line);
+            }
+        }
+    }
+    for (i, buf) in bufs.into_iter().enumerate() {
+        if !buf.is_empty() {
+            emit(i == 1, buf);
+        }
+    }
 }
 
 fn capitalize(s: &str) -> String {
@@ -629,6 +673,33 @@ fn line_column(text: &str, caret: usize) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both pipes on one thread: every line, in order per stream, the last one without a
+    /// newline too, CR LF endings stripped, bad UTF-8 replaced.
+    #[test]
+    fn read_lines_both_pipes() {
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r"printf 'a\nb\r\n'; printf 'e1\n' >&2; printf 'c\377'; printf 'e2' >&2",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+        let mut got = (Vec::new(), Vec::new());
+        read_lines(stdout, stderr, |is_err, line| {
+            if is_err {
+                got.1.push(line)
+            } else {
+                got.0.push(line)
+            }
+        });
+        assert!(child.wait().unwrap().success());
+        assert_eq!(got.0, ["a", "b", "c\u{fffd}"]);
+        assert_eq!(got.1, ["e1", "e2"]);
+    }
 
     #[test]
     fn line_and_column() {

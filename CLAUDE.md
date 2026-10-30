@@ -238,8 +238,8 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   `sdks/node/index.js` are the dependency-free SDKs (same socket rule, `command.invoke`
   handling, `events.subscribe` on first listener). `examples/{python,node,rust}` are
   remote-command scripts (`examples/rust` is a workspace member).
-- `crates/ermine-app/src/rpc.rs` — socket listener and per-connection reader/writer
-  threads; requests become `call_on_main` closures. `src/shell/rpc.rs` dispatches the
+- `crates/ermine-app/src/rpc.rs` — one `rpc-io` thread polls the listener and every
+  connection; requests become `call_on_main` closures. `src/shell/rpc.rs` dispatches the
   methods on the shell (`rpc_dispatch`), captures statusbar messages for `command.run`
   (`rpc_capture`) and emits events (`rpc_emit`) from the places where state changes.
   Over RPC a tab is `Tab::id()` and a pane its `Pane::pane_id` (`tab_json`/`pane_json`,
@@ -595,6 +595,11 @@ all of this installed; sync with `tar | ssh megabox tar x` (no rsync there).
   (`detach_from_terminal`; `-f`, `ERMINE_FOREGROUND=1`; on macOS it first drops an inherited
   `__CFBundleIdentifier`, e.g. plyterm's from a shell inside it), so tests that need a terminal
   launch go through a real pty (`pty.fork` in Python; `script` cannot allocate one here).
+- Chromium feature names: CEF 156's framework stores them as `kFoo` (`strings` shows
+  `kSpareRendererForSitePerProcess`), but `--disable-features` takes `Foo`: the name is
+  the identifier without its `k`. Check a cut by the thread or process going away
+  (`proc_pidinfo` thread names), not by the switch being accepted; unknown names are
+  ignored silently. `early::DISABLED_FEATURES` is the list Ermine turns off.
 - DevTools: `js_result` hands the method's own dictionary to the callback when there is
   no `result` key (`Page.captureScreenshot` -> `{data}`). Results of a flat child session
   (`Target.attachToTarget` with `flatten`, `sessionId` in the message) never reach

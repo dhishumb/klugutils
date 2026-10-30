@@ -24,6 +24,25 @@ their `Upgrading` part here names each one.
 
 ### Changed
 
+- Fewer threads. Two tabs, the first split into two panes, ran 160 threads in 9 processes
+  (177 after a minute idle); they now run 139 (154), in the same 9 processes, and the
+  browser process went from 54 threads to 43. Chromium ran threads Ermine has no use
+  for: a hang watcher in every process that reports to crash reporting and metrics CEF
+  does not have (`EnableHangWatcher`; the GPU watchdog, which recovers a hung GPU, stays),
+  a stack sampler in four processes for the same metrics (`--disable-stack-profiler`),
+  and a libusb hot-plug listener in the browser that offers a WebUSB device's page while
+  WebUSB itself is off (`WebUsbDeviceDetection`). Ermine's own threads in the browser
+  process went from seven at idle (with `ermine-extras` running) to two: one thread now
+  serves the RPC socket and all its connections instead of an accept thread plus a reader
+  and a writer per connection, a process such as `ermine-extras` is watched by one thread
+  instead of three, and the history database's thread exits after 20 s without a visit
+  and starts again with the next. The sandbox, site isolation, the network service
+  process and GPU acceleration are unchanged, and so is Chromium's spare renderer: without
+  it a new tab took 125 to 240 ms instead of 20 to 37 ms. Against 1.5.1, interleaved
+  (`tools/perf.py --ab`, three rounds): one tab 128 threads to 109, ten tabs 264 to 234;
+  memory, startup, page loads, new tabs and keys the same.
+  [Why does Ermine show several processes?](docs/GUIDE.md#why-does-ermine-show-several-processes)
+  lists them and what can turn them down.
 - The Chromium update alert at startup says what to do about it: nothing. It read
   "Chromium security update: 156.0.8078.80 is out, Ermine runs 156.0.8078.48" and left the
   question of how to update open; Chromium comes inside Ermine, so the update arrives with
@@ -71,6 +90,10 @@ their `Upgrading` part here names each one.
 - `tools/testpages`: `menu.html` (click-to-open menus that close on an Escape keydown,
   one focusing its filter field) and `caret.html` (a sticky nav bar, a dark section, a
   scrolling box, a match inside a link).
+- `tools/perf.py`'s session section counts processes and threads (all, and per process
+  kind) with one tab, with two tabs of three panes and with ten tabs; `tools/memstat.sh`
+  has a threads column and names `ermine-extras` and the audio service.
+
 
 ## [1.5.1] — 2026-10-30
 

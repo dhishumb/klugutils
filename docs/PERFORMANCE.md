@@ -63,6 +63,7 @@ says more about the machine than about the change.
 | key latency | key event to the screen change: command line, typed character with the completion, scrolling, keyhint, hints, following a hint, `o` URL, statusbar URL, tab switch |
 | pages | `ermine://start`, `keys`, `bookmarks` and a local page to load end; an RPC `js.eval` round trip |
 | process models | renderers and memory for 10 tabs of two sites in each model; a page with a cross-site iframe (site isolation) |
+| processes and threads | processes, and threads of all of them and per process kind (`tools/memstat.sh`), with 1 tab, with 2 tabs of 3 panes (the first tab split in two, two sites) and with 10 tabs |
 
 ## Targets
 
@@ -78,6 +79,16 @@ says more about the machine than about the change.
 | any key to the screen, slowest (hints aside) | ≤ 4 ms | 8.9 ms (completion; dev build) | 3.7 ms (keyhint, after its delay) | 4.9 ms (typed character; 1.5.0 4.8 ms in the same A/B) |
 | hint labels on 500 links | ≤ 16 ms (a 60 Hz frame) | 10 ms (dev build) | 20–23 ms: **missed** | 9.8 ms |
 | hint key to navigation start | ≤ 10 ms | 11.9 ms (dev build) | 17–18 ms: **missed** | 3.4 ms |
+| threads, 2 tabs of 3 panes, all processes | ≤ 140 | - | - | 154; 135 after the thread work below |
+| threads, browser process (1, 3 or 10 pages) | ≤ 45 | - | - | 53–55; 44 after |
+| Ermine's own threads in the browser process, idle, `ermine-extras` running | ≤ 2 | - | - | 7; 2 after |
+
+The thread targets are taken where `perf.py` counts them, 8 to 10 s after the pages
+loaded. Chromium's worker pools grow when there is work and keep their threads, so the
+same session counts 10 to 20 more a minute later (the user's shape: 139, then 154 after
+60 s idle). 140 is the 135 measured plus that much room; the browser process's 44 are 16
+foreground workers Chromium sizes for itself, its I/O, network-change and cache threads,
+and Ermine's two.
 
 ## Results
 
@@ -224,6 +235,91 @@ Found for 1.5.1:
     mean something on the document `find` ran in, so they are guarded instead.
   Measured with `perf.py --ab`, which this work added: the earlier single runs of one
   bundle ranged from 9 to 24 ms for `f`.
+
+## Processes and threads (after 1.5.1)
+
+A report from a user: two tabs, the first with two panes, showed many processes, several
+with 50 or more threads. Every process of that shape, from a fresh profile with the
+default config, three local pages on two sites, counted 10 s after the last load (single
+runs; threads with `proc_pidinfo`, footprint as above):
+
+| Process | Why it exists | 1.5.1 threads | after | MiB |
+|---|---|---|---|---|
+| browser (`ermine`) | the window, keys, commands, Ermine's pages and RPC, and Chromium's browser side | 54 | 44 | 84–86 |
+| GPU | compositing and drawing for every page and the chrome | 18 | 16 | 56 |
+| network service | every request, out of process | 17 | 15 | 26 |
+| storage service | local storage, IndexedDB, cache storage | 12 | 11 | 20 |
+| renderer, tab 1 pane 1 (127.0.0.1) | the page, sandboxed | 15 | 14 | 31 |
+| renderer, tab 1 pane 2 (localhost) | a second site | 16 | 13 | 30–31 |
+| renderer, tab 2 (127.0.0.1) | its own browsing instance (`process-per-site-instance`) | 14 | 13 | 34 |
+| spare renderer | kept ready for the next tab or site | 13 | 12 | 26 |
+| `ermine-extras` | `:jump`, `:prs`, `:term` (one thread at idle) | 1 | 1 | 1.3 |
+| **total**, 9 processes | | **160** (177 after 60 s idle) | **139** (154) | 308–312 |
+
+With an article whose iframe is from the other site in place of the first pane, the
+frame gets a renderer of its own: 10 processes, 172 threads before and 148 after. A fresh
+start on `ermine://start` (idle defaults, 60 s untouched): 7 processes, 147 threads before
+and 113 after. While a page plays sound an audio service process (12 threads, 25 MiB)
+joins; it stays after playback stops. No crashpad handler runs (CEF starts one only with
+a crash reporter configured), and none of the media router, optimization guide,
+on-device model, component updater or Safe Browsing services starts in CEF.
+
+The browser process's threads by name, idle with `ermine-extras` and one RPC client:
+
+- **Ermine, 1.5.1 (9):** `rpc-accept`; `rpc-read-N` and `rpc-write-N` per connection
+  (4); `history`; `startup script-N` waiting on `ermine-extras` plus two unnamed threads
+  reading its stdout and stderr.
+- **Ermine, after (2):** `rpc-io` (the listener and every connection, in `poll`);
+  `startup script-N` (reads both pipes, then reaps). `history` runs only for 20 s after
+  a visit, title or deletion.
+- **Chromium, cut:** `HangWatcher` (in every process), `StackSamplingProfiler` (browser,
+  GPU, network, one renderer), `UsbEventHandler` and `org.libusb.device-hotplug`.
+- **Chromium, kept:** `CrBrowserMain`, `Chrome_IOThread`, 16 `ThreadPoolForegroundWorker`
+  (Chromium's browser pool, at least 16 whatever the core count), background, utility and
+  single-thread pool workers, `NetworkConfigWatcher` ×4 and `NetworkNotificationThreadMac`
+  (network changes), `CacheThread_BlockFile`, `CompositorTileWorker1`, `MemoryInfra`,
+  `PerfettoTrace`, `CrShutdownDetector`, `com.apple.NSEventThread`, and a few of macOS's
+  own dispatch workers.
+
+Cut, each behind its reason:
+
+- `--disable-features=EnableHangWatcher,EnableHangWatcherOnGpuProcess`: a thread in
+  every process that wakes every 10 s to report hangs to crash reporting and metrics, and
+  CEF has neither. The GPU watchdog (`GpuWatchdog`), which recovers a hung GPU, is
+  separate and stays.
+- `--disable-stack-profiler`: Chromium samples the main threads' stacks for its metrics,
+  which CEF never sends.
+- `--disable-features=WebUsbDeviceDetection`: a libusb hot-plug listener that offers a
+  WebUSB device's landing page; Ermine turns WebUSB off.
+- Ermine's own: one RPC thread instead of one plus two per connection, one thread per
+  watched process instead of three, and a history thread that exits when idle.
+
+Measured with `perf.py --ab`, 1.5.1 against the change, three rounds (load 1.9 to 6.0):
+threads with 1 tab 128 → 109, with 2 tabs of 3 panes 154 → 135, with 10 tabs 264 → 234,
+the browser process 53–55 → 44; processes and memory the same (7, 9 and 16 processes;
+231, 549 MiB). Startup, the heavy page, idle CPU, the RPC round trip and every key row
+stayed within the rounds' spread. The session's new-tab row read 23.6 against 28.6 ms;
+a run of new tabs alone, four rounds of nine, 1.5.1, 1.5.1 with the three switches, and
+the change interleaved, gave 28.9, 27.6 and 28.2 ms.
+
+Measured and left:
+
+- **The spare renderer** (`SpareRendererForSitePerProcess`): one process, 13 threads,
+  25 MiB, all the time. Without it a new tab waited for a renderer to start: 125, 156 and
+  238 ms against 21, 20 and 37 ms, round by round. It stays.
+- **Thread pool sizes.** The browser's pool is set by `BrowserThreadPoolAdjustment`, a
+  field-trial feature whose parameters are not documented; renderers size theirs from
+  the core count (9 foreground workers on this 10-core machine) with no switch. Idle
+  workers sleep without waking, so they are kept.
+- **The audio service** runs out of process and sandboxed while sound plays; moving it
+  into the browser process would trade that isolation for one process. It stays.
+- **`ermine-extras`** is one process with one thread at idle (plus one watcher in the
+  browser); `extras.enabled = false` removes it.
+- **`qt.chromium.process_model`.** With `process-per-site` the user's shape takes 8
+  processes, 126 threads and 282 MiB instead of 9, 139 and 308 (the article: 8, 125 and
+  270 MiB instead of 10, 148 and 325): tabs of one site share a renderer, so it pays when
+  pages share sites, and one crash or heavy page then takes its same-site siblings with
+  it. The default stays `process-per-site-instance`.
 
 ## Not done yet
 
