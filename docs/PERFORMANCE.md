@@ -67,21 +67,21 @@ says more about the machine than about the change.
 
 ## Targets
 
-| Metric | Target | 1.4.0 | 1.5.0 | 1.5.1 | 1.6.0 |
-|---|---|---|---|---|---|
-| startup, warm (macOS) | ≤ 600 ms | 3509 ms | 585 ms | not remeasured (path untouched) | 546 ms |
-| new tab | ≤ 25 ms | 23 ms | 20–29 ms (noisy, see below) | unchanged | 28 ms (1.5.1 29 ms in the same A/B) |
-| blocking on, heavy page | ≤ 3% slower than off | within noise | within noise | unchanged | within noise |
-| idle CPU, 10 tabs, browser process | ≤ 0.5% | 2.5% | 0.23% | unchanged | 0.73% (1.5.1 0.77% in the same A/B) |
-| chrome redraws at idle | 0 | 9–11/s | 0 | unchanged | 0.22/s |
-| 10 busy background tabs, all processes | ≤ 2.5% | 3.7% (Linux 83%) | 1.5% (Linux 0.2%) | unchanged | 2.2% |
-| browser process, 10 tabs | ≤ 100 MiB | 113 MiB | 104 MiB | unchanged | 98 MiB |
-| any key to the screen, slowest (hints aside) | ≤ 4 ms | 8.9 ms (completion; dev build) | 3.7 ms (keyhint, after its delay) | 4.9 ms (typed character; 1.5.0 4.8 ms in the same A/B) | 3.0 ms (keyhint, after its delay) |
-| hint labels on 500 links | ≤ 16 ms (a 60 Hz frame) | 10 ms (dev build) | 20–23 ms: **missed** | 9.8 ms | 5.2 ms (1.5.1 4.8 ms in the same A/B) |
-| hint key to navigation start | ≤ 10 ms | 11.9 ms (dev build) | 17–18 ms: **missed** | 3.4 ms | 2.3 ms (1.5.1 2.4 ms) |
-| threads, 2 tabs of 3 panes, all processes | ≤ 140 | - | - | 154; 135 after the thread work below | 138 (1.5.1 159) |
-| threads, browser process (1, 3 or 10 pages) | ≤ 45 | - | - | 53–55; 44 after | 43–45 (1.5.1 53–55) |
-| Ermine's own threads in the browser process, idle, `ermine-extras` running | ≤ 2 | - | - | 7; 2 after | 2 |
+| Metric | Target | 1.4.0 | 1.5.0 | 1.5.1 | 1.6.0 | 1.7.0 |
+|---|---|---|---|---|---|---|
+| startup, warm (macOS) | ≤ 600 ms | 3509 ms | 585 ms | not remeasured (path untouched) | 546 ms | 527 ms |
+| new tab | ≤ 25 ms | 23 ms | 20–29 ms (noisy, see below) | unchanged | 28 ms (1.5.1 29 ms in the same A/B) | 28 ms (1.6.0 35 ms in the same A/B) |
+| blocking on, heavy page | ≤ 3% slower than off | within noise | within noise | unchanged | within noise | not remeasured |
+| idle CPU, 10 tabs, browser process | ≤ 0.5% | 2.5% | 0.23% | unchanged | 0.73% (1.5.1 0.77% in the same A/B) | 0.45% (1.6.0 0.55%) |
+| chrome redraws at idle | 0 | 9–11/s | 0 | unchanged | 0.22/s | unchanged |
+| 10 busy background tabs, all processes | ≤ 2.5% | 3.7% (Linux 83%) | 1.5% (Linux 0.2%) | unchanged | 2.2% | 0.8% (1.6.0 2.0%) |
+| browser process, 10 tabs | ≤ 100 MiB | 113 MiB | 104 MiB | unchanged | 98 MiB | 109 MiB (1.6.0 112 MiB) |
+| any key to the screen, slowest (hints aside) | ≤ 4 ms | 8.9 ms (completion; dev build) | 3.7 ms (keyhint, after its delay) | 4.9 ms (typed character; 1.5.0 4.8 ms in the same A/B) | 3.0 ms (keyhint, after its delay) | unchanged |
+| hint labels on 500 links | ≤ 16 ms (a 60 Hz frame) | 10 ms (dev build) | 20–23 ms: **missed** | 9.8 ms | 5.2 ms (1.5.1 4.8 ms in the same A/B) | 7.5 ms (1.6.0 7.1 ms, rounds overlap) |
+| hint key to navigation start | ≤ 10 ms | 11.9 ms (dev build) | 17–18 ms: **missed** | 3.4 ms | 2.3 ms (1.5.1 2.4 ms) | 3.5 ms (1.6.0 3.2 ms, rounds overlap) |
+| threads, 2 tabs of 3 panes, all processes | ≤ 140 | - | - | 154; 135 after the thread work below | 138 (1.5.1 159) | 123 (1.6.0 135) |
+| threads, browser process (1, 3 or 10 pages) | ≤ 45 | - | - | 53–55; 44 after | 43–45 (1.5.1 53–55) | 43–45 |
+| Ermine's own threads in the browser process, idle, `ermine-extras` running | ≤ 2 | - | - | 7; 2 after | 2 | 2 |
 
 The thread targets are taken where `perf.py` counts them, 8 to 10 s after the pages
 loaded. Chromium's worker pools grow when there is work and keep their threads, so the
@@ -329,6 +329,17 @@ Measured and left:
   it. 1.7.0 makes `process-per-site` the default: memory and fewer processes are what
   Ermine is for, and a shared crash or a brief slowdown between busy same-site tabs is the
   smaller cost.
+
+## Process model default (1.7.0)
+
+`qt.chromium.process_model` became `process-per-site`. 1.7.0 against 1.6.0, release
+bundles, `--ab --rounds 3 --only startup,session,latency` (load average 2.0 to 3.4): 10
+tabs of two sites 597 to 361 MiB (renderers 326 to 97 MiB, 11 to 3 of them), 16 to 8
+processes, 234 to 130 threads; 2 tabs of 3 panes 9 to 8 processes, 135 to 123 threads;
+idle CPU of all processes 0.95 to 0.60%, 10 busy background tabs 2.0 to 0.8%; new tab 35
+to 28 ms. One tab, startup and the key rows are unchanged; hints read 7.1 against 7.5 ms
+and following 3.2 against 3.5 ms with overlapping rounds (the test pages are one site, so
+they now share a renderer).
 
 ## Not done yet
 
