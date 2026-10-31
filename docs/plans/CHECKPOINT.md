@@ -4,6 +4,14 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-10-30)
 
+- **1.7.0 published and installed** (v1.7.0 = 3514a73): `qt.chromium.process_model`
+  defaults to `process-per-site` (the user's decision 2026-10-30: "the benefits outweigh
+  the negatives"). Release A/B vs 1.6.0: 10 tabs 597 -> 361 MiB, 16 -> 8 processes, 234 ->
+  130 threads; 2 tabs/3 panes 9 -> 8 processes, 135 -> 123 threads; idle CPU all 0.95 ->
+  0.60%; new tab 35 -> 28 ms. smoke's discard check uses localhost (a site of its own);
+  perf.py's model variants name their model. megabox 97/97 vk+gl; macOS live check.
+  - Next: the security revisit with the user (parked risk engine etc.); remaining speed
+    misses: new tab 28 ms (target 25), idle CPU main 0.45% (now under the 0.5% target).
 - **1.6.0 published and installed** (v1.6.0 = da5225d), from the user's second day of use
   and "our thread management, memory and being snippy is key":
   - Threads (release A/B vs 1.5.1): 1 tab 132 -> 111, 2 tabs/3 panes 159 -> 138, 10 tabs
@@ -18,7 +26,7 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
     command); the Chromium alert says "Nothing to do".
   - megabox 97/97 vk+gl; macOS live check (menu Escape, search clear, caret arrows, hint
     follow, hot swap).
-  - Decision pending with the user: default `qt.chromium.process_model`
+  - (Decided, 1.7.0) default `qt.chromium.process_model`
     (process-per-site, user's shape 9 -> 8 processes, 139 -> 126 threads, 308 -> 282 MiB;
     article page 10 -> 8, 148 -> 125, 325 -> 270), tradeoff: same-site tabs share a crash
     and a heavy tab slows its siblings.
