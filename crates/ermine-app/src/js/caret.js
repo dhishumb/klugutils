@@ -38,9 +38,11 @@
         return node && (node.nodeType === 1 ? node : node.parentElement);
     }
 
-    // The caret: a bar in the top layer (a manual popover, above dialogs and any z-index),
-    // in viewport coordinates, redrawn on scroll. Orange with a white and a black ring, so
-    // it shows on light and dark pages alike.
+    // The caret: a bar in the top layer (a manual popover, above dialogs and any z-index).
+    // Placed in document coordinates (`position:absolute` against the initial containing
+    // block), so it moves with the page in the same frame when the page scrolls; a
+    // `fixed` bar was redrawn a frame later and trailed the text. Orange with a white and
+    // a black ring, so it shows on light and dark pages alike.
     function ensureCaret() {
         if (caret && caret.isConnected) {
             return caret;
@@ -48,7 +50,7 @@
         caret = document.createElement("div");
         caret.id = "ermine-caret";
         caret.style.cssText =
-            "position:fixed;inset:auto;width:2px;height:16px;margin:0;padding:0;border:0;" +
+            "position:absolute;inset:auto;width:2px;height:16px;margin:0;padding:0;border:0;" +
             "overflow:visible;background:#ff6a00;border-radius:1px;pointer-events:none;" +
             "box-shadow:0 0 0 1px #fff,0 0 0 2px #000;z-index:2147483647;display:block;";
         (document.body || document.documentElement).appendChild(caret);
@@ -96,12 +98,44 @@
             rect.top < window.innerHeight && rect.right > 0 && rect.left < window.innerWidth;
     }
 
-    // Bring the caret into view: inside every scrolling box around it, then the page.
+    // How far a box scrolls to keep the caret at least `margin` px inside [lo, hi): by the
+    // least amount, as an editor's scrolloff does, so a held `j` scrolls line by line; a
+    // caret more than half a view outside (`G`, a paragraph jump) is centred instead.
+    function scrollDelta(top, bottom, lo, hi, margin) {
+        const size = hi - lo;
+        margin = Math.min(margin, size / 4);
+        if (top < lo - size / 2 || bottom > hi + size / 2) {
+            return (top + bottom) / 2 - (lo + hi) / 2;
+        }
+        if (top < lo + margin) {
+            return top - (lo + margin);
+        }
+        if (bottom > hi - margin) {
+            return bottom - (hi - margin);
+        }
+        return 0;
+    }
+
+    // Scroll without the page's `scroll-behavior: smooth`: an animated scroll left the
+    // caret's rect stale for the next key and lagged behind held keys.
+    function scrollNow(target, dx, dy) {
+        if (dx || dy) {
+            target.scrollBy({left: dx, top: dy, behavior: "instant"});
+        }
+    }
+
+    // Bring the caret into view, with a margin of three of its lines: inside every
+    // scrolling box around it, then the page.
     function reveal() {
         const s = sel();
         if (!s || s.rangeCount === 0) {
             return;
         }
+        let r = focusRect();
+        if (!r) {
+            return;
+        }
+        const margin = 3 * Math.max(r.height, 14);
         const root = document.scrollingElement || document.documentElement;
         for (let n = elementOf(s.focusNode); n && n !== root && n !== document.body;
             n = n.parentElement) {
@@ -112,34 +146,18 @@
             if (!/(auto|scroll|overlay)/.test(st.overflowY + " " + st.overflowX)) {
                 continue;
             }
-            const r = focusRect();
-            if (!r) {
-                return;
-            }
             const b = n.getBoundingClientRect();
             const top = b.top + n.clientTop;
             const left = b.left + n.clientLeft;
-            if (r.top < top) {
-                n.scrollTop -= top - r.top + 4;
-            } else if (r.bottom > top + n.clientHeight) {
-                n.scrollTop += r.bottom - (top + n.clientHeight) + 4;
-            }
-            if (r.left < left) {
-                n.scrollLeft -= left - r.left + 4;
-            } else if (r.right > left + n.clientWidth) {
-                n.scrollLeft += r.right - (left + n.clientWidth) + 4;
+            scrollNow(n, scrollDelta(r.left, r.right, left, left + n.clientWidth, 8),
+                scrollDelta(r.top, r.bottom, top, top + n.clientHeight, margin));
+            r = focusRect();
+            if (!r) {
+                return;
             }
         }
-        const r = focusRect();
-        if (!r) {
-            return;
-        }
-        if (r.top < 0 || r.bottom > window.innerHeight) {
-            window.scrollBy(0, r.top - window.innerHeight / 2);
-        }
-        if (r.left < 0 || r.right > window.innerWidth) {
-            window.scrollBy(r.left - window.innerWidth / 2, 0);
-        }
+        scrollNow(window, scrollDelta(r.left, r.right, 0, window.innerWidth, 8),
+            scrollDelta(r.top, r.bottom, 0, window.innerHeight, margin));
     }
 
     // Draw the caret at the selection's focus.
@@ -154,8 +172,8 @@
             return;
         }
         c.style.display = "block";
-        c.style.left = (rect.left - 1) + "px";
-        c.style.top = rect.top + "px";
+        c.style.left = (rect.left + window.scrollX - 1) + "px";
+        c.style.top = (rect.top + window.scrollY) + "px";
         c.style.height = Math.max(rect.height, 14) + "px";
     }
 

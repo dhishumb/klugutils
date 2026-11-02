@@ -730,6 +730,12 @@ pub struct Shell {
     stats: Stats,
     pub state: ui::ChromeState,
     quitting: bool,
+    /// The URL `page_closed` last reopened, since when and how often: a page that closes
+    /// itself on load is reopened three times in 10 s, not in a loop.
+    page_close_kept: Option<(String, Instant, u32)>,
+    /// When a key last reached `page_key_press`: a page closing itself right after one
+    /// (Escape) is reopened however often, see `page_closed`.
+    last_page_key: Option<Instant>,
     /// Set by `quit`: if CEF has not reported the browser closed by then, exit anyway.
     quit_deadline: Option<Instant>,
     should_exit: bool,
@@ -848,6 +854,8 @@ impl Shell {
             stats: Stats::default(),
             state: ui::ChromeState::default(),
             quitting: false,
+            page_close_kept: None,
+            last_page_key: None,
             quit_deadline: None,
             should_exit: false,
             core: Core::new(),
@@ -1818,14 +1826,94 @@ impl Shell {
                 return;
             };
             tracing::debug!(id, "page closed its pane");
+            let was_tab = s.tabs[t].len() == 1;
             let pane = s.remove_closed_pane(t, p);
             if let Some(h) = pane.browser.as_ref().and_then(|b| b.host()) {
                 platform::set_child_visible(h.window_handle(), false);
             }
+            s.page_closed(t, was_tab, &pane);
             s.closing_panes.push(pane);
             s.sync_chrome();
             s.request_redraw();
         });
+    }
+
+    /// A page closed pane `p` of tab `t` itself (`window.close()`). Chromium allows that
+    /// for a popup and for any tab with one history entry, and CEF cannot refuse it; since
+    /// 1.6.0 pages see a bare Escape, and a page that closes itself on Escape took the
+    /// last tab and left an empty window. A popup (a sign-in window posting back to its
+    /// opener) may close itself; another tab or pane is reopened at its URL unless
+    /// `content.javascript.can_close_tabs`, as qutebrowser does not let pages close tabs.
+    /// A window never stays without tabs: `tabs.last_close` decides.
+    fn page_closed(&mut self, t: usize, was_tab: bool, pane: &Pane) {
+        if self.quitting {
+            return;
+        }
+        let popup = pane
+            .browser
+            .as_ref()
+            .and_then(|b| b.host())
+            .is_some_and(|h| h.opener_identifier() != 0);
+        let url = pane.url.clone();
+        let count = match &self.page_close_kept {
+            Some((u, at, n)) if *u == url && at.elapsed() < Duration::from_secs(10) => *n,
+            _ => 0,
+        };
+        // A close right after a key was the user's doing (a page closing on Escape), not
+        // a page closing itself on load: it does not count.
+        let by_key = self
+            .last_page_key
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(1));
+        let count = if by_key { 0 } else { count };
+        if !popup
+            && count < 3
+            && !url.is_empty()
+            && !self
+                .core
+                .config
+                .get_bool("content.javascript.can_close_tabs")
+        {
+            let since = match &self.page_close_kept {
+                Some((_, at, _)) if count > 0 => *at,
+                _ => Instant::now(),
+            };
+            self.page_close_kept = Some((url.clone(), since, count + 1));
+            let what = if was_tab {
+                self.open_tab(&url, false, t.min(self.tabs.len()));
+                "tab"
+            } else {
+                self.add_pane_to(t, &url, NewPosition::Stack);
+                "pane"
+            };
+            self.info(format!(
+                "The page closed its {what}; reopened (content.javascript.can_close_tabs)"
+            ));
+            return;
+        }
+        if self.tabs.is_empty() {
+            match self.core.config.get_string("tabs.last_close").as_str() {
+                "close" => {
+                    if self.others.iter().any(|o| !o.closing) {
+                        if let Some(id) = self.window.as_ref().map(|w| w.id()) {
+                            self.close_window(id);
+                        }
+                    } else {
+                        self.quit();
+                    }
+                }
+                "blank" => {
+                    self.open_tab("about:blank", false, 0);
+                }
+                "default-page" => {
+                    let url = self.default_page();
+                    self.open_tab(&url, false, 0);
+                }
+                _ => {
+                    let url = self.start_page();
+                    self.open_tab(&url, false, 0);
+                }
+            }
+        }
     }
 
     /// Browser id of the current tab's focused pane.
@@ -2192,6 +2280,7 @@ impl Shell {
 
     /// A key press delivered to the web view. Returns whether the page must not see it.
     pub fn page_key_press(&mut self, cef_ev: &KeyEvent) -> bool {
+        self.last_page_key = Some(Instant::now());
         let Some(core_ev) = keymap::from_cef(cef_ev) else {
             return false;
         };

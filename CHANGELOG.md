@@ -9,6 +9,35 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.7.1] — 2026-11-02
+
+### Fixed
+
+- Escape could close the browser. Since 1.6.0 a bare Escape in normal mode also reaches
+  the page (so menus close), and a page that closes itself on Escape (`window.close()`)
+  took its tab with it: Chromium lets a page close any tab with one history entry, and
+  Ermine cannot refuse the close. With the last tab gone the window was left empty, which
+  looked like Ermine had quit. Now a tab or pane a page closes is reopened at its URL, as
+  qutebrowser does not let pages close tabs, unless `content.javascript.can_close_tabs`
+  is set; a popup (a sign-in window posting back to its opener) still closes itself, and
+  the focus goes back to its opener. A page that closes itself on load is reopened three
+  times in 10 s, then the start page takes its place. A window is never left without tabs:
+  `tabs.last_close` decides what replaces the last one.
+- Caret movement was jerky. The view stayed put until the caret left it, then jumped to
+  centre it (seven jumps of up to 735 px while `j` was held for 80 lines of Wikipedia),
+  and animated those jumps on pages with `scroll-behavior: smooth`; the caret, fixed to
+  the viewport, followed a page scroll a frame late. Now the view keeps three lines
+  around the caret and scrolls by the least amount, as an editor does (the same 80 lines:
+  34 scrolls, most of one line, 21 to 26 px), at once rather than animated; a jump far
+  outside the view (`G`, a paragraph) is still centred. The caret is placed in page
+  coordinates, so it moves with the text. A caret move takes 1 to 3 ms from the key to
+  the next frame, as before.
+
+### Upgrading
+
+- A page can no longer close a tab it did not open as a popup: the tab is reopened. Set
+  `"content.javascript.can_close_tabs" = true` for the old behaviour.
+
 ## [1.7.0] — 2026-10-30
 
 ### Changed

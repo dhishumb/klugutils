@@ -81,6 +81,9 @@ new MutationObserver((ms) => {
       __rec('hints'); return;
     }
 }).observe(document.documentElement, {childList: true, subtree: true});
+new MutationObserver((ms) => {
+  for (const m of ms) if (m.target.id === 'ermine-caret') { __rec('caret'); return; }
+}).observe(document.documentElement, {attributes: true, attributeFilter: ['style'], subtree: true});
 </script>
 """
 
@@ -717,6 +720,22 @@ def latency_round(inst, srv, res):
     ev = page("scroll <Down> (Chromium)", ["<Down>"], "scroll", settle_s=0.8)
     res.add("scroll <Down> animation (first to last event)", "ms",
             ev[-1]["t"] - ev[0]["t"] if ev else None)
+    # Caret mode: one move, then a held key (the keyboard's repeat, 30 ms apart).
+    send_keys(inst, ["v"])
+    time.sleep(0.5)
+    for keys, name in ((["l"], "l"), (["j"], "j"), (["w"], "w"), (["k"], "k")):
+        page("caret %s" % name, keys, "caret")
+    page_events(inst)
+    m = inst.mark()
+    send_keys(inst, ["j"] * 20, delay=30)
+    time.sleep(1.0)
+    ks = key_times(inst.log_lines(m))
+    ev = [e for e in page_events(inst) if e["kind"] == "caret"]
+    res.add("caret j held, 20 keys: moves drawn", "", len(ev) if ks else None)
+    res.add("caret j held: last key -> last move", "ms",
+            ev[-1]["t"] - ks[-1] if ks and ev else None)
+    send_keys(inst, ["<Escape>"])
+    time.sleep(0.3)
     # Key handling time inside Ermine (synchronous, in on_pre_key_event).
     for _, tg, msg in inst.log_lines(0):
         mm = re.match(r"key done us=(\d+)", msg)
