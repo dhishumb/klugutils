@@ -144,6 +144,29 @@ impl UrlPattern {
     pub fn matches_str(&self, url: &str) -> bool {
         Url::parse(url).map(|u| self.matches(&u)).unwrap_or(false)
     }
+
+    /// The pattern as a Chromium content settings pattern (`[scheme://][[*.]]host[:port]`,
+    /// what `profile.content_settings.exceptions.*` keys are made of), for the web sites it
+    /// names: `None` for a scheme other than http(s) and for any host (which would not be
+    /// a site exception). Content settings patterns have no paths, so a path is dropped:
+    /// `*://*.example.com/app/*` names all of `example.com`.
+    pub fn content_settings_pattern(&self) -> Option<String> {
+        let host = match &self.host {
+            Host::Any => return None,
+            Host::Subdomains(d) => format!("[*.]{d}"),
+            Host::Exact(h) => h.clone(),
+        };
+        let mut out = match self.scheme.as_deref() {
+            None => String::new(),
+            Some(s @ ("http" | "https")) => format!("{s}://"),
+            Some(_) => return None,
+        };
+        out.push_str(&host);
+        if let Some(p) = self.port {
+            out.push_str(&format!(":{p}"));
+        }
+        Some(out)
+    }
 }
 
 impl fmt::Display for UrlPattern {
@@ -208,6 +231,31 @@ mod tests {
         assert!(!m("*://example.com/foo*", "https://example.com/bar/foo"));
         assert!(m("*://*/*.png", "https://example.com/img/a.png"));
         assert!(m("file:///*", "file:///home/x/a.html"));
+    }
+
+    #[test]
+    fn content_settings_patterns() {
+        let c = |p: &str| UrlPattern::parse(p).unwrap().content_settings_pattern();
+        assert_eq!(
+            c("*://teams.microsoft.com/*").as_deref(),
+            Some("teams.microsoft.com")
+        );
+        assert_eq!(
+            c("*://*.sharepoint.com/*").as_deref(),
+            Some("[*.]sharepoint.com")
+        );
+        assert_eq!(c("*.office.com").as_deref(), Some("[*.]office.com"));
+        assert_eq!(
+            c("https://outlook.office.com/mail/*").as_deref(),
+            Some("https://outlook.office.com")
+        );
+        assert_eq!(
+            c("http://localhost:8790/*").as_deref(),
+            Some("http://localhost:8790")
+        );
+        assert_eq!(c("*://*/*"), None);
+        assert_eq!(c("<all_urls>"), None);
+        assert_eq!(c("file:///*"), None);
     }
 
     #[test]

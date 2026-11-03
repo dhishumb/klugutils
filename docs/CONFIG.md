@@ -156,6 +156,47 @@ match = "*://*.github.com/*"
 Chromium decides it when a page gets its renderer process, so a change applies to pages
 loaded after it; `:reload` applies it to an open page. It holds in private windows too.
 
+### Third-party cookies
+
+`content.cookies.accept` is `no-3rdparty`: a page's own site keeps its cookies, the sites
+it embeds (frames, scripts, images from elsewhere) get none, so an ad or analytics
+network cannot recognise you from one site to the next. Brave and Safari do the same.
+`all` lets every embedded site use its cookies, `never` refuses all cookies.
+
+A sign-in that runs in a hidden frame of another site needs third-party cookies. Microsoft's
+web apps are the common case: Teams, Outlook and SharePoint renew their sign-in in a frame
+from `login.microsoftonline.com`, and without its cookies they ask you to sign in again or
+loop. Allow third-party cookies on their pages only:
+
+```toml
+[[pattern]]
+match = "*://teams.microsoft.com/*"
+"content.cookies.accept" = "all"
+
+[[pattern]]
+match = "*://outlook.office.com/*"
+"content.cookies.accept" = "all"
+
+[[pattern]]
+match = "*://*.sharepoint.com/*"
+"content.cookies.accept" = "all"
+
+[[pattern]]
+match = "*://*.office.com/*"
+"content.cookies.accept" = "all"
+```
+
+The pattern names the page in the tab (the top-level site), not the embedded one: on
+`teams.microsoft.com` every frame keeps its cookies, while `login.microsoftonline.com`
+framed by any other site still gets none. Paths in the pattern are ignored (Chromium's
+cookie exceptions are per site), and the change applies at once. A pattern can only
+loosen: with `content.cookies.accept = "all"` globally, a `no-3rdparty` pattern has no
+effect. To go back to the old behaviour everywhere:
+
+```toml
+"content.cookies.accept" = "all"
+```
+
 ## Key bindings
 
 ```toml

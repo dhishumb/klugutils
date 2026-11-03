@@ -882,6 +882,24 @@ else
     fail "a web page navigating to qute://version: now on $(cli eval 'location.href')"
 fi
 
+# --- third-party cookies (content.cookies.accept): blocked by default; `all` by pattern for
+# localhost lets its frame from 127.0.0.1 (another site) set and read one, and only there.
+cookie_run() {
+    cli ":open $1" >/dev/null
+    retry 10 eval_is 'document.title.startsWith("3pc ") && document.title !== "3pc waiting"' true &&
+        cli eval document.title
+}
+c_default=$(cookie_run "http://localhost:$pages_port/cookies.html?1")
+cli ":set -t -u *://localhost/* content.cookies.accept all" >/dev/null
+c_site=$(cookie_run "http://localhost:$pages_port/cookies.html?2")
+c_other=$(cookie_run "$pages/cookies.html?3")
+cli ":config-unset -t -u *://localhost/* content.cookies.accept" >/dev/null
+if [[ $c_default == "3pc blocked" && $c_site == "3pc allowed" && $c_other == "3pc blocked" ]]; then
+    pass "third-party cookies: blocked by default, allowed on localhost's pages by pattern"
+else
+    fail "third-party cookies: default '$c_default', localhost pattern '$c_site', other site '$c_other'"
+fi
+
 # --- content.javascript.jit: Chromium's per-site JIT setting. Off here, on by pattern for
 # localhost (a second site on the same server): the 127.0.0.1 renderer starts --jitless
 # (no WebAssembly, the typed-array loop many times slower), the localhost one has the JIT.

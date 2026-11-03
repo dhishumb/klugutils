@@ -1,0 +1,23 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>3pc waiting</title>
+<body style="font: 15px sans-serif; margin: 20px">
+<h1>Third-party cookies</h1>
+<p>Frames the other host of this server (<code>localhost</code> and <code>127.0.0.1</code>
+are different sites), which sets a <code>SameSite=None; Secure</code> cookie and reads it
+back. The title becomes <code>3pc allowed</code> or <code>3pc blocked</code>
+(<code>content.cookies.accept</code>; <code>all</code> by <code>[[pattern]]</code> for this
+page's site allows them).</p>
+<p id="out">waiting for the frame</p>
+<iframe id="frame" width="400" height="80"></iframe>
+<script>
+const other = location.hostname === "localhost" ? "127.0.0.1" : "localhost";
+addEventListener("message", (e) => {
+  if (typeof e.data === "string" && e.data.startsWith("3pc ")) {
+    document.title = e.data;
+    document.getElementById("out").textContent = e.data;
+  }
+});
+document.getElementById("frame").src = `http://${other}:${location.port}/cookie-frame.html`;
+</script>
+</body>

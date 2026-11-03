@@ -350,10 +350,10 @@ Enable support for the HTML 5 web application cache feature. An application cach
 
 ### content.cookies.accept
 
-Which cookies to accept. With QtWebEngine, this setting also controls other features with tracking capabilities similar to those of cookies; including IndexedDB, DOM storage, filesystem API, service workers, and AppCache. Note that with QtWebKit, only `all` and `never` are supported as per-domain values. Setting `no-3rdparty` or `no-unknown-3rdparty` per-domain on QtWebKit will have the same effect as `all`. If this setting is used with URL patterns, the pattern gets applied to the origin/first party URL of the page making the request, not the request URL. With QtWebEngine 5.15.0+, paths will be stripped from URLs, so URL patterns using paths will not match. With QtWebEngine 5.15.2+, subdomains are additionally stripped as well, so you will typically need to set this setting for `example.com` when the cookie is set on `somesubdomain.example.com` for it to work properly.
+Which cookies to accept. `no-3rdparty` (Ermine's default): a page's own site sets and reads cookies, the sites it embeds (frames, scripts, images from elsewhere) get none, which is how a tracker follows you across sites (Chromium's third-party cookie blocking); `no-unknown-3rdparty` is the same. `all`: the embedded sites get theirs too. `never`: no cookies at all. Takes URL patterns, matched against the page in the tab (the top-level site): `all` for a site lets the sites its pages embed use their cookies there, which sign-ins that run in a frame need (Microsoft Teams, Outlook and SharePoint: docs/CONFIG.md, "Third-party cookies"); `never` for a site refuses its own cookies. A pattern cannot block third-party cookies on one site while the global value is `all`. Applies to pages loaded after a change.
 
 - Type: `String`
-- Default: `"all"`
+- Default: `"no-3rdparty"`
 - Values: `all`, `no-3rdparty`, `no-unknown-3rdparty`, `never`
 - Per-site (`[[pattern]]`, `:set -u`)
 

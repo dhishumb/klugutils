@@ -24,6 +24,11 @@ is mostly Chromium's; what Ermine adds must not open holes around it.
   with `--jitless`), everywhere or per site with `[[pattern]]`; the JIT compilers are the
   most exploited part of every browser. It is on by default, since heavy web apps slow
   down without it; [CONFIG.md](CONFIG.md#the-javascript-jit) has the recipes.
+- **Third-party cookies blocked.** The sites a page embeds (ad and analytics frames,
+  scripts, pixels) get no cookies there, so they cannot follow you from site to site
+  (`content.cookies.accept = "no-3rdparty"`, Chromium's own blocking, in private windows
+  too). A site whose sign-in needs them gets them on its pages by `[[pattern]]`;
+  [CONFIG.md](CONFIG.md#third-party-cookies) has the recipe for Microsoft's web apps.
 - **An audit of Ermine's own layer** (below), with a test for every fix.
 
 What that means in practice:

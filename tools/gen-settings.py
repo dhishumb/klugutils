@@ -11,12 +11,14 @@ skipped: the bindings live in defaults.rs.
 import subprocess, sys, yaml
 
 SKIP = {"bindings.default"}
-# Defaults that Ermine changes on purpose: the home screen is the shortcuts page, and tabs
-# of one site share a renderer (fewer processes, threads and memory; 1.7.0).
+# Defaults that Ermine changes on purpose: the home screen is the shortcuts page, tabs
+# of one site share a renderer (fewer processes, threads and memory; 1.7.0), and the sites
+# a page embeds get no cookies (Brave's and Safari's default).
 OVERRIDES = {
     "url.default_page": "ermine://start",
     "url.start_pages": ["ermine://start"],
     "qt.chromium.process_model": "process-per-site",
+    "content.cookies.accept": "no-3rdparty",
 }
 # Descriptions say "Ermine" where qutebrowser's say "qutebrowser" for the running app
 # (`desc_for`). These are rewritten first, where the plain replacement would be wrong:
@@ -27,9 +29,8 @@ DESC_FIXES = [
      "Which Chromium process model to use, read at start. `process-per-site` (Ermine's default): the tabs of one site share a renderer process, so fewer processes, threads and memory; a crash or a busy page there affects that site's other tabs. `process-per-site-instance`: a renderer per tab, the default before 1.7.0. Site isolation stays on in both: a renderer only ever holds pages of one site. `single-process` is refused (CEF does not support it)."),
     ("backend", None,
      "Backend to use to display websites. Accepted so qutebrowser configs load; Ermine always renders with Chromium (CEF) and ignores it."),
-    ("content.cookies.accept",
-     " To debug issues with this setting, start qutebrowser with `--debug --logfilter network --debug-flag log-cookies` which will show all cookies being set.",
-     ""),
+    ("content.cookies.accept", None,
+     "Which cookies to accept. `no-3rdparty` (Ermine's default): a page's own site sets and reads cookies, the sites it embeds (frames, scripts, images from elsewhere) get none, which is how a tracker follows you across sites (Chromium's third-party cookie blocking); `no-unknown-3rdparty` is the same. `all`: the embedded sites get theirs too. `never`: no cookies at all. Takes URL patterns, matched against the page in the tab (the top-level site): `all` for a site lets the sites its pages embed use their cookies there, which sign-ins that run in a frame need (Microsoft Teams, Outlook and SharePoint: docs/CONFIG.md, \"Third-party cookies\"); `never` for a site refuses its own cookies. A pattern cannot block third-party cookies on one site while the global value is `all`. Applies to pages loaded after a change."),
     ("spellcheck.languages",
      ". You can check for available languages and install dictionaries using scripts/dictcli.py. Run the script with -h/--help for instructions.",
      ", as Chromium's dictionaries. Empty: Chromium's default (checking on). macOS checks with the system spell checker, which detects the language itself; Linux uses a Hunspell dictionary per language."),

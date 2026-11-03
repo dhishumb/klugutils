@@ -9,6 +9,36 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Changed
+
+- Third-party cookies are blocked. `content.cookies.accept` defaulted to qutebrowser's
+  `all`, so every site a page embeds (ad and analytics frames, scripts, pixels) kept its
+  cookies there and could follow you from site to site. The default is now `no-3rdparty`,
+  as in Brave and Safari: a page's own site keeps its cookies, the sites it embeds get
+  none. Sign-ins that run in a frame of another site still work where you allow it:
+  `[[pattern]]` with `"content.cookies.accept" = "all"` lets the pages of that site
+  embed third-party cookies (a cookie exception on the top-level site, the one Chrome's
+  "Allowed to use third-party cookies" list writes; CEF's own call can only key an
+  exception on the embedded site, so Ermine writes Chromium's preference itself, once per
+  config change). docs/CONFIG.md, "Third-party cookies", has the recipe for Microsoft
+  Teams, Outlook and SharePoint.
+
+### Fixed
+
+- Private windows let third-party cookies through even with `content.cookies.accept =
+  "no-3rdparty"`. Every page and frame loaded there wrote a per-origin "allow cookies"
+  exception, and Chromium takes any exception as the user's choice for that origin,
+  third-party blocking or not. Ermine no longer writes an exception that only repeats
+  the default.
+
+### Upgrading
+
+- Third-party cookies are now blocked by default. A site whose sign-in runs in a frame of
+  another site (Microsoft Teams, Outlook web, SharePoint) may ask you to sign in again or
+  loop: allow third-party cookies on its pages with a `[[pattern]]`, as in
+  docs/CONFIG.md, "Third-party cookies", or set `"content.cookies.accept" = "all"` to
+  keep the old behaviour everywhere.
+
 ## [1.8.0] — 2026-11-02
 
 ### Added

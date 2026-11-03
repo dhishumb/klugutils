@@ -22,7 +22,8 @@
 # "url.default_page" = "ermine://start"
 
 # --- Privacy and security ----------------------------------------------------------
-# "content.cookies.accept" = "no-3rdparty"   # all | no-3rdparty | no-unknown-3rdparty | never
+# "content.cookies.accept" = "all"           # no-3rdparty (default: no cookies for the sites
+#                                            # a page embeds) | all | never
 # "content.blocking.enabled" = true          # ad and tracker blocking (EasyList, EasyPrivacy)
 # "content.javascript.jit" = false           # V8 without its JIT; allow it per site below
 # "content.autoplay" = false
@@ -55,3 +56,4 @@
 # [[pattern]]
 # match = "*://teams.microsoft.com/*"
 # "content.javascript.jit" = true
+# "content.cookies.accept" = "all"   # its sign-in frames keep their cookies
