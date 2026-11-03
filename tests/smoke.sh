@@ -84,7 +84,7 @@ fi
 export DISPLAY=$display
 export ERMINE_DIR=$work/home ERMINE_FOREGROUND=1
 # Info level: the startup warnings checked below, and a useful log tail on failure.
-export RUST_LOG=${RUST_LOG:-ermine=info}
+export RUST_LOG=${RUST_LOG:-ermine=info,ermine::upgrade=debug}
 # Names 1.0.0 removed (`removed::REMOVED`), in every spelling: the config must still load
 # (`tabs.wrap` applies), the old values go nowhere, and each name warns "removed in 1.0.0".
 mkdir -p "$ERMINE_DIR"
@@ -927,21 +927,25 @@ fi
 
 # --- content.https_upgrade (Chromium's HTTPS-Upgrades): an http:// page goes out over https
 # first; when the https connection fails it falls back to http and the host stays on http.
-# The test pages themselves (localhost, 127.0.0.1) are never upgraded.
-attempts() { grep -c attempt "$work/https.log"; }
+# The test pages themselves (localhost, 127.0.0.1) are never upgraded. Counted from the log
+# (`ermine::upgrade` at debug), not from connections to the https listener: Chromium's
+# preconnect learns the https origin from the first attempt and may open sockets to it on
+# the next navigation to the host, upgraded or not.
+upgrades() { grep -c 'upgraded to https: https://up.ermine-test.com/' "$log"; }
 cli ":open http://up.ermine-test.com/land/up1" >/dev/null
 retry 10 eval_is 'location.href' "http://up.ermine-test.com/land/up1"
-up1=$(attempts)
+up1=$(upgrades)
 cli ":open http://up.ermine-test.com/land/up2" >/dev/null
 up2_url=no
 retry 10 eval_is 'location.href' "http://up.ermine-test.com/land/up2" && up2_url=yes
-up2=$(attempts)
+up2=$(upgrades)
 cli ":open http://localhost:$pages_port/land/local" >/dev/null
-if ((up1 > 0 && up2 == up1)) && [[ $up2_url == yes ]] &&
-    retry 10 eval_is 'location.href' "http://localhost:$pages_port/land/local"; then
-    pass "https upgrade: tried ($up1 connection(s)), fell back to http, host remembered; localhost not upgraded"
+if ((up1 == 1 && up2 == 1)) && [[ $up2_url == yes ]] &&
+    retry 10 eval_is 'location.href' "http://localhost:$pages_port/land/local" &&
+    ! grep -q 'upgraded to https: https://localhost' "$log"; then
+    pass "https upgrade: tried, fell back to http, host remembered; localhost not upgraded"
 else
-    fail "https upgrade: https connections $up1 then $up2, now on $(cli eval location.href)"
+    fail "https upgrade: upgrades $up1 then $up2, now on $(cli eval location.href)"
 fi
 
 # --- content.javascript.jit: Chromium's per-site JIT setting. Off here, on by pattern for

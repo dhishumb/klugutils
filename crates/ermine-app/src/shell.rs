@@ -5583,6 +5583,12 @@ wrap_resource_request_handler! {
             let navigation = kind == ResourceType::MAIN_FRAME || kind == ResourceType::SUB_FRAME;
             if kind == ResourceType::MAIN_FRAME && url.starts_with("http://") {
                 crate::upgrade::http_request(browser_id(browser), &url);
+            } else if kind == ResourceType::MAIN_FRAME
+                && url.starts_with("https://")
+                && crate::upgrade::upgraded(browser_id(browser), &url)
+            {
+                // Target `ermine::upgrade`, so tests can count upgrades alone.
+                tracing::debug!(target: "ermine::upgrade", "upgraded to https: {url}");
             }
             // content.tracking_params: a changed URL is a redirect, which comes back here
             // (with nothing left to strip) before it goes out.
