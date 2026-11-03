@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.12.0] — 2026-11-03
+
 ## [1.11.0] — 2026-11-03
 
 ### Added
