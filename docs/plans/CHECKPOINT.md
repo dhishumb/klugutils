@@ -2,7 +2,23 @@
 
 Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedback.
 
-## State (2026-10-30)
+## State (2026-11-02)
+
+- **1.7.1 published and installed** (v1.7.1 = cbbd763), from the user's reports: Escape
+  "closes the browser entirely" (twice, at work) and caret movement "not fluent".
+  - Escape: since 1.6.0 pages see a bare Escape; a page that `window.close()`s on Escape
+    took its tab (Chromium allows it for one-history-entry tabs; CEF cannot veto) and left
+    an empty window. `Shell::page_closed` reopens non-popup tabs/panes unless
+    `content.javascript.can_close_tabs` (3 per 10 s for closes not following a key),
+    popups still close, an empty window follows `tabs.last_close`. Repro pages: scratch
+    `esc/www/close.html`, `closeonload.html`, popup via `click-element`. Not confirmed
+    which work site did it: ask the user if it recurs.
+  - Caret: editor-style scrolloff (3 lines, least scroll, instant; far jumps centred),
+    caret in page coordinates. Wikipedia 80 held `j`: 7 jumps up to 735 px -> 34 scrolls,
+    mostly one line. Key->frame 1-3 ms on both. perf.py has caret rows.
+  - Never use `cargo xtask keys --front` while the user is at the machine: it took their
+    typing into a test window (2026-11-02).
+  - Next: the security revisit with the user.
 
 - **1.7.0 published and installed** (v1.7.0 = 3514a73): `qt.chromium.process_model`
   defaults to `process-per-site` (the user's decision 2026-10-30: "the benefits outweigh
