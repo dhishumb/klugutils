@@ -6,6 +6,27 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [6.0.1] — 2026-11-03
+
+**6.0.1** (patch): the home-side model build tools. Nothing in the
+binary changes.
+
+- `scripts/slm/build-model.sh`: LoRA train (mlx-lm, prompt masked) ->
+  fuse -> GGUF -> Q4_K_M -> the tarball `kludge fetch-models --llm`
+  installs, split into byte-exact `.part1` / `.part2` over 1.9 GiB, with
+  `SHA256SUMS` and the `[router.local]` `release_asset` / `sha256` lines.
+  `--no-train` converts a vanilla base; `RESUME_ADAPTER`, `GRAD_ACCUM`
+  and `MAX_SEQ` cover a run that crashes or runs short of GPU memory.
+- `scripts/slm/rate-drafts.py`: blind-rate a `kludge slm eval --no-rate`
+  file later, with the same summary as `slm eval`.
+- `scripts/slm/README.md`: one-time setup (venv, llama.cpp's converter
+  at the brew bottle's commit, the bases), use, output.
+
+### Upgrading
+
+`git fetch --tags && git checkout v6.0.1 && ./scripts/install.sh
+--upgrade && kludge server restart`. The protocol is unchanged (v17).
+
 ## [6.0.0] — 2026-11-03
 
 **6.0.0** (major): kludge can run a small language model inside the
