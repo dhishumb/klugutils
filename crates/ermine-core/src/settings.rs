@@ -4562,7 +4562,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         none_ok: false,
         supports_pattern: false,
         restart: false,
-        desc: "Open every window fullscreen: the first one at startup, new ones (`:open -w`, a restored session) and private windows. On macOS that is the system's full-screen mode, the window in its own Space. `:fullscreen` still toggles it; Escape does not leave it (`fullscreen --leave` leaves only fullscreen a page asked for, as in qutebrowser). Applies to windows opened after a change.",
+        desc: "Open every window fullscreen: the first one at startup, new ones (`:open -w`, a restored session) and private windows. On macOS that is the system's full-screen mode, the window in its own Space. `:fullscreen` still toggles it; Escape does not leave it (`fullscreen --leave` leaves only fullscreen a page asked for). Applies to windows opened after a change.",
     },
 ];
 
