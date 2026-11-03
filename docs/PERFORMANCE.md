@@ -341,6 +341,17 @@ to 28 ms. One tab, startup and the key rows are unchanged; hints read 7.1 agains
 and following 3.2 against 3.5 ms with overlapping rounds (the test pages are one site, so
 they now share a renderer).
 
+## Caret movement (1.7.1)
+
+`perf.py` measures caret mode: `l`, `j`, `w`, `k` from the key to the drawn caret, and 20
+`j` 30 ms apart (a held key). 1.7.1 against 1.7.0, `--ab --rounds 3 --only latency` (load
+average 8 to 56, so rows within about 30% are noise; untouched rows such as the keyhint moved
+by more): every caret move 0.6 to 1.0 ms to the next frame on both; the held `j` 0.4 against
+1.6 ms from the last key to the last move, since 1.7.1 scrolls a line with each move where
+1.7.0 scrolled once. On Wikipedia's Rust article (9,900 elements), 80 held `j`: 1.7.0
+scrolled 7 times by up to 735 px, 1.7.1 34 times, mostly one line (21 to 26 px); key to frame
+1 to 3 ms on both, no key lost.
+
 ## Not done yet
 
 - No key row is over its target any more. A new tab is: 33.7 ms (1.5.0) and 34.1 ms
