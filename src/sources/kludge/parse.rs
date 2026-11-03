@@ -832,11 +832,12 @@ pub fn curl_target(cmd: &str) -> String {
 }
 
 /// The line an import ends with on stderr (`imported curl (curl): 1
-/// request(s), 0 folder(s)`), for the footer.
+/// request(s), 0 folder(s)`; a linked Bruno folder imported again:
+/// `refreshed Fake Bruno: +0 ~0 -0`), for the footer.
 pub fn imported_line(text: &str) -> Option<&str> {
     text.lines()
         .map(str::trim)
-        .find(|l| l.starts_with("imported "))
+        .find(|l| l.starts_with("imported ") || l.starts_with("refreshed "))
 }
 
 /// The line `http run` ends with (`run Fake: 1 passed, 1 failed | 5
@@ -847,8 +848,10 @@ pub fn run_line(text: &str) -> Option<&str> {
         .rfind(|l| l.starts_with("run ") && l.contains(" passed"))
 }
 
-/// One key of a profile (`profile show --json`): `part` is `http` or
-/// `env`; `value` is `********` for a secret unless `--reveal`.
+/// One key of a profile (`profile show --json`, Kludge 5.19.0): `part`
+/// is `http` or `env`; `secret` is the stored flag; `masked` says that
+/// `value` is Kludge's mask (`********`), not the value — a secret, or a
+/// key that only looks secret — unless `--reveal`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct EnvEntry {
     pub part: String,
@@ -857,11 +860,23 @@ pub struct EnvEntry {
     pub value: String,
     #[serde(default)]
     pub secret: bool,
+    #[serde(default)]
+    pub masked: bool,
+    /// Drawn hidden until revealed: masked, or a stored secret (set here,
+    /// and kept across a `--reveal` answer, where nothing is masked).
+    #[serde(skip)]
+    pub hide: bool,
 }
 
-/// `profile show <name> --all --json`: `[{part, key, value, secret}]`.
+/// `profile show <name> --all --json`: `[{key, masked, part, secret,
+/// value}]`, http first, in the profile's order.
 pub fn env_entries(json: &str) -> Result<Vec<EnvEntry>, String> {
-    serde_json::from_str(json).map_err(|e| format!("profile show: {e}"))
+    let mut v: Vec<EnvEntry> =
+        serde_json::from_str(json).map_err(|e| format!("profile show: {e}"))?;
+    for e in &mut v {
+        e.hide = e.masked || e.secret;
+    }
+    Ok(v)
 }
 
 /// `profile set … --json`: `{profile, part, key, secret, created}` (the
@@ -1246,6 +1261,8 @@ mod tests {
     const PROFILE_SHOW_REVEAL: &str = include_str!("../testdata/kludge-profile-show-reveal.json");
     const PROFILE_SET: &str = include_str!("../testdata/kludge-profile-set.json");
     const PROFILE_UNSET: &str = include_str!("../testdata/kludge-profile-unset.json");
+    const UNSET_MISSING: &str = include_str!("../testdata/kludge-profile-unset-missing.txt");
+    const UNKNOWN_VERB_519: &str = include_str!("../testdata/kludge-unknown-verb-5.19.txt");
 
     #[test]
     fn curl_commands_are_told_from_other_text_and_shown_without_headers() {
@@ -1282,6 +1299,11 @@ mod tests {
             Some("imported curl (curl): 1 request(s), 0 folder(s)")
         );
         assert_eq!(imported_line(IMPORT_CURL_BAD), None);
+        // Kludge 5.19.0, a linked Bruno folder imported again.
+        assert_eq!(
+            imported_line("refreshed Fake Bruno: +0 ~0 -0\n"),
+            Some("refreshed Fake Bruno: +0 ~0 -0")
+        );
         assert_eq!(
             error_text(IMPORT_CURL_BAD),
             "http import --curl: the command starts with `curl`"
@@ -1295,36 +1317,53 @@ mod tests {
 
     #[test]
     fn profile_verbs_old_and_new() {
+        // An unknown verb: exit 1 on 5.18.0, exit 2 on 5.19.0, the same words.
         assert!(needs_newer(OLD_PROFILE), "5.18.0 knows no profile show");
+        assert!(needs_newer(UNKNOWN_VERB_519), "5.19.0's unknown verb");
+        assert!(
+            !needs_newer(UNSET_MISSING),
+            "a missing key is an ordinary error"
+        );
+        assert_eq!(
+            error_text(UNSET_MISSING),
+            "profile unset: `NOPE` is not in the env part of profile `pluck-scratch`"
+        );
         let masked = env_entries(PROFILE_SHOW).unwrap();
-        let keys: Vec<(&str, &str, bool)> = masked
+        let keys: Vec<(&str, &str, bool, bool, bool)> = masked
             .iter()
-            .map(|e| (e.part.as_str(), e.key.as_str(), e.secret))
+            .map(|e| (e.part.as_str(), e.key.as_str(), e.secret, e.masked, e.hide))
             .collect();
         assert_eq!(
             keys,
             [
-                ("http", "baseUrl", false),
-                ("http", "API_TOKEN", true),
-                ("env", "AWS_REGION", false),
-                ("env", "DB_PASSWORD", true),
+                ("http", "baseUrl", false, false, false),
+                ("http", "API_TOKEN", true, true, true),
+                ("env", "AWS_REGION", false, false, false),
+                // Plain, but its name looks secret: masked all the same.
+                ("env", "MY_SECRET_THING", false, true, true),
+                ("env", "DB_PASSWORD", true, true, true),
             ]
         );
         assert!(
             masked
                 .iter()
-                .filter(|e| e.secret)
+                .filter(|e| e.masked)
                 .all(|e| e.value == "********")
         );
         let real = env_entries(PROFILE_SHOW_REVEAL).unwrap();
         assert_eq!(real[1].value, "fake-api-token-0000-abcd");
+        assert!(real.iter().all(|e| !e.masked));
+        assert!(!real[3].hide, "a --reveal answer alone does not know");
         assert_eq!(set_answer(PROFILE_SET).unwrap(), "added NEW_KEY (secret)");
         assert_eq!(
             set_answer(r#"{"profile":"p","part":"env","key":"K","secret":false,"created":false}"#)
                 .unwrap(),
             "saved K"
         );
-        assert_eq!(unset_answer(PROFILE_UNSET).unwrap(), "deleted AWS_REGION");
+        assert_eq!(
+            unset_answer(PROFILE_UNSET).unwrap(),
+            "deleted MY_SECRET_THING"
+        );
         assert!(env_entries("not json").is_err());
         for good in ["A", "_x", "AWS_REGION_2", "baseUrl"] {
             assert!(valid_key(good), "{good}");

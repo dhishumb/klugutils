@@ -1225,7 +1225,8 @@ impl KludgeSource {
                         entries,
                     },
                 ) => {
-                    let r = entries.map(|list| {
+                    let r = entries.map(|mut list| {
+                        self.keep_hidden(&profile, &mut list);
                         let groups = env_groups(&profile, &list);
                         self.env.insert(
                             profile,
@@ -1247,7 +1248,8 @@ impl KludgeSource {
                     },
                 ) => match entries {
                     // Still wanted: the reveal was not undone meanwhile.
-                    Ok(list) if self.env_reveal.as_deref() == Some(profile.as_str()) => {
+                    Ok(mut list) if self.env_reveal.as_deref() == Some(profile.as_str()) => {
+                        self.keep_hidden(&profile, &mut list);
                         self.env.insert(
                             profile,
                             EnvValues {
@@ -2524,7 +2526,7 @@ impl KludgeSource {
         let Some(e) = self.entry(profile, part, key) else {
             return String::new();
         };
-        if e.secret && !self.shows_secrets(profile) {
+        if e.hide && !self.shows_secrets(profile) {
             super::mask(&e.value)
         } else {
             parse::one_line(&e.value)
@@ -2547,7 +2549,8 @@ impl KludgeSource {
     /// The real value when it is here (not secret, or revealed).
     fn real_value(&self, profile: &str, part: &str, key: &str) -> Option<String> {
         let e = self.entry(profile, part, key)?;
-        (!e.secret || self.shows_secrets(profile)).then(|| e.value.clone())
+        // `masked`: what is here is Kludge's `********`, never copied.
+        (!e.masked).then(|| e.value.clone())
     }
 
     fn reveal_key(&self, profile: &str) -> String {
@@ -2595,16 +2598,38 @@ impl KludgeSource {
         Some("revealing…".into())
     }
 
-    /// Mask the revealed profile again: its real secret values go.
+    /// A `--reveal` answer masks nothing: a key shown hidden before (a
+    /// secret, or one Kludge masked for its name) stays hidden.
+    fn keep_hidden(&self, profile: &str, list: &mut [parse::EnvEntry]) {
+        let Some(old) = self.env.get(profile) else {
+            return;
+        };
+        for e in list.iter_mut() {
+            e.hide |= old
+                .entries
+                .iter()
+                .any(|o| o.hide && o.part == e.part && o.key == e.key);
+        }
+    }
+
+    /// Mask the revealed profile again: every value of the revealed
+    /// answer goes (one only Kludge's name rule masks included), the
+    /// hidden ones as `********` at once, and the level loads masked again.
     fn unreveal(&mut self) {
         let Some(p) = self.env_reveal.take() else {
             return;
         };
         if let Some(v) = self.env.get_mut(&p) {
-            for e in v.entries.iter_mut().filter(|e| e.secret) {
-                e.value = KLUDGE_MASK.to_string();
+            for e in v.entries.iter_mut() {
+                if e.hide {
+                    e.value = KLUDGE_MASK.to_string();
+                    e.masked = true;
+                }
             }
             v.revealed = false;
+        }
+        if let Some(n) = self.find(&Item::ProfileEnv { name: p }) {
+            self.idle_below(n);
         }
     }
 
@@ -3392,11 +3417,17 @@ fn env_groups(profile: &str, list: &[parse::EnvEntry]) -> Vec<Built> {
 }
 
 /// The value of `part`/`key` in a `profile show` answer.
+/// The value of `part`/`key` in a `profile show --reveal` answer; never
+/// Kludge's mask (`masked`), which must not be copied or edited.
 fn find_value(list: Vec<parse::EnvEntry>, part: &str, key: &str) -> Result<String, String> {
-    list.into_iter()
+    let e = list
+        .into_iter()
         .find(|e| e.part == part && e.key == key)
-        .map(|e| e.value)
-        .ok_or_else(|| format!("{key} is no longer in the profile"))
+        .ok_or_else(|| format!("{key} is no longer in the profile"))?;
+    if e.masked {
+        return Err(format!("{key}: Kludge gave its mask, not its value"));
+    }
+    Ok(e.value)
 }
 
 fn at_elapsed(k: &Kids) -> Duration {

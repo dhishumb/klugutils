@@ -1231,6 +1231,21 @@ fn profile_env_lists_masked_keys_and_reveals_until_left() {
     assert_eq!(hint_of(&keys[1]), "••••••••");
     assert!(k.keys(&keys[1]).contains(&"Ctrl+e reveal".to_string()));
     assert_eq!(k.real_value("local", "http", "API_TOKEN"), None);
+    // `masked` decides, not `secret`: a plain key masked for its name is
+    // hidden and has no value here; the mask is never handed on.
+    let env_rows = k.rows_at(&[p.clone(), vec![1]].concat(), 0, "");
+    assert_eq!(
+        texts(&env_rows),
+        ["AWS_REGION", "MY_SECRET_THING", "DB_PASSWORD"]
+    );
+    assert_eq!(hint_of(&env_rows[1]), "••••••••");
+    assert_eq!(k.real_value("local", "env", "MY_SECRET_THING"), None);
+    let list = parse::env_entries(PROFILE_SHOW).unwrap();
+    assert!(find_value(list.clone(), "http", "API_TOKEN").is_err());
+    assert_eq!(
+        find_value(list, "http", "baseUrl").as_deref(),
+        Ok("http://127.0.0.1:8080")
+    );
     assert_eq!(
         k.real_value("local", "http", "baseUrl").as_deref(),
         Some("http://127.0.0.1:8080")
@@ -1247,16 +1262,26 @@ fn profile_env_lists_masked_keys_and_reveals_until_left() {
     assert_eq!(hint_of(&keys[1]), "fake-api-token-0000-abcd");
     assert!(k.keys(&keys[1]).contains(&"Ctrl+e hide".to_string()));
     assert!(k.real_value("local", "http", "API_TOKEN").is_some());
+    // A plain key Kludge masks for its name: hidden, never copied as the
+    // mask, shown once revealed.
+    let env = [p.clone(), vec![1]].concat();
+    let looks = |k: &KludgeSource| hint_of(&k.rows_at(&env, 0, "")[1]);
+    assert_eq!(looks(&k), "fake-plain-but-looks-secret");
+    assert!(k.real_value("local", "env", "MY_SECRET_THING").is_some());
     // Leaving the profile's keys masks them and drops the real values.
     settle(&mut k, &[0], "", |_| true);
     assert!(k.env_reveal.is_none());
     let held = &k.env["local"].entries;
     assert!(
         held.iter()
-            .filter(|e| e.secret)
+            .filter(|e| e.hide)
             .all(|e| e.value == "********")
     );
+    assert!(held.iter().all(|e| !e.value.contains("fake-")));
+    settle(&mut k, &env, "", |k| !loading(k, &env));
     assert_eq!(hint_of(&k.rows_at(&http, 0, "")[1]), "••••••••");
+    assert_eq!(looks(&k), "••••••••", "masked although not a stored secret");
+    assert_eq!(k.real_value("local", "env", "MY_SECRET_THING"), None);
     // Hiding the panel does too.
     settle(&mut k, &http, "", |_| true);
     k.toggle_env_reveal(&http, &waker());
@@ -1378,22 +1403,27 @@ fn ctrl_n_adds_a_key_to_the_part_and_ctrl_backspace_deletes_on_a_second_press() 
     // Delete: the first press only asks.
     let env = [p.clone(), vec![1]].concat();
     settle(&mut k, &env, "", |k| !loading(k, &env));
-    let region = k.rows_at(&env, 0, "").remove(0);
-    assert_eq!(texts(std::slice::from_ref(&region)), ["AWS_REGION"]);
+    let gone = k.rows_at(&env, 0, "").remove(1);
+    assert_eq!(texts(std::slice::from_ref(&gone)), ["MY_SECRET_THING"]);
     assert_eq!(
-        k.delete_key(id_of(&region), &waker()).as_deref(),
-        Some("Ctrl+Backspace again within 3 s to delete AWS_REGION")
+        k.delete_key(id_of(&gone), &waker()).as_deref(),
+        Some("Ctrl+Backspace again within 3 s to delete MY_SECRET_THING")
     );
     assert!(!calls(&f).iter().any(|c| c[..2] == ["profile", "unset"]));
-    k.delete_key(id_of(&region), &waker());
-    assert_eq!(status_soon(&mut k).as_deref(), Some("deleted AWS_REGION"));
-    assert!(
-        calls(&f).contains(
-            &["profile", "unset", "local", "AWS_REGION", "--env", "--json"]
-                .map(String::from)
-                .to_vec()
-        )
+    k.delete_key(id_of(&gone), &waker());
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("deleted MY_SECRET_THING")
     );
+    let unset = [
+        "profile",
+        "unset",
+        "local",
+        "MY_SECRET_THING",
+        "--env",
+        "--json",
+    ];
+    assert!(calls(&f).contains(&unset.map(String::from).to_vec()));
 }
 
 #[test]
@@ -1496,4 +1526,123 @@ fn kludge_live_scratch_imports_a_run_and_profile_env() {
     // Profile env: what this Kludge says (5.18.0: needs a newer one).
     let p = env_level(&mut k, "local");
     eprintln!("local env: {:?}", texts(&k.rows_at(&p, 0, "")));
+}
+
+/// Live (3.9.0, Kludge 5.19.0), a SCRATCH store only (as above), with a
+/// profile `pluck-scratch` made there from fake values. Shows its keys
+/// masked and revealed, edits a secret (its real value fetched first),
+/// adds a plain and a secret key, deletes one on the second press and
+/// deletes it again (the missing-key error). Prints key names and states,
+/// never a value.
+#[test]
+#[ignore]
+fn kludge_live_scratch_profile_env() {
+    let db = std::env::var("KLUDGE_DB_PATH").expect("KLUDGE_DB_PATH: a scratch store");
+    let home = std::env::var("HOME").unwrap();
+    assert!(
+        db.starts_with(&home) && Path::new(&home).parent() != Some(Path::new("/Users")),
+        "a scratch HOME and store only"
+    );
+    let mut k = KludgeSource::new(detect().expect("kludge installed"));
+    let p = env_level(&mut k, "pluck-scratch");
+    let http = [p.clone(), vec![0]].concat();
+    let env = [p.clone(), vec![1]].concat();
+    let states = |k: &KludgeSource, path: &[usize]| -> Vec<String> {
+        k.rows_at(path, 0, "")
+            .iter()
+            .map(|r| {
+                let key = texts(std::slice::from_ref(r))[0].clone();
+                let shown = if hint_of(r) == super::super::mask(KLUDGE_MASK) {
+                    "hidden"
+                } else {
+                    "shown"
+                };
+                format!("{key}: {shown}")
+            })
+            .collect()
+    };
+    eprintln!("levels: {:?}", texts(&k.rows_at(&p, 0, "")));
+    eprintln!("masked  HTTP {:?}", states(&k, &http));
+    eprintln!("masked  Env  {:?}", states(&k, &env));
+    for (part, key) in [("http", "API_TOKEN"), ("env", "DB_PASSWORD")] {
+        assert_eq!(k.real_value("pluck-scratch", part, key), None, "{key}");
+    }
+    // Ctrl+e: --reveal.
+    k.toggle_env_reveal(&http, &waker());
+    settle(&mut k, &http, "", |k| k.shows_secrets("pluck-scratch"));
+    eprintln!("revealed HTTP {:?}", states(&k, &http));
+    eprintln!("revealed Env  {:?}", states(&k, &env));
+    let token = k.real_value("pluck-scratch", "http", "API_TOKEN").unwrap();
+    assert!(token.starts_with("fake-") && token != KLUDGE_MASK);
+    // Leaving masks again.
+    settle(&mut k, &[0], "", |_| true);
+    settle(&mut k, &http, "", |k| !loading(k, &http));
+    eprintln!("left     HTTP {:?}", states(&k, &http));
+    assert!(
+        k.env["pluck-scratch"]
+            .entries
+            .iter()
+            .all(|e| !e.value.starts_with("fake-"))
+    );
+    // Enter on API_TOKEN: its real value, then a save over stdin.
+    let row = k
+        .rows_at(&http, 0, "")
+        .into_iter()
+        .find(|r| texts(std::slice::from_ref(r))[0] == "API_TOKEN")
+        .unwrap();
+    let Action::Kludge(Op::EditKey(n)) = k.activate(&row) else {
+        panic!()
+    };
+    k.begin_edit(n, &waker());
+    let t = Instant::now();
+    let got = loop {
+        if let Some(v) = k.take_edit_value() {
+            break v;
+        }
+        assert!(t.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    let v = got.unwrap();
+    assert!(
+        v.starts_with("fake-") && v != KLUDGE_MASK,
+        "pre-filled with the real value"
+    );
+    eprintln!(
+        "edit API_TOKEN: pre-filled with the real value ({} chars)",
+        v.len()
+    );
+    k.save_edit("fake-updated-3333", &waker());
+    eprintln!("save: {:?}", status_soon(&mut k));
+    // Ctrl+n: a plain Env key, then a secret HTTP one.
+    settle(&mut k, &env, "", |k| !loading(k, &env));
+    assert!(k.begin_new(&env, None));
+    k.name_edit("PLUCK_LIVE_PLAIN").unwrap();
+    k.save_edit("fake-plain-1", &waker());
+    eprintln!("add plain: {:?}", status_soon(&mut k));
+    settle(&mut k, &http, "", |k| !loading(k, &http));
+    assert!(k.begin_new(&http, None));
+    k.name_edit("PLUCK_LIVE_SECRET").unwrap();
+    k.toggle_edit_secret();
+    k.save_edit("fake-secret-1", &waker());
+    eprintln!("add secret: {:?}", status_soon(&mut k));
+    settle(&mut k, &http, "", |k| {
+        !loading(k, &http) && k.rows_at(&http, 0, "").len() > 2
+    });
+    settle(&mut k, &env, "", |k| !loading(k, &env));
+    eprintln!("now HTTP {:?}", states(&k, &http));
+    eprintln!("now Env  {:?}", states(&k, &env));
+    // Delete PLUCK_LIVE_PLAIN: the first press asks, the second deletes;
+    // the same row again is the missing-key error.
+    let row = k
+        .rows_at(&env, 0, "")
+        .into_iter()
+        .find(|r| texts(std::slice::from_ref(r))[0] == "PLUCK_LIVE_PLAIN")
+        .expect("the key just added");
+    let id = id_of(&row);
+    eprintln!("delete 1: {:?}", k.delete_key(id, &waker()));
+    k.delete_key(id, &waker());
+    eprintln!("delete 2: {:?}", status_soon(&mut k));
+    k.delete_key(id, &waker());
+    k.delete_key(id, &waker());
+    eprintln!("delete again: {:?}", status_soon(&mut k));
 }

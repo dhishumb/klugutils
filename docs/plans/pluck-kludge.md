@@ -494,6 +494,15 @@ and edit a profile's env.
   - 5.18.0 answers all three with `profile: unknown or malformed
     subcommand` (exit 1; fixture `kludge-old-profile.txt`), which
     `parse::needs_newer` already knows.
+  - 5.19.0 as installed (same day, measured on a scratch store): rows
+    are `{key, masked, part, secret, value}`; `masked` says `value` is
+    `********` (a secret, or a plain key whose name looks secret), and
+    it, not `secret`, says whether a value is real. With anything
+    masked, stderr says `profile <name>: secret values masked (--reveal
+    shows them)` (exit 0). An unknown profile: exit 1, `profile show: no
+    profile \`x\``. `unset` of a missing key: exit 1, nothing removed.
+    An unknown verb: exit 2 now, the same words. Re-importing a linked
+    Bruno folder says `refreshed <name>: +0 ~0 -0`.
 
 ### Decisions
 

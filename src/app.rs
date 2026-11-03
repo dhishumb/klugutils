@@ -4099,7 +4099,7 @@ mod tests {
         if let View::In { trail, .. } = &mut app.view {
             trail.path = vec![0, i, 1];
         }
-        settle_app(&mut app, &ctx, |a| texts(a).len() == 2);
+        settle_app(&mut app, &ctx, |a| texts(a).len() == 3);
         press(&mut app, &ctx, Key::N, Modifiers::CTRL);
         assert_eq!(app.mode, Mode::KludgeKey);
         assert_eq!(app.footer_text(), "Enter next: its value   Esc cancel");

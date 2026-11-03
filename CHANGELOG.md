@@ -27,8 +27,9 @@ collection file, run a collection, and edit a profile's keys.
   says `costs money: Ctrl+Enter again within 3 s to run`. 3.8.0 sent
   such requests on one press.
 - **A profile's keys.** Profile › **<name> env** lists the profile's
-  HTTP and Env keys (`kludge profile show`), secret values as
-  `••••••••` until `Ctrl+e` (hidden again when you leave or close the
+  HTTP and Env keys (`kludge profile show`), secret values (and those
+  Kludge hides because their name looks secret) as `••••••••` until
+  `Ctrl+e` (hidden again when you leave or close the
   panel). `Ctrl+c` copies the real value, kept out of the history.
   `Enter` edits a value in the search field (dots for a secret until
   `Ctrl+e`, `Ctrl+s` secret on or off), saved with `kludge profile set`,

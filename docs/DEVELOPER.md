@@ -692,9 +692,16 @@ each:
 24. **A profile's keys (3.9.0, Kludge 5.19.0).** `profile show <name>
     --all --json` builds `HTTP` and `Env` groups of `EnvKey` rows; the
     values live in `KludgeSource::env` (by profile), never in the arena's
-    nodes (which outlive a level). `Ctrl+e` refetches with `--reveal`;
-    `unreveal` overwrites the secret values with Kludge's `********`, on
-    a second `Ctrl+e`, on leaving the profile's subtree (`visit` checks
+    nodes (which outlive a level). Kludge 5.19.0 marks each row
+    `masked` when its `value` is the mask `********` (a stored `secret`,
+    or a plain key whose name looks secret); `masked`, not `secret`,
+    decides whether the value here is real (`real_value`; `find_value`
+    refuses a masked one, so the mask is never copied or pre-filled).
+    `EnvEntry::hide` (masked or secret) draws a row hidden and survives a
+    `--reveal` answer (`keep_hidden`), where nothing is masked.
+    `Ctrl+e` refetches with `--reveal`; `unreveal` puts `********` back
+    in every hidden row and loads the level masked again, on a second
+    `Ctrl+e`, on leaving the profile's subtree (`visit` checks
     `env_scope`) and on `on_hide`. An edit fetches the real value with
     `--reveal` (`take_edit_value`, polled by the panel), the panel's
     field holds it (`Mode::KludgeValue`, a password field for a secret
@@ -704,8 +711,11 @@ each:
     existing key). The field never feeds a source's query (`drive_trees`
     passes an empty one outside `Mode::Search`) and is cleared on `Esc`,
     on save, on hide and on any view change. Until Kludge 5.19.0 the
-    verbs are unknown (`profile: unknown or malformed subcommand`,
-    fixture `kludge-old-profile.txt`) and the level is one dim row.
+    verbs are unknown (`profile: unknown or malformed subcommand`, exit
+    1; 5.19.0 says the same to a verb it lacks with exit 2; fixtures
+    `kludge-old-profile.txt`, `kludge-unknown-verb-5.19.txt`) and the
+    level is one dim row. A missing key on `unset` (exit 1, `` `NOPE` is
+    not in the env part of profile … ``) is an ordinary error.
 
 ## Gotchas, in the order we hit them
 
@@ -1004,6 +1014,15 @@ keychain is manual:
   against `python3 -m http.server`, which answers POST with 501), the
   scan 0 ms for 5 entries; `profile show` is unknown there. Never point
   it at `~/.kludge`
+- `kludge_live_scratch_profile_env` (3.9.0, Kludge 5.19.0), the same
+  scratch setup with a profile `pluck-scratch` made there (`printf
+  'K=fake…' | kludge profile import pluck-scratch - --http`, then
+  `--env`): its keys masked (`hidden`) and revealed, masked again on
+  leaving, an edit pre-filled with the real value and saved, a plain and
+  a secret key added, one deleted on the second press, then deleted
+  again (the missing-key error). It prints key names and states, never a
+  value. Measured 2026-11-02: every `profile` verb 12 ms. Re-linking a
+  Bruno folder says `refreshed <name>: +0 ~0 -0`
 - `printf 'a\nb\n' | pluck menu` → `↓ ⏎` prints `b`, exit 0; `Esc`
   prints nothing, exit 1; the terminal is frontmost again
 - Filter, ↓/↑, Enter — pastes the right item into a target app

@@ -1,1 +1,9 @@
-{"profile": "pluck-scratch", "removed": [{"part": "env", "key": "AWS_REGION"}]}
+{
+  "profile": "pluck-scratch",
+  "removed": [
+    {
+      "key": "MY_SECRET_THING",
+      "part": "env"
+    }
+  ]
+}

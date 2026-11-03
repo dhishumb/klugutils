@@ -1,6 +1,37 @@
 [
-  {"part": "http", "key": "baseUrl", "value": "http://127.0.0.1:8080", "secret": false},
-  {"part": "http", "key": "API_TOKEN", "value": "fake-api-token-0000-abcd", "secret": true},
-  {"part": "env", "key": "AWS_REGION", "value": "us-east-1", "secret": false},
-  {"part": "env", "key": "DB_PASSWORD", "value": "fake-db-password-9999", "secret": true}
+  {
+    "key": "baseUrl",
+    "masked": false,
+    "part": "http",
+    "secret": false,
+    "value": "http://127.0.0.1:8080"
+  },
+  {
+    "key": "API_TOKEN",
+    "masked": false,
+    "part": "http",
+    "secret": true,
+    "value": "fake-api-token-0000-abcd"
+  },
+  {
+    "key": "AWS_REGION",
+    "masked": false,
+    "part": "env",
+    "secret": false,
+    "value": "us-east-1"
+  },
+  {
+    "key": "MY_SECRET_THING",
+    "masked": false,
+    "part": "env",
+    "secret": false,
+    "value": "fake-plain-but-looks-secret"
+  },
+  {
+    "key": "DB_PASSWORD",
+    "masked": false,
+    "part": "env",
+    "secret": true,
+    "value": "fake-db-password-9999"
+  }
 ]
