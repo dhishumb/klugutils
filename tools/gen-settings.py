@@ -54,8 +54,8 @@ def desc_for(name, desc):
 # Ermine-only settings (the `auth.*` and `panes.*` namespaces, which qutebrowser does not
 # have, `content.javascript.jit`, `content.viewer.*`, `content.tracking_params`,
 # `content.https_upgrade`, `tabs.discard.*`, `extras.enabled`,
-# `chromium.update_check.enabled`, `content.retention.*` and `window.fullscreen`); same
-# shape as configdata.yml entries.
+# `chromium.update_check.enabled`, `content.retention.*`, `window.fullscreen` and
+# `colors.theme`); same shape as configdata.yml entries.
 EXTRA = {
     "auth.kerberos.server_allowlist": {
         "type": {"name": "List", "valtype": "String"}, "default": [], "restart": True,
@@ -170,6 +170,12 @@ EXTRA = {
     "window.fullscreen": {
         "type": "Bool", "default": False,
         "desc": "Open every window fullscreen: the first one at startup, new ones (`:open -w`, a restored session) and private windows. On macOS that is the system's full-screen mode, the window in its own Space. `:fullscreen` still toggles it; Escape does not leave it (`fullscreen --leave` leaves only fullscreen a page asked for). Applies to windows opened after a change.",
+    },
+    "colors.theme": {
+        # The names are `THEMES` in crates/ermine-core/src/themes.rs (a test compares them).
+        "type": {"name": "String", "valid_values": ["ermine", "light", "catppuccin-mocha", "catppuccin-latte", "gruvbox-dark", "gruvbox-light", "nord", "tokyo-night"]},
+        "default": "ermine",
+        "desc": "The colour theme of the tab bar, status bar, completion, keyhint, prompts, messages and hint labels, and of the `ermine://` pages: `ermine` (the dark default), `light`, `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `gruvbox-light`, `nord` or `tokyo-night`. A theme paints only what you did not set: a `colors.*` value from config.toml, autoconfig.toml or `:set` wins over it. `ermine://themes` shows each theme and switches with a click. Applies at once.",
     },
 }
 

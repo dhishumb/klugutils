@@ -4612,6 +4612,27 @@ pub static SETTINGS: &[SettingSpec] = &[
         restart: false,
         desc: "Open every window fullscreen: the first one at startup, new ones (`:open -w`, a restored session) and private windows. On macOS that is the system's full-screen mode, the window in its own Space. `:fullscreen` still toggles it; Escape does not leave it (`fullscreen --leave` leaves only fullscreen a page asked for). Applies to windows opened after a change.",
     },
+    SettingSpec {
+        name: "colors.theme",
+        ty: "String",
+        elem: "",
+        valid: &[
+            "ermine",
+            "light",
+            "catppuccin-mocha",
+            "catppuccin-latte",
+            "gruvbox-dark",
+            "gruvbox-light",
+            "nord",
+            "tokyo-night",
+        ],
+        min: None,
+        max: None,
+        none_ok: false,
+        supports_pattern: false,
+        restart: false,
+        desc: "The colour theme of the tab bar, status bar, completion, keyhint, prompts, messages and hint labels, and of the `ermine://` pages: `ermine` (the dark default), `light`, `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `gruvbox-light`, `nord` or `tokyo-night`. A theme paints only what you did not set: a `colors.*` value from config.toml, autoconfig.toml or `:set` wins over it. `ermine://themes` shows each theme and switches with a click. Applies at once.",
+    },
 ];
 
 /// The default value of a setting, or None for an unknown name.
@@ -4996,6 +5017,7 @@ pub fn default_value(name: &str) -> Option<Value> {
         "content.retention.forget_after" => Value::Int(0),
         "content.retention.keep" => Value::List(vec![]),
         "window.fullscreen" => Value::Bool(false),
+        "colors.theme" => Value::Str("ermine".into()),
         _ => return None,
     })
 }
