@@ -80,15 +80,22 @@ work (M4 Pro, 48 GB):  kludge fetch-models --llm   (once)
    | Llama 3.2 3B | a right subject and a mostly right body | 1.4 s |
    | Qwen3 4B | the most accurate, but only after a long thinking pass | |
 
-   - Candidates: Llama-3.2-3B-Instruct, Qwen3-4B (non-thinking) and
+   - Candidates: Llama-3.2-3B-Instruct, Qwen3-4B-Instruct-2507 (the
+     non-thinking build; ollama's `qwen3:4b` kept reasoning even with an
+     empty think block) and
      Qwen2.5-Coder-3B-Instruct, plus one 8B stretch candidate, Llama-3.1-8B
      (Q4_K_M, about 4.9 GB). The work Mac is an M4 Pro with 48 GB, so
      memory isn't the limit for an 8B, and the bake-off's latency bar
      decides.
    - The chip doesn't matter to the file. A GGUF is plain data; training on
      the home M1 Max and running on the M4 Pro is the same file on the same
-     Metal API. The M4 Pro is the faster chip, so home latency is a
-     conservative bound. This is a personal tool in a private repo, so
+     Metal API.
+   - Speed does differ. Generating text is limited by memory bandwidth, and
+     the M4 Pro has about 273 GB/s against the M1 Max's 400 GB/s. So expect
+     generation at work to be up to about a third slower than at home.
+     Prompt reading is compute-bound and roughly even. Home numbers are
+     therefore **not** a conservative bound; the user re-measures at work
+     (`slm bench`). This is a personal tool in a private repo, so
      the Llama and Qwen-research licences are fine. Each LICENSE ships in the
      tarball.
    - The bake-off picks one (Measurement), run in-process through the new
@@ -294,8 +301,39 @@ downloads are fine for measuring):
   must return within 50 MB of the never-loaded figure);
 - Metal against the portable kernels.
 
-**Pass bars:** p50 commit draft under 10 s on the M1 Max; the server's idle
-RSS unchanged until first use.
+**What dominates the time:** reading the prompt, not writing the answer. On
+2026-11-02, warm, through ollama on this Mac, a 2,900-token commit prompt took:
+
+| Model | Prompt reading | Generation | Total for a ~100-token message |
+|---|---|---|---|
+| Llama 3.2 3B | 3.5-4.4 s (635-790 tok/s) | 56-62 tok/s | about 5 s |
+| Qwen3 4B | 5-8.7 s (330-575 tok/s) | 14-39 tok/s | about 9-16 s |
+
+Both models were loaded at once, alongside aalpaca's server, so the spread
+is partly contention. A short chat question (a few hundred tokens) is about
+1-2 s.
+
+**So the levers, all measured by `slm bench`:**
+- **A prompt budget per agent.** `draft_prompt::commit_user_prompt(stat,
+  diff, budget)` gets a budget parameter. The Git tab's 50 lines per file /
+  800 total stays for Copilot; the `local` agent gets its own
+  (`[router.local] commit_budget`). The dataset is built at the local budget,
+  so training still sees exactly what the local model will be sent.
+  - The sweep: 800 / 400 / 200 total lines, measuring time and the eval's
+    2+3 share, and picking the smallest budget that loses under 5 points.
+- **Prefix caching.** The system prompt's KV cache is kept between drafts.
+- **Streaming.** The first words show after the prompt is read, so
+  time-to-first-token is the figure the user feels.
+- **Model size.** The 3B against the 4B against the 8B, on the same budget.
+
+**Pass bars (on the M1 Max, and again at work):**
+- a chat answer under 2 s p50;
+- a commit draft's first token under 3 s p50 and the full draft under 6 s;
+- the server's idle RSS unchanged until first use.
+
+Copilot over ACP answers in 2-3 s on datacenter GPUs. 1.x s for a full
+commit draft is out of reach locally at the current prompt size; the budget
+sweep says how close a smaller prompt gets.
 
 **Noise to hold constant:** nothing else using the GPU (quit ollama and
 aalpaca's server during the runs), the same 20 commits, temperature 0, three
