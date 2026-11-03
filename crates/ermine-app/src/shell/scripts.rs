@@ -65,6 +65,18 @@ impl Shell {
     /// The scripts every new document in a tab gets, in order.
     fn page_script_sources(&self) -> Vec<String> {
         let mut out = vec![super::marks::INSERT_JS.to_string()];
+        // The safety checks as one source: one DevTools call per tab, not two.
+        let safety: Vec<&str> = [
+            (self.safety.scripts.0, super::safety::SIGNIN_JS),
+            (self.safety.scripts.1, super::safety::CLIP_JS),
+        ]
+        .iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, js)| *js)
+        .collect();
+        if !safety.is_empty() {
+            out.push(safety.join("\n"));
+        }
         if let Some(css) = &self.user_css {
             out.push(format!(
                 "(function(){{var s=document.createElement('style');s.id='ermine-user-css';\
@@ -158,12 +170,15 @@ impl Shell {
             whitelist,
         });
         let css = self.user_stylesheet_css();
-        if css != self.user_css {
+        let scripts = self.safety_scripts_wanted();
+        if css != self.user_css || scripts != self.safety.scripts {
             self.user_css = css;
+            self.safety.scripts = scripts;
             if self.cef_ready {
                 self.reinstall_page_scripts();
             }
         }
+        self.safety_config_changed();
     }
 
     /// After the cached lists were read at startup.
@@ -199,8 +214,20 @@ impl Shell {
             Vec::new()
         };
         let total = host_lists.len() + adblock_lists.len();
+        // The phishing and malware lists (`content.safety.lists`) update with these.
+        let safety = !self
+            .core
+            .config
+            .get_str_list("content.safety.lists")
+            .is_empty();
+        if safety {
+            self.safety_update(false);
+        }
         if total == 0 {
-            return self.error("adblock: no lists configured".into());
+            if !safety {
+                self.error("adblock: no lists configured".into());
+            }
+            return;
         }
         self.info(format!(
             "adblock: downloading {total} list{}...",

@@ -101,3 +101,10 @@ path = "fuzz_targets/urlclean.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "safety"
+path = "fuzz_targets/safety.rs"
+test = false
+doc = false
+bench = false

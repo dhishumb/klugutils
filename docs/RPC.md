@@ -165,6 +165,7 @@ After `events.subscribe` the browser sends notifications
 | `mode.left` | `{mode, new_mode}` |
 | `command` | `{text, count}` for every command line run (keys, `:`, RPC, userscripts) |
 | `message` | `{level, text}` for every statusbar message |
+| `security.warning` | `{id, tab, pane, url, host, kind, reason}` when a warning page (`ermine://warning`) replaced a page: `kind` is `list`, `lookalike`, `signin` or `clipboard`, `url` the page stopped, `host` the host the check was about, `reason` a sentence |
 | `quit` | `{}` |
 
 ## ermine-cli

@@ -179,6 +179,10 @@ impl Shell {
     /// commands become a DevTools mouse wheel there). Any page can send these; the worst
     /// it gets is its own pane scrolled.
     pub(super) fn page_signal(&mut self, browser: i32, signal: &str) {
+        // The safety scripts' reports come from any pane, current or not.
+        if self.safety_signal(browser, signal) {
+            return;
+        }
         self.with_browser_window(Some(browser), |s| {
             if s.current_id() != Some(browser) {
                 return;

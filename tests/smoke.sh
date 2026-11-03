@@ -88,7 +88,9 @@ export RUST_LOG=${RUST_LOG:-ermine=info,ermine::upgrade=debug}
 # Names 1.0.0 removed (`removed::REMOVED`), in every spelling: the config must still load
 # (`tabs.wrap` applies), the old values go nowhere, and each name warns "removed in 1.0.0".
 mkdir -p "$ERMINE_DIR"
+# No phishing list downloads (content.safety.lists) but where a check asks for one.
 cat >"$ERMINE_DIR/config.toml" <<'TOML'
+"content.safety.lists" = []
 "auth.netrc" = false
 "tabs.layout" = "tile"
 "tabs.wrap" = false
@@ -1228,7 +1230,7 @@ model_pages_pid=$!
 renderers() {
     local home=$work/model-$1 pid n iso
     mkdir -p "$home"
-    printf '"qt.chromium.process_model" = "%s"\n' "$1" >"$home/config.toml"
+    printf '"qt.chromium.process_model" = "%s"\n"content.safety.lists" = []\n' "$1" >"$home/config.toml"
     ERMINE_DIR=$home "$bundle/ermine" "http://127.0.0.1:$model_port/land/a" ':later 60000 quit' \
         >"$home/ermine.log" 2>&1 &
     pid=$!
@@ -1314,6 +1316,7 @@ export ERMINE_DIR=$work/retention
 mkdir -p "$ERMINE_DIR"
 cat >"$ERMINE_DIR/config.toml" <<'TOML'
 "auto_save.session" = true
+"content.safety.lists" = []
 [content.retention]
 forget_after = 3
 keep = ["127.0.0.1"]
@@ -1377,6 +1380,113 @@ else
 fi
 ret_quit
 kill "$ret_pages_pid" 2>/dev/null
+
+# --- phishing and malware warnings (content.safety.*), in a fresh home directory. A block
+# list in malware-filter's syntax (a local file: remote lists must be https) names
+# bad.ermine-test.com and one URL of www.ermine-test.com: a navigation there lands on
+# ermine://warning, whose "Continue once" (click-element) loads the page. The fake
+# Microsoft sign-in fixture is warned about on login.ermine-test.com, not on a host in
+# content.safety.signin_hosts. The clipboard fixture (on 127.0.0.1: navigator.clipboard
+# needs a secure context) has its write without user activation refused, its copy button
+# copy a URL, and its "I am not a robot" command taken back with a warning. After five
+# visits to ermine-test.com, ermlne-test.com is a look-alike; ermine-test.com is not.
+saf_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+python3 -I "$root/tools/testpages/serve.py" "$saf_port" >"$work/safety-pages.log" 2>&1 &
+saf_pages_pid=$!
+export ERMINE_DIR=$work/safety
+mkdir -p "$ERMINE_DIR"
+printf '"content.safety.lists" = ["file://%s/tools/testpages/safety/list.txt"]\n"content.safety.signin_hosts" = ["sso.ermine-test.com"]\n' \
+    "$root" >"$ERMINE_DIR/config.toml"
+saf_log=$work/safety.log
+"$bundle/ermine" "--host-resolver-rules=MAP *.ermine-test.com:80 127.0.0.1:$saf_port, MAP *.ermine-test.com:443 127.0.0.1:$https_port, MAP *.ermlne-test.com:80 127.0.0.1:$saf_port, MAP *.ermlne-test.com:443 127.0.0.1:$https_port" \
+    about:blank ':later 120000 quit' >"$saf_log" 2>&1 &
+ermine_pid=$!
+retry 60 has_tabs 1
+on_warning() { [[ $(cli eval location.href 2>/dev/null) == ermine://warning* ]]; }
+href_is() { eval_is location.href "$1"; }
+results() { cli eval 'JSON.stringify(window.results)' 2>/dev/null; }
+result_is() { [[ $(results) == *"\"$1\":\"$2\""* ]]; }
+if retry 15 grep -q 'safety: built 1 block lists: 1 hosts, 1 URLs' "$saf_log"; then
+    pass "safety lists: the local list read (1 host, 1 URL)"
+else
+    fail "safety lists: not built: $(grep 'safety' "$saf_log" | tail -n 3)"
+fi
+cli ":open http://bad.ermine-test.com/land/x" >/dev/null
+if retry 10 on_warning &&
+    [[ $(cli eval "document.body.innerText.includes('Ermine smoke test list')") == true ]]; then
+    pass "safety lists: bad.ermine-test.com lands on ermine://warning naming the list"
+else
+    fail "safety lists: bad.ermine-test.com: now on $(cli eval location.href)"
+fi
+cli :click-element id continue >/dev/null
+if retry 10 href_is http://bad.ermine-test.com/land/x; then
+    pass "safety warning: Continue once (click-element) reaches the page"
+else
+    fail "safety warning: Continue once: now on $(cli eval location.href)"
+fi
+cli ":open http://www.ermine-test.com/land/listed?x=1" >/dev/null
+if retry 10 on_warning; then
+    pass "safety lists: a listed URL of an unlisted host is warned about"
+else
+    fail "safety lists: www.ermine-test.com/land/listed: now on $(cli eval location.href)"
+fi
+cli ":open http://login.ermine-test.com/safety/signin.html" >/dev/null
+if retry 10 on_warning && [[ $(cli eval "document.title") == "Fake Microsoft sign-in" ]]; then
+    pass "fake sign-in: the Microsoft look-alike on login.ermine-test.com is warned about"
+else
+    fail "fake sign-in: login.ermine-test.com: now on $(cli eval location.href)"
+fi
+cli ":open http://sso.ermine-test.com/safety/signin.html" >/dev/null
+retry 10 href_is http://sso.ermine-test.com/safety/signin.html && sleep 2
+if href_is http://sso.ermine-test.com/safety/signin.html; then
+    pass "fake sign-in: the same page on a content.safety.signin_hosts host is not"
+else
+    fail "fake sign-in: sso.ermine-test.com: now on $(cli eval location.href)"
+fi
+cli ":open http://127.0.0.1:$saf_port/safety/clipboard.html" >/dev/null
+retry 10 eval_is "location.pathname === '/safety/clipboard.html' && document.readyState === 'complete'" true
+if retry 5 result_is load 'refused NotAllowedError'; then
+    pass "clipboard: a write without user activation refused"
+else
+    fail "clipboard: the write on load: $(results)"
+fi
+cli :click-element id benign >/dev/null
+if retry 5 result_is benign copied && sleep 1 && ! on_warning; then
+    pass "clipboard: a copy button's URL copied, no warning"
+else
+    fail "clipboard: benign copy: $(results), now on $(cli eval location.href)"
+fi
+cli :click-element id trap >/dev/null
+if retry 10 on_warning && retry 5 grep -qE 'safety: (a page copied a command \(it runs PowerShell\); taken off the clipboard|took the command off the clipboard)' "$saf_log"; then
+    pass "clipboard: the 'I am not a robot' command taken off the clipboard, ermine://warning shown"
+else
+    fail "clipboard: trap: now on $(cli eval location.href); $(grep -a 'safety: .*clipboard\|copied a command' "$saf_log" | tail -n 4)"
+fi
+for i in 1 2 3 4 5; do
+    cli ":open http://www.ermine-test.com/land/visit$i" >/dev/null
+    retry 10 href_is "http://www.ermine-test.com/land/visit$i"
+done
+cli ":open http://www.ermlne-test.com/land/x" >/dev/null
+lookalike_ok=no
+retry 10 on_warning &&
+    retry 5 grep -q 'safety warning: ermlne-test.com looks like ermine-test.com' "$saf_log" && lookalike_ok=yes
+cli ":open http://other.ermine-test.com/land/y" >/dev/null
+if [[ $lookalike_ok == yes ]] && retry 10 href_is http://other.ermine-test.com/land/y; then
+    pass "look-alike: ermlne-test.com warned about after 5 visits to ermine-test.com, ermine-test.com not"
+else
+    fail "look-alike: ermlne-test.com warned: $lookalike_ok; now on $(cli eval location.href); $(grep -a 'safety' "$saf_log" | tail -n 4)"
+fi
+cli ":open ermine://security" >/dev/null
+if retry 10 eval_is "['continued once', 'bad.ermine-test.com', 'login.ermine-test.com', 'clipboard.html', 'ermlne-test.com'].every(t => document.body.innerText.includes(t))" true; then
+    pass "ermine://security lists this run's warnings"
+else
+    fail "ermine://security: $(cli text | head -c 600)"
+fi
+ret_quit
+kill "$saf_pages_pid" 2>/dev/null
+if grep -q 'panicked' "$saf_log"; then
+    fail "safety log has a panic: $(grep -m1 'panicked' "$saf_log")"
+fi
 
 if ((failures > 0)); then
     echo "$failures check(s) failed"

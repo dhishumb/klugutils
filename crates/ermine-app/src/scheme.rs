@@ -37,6 +37,17 @@ impl Page {
         }
     }
 
+    /// A 204: the navigation that asked ends without leaving the page it came from (the
+    /// warning page's actions, which navigate the tab themselves).
+    pub fn no_content() -> Self {
+        Self {
+            status: 204,
+            mime: "text/html".into(),
+            body: Vec::new(),
+            redirect: None,
+        }
+    }
+
     pub fn forbidden(why: &str) -> Self {
         Self {
             status: 403,

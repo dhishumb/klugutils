@@ -12,9 +12,12 @@ models (process model and low-end mode: renderers and memory for 10 tabs of two 
 Every instance runs with a throwaway ERMINE_DIR (seeded with 5000 history entries) and
 its own RPC socket, against a threaded server on 127.0.0.1 that this script runs; it is
 ended with RPC `quit`, never killed. `localhost` and `127.0.0.1` are two sites. With
-`--adblock-cache DIR` the block lists in DIR (`adblock-cache.dat`, `blocked-hosts`) are
-copied into every profile; when DIR has none, the first session runs `:adblock-update`
-(network) and saves them there.
+`--adblock-cache DIR` the block lists in DIR (`adblock-cache.dat`, `blocked-hosts`, and the
+phishing lists' `safety-lists.dat`) are copied into every profile; when DIR has no
+`adblock-cache.dat`, the first session runs `:adblock-update` (network) and saves them
+there. Without `safety-lists.dat` (or with one downloaded more than a day ago) each
+instance downloads the phishing lists after its first page loads; `--config
+'"content.safety.lists" = []'` turns them off.
 
 Latencies are measured from Ermine's own log: `ermine_perf` debug lines (`key in`, `frame`,
 `completion`, `loading`, `address`) and page-side wall-clock stamps (scroll and visibility
@@ -264,7 +267,7 @@ class Instance:
                 f.write((getattr(opts, "config", "") or "") + "\n" + config)
             seed_history(os.path.join(self.home, "history.sqlite"))
             if opts.adblock_cache:
-                for name in ("adblock-cache.dat", "blocked-hosts"):
+                for name in ("adblock-cache.dat", "blocked-hosts", "safety-lists.dat"):
                     src = os.path.join(opts.adblock_cache, name)
                     if os.path.exists(src):
                         shutil.copy(src, self.home)
@@ -593,7 +596,7 @@ def update_lists(inst, opts):
         time.sleep(1)
     time.sleep(3)
     os.makedirs(opts.adblock_cache, exist_ok=True)
-    for name in ("adblock-cache.dat", "blocked-hosts"):
+    for name in ("adblock-cache.dat", "blocked-hosts", "safety-lists.dat"):
         src = os.path.join(inst.home, name)
         if os.path.exists(src):
             shutil.copy(src, opts.adblock_cache)

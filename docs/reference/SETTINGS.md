@@ -954,6 +954,51 @@ Domains whose cookies, site storage and history `content.retention.forget_after`
 - Type: `List of String`
 - Default: `[]`
 
+### content.safety.lists
+
+Block lists of known phishing and malware sites: a page whose host or URL is listed is stopped before it loads and the warning page (`ermine://warning`) says which list named it; frames, scripts and images from a listed host are cancelled silently. The defaults are malware-filter's phishing list (OpenPhish, PhishTank) and its list of the URLhaus malware URLs that are online. Lists in adblock syntax (`||host^`, `||host/path^`), hosts files and plain host or URL lists are read; wildcard rules are skipped. `:adblock-update` downloads them (with the ad block lists), and so does a start whose lists are more than a day old; they are kept in `safety-lists.dat` in the Ermine home directory. `[]` turns the check off. `ermine://security` shows each list's entries and age.
+
+- Type: `List of Url`
+- Default: `["https://malware-filter.gitlab.io/malware-filter/phishing-filter.txt", "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-online.txt"]`
+
+### content.safety.lookalike
+
+Warn before loading a site whose domain imitates another: letters that pass for others (`rnicrosoft.com`, `g00gle.com`, a Cyrillic `а` in `pаypal.com`), a name that mixes alphabets, or one letter away from a name of six letters or more (`micosoft.com`). The names compared with are about 150 commonly impersonated domains (Microsoft, Google, Apple, Amazon, PayPal, GitHub, banks, Okta, DocuSign, Dropbox, social networks), the sites you visited five times or more, and `content.retention.keep`. A domain you visited before, one in `content.safety.allow` and the same name on another ending (`google.de`) are never warned about. Takes URL patterns, matched against the URL loaded.
+
+- Type: `Bool`
+- Default: `true`
+- Per-site (`[[pattern]]`, `:set -u`)
+
+### content.safety.signin
+
+Warn when a page dressed as Microsoft's sign-in (two of: its sign-in form, files from Microsoft's sign-in servers, its logo, its "Sign in to your account" title, one of them the form or the files) is on a host that is not Microsoft's, before you type into it. Microsoft's sign-in hosts (`login.microsoftonline.com`, `login.live.com`, `*.b2clogin.com`, ...), Microsoft's own domains, Okta and ADFS (`/adfs/` paths) and `content.safety.signin_hosts` are never warned about. Takes URL patterns, matched against the page in the tab.
+
+- Type: `Bool`
+- Default: `true`
+- Per-site (`[[pattern]]`, `:set -u`)
+
+### content.safety.signin_hosts
+
+Your organisation's own sign-in hosts, which may look like Microsoft's sign-in page and are not warned about by `content.safety.signin`: a custom domain of Entra External ID or Azure AD B2C, an ADFS or Okta host on a company domain. Each entry is a domain with its subdomains (`login.contoso.com`, `contoso.com`). Block lists never stop them either.
+
+- Type: `List of String`
+- Default: `[]`
+
+### content.safety.clipboard
+
+Guard the clipboard against pages: a page may copy only while you are interacting with it (a click or a key, Chromium's user activation), and a copy whose text is a command for the Run box or a terminal (`powershell`, `mshta`, `cmd /c`, a download piped into a shell, a command ending in an "I am not a robot" comment) is taken back and the page replaced by the warning page; this is how "paste this to verify you are human" (ClickFix) attacks start. Ordinary copy buttons (a URL, a code snippet) keep working. Takes URL patterns, matched against the page in the tab.
+
+- Type: `Bool`
+- Default: `true`
+- Per-site (`[[pattern]]`, `:set -u`)
+
+### content.safety.allow
+
+Hosts no phishing or malware warning stops: not the block lists, not the look-alike, sign-in or clipboard checks. Each entry is a domain with its subdomains. The warning page's "Always allow this site" adds the page's host here (in `autoconfig.toml`).
+
+- Type: `List of String`
+- Default: `[]`
+
 ## completion
 
 ### completion.cmd_history_max_items

@@ -37,6 +37,16 @@ is mostly Chromium's; what Ermine adds must not open holes around it.
   `https://` when the server has it, and falls back to `http://` silently when it does
   not (`content.https_upgrade`, Chromium's HTTPS-Upgrades; local and intranet hosts are
   left alone).
+- **Phishing and malware warnings.** A page on a list of known phishing and malware
+  sites (malware-filter's phishing and URLhaus lists), a domain that imitates another
+  (look-alike letters, mixed alphabets, one typo away from a well-known or often visited
+  site), a page dressed as Microsoft's sign-in on a host that is not Microsoft's, and a
+  page that copies a command and asks you to run it ("verify you are human") are stopped
+  by a warning page, `ermine://warning`, with Go back, Continue once and Always allow.
+  Everything is checked on your computer; no Safe Browsing service sees your pages. A
+  page may write the clipboard only while you interact with it. Your organisation's own
+  sign-in hosts go in `content.safety.signin_hosts`; Microsoft's are never warned about.
+  [CONFIG.md](CONFIG.md#phishing-and-malware-warnings) has the details.
 - **An audit of Ermine's own layer** (below), with a test for every fix.
 
 What that means in practice:
@@ -49,6 +59,8 @@ What that means in practice:
 - downloads land inside the directory you chose;
 - userscript page dumps and editor files are readable by you only;
 - block lists come over https;
+- a warning page's buttons work only from that page in this run (the same secret), so a
+  web page cannot press them or allow itself;
 - the Entra ID sign-in headers go to the configured sign-in hosts over https, and to no
   other host.
 

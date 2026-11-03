@@ -35,6 +35,13 @@
 # "content.retention.keep" = ["github.com", "microsoftonline.com", "office.com"]
 #                                            # never forgotten (subdomains too); keep your
 #                                            # sign-in domains or you sign in again
+# "content.safety.signin_hosts" = ["login.contoso.com"]
+#                                            # your organisation's own sign-in hosts: never
+#                                            # warned about as fake Microsoft sign-ins
+# "content.safety.allow" = ["intranet.example.com"]  # no phishing warning stops these
+# "content.safety.lists" = []                # no block lists of phishing and malware sites
+# "content.safety.lookalike" = false         # no warning for look-alike domains
+# "content.safety.clipboard" = false         # pages may copy commands to the clipboard
 
 # --- Memory and speed --------------------------------------------------------------
 # "tabs.discard.after" = 30                  # minutes before an unused background tab sleeps

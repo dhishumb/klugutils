@@ -30,6 +30,7 @@ mod logbuf;
 mod mac;
 mod process;
 mod rpc;
+mod safety;
 mod scheme;
 mod session;
 mod shell;

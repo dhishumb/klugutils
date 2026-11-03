@@ -22,6 +22,34 @@ their `Upgrading` part here names each one.
   pages; it applies at once, with no restart. `ermine://themes` shows every theme with a
   strip of its colours and switches with a click; `:set colors.theme <Tab>` completes
   the names. docs/CONFIG.md, "Themes", has the details.
+- Phishing and malware warnings. Ermine showed whatever a link led to: a phishing page on
+  a known list, a domain one letter off your bank's, a copy of Microsoft's sign-in on
+  someone else's server, a page whose "I am not a robot" button put a PowerShell command
+  on the clipboard. Chrome and Brave warn through Google Safe Browsing, which sends
+  Google what you visit; Ermine now checks four things itself, on your computer, and
+  stops the page with a warning page (`ermine://warning`) that says what it found and
+  offers Go back, Continue once and Always allow this site:
+  - `content.safety.lists`: sites on malware-filter's phishing list and its list of
+    URLhaus's online malware URLs, downloaded with `:adblock-update` and when they are a
+    day old, held in 1.3 MiB (8 bytes an entry). Frames and files from a listed host are
+    cancelled silently.
+  - `content.safety.lookalike`: a domain whose letters pass for another's
+    (`rnicrosoft.com`, `g00gle.com`, a Cyrillic `а` in `pаypal.com`), that mixes
+    alphabets, or that is one letter from a name of six letters or more, compared with
+    about 150 commonly impersonated domains, the sites you visited five times or more and
+    `content.retention.keep`. A domain you visited before is never warned about.
+  - `content.safety.signin`: a page dressed as Microsoft's sign-in (two of its form,
+    files from its sign-in servers, its logo and its title, one of them the form or the
+    files) on a host that is not Microsoft's, before you type. Microsoft's sign-in hosts,
+    Okta, ADFS and the hosts in `content.safety.signin_hosts` (your organisation's own)
+    are never warned about.
+  - `content.safety.clipboard`: a page writes the clipboard only while you interact with
+    it, and a command for the Run box or a terminal it copies is taken back with a
+    warning.
+  `content.safety.allow` lists hosts no check stops ("Always allow" adds to it).
+  `ermine://security` lists the run's warnings and the lists' state; RPC sends a
+  `security.warning` event for each. docs/CONFIG.md, "Phishing and malware warnings",
+  has the details.
 
 ### Changed
 
@@ -50,6 +78,12 @@ their `Upgrading` part here names each one.
   `ermine://themes` lists the colours you set. Remove them to get the theme's.
   `#aarrggbb` colours are read in Qt's order (alpha first) everywhere, also in
   `colors.webpage.bg` and `colors.downloads.*`, which took the first six digits.
+- Ermine downloads the phishing and malware lists (about 15 MB from
+  malware-filter.gitlab.io) after the first page of a start loads when its copy is more
+  than a day old, and `:adblock-update` downloads them too; `"content.safety.lists" =
+  []` stops both. A page can no longer write the clipboard without a click or key just
+  before (Chromium allowed it while the page had the focus); `content.safety.clipboard
+  = false` restores that, also per site.
 
 ## [1.10.0] — 2026-11-02
 

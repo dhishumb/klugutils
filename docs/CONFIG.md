@@ -254,6 +254,127 @@ match = "*://legacy.example.com/*"
 A pattern can only turn the upgrade off: with it off globally, a `true` pattern has no
 effect.
 
+## Phishing and malware warnings
+
+Ermine stops four kinds of trap with a warning page, `ermine://warning`, which says what
+it found and why: the address, the list that names it or the site it imitates. All of it
+is checked on your computer; nothing about the pages you visit is sent anywhere (only the
+block lists are downloaded). One switch per check:
+
+| Setting | Default | Stops |
+|---|---|---|
+| `content.safety.lists` | malware-filter's phishing and URLhaus lists | sites on a list of known phishing and malware sites |
+| `content.safety.lookalike` | `true` | domains that imitate another (`rnicrosoft.com`, `pаypal.com`) |
+| `content.safety.signin` | `true` | pages dressed as Microsoft's sign-in on a host that is not Microsoft's |
+| `content.safety.clipboard` | `true` | pages that copy a command and ask you to run it ("ClickFix") |
+
+The warning page has three buttons. **Go back** returns to the page before (or closes the
+tab when there is none). **Continue once** loads the page and lets that host through for
+that check until Ermine quits. **Always allow this site** adds the host to
+`content.safety.allow` in `autoconfig.toml` (as `:config-list-add` does) and loads the
+page; a host there is never stopped by any of the four. `ermine://security` lists every
+warning of the run with what you chose, and the lists' sizes and age; the
+`security.warning` RPC event reports each warning to scripts.
+
+### Block lists
+
+A page whose host (or a parent domain of it) or URL is on a list is stopped before
+anything is sent to it; redirects to one too. Frames, scripts and images from a listed
+host are cancelled without a warning. The defaults are malware-filter's [phishing
+list](https://gitlab.com/malware-filter/phishing-filter) (OpenPhish and PhishTank) and its
+list of the [URLhaus](https://urlhaus.abuse.ch/) malware URLs that are online, both
+updated twice a day. Lists in adblock syntax (`||host^`, `||host/path^`), hosts files
+(`0.0.0.0 host`) and plain host or URL lists are read; wildcard and exception rules are
+skipped. Remote lists must be https; a local file is `file:///path`.
+
+The lists are downloaded with the ad block lists by `:adblock-update`, and by Ermine
+itself once the first page of a start has loaded when they are more than a day old (or
+when `content.safety.lists` changes). They are kept in `safety-lists.dat` in the home
+directory, about 160,000 entries in 1.3 MiB of memory (8 bytes an entry, whatever its
+length). `[]` turns the check off:
+
+```toml
+"content.safety.lists" = []
+```
+
+Microsoft's sign-in hosts and `content.safety.signin_hosts` are never stopped by a list,
+whatever it says.
+
+### Look-alike domains
+
+Before a page loads, its registrable domain (`example.co.uk` for `mail.example.co.uk`) is
+compared with about 150 domains phishing imitates most (Microsoft, Google, Apple, Amazon,
+PayPal, GitHub, banks, Okta, DocuSign, Dropbox, the social networks), with the sites you
+visited five times or more, and with `content.retention.keep`. It is a look-alike when:
+
+- its letters pass for the other's: `rnicrosoft.com` (`rn` for `m`), `g00gle.com`,
+  `pаypal.com` with a Cyrillic `а`, accented letters;
+- its name mixes alphabets as no real name does (Latin with Cyrillic or Greek; Latin with
+  Chinese, Japanese or Korean is fine);
+- it is one letter away from a name of six letters or more: one inserted, left out,
+  replaced or two swapped (`micosoft.com`, `pay-pal.com`). Everyday words among the names
+  (`office`, `target`) are compared by their letters only, since real sites sit one
+  letter from them.
+
+Never warned about: a domain you have visited before (any page of it in the history), the
+domain itself, its name under another ending (`google.de`, `github.io`) and hosts in
+`content.safety.allow`. Takes URL patterns, matched against the URL loaded.
+
+### Fake Microsoft sign-in pages
+
+A page that looks like Microsoft's sign-in but is not on Microsoft's hosts is where a
+corporate password is most often stolen. In a page with a password or e-mail field Ermine
+looks, after it loads and when such a field gets the focus, for Microsoft's sign-in form
+(its field names and ids), files from Microsoft's sign-in servers
+(`aadcdn.msftauth.net` and the like), Microsoft's banner logo and the "Sign in to your
+account" title. Two of these, one of them the form or the files, on a host that is not
+Microsoft's, and the tab goes to the warning page before you type.
+
+Never warned about: Microsoft's sign-in hosts (`login.microsoftonline.com`,
+`login.microsoft.com`, `login.live.com`, `login.windows.net`, `account.microsoft.com`,
+`*.microsoftonline.com`, `*.microsoftonline.us`, `*.b2clogin.com`, `*.ciamlogin.com`,
+`auth.entra.authorities`), Microsoft's own domains (`office.com`, `sharepoint.com`, ...),
+Okta and ADFS pages (`/adfs/` paths), and `content.safety.signin_hosts`, which is where
+your organisation's own sign-in hosts go: a custom domain of Entra External ID or Azure
+AD B2C, an ADFS or Okta host on a company domain. Each entry covers its subdomains:
+
+```toml
+"content.safety.signin_hosts" = ["login.contoso.com", "sts.contoso.com"]
+```
+
+A "Sign in with Microsoft" button on another site (Microsoft's logo next to the site's
+own form) is one sign, so it is not warned about. Takes URL patterns, matched against the
+page in the tab. Frames from another site run in their own process, where the check does
+not reach.
+
+### Paste-this-command traps
+
+"ClickFix" pages show a fake check ("Verify you are human: press Win+R, Ctrl+V, Enter")
+after copying a command that installs malware. Ermine lets a page write the clipboard
+only while you interact with it (a click or a key just before, Chromium's user
+activation); a write at any other time is refused. A write whose text is a command for
+the Run box or a terminal (PowerShell, `mshta`, `cmd /c`, `rundll32`, `regsvr32`,
+`osascript`, `Invoke-WebRequest`, `iex`, a download or a base64 text piped into a
+shell, `bash -c`, a command ending in an "I am not a robot" comment) is taken back off
+the clipboard and the tab goes to the warning page. A URL, a code snippet or an install
+line without those (`npm install`, `git clone ...`) copies as usual. Install
+instructions that pipe a download into a shell (`curl ... | sh`) are warned about too:
+Continue once or Always allow lets that site copy them. Takes URL patterns, matched
+against the page in the tab.
+
+### Allowing a site
+
+`content.safety.allow` lists hosts none of the four checks stops; each entry covers its
+subdomains. "Always allow this site" adds the host shown; to remove one:
+
+```
+:config-list-remove content.safety.allow www.example.com
+```
+
+The checks are cheap: a navigation is checked in a few microseconds, the page scripts
+run once per page with a sign-in field and once per copy, and the default lists take
+about 1.3 MiB.
+
 ## Forgetting sites
 
 Ermine keeps every site's cookies, storage and history until you clear them, as other

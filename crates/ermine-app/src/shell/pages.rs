@@ -168,7 +168,8 @@ pub(super) fn page(title: &str, body: &str) -> Page {
          <a href=\"ermine://history\">history</a><a href=\"ermine://tabs\">tabs</a>\
          <a href=\"ermine://settings\">settings</a><a href=\"ermine://bindings\">bindings</a>\
          <a href=\"ermine://help\">help</a><a href=\"ermine://sso\">sso</a><a href=\"ermine://version\">version</a>\
-         <a href=\"ermine://log\">log</a><a href=\"ermine://themes\">themes</a></nav>{body}{theme}\
+         <a href=\"ermine://log\">log</a><a href=\"ermine://themes\">themes</a>\
+         <a href=\"ermine://security\">security</a></nav>{body}{theme}\
          </body></html>",
         esc(title)
     ))
@@ -233,6 +234,9 @@ impl Shell {
                  this run of Ermine, or it was not `set colors.theme NAME`.",
             ),
             "themes" => self.page_themes(),
+            "warning" if tail == "do" => self.warning_action(query, initiator),
+            "warning" => self.page_warning(query),
+            "security" => self.page_security(),
             "history" => self.page_history(query),
             "version" => self.page_version(),
             "log" => self.page_log(query),
