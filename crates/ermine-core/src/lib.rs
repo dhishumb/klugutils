@@ -15,7 +15,8 @@
 //! ([`support`]), the tab focus stack ([`focusstack`]), URL arithmetic ([`navigate`]), the
 //! external file picker's command ([`fileselect`]), the Chromium update comparison
 //! ([`chromium`]), which sites' data is forgotten when ([`retention`]), the tracking
-//! parameters taken out of navigations ([`urlclean`]) and the colour themes ([`themes`]).
+//! parameters taken out of navigations ([`urlclean`]), the colour themes ([`themes`]) and
+//! the phishing and malware checks ([`safety`]).
 //! The browser (`crates/ermine-app`) owns all I/O and turns the values and events
 //! returned here into CEF calls.
 //!
@@ -46,6 +47,7 @@ pub mod permissions;
 pub mod removed;
 pub mod retention;
 pub mod runner;
+pub mod safety;
 pub mod search;
 pub mod settings;
 pub mod split;

