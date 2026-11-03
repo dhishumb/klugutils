@@ -41,6 +41,7 @@ mod panes;
 mod permissions;
 mod retention;
 mod rpc;
+mod safety;
 mod scripts;
 mod search;
 mod spawn;
@@ -443,6 +444,7 @@ impl Core {
         crate::hardening::sync_jit(cfg);
         crate::site_settings::sync(cfg);
         crate::tracking::sync(cfg);
+        crate::safety::sync(cfg);
         fileselect::sync(cfg);
         crate::spellcheck::sync(cfg);
         self.palette = ui::Palette::from_config(cfg);
@@ -833,6 +835,8 @@ pub struct Shell {
     /// `content.retention.*`: the open/closed clock, the wipe timer and the wipes
     /// (`retention.rs`); the shell's, not a window's.
     retention: retention::Retention,
+    /// Phishing and malware warnings (`safety.rs`); the shell's, not a window's.
+    safety: safety::Safety,
 }
 
 impl Shell {
@@ -917,6 +921,7 @@ impl Shell {
             restoring: false,
             chromium_check: Default::default(),
             retention: Default::default(),
+            safety: Default::default(),
         }
     }
 
@@ -965,6 +970,7 @@ impl Shell {
             self.discard_at,
             self.chromium_check_deadline(),
             self.retention_deadline(),
+            self.safety_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -982,6 +988,7 @@ impl Shell {
         self.discard_tick(now);
         self.chromium_check_tick(now);
         self.retention_tick(now);
+        self.safety_tick(now);
         self.process_mode_events();
         if self.quit_deadline.is_some_and(|t| t <= now) {
             tracing::warn!("browser did not close in time; exiting anyway");
@@ -1022,9 +1029,13 @@ impl Shell {
                 crate::cookies::prune();
                 self.load_greasemonkey(true);
                 self.sync_blocking_config();
-                crate::blocking::load_caches(|result| {
-                    call_on_main(move |s| s.blocking_loaded(result));
-                });
+                crate::blocking::load_caches(
+                    |result| call_on_main(move |s| s.blocking_loaded(result)),
+                    || {
+                        let cache = crate::safety::load_cache();
+                        call_on_main(move |s| s.safety_loaded(cache));
+                    },
+                );
                 #[cfg(target_os = "linux")]
                 glib_pump::init();
                 // Early settings Ermine refused (shown with the config warnings).
@@ -1045,6 +1056,9 @@ impl Shell {
             UserEvent::HistoryLoaded(entries) => {
                 tracing::debug!(entries = entries.len(), "history available for completion");
                 self.history.set_loaded(entries);
+                crate::safety::history_loaded(
+                    self.history.entries().map(|e| (e.url.as_str(), e.visits)),
+                );
                 self.retention_start();
             }
         }
@@ -1120,6 +1134,7 @@ impl Shell {
                             && !self.history_excluded(&url)
                         {
                             self.history.visit(&url, "");
+                            crate::safety::visited(&url);
                         }
                         if changed == Some(true) {
                             self.retention_sync();
@@ -1143,6 +1158,7 @@ impl Shell {
                         if !is_loading {
                             self.viewer_probe(id);
                             self.chromium_check_arm();
+                            self.safety_page_loaded();
                         }
                         if let Some((tab, pane)) = self.rpc_ids_of(id) {
                             self.rpc_emit(
@@ -5316,7 +5332,8 @@ wrap_request_handler! {
         ) -> Option<ResourceRequestHandler> {
             // Navigations (document loads) always get a per-request handler; subresources
             // only when request blocking is on, so they otherwise stay on Chromium's fast path.
-            (is_navigation != 0 || crate::blocking::enabled()).then(ErmineResourceRequestHandler::new)
+            (is_navigation != 0 || crate::blocking::enabled() || crate::safety::lists_loaded())
+                .then(ErmineResourceRequestHandler::new)
         }
 
         /// Every navigation of every frame, redirects included, on the UI thread before
@@ -5335,7 +5352,12 @@ wrap_request_handler! {
             let context = browser.and_then(|b| b.host()).and_then(|h| h.request_context());
             if let (Some(context), Some(request)) = (context, request) {
                 let url = userfree(&request.url());
-                if is_redirect == 0 && frame.is_some_and(|f| f.is_main() != 0) {
+                let main = frame.is_some_and(|f| f.is_main() != 0);
+                // content.safety.*: a listed or look-alike site never starts loading.
+                if safety::handle_verdict(id, &url, crate::safety::navigation(&url, main)) {
+                    return 1;
+                }
+                if is_redirect == 0 && main {
                     crate::upgrade::navigation_start(id, &url);
                 }
                 crate::hardening::jit_navigation(&context, &url);
@@ -5687,6 +5709,11 @@ wrap_resource_request_handler! {
                     tracing::debug!("blocked {rt} {url} (page {first_party})");
                     return ReturnValue::CANCEL;
                 }
+            }
+            // content.safety.lists: frames are `on_before_browse`'s, subresources here.
+            if !navigation && crate::safety::block_subresource(&url) {
+                tracing::debug!("safety: cancelled a subresource from a listed host: {url}");
+                return ReturnValue::CANCEL;
             }
             if kind == ResourceType::MAIN_FRAME {
                 tracing::debug!("navigation {} {url}", userfree(&req.method()));

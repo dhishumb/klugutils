@@ -68,7 +68,7 @@ fn token_matches(given: &str, token: &str) -> bool {
 
 /// The gate in front of every page action: the request comes from a frame showing an
 /// `ermine://`/`qute://` page and carries this run's token.
-fn action_permitted(initiator: &str, given: &str, token: &str) -> bool {
+pub(super) fn action_permitted(initiator: &str, given: &str, token: &str) -> bool {
     let from_page = initiator.starts_with("ermine://") || initiator.starts_with("qute://");
     from_page && token_matches(given, token)
 }

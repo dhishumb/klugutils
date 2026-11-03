@@ -54,6 +54,7 @@ ported qutebrowser test suites runnable without a browser, and it is why
 | `panes` | `Tab<P>`: a tab's panes, dwm layout, focus by direction, break/move/merge |
 | `editor` | which argv `editor.command` runs (the shell passes environment and `which`) |
 | `retention` | `content.retention.*`: the keep list, the open/closed clock per site, cookie verdicts |
+| `safety` | `content.safety.*`: block lists as hash vectors, look-alike skeletons and targets, the fake sign-in rule, the ClickFix command detector |
 
 ### ermine-app
 
@@ -61,8 +62,8 @@ The browser process and everything with side effects. `main.rs` is the entry poi
 `shell.rs` plus `shell/*.rs` the shell (one `Shell` type split over files by topic), and
 the rest are subsystems with their own threads or global state: `rpc.rs`, `history.rs`,
 `scheme.rs`, `blocking.rs`, `entra.rs`, `auth.rs`, `early.rs`, `cookies.rs`, `process.rs`,
-`session.rs`, `greasemonkey.rs`, `fetch.rs`, `tracking.rs`, `upgrade.rs`, `keymap.rs`, `ui.rs`,
-`logbuf.rs`, `mac.rs`.
+`session.rs`, `greasemonkey.rs`, `fetch.rs`, `tracking.rs`, `upgrade.rs`, `safety.rs`,
+`keymap.rs`, `ui.rs`, `logbuf.rs`, `mac.rs`.
 Page-side JavaScript lives in `src/js/` and is compiled in with `include_str!`.
 
 ### ermine-rpc, ermine-cli, SDKs
@@ -685,6 +686,30 @@ as `http://` in `on_before_browse`, and the `http://` request never reached
 `on_before_resource_load`: Chromium serves the upgrade as an internal redirect) from a
 server's own redirect to https; the first is refused, so Chromium falls back to http, the
 second still gets Ermine's prompt.
+
+**Phishing and malware warnings** (`safety.rs`, `shell/safety.rs`, `ermine_core::safety`,
+`js/signin.js`, `js/clip.js`): `on_before_browse` (UI thread, every navigation of every
+frame, redirects included) asks `safety::navigation` for a verdict before Chromium sends
+anything: a listed host or URL (the lists are sorted 64-bit FNV hashes behind a lock,
+`ermine_core::safety::lists`) cancels a frame silently and a main frame with a warning; a
+main-frame domain that imitates a target (`lookalike::Targets`: the common list,
+`content.retention.keep` and the history's sites visited `FREQUENT` times, skeletons
+computed when they change, in a main-thread `thread_local`) warns unless the domain is in
+the history. A warning cancels the navigation and `shell_call`s `safety_navigation`,
+which loads `ermine://warning?id=N` in that browser. Subresources from listed hosts are
+cancelled in `on_before_resource_load`; the request handler is then handed out for every
+request while lists are loaded. The two page scripts are one DevTools source per tab: the
+sign-in check reports Microsoft's sign-in signs (`__ermine:signin:`), the clipboard guard
+refuses writes without user activation and reports the text of the others
+(`__ermine:clip:write:`); the shell decides with `signin::fake_signin` and
+`clickfix::trap`, takes a command back off the clipboard (looking again for 2 s, since the
+page's write may land after its report: `safety_deadline`) and loads the warning page
+after the page, so Go back goes two steps. The warning page's buttons are
+`ermine://warning/do` links checked like the other page actions (`action_permitted`) and
+answered `204`, the shell navigating the tab itself. The lists' cache
+(`safety-lists.dat`) is read on the adblock cache thread at startup; a cache over a day
+old is downloaded again after the first page loads, and `:adblock-update` downloads it
+with the ad block lists (`fetch.rs`, parsed on a short-lived `safety-build` thread).
 
 **Processes** (`process.rs`, `shell/spawn.rs`): `:spawn`, userscripts (qutebrowser's
 `QUTE_*` environment and FIFO protocol) and the external editor run on their own threads;

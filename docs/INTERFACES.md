@@ -34,7 +34,7 @@ through a temporary file and a rename, and never writes it when it could not rea
 
 Ermine 1.x reads the files that any earlier 1.x wrote. The contents of `cache/`, and the
 files Ermine keeps in the home directory for itself (`runtime/`, `blocked-hosts`,
-`adblock-cache.dat`), are not part of the interface.
+`adblock-cache.dat`, `safety-lists.dat`), are not part of the interface.
 
 ## Configuration
 
@@ -86,6 +86,12 @@ Ermine's own settings (`EXTRA` in `tools/gen-settings.py`):
 | `chromium.update_check.enabled` | bool (once a day, ask Google's version history API whether Chrome stable is ahead of Ermine's Chromium) | `true` |
 | `content.retention.forget_after` | int, minutes (a site's cookies, storage and history are forgotten this long after its last page closed; `0` never) | `0` |
 | `content.retention.keep` | list of domains (each with its subdomains, never forgotten) | `[]` |
+| `content.safety.lists` | list of block list URLs (https, or local files): phishing and malware sites stopped by a warning page | malware-filter's phishing and online URLhaus lists |
+| `content.safety.lookalike` | bool, per-site (warn before a domain that imitates a well-known or often visited one) | `true` |
+| `content.safety.signin` | bool, per-site (warn on a page dressed as Microsoft's sign-in on a host that is not Microsoft's) | `true` |
+| `content.safety.signin_hosts` | list of domains (the organisation's own sign-in hosts, never warned about) | `[]` |
+| `content.safety.clipboard` | bool, per-site (clipboard writes only with user activation; a command copied for the Run box or a terminal is taken back with a warning) | `true` |
+| `content.safety.allow` | list of domains (each with its subdomains, no warning stops them) | `[]` |
 | `window.fullscreen` | bool (every window opens fullscreen) | `false` |
 | `colors.theme` | `ermine`, `light`, `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `gruvbox-light`, `nord` or `tokyo-night` (the chrome's and the `ermine://` pages' colours; `colors.*` values you set win) | `ermine` |
 
@@ -221,8 +227,8 @@ Not promised: `ERMINE_TEST_AUTH`, `ERMINE_TEST_CLIENT_CERT`,
 
 These `ermine://` URLs exist (`qute://` is an alias): `start`, `bookmarks`, `tabs`,
 `history`, `version`, `log`, `plainlog`, `settings`, `bindings`, `configdiff`, `help`,
-`back`, `spawn-output`, `sso`, `retention`, `themes`. Their content and layout are not
-promised.
+`back`, `spawn-output`, `sso`, `retention`, `themes`, `warning`, `security`. Their
+content and layout are not promised.
 
 ## Removed in 1.0.0
 

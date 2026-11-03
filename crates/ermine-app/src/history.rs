@@ -171,6 +171,7 @@ impl History {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        crate::safety::history_cleared();
         self.send(Op::Clear);
     }
 

@@ -224,8 +224,12 @@ pub fn parse_hosts(text: &str) -> HashSet<String> {
     out
 }
 
-/// Load the caches written by the last `:adblock-update` (worker thread; reports back).
-pub fn load_caches(report: impl FnOnce(Result<(usize, bool), String>) + Send + 'static) {
+/// Load the caches written by the last `:adblock-update` (worker thread; reports back),
+/// then run `after` on the same thread (the phishing lists' cache, `crate::safety`).
+pub fn load_caches(
+    report: impl FnOnce(Result<(usize, bool), String>) + Send + 'static,
+    after: impl FnOnce() + Send + 'static,
+) {
     std::thread::Builder::new()
         .name("adblock-load".into())
         .spawn(move || {
@@ -256,6 +260,7 @@ pub fn load_caches(report: impl FnOnce(Result<(usize, bool), String>) + Send + '
                 s.engine = engine;
             }
             report(Ok(result));
+            after();
         })
         .ok();
 }
