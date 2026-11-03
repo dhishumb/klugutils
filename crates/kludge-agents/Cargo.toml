@@ -10,8 +10,13 @@ license = "MIT"
 # ORT) so vector search works without network access — primary use case
 # is corp environments where ollama / external embedding APIs are
 # blocked. Default-on; `cargo check --no-default-features` opts out.
-default = ["bundled-embeddings"]
+default = ["bundled-embeddings", "bundled-llm"]
 bundled-embeddings = ["dep:fastembed", "dep:ort", "dep:rayon"]
+# `bundled-llm` runs a small chat model in-process for agents of
+# `kind = "local"` (vendor/aalpaca-lite: GGUF, Metal on macOS, the
+# portable CPU path elsewhere). Default-on; nothing loads until a local
+# turn. See src/local.rs.
+bundled-llm = ["dep:aalpaca-lite"]
 
 [dependencies]
 kludge-config  = { path = "../kludge-config" }
@@ -33,3 +38,6 @@ fastembed = { version = "4", optional = true }
 # one-thread pool of its own instead of spinning up the global one.
 ort = { version = "=2.0.0-rc.9", default-features = false, optional = true }
 rayon = { version = "1.10", default-features = false, optional = true }
+# The vendored in-process LLM (`bundled-llm`): GGUF reader, tokenizer,
+# sampler, the llama engine and its Metal kernels. In-repo, MIT.
+aalpaca-lite = { path = "../../vendor/aalpaca-lite", optional = true }

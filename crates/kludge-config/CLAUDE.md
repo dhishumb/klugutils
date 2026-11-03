@@ -62,8 +62,26 @@ no-op.
   keep the bundled model resident), `threads` (4; 0 = ORT default),
   + sub-sections for
   `openai_compat` / `bundled`.
-- `[[agents]]` — ollama / claude / copilot / aider / azure-oauth
-  table. Each carries `models[]`, `policy`, `roles`, weight.
+- `[router.local]` (`LocalLlmConfig`, 6.0, all serde defaults so an older
+  document loads unchanged) — the in-process LLM behind `kind = "local"`
+  agents: `model` (dir name under `<models>/llm/`; empty = none), `path`
+  (a GGUF, wins), `release_repo` / `release_tag` (`models-v2`) /
+  `release_asset` (a list: parts joined on fetch) / `sha256` (of the
+  whole), `idle_unload_minutes` (15; 0 = keep), `max_tokens` (512), `ctx`
+  (8192), `threads` (0 = one per core), `compute` (`auto` / `cpu` /
+  `metal`), and the Git tab's size routing: `max_changed_lines` (300),
+  `max_prompt_tokens` (2500), `commit_budget` (400). `model_path(models
+  dir)`, `idle_unload()`. `DEFAULT_TOML` carries the block (model, asset,
+  sha empty until the release exists). Test:
+  `router_local_defaults_parse_and_default_toml_round_trips` (struct =
+  `DEFAULT_TOML`, an old document, a partial block, the paths).
+- `Config::agents_with_role(role)` — every holder of a role in config
+  order (the Git tab's draft walk); `agent_with_role` is still the first.
+  Test: `agents_with_role_keeps_config_order`.
+- `[[agents]]` — ollama / claude / copilot / aider / azure-oauth / local
+  table. Each carries `models[]`, `policy`, `roles`, weight. A `local`
+  agent's `model` overrides `[router.local]`'s (a dir name or a `.gguf`
+  path).
 - `[coder]` — index + RAG + run / ship config. `auto_index` (default
   `true`): the Editor posts `IndexProject` the first time it opens a file
   in a project (a `.git` / `.kludge` / `.hg` / `.svn` root, never a

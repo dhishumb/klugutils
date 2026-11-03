@@ -1,0 +1,14 @@
+# Vendored from aalpaca 6252f9b (MIT) - see vendor/aalpaca-lite/VENDORED.md.
+[package]
+name = "aalpaca-gguf"
+description = "GGUF v3 file format reader (mmap-backed); vendored by kludge from aalpaca 6252f9b"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+aalpaca-kernels-portable = { path = "../aalpaca-kernels-portable" }
+bytemuck  = { version = "1", features = ["derive"] }
+half      = { version = "2", features = ["bytemuck"] }
+thiserror = "2"

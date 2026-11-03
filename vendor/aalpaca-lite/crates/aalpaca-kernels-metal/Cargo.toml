@@ -1,0 +1,18 @@
+# Vendored from aalpaca 6252f9b (MIT) - see vendor/aalpaca-lite/VENDORED.md.
+[package]
+name = "aalpaca-kernels-metal"
+description = "Apple Metal compute kernels for aalpaca (FFI to the Metal framework); vendored by kludge from aalpaca 6252f9b"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+objc2            = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSError", "NSRange", "NSObject"] }
+objc2-metal      = { version = "0.3", default-features = false, features = [
+    "std", "block2", "objc2-core-foundation",
+    "MTLAllocation", "MTLBlitCommandEncoder", "MTLBuffer", "MTLCommandBuffer", "MTLCommandEncoder", "MTLCommandQueue",
+    "MTLComputeCommandEncoder", "MTLComputePass", "MTLComputePipeline", "MTLCounters", "MTLDevice", "MTLLibrary",
+    "MTLResource", "MTLTypes",
+] }

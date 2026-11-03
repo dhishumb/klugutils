@@ -280,7 +280,6 @@ mod quick {
         }
 
         /// The number given to `names`, else `default`.
-        #[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
         pub(crate) fn number(&mut self, names: &[&str], default: usize) -> Result<usize, Usage> {
             match self.value(names)? {
                 None => Ok(default),
@@ -588,6 +587,66 @@ mod tests {
                 "kg {bad:?}: the verb's help on stderr: {err}"
             );
             assert!(out.stdout.is_empty(), "kg {bad:?}");
+        }
+    }
+
+    /// The contract over `kludge slm dataset | eval | bench` (core verbs),
+    /// over a temp repo and the tiny fixture model: JSON on stdout, a
+    /// usage error exits 2 with the verb's help on stderr. `bench` is
+    /// parsed only (it measures a real model; `slm_cmd::bench`).
+    #[test]
+    fn every_slm_verb_prints_json_and_a_usage_error_exits_2() {
+        use crate::slm_cmd::tests::{Repo, env_over, s, temp};
+        let Some(mut r) = Repo::new("contract-slm") else {
+            return;
+        };
+        r.commit(&[("README.md", "x\n")], "initial import of the tool", "me@example.invalid");
+        r.commit(&[("a.rs", "fn a() {}\n")], "add the first function", "me@example.invalid");
+        let dir = temp("contract-slm-dir");
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        #[cfg(feature = "bundled-llm")]
+        let agents = crate::slm_cmd::tests::two_local_agents(&dir);
+        #[cfg(not(feature = "bundled-llm"))]
+        let agents = String::new();
+        let env = env_over(&dir, rt.handle().clone(), &agents);
+        crate::slm_cmd::configure_local(&env.config);
+        let repo = r.dir.display().to_string();
+        let mut rows: Vec<(Vec<String>, Vec<String>)> = vec![
+            (
+                s(&["dataset", "--repo", &repo, "--json"]),
+                s(&["dataset", "--holdout", "3"]),
+            ),
+            (
+                s(&["dataset", "--repo", &repo, "--holdout", "1", "--json"]),
+                s(&["bench"]),
+            ),
+        ];
+        if cfg!(feature = "bundled-llm") {
+            rows.push((
+                s(&["eval", "--set", "commits", "--repo", &repo, "--n", "1", "--agent", "alpha", "--no-rate", "--json"]),
+                s(&["eval", "--set", "commits"]),
+            ));
+        }
+        for (ok, bad) in &rows {
+            let mut inp = std::io::Cursor::new(Vec::<u8>::new());
+            let mut display = Vec::new();
+            let mut io = crate::slm_cmd::Io {
+                input: &mut inp,
+                display: &mut display,
+            };
+            let out = crate::slm_cmd::run_verb(&env, ok, &mut io);
+            assert_eq!(out.code(), EXIT_OK, "slm {ok:?}: {:?}", out.notes);
+            serde_json::from_str::<serde_json::Value>(&out.stdout)
+                .unwrap_or_else(|e| panic!("slm {ok:?}: {e}: {}", out.stdout));
+            let out = crate::slm_cmd::run_verb(&env, bad, &mut io);
+            assert_eq!(out.code(), EXIT_USAGE, "slm {bad:?}: {:?}", out.notes);
+            let err = out.notes.join("\n");
+            let usage = crate::slm_cmd::usage_of(&bad[0]);
+            assert!(
+                err.contains(usage.lines().next().unwrap().trim()),
+                "slm {bad:?}: the verb's help on stderr: {err}"
+            );
+            assert!(out.stdout.is_empty(), "slm {bad:?}");
         }
     }
 

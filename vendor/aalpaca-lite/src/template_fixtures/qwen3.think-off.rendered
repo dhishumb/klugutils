@@ -1,0 +1,11 @@
+<|im_start|>system
+You write git commit messages.<|im_end|>
+<|im_start|>user
+Write a commit message for the staged change.
+
+  diff  <|im_end|>
+<|im_start|>assistant
+<think>
+
+</think>
+

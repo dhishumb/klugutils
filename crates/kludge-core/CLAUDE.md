@@ -1609,10 +1609,10 @@ more of them under load (counting them failed the test there).
   ends the flags.
 - The default profile is `config.profiles.starting_profile()` (`[profiles]
   active`), read once when the area opens its environment.
-- Build gate: the contract is in every build (`kg show` and `profile
-  show | set | unset` are core verbs: `Out`'s exits, `Args`, `Usage`,
-  `table` run in the slim build). Only what no
-  core verb uses - `stdout_is_tty`, `Args::number`,
+- Build gate: the contract is in every build (`kg show`, `profile
+  show | set | unset` and `slm` are core verbs: `Out`'s exits, `Args`,
+  `Args::number`, `Usage`, `table` run in the slim build). Only what no
+  core verb uses - `stdout_is_tty`,
   `Args::common` / `Common` - sits behind `cfg(any(feature = "tab-http",
   feature = "tab-notes", feature = "tab-cloud"))`, so the slim build has
   no dead code; a core verb that starts using one drops its gate. The
@@ -1809,6 +1809,99 @@ in `cli_out::probe_cli_latency`: `kl kg symbol`, `kl kg show`,
 `__complete http send a` / `col3/`, `__complete notes show`,
 `__complete kg show` (the fixture adds `fixture_repo`: 100 files, 2,000
 symbols, indexed with the hash embedder).
+
+## The local model (`slm_cmd.rs`, `fetch-models --llm`, 6.0)
+
+`docs/plans/local-model.md` phase A; the user's walkthrough is
+`docs/guides/local-model.md`. The model itself is kludge-agents'
+`local` kind (feature `bundled-llm`, forwarded by this crate's
+`bundled-llm`, default-on).
+
+- **Settings, not loads.** `slm_cmd::configure_local(&config)` hands
+  `[router.local]` and the models dir to `kludge_agents::local::configure`:
+  `Services::with_embed` at start, `ChatPane::sync_config` on every reload
+  (a settings swap under the chat lock, no I/O), the `slm` verbs before
+  they draft. Nothing loads until a local turn.
+- **`kludge server status`**: `llm: <model> resident (metal), 2.4 GB` /
+  `llm: not loaded` - `local::status_line()`, carried as an extra line of
+  `ServerStatus::index` (`server::status_tail`; the wire type unchanged,
+  protocol 17), which `client::status_lines` prints line by line. Test:
+  `server::tests::status_reports_llm_residency`,
+  `client::tests::status_names_sessions_model_and_threads`.
+- **`kludge fetch-models --llm [--force] [--model NAME]`**
+  (`fetch_models::fetch_llm`): `[router.local] release_asset` - one file
+  or parts, each streamed to `<models>/llm/<model>/.part<i>` (never held in
+  memory; `[network]` proxy / CA / headers as the embedder's fetch) - then
+  `join_check_place(parts, sha256, dest, tarball)`: one sha256 over the
+  parts joined in order (a mismatch installs nothing), then extracted (a
+  `.tar.gz` holding `model.gguf`, its LICENSE and SOURCE) or joined into
+  `model.gguf`; the parts are removed either way. `already_present(dir,
+  marker, force)` is the embedder's check, generalised. Tests:
+  `fetch_models::tests::{fetch_llm_joins_parts_and_checks_the_sha,
+  a_part_sha_mismatch_is_refused}` (local files only).
+- **`kludge slm`** (`slm_cmd.rs` + `slm_cmd/{dataset,eval,bench,tests}.rs`),
+  the `cli_out` contract (`VERBS`, `usage_of`, `parse_verb` pure, `SlmEnv
+  { config, dir, rt, ctx, stamp }`, `exec(env, cmd, json, Io { input,
+  display }) -> Out`; usage 2, failure 1). The slm dir is `$KLUDGE_SLM_DIR`
+  or `~/.kludge/slm`.
+  - `dataset (--repo <root>... | --all) [--since] [--author] [--holdout 30]
+    [--max-chars 12000] [--seed 7]`: per commit `git diff <c>^ <c> --stat`
+    and the diff with `SECRET_PATHSPECS` (`.env*`, `*.pem`, `*.key`,
+    `id_rsa*`, `*.p12`) excluded from both, through the tab's
+    `commit_user_prompt` at the **local** budget; the target is the
+    message without `Co-Authored-By:` / `Signed-off-by:` / `Change-Id:`.
+    Skipped and counted: merge, root commit, another author (`git config
+    user.email`), `wip` / `fixup!` / `squash!` / `Merge` subjects, under 10
+    characters, only secret paths, over `max_changed_lines`, prompt over
+    `--max-chars` (never re-truncated). The newest `--holdout` kept commits
+    -> `eval.jsonl` (with `commit` and `repo`), the rest 90/10 by a seeded
+    sha256 into `train` / `valid`; `manifest.json` (counts, skips by
+    reason, holdout hashes, prompt p50 / p95, the system prompt's sha256).
+    `<slm dir>/data/<UTC stamp>/` 0700, files 0600. `--all` walks `[git]
+    repos` (`configured_repos`, four levels).
+  - `eval --set commits|chat|tests --agent <name>... [--repo <root>]
+    [--data <dir>] [--n 30] [--no-rate] [--seed 7]`: items are a repo's
+    newest `--n` single-parent commits (any author) or a dataset's
+    `eval.jsonl` (default: the newest dataset); every agent drafts every
+    item through `draft_prompt::draft_once` with `COMMIT_SYSTEM_PROMPT`
+    (a `local` agent the local-budget prompt, others the tab's); the
+    display (`Io::display`, stderr) shows the stat, the reference and the
+    drafts as `A` / `B` / `C` in a seeded order per item - never an agent
+    name - and reads `1`..`3` per label from `Io::input` (end of input stops
+    rating; `--no-rate` drafts only). `<slm dir>/evals/<stamp>.json`
+    (0600): per item the drafts with latency, the label map, ratings; the
+    summary per agent (rated, mean, share of 3s, of 2s + 3s, p50 latency)
+    and per size bucket (1-50, 51-150, 151-300, over 300). `--set chat |
+    tests` exits 1 with `eval::CHAT_BLOCKED`: the chat's system prompt is
+    the key reference `App::note_tab_help` builds from live tab instances,
+    so it can't be assembled headless without building every tab or a new
+    protocol message.
+  - `bench --model <gguf> [--commits <repo>] [--n 20] [--runs 3]
+    [--compute both|auto|metal|cpu] [--budgets 800,400,200]` (feature
+    `bundled-llm`; `aalpaca_lite::Model` directly): load first / reload,
+    prompt reading on the commit prompt nearest 3,000 tokens (cache emptied
+    per run), per budget the newest `--n` commits within the local limit -
+    time to first text and whole draft p50 / p95 of per-commit medians,
+    generation tok/s, replies with `<think>` tags - a chat-sized prompt as
+    the chat bar's stand-in, resident bytes, and this process's RSS
+    (`sysinfo`) before any load, after `configure_local`, loaded and after
+    the drop; per path.
+  - Tests (`slm_cmd::tests`, temp repos with fixed authors and dates):
+    `dataset_keeps_own_commits_and_skips_the_rest`,
+    `dataset_strips_trailers_and_secret_paths`,
+    `dataset_skips_oversized_prompts_without_retruncating`,
+    `holdout_is_the_newest_and_disjoint_from_training`,
+    `split_is_deterministic`,
+    `every_line_is_a_three_message_chat_with_the_kludge_system_prompt`,
+    `dataset_files_are_private`, `the_verbs_parse_and_a_usage_error_exits_2`,
+    `eval_labels_are_blind_and_ratings_tally` and
+    `eval_commits_from_any_repo_takes_the_newest_n` (two `local` agents on
+    two tiny fixture GGUFs: milliseconds, no network),
+    `the_shipped_slm_sets_parse` (`docs/slm/*.jsonl`, written in phase B;
+    none yet), `utc_stamps_and_percentiles`; the contract row
+    `cli_out::tests::every_slm_verb_prints_json_and_a_usage_error_exits_2`;
+    `completions::tests::slm_completes_verbs_and_agent_names` (`--agent`
+    from the stored config's `[[agents]]`, `Names::agent_names`).
 
 ## The Valkey reader (`valkey_reader.rs`, feature `tab-cloud`)
 

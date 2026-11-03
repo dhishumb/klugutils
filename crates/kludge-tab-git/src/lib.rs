@@ -32,9 +32,14 @@ use kludge_tab_api::{
     WhichKeySheet, which_key_rows,
 };
 
+use draft_prompt::{
+    COMMIT_SYSTEM_PROMPT, ChangeSize, DiffBudget, PR_APPROVE_SYSTEM_PROMPT, PR_COMMENT_SYSTEM_PROMPT,
+};
+
 mod conflict;
 #[cfg(test)]
 mod conflict_tests;
+pub mod draft_prompt;
 mod error_view;
 #[cfg(test)]
 mod error_view_tests;
@@ -49,6 +54,8 @@ mod ops;
 #[cfg(test)]
 mod parity_tests;
 mod pr_draft;
+#[cfg(test)]
+mod draft_prompt_tests;
 mod review;
 mod ship;
 #[cfg(test)]
@@ -2558,39 +2565,21 @@ impl GitTab {
         self.spawn_commit_draft(repo.path.clone());
     }
 
-    /// Spawn an async task that asks the configured "commit"-role agent
-    /// (defaults to ollama) for a commit-message draft based on the
-    /// staged diff. The result lands on `body_draft_rx` and gets
+    /// Spawn an async task that asks the `commit`-role agents, in config
+    /// order, for a commit-message draft based on the staged diff (see
+    /// `run_body_draft`: a local holder is passed over for a big change;
+    /// the first ollama-kind agent - else localhost + llama3.1:8b - is the
+    /// last-resort rescue). The result lands on `body_draft_rx` and gets
     /// merged in by `drain_body_draft` on the next render tick.
-    ///
-    /// Only `kind = "ollama"` agents are supported as drafters today.
-    /// If the role agent is a different kind, we fall back to the first
-    /// ollama-kind agent in config (or hardcoded localhost+llama3.1:8b
-    /// if none exists). Skipping ACP support keeps this off the
-    /// streaming chat path — the draft is one-shot, not a session.
     fn spawn_commit_draft(&mut self, repo: PathBuf) {
-        // Resolve who drafts: the agent with the `commit` role (any
-        // kind) wins; if none, fall back to the first ollama agent we
-        // find; if none of that, hardcoded localhost+llama3.1:8b. The
-        // fallback ollama details are also used as the *last-resort
-        // backup* when the primary agent fails mid-flight — that's the
-        // "custom logic as last resort" path.
-        let primary = self.config.agent_with_role("commit").cloned();
+        let holders = self.draft_holders("commit");
         let (fallback_endpoint, fallback_model) = self.fallback_ollama_endpoint();
 
         // Initial status — names the agent we're trying first.
         if let Some(modal) = self.body_modal.as_mut() {
-            let label = match &primary {
-                Some(c) => {
-                    if c.name == c.kind {
-                        format!("drafting via {}...", c.name)
-                    } else {
-                        format!("drafting via {} ({})...", c.name, c.kind)
-                    }
-                }
-                None => format!("drafting via ollama ({fallback_model})..."),
-            };
-            modal.buffer.set_status_info(&label);
+            modal
+                .buffer
+                .set_status_info(&drafting_label(&holders, &fallback_model));
         }
 
         let (tx, rx) = mpsc::channel();
@@ -2600,8 +2589,10 @@ impl GitTab {
         self.body_draft_suffix.clear();
 
         let ctx = self.ctx.clone();
+        let local = self.config.router.local.clone();
+        let local_budget = DiffBudget::local(local.commit_budget);
         self.spawn_git(async move {
-            let user_prompt = match build_commit_prompt(&repo).await {
+            let prompts = match build_commit_prompts(&repo, local_budget).await {
                 Ok(p) => p,
                 Err(e) => {
                     let _ = tx.send(DraftMsg::Error(e));
@@ -2609,9 +2600,10 @@ impl GitTab {
                 }
             };
             run_body_draft(
-                user_prompt,
+                prompts,
                 COMMIT_SYSTEM_PROMPT,
-                primary,
+                holders,
+                local,
                 fallback_endpoint,
                 fallback_model,
                 tx,
@@ -2621,11 +2613,20 @@ impl GitTab {
         });
     }
 
+    /// The agents holding `role`, in config order.
+    fn draft_holders(&self, role: &str) -> Vec<kludge_config::AgentConfig> {
+        self.config
+            .agents_with_role(role)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
     /// Kick off an LLM draft for a PR review (Approve / Comment). Uses
     /// the `pr_comment` role to find the primary agent (defaults to
     /// ollama via the config); diff source is `gh pr diff <n>`.
     fn spawn_pr_body_draft(&mut self, kind: PrActionKind, repo: PathBuf, number: u64) {
-        let primary = self.config.agent_with_role("pr_comment").cloned();
+        let holders = self.draft_holders("pr_comment");
         let (fallback_endpoint, fallback_model) = self.fallback_ollama_endpoint();
 
         let system = match kind {
@@ -2639,17 +2640,9 @@ impl GitTab {
         };
 
         if let Some(modal) = self.body_modal.as_mut() {
-            let label = match &primary {
-                Some(c) => {
-                    if c.name == c.kind {
-                        format!("drafting via {}...", c.name)
-                    } else {
-                        format!("drafting via {} ({})...", c.name, c.kind)
-                    }
-                }
-                None => format!("drafting via ollama ({fallback_model})..."),
-            };
-            modal.buffer.set_status_info(&label);
+            modal
+                .buffer
+                .set_status_info(&drafting_label(&holders, &fallback_model));
         }
 
         let (tx, rx) = mpsc::channel();
@@ -2659,16 +2652,19 @@ impl GitTab {
         self.body_draft_suffix.clear();
 
         let ctx = self.ctx.clone();
+        let local = self.config.router.local.clone();
         self.spawn_git(async move {
             // Approve doesn't read the diff; comment reads a small slice.
             // Keeps the prompt fast for the typical "I just want to ship
             // it" UX.
-            let user_prompt = match kind {
-                PrActionKind::Approve => build_pr_approve_prompt(&repo, number).await,
-                PrActionKind::Comment => build_pr_comment_prompt(&repo, number).await,
+            let prompts = match kind {
+                PrActionKind::Approve => build_pr_approve_prompt(&repo, number)
+                    .await
+                    .map(DraftPrompts::same),
+                PrActionKind::Comment => build_pr_comment_prompts(&repo, number).await,
                 PrActionKind::Create | PrActionKind::Reply => unreachable!(),
             };
-            let user_prompt = match user_prompt {
+            let prompts = match prompts {
                 Ok(p) => p,
                 Err(e) => {
                     let _ = tx.send(DraftMsg::Error(e));
@@ -2676,9 +2672,10 @@ impl GitTab {
                 }
             };
             run_body_draft(
-                user_prompt,
+                prompts,
                 system,
-                primary,
+                holders,
+                local,
                 fallback_endpoint,
                 fallback_model,
                 tx,
@@ -2708,29 +2705,23 @@ impl GitTab {
                 range.1
             ),
         );
-        let primary = self.config.agent_with_role("pr_comment").cloned();
+        let holders = self.draft_holders("pr_comment");
         let (fallback_endpoint, fallback_model) = self.fallback_ollama_endpoint();
         dlog(
             "pr.create.spawn",
             format!(
-                "primary={:?} kind={:?} fallback={fallback_endpoint}/{fallback_model}",
-                primary.as_ref().map(|c| &c.name),
-                primary.as_ref().map(|c| &c.kind),
+                "holders={:?} fallback={fallback_endpoint}/{fallback_model}",
+                holders
+                    .iter()
+                    .map(|c| format!("{} ({})", c.name, c.kind))
+                    .collect::<Vec<_>>(),
             ),
         );
 
         if let Some(modal) = self.body_modal.as_mut() {
-            let label = match &primary {
-                Some(c) => {
-                    if c.name == c.kind {
-                        format!("drafting via {}...", c.name)
-                    } else {
-                        format!("drafting via {} ({})...", c.name, c.kind)
-                    }
-                }
-                None => format!("drafting via ollama ({fallback_model})..."),
-            };
-            modal.buffer.set_status_info(&label);
+            modal
+                .buffer
+                .set_status_info(&drafting_label(&holders, &fallback_model));
         }
 
         let (tx, rx) = mpsc::channel();
@@ -2740,15 +2731,20 @@ impl GitTab {
         self.body_draft_suffix.clear();
 
         let ctx = self.ctx.clone();
+        let local = self.config.router.local.clone();
         self.spawn_git(async move {
             dlog("pr.create.task", "task started");
             let _ = tx.send(DraftMsg::Notice("reading branch state...".into()));
             let range = Some((range.0.as_str(), range.1.as_str()));
-            let user_prompt = match pr_draft::gather(&repo, &base, &head, range).await {
+            let prompts = match pr_draft::gather(&repo, &base, &head, range).await {
                 Ok(input) => {
                     let p = pr_draft::build_prompt(&input);
                     dlog("pr.create.task", format!("prompt built: {} bytes", p.len()));
-                    p
+                    DraftPrompts {
+                        general: p.clone(),
+                        local: p,
+                        size: (!input.no_range).then(|| draft_prompt::change_size(&input.diff)),
+                    }
                 }
                 Err(e) => {
                     dlog("pr.create.task", format!("prompt build failed: {e}"));
@@ -2759,9 +2755,10 @@ impl GitTab {
             dlog("pr.create.task", "sending to run_body_draft");
             let _ = tx.send(DraftMsg::Notice("sending prompt to llm...".into()));
             run_body_draft(
-                user_prompt,
+                prompts,
                 pr_draft::SYSTEM_PROMPT,
-                primary,
+                holders,
+                local,
                 fallback_endpoint,
                 fallback_model,
                 tx,
@@ -9131,57 +9128,8 @@ enum DraftMsg {
     Error(String),
 }
 
-/// System prompt used for *every* commit-message draft, regardless of
-/// which agent the router picked. Ollama agents see this as a proper
-/// `system` role message; ACP agents see it prefixed with `[system]`
-/// in front of the user prompt (see `acp::run_acp_loop`).
-const COMMIT_SYSTEM_PROMPT: &str =
-    "You write git commit messages. Output ONLY the commit \
-     message itself - nothing else. Never write \"Here is\", \
-     \"Below is\", \"The body could be\", \"Subject:\", \
-     \"Body:\", or any explanation about what you're \
-     writing. Never wrap the message in backticks or code \
-     fences. Never use markdown. Never quote the diff back.\n\n\
-     Format exactly:\n\
-     - Line 1: subject <=72 chars, imperative mood, \
-     lowercase first word unless a proper noun, no trailing period.\n\
-     - Line 2: blank.\n\
-     - Line 3+: body wrapping at 72 columns, explaining *what* \
-     changed and *why*.\n\n\
-     WHEN TO INCLUDE A BODY:\n\
-     - If more than ONE file changed, you MUST include a body.\n\
-     - If a new feature or non-trivial behaviour change \
-     landed, you MUST include a body.\n\
-     - The body should summarise the change as a short \
-     paragraph or 3-6 bullet lines starting with `- `, \
-     each naming the area that changed (e.g. `- git tab: ...`, \
-     `- chat: ...`). Use the file list at the top of the \
-     user message to make sure you cover every significant \
-     area - don't fixate on whichever file appears first \
-     in the diff slice.\n\
-     - Skip the body ONLY for genuinely trivial single-file \
-     changes (typo fixes, dependency bumps).";
-
-/// Open-ended PR review comment. Constructive, observational, doesn't
-/// claim to be approving anything.
-const PR_COMMENT_SYSTEM_PROMPT: &str =
-    "You write a brief PR review comment based on the staged diff. \
-     Output ONLY the comment text - no preamble, no \"Here is\", no \
-     markdown headings, no backticks around the whole comment. Keep it \
-     SHORT (1 short paragraph or 3-5 bullets max). Tone: constructive, \
-     specific, observational. Highlight one or two notable areas; don't \
-     summarise every file. If you spot something genuinely concerning, \
-     say so - otherwise note what looks good.";
-
-/// PR approval comment. Should be terse — usually 1–3 sentences with
-/// what's being approved. Never invents concerns.
-const PR_APPROVE_SYSTEM_PROMPT: &str =
-    "You write a brief PR approval comment. Output ONLY the approval \
-     text - no preamble, no \"Here is\", no markdown headings, no \
-     backticks around the whole comment. Tone: positive but specific. \
-     Keep it TERSE: 1-3 sentences. Start by acknowledging what the PR \
-     does (one line), then optionally add one sentence about \
-     what was done well. Don't invent concerns; this is an approval.";
+// COMMIT_SYSTEM_PROMPT, PR_COMMENT_SYSTEM_PROMPT and PR_APPROVE_SYSTEM_PROMPT
+// live in `draft_prompt` (public: `kludge slm` builds the same prompts).
 
 /// Top-level orchestrator for any LLM-drafted body modal (commit
 /// message, PR description, PR review comment, PR approval comment).
@@ -9269,10 +9217,51 @@ mod dlog_tests {
     }
 }
 
+/// A draft's user prompts: `general` for every role holder but a local
+/// one, `local` for those (the commit draft's local budget), and the
+/// change's size for the local holder's limits (`None`: no diff).
+struct DraftPrompts {
+    general: String,
+    local: String,
+    size: Option<ChangeSize>,
+}
+
+impl DraftPrompts {
+    /// One prompt for every holder, no size (an approval).
+    fn same(p: String) -> Self {
+        Self {
+            general: p.clone(),
+            local: p,
+            size: None,
+        }
+    }
+}
+
+/// The agent kind of the in-process model, which the size limits apply to.
+const LOCAL_KIND: &str = "local";
+
+/// The body modal's first status: the first holder of the role (`drafting
+/// via copilot (acp)...`), or the ollama rescue when nobody holds it.
+fn drafting_label(holders: &[kludge_config::AgentConfig], fallback_model: &str) -> String {
+    match holders.first() {
+        Some(c) if c.name == c.kind => format!("drafting via {}...", c.name),
+        Some(c) => format!("drafting via {} ({})...", c.name, c.kind),
+        None => format!("drafting via ollama ({fallback_model})..."),
+    }
+}
+
+/// Draft through the role's holders in config order (`Config::
+/// agents_with_role`): each in turn until one produces text, the ollama
+/// rescue only when every holder produced nothing. A `local` holder that
+/// another holder follows is passed over for a change past `[router.local]
+/// max_changed_lines` / `max_prompt_tokens`; the notice says why
+/// (`drafting via copilot (412 distinct lines > 300 for local)`).
+#[allow(clippy::too_many_arguments)]
 async fn run_body_draft(
-    user_prompt: String,
+    prompts: DraftPrompts,
     system: &'static str,
-    primary: Option<kludge_config::AgentConfig>,
+    holders: Vec<kludge_config::AgentConfig>,
+    local: kludge_config::LocalLlmConfig,
     fallback_endpoint: String,
     fallback_model: String,
     tx: mpsc::Sender<DraftMsg>,
@@ -9281,28 +9270,41 @@ async fn run_body_draft(
     dlog(
         "run_body_draft",
         format!(
-            "primary={:?} fallback={fallback_endpoint}/{fallback_model} prompt={}b",
-            primary.as_ref().map(|c| &c.name),
-            user_prompt.len()
+            "holders={:?} fallback={fallback_endpoint}/{fallback_model} prompt={}b size={:?}",
+            holders.iter().map(|c| &c.name).collect::<Vec<_>>(),
+            prompts.general.len(),
+            prompts.size
         ),
     );
-    if let Some(cfg) = primary {
+    let mut skipped: Option<String> = None;
+    for (i, cfg) in holders.iter().enumerate() {
         let name = cfg.name.clone();
-        dlog("run_body_draft", format!("trying primary {name}"));
-        match try_primary_agent(&cfg, system, &user_prompt, &tx, &ctx).await {
+        let next = holders.get(i + 1).map(|c| c.name.clone());
+        let is_local = cfg.kind == LOCAL_KIND;
+        let prompt = if is_local { &prompts.local } else { &prompts.general };
+        if is_local && next.is_some() {
+            if let Some(why) = draft_prompt::local_skip_reason(prompts.size, system, prompt, &local) {
+                dlog("run_body_draft", format!("skipping {name}: {why}"));
+                skipped = Some(why);
+                continue;
+            }
+        }
+        if let Some(why) = skipped.take() {
+            let _ = tx.send(DraftMsg::Notice(format!("drafting via {name} ({why})")));
+        }
+        dlog("run_body_draft", format!("trying {name}"));
+        match try_primary_agent(cfg, system, prompt, &tx, &ctx).await {
             Ok(()) => {
-                dlog("run_body_draft", format!("primary {name} ok"));
+                dlog("run_body_draft", format!("{name} ok"));
                 return;
             }
             Err(reason) => {
-                dlog(
-                    "run_body_draft",
-                    format!("primary {name} failed: {reason}"),
-                );
-                let _ = tx.send(DraftMsg::Notice(format!(
-                    "{name} failed ({reason}) - falling back to ollama"
-                )));
-                // Fall through to the rescue path.
+                dlog("run_body_draft", format!("{name} failed: {reason}"));
+                let then = match &next {
+                    Some(n) => format!("trying {n}"),
+                    None => "falling back to ollama".to_string(),
+                };
+                let _ = tx.send(DraftMsg::Notice(format!("{name} failed ({reason}) - {then}")));
             }
         }
     }
@@ -9311,7 +9313,7 @@ async fn run_body_draft(
         "run_body_draft",
         format!("falling back to {fallback_endpoint}/{fallback_model}"),
     );
-    stream_via_ollama_http(&fallback_endpoint, &fallback_model, system, &user_prompt, &tx).await;
+    stream_via_ollama_http(&fallback_endpoint, &fallback_model, system, &prompts.general, &tx).await;
     dlog("run_body_draft", "fallback returned");
 }
 
@@ -9326,7 +9328,7 @@ async fn run_body_draft(
 /// for emitting one from the fallback path).
 async fn try_primary_agent(
     cfg: &kludge_config::AgentConfig,
-    system: &'static str,
+    system: &str,
     user_prompt: &str,
     tx: &mpsc::Sender<DraftMsg>,
     ctx: &SessionCtx,
@@ -9757,10 +9759,9 @@ fn clean_draft(raw: &str) -> String {
     out.join("\n").trim_end().to_string()
 }
 
-/// Build the user-message prompt: a short `--stat` summary + a
-/// **truncated** diff. Big diffs would otherwise slow llama3.1:8b's
-/// prompt-processing step by an order of magnitude.
-async fn build_commit_prompt(repo: &PathBuf) -> Result<String, String> {
+/// The staged change as the commit prompt reads it: `git diff --cached
+/// --stat` (trimmed) and `git diff --cached`; "nothing staged" when empty.
+async fn read_staged(repo: &PathBuf) -> Result<(String, String), String> {
     let stat = gitcmd::spawn_cmd("git")
         .args(["diff", "--cached", "--stat", "--no-color"])
         .current_dir(repo)
@@ -9790,34 +9791,26 @@ async fn build_commit_prompt(repo: &PathBuf) -> Result<String, String> {
             String::from_utf8_lossy(&diff.stderr).trim()
         ));
     }
-    let diff_text = String::from_utf8_lossy(&diff.stdout);
-    let total_lines = diff_text.lines().count();
-    // Per-file slice rather than naïve total truncation. A 12-file
-    // commit with 2500 diff lines would otherwise spend the entire
-    // budget on the alphabetically-first 2–3 files and the model
-    // would never see the others. 50 lines/file × 12 files keeps
-    // every file represented while holding the total prompt around
-    // 5–8K tokens — fast enough for prompt-eval on llama3.1:8b.
-    let (truncated, kept_lines, file_count) = truncate_diff_per_file(&diff_text, 50, 800);
-    let trunc_note = if kept_lines < total_lines {
-        format!(
-            "\n\n(diff truncated: {kept_lines} of {total_lines} lines shown, \
-             ~first 50 lines from each of {file_count} files - the file list \
-             above covers every changed file, rely on it to make sure your \
-             body mentions every area)"
-        )
-    } else {
-        String::new()
-    };
+    Ok((stat_text, String::from_utf8_lossy(&diff.stdout).into_owned()))
+}
 
-    Ok(format!(
-        "Write a commit message for the staged change.\n\n\
-         === FILES CHANGED ({}) ===\n\
-         {stat_text}\n\n\
-         === DIFF ===\n\
-         ```diff\n{truncated}\n```{trunc_note}",
-        stat_text.lines().count().saturating_sub(1) // last line of --stat is "N files changed, …"
-    ))
+/// The commit draft's prompts for the staged change: the tab's (every
+/// agent but a local one), the local agent's (`local_budget`: repeated
+/// hunks collapsed, its own line cap) and the change's size.
+async fn build_commit_prompts(repo: &PathBuf, local_budget: DiffBudget) -> Result<DraftPrompts, String> {
+    let (stat, diff) = read_staged(repo).await?;
+    Ok(DraftPrompts {
+        general: draft_prompt::commit_user_prompt(&stat, &diff, DiffBudget::COPILOT),
+        local: draft_prompt::commit_user_prompt(&stat, &diff, local_budget),
+        size: Some(draft_prompt::change_size(&diff)),
+    })
+}
+
+/// The tab's commit prompt for the staged change (the Copilot budget).
+#[cfg(test)]
+async fn build_commit_prompt(repo: &PathBuf) -> Result<String, String> {
+    let (stat, diff) = read_staged(repo).await?;
+    Ok(draft_prompt::commit_user_prompt(&stat, &diff, DiffBudget::COPILOT))
 }
 
 /// Build the user-message prompt for **PR approval** drafts. Approvals
@@ -9883,14 +9876,17 @@ async fn build_pr_approve_prompt(
     ))
 }
 
-/// Build the user-message prompt for **PR review comments**. Comments
-/// are also short but benefit from some diff visibility so the model
-/// can be specific. Sample tightly: 20 lines from each of up to ~10
-/// files, capped at 300 total. Prompt ~3–5 KB; ~5–10 s on llama3.1:8b.
-async fn build_pr_comment_prompt(
-    repo: &PathBuf,
-    number: u64,
-) -> Result<String, String> {
+/// Build the user-message prompt for **PR review comments** (the text is
+/// `draft_prompt::pr_comment_user_prompt`'s: 20 lines from each file, 300
+/// in all).
+#[cfg(test)]
+async fn build_pr_comment_prompt(repo: &PathBuf, number: u64) -> Result<String, String> {
+    let diff = read_pr_diff(repo, number).await?;
+    draft_prompt::pr_comment_user_prompt(number, &diff)
+}
+
+/// `gh pr diff <number>`'s text.
+async fn read_pr_diff(repo: &PathBuf, number: u64) -> Result<String, String> {
     let diff = gitcmd::spawn_cmd("gh")
         .args(["pr", "diff", &number.to_string()])
         .current_dir(repo)
@@ -9903,66 +9899,19 @@ async fn build_pr_comment_prompt(
             String::from_utf8_lossy(&diff.stderr).trim()
         ));
     }
-    let diff_text = String::from_utf8_lossy(&diff.stdout);
-    let total_lines = diff_text.lines().count();
-    if total_lines == 0 {
-        return Err(format!("PR #{number}: empty diff"));
-    }
-    let (truncated, kept_lines, file_count) = truncate_diff_per_file(&diff_text, 20, 300);
-    let trunc_note = if kept_lines < total_lines {
-        format!(
-            "\n\n(diff truncated: {kept_lines} of {total_lines} lines, \
-             ~first 20 lines from each of {file_count} files - enough \
-             to spot patterns, not enough to review every line)"
-        )
-    } else {
-        String::new()
-    };
-    Ok(format!(
-        "Write a brief review comment for PR #{number} based on the diff sample.\n\n\
-         === PR #{number} DIFF SAMPLE ===\n\
-         ```diff\n{truncated}\n```{trunc_note}"
-    ))
+    Ok(String::from_utf8_lossy(&diff.stdout).into_owned())
 }
 
-/// Slice a unified diff so each `diff --git …` section contributes at
-/// most `per_file` lines, with the whole thing capped at `total_cap`.
-/// Returns `(truncated_diff, kept_line_count, file_count_seen)`.
-///
-/// This biases toward **coverage**: a 12-file commit always shows
-/// every file's header + first hunk, instead of dumping all the budget
-/// into the first 2–3 alphabetical files. Means the model can write a
-/// body bullet per area without us blowing prompt-eval time on lines
-/// it doesn't need to see.
-fn truncate_diff_per_file(
-    diff: &str,
-    per_file: usize,
-    total_cap: usize,
-) -> (String, usize, usize) {
-    let mut kept: Vec<&str> = Vec::new();
-    let mut file_lines_taken = 0usize;
-    let mut files = 0usize;
-    let mut in_any_section = false;
-    for line in diff.lines() {
-        if line.starts_with("diff --git ") {
-            files += 1;
-            file_lines_taken = 0;
-            in_any_section = true;
-        }
-        if !in_any_section {
-            // Pre-first-section preamble (rare with `git diff`); fold
-            // it in until we hit the first header.
-        }
-        if file_lines_taken < per_file {
-            kept.push(line);
-            file_lines_taken += 1;
-        }
-        if kept.len() >= total_cap {
-            break;
-        }
-    }
-    let kept_count = kept.len();
-    (kept.join("\n"), kept_count, files)
+/// The PR review comment draft's prompts over `gh pr diff <number>`:
+/// one text for every holder (the local agent's too) and the diff's size.
+async fn build_pr_comment_prompts(repo: &PathBuf, number: u64) -> Result<DraftPrompts, String> {
+    let diff = read_pr_diff(repo, number).await?;
+    let p = draft_prompt::pr_comment_user_prompt(number, &diff)?;
+    Ok(DraftPrompts {
+        general: p.clone(),
+        local: p,
+        size: Some(draft_prompt::change_size(&diff)),
+    })
 }
 
 fn classify(text: &str, seen_diff: bool) -> DiffKind {
@@ -10104,7 +10053,7 @@ mod pr_meta_tests {
 
 #[cfg(test)]
 mod truncate_diff_tests {
-    use super::truncate_diff_per_file;
+    use crate::draft_prompt::truncate_diff_per_file;
 
     fn sample_diff() -> String {
         // Three files, each with a `diff --git` header and 8 body

@@ -726,6 +726,10 @@ impl Services {
         // `[router.embeddings] idle_unload_minutes`; a no-op for the
         // HTTP backends, which hold no model.
         embed.spawn_idle_reaper(&rt, kludge_agents::embeddings::IDLE_REAPER_TICK);
+        // `[router.local]` for `kind = "local"` agents: settings only - the
+        // model loads on the first local turn (and follows reloads through
+        // `ChatPane::sync_config`).
+        crate::slm_cmd::configure_local(&config);
         // Stop a language server nobody has a file open in after
         // `[lsp] idle_shutdown_minutes`; the next open restarts it.
         lsp.set_idle_shutdown(config.lsp.idle_shutdown());
@@ -11985,3 +11989,34 @@ mod git_status_key_tests {
 #[cfg(test)]
 #[path = "app_edit_session_tests.rs"]
 mod app_edit_session_tests;
+
+/// PROBE (ignored): the size of the key reference a `help`-role agent
+/// gets as its system prompt once every tab is built - what a local
+/// model's chat turn would have to fit in `[router.local] ctx`.
+/// `cargo test -p kludge-core --bin kludge probe_help_text_size -- --ignored --nocapture`
+#[cfg(test)]
+mod help_size_probe {
+    use super::test_support::*;
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn probe_help_text_size() {
+        let services = test_services();
+        let mut app = test_app(services.clone(), std::env::temp_dir());
+        for i in 0..app.tabs.len() {
+            app.set_active(i);
+        }
+        let known = services.tab_help.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let names: Vec<&str> = app.tabs.iter().map(TabSlot::name).collect();
+        let text = build_help_text(&names, &known);
+        let chars = text.chars().count();
+        eprintln!(
+            "help text: {} tabs, {chars} chars, ~{} tokens (chars / 4), ~{} (chars / 3.5)",
+            names.len(),
+            chars / 4,
+            (chars as f64 / 3.5) as usize
+        );
+        assert!(chars > 0);
+    }
+}

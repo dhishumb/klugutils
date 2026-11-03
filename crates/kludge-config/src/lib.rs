@@ -990,6 +990,90 @@ pub struct RouterConfig {
     pub mode: String,
     pub fallback: String,
     pub embeddings: EmbeddingsConfig,
+    /// `[router.local]`: the in-process LLM behind `kind = "local"`
+    /// agents. Absent in an older document: the defaults (no model).
+    pub local: LocalLlmConfig,
+}
+
+/// The in-process LLM (`[router.local]`) that agents of `kind = "local"`
+/// run on: which GGUF, where it comes from, how long it stays loaded, and
+/// the Git tab's size routing for it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LocalLlmConfig {
+    /// Model directory name: the GGUF is `<models>/llm/<model>/model.gguf`.
+    /// Empty (and `path` empty) = no model; a local agent says so and the
+    /// next holder of the role answers.
+    pub model: String,
+    /// A GGUF path used instead of the `model` directory (tilde-expanded).
+    pub path: String,
+    /// GitHub repo holding the model release.
+    pub release_repo: String,
+    /// Release tag carrying the model.
+    pub release_tag: String,
+    /// The release's asset file(s), in order: a model over GitHub's 2 GiB
+    /// asset limit is split into parts, joined on fetch.
+    pub release_asset: Vec<String>,
+    /// SHA-256 of the whole asset (the parts joined). Empty = no check.
+    pub sha256: String,
+    /// Minutes the model may sit unused before it is dropped (0 = keep).
+    pub idle_unload_minutes: u64,
+    /// Most tokens one reply may generate.
+    pub max_tokens: usize,
+    /// The K/V window (prompt plus reply), in tokens.
+    pub ctx: usize,
+    /// CPU threads for the portable path (0 = one per core).
+    pub threads: usize,
+    /// `"auto"` (Metal when it starts, else the CPU), `"cpu"` or `"metal"`.
+    pub compute: String,
+    /// A local holder of a draft role is skipped (when another holder
+    /// follows) for a change with more changed lines than this, counted
+    /// after identical hunks collapse, lockfiles and binaries left out.
+    pub max_changed_lines: usize,
+    /// ... or whose prompt is longer than this (estimated: chars / 4).
+    pub max_prompt_tokens: usize,
+    /// Diff lines the local agent's commit prompt carries (50 per file);
+    /// Copilot's prompt keeps the tab's 800.
+    pub commit_budget: usize,
+}
+
+impl Default for LocalLlmConfig {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            path: String::new(),
+            release_repo: "dhishumb/kludge".into(),
+            release_tag: "models-v2".into(),
+            release_asset: Vec::new(),
+            sha256: String::new(),
+            idle_unload_minutes: 15,
+            max_tokens: 512,
+            ctx: 8192,
+            threads: 0,
+            compute: "auto".into(),
+            max_changed_lines: 300,
+            max_prompt_tokens: 2500,
+            commit_budget: 400,
+        }
+    }
+}
+
+impl LocalLlmConfig {
+    /// The GGUF this config names under `models_dir` (the bundled
+    /// embedder's `resolved_model_dir`): `path` when set, else
+    /// `<models_dir>/llm/<model>/model.gguf`; `None` when neither is set.
+    pub fn model_path(&self, models_dir: &std::path::Path) -> Option<PathBuf> {
+        if !self.path.trim().is_empty() {
+            return Some(expand_tilde(&self.path));
+        }
+        let m = self.model.trim();
+        (!m.is_empty()).then(|| models_dir.join("llm").join(m).join("model.gguf"))
+    }
+
+    /// `idle_unload_minutes` as a duration (`ZERO` = keep it resident).
+    pub fn idle_unload(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.idle_unload_minutes.saturating_mul(60))
+    }
 }
 
 /// Which embedder implementation to use. `ollama` (default) preserves
@@ -1110,8 +1194,9 @@ pub struct AgentConfig {
     /// to `http://localhost:11434` when missing.
     #[serde(default)]
     pub endpoint: Option<String>,
-    /// Model tag for `kind = "ollama"` (e.g. `llama3.1:8b`). Ignored
-    /// otherwise. Required when `kind = "ollama"`.
+    /// Model tag for `kind = "ollama"` (e.g. `llama3.1:8b`); required
+    /// there. For `kind = "local"`: a model directory name under
+    /// `<models>/llm/` or a `.gguf` path, overriding `[router.local]`.
     #[serde(default)]
     pub model: Option<String>,
     /// Catalog of models the agent can serve. When empty, the agent
@@ -1234,6 +1319,7 @@ impl Default for RouterConfig {
             mode: "rules".into(),
             fallback: "ollama".into(),
             embeddings: EmbeddingsConfig::default(),
+            local: LocalLlmConfig::default(),
         }
     }
 }
@@ -1558,6 +1644,36 @@ threads             = 4
 # release_repo  = "dhishumb/kludge"
 # release_tag   = "models-v1"          # pin per release
 # release_asset = "kludge-models-bge-small-en-v1.5.tar.gz"
+
+# In-process LLM for agents of `kind = "local"` (feature bundled-llm,
+# default-on). Nothing loads until the first local turn, and the model is
+# dropped again after `idle_unload_minutes` without one (0 = keep it).
+# `kludge fetch-models --llm` downloads it into
+# ~/.kludge/models/llm/<model>/model.gguf; `path` names a GGUF directly
+# instead. With both empty a local agent answers "local: no model
+# (kludge fetch-models --llm)" and the next holder of the role drafts.
+# Size routing (the Git tab's commit / PR drafts): a local holder is
+# passed over for the next one when the change - identical hunks across
+# files counted once, lockfiles and binaries left out - has more than
+# `max_changed_lines` changed lines, or its prompt is over
+# `max_prompt_tokens` (characters / 4). `commit_budget` caps the diff
+# lines of the local agent's commit prompt (Copilot's keeps 800).
+# See docs/guides/local-model.md.
+[router.local]
+model               = ""        # filled in when the models-v2 release exists
+path                = ""
+release_repo        = "dhishumb/kludge"
+release_tag         = "models-v2"
+release_asset       = []        # the release's file(s), in order
+sha256              = ""        # of the whole asset, parts joined
+idle_unload_minutes = 15
+max_tokens          = 512
+ctx                 = 8192
+threads             = 0         # 0 = one per core (the CPU path)
+compute             = "auto"    # "auto" (Metal, else the CPU) | "cpu" | "metal"
+max_changed_lines   = 300
+max_prompt_tokens   = 2500
+commit_budget       = 400
 
 # Local Ollama 8B - general-purpose chat + answers kludge usage questions.
 # `roles = [..., "help", ...]` opts this agent into the auto-generated
@@ -2107,6 +2223,15 @@ impl Config {
         self.agents
             .iter()
             .find(|a| a.roles.iter().any(|r| r == role))
+    }
+
+    /// Every agent whose `roles` list contains `role`, in config order:
+    /// the Git tab's drafts try each in turn before the ollama rescue.
+    pub fn agents_with_role(&self, role: &str) -> Vec<&AgentConfig> {
+        self.agents
+            .iter()
+            .filter(|a| a.roles.iter().any(|r| r == role))
+            .collect()
     }
 
     /// The agent config Ask mode should use: `[search] ask_agent` when it
@@ -2946,5 +3071,83 @@ mod tests {
         assert_eq!(bind.agent, "claude");
         assert_eq!(bind.model, "opus");
         assert_eq!(bind.confirm, Some(true));
+    }
+
+    #[test]
+    fn agents_with_role_keeps_config_order() {
+        let src = r#"
+            [[agents]]
+            name = "a"
+            kind = "echo"
+            roles = ["chat"]
+
+            [[agents]]
+            name = "local"
+            kind = "local"
+            roles = ["commit", "pr_comment"]
+
+            [[agents]]
+            name = "copilot-cheap"
+            kind = "acp"
+            roles = ["commit"]
+
+            [[agents]]
+            name = "copilot"
+            kind = "acp"
+            roles = ["pr_comment", "commit"]
+        "#;
+        let cfg: Config = toml::from_str(src).unwrap();
+        let names = |role: &str| -> Vec<String> {
+            cfg.agents_with_role(role)
+                .iter()
+                .map(|a| a.name.clone())
+                .collect()
+        };
+        assert_eq!(names("commit"), ["local", "copilot-cheap", "copilot"]);
+        assert_eq!(names("pr_comment"), ["local", "copilot"]);
+        assert!(names("review").is_empty());
+        assert_eq!(cfg.agent_with_role("commit").unwrap().name, "local");
+    }
+
+    #[test]
+    fn router_local_defaults_parse_and_default_toml_round_trips() {
+        // The shipped document's block is exactly the defaults.
+        let shipped: Config = toml::from_str(DEFAULT_TOML).unwrap();
+        assert_eq!(shipped.router.local, LocalLlmConfig::default());
+        let (loaded, warnings) = Config::from_toml_str(DEFAULT_TOML).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(loaded.router.local, LocalLlmConfig::default());
+        let d = LocalLlmConfig::default();
+        assert_eq!(d.idle_unload_minutes, 15);
+        assert_eq!(d.max_tokens, 512);
+        assert_eq!(d.ctx, 8192);
+        assert_eq!(d.release_tag, "models-v2");
+        assert_eq!(d.release_repo, "dhishumb/kludge");
+        assert_eq!(d.max_changed_lines, 300);
+        assert_eq!(d.max_prompt_tokens, 2500);
+        assert!(d.model.is_empty() && d.release_asset.is_empty() && d.sha256.is_empty());
+        // An older document (no [router.local]) parses unchanged.
+        let old: Config = toml::from_str("[router]\nmode = \"rules\"\n").unwrap();
+        assert_eq!(old.router.local, LocalLlmConfig::default());
+        assert_eq!(old.router.mode, "rules");
+        // A partial block keeps the rest default; a list of parts parses.
+        let set: Config = toml::from_str(
+            "[router.local]\nmodel = \"qwen3-4b\"\nrelease_asset = [\"m.part1\", \"m.part2\"]\nidle_unload_minutes = 0\n",
+        )
+        .unwrap();
+        assert_eq!(set.router.local.release_asset, ["m.part1", "m.part2"]);
+        assert_eq!(set.router.local.max_tokens, 512);
+        assert!(set.router.local.idle_unload().is_zero());
+        let dir = std::path::Path::new("/m");
+        assert_eq!(
+            set.router.local.model_path(dir).unwrap(),
+            std::path::Path::new("/m/llm/qwen3-4b/model.gguf")
+        );
+        assert_eq!(LocalLlmConfig::default().model_path(dir), None);
+        let explicit = LocalLlmConfig {
+            path: "/x/y.gguf".into(),
+            ..set.router.local.clone()
+        };
+        assert_eq!(explicit.model_path(dir).unwrap(), std::path::Path::new("/x/y.gguf"));
     }
 }

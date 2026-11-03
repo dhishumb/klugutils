@@ -31,24 +31,8 @@ const LEFT_OUT_ROOM: usize = 1_500;
 const SUBJECT_CHARS: usize = 100;
 
 /// The system prompt for a PR description (the review's `p` and the ship
-/// pipeline's PR step). No `#` headings: the PR-create path drops every
-/// line starting with `#` before `gh pr create`.
-pub const SYSTEM_PROMPT: &str = "You write GitHub pull-request descriptions from a diff. \
-     Output ONLY the description itself - no preamble (never \"Here is\", \"Below is\", \
-     \"Title:\"), no meta-explanation, no code fences, no backticks around the whole text, \
-     and no markdown headings: never start a line with the hash character.\n\n\
-     Format exactly:\n\
-     - Line 1: the PR title, at most 72 characters, imperative mood, no trailing period.\n\
-     - Line 2: blank.\n\
-     - Then one summary paragraph: what the change does and why.\n\
-     - Then a blank line and 3-6 bullet lines starting with `- `, describing the changes \
-     by area in terms of behaviour - what now happens differently - taken from the diff. \
-     Do not list or restate the commit messages; they are context only.\n\
-     - Then a blank line, the plain line `Notes for reviewers:`, and 2-4 bullet lines \
-     starting with `- `: risky spots, what to test, follow-ups.\n\n\
-     Cover every significant area in the file list, not only the first file of the diff. \
-     Files named as left out of the diff changed too: mention them from their names and \
-     sizes when they matter.";
+/// pipeline's PR step); its text lives in `draft_prompt`.
+pub use crate::draft_prompt::PR_DESCRIPTION_SYSTEM_PROMPT as SYSTEM_PROMPT;
 
 /// What the prompt is built from ([`gather`] fetches it).
 #[derive(Clone, Debug, Default)]

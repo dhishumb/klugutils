@@ -15,6 +15,7 @@ pub mod acp;
 pub mod coder;
 pub mod echo;
 pub mod embeddings;
+pub mod local;
 pub mod ollama;
 pub mod plan;
 pub mod router;
@@ -23,6 +24,11 @@ pub mod router;
 pub use kludge_kg::index;
 pub use kludge_kg::index::Index;
 pub use kludge_kg::walk;
+
+/// The vendored in-process LLM (`vendor/aalpaca-lite`), for callers that
+/// drive a model directly (`kludge slm bench`).
+#[cfg(feature = "bundled-llm")]
+pub use aalpaca_lite;
 
 /// Events streamed from an agent back to the chat pane.
 pub enum AgentEvent {
@@ -109,12 +115,15 @@ impl AgentRegistry {
     }
 
     /// Registry seeded with every kind that ships in `kludge-agents`
-    /// itself: echo, acp, ollama.
+    /// itself: echo, acp, ollama, and local (the in-process LLM) under
+    /// `bundled-llm`.
     pub fn with_builtins() -> Self {
         let mut r = Self::empty();
         r.register(Box::new(echo::EchoFactory));
         r.register(Box::new(acp::AcpFactory));
         r.register(Box::new(ollama::OllamaFactory));
+        #[cfg(feature = "bundled-llm")]
+        r.register(Box::new(local::LocalFactory));
         r
     }
 

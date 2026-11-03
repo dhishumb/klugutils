@@ -42,6 +42,7 @@ pub(crate) fn disk_kind(p: &Path) -> Option<PathKind> {
 /// shell completion offers the rest (`completions::top_words`).
 pub(crate) const DISPATCH_WORDS: &[&str] = &[
     "kg",
+    "slm",
     "http",
     "notes",
     "cloud",

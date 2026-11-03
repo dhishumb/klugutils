@@ -3,6 +3,96 @@
 version = 4
 
 [[package]]
+name = "aalpaca-gguf"
+version = "5.19.0"
+dependencies = [
+ "aalpaca-kernels-portable",
+ "bytemuck",
+ "half",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "aalpaca-kernels-metal"
+version = "5.19.0"
+dependencies = [
+ "objc2",
+ "objc2-foundation",
+ "objc2-metal",
+]
+
+[[package]]
+name = "aalpaca-kernels-portable"
+version = "5.19.0"
+dependencies = [
+ "bytemuck",
+ "half",
+ "memmap2",
+]
+
+[[package]]
+name = "aalpaca-lite"
+version = "5.19.0"
+dependencies = [
+ "aalpaca-gguf",
+ "aalpaca-kernels-metal",
+ "aalpaca-kernels-portable",
+ "aalpaca-quant",
+ "aalpaca-sample",
+ "aalpaca-tensor",
+ "aalpaca-tokenize",
+ "bytemuck",
+ "half",
+ "memmap2",
+ "rayon",
+ "serde_json",
+ "sha2",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
+name = "aalpaca-quant"
+version = "5.19.0"
+dependencies = [
+ "aalpaca-gguf",
+ "aalpaca-kernels-portable",
+ "bytemuck",
+ "half",
+ "rayon",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "aalpaca-sample"
+version = "5.19.0"
+dependencies = [
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "aalpaca-tensor"
+version = "5.19.0"
+dependencies = [
+ "aalpaca-kernels-portable",
+ "bytemuck",
+ "half",
+ "rayon",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "aalpaca-tokenize"
+version = "5.19.0"
+dependencies = [
+ "aalpaca-gguf",
+ "regex",
+ "thiserror 2.0.18",
+ "tracing",
+]
+
+[[package]]
 name = "addr2line"
 version = "0.25.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -704,6 +794,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3078c7629b62d3f0439517fa394996acacc5cbc91c5a20d8c658e77abd503a71"
 dependencies = [
  "generic-array",
+]
+
+[[package]]
+name = "block2"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cdeb9d870516001442e364c5220d3574d2da8dc765554b4a617230d33fa58ef5"
+dependencies = [
+ "objc2",
 ]
 
 [[package]]
@@ -2813,6 +2912,7 @@ version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ea2d84b969582b4b1864a92dc5d27cd2b77b622a8d79306834f1be5ba20d84b"
 dependencies = [
+ "bytemuck",
  "cfg-if",
  "crunchy",
  "num-traits",
@@ -3521,6 +3621,7 @@ dependencies = [
 name = "kludge-agents"
 version = "5.19.1"
 dependencies = [
+ "aalpaca-lite",
  "fastembed",
  "kludge-config",
  "kludge-kg",
@@ -3819,6 +3920,7 @@ dependencies = [
 name = "kludge-tab-git"
 version = "5.19.1"
 dependencies = [
+ "aalpaca-lite",
  "arboard",
  "crossterm",
  "dirs 5.0.1",
@@ -5305,6 +5407,19 @@ dependencies = [
  "bitflags 2.11.1",
  "objc2",
  "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-metal"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a0125f776a10d00af4152d74616409f0d4a2053a6f57fa5b7d6aa2854ac04794"
+dependencies = [
+ "bitflags 2.11.1",
+ "block2",
+ "objc2",
+ "objc2-core-foundation",
+ "objc2-foundation",
 ]
 
 [[package]]

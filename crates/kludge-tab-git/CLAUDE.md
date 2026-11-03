@@ -589,6 +589,76 @@ pool). New spawns: use `spawn_cmd` / `spawn_std`, never
 daemon's and standalone's start): a `#[cfg(test)]` gate covered only
 this crate's tests, and kludge-core's wrote the user's file.
 
+## Draft prompts and the role walk (`draft_prompt.rs`, 6.0)
+
+**The prompts are one public module**, `kludge_tab_git::draft_prompt`,
+so `kludge slm` (dataset, eval, bench) builds exactly what the tab
+sends: `COMMIT_SYSTEM_PROMPT`, `commit_user_prompt(stat, diff, budget)`,
+`PR_DESCRIPTION_SYSTEM_PROMPT` (`pr_draft::SYSTEM_PROMPT` re-exports it)
+and `pr_description_prompt` (= `pr_draft::build_prompt`),
+`PR_COMMENT_SYSTEM_PROMPT` / `pr_comment_user_prompt(number, diff)`,
+`PR_APPROVE_SYSTEM_PROMPT`, `truncate_diff_per_file`. The tab's own
+builders (`read_staged`, `build_commit_prompts`, `read_pr_diff`,
+`build_pr_comment_prompts`) only fetch the text and call these. Golden
+tests (`draft_prompt_tests.rs`, files in `src/draft_prompt_golden/`)
+were captured from the builders **before** the move:
+`commit_user_prompt_matches_the_old_builder` (a one-file change and 20
+files of 60 lines, both caps hit), `pr_prompts_match_the_old_builders`
+(the description over a fixture input, the comment over a fake `gh pr
+diff`, every system prompt). A non-local agent's prompt is byte-identical
+to 5.19's.
+
+**Budgets.** `DiffBudget::COPILOT` (50 lines a file, 800 in all, no
+collapse) is the prompt every agent but a local one gets.
+`DiffBudget::local(n)` (`[router.local] commit_budget`, 400) first runs
+`collapse_repeated_hunks`: hunks whose `+` / `-` lines are identical in
+two or more files become one hunk under `same change in 30 files: a.py,
+b.py, c.py, ... (+27)` at the first one's place (a file left with no hunk
+of its own loses its header); different hunks never merge. The
+truncation treats a `same change in` line as a section start too.
+
+**Size** (`change_size(diff)`): changed lines (`+` / `-`) of the
+collapsed diff, lockfiles (`*.lock`, `package-lock.json`, `yarn.lock`,
+`pnpm-lock.yaml`, `npm-shrinkwrap.json`: `is_lockfile`) and binary files
+left out; files counted the same way. No file-count limit.
+
+**The role walk** (`run_body_draft(DraftPrompts, system, holders,
+[router.local], rescue endpoint, rescue model, tx, ctx)`): the commit
+(`commit`), PR approve / comment and PR-create (`pr_comment`) drafts take
+`Config::agents_with_role(role)` - every holder, in config order - and try
+each through `try_primary_agent`; the ollama rescue (the first
+ollama-kind agent, else localhost + llama3.1:8b) runs only when every
+holder produced nothing. A `local`-kind holder that another holder
+follows is passed over when `local_skip_reason` says so - the change over
+`max_changed_lines` (300) or the system + user prompt over
+`max_prompt_tokens` (2500, chars / 4) - and the next holder's first
+notice says why: `drafting via copilot (412 distinct lines > 300 for
+local)`. The limits never skip the last holder. A failure says `<name>
+failed (<reason>) - trying <next>` (the last one: `- falling back to
+ollama`). `DraftPrompts { general, local, size }`: the local holder gets
+`local` (the local budget), everyone else `general`; PR drafts carry one
+text for both and the diff's size (an approval: no size). The first
+status line is `drafting_label` (the first holder, as before). The ship
+pipeline's draft (`spawn_ship_draft`, `[coder.ship] draft_agent`) is
+unchanged: one agent, no walk.
+
+`draft_once(cfg, system, prompt, ctx) -> Result<String, String>`: one
+draft through the tab's own agent path, the text collected (`slm eval`'s
+path).
+
+Tests (`draft_prompt_tests.rs`): the two goldens,
+`identical_hunks_across_files_collapse_to_one` (30 files, size 2 lines,
+the local prompt's regression golden), `different_hunks_never_collapse`,
+`lockfiles_and_binaries_are_left_out_of_the_size`,
+`the_local_skip_rule_names_its_reason`, and `walk::` over the real path
+(a dev-dependency turns on `kludge-agents/bundled-llm`; the `local`
+holder runs the tiny fixture GGUF, the rescue is a fake ollama on a
+loopback port that records whether it was reached):
+`a_failed_first_role_holder_falls_to_the_second` (a local holder with no
+model file, then `echo`), `a_large_distinct_change_skips_local_for_copilot`,
+`a_large_change_with_only_local_holding_the_role_still_drafts_locally`,
+`with_no_role_holder_the_ollama_rescue_still_runs`.
+
 ## Navigation
 
 | Key            | Action                                  |

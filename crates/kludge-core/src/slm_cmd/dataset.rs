@@ -1,0 +1,385 @@
+//! `kludge slm dataset`: the user's own commits as mlx-lm chat lines.
+//!
+//! Per commit, `git diff <c>^ <c> --stat` and the diff (secret-looking
+//! paths left out of both) go through the Git tab's own
+//! `draft_prompt::commit_user_prompt` at the **local** budget (repeated
+//! hunks collapsed, `[router.local] commit_budget` lines), so training
+//! sees exactly what the local model is sent; the target is the commit
+//! message with its trailers stripped.
+//!
+//! Skipped and counted: merges, root commits, other authors (`git config
+//! user.email`, or `--author`), `wip` / `fixup!` / `squash!` / `Merge`
+//! subjects, messages under 10 characters, commits that only touch secret
+//! paths, changes past `[router.local] max_changed_lines` (the local model
+//! is never sent those) and prompts over `--max-chars` (skipped, never
+//! re-truncated). The newest `--holdout` kept commits across repos go to
+//! `eval.jsonl`; the rest split 90/10 into `train` / `valid` by a seeded
+//! hash, so a rerun gives identical files.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use kludge_tab_git::draft_prompt::{COMMIT_SYSTEM_PROMPT, DiffBudget, change_size, commit_user_prompt};
+use sha2::{Digest, Sha256};
+
+use super::{SlmEnv, commit_change, git, percentile, private_dir, private_file};
+use crate::cli_out::{Args, Out, Usage, table};
+
+/// `slm dataset`'s flags.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DatasetArgs {
+    pub repos: Vec<PathBuf>,
+    pub all: bool,
+    pub since: Option<String>,
+    pub author: Option<String>,
+    pub holdout: usize,
+    pub max_chars: usize,
+    pub seed: u64,
+}
+
+pub(super) fn parse(a: &mut Args) -> Result<DatasetArgs, Usage> {
+    let repos: Vec<PathBuf> = a.values(&["--repo"])?.into_iter().map(PathBuf::from).collect();
+    let all = a.flag(&["--all"]);
+    if repos.is_empty() && !all {
+        return Err(Usage("name a repo (--repo <root>) or --all".into()));
+    }
+    Ok(DatasetArgs {
+        repos,
+        all,
+        since: a.value(&["--since"])?,
+        author: a.value(&["--author"])?,
+        holdout: a.number(&["--holdout"], 30)?,
+        max_chars: a.number(&["--max-chars"], 12_000)?,
+        seed: a.number(&["--seed"], 7)? as u64,
+    })
+}
+
+/// One kept commit.
+#[derive(Debug, Clone)]
+pub(crate) struct Example {
+    pub repo: PathBuf,
+    pub commit: String,
+    pub time: i64,
+    pub prompt: String,
+    pub target: String,
+}
+
+/// What `collect` found.
+#[derive(Debug, Default)]
+pub(crate) struct Built {
+    pub examples: Vec<Example>,
+    pub skips: BTreeMap<String, usize>,
+    pub repos: Vec<PathBuf>,
+    pub seen: usize,
+}
+
+/// A commit as `git log` lists it.
+struct RawCommit {
+    hash: String,
+    parents: usize,
+    email: String,
+    time: i64,
+    message: String,
+}
+
+fn log(repo: &Path, since: Option<&str>) -> Result<Vec<RawCommit>, String> {
+    let since_arg = since.map(|s| format!("--since={s}"));
+    let mut args = vec!["log", "--format=%H%x1f%P%x1f%ae%x1f%ct%x1f%B%x1e"];
+    if let Some(s) = &since_arg {
+        args.push(s);
+    }
+    let out = git(repo, &args)?;
+    Ok(out
+        .split('\x1e')
+        .filter_map(|rec| {
+            let rec = rec.trim_start_matches('\n');
+            let mut f = rec.splitn(5, '\x1f');
+            let hash = f.next()?.trim().to_string();
+            if hash.is_empty() {
+                return None;
+            }
+            let parents = f.next()?.split_whitespace().count();
+            let email = f.next()?.trim().to_string();
+            let time = f.next()?.trim().parse().unwrap_or(0);
+            let message = f.next().unwrap_or("").to_string();
+            Some(RawCommit {
+                hash,
+                parents,
+                email,
+                time,
+                message,
+            })
+        })
+        .collect())
+}
+
+/// The trailer keys stripped from targets: the model must never learn to
+/// invent them.
+const TRAILERS: [&str; 3] = ["co-authored-by:", "signed-off-by:", "change-id:"];
+
+/// `msg` without its trailers (`Co-Authored-By:`, `Signed-off-by:`,
+/// `Change-Id:`) and trailing blank lines.
+pub(crate) fn strip_trailers(msg: &str) -> String {
+    let kept: Vec<&str> = msg
+        .lines()
+        .filter(|l| {
+            let low = l.trim_start().to_ascii_lowercase();
+            !TRAILERS.iter().any(|t| low.starts_with(t))
+        })
+        .collect();
+    kept.join("\n").trim_end().to_string()
+}
+
+/// A subject the dataset never learns from.
+pub(crate) fn skip_subject(subject: &str) -> bool {
+    let s = subject.trim();
+    let low = s.to_ascii_lowercase();
+    low == "wip"
+        || low.starts_with("wip ")
+        || low.starts_with("wip:")
+        || s.starts_with("fixup!")
+        || s.starts_with("squash!")
+        || s.starts_with("Merge")
+}
+
+fn bump(skips: &mut BTreeMap<String, usize>, why: &str) {
+    *skips.entry(why.to_string()).or_default() += 1;
+}
+
+/// Every kept commit of `repos`, the skips counted by reason.
+pub(crate) fn collect(
+    repos: &[PathBuf],
+    args: &DatasetArgs,
+    local: &kludge_config::LocalLlmConfig,
+) -> Result<Built, String> {
+    let mut b = Built {
+        repos: repos.to_vec(),
+        ..Default::default()
+    };
+    let budget = DiffBudget::local(local.commit_budget);
+    for repo in repos {
+        let me = match &args.author {
+            Some(a) => a.clone(),
+            None => git(repo, &["config", "user.email"])
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default(),
+        };
+        for c in log(repo, args.since.as_deref())? {
+            b.seen += 1;
+            if c.parents > 1 {
+                bump(&mut b.skips, "merge");
+                continue;
+            }
+            if c.parents == 0 {
+                bump(&mut b.skips, "root commit");
+                continue;
+            }
+            if !me.is_empty() && !c.email.eq_ignore_ascii_case(&me) {
+                bump(&mut b.skips, "another author");
+                continue;
+            }
+            let target = strip_trailers(&c.message);
+            if skip_subject(target.lines().next().unwrap_or("")) {
+                bump(&mut b.skips, "wip / fixup / squash / merge subject");
+                continue;
+            }
+            if target.chars().count() < 10 {
+                bump(&mut b.skips, "message under 10 characters");
+                continue;
+            }
+            let (stat, diff) = commit_change(repo, &c.hash, true)?;
+            if stat.is_empty() {
+                bump(&mut b.skips, "only secret paths changed");
+                continue;
+            }
+            if local.max_changed_lines > 0 && change_size(&diff).lines > local.max_changed_lines {
+                bump(&mut b.skips, "over the local size limit");
+                continue;
+            }
+            let prompt = commit_user_prompt(&stat, &diff, budget);
+            if prompt.chars().count() > args.max_chars {
+                bump(&mut b.skips, "prompt over --max-chars");
+                continue;
+            }
+            b.examples.push(Example {
+                repo: repo.clone(),
+                commit: c.hash,
+                time: c.time,
+                prompt,
+                target,
+            });
+        }
+    }
+    Ok(b)
+}
+
+/// The split: (eval newest first, train, valid).
+pub(crate) fn split(mut ex: Vec<Example>, holdout: usize, seed: u64) -> (Vec<Example>, Vec<Example>, Vec<Example>) {
+    ex.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.commit.cmp(&b.commit)));
+    let rest = ex.split_off(holdout.min(ex.len()));
+    let eval = ex;
+    let mut rest: Vec<(String, Example)> = rest
+        .into_iter()
+        .map(|e| {
+            let k = Sha256::digest(format!("{seed}:{}", e.commit).as_bytes());
+            (format!("{k:x}"), e)
+        })
+        .collect();
+    rest.sort_by(|a, b| a.0.cmp(&b.0));
+    let n_valid = if rest.len() >= 2 {
+        (rest.len() / 10).max(1)
+    } else {
+        0
+    };
+    let mut it = rest.into_iter().map(|(_, e)| e);
+    let valid: Vec<Example> = it.by_ref().take(n_valid).collect();
+    let train: Vec<Example> = it.collect();
+    (eval, train, valid)
+}
+
+/// One mlx-lm chat line; `with_source` adds `commit` and `repo` (eval).
+pub(crate) fn line(e: &Example, with_source: bool) -> String {
+    let mut v = serde_json::json!({
+        "messages": [
+            {"role": "system", "content": COMMIT_SYSTEM_PROMPT},
+            {"role": "user", "content": e.prompt},
+            {"role": "assistant", "content": e.target},
+        ]
+    });
+    if with_source {
+        v["commit"] = e.commit.clone().into();
+        v["repo"] = e.repo.display().to_string().into();
+    }
+    v.to_string()
+}
+
+fn lines(ex: &[Example], with_source: bool) -> String {
+    let mut s = String::new();
+    for e in ex {
+        s.push_str(&line(e, with_source));
+        s.push('\n');
+    }
+    s
+}
+
+/// Write the dataset into `out` (0700; files 0600); the manifest.
+pub(crate) fn write(out: &Path, b: Built, args: &DatasetArgs, local: &kludge_config::LocalLlmConfig) -> Result<serde_json::Value, String> {
+    private_dir(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    let lens: Vec<f64> = b.examples.iter().map(|e| e.prompt.chars().count() as f64).collect();
+    let kept = b.examples.len();
+    let (eval, train, valid) = split(b.examples, args.holdout, args.seed);
+    for (name, ex, src) in [
+        ("train.jsonl", &train, false),
+        ("valid.jsonl", &valid, false),
+        ("eval.jsonl", &eval, true),
+    ] {
+        private_file(&out.join(name), &lines(ex, src)).map_err(|e| format!("{name}: {e}"))?;
+    }
+    let manifest = serde_json::json!({
+        "repos": b.repos.iter().map(|r| r.display().to_string()).collect::<Vec<_>>(),
+        "commits_seen": b.seen,
+        "kept": kept,
+        "train": train.len(),
+        "valid": valid.len(),
+        "eval": eval.len(),
+        "skipped": b.skips,
+        "holdout": eval.iter().map(|e| e.commit.clone()).collect::<Vec<_>>(),
+        "seed": args.seed,
+        "max_chars": args.max_chars,
+        "commit_budget": local.commit_budget,
+        "max_changed_lines": local.max_changed_lines,
+        "prompt_chars_p50": percentile(&lens, 50.0),
+        "prompt_chars_p95": percentile(&lens, 95.0),
+        "system_prompt_sha256": format!("{:x}", Sha256::digest(COMMIT_SYSTEM_PROMPT.as_bytes())),
+    });
+    private_file(
+        &out.join("manifest.json"),
+        &serde_json::to_string_pretty(&manifest).unwrap_or_default(),
+    )
+    .map_err(|e| format!("manifest.json: {e}"))?;
+    Ok(manifest)
+}
+
+/// The repos under `[git] repos` (a repo itself, or a folder of them up to
+/// four levels deep; hidden dirs, `node_modules`, `target` skipped).
+pub(crate) fn configured_repos(roots: &[String]) -> Vec<PathBuf> {
+    fn walk(d: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+        if d.join(".git").exists() {
+            out.push(d.to_path_buf());
+            return;
+        }
+        if depth == 0 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(d) else { return };
+        let mut kids: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .filter(|p| {
+                let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                !n.starts_with('.') && !matches!(n, "node_modules" | "target" | "build")
+            })
+            .collect();
+        kids.sort();
+        for k in kids {
+            walk(&k, depth - 1, out);
+        }
+    }
+    let mut out = Vec::new();
+    for r in roots {
+        let p = match r.strip_prefix("~/") {
+            Some(rest) => dirs::home_dir().unwrap_or_default().join(rest),
+            None => PathBuf::from(r),
+        };
+        walk(&p, 4, &mut out);
+    }
+    out.dedup();
+    out
+}
+
+pub(super) fn exec(env: &SlmEnv, a: &DatasetArgs, json: bool) -> Out {
+    let started = std::time::Instant::now();
+    let mut repos = a.repos.clone();
+    if a.all {
+        repos.extend(configured_repos(&env.config.git.repos));
+    }
+    if repos.is_empty() {
+        return Out::failure("slm dataset: no repos (`[git] repos` lists none)");
+    }
+    let local = &env.config.router.local;
+    let built = match collect(&repos, a, local) {
+        Ok(b) => b,
+        Err(e) => return Out::failure(format!("slm dataset: {e}")),
+    };
+    let out_dir = env.dir.join("data").join(&env.stamp);
+    let manifest = match write(&out_dir, built, a, local) {
+        Ok(m) => m,
+        Err(e) => return Out::failure(format!("slm dataset: {e}")),
+    };
+    let mut rows = vec![
+        vec!["seen".to_string(), manifest["commits_seen"].to_string()],
+        vec!["kept".to_string(), manifest["kept"].to_string()],
+        vec![
+            "train / valid / eval".to_string(),
+            format!("{} / {} / {}", manifest["train"], manifest["valid"], manifest["eval"]),
+        ],
+    ];
+    if let Some(skips) = manifest["skipped"].as_object() {
+        for (why, n) in skips {
+            rows.push(vec![format!("skipped: {why}"), n.to_string()]);
+        }
+    }
+    rows.push(vec![
+        "prompt chars p50 / p95".to_string(),
+        format!("{} / {}", manifest["prompt_chars_p50"], manifest["prompt_chars_p95"]),
+    ]);
+    rows.push(vec![
+        "took".to_string(),
+        format!("{:.1} s", started.elapsed().as_secs_f64()),
+    ]);
+    rows.push(vec!["written".to_string(), out_dir.display().to_string()]);
+    let mut value = manifest;
+    value["path"] = out_dir.display().to_string().into();
+    Out::data(json, value, table(&rows))
+}

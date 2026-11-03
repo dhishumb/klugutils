@@ -1,0 +1,830 @@
+Write a commit message for the staged change.
+
+=== FILES CHANGED (20) ===
+src/m00.rs | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/m01.rs | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/m02.rs | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/m03.rs | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/m04.rs | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/m05.rs | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/m06.rs | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/m07.rs | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/m08.rs | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/m09.rs | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/m10.rs | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/m11.rs | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/m12.rs | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/m13.rs | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/m14.rs | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/m15.rs | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/m16.rs | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/m17.rs | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/m18.rs | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ src/m19.rs | 60 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+ 20 files changed, 1200 insertions(+)
+
+=== DIFF ===
+```diff
+diff --git a/src/m00.rs b/src/m00.rs
+new file mode 100644
+index 0000000..fc677a9
+--- /dev/null
++++ b/src/m00.rs
+@@ -0,0 +1,60 @@
++pub fn f0_0() -> u32 { 0 }
++pub fn f0_1() -> u32 { 1 }
++pub fn f0_2() -> u32 { 2 }
++pub fn f0_3() -> u32 { 3 }
++pub fn f0_4() -> u32 { 4 }
++pub fn f0_5() -> u32 { 5 }
++pub fn f0_6() -> u32 { 6 }
++pub fn f0_7() -> u32 { 7 }
++pub fn f0_8() -> u32 { 8 }
++pub fn f0_9() -> u32 { 9 }
++pub fn f0_10() -> u32 { 10 }
++pub fn f0_11() -> u32 { 11 }
++pub fn f0_12() -> u32 { 12 }
++pub fn f0_13() -> u32 { 13 }
++pub fn f0_14() -> u32 { 14 }
++pub fn f0_15() -> u32 { 15 }
++pub fn f0_16() -> u32 { 16 }
++pub fn f0_17() -> u32 { 17 }
++pub fn f0_18() -> u32 { 18 }
++pub fn f0_19() -> u32 { 19 }
++pub fn f0_20() -> u32 { 20 }
++pub fn f0_21() -> u32 { 21 }
++pub fn f0_22() -> u32 { 22 }
++pub fn f0_23() -> u32 { 23 }
++pub fn f0_24() -> u32 { 24 }
++pub fn f0_25() -> u32 { 25 }
++pub fn f0_26() -> u32 { 26 }
++pub fn f0_27() -> u32 { 27 }
++pub fn f0_28() -> u32 { 28 }
++pub fn f0_29() -> u32 { 29 }
++pub fn f0_30() -> u32 { 30 }
++pub fn f0_31() -> u32 { 31 }
++pub fn f0_32() -> u32 { 32 }
++pub fn f0_33() -> u32 { 33 }
++pub fn f0_34() -> u32 { 34 }
++pub fn f0_35() -> u32 { 35 }
++pub fn f0_36() -> u32 { 36 }
++pub fn f0_37() -> u32 { 37 }
++pub fn f0_38() -> u32 { 38 }
++pub fn f0_39() -> u32 { 39 }
++pub fn f0_40() -> u32 { 40 }
++pub fn f0_41() -> u32 { 41 }
++pub fn f0_42() -> u32 { 42 }
++pub fn f0_43() -> u32 { 43 }
+diff --git a/src/m01.rs b/src/m01.rs
+new file mode 100644
+index 0000000..f097a18
+--- /dev/null
++++ b/src/m01.rs
+@@ -0,0 +1,60 @@
++pub fn f1_0() -> u32 { 0 }
++pub fn f1_1() -> u32 { 1 }
++pub fn f1_2() -> u32 { 2 }
++pub fn f1_3() -> u32 { 3 }
++pub fn f1_4() -> u32 { 4 }
++pub fn f1_5() -> u32 { 5 }
++pub fn f1_6() -> u32 { 6 }
++pub fn f1_7() -> u32 { 7 }
++pub fn f1_8() -> u32 { 8 }
++pub fn f1_9() -> u32 { 9 }
++pub fn f1_10() -> u32 { 10 }
++pub fn f1_11() -> u32 { 11 }
++pub fn f1_12() -> u32 { 12 }
++pub fn f1_13() -> u32 { 13 }
++pub fn f1_14() -> u32 { 14 }
++pub fn f1_15() -> u32 { 15 }
++pub fn f1_16() -> u32 { 16 }
++pub fn f1_17() -> u32 { 17 }
++pub fn f1_18() -> u32 { 18 }
++pub fn f1_19() -> u32 { 19 }
++pub fn f1_20() -> u32 { 20 }
++pub fn f1_21() -> u32 { 21 }
++pub fn f1_22() -> u32 { 22 }
++pub fn f1_23() -> u32 { 23 }
++pub fn f1_24() -> u32 { 24 }
++pub fn f1_25() -> u32 { 25 }
++pub fn f1_26() -> u32 { 26 }
++pub fn f1_27() -> u32 { 27 }
++pub fn f1_28() -> u32 { 28 }
++pub fn f1_29() -> u32 { 29 }
++pub fn f1_30() -> u32 { 30 }
++pub fn f1_31() -> u32 { 31 }
++pub fn f1_32() -> u32 { 32 }
++pub fn f1_33() -> u32 { 33 }
++pub fn f1_34() -> u32 { 34 }
++pub fn f1_35() -> u32 { 35 }
++pub fn f1_36() -> u32 { 36 }
++pub fn f1_37() -> u32 { 37 }
++pub fn f1_38() -> u32 { 38 }
++pub fn f1_39() -> u32 { 39 }
++pub fn f1_40() -> u32 { 40 }
++pub fn f1_41() -> u32 { 41 }
++pub fn f1_42() -> u32 { 42 }
++pub fn f1_43() -> u32 { 43 }
+diff --git a/src/m02.rs b/src/m02.rs
+new file mode 100644
+index 0000000..994cefa
+--- /dev/null
++++ b/src/m02.rs
+@@ -0,0 +1,60 @@
++pub fn f2_0() -> u32 { 0 }
++pub fn f2_1() -> u32 { 1 }
++pub fn f2_2() -> u32 { 2 }
++pub fn f2_3() -> u32 { 3 }
++pub fn f2_4() -> u32 { 4 }
++pub fn f2_5() -> u32 { 5 }
++pub fn f2_6() -> u32 { 6 }
++pub fn f2_7() -> u32 { 7 }
++pub fn f2_8() -> u32 { 8 }
++pub fn f2_9() -> u32 { 9 }
++pub fn f2_10() -> u32 { 10 }
++pub fn f2_11() -> u32 { 11 }
++pub fn f2_12() -> u32 { 12 }
++pub fn f2_13() -> u32 { 13 }
++pub fn f2_14() -> u32 { 14 }
++pub fn f2_15() -> u32 { 15 }
++pub fn f2_16() -> u32 { 16 }
++pub fn f2_17() -> u32 { 17 }
++pub fn f2_18() -> u32 { 18 }
++pub fn f2_19() -> u32 { 19 }
++pub fn f2_20() -> u32 { 20 }
++pub fn f2_21() -> u32 { 21 }
++pub fn f2_22() -> u32 { 22 }
++pub fn f2_23() -> u32 { 23 }
++pub fn f2_24() -> u32 { 24 }
++pub fn f2_25() -> u32 { 25 }
++pub fn f2_26() -> u32 { 26 }
++pub fn f2_27() -> u32 { 27 }
++pub fn f2_28() -> u32 { 28 }
++pub fn f2_29() -> u32 { 29 }
++pub fn f2_30() -> u32 { 30 }
++pub fn f2_31() -> u32 { 31 }
++pub fn f2_32() -> u32 { 32 }
++pub fn f2_33() -> u32 { 33 }
++pub fn f2_34() -> u32 { 34 }
++pub fn f2_35() -> u32 { 35 }
++pub fn f2_36() -> u32 { 36 }
++pub fn f2_37() -> u32 { 37 }
++pub fn f2_38() -> u32 { 38 }
++pub fn f2_39() -> u32 { 39 }
++pub fn f2_40() -> u32 { 40 }
++pub fn f2_41() -> u32 { 41 }
++pub fn f2_42() -> u32 { 42 }
++pub fn f2_43() -> u32 { 43 }
+diff --git a/src/m03.rs b/src/m03.rs
+new file mode 100644
+index 0000000..f99f817
+--- /dev/null
++++ b/src/m03.rs
+@@ -0,0 +1,60 @@
++pub fn f3_0() -> u32 { 0 }
++pub fn f3_1() -> u32 { 1 }
++pub fn f3_2() -> u32 { 2 }
++pub fn f3_3() -> u32 { 3 }
++pub fn f3_4() -> u32 { 4 }
++pub fn f3_5() -> u32 { 5 }
++pub fn f3_6() -> u32 { 6 }
++pub fn f3_7() -> u32 { 7 }
++pub fn f3_8() -> u32 { 8 }
++pub fn f3_9() -> u32 { 9 }
++pub fn f3_10() -> u32 { 10 }
++pub fn f3_11() -> u32 { 11 }
++pub fn f3_12() -> u32 { 12 }
++pub fn f3_13() -> u32 { 13 }
++pub fn f3_14() -> u32 { 14 }
++pub fn f3_15() -> u32 { 15 }
++pub fn f3_16() -> u32 { 16 }
++pub fn f3_17() -> u32 { 17 }
++pub fn f3_18() -> u32 { 18 }
++pub fn f3_19() -> u32 { 19 }
++pub fn f3_20() -> u32 { 20 }
++pub fn f3_21() -> u32 { 21 }
++pub fn f3_22() -> u32 { 22 }
++pub fn f3_23() -> u32 { 23 }
++pub fn f3_24() -> u32 { 24 }
++pub fn f3_25() -> u32 { 25 }
++pub fn f3_26() -> u32 { 26 }
++pub fn f3_27() -> u32 { 27 }
++pub fn f3_28() -> u32 { 28 }
++pub fn f3_29() -> u32 { 29 }
++pub fn f3_30() -> u32 { 30 }
++pub fn f3_31() -> u32 { 31 }
++pub fn f3_32() -> u32 { 32 }
++pub fn f3_33() -> u32 { 33 }
++pub fn f3_34() -> u32 { 34 }
++pub fn f3_35() -> u32 { 35 }
++pub fn f3_36() -> u32 { 36 }
++pub fn f3_37() -> u32 { 37 }
++pub fn f3_38() -> u32 { 38 }
++pub fn f3_39() -> u32 { 39 }
++pub fn f3_40() -> u32 { 40 }
++pub fn f3_41() -> u32 { 41 }
++pub fn f3_42() -> u32 { 42 }
++pub fn f3_43() -> u32 { 43 }
+diff --git a/src/m04.rs b/src/m04.rs
+new file mode 100644
+index 0000000..ad8e387
+--- /dev/null
++++ b/src/m04.rs
+@@ -0,0 +1,60 @@
++pub fn f4_0() -> u32 { 0 }
++pub fn f4_1() -> u32 { 1 }
++pub fn f4_2() -> u32 { 2 }
++pub fn f4_3() -> u32 { 3 }
++pub fn f4_4() -> u32 { 4 }
++pub fn f4_5() -> u32 { 5 }
++pub fn f4_6() -> u32 { 6 }
++pub fn f4_7() -> u32 { 7 }
++pub fn f4_8() -> u32 { 8 }
++pub fn f4_9() -> u32 { 9 }
++pub fn f4_10() -> u32 { 10 }
++pub fn f4_11() -> u32 { 11 }
++pub fn f4_12() -> u32 { 12 }
++pub fn f4_13() -> u32 { 13 }
++pub fn f4_14() -> u32 { 14 }
++pub fn f4_15() -> u32 { 15 }
++pub fn f4_16() -> u32 { 16 }
++pub fn f4_17() -> u32 { 17 }
++pub fn f4_18() -> u32 { 18 }
++pub fn f4_19() -> u32 { 19 }
++pub fn f4_20() -> u32 { 20 }
++pub fn f4_21() -> u32 { 21 }
++pub fn f4_22() -> u32 { 22 }
++pub fn f4_23() -> u32 { 23 }
++pub fn f4_24() -> u32 { 24 }
++pub fn f4_25() -> u32 { 25 }
++pub fn f4_26() -> u32 { 26 }
++pub fn f4_27() -> u32 { 27 }
++pub fn f4_28() -> u32 { 28 }
++pub fn f4_29() -> u32 { 29 }
++pub fn f4_30() -> u32 { 30 }
++pub fn f4_31() -> u32 { 31 }
++pub fn f4_32() -> u32 { 32 }
++pub fn f4_33() -> u32 { 33 }
++pub fn f4_34() -> u32 { 34 }
++pub fn f4_35() -> u32 { 35 }
++pub fn f4_36() -> u32 { 36 }
++pub fn f4_37() -> u32 { 37 }
++pub fn f4_38() -> u32 { 38 }
++pub fn f4_39() -> u32 { 39 }
++pub fn f4_40() -> u32 { 40 }
++pub fn f4_41() -> u32 { 41 }
++pub fn f4_42() -> u32 { 42 }
++pub fn f4_43() -> u32 { 43 }
+diff --git a/src/m05.rs b/src/m05.rs
+new file mode 100644
+index 0000000..03e3d2e
+--- /dev/null
++++ b/src/m05.rs
+@@ -0,0 +1,60 @@
++pub fn f5_0() -> u32 { 0 }
++pub fn f5_1() -> u32 { 1 }
++pub fn f5_2() -> u32 { 2 }
++pub fn f5_3() -> u32 { 3 }
++pub fn f5_4() -> u32 { 4 }
++pub fn f5_5() -> u32 { 5 }
++pub fn f5_6() -> u32 { 6 }
++pub fn f5_7() -> u32 { 7 }
++pub fn f5_8() -> u32 { 8 }
++pub fn f5_9() -> u32 { 9 }
++pub fn f5_10() -> u32 { 10 }
++pub fn f5_11() -> u32 { 11 }
++pub fn f5_12() -> u32 { 12 }
++pub fn f5_13() -> u32 { 13 }
++pub fn f5_14() -> u32 { 14 }
++pub fn f5_15() -> u32 { 15 }
++pub fn f5_16() -> u32 { 16 }
++pub fn f5_17() -> u32 { 17 }
++pub fn f5_18() -> u32 { 18 }
++pub fn f5_19() -> u32 { 19 }
++pub fn f5_20() -> u32 { 20 }
++pub fn f5_21() -> u32 { 21 }
++pub fn f5_22() -> u32 { 22 }
++pub fn f5_23() -> u32 { 23 }
++pub fn f5_24() -> u32 { 24 }
++pub fn f5_25() -> u32 { 25 }
++pub fn f5_26() -> u32 { 26 }
++pub fn f5_27() -> u32 { 27 }
++pub fn f5_28() -> u32 { 28 }
++pub fn f5_29() -> u32 { 29 }
++pub fn f5_30() -> u32 { 30 }
++pub fn f5_31() -> u32 { 31 }
++pub fn f5_32() -> u32 { 32 }
++pub fn f5_33() -> u32 { 33 }
++pub fn f5_34() -> u32 { 34 }
++pub fn f5_35() -> u32 { 35 }
++pub fn f5_36() -> u32 { 36 }
++pub fn f5_37() -> u32 { 37 }
++pub fn f5_38() -> u32 { 38 }
++pub fn f5_39() -> u32 { 39 }
++pub fn f5_40() -> u32 { 40 }
++pub fn f5_41() -> u32 { 41 }
++pub fn f5_42() -> u32 { 42 }
++pub fn f5_43() -> u32 { 43 }
+diff --git a/src/m06.rs b/src/m06.rs
+new file mode 100644
+index 0000000..1529bd8
+--- /dev/null
++++ b/src/m06.rs
+@@ -0,0 +1,60 @@
++pub fn f6_0() -> u32 { 0 }
++pub fn f6_1() -> u32 { 1 }
++pub fn f6_2() -> u32 { 2 }
++pub fn f6_3() -> u32 { 3 }
++pub fn f6_4() -> u32 { 4 }
++pub fn f6_5() -> u32 { 5 }
++pub fn f6_6() -> u32 { 6 }
++pub fn f6_7() -> u32 { 7 }
++pub fn f6_8() -> u32 { 8 }
++pub fn f6_9() -> u32 { 9 }
++pub fn f6_10() -> u32 { 10 }
++pub fn f6_11() -> u32 { 11 }
++pub fn f6_12() -> u32 { 12 }
++pub fn f6_13() -> u32 { 13 }
++pub fn f6_14() -> u32 { 14 }
++pub fn f6_15() -> u32 { 15 }
++pub fn f6_16() -> u32 { 16 }
++pub fn f6_17() -> u32 { 17 }
++pub fn f6_18() -> u32 { 18 }
++pub fn f6_19() -> u32 { 19 }
++pub fn f6_20() -> u32 { 20 }
++pub fn f6_21() -> u32 { 21 }
++pub fn f6_22() -> u32 { 22 }
++pub fn f6_23() -> u32 { 23 }
++pub fn f6_24() -> u32 { 24 }
++pub fn f6_25() -> u32 { 25 }
++pub fn f6_26() -> u32 { 26 }
++pub fn f6_27() -> u32 { 27 }
++pub fn f6_28() -> u32 { 28 }
++pub fn f6_29() -> u32 { 29 }
++pub fn f6_30() -> u32 { 30 }
++pub fn f6_31() -> u32 { 31 }
++pub fn f6_32() -> u32 { 32 }
++pub fn f6_33() -> u32 { 33 }
++pub fn f6_34() -> u32 { 34 }
++pub fn f6_35() -> u32 { 35 }
++pub fn f6_36() -> u32 { 36 }
++pub fn f6_37() -> u32 { 37 }
++pub fn f6_38() -> u32 { 38 }
++pub fn f6_39() -> u32 { 39 }
++pub fn f6_40() -> u32 { 40 }
++pub fn f6_41() -> u32 { 41 }
++pub fn f6_42() -> u32 { 42 }
++pub fn f6_43() -> u32 { 43 }
+diff --git a/src/m07.rs b/src/m07.rs
+new file mode 100644
+index 0000000..c7b5128
+--- /dev/null
++++ b/src/m07.rs
+@@ -0,0 +1,60 @@
++pub fn f7_0() -> u32 { 0 }
++pub fn f7_1() -> u32 { 1 }
++pub fn f7_2() -> u32 { 2 }
++pub fn f7_3() -> u32 { 3 }
++pub fn f7_4() -> u32 { 4 }
++pub fn f7_5() -> u32 { 5 }
++pub fn f7_6() -> u32 { 6 }
++pub fn f7_7() -> u32 { 7 }
++pub fn f7_8() -> u32 { 8 }
++pub fn f7_9() -> u32 { 9 }
++pub fn f7_10() -> u32 { 10 }
++pub fn f7_11() -> u32 { 11 }
++pub fn f7_12() -> u32 { 12 }
++pub fn f7_13() -> u32 { 13 }
++pub fn f7_14() -> u32 { 14 }
++pub fn f7_15() -> u32 { 15 }
++pub fn f7_16() -> u32 { 16 }
++pub fn f7_17() -> u32 { 17 }
++pub fn f7_18() -> u32 { 18 }
++pub fn f7_19() -> u32 { 19 }
++pub fn f7_20() -> u32 { 20 }
++pub fn f7_21() -> u32 { 21 }
++pub fn f7_22() -> u32 { 22 }
++pub fn f7_23() -> u32 { 23 }
++pub fn f7_24() -> u32 { 24 }
++pub fn f7_25() -> u32 { 25 }
++pub fn f7_26() -> u32 { 26 }
++pub fn f7_27() -> u32 { 27 }
++pub fn f7_28() -> u32 { 28 }
++pub fn f7_29() -> u32 { 29 }
++pub fn f7_30() -> u32 { 30 }
++pub fn f7_31() -> u32 { 31 }
++pub fn f7_32() -> u32 { 32 }
++pub fn f7_33() -> u32 { 33 }
++pub fn f7_34() -> u32 { 34 }
++pub fn f7_35() -> u32 { 35 }
++pub fn f7_36() -> u32 { 36 }
++pub fn f7_37() -> u32 { 37 }
++pub fn f7_38() -> u32 { 38 }
++pub fn f7_39() -> u32 { 39 }
++pub fn f7_40() -> u32 { 40 }
++pub fn f7_41() -> u32 { 41 }
++pub fn f7_42() -> u32 { 42 }
++pub fn f7_43() -> u32 { 43 }
+diff --git a/src/m08.rs b/src/m08.rs
+new file mode 100644
+index 0000000..b2a2265
+--- /dev/null
++++ b/src/m08.rs
+@@ -0,0 +1,60 @@
++pub fn f8_0() -> u32 { 0 }
++pub fn f8_1() -> u32 { 1 }
++pub fn f8_2() -> u32 { 2 }
++pub fn f8_3() -> u32 { 3 }
++pub fn f8_4() -> u32 { 4 }
++pub fn f8_5() -> u32 { 5 }
++pub fn f8_6() -> u32 { 6 }
++pub fn f8_7() -> u32 { 7 }
++pub fn f8_8() -> u32 { 8 }
++pub fn f8_9() -> u32 { 9 }
++pub fn f8_10() -> u32 { 10 }
++pub fn f8_11() -> u32 { 11 }
++pub fn f8_12() -> u32 { 12 }
++pub fn f8_13() -> u32 { 13 }
++pub fn f8_14() -> u32 { 14 }
++pub fn f8_15() -> u32 { 15 }
++pub fn f8_16() -> u32 { 16 }
++pub fn f8_17() -> u32 { 17 }
++pub fn f8_18() -> u32 { 18 }
++pub fn f8_19() -> u32 { 19 }
++pub fn f8_20() -> u32 { 20 }
++pub fn f8_21() -> u32 { 21 }
++pub fn f8_22() -> u32 { 22 }
++pub fn f8_23() -> u32 { 23 }
++pub fn f8_24() -> u32 { 24 }
++pub fn f8_25() -> u32 { 25 }
++pub fn f8_26() -> u32 { 26 }
++pub fn f8_27() -> u32 { 27 }
++pub fn f8_28() -> u32 { 28 }
++pub fn f8_29() -> u32 { 29 }
++pub fn f8_30() -> u32 { 30 }
++pub fn f8_31() -> u32 { 31 }
++pub fn f8_32() -> u32 { 32 }
++pub fn f8_33() -> u32 { 33 }
++pub fn f8_34() -> u32 { 34 }
++pub fn f8_35() -> u32 { 35 }
++pub fn f8_36() -> u32 { 36 }
++pub fn f8_37() -> u32 { 37 }
++pub fn f8_38() -> u32 { 38 }
++pub fn f8_39() -> u32 { 39 }
++pub fn f8_40() -> u32 { 40 }
++pub fn f8_41() -> u32 { 41 }
++pub fn f8_42() -> u32 { 42 }
++pub fn f8_43() -> u32 { 43 }
+diff --git a/src/m09.rs b/src/m09.rs
+new file mode 100644
+index 0000000..e28f307
+--- /dev/null
++++ b/src/m09.rs
+@@ -0,0 +1,60 @@
++pub fn f9_0() -> u32 { 0 }
++pub fn f9_1() -> u32 { 1 }
++pub fn f9_2() -> u32 { 2 }
++pub fn f9_3() -> u32 { 3 }
++pub fn f9_4() -> u32 { 4 }
++pub fn f9_5() -> u32 { 5 }
++pub fn f9_6() -> u32 { 6 }
++pub fn f9_7() -> u32 { 7 }
++pub fn f9_8() -> u32 { 8 }
++pub fn f9_9() -> u32 { 9 }
++pub fn f9_10() -> u32 { 10 }
++pub fn f9_11() -> u32 { 11 }
++pub fn f9_12() -> u32 { 12 }
++pub fn f9_13() -> u32 { 13 }
++pub fn f9_14() -> u32 { 14 }
++pub fn f9_15() -> u32 { 15 }
++pub fn f9_16() -> u32 { 16 }
++pub fn f9_17() -> u32 { 17 }
++pub fn f9_18() -> u32 { 18 }
++pub fn f9_19() -> u32 { 19 }
++pub fn f9_20() -> u32 { 20 }
++pub fn f9_21() -> u32 { 21 }
++pub fn f9_22() -> u32 { 22 }
++pub fn f9_23() -> u32 { 23 }
++pub fn f9_24() -> u32 { 24 }
++pub fn f9_25() -> u32 { 25 }
++pub fn f9_26() -> u32 { 26 }
++pub fn f9_27() -> u32 { 27 }
++pub fn f9_28() -> u32 { 28 }
++pub fn f9_29() -> u32 { 29 }
++pub fn f9_30() -> u32 { 30 }
++pub fn f9_31() -> u32 { 31 }
++pub fn f9_32() -> u32 { 32 }
++pub fn f9_33() -> u32 { 33 }
++pub fn f9_34() -> u32 { 34 }
++pub fn f9_35() -> u32 { 35 }
++pub fn f9_36() -> u32 { 36 }
++pub fn f9_37() -> u32 { 37 }
++pub fn f9_38() -> u32 { 38 }
++pub fn f9_39() -> u32 { 39 }
++pub fn f9_40() -> u32 { 40 }
++pub fn f9_41() -> u32 { 41 }
++pub fn f9_42() -> u32 { 42 }
++pub fn f9_43() -> u32 { 43 }
+diff --git a/src/m10.rs b/src/m10.rs
+new file mode 100644
+index 0000000..c9f19a4
+--- /dev/null
++++ b/src/m10.rs
+@@ -0,0 +1,60 @@
++pub fn f10_0() -> u32 { 0 }
++pub fn f10_1() -> u32 { 1 }
++pub fn f10_2() -> u32 { 2 }
++pub fn f10_3() -> u32 { 3 }
++pub fn f10_4() -> u32 { 4 }
++pub fn f10_5() -> u32 { 5 }
++pub fn f10_6() -> u32 { 6 }
++pub fn f10_7() -> u32 { 7 }
++pub fn f10_8() -> u32 { 8 }
++pub fn f10_9() -> u32 { 9 }
++pub fn f10_10() -> u32 { 10 }
++pub fn f10_11() -> u32 { 11 }
++pub fn f10_12() -> u32 { 12 }
++pub fn f10_13() -> u32 { 13 }
++pub fn f10_14() -> u32 { 14 }
++pub fn f10_15() -> u32 { 15 }
++pub fn f10_16() -> u32 { 16 }
++pub fn f10_17() -> u32 { 17 }
++pub fn f10_18() -> u32 { 18 }
++pub fn f10_19() -> u32 { 19 }
++pub fn f10_20() -> u32 { 20 }
++pub fn f10_21() -> u32 { 21 }
++pub fn f10_22() -> u32 { 22 }
++pub fn f10_23() -> u32 { 23 }
++pub fn f10_24() -> u32 { 24 }
++pub fn f10_25() -> u32 { 25 }
++pub fn f10_26() -> u32 { 26 }
++pub fn f10_27() -> u32 { 27 }
++pub fn f10_28() -> u32 { 28 }
++pub fn f10_29() -> u32 { 29 }
++pub fn f10_30() -> u32 { 30 }
++pub fn f10_31() -> u32 { 31 }
++pub fn f10_32() -> u32 { 32 }
++pub fn f10_33() -> u32 { 33 }
++pub fn f10_34() -> u32 { 34 }
++pub fn f10_35() -> u32 { 35 }
++pub fn f10_36() -> u32 { 36 }
++pub fn f10_37() -> u32 { 37 }
++pub fn f10_38() -> u32 { 38 }
++pub fn f10_39() -> u32 { 39 }
++pub fn f10_40() -> u32 { 40 }
++pub fn f10_41() -> u32 { 41 }
++pub fn f10_42() -> u32 { 42 }
++pub fn f10_43() -> u32 { 43 }
+diff --git a/src/m11.rs b/src/m11.rs
+new file mode 100644
+index 0000000..f2b6acb
+--- /dev/null
++++ b/src/m11.rs
+@@ -0,0 +1,60 @@
++pub fn f11_0() -> u32 { 0 }
++pub fn f11_1() -> u32 { 1 }
++pub fn f11_2() -> u32 { 2 }
++pub fn f11_3() -> u32 { 3 }
++pub fn f11_4() -> u32 { 4 }
++pub fn f11_5() -> u32 { 5 }
++pub fn f11_6() -> u32 { 6 }
++pub fn f11_7() -> u32 { 7 }
++pub fn f11_8() -> u32 { 8 }
++pub fn f11_9() -> u32 { 9 }
++pub fn f11_10() -> u32 { 10 }
++pub fn f11_11() -> u32 { 11 }
++pub fn f11_12() -> u32 { 12 }
++pub fn f11_13() -> u32 { 13 }
++pub fn f11_14() -> u32 { 14 }
++pub fn f11_15() -> u32 { 15 }
++pub fn f11_16() -> u32 { 16 }
++pub fn f11_17() -> u32 { 17 }
++pub fn f11_18() -> u32 { 18 }
++pub fn f11_19() -> u32 { 19 }
++pub fn f11_20() -> u32 { 20 }
++pub fn f11_21() -> u32 { 21 }
++pub fn f11_22() -> u32 { 22 }
++pub fn f11_23() -> u32 { 23 }
++pub fn f11_24() -> u32 { 24 }
++pub fn f11_25() -> u32 { 25 }
++pub fn f11_26() -> u32 { 26 }
++pub fn f11_27() -> u32 { 27 }
++pub fn f11_28() -> u32 { 28 }
++pub fn f11_29() -> u32 { 29 }
++pub fn f11_30() -> u32 { 30 }
++pub fn f11_31() -> u32 { 31 }
++pub fn f11_32() -> u32 { 32 }
++pub fn f11_33() -> u32 { 33 }
++pub fn f11_34() -> u32 { 34 }
++pub fn f11_35() -> u32 { 35 }
++pub fn f11_36() -> u32 { 36 }
++pub fn f11_37() -> u32 { 37 }
++pub fn f11_38() -> u32 { 38 }
++pub fn f11_39() -> u32 { 39 }
++pub fn f11_40() -> u32 { 40 }
++pub fn f11_41() -> u32 { 41 }
++pub fn f11_42() -> u32 { 42 }
++pub fn f11_43() -> u32 { 43 }
+diff --git a/src/m12.rs b/src/m12.rs
+new file mode 100644
+index 0000000..b419640
+--- /dev/null
++++ b/src/m12.rs
+@@ -0,0 +1,60 @@
++pub fn f12_0() -> u32 { 0 }
++pub fn f12_1() -> u32 { 1 }
++pub fn f12_2() -> u32 { 2 }
++pub fn f12_3() -> u32 { 3 }
++pub fn f12_4() -> u32 { 4 }
++pub fn f12_5() -> u32 { 5 }
++pub fn f12_6() -> u32 { 6 }
++pub fn f12_7() -> u32 { 7 }
++pub fn f12_8() -> u32 { 8 }
++pub fn f12_9() -> u32 { 9 }
++pub fn f12_10() -> u32 { 10 }
++pub fn f12_11() -> u32 { 11 }
++pub fn f12_12() -> u32 { 12 }
++pub fn f12_13() -> u32 { 13 }
++pub fn f12_14() -> u32 { 14 }
++pub fn f12_15() -> u32 { 15 }
++pub fn f12_16() -> u32 { 16 }
++pub fn f12_17() -> u32 { 17 }
++pub fn f12_18() -> u32 { 18 }
++pub fn f12_19() -> u32 { 19 }
++pub fn f12_20() -> u32 { 20 }
++pub fn f12_21() -> u32 { 21 }
++pub fn f12_22() -> u32 { 22 }
++pub fn f12_23() -> u32 { 23 }
++pub fn f12_24() -> u32 { 24 }
++pub fn f12_25() -> u32 { 25 }
++pub fn f12_26() -> u32 { 26 }
++pub fn f12_27() -> u32 { 27 }
++pub fn f12_28() -> u32 { 28 }
++pub fn f12_29() -> u32 { 29 }
++pub fn f12_30() -> u32 { 30 }
++pub fn f12_31() -> u32 { 31 }
++pub fn f12_32() -> u32 { 32 }
++pub fn f12_33() -> u32 { 33 }
++pub fn f12_34() -> u32 { 34 }
++pub fn f12_35() -> u32 { 35 }
++pub fn f12_36() -> u32 { 36 }
++pub fn f12_37() -> u32 { 37 }
++pub fn f12_38() -> u32 { 38 }
++pub fn f12_39() -> u32 { 39 }
++pub fn f12_40() -> u32 { 40 }
++pub fn f12_41() -> u32 { 41 }
++pub fn f12_42() -> u32 { 42 }
++pub fn f12_43() -> u32 { 43 }
+diff --git a/src/m13.rs b/src/m13.rs
+new file mode 100644
+index 0000000..e6f454a
+--- /dev/null
++++ b/src/m13.rs
+@@ -0,0 +1,60 @@
++pub fn f13_0() -> u32 { 0 }
++pub fn f13_1() -> u32 { 1 }
++pub fn f13_2() -> u32 { 2 }
++pub fn f13_3() -> u32 { 3 }
++pub fn f13_4() -> u32 { 4 }
++pub fn f13_5() -> u32 { 5 }
++pub fn f13_6() -> u32 { 6 }
++pub fn f13_7() -> u32 { 7 }
++pub fn f13_8() -> u32 { 8 }
++pub fn f13_9() -> u32 { 9 }
++pub fn f13_10() -> u32 { 10 }
++pub fn f13_11() -> u32 { 11 }
++pub fn f13_12() -> u32 { 12 }
++pub fn f13_13() -> u32 { 13 }
++pub fn f13_14() -> u32 { 14 }
++pub fn f13_15() -> u32 { 15 }
++pub fn f13_16() -> u32 { 16 }
++pub fn f13_17() -> u32 { 17 }
++pub fn f13_18() -> u32 { 18 }
++pub fn f13_19() -> u32 { 19 }
++pub fn f13_20() -> u32 { 20 }
++pub fn f13_21() -> u32 { 21 }
++pub fn f13_22() -> u32 { 22 }
++pub fn f13_23() -> u32 { 23 }
++pub fn f13_24() -> u32 { 24 }
++pub fn f13_25() -> u32 { 25 }
++pub fn f13_26() -> u32 { 26 }
++pub fn f13_27() -> u32 { 27 }
++pub fn f13_28() -> u32 { 28 }
++pub fn f13_29() -> u32 { 29 }
++pub fn f13_30() -> u32 { 30 }
++pub fn f13_31() -> u32 { 31 }
++pub fn f13_32() -> u32 { 32 }
++pub fn f13_33() -> u32 { 33 }
++pub fn f13_34() -> u32 { 34 }
++pub fn f13_35() -> u32 { 35 }
++pub fn f13_36() -> u32 { 36 }
++pub fn f13_37() -> u32 { 37 }
++pub fn f13_38() -> u32 { 38 }
++pub fn f13_39() -> u32 { 39 }
++pub fn f13_40() -> u32 { 40 }
++pub fn f13_41() -> u32 { 41 }
++pub fn f13_42() -> u32 { 42 }
++pub fn f13_43() -> u32 { 43 }
+diff --git a/src/m14.rs b/src/m14.rs
+new file mode 100644
+index 0000000..15ce1cf
+--- /dev/null
++++ b/src/m14.rs
+@@ -0,0 +1,60 @@
++pub fn f14_0() -> u32 { 0 }
++pub fn f14_1() -> u32 { 1 }
++pub fn f14_2() -> u32 { 2 }
++pub fn f14_3() -> u32 { 3 }
++pub fn f14_4() -> u32 { 4 }
++pub fn f14_5() -> u32 { 5 }
++pub fn f14_6() -> u32 { 6 }
++pub fn f14_7() -> u32 { 7 }
++pub fn f14_8() -> u32 { 8 }
++pub fn f14_9() -> u32 { 9 }
++pub fn f14_10() -> u32 { 10 }
++pub fn f14_11() -> u32 { 11 }
++pub fn f14_12() -> u32 { 12 }
++pub fn f14_13() -> u32 { 13 }
++pub fn f14_14() -> u32 { 14 }
++pub fn f14_15() -> u32 { 15 }
++pub fn f14_16() -> u32 { 16 }
++pub fn f14_17() -> u32 { 17 }
++pub fn f14_18() -> u32 { 18 }
++pub fn f14_19() -> u32 { 19 }
++pub fn f14_20() -> u32 { 20 }
++pub fn f14_21() -> u32 { 21 }
++pub fn f14_22() -> u32 { 22 }
++pub fn f14_23() -> u32 { 23 }
++pub fn f14_24() -> u32 { 24 }
++pub fn f14_25() -> u32 { 25 }
++pub fn f14_26() -> u32 { 26 }
++pub fn f14_27() -> u32 { 27 }
++pub fn f14_28() -> u32 { 28 }
++pub fn f14_29() -> u32 { 29 }
++pub fn f14_30() -> u32 { 30 }
++pub fn f14_31() -> u32 { 31 }
++pub fn f14_32() -> u32 { 32 }
++pub fn f14_33() -> u32 { 33 }
++pub fn f14_34() -> u32 { 34 }
++pub fn f14_35() -> u32 { 35 }
++pub fn f14_36() -> u32 { 36 }
++pub fn f14_37() -> u32 { 37 }
++pub fn f14_38() -> u32 { 38 }
++pub fn f14_39() -> u32 { 39 }
++pub fn f14_40() -> u32 { 40 }
++pub fn f14_41() -> u32 { 41 }
++pub fn f14_42() -> u32 { 42 }
++pub fn f14_43() -> u32 { 43 }
+diff --git a/src/m15.rs b/src/m15.rs
+new file mode 100644
+index 0000000..c618f7e
+--- /dev/null
++++ b/src/m15.rs
+@@ -0,0 +1,60 @@
++pub fn f15_0() -> u32 { 0 }
++pub fn f15_1() -> u32 { 1 }
++pub fn f15_2() -> u32 { 2 }
++pub fn f15_3() -> u32 { 3 }
++pub fn f15_4() -> u32 { 4 }
++pub fn f15_5() -> u32 { 5 }
++pub fn f15_6() -> u32 { 6 }
++pub fn f15_7() -> u32 { 7 }
++pub fn f15_8() -> u32 { 8 }
++pub fn f15_9() -> u32 { 9 }
++pub fn f15_10() -> u32 { 10 }
++pub fn f15_11() -> u32 { 11 }
++pub fn f15_12() -> u32 { 12 }
++pub fn f15_13() -> u32 { 13 }
++pub fn f15_14() -> u32 { 14 }
++pub fn f15_15() -> u32 { 15 }
++pub fn f15_16() -> u32 { 16 }
++pub fn f15_17() -> u32 { 17 }
++pub fn f15_18() -> u32 { 18 }
++pub fn f15_19() -> u32 { 19 }
++pub fn f15_20() -> u32 { 20 }
++pub fn f15_21() -> u32 { 21 }
++pub fn f15_22() -> u32 { 22 }
++pub fn f15_23() -> u32 { 23 }
++pub fn f15_24() -> u32 { 24 }
++pub fn f15_25() -> u32 { 25 }
++pub fn f15_26() -> u32 { 26 }
++pub fn f15_27() -> u32 { 27 }
++pub fn f15_28() -> u32 { 28 }
++pub fn f15_29() -> u32 { 29 }
++pub fn f15_30() -> u32 { 30 }
++pub fn f15_31() -> u32 { 31 }
++pub fn f15_32() -> u32 { 32 }
++pub fn f15_33() -> u32 { 33 }
++pub fn f15_34() -> u32 { 34 }
++pub fn f15_35() -> u32 { 35 }
++pub fn f15_36() -> u32 { 36 }
++pub fn f15_37() -> u32 { 37 }
++pub fn f15_38() -> u32 { 38 }
++pub fn f15_39() -> u32 { 39 }
++pub fn f15_40() -> u32 { 40 }
++pub fn f15_41() -> u32 { 41 }
++pub fn f15_42() -> u32 { 42 }
++pub fn f15_43() -> u32 { 43 }
+```
+
+(diff truncated: 800 of 1320 lines shown, ~first 50 lines from each of 16 files - the file list above covers every changed file, rely on it to make sure your body mentions every area)

@@ -25,3 +25,9 @@ similar = "2"
 # Review view `y`: yank the line (already in the tree via the editor /
 # explorer tabs).
 arboard = "3"
+
+[dev-dependencies]
+# The role-walk tests draft through a real `local` agent on the tiny
+# fixture GGUF (vendor/aalpaca-lite), never a network model.
+kludge-agents = { path = "../kludge-agents", default-features = false, features = ["bundled-llm"] }
+aalpaca-lite  = { path = "../../vendor/aalpaca-lite" }

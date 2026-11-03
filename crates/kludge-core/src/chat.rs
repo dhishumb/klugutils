@@ -5280,6 +5280,8 @@ impl ChatPane {
         let cfg = self.hub.config();
         self.config = cfg.clone();
         self.config_warning = self.hub.warnings().config;
+        // No I/O: a settings swap for the next local turn.
+        crate::slm_cmd::configure_local(&cfg);
         self.agents.replace_config(cfg.clone());
         self.coder.replace_config(cfg);
         self.refresh_embeddings();

@@ -25,9 +25,10 @@ model changes (per-(agent, model) caching).
 ## Pluggable agent kinds — AgentFactory
 
 Agent kinds register through the `AgentFactory` trait
-(`lib.rs::AgentFactory`). Built-ins (`echo`, `acp`, `ollama`) expose
-`EchoFactory` / `AcpFactory` / `OllamaFactory` and are pre-installed
-by `AgentRegistry::with_builtins()`. The app shell builds the
+(`lib.rs::AgentFactory`). Built-ins (`echo`, `acp`, `ollama`, and
+`local` under `bundled-llm`) expose `EchoFactory` / `AcpFactory` /
+`OllamaFactory` / `LocalFactory` and are pre-installed by
+`AgentRegistry::with_builtins()`. The app shell builds the
 registry, conditionally registers addon factories behind cargo
 features, and hands an `Arc<AgentRegistry>` to
 `AgentManager::with_registry`. New addon kinds:
@@ -45,6 +46,69 @@ it dispatches through `AgentRegistry::with_builtins()`, so the Git
 tab's one-shot commit-drafter path stays correct without plumbing a
 registry through. Addon kinds are not reachable from `spawn_session`;
 they must go through the manager.
+
+## The `local` kind: an in-process LLM (`local.rs`, feature `bundled-llm`)
+
+`kind = "local"` agents run a small llama-family chat model inside the
+process through `vendor/aalpaca-lite` (GGUF, Metal on macOS, the
+portable CPU path elsewhere; see its `VENDORED.md`). Default-on;
+`--no-default-features` drops it (the machinery below still compiles,
+`status_line()` says `llm: not in this build`, no factory registers).
+
+- **One model per process, process-wide.** `spawn_session` rebuilds the
+  registry each call (the Git tab's one-shot drafts), so the model can't
+  live in a factory: `local::global()` holds one `LocalLlm` and the
+  `[router.local]` settings (`local::configure(LocalSettings { config,
+  models_dir })`, called by kludge-core's `Services::with_embed`,
+  `ChatPane::sync_config` on a reload and the `slm` verbs - a settings
+  swap, never a load). `LocalFactory::spawn` -> `spawn_on(llm,
+  settings, cfg, rt)`.
+- **Which GGUF** (`LocalSettings::key_for`): the agent's own `model` (a
+  `.gguf` path, or a directory name under `<models>/llm/`) when set, else
+  `[router.local]`'s `path` / `<models>/llm/<model>/model.gguf` (`models`
+  = the bundled embedder's `resolved_model_dir`). The `ModelKey` (path,
+  `ctx`, `threads`, `compute`) of a turn differing from the resident
+  one's means a reload (the old model dropped first).
+- **The LazyModel shape for a generator.** Nothing at start: no model, no
+  thread. `submit(Turn)` starts the `kludge-llm` worker on the first turn;
+  every turn from every session queues there and runs in order; the
+  worker loads on the turn that needs it, generates, and streams
+  `TurnEvent::{Token, Notice, Done}` over the turn's own tokio channel -
+  never on the caller's thread, never under the chat lock. While a turn
+  runs the model is out of the slot (`Slot::Resident { model: None }`:
+  status still reads resident; idle unload can't drop it).
+- **Idle unload**: after each turn and every `IDLE_POLL` (30 s) the
+  worker calls `unload_if_idle(clock())` (the clock injected, tests pass
+  their own instants); past `[router.local] idle_unload_minutes` (15; 0 =
+  keep) the model drops and the worker thread ends, so an idle server
+  holds neither. (The CPU path's K/V cache is mapped, not malloc'd -
+  `vendor/aalpaca-lite` `kv_cache.rs` - so an unload hands it back: macOS's
+  malloc would otherwise keep up to 1.9 GB of it charged to the process.) `submit` starts a new worker when the old one has handed
+  the queue back (under the queue's lock, so no turn is lost).
+- **No model file**: one `Notice(NO_MODEL)` = `local: no model (kludge
+  fetch-models --llm)` and `Done(None)`; the session forwards it as an
+  `AgentEvent::Error` + `Done`, which the Git tab's role walk treats as
+  "produced nothing" and moves on. A failed load stays failed for that key
+  (another key retries).
+- `kludge server status`: `local::status_line()` - `llm: <model> resident
+  (metal), 2.4 GB` / `llm: not loaded` / `llm: loading` / `llm: failed:
+  <why>`.
+- Turns are greedy (`temperature = 0`), `max_tokens` from `[router.local]`;
+  the system prompt and the context block go in as the chat template's
+  system / user messages (`aalpaca_lite::Model::generate`, think off).
+- `kludge_agents::aalpaca_lite` re-exports the vendored crate (feature
+  `bundled-llm`) for callers that drive a model directly (`kludge slm
+  bench`).
+
+Tests (`local::tests`, a fake `Generator` behind an injected loader and
+clock, no model file read): `loads_on_first_turn_not_at_start`,
+`idle_unload_is_driven_by_an_injected_clock`,
+`two_queued_turns_run_in_order` (a gate holds the first),
+`a_missing_model_file_is_one_notice_and_no_panic` (also through a
+session), `generation_never_runs_on_the_caller_thread`,
+`an_agents_own_model_overrides_the_config`,
+`the_status_line_names_the_state`. The real model path is covered by
+kludge-tab-git's role-walk tests on the tiny fixture GGUF.
 
 ## Model catalog + cost policy
 

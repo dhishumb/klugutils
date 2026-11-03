@@ -888,8 +888,9 @@ fn status_lines(st: &ServerStatus) -> Vec<String> {
     if !st.store.is_empty() {
         out.push(format!("  store: {}", st.store));
     }
-    if !st.index.is_empty() {
-        out.push(format!("  {}", st.index));
+    // The index line, then the in-process LLM's (one per `\n`).
+    for line in st.index.lines().filter(|l| !l.trim().is_empty()) {
+        out.push(format!("  {line}"));
     }
     out
 }
@@ -1017,5 +1018,13 @@ mod tests {
         assert!(lines[2].contains("14"));
         assert_eq!(lines[3], "  store: /home/u/.kludge/kludge.db (65536 bytes)");
         assert_eq!(lines[4], "  index upgraded to 5.1 (5 repos, 2m 10s)");
+        // The LLM's line rides on the index field, one line each.
+        let two = ServerStatus {
+            index: "index: up to date (2 roots)\nllm: qwen3-4b resident (metal), 2.4 GB".into(),
+            ..st
+        };
+        let lines = status_lines(&two);
+        assert_eq!(lines[4], "  index: up to date (2 roots)");
+        assert_eq!(lines[5], "  llm: qwen3-4b resident (metal), 2.4 GB");
     }
 }

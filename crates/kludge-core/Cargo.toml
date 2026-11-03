@@ -17,7 +17,7 @@ path = "src/main.rs"
 # Default features mirror the current monolithic build. Each addon tab
 # is wired to its own crate so `--no-default-features` produces a slim
 # build of just the core tabs (Explorer, Editor, Git).
-default = ["tab-http", "tab-db", "tab-notes", "tab-settings", "tab-cloud", "bundled-embeddings", "lance-migrate"]
+default = ["tab-http", "tab-db", "tab-notes", "tab-settings", "tab-cloud", "bundled-embeddings", "bundled-llm", "lance-migrate"]
 # The 4.0 first-start migration from the 3.x store (LanceDB) into
 # kludge.db, and `kludge migrate-lance` / `kludge db restore-lance`.
 # On in 4.0.x so every upgrade can migrate; to be dropped in 4.1. It is
@@ -34,6 +34,10 @@ tab-cloud     = ["dep:kludge-tab-cloud"]
 # Forward the in-process ONNX embedder feature to kludge-agents. Opt out
 # with `--no-default-features` to drop the ~50MB ORT native lib.
 bundled-embeddings = ["kludge-agents/bundled-embeddings"]
+# The in-process LLM behind `kind = "local"` agents (vendor/aalpaca-lite)
+# and `kludge slm bench`. Nothing loads until a local turn; opt out with
+# `--no-default-features`.
+bundled-llm = ["kludge-agents/bundled-llm"]
 # Azure OpenAI (via APIM) + OAuth agent. Default-off — opt in at work
 # with `cargo build --features agent-azure`. Stage-2 skeleton reads a
 # bearer token from $AZURE_GW_TOKEN (override via `env.AZURE_TOKEN_ENV`

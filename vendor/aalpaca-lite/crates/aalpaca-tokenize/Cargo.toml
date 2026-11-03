@@ -1,0 +1,14 @@
+# Vendored from aalpaca 6252f9b (MIT) - see vendor/aalpaca-lite/VENDORED.md.
+[package]
+name = "aalpaca-tokenize"
+description = "First-party BPE tokenizer; vendored by kludge from aalpaca 6252f9b"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+aalpaca-gguf = { path = "../aalpaca-gguf" }
+thiserror    = "2"
+regex        = "1"
+tracing      = "0.1"

@@ -277,6 +277,18 @@ impl Names {
         p.http.iter().chain(&p.env).map(|v| v.key.clone()).collect()
     }
 
+    /// The configured `[[agents]]` names (`slm eval --agent`), from the
+    /// stored `config` document (the built-in default without one).
+    fn agent_names(&self) -> Vec<String> {
+        let Some(kv) = self.kv() else {
+            return Vec::new();
+        };
+        let store = kludge_storage::ConfigStore::new(kv);
+        let snap =
+            crate::config_hub::load_snapshot(&store, &crate::config_hub::Overrides::from_env());
+        snap.config.agents.iter().map(|a| a.name.clone()).collect()
+    }
+
     /// The `[profiles] active` profile (`--profile` absent).
     #[cfg(any(feature = "tab-cloud", feature = "tab-http"))]
     fn default_profile(&self) -> String {
@@ -541,6 +553,21 @@ fn area_words(n: &Names, area: &str, rest: &[String], cur: &str) -> Vec<String> 
                     ("set", 1) | ("unset", _) => n.profile_keys(pos[0]),
                     _ => Vec::new(),
                 },
+            ),
+        },
+        "slm" => match rest.split_first() {
+            None => verb_names(crate::slm_cmd::VERBS),
+            Some((verb, rest)) => after_verb(
+                crate::slm_cmd::usage_of(verb),
+                rest,
+                cur,
+                |flag| match flag {
+                    "--agent" => n.agent_names(),
+                    "--set" => ["commits", "chat", "tests"].map(String::from).to_vec(),
+                    "--compute" => ["both", "auto", "metal", "cpu"].map(String::from).to_vec(),
+                    _ => Vec::new(),
+                },
+                |_, _| Vec::new(),
             ),
         },
         "completions" if rest.is_empty() => SHELLS.iter().map(|s| s.to_string()).collect(),
@@ -954,6 +981,46 @@ mod tests {
         assert!(candidates(&n, false, &w("profile set dev DB_URL x")).is_empty());
         assert!(candidates(&n, false, &w("profile list ")).is_empty());
         assert!(candidates(&n, false, &w("profile import dev ")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `slm`: the verbs, each verb's flags, `--set` / `--compute` choices
+    /// and `--agent` names from the stored config's `[[agents]]`.
+    #[test]
+    fn slm_completes_verbs_and_agent_names() {
+        let (_s, kv, dir) = crate::profile_cmd::tests::fixture("complete-slm");
+        kludge_storage::ConfigStore::new(kv.clone())
+            .save(
+                "config",
+                "[[agents]]\nname = \"local\"\nkind = \"local\"\n\n[[agents]]\nname = \"copilot\"\nkind = \"acp\"\n\n[[agents]]\nname = \"copilot-cheap\"\nkind = \"acp\"\n",
+            )
+            .unwrap();
+        drop(kv);
+        let db = Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).unwrap());
+        let n = Names::over(db.clone(), db);
+        assert!(candidates(&n, false, &w("sl")).contains(&"slm".to_string()));
+        assert_eq!(candidates(&n, false, &w("slm ")), ["dataset", "eval", "bench"]);
+        assert_eq!(
+            candidates(&n, false, &w("slm eval --agent ")),
+            ["local", "copilot", "copilot-cheap"]
+        );
+        assert_eq!(
+            candidates(&n, false, &w("slm eval --agent local --agent copilot")),
+            ["copilot", "copilot-cheap"]
+        );
+        assert_eq!(candidates(&n, false, &w("slm eval --set ")), ["commits", "chat", "tests"]);
+        assert_eq!(
+            candidates(&n, false, &w("slm bench --compute m")),
+            ["metal"]
+        );
+        let flags = candidates(&n, false, &w("slm eval --"));
+        for f in ["--set", "--agent", "--repo", "--data", "--n", "--no-rate", "--seed", "--json"] {
+            assert!(flags.contains(&f.to_string()), "{f}: {flags:?}");
+        }
+        let flags = candidates(&n, false, &w("slm dataset --"));
+        for f in ["--repo", "--all", "--since", "--author", "--holdout", "--max-chars", "--seed"] {
+            assert!(flags.contains(&f.to_string()), "{f}: {flags:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

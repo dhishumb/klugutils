@@ -85,8 +85,8 @@ one consistent interface:
   `App::ensure_built`. `kludge server status` lists each session's built
   tabs.
 - **Bottom chat pane.** Always-on chat agent that routes to ollama /
-  ACP-backed agents (claude / aider / copilot). Can dispatch typed
-  commands to the active tab.
+  ACP-backed agents (claude / aider / copilot) / the in-process local
+  model (`kind = "local"`). Can dispatch typed commands to the active tab.
 - **Future tabs.** Add as needed — see `.claude/skills/add-tab`.
 
 ## Tech stack
@@ -102,6 +102,7 @@ one consistent interface:
 | 3.x store migrator   | `lancedb` 0.27 + `arrow` 57, feature `lance-migrate` | Read-only, first-start migration from `~/.kludge/lance/` (default-on in 4.0.x, gone in 4.1). Nothing else in the tree uses them |
 | HTTP                 | `reqwest` 0.12 (rustls)     | HTTP client tab + ollama / openai-compat / azure-oauth chat + embeddings |
 | In-process embeddings | `fastembed` 4 (+ ORT)      | `[router.embeddings] backend = "bundled"` — air-gap-friendly. Behind feature `bundled-embeddings` (default-on), drop with `--no-default-features` |
+| In-process LLM        | `aalpaca-lite`, **vendored** in `vendor/aalpaca-lite` (aalpaca 6252f9b, MIT, the owner's) | `kind = "local"` agents: GGUF, llama 3 / qwen chat templates, the JSON-schema sampler, Metal kernels on macOS (`objc2-metal` 0.3, the only new crate), the portable CPU path elsewhere. Feature `bundled-llm` (default-on); built at `opt-level = 3`. Loads on the first local turn, drops after `[router.local] idle_unload_minutes`. See `vendor/aalpaca-lite/VENDORED.md` |
 | Bundled tarball       | `flate2` 1 + `tar` 0.4      | `kludge fetch-models` extracts the bundled-embedder release asset (small crates of their own since the 4.0 store change; `flate2` also comes with reqwest's gzip). |
 | Async runtime        | `tokio` 1                   | Worker thread for HTTP / LSP / DAP / pty / coder loop and the embedder; storage needs none |
 | Serialization        | `serde` + `serde_json`      | Request/response models, payloads      |
@@ -155,6 +156,7 @@ kludge-tab-settings/     # addon, feature `tab-settings` (default-on)
 kludge-tab-cloud/        # addon, feature `tab-cloud` (default-on) — Valkey / S3 / DynamoDB / Vault
 kludge-agent-azure-oauth/ # addon, feature `agent-azure` (default-OFF) — Azure OpenAI via APIM + OAuth
 vendor/edtui/            # edtui 0.11.3 (MIT) with KLUDGE-PATCH hunks — a workspace member, so its tests run too
+vendor/aalpaca-lite/     # the in-process LLM: aalpaca 6252f9b's engine + leaf crates (crates/*), a sync `Model` front; VENDORED.md lists every cut
 ```
 
 Addon tab crates are pulled in via `optional = true` deps on `kludge-core`,
@@ -282,6 +284,7 @@ to the server, spawning a detached one first if nothing is listening.
 | `kl notes ls [--category c] [-n 20]` / `show <title\|id> [--raw]` / `search <query> [--related]` / `daily` / `links <title>` | Read-only peeks at the notes (`kl notes` alone is the tab): the list newest first, a note rendered (80 columns piped; `--raw` the markdown; title exact, id, any case, unique prefix - ambiguous exits 1 with the candidates), full text or vector search (embeds in the CLI), today's daily note or its template, backlinks and code links. `--json`, exit 0 / 1 / 2 (`cli_out`); reads the store directly (feature `tab-notes`) |
 | `kludge kg search <query> [--repo <root>] [--k n] [--json]` / `symbol <name\|path#name>` / `show <name\|repo:path#sym> [--notes]` / `index [<path>\|--all] [--reset]` / `roots` / `hub [<root>\|--all]` / `deps` / `links <repo:path#sym>` | The code index from the shell: hybrid search, where a symbol is declared, its source (`show`: exactly the indexed lines, read from disk; `--notes` adds the linking notes' titles), index roots (through the server when one runs, `ClientMsg::KgIndex`), what `--all` covers, a repo's hub (languages, layout, entry points, deps, who depends on it), every `depends` edge, the notes linking to a symbol (`notes/code_links`). Everything but `index` reads the store directly; `search` embeds in the CLI process. The server upgrades an older build's index by itself (`index_upgrade.rs`) and re-indexes a root whose branch moved (`[coder.index] watch_git`) |
 | `kludge completions zsh\|bash\|fish` | A completion script for both names, `kludge` and `kl`: `source <(kludge completions zsh)` (bash the same; fish `kludge completions fish \| source`). Subcommands, verbs and flags from the areas' `VERBS` tables; live names (request and folder paths, saved providers, note titles and categories, profiles, Valkey connections, the profile's `S3_BUCKETS` / `DYNAMODB_TABLES`, `kg` symbols and roots) from the hidden `kludge __complete <word>...`, which opens the store read-only (`SqliteStore::open_read_only`) and never the network (`completions.rs`) |
+| `kludge slm dataset (--repo <root>... \| --all) [--since d] [--author e] [--holdout 30] [--max-chars 12000] [--seed 7]` / `eval --set commits\|chat\|tests --agent <name>... [--repo <root>] [--data <dir>] [--n 30] [--no-rate]` / `bench --model <gguf> [--commits <repo>] [--n 20] [--runs 3] [--compute both\|auto\|metal\|cpu] [--budgets 800,400,200]` | The in-process local model (`docs/guides/local-model.md`): the user's own commits as mlx-lm chat lines built with the Git tab's exact prompt at the local budget (skips counted, trailers and secret paths stripped, the newest held back; `~/.kludge/slm/data/<stamp>/`, 0700 / 0600); a blind 1-3 rating of every `--agent`'s drafts on the tab's own path (`A` / `B` / `C`, never names; `~/.kludge/slm/evals/`; `chat` / `tests` refused - the chat's prompt is not headless); a GGUF's runtime rows in this process, Metal vs portable. `kludge fetch-models --llm` downloads `[router.local]`'s release (parts joined, one sha256) into `~/.kludge/models/llm/<model>/model.gguf`; `kludge server status` names it (`llm: <model> resident (metal), 2.4 GB`) |
 | `kludge debug vscode [dir]` | A project's `.vscode/launch.json` (default `.`) as `[[launch]]` TOML for the `debug` document - the same conversion the editor's `F5` picker runs - with the configurations it leaves out as `#` comments; exit 1 when the file is missing or does not parse. Reads only |
 | `kludge http import <path> [--link]` / `run <collection[/folder]> [--data f] [--env p] [--report out.xml\|.json] [--iterations n] [--delay ms] [--bail]` | Import a collection (Bruno / Postman / OpenAPI / Insomnia / HAR / curl; through the server when one runs) / run one headless like the HTTP tab's runner: a line per step, the JUnit or JSON report, exit 1 when a step failed; read-only (feature `tab-http`) |
 | `kl http ls [collection[/folder]]` / `show <path> [--reveal]` / `send <path> [-i] [--fail] [--provider <name>]` / `token <path>` / `token --preset <PREFIX>` / `presets` / `curl <path>` / `code <path> --lang py\|js\|go\|rust\|httpie` / `history [-n 20] [query]` / `history show <id>` / `providers [filter]` / `providers show <name>` | Quick access (`kl http` alone is still the tab; `docs/plans/cli-quick-access.md`): the tree as `METHOD  collection/folder/name  url`; a request as it goes on the wire (`{{KEY}}` resolved, secrets masked unless `--reveal`); a send through the tab's own pipeline (status to stderr, body to stdout - pretty on a terminal, as received when piped; exit 1 on a failed check, or a non-2xx with `--fail`; recorded in the history); the bearer token its preset / OAuth / Bearer auth gives (cached like a send; `--preset` a preset's token with no request, the same cache); the profile's presets (`PREFIX  grant  host  expiry`, never fetches); the tab's `yc` / `yC`; the history (a query reaches response bodies through `fts_http_history`); the `[http.providers]` names from Valkey and the body the tab would fill (`(needs the Cloud addon)` without it). Every verb: `--profile` / `--env` (default `[profiles] active`), `--var K=V` (in memory), `--json`, exit 0 / 1 / 2 (`kludge-core/src/cli_out.rs`, the shared contract). Store read directly, no server needed; writes only the token cache and the send's history row (feature `tab-http`) |
@@ -301,6 +304,7 @@ logs to `~/.kludge/server.log`.
 | `SqliteStore` (one writer + reader connections), tokio runtime | `App` and every tab instance |
 | `LspManager` — one server per (lang, root) | tty size, `Picker`, cwd, `$SHELL` |
 | `Index` + `EmbeddingClient` (the ONNX model) | chat input line, scroll, `@`-picker |
+| the in-process LLM (`kludge_agents::local`, one model, one `kludge-llm` worker, turns in order) | which agent a turn goes to |
 | `SysMonitor`, `ConfigHub` (the config documents + parsed `Config`) | editor buffers/splits, explorer cwd, git cursors |
 | `ChatPane` — one transcript, one set of agents | `ChatView` — see below |
 | the profiles (`env/profiles` rows) | the **active** profile (`App::profile_active`, `profile:<name>` in the status row) and its `[env]` part as `SessionCtx::child_env` |
@@ -683,6 +687,11 @@ them, generalised. Check these before claiming daemon code works.
   first embed on its own thread, idles out after
   `[router.embeddings] idle_unload_minutes`, and anything that must not
   wait (the `?` help modal) uses `is_resident()` / `embed_if_resident()`.
+  The in-process LLM (`kludge-agents/src/local.rs`, 6.0) has the same
+  shape: no model and no thread until the first `kind = "local"` turn,
+  every turn on its `kludge-llm` worker (never the caller's thread or the
+  chat lock), dropped after `[router.local] idle_unload_minutes` with the
+  worker thread ending too; `kludge server status` reports it.
 - **Per-render work multiplies by the client count — render only when
   something changed.** The loop redrew every session at 10 Hz, and the
   editor re-highlights on each render, so three idle windows on a big

@@ -390,7 +390,22 @@ fn server_status(services: &Services, registry: &Registry) -> ServerStatus {
             .as_ref()
             .map(|d| d())
             .unwrap_or_default(),
-        index: index_status(services, std::time::Instant::now()),
+        index: status_tail(
+            &index_status(services, std::time::Instant::now()),
+            &kludge_agents::local::status_line(),
+        ),
+    }
+}
+
+/// `ServerStatus::index` carries the index line, then the in-process
+/// LLM's (`llm: qwen3-4b resident (metal), 2.4 GB` / `llm: not loaded`),
+/// one per `\n`: the wire type is unchanged (protocol 17), and the client
+/// prints every line.
+fn status_tail(index: &str, llm: &str) -> String {
+    match (index.is_empty(), llm.is_empty()) {
+        (true, _) => llm.to_string(),
+        (_, true) => index.to_string(),
+        _ => format!("{index}\n{llm}"),
     }
 }
 
@@ -2165,5 +2180,32 @@ mod tests {
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         assert!(st.threads > 1, "a live process has threads: {}", st.threads);
         handle_control(ClientMsg::EndSession { id: s.id }, &services, &registry);
+    }
+
+    /// `kludge server status` names the in-process LLM's state on its own
+    /// line (carried in `index`, the wire unchanged): the process's model
+    /// slot as `local::status_line` reads it. (The slot is process-wide and
+    /// the slm eval test drafts through it, so the state itself is not
+    /// asserted here; `local::tests::the_status_line_names_the_state` holds
+    /// the wording.)
+    #[test]
+    fn status_reports_llm_residency() {
+        let services = test_services();
+        let registry = Arc::new(Registry::new());
+        let ServerMsg::Status(st) = handle_control(ClientMsg::Status, &services, &registry) else {
+            panic!("expected Status");
+        };
+        let llm: Vec<&str> = st.index.lines().filter(|l| l.starts_with("llm: ")).collect();
+        assert_eq!(llm.len(), 1, "{:?}", st.index);
+        #[cfg(not(feature = "bundled-llm"))]
+        assert_eq!(llm, ["llm: not in this build"], "{:?}", st.index);
+        #[cfg(feature = "bundled-llm")]
+        assert!(
+            ["llm: not loaded", "llm: loading"].contains(&llm[0]) || llm[0].contains(" resident ("),
+            "{llm:?}"
+        );
+        assert!(kludge_agents::local::settings().is_some(), "Services configured [router.local]");
+        assert_eq!(status_tail("", "llm: x"), "llm: x");
+        assert_eq!(status_tail("index: y", "llm: x"), "index: y\nllm: x");
     }
 }

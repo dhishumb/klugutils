@@ -40,6 +40,7 @@ mod runtime;
 mod search;
 mod server;
 mod session_switch;
+mod slm_cmd;
 mod sysmon;
 mod term;
 mod update_check;
@@ -96,6 +97,10 @@ fn main() -> color_eyre::Result<()> {
         Some("kg") => {
             let runtime = Runtime::spawn();
             return kg_cmd::run(runtime.handle().clone(), &args[1..]);
+        }
+        Some("slm") => {
+            let runtime = Runtime::spawn();
+            return slm_cmd::run(runtime.handle().clone(), &args[1..]);
         }
         // `env` is the pre-v3.11 name: hidden, still accepted (with a note).
         Some(word @ ("profile" | "env")) => return profile_cmd::run(&args[1..], word),
