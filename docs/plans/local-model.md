@@ -98,7 +98,14 @@ work (M4 Pro, 48 GB):  kludge fetch-models --llm   (once)
      (`slm bench`). This is a personal tool in a private repo, so
      the Llama and Qwen-research licences are fine. Each LICENSE ships in the
      tarball.
-   - The bake-off picks one (Measurement), run in-process through the new
+   - **The pick, pending the bake-off: Qwen3-4B-Instruct-2507** (non-thinking,
+     2.5 GB). It understood the diff best at home. Its slower speed matters
+     less once only small diffs reach it (decision 9): a 300-line diff is a
+     prompt of about 1,500-2,500 tokens, not 2,900 plus.
+   - **Fallback pick: Llama-3.2-3B-Instruct** (2.0 GB, about twice as fast).
+     It ships instead if the 4B misses the latency bars at work, or isn't
+     clearly better in the eval's 1-150 and 151-300 buckets.
+   - The bake-off decides (Measurement), run in-process through the new
      agent so it measures the runtime that ships.
    - GitHub's per-file limit is 2 GiB. A larger tarball is split into
      `.part1` / `.part2` with one `.sha256` for the whole; `fetch-models`
@@ -183,7 +190,35 @@ work (M4 Pro, 48 GB):  kludge fetch-models --llm   (once)
    - At work, those are commits the model never saw. That is the honest test
      of whether training on home repos carries over to work code.
 
-9. **Out of scope:** training at work, training on code chunks or notes,
+9. **Routing by size: small changes go local, big ones go to Copilot.** One
+   local model, not two. A second model would mean a second download, a
+   second training run and another 2 GB resident, and a model switch costs
+   a load. All that to save about a second on tiny diffs.
+   - Before a commit / PR draft, the Git tab counts the staged diff's
+     changed lines (`--numstat`, insertions plus deletions) and its files.
+     Lockfiles (`Cargo.lock`, `*.lock`, `package-lock.json`, `yarn.lock`)
+     and binary files are left out of the count, so a version bump doesn't
+     look big.
+   - If the next role holder is a `local`-kind agent and the change exceeds
+     `[router.local] max_changed_lines` (default 300) or `max_files`
+     (default 8), that holder is skipped for this draft and the walk moves
+     on to Copilot.
+   - The draft's status line says why: `drafting via copilot (412 lines >
+     300 for local)`.
+   - Small diffs mean short prompts, which is exactly where the local model
+     is fast (Measurement) and accurate. Big, cross-cutting changes, where a
+     small model both slows down and loses the thread, go to Copilot.
+   - The home repos: 56% of 596 commits are 300 changed lines or fewer
+     (median 206, p90 2,971; lockfiles excluded), and 52% are 300 or fewer
+     *and* 8 files or fewer. Work commits are expected to be smaller.
+   - The dataset keeps only commits within the limits, so the model trains
+     on the sizes it will be sent. That leaves about 314 commits from home.
+   - `slm eval` reports every agent's ratings per size bucket (1-50, 51-150,
+     151-300, over 300 lines). The defaults get re-set from that: the local
+     limit is the largest bucket where `local` stays within 10 points of
+     Copilot.
+
+10. **Out of scope:** training at work, training on code chunks or notes,
    Vulkan, speculative decoding, the aalpaca scheduler, `mlx_lm.server` or any
    other long-running model server (dropped from the earlier plan: the user
    can't keep one running at work).
