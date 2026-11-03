@@ -307,6 +307,15 @@ are used only in `#[ignore]` measurement tests.
   - `commit_user_prompt_matches_the_old_builder` and
     `pr_prompts_match_the_old_builders` (golden, captured before the move);
   - `a_failed_first_role_holder_falls_to_the_second`;
+  - `identical_hunks_across_files_collapse_to_one`: 30 files with the same
+    one-line change give one hunk listing the files, and the size is 2
+    lines;
+  - `different_hunks_never_collapse`;
+  - `lockfiles_and_binaries_are_left_out_of_the_size`;
+  - `a_large_distinct_change_skips_local_for_copilot`: the walk passes the
+    `local` holder, and the status names the reason;
+  - `a_large_change_with_only_local_holding_the_role_still_drafts_locally`:
+    the limits only skip a holder when there is a next one;
   - `with_no_role_holder_the_ollama_rescue_still_runs`.
 - **kludge-core:**
   - `fetch_llm_joins_parts_and_checks_the_sha`, with local files;
