@@ -4,15 +4,24 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-11-03)
 
+- **1.12.0 published and installed** (v1.12.0 = 1453a09; changelog fixed in the next
+  commit): phishing and malware warnings, `ermine_core::safety` (lists as sorted FNV
+  hashes, look-alike skeletons/typos, Microsoft sign-in signals, clickfix), `ermine://warning`
+  (Go back / Continue once / Always allow), `ermine://security`, RPC `security.warning`.
+  Lists download after the first page when a day old and with `:adblock-update`. A command
+  the page shows (copy button next to `curl | sh`) is not a trap unless it has the
+  "not a robot" comment. megabox 121/121 vk+gl; +2 MB main, no new threads.
+  Known gaps: cross-site iframes (OOPIF) don't get the page scripts; Linux clipboard
+  clearing verified from the log only.
+- Next: nothing queued from the user. Candidates: CEF 157 when a build exists; the
+  flaky gl smoke check `:tab-select 1.3`; perf A/B 1.7.1 vs 1.7.2 (optional).
+
 - **1.11.0 published and installed** (v1.11.0 = ce42551): `colors.theme` (ermine, light,
   catppuccin-mocha/latte, gruvbox-dark/light, nord, tokyo-night; `ermine_core::themes`,
   `ui::Palette` resolved in `apply_config`), 66 `colors.*` keys now drawn, `ermine://themes`
   switcher, themed `ermine://` pages; fixed `ermine://` pages in private windows
   (`scheme::register_on` per private request context). megabox vk 109/109, gl 109/109 on
   rerun (`:tab-select 1.3` flaked once on gl).
-- **In flight:** `phishing` builder (branch from 8dd5a95): the user chose all four (known-bad
-  lists, fake Microsoft sign-in, look-alike domains, ClickFix clipboard traps) with a
-  warning page (Go back / Continue once / Always allow). -> 1.12.0.
 
 - **1.10.0 published and installed** (v1.10.0 = 5aafad3): third-party cookies blocked by
   default (`no-3rdparty`; `[[pattern]] "content.cookies.accept" = "all"` allows them on a
