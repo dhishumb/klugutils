@@ -2,7 +2,27 @@
 
 Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedback.
 
-## State (2026-11-02)
+## State (2026-11-02, evening)
+
+- **1.8.0 published and installed** (v1.8.0 = 7bf7cf9): `window.fullscreen`; `fullscreen
+  --leave` (Escape) leaves only page element fullscreen; starter `config.toml` of commented
+  examples (`ermine_core::config::CONFIG_TEMPLATE`), written when missing or only the old
+  one-line header (the user's file was exactly that). megabox 99/99 vk+gl.
+- **1.7.2 published and installed** (v1.7.2 = d0b2cb8): CEF 156.0.15 / Chromium
+  156.0.8078.80, no API changes. Chrome stable is at 157 on macOS: next CEF update when
+  a 157 CEF build exists. A/B 1.7.1 vs 1.7.2 not run yet (machine was busy with builders;
+  1.7.1's dist was deleted, download it from the release to run it).
+- **In flight (builders, worktrees):**
+  - `retention` branch: `content.retention.keep` / `forget_after` (minutes, 0 off),
+    `ermine://retention`, `:retention-forget`; the user's spec "domains whose history and
+    data stay; the rest wiped after a 30 min window, configurable". -> 1.9.0.
+  - `privacy` branch: third-party cookies blocked by default (with per-site allow for
+    corporate SSO, or stay `all` if CEF can't), `content.tracking_params` stripping,
+    `content.https_upgrade`. Then phishing warnings (the parked risk engine) designed with
+    the user.
+- **User asks queued:** themes ("some love and themes": ready-made colour themes and a
+  switcher) after the security items; the user's Brave comparison is answered (gaps:
+  patch lag, 3P cookies, fingerprinting, link tracking, HTTPS upgrade, Safe Browsing).
 
 - **1.7.1 published and installed** (v1.7.1 = cbbd763), from the user's reports: Escape
   "closes the browser entirely" (twice, at work) and caret movement "not fluent".
