@@ -1,522 +1,394 @@
-# Local model for the non-coding work
+# Local model, in-process, trained at home
 
 ## Goal
 
-Move the everyday, non-coding model work to a small free model running on the
-work M3:
-- commit messages and PR descriptions / comments, trained on the user's own
-  history;
+Move kludge's everyday, non-coding model work at work to a 3-4B model:
+- commit messages and PR text;
 - chat about using kludge;
 - trivial unit tests.
 
-Coding stays on Copilot. Each use moves to the local model only when a blind
-eval says it is good enough there. Copilot stays behind it as the fallback.
+The model runs **inside the kludge server** through a vendored, stripped-down
+aalpaca, so no model server is started or kept running. It is trained **at
+home** on the user's own products, then shipped once as a private GitHub
+release. Coding stays on Copilot, which is also the fallback for every use.
 
 ## Design
 
-The work flow runs in five stages. The session builds the kludge parts in
-v5.19.0. The user does the model and release steps by hand.
+The work splits into two places:
 
 ```
-home:  pick model -> tarball -> models-v2 release        (user, once)
-work:  kludge slm fetch                                  (downloads the tarball)
-       kludge slm dataset   --all                        (git history -> jsonl)
-       kludge slm train                                  (mlx_lm.lora, LoRA adapter)
-       kludge slm serve                                  (mlx_lm.server, OpenAI API)
-       kludge slm eval --set commits|prs|chat|tests \
-                       --agent local --agent copilot     (blind 1-3 ratings)
-       move each use whose set local wins (roles / routes in config)
+home (M1 Max, 64 GB):  dataset  ->  LoRA train (mlx-lm)  ->  fuse  ->  GGUF Q4_K_M
+                        ->  eval in kludge (in-process)  ->  models-v2 release   (once, re-cut when retrained)
+work (M3):             kludge fetch-models --llm   (once)
+                        kludge uses the model in-process; loads on first use, unloads when idle
 ```
 
 ### Decisions
 
-1. **The model is Qwen2.5-Coder-1.5B-Instruct, 4-bit MLX build (about 0.9 GB).**
-   - It is Apache 2.0, so it can sit in a release asset with its LICENSE and
-     no extra terms. Llama 3.2's licence needs "Built with Llama" plus the
-     acceptable-use policy shipped alongside it.
-   - It is trained on code and diffs. A home test of the vanilla Llama 3.2 1B
-     (2026-10-30) drafted a wrong, chatty message for `bae9085`. A coder model
-     also suits the trivial unit tests, and the instruct tuning covers chat.
-   - At 4-bit it fits under 1 GB, and LoRA trains on a 4-bit base (QLoRA).
-   - Before the tarball is cut, a home bake-off compares it with
-     Qwen2.5-1.5B-Instruct (the general model, better at chat) and Llama 3.2
-     1B, across all four eval sets (see Measurement). The winner ships, and
-     the release-asset name names it.
+1. **The model runs in-process: `vendor/aalpaca-lite`, a copy, not a
+   dependency.**
+   - kludge has no cross-repo path dependencies (root CLAUDE.md), and this
+     session never edits the aalpaca repo. So the needed parts of aalpaca are
+     copied into kludge, the way `vendor/edtui` and `vendor/sqlite-vec` are.
+   - The copy is taken from commit `6252f9b` with `git archive`. aalpaca's
+     working tree has 27 uncommitted changes, and those are not copied.
+     `vendor/aalpaca-lite/VENDORED.md` records the commit and every cut.
+   - Kept: the GGUF reader, tensor, quant (Q4_K / Q5_K / Q6_K / Q8_0 /
+     Q3_K), tokenizer, sampler (with the JSON / JSON-schema constraint), the
+     portable kernels, the Metal kernels, and the llama engine:
+     `config.rs`, `weights.rs`, `forward.rs`, `kv_cache.rs`, `metal.rs` (no
+     `aalpaca_policy` references).
+   - Dropped: policy, protocol, registry, the scheduler / spec-decode /
+     `gpu_sched`, Vulkan, BERT, vision, whisper, server, CLI, TUI and catalog.
+     A small new `Model` front replaces `backend.rs`, the one file tied to
+     policy (14 references).
+   - Licence: aalpaca is MIT (the user's own), and the licence file is kept.
+   - API, all sync:
+     - `Model::load(path, opts) -> Result<Model>`
+     - `model.generate(&messages, &GenOpts, on_token) -> Result<String>`
+     - `model.generate_json(&messages, schema, &GenOpts)`
+     - `model.resident_bytes()`
+     - `GenOpts { max_tokens, temperature, stop, think: false }`
+   - The chat template comes from the GGUF's `tokenizer.chat_template`
+     metadata, for llama 3 and qwen2 / qwen3. With qwen3, `think: false`
+     inserts the empty `<think></think>` block, which is the model's own
+     non-thinking switch. That fixes the 63 s / 2,700-token thinking run in
+     the home test.
 
-2. **The model ships as MLX safetensors, not GGUF.**
-   - mlx-lm trains on a Hugging Face-format directory (`config.json`,
-     `model.safetensors`, tokenizer files).
-   - Going to GGUF would need fuse, `--de-quantize`, llama.cpp's
-     `convert_hf_to_gguf.py` and `llama-quantize`. That is four tools at work
-     for no gain, since serving stays in MLX (decision 4).
-   - GGUF and in-process aalpaca stay a later, separate step; see
-     `project_local_slm` memory.
+2. **A `local` agent kind with the LazyModel pattern.**
+   - `kludge-agents/src/local.rs` implements the `local` kind (feature
+     `bundled-llm`, default-on).
+   - It reuses the `embeddings/lazy.rs` shape: the model loads on the first
+     turn on its own thread, idles out after `[router.local]
+     idle_unload_minutes` (default 15), and `is_resident()` is cheap.
+   - So at work nothing is "kept running": the kludge server already runs
+     (the CLI auto-starts it), and the model takes memory only from the
+     first draft until 15 minutes after the last.
+   - Generation runs on that thread, never under the chat lock, and tokens
+     stream back over a channel.
+   - One model at a time, with turns queued in order. Two sessions drafting
+     at once share it.
+   - `kludge server status` reports `llm: <model> resident, 2.4 GB` or `not
+     loaded`.
 
-3. **The release is `models-v2` on `dhishumb/kludge`, the same mechanism as
-   `models-v1`.**
-   - Asset: `kludge-slm-<model>-4bit.tar.gz` plus `.sha256`. The tarball holds
-     the model directory at its root, plus a `SOURCE` file with the Hugging Face
-     repo, revision hash and licence.
-   - `kludge slm fetch` reuses `fetch_models::download_and_extract`, so it gets
-     `[network]` proxy / CA / headers (what works at work today) and the
-     sha256 check.
-   - The user creates the release (`gh release create`); the session does it
-     only on an explicit yes.
-   - The user confirms that bringing model weights into work this way is
-     allowed.
+3. **Size: a 3-4B model, Q4_K_M, about 2.0-2.5 GB.** The home test on
+   2026-11-02, vanilla, on one commit (`bae9085`):
 
-4. **Serving: `mlx_lm.server` plus a new built-in `openai` agent kind.**
-   - `mlx_lm.server --model <dir> --adapter-path <adapters> --port 8765`
-     speaks OpenAI `/v1/chat/completions` (streaming).
-   - It applies the adapter at load time, so trying a new training run means
-     restarting the server, with no fuse step and no new big file.
-   - kludge has no OpenAI chat kind today, only `echo` / `acp` / `ollama` and
-     the default-off `azure-oauth` addon. The new kind is
-     `kludge-agents/src/openai.rs`:
-     - Config: `endpoint` and `model` (the existing `AgentConfig` fields) and an
-       optional `api_key_env`, naming an environment variable. A secret never
-       goes in config.
-     - Registered in `AgentRegistry::with_builtins`.
-     - The Git tab's drafts reach it through the existing "other kinds"
-       one-shot path in `try_primary_agent`. It is useful beyond mlx too: LM
-       Studio, vLLM, any OpenAI-compatible server.
+   | Model | Result | Time |
+   |---|---|---|
+   | Llama 3.2 1B | wrong subject, no body | |
+   | Llama 3.2 3B | a right subject and a mostly right body | 1.4 s |
+   | Qwen3 4B | the most accurate, but only after a long thinking pass | |
 
-5. **Fallback by role order.** Today a failed primary falls to a hardcoded
-   ollama, which doesn't exist at work.
-   - `Config::agents_with_role(role)` returns every holder, in config order.
-   - `run_body_draft` tries each in turn and only then the ollama rescue.
-   - At work, `local` is listed first and `copilot` second for `commit` /
-     `pr_comment`, so a stopped `slm serve` costs nothing.
-   - Until the eval says otherwise, only `copilot` holds the roles.
+   - Candidates: Llama-3.2-3B-Instruct, Qwen3-4B (non-thinking) and
+     Qwen2.5-Coder-3B-Instruct. This is a personal tool in a private repo, so
+     the Llama and Qwen-research licences are fine. Each LICENSE ships in the
+     tarball.
+   - The bake-off picks one (Measurement), run in-process through the new
+     agent so it measures the runtime that ships.
+   - GitHub's per-file limit is 2 GiB. A larger tarball is split into
+     `.part1` / `.part2` with one `.sha256` for the whole; `fetch-models`
+     joins them.
 
-6. **Train on exactly what kludge sends.**
-   - `COMMIT_SYSTEM_PROMPT` and the user-prompt text move out of
-     `build_commit_prompt` into a pure, public
-     `kludge_tab_git::draft_prompt::commit_user_prompt(stat, diff) -> String`
-     (it includes the per-file truncation).
-   - `build_commit_prompt` and `slm dataset` both call it. A mismatch between
-     the training prompts and what the tab sends is the commonest way a
-     fine-tune quietly fails.
+4. **Training happens at home on the user's own products. No training at
+   work.**
+   - **Commits:** kludge 457, pluck 88, ermine (in `~/source/rust/qute`) 49,
+     about 594 in all. pyterm wasn't found under `~`; add it with
+     `--repo <path>`.
+   - 555 of the 594 commits carry `Co-Authored-By: Claude`. The model
+     therefore learns the commit style the user has been accepting, which is
+     effectively distillation of that quality bar. That's the intent.
+   - **Chat about kludge, written once at home by a Claude session:** about
+     400 items in the chat's real RAG shape. Each item has a question; the
+     chunks kludge's retrieval actually returns for it (taken by running the
+     retrieval, not written by hand); and an answer that cites them. About
+     15% of the items are "not in the context" cases.
+   - Sources: the four products' CLAUDE.md files, `docs/guides/`, and the
+     help / Here tables.
+   - This teaches the format and the vocabulary. The facts still come from
+     RAG at run time, so a release that changes keys doesn't need a retrain.
+   - **Trivial unit tests, written by the same session:** about 200 small
+     functions with their test, mostly Python / pytest and JavaScript / jest
+     (the work languages), plus some Rust.
+   - **PR text:** these repos have few PRs. It rides on the commit training
+     (same diff-reading skill), and the PR-description prompt is held to the
+     same exact text as the tab's.
+   - **The prompt is the tab's prompt.** `COMMIT_SYSTEM_PROMPT`, the commit
+     user prompt and the PR prompts move into a public
+     `kludge_tab_git::draft_prompt`. The Git tab and `slm dataset` both call
+     it (golden-tested), so training sees byte-identical prompts.
 
-7. **Dataset rules (`kludge slm dataset`).** Per commit,
-   `git diff <c>^ <c> --stat` and the diff go through `commit_user_prompt`;
-   the target is the commit message.
-   - **Skipped:** merges; other authors (`git config user.email`; overridable
-     with `--author`); subjects starting `wip` / `fixup!` / `squash!` / `Merge`;
-     messages under 10 characters; root commits; and prompts over
-     `--max-chars` (default 12000, about 3k tokens). An oversized prompt is
-     skipped, never re-truncated, so the format matches serving. The skips are
-     counted.
-   - **Trailers** (`Co-Authored-By:`, `Signed-off-by:`, `Change-Id:`) are
-     stripped from targets, so the model never learns to invent them.
-   - **Secret-looking paths** (`.env*`, `*.pem`, `*.key`, `id_rsa*`,
-     `*.p12`) are removed from the diff before the prompt is built.
-   - **Holdout:** the newest `--holdout` (default 30) kept commits across
-     repos go to `eval.jsonl` and are never trained on. The rest split 90/10
-     into `train.jsonl` / `valid.jsonl` with a fixed seed.
-     `manifest.json` records counts, repos, skips by reason and the holdout
-     commit hashes.
-   - **Line format** (mlx-lm chat):
-     `{"messages":[{"role":"system",...},{"role":"user",...},{"role":"assistant",...}]}`.
-     `eval.jsonl` adds `"commit"` and `"repo"`.
-   - **Location:** `~/.kludge/slm/data/<stamp>/`, directory 0700 and files
-     0600. Diffs are company code. The command never sends anything anywhere.
-   - **Repos:** `--repo <root>` (repeatable), or `--all` for `[git] repos`;
-     `--since <date>` limits the history.
+5. **The home pipeline is a script, not kludge code:
+   `scripts/slm/build-model.sh`.**
+   - Order: `mlx_lm.lora` (on the bf16 base: 64 GB is plenty, and it's better
+     than training on a 4-bit base), then `mlx_lm.fuse --de-quantize`, then
+     llama.cpp `convert_hf_to_gguf.py`, then `llama-quantize Q4_K_M`, then a
+     sha256, then the tarball, split when over 1.9 GiB.
+   - Tools, at home only: `pip install mlx-lm`, `brew install llama.cpp`, and
+     llama.cpp's `convert_hf_to_gguf.py` (its `gguf` / `transformers`
+     requirements).
+   - The script prints each command before it runs it and stops at the
+     first failure. `--iters`, `--base`, `--data` and `--out` are flags.
+   - The release is `gh release create models-v2` on `dhishumb/kludge`. The
+     user gives the yes, as with `models-v1`.
 
-8. **`slm train` / `slm serve` are thin wrappers.** Each builds an argv and
-   runs it in the foreground with the user's terminal.
-   - Train:
-     `python3 -m mlx_lm lora --model <fetched dir> --train --data <latest dataset> --adapter-path ~/.kludge/slm/adapters/<stamp> --iters 600 --batch-size 4 --max-seq-length 4096 --mask-prompt`
-     (`--mask-prompt` trains on the answer only). It honours `--iters` and
-     `--data`.
-   - Serve:
-     `python3 -m mlx_lm server --model <dir> [--adapter-path <latest or --adapter>] --port 8765`.
-     `--base` serves with no adapter, for the vanilla baseline.
-   - A missing mlx-lm (`python3 -c "import mlx_lm"` fails) gives
-     `mlx-lm not installed (pip install mlx-lm)` and exit 1.
-   - Both print the full command first, so the user can rerun or tweak it by
-     hand.
-   - Flags are as of mlx-lm 0.2x. If one is refused on the first work run, the
-     wrapper's printed command shows exactly which, and the fix is one string.
+6. **Fetching at work: `kludge fetch-models --llm`.**
+   - It uses the same download path as the embedder: `[network]` proxy / CA
+     / headers, and the sha256 check.
+   - New: multi-part assets, joined and then checked.
+   - The result lands in `~/.kludge/models/llm/<model>/model.gguf`.
+     `[router.local]` names it: `model`, `release_tag` (`models-v2`),
+     `release_asset` (a list), `sha256`, `idle_unload_minutes`, `max_tokens`
+     (512), `ctx` (8192), `threads`.
 
-9. **`slm eval --set commits|prs|chat|tests` is a blind human rating.** No metric scores a commit message
-   well, and the decision is the user's taste.
-   - The sets:
-     - `commits` / `prs`: the held-back items from `slm dataset`.
-     - `chat`: about 25 fixed kludge questions, shipped in the repo as
-       `docs/slm/chat-eval.jsonl` (question plus reference answer, written
-       from `CLAUDE.md` and the key tables; kludge's questions are the same
-       at home and at work).
-     - `tests`: about 10 small Python / JavaScript functions, in
-       `docs/slm/tests-eval.jsonl` (function plus a reference test).
-   - Every `--agent <name>` answers each item through the same path real use
-     takes:
-     - Draft sets go through a public `draft_once(cfg, system, prompt)`
-       extracted from `try_primary_agent`, collecting the text.
-     - Chat and tests sets go through the chat's own turn assembly (system
-       prompt plus the key-reference RAG) for the question. If that can't be
-       run headless, the builder stops and reports. A parallel prompt is
-       never invented, since it would rate a path real use never takes.
-   - The terminal shows the input (diff stat, question or function), the
-     reference (the real message, answer or test) and the answers shuffled
-     under labels `A` / `B` / `C`, never agent names.
-   - The user rates each draft: `3` would commit as-is, `2` needs small
-     edits, `1` unusable.
-   - Results go to `~/.kludge/slm/evals/<stamp>.json`: per item the drafts,
-     the label-to-agent map, ratings and latency.
-   - The summary per agent: mean rating, the share of 3s, the share of 2s
-     and 3s, and p50 latency.
-   - `--no-rate` writes the drafts only. `--n` limits the item count.
-   - Temperature 0 for the `openai` / `ollama` kinds during eval.
+7. **Routing, with Copilot behind everything.**
+   - `Config::agents_with_role` returns the holders in config order, and the
+     Git tab's drafts try each one before the ollama rescue: `commit` /
+     `pr_comment` = `[local, copilot]`.
+   - Chat uses `router.mode = "embeddings"` (the bundled embedder works at
+     work) with descriptions:
+     - `local`: "how to use kludge, keys and commands, commit and PR text,
+       small unit tests for a given function";
+     - `copilot`: "write, refactor, debug or review code".
+     - `router.fallback = "copilot"`; `local.timeout_ms` re-routes a slow
+       turn.
+   - All of this is config, shown in the guide. No router code changes.
+   - A missing model file means one notice, `local: no model (kludge
+     fetch-models --llm)`, and Copilot answers.
 
-10. **Config: `[slm]`** — `model` (directory name), `release_tag`
-    (`models-v2`), `release_asset`, `sha256`, `port` (8765), `dir`
-    (default `~/.kludge/slm`). The defaults ship in `DEFAULT_TOML` with
-    comments.
-    - No agent is added by default. The guide shows the `[[agents]]` block for
-      `local` (`kind = "openai"`, `endpoint = "http://127.0.0.1:8765/v1"`,
-      `model = "default"`).
+8. **Eval: `kludge slm eval --set commits|chat|tests --agent <name>...`, a
+   blind 1-3 human rating.** No metric judges a commit message, and the call
+   is the user's.
+   - Answers come through the real paths: drafts through
+     `draft_prompt::draft_once`, chat and tests through the chat's own turn
+     assembly, run headless.
+   - The display has labels `A` / `B` / `C`, never agent names, and the
+     results go to `~/.kludge/slm/evals/`.
+   - The `commits` set can be any repo: `--repo <path> --n 30` takes the
+     newest 30 commits.
+   - At work, those are commits the model never saw. That is the honest test
+     of whether training on home repos carries over to work code.
 
-11. **Each use is handled differently.** Training only helps where the
-    user's own past output exists and the style matters.
+9. **Out of scope:** training at work, training on code chunks or notes,
+   Vulkan, speculative decoding, the aalpaca scheduler, `mlx_lm.server` or any
+   other long-running model server (dropped from the earlier plan: the user
+   can't keep one running at work).
 
-    | Use | Training | Data | How it reaches the local model |
-    |---|---|---|---|
-    | Commit messages | yes | git history (decision 7) | `commit` role |
-    | PR descriptions / comments | yes, same adapter | `gh`: PRs the user wrote and review comments they left (decision 12) | `pr_comment` role |
-    | Chat about kludge (keys, commands, "how do I...") | **no**: the answer is in kludge's own reference, which the chat already sends as RAG; the 2026-10-30 test answered from context correctly, including "not in the context" | none | chat router (decision 13) |
-    | Trivial unit tests | **no**: no clean pairs exist, and a coder model does these vanilla | none | chat router |
-    | Real coding | never | none | stays on Copilot |
-
-    One adapter trains on commits and PRs together. The tasks are told apart
-    by their prompts (different system prompts), which is how the Git tab
-    already calls them.
-
-12. **The PR dataset: `slm dataset --prs`**, added to the same run.
-    - **PR descriptions:** for each repo with a GitHub remote, `gh pr list
-      --author @me --state merged --limit <n> --json number,title,body`.
-      The prompt is built from `gh pr diff <n>` exactly as the Git tab's PR
-      description draft builds it (`pr_draft.rs`; factor its prompt text into
-      `draft_prompt` like the commit one). The target is title plus body.
-    - **Review comments:** the user's own submitted reviews with a body
-      (`gh api repos/{o}/{r}/pulls/{n}/reviews`). The prompt is the tab's
-      `build_pr_comment_prompt` text; the target is the review body.
-    - The same skip rules apply (template-only bodies, under 20 characters,
-      oversized prompts, secret paths), with the same trailer strip and the
-      same holdout: the newest 15 PR items go to `eval-prs.jsonl`.
-    - Without `gh`, or unauthenticated, it is one stderr line and the commit
-      part still runs.
-
-13. **Chat routing is config only; no code.** kludge's router already has
-    `router.mode = "embeddings"`: it picks the agent whose `description`
-    best fits the prompt, using the bundled embedder that works at work.
-    Per-agent `timeout_ms` re-routes a slow turn to `router.fallback`. The
-    guide shows:
-    - `local`: description "how to use kludge, keys and commands, git commit
-      and PR text, small unit tests for a given function";
-    - `copilot`: description "write, refactor, debug or review code";
-    - `router.fallback = "copilot"`, and `local.timeout_ms = 20000`.
-
-    Kludge-functionality chat uses the chat's existing RAG over its key
-    reference, unchanged. If routing misjudges, the guide's `[routes]` rules
-    (`contains:`, `tab:`) pin it; the chat already names the agent that
-    answered.
-
-14. **Out of scope:** in-process inference (`aalpaca-lite`), GGUF export,
-    training for chat or tests, training on notes or code chunks, any change
-    to the chat router itself.
-
-Version: minor, **5.19.0**. Protocol unchanged.
+Versions: phase A, the runtime / agent / fetch / routing / eval, is a minor
+(5.20.0). Phase B, the home scripts, is a patch (5.20.1) or folded into A.
+The protocol is unchanged.
 
 ## Files
 
-- `crates/kludge-agents/src/openai.rs` (new): `OpenAiFactory` / agent,
-  streaming SSE `/chat/completions`, `api_key_env`.
-- `crates/kludge-agents/src/lib.rs`: register `OpenAiFactory`; module.
-- `crates/kludge-agents/CLAUDE.md`: the `openai` kind.
-- `crates/kludge-config/src/lib.rs`:
-  - `AgentConfig.api_key_env: Option<String>` and `temperature: Option<f32>`
-    (serde default);
-  - `Config::agents_with_role`;
-  - the `[slm]` section, `SlmConfig`, its `DEFAULT_TOML` block;
-  - doc comments on `endpoint` / `model` widened to "ollama / openai".
-- `crates/kludge-tab-git/src/draft_prompt.rs` (new): `COMMIT_SYSTEM_PROMPT`,
-  `commit_user_prompt`, `truncate_diff_per_file` (moved), `draft_once`
-  (extracted).
-- `crates/kludge-tab-git/src/lib.rs`: `build_commit_prompt` calls
-  `commit_user_prompt`; `run_body_draft` walks `agents_with_role`; uses moved
-  items; the PR-comment prompt text moves to `draft_prompt`.
-- `crates/kludge-tab-git/src/pr_draft.rs`: the PR-description prompt text
-  moves to `draft_prompt` (golden-tested like the commit one).
-- `crates/kludge-core/src/chat.rs` (or wherever the turn's agent prompt is
-  assembled): a headless entry point for `slm eval --set chat|tests`, only if
-  one can be exposed without changing behaviour.
-- `docs/slm/chat-eval.jsonl`, `docs/slm/tests-eval.jsonl` (new): the fixed
-  eval sets.
-- `crates/kludge-tab-git/CLAUDE.md`: the fallback order.
-- `crates/kludge-core/src/slm_cmd.rs` (new) and `slm_cmd/` (`dataset.rs`,
-  `prs.rs` for the `gh` part, `eval.rs`, `run.rs` for train / serve argv,
-  `tests.rs`).
-- `crates/kludge-core/src/fetch_models.rs`: make `download_and_extract`
-  `pub(crate)` (and the dest-dir check generic: the slm tarball has no
-  `model.onnx`).
-- `crates/kludge-core/src/main.rs`: `slm` dispatch.
-- `crates/kludge-core/src/completions.rs`: `slm` verbs and flags, `--agent`
-  live values (configured agent names).
-- `crates/kludge-core/src/cli_out.rs`: contract rows for `slm` if it uses the
-  shared output.
-- `crates/kludge-core/CLAUDE.md`: the `slm` verbs.
-- `docs/guides/local-model.md` (new): the walkthrough below, for the user.
-- `CLAUDE.md` (root): a `kludge slm` row in the Client / server table.
-- `CHANGELOG.md`, `README.md` pin, `Cargo.toml` version (session, at release).
+**Phase A (kludge code):**
+- `vendor/aalpaca-lite/` (new): `Cargo.toml`, `LICENSE`, `VENDORED.md`,
+  `src/{lib.rs, model.rs, gguf/, tensor/, quant/, tokenize/, sample/,
+  llama/{config,weights,forward,kv_cache,metal}.rs, kernels/{portable,metal}/}`
+  (exact layout the builder's choice; one crate, or a few).
+- Root `Cargo.toml`: workspace member; no `[patch]`.
+- `crates/kludge-agents/Cargo.toml`: feature `bundled-llm`, optional dep
+  `aalpaca-lite`.
+- `crates/kludge-agents/src/local.rs` (new), `src/local/lazy.rs` (or a
+  generalised `embeddings/lazy.rs`), `src/lib.rs` (register under the
+  feature).
+- `crates/kludge-agents/CLAUDE.md`.
+- `crates/kludge-core/Cargo.toml`: `bundled-llm` in `default`.
+- `crates/kludge-core/src/server/mod.rs`: status residency.
+- `crates/kludge-config/src/lib.rs`: `LocalLlmConfig` (`[router.local]`),
+  `DEFAULT_TOML` block, `Config::agents_with_role`.
+- `crates/kludge-core/src/fetch_models.rs`: `--llm`, multi-part, a generic
+  presence check.
+- `crates/kludge-tab-git/src/draft_prompt.rs` (new), `lib.rs`,
+  `pr_draft.rs`: the moved prompts, the role walk, `draft_once`.
+- `crates/kludge-tab-git/CLAUDE.md`.
+- `crates/kludge-core/src/slm_cmd.rs` plus `slm_cmd/{dataset,eval,tests}.rs`
+  (new); `main.rs`; `completions.rs`; `cli_out.rs` contract rows.
+- `crates/kludge-core/CLAUDE.md`; root `CLAUDE.md` (a stack-table row for
+  `aalpaca-lite`, a `kludge slm` row, the `fetch-models --llm` note).
+
+**Phase B (home):**
+- `scripts/slm/build-model.sh` (new), `scripts/slm/README.md`.
+- `docs/slm/chat-train.jsonl`, `chat-eval.jsonl`, `tests-train.jsonl`,
+  `tests-eval.jsonl` (new; written by a session at home).
+- `docs/guides/local-model.md` (new): the user's walkthrough, home and work.
 
 ## Tests that must pass
 
-All in the crates named. None opens a window, waits on the clock, spawns
-python, or touches `~/.kludge` or the user's server.
+None opens a window, waits on the clock, runs python, downloads a model or
+touches `~/.kludge` or the user's server. Model tests use a **tiny GGUF
+fixture** that the test builds itself: 2 layers, a small vocab and random
+weights, written by a test helper with the vendored GGUF code. Real models
+are used only in `#[ignore]` measurement tests.
 
-- **kludge-agents `openai`:**
-  - `streams_tokens_from_a_chat_completions_server`: a fake tokio HTTP server
-    sends three SSE `data:` chunks and `[DONE]`. Each chunk is released by a
-    channel the test signals after observing the previous token. The tokens
-    arrive in order and the turn ends.
-  - `a_non_200_names_the_status_and_body`.
-  - `the_api_key_comes_from_the_named_env_var_and_is_never_logged`: the
-    server sees `Authorization: Bearer x`, and the agent's debug / log text
-    doesn't contain `x`. The env var is injected through `AgentConfig.env` /
-    a test env map, never the process env.
-  - `temperature_is_sent_when_set`.
-- **kludge-config:**
-  - `agents_with_role_keeps_config_order`.
-  - `slm_defaults_parse_and_default_toml_round_trips`.
+- **aalpaca-lite:**
+  - `a_tiny_llama_generates_deterministically_at_temperature_zero`: the same
+    tokens twice.
+  - `the_forward_pass_matches_the_upstream_engine`: the vendored forward on
+    the tiny fixture equals logits recorded from aalpaca `6252f9b`'s engine,
+    within 1e-4. The recording is a checked-in fixture made once by the
+    builder.
+  - `json_schema_constraint_yields_valid_json`.
+  - `qwen3_template_with_think_off_has_the_empty_think_block`, and
+    `llama3_template_matches_its_reference`, each a string compare against
+    the template's rendering.
+  - `metal_and_portable_agree` (macOS only): logits within 1e-3 on the
+    fixture.
+- **kludge-agents `local`:**
+  - `loads_on_first_turn_not_at_start`.
+  - `idle_unload_is_driven_by_an_injected_clock`: no sleeps.
+  - `two_queued_turns_run_in_order`.
+  - `a_missing_model_file_is_one_notice_and_no_panic`.
+  - `generation_never_runs_on_the_caller_thread`.
+- **kludge-config:** `agents_with_role_keeps_config_order`;
+  `router_local_defaults_parse_and_default_toml_round_trips`.
 - **kludge-tab-git:**
-  - `commit_user_prompt_matches_the_old_builder`: a golden test on a
-    fixture stat / diff, byte-equal to the pre-move output, captured before
-    the move.
-  - `pr_prompts_match_the_old_builders`: the same for the PR-description and
-    PR-comment prompt text.
-  - `a_failed_first_role_holder_falls_to_the_second`: two agents hold
-    `commit`; the first is a kind that produces no output, the second `echo`.
-    The draft is echo's, and the ollama rescue is never reached.
-  - `with_no_role_holder_the_ollama_rescue_still_runs`: the existing
-    behaviour, unchanged.
-- **kludge-core `slm`** (temp git repos, `HOME` / dirs injected):
-  - `dataset_keeps_own_commits_and_skips_the_rest`: a merge, a `wip`, another
-    author's commit, a 5-character message and the root commit are skipped,
-    and each reason is counted in the manifest.
-  - `dataset_strips_trailers_and_secret_paths`: `Co-Authored-By` is gone from
-    the target. A `.env` hunk is absent from the prompt, and the other file's
-    hunk is present.
-  - `dataset_skips_oversized_prompts_without_retruncating`.
-  - `holdout_is_the_newest_and_disjoint_from_training`: the eval hashes are
-    the newest N, and no hash or prompt in eval appears in train / valid.
-  - `split_is_deterministic`: two runs give identical files.
-  - `every_line_is_a_three_message_chat_with_the_kludge_system_prompt`.
-  - `dataset_files_are_private`: directory 0700, files 0600.
-  - `train_and_serve_build_the_documented_argv`: exact vectors, including
-    `--base` / `--adapter` / `--iters`.
-  - `missing_mlx_lm_is_one_line_and_exit_1`: an injected probe, with no
-    python run.
-  - `eval_labels_are_blind_and_ratings_tally`: two `echo`-backed agents and
-    scripted stdin ratings. The prompt text shown contains no agent name, the
-    JSON maps labels to agents, and the means and shares are right.
-  - `eval_no_rate_writes_drafts_only`.
-  - `prs_dataset_from_a_fake_gh`: a `gh` shim on an injected PATH answers
-    `pr list` / `pr diff` / `api .../reviews` from fixtures. Template-only
-    and short bodies are skipped, the newest 15 are held back, and the lines
-    carry the PR system prompts.
-  - `prs_without_gh_is_one_line_and_commits_still_run`.
-  - `the_shipped_eval_sets_parse`: `docs/slm/*.jsonl` lines have the fields
-    `slm eval` reads.
-  - `slm_fetch_refuses_a_sha_mismatch`: a local tarball through the extract
-    function.
+  - `commit_user_prompt_matches_the_old_builder` and
+    `pr_prompts_match_the_old_builders` (golden, captured before the move);
+  - `a_failed_first_role_holder_falls_to_the_second`;
+  - `with_no_role_holder_the_ollama_rescue_still_runs`.
+- **kludge-core:**
+  - `fetch_llm_joins_parts_and_checks_the_sha`, with local files;
+    `a_part_sha_mismatch_is_refused`.
+  - `status_reports_llm_residency`.
+  - `dataset_*`: own commits kept; merges / wip / short / root commits
+    skipped and counted; trailers stripped from targets; secret paths
+    (`.env*`, `*.pem`, `*.key`) dropped; oversized prompts skipped without
+    re-truncating; holdout newest and disjoint; a deterministic split; files
+    0600 / directory 0700; every line a three-message chat with
+    `COMMIT_SYSTEM_PROMPT`.
+  - `eval_labels_are_blind_and_ratings_tally`;
+    `eval_commits_from_any_repo_takes_the_newest_n`.
+  - `the_shipped_slm_sets_parse`.
   - `completions::tests::slm_completes_verbs_and_agent_names`.
 - **Gate:** each step's exit status is checked on its own.
   - `cargo test --workspace --no-fail-fast`
   - `cargo build -p kludge-core`
-  - `cargo check --no-default-features -p kludge-core`
+  - `cargo check --no-default-features -p kludge-core`, which builds without
+    `bundled-llm`.
   - dev and release `--all-targets` warning count 0.
-  - `cargo check -p kludge-agents --tests` and `cargo check -p kludge-tab-git --tests`
-    on their own (feature declarations).
+  - `cargo check -p kludge-agents --tests --no-default-features --features bundled-llm`
+    on its own.
 
 ## Measurement
 
-Two separate measurements: one the builder can run at home, and the one that
-decides the role flip, run at work by the user.
+All of it on this Mac first (an M1 Max). The user repeats the latency rows at
+work on the M3. `#[ignore]` tests or a `kludge slm bench` verb print the
+numbers.
 
-**Home (builder / mechanic, before release):**
-- **`slm dataset --repo ~/source/rust/kludge`:** report counts kept / skipped
-  by reason, prompt-length p50 / p95 in characters, and the time taken.
-- **`openai` kind against a real server:** run `mlx_lm.server` at home if
-  mlx-lm is installed. Otherwise use aalpaca's or ollama's OpenAI-compatible
-  `/v1` (ollama serves `/v1/chat/completions` on 11434). Draft one commit
-  through the Git tab path and report the latency and the text.
-- **The bake-off (session plus user, at home):** Qwen2.5-Coder-1.5B-Instruct
-  vs Qwen2.5-1.5B-Instruct vs Llama-3.2-1B-Instruct, all 4-bit.
-  - Vanilla, temperature 0, each served via `slm serve --base`.
-  - Rated with `slm eval` on four sets: 20 kludge commits, the `chat` set,
-    the `tests` set, and PRs where kludge has any (otherwise skipped at
-    home).
-  - The model with the best combined share of 2s and 3s ships. If a
-    general model wins chat but loses tests badly, the session brings both
-    numbers to the user rather than averaging them away.
-  - **Noise to hold constant:** the same 20 commits, the same prompt,
-    temperature 0, one rating sitting, nothing else loading models on the
-    machine.
+**Runtime (phase A, before release):** for each candidate GGUF (Llama 3.2
+3B, Qwen3 4B, Qwen2.5-Coder 3B, each Q4_K_M; the user's home ollama blobs or
+downloads are fine for measuring):
+- load time (cold file cache, then warm);
+- prompt-eval tokens/s on a 3,000-token commit prompt;
+- generation tokens/s;
+- p50 / p95 commit-draft wall time over 20 commits;
+- resident memory while loaded, and the server's RSS after idle unload (it
+  must return within 50 MB of the never-loaded figure);
+- Metal against the portable kernels.
 
-**Work (user), which decides the flip:**
-1. **Chat and tests, before any training:** `slm eval --set chat` and
-   `--set tests` with `--agent local-base --agent copilot`. These never get
-   trained, so this run decides them on the spot: route them to `local` when
-   the rule below holds.
-2. **Commits and PRs, the vanilla baseline:** `slm eval --set commits` and
-   `--set prs` with `local-base` and `copilot`.
-3. **Train**, then the same two sets with `local` and `copilot`, on the
-   **same** holdouts.
-4. **The rule, per set:** a use moves to `local` (first in its role or
-   route, Copilot second) when both hold:
-   - `local`'s share of 2s and 3s is at least `copilot`'s minus 10 points;
-   - `local`'s p50 latency is under 10 s.
+**Pass bars:** p50 commit draft under 10 s on the M1 Max; the server's idle
+RSS unchanged until first use.
 
-   Uses that miss stay on Copilot. Each use moves on its own: commits can
-   move while PRs stay.
+**Noise to hold constant:** nothing else using the GPU (quit ollama and
+aalpaca's server during the runs), the same 20 commits, temperature 0, three
+runs each with the median reported, and a note whether the machine is on
+power.
 
-**Noise for the work eval:**
-- The holdout is never trained on; the manifest hashes prove it.
-- The same 30 items for every agent and every run.
-- Blind, shuffled labels.
-- Temperature 0 where the kind allows it.
-- Rate in one sitting.
-- Don't train while evaluating: MLX and the server share the GPU, and
-  latency is part of the decision.
+**Quality, the bake-off (vanilla, at home):** `slm eval` on 20 held-back
+kludge / pluck / ermine commits, the `chat` set and the `tests` set, for the
+three candidates and Copilot.
+- The model with the best combined share of 2s and 3s that also passes the
+  latency bar is the one trained.
+- A split result (one wins chat, another wins tests) goes to the user with
+  both numbers.
 
-Copilot's own sampling can't be pinned, so its numbers carry noise of a
-couple of points. That's why the threshold is 10.
+**Quality after training (home):** the same sets and holdout as the
+bake-off, comparing trained against vanilla against Copilot. Ship when the
+trained model beats its vanilla on every set and is within 10 points of
+Copilot on the share of 2s and 3s for commits and chat.
+
+**At work (user, once):**
+- `slm eval --set commits --repo <a work repo> --n 30 --agent local --agent copilot`.
+  These are work commits the model never saw.
+- The `commit` / `pr_comment` roles keep `local` first only if it is within
+  10 points of Copilot there. Otherwise they go back to Copilot alone (one
+  config line), and the in-process model still serves chat if chat passed.
+- **Noise:** blind shuffled labels, rated in one sitting, Copilot's sampling
+  noise allowed for by the 10-point margin.
 
 ## Builder brief
 
-You are adding local-model support to kludge (Rust, Ratatui, client / server;
-read the root `CLAUDE.md` and the `CLAUDE.md` of every crate you touch first).
-Work in your worktree; **do not commit**; the session reviews and commits.
-Zero compiler warnings in the crates you touch. Never run `cargo fmt --all`,
-`git stash`, `git checkout --`, `git restore` or `git reset --hard`. Tests never
-open windows, never wait on the clock (deadlines are 60 s hang-catchers only),
-never run python, never touch `~/.kludge` or a running kludge server - inject
-dirs, env and process runners.
+**Phase A.** You are adding an in-process LLM to kludge (Rust, Ratatui,
+client / server). Read the root `CLAUDE.md` and the `CLAUDE.md` of every
+crate you touch, and `docs/plans/local-model.md` (this plan) in full.
 
-Build, in this order:
+Rules:
+- Work in your worktree; **do not commit**. The session commits.
+- Zero compiler warnings in the crates you touch.
+- Never run `cargo fmt --all`, `git stash`, `git checkout --`,
+  `git restore` or `git reset --hard`.
+- **Never modify `~/source/alpaca`.** Read it, and copy from commit
+  `6252f9b` only: `git -C ~/source/alpaca archive 6252f9b <paths> | tar -x -C <dest>`.
+  Its working tree has uncommitted changes that must not be copied.
+- Tests: the rules in "Tests that must pass". Tiny self-built GGUF
+  fixtures; no real model, python, downloads or clock waits; no
+  `~/.kludge`.
 
-1. **The `openai` agent kind** (`crates/kludge-agents/src/openai.rs`), modelled
-   on `ollama.rs`:
-   - It POSTs `{endpoint}/chat/completions` with `model`, `messages` (the
-     system prompt from `AgentConfig.system_prompt` or the caller), `stream:
-     true` and `temperature` when set. It parses SSE `data:` lines until
-     `[DONE]`, emitting `choices[0].delta.content`.
-   - Auth: when `api_key_env` is set, read that variable from the agent's
-     env map (`AgentConfig.env`, falling back to the process env through the
-     same helper `acp` uses). Send `Authorization: Bearer`. Never log or Debug
-     the value.
-   - Register it in `AgentRegistry::with_builtins`.
-   - Add `api_key_env` and `temperature` to `AgentConfig`, both
-     `#[serde(default)]`.
-2. **`Config::agents_with_role(&str) -> Vec<&AgentConfig>`**, in config order.
-   - In `kludge-tab-git`, `run_body_draft` takes the list and tries each
-     holder in turn with `try_primary_agent`. Only when every holder produces
-     nothing does it run the ollama rescue.
-   - Status notices name each failure (`local failed (connection refused) -
-     trying copilot`).
-   - Applies to the commit, PR-body and PR-comment drafts and the ship draft:
-     find every `agent_with_role("commit" | "pr_comment")` in the crate.
-   - Move the PR-description prompt text (`pr_draft.rs`) and the PR-comment
-     prompt text into `draft_prompt` too. Golden-test each before moving it.
-3. **`crates/kludge-tab-git/src/draft_prompt.rs`.**
-   - **Do this first:** write `commit_user_prompt_matches_the_old_builder`
-     against the current `build_commit_prompt` text for a fixture stat and
-     diff (pass them in; factor the git calls out).
-   - Then move `COMMIT_SYSTEM_PROMPT` and `truncate_diff_per_file` into the
-     module, add `pub fn commit_user_prompt(stat: &str, diff: &str) -> String`,
-     and make `build_commit_prompt` call it.
-   - Extract `pub async fn draft_once(cfg: &AgentConfig, system: &str,
-     prompt: &str, ctx: &SessionCtx) -> Result<String, String>` from
-     `try_primary_agent` (collect the streamed text). `try_primary_agent`
-     keeps streaming to the modal through it or beside it, without duplicated
-     agent-spawn code.
-   - Make the module `pub`.
-4. **`[slm]` config** (`SlmConfig`: `model`, `release_repo` (default
-   `dhishumb/kludge`), `release_tag` `models-v2`, `release_asset`, `sha256`,
-   `port` 8765, `dir`).
-   - Parsed like `[router.embeddings.bundled]`, with a commented
-     `DEFAULT_TOML` block. Leave `model` / `release_asset` / `sha256` empty
-     with a comment: the session fills them when the release exists.
-5. **`kludge slm`** (`crates/kludge-core/src/slm_cmd.rs` plus a `slm_cmd/`
-   directory), dispatched from `main.rs`. Verbs:
-   - `fetch [--force]`: reuse `fetch_models::download_and_extract` (make it
-     `pub(crate)`, parameterise the "already present" check). Extract into
-     `<dir>/models/<model>/` and refuse a sha mismatch.
-   - `dataset [--repo <root>]... [--all] [--since <date>] [--author <email>] [--holdout 30] [--max-chars 12000] [--seed 7]`:
-     exactly the rules in the plan's Design section 7. Use `git` through
-     `gitcmd`-style spawns with the session-free env. Write to
-     `<dir>/data/<UTC stamp>/` (0700 / 0600) and print the counts and the
-     path.
-   - `train [--data <dir>] [--iters 600]` and
-     `serve [--base | --adapter <dir>] [--port n]`: build the argv in Design
-     section 8. Run it in the foreground, inheriting the stdio, after printing
-     it. Probe `import mlx_lm` first. The process runner and the probe are
-     injected for tests.
-   - `dataset --prs` (and by default when `gh` is present): Design section
-     12. Every `gh` call goes through an injected runner; tests use a fixture
-     shim on an injected PATH.
-   - `eval --set commits|prs|chat|tests --agent <name>... [--data <dir>] [--n 30] [--no-rate] [--seed 7]`:
-     Design section 9.
-     - For `chat` / `tests`, find where the chat assembles a turn's agent
-       prompt (system prompt plus the key-reference RAG) and call that
-       headless. If that needs a behaviour change or a live session, stop
-       and report what blocks it, and ship the draft sets only.
-     - Write `docs/slm/chat-eval.jsonl` (25 kludge how-to questions with
-       reference answers, taken from `CLAUDE.md` and the help tables: keys,
-       CLI verbs, where things are) and `docs/slm/tests-eval.jsonl` (10 small
-       pure Python / JavaScript functions with a reference pytest / jest
-       test).
-     - Each draft goes through `draft_once`, with `COMMIT_SYSTEM_PROMPT` and
-       the item's user prompt; `temperature = 0` is forced for
-       `openai` / `ollama` kinds.
-     - Ratings are read from an injected `BufRead`. The display text must
-       never contain an agent name.
-     - Write `<dir>/evals/<stamp>.json`. Print the per-agent summary: mean,
-       share of 3s, share of 2s and 3s, p50 latency.
-   - Usage errors exit 2, failures exit 1, matching `cli_out`'s contract.
-   - Add `slm` to `completions.rs`, with agent names as `--agent` live
-     values from the config.
-6. **Docs:**
-   - The `openai` kind in `crates/kludge-agents/CLAUDE.md`.
-   - The fallback order in `crates/kludge-tab-git/CLAUDE.md`.
-   - The `slm` verbs in `crates/kludge-core/CLAUDE.md`.
-   - A `kludge slm ...` row in the root `CLAUDE.md` Client / server table.
-   - `docs/guides/local-model.md`: the user's walkthrough. Write it for
-     someone new to model training:
-     - `pip install mlx-lm`, `kludge slm fetch`, `dataset --all`, `train`,
-       `serve` (leave it running in a terminal);
-     - the `[[agents]]` block for `local` (`kind = "openai"`,
-       `endpoint = "http://127.0.0.1:8765/v1"`, `model = "default"`) and for
-       `local-base` (the same model on the port of a second
-       `slm serve --base --port 8766`);
-     - the chat routing of Design section 13: descriptions,
-       `router.mode = "embeddings"`, `router.fallback = "copilot"`,
-       `timeout_ms`, and a `[routes]` example for pinning;
-     - `slm eval`, how to read the summary, and the flip rule from the
-       Measurement section;
-     - how to roll back: remove `local` from the roles.
+1. **`vendor/aalpaca-lite`**, per Design section 1.
+   - Start from the aalpaca crates gguf, tensor, quant, tokenize, sample,
+     kernels-portable and kernels-metal, plus engine `llama/{config, weights,
+     forward, kv_cache, metal}.rs`. Remove every `aalpaca_policy` /
+     `protocol` / `registry` / tokio dependency. Write a small sync `Model`
+     front in place of `backend.rs`, with the API in Design section 1.
+   - Chat templates from GGUF metadata for llama 3 and qwen2 / qwen3, with
+     `think: false` for qwen3.
+   - `VENDORED.md`: the source commit, each file taken and its path there,
+     each cut and why, and how to re-sync (diff against a newer aalpaca
+     commit).
+   - Record the upstream logits fixture once, by running aalpaca `6252f9b`'s
+     own engine on the tiny GGUF. Build it in a temporary copy made with
+     `git archive`, never in `~/source/alpaca`. Check in only the numbers.
+2. **The `local` kind** (`kludge-agents`, feature `bundled-llm`), per Design
+   section 2. Reuse or generalise `embeddings/lazy.rs`; inject the clock and
+   the loader for tests. Add `[router.local]` to `kludge-config`, with
+   `DEFAULT_TOML` comments, and the server-status line.
+3. **`kludge fetch-models --llm`**, per Design section 6.
+4. **`draft_prompt` and the role walk**, per Design sections 4 and 7.
+   Golden-test every prompt **before** moving it.
+5. **`kludge slm dataset` / `slm eval` / `slm bench`**, per Design sections
+   4 and 8 and the Measurement section.
+   - `dataset` takes `--repo` (repeatable) and `--all`, `--since`,
+     `--author`, `--holdout`, `--max-chars` (default 12000) and `--seed`, and
+     writes `~/.kludge/slm/data/<stamp>/{train,valid,eval}.jsonl` plus
+     `manifest.json`.
+   - `eval` takes `--set commits|chat|tests`, `--agent` (repeatable),
+     `--repo`, `--n`, `--no-rate` and `--seed`. Ratings come from an injected
+     reader.
+   - For the chat / tests sets, call the chat's real turn assembly headless.
+     If it can't be called without a behaviour change, stop and report.
+   - `bench --model <gguf> [--commits <repo> --n 20]` prints the
+     Measurement runtime rows.
+6. **Docs:** the crate CLAUDE.md files, the root CLAUDE.md (stack table,
+   CLI table, the LazyModel rule naming the LLM too) and
+   `docs/guides/local-model.md` (work part: fetch, config, routing, eval,
+   rollback).
 
-Run the plan's "Tests that must pass" list plus the full gate, checking each
-step's exit status separately (never through a pipe).
+Run the gate in "Tests that must pass", each step's exit status separately.
+Then run the Measurement section's runtime rows on this Mac, using the GGUFs
+in `~/.ollama/models/blobs`: `llama3.2:3b` and `qwen3:4b` are there; find the
+blobs with `ollama show --modelfile`. Ollama and aalpaca must be quit or idle
+first.
 
-Report back:
-- each step's exit status and the passed / failed / ignored counts;
-- dev and release warning counts;
-- the home measurements: `slm dataset --repo ~/source/rust/kludge` counts,
-  skip reasons, prompt-length p50 / p95 and time; and one real `openai`-kind
-  draft against a local `/v1` server (aalpaca, ollama or mlx_lm), with its
-  latency and text;
-- any mlx-lm flag you could not verify;
-- every file changed.
+Report:
+- the gate's exit statuses and counts, and the warning counts;
+- the runtime table (median of 3), with the Metal-vs-portable result;
+- the idle-RSS check;
+- what was vendored, and its line count;
+- every file changed;
+- anything not done as specified.
+
+**Phase B** (mechanic plus a session at home, after A lands):
+`scripts/slm/build-model.sh` per Design section 5; the `docs/slm/*.jsonl`
+sets per Design section 4 (the chat items' context from kludge's real
+retrieval); the bake-off; the training run; the trained-model eval; and the
+release, on the user's yes.
