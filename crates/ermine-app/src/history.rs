@@ -43,7 +43,19 @@ enum Op {
     Delete {
         url: String,
     },
+    /// Delete every row whose URL `matches` (`content.retention.*`), then tell `done` how
+    /// many `History` rows each URL had.
+    Forget {
+        matches: UrlFilter,
+        done: ForgetDone,
+    },
 }
+
+/// Who hears how many visit rows each forgotten URL had.
+type ForgetDone = Box<dyn FnOnce(Vec<(String, usize)>) + Send>;
+
+/// Which URLs a `forget` takes.
+pub type UrlFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 pub struct History {
     path: PathBuf,
@@ -170,6 +182,27 @@ impl History {
         });
     }
 
+    /// Forget every URL `matches` takes, in the in-memory copy now and in the database on
+    /// the worker. `done` gets the number of visit rows deleted per URL (on the worker
+    /// thread). The database is searched too: it may hold URLs the copy does not (rows a
+    /// qutebrowser import marked as redirects).
+    pub fn forget(
+        &mut self,
+        matches: UrlFilter,
+        done: impl FnOnce(Vec<(String, usize)>) + Send + 'static,
+    ) {
+        self.entries.retain(|url, _| !matches(url));
+        self.send(Op::Forget {
+            matches,
+            done: Box::new(done),
+        });
+    }
+
+    /// Every entry (no order).
+    pub fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.values()
+    }
+
     /// Entries most recent first, at most `limit` (0 = all).
     pub fn recent(&self, limit: usize) -> Vec<Entry> {
         let mut v: Vec<Entry> = self.entries.values().cloned().collect();
@@ -256,8 +289,11 @@ fn worker(path: PathBuf, rx: mpsc::Receiver<Op>, slot: Slot, idle: Duration, loa
                 }
             }
         };
-        if let Some(conn) = &conn {
-            apply(conn, op);
+        match (&conn, op) {
+            (Some(conn), op) => apply(conn, op),
+            // No database: a waiting wipe still hears that nothing was deleted.
+            (None, Op::Forget { done, .. }) => done(Vec::new()),
+            (None, _) => {}
         }
     }
 }
@@ -295,10 +331,46 @@ fn apply(conn: &Connection, op: Op) {
             .and_then(|_| {
                 conn.execute("DELETE FROM CompletionHistory WHERE url = ?1", params![url])
             }),
+        Op::Forget { matches, done } => {
+            let result = forget(conn, &*matches);
+            let counts = result.as_ref().map(|c| c.clone()).unwrap_or_default();
+            done(counts);
+            result.map(|_| 0)
+        }
     };
     if let Err(e) = result {
         tracing::warn!("history: {e}");
     }
+}
+
+/// Delete the rows of every URL `matches` takes, in one transaction; the `History` row
+/// count per deleted URL.
+fn forget(
+    conn: &Connection,
+    matches: &dyn Fn(&str) -> bool,
+) -> rusqlite::Result<Vec<(String, usize)>> {
+    let tx = conn.unchecked_transaction()?;
+    let mut counts = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT url, COUNT(*) FROM History GROUP BY url \
+             UNION ALL SELECT url, 0 FROM CompletionHistory \
+             WHERE url NOT IN (SELECT url FROM History)",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (url, n) = row?;
+            if matches(&url) {
+                counts.push((url, n.max(0) as usize));
+            }
+        }
+    }
+    for (url, _) in &counts {
+        tx.execute("DELETE FROM History WHERE url = ?1", params![url])?;
+        tx.execute("DELETE FROM CompletionHistory WHERE url = ?1", params![url])?;
+    }
+    tx.commit()?;
+    Ok(counts)
 }
 
 fn open_db(path: &PathBuf) -> rusqlite::Result<Connection> {
@@ -374,6 +446,38 @@ mod tests {
         h.visit("https://c.example/", "c");
         assert!(wait_for(|| h.worker.lock().unwrap().is_none()));
         assert_eq!(rows(&path), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `forget` drops the matching URLs from the copy and the database, and counts visits.
+    #[test]
+    fn forget_matching_urls() {
+        let dir =
+            std::env::temp_dir().join(format!("ermine-history-forget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("history.sqlite");
+        let mut h = History::open_with_idle(path.clone(), Duration::from_millis(50));
+        h.visit("https://a.example/1", "a");
+        h.visit("https://a.example/1", "a");
+        h.visit("https://www.a.example/2", "a2");
+        h.visit("https://b.example/", "b");
+        let (tx, rx) = mpsc::channel();
+        h.forget(
+            Arc::new(|url: &str| url.contains("a.example")),
+            move |counts| tx.send(counts).unwrap(),
+        );
+        let mut counts = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        counts.sort();
+        assert_eq!(
+            counts,
+            vec![
+                ("https://a.example/1".to_string(), 2),
+                ("https://www.a.example/2".to_string(), 1)
+            ]
+        );
+        assert_eq!(h.recent(0).len(), 1);
+        assert!(wait_for(|| h.worker.lock().unwrap().is_none()));
+        assert_eq!(rows(&path), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

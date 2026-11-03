@@ -132,7 +132,7 @@ fn getting_around(key_for: impl Fn(&str, &str) -> Option<String>) -> String {
 /// How many top-level bookmarks the start page shows as tiles.
 const START_BOOKMARKS: usize = 24;
 
-fn page(title: &str, body: &str) -> Page {
+pub(super) fn page(title: &str, body: &str) -> Page {
     Page::html(format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title><style>{CSS}</style>\
          </head><body><nav><a href=\"ermine://start\">start</a><a href=\"ermine://bookmarks\">bookmarks</a>\
@@ -149,7 +149,7 @@ fn link(url: &str, text: &str) -> String {
     format!("<a{}>{}</a>", href_attr(url), esc(text))
 }
 
-fn time_str(atime: i64) -> String {
+pub(super) fn time_str(atime: i64) -> String {
     // Local-time formatting without a date crate: UTC days/seconds are enough for a log.
     let days = atime.div_euclid(86400);
     let secs = atime.rem_euclid(86400);
@@ -211,6 +211,7 @@ impl Shell {
             ),
             "spawn-output" => self.page_spawn_output(),
             "sso" => self.page_sso(),
+            "retention" => self.page_retention(),
             _ => Page::not_found(url),
         }
     }
