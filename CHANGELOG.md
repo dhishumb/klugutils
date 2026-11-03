@@ -9,6 +9,14 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Fixed
+
+- The first page of a new tab or pane was not recorded in the history when its URL was
+  already in Chromium's form (`ermine https://example.com/`, `:open -t` of a link copied
+  from the address bar, `ermine-cli open`): the history took a visit only when CEF
+  reported a URL different from the one the tab was opened with. The first URL CEF reports
+  for a browser is now a visit too.
+
 ## [1.7.1] — 2026-11-02
 
 ### Fixed

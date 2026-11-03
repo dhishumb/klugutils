@@ -74,6 +74,7 @@ impl Pane {
             busy_until: None,
             title: String::new(),
             url: url.to_string(),
+            url_reported: false,
             loading: false,
             muted: false,
             name: None,
@@ -118,6 +119,7 @@ impl Shell {
         kept.title = std::mem::take(&mut pane.title);
         kept.name = pane.name.take();
         kept.muted = pane.muted;
+        kept.url_reported = pane.url_reported;
         kept.saved_mode = pane.saved_mode.take();
         kept.last_used = pane.last_used;
         let live = std::mem::replace(pane, kept);

@@ -548,6 +548,9 @@ pub struct Pane {
     busy_until: Option<Instant>,
     title: String,
     url: String,
+    /// CEF reported a URL for this pane's browser. The first report is a visit even when
+    /// it is the URL the pane was created with (`url` is set before the page loads).
+    url_reported: bool,
     loading: bool,
     muted: bool,
     /// The user's name for the pane (`pane-rename`).
@@ -1087,12 +1090,19 @@ impl Shell {
                         }
                     }
                     BrowserEvent::Url { id, url } => {
-                        let changed = self.pane_mut(id).map(|t| {
-                            let changed = t.url != url;
-                            t.url = url.clone();
-                            changed
-                        });
-                        if changed == Some(true) && !self.private && !self.history_excluded(&url) {
+                        let (changed, first) = self
+                            .pane_mut(id)
+                            .map(|t| {
+                                let changed = t.url != url;
+                                let first = !std::mem::replace(&mut t.url_reported, true);
+                                t.url = url.clone();
+                                (changed, first)
+                            })
+                            .unzip();
+                        if (changed == Some(true) || first == Some(true))
+                            && !self.private
+                            && !self.history_excluded(&url)
+                        {
                             self.history.visit(&url, "");
                         }
                         if changed == Some(true)
