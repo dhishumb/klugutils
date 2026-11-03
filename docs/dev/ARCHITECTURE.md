@@ -46,6 +46,7 @@ ported qutebrowser test suites runnable without a browser, and it is why
 | `check` | `ermine --check-config` |
 | `urlmatch` | `UrlPattern`, Chromium match patterns |
 | `urlclean` | the tracking parameters taken out of a navigation's URL (`content.tracking_params`) |
+| `themes` | the colour themes (`colors.theme`) and the resolver for every colour the chrome draws: the user's `colors.*` value, else the theme's, else the default |
 | `completion` | the completion menu model |
 | `hints` | `HintSession`, label generation, filtering, `HintTarget` |
 | `keyhint` | what the which-key sheet lists for a pending sequence |
@@ -733,7 +734,12 @@ wgpu's EGL path takes the surfaceless platform, which cannot present. Two egui r
 cost time to find: `TexturesDelta` must be drained on every path, early returns included,
 or epaint panics on drop; and the `repaint` answer egui-winit gives for
 `WindowEvent::RedrawRequested` must not be fed back into `request_redraw`, or the window
-redraws at 60 Hz forever.
+redraws at 60 Hz forever. Colours come from `ui::Palette`, which `Core::apply_config`
+resolves from the config (`ermine_core::themes`) whenever it changes; a frame parses
+nothing. The palette also picks egui's dark or light visuals (by the status bar's
+colour) and the clear colour behind the web view. `ermine://` pages take the theme's
+colours from a `:root` block of CSS variables that `pages::sync_theme` builds at the
+same time.
 
 ## Where to read next
 
