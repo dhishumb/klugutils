@@ -59,8 +59,8 @@ The browser process and everything with side effects. `main.rs` is the entry poi
 `shell.rs` plus `shell/*.rs` the shell (one `Shell` type split over files by topic), and
 the rest are subsystems with their own threads or global state: `rpc.rs`, `history.rs`,
 `scheme.rs`, `blocking.rs`, `entra.rs`, `auth.rs`, `early.rs`, `cookies.rs`, `process.rs`,
-`session.rs`, `greasemonkey.rs`, `fetch.rs`, `tracking.rs`, `keymap.rs`, `ui.rs`, `logbuf.rs`,
-`mac.rs`.
+`session.rs`, `greasemonkey.rs`, `fetch.rs`, `tracking.rs`, `upgrade.rs`, `keymap.rs`, `ui.rs`,
+`logbuf.rs`, `mac.rs`.
 Page-side JavaScript lives in `src/js/` and is compiled in with `include_str!`.
 
 ### ermine-rpc, ermine-cli, SDKs
@@ -658,6 +658,17 @@ changing the request's URL, which CEF turns into a redirect; the redirected requ
 back through `on_before_resource_load` with nothing left to strip, so Entra and blocking
 see the clean URL. A URL without a query returns before any lock; the config is copied
 for the IO thread only while a `[[pattern]]` sets the list.
+
+**HTTPS upgrade** (`upgrade.rs`): Chromium's HTTPS-Upgrades does the upgrade, the
+fallback and the exemptions; `content.https_upgrade` is its enterprise policy preferences
+(`https_upgrades.policy.upgrades_enabled`, `.http_allowlist`, `site_settings::prefs`), and
+the hosts it remembered (`profile.content_settings.exceptions.http_allowed`, 15 days in
+Chromium) are emptied at every start. CEF gives `on_certificate_error` a certificate error
+before Chromium's own handling, so `upgrade.rs` tells an upgraded navigation (it started
+as `http://` in `on_before_browse`, and the `http://` request never reached
+`on_before_resource_load`: Chromium serves the upgrade as an internal redirect) from a
+server's own redirect to https; the first is refused, so Chromium falls back to http, the
+second still gets Ermine's prompt.
 
 **Processes** (`process.rs`, `shell/spawn.rs`): `:spawn`, userscripts (qutebrowser's
 `QUTE_*` environment and FIFO protocol) and the external editor run on their own threads;

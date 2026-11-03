@@ -29,6 +29,7 @@ events_pid=
 # the per-site JavaScript checks, so a later check on a 127.0.0.1 page got Chromium's
 # connection-refused page (and CEF's "Timeout of new browser info response" in the log).
 pages_pid=
+https_pid=
 
 pass() { echo "PASS $*"; }
 fail() {
@@ -50,6 +51,7 @@ retry() {
 cleanup() {
     [[ -n $events_pid ]] && kill "$events_pid" 2>/dev/null
     [[ -n $pages_pid ]] && kill "$pages_pid" 2>/dev/null
+    [[ -n $https_pid ]] && kill "$https_pid" 2>/dev/null
     [[ -n $ermine_pid ]] && kill "$ermine_pid" 2>/dev/null
     [[ -n $xvfb_pid ]] && kill "$xvfb_pid" 2>/dev/null
     if ((failures > 0)) && [[ -f $log ]]; then
@@ -121,8 +123,21 @@ fi
 
 # --- start; the scheduled quit is a safety net should `:quit` below never arrive. Chromium's
 # fake camera and microphone stand in for devices (not its fake UI, which would bypass the
-# permission prompt under test).
-"$bundle/ermine" --use-fake-device-for-media-stream about:blank ':later 90000 quit' >"$log" 2>&1 &
+# permission prompt under test). The test pages' port is chosen here so the HTTPS upgrade
+# check can map a public-looking name onto it: `*.ermine-test.com` is the pages server
+# over http, and over https a listener that notes each connection and closes it.
+pages_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+python3 -c 'import socket
+s = socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(8)
+print(s.getsockname()[1], flush=True)
+while True:
+    c, _ = s.accept(); print("attempt", flush=True); c.close()' >"$work/https.log" 2>&1 &
+https_pid=$!
+retry 5 test -s "$work/https.log"
+https_port=$(head -n1 "$work/https.log")
+"$bundle/ermine" --use-fake-device-for-media-stream \
+    "--host-resolver-rules=MAP *.ermine-test.com:80 127.0.0.1:$pages_port, MAP *.ermine-test.com:443 127.0.0.1:$https_port" \
+    about:blank ':later 90000 quit' >"$log" 2>&1 &
 ermine_pid=$!
 
 start=$SECONDS
@@ -510,8 +525,7 @@ else
 fi
 
 # --- hints on local test pages (tools/testpages): shadow DOM, a portal menu, a modal
-# dialog, a scroll-locked page. Served offline on a free port.
-pages_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+# dialog, a scroll-locked page. Served offline on the free port chosen at the start.
 python3 -I "$root/tools/testpages/serve.py" "$pages_port" >"$work/pages.log" 2>&1 &
 pages_pid=$!
 pages=http://127.0.0.1:$pages_port
@@ -909,6 +923,25 @@ if retry 10 eval_is 'location.href' "$pages/land/track?a=1&b=%20x+y#frag" &&
     pass "tracking parameters: fbclid and gclid stripped, the rest kept"
 else
     fail "tracking parameters: now on $(cli eval location.href); server log: $(grep track "$work/pages.log")"
+fi
+
+# --- content.https_upgrade (Chromium's HTTPS-Upgrades): an http:// page goes out over https
+# first; when the https connection fails it falls back to http and the host stays on http.
+# The test pages themselves (localhost, 127.0.0.1) are never upgraded.
+attempts() { grep -c attempt "$work/https.log"; }
+cli ":open http://up.ermine-test.com/land/up1" >/dev/null
+retry 10 eval_is 'location.href' "http://up.ermine-test.com/land/up1"
+up1=$(attempts)
+cli ":open http://up.ermine-test.com/land/up2" >/dev/null
+up2_url=no
+retry 10 eval_is 'location.href' "http://up.ermine-test.com/land/up2" && up2_url=yes
+up2=$(attempts)
+cli ":open http://localhost:$pages_port/land/local" >/dev/null
+if ((up1 > 0 && up2 == up1)) && [[ $up2_url == yes ]] &&
+    retry 10 eval_is 'location.href' "http://localhost:$pages_port/land/local"; then
+    pass "https upgrade: tried ($up1 connection(s)), fell back to http, host remembered; localhost not upgraded"
+else
+    fail "https upgrade: https connections $up1 then $up2, now on $(cli eval location.href)"
 fi
 
 # --- content.javascript.jit: Chromium's per-site JIT setting. Off here, on by pattern for

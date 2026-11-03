@@ -28,6 +28,7 @@
 # "content.javascript.jit" = false           # V8 without its JIT; allow it per site below
 # "content.tracking_params" = []             # keep fbclid, gclid & co. in links (default:
 #                                            # Brave's list is taken out)
+# "content.https_upgrade" = false            # load http:// pages as asked, not https first
 # "content.autoplay" = false
 
 # --- Memory and speed --------------------------------------------------------------

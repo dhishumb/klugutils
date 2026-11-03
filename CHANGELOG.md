@@ -21,9 +21,16 @@ their `Upgrading` part here names each one.
   `utm_*` (an entry ending in `*` is a prefix); a `[[pattern]]` list replaces the global
   one for a site, `[]` keeps everything there. Logged at debug level: `stripped fbclid
   from ...`.
+- `content.https_upgrade` (on): a page asked for as `http://` is loaded over `https://`
+  first and falls back to `http://` when that fails. Chromium's HTTPS-Upgrades did this
+  already in CEF; the setting turns it off everywhere or, by `[[pattern]]`, for a host
+  (Chromium's `HttpsUpgradesEnabled` and `HttpAllowlist` policy preferences).
 
 ### Changed
 
+- A host that fell back from https to http is tried over https again after a restart.
+  Chromium remembered it for 15 days, so a site that gained https kept loading over
+  http; Ermine now empties that list at every start.
 - Third-party cookies are blocked. `content.cookies.accept` defaulted to qutebrowser's
   `all`, so every site a page embeds (ad and analytics frames, scripts, pixels) kept its
   cookies there and could follow you from site to site. The default is now `no-3rdparty`,
@@ -38,6 +45,12 @@ their `Upgrading` part here names each one.
 
 ### Fixed
 
+- An `http://` page whose host has an https server with a bad certificate asked
+  "Certificate error ... Load anyway?" instead of loading over http. Chromium tries such
+  a page over https first and falls back on any error, but CEF hands the certificate error
+  to Ermine first, and Ermine asked. A certificate error on a navigation Chromium upgraded
+  now fails the https attempt, and the `http://` page loads; a server's own redirect to a
+  bad certificate still asks.
 - Private windows let third-party cookies through even with `content.cookies.accept =
   "no-3rdparty"`. Every page and frame loaded there wrote a per-origin "allow cookies"
   exception, and Chromium takes any exception as the user's choice for that origin,
@@ -46,6 +59,8 @@ their `Upgrading` part here names each one.
 
 ### Upgrading
 
+- `content.https_upgrade` is new and on, which keeps the upgrade Chromium already did;
+  `false` (globally or for a site) loads `http://` pages as asked.
 - Navigations lose the tracking parameters in `content.tracking_params` (Brave's list of
   click ids). A site that reads one of them on purpose gets its own list by `[[pattern]]`
   (`"content.tracking_params" = []` keeps them all there).

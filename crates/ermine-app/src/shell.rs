@@ -4954,6 +4954,7 @@ wrap_life_span_handler! {
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             let id = browser_id(browser);
             tracing::debug!(id, "on_before_close");
+            crate::upgrade::forget(id);
             send(UserEvent::Browser(BrowserEvent::Closed { id }));
         }
         // New windows (target=_blank, window.open) become tabs. CEF creates the browser as
@@ -5263,18 +5264,23 @@ wrap_request_handler! {
 
         /// Every navigation of every frame, redirects included, on the UI thread before
         /// Chromium picks the renderer: `content.javascript.jit` for the URL's site, and
-        /// the per-site content settings (`site_settings.rs`) for its origin.
+        /// the per-site content settings (`site_settings.rs`) for its origin; where a
+        /// main-frame navigation starts, for the HTTPS upgrade (`upgrade.rs`).
         fn on_before_browse(
             &self,
             browser: Option<&mut Browser>,
-            _frame: Option<&mut Frame>,
+            frame: Option<&mut Frame>,
             request: Option<&mut Request>,
             _user_gesture: ::std::os::raw::c_int,
-            _is_redirect: ::std::os::raw::c_int,
+            is_redirect: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
+            let id = browser.as_ref().map(|b| b.identifier()).unwrap_or(0);
             let context = browser.and_then(|b| b.host()).and_then(|h| h.request_context());
             if let (Some(context), Some(request)) = (context, request) {
                 let url = userfree(&request.url());
+                if is_redirect == 0 && frame.is_some_and(|f| f.is_main() != 0) {
+                    crate::upgrade::navigation_start(id, &url);
+                }
                 crate::hardening::jit_navigation(&context, &url);
                 crate::site_settings::navigation(&context, &url);
             }
@@ -5472,7 +5478,7 @@ wrap_request_handler! {
         /// server can exercise the client-certificate path.
         fn on_certificate_error(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             cert_error: Errorcode,
             request_url: Option<&CefString>,
             _ssl_info: Option<&mut Sslinfo>,
@@ -5483,6 +5489,13 @@ wrap_request_handler! {
             if std::env::var_os("ERMINE_TEST_IGNORE_CERT_ERRORS").is_some() {
                 tracing::info!("certificate error {cert_error:?} for {url}: ignored (ERMINE_TEST_IGNORE_CERT_ERRORS)");
                 cb.cont();
+                return 1;
+            }
+            // An http:// navigation Chromium upgraded: refusing the certificate fails the
+            // https attempt, and Chromium loads the http:// page instead.
+            if crate::upgrade::upgraded(browser_id(browser), &url) {
+                tracing::info!("https upgrade: certificate error {cert_error:?} for {url}: back to http");
+                cb.cancel();
                 return 1;
             }
             let cb = ThreadSafe(cb.clone());
@@ -5519,7 +5532,7 @@ wrap_resource_request_handler! {
     impl ResourceRequestHandler {
         fn on_before_resource_load(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
             request: Option<&mut Request>,
             callback: Option<&mut Callback>,
@@ -5528,6 +5541,9 @@ wrap_resource_request_handler! {
             let url = userfree(&req.url());
             let kind = req.resource_type();
             let navigation = kind == ResourceType::MAIN_FRAME || kind == ResourceType::SUB_FRAME;
+            if kind == ResourceType::MAIN_FRAME && url.starts_with("http://") {
+                crate::upgrade::http_request(browser_id(browser), &url);
+            }
             // content.tracking_params: a changed URL is a redirect, which comes back here
             // (with nothing left to strip) before it goes out.
             if navigation

@@ -37,6 +37,7 @@ mod site_settings;
 mod spellcheck;
 mod tracking;
 mod ui;
+mod upgrade;
 
 use cef::{args::Args, *};
 use std::{path::PathBuf, sync::OnceLock};

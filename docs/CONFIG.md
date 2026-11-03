@@ -229,6 +229,31 @@ match = "*://*.example-mail.com/*"
 `ermine=debug` logs each one: `stripped fbclid from https://...`. Only top-level and frame
 navigations are changed (a page's scripts and images keep their URLs), and only GET ones.
 
+### HTTPS upgrade
+
+`content.https_upgrade` (on) loads a page you ask for as `http://` (typed, a link, a
+bookmark, a redirect) over `https://` first; this is Chromium's HTTPS-Upgrades, as in
+Chrome. When the https attempt cannot connect, has a certificate or TLS error, gets no
+answer within 3 seconds, or the server sends it back to `http://`, the `http://` page loads
+and the host stays on http until Ermine restarts. There is no warning page in between.
+
+Never upgraded: `localhost` and loopback addresses; names without a public suffix
+(`printer.local`, `build.internal`, `nas.lan`, single-label intranet names such as
+`http://wiki/`); private, link-local and shared (CGNAT, Tailscale) addresses; and URLs with
+a port other than 80. Only the page in the tab is upgraded, not its frames. Off for a site
+(the pattern names the host; paths are ignored), or everywhere:
+
+```toml
+[[pattern]]
+match = "*://legacy.example.com/*"
+"content.https_upgrade" = false
+
+# "content.https_upgrade" = false
+```
+
+A pattern can only turn the upgrade off: with it off globally, a `true` pattern has no
+effect.
+
 ## Key bindings
 
 ```toml

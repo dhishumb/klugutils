@@ -33,6 +33,10 @@ is mostly Chromium's; what Ermine adds must not open holes around it.
   campaigns add to links (`fbclid`, `gclid`, `msclkid`, ...) are removed from a page's
   or frame's URL before the request goes out (`content.tracking_params`, Brave's list),
   so the next site cannot tell where you came from by them.
+- **http:// pages tried over https first.** A page asked for as `http://` loads over
+  `https://` when the server has it, and falls back to `http://` silently when it does
+  not (`content.https_upgrade`, Chromium's HTTPS-Upgrades; local and intranet hosts are
+  left alone).
 - **An audit of Ermine's own layer** (below), with a test for every fix.
 
 What that means in practice:

@@ -26,7 +26,7 @@
 //! config change, nothing per navigation.
 
 use cef::{
-    CefString, ContentSettingTypes, ContentSettingValues, ImplDictionaryValue,
+    CefString, ContentSettingTypes, ContentSettingValues, ImplDictionaryValue, ImplListValue,
     ImplPreferenceManager, ImplRequestContext, ImplValue, RequestContext,
 };
 use ermine_core::config::{Config, Value};
@@ -89,6 +89,9 @@ enum Pref {
     Bool(bool),
     Int(i32),
     Str(String),
+    List(Vec<String>),
+    /// An empty dictionary (clears a dictionary preference).
+    EmptyDict,
     Default,
 }
 
@@ -207,6 +210,36 @@ fn prefs(config: &Config) -> Vec<(&'static str, Pref)> {
             e if e.is_empty() => Pref::Default,
             e => Pref::Str(e),
         },
+    ));
+    // content.https_upgrade: Chromium's HTTPS-Upgrades (`upgrade.rs`). Its enterprise
+    // policy preferences are the switches: off everywhere, and the hosts never upgraded
+    // (content settings patterns, as `third_party_sites`).
+    out.push((
+        "https_upgrades.policy.upgrades_enabled",
+        match config.get_bool("content.https_upgrade") {
+            true => Pref::Default,
+            false => Pref::Bool(false),
+        },
+    ));
+    let http_sites: Vec<String> = config
+        .pattern_values("content.https_upgrade")
+        .into_iter()
+        .filter(|(_, v)| v.as_bool() == Some(false))
+        .filter_map(|(p, _)| p.content_settings_pattern())
+        .collect();
+    out.push((
+        "https_upgrades.policy.http_allowlist",
+        match http_sites.is_empty() {
+            true => Pref::Default,
+            false => Pref::List(http_sites),
+        },
+    ));
+    // The hosts that fell back to http, which Chromium keeps for 15 days: emptied once
+    // per run (written when it differs from the last write, so at startup), so a host is
+    // tried over https again after a restart.
+    out.push((
+        "profile.content_settings.exceptions.http_allowed",
+        Pref::EmptyDict,
     ));
     out
 }
@@ -335,6 +368,19 @@ fn set_pref(ctx: &RequestContext, name: &str, pref: &Pref) {
             Pref::Bool(b) => v.set_bool(*b as i32),
             Pref::Int(n) => v.set_int(*n),
             Pref::Str(s) => v.set_string(Some(&CefString::from(s.as_str()))),
+            Pref::List(items) => match cef::list_value_create() {
+                Some(mut list) => {
+                    for (i, item) in items.iter().enumerate() {
+                        list.set_string(i, Some(&CefString::from(item.as_str())));
+                    }
+                    v.set_list(Some(&mut list))
+                }
+                None => 0,
+            },
+            Pref::EmptyDict => match cef::dictionary_value_create() {
+                Some(mut dict) => v.set_dictionary(Some(&mut dict)),
+                None => 0,
+            },
             Pref::Default => 0,
         };
     }
