@@ -1900,7 +1900,7 @@ pub const KEYS: &[(&str, &str)] = &[
     ),
     (
         "p (new PR)",
-        "Write the PR this review previews (n in the PR popup / PRs pane): title / body editor, then gh pr create",
+        "Write the PR this review previews (n in the PR popup / PRs pane): title / body editor, then gh pr create (its URL copied)",
     ),
     (
         "r o / r t / r b (conflicts)",

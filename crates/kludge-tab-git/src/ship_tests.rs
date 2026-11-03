@@ -886,6 +886,155 @@ fn a_pr_is_created_from_the_review_of_its_branch() {
     assert!(footer(&t).contains("HEAD is detached"), "{}", footer(&t));
 }
 
+thread_local! {
+    /// What [`recording_clipboard`] was handed, on this test's thread
+    /// (the tab copies from `handle_event` / `poll`, never a worker).
+    static COPIED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A clipboard that records instead of touching the real one.
+fn recording_clipboard(text: &str) -> Result<(), String> {
+    COPIED.with(|c| c.borrow_mut().push(text.to_string()));
+    Ok(())
+}
+
+fn copied() -> Vec<String> {
+    COPIED.with(|c| c.borrow().clone())
+}
+
+const PR_123: &str = "https://github.com/o/r/pull/123";
+
+/// The fixture's `gh`, but `pr create` warns first (on both streams)
+/// and answers PR 123.
+fn gh_that_warns(fx: &Fixture) {
+    let r = fx.root.display();
+    script(
+        &fx.root.join("bin").join("gh"),
+        &format!(
+            "#!/bin/sh\necho \"$*\" >> {r}/gh.log\n\
+             case \"$1 $2\" in\n\
+             'pr create') echo 'Warning: 1 uncommitted change' >&2;\
+             echo 'Warning: 1 uncommitted change';\
+             echo 'Creating pull request for feat into main in o/r'; echo;\
+             echo {PR_123};;\n\
+             'pr list') echo '[]';;\n\
+             *) echo '{{}}';;\n\
+             esac\n"
+        ),
+    );
+}
+
+/// The PR editor's `:wq` as `finalize_pr_action` sees it: the create
+/// template written with a title and a body.
+fn create_from_editor(t: &mut GitTab, fx: &Fixture) {
+    let body_file = fx.repo.join(".git").join("KLUDGE_PR_CREATE.md");
+    std::fs::write(
+        &body_file,
+        "# Merging into: main\n# From branch:  feat\n\nMy title\n\nThe body.\n",
+    )
+    .unwrap();
+    t.finalize_pr_action(PendingPrAction {
+        kind: PrActionKind::Create,
+        number: 0,
+        body_file,
+        in_reply_to_id: None,
+    });
+}
+
+/// `gh pr create` succeeds: the URL (its last `https://` line, after
+/// gh's warnings) goes on the clipboard and the footer says so.
+#[test]
+fn a_created_pr_url_is_copied_and_the_status_says_so() {
+    let Some(fx) = Fixture::new("prcopy") else {
+        return;
+    };
+    gh_that_warns(&fx);
+    let mut t = fx.tab();
+    t.clipboard = recording_clipboard;
+    create_from_editor(&mut t, &fx);
+    assert!(
+        fx.log("gh.log").lines().any(|l| l.starts_with("pr create")),
+        "gh pr create ran"
+    );
+    assert_eq!(copied(), [PR_123]);
+    assert_eq!(t.last_copied.as_deref(), Some(PR_123));
+    assert_eq!(
+        t.last_status_msg.as_deref(),
+        Some("PR #123 created: https://github.com/o/r/pull/123 (copied)")
+    );
+    assert!(t.last_error.is_none() && t.error_ui.is_none());
+    assert!(settle(&mut t));
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// A clipboard that fails never fails the create: the URL stays on the
+/// footer with the reason, and no error is recorded.
+#[test]
+fn a_failed_copy_keeps_the_url_and_the_create_succeeds() {
+    let Some(fx) = Fixture::new("prcopyfail") else {
+        return;
+    };
+    gh_that_warns(&fx);
+    let mut t = fx.tab();
+    t.clipboard = |_| Err("clipboard: no display".into());
+    create_from_editor(&mut t, &fx);
+    assert_eq!(
+        t.last_status_msg.as_deref(),
+        Some("PR #123 created: https://github.com/o/r/pull/123 (copy failed: no display)")
+    );
+    assert!(t.last_copied.is_none());
+    assert!(t.last_error.is_none() && t.error_ui.is_none());
+    assert!(
+        !fx.repo.join(".git/KLUDGE_PR_CREATE.md").exists(),
+        "cleaned up"
+    );
+    assert!(settle(&mut t));
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
+/// The ship pipeline's PR step copies its URL too (gh's stderr warning
+/// is in the streamed output; the URL is still its last https line),
+/// and `y` still copies it again.
+#[test]
+fn the_ship_pipeline_copies_its_pr_url_too() {
+    let Some(fx) = Fixture::new("shipcopy") else {
+        return;
+    };
+    gh_that_warns(&fx);
+    let mut t = fx.tab();
+    t.clipboard = recording_clipboard;
+    t.ship = Some(ship::Pipeline::new(
+        7,
+        fx.repo.clone(),
+        vec!["a.txt".into()],
+        kludge_tab_api::ShipThrough::Pr,
+    ));
+    t.ship_open = true;
+    let body_file = fx.repo.join(".git").join("KLUDGE_SHIP_PR.md");
+    let opened = Opened::write(&body_file, "# Merging into: main\n".into()).unwrap();
+    std::fs::write(
+        &body_file,
+        "# Merging into: main\n# From branch:  feat\n\nShip title\n\nThe body.\n",
+    )
+    .unwrap();
+    t.finalize_ship_pr(body_file, opened, "main".into(), "feat".into());
+    assert!(wait(&mut t, |t| matches!(
+        state(t, ship::Step::Pr),
+        ship::State::Ok(_)
+    )));
+    let p = t.ship.as_ref().unwrap();
+    assert_eq!(p.pr_url.as_deref(), Some(PR_123));
+    assert_eq!(
+        p.message.as_deref(),
+        Some("PR #123 created: https://github.com/o/r/pull/123 (copied)")
+    );
+    assert_eq!(copied(), [PR_123]);
+    press(&mut t, 'y');
+    assert_eq!(copied(), [PR_123, PR_123], "y copies it again");
+    assert!(settle(&mut t));
+    let _ = std::fs::remove_dir_all(&fx.root);
+}
+
 fn screen_buf(t: &mut GitTab) -> ratatui::buffer::Buffer {
     let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
     term.draw(|f| t.render(f, f.area())).unwrap();

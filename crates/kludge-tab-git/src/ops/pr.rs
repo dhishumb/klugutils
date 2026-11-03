@@ -261,15 +261,39 @@ pub fn create_argv(title: &str, body_file: &Path, head: &str, base: &str) -> Vec
     ])
 }
 
-/// The PR URL in `gh pr create`'s output (its last `http` line).
-pub fn created_url(stdout: &str) -> String {
-    stdout
-        .lines()
+/// The PR URL in `gh pr create`'s output: its last line that is a
+/// `https://` URL (gh may warn on the lines before it).
+pub fn created_url(out: &str) -> Option<String> {
+    out.lines()
         .rev()
         .map(str::trim)
-        .find(|l| l.starts_with("http"))
-        .unwrap_or_else(|| stdout.trim())
-        .to_string()
+        .find(|l| l.starts_with("https://") && !l.contains(char::is_whitespace))
+        .map(str::to_string)
+}
+
+/// The PR number at the end of a `.../pull/<n>` URL.
+pub fn created_number(url: &str) -> Option<u64> {
+    let (_, n) = url.trim_end_matches('/').rsplit_once("/pull/")?;
+    n.parse().ok()
+}
+
+/// The status line after `gh pr create` printed `out`: the URL and how
+/// its copy went (`None`: no URL in `out`, nothing copied).
+pub fn created_message(out: &str, copied: Option<(&str, &Result<(), String>)>) -> String {
+    let Some((url, copy)) = copied else {
+        return format!("PR created: {}", out.trim());
+    };
+    let what = match created_number(url) {
+        Some(n) => format!("PR #{n} created"),
+        None => "PR created".to_string(),
+    };
+    match copy {
+        Ok(()) => format!("{what}: {url} (copied)"),
+        Err(e) => {
+            let e = e.strip_prefix("clipboard: ").unwrap_or(e);
+            format!("{what}: {url} (copy failed: {e})")
+        }
+    }
 }
 
 /// `c` in the PRs pane: `gh pr checkout <n>`.
@@ -645,8 +669,40 @@ mod tests {
             ]
         );
         assert_eq!(
-            created_url("Creating...\nhttps://github.com/o/r/pull/4\n"),
-            "https://github.com/o/r/pull/4"
+            created_url("Creating...\nhttps://github.com/o/r/pull/4\n").as_deref(),
+            Some("https://github.com/o/r/pull/4")
+        );
+    }
+
+    #[test]
+    fn the_url_is_the_last_https_line_of_gh_output() {
+        let out = "Warning: 2 uncommitted changes\n\
+                   Creating pull request for feat into main in o/r\n\
+                   \n  https://github.com/o/r/pull/123  \n";
+        let url = created_url(out);
+        assert_eq!(url.as_deref(), Some("https://github.com/o/r/pull/123"));
+        assert_eq!(created_number("https://github.com/o/r/pull/123"), Some(123));
+        assert_eq!(created_number("https://example.invalid/x"), None);
+        // A warning naming a URL mid-line is not the PR; nor is plain http.
+        assert_eq!(
+            created_url("Warning: see https://x.invalid for help\n"),
+            None
+        );
+        assert_eq!(created_url("http://plain.invalid/pull/1\n"), None);
+        assert_eq!(created_url(""), None);
+        let ok = Ok(());
+        assert_eq!(
+            created_message(out, Some(("https://github.com/o/r/pull/123", &ok))),
+            "PR #123 created: https://github.com/o/r/pull/123 (copied)"
+        );
+        let failed = Err("clipboard: no display".to_string());
+        assert_eq!(
+            created_message(out, Some(("https://github.com/o/r/pull/123", &failed))),
+            "PR #123 created: https://github.com/o/r/pull/123 (copy failed: no display)"
+        );
+        assert_eq!(
+            created_message(" odd output \n", None),
+            "PR created: odd output"
         );
     }
 

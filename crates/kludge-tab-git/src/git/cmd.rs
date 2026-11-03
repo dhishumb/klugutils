@@ -1457,7 +1457,8 @@ pub fn pr_review_approve_with_file(
 }
 
 /// Synchronous `gh pr create --title <t> --body-file <file>`. Returns
-/// the URL of the created PR (gh prints it on stdout).
+/// gh's stdout, whose last `https://` line is the created PR's URL
+/// (`ops::pr::created_url`).
 ///
 /// `head_branch` → `--head` so gh doesn't re-prompt; defaults to the
 /// current branch when omitted. `base_branch` → `--base` so the PR
@@ -1488,14 +1489,7 @@ pub fn pr_create_with_file(
     if !out.status.success() {
         return Err(output_failure("gh pr create", &out));
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let url = stdout
-        .lines()
-        .rev()
-        .find(|l| l.starts_with("http"))
-        .unwrap_or_else(|| stdout.trim())
-        .trim();
-    Ok(format!("PR created: {url}"))
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 /// Best-effort lookup of the repo's default base branch — usually the

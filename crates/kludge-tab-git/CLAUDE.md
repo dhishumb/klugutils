@@ -467,7 +467,8 @@ steps focused it follows the tail.
   (`body_draft_suffix`); `:wq` -> `ship::parse_pr_text` (drops `#` meta
   lines, keeps `##`) -> `gh pr create --title --body-file --head
   --base` (`ops::pr::create_argv`) as a `ShipRun`, the URL
-  (`created_url`) kept for `y`.
+  (`created_url`) copied at once, as the editor's create (see Copy),
+  and kept for `y`.
 - Prompts: `ship::commit_prompt` (branch, last 5 subjects, staged diff
   capped at `DIFF_PROMPT_LINES` = 400); the PR step's is `pr_draft`'s
   (below, "Creating a PR") over the merge base of `origin/<base>` (else
@@ -1010,6 +1011,23 @@ SHA (Log; `Y` the full one) through `GitTab::clipboard` (arboard; tests
 swap in a no-op) and says `copied <what>: <text>`; `last_copied` keeps
 it.
 
+A created PR's URL is copied by itself: after `gh pr create` succeeds
+(the PR editor's `:wq` and the ship pipeline's PR step) `copy_created_pr`
+takes the URL - the last line of gh's output that is a whole `https://`
+URL (`ops::pr::created_url`; gh's warnings come before it) - puts it on
+`GitTab::clipboard` and the status line says `PR #123 created: <url>
+(copied)` (`ops::pr::created_message`). A failed copy keeps the URL
+shown with `(copy failed: <reason>)` and never makes the create an
+error. The clipboard is arboard in the process that owns the session,
+which under the daemon is the server on the user's own machine (the
+socket is local), so the copy lands on their clipboard; there is no
+client-side copy path (no `ClientOp`, no OSC 52). Tests:
+`ops::pr::tests::the_url_is_the_last_https_line_of_gh_output`,
+`ship_tests::a_created_pr_url_is_copied_and_the_status_says_so`,
+`a_failed_copy_keeps_the_url_and_the_create_succeeds`,
+`the_ship_pipeline_copies_its_pr_url_too` (a recording clipboard, a
+fake `gh` that warns before the URL).
+
 ## Interactive rebase
 
 `I` in the Log pane opens the rebase planner. Base = the commit
@@ -1123,7 +1141,8 @@ prompt text; `PR_DRAFT_DUMP=1` prints the fixture's prompt) and
 agent hands back the new system prompt and the diff). `:q!` returns to the review
 (`PR create aborted` in its footer). `:wq` -> `finalize_pr_action` ->
 `gh pr create --title --body-file --head --base`; success closes the
-review, the URL goes on the footer and the PR pane (and an open popup's
+review, the URL goes on the clipboard and the footer (`PR #n created:
+<url> (copied)`, see Copy) and the PR pane (and an open popup's
 list) refreshes; a failure stays on the review with gh's error in its
 footer. There is no other way to the create editor (the ship pipeline's
 PR step is its own). Tests: `ops::pr::tests::pr_range_argv` /

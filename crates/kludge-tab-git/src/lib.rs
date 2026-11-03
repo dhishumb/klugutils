@@ -2203,6 +2203,11 @@ impl GitTab {
 
         match result {
             Ok(msg) => {
+                // A create's `msg` is gh's stdout: its URL is copied.
+                let msg = match action.kind {
+                    PrActionKind::Create => self.copy_created_pr(&msg).1,
+                    _ => msg,
+                };
                 self.last_status_msg = Some(msg);
                 match action.kind {
                     PrActionKind::Approve | PrActionKind::Comment => {
@@ -3750,6 +3755,21 @@ impl GitTab {
         } else {
             format!("log:{what}")
         });
+    }
+
+    /// A `gh pr create` printed `out`: copy the PR's URL (its last
+    /// `https://` line) to the clipboard. The URL and the status line
+    /// (`PR #n created: <url> (copied)`); a failed copy only says so.
+    fn copy_created_pr(&mut self, out: &str) -> (Option<String>, String) {
+        let Some(url) = ops::pr::created_url(out) else {
+            return (None, ops::pr::created_message(out, None));
+        };
+        let copy = (self.clipboard)(&url);
+        if copy.is_ok() {
+            self.last_copied = Some(url.clone());
+        }
+        let msg = ops::pr::created_message(out, Some((&url, &copy)));
+        (Some(url), msg)
     }
 
     /// `y`: copy `text`, and say what was copied.
@@ -5711,7 +5731,7 @@ impl Tab for GitTab {
                 title: "Git tab - pull requests (requires `gh`)",
                 bindings: vec![
                     ("H", "Open the PR popup (`gh pr list`)"),
-                    ("n (in list)", "Create a PR - the review of the branch against its base opens first; `p` there opens the title / body editor (base, head and the commits as `#` lines), then `gh pr create`. Edit `# Merging into:` / `# From branch:` to retarget."),
+                    ("n (in list)", "Create a PR - the review of the branch against its base opens first; `p` there opens the title / body editor (base, head and the commits as `#` lines), then `gh pr create` (the new PR's URL is copied to the clipboard). Edit `# Merging into:` / `# From branch:` to retarget."),
                     ("Enter (in list)", "View detail (`gh pr view`)"),
                     ("a (in detail)", "Approve - inline kludge editor for the body"),
                     ("c (in detail)", "Comment - inline kludge editor for the body"),
@@ -7480,16 +7500,22 @@ impl GitTab {
     }
 
     fn merge_ship_done(&mut self, token: u64, step: ship::Step, result: Result<String, String>) {
-        let Some(p) = self.ship.as_mut().filter(|p| p.token == token) else {
+        if !self.ship.as_ref().is_some_and(|p| p.token == token) {
             return;
+        }
+        // The PR step's URL goes on the clipboard, as the editor's create.
+        let created = match (&result, step) {
+            (Ok(out), ship::Step::Pr) => Some(self.copy_created_pr(out)),
+            _ => None,
         };
+        let Some(p) = self.ship.as_mut() else { return };
         let ok = result.is_ok();
         p.finish(step, ok);
         match (&result, step) {
-            (Ok(out), ship::Step::Pr) => {
-                let url = ops::pr::created_url(out);
-                p.message = Some(format!("PR created: {url} (y copies it)"));
-                p.pr_url = Some(url);
+            (Ok(_), ship::Step::Pr) => {
+                let (url, msg) = created.unwrap_or_default();
+                p.message = Some(msg);
+                p.pr_url = url;
             }
             (Err(e), _) => {
                 p.push_output(step, e.clone());
