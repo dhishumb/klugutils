@@ -6,6 +6,25 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.19.1] — 2026-11-03
+
+**5.19.1** (patch): a pull request created from the Git tab now has its
+URL copied to the clipboard.
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.19.1 && ./scripts/install.sh
+--upgrade && kludge server restart`. Nothing else to run.
+
+### Changed
+
+- **A created PR's URL goes to the clipboard.** After `gh pr create`
+  (from the PR editor or the ship pipeline) the status line reads `PR
+  #123 created: <url> (copied)`. The copy goes to the clipboard of the
+  machine the server runs on, through the same path as the Git tab's
+  `y` keys. If it fails, the URL stays on the line with the reason
+  (`copy failed: ...`) and the PR still counts as created.
+
 ## [5.19.0] — 2026-11-02
 
 **5.19.0** (minor): `kludge profile show`, `set` and `unset`, to read a
