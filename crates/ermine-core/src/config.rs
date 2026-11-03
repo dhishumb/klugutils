@@ -258,6 +258,15 @@ impl Config {
         Self::default()
     }
 
+    /// The global value the user set (`:set -t`, then `:set`, then config.toml), `None`
+    /// while the default applies. Themes paint only what this leaves unset.
+    pub fn user_value(&self, name: &str) -> Option<&Value> {
+        self.temp
+            .get(name)
+            .or_else(|| self.auto.get(name))
+            .or_else(|| self.file.get(name))
+    }
+
     /// The effective global value (temp, then `:set`, then config.toml, then default).
     pub fn get(&self, name: &str) -> Value {
         self.temp

@@ -108,6 +108,7 @@ fn carry_chrome(from: &mut ui::ChromeState, to: &mut ui::ChromeState) {
     to.cmdline = std::mem::take(&mut from.cmdline);
     to.focus_cmdline = std::mem::take(&mut from.focus_cmdline);
     to.message = from.message.take();
+    to.message_level = from.message_level;
     to.keystring = std::mem::take(&mut from.keystring);
     to.downloads = std::mem::take(&mut from.downloads);
     to.downloads_height = std::mem::take(&mut from.downloads_height);

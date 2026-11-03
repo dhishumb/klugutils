@@ -1057,6 +1057,54 @@ else
     fail "config-cycle tabs.show again: expected $tall px, got $(height)"
 fi
 
+# --- colour themes (colors.theme): the chrome repaints at once. With the tab bar hidden the
+# status bar is the only chrome on screen; its background is counted in a screenshot of the
+# root window (ImageMagick's import), within 1 of each channel: the `ermine` bar is
+# #1e1e21, gruvbox-dark's #1d2021 (the pages are themed too, but no page colour is that
+# close to either). Then ermine://themes lists the eight themes, marks the current one,
+# and a click on a row switches (its page action).
+bar_pixels() {
+    import -window root ppm:- 2>/dev/null | python3 -I -B -c '
+import collections, re, sys
+want = tuple(int(sys.argv[1][i:i + 2], 16) for i in (1, 3, 5))
+data = sys.stdin.buffer.read()
+m = re.match(rb"P6\s+(\d+)\s+(\d+)\s+(\d+)\s", data)
+# ImageMagick Q16 writes 16-bit samples (maxval 65535), big-endian: keep the high bytes.
+px = data[m.end():][::2 if int(m[3]) > 255 else 1]
+counts = collections.Counter(zip(px[0::3], px[1::3], px[2::3]))
+print(sum(n for c, n in counts.items() if all(abs(a - b) <= 1 for a, b in zip(c, want))))
+' "$1"
+}
+bar_is() { (($(bar_pixels "$1") > 10000)); }
+cli :set -t tabs.show never >/dev/null && retry 5 height_is $((tall + 26))
+before=$(bar_pixels '#1e1e21')
+if ((before > 10000)) && cli :set colors.theme gruvbox-dark && retry 5 bar_is '#1d2021' &&
+    (($(bar_pixels '#1e1e21') < 1000)); then
+    pass "colors.theme gruvbox-dark: $before #1e1e21 bar pixels before, $(bar_pixels '#1d2021') #1d2021 now, $(bar_pixels '#1e1e21') #1e1e21 left"
+else
+    fail "colors.theme gruvbox-dark: #1e1e21 pixels before $before, now $(bar_pixels '#1e1e21'); #1d2021 now $(bar_pixels '#1d2021')"
+fi
+cli :set -t tabs.show always >/dev/null
+themes_listed() { [[ $(cli eval "document.querySelectorAll('.themes a.act').length") == 8 ]]; }
+current_theme() { cli eval "document.querySelector('.themes a.cur code').textContent"; }
+if cli :open ermine://themes && retry 10 themes_listed && [[ $(current_theme) == gruvbox-dark ]]; then
+    pass "ermine://themes lists 8 themes, gruvbox-dark current"
+else
+    fail "ermine://themes: $(cli eval "document.querySelectorAll('.themes a.act').length") themes, current $(current_theme)"
+fi
+theme_is() { [[ $(cli get colors.theme) == "colors.theme = \"$1\"" ]]; }
+cli eval "document.querySelectorAll('.themes a.act')[6].click()" >/dev/null
+if retry 5 theme_is nord && retry 10 themes_listed && [[ $(current_theme) == nord ]]; then
+    pass "ermine://themes: a click on Nord set colors.theme nord"
+else
+    fail "ermine://themes click: $(cli get colors.theme), current $(current_theme)"
+fi
+if cli :set colors.theme ermine && retry 5 bar_is '#1e1e21'; then
+    pass "colors.theme ermine: the status bar is #1e1e21 again"
+else
+    fail "colors.theme ermine: $(bar_pixels '#1e1e21') #1e1e21 pixels"
+fi
+
 # --- windows: :close closes the current window only; Ermine quits with the last one
 windows() { jcli call window.list | pyj 'len(v)'; }
 windows_are() { [[ $(windows) == "$1" ]]; }

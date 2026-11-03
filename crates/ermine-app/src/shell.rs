@@ -359,6 +359,8 @@ pub struct Core {
     pub config: Config,
     /// Problems found while loading config files, shown once the window exists.
     pub config_warnings: Vec<String>,
+    /// The chrome's colours (`colors.theme` and `colors.*`), resolved by `apply_config`.
+    pub palette: ui::Palette,
 }
 
 impl Core {
@@ -378,6 +380,7 @@ impl Core {
             parser_config: ParserConfig::default(),
             config: Config::new(),
             config_warnings: Vec::new(),
+            palette: ui::Palette::default(),
         };
         core.load_config_files(None);
         core
@@ -442,6 +445,8 @@ impl Core {
         crate::tracking::sync(cfg);
         fileselect::sync(cfg);
         crate::spellcheck::sync(cfg);
+        self.palette = ui::Palette::from_config(cfg);
+        pages::sync_theme(cfg);
         crate::cookies::configure(
             cfg.get_str_list("auth.cookies.persist_session")
                 .iter()
@@ -1168,6 +1173,7 @@ impl Shell {
                     BrowserEvent::Message(m) => {
                         tracing::info!("{m}");
                         self.state.message = Some(m);
+                        self.state.message_level = ui::MessageLevel::Info;
                     }
                     BrowserEvent::JsResult {
                         id,
@@ -1314,7 +1320,12 @@ impl Shell {
                 self.report_stats();
                 self.state.mode = self.core.modeman.mode;
                 let started = Instant::now();
-                if let Some(mut out) = self.gfx.as_mut().map(|g| g.run(&window, &mut self.state)) {
+                let pal = &self.core.palette;
+                if let Some(mut out) = self
+                    .gfx
+                    .as_mut()
+                    .map(|g| g.run(&window, &mut self.state, pal))
+                {
                     // A command-line edit refilters the completion before this frame is
                     // painted, so the list changes with the typed character (it used to
                     // follow one frame later).
@@ -1327,7 +1338,7 @@ impl Shell {
                         self.painting = false;
                         tracing::debug!(target: "ermine_perf", us = started.elapsed().as_micros() as u64, "completion");
                         if let Some(g) = &mut self.gfx {
-                            out = g.rerun(&window, &mut self.state, out);
+                            out = g.rerun(&window, &mut self.state, &self.core.palette, out);
                         }
                     }
                     if let Some(g) = &mut self.gfx {
@@ -2523,7 +2534,10 @@ impl Shell {
                         }
                         _ => {}
                     },
-                    ModeEvent::Error(e) => self.state.message = Some(e),
+                    ModeEvent::Error(e) => {
+                        self.state.message = Some(e);
+                        self.state.message_level = ui::MessageLevel::Error;
+                    }
                 }
             }
         }
@@ -2626,6 +2640,7 @@ impl Shell {
         tracing::warn!("{msg}");
         self.message_shown("error", &msg);
         self.state.message = Some(msg);
+        self.state.message_level = ui::MessageLevel::Error;
         self.request_redraw();
     }
 
@@ -2633,6 +2648,7 @@ impl Shell {
         tracing::info!("{msg}");
         self.message_shown("info", &msg);
         self.state.message = Some(msg);
+        self.state.message_level = ui::MessageLevel::Info;
         self.request_redraw();
     }
 
@@ -4326,6 +4342,7 @@ impl Shell {
             tracing::warn!("{msg}");
             self.message_shown("warning", &msg);
             self.state.message = Some(msg);
+            self.state.message_level = ui::MessageLevel::Warning;
             self.request_redraw();
         } else if let Some(when) = ermine_core::support::applies(name) {
             self.info(format!("{name} takes effect {when}"));
@@ -5986,6 +6003,7 @@ mod tests {
             parser_config: ParserConfig::default(),
             config: Config::new(),
             config_warnings: Vec::new(),
+            palette: ui::Palette::default(),
         }
     }
 

@@ -75,6 +75,200 @@ pub struct DownloadColors {
     pub error_bg: String,
 }
 
+/// Text and background of one element of the chrome.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pair {
+    pub fg: egui::Color32,
+    pub bg: egui::Color32,
+}
+
+/// A statusbar message's colours (`colors.messages.<level>.*`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MessageColors {
+    pub fg: egui::Color32,
+    pub bg: egui::Color32,
+    pub border: egui::Color32,
+}
+
+/// How serious the statusbar message is: picks its `colors.messages.*`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MessageLevel {
+    Error,
+    Warning,
+    #[default]
+    Info,
+}
+
+/// Every colour the chrome draws, resolved from the config (`ermine_core::themes`) when it
+/// changes, so a frame parses nothing.
+#[derive(Clone, Debug)]
+pub struct Palette {
+    /// The statusbar is dark: egui's own strokes (separators, the text cursor) use its
+    /// dark visuals, else its light ones.
+    pub dark: bool,
+    pub tabbar_bg: egui::Color32,
+    /// `[odd, even]` (by tab number) for unselected, selected, pinned and pinned selected.
+    pub tabs: [[Pair; 2]; 4],
+    pub tab_discarded_fg: egui::Color32,
+    pub status_normal: Pair,
+    pub status_insert: Pair,
+    pub status_passthrough: Pair,
+    pub status_private: Pair,
+    pub status_command: Pair,
+    pub status_command_private: Pair,
+    pub status_caret: Pair,
+    pub status_caret_selection: Pair,
+    pub url_loading: egui::Color32,
+    pub url_http: egui::Color32,
+    pub url_https: egui::Color32,
+    pub caret_help_fg: egui::Color32,
+    pub prompt: Pair,
+    pub prompt_selected: Pair,
+    /// `[y/n]` / `[Enter]` after a question.
+    pub prompt_hint_fg: egui::Color32,
+    /// The completion's three columns.
+    pub completion_fg: [egui::Color32; 3],
+    /// `[odd, even]` rows; the even colour also fills the panel.
+    pub completion_bg: [egui::Color32; 2],
+    /// Category headers (the keyhint sheet's title row too), and the label of the modes
+    /// without colours of their own (hint, register, ...).
+    pub category: Pair,
+    /// `[top, bottom]`.
+    pub category_border: [egui::Color32; 2],
+    pub selected: Pair,
+    pub selected_border: [egui::Color32; 2],
+    pub completion_hover: egui::Color32,
+    /// Error, warning, info.
+    pub messages: [MessageColors; 3],
+    pub keyhint: Pair,
+    pub keyhint_suffix: egui::Color32,
+    pub pane_focused: egui::Color32,
+    pub pane_unfocused: egui::Color32,
+    /// Behind the web view, where it does not cover the window yet; `None`: `CLEAR`.
+    pub gap: Option<egui::Color32>,
+}
+
+fn color32(c: ermine_core::themes::Rgba) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3])
+}
+
+impl Palette {
+    pub fn from_config(cfg: &ermine_core::config::Config) -> Self {
+        use ermine_core::themes;
+        let c = |key: &str| color32(themes::color(cfg, key));
+        let pair = |fg: &str, bg: &str| Pair {
+            fg: c(fg),
+            bg: c(bg),
+        };
+        let tabs = |kind: &str| {
+            [
+                pair(
+                    &format!("colors.tabs.{kind}odd.fg"),
+                    &format!("colors.tabs.{kind}odd.bg"),
+                ),
+                pair(
+                    &format!("colors.tabs.{kind}even.fg"),
+                    &format!("colors.tabs.{kind}even.bg"),
+                ),
+            ]
+        };
+        let status = |mode: &str| {
+            pair(
+                &format!("colors.statusbar.{mode}.fg"),
+                &format!("colors.statusbar.{mode}.bg"),
+            )
+        };
+        let message = |level: &str| MessageColors {
+            fg: c(&format!("colors.messages.{level}.fg")),
+            bg: c(&format!("colors.messages.{level}.bg")),
+            border: c(&format!("colors.messages.{level}.border")),
+        };
+        let fg = themes::colors(cfg, "colors.completion.fg");
+        let column = |i: usize| color32(fg[i.min(fg.len() - 1)]);
+        let x = &themes::active(cfg).extra;
+        let extra = |s: &str| color32(themes::parse_color(s).unwrap_or([128, 128, 128, 255]));
+        Self {
+            dark: !themes::is_light(themes::color(cfg, "colors.statusbar.normal.bg")),
+            tabbar_bg: c("colors.tabs.bar.bg"),
+            tabs: [
+                tabs(""),
+                tabs("selected."),
+                tabs("pinned."),
+                tabs("pinned.selected."),
+            ],
+            tab_discarded_fg: extra(x.discarded),
+            status_normal: status("normal"),
+            status_insert: status("insert"),
+            status_passthrough: status("passthrough"),
+            status_private: status("private"),
+            status_command: status("command"),
+            status_command_private: status("command.private"),
+            status_caret: status("caret"),
+            status_caret_selection: status("caret.selection"),
+            url_loading: c("colors.statusbar.url.fg"),
+            url_http: c("colors.statusbar.url.success.http.fg"),
+            url_https: c("colors.statusbar.url.success.https.fg"),
+            caret_help_fg: extra(x.caret_help),
+            prompt: pair("colors.prompts.fg", "colors.prompts.bg"),
+            prompt_selected: pair("colors.prompts.selected.fg", "colors.prompts.selected.bg"),
+            prompt_hint_fg: extra(x.prompt_hint),
+            completion_fg: [column(0), column(1), column(2)],
+            completion_bg: [
+                c("colors.completion.odd.bg"),
+                c("colors.completion.even.bg"),
+            ],
+            category: pair(
+                "colors.completion.category.fg",
+                "colors.completion.category.bg",
+            ),
+            category_border: [
+                c("colors.completion.category.border.top"),
+                c("colors.completion.category.border.bottom"),
+            ],
+            selected: pair(
+                "colors.completion.item.selected.fg",
+                "colors.completion.item.selected.bg",
+            ),
+            selected_border: [
+                c("colors.completion.item.selected.border.top"),
+                c("colors.completion.item.selected.border.bottom"),
+            ],
+            completion_hover: extra(x.hover),
+            messages: [message("error"), message("warning"), message("info")],
+            keyhint: pair("colors.keyhint.fg", "colors.keyhint.bg"),
+            keyhint_suffix: c("colors.keyhint.suffix.fg"),
+            pane_focused: extra(x.pane_focused),
+            pane_unfocused: extra(x.pane_unfocused),
+            gap: x.gap.map(extra),
+        }
+    }
+
+    /// The statusbar's colours in `chrome`'s mode: the mode's own (`command.private` in a
+    /// private window), the prompt's while one asks, else `private` or `normal`.
+    fn statusbar(&self, chrome: &ChromeState, prompting: bool) -> Pair {
+        match chrome.mode {
+            KeyMode::Command if chrome.private => self.status_command_private,
+            KeyMode::Command => self.status_command,
+            KeyMode::Insert => self.status_insert,
+            KeyMode::Passthrough => self.status_passthrough,
+            KeyMode::Caret if chrome.caret_selection != CaretSelection::Off => {
+                self.status_caret_selection
+            }
+            KeyMode::Caret => self.status_caret,
+            _ if prompting => self.prompt,
+            _ if chrome.private => self.status_private,
+            _ => self.status_normal,
+        }
+    }
+}
+
+impl Default for Palette {
+    /// The `ermine` theme.
+    fn default() -> Self {
+        Self::from_config(&ermine_core::config::Config::new())
+    }
+}
+
 /// An active prompt, drawn in the statusbar (choices reuse the completion panel).
 #[derive(Clone, Debug, Default)]
 pub struct PromptView {
@@ -258,6 +452,7 @@ pub struct ChromeState {
     pub cmdline: String,
     pub focus_cmdline: bool,
     pub message: Option<String>,
+    pub message_level: MessageLevel,
     pub mode: KeyMode,
     /// Partially entered key chain (and count), shown at the right of the statusbar.
     pub keystring: String,
@@ -344,6 +539,7 @@ impl Default for ChromeState {
             cmdline: String::new(),
             focus_cmdline: false,
             message: None,
+            message_level: MessageLevel::Info,
             mode: KeyMode::Normal,
             keystring: String::new(),
             private: false,
@@ -370,7 +566,19 @@ pub struct Gfx {
     /// When the last frame was presented, and the display's refresh interval.
     last_present: Option<std::time::Instant>,
     refresh: std::time::Duration,
+    /// Whether egui's visuals are set dark (`Palette::dark`), once the first frame set them.
+    dark: Option<bool>,
+    /// What a frame starts from (`Palette::gap`).
+    clear: wgpu::Color,
 }
+
+/// The renderer's own clear colour, the `ermine` theme's gap.
+const CLEAR: wgpu::Color = wgpu::Color {
+    r: 0.12,
+    g: 0.12,
+    b: 0.13,
+    a: 1.0,
+};
 
 impl Gfx {
     pub fn new(window: Arc<Window>) -> Self {
@@ -445,6 +653,8 @@ impl Gfx {
             event_requested_redraws: 0,
             last_present: None,
             refresh: refresh_interval(&window),
+            dark: None,
+            clear: CLEAR,
         }
     }
 
@@ -487,13 +697,44 @@ impl Gfx {
 
     /// Lay out the chrome with the input that arrived since the last frame; `paint` shows
     /// the result. The shell may react to what the input changed and `rerun` first.
-    pub fn run(&mut self, window: &Window, chrome: &mut ChromeState) -> egui::FullOutput {
+    pub fn run(
+        &mut self,
+        window: &Window,
+        chrome: &mut ChromeState,
+        pal: &Palette,
+    ) -> egui::FullOutput {
+        // egui's own strokes follow the theme, not the system's appearance (winit reports
+        // that, and egui followed it): dark or light visuals by the statusbar's colour.
+        if self.dark != Some(pal.dark) {
+            self.dark = Some(pal.dark);
+            self.ctx.set_theme(if pal.dark {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            });
+        }
+        self.clear = pal.gap.map_or(CLEAR, |c| {
+            // The clear colour is linear; a non-sRGB surface stores it as given.
+            let [r, g, b, a] = if self.config.format.is_srgb() {
+                egui::Rgba::from(c).to_array()
+            } else {
+                c.to_normalized_gamma_f32()
+            };
+            wgpu::Color {
+                r: r as f64,
+                g: g as f64,
+                b: b as f64,
+                a: a as f64,
+            }
+        });
         let mut raw_input = self.state.take_egui_input(window);
         // The chrome is always "focused" from egui's point of view: on X11 the web view owns
         // keyboard focus and forwards command-line keys to us, and egui would otherwise drop
         // the text edit's focus whenever winit reports the window as unfocused.
         raw_input.focused = true;
-        let mut out = self.ctx.run_ui(raw_input, |ui| draw_chrome(ui, chrome));
+        let mut out = self
+            .ctx
+            .run_ui(raw_input, |ui| draw_chrome(ui, chrome, pal));
         self.state
             .handle_platform_output(window, std::mem::take(&mut out.platform_output));
         out
@@ -506,10 +747,11 @@ impl Gfx {
         &mut self,
         window: &Window,
         chrome: &mut ChromeState,
+        pal: &Palette,
         earlier: egui::FullOutput,
     ) -> egui::FullOutput {
         let mut textures = earlier.textures_delta;
-        let mut out = self.run(window, chrome);
+        let mut out = self.run(window, chrome, pal);
         textures.append(std::mem::take(&mut out.textures_delta));
         out.textures_delta = textures;
         out
@@ -575,12 +817,7 @@ impl Gfx {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: 0.12,
-                            g: 0.12,
-                            b: 0.13,
-                            a: 1.0,
-                        }),
+                        load: wgpu::LoadOp::Clear(self.clear),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -621,7 +858,7 @@ fn refresh_interval(window: &Window) -> std::time::Duration {
     std::time::Duration::from_micros(1_000_000_000 / mhz as u64)
 }
 
-fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
+fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState, pal: &Palette) {
     // Pane borders show in the gaps between the native web views (which cover the rest).
     if !chrome.panes.is_empty() {
         let painter = ui.ctx().layer_painter(egui::LayerId::background());
@@ -631,9 +868,9 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
         for p in others.into_iter().chain(focused) {
             let rect = egui::Rect::from_min_size(egui::pos2(p.x, p.y), egui::vec2(p.w, p.h));
             let color = if p.focused {
-                egui::Color32::from_rgb(90, 140, 220)
+                pal.pane_focused
             } else {
-                egui::Color32::from_rgb(70, 70, 78)
+                pal.pane_unfocused
             };
             painter.rect_stroke(
                 rect,
@@ -643,13 +880,31 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
             );
         }
     }
-    let bg = egui::Color32::from_rgb(30, 30, 33);
-    let frame = egui::Frame::NONE
-        .fill(bg)
-        .inner_margin(egui::Margin::symmetric(6, 3));
+    let frame = |fill| {
+        egui::Frame::NONE
+            .fill(fill)
+            .inner_margin(egui::Margin::symmetric(6, 3))
+    };
+    let prompt = chrome
+        .prompt
+        .clone()
+        .filter(|_| matches!(chrome.mode, KeyMode::Prompt | KeyMode::Yesno));
+    let status = pal.statusbar(chrome, prompt.is_some());
+    // What is typed: the command line, a prompt's answer.
+    let input_fg = if chrome.private {
+        pal.status_command_private.fg
+    } else {
+        pal.status_command.fg
+    };
 
     if chrome.tabbar_shown && !chrome.tabbar_bottom {
-        draw_tabbar(ui, chrome, egui::Panel::top("tabbar"), frame);
+        draw_tabbar(
+            ui,
+            chrome,
+            pal,
+            egui::Panel::top("tabbar"),
+            frame(pal.tabbar_bg),
+        );
     }
 
     if chrome.downloads_top {
@@ -658,15 +913,11 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
 
     egui::Panel::bottom("statusbar")
         .exact_size(STATUSBAR_H)
-        .frame(frame)
+        .frame(frame(status.bg))
         .show(ui, |ui| {
             ui.horizontal_centered(|ui| {
-                let prompt = chrome
-                    .prompt
-                    .clone()
-                    .filter(|_| matches!(chrome.mode, KeyMode::Prompt | KeyMode::Yesno));
                 if let Some(p) = &prompt {
-                    let title_color = egui::Color32::from_rgb(255, 200, 120);
+                    let title_color = pal.prompt.fg;
                     if p.input {
                         // At most 60% of the bar, so a long title (a URL) never squeezes
                         // the answer field out of sight. A question (yes/no, alert) keeps
@@ -683,16 +934,16 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
                         ui.colored_label(title_color, &p.title);
                     }
                     if p.yesno {
-                        ui.colored_label(egui::Color32::from_rgb(200, 200, 200), "[y/n]");
+                        ui.colored_label(pal.prompt_hint_fg, "[y/n]");
                     } else if !p.input {
-                        ui.colored_label(egui::Color32::from_rgb(200, 200, 200), "[Enter]");
+                        ui.colored_label(pal.prompt_hint_fg, "[Enter]");
                     }
                 }
                 if chrome.mode == KeyMode::Command || prompt.as_ref().is_some_and(|p| p.input) {
                     let edit = egui::TextEdit::singleline(&mut chrome.cmdline)
                         .frame(egui::Frame::NONE)
                         .desired_width(f32::INFINITY)
-                        .text_color(egui::Color32::WHITE)
+                        .text_color(input_fg)
                         .password(prompt.as_ref().is_some_and(|p| p.password))
                         .hint_text(prompt.as_ref().map_or("", |p| p.hint.as_str()))
                         .font(egui::TextStyle::Monospace);
@@ -733,23 +984,18 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
                     // Title and hint already drawn.
                 } else {
                     let mode_color = match chrome.mode {
-                        KeyMode::Insert => egui::Color32::from_rgb(120, 200, 120),
-                        KeyMode::Passthrough => egui::Color32::from_rgb(120, 160, 230),
-                        KeyMode::Caret if chrome.caret_selection != CaretSelection::Off => {
-                            egui::Color32::from_rgb(230, 120, 200)
-                        }
-                        KeyMode::Caret => egui::Color32::from_rgb(230, 160, 120),
-                        _ => egui::Color32::from_rgb(200, 200, 120),
+                        KeyMode::Insert | KeyMode::Passthrough | KeyMode::Caret => status.fg,
+                        _ => pal.category.fg,
                     };
                     if chrome.private {
-                        ui.colored_label(egui::Color32::from_rgb(200, 140, 230), "[private]");
+                        ui.colored_label(pal.status_private.fg, "[private]");
                         ui.separator();
                     }
                     if chrome.mode == KeyMode::Caret {
                         ui.colored_label(mode_color, chrome.caret_selection.mode_label());
                         ui.label(
                             egui::RichText::new(chrome.caret_selection.help())
-                                .color(egui::Color32::from_rgb(160, 160, 160)),
+                                .color(pal.caret_help_fg),
                         );
                         ui.separator();
                     } else if chrome.mode != KeyMode::Normal {
@@ -760,22 +1006,28 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
                         ui.separator();
                     }
                     if let Some(msg) = &chrome.message {
-                        ui.colored_label(egui::Color32::from_rgb(255, 180, 80), msg);
+                        draw_message(ui, &pal.messages[chrome.message_level as usize], msg);
                         ui.separator();
                     }
-                    ui.monospace(&chrome.url);
+                    let url_color = if chrome.loading {
+                        pal.url_loading
+                    } else if chrome.url.starts_with("https://") {
+                        pal.url_https
+                    } else {
+                        pal.url_http
+                    };
+                    let text = |s: &str, color| egui::RichText::new(s).monospace().color(color);
+                    ui.label(text(&chrome.url, url_color));
+                    let fg = pal.status_normal.fg;
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.monospace(format!(
-                            "[{}/{}]",
-                            chrome.current + 1,
-                            chrome.tabs.len().max(1)
-                        ));
+                        let tabs = format!("[{}/{}]", chrome.current + 1, chrome.tabs.len().max(1));
+                        ui.label(text(&tabs, fg));
                         ui.separator();
                         if let Some((pane, count)) = chrome.pane_position {
-                            ui.monospace(format!("pane {pane}/{count}"));
+                            ui.label(text(&format!("pane {pane}/{count}"), fg));
                             ui.separator();
                         }
-                        ui.monospace(&chrome.keystring);
+                        ui.label(text(&chrome.keystring, fg));
                     });
                 }
             });
@@ -783,7 +1035,13 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
 
     // A bottom tab bar sits right above the statusbar (panels nest inward).
     if chrome.tabbar_shown && chrome.tabbar_bottom {
-        draw_tabbar(ui, chrome, egui::Panel::bottom("tabbar"), frame);
+        draw_tabbar(
+            ui,
+            chrome,
+            pal,
+            egui::Panel::bottom("tabbar"),
+            frame(pal.tabbar_bg),
+        );
     }
 
     if !chrome.downloads_top {
@@ -796,7 +1054,7 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
         && let Some(view) = chrome.keyhint.clone()
         && view.height > 0.0
     {
-        draw_keyhint(ui, &view);
+        draw_keyhint(ui, &view, pal);
     }
 
     // The completion menu sits above the statusbar (panels nest inward, so a second bottom
@@ -807,17 +1065,29 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState) {
         && let Some(view) = chrome.completion.take()
     {
         if view.height > 0.0 {
-            draw_completion(ui, chrome, &view);
+            draw_completion(ui, chrome, &view, pal);
         }
         chrome.completion = Some(view);
     }
 }
 
 /// The completion menu (`chrome.completion`, passed as `view`).
-fn draw_completion(ui: &mut egui::Ui, chrome: &mut ChromeState, view: &CompletionView) {
+fn draw_completion(
+    ui: &mut egui::Ui,
+    chrome: &mut ChromeState,
+    view: &CompletionView,
+    pal: &Palette,
+) {
+    // A prompt's choices are drawn with `colors.prompts.selected.*`.
+    let selection = if chrome.mode == KeyMode::Prompt {
+        (pal.prompt_selected, [pal.prompt_selected.bg; 2])
+    } else {
+        (pal.selected, pal.selected_border)
+    };
+    let panel_bg = pal.completion_bg[1];
     egui::Panel::bottom("completion")
         .exact_size(view.height)
-        .frame(egui::Frame::NONE.fill(egui::Color32::from_rgb(24, 24, 27)))
+        .frame(egui::Frame::NONE.fill(panel_bg))
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             let width = ui.available_width();
@@ -869,14 +1139,14 @@ fn draw_completion(ui: &mut egui::Ui, chrome: &mut ChromeState, view: &Completio
                         egui::vec2(width, COMPLETION_ROW_H),
                         egui::Sense::hover(),
                     );
-                    ui.painter()
-                        .rect_filled(rect, 0.0, egui::Color32::from_rgb(45, 45, 52));
+                    ui.painter().rect_filled(rect, 0.0, pal.category.bg);
+                    edges(ui.painter(), rect, pal.category.bg, pal.category_border);
                     ui.painter().text(
                         rect.left_center() + egui::vec2(6.0, 0.0),
                         egui::Align2::LEFT_CENTER,
                         name,
                         egui::FontId::proportional(12.0),
-                        egui::Color32::from_rgb(200, 200, 120),
+                        pal.category.fg,
                     );
                     continue;
                 };
@@ -884,18 +1154,19 @@ fn draw_completion(ui: &mut egui::Ui, chrome: &mut ChromeState, view: &Completio
                 let selected = view.selected == Some((ci, ri));
                 let (rect, resp) = ui
                     .allocate_exact_size(egui::vec2(width, COMPLETION_ROW_H), egui::Sense::click());
+                let row_bg = pal.completion_bg[ri % 2];
                 if selected {
-                    ui.painter()
-                        .rect_filled(rect, 0.0, egui::Color32::from_rgb(70, 90, 130));
+                    ui.painter().rect_filled(rect, 0.0, selection.0.bg);
+                    edges(ui.painter(), rect, selection.0.bg, selection.1);
                 } else if resp.hovered() {
-                    ui.painter()
-                        .rect_filled(rect, 0.0, egui::Color32::from_rgb(36, 36, 42));
+                    ui.painter().rect_filled(rect, 0.0, pal.completion_hover);
+                } else if row_bg != panel_bg {
+                    ui.painter().rect_filled(rect, 0.0, row_bg);
                 }
-                let colors = [
-                    egui::Color32::from_rgb(235, 235, 235),
-                    egui::Color32::from_rgb(170, 170, 170),
-                    egui::Color32::from_rgb(140, 170, 200),
-                ];
+                let mut colors = pal.completion_fg;
+                if selected {
+                    colors[0] = selection.0.fg;
+                }
                 let mut x = rect.left() + 6.0;
                 for (col, text) in row.iter().enumerate() {
                     let clip = egui::Rect::from_min_max(
@@ -920,10 +1191,40 @@ fn draw_completion(ui: &mut egui::Ui, chrome: &mut ChromeState, view: &Completio
 
 pub const COMPLETION_ROW_H: f32 = 18.0;
 
+/// A row's top and bottom border lines, unless they are its own fill colour.
+fn edges(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    fill: egui::Color32,
+    [top, bottom]: [egui::Color32; 2],
+) {
+    for (y, color) in [(rect.top() + 0.5, top), (rect.bottom() - 0.5, bottom)] {
+        if color != fill {
+            painter.hline(rect.x_range(), y, egui::Stroke::new(1.0, color));
+        }
+    }
+}
+
+/// The statusbar message in its level's colours; a background or border only when the
+/// theme or the user gave it one.
+fn draw_message(ui: &mut egui::Ui, c: &MessageColors, msg: &str) {
+    if c.bg.a() == 0 && c.border.a() == 0 {
+        ui.colored_label(c.fg, msg);
+        return;
+    }
+    egui::Frame::NONE
+        .fill(c.bg)
+        .stroke(egui::Stroke::new(1.0, c.border))
+        .corner_radius(3.0)
+        .inner_margin(egui::Margin::symmetric(4, 0))
+        .show(ui, |ui| ui.colored_label(c.fg, msg));
+}
+
 /// The tab bar, in `panel` (top or bottom, per `tabs.position`).
 fn draw_tabbar(
     ui: &mut egui::Ui,
     chrome: &mut ChromeState,
+    pal: &Palette,
     panel: egui::Panel,
     frame: egui::Frame,
 ) {
@@ -955,22 +1256,12 @@ fn draw_tabbar(
                 if tab.loading {
                     text.push_str(" …");
                 }
-                let (fg, bg) = if selected {
-                    (
-                        egui::Color32::from_rgb(240, 240, 240),
-                        egui::Color32::from_rgb(70, 70, 76),
-                    )
-                } else if tab.discarded {
-                    (
-                        egui::Color32::from_rgb(110, 110, 110),
-                        egui::Color32::TRANSPARENT,
-                    )
-                } else {
-                    (
-                        egui::Color32::from_rgb(170, 170, 170),
-                        egui::Color32::TRANSPARENT,
-                    )
-                };
+                // qutebrowser's odd and even count from tab 1.
+                let kind = selected as usize + 2 * tab.pinned as usize;
+                let Pair { mut fg, bg } = pal.tabs[kind][i % 2];
+                if tab.discarded && !selected {
+                    fg = pal.tab_discarded_fg;
+                }
                 let resp = egui::Frame::NONE
                     .fill(bg)
                     .inner_margin(egui::Margin::symmetric(6, 1))
@@ -993,12 +1284,12 @@ fn draw_tabbar(
 
 /// The keyhint sheet: a title row with the pending keys, then `key  command` cells in
 /// columns, filled top to bottom (which-key's order), as many rows as the height allows.
-fn draw_keyhint(ui: &mut egui::Ui, view: &KeyHintView) {
+fn draw_keyhint(ui: &mut egui::Ui, view: &KeyHintView, pal: &Palette) {
     egui::Panel::bottom("completion")
         .exact_size(view.height)
         .frame(
             egui::Frame::NONE
-                .fill(egui::Color32::from_rgb(24, 24, 27))
+                .fill(pal.keyhint.bg)
                 .inner_margin(egui::Margin::symmetric(0, 2)),
         )
         .show(ui, |ui| {
@@ -1006,13 +1297,13 @@ fn draw_keyhint(ui: &mut egui::Ui, view: &KeyHintView) {
             let painter = ui.painter();
             let header =
                 egui::Rect::from_min_size(area.min, egui::vec2(area.width(), COMPLETION_ROW_H));
-            painter.rect_filled(header, 0.0, egui::Color32::from_rgb(45, 45, 52));
+            painter.rect_filled(header, 0.0, pal.category.bg);
             painter.text(
                 header.left_center() + egui::vec2(6.0, 0.0),
                 egui::Align2::LEFT_CENTER,
                 &view.title,
                 egui::FontId::monospace(12.0),
-                egui::Color32::from_rgb(200, 200, 120),
+                pal.category.fg,
             );
             let columns = view.columns.max(1);
             let lines = view.rows.len().div_ceil(columns).max(1);
@@ -1048,14 +1339,14 @@ fn draw_keyhint(ui: &mut egui::Ui, view: &KeyHintView) {
                     egui::Align2::LEFT_CENTER,
                     key,
                     egui::FontId::monospace(12.0),
-                    egui::Color32::from_rgb(230, 190, 110),
+                    pal.keyhint_suffix,
                 );
                 p.text(
                     egui::pos2(x + key_w, y),
                     egui::Align2::LEFT_CENTER,
                     desc,
                     egui::FontId::monospace(12.0),
-                    egui::Color32::from_rgb(200, 200, 200),
+                    pal.keyhint.fg,
                 );
             }
         });
@@ -1142,43 +1433,12 @@ fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
     egui::Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
 }
 
-/// `#rgb`, `#rrggbb`, `rgb(r, g, b)` or a handful of CSS names; `fallback` otherwise
-/// (qutebrowser's gradients are not drawn here).
+/// A qutebrowser colour string (`ermine_core::themes::parse_color`: `#rgb`, `#rrggbb`,
+/// `rgb(...)`, SVG names, a gradient's first stop), opaque; `fallback` otherwise.
 pub fn parse_color(s: &str, fallback: egui::Color32) -> egui::Color32 {
-    let s = s.trim();
-    if let Some(hex) = s.strip_prefix('#') {
-        let v = |i: usize, n: usize| u8::from_str_radix(&hex[i..i + n], 16).ok();
-        return match hex.len() {
-            3 => match (v(0, 1), v(1, 1), v(2, 1)) {
-                (Some(r), Some(g), Some(b)) => egui::Color32::from_rgb(r * 17, g * 17, b * 17),
-                _ => fallback,
-            },
-            6 | 8 => match (v(0, 2), v(2, 2), v(4, 2)) {
-                (Some(r), Some(g), Some(b)) => egui::Color32::from_rgb(r, g, b),
-                _ => fallback,
-            },
-            _ => fallback,
-        };
-    }
-    if let Some(inner) = s.strip_prefix("rgb(").and_then(|r| r.strip_suffix(')')) {
-        let parts: Vec<u8> = inner
-            .split(',')
-            .filter_map(|p| p.trim().parse::<u8>().ok())
-            .collect();
-        if parts.len() == 3 {
-            return egui::Color32::from_rgb(parts[0], parts[1], parts[2]);
-        }
-    }
-    match s.to_ascii_lowercase().as_str() {
-        "white" => egui::Color32::WHITE,
-        "black" => egui::Color32::BLACK,
-        "red" => egui::Color32::from_rgb(255, 0, 0),
-        "green" => egui::Color32::from_rgb(0, 128, 0),
-        "blue" => egui::Color32::from_rgb(0, 0, 255),
-        "yellow" => egui::Color32::from_rgb(255, 255, 0),
-        "gray" | "grey" => egui::Color32::GRAY,
-        "orange" => egui::Color32::from_rgb(255, 165, 0),
-        _ => fallback,
+    match ermine_core::themes::parse_color(s) {
+        Some([r, g, b, _]) => egui::Color32::from_rgb(r, g, b),
+        None => fallback,
     }
 }
 

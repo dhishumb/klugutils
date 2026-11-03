@@ -58,6 +58,34 @@ h2{border-color:#444}.search input{background:#26262b;color:#eee;border-color:#4
 .tile .ini{background:#3a4260;color:#dde}.tile .host{color:#999}.desc{color:#aaa}p.empty{color:#888}\
 .around h2{color:#aaa}.chip{color:#bbb}kbd{background:#26262b;border-color:#444;color:#eee}}";
 
+/// The pages' colours under a theme with page colours (`ermine_core::themes::page_css`
+/// sets the variables): after every other style of the page, so it beats both the light
+/// and the dark one.
+const THEMED: &str = "body{color:var(--fg);background:var(--bg)}a,.acts a.act:hover{color:var(--accent)}\
+h2,.doc td,.doc th,details .fbody,table.tabs td.p{border-color:var(--border)}\
+td.k,.desc,.doc th,.doc blockquote,.around h2,.chip,p.empty,.tile .host,table.tabs td.u,\
+table.tabs tr.pane td.k,table.bm td.u,.count,.acts a.act{color:var(--muted)}\
+pre,code,kbd,.search input,#filter,.tile,.count{background:var(--panel)}\
+pre,kbd,.search input,#filter,.tile{border-color:var(--border)}\
+.search input,#filter,kbd,.tile{color:var(--fg)}.tile:hover{border-color:var(--accent)}\
+.tile .ini{background:color-mix(in srgb,var(--accent) 25%,var(--panel));color:var(--fg)}\
+tr.changed td{background:color-mix(in srgb,var(--accent) 15%,var(--bg))}\
+p.warn{background:color-mix(in srgb,#e05252 18%,var(--bg));\
+border-color:color-mix(in srgb,#e05252 45%,var(--bg))}";
+
+thread_local! {
+    /// The active theme's page style (`sync_theme`); empty while the pages keep their own.
+    static THEME_STYLE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// The config changed: the pages take the colours of the theme `colors.theme` names.
+pub(super) fn sync_theme(cfg: &Config) {
+    let style = ermine_core::themes::page_css(cfg)
+        .map(|vars| format!("<style>{vars}{THEMED}</style>"))
+        .unwrap_or_default();
+    THEME_STYLE.with(|s| *s.borrow_mut() = style);
+}
+
 /// `(mode, command line)` pairs, one per key of a chip.
 type Steps = &'static [(&'static str, &'static str)];
 
@@ -133,13 +161,15 @@ fn getting_around(key_for: impl Fn(&str, &str) -> Option<String>) -> String {
 const START_BOOKMARKS: usize = 24;
 
 pub(super) fn page(title: &str, body: &str) -> Page {
+    let theme = THEME_STYLE.with(|s| s.borrow().clone());
     Page::html(format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title><style>{CSS}</style>\
          </head><body><nav><a href=\"ermine://start\">start</a><a href=\"ermine://bookmarks\">bookmarks</a>\
          <a href=\"ermine://history\">history</a><a href=\"ermine://tabs\">tabs</a>\
          <a href=\"ermine://settings\">settings</a><a href=\"ermine://bindings\">bindings</a>\
          <a href=\"ermine://help\">help</a><a href=\"ermine://sso\">sso</a><a href=\"ermine://version\">version</a>\
-         <a href=\"ermine://log\">log</a></nav>{body}</body></html>",
+         <a href=\"ermine://log\">log</a><a href=\"ermine://themes\">themes</a></nav>{body}{theme}\
+         </body></html>",
         esc(title)
     ))
 }
@@ -185,7 +215,9 @@ impl Shell {
         let (head, tail) = path.split_once('/').unwrap_or((path, ""));
         match head {
             "" | "start" => self.page_start(),
-            "bookmarks" | "tabs" if tail == "do" => self.page_action(head, query, initiator),
+            "bookmarks" | "tabs" | "themes" if tail == "do" => {
+                self.page_action(head, query, initiator)
+            }
             "bookmarks" if tail == "refused" => Page::forbidden(
                 "A bookmarks page action was refused: it did not come from ermine://bookmarks \
                  in this run of Ermine.",
@@ -196,6 +228,11 @@ impl Shell {
                  run of Ermine.",
             ),
             "tabs" => self.page_tabs(),
+            "themes" if tail == "refused" => Page::forbidden(
+                "A themes page action was refused: it did not come from ermine://themes in \
+                 this run of Ermine, or it was not `set colors.theme NAME`.",
+            ),
+            "themes" => self.page_themes(),
             "history" => self.page_history(query),
             "version" => self.page_version(),
             "log" => self.page_log(query),
@@ -459,6 +496,67 @@ impl Shell {
         }
         body.push_str(TABS_EXTRA);
         page("Tabs", &body)
+    }
+
+    /// The theme switcher: one link per theme with a strip of its colours, the current one
+    /// marked. A link runs `set colors.theme NAME` through `ermine://themes/do`.
+    fn page_themes(&self) -> Page {
+        use ermine_core::themes::{self, THEMES};
+        let token = &self.urlmarks.token;
+        let active = themes::active(&self.core.config).name;
+        let mut body = String::from(
+            "<h1>Themes</h1><p class=\"desc\">A theme colours the tab bar, the status bar, \
+             the completion, prompts, messages, hint labels and these pages. Click one to use \
+             it, or <code>:set colors.theme NAME</code>; it applies at once and is saved in \
+             <code>autoconfig.toml</code>. A <code>colors.*</code> setting you set yourself (in \
+             <code>config.toml</code> or with <code>:set</code>) overrides the theme for that \
+             colour.</p><div class=\"themes\">",
+        );
+        for t in THEMES {
+            let current = t.name == active;
+            let inner = format!(
+                "<span class=\"tname\">{}{}</span><span class=\"desc\">{} \
+                 &middot; <code>{}</code></span>{}",
+                esc(t.label),
+                if current {
+                    " <span class=\"count\">current</span>"
+                } else {
+                    ""
+                },
+                esc(t.about),
+                esc(t.name),
+                swatches(t),
+            );
+            let link = action_on(
+                "themes",
+                &format!("set colors.theme {}", t.name),
+                token,
+                &inner,
+            );
+            body.push_str(&if current {
+                link.replacen("class=\"act\"", "class=\"act cur\"", 1)
+            } else {
+                link
+            });
+        }
+        body.push_str("</div>");
+        let customized: Vec<&str> = themes::CHROME_KEYS
+            .iter()
+            .copied()
+            .filter(|k| self.core.config.user_value(k).is_some())
+            .collect();
+        if !customized.is_empty() {
+            body.push_str(&format!(
+                "<p class=\"desc\">Set by you, so no theme changes them: {}.</p>",
+                customized
+                    .iter()
+                    .map(|k| format!("<code>{}</code>", esc(k)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+        }
+        body.push_str(THEMES_EXTRA);
+        page("Themes", &body)
     }
 
     fn page_history(&self, query: &str) -> Page {
@@ -830,6 +928,97 @@ fn action_on(page: &str, cmd: &str, token: &str, text: &str) -> String {
         super::urlmarks::percent_encode(cmd)
     )
 }
+
+/// A theme's colours as the themes page shows them: its tab bar (a selected and an
+/// unselected tab), its statusbar with the mode colours, its completion (a category
+/// header, the selected row) and a hint label. Inline styles from the theme's own values,
+/// not the user's.
+fn swatches(t: &ermine_core::themes::Theme) -> String {
+    let c = |key: &str| {
+        t.color(key)
+            .map(ermine_core::themes::css)
+            .unwrap_or_else(|| "transparent".into())
+    };
+    let chip = |fg: &str, bg: &str, text: &str| {
+        format!(
+            "<span class=\"chip-s\" style=\"color:{};background:{}\">{text}</span>",
+            c(fg),
+            c(bg)
+        )
+    };
+    let strip = |bg: &str, chips: &[String]| {
+        format!(
+            "<span class=\"strip\" style=\"background:{}\">{}</span>",
+            c(bg),
+            chips.concat()
+        )
+    };
+    let modes: Vec<String> = [
+        ("insert", "INSERT"),
+        ("passthrough", "PASSTHROUGH"),
+        ("caret", "CARET"),
+        ("private", "[private]"),
+    ]
+    .iter()
+    .map(|(mode, label)| {
+        chip(
+            &format!("colors.statusbar.{mode}.fg"),
+            &format!("colors.statusbar.{mode}.bg"),
+            label,
+        )
+    })
+    .chain([chip(
+        "colors.statusbar.url.success.https.fg",
+        "colors.statusbar.normal.bg",
+        "https://example.com",
+    )])
+    .collect();
+    [
+        strip(
+            "colors.tabs.bar.bg",
+            &[
+                chip(
+                    "colors.tabs.selected.odd.fg",
+                    "colors.tabs.selected.odd.bg",
+                    "1: tab",
+                ),
+                chip("colors.tabs.even.fg", "colors.tabs.even.bg", "2: tab"),
+            ],
+        ),
+        strip("colors.statusbar.normal.bg", &modes),
+        strip(
+            "colors.completion.even.bg",
+            &[
+                chip(
+                    "colors.completion.category.fg",
+                    "colors.completion.category.bg",
+                    "Category",
+                ),
+                chip(
+                    "colors.completion.item.selected.fg",
+                    "colors.completion.item.selected.bg",
+                    "selected",
+                ),
+                chip("colors.hints.fg", "colors.hints.bg", "fj"),
+            ],
+        ),
+    ]
+    .concat()
+}
+
+/// The themes page's own style (the variables exist only under a theme with page colours).
+const THEMES_EXTRA: &str = "<style>.themes{display:flex;flex-direction:column;gap:.6em;margin:1em 0}\
+.themes a.act{display:flex;flex-wrap:wrap;align-items:center;gap:.3em .8em;padding:.6em .8em;\
+border:1px solid var(--border,#ccc);border-radius:.5em;color:inherit;text-decoration:none}\
+.themes a.act:hover{border-color:var(--muted,#888)}\
+.themes a.cur{border-width:2px;border-color:var(--accent,#1a0dab)}\
+.themes .tname{font-weight:600;min-width:10em}.themes .desc{flex:1 1 16em}\
+.themes .strip{display:inline-flex;gap:.3em;padding:.25em .4em;border-radius:.3em;\
+font-family:monospace;font-size:.85em}\
+.chip-s{padding:0 .4em;border-radius:.2em;white-space:nowrap}\
+.count{color:#777;font-size:.85em;background:#eee;border-radius:.6em;padding:0 .5em}\
+@media (prefers-color-scheme: dark){.themes a.act{border-color:var(--border,#444)}\
+.themes a.cur{border-color:var(--accent,#8ab4f8)}.count{background:#2a2a2e;color:#aaa}}</style>";
 
 /// The tabs page's own style: panes indented under their tab.
 const TABS_EXTRA: &str = "<style>table.tabs td.k{width:4em}table.tabs td.u{color:#777;\

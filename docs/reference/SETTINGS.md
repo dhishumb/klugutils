@@ -2035,16 +2035,12 @@ Apply the zoom factor on a frame only to the text or to all content.
 
 Text color of the completion widget. May be a single color to use for all columns or a list of three colors, one for each column.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `ListOrValue of QtColor`
 - Default: `["white", "white", "white"]`
 
 ### colors.completion.odd.bg
 
 Background color of the completion widget for odd rows.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"#444444"`
@@ -2053,16 +2049,12 @@ Background color of the completion widget for odd rows.
 
 Background color of the completion widget for even rows.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"#333333"`
 
 ### colors.completion.category.fg
 
 Foreground color of completion widget category headers.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"white"`
@@ -2071,16 +2063,12 @@ Foreground color of completion widget category headers.
 
 Background color of the completion widget category headers.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 #888888, stop:1 #505050)"`
 
 ### colors.completion.category.border.top
 
 Top border color of the completion widget category headers.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"black"`
@@ -2089,16 +2077,12 @@ Top border color of the completion widget category headers.
 
 Bottom border color of the completion widget category headers.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"black"`
 
 ### colors.completion.item.selected.fg
 
 Foreground color of the selected completion item.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"black"`
@@ -2107,16 +2091,12 @@ Foreground color of the selected completion item.
 
 Background color of the selected completion item.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"#e8c000"`
 
 ### colors.completion.item.selected.border.top
 
 Top border color of the selected completion item.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"#bbbb00"`
@@ -2125,8 +2105,6 @@ Top border color of the selected completion item.
 
 Bottom border color of the selected completion item.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"#bbbb00"`
 
@@ -2134,7 +2112,7 @@ Bottom border color of the selected completion item.
 
 Foreground color of the matched text in the selected completion item.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+**No effect in Ermine**: Ermine's chrome draws no such element (a tab's load indicator, the progress bar, the completion scrollbar and match highlighting, URL colours for a hovered link, an error or a warning, a prompt box).
 
 - Type: `QtColor`
 - Default: `"#ff4444"`
@@ -2143,7 +2121,7 @@ Foreground color of the matched text in the selected completion item.
 
 Foreground color of the matched text in the completion.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+**No effect in Ermine**: Ermine's chrome draws no such element (a tab's load indicator, the progress bar, the completion scrollbar and match highlighting, URL colours for a hovered link, an error or a warning, a prompt box).
 
 - Type: `QtColor`
 - Default: `"#ff4444"`
@@ -2152,7 +2130,7 @@ Foreground color of the matched text in the completion.
 
 Color of the scrollbar handle in the completion view.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+**No effect in Ermine**: Ermine's chrome draws no such element (a tab's load indicator, the progress bar, the completion scrollbar and match highlighting, URL colours for a hovered link, an error or a warning, a prompt box).
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2161,7 +2139,7 @@ Color of the scrollbar handle in the completion view.
 
 Color of the scrollbar in the completion view.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+**No effect in Ermine**: Ermine's chrome draws no such element (a tab's load indicator, the progress bar, the completion scrollbar and match highlighting, URL colours for a hovered link, an error or a warning, a prompt box).
 
 - Type: `QssColor`
 - Default: `"#333333"`
@@ -2170,7 +2148,7 @@ Color of the scrollbar in the completion view.
 
 Background color of tooltips. If set to null, the Qt default is used.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+**No effect in Ermine**: Chromium draws tooltips and context menus in the system's colours.
 
 - Type: `QssColor`
 - Default: `null`
@@ -2180,7 +2158,7 @@ Background color of tooltips. If set to null, the Qt default is used.
 
 Foreground color of tooltips. If set to null, the Qt default is used.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+**No effect in Ermine**: Chromium draws tooltips and context menus in the system's colours.
 
 - Type: `QssColor`
 - Default: `null`
@@ -2190,7 +2168,7 @@ Foreground color of tooltips. If set to null, the Qt default is used.
 
 Background color of the context menu. If set to null, the Qt default is used.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+**No effect in Ermine**: Chromium draws tooltips and context menus in the system's colours.
 
 - Type: `QssColor`
 - Default: `null`
@@ -2200,7 +2178,7 @@ Background color of the context menu. If set to null, the Qt default is used.
 
 Foreground color of the context menu. If set to null, the Qt default is used.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+**No effect in Ermine**: Chromium draws tooltips and context menus in the system's colours.
 
 - Type: `QssColor`
 - Default: `null`
@@ -2210,7 +2188,7 @@ Foreground color of the context menu. If set to null, the Qt default is used.
 
 Background color of the context menu's selected item. If set to null, the Qt default is used.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+**No effect in Ermine**: Chromium draws tooltips and context menus in the system's colours.
 
 - Type: `QssColor`
 - Default: `null`
@@ -2220,7 +2198,7 @@ Background color of the context menu's selected item. If set to null, the Qt def
 
 Foreground color of the context menu's selected item. If set to null, the Qt default is used.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+**No effect in Ermine**: Chromium draws tooltips and context menus in the system's colours.
 
 - Type: `QssColor`
 - Default: `null`
@@ -2230,7 +2208,7 @@ Foreground color of the context menu's selected item. If set to null, the Qt def
 
 Background color of disabled items in the context menu. If set to null, the Qt default is used.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+**No effect in Ermine**: Chromium draws tooltips and context menus in the system's colours.
 
 - Type: `QssColor`
 - Default: `null`
@@ -2240,7 +2218,7 @@ Background color of disabled items in the context menu. If set to null, the Qt d
 
 Foreground color of disabled items in the context menu. If set to null, the Qt default is used.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+**No effect in Ermine**: Chromium draws tooltips and context menus in the system's colours.
 
 - Type: `QssColor`
 - Default: `null`
@@ -2336,16 +2314,12 @@ Font color for the matched part of hints.
 
 Text color for the keyhint widget.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"#FFFFFF"`
 
 ### colors.keyhint.suffix.fg
 
 Highlight color for keys to complete the current keychain.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"#FFFF00"`
@@ -2354,16 +2328,12 @@ Highlight color for keys to complete the current keychain.
 
 Background color of the keyhint widget.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"rgba(0, 0, 0, 80%)"`
 
 ### colors.messages.error.fg
 
 Foreground color of an error message.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2372,16 +2342,12 @@ Foreground color of an error message.
 
 Background color of an error message.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"red"`
 
 ### colors.messages.error.border
 
 Border color of an error message.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"#bb0000"`
@@ -2390,16 +2356,12 @@ Border color of an error message.
 
 Foreground color of a warning message.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"black"`
 
 ### colors.messages.warning.bg
 
 Background color of a warning message.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"darkorange"`
@@ -2408,16 +2370,12 @@ Background color of a warning message.
 
 Border color of a warning message.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"#d47300"`
 
 ### colors.messages.info.fg
 
 Foreground color of an info message.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2426,16 +2384,12 @@ Foreground color of an info message.
 
 Background color of an info message.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"black"`
 
 ### colors.messages.info.border
 
 Border color of an info message.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"#333333"`
@@ -2444,8 +2398,6 @@ Border color of an info message.
 
 Foreground color for prompts.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"white"`
 
@@ -2453,7 +2405,7 @@ Foreground color for prompts.
 
 Border used around UI elements in prompts.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+**No effect in Ermine**: Ermine's chrome draws no such element (a tab's load indicator, the progress bar, the completion scrollbar and match highlighting, URL colours for a hovered link, an error or a warning, a prompt box).
 
 - Type: `String`
 - Default: `"1px solid gray"`
@@ -2462,16 +2414,12 @@ Border used around UI elements in prompts.
 
 Background color for prompts.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"#444444"`
 
 ### colors.prompts.selected.fg
 
 Foreground color for the selected item in filename prompts.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2480,16 +2428,12 @@ Foreground color for the selected item in filename prompts.
 
 Background color for the selected item in filename prompts.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"grey"`
 
 ### colors.statusbar.normal.fg
 
 Foreground color of the statusbar.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2498,16 +2442,12 @@ Foreground color of the statusbar.
 
 Background color of the statusbar.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"black"`
 
 ### colors.statusbar.insert.fg
 
 Foreground color of the statusbar in insert mode.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2516,16 +2456,12 @@ Foreground color of the statusbar in insert mode.
 
 Background color of the statusbar in insert mode.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"darkgreen"`
 
 ### colors.statusbar.passthrough.fg
 
 Foreground color of the statusbar in passthrough mode.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2534,16 +2470,12 @@ Foreground color of the statusbar in passthrough mode.
 
 Background color of the statusbar in passthrough mode.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"darkblue"`
 
 ### colors.statusbar.private.fg
 
 Foreground color of the statusbar in private browsing mode.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2552,16 +2484,12 @@ Foreground color of the statusbar in private browsing mode.
 
 Background color of the statusbar in private browsing mode.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"#666666"`
 
 ### colors.statusbar.command.fg
 
 Foreground color of the statusbar in command mode.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2570,16 +2498,12 @@ Foreground color of the statusbar in command mode.
 
 Background color of the statusbar in command mode.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"black"`
 
 ### colors.statusbar.command.private.fg
 
 Foreground color of the statusbar in private browsing + command mode.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2588,16 +2512,12 @@ Foreground color of the statusbar in private browsing + command mode.
 
 Background color of the statusbar in private browsing + command mode.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"darkslategray"`
 
 ### colors.statusbar.caret.fg
 
 Foreground color of the statusbar in caret mode.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2606,16 +2526,12 @@ Foreground color of the statusbar in caret mode.
 
 Background color of the statusbar in caret mode.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"purple"`
 
 ### colors.statusbar.caret.selection.fg
 
 Foreground color of the statusbar in caret mode with a selection.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2624,8 +2540,6 @@ Foreground color of the statusbar in caret mode with a selection.
 
 Background color of the statusbar in caret mode with a selection.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"#a12dff"`
 
@@ -2633,7 +2547,7 @@ Background color of the statusbar in caret mode with a selection.
 
 Background color of the progress bar.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+**No effect in Ermine**: Ermine's chrome draws no such element (a tab's load indicator, the progress bar, the completion scrollbar and match highlighting, URL colours for a hovered link, an error or a warning, a prompt box).
 
 - Type: `QssColor`
 - Default: `"white"`
@@ -2642,8 +2556,6 @@ Background color of the progress bar.
 
 Default foreground color of the URL in the statusbar.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"white"`
 
@@ -2651,7 +2563,7 @@ Default foreground color of the URL in the statusbar.
 
 Foreground color of the URL in the statusbar on error.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+**No effect in Ermine**: Ermine's chrome draws no such element (a tab's load indicator, the progress bar, the completion scrollbar and match highlighting, URL colours for a hovered link, an error or a warning, a prompt box).
 
 - Type: `QssColor`
 - Default: `"orange"`
@@ -2660,7 +2572,7 @@ Foreground color of the URL in the statusbar on error.
 
 Foreground color of the URL in the statusbar for hovered links.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+**No effect in Ermine**: Ermine's chrome draws no such element (a tab's load indicator, the progress bar, the completion scrollbar and match highlighting, URL colours for a hovered link, an error or a warning, a prompt box).
 
 - Type: `QssColor`
 - Default: `"aqua"`
@@ -2669,16 +2581,12 @@ Foreground color of the URL in the statusbar for hovered links.
 
 Foreground color of the URL in the statusbar on successful load (http).
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"white"`
 
 ### colors.statusbar.url.success.https.fg
 
 Foreground color of the URL in the statusbar on successful load (https).
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QssColor`
 - Default: `"lime"`
@@ -2687,7 +2595,7 @@ Foreground color of the URL in the statusbar on successful load (https).
 
 Foreground color of the URL in the statusbar when there's a warning.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+**No effect in Ermine**: Ermine's chrome draws no such element (a tab's load indicator, the progress bar, the completion scrollbar and match highlighting, URL colours for a hovered link, an error or a warning, a prompt box).
 
 - Type: `QssColor`
 - Default: `"yellow"`
@@ -2696,8 +2604,6 @@ Foreground color of the URL in the statusbar when there's a warning.
 
 Background color of the tab bar.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QssColor`
 - Default: `"#555555"`
 
@@ -2705,7 +2611,7 @@ Background color of the tab bar.
 
 Color gradient start for the tab indicator.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+**No effect in Ermine**: Ermine's chrome draws no such element (a tab's load indicator, the progress bar, the completion scrollbar and match highlighting, URL colours for a hovered link, an error or a warning, a prompt box).
 
 - Type: `QtColor`
 - Default: `"#0000aa"`
@@ -2714,7 +2620,7 @@ Color gradient start for the tab indicator.
 
 Color gradient end for the tab indicator.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+**No effect in Ermine**: Ermine's chrome draws no such element (a tab's load indicator, the progress bar, the completion scrollbar and match highlighting, URL colours for a hovered link, an error or a warning, a prompt box).
 
 - Type: `QtColor`
 - Default: `"#00aa00"`
@@ -2723,7 +2629,7 @@ Color gradient end for the tab indicator.
 
 Color for the tab indicator on errors.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+**No effect in Ermine**: Ermine's chrome draws no such element (a tab's load indicator, the progress bar, the completion scrollbar and match highlighting, URL colours for a hovered link, an error or a warning, a prompt box).
 
 - Type: `QtColor`
 - Default: `"#ff0000"`
@@ -2732,7 +2638,7 @@ Color for the tab indicator on errors.
 
 Color gradient interpolation system for the tab indicator.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
+**No effect in Ermine**: Ermine's chrome draws no such element (a tab's load indicator, the progress bar, the completion scrollbar and match highlighting, URL colours for a hovered link, an error or a warning, a prompt box).
 
 - Type: `ColorSystem`
 - Default: `"rgb"`
@@ -2742,16 +2648,12 @@ Color gradient interpolation system for the tab indicator.
 
 Foreground color of unselected odd tabs.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QtColor`
 - Default: `"white"`
 
 ### colors.tabs.odd.bg
 
 Background color of unselected odd tabs.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"grey"`
@@ -2760,16 +2662,12 @@ Background color of unselected odd tabs.
 
 Foreground color of unselected even tabs.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QtColor`
 - Default: `"white"`
 
 ### colors.tabs.even.bg
 
 Background color of unselected even tabs.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"darkgrey"`
@@ -2778,16 +2676,12 @@ Background color of unselected even tabs.
 
 Foreground color of selected odd tabs.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QtColor`
 - Default: `"white"`
 
 ### colors.tabs.selected.odd.bg
 
 Background color of selected odd tabs.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"black"`
@@ -2796,16 +2690,12 @@ Background color of selected odd tabs.
 
 Foreground color of selected even tabs.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QtColor`
 - Default: `"white"`
 
 ### colors.tabs.selected.even.bg
 
 Background color of selected even tabs.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"black"`
@@ -2814,16 +2704,12 @@ Background color of selected even tabs.
 
 Foreground color of pinned unselected odd tabs.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QtColor`
 - Default: `"white"`
 
 ### colors.tabs.pinned.odd.bg
 
 Background color of pinned unselected odd tabs.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"seagreen"`
@@ -2832,16 +2718,12 @@ Background color of pinned unselected odd tabs.
 
 Foreground color of pinned unselected even tabs.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QtColor`
 - Default: `"white"`
 
 ### colors.tabs.pinned.even.bg
 
 Background color of pinned unselected even tabs.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"darkseagreen"`
@@ -2850,16 +2732,12 @@ Background color of pinned unselected even tabs.
 
 Foreground color of pinned selected odd tabs.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QtColor`
 - Default: `"white"`
 
 ### colors.tabs.pinned.selected.odd.bg
 
 Background color of pinned selected odd tabs.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"black"`
@@ -2868,16 +2746,12 @@ Background color of pinned selected odd tabs.
 
 Foreground color of pinned selected even tabs.
 
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
-
 - Type: `QtColor`
 - Default: `"white"`
 
 ### colors.tabs.pinned.selected.even.bg
 
 Background color of pinned selected even tabs.
-
-**No effect in Ermine**: Ermine's tab bar, status bar, completion and prompts do not read it yet.
 
 - Type: `QtColor`
 - Default: `"black"`
@@ -2972,6 +2846,14 @@ Threshold for inverting background elements with dark mode. Background elements 
 - Default: `0`
 - Range: 0 to 256
 - Needs a restart
+
+### colors.theme
+
+The colour theme of the tab bar, status bar, completion, keyhint, prompts, messages and hint labels, and of the `ermine://` pages: `ermine` (the dark default), `light`, `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `gruvbox-light`, `nord` or `tokyo-night`. A theme paints only what you did not set: a `colors.*` value from config.toml, autoconfig.toml or `:set` wins over it. `ermine://themes` shows each theme and switches with a click. Applies at once.
+
+- Type: `String`
+- Default: `"ermine"`
+- Values: `ermine`, `light`, `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `gruvbox-light`, `nord`, `tokyo-night`
 
 ## fonts
 

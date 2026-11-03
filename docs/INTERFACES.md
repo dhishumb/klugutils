@@ -87,6 +87,7 @@ Ermine's own settings (`EXTRA` in `tools/gen-settings.py`):
 | `content.retention.forget_after` | int, minutes (a site's cookies, storage and history are forgotten this long after its last page closed; `0` never) | `0` |
 | `content.retention.keep` | list of domains (each with its subdomains, never forgotten) | `[]` |
 | `window.fullscreen` | bool (every window opens fullscreen) | `false` |
+| `colors.theme` | `ermine`, `light`, `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `gruvbox-light`, `nord` or `tokyo-night` (the chrome's and the `ermine://` pages' colours; `colors.*` values you set win) | `ermine` |
 
 New settings may arrive in minor releases with defaults that keep the old behaviour.
 `docs/SSO.md` describes the `auth.*` settings. The setting names 1.0.0 removed are listed
@@ -220,7 +221,8 @@ Not promised: `ERMINE_TEST_AUTH`, `ERMINE_TEST_CLIENT_CERT`,
 
 These `ermine://` URLs exist (`qute://` is an alias): `start`, `bookmarks`, `tabs`,
 `history`, `version`, `log`, `plainlog`, `settings`, `bindings`, `configdiff`, `help`,
-`back`, `spawn-output`, `sso`, `retention`. Their content and layout are not promised.
+`back`, `spawn-output`, `sso`, `retention`, `themes`. Their content and layout are not
+promised.
 
 ## Removed in 1.0.0
 

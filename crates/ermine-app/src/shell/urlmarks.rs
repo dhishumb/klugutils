@@ -87,9 +87,25 @@ fn one_page_command(
         Err("no variables in page actions".into())
     });
     match parsed.as_deref() {
+        Ok([Ok(inv)]) if allowed == THEMES_ACTIONS => theme_command(inv),
         Ok([Ok(inv)]) => allowed.contains(&inv.name.as_str()),
         _ => false,
     }
+}
+
+/// `ermine://themes` may only run `set colors.theme NAME` with a theme's name: no flags,
+/// no other setting.
+fn theme_command(inv: &runner::Invocation) -> bool {
+    inv.name == "set"
+        && inv.count.is_none()
+        && inv.args.pos(0) == Some("colors.theme")
+        && inv
+            .args
+            .pos(1)
+            .is_some_and(|n| ermine_core::themes::get(n).is_some())
+        && inv.args.pos(2).is_none()
+        && !["temp", "print"].iter().any(|f| inv.args.flag(f))
+        && inv.args.value("pattern").is_none()
 }
 
 /// Where `:bookmark-import FORMAT` looks without a path: the first that exists.
@@ -283,6 +299,9 @@ const PAGE_ACTIONS: &[&str] = &[
 
 /// The commands `ermine://tabs` links may run: focusing a tab or one of its panes.
 const TABS_ACTIONS: &[&str] = &["tab-select"];
+
+/// `ermine://themes`: `set`, and only as `theme_command` allows it.
+const THEMES_ACTIONS: &[&str] = &["set"];
 
 impl Shell {
     fn save_quickmarks(&self) {
@@ -831,10 +850,10 @@ impl Shell {
         // A refusal redirects too: an action URL never commits in a tab, so a reload or
         // Back can never resend one from an `ermine://` frame.
         let refused = crate::scheme::Page::redirect(&format!("ermine://{page}/refused"));
-        let allowed = if page == "tabs" {
-            TABS_ACTIONS
-        } else {
-            PAGE_ACTIONS
+        let allowed = match page {
+            "tabs" => TABS_ACTIONS,
+            "themes" => THEMES_ACTIONS,
+            _ => PAGE_ACTIONS,
         };
         let param = |name: &str| {
             query
@@ -956,6 +975,15 @@ mod tests {
         ));
         assert!(one("cmd-set-text -s :bookmark-folder-new ", PAGE_ACTIONS));
         assert!(one("tab-select 2.3", TABS_ACTIONS));
+        // The themes page sets the theme and nothing else.
+        assert!(one("set colors.theme nord", THEMES_ACTIONS));
+        assert!(!one("set colors.theme no-such-theme", THEMES_ACTIONS));
+        assert!(!one("set -t colors.theme nord", THEMES_ACTIONS));
+        assert!(!one("set content.javascript.enabled true", THEMES_ACTIONS));
+        assert!(!one("set colors.theme nord;;quit", THEMES_ACTIONS));
+        assert!(!one("tab-select 2", THEMES_ACTIONS));
+        assert!(!one("set colors.theme nord", TABS_ACTIONS));
+        assert!(!one("set colors.theme nord", PAGE_ACTIONS));
         // A bookmark URL or folder name carrying a second command.
         assert!(!one(
             "bookmark-del https://evil.example/;;quit",

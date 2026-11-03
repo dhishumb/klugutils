@@ -8,6 +8,7 @@ use ermine_core::hints::{
     AutoFollow, HintContext, HintEffect, HintElem, HintMode, HintSession, HintSettings, HintTarget,
     WordHinter,
 };
+use ermine_core::themes;
 
 /// The page-side script (`__ermine_hints`), prepended to every call so a fresh page gets
 /// it installed; its own guard makes that idempotent.
@@ -283,6 +284,7 @@ impl Shell {
                 // The labels are drawn for the first time here (full draw), the bindings set.
                 self.apply_hint_effects(effects, false);
                 self.state.message = Some(text);
+                self.state.message_level = ui::MessageLevel::Info;
                 self.core
                     .modeman
                     .enter(KeyMode::Hint, "HintManager.start", false);
@@ -427,7 +429,10 @@ impl Shell {
     /// the labels whose text, match or visibility changed since the last push are sent.
     fn hint_draw(&mut self, full: bool) {
         let uppercase = self.core.config.get_bool("hints.uppercase");
-        let match_fg = js_string(&self.core.config.get_string("colors.hints.match.fg"));
+        let match_fg = js_string(&themes::resolve_str(
+            &self.core.config,
+            "colors.hints.match.fg",
+        ));
         let css = full.then(|| js_string(&self.hint_label_css()));
         let Some(h) = &mut self.hinting else { return };
         h.dirty = false;
@@ -526,8 +531,8 @@ impl Shell {
             "font:{font} !important;color:{fg} !important;background:{bg} !important;\
              border:{border} !important;padding:{padding} !important;\
              border-radius:{radius}px !important;",
-            fg = cfg.get_string("colors.hints.fg"),
-            bg = css_background(&cfg.get_string("colors.hints.bg")),
+            fg = themes::resolve_str(cfg, "colors.hints.fg"),
+            bg = css_background(&themes::resolve_str(cfg, "colors.hints.bg")),
             border = cfg.get_string("hints.border"),
             radius = cfg.get_int("hints.radius").max(0),
         )

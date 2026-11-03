@@ -446,6 +446,7 @@ on the way); a local file works too (`file:///path`, `/path` or `~/path`).
 | `ermine://spawn-output` | output of the last `:spawn -o` |
 | `ermine://sso` | corporate sign-in diagnostics ([SSO.md](SSO.md)) |
 | `ermine://retention` | the keep list, sites waiting to be forgotten and those forgotten ([Forgetting sites](CONFIG.md#forgetting-sites)) |
+| `ermine://themes` | the colour themes, each with its colours; click one to use it ([Themes](CONFIG.md#themes)) |
 
 `qute://` works as an alias for `ermine://`.
 

@@ -41,6 +41,9 @@
 # "qt.chromium.process_model" = "process-per-site"
 
 # --- Look --------------------------------------------------------------------------
+# "colors.theme" = "nord"            # ermine | light | catppuccin-mocha | catppuccin-latte |
+#                                    # gruvbox-dark | gruvbox-light | nord | tokyo-night;
+#                                    # ermine://themes shows them, colors.* you set win
 # "colors.webpage.preferred_color_scheme" = "dark"   # auto | light | dark
 # "fonts.default_size" = "11pt"
 # "zoom.default" = "110%"

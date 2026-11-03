@@ -9,6 +9,38 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Added
+
+- Colour themes. Ermine had one look, dark, with its colours written into the code, so
+  a light desktop or a favourite palette could not change it. `colors.theme` picks one
+  of eight: `ermine` (the look Ermine always had, and the default), `light`,
+  `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `gruvbox-light`, `nord` and
+  `tokyo-night`. A theme colours the tab bar, the status bar, the completion menu, the
+  keyhint sheet, prompts, messages, the hint labels, pane borders and the `ermine://`
+  pages; it applies at once, with no restart. `ermine://themes` shows every theme with a
+  strip of its colours and switches with a click; `:set colors.theme <Tab>` completes
+  the names. docs/CONFIG.md, "Themes", has the details.
+
+### Changed
+
+- qutebrowser's colour settings for the chrome take effect: `colors.tabs.*`,
+  `colors.statusbar.*` (a bar colour per mode, the mode's label, the URL),
+  `colors.completion.*`, `colors.prompts.*`, `colors.messages.*` (per level) and
+  `colors.keyhint.*`. Ermine accepted them for qutebrowser configs but drew its own
+  colours. A value you set wins over the theme, so a theme paints only what you left
+  alone. Those Ermine has nothing to draw with (the tab load indicator, the progress bar,
+  the completion scrollbar and match colours, hovered-link and error URL colours, the
+  prompt border, tooltips, context menus) still have no effect and still warn.
+
+### Upgrading
+
+- A config that sets `colors.tabs.*`, `colors.statusbar.*`, `colors.completion.*`,
+  `colors.prompts.*`, `colors.messages.*` or `colors.keyhint.*` (a qutebrowser
+  `config.py` carried over, `autoconfig.toml` from `:set`) now changes how Ermine looks;
+  `ermine://themes` lists the colours you set. Remove them to get the theme's.
+  `#aarrggbb` colours are read in Qt's order (alpha first) everywhere, also in
+  `colors.webpage.bg` and `colors.downloads.*`, which took the first six digits.
+
 ## [1.10.0] — 2026-11-02
 
 ### Added
