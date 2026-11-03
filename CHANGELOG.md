@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.7.2] — 2026-11-02
+
 ### Security
 
 - Ermine ran Chromium 156.0.8078.48 (CEF 156.0.14), which lacks the security fixes the
