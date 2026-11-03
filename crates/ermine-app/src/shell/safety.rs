@@ -335,10 +335,19 @@ impl Shell {
         }
         let key = (browser, ermine_core::safety::lists::hash(text.trim()));
         let now = Instant::now();
-        let repeat = self
+        // The same copy reported again while its warning is still unanswered.
+        let unanswered = self
             .safety
-            .last_clip
-            .is_some_and(|(b, h, at)| (b, h) == key && now - at < Duration::from_secs(3));
+            .warnings
+            .iter()
+            .rev()
+            .find(|w| w.browser == browser && w.kind == Kind::Clipboard)
+            .is_some_and(|w| w.choice.is_none());
+        let repeat = unanswered
+            && self
+                .safety
+                .last_clip
+                .is_some_and(|(b, h, at)| (b, h) == key && now - at < Duration::from_secs(3));
         self.safety.last_clip = Some((key.0, key.1, now));
         tracing::info!(
             browser,
