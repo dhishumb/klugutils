@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.10.0] — 2026-11-02
+
 ### Added
 
 - Tracking parameters are taken out of links. Ads, social sites and mail campaigns add
