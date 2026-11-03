@@ -19,7 +19,7 @@ The work splits into two places:
 ```
 home (M1 Max, 64 GB):  dataset  ->  LoRA train (mlx-lm)  ->  fuse  ->  GGUF Q4_K_M
                         ->  eval in kludge (in-process)  ->  models-v2 release   (once, re-cut when retrained)
-work (M3):             kludge fetch-models --llm   (once)
+work (M4 Pro, 48 GB):  kludge fetch-models --llm   (once)
                         kludge uses the model in-process; loads on first use, unloads when idle
 ```
 
@@ -71,7 +71,7 @@ work (M3):             kludge fetch-models --llm   (once)
    - `kludge server status` reports `llm: <model> resident, 2.4 GB` or `not
      loaded`.
 
-3. **Size: a 3-4B model, Q4_K_M, about 2.0-2.5 GB.** The home test on
+3. **Size: a 3-4B model, Q4_K_M, about 2.0-2.5 GB, or an 8B if it passes the latency bar.** The home test on
    2026-11-02, vanilla, on one commit (`bae9085`):
 
    | Model | Result | Time |
@@ -81,7 +81,14 @@ work (M3):             kludge fetch-models --llm   (once)
    | Qwen3 4B | the most accurate, but only after a long thinking pass | |
 
    - Candidates: Llama-3.2-3B-Instruct, Qwen3-4B (non-thinking) and
-     Qwen2.5-Coder-3B-Instruct. This is a personal tool in a private repo, so
+     Qwen2.5-Coder-3B-Instruct, plus one 8B stretch candidate, Llama-3.1-8B
+     (Q4_K_M, about 4.9 GB). The work Mac is an M4 Pro with 48 GB, so
+     memory isn't the limit for an 8B, and the bake-off's latency bar
+     decides.
+   - The chip doesn't matter to the file. A GGUF is plain data; training on
+     the home M1 Max and running on the M4 Pro is the same file on the same
+     Metal API. The M4 Pro is the faster chip, so home latency is a
+     conservative bound. This is a personal tool in a private repo, so
      the Llama and Qwen-research licences are fine. Each LICENSE ships in the
      tarball.
    - The bake-off picks one (Measurement), run in-process through the new
@@ -272,7 +279,7 @@ are used only in `#[ignore]` measurement tests.
 ## Measurement
 
 All of it on this Mac first (an M1 Max). The user repeats the latency rows at
-work on the M3. `#[ignore]` tests or a `kludge slm bench` verb print the
+work on the M4 Pro. `#[ignore]` tests or a `kludge slm bench` verb print the
 numbers.
 
 **Runtime (phase A, before release):** for each candidate GGUF (Llama 3.2
@@ -282,7 +289,8 @@ downloads are fine for measuring):
 - prompt-eval tokens/s on a 3,000-token commit prompt;
 - generation tokens/s;
 - p50 / p95 commit-draft wall time over 20 commits;
-- resident memory while loaded, and the server's RSS after idle unload (it
+- resident memory while loaded (an 8B must stay under 8 GB), and the
+  server's RSS after idle unload (it
   must return within 50 MB of the never-loaded figure);
 - Metal against the portable kernels.
 
