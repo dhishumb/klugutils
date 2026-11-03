@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.11.0] — 2026-11-03
+
 ### Added
 
 - Colour themes. Ermine had one look, dark, with its colours written into the code, so
@@ -31,6 +33,14 @@ their `Upgrading` part here names each one.
   alone. Those Ermine has nothing to draw with (the tab load indicator, the progress bar,
   the completion scrollbar and match colours, hovered-link and error URL colours, the
   prompt border, tooltips, context menus) still have no effect and still warn.
+
+### Fixed
+
+- `ermine://` pages did not load in private windows (`ERR_UNKNOWN_URL_SCHEME`), so a new
+  private window opened on a blank error instead of the start page, and `ermine://help`,
+  `ermine://themes` and the rest failed there. A private window has its own Chromium
+  request context, and Ermine registered its page handler only on the shared one; each
+  private context now gets it too.
 
 ### Upgrading
 

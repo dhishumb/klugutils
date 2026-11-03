@@ -305,7 +305,11 @@ impl Shell {
                 ),
                 ..Default::default()
             };
-            request_context_create_context(Some(&settings), None)
+            let context = request_context_create_context(Some(&settings), None);
+            if let Some(context) = &context {
+                crate::scheme::register_on(context);
+            }
+            context
         } else {
             None
         };

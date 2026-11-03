@@ -87,6 +87,25 @@ pub fn register() {
     }
 }
 
+/// Register the factory on a private window's own request context: the global
+/// registration covers only the global context, so `ermine://` pages failed there with
+/// `ERR_UNKNOWN_URL_SCHEME` (the start page of every private window included).
+pub fn register_on(context: &RequestContext) {
+    for scheme in SCHEMES {
+        let mut factory = ErmineSchemeFactory::new();
+        if context.register_scheme_handler_factory(
+            Some(&CefString::from(scheme)),
+            None,
+            Some(&mut factory),
+        ) == 0
+        {
+            tracing::error!(
+                "registering the {scheme}:// scheme handler on a private context failed"
+            );
+        }
+    }
+}
+
 wrap_scheme_handler_factory! {
     struct ErmineSchemeFactory;
 
