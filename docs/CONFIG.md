@@ -424,6 +424,73 @@ rebinding shows there), and tiles for your quickmarks, top-level bookmarks and m
 visited sites. With `auto_save.session = true` the last session comes back instead of the
 start pages.
 
+## Themes
+
+```toml
+"colors.theme" = "gruvbox-dark"
+```
+
+A theme colours the tab bar, the status bar, the completion menu, the keyhint sheet,
+prompts, messages, the hint labels, the borders between a tab's panes and the `ermine://`
+pages. The themes:
+
+| `colors.theme` | Look |
+|---|---|
+| `ermine` | Ermine's own dark look (the default; the colours Ermine always had) |
+| `light` | a light look in GitHub's colours |
+| `catppuccin-mocha` | Catppuccin's darkest flavour |
+| `catppuccin-latte` | Catppuccin's light flavour |
+| `gruvbox-dark` | Gruvbox, dark with the hard background |
+| `gruvbox-light` | Gruvbox, light |
+| `nord` | Nord's polar night and frost |
+| `tokyo-night` | Tokyo Night, the night style |
+
+`ermine://themes` (the `themes` link at the top of every `ermine://` page) shows each one
+with a strip of its colours: click one to use it. That and `:set colors.theme NAME`
+(`<Tab>` completes the names) apply at once and save the choice in `autoconfig.toml`.
+Web pages keep their own colours; `colors.webpage.preferred_color_scheme` tells them
+which scheme you prefer.
+
+### Overriding one colour
+
+Every colour a theme paints is one of qutebrowser's `colors.*` settings, and a value you
+set yourself, in `config.toml`, `autoconfig.toml` or with `:set`, wins over the theme's:
+
+```toml
+"colors.theme" = "nord"
+
+[colors.statusbar.insert]
+bg = "#3b4f3b"             # the whole bar turns green in insert mode, as in qutebrowser
+fg = "white"               # and the mode's label is white
+```
+
+What each setting colours in Ermine:
+
+| Settings | Colour |
+|---|---|
+| `colors.tabs.bar.bg` | the tab bar |
+| `colors.tabs.{odd,even}.{fg,bg}`, `.selected.*`, `.pinned.*`, `.pinned.selected.*` | a tab's title and background (odd and even count from tab 1) |
+| `colors.statusbar.<mode>.bg` | the status bar in that mode: `normal`, `insert`, `passthrough`, `caret`, `caret.selection`, `command`, `private` (a private window), `command.private` |
+| `colors.statusbar.<mode>.fg` | the mode's label (`-- INSERT MODE --`); `command.fg` the typed text, `private.fg` the `[private]` mark, `normal.fg` the tab counter and pending keys |
+| `colors.statusbar.url.fg`, `url.success.https.fg`, `url.success.http.fg` | the URL while loading, and once loaded over https or anything else |
+| `colors.completion.fg` | the three columns: one colour, or a list of three |
+| `colors.completion.{odd,even}.bg` | the rows (even also fills the menu) |
+| `colors.completion.category.{fg,bg,border.top,border.bottom}` | category headers; `category.fg` also labels the modes with no colours of their own (hint, register, ...) and, with `category.bg`, heads the keyhint sheet |
+| `colors.completion.item.selected.{fg,bg,border.top,border.bottom}` | the selected row (`fg` is its first column) |
+| `colors.prompts.fg`, `.bg`, `.selected.{fg,bg}` | a question in the status bar, the bar while it asks, the selected choice |
+| `colors.messages.{error,warning,info}.{fg,bg,border}` | a status bar message (a background and border only when not `transparent`) |
+| `colors.keyhint.{fg,suffix.fg,bg}` | the keyhint sheet: commands, keys, background |
+| `colors.hints.{fg,bg,match.fg}` | the hint labels |
+
+Colours are `#rgb`, `#rrggbb`, `#aarrggbb` (Qt's order), `rgb(r, g, b)`, `rgba(r, g, b, a)`,
+an SVG name (`darkgreen`) or `transparent`. The status bar and menus draw the first stop
+of a `qlineargradient(...)`; the hint labels draw the gradient. A value the chrome cannot
+draw (`hsv(...)`) leaves the theme's colour. The other `colors.*` settings (the tab load
+indicator, the progress bar, the completion scrollbar and match colours, URL colours for
+hovered links, errors and warnings, the prompt border, tooltips, context menus) colour
+nothing Ermine draws; `ermine --check-config` names them. A light status bar turns the
+chrome's own strokes (separators, the text cursor) light too.
+
 ## PDF files
 
 PDFs always open in the tab, in Chromium's built-in viewer, as in Chrome; Ermine ships no

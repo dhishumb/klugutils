@@ -221,7 +221,8 @@ Not promised: `ERMINE_TEST_AUTH`, `ERMINE_TEST_CLIENT_CERT`,
 
 These `ermine://` URLs exist (`qute://` is an alias): `start`, `bookmarks`, `tabs`,
 `history`, `version`, `log`, `plainlog`, `settings`, `bindings`, `configdiff`, `help`,
-`back`, `spawn-output`, `sso`, `retention`. Their content and layout are not promised.
+`back`, `spawn-output`, `sso`, `retention`, `themes`. Their content and layout are not
+promised.
 
 ## Removed in 1.0.0
 
