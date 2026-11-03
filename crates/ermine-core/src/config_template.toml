@@ -26,6 +26,11 @@
 # "content.blocking.enabled" = true          # ad and tracker blocking (EasyList, EasyPrivacy)
 # "content.javascript.jit" = false           # V8 without its JIT; allow it per site below
 # "content.autoplay" = false
+# "content.retention.forget_after" = 30     # minutes after a site's last tab closes: its
+#                                            # cookies, storage and history are forgotten
+# "content.retention.keep" = ["github.com", "microsoftonline.com", "office.com"]
+#                                            # never forgotten (subdomains too); keep your
+#                                            # sign-in domains or you sign in again
 
 # --- Memory and speed --------------------------------------------------------------
 # "tabs.discard.after" = 30                  # minutes before an unused background tab sleeps

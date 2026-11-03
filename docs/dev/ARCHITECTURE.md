@@ -51,6 +51,7 @@ ported qutebrowser test suites runnable without a browser, and it is why
 | `urlmarks` | quickmarks, bookmarks with folders, the importers (pure parsers) |
 | `panes` | `Tab<P>`: a tab's panes, dwm layout, focus by direction, break/move/merge |
 | `editor` | which argv `editor.command` runs (the shell passes environment and `which`) |
+| `retention` | `content.retention.*`: the keep list, the open/closed clock per site, cookie verdicts |
 
 ### ermine-app
 
@@ -605,6 +606,20 @@ sequenceDiagram
 `UserEvent::HistoryLoaded`. The main thread keeps an in-memory copy for completion and the
 start page and never touches the database; `visit` and `set_title` update the copy and
 queue an operation for the worker.
+
+**Retention** (`shell/retention.rs`, `ermine_core::retention`): a site (registrable
+domain, from the adblock engine's public-suffix list: `cookies::site_of`) is open while a
+non-private pane shows it; `retention_sync` re-reads the panes when a URL changes or a pane
+goes and moves the clock. One deadline in `next_wakeup` (`retention_deadline`), at the
+earliest expiry of a site's clock or of the last sweep's next cookie, runs
+`retention_wipe`: `History::forget` (the worker deletes the rows), `cookies::sweep` (a
+`CookieVisitor` deciding each cookie with `Sweep::cookie`), and DevTools
+`Storage.clearDataForOrigin` per origin plus `Storage.clearDataForStorageKey` for the
+partitioned keys of cross-site frames (recorded from `LoadHandler::on_load_end` while
+retention is on), all through one live non-private pane. The wipe finishes when every
+answer is in (`retention_answer`) and logs a line per site. The startup sweep
+(`retention_start`) waits for the history and the first tab, and seeds each history
+site's clock with its last visit.
 
 **Sessions** (`session.rs`): TOML under `~/.ermine/sessions/`. `Shell::snapshot_session`
 builds a `Session`; `_autosave` is written on quit when `auto_save.session` is set, and

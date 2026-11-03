@@ -81,6 +81,8 @@ Ermine's own settings (`EXTRA` in `tools/gen-settings.py`):
 | `tabs.discard.after` | int, minutes, per-site (background tabs unused this long are discarded; `0` never) | `30` |
 | `extras.enabled` | bool (start the bundled `ermine-extras`: `:jump`, `:prs`, `:term`) | `true` |
 | `chromium.update_check.enabled` | bool (once a day, ask Google's version history API whether Chrome stable is ahead of Ermine's Chromium) | `true` |
+| `content.retention.forget_after` | int, minutes (a site's cookies, storage and history are forgotten this long after its last page closed; `0` never) | `0` |
+| `content.retention.keep` | list of domains (each with its subdomains, never forgotten) | `[]` |
 | `window.fullscreen` | bool (every window opens fullscreen) | `false` |
 
 New settings may arrive in minor releases with defaults that keep the old behaviour.
@@ -106,6 +108,9 @@ page act on the focused pane of the current tab, `tab-*` commands on whole tabs:
 - `tab-merge [INDEX]` (asks without an index), `tab-rename [NAME]`;
 - `tab-discard [INDEX] [-a/--all]`: unload a background tab's pages (they load again when
   shown); without an index the least recently used tab the discard rules allow;
+- `retention-forget [DOMAIN]`: forget a site's cookies, storage and history now (a host
+  stands for its registrable domain; kept hosts are spared); without a domain every site
+  neither kept nor open;
 - `open --pane` (`-P`) opens in a new pane of the current tab; the hint target `pane`
   (`;p`, `hint links pane`) opens a link's resolved URL the same way;
 - the hint target `caret` puts the caret at the start of the element's text and enters
@@ -204,14 +209,15 @@ not promised.
 
 Not promised: `ERMINE_TEST_AUTH`, `ERMINE_TEST_CLIENT_CERT`,
 `ERMINE_TEST_IGNORE_CERT_ERRORS`, `ERMINE_TEST_ENTRA_AUTHORITY`, `ERMINE_AUTH_SERVER_ALLOWLIST`,
-`ERMINE_CHROMIUM_CHECK_URL`, `ERMINE_CHROMIUM_CHECK_NOW` (test knobs),
+`ERMINE_CHROMIUM_CHECK_URL`, `ERMINE_CHROMIUM_CHECK_NOW`, `ERMINE_TEST_RETENTION_SECONDS`
+(test knobs),
 `ERMINE_BENCH_LISTS` (a benchmark's input), and `RUST_LOG` filters.
 
 ## Pages
 
 These `ermine://` URLs exist (`qute://` is an alias): `start`, `bookmarks`, `tabs`,
 `history`, `version`, `log`, `plainlog`, `settings`, `bindings`, `configdiff`, `help`,
-`back`, `spawn-output`, `sso`. Their content and layout are not promised.
+`back`, `spawn-output`, `sso`, `retention`. Their content and layout are not promised.
 
 ## Removed in 1.0.0
 

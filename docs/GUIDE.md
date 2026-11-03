@@ -317,6 +317,12 @@ Every page you visit outside private windows goes into `~/.ermine/history.sqlite
 `ermine://history`; `:history-clear` empties it. `completion.web_history.exclude` keeps
 URLs out of the completion.
 
+Ermine can also forget sites on its own: with `content.retention.forget_after = 30`, a site's
+cookies, site storage and history go 30 minutes after its last tab closed, except for the
+domains in `content.retention.keep` (the sites you want to stay signed in to). `ermine://retention`
+shows what is kept, what is about to go and what went; `:retention-forget` forgets now.
+See [Forgetting sites](CONFIG.md#forgetting-sites).
+
 ## Sessions
 
 | Command | Does |
@@ -439,6 +445,7 @@ on the way); a local file works too (`file:///path`, `/path` or `~/path`).
 | `ermine://version` | versions, CEF build date, sandbox and site isolation, platform, home directory, profile, user agent (`:version`) |
 | `ermine://spawn-output` | output of the last `:spawn -o` |
 | `ermine://sso` | corporate sign-in diagnostics ([SSO.md](SSO.md)) |
+| `ermine://retention` | the keep list, sites waiting to be forgotten and those forgotten ([Forgetting sites](CONFIG.md#forgetting-sites)) |
 
 `qute://` works as an alias for `ermine://`.
 

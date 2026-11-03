@@ -156,6 +156,80 @@ match = "*://*.github.com/*"
 Chromium decides it when a page gets its renderer process, so a change applies to pages
 loaded after it; `:reload` applies it to an open page. It holds in private windows too.
 
+## Forgetting sites
+
+Ermine keeps every site's cookies, storage and history until you clear them, as other
+browsers do. `content.retention.forget_after` turns that around: a site is forgotten that
+many minutes after its last page closed, unless `content.retention.keep` lists it. Brave's
+"forget me when I close this site" forgets the sites you mark; this forgets every site
+except the ones you mark.
+
+```toml
+[content.retention]
+forget_after = 30                          # minutes; 0 (the default) forgets nothing
+keep = ["github.com", "mail.example.com"]  # each domain with all its subdomains
+```
+
+What "forgotten" covers, per site (a registrable domain: `mail.example.com` and
+`www.example.com` are both `example.com`):
+
+- its cookies;
+- its site storage: local storage, IndexedDB, Cache Storage, service workers, file
+  systems, shared storage and storage buckets, also what its frames stored under other
+  sites this run (Chromium keeps a frame's storage apart per top-level site);
+- its rows in the history, so completion, `ermine://history` and the start page's tiles
+  stop showing it.
+
+The HTTP cache is shared by all sites and stays (`:history-clear` does not empty it
+either). Private windows are not affected: they keep nothing past the window anyway.
+
+When:
+
+- a site counts as open while a tab or pane of a non-private window shows one of its
+  pages (a discarded tab counts); its clock starts when the last one closes or navigates
+  away, and opening it again stops the clock;
+- cookies of sites you never opened as a page (the trackers in other sites' frames) go
+  once they have not been read for `forget_after` minutes, checked whenever a site is
+  forgotten and at startup;
+- at startup, every site not kept and not in the restored session whose last visit is
+  older than `forget_after` is forgotten at once. **Turning the setting on does the same**:
+  the history of every site you have not visited in the last 30 minutes goes, unless the
+  keep list names it. Fill in the keep list first.
+
+Ermine schedules each wipe for the moment the next site is due; it does not poll. Each
+forgotten site is one line in the log (`ermine://log`):
+`retention: forgot example.com (cookies 4, storage, history 12)`. `ermine://retention`
+lists the keep list, the open sites, the sites waiting with the time left, and the last
+sites forgotten. `:retention-forget example.com` forgets a site now (even while it is
+open); `:retention-forget` forgets every site that is neither kept nor open.
+
+A recipe for work: keep the sites whose sign-in should last, and the single sign-on
+hosts, or every wipe signs you out and the next page asks for your password (and MFA)
+again. For Microsoft Entra ID (Office 365, Teams, Azure):
+
+```toml
+[content.retention]
+forget_after = 30
+keep = [
+    "microsoftonline.com",   # login.microsoftonline.com: the sign-in itself
+    "microsoft.com",         # login.microsoft.com, account.microsoft.com
+    "office.com",            # outlook.office.com, www.office.com
+    "sharepoint.com",        # OneDrive and SharePoint (example-my.sharepoint.com)
+    "example.com",           # the company's own domains
+    "okta.com",              # the identity provider, if it is not Microsoft's
+]
+```
+
+`auth.cookies.persist_session` is a separate list: it decides which sign-in cookies
+without an expiry survive a restart ([SSO.md](SSO.md)). A host it names but the keep list
+does not is still forgotten after `forget_after`.
+
+Keep entries match on dot boundaries: `example.com` keeps `example.com`, `www.example.com`
+and `a.b.example.com`, not `notexample.com`; `.example.com` and `*.example.com` mean the
+same. A kept host inside a forgotten site stays: with `keep = ["gist.github.com"]`,
+forgetting `github.com` spares the cookies, storage and history of `gist.github.com` (but
+the `.github.com` cookies, which sign you in to both, go).
+
 ## Key bindings
 
 ```toml

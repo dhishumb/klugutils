@@ -9,6 +9,33 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Added
+
+- Ermine can forget the sites you do not want to keep. Until now every site's cookies,
+  storage and history stayed until you cleared them by hand, all at once. With
+  `content.retention.forget_after = 30`, a site's cookies, its site storage (local
+  storage, IndexedDB, Cache Storage, service workers, what its frames stored under other
+  sites), its history rows and its closed tabs in the undo list are forgotten 30 minutes
+  after its last tab closed, unless
+  `content.retention.keep` lists it (`github.com` keeps github.com and its subdomains).
+  Cookies of sites that were never a page of their own (trackers in frames) go once they
+  have not been read for as long. At startup, and when the setting is turned on, sites
+  not kept whose last visit is older go at once. Brave forgets the sites you mark; this
+  forgets every site but the ones you mark. Each wipe is timed for the next site due (no
+  polling) and logged as `retention: forgot example.com (cookies 4, storage, history 12)`;
+  `ermine://retention` lists the keep list, what is pending with the time left and what
+  went, and `:retention-forget [DOMAIN]` forgets now. The default, `0`, forgets nothing.
+  `docs/CONFIG.md` has a recipe for corporate sign-in (keep `microsoftonline.com`,
+  `office.com` and the company's domains, or every wipe signs you out).
+
+### Fixed
+
+- The first page of a new tab or pane was not recorded in the history when its URL was
+  already in Chromium's form (`ermine https://example.com/`, `:open -t` of a link copied
+  from the address bar, `ermine-cli open`): the history took a visit only when CEF
+  reported a URL different from the one the tab was opened with. The first URL CEF reports
+  for a browser is now a visit too.
+
 ## [1.8.0] — 2026-11-02
 
 ### Added

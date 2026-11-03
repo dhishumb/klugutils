@@ -171,6 +171,18 @@ pub fn builtin_commands() -> CommandRegistry {
         .count(),
     );
     // Ermine-only end.
+    // Ermine-only: data retention (`content.retention.*`).
+    r.register(
+        CommandSpec::new(
+            "retention-forget",
+            "Forget a site's cookies, site storage and history now, as Ermine does `content.retention.forget_after` minutes after its last page closed. Without a domain, every site that is neither kept (`content.retention.keep`) nor open.",
+        )
+        .arg(ArgSpec::optional(
+            "domain",
+            "The site to forget (a host stands for its registrable domain: `mail.example.com` forgets `example.com`); hosts on the keep list are spared. Forgotten even while a page of it is open.",
+        )),
+    );
+    // Ermine-only end.
     r.register(
         CommandSpec::new("back", "Go back in the history of the current tab.")
             .arg(ArgSpec::flag("tab", 't', "Go back in a new tab."))

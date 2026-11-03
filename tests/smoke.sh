@@ -1189,6 +1189,81 @@ else
     echo "SKIP window.fullscreen (no openbox)"
 fi
 
+# --- content.retention.*: a site not kept is forgotten forget_after after its last tab
+# closed (cookies, local storage, history), a kept one stays, and the startup sweep forgets
+# a site whose last visit is older. localhost and 127.0.0.1 are two sites.
+# ERMINE_TEST_RETENTION_SECONDS makes the minutes seconds. A fresh home directory.
+ret_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+python3 -I "$root/tools/testpages/serve.py" "$ret_port" >"$work/ret-pages.log" 2>&1 &
+ret_pages_pid=$!
+export ERMINE_DIR=$work/retention
+mkdir -p "$ERMINE_DIR"
+cat >"$ERMINE_DIR/config.toml" <<'TOML'
+"auto_save.session" = true
+[content.retention]
+forget_after = 3
+keep = ["127.0.0.1"]
+TOML
+ret_a=http://localhost:$ret_port/land/a
+ret_b=http://127.0.0.1:$ret_port/land/b
+ret_log=$work/retention.log
+set_js='document.cookie = "c=1; max-age=86400"; localStorage.setItem("k", "v"); document.cookie + "/" + localStorage.getItem("k")'
+read_js='document.cookie + "/" + localStorage.getItem("k")'
+loaded() { eval_is "location.href === '$1' && document.readyState === 'complete'" true; }
+ret_start() {
+    ERMINE_TEST_RETENTION_SECONDS=1 "$bundle/ermine" "$@" ':later 60000 quit' >>"$ret_log" 2>&1 &
+    ermine_pid=$!
+    retry 60 has_tabs 1
+}
+ret_quit() {
+    cli :quit >/dev/null 2>&1
+    local deadline=$((SECONDS + 10))
+    while kill -0 "$ermine_pid" 2>/dev/null && ((SECONDS < deadline)); do
+        sleep 0.2
+    done
+    ermine_pid=
+}
+ret_start "$ret_a" && retry 15 loaded "$ret_a"
+a_set=$(cli eval "$set_js")
+cli ":open -t $ret_b" >/dev/null && retry 15 loaded "$ret_b"
+b_set=$(cli eval "$set_js")
+cli close 1 >/dev/null
+if [[ $a_set == c=1/v && $b_set == c=1/v ]] &&
+    retry 15 grep -q 'retention: forgot localhost (cookies 1, storage, history 1)' "$ret_log"; then
+    pass "$(grep -m1 -o 'retention: forgot localhost.*' "$ret_log") 3 s after its tab closed"
+else
+    fail "retention: localhost not forgotten (set: '$a_set' '$b_set'): $(grep 'retention:' "$ret_log" | tail -n 3)"
+fi
+cli ":open -t ermine://history" >/dev/null && sleep 1
+hist=$(cli text 2>/dev/null)
+cli ":open $ret_a" >/dev/null && retry 15 loaded "$ret_a"
+a_after=$(cli eval "$read_js")
+cli focus 1 >/dev/null && sleep 0.5
+b_after=$(cli eval "$read_js")
+if [[ $a_after == /null && $b_after == c=1/v && $hist == *'/land/b'* && $hist != *'/land/a'* ]]; then
+    pass "retention: localhost's cookie, storage and history gone; 127.0.0.1 (kept) keeps '$b_after'"
+else
+    fail "retention: localhost after: '$a_after' (expected /null), 127.0.0.1: '$b_after', history: $(grep -o '/land/[ab]' <<<"$hist" | tr '\n' ' ')"
+fi
+# The startup sweep: A stored again, its tab closed, quit before the timer; 4 s later the
+# next start forgets it (the session restores B's tab only).
+cli focus 2 >/dev/null && sleep 0.5
+cli eval "$set_js" >/dev/null
+cli close 2 >/dev/null
+ret_quit
+sleep 4
+ret_start && sleep 2
+startup_line=$(grep -c 'retention: forgot localhost' "$ret_log")
+cli ":open -t $ret_a" >/dev/null && retry 15 loaded "$ret_a"
+a_restart=$(cli eval "$read_js")
+if ((startup_line == 2)) && [[ $a_restart == /null ]]; then
+    pass "retention: the startup sweep forgot localhost: $(grep -o 'retention: forgot localhost.*' "$ret_log" | tail -n 1)"
+else
+    fail "retention: startup sweep: $startup_line lines, localhost after the restart '$a_restart'"
+fi
+ret_quit
+kill "$ret_pages_pid" 2>/dev/null
+
 if ((failures > 0)); then
     echo "$failures check(s) failed"
     exit 1

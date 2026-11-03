@@ -52,7 +52,8 @@ def desc_for(name, desc):
 
 # Ermine-only settings (the `auth.*` and `panes.*` namespaces, which qutebrowser does not
 # have, `content.javascript.jit`, `content.viewer.*`, `tabs.discard.*`, `extras.enabled`,
-# `chromium.update_check.enabled` and `window.fullscreen`); same shape as configdata.yml entries.
+# `chromium.update_check.enabled`, `content.retention.*` and `window.fullscreen`); same
+# shape as configdata.yml entries.
 EXTRA = {
     "auth.kerberos.server_allowlist": {
         "type": {"name": "List", "valtype": "String"}, "default": [], "restart": True,
@@ -130,6 +131,14 @@ EXTRA = {
     "chromium.update_check.enabled": {
         "type": "Bool", "default": True,
         "desc": "Once a day, some seconds after the first page has loaded, ask Google's version history API (`versionhistory.googleapis.com`, a request of under a kilobyte) which Chrome stable releases for this platform are newer than the Chromium Ermine runs on. When there are, the statusbar says so once a day (a security update of the same major, or a newer major) and `ermine://version` shows the latest stable release: the cue to update Ermine, or to ask for a release that carries it. Nothing else is sent; the answer is kept in `cache/chromium-check.json`. Failures (offline, a timeout) are logged at debug level only.",
+    },
+    "content.retention.forget_after": {
+        "type": {"name": "Int", "minval": 0}, "default": 0,
+        "desc": "Minutes after a site's last page closed before Ermine forgets the site: its cookies, its site storage (local storage, IndexedDB, Cache Storage, service workers and the rest of what a site stores) and its history rows. A site is one registrable domain (`mail.example.com` and `www.example.com` are `example.com`); it stays while a page of it is open in a non-private window, and its clock starts again when it closes again. Cookies of sites that never had a page of their own (third-party frames) go once they have not been read for as long. Hosts on `content.retention.keep` are never forgotten. At startup, and when the setting is turned on, sites not kept and not open whose last visit is older are forgotten at once. `0` forgets nothing. The HTTP cache is shared by all sites and stays. `ermine://retention` lists what is pending and what was forgotten; `:retention-forget` forgets now.",
+    },
+    "content.retention.keep": {
+        "type": {"name": "List", "valtype": "String"}, "default": [],
+        "desc": "Domains whose cookies, site storage and history `content.retention.forget_after` never forgets: `github.com` keeps github.com and every subdomain of it (`.github.com` and `*.github.com` mean the same), `gist.github.com` only that host and its subdomains. Keep the sign-in hosts of a corporate single sign-on (`microsoftonline.com`, `office.com`, the identity provider, the company's domains), or every wipe signs you out.",
     },
     "window.fullscreen": {
         "type": "Bool", "default": False,

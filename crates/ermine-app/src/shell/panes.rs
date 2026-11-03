@@ -235,6 +235,7 @@ impl Shell {
         self.tabs[t].add(pane, at);
         self.install_page_scripts(id);
         self.emit_pane_opened(id);
+        self.retention_sync();
         self.emit_pane_focused(t);
         self.relayout();
         if t == self.current {

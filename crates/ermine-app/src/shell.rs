@@ -39,6 +39,7 @@ mod nav;
 pub mod pages;
 mod panes;
 mod permissions;
+mod retention;
 mod rpc;
 mod scripts;
 mod search;
@@ -550,6 +551,9 @@ pub struct Pane {
     busy_until: Option<Instant>,
     title: String,
     url: String,
+    /// CEF reported a URL for this pane's browser. The first report is a visit even when
+    /// it is the URL the pane was created with (`url` is set before the page loads).
+    url_reported: bool,
     loading: bool,
     muted: bool,
     /// The user's name for the pane (`pane-rename`).
@@ -820,6 +824,9 @@ pub struct Shell {
     restoring: bool,
     /// The Chromium update alert (`chromium_check.rs`); the shell's, not a window's.
     chromium_check: chromium_check::ChromiumCheck,
+    /// `content.retention.*`: the open/closed clock, the wipe timer and the wipes
+    /// (`retention.rs`); the shell's, not a window's.
+    retention: retention::Retention,
 }
 
 impl Shell {
@@ -903,6 +910,7 @@ impl Shell {
             memory_pressure: false,
             restoring: false,
             chromium_check: Default::default(),
+            retention: Default::default(),
         }
     }
 
@@ -950,6 +958,7 @@ impl Shell {
             self.search_deadline(),
             self.discard_at,
             self.chromium_check_deadline(),
+            self.retention_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -966,6 +975,7 @@ impl Shell {
         self.search_tick(now);
         self.discard_tick(now);
         self.chromium_check_tick(now);
+        self.retention_tick(now);
         self.process_mode_events();
         if self.quit_deadline.is_some_and(|t| t <= now) {
             tracing::warn!("browser did not close in time; exiting anyway");
@@ -1029,6 +1039,7 @@ impl Shell {
             UserEvent::HistoryLoaded(entries) => {
                 tracing::debug!(entries = entries.len(), "history available for completion");
                 self.history.set_loaded(entries);
+                self.retention_start();
             }
         }
         pump_now
@@ -1089,13 +1100,23 @@ impl Shell {
                         }
                     }
                     BrowserEvent::Url { id, url } => {
-                        let changed = self.pane_mut(id).map(|t| {
-                            let changed = t.url != url;
-                            t.url = url.clone();
-                            changed
-                        });
-                        if changed == Some(true) && !self.private && !self.history_excluded(&url) {
+                        let (changed, first) = self
+                            .pane_mut(id)
+                            .map(|t| {
+                                let changed = t.url != url;
+                                let first = !std::mem::replace(&mut t.url_reported, true);
+                                t.url = url.clone();
+                                (changed, first)
+                            })
+                            .unzip();
+                        if (changed == Some(true) || first == Some(true))
+                            && !self.private
+                            && !self.history_excluded(&url)
+                        {
                             self.history.visit(&url, "");
+                        }
+                        if changed == Some(true) {
+                            self.retention_sync();
                         }
                         if changed == Some(true)
                             && let Some((tab, pane)) = self.rpc_ids_of(id)
@@ -1430,6 +1451,7 @@ impl Shell {
                 self.run_command_line(&cmd[1..], None);
             }
             self.run_startup_scripts();
+            self.retention_start();
         }
     }
 
@@ -1597,6 +1619,7 @@ impl Shell {
             self.emit_pane_opened(id);
         }
         self.arm_discard();
+        self.retention_sync();
         if self.tabs.len() > 1 && idx <= self.current {
             self.current += 1;
         }
@@ -1728,6 +1751,7 @@ impl Shell {
         if pane.browser.is_some() {
             self.close_pane_browser(pane);
         }
+        self.retention_sync();
     }
 
     /// Hide `pane`'s view, ask CEF to close its browser and park it in `closing_panes`
@@ -1801,6 +1825,7 @@ impl Shell {
         let had_focus = self.tabs[t].focused() == p;
         let (pane, removed) = self.tabs[t].remove(p);
         self.emit_pane_closed(tab_id, pane.pane_id);
+        self.retention_sync();
         if removed == Removed::LastPane {
             self.tabs.remove(t);
             self.emit_tab_closed(tab_id);
@@ -3402,6 +3427,7 @@ impl Shell {
             | "pane-promote" | "pane-ratio" | "pane-masters" | "pane-break" | "pane-move"
             | "tab-merge" | "pane-rename" | "tab-rename" => self.cmd_pane(&inv),
             "tab-discard" => self.cmd_tab_discard(&inv),
+            "retention-forget" => self.cmd_retention_forget(args.pos(0)),
             "insert-text" => {
                 let text = args.pos(0).unwrap_or("").to_string();
                 self.cmd_insert_text(&text);
@@ -4429,6 +4455,7 @@ impl Shell {
         self.core.apply_config();
         self.sync_blocking_config();
         self.chromium_check_config_changed();
+        self.retention_config_changed();
         // Every window: tabs.show, tabs.position, downloads.position and panes.borders change
         // their layout.
         self.for_each_window(|s| {
@@ -5179,6 +5206,19 @@ wrap_load_handler! {
         fn on_loading_state_change(&self, browser: Option<&mut Browser>, is_loading: ::std::os::raw::c_int, _can_go_back: ::std::os::raw::c_int, _can_go_forward: ::std::os::raw::c_int) {
             tracing::debug!(target: "ermine_perf", is_loading, "loading");
             send(UserEvent::Browser(BrowserEvent::Loading { id: browser_id(browser), is_loading: is_loading != 0 }));
+        }
+
+        fn on_load_end(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _http_status_code: ::std::os::raw::c_int) {
+            // A frame's storage is partitioned under the page's site: retention needs the
+            // pair to clear it (`retention_frame`). CEF reports no address change for frames.
+            if let Some(f) = frame
+                && f.is_main() == 0
+                && retention::RECORD_FRAMES.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                let url = userfree(&f.url());
+                let id = browser_id(browser);
+                call_on_main(move |s| s.retention_frame(id, &url));
+            }
         }
     }
 }

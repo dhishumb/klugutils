@@ -3,7 +3,7 @@
 
     python3 -I tools/perf.py [--app PATH] [--runs N] [--only SECTIONS] [--json OUT]
                              [--compare PREV.json] [--adblock-cache DIR] [--idle-secs S]
-                             [--ab OTHER --rounds N]
+                             [--config TOML] [--ab OTHER --rounds N]
 
 Sections (default all): startup, session (memory, processes and threads, new tab, idle CPU,
 heavy page, busy background tabs), latency (keys -> screen), pages (ermine:// pages),
@@ -260,7 +260,8 @@ class Instance:
         fresh = not os.path.exists(os.path.join(self.home, "config.toml"))
         if fresh:
             with open(os.path.join(self.home, "config.toml"), "w") as f:
-                f.write(config)
+                # --config first: its top-level keys must precede the section's tables.
+                f.write((getattr(opts, "config", "") or "") + "\n" + config)
             seed_history(os.path.join(self.home, "history.sqlite"))
             if opts.adblock_cache:
                 for name in ("adblock-cache.dat", "blocked-hosts"):
@@ -976,6 +977,9 @@ def main():
     ap.add_argument("--workdir", help="where the throwaway ERMINE_DIRs go (default: temp)")
     ap.add_argument("--chromium-args", default="",
                     help="extra Chromium switches for every instance (experiments)")
+    ap.add_argument("--config", default="",
+                    help="TOML added to every instance's config.toml (experiments), e.g. "
+                    "'\"content.retention.forget_after\" = 30'")
     ap.add_argument("--keep", action="store_true", help="keep the profiles and their logs")
     ap.add_argument("--log", default="ermine=info,ermine_perf=debug,ermine::shell::chrome=debug",
                     help="RUST_LOG for the instances")
