@@ -45,7 +45,8 @@ their `Upgrading` part here names each one.
     are never warned about.
   - `content.safety.clipboard`: a page writes the clipboard only while you interact with
     it, and a command for the Run box or a terminal it copies is taken back with a
-    warning.
+    warning, unless the page shows that command (a copy button next to `curl ... | sh`
+    on rustup.rs or a README) and it carries no "I am not a robot" comment.
   `content.safety.allow` lists hosts no check stops ("Always allow" adds to it).
   `ermine://security` lists the run's warnings and the lists' state; RPC sends a
   `security.warning` event for each. docs/CONFIG.md, "Phishing and malware warnings",

@@ -1456,6 +1456,12 @@ if retry 5 result_is benign copied && sleep 1 && ! on_warning; then
 else
     fail "clipboard: benign copy: $(results), now on $(cli eval location.href)"
 fi
+cli :click-element id install >/dev/null
+if retry 5 result_is install copied && sleep 1 && ! on_warning; then
+    pass "clipboard: an install line the page shows (curl | sh) copied, no warning"
+else
+    fail "clipboard: shown install line: $(results), now on $(cli eval location.href)"
+fi
 cli :click-element id trap >/dev/null
 if retry 10 on_warning && retry 5 grep -qE 'safety: (a page copied a command \(it runs PowerShell\); taken off the clipboard|took the command off the clipboard)' "$saf_log"; then
     pass "clipboard: the 'I am not a robot' command taken off the clipboard, ermine://warning shown"

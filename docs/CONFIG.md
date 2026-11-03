@@ -357,10 +357,11 @@ the Run box or a terminal (PowerShell, `mshta`, `cmd /c`, `rundll32`, `regsvr32`
 `osascript`, `Invoke-WebRequest`, `iex`, a download or a base64 text piped into a
 shell, `bash -c`, a command ending in an "I am not a robot" comment) is taken back off
 the clipboard and the tab goes to the warning page. A URL, a code snippet or an install
-line without those (`npm install`, `git clone ...`) copies as usual. Install
-instructions that pipe a download into a shell (`curl ... | sh`) are warned about too:
-Continue once or Always allow lets that site copy them. Takes URL patterns, matched
-against the page in the tab.
+line without those (`npm install`, `git clone ...`) copies as usual. So does a command
+the page shows: a copy button next to `curl ... | sh` on rustup.rs, brew.sh or a README
+copies what you can read, while a ClickFix page copies a command it does not show. A
+shown command is still stopped when it ends in an "I am not a robot" comment. Takes URL
+patterns, matched against the page in the tab.
 
 ### Allowing a site
 

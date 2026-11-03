@@ -259,7 +259,11 @@ impl Shell {
             return true;
         }
         if let Some(text) = signal.strip_prefix("clip:write:") {
-            self.safety_clipboard(browser, text);
+            self.safety_clipboard(browser, text, false);
+            return true;
+        }
+        if let Some(text) = signal.strip_prefix("clip:shown:") {
+            self.safety_clipboard(browser, text, true);
             return true;
         }
         false
@@ -317,7 +321,7 @@ impl Shell {
     }
 
     /// A page wrote `text` to the clipboard (with user activation).
-    fn safety_clipboard(&mut self, browser: i32, text: &str) {
+    fn safety_clipboard(&mut self, browser: i32, text: &str, shown: bool) {
         let Some(page_url) = self.safety_pane_url(browser) else {
             return;
         };
@@ -334,8 +338,13 @@ impl Shell {
         if crate::safety::allowed(&host) || crate::safety::exempted(&host, Kind::Clipboard) {
             return;
         }
-        let Some(why) = clickfix::trap(text) else {
-            tracing::debug!(browser, chars = text.len(), "safety: a page copied text");
+        let Some(why) = clickfix::trap_copied(text, shown) else {
+            tracing::debug!(
+                browser,
+                chars = text.len(),
+                shown,
+                "safety: a page copied text"
+            );
             return;
         };
         // Take it back: only what the page wrote, never what the user copied since. The
