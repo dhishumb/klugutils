@@ -26,9 +26,10 @@
 //! checks every verb's `--json` and usage error in one table; later areas
 //! add their rows there).
 //!
-//! **Build gate.** The contract is in every build: `kg show` (a core
-//! verb) uses `Out`'s exits, `Args` and `Usage` in the slim build too.
-//! Only what no core verb uses - [`table`], [`stdout_is_tty`],
+//! **Build gate.** The contract is in every build: `kg show` and
+//! `profile show | set | unset` (core verbs) use `Out`'s exits, `Args`,
+//! `Usage` and [`table`] in the slim build too.
+//! Only what no core verb uses - [`stdout_is_tty`],
 //! [`Args::number`], [`Args::common`] / [`Common`] - sits behind
 //! `any(feature = "tab-http", feature = "tab-notes", feature =
 //! "tab-cloud")`, so the slim build has no dead code; a core verb that
@@ -156,7 +157,6 @@ mod quick {
     /// `rows` as aligned columns: two spaces between, the last column
     /// unpadded, one row per line (character widths: callers keep cells
     /// ASCII).
-    #[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]
     pub(crate) fn table(rows: &[Vec<String>]) -> String {
         let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
         let mut width = vec![0usize; cols];
@@ -589,6 +589,43 @@ mod tests {
             );
             assert!(out.stdout.is_empty(), "kg {bad:?}");
         }
+    }
+
+    /// The contract over `kludge profile show | set | unset` (core verbs:
+    /// this runs in the slim build too), over the profile fixture.
+    #[test]
+    fn every_profile_verb_prints_json_and_a_usage_error_exits_2() {
+        use crate::profile_cmd::tests::{fixture, verb};
+        let (store, _kv, dir) = fixture("contract-profile");
+        let rows: &[(&[&str], &[&str])] = &[
+            (&["show", "dev", "--json"], &["show"]),
+            (
+                &["show", "dev", "--env", "--reveal", "--json"],
+                &["show", "dev", "--nope"],
+            ),
+            (&["set", "dev", "API_KEY", "--json"], &["set", "dev"]),
+            (
+                &["set", "dev", "NEW_KEY", "--env", "--secret", "--json"],
+                &["set", "dev", "K", "--secret", "--plain"],
+            ),
+            (&["unset", "dev", "NEW_KEY", "--json"], &["unset", "dev"]),
+        ];
+        for (ok, bad) in rows {
+            let out = verb(&store, ok, "v\n");
+            assert_eq!(out.code(), EXIT_OK, "profile {ok:?}: {:?}", out.notes);
+            serde_json::from_str::<serde_json::Value>(&out.stdout)
+                .unwrap_or_else(|e| panic!("profile {ok:?}: {e}: {}", out.stdout));
+            let out = verb(&store, bad, "v\n");
+            assert_eq!(out.code(), EXIT_USAGE, "profile {bad:?}: {:?}", out.notes);
+            let err = out.notes.join("\n");
+            let usage = crate::profile_cmd::usage_of(bad[0]);
+            assert!(
+                err.contains(usage.lines().next().unwrap().trim()),
+                "profile {bad:?}: the verb's help on stderr: {err}"
+            );
+            assert!(out.stdout.is_empty(), "profile {bad:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(any(feature = "tab-http", feature = "tab-notes", feature = "tab-cloud"))]

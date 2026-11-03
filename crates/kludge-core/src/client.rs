@@ -167,6 +167,21 @@ pub fn env_put(
     }
 }
 
+/// Set or remove keys of profile `profile` through the running server
+/// (`kludge profile set` / `unset`). A refusal is the server's reason.
+pub fn env_edit(
+    profile: &str,
+    edit: kludge_ipc::EnvEdit,
+) -> color_eyre::Result<kludge_ipc::EnvEdited> {
+    match control(ClientMsg::EnvEdit {
+        profile: profile.to_string(),
+        edit,
+    })? {
+        ServerMsg::EnvEditOk(done) => Ok(done),
+        other => Err(color_eyre::eyre::eyre!("unexpected reply: {other:?}")),
+    }
+}
+
 /// Import a config bundle through the running server, which saves,
 /// reloads and answers with what changed.
 pub fn bundle_import(
@@ -452,6 +467,7 @@ fn paint_loop(
                 | Ok(ServerMsg::Status(_))
                 | Ok(ServerMsg::ConfigPutOk { .. })
                 | Ok(ServerMsg::EnvPutOk { .. })
+                | Ok(ServerMsg::EnvEditOk(_))
                 | Ok(ServerMsg::BundleImportOk { .. })
                 | Ok(ServerMsg::DbOpOk { .. })
                 | Ok(ServerMsg::KgIndexed(_))

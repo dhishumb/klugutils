@@ -466,14 +466,60 @@ Cross-session freshness is pull, like the config hub:
 `env_generation()` moves on every write and the HTTP / Settings tabs
 and every `App`'s child env re-read on `poll`.
 
-`profile_cmd.rs` is `kludge profile list | import <name> <file|->
-[--http|--env] | export <name> [--http|--env|--all]` (`main.rs` also
+`profile_cmd.rs` is `kludge profile list | show | set | unset | import
+<name> <file|-> [--http|--env] | export <name> [--http|--env|--all]`
+(the three new verbs below; `main.rs` also
 routes the pre-v3.11 `kludge env ...` here, printing a note): reads
 straight from the store; `import` goes through the server
 (`ClientMsg::EnvPut { section }` -> `profile_cmd::import_text`, shared
 with the CLI's no-server path) when one runs. `import_text` parses with
 `parse_sections(text, section)` (markers win), refuses a text with any
 bad line, by number, and saves nothing.
+
+`show <name> [--http|--env|--all] [--reveal] [--json]`, `set <name>
+<KEY> [--http|--env] [--secret|--plain] [--json]` and `unset <name>
+<KEY>... [--http|--env] [--json]` follow the `cli_out` contract
+(`VERBS` / `usage_of` / `help_text`; `parse_verb` is pure and answers a
+usage error before the store opens; `exec(store, Cmd, Stdin { tty, read
+}, save) -> Out`). `show`: `table` rows `part  KEY  value` (a line break
+drawn `\n`), JSON `[{part, key, value, secret, masked}]`; `masked` =
+`!reveal && (secret || is_secret_key) && value non-empty` - the `http
+show` rule and its `MASK` - with a stderr note when anything was.
+`set`: a tty stdin is refused (`SET_NEEDS_STDIN`, exit 2, never read),
+else stdin minus one `\n` / `\r\n` (not UTF-8: exit 1). The edit is a
+`kludge_ipc::EnvEdit` (`Set { section, key, value, secret }` / `Unset {
+section, keys }`, `section: None` = the part holding the key);
+`apply_edit(&mut EnvProfile, &EnvEdit) -> Result<EnvEdited, Refusal>`
+does every check before it changes anything (bad key -> exit 1; no part
+and the key in both / neither part -> `Refusal { usage: true }`, exit 2;
+an `unset` key missing from its part or in both -> exit 1, every one
+named, nothing removed). `exec` dry-runs it on the stored profile for
+the exit code, then hands it to the `Saver`: `client::env_edit`
+(`ClientMsg::EnvEdit` -> `ServerMsg::EnvEditOk(EnvEdited)`, protocol 17;
+the server runs `edit_wire`) with a server running, else `edit_wire`
+(`edit_profile`: load - never create -, `apply_edit`, `EnvStore::save`).
+Output `edited_lines`: `set http API_KEY (secret, new)` / `(plain,
+updated)`, `unset http FOO, BAR` (a line per part); JSON `{profile,
+part, key, secret, created}` / `{profile, removed: [{part, key}]}`; the
+server logs `edited_line` - names only, never a value. An unknown verb
+prints the help and `profile: unknown or malformed subcommand - see
+above` and exits 2 (the word `unknown` is what a caller feature-detects
+on; no new message uses it: a missing profile is `no profile `x``).
+`main.rs` routes `kludge env ...` to the same `run`, so the alias has
+the verbs. Completions: `profile_cmd::VERBS`, profile names, and for
+`set` / `unset` the profile's keys (`Names::profile_keys`). Tests:
+`profile_cmd::tests` (`fixture` / `verb`: a temp store, stdin
+injected; `show_masks_secrets_unless_revealed`,
+`show_unknown_profile_is_exit_1`, `set_reads_stdin_and_strips_one_newline`,
+`set_new_key_follows_the_rule_existing_keeps_flag_flags_override`,
+`set_picks_the_part_or_asks`, `set_refuses_a_terminal_stdin`,
+`set_bad_key_and_unknown_profile_exit_1`,
+`secret_and_plain_together_is_usage`, `unset_is_all_or_nothing` (the
+row byte for byte), `unset_ambiguous_without_flag_is_exit_1`,
+`set_and_unset_never_print_the_value`, `edits_go_through_the_saver`),
+`server::tests::env_edit_sets_and_unsets_through_the_server`,
+`cli_out::tests::every_profile_verb_prints_json_and_a_usage_error_exits_2`
+(ungated), `completions::tests::profile_completes_verbs_flags_names_and_keys`.
 
 Tests: `env_tests::http_substitutes_from_this_sessions_profile` (plan
 11: two sessions, `SetProfile` in A, `{{DB_URL}}` / `shared` fallback
@@ -1563,9 +1609,10 @@ more of them under load (counting them failed the test there).
   ends the flags.
 - The default profile is `config.profiles.starting_profile()` (`[profiles]
   active`), read once when the area opens its environment.
-- Build gate: the contract is in every build (`kg show` is a core verb:
-  `Out`'s exits, `Args`, `Usage` run in the slim build). Only what no
-  core verb uses - `table`, `stdout_is_tty`, `Args::number`,
+- Build gate: the contract is in every build (`kg show` and `profile
+  show | set | unset` are core verbs: `Out`'s exits, `Args`, `Usage`,
+  `table` run in the slim build). Only what no
+  core verb uses - `stdout_is_tty`, `Args::number`,
   `Args::common` / `Common` - sits behind `cfg(any(feature = "tab-http",
   feature = "tab-notes", feature = "tab-cloud"))`, so the slim build has
   no dead code; a core verb that starts using one drops its gate. The

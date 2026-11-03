@@ -31,6 +31,7 @@ pub use cell::{WireCell, WireColor};
 pub use codec::{read_msg, write_msg};
 pub use glyphs::{GlyphWidths, NormalizingBackend};
 pub use proto::{
-    Attach, ClientMsg, ClientOp, ClientSettings, DbOp, KgIndexStats, ModelStatus, NoteDraft,
-    OpenFileTarget, PROTOCOL_VERSION, ServerMsg, ServerStatus, SessionId, SessionInfo, TermCaps,
+    Attach, ClientMsg, ClientOp, ClientSettings, DbOp, EnvEdit, EnvEdited, KgIndexStats,
+    ModelStatus, NoteDraft, OpenFileTarget, PROTOCOL_VERSION, ServerMsg, ServerStatus, SessionId,
+    SessionInfo, TermCaps,
 };

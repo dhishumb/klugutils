@@ -56,6 +56,17 @@ the profile (created when missing) and saved; `EnvPutOk { added,
 replaced, unchanged }` or `Refused { reason }`. Sessions pick the change
 up through the env store's generation counter, not a message.
 
+`ClientMsg::EnvEdit { profile, edit: EnvEdit }` (v17, control only) is
+`kludge profile set` / `unset` against a running server: `EnvEdit::Set
+{ section, key, value, secret }` / `Unset { section, keys }` (`section:
+None` = the part holding the key), applied by kludge-core's
+`profile_cmd::edit_wire` - an existing profile only, every check before
+any change; `EnvEditOk(EnvEdited::Set { section, key, secret, created }
+| Unset { removed })` (names and flags, never the value) or `Refused {
+reason }`. `EnvPut` could not carry it: it merges (no removal, no
+explicit secret flag) and creates a missing profile. `EnvEdit`'s `Debug`
+is hand-written and never prints the value (`an_env_edit_debug_never_shows_the_value`).
+
 `ClientMsg::HttpImport { path, link }` (v9, control only) is `kludge
 http import` against a running server: `path` is absolute (resolved in
 the client's cwd, never the server's); the server runs
@@ -158,7 +169,9 @@ dependency; codec tests `control_messages_round_trip` (the request) and
 and resident model, on the control connection's thread; `NoteDraft` is
 a plain copy of the Notes tab's `NewNote`) to 15;
 `ClientMsg::OpenFiles` / `OpenFileTarget` and `ServerMsg::Quit { code }`
-(the edit session, codec test `edit_session_messages_round_trip`) to 16.
+(the edit session, codec test `edit_session_messages_round_trip`) to 16;
+`ClientMsg::EnvEdit` / `EnvEdit` / `ServerMsg::EnvEditOk(EnvEdited)`
+(`kludge profile set` / `unset`) to 17.
 
 ## Why the cell types are mirrored
 

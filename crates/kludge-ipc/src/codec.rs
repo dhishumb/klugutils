@@ -185,6 +185,15 @@ mod tests {
             ServerMsg::NoteAdded {
                 id: "0123456789abcdef".into(),
             },
+            ServerMsg::EnvEditOk(crate::proto::EnvEdited::Set {
+                section: "http".into(),
+                key: "API_KEY".into(),
+                secret: true,
+                created: false,
+            }),
+            ServerMsg::EnvEditOk(crate::proto::EnvEdited::Unset {
+                removed: vec![("env".into(), "A".into()), ("http".into(), "B".into())],
+            }),
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();
@@ -257,6 +266,22 @@ mod tests {
             },
             ClientMsg::NotesAdd {
                 note: crate::proto::NoteDraft::default(),
+            },
+            ClientMsg::EnvEdit {
+                profile: "dev".into(),
+                edit: crate::proto::EnvEdit::Set {
+                    section: Some("http".into()),
+                    key: "API_KEY".into(),
+                    value: "s3cret\nline two".into(),
+                    secret: Some(true),
+                },
+            },
+            ClientMsg::EnvEdit {
+                profile: "dev".into(),
+                edit: crate::proto::EnvEdit::Unset {
+                    section: None,
+                    keys: vec!["A".into(), "B".into()],
+                },
             },
         ] {
             let mut buf = Vec::new();
@@ -406,5 +431,23 @@ mod tests {
         buf.truncate(buf.len() - 1);
         let err = read_msg::<_, ClientMsg>(&mut Cursor::new(buf)).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    /// `kludge profile set`'s value never reaches a `{:?}` (a log line,
+    /// an "unexpected" error).
+    #[test]
+    fn an_env_edit_debug_never_shows_the_value() {
+        let msg = ClientMsg::EnvEdit {
+            profile: "dev".into(),
+            edit: crate::proto::EnvEdit::Set {
+                section: None,
+                key: "API_KEY".into(),
+                value: "hunter2-very-secret".into(),
+                secret: None,
+            },
+        };
+        let shown = format!("{msg:?}");
+        assert!(shown.contains("API_KEY"), "{shown}");
+        assert!(!shown.contains("hunter2"), "{shown}");
     }
 }

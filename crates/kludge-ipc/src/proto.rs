@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -216,6 +216,66 @@ pub struct NoteDraft {
     pub body: Option<String>,
 }
 
+/// A key-level edit of one profile (`kludge profile set` / `unset`).
+/// `section` is `"http"` / `"env"`, or `None` for "the part that has
+/// the key". The value is a secret more often than not: the `Debug`
+/// below never prints it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnvEdit {
+    /// Create or overwrite `key`; `secret` sets the flag (`None`: a new
+    /// key follows the secret-key rule, an existing one keeps its flag).
+    Set {
+        section: Option<String>,
+        key: String,
+        value: String,
+        secret: Option<bool>,
+    },
+    /// Remove every one of `keys`, or nothing when any is missing.
+    Unset {
+        section: Option<String>,
+        keys: Vec<String>,
+    },
+}
+
+impl std::fmt::Debug for EnvEdit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            EnvEdit::Set {
+                section,
+                key,
+                secret,
+                ..
+            } => f
+                .debug_struct("Set")
+                .field("section", section)
+                .field("key", key)
+                .field("value", &"<not shown>")
+                .field("secret", secret)
+                .finish(),
+            EnvEdit::Unset { section, keys } => f
+                .debug_struct("Unset")
+                .field("section", section)
+                .field("keys", keys)
+                .finish(),
+        }
+    }
+}
+
+/// What an [`EnvEdit`] did (no value: names and flags only).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnvEdited {
+    /// `key` in part `section` now holds the value; `created` when it
+    /// was not there before.
+    Set {
+        section: String,
+        key: String,
+        secret: bool,
+        created: bool,
+    },
+    /// `(section, key)` of every var removed, in the order asked.
+    Unset { removed: Vec<(String, String)> },
+}
+
 /// One file `kludge <file>[:line[:col]]` asks to edit: `path` absolute
 /// (resolved in the client's cwd, never the server's), `line` / `col`
 /// 1-based.
@@ -295,6 +355,15 @@ pub enum ClientMsg {
         profile: String,
         section: String,
         text: String,
+    },
+    /// Set or remove keys of an existing profile (control connection
+    /// only; never creates a profile): `kludge profile set` / `unset`
+    /// send this when a server runs, so every session re-reads the
+    /// profile. Answered with [`ServerMsg::EnvEditOk`] or `Refused {
+    /// reason }` (no such profile, a bad or missing key; nothing saved).
+    EnvEdit {
+        profile: String,
+        edit: EnvEdit,
     },
     /// Restore a `kludge config bundle export` file (control connection
     /// only): `mode` is `merge` or `replace`, `only` limits it to
@@ -445,4 +514,6 @@ pub enum ServerMsg {
     HttpImportOk { summary: String, lines: Vec<String> },
     /// Reply to [`ClientMsg::NotesAdd`]: the new note's id.
     NoteAdded { id: String },
+    /// Reply to [`ClientMsg::EnvEdit`]: saved.
+    EnvEditOk(EnvEdited),
 }

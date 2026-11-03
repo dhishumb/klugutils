@@ -376,7 +376,7 @@ fn help_text() -> String {
              kludge --standalone           Run single-process, no server (escape hatch).\n  \
              kludge server <cmd>           start | stop | status | restart the daemon.\n  \
              kludge config <cmd>           list | export [doc] | import <doc> <file> | edit [doc] | bundle export|import.\n  \
-             kludge profile <cmd>          list | import <name> <file|-> [--http|--env] | export <name> [--http|--env|--all].\n  \
+             kludge profile <cmd>          list | show <name> [--reveal] | set <name> <KEY> (value on stdin) | unset <name> <KEY>...\n                                   | import <name> <file|-> [--http|--env] | export <name> [--http|--env|--all].\n  \
              kludge db <cmd>               list | delete | drop | compact | clear-history | clear-index | vacuum.\n  \
              kludge debug vscode [dir]     Print .vscode/launch.json as [[launch]] TOML for the `debug` document.\n  \
              kludge kg search <query> [--repo <root>] [--k n] [--json]  Hybrid search of the code index.\n  \

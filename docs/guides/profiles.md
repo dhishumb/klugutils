@@ -254,7 +254,24 @@ kludge profile export dev --all > dev.all    # both, with # [http] / # [env] mar
 kludge profile import qa dev.env             # merge into qa's env part (existing keys overwritten)
 kludge profile import qa api.env --http      # into the http part
 cat .env | kludge profile import local -     # from stdin
+kludge profile show dev                      # every var: part  KEY  value, secrets ********
+kludge profile show dev --http --reveal      # the http part, real values
+kludge profile show dev --json               # [{part, key, value, secret, masked}]
+printf %s "$TOKEN" | kludge profile set dev API_TOKEN --env   # one key, value on stdin
+printf %s x | kludge profile set dev BASE_URL                 # the part that has it
+kludge profile set dev NOTE --http --plain < note.txt         # --secret / --plain set the flag
+kludge profile unset dev OLD_KEY OTHER_KEY   # all or nothing
 ```
+
+`show`, `set` and `unset` take `--json` and exit 0 / 1 (failed) / 2
+(usage). `set` reads the value from stdin only - never from argv - and
+drops one trailing newline; a terminal on stdin is refused rather than
+prompted. With no `--http` / `--env` the part is the one that has the
+key (in both, or a new key: name it). A new key's secret flag follows
+the secret-key rule, an existing key keeps its flag. Neither `set` nor
+`unset` creates a profile, and neither prints the value; `unset` with
+one missing key (or a key in both parts and no flag) removes nothing.
+With a server running both go through it (`ClientMsg::EnvEdit`).
 
 An imported file with markers splits by them regardless of the flag.
 With a server running, `import` goes through it (`ClientMsg::EnvPut`)

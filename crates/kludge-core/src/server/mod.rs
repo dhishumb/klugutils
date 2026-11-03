@@ -202,6 +202,21 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
                 },
             }
         }
+        ClientMsg::EnvEdit { profile, edit } => {
+            let store = kludge_storage::EnvStore::new(services.kv.clone());
+            match crate::profile_cmd::edit_wire(&store, &profile, &edit) {
+                // Sessions follow the env store's generation, as for
+                // `EnvPut`. Names only in the log, never a value.
+                Ok(done) => {
+                    eprintln!(
+                        "kludge server: profile `{profile}` {} by `kludge profile`",
+                        crate::profile_cmd::edited_line(&done)
+                    );
+                    ServerMsg::EnvEditOk(done)
+                }
+                Err(reason) => ServerMsg::Refused { reason },
+            }
+        }
         ClientMsg::HttpImport { path, link } => http_import(services, &path, link),
         ClientMsg::BundleImport { text, mode, only } => bundle_import(services, &text, &mode, only),
         ClientMsg::DbOp(op) => match crate::db_cmd::perform(&*services.kv, &op) {
@@ -217,7 +232,7 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
         ClientMsg::NotesAdd { note } => notes_add(services, note),
         _ => ServerMsg::Refused {
             reason:
-                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / BundleImport / DbOp / KgIndex / HttpImport / NotesAdd)"
+                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / EnvEdit / BundleImport / DbOp / KgIndex / HttpImport / NotesAdd)"
                     .into(),
         },
     }
@@ -1707,6 +1722,104 @@ mod tests {
             dev.get(kludge_storage::Section::Env, "API_TOKEN")
                 .unwrap()
                 .secret
+        );
+    }
+
+    /// `kludge profile set` / `unset` against a running server
+    /// (`EnvEdit`): saved in the server's store, the flag as asked; an
+    /// unset with a missing key, or a profile that is not there, is
+    /// refused with nothing saved and no profile created.
+    #[test]
+    fn env_edit_sets_and_unsets_through_the_server() {
+        use kludge_ipc::{EnvEdit, EnvEdited};
+        use kludge_storage::Section;
+        let services = test_services();
+        let registry = Arc::new(Registry::new());
+        let store = kludge_storage::EnvStore::new(services.kv.clone());
+        store.prepare();
+        let set = |key: &str, value: &str, secret: Option<bool>| {
+            handle_control(
+                ClientMsg::EnvEdit {
+                    profile: "dev".into(),
+                    edit: EnvEdit::Set {
+                        section: Some("http".into()),
+                        key: key.into(),
+                        value: value.into(),
+                        secret,
+                    },
+                },
+                &services,
+                &registry,
+            )
+        };
+        assert_eq!(
+            set("API_KEY", "k-1", None),
+            ServerMsg::EnvEditOk(EnvEdited::Set {
+                section: "http".into(),
+                key: "API_KEY".into(),
+                secret: true,
+                created: true,
+            })
+        );
+        assert_eq!(
+            set("API_KEY", "k-2", Some(false)),
+            ServerMsg::EnvEditOk(EnvEdited::Set {
+                section: "http".into(),
+                key: "API_KEY".into(),
+                secret: false,
+                created: false,
+            })
+        );
+        let v = store
+            .load("dev")
+            .unwrap()
+            .unwrap()
+            .get(Section::Http, "API_KEY")
+            .cloned()
+            .unwrap();
+        assert_eq!((v.value.as_str(), v.secret), ("k-2", false));
+
+        let unset = |profile: &str, keys: &[&str]| {
+            handle_control(
+                ClientMsg::EnvEdit {
+                    profile: profile.into(),
+                    edit: EnvEdit::Unset {
+                        section: None,
+                        keys: keys.iter().map(|k| k.to_string()).collect(),
+                    },
+                },
+                &services,
+                &registry,
+            )
+        };
+        let before = store.load("dev").unwrap().unwrap();
+        match unset("dev", &["API_KEY", "NOPE"]) {
+            ServerMsg::Refused { reason } => assert!(reason.contains("`NOPE`"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            store.load("dev").unwrap().unwrap(),
+            before,
+            "nothing removed"
+        );
+        match unset("nope", &["A"]) {
+            ServerMsg::Refused { reason } => assert!(reason.contains("`nope`"), "{reason}"),
+            other => panic!("{other:?}"),
+        }
+        assert!(store.load("nope").unwrap().is_none(), "no profile created");
+        assert_eq!(
+            unset("dev", &["API_KEY"]),
+            ServerMsg::EnvEditOk(EnvEdited::Unset {
+                removed: vec![("http".into(), "API_KEY".into())],
+            })
+        );
+        assert!(
+            store
+                .load("dev")
+                .unwrap()
+                .unwrap()
+                .get(Section::Http, "API_KEY")
+                .is_none()
         );
     }
 

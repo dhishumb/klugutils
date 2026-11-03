@@ -525,6 +525,7 @@ impl WireFrontend {
                 | ClientMsg::Status
                 | ClientMsg::ConfigPut { .. }
                 | ClientMsg::EnvPut { .. }
+                | ClientMsg::EnvEdit { .. }
                 | ClientMsg::BundleImport { .. }
                 | ClientMsg::DbOp(_)
                 | ClientMsg::KgIndex { .. }

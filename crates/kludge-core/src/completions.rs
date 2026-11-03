@@ -265,6 +265,18 @@ impl Names {
             .unwrap_or_default()
     }
 
+    /// The keys of profile `name`, http part first (names only, never a
+    /// value).
+    fn profile_keys(&self, name: &str) -> Vec<String> {
+        let Some(p) = self
+            .kv()
+            .and_then(|kv| kludge_storage::EnvStore::new(kv).load(name).ok().flatten())
+        else {
+            return Vec::new();
+        };
+        p.http.iter().chain(&p.env).map(|v| v.key.clone()).collect()
+    }
+
     /// The `[profiles] active` profile (`--profile` absent).
     #[cfg(any(feature = "tab-cloud", feature = "tab-http"))]
     fn default_profile(&self) -> String {
@@ -516,10 +528,20 @@ fn area_words(n: &Names, area: &str, rest: &[String], cur: &str) -> Vec<String> 
         "notes" => notes_words(n, rest, cur),
         #[cfg(feature = "tab-cloud")]
         "cloud" => cloud_words(n, rest, cur),
-        "profile" => match rest {
-            [] => ["list", "import", "export"].map(String::from).to_vec(),
-            [v] if v == "import" || v == "export" => n.profiles(),
-            _ => Vec::new(),
+        "profile" => match rest.split_first() {
+            None => verb_names(crate::profile_cmd::VERBS),
+            Some((verb, rest)) => after_verb(
+                crate::profile_cmd::usage_of(verb),
+                rest,
+                cur,
+                |_| Vec::new(),
+                |i, pos| match (verb.as_str(), i) {
+                    ("list", _) => Vec::new(),
+                    (_, 0) => n.profiles(),
+                    ("set", 1) | ("unset", _) => n.profile_keys(pos[0]),
+                    _ => Vec::new(),
+                },
+            ),
         },
         "completions" if rest.is_empty() => SHELLS.iter().map(|s| s.to_string()).collect(),
         _ => Vec::new(),
@@ -900,6 +922,39 @@ mod tests {
             ["Meeting notes", "Meeting agenda"]
         );
         assert!(candidates(&n, false, &w("notes ls --category wo")).contains(&"work".into()));
+    }
+
+    /// `profile`: the verbs from its table, their flags, the profile names
+    /// and, for `set` / `unset`, the profile's keys (names, never values).
+    #[test]
+    fn profile_completes_verbs_flags_names_and_keys() {
+        let (_s, kv, dir) = crate::profile_cmd::tests::fixture("complete-profile");
+        drop(kv);
+        let db = Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).unwrap());
+        let n = Names::over(db.clone(), db);
+        assert_eq!(
+            candidates(&n, false, &w("profile ")),
+            ["list", "show", "set", "unset", "export", "import"]
+        );
+        assert_eq!(
+            candidates(&n, false, &w("profile set dev K -")),
+            ["--http", "--env", "--secret", "--plain", "--json"]
+        );
+        assert_eq!(
+            candidates(&n, false, &w("profile show dev --")),
+            ["--http", "--env", "--all", "--reveal", "--json"]
+        );
+        assert_eq!(candidates(&n, false, &w("profile show de")), ["dev"]);
+        assert_eq!(candidates(&n, false, &w("profile export de")), ["dev"]);
+        assert_eq!(
+            candidates(&n, false, &w("profile unset dev BASE_URL API_")),
+            ["API_KEY", "API_TOKEN"]
+        );
+        assert_eq!(candidates(&n, false, &w("profile set dev DB")), ["DB_URL"]);
+        assert!(candidates(&n, false, &w("profile set dev DB_URL x")).is_empty());
+        assert!(candidates(&n, false, &w("profile list ")).is_empty());
+        assert!(candidates(&n, false, &w("profile import dev ")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `kg show` completes symbol names from the index.

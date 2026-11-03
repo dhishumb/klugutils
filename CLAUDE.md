@@ -272,7 +272,7 @@ to the server, spawning a detached one first if nothing is listening.
 | `kludge --check-update`  | Ask the install checkout's remote for a newer `vX.Y.Z` tag now (the server does it daily, `[ui] update_check`, and shows the upgrade line on the status row) |
 | `kludge server start\|stop\|status\|restart` | Manage the daemon; `status` prints sessions, bundled-model residency, thread count, the store (path and size) |
 | `kludge config edit`     | A new session with the Settings tab in front (`ClientMsg::OpenTab`); `$EDITOR` when no server runs |
-| `kludge profile list\|import <name> <file\|-> [--http\|--env]\|export <name> [--http\|--env\|--all]` | Profiles (`EnvStore`); `import` goes through the server (`ClientMsg::EnvPut`) when one runs. `kludge env ...` is a hidden alias for one release |
+| `kludge profile list\|import <name> <file\|-> [--http\|--env]\|export <name> [--http\|--env\|--all]` / `show <name> [--http\|--env\|--all] [--reveal] [--json]` / `set <name> <KEY> [--http\|--env] [--secret\|--plain] [--json]` / `unset <name> <KEY>... [--http\|--env] [--json]` | Profiles (`EnvStore`); `import` goes through the server (`ClientMsg::EnvPut`) when one runs. `show`: `part  KEY  value` rows (http first, the profile's order), secrets `********` unless `--reveal` (the `http show` rule: flagged or `is_secret_key`), JSON `[{part, key, value, secret, masked}]`. `set`: the value from **stdin only** (one trailing newline dropped; a terminal stdin is refused, exit 2), the part from the flag or the one part holding the key (both / none: exit 2), creates or overwrites, never a profile; `--secret` / `--plain` set the flag. `unset`: all or nothing (a missing or two-part key: exit 1, nothing removed). Both save through the server when one runs (`ClientMsg::EnvEdit`, protocol 17) and never print the value; `cli_out` contract (exit 0 / 1 / 2). `kludge env ...` is a hidden alias for one release |
 | `kludge config bundle export <file\|-> [--http]` / `import <file\|-> [--merge\|--replace] [--only config\|profiles\|http]` | Every config document, overlay and profile (secrets in plain text) and optionally the HTTP collections in one TOML file; import validates all first, goes through the server (`ClientMsg::BundleImport`) when one runs |
 | `kludge cloud check [profile]` | Resolve a profile's cloud credentials (source + expiry, never values; `stored, 54m left` when a stored set is used) and probe S3 / DynamoDB - the first bucket / table the profile names (`S3_BUCKETS` / `AWS_S3_BUCKET_PREFIXES`, `DYNAMODB_TABLES` / `AWS_DYNAMODB_TABLES`; never listed then), else ListBuckets / ListTables - and Valkey PING + INFO server; exit 1 on a failure. Opens the store directly; a fresh login's set is stored in `cloud/creds`, nothing else written (feature `tab-cloud`) |
 | `kludge cloud login [profile] [--vault] [--json]` | Resolve the profile's credentials only, as `cloud check` does (a stored set while valid, else the login, stored); no AWS call. `logged in: static keys` / `login, 59m left` / `stored, 54m left`; JSON `{profile, source, expires_at}`. `--vault` adds Vault's IAM login (`vault: ok, lease 3600s`; the token never printed or stored). A failing, prompting or timed-out login command is one stderr line (its redacted stderr kept), exit 1. Runs captured, no tty needed (Pluck's Login calls it) (feature `tab-cloud`) |
@@ -351,6 +351,15 @@ on the view.
   shared ones (LSP servers, ACP agents) must not. Audit with
   `grep -rn "Command::new\|CommandBuilder" crates/*/src` - the list of
   covered / excluded sites is in `docs/guides/profiles.md`.
+- **A secret value is never in argv, never printed without `--reveal`,
+  never logged.** A CLI verb that takes one reads it from stdin (`kludge
+  profile set`; a terminal stdin is refused, never prompted); one that
+  shows values masks secrets as `MASK` (`********`) by the `http show`
+  rule - flagged or `is_secret_key`, an empty value hiding nothing -
+  unless `--reveal`; output, server log lines and `Debug`s name keys
+  only (`kludge_ipc::EnvEdit`'s `Debug` drops the value). Tests:
+  `profile_cmd::tests::set_and_unset_never_print_the_value`,
+  `kludge-ipc` `an_env_edit_debug_never_shows_the_value`.
 - **Split shared state from view state.** `ChatPane` holds the
   conversation; `ChatView` holds the half-typed input, the scroll
   position and the context queued for the turn this session is about to
