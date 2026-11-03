@@ -173,6 +173,24 @@ work (M4 Pro, 48 GB):  kludge fetch-models --llm   (once)
      - `copilot`: "write, refactor, debug or review code".
      - `router.fallback = "copilot"`; `local.timeout_ms` re-routes a slow
        turn.
+   - **The cheapest Copilot model for what local hands off.** The Copilot
+     CLI (1.0.98) takes `--acp` with `--model <m>` and `--reasoning-effort
+     <level>`. So a second agent is config only:
+     `copilot-cheap` (`kind = "acp"`, `command = ["copilot", "--acp",
+     "--model", "<cheapest>", "--reasoning-effort", "low"]`).
+     - Its description is left empty, so the chat router never picks it.
+       It's reached only through roles.
+     - Roles: `commit` / `pr_comment` = `[local, copilot-cheap, copilot]`.
+       Small diffs go local, big ones to the cheap model, and the premium
+       model is only the last resort when both fail.
+     - Coding chat stays on `copilot` (premium, or `auto`).
+     - Which model is cheapest is the work account's call. The CLI's
+       `/model` list shows each model's premium-request multiplier, and the
+       org may allow only some. The guide says to pick a 0x / lowest
+       multiplier model there, and not to hard-code one.
+     - `slm eval --agent local --agent copilot-cheap --agent copilot` on the
+       over-300-line bucket shows whether the cheap model is good enough for
+       big diffs.
    - All of this is config, shown in the guide. No router code changes.
    - A missing model file means one notice, `local: no model (kludge
      fetch-models --llm)`, and Copilot answers.
