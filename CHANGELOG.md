@@ -11,19 +11,8 @@ their `Upgrading` part here names each one.
 
 ## [1.12.0] — 2026-11-03
 
-## [1.11.0] — 2026-11-03
-
 ### Added
 
-- Colour themes. Ermine had one look, dark, with its colours written into the code, so
-  a light desktop or a favourite palette could not change it. `colors.theme` picks one
-  of eight: `ermine` (the look Ermine always had, and the default), `light`,
-  `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `gruvbox-light`, `nord` and
-  `tokyo-night`. A theme colours the tab bar, the status bar, the completion menu, the
-  keyhint sheet, prompts, messages, the hint labels, pane borders and the `ermine://`
-  pages; it applies at once, with no restart. `ermine://themes` shows every theme with a
-  strip of its colours and switches with a click; `:set colors.theme <Tab>` completes
-  the names. docs/CONFIG.md, "Themes", has the details.
 - Phishing and malware warnings. Ermine showed whatever a link led to: a phishing page on
   a known list, a domain one letter off your bank's, a copy of Microsoft's sign-in on
   someone else's server, a page whose "I am not a robot" button put a PowerShell command
@@ -54,6 +43,28 @@ their `Upgrading` part here names each one.
   `security.warning` event for each. docs/CONFIG.md, "Phishing and malware warnings",
   has the details.
 
+### Upgrading
+
+- Ermine downloads the phishing and malware lists (about 15 MB from
+  malware-filter.gitlab.io) after the first page of a start loads when its copy is more
+  than a day old, and `:adblock-update` downloads them too; `"content.safety.lists" =
+  []` stops both. A page can no longer write the clipboard without a click or key just
+  before (Chromium allowed it while the page had the focus); `content.safety.clipboard
+  = false` restores that, also per site.
+
+## [1.11.0] — 2026-11-03
+
+### Added
+
+- Colour themes. Ermine had one look, dark, with its colours written into the code, so
+  a light desktop or a favourite palette could not change it. `colors.theme` picks one
+  of eight: `ermine` (the look Ermine always had, and the default), `light`,
+  `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `gruvbox-light`, `nord` and
+  `tokyo-night`. A theme colours the tab bar, the status bar, the completion menu, the
+  keyhint sheet, prompts, messages, the hint labels, pane borders and the `ermine://`
+  pages; it applies at once, with no restart. `ermine://themes` shows every theme with a
+  strip of its colours and switches with a click; `:set colors.theme <Tab>` completes
+  the names. docs/CONFIG.md, "Themes", has the details.
 ### Changed
 
 - qutebrowser's colour settings for the chrome take effect: `colors.tabs.*`,
@@ -81,12 +92,6 @@ their `Upgrading` part here names each one.
   `ermine://themes` lists the colours you set. Remove them to get the theme's.
   `#aarrggbb` colours are read in Qt's order (alpha first) everywhere, also in
   `colors.webpage.bg` and `colors.downloads.*`, which took the first six digits.
-- Ermine downloads the phishing and malware lists (about 15 MB from
-  malware-filter.gitlab.io) after the first page of a start loads when its copy is more
-  than a day old, and `:adblock-update` downloads them too; `"content.safety.lists" =
-  []` stops both. A page can no longer write the clipboard without a click or key just
-  before (Chromium allowed it while the page had the focus); `content.safety.clipboard
-  = false` restores that, also per site.
 
 ## [1.10.0] — 2026-11-02
 
