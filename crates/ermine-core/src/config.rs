@@ -302,6 +302,18 @@ impl Config {
         self.get(name)
     }
 
+    /// Every pattern that sets `name` in some layer, once each in the order first set,
+    /// with its value as `get_pattern` reads it (temp beats auto beats file).
+    pub fn pattern_values(&self, name: &str) -> Vec<(UrlPattern, Value)> {
+        let mut out: Vec<(UrlPattern, Value)> = Vec::new();
+        for (pat, _, values) in &self.patterns {
+            if values.contains_key(name) && !out.iter().any(|(p, _)| p == pat) {
+                out.push((pat.clone(), self.get_pattern(name, pat)));
+            }
+        }
+        out
+    }
+
     /// `aliases` as (alias, command) pairs.
     pub fn get_aliases(&self) -> Vec<(String, String)> {
         match self.get("aliases") {
@@ -1200,6 +1212,27 @@ mod tests {
         assert!(c.persistent_toml().contains("\"tabs.wrap\" = false"));
         assert!(c.unset("tabs.wrap", None, Scope::Auto));
         assert_eq!(c.get("tabs.wrap"), Value::Bool(true));
+    }
+
+    #[test]
+    fn pattern_values_per_pattern() {
+        let mut c = Config::new();
+        let teams = UrlPattern::parse("*://teams.microsoft.com/*").unwrap();
+        let sp = UrlPattern::parse("*://*.sharepoint.com/*").unwrap();
+        let name = "content.cookies.accept";
+        c.set_str(name, "all", Some(&teams), Scope::File).unwrap();
+        c.set_str(name, "never", Some(&teams), Scope::Temp).unwrap();
+        c.set_str(name, "all", Some(&sp), Scope::Auto).unwrap();
+        c.set_str("content.images", "false", Some(&sp), Scope::Auto)
+            .unwrap();
+        assert_eq!(
+            c.pattern_values(name),
+            vec![
+                (teams.clone(), Value::Str("never".into())),
+                (sp.clone(), Value::Str("all".into()))
+            ]
+        );
+        assert_eq!(c.pattern_values("content.javascript.enabled"), vec![]);
     }
 
     #[test]

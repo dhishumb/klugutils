@@ -22,11 +22,15 @@
 # "url.default_page" = "ermine://start"
 
 # --- Privacy and security ----------------------------------------------------------
-# "content.cookies.accept" = "no-3rdparty"   # all | no-3rdparty | no-unknown-3rdparty | never
+# "content.cookies.accept" = "all"           # no-3rdparty (default: no cookies for the sites
+#                                            # a page embeds) | all | never
 # "content.blocking.enabled" = true          # ad and tracker blocking (EasyList, EasyPrivacy)
 # "content.javascript.jit" = false           # V8 without its JIT; allow it per site below
+# "content.tracking_params" = []             # keep fbclid, gclid & co. in links (default:
+#                                            # Brave's list is taken out)
+# "content.https_upgrade" = false            # load http:// pages as asked, not https first
 # "content.autoplay" = false
-# "content.retention.forget_after" = 30     # minutes after a site's last tab closes: its
+# "content.retention.forget_after" = 30      # minutes after a site's last tab closes: its
 #                                            # cookies, storage and history are forgotten
 # "content.retention.keep" = ["github.com", "microsoftonline.com", "office.com"]
 #                                            # never forgotten (subdomains too); keep your
@@ -60,3 +64,4 @@
 # [[pattern]]
 # match = "*://teams.microsoft.com/*"
 # "content.javascript.jit" = true
+# "content.cookies.accept" = "all"   # its sign-in frames keep their cookies

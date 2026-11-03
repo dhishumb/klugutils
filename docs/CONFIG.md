@@ -156,6 +156,104 @@ match = "*://*.github.com/*"
 Chromium decides it when a page gets its renderer process, so a change applies to pages
 loaded after it; `:reload` applies it to an open page. It holds in private windows too.
 
+### Third-party cookies
+
+`content.cookies.accept` is `no-3rdparty`: a page's own site keeps its cookies, the sites
+it embeds (frames, scripts, images from elsewhere) get none, so an ad or analytics
+network cannot recognise you from one site to the next. Brave and Safari do the same.
+`all` lets every embedded site use its cookies, `never` refuses all cookies.
+
+A sign-in that runs in a hidden frame of another site needs third-party cookies. Microsoft's
+web apps are the common case: Teams, Outlook and SharePoint renew their sign-in in a frame
+from `login.microsoftonline.com`, and without its cookies they ask you to sign in again or
+loop. Allow third-party cookies on their pages only:
+
+```toml
+[[pattern]]
+match = "*://teams.microsoft.com/*"
+"content.cookies.accept" = "all"
+
+[[pattern]]
+match = "*://outlook.office.com/*"
+"content.cookies.accept" = "all"
+
+[[pattern]]
+match = "*://*.sharepoint.com/*"
+"content.cookies.accept" = "all"
+
+[[pattern]]
+match = "*://*.office.com/*"
+"content.cookies.accept" = "all"
+```
+
+The pattern names the page in the tab (the top-level site), not the embedded one: on
+`teams.microsoft.com` every frame keeps its cookies, while `login.microsoftonline.com`
+framed by any other site still gets none. Paths in the pattern are ignored (Chromium's
+cookie exceptions are per site), and the change applies at once. A pattern can only
+loosen: with `content.cookies.accept = "all"` globally, a `no-3rdparty` pattern has no
+effect. To go back to the old behaviour everywhere:
+
+```toml
+"content.cookies.accept" = "all"
+```
+
+### Tracking parameters
+
+Links from ads, social sites and mail campaigns carry click ids (`?fbclid=...`,
+`&gclid=...`, `msclkid`, `mc_eid`, ...) so the site you land on, and the network that
+placed the link, can tell where you came from. `content.tracking_params` lists the
+parameters Ermine takes out of a page's or frame's URL before the request goes out. The
+default is Brave's list (its query filter's rule for every site, plus Instagram's
+`igsh`/`igshid`): about 70 click and campaign ids that carry no page content. The request
+is redirected to the URL without them; its other parameters keep their order and
+encoding, and the fragment stays.
+
+An entry ending in `*` names a prefix. The `utm_*` tags (`utm_source`, `utm_medium`, ...)
+are left alone by default, since some sites read them, for example to show a landing page
+for a campaign; to drop them too:
+
+```toml
+"content.tracking_params" = ["fbclid", "gclid", "msclkid", "utm_*"]
+```
+
+That replaces the list; `:config-list-add content.tracking_params utm_*` adds to the
+default one instead. A site that needs one of the parameters (a mail service's
+unsubscribe link, say) gets its own list, which replaces the global one on its pages:
+
+```toml
+[[pattern]]
+match = "*://*.example-mail.com/*"
+"content.tracking_params" = []
+```
+
+`ermine=debug` logs each one: `stripped fbclid from https://...`. Only top-level and frame
+navigations are changed (a page's scripts and images keep their URLs), and only GET ones.
+
+### HTTPS upgrade
+
+`content.https_upgrade` (on) loads a page you ask for as `http://` (typed, a link, a
+bookmark, a redirect) over `https://` first; this is Chromium's HTTPS-Upgrades, as in
+Chrome. When the https attempt cannot connect, has a certificate or TLS error, gets no
+answer within 3 seconds, or the server sends it back to `http://`, the `http://` page loads
+and the host stays on http until Ermine restarts. There is no warning page in between.
+
+Never upgraded: `localhost` and loopback addresses; names without a public suffix
+(`printer.local`, `build.internal`, `nas.lan`, single-label intranet names such as
+`http://wiki/`); private, link-local and shared (CGNAT, Tailscale) addresses; and URLs with
+a port other than 80. Only the page in the tab is upgraded, not its frames. Off for a site
+(the pattern names the host; paths are ignored), or everywhere:
+
+```toml
+[[pattern]]
+match = "*://legacy.example.com/*"
+"content.https_upgrade" = false
+
+# "content.https_upgrade" = false
+```
+
+A pattern can only turn the upgrade off: with it off globally, a `true` pattern has no
+effect.
+
 ## Forgetting sites
 
 Ermine keeps every site's cookies, storage and history until you clear them, as other

@@ -12,6 +12,11 @@ class H(http.server.BaseHTTPRequestHandler):
                 self.send_response(401); self.send_header("WWW-Authenticate", 'Basic realm="ermine-spike"')
                 self.send_header("Content-Type","text/plain"); self.end_headers(); self.wfile.write(b"need auth"); return
             print(f"SERVER {self.path}: 200 authenticated as user", flush=True)
+        if self.path.startswith("/to-http") and isinstance(self.connection, ssl.SSLSocket):
+            # A server that sends https back to http (the HTTPS upgrade's loop case).
+            to = "http://" + (self.headers.get("Host") or "127.0.0.1").split(":")[0] + self.path
+            print(f"SERVER {self.path}: 301 to {to}", flush=True)
+            self.send_response(301); self.send_header("Location", to); self.send_header("Content-Length", "0"); self.end_headers(); return
         if self.path.startswith("/redirect"):
             to = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query).get("to", ["/headers"])[0]
             print(f"SERVER {self.path}: 302 to {to} x-ms-RefreshTokenCredential={self.headers.get('x-ms-RefreshTokenCredential')!r}", flush=True)

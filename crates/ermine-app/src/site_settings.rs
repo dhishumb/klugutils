@@ -12,10 +12,22 @@
 //! and third-party cookies in step, set at runtime on the global request context. (Not
 //! `intl.accept_languages`: CEF rewrites it from `accept_language_list`, so
 //! `content.headers.accept_language` is a startup setting, `early.rs`.)
+//!
+//! Third-party cookies per site (`[[pattern]]` with `content.cookies.accept = "all"`
+//! while the global value blocks them) are cookie exceptions keyed on the *top-level*
+//! site, `*,SITE` (what Chrome's "Allowed to use third-party cookies" list writes;
+//! Chromium lets a third party's cookies through when the matching exception's patterns
+//! are not both wildcards, `CookieSettingsBase::DecideAccess`). CEF's
+//! `set_content_setting` cannot write one: for cookies it scopes the exception to the
+//! requesting origin with a wildcard top level
+//! (`HostContentSettingsMap::SetContentSettingDefaultScope`) and does nothing without a
+//! requesting URL. So `write_third_party` writes those entries into the exceptions
+//! preference itself, which Chromium's pref provider rereads when it changes: once per
+//! config change, nothing per navigation.
 
 use cef::{
-    CefString, ContentSettingTypes, ContentSettingValues, ImplPreferenceManager,
-    ImplRequestContext, ImplValue, RequestContext,
+    CefString, ContentSettingTypes, ContentSettingValues, ImplDictionaryValue, ImplListValue,
+    ImplPreferenceManager, ImplRequestContext, ImplValue, RequestContext,
 };
 use ermine_core::config::{Config, Value};
 use std::sync::{Mutex, RwLock};
@@ -66,6 +78,9 @@ static WRITTEN: Mutex<Option<Written>> = Mutex::new(None);
 struct Written {
     defaults: Vec<bool>,
     prefs: Vec<(&'static str, Pref)>,
+    /// The top-level sites (content settings patterns) whose pages may embed
+    /// third-party cookies.
+    third_party: Vec<String>,
 }
 
 /// A Chromium profile preference's value; `Default` restores Chromium's own.
@@ -74,6 +89,9 @@ enum Pref {
     Bool(bool),
     Int(i32),
     Str(String),
+    List(Vec<String>),
+    /// An empty dictionary (clears a dictionary preference).
+    EmptyDict,
     Default,
 }
 
@@ -165,10 +183,7 @@ fn prefs(config: &Config) -> Vec<(&'static str, Pref)> {
         // Chromium's `CookieControlsMode`: 0 off, 1 block third-party cookies.
         (
             "profile.cookie_controls_mode",
-            Pref::Int(matches!(
-                config.get_string("content.cookies.accept").as_str(),
-                "no-3rdparty" | "no-unknown-3rdparty"
-            ) as i32),
+            Pref::Int(blocks_third_party(&config.get("content.cookies.accept")) as i32),
         ),
     ];
     for (setting, pref) in FONT_FAMILIES {
@@ -196,19 +211,127 @@ fn prefs(config: &Config) -> Vec<(&'static str, Pref)> {
             e => Pref::Str(e),
         },
     ));
+    // content.https_upgrade: Chromium's HTTPS-Upgrades (`upgrade.rs`). Its enterprise
+    // policy preferences are the switches: off everywhere, and the hosts never upgraded
+    // (content settings patterns, as `third_party_sites`).
+    out.push((
+        "https_upgrades.policy.upgrades_enabled",
+        match config.get_bool("content.https_upgrade") {
+            true => Pref::Default,
+            false => Pref::Bool(false),
+        },
+    ));
+    let http_sites: Vec<String> = config
+        .pattern_values("content.https_upgrade")
+        .into_iter()
+        .filter(|(_, v)| v.as_bool() == Some(false))
+        .filter_map(|(p, _)| p.content_settings_pattern())
+        .collect();
+    out.push((
+        "https_upgrades.policy.http_allowlist",
+        match http_sites.is_empty() {
+            true => Pref::Default,
+            false => Pref::List(http_sites),
+        },
+    ));
+    // The hosts that fell back to http, which Chromium keeps for 15 days: emptied once
+    // per run (written when it differs from the last write, so at startup), so a host is
+    // tried over https again after a restart.
+    out.push((
+        "profile.content_settings.exceptions.http_allowed",
+        Pref::EmptyDict,
+    ));
     out
+}
+
+/// `content.cookies.accept` values that block third-party cookies.
+fn blocks_third_party(v: &Value) -> bool {
+    matches!(v.as_str(), Some("no-3rdparty" | "no-unknown-3rdparty"))
+}
+
+/// The top-level sites whose pages get third-party cookies: the patterns that set
+/// `content.cookies.accept` to `all` while the global value blocks them, as content
+/// settings patterns (no paths).
+fn third_party_sites(config: &Config) -> Vec<String> {
+    let name = "content.cookies.accept";
+    if !blocks_third_party(&config.get(name)) {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    for (pattern, value) in config.pattern_values(name) {
+        if value.as_str() == Some("all")
+            && let Some(site) = pattern.content_settings_pattern()
+            && !out.contains(&site)
+        {
+            out.push(site);
+        }
+    }
+    out
+}
+
+/// Chromium's cookie exceptions preference: `"PRIMARY,SECONDARY": {"setting": N, ...}`.
+const COOKIE_EXCEPTIONS: &str = "profile.content_settings.exceptions.cookies";
+
+/// Replace the `*,SITE` cookie exceptions with an ALLOW for each of `sites`, keeping every
+/// other entry (the per-origin ones `navigation` writes). Ermine owns the `*,` entries:
+/// nothing else in it writes a cookie exception with a wildcard requesting origin.
+fn write_third_party(ctx: &RequestContext, sites: &[String]) -> bool {
+    let name = CefString::from(COOKIE_EXCEPTIONS);
+    let Some(mut dict) = cef::dictionary_value_create() else {
+        return false;
+    };
+    if let Some(current) = ctx.preference(Some(&name)).and_then(|v| v.dictionary()) {
+        let mut keys = cef::CefStringList::new();
+        current.keys(Some(&mut keys));
+        for key in keys {
+            if key.starts_with("*,") {
+                continue;
+            }
+            let k = CefString::from(key.as_str());
+            if let Some(mut v) = current.value(Some(&k)) {
+                dict.set_value(Some(&k), Some(&mut v));
+            }
+        }
+    }
+    for site in sites {
+        let Some(mut entry) = cef::dictionary_value_create() else {
+            return false;
+        };
+        // CONTENT_SETTING_ALLOW
+        entry.set_int(Some(&CefString::from("setting")), 1);
+        let key = CefString::from(format!("*,{site}").as_str());
+        dict.set_dictionary(Some(&key), Some(&mut entry));
+    }
+    let Some(mut value) = cef::value_create() else {
+        return false;
+    };
+    value.set_dictionary(Some(&mut dict));
+    // A non-empty error string, as in `set_pref`.
+    let mut error = CefString::from(" ");
+    if ctx.set_preference(Some(&name), Some(&mut value), Some(&mut error)) != 0 {
+        if sites.is_empty() {
+            tracing::debug!("third-party cookies: no per-site exceptions");
+        } else {
+            tracing::info!("third-party cookies allowed on the pages of {sites:?}");
+        }
+        true
+    } else {
+        tracing::warn!("{COOKIE_EXCEPTIONS}: not set: {}", error.to_string().trim());
+        false
+    }
 }
 
 fn write_globals(config: &Config) {
     let Some(ctx) = cef::request_context_get_global_context() else {
         return;
     };
-    let want = Written {
+    let mut want = Written {
         defaults: MAPPED
             .iter()
             .map(|m| (m.allow)(&config.get(m.setting)))
             .collect(),
         prefs: prefs(config),
+        third_party: third_party_sites(config),
     };
     let Ok(mut guard) = WRITTEN.lock() else {
         return;
@@ -225,6 +348,13 @@ fn write_globals(config: &Config) {
             set_pref(&ctx, name, pref);
         }
     }
+    // The first time too (`had` is empty), so entries a previous run left are replaced.
+    if (had.prefs.is_empty() || had.third_party != want.third_party)
+        && !write_third_party(&ctx, &want.third_party)
+    {
+        // Not written: try again on the next change.
+        want.third_party = vec![String::new()];
+    }
     *guard = Some(want);
 }
 
@@ -238,6 +368,19 @@ fn set_pref(ctx: &RequestContext, name: &str, pref: &Pref) {
             Pref::Bool(b) => v.set_bool(*b as i32),
             Pref::Int(n) => v.set_int(*n),
             Pref::Str(s) => v.set_string(Some(&CefString::from(s.as_str()))),
+            Pref::List(items) => match cef::list_value_create() {
+                Some(mut list) => {
+                    for (i, item) in items.iter().enumerate() {
+                        list.set_string(i, Some(&CefString::from(item.as_str())));
+                    }
+                    v.set_list(Some(&mut list))
+                }
+                None => 0,
+            },
+            Pref::EmptyDict => match cef::dictionary_value_create() {
+                Some(mut dict) => v.set_dictionary(Some(&mut dict)),
+                None => 0,
+            },
             Pref::Default => 0,
         };
     }
@@ -290,7 +433,11 @@ pub fn navigation(ctx: &RequestContext, url: &str) {
     let global_ctx = ctx.is_global() != 0;
     let site = CefString::from(site.as_str());
     for (m, (global, here)) in MAPPED.iter().zip(values) {
-        let setting = if here == global && global_ctx {
+        // A cookie exception never allows what the default allows: any exception counts
+        // as the user's choice for that origin and lets its cookies through as a third
+        // party on every site (private windows wrote one for every page and frame).
+        let cookies_default = m.ty == ContentSettingTypes::COOKIES && here && global;
+        let setting = if (here == global && global_ctx) || cookies_default {
             ContentSettingValues::DEFAULT
         } else {
             value(here)

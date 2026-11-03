@@ -350,10 +350,10 @@ Enable support for the HTML 5 web application cache feature. An application cach
 
 ### content.cookies.accept
 
-Which cookies to accept. With QtWebEngine, this setting also controls other features with tracking capabilities similar to those of cookies; including IndexedDB, DOM storage, filesystem API, service workers, and AppCache. Note that with QtWebKit, only `all` and `never` are supported as per-domain values. Setting `no-3rdparty` or `no-unknown-3rdparty` per-domain on QtWebKit will have the same effect as `all`. If this setting is used with URL patterns, the pattern gets applied to the origin/first party URL of the page making the request, not the request URL. With QtWebEngine 5.15.0+, paths will be stripped from URLs, so URL patterns using paths will not match. With QtWebEngine 5.15.2+, subdomains are additionally stripped as well, so you will typically need to set this setting for `example.com` when the cookie is set on `somesubdomain.example.com` for it to work properly.
+Which cookies to accept. `no-3rdparty` (Ermine's default): a page's own site sets and reads cookies, the sites it embeds (frames, scripts, images from elsewhere) get none, which is how a tracker follows you across sites (Chromium's third-party cookie blocking); `no-unknown-3rdparty` is the same. `all`: the embedded sites get theirs too. `never`: no cookies at all. Takes URL patterns, matched against the page in the tab (the top-level site): `all` for a site lets the sites its pages embed use their cookies there, which sign-ins that run in a frame need (Microsoft Teams, Outlook and SharePoint: docs/CONFIG.md, "Third-party cookies"); `never` for a site refuses its own cookies. A pattern cannot block third-party cookies on one site while the global value is `all`. Applies to pages loaded after a change.
 
 - Type: `String`
-- Default: `"all"`
+- Default: `"no-3rdparty"`
 - Values: `all`, `no-3rdparty`, `no-unknown-3rdparty`, `never`
 - Per-site (`[[pattern]]`, `:set -u`)
 
@@ -902,6 +902,22 @@ Automatically mute tabs. Note that if the `:tab-mute` command is used, the mute 
 ### content.javascript.jit
 
 **Ermine** · Compile JavaScript with V8's JIT compilers. `false` runs a site's scripts in V8's interpreter only (Chromium's per-site JIT setting, the renderer gets `--jitless`): compute-heavy scripts run many times slower and WebAssembly is unavailable, but the compilers behind most browser exploits are out of reach. Takes URL patterns, so the JIT can be off by default and on for chosen sites. A change applies to pages loaded after it (`:reload` applies it to an open page).
+
+- Type: `Bool`
+- Default: `true`
+- Per-site (`[[pattern]]`, `:set -u`)
+
+### content.tracking_params
+
+Query parameters taken out of a page's or frame's URL before the request goes out, as Brave's query filter does: the click ids that ad networks and mail campaigns add to links so the next site can tell where you came from (`fbclid`, `gclid`, `msclkid`, ...). The request is redirected to the URL without them; its other parameters, their order and the fragment stay as they were. A parameter goes only as `name=value` with a value. An entry ending in `*` names a prefix: add `utm_*` to drop the `utm_source`-style campaign tags too (not by default, since some sites read them). `[]` turns it off. Takes URL patterns, matched against the URL loaded; a pattern's list replaces the global one for those pages. Only GET navigations; scripts and images keep their URLs.
+
+- Type: `List of String`
+- Default: `["__hsfp", "__hssc", "__hstc", "__s", "_bhlid", "_branch_match_id", "_branch_referrer", "_gl", "_hsenc", "_openstat", "at_recipient_id", "at_recipient_list", "bbeml", "bsft_clkid", "bsft_uid", "dclid", "et_rid", "fb_action_ids", "fb_comment_id", "fbclid", "gclid", "guce_referrer", "guce_referrer_sig", "hsCtaTracking", "igsh", "igshid", "irclickid", "mc_eid", "ml_subscriber", "ml_subscriber_hash", "msclkid", "mtm_cid", "oft_c", "oft_ck", "oft_d", "oft_id", "oft_ids", "oft_k", "oft_lk", "oft_sk", "oly_anon_id", "oly_enc_id", "pk_cid", "rb_clickid", "s_cid", "sc_customer", "sc_eh", "sc_uid", "sfmc_activityid", "sfmc_id", "sms_click", "sms_source", "sms_uph", "srsltid", "ss_email_id", "syclid", "ttclid", "twclid", "unicorn_click_id", "vero_conv", "vero_id", "vgo_ee", "wbraid", "wickedid", "yclid", "ymclid", "ysclid"]`
+- Per-site (`[[pattern]]`, `:set -u`)
+
+### content.https_upgrade
+
+Load a page asked for as `http://` (typed, a link, a bookmark, a redirect) over `https://` first: Chromium's HTTPS-Upgrades. When that fails (no connection, a certificate or TLS error, no answer within 3 seconds) or the server sends it back to `http://`, the `http://` page loads, and that host stays on http until Ermine restarts. Never upgraded: `localhost` and loopback addresses, names without a public suffix (`*.local`, `*.internal`, `*.lan`, single-label intranet names), private, link-local and shared addresses, and URLs with a port other than 80. Only top-level navigations. Takes URL patterns, without paths: `false` for a site keeps it on http (a pattern cannot turn the upgrade on for a site while it is off globally).
 
 - Type: `Bool`
 - Default: `true`

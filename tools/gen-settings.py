@@ -11,12 +11,14 @@ skipped: the bindings live in defaults.rs.
 import subprocess, sys, yaml
 
 SKIP = {"bindings.default"}
-# Defaults that Ermine changes on purpose: the home screen is the shortcuts page, and tabs
-# of one site share a renderer (fewer processes, threads and memory; 1.7.0).
+# Defaults that Ermine changes on purpose: the home screen is the shortcuts page, tabs
+# of one site share a renderer (fewer processes, threads and memory; 1.7.0), and the sites
+# a page embeds get no cookies (Brave's and Safari's default).
 OVERRIDES = {
     "url.default_page": "ermine://start",
     "url.start_pages": ["ermine://start"],
     "qt.chromium.process_model": "process-per-site",
+    "content.cookies.accept": "no-3rdparty",
 }
 # Descriptions say "Ermine" where qutebrowser's say "qutebrowser" for the running app
 # (`desc_for`). These are rewritten first, where the plain replacement would be wrong:
@@ -27,9 +29,8 @@ DESC_FIXES = [
      "Which Chromium process model to use, read at start. `process-per-site` (Ermine's default): the tabs of one site share a renderer process, so fewer processes, threads and memory; a crash or a busy page there affects that site's other tabs. `process-per-site-instance`: a renderer per tab, the default before 1.7.0. Site isolation stays on in both: a renderer only ever holds pages of one site. `single-process` is refused (CEF does not support it)."),
     ("backend", None,
      "Backend to use to display websites. Accepted so qutebrowser configs load; Ermine always renders with Chromium (CEF) and ignores it."),
-    ("content.cookies.accept",
-     " To debug issues with this setting, start qutebrowser with `--debug --logfilter network --debug-flag log-cookies` which will show all cookies being set.",
-     ""),
+    ("content.cookies.accept", None,
+     "Which cookies to accept. `no-3rdparty` (Ermine's default): a page's own site sets and reads cookies, the sites it embeds (frames, scripts, images from elsewhere) get none, which is how a tracker follows you across sites (Chromium's third-party cookie blocking); `no-unknown-3rdparty` is the same. `all`: the embedded sites get theirs too. `never`: no cookies at all. Takes URL patterns, matched against the page in the tab (the top-level site): `all` for a site lets the sites its pages embed use their cookies there, which sign-ins that run in a frame need (Microsoft Teams, Outlook and SharePoint: docs/CONFIG.md, \"Third-party cookies\"); `never` for a site refuses its own cookies. A pattern cannot block third-party cookies on one site while the global value is `all`. Applies to pages loaded after a change."),
     ("spellcheck.languages",
      ". You can check for available languages and install dictionaries using scripts/dictcli.py. Run the script with -h/--help for instructions.",
      ", as Chromium's dictionaries. Empty: Chromium's default (checking on). macOS checks with the system spell checker, which detects the language itself; Linux uses a Hunspell dictionary per language."),
@@ -51,7 +52,8 @@ def desc_for(name, desc):
     return desc.replace("qutebrowser", "Ermine")
 
 # Ermine-only settings (the `auth.*` and `panes.*` namespaces, which qutebrowser does not
-# have, `content.javascript.jit`, `content.viewer.*`, `tabs.discard.*`, `extras.enabled`,
+# have, `content.javascript.jit`, `content.viewer.*`, `content.tracking_params`,
+# `content.https_upgrade`, `tabs.discard.*`, `extras.enabled`,
 # `chromium.update_check.enabled`, `content.retention.*` and `window.fullscreen`); same
 # shape as configdata.yml entries.
 EXTRA = {
@@ -111,6 +113,31 @@ EXTRA = {
     "content.javascript.jit": {
         "type": "Bool", "default": True, "supports_pattern": True,
         "desc": "Compile JavaScript with V8's JIT compilers. `false` runs a site's scripts in V8's interpreter only (Chromium's per-site JIT setting, the renderer gets `--jitless`): compute-heavy scripts run many times slower and WebAssembly is unavailable, but the compilers behind most browser exploits are out of reach. Takes URL patterns, so the JIT can be off by default and on for chosen sites. A change applies to pages loaded after it (`:reload` applies it to an open page).",
+    },
+    "content.tracking_params": {
+        "type": {"name": "List", "valtype": "String"},
+        # Brave's query filter (brave-core components/query_filter: the list it shipped
+        # in utils.cc until May 2026, now its component's global rule), plus Instagram's
+        # share ids, which Brave strips on instagram.com only. Not `mkt_tok`: Brave keeps
+        # it on unsubscribe pages, which need it (brave-browser#9018).
+        "default": ["__hsfp", "__hssc", "__hstc", "__s", "_bhlid", "_branch_match_id",
+                    "_branch_referrer", "_gl", "_hsenc", "_openstat", "at_recipient_id",
+                    "at_recipient_list", "bbeml", "bsft_clkid", "bsft_uid", "dclid", "et_rid",
+                    "fb_action_ids", "fb_comment_id", "fbclid", "gclid", "guce_referrer",
+                    "guce_referrer_sig", "hsCtaTracking", "igsh", "igshid", "irclickid",
+                    "mc_eid", "ml_subscriber", "ml_subscriber_hash", "msclkid", "mtm_cid",
+                    "oft_c", "oft_ck", "oft_d", "oft_id", "oft_ids", "oft_k", "oft_lk", "oft_sk",
+                    "oly_anon_id", "oly_enc_id", "pk_cid", "rb_clickid", "s_cid", "sc_customer",
+                    "sc_eh", "sc_uid", "sfmc_activityid", "sfmc_id", "sms_click", "sms_source",
+                    "sms_uph", "srsltid", "ss_email_id", "syclid", "ttclid", "twclid",
+                    "unicorn_click_id", "vero_conv", "vero_id", "vgo_ee", "wbraid", "wickedid",
+                    "yclid", "ymclid", "ysclid"],
+        "supports_pattern": True,
+        "desc": "Query parameters taken out of a page's or frame's URL before the request goes out, as Brave's query filter does: the click ids that ad networks and mail campaigns add to links so the next site can tell where you came from (`fbclid`, `gclid`, `msclkid`, ...). The request is redirected to the URL without them; its other parameters, their order and the fragment stay as they were. A parameter goes only as `name=value` with a value. An entry ending in `*` names a prefix: add `utm_*` to drop the `utm_source`-style campaign tags too (not by default, since some sites read them). `[]` turns it off. Takes URL patterns, matched against the URL loaded; a pattern's list replaces the global one for those pages. Only GET navigations; scripts and images keep their URLs.",
+    },
+    "content.https_upgrade": {
+        "type": "Bool", "default": True, "supports_pattern": True,
+        "desc": "Load a page asked for as `http://` (typed, a link, a bookmark, a redirect) over `https://` first: Chromium's HTTPS-Upgrades. When that fails (no connection, a certificate or TLS error, no answer within 3 seconds) or the server sends it back to `http://`, the `http://` page loads, and that host stays on http until Ermine restarts. Never upgraded: `localhost` and loopback addresses, names without a public suffix (`*.local`, `*.internal`, `*.lan`, single-label intranet names), private, link-local and shared addresses, and URLs with a port other than 80. Only top-level navigations. Takes URL patterns, without paths: `false` for a site keeps it on http (a pattern cannot turn the upgrade on for a site while it is off globally).",
     },
     "content.viewer.json": {
         "type": "Bool", "default": True, "supports_pattern": True,

@@ -94,3 +94,10 @@ path = "fuzz_targets/json_view.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "urlclean"
+path = "fuzz_targets/urlclean.rs"
+test = false
+doc = false
+bench = false

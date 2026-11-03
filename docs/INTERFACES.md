@@ -53,7 +53,8 @@ checked against the setting's type. Besides settings:
 
 All of qutebrowser's settings (`configdata.yml`: 354 names, with qutebrowser's types and
 allowed values) are accepted under qutebrowser's names. Defaults are qutebrowser's except
-`url.default_page` and `url.start_pages` (`ermine://start`). Settings Ermine does not act
+`url.default_page` and `url.start_pages` (`ermine://start`) and `content.cookies.accept`
+(`no-3rdparty`). Settings Ermine does not act
 on are accepted all the same, so a qutebrowser configuration translated to TOML loads.
 The one exception is a value Ermine cannot draw: `tabs.position` `left` and `right`
 (vertical tab bars) are refused with a message, and the previous value stays.
@@ -75,6 +76,8 @@ Ermine's own settings (`EXTRA` in `tools/gen-settings.py`):
 | `auth.client_cert.rules` | list of `{pattern, subject?, issuer?}` | `[]` |
 | `auth.entra.enabled` | bool | `true` |
 | `auth.entra.authorities` | list of hosts | the Entra authorities |
+| `content.tracking_params` | list of query parameter names, `prefix*` allowed, per-site (taken out of navigations' URLs) | Brave's query filter list |
+| `content.https_upgrade` | bool, per-site (`false` keeps a host on http; Chromium's HTTPS-Upgrades) | `true` |
 | `content.javascript.jit` | bool, per-site (V8's JIT compilers; `false` runs the site `--jitless`) | `true` |
 | `content.viewer.json` | bool, per-site (JSON documents shown pretty-printed, Raw toggle) | `true` |
 | `content.viewer.markdown` | bool, per-site (Markdown documents shown rendered, Raw toggle) | `true` |
