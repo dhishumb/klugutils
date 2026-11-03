@@ -6,6 +6,45 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [5.19.0] — 2026-11-02
+
+**5.19.0** (minor): `kludge profile show`, `set` and `unset`, to read a
+profile with its secrets masked, change one key, or remove keys from a
+script (Pluck's profile editor), without opening a session.
+
+### Upgrading
+
+`git fetch --tags && git checkout v5.19.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Restart the server**: the
+protocol moves to v17 (the new `EnvEdit` message), so a 5.18 server
+refuses a 5.19 client until it is restarted. Nothing else to run.
+
+### Added
+
+- **`kludge profile show <name> [--http|--env|--all] [--reveal] [--json]`.**
+  One `part  KEY  value` row per variable, in the profile's order (http
+  first). Secret values show as `********` unless `--reveal`, by the
+  same rule as `kl http show`: flagged secret, or a key that looks like
+  one. JSON: `[{part, key, value, secret, masked}]`.
+- **`kludge profile set <name> <KEY> [--http|--env] [--secret|--plain]`.**
+  The value comes from stdin only, never the command line, so it never
+  shows in `ps`. One trailing newline is dropped, and a terminal on
+  stdin is refused rather than prompted. It creates or overwrites the
+  key, never the profile. Without a flag, a new key's secret flag
+  follows the usual rule and an existing key keeps its own.
+- **`kludge profile unset <name> <KEY>... [--http|--env]`.** All or
+  nothing: one missing key, or a key in both parts with no flag to say
+  which, exits 1 with every offender named, and nothing is removed.
+- Both edits go through the server when one runs, so every session
+  sees the change at once; none of the three verbs ever prints or logs a
+  value it was not asked to reveal.
+
+### Changed
+
+- A malformed `kludge profile` command (unknown verb, bad `import` /
+  `export` arguments) now exits 2, the usage code the other CLI verbs
+  use, instead of 1. The message is unchanged.
+
 ## [5.18.0] — 2026-10-30
 
 **5.18.0** (minor): `:wa` saves every buffer in the Editor; the Git tab
