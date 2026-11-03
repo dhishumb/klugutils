@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.8.0] — 2026-11-02
+
 ### Added
 
 - `window.fullscreen`: every window opens fullscreen, the first at startup as well as new,
