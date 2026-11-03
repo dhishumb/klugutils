@@ -2,14 +2,28 @@
 
 Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedback.
 
-## State (2026-11-02, night)
+## State (2026-11-03)
+
+- **1.10.0 published and installed** (v1.10.0 = 5aafad3): third-party cookies blocked by
+  default (`no-3rdparty`; `[[pattern]] "content.cookies.accept" = "all"` allows them on a
+  top-level site via `*,SITE` entries written into
+  `profile.content_settings.exceptions.cookies`, `site_settings.rs`); private windows no
+  longer write per-origin ALLOW exceptions; `content.tracking_params` (Brave's query
+  filter list, `utm_*` opt-in; `ermine_core::urlclean`, fuzz target `urlclean`);
+  `content.https_upgrade` on Chromium's HTTPS-Upgrades (policy prefs; `upgrade.rs`
+  refuses cert errors on upgraded navigations so they fall back; the 15-day fallback
+  list is emptied each start). megabox 105/105 vk+gl. The smoke HTTPS check counts
+  `ermine::upgrade` debug lines: Chromium's preconnect opens sockets to a learned https
+  origin, so counting listener connections was flaky. The user still has to verify
+  Teams/Outlook/SharePoint sign-in with third-party cookies blocked.
+- Next: phishing warnings (proposal sent to the user, waiting for their choices), then
+  themes.
 
 - **1.9.0 published and installed** (v1.9.0 = 83b955d): `content.retention.keep` /
   `forget_after` (off by default), `ermine://retention`, `:retention-forget`; also fixed
   the first page of a new tab missing from history, and a wipe drops the forgotten sites'
   closed tabs from the undo list. megabox 102/102 vk+gl. Known limits: frame storage
   pairs only for this run, HTTP cache not cleared, CHIPS cookies untested.
-- Still in flight: the `privacy` builder (3P cookies, tracking params, HTTPS upgrade).
 
 - **1.8.0 published and installed** (v1.8.0 = 7bf7cf9): `window.fullscreen`; `fullscreen
   --leave` (Escape) leaves only page element fullscreen; starter `config.toml` of commented
