@@ -1,0 +1,3 @@
+FAIL  POST    hello                            501       0 ms
+PASS  GET     ping                             200       0 ms
+run Fake Postman: 1 passed, 1 failed | 4 ms

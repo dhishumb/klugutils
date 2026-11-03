@@ -17,13 +17,23 @@ const SEND_I: &str = include_str!("../testdata/kludge-http-send-i.txt");
 const OLD_PRESETS: &str = include_str!("../testdata/kludge-old-http-presets.txt");
 const OLD_LOGIN: &str = include_str!("../testdata/kludge-old-cloud-login.txt");
 const OLD_TOKEN: &str = include_str!("../testdata/kludge-old-token-preset.txt");
+const IMPORT: &str = include_str!("../testdata/kludge-http-import.txt");
+const IMPORT_CURL: &str = include_str!("../testdata/kludge-http-import-curl.txt");
+const IMPORT_BAD: &str = include_str!("../testdata/kludge-http-import-curl-bad.txt");
+const HTTP_RUN: &str = include_str!("../testdata/kludge-http-run.txt");
+const OLD_PROFILE: &str = include_str!("../testdata/kludge-old-profile.txt");
+const PROFILE_SHOW: &str = include_str!("../testdata/kludge-profile-show.json");
+const PROFILE_SHOW_REVEAL: &str = include_str!("../testdata/kludge-profile-show-reveal.json");
+const PROFILE_SET: &str = include_str!("../testdata/kludge-profile-set.json");
+const PROFILE_UNSET: &str = include_str!("../testdata/kludge-profile-unset.json");
 
-/// Answers by the call's first words; records every call. A `slow` query
-/// (and `kg index --all`) waits until it is cancelled (or 2 s). `old`:
-/// Kludge 5.17.0, which knows no `http presets`, `cloud login` or
-/// `--preset`.
+/// Answers by the call's first words; records every call (and what went
+/// to stdin). A `slow` query (and `kg index --all`) waits until it is
+/// cancelled (or 2 s). `old`: Kludge 5.17.0, which knows no `http
+/// presets`, `cloud login`, `--preset` or `profile show/set/unset`.
 pub struct Fake {
     pub calls: Mutex<Vec<Vec<String>>>,
+    pub inputs: Mutex<Vec<(Vec<String>, String)>>,
     pub old: bool,
 }
 
@@ -53,6 +63,22 @@ impl Runner for FakePly {
 }
 
 impl Runner for Fake {
+    fn run_in(
+        &self,
+        args: &[String],
+        input: Option<&[u8]>,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> (Option<i32>, Result<Output, Failure>) {
+        if let Some(i) = input {
+            self.inputs
+                .lock()
+                .unwrap()
+                .push((args.to_vec(), String::from_utf8_lossy(i).into_owned()));
+        }
+        self.run(args, timeout, cancel)
+    }
+
     fn run(
         &self,
         args: &[String],
@@ -72,6 +98,17 @@ impl Runner for Fake {
         };
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         let usage = |code: i32, text: &str| (Some(code), Err(Failure::Exit(text.to_string())));
+        // What Kludge says on stderr of a good call (`http import`).
+        let said = |t: &str| {
+            (
+                Some(0),
+                Ok(Output {
+                    text: String::new(),
+                    truncated: false,
+                    stderr: t.to_string(),
+                }),
+            )
+        };
         let wait_for_cancel = || {
             let t = Instant::now();
             while t.elapsed() < Duration::from_secs(2) {
@@ -83,6 +120,15 @@ impl Runner for Fake {
             false
         };
         match a.as_slice() {
+            ["profile", "show" | "set" | "unset", ..] if self.old => usage(1, OLD_PROFILE),
+            ["profile", "show", .., "--reveal", "--json"] => ok(PROFILE_SHOW_REVEAL),
+            ["profile", "show", ..] => ok(PROFILE_SHOW),
+            ["profile", "set", ..] => ok(PROFILE_SET),
+            ["profile", "unset", ..] => ok(PROFILE_UNSET),
+            ["http", "import", "--curl", "-"] => said(IMPORT_CURL),
+            ["http", "import", p] if p.ends_with("random.json") => usage(1, IMPORT_BAD),
+            ["http", "import", ..] => said(IMPORT),
+            ["http", "run", ..] => ok(HTTP_RUN),
             ["http", "presets", ..] if self.old => usage(1, OLD_PRESETS),
             ["cloud", "login", ..] if self.old => usage(1, OLD_LOGIN),
             ["http", "token", "--preset", ..] if self.old => usage(2, OLD_TOKEN),
@@ -134,6 +180,7 @@ pub fn fake() -> (KludgeSource, Arc<Fake>) {
 pub fn fake_kludge(old: bool) -> (KludgeSource, Arc<Fake>) {
     let f = Arc::new(Fake {
         calls: Mutex::new(Vec::new()),
+        inputs: Mutex::new(Vec::new()),
         old,
     });
     let mut k = KludgeSource::with_runner(f.clone(), PathBuf::from("/x/kludge"));
@@ -211,6 +258,8 @@ fn http_loads_on_first_visit_then_nests() {
         texts(&k.rows_at(&[1], 0, "")),
         [
             "Tokens",
+            "Import curl",
+            "Import file…",
             "cfaas-aws (REAL AWS - costs money - the AWS step only)",
             "cfaas-local (no AWS)",
             "MyTestCollection",
@@ -221,12 +270,12 @@ fn http_loads_on_first_visit_then_nests() {
     let top = k.rows_at(&[], 0, "");
     assert!(matches!(&top[1], Row::Node { tag, child: Some(1), .. } if tag == "11"));
     assert_eq!(
-        texts(&k.rows_at(&[1, 2], 0, "")),
+        texts(&k.rows_at(&[1, 4], 0, "")),
         ["agentcore-addition", "bedrock-sim-addition"]
     );
-    assert_eq!(texts(&k.rows_at(&[1, 2, 0], 0, ""))[0], "GET ping");
+    assert_eq!(texts(&k.rows_at(&[1, 4, 0], 0, ""))[0], "GET ping");
     assert_eq!(
-        k.crumbs(&[1, 2, 0]),
+        k.crumbs(&[1, 4, 0]),
         [
             "Kludge (local)",
             "HTTP",
@@ -235,7 +284,7 @@ fn http_loads_on_first_visit_then_nests() {
         ]
     );
     // Search at a middle level: that subtree's leaves, with their path.
-    let hits = k.rows_at(&[1, 2], 0, "PING");
+    let hits = k.rows_at(&[1, 4], 0, "PING");
     let tags: Vec<String> = hits
         .iter()
         .map(|r| match r {
@@ -265,14 +314,14 @@ fn http_loads_on_first_visit_then_nests() {
 fn enter_on_a_request_shows_http_show_and_ctrl_enter_sends_in_a_run() {
     let (mut k, _) = fake();
     settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    let row = k.rows_at(&[1, 2, 0], 0, "").remove(0);
+    let row = k.rows_at(&[1, 4, 0], 0, "").remove(0);
     let Action::Detail(id) = k.activate(&row) else {
         panic!("a request opens its detail")
     };
     k.open_detail(id, &waker());
     let t = Instant::now();
     while k.detail(id).unwrap().body == Body::Loading && t.elapsed() < Duration::from_secs(2) {
-        k.visit(&[1, 2, 0], "", &waker());
+        k.visit(&[1, 4, 0], "", &waker());
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(
@@ -619,7 +668,7 @@ fn login_stores_credentials_shows_who_and_reloads_cloud() {
 fn a_send_streams_masks_auth_headers_and_outlives_its_view() {
     let (mut k, _) = fake();
     settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    let row = k.rows_at(&[1, 2, 0], 0, "").remove(0);
+    let row = k.rows_at(&[1, 4, 0], 0, "").remove(0);
     let Row::Node { id: n, .. } = row else {
         unreachable!()
     };
@@ -651,7 +700,7 @@ fn a_send_streams_masks_auth_headers_and_outlives_its_view() {
     assert!(copied.contains("x-api-key: fake-api-key-abcd") && secret);
     // Leaving keeps the run: its row's tag and Ctrl+o bring it back.
     k.close_detail(id);
-    let row = k.rows_at(&[1, 2, 0], 0, "").remove(0);
+    let row = k.rows_at(&[1, 4, 0], 0, "").remove(0);
     assert!(matches!(&row, Row::Node { tag, .. } if tag.starts_with("exit 0 · ")));
     assert_eq!(k.ctrl_o(n as u64), Some(Op::LastRun(n)));
     assert!(k.keys(&row).contains(&"Ctrl+o last send".to_string()));
@@ -744,7 +793,7 @@ fn open_kludge_lists_ply_sessions_or_says_there_are_none() {
 fn http_show_reveals_by_running_again_and_forgets_it_on_close() {
     let (mut k, f) = fake();
     settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    let row = k.rows_at(&[1, 2, 0], 0, "").remove(0);
+    let row = k.rows_at(&[1, 4, 0], 0, "").remove(0);
     let Action::Detail(id) = k.activate(&row) else {
         panic!()
     };
@@ -818,4 +867,633 @@ impl Detail {
             _ => None,
         }
     }
+}
+
+// ───────── 3.9.0: imports, collection runs, profile env ─────────
+
+fn hint_of(r: &Row) -> String {
+    match r {
+        Row::Node { hint, .. } => hint.clone(),
+        _ => unreachable!(),
+    }
+}
+
+fn id_of(r: &Row) -> u64 {
+    match r {
+        Row::Node { id, .. } => *id,
+        _ => unreachable!(),
+    }
+}
+
+/// The first footer line the source has (2 s at most).
+fn status_soon(k: &mut KludgeSource) -> Option<String> {
+    let t = Instant::now();
+    loop {
+        if let Some(s) = k.take_status() {
+            return Some(s);
+        }
+        if t.elapsed() > Duration::from_secs(2) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn http_ls_count(f: &Fake) -> usize {
+    calls(f).iter().filter(|c| c[..2] == ["http", "ls"]).count()
+}
+
+#[test]
+fn import_curl_pipes_the_clipboard_command_on_stdin_then_http_loads_again() {
+    let (mut k, f) = fake();
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    let row = k.rows_at(&[1], 0, "").remove(1);
+    assert_eq!(texts(std::slice::from_ref(&row)), ["Import curl"]);
+    assert_eq!(hint_of(&row), "no curl command on the clipboard");
+    let Action::Kludge(Op::Run(n)) = k.activate(&row) else {
+        panic!("Enter imports")
+    };
+    assert_eq!(k.start_run(n, &waker()), None, "nothing to import");
+    assert_eq!(
+        k.take_status().as_deref(),
+        Some("no curl command on the clipboard")
+    );
+    let cmd = "curl -H 'Authorization: Bearer fake-token-1234' http://127.0.0.1:8080/ping?k=fake";
+    k.set_clipboard_curl(Some(cmd.into()));
+    let row = k.rows_at(&[1], 0, "").remove(1);
+    assert_eq!(
+        hint_of(&row),
+        "from the clipboard: GET http://127.0.0.1:8080/ping?…"
+    );
+    let id = k.start_run(n, &waker()).unwrap();
+    let d = finished(&mut k, id);
+    assert_eq!(d.title, "kludge http import --curl -");
+    assert!(
+        shown(&d).contains("added to the curl collection"),
+        "{}",
+        shown(&d)
+    );
+    // The command went on stdin; nothing of it is on the command line.
+    let inputs = f.inputs.lock().unwrap().clone();
+    assert_eq!(
+        inputs,
+        [(
+            vec!["http".into(), "import".into(), "--curl".into(), "-".into()],
+            cmd.to_string()
+        )]
+    );
+    assert!(
+        calls(&f)
+            .iter()
+            .flatten()
+            .all(|a| !a.contains("fake-token"))
+    );
+    // Its line in the footer, and HTTP listed again.
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("imported curl (curl): 1 request(s), 0 folder(s)")
+    );
+    assert_eq!(http_ls_count(&f), 1);
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    assert_eq!(http_ls_count(&f), 2, "HTTP loads again after an import");
+}
+
+#[test]
+fn clipboard_ctrl_i_imports_that_item_even_before_http_is_loaded() {
+    let (mut k, f) = fake();
+    let id = k
+        .import_curl("curl http://127.0.0.1:8080/a", &waker())
+        .unwrap();
+    let d = finished(&mut k, id);
+    assert!(
+        matches!(&d.body, Body::Rich { run: Some(RunState::Done(e)), .. } if e.starts_with("exit 0"))
+    );
+    assert_eq!(
+        f.inputs.lock().unwrap()[0].1,
+        "curl http://127.0.0.1:8080/a"
+    );
+    // The HTTP row finds the same run once HTTP is listed.
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    let row = k.rows_at(&[1], 0, "").remove(1);
+    assert!(k.ctrl_o(id_of(&row)).is_some());
+}
+
+/// A scratch home with a Downloads and a Desktop.
+fn scratch_home(name: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("pluck-home-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("Downloads")).unwrap();
+    std::fs::create_dir_all(d.join("Desktop/bruno-col")).unwrap();
+    std::fs::write(
+        d.join("Downloads/postman.json"),
+        r#"{"info": {"schema": "https://schema.getpostman.com/json/collection/v2.1.0/"}}"#,
+    )
+    .unwrap();
+    std::fs::write(d.join("Downloads/package.json"), r#"{"name": "x"}"#).unwrap();
+    std::fs::write(d.join("Downloads/readme.txt"), "x").unwrap();
+    std::fs::write(d.join("Desktop/bruno-col/bruno.json"), "{}").unwrap();
+    d
+}
+
+#[test]
+fn import_file_offers_recent_collections_filters_and_imports_or_links() {
+    let (mut k, f) = fake();
+    let home = scratch_home("import");
+    k.home = Some(home.clone());
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    let level = [1, 2];
+    assert_eq!(
+        k.crumbs(&level).last().map(String::as_str),
+        Some("Import file…")
+    );
+    settle(&mut k, &level, "", |k| k.rows_at(&level, 0, "").len() == 2);
+    let rows = k.rows_at(&level, 0, "");
+    let mut names = texts(&rows);
+    names.sort();
+    assert_eq!(names, ["bruno-col/", "postman.json"]);
+    let bruno = rows
+        .iter()
+        .find(|r| texts(std::slice::from_ref(r))[0] == "bruno-col/")
+        .unwrap();
+    assert!(
+        hint_of(bruno).starts_with("Bruno folder · ~/Desktop · "),
+        "{}",
+        hint_of(bruno)
+    );
+    // Typed text filters; a typed path gets a row of its own, first.
+    assert_eq!(texts(&k.rows_at(&level, 0, "POST")), ["postman.json"]);
+    k.visit(&level, "~/Downloads/postman.json", &waker());
+    let rows = k.rows_at(&level, 0, "~/Downloads/postman.json");
+    assert_eq!(
+        texts(&rows),
+        ["Import ~/Downloads/postman.json", "postman.json"]
+    );
+    assert_eq!(hint_of(&rows[0]), "Enter imports it");
+    let Action::Kludge(Op::Run(n)) = k.activate(&rows[0]) else {
+        panic!("Enter imports")
+    };
+    let id = k.start_run(n, &waker()).unwrap();
+    let d = finished(&mut k, id);
+    assert_eq!(d.title, "kludge http import ~/Downloads/postman.json");
+    let path = home
+        .join("Downloads/postman.json")
+        .to_string_lossy()
+        .into_owned();
+    assert!(calls(&f).contains(&vec!["http".into(), "import".into(), path]));
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("imported Fake Postman (2) (Postman v2.1): 2 request(s), 1 folder(s)")
+    );
+    // HTTP lists again (the level shows loading meanwhile).
+    settle(&mut k, &level, "bruno", |k| {
+        texts(&k.rows_at(&level, 0, "bruno")) == ["bruno-col/"]
+    });
+    // A Bruno folder: Ctrl+Enter keeps it linked.
+    let bruno = k
+        .rows_at(&level, 0, "bruno")
+        .into_iter()
+        .next()
+        .expect("the Bruno folder");
+    assert!(
+        k.keys(&bruno)
+            .contains(&"Ctrl+Enter import linked (--link)".to_string())
+    );
+    let Some(Op::Link(n)) = k.ctrl_enter(id_of(&bruno)) else {
+        panic!("Ctrl+Enter links")
+    };
+    let id = k.start_linked(n, &waker()).unwrap();
+    finished(&mut k, id);
+    let dir = home
+        .join("Desktop/bruno-col")
+        .to_string_lossy()
+        .into_owned();
+    assert!(calls(&f).contains(&vec!["http".into(), "import".into(), dir, "--link".into()]));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_refused_import_shows_kludges_message_not_its_report() {
+    let (mut k, _) = fake();
+    let n = k.insert(Built::leaf(
+        "random.json",
+        "",
+        Item::ImportPath {
+            path: "/x/random.json".into(),
+            bruno: false,
+        },
+    ));
+    let id = k.start_run(n, &waker()).unwrap();
+    let d = finished(&mut k, id);
+    assert_eq!(
+        shown(&d),
+        "http import --curl: the command starts with `curl`\n"
+    );
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some(
+            "kludge http import /x/random.json: http import --curl: the command starts with `curl`"
+        )
+    );
+}
+
+#[test]
+fn ctrl_enter_runs_a_collection_or_folder_with_the_profile_as_env() {
+    let (mut k, f) = fake();
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    let local = k.rows_at(&[1], 0, "").remove(4);
+    assert!(k.keys(&local).contains(&"Ctrl+Enter run".to_string()));
+    let Some(Op::Run(n)) = k.ctrl_enter(id_of(&local)) else {
+        panic!("Ctrl+Enter on a collection runs it")
+    };
+    let id = k.start_run(n, &waker()).unwrap();
+    let d = finished(&mut k, id);
+    assert_eq!(d.title, "kludge http run cfaas-local (no AWS)");
+    assert!(shown(&d).contains("PASS  GET     ping"), "{}", shown(&d));
+    assert!(calls(&f).contains(&vec![
+        "http".into(),
+        "run".into(),
+        "cfaas-local (no AWS)".into()
+    ]));
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("run Fake Postman: 1 passed, 1 failed | 4 ms")
+    );
+    // The collection's tag says how its run went; Ctrl+o shows it.
+    let local = k.rows_at(&[1], 0, "").remove(4);
+    assert!(matches!(&local, Row::Node { tag, .. } if tag.starts_with("exit 0")));
+    assert!(k.keys(&local).contains(&"Ctrl+o last run".to_string()));
+    // A folder, with a profile chosen in Pluck: `--env`, not `--profile`.
+    k.set_profile("dev");
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    let folder = k.rows_at(&[1, 4], 0, "").remove(0);
+    let Some(Op::Run(n)) = k.ctrl_enter(id_of(&folder)) else {
+        panic!()
+    };
+    let id = k.start_run(n, &waker()).unwrap();
+    finished(&mut k, id);
+    assert!(calls(&f).contains(&vec![
+        "http".into(),
+        "run".into(),
+        "cfaas-local (no AWS)/agentcore-addition".into(),
+        "--env".into(),
+        "dev".into()
+    ]));
+}
+
+#[test]
+fn real_aws_runs_and_sends_start_only_on_a_second_press_within_3_s() {
+    let (mut k, f) = fake();
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    let aws = k.rows_at(&[1], 0, "").remove(3);
+    assert!(texts(std::slice::from_ref(&aws))[0].contains("REAL AWS"));
+    assert!(
+        k.keys(&aws)
+            .contains(&"Ctrl+Enter run (twice: costs money)".to_string())
+    );
+    let Some(Op::Run(n)) = k.ctrl_enter(id_of(&aws)) else {
+        panic!()
+    };
+    let ran = |f: &Fake| {
+        calls(f)
+            .iter()
+            .any(|c| c.len() > 2 && c[..2] == ["http", "run"] && c[2].contains("REAL AWS"))
+    };
+    assert_eq!(
+        k.start_run(n, &waker()),
+        None,
+        "the first press only arms it"
+    );
+    assert_eq!(k.take_status().as_deref(), Some(COSTS_MONEY));
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(!ran(&f));
+    // Too late: it arms again instead.
+    let what = k.armed.as_ref().unwrap().0.clone();
+    k.armed = Some((what, Instant::now() - CONFIRM - Duration::from_millis(1)));
+    assert_eq!(k.start_run(n, &waker()), None);
+    let id = k
+        .start_run(n, &waker())
+        .expect("the second press within 3 s runs it");
+    finished(&mut k, id);
+    assert!(ran(&f));
+    // A send inside it: the same.
+    let req = k.rows_at(&[1, 3, 0], 0, "").remove(0);
+    assert!(
+        k.keys(&req)
+            .contains(&"Ctrl+Enter send (twice: costs money)".to_string())
+    );
+    let Some(Op::Run(n)) = k.ctrl_enter(id_of(&req)) else {
+        panic!()
+    };
+    assert_eq!(k.start_run(n, &waker()), None);
+    assert!(!calls(&f).iter().any(|c| c[..2] == ["http", "send"]));
+    // Another row's press in between disarms it.
+    let local = k.rows_at(&[1, 4, 0], 0, "").remove(0);
+    let Some(Op::Run(other)) = k.ctrl_enter(id_of(&local)) else {
+        panic!()
+    };
+    let id = k.start_run(other, &waker()).expect("no AWS: runs at once");
+    finished(&mut k, id);
+    assert_eq!(k.start_run(n, &waker()), None, "armed afresh");
+    let sends: Vec<Vec<String>> = calls(&f)
+        .into_iter()
+        .filter(|c| c[..2] == ["http", "send"])
+        .collect();
+    assert_eq!(sends.len(), 1);
+    assert!(sends[0][2].starts_with("cfaas-local"));
+}
+
+/// The Profile level's `<name> env` row for `name`: its path.
+fn env_level(k: &mut KludgeSource, name: &str) -> Vec<usize> {
+    settle(k, &[], "", |k| k.active.is_some());
+    settle(k, &[0], "", |k| !loading(k, &[0]));
+    let want = format!("{name} env");
+    let rows = k.rows_at(&[0], 0, "");
+    let i = rows
+        .iter()
+        .position(|r| texts(std::slice::from_ref(r))[0] == want)
+        .expect("an env row per profile");
+    let path = vec![0, i];
+    settle(k, &path, "", |k| !loading(k, &path));
+    path
+}
+
+#[test]
+fn profile_env_lists_masked_keys_and_reveals_until_left() {
+    let (mut k, _) = fake();
+    let p = env_level(&mut k, "local");
+    let rows = k.rows_at(&p, 0, "");
+    assert_eq!(texts(&rows), ["HTTP", "Env"]);
+    assert!(matches!(&rows[0], Row::Node { tag, .. } if tag == "2"));
+    let http = [p.clone(), vec![0]].concat();
+    let keys = k.rows_at(&http, 0, "");
+    assert_eq!(texts(&keys), ["baseUrl", "API_TOKEN"]);
+    assert_eq!(hint_of(&keys[0]), "http://127.0.0.1:8080");
+    assert_eq!(hint_of(&keys[1]), "••••••••");
+    assert!(k.keys(&keys[1]).contains(&"Ctrl+e reveal".to_string()));
+    assert_eq!(k.real_value("local", "http", "API_TOKEN"), None);
+    assert_eq!(
+        k.real_value("local", "http", "baseUrl").as_deref(),
+        Some("http://127.0.0.1:8080")
+    );
+    // Ctrl+e: fetched again with --reveal.
+    assert_eq!(
+        k.toggle_env_reveal(&http, &waker()).as_deref(),
+        Some("revealing…")
+    );
+    settle(&mut k, &http, "", |k| {
+        hint_of(&k.rows_at(&http, 0, "")[1]) != "••••••••"
+    });
+    let keys = k.rows_at(&http, 0, "");
+    assert_eq!(hint_of(&keys[1]), "fake-api-token-0000-abcd");
+    assert!(k.keys(&keys[1]).contains(&"Ctrl+e hide".to_string()));
+    assert!(k.real_value("local", "http", "API_TOKEN").is_some());
+    // Leaving the profile's keys masks them and drops the real values.
+    settle(&mut k, &[0], "", |_| true);
+    assert!(k.env_reveal.is_none());
+    let held = &k.env["local"].entries;
+    assert!(
+        held.iter()
+            .filter(|e| e.secret)
+            .all(|e| e.value == "********")
+    );
+    assert_eq!(hint_of(&k.rows_at(&http, 0, "")[1]), "••••••••");
+    // Hiding the panel does too.
+    settle(&mut k, &http, "", |_| true);
+    k.toggle_env_reveal(&http, &waker());
+    settle(&mut k, &http, "", |k| k.shows_secrets("local"));
+    k.on_hide();
+    assert!(!k.shows_secrets("local"));
+    assert!(
+        k.env["local"]
+            .entries
+            .iter()
+            .all(|e| !e.value.contains("fake-"))
+    );
+}
+
+#[test]
+fn a_key_is_edited_with_its_real_value_and_saved_over_stdin_with_its_part() {
+    let (mut k, f) = fake();
+    let p = env_level(&mut k, "local");
+    let http = [p.clone(), vec![0]].concat();
+    let token = k.rows_at(&http, 0, "").remove(1);
+    let Action::Kludge(Op::EditKey(n)) = k.activate(&token) else {
+        panic!("Enter edits")
+    };
+    assert_eq!(
+        k.begin_edit(n, &waker()).as_deref(),
+        Some("fetching API_TOKEN…")
+    );
+    let t = Instant::now();
+    let got = loop {
+        if let Some(v) = k.take_edit_value() {
+            break v;
+        }
+        assert!(t.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(got.as_deref(), Ok("fake-api-token-0000-abcd"));
+    assert!(
+        calls(&f).contains(
+            &["profile", "show", "local", "--http", "--reveal", "--json"]
+                .map(String::from)
+                .to_vec()
+        )
+    );
+    let e = k.editing().unwrap();
+    assert!(e.secret && !e.new && e.part == "http");
+    let shows = |f: &Fake| {
+        calls(f)
+            .iter()
+            .filter(|c| c[..2] == ["profile", "show"])
+            .count()
+    };
+    let before = shows(&f);
+    assert_eq!(
+        k.save_edit("fake-new-value", &waker()).as_deref(),
+        Some("saving API_TOKEN…")
+    );
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("added NEW_KEY (secret)")
+    );
+    let inputs = f.inputs.lock().unwrap().clone();
+    assert_eq!(
+        inputs,
+        [(
+            [
+                "profile",
+                "set",
+                "local",
+                "API_TOKEN",
+                "--http",
+                "--secret",
+                "--json"
+            ]
+            .map(String::from)
+            .to_vec(),
+            "fake-new-value".to_string()
+        )]
+    );
+    assert!(calls(&f).iter().flatten().all(|a| a != "fake-new-value"));
+    assert!(k.editing().is_none());
+    // The profile's level loads again.
+    settle(&mut k, &http, "", |_| shows(&f) > before);
+    assert!(shows(&f) > before);
+    settle(&mut k, &http, "", |k| !loading(k, &http));
+    assert_eq!(texts(&k.rows_at(&http, 0, "")), ["baseUrl", "API_TOKEN"]);
+}
+
+#[test]
+fn ctrl_n_adds_a_key_to_the_part_and_ctrl_backspace_deletes_on_a_second_press() {
+    let (mut k, f) = fake();
+    let p = env_level(&mut k, "local");
+    // In `<name> env` the highlighted group picks the part.
+    let groups = k.rows_at(&p, 0, "");
+    assert!(k.begin_new(&p, Some(id_of(&groups[1]))));
+    assert_eq!(k.editing().unwrap().part, "env");
+    assert!(k.name_edit("2BAD").is_err());
+    assert!(k.name_edit("A-B").is_err());
+    k.name_edit("NEW_KEY").unwrap();
+    k.toggle_edit_secret();
+    k.toggle_edit_secret();
+    k.save_edit("v", &waker());
+    status_soon(&mut k);
+    let set = &f.inputs.lock().unwrap()[0].0;
+    assert_eq!(
+        set,
+        &[
+            "profile", "set", "local", "NEW_KEY", "--env", "--plain", "--json"
+        ]
+        .map(String::from)
+        .to_vec()
+    );
+    // In the HTTP group: --http. Not in a profile's keys: nothing.
+    let http = [p.clone(), vec![0]].concat();
+    settle(&mut k, &http, "", |k| !loading(k, &http));
+    assert!(k.begin_new(&http, None));
+    assert_eq!(k.editing().unwrap().part, "http");
+    k.cancel_edit();
+    assert!(!k.begin_new(&[1], None));
+    // Delete: the first press only asks.
+    let env = [p.clone(), vec![1]].concat();
+    settle(&mut k, &env, "", |k| !loading(k, &env));
+    let region = k.rows_at(&env, 0, "").remove(0);
+    assert_eq!(texts(std::slice::from_ref(&region)), ["AWS_REGION"]);
+    assert_eq!(
+        k.delete_key(id_of(&region), &waker()).as_deref(),
+        Some("Ctrl+Backspace again within 3 s to delete AWS_REGION")
+    );
+    assert!(!calls(&f).iter().any(|c| c[..2] == ["profile", "unset"]));
+    k.delete_key(id_of(&region), &waker());
+    assert_eq!(status_soon(&mut k).as_deref(), Some("deleted AWS_REGION"));
+    assert!(
+        calls(&f).contains(
+            &["profile", "unset", "local", "AWS_REGION", "--env", "--json"]
+                .map(String::from)
+                .to_vec()
+        )
+    );
+}
+
+#[test]
+fn an_older_kludge_shows_only_the_newer_kludge_row_in_a_profiles_keys() {
+    let (mut k, f) = fake_kludge(true);
+    let p = env_level(&mut k, "local");
+    let rows = k.rows_at(&p, 0, "");
+    assert_eq!(texts(&rows), [format!("({NEEDS_NEWER})")]);
+    assert_eq!(k.activate(&rows[0]), Action::Nothing);
+    assert!(!k.begin_new(&p, None));
+    assert_eq!(k.toggle_env_reveal(&p, &waker()), None);
+    assert!(
+        !calls(&f)
+            .iter()
+            .any(|c| c[..2] == ["profile", "set"] || c[..2] == ["profile", "unset"])
+    );
+}
+
+/// Live (3.9.0), against the installed `kludge` and a SCRATCH store only:
+/// run the test binary with `KLUDGE_DB_PATH`, `XDG_RUNTIME_DIR` and `HOME`
+/// pointing into a scratch directory (`HOME` holding `Downloads/` and
+/// `Desktop/` with collections to offer) and a server on 127.0.0.1:8080
+/// for the collection run. Refuses the real store. Imports a curl command
+/// and a file, links a Bruno folder, runs `Fake Postman`, and shows what
+/// the profile verbs say. `<test binary> kludge_live_scratch --ignored
+/// --nocapture`.
+#[test]
+#[ignore]
+fn kludge_live_scratch_imports_a_run_and_profile_env() {
+    let db = std::env::var("KLUDGE_DB_PATH").expect("KLUDGE_DB_PATH: a scratch store");
+    let home = std::env::var("HOME").unwrap();
+    // Never a real home (`/Users/<name>`) or the store under it.
+    assert!(
+        db.starts_with(&home) && Path::new(&home).parent() != Some(Path::new("/Users")),
+        "a scratch HOME and store only"
+    );
+    let bin = detect().expect("kludge installed");
+    let mut k = KludgeSource::new(bin);
+    assert_eq!(k.home.as_deref(), Some(Path::new(&home)));
+    settle(&mut k, &[], "", |k| k.active.is_some());
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    eprintln!("HTTP: {:?}", texts(&k.rows_at(&[1], 0, "")));
+    // Import curl, the command on stdin.
+    k.set_clipboard_curl(Some("curl http://127.0.0.1:8080/ping".into()));
+    let row = k.rows_at(&[1], 0, "").remove(1);
+    eprintln!("Import curl row hint: {}", hint_of(&row));
+    let Action::Kludge(Op::Run(n)) = k.activate(&row) else {
+        panic!()
+    };
+    let id = k.start_run(n, &waker()).unwrap();
+    let d = finished(&mut k, id);
+    eprintln!("{}: {:?}\n{}", d.title, d.body_state(), shown(&d));
+    eprintln!("footer: {:?}", status_soon(&mut k));
+    // Import file…: what the scratch Downloads and Desktop offer.
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    let level = [1, 2];
+    settle(&mut k, &level, "", |k| {
+        !texts(&k.rows_at(&level, 0, ""))[0].starts_with("(looking")
+    });
+    let rows = k.rows_at(&level, 0, "");
+    for r in &rows {
+        eprintln!(
+            "candidate: {} | {}",
+            texts(std::slice::from_ref(r))[0],
+            hint_of(r)
+        );
+    }
+    for r in rows
+        .iter()
+        .filter(|r| !matches!(r, Row::Node { dim: true, .. }))
+    {
+        let op = k.ctrl_enter(id_of(r));
+        let id = match op {
+            Some(Op::Link(n)) => k.start_linked(n, &waker()),
+            _ => match k.activate(r) {
+                Action::Kludge(Op::Run(n)) => k.start_run(n, &waker()),
+                _ => None,
+            },
+        }
+        .unwrap();
+        let d = finished(&mut k, id);
+        eprintln!("{}: {:?}\n{}", d.title, d.body_state(), shown(&d));
+        eprintln!("footer: {:?}", status_soon(&mut k));
+    }
+    // A collection run against the throwaway server.
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    let http = k.rows_at(&[1], 0, "");
+    eprintln!("HTTP now: {:?}", texts(&http));
+    let fake = http
+        .iter()
+        .find(|r| texts(std::slice::from_ref(*r))[0] == "Fake Postman")
+        .expect("the imported collection");
+    let Some(Op::Run(n)) = k.ctrl_enter(id_of(fake)) else {
+        panic!()
+    };
+    let id = k.start_run(n, &waker()).unwrap();
+    let d = finished(&mut k, id);
+    eprintln!("{}: {:?}\n{}", d.title, d.body_state(), shown(&d));
+    eprintln!("footer: {:?}", status_soon(&mut k));
+    // Profile env: what this Kludge says (5.18.0: needs a newer one).
+    let p = env_level(&mut k, "local");
+    eprintln!("local env: {:?}", texts(&k.rows_at(&p, 0, "")));
 }

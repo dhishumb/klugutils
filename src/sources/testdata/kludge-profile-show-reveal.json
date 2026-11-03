@@ -1,0 +1,6 @@
+[
+  {"part": "http", "key": "baseUrl", "value": "http://127.0.0.1:8080", "secret": false},
+  {"part": "http", "key": "API_TOKEN", "value": "fake-api-token-0000-abcd", "secret": true},
+  {"part": "env", "key": "AWS_REGION", "value": "us-east-1", "secret": false},
+  {"part": "env", "key": "DB_PASSWORD", "value": "fake-db-password-9999", "secret": true}
+]

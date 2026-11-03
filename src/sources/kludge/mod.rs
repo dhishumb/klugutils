@@ -4,8 +4,10 @@
 //!
 //! ```text
 //! Kludge
-//!   Profile: local      the profile HTTP and Cloud verbs use (`--profile`)
-//!   HTTP                Tokens, the collections tree (`http ls`), Help
+//!   Profile: local      the profile HTTP and Cloud verbs use (`--profile`),
+//!                       and each profile's keys (`<name> env`)
+//!   HTTP                Tokens, Import curl, Import file…, the collections
+//!                       tree (`http ls`), Help
 //!   Notes               text / related search, the category tree, Help
 //!   Code index (kg)     the verbs of `kg --help`: Search … Index, Help
 //!   Cloud               Login, Logout, S3, DynamoDB, Valkey, Vault, Help
@@ -30,9 +32,19 @@
 //! credentials in it are masked until `Ctrl+e` (`Span::secret`) and the
 //! token is dropped when its view closes.
 //!
+//! 3.9.0 does some of Kludge's busy work: `Import curl` (the newest curl
+//! command on the clipboard, on stdin) and `Import file…` (`http import`,
+//! candidates from `~/Downloads` and `~/Desktop`, `files.rs`), then HTTP
+//! loads again; `Ctrl+Enter` on a collection or folder runs it (`http
+//! run`); a run or send in a `REAL AWS` collection needs a second press.
+//! A profile's keys (`<name> env`, `profile show/set/unset`) are listed
+//! masked, revealed with `Ctrl+e`, edited with the value on stdin; their
+//! values sit in `env`, beside the tree, never in its nodes.
+//!
 //! The tree is an arena of nodes; a row's `id` is its node's index, so a
 //! detail view, a copy or a key can find what the row stands for.
 
+mod files;
 mod parse;
 mod run;
 
@@ -48,7 +60,7 @@ use super::{Action, Body, Detail, RunState, Source, SourceId, Span, Waker};
 use crate::app::Row;
 use crate::command::{self, Failure, Output, Pipe};
 use crate::platform::MOD_LABEL;
-pub use parse::NEEDS_NEWER;
+pub use parse::{NEEDS_NEWER, curl_command};
 use run::{Run, RunKind, RunOut, lock, run_tag, run_thread};
 
 /// The root entry, the breadcrumb's first crumb, the root-search prefix.
@@ -87,6 +99,15 @@ const TOKEN_TIMEOUT: Duration = Duration::from_secs(120);
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(90);
 const LOGOUT_TIMEOUT: Duration = Duration::from_secs(10);
 const INDEX_TIMEOUT: Duration = Duration::from_secs(600);
+/// An import (it parses a file; a big OpenAPI document takes a while) and
+/// a collection run (every request in it, in turn).
+const IMPORT_TIMEOUT: Duration = Duration::from_secs(120);
+const COLLECTION_TIMEOUT: Duration = Duration::from_secs(600);
+/// A second press within this long confirms (a REAL AWS run, a delete).
+pub const CONFIRM: Duration = Duration::from_secs(3);
+pub const COSTS_MONEY: &str = "costs money: Ctrl+Enter again within 3 s to run";
+/// What a secret value of a profile is until revealed (Kludge's own mask).
+const KLUDGE_MASK: &str = "********";
 
 /// Runs `kludge args…` (or `ply args…`): the real binary, or a fake in
 /// tests.
@@ -98,16 +119,31 @@ pub trait Runner: Send + Sync {
         cancel: Option<&AtomicBool>,
     ) -> (Option<i32>, Result<Output, Failure>);
 
-    /// `run`, handing the output to `sink` as it comes (a run view). The
-    /// default hands it over at the end, stdout then stderr (the fakes).
+    /// `run` with `input` on stdin (a value for `profile set`). The
+    /// default drops it (a fake records it).
+    fn run_in(
+        &self,
+        args: &[String],
+        input: Option<&[u8]>,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> (Option<i32>, Result<Output, Failure>) {
+        let _ = input;
+        self.run(args, timeout, cancel)
+    }
+
+    /// `run_in`, handing the output to `sink` as it comes (a run view).
+    /// The default hands it over at the end, stdout then stderr (the
+    /// fakes).
     fn stream(
         &self,
         args: &[String],
+        input: Option<&[u8]>,
         timeout: Duration,
         cancel: Option<&AtomicBool>,
         sink: &mut dyn FnMut(Pipe, &[u8]),
     ) -> (Option<i32>, Result<(), Failure>) {
-        let (code, r) = self.run(args, timeout, cancel);
+        let (code, r) = self.run_in(args, input, timeout, cancel);
         match r {
             Ok(o) => {
                 sink(Pipe::Out, o.text.as_bytes());
@@ -136,15 +172,27 @@ impl Runner for Bin {
         command::run_with(&self.0, &a, timeout, cancel, CAP)
     }
 
+    fn run_in(
+        &self,
+        args: &[String],
+        input: Option<&[u8]>,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> (Option<i32>, Result<Output, Failure>) {
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        command::run_input(&self.0, &a, input, timeout, cancel, CAP)
+    }
+
     fn stream(
         &self,
         args: &[String],
+        input: Option<&[u8]>,
         timeout: Duration,
         cancel: Option<&AtomicBool>,
         sink: &mut dyn FnMut(Pipe, &[u8]),
     ) -> (Option<i32>, Result<(), Failure>) {
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
-        command::stream(&self.0, &a, timeout, cancel, sink)
+        command::stream_input(&self.0, &a, input, timeout, cancel, sink)
     }
 }
 
@@ -220,6 +268,9 @@ pub enum QueryKind {
     KgSymbol,
     /// `kg show/why/neighbourhood/links <typed>`: one row, Enter runs it.
     Run(RunVerb),
+    /// `Import file…` (3.9.0): a typed path, then what `files::scan`
+    /// found; nothing runs until Enter.
+    ImportFile,
 }
 
 impl QueryKind {
@@ -233,6 +284,9 @@ impl QueryKind {
             QueryKind::Run(RunVerb::Why) => "type a symbol or repo:path#symbol, then Enter",
             QueryKind::Run(RunVerb::Neighbourhood) => "type a question, then Enter",
             QueryKind::Run(RunVerb::Links) => "type repo:path#symbol or repo:path, then Enter",
+            QueryKind::ImportFile => {
+                "type a path (~ works), or copy a collection to ~/Downloads or ~/Desktop"
+            }
         }
     }
 
@@ -252,6 +306,7 @@ impl QueryKind {
             QueryKind::KgSearch => v(&["kg", "search", q, "--k", "20", "--json"]),
             QueryKind::KgSymbol => v(&["kg", "symbol", q, "--json"]),
             QueryKind::Run(verb) => parse::run_args(verb, q),
+            QueryKind::ImportFile => v(&["http", "import", q]),
         }
     }
 
@@ -274,9 +329,37 @@ pub enum Item {
     ProfileFollow,
     Profile(String),
     Http,
-    Folder,
+    /// A collection or a folder: `collection[/folder…]`, what `http run`
+    /// takes.
+    Folder {
+        path: String,
+    },
     Request {
         path: String,
+    },
+    /// `Import curl`: the newest curl command on the clipboard.
+    ImportCurl,
+    /// A file or folder `http import` is given (`bruno`: a Bruno folder,
+    /// which `--link` can keep linked).
+    ImportPath {
+        path: String,
+        bruno: bool,
+    },
+    /// A profile's keys (`profile show`): `HTTP` and `Env` below.
+    ProfileEnv {
+        name: String,
+    },
+    /// The `HTTP` (`http`) or `Env` (`env`) part of a profile.
+    EnvPart {
+        profile: String,
+        part: String,
+    },
+    /// One key of a profile (its value is in `KludgeSource::env`).
+    EnvKey {
+        profile: String,
+        part: String,
+        key: String,
+        secret: bool,
     },
     Tokens,
     FetchAll,
@@ -382,6 +465,7 @@ impl Item {
                 | Item::ValkeyKey { .. }
                 | Item::VaultPath { .. }
                 | Item::DbTable { .. }
+                | Item::EnvKey { .. }
         )
     }
 
@@ -518,6 +602,10 @@ pub enum Op {
     SetProfile(String),
     /// Start node `n`'s run (unless it is running) and show its view.
     Run(usize),
+    /// The same, with `--link` (a Bruno folder's import).
+    Link(usize),
+    /// Edit node `n`'s value (a profile key): fetched, then the field.
+    EditKey(usize),
     /// Show node `n`'s last run.
     LastRun(usize),
     FetchAll,
@@ -534,9 +622,18 @@ pub enum Op {
 enum Target {
     Kids(usize),
     Detail(u64),
-    Query { node: usize, q: String },
+    Query {
+        node: usize,
+        q: String,
+    },
     Status,
     Run(Item),
+    /// `Import file…`'s candidates.
+    Scan,
+    /// A profile's values fetched again (`Ctrl+e`).
+    EnvValues,
+    /// The value an edit starts from (`EnvEdit::seq`).
+    Edit(u64),
 }
 
 /// `profile list`: (name, hint) per profile, and Kludge's active one.
@@ -559,6 +656,49 @@ enum Payload {
         status: String,
         token: Option<TokenInfo>,
     },
+    Scan(Vec<files::Candidate>),
+    /// `profile show`: the level (`Target::Kids`) or only the values
+    /// (`Target::EnvValues`), `revealed` with `--reveal`.
+    Env {
+        profile: String,
+        revealed: bool,
+        entries: Result<Vec<parse::EnvEntry>, String>,
+    },
+    EditValue(Result<String, String>),
+    /// A `profile set` or `unset` ended: the footer line; the profile's
+    /// level loads again.
+    Saved {
+        profile: String,
+        status: String,
+    },
+}
+
+/// A profile's values, as `profile show` gave them.
+struct EnvValues {
+    revealed: bool,
+    entries: Vec<parse::EnvEntry>,
+}
+
+/// A key being added or edited (the panel's field holds the name, then
+/// the value; this holds where it goes).
+pub struct EnvEdit {
+    pub profile: String,
+    /// `http` or `env`: always passed (`--http` / `--env`).
+    pub part: String,
+    /// Empty while a new key is being named.
+    pub key: String,
+    pub secret: bool,
+    pub new: bool,
+    seq: u64,
+    /// The real value fetched for an edit, until the panel takes it.
+    value: Option<Result<String, String>>,
+}
+
+/// The candidates of `Import file…` (node ids), and whether a scan runs.
+#[derive(Default)]
+struct Scan {
+    running: bool,
+    ids: Option<Vec<usize>>,
 }
 
 struct Done {
@@ -591,6 +731,21 @@ pub struct KludgeSource {
     /// The level `visit` saw last (a Ply session level lists again when
     /// it is entered).
     last_level: Option<usize>,
+    /// The newest curl command on the clipboard (the panel keeps it
+    /// current): what `Import curl` imports.
+    clip_curl: Option<String>,
+    scan: Scan,
+    /// `~`: where `Import file…` looks (`Downloads`, `Desktop`) and what
+    /// `~/` in a typed path means.
+    pub(crate) home: Option<PathBuf>,
+    /// A first press waiting for its second (`CONFIRM`): what it was for.
+    armed: Option<(String, Instant)>,
+    /// Profile values by profile name (`profile show`), masked unless
+    /// `env_reveal` names the profile.
+    env: HashMap<String, EnvValues>,
+    env_reveal: Option<String>,
+    edit: Option<EnvEdit>,
+    edit_seq: u64,
     status: Vec<String>,
     /// Bumped when the profile changes or the tree resets: work started
     /// before is dropped when it comes back.
@@ -693,6 +848,31 @@ fn call(
     })
 }
 
+/// `call` with `input` on stdin (a value for `profile set`; it never goes
+/// on the command line or into the log).
+fn call_in(
+    runner: &dyn Runner,
+    args: &[String],
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<Output, String> {
+    let t = Instant::now();
+    let (code, r) = runner.run_in(args, input, timeout, None);
+    let ms = t.elapsed().as_millis();
+    let verb = verb_of(args);
+    match code {
+        Some(c) => say!("kludge: {verb} exit {c} in {ms} ms"),
+        None => say!("kludge: {verb} did not finish ({ms} ms)"),
+    }
+    r.map_err(|f| match f {
+        Failure::Exit(err) if parse::needs_newer(&err) => NEEDS_NEWER.into(),
+        Failure::Exit(err) => parse::error_text(&err),
+        Failure::TimedOut => format!("kludge {verb} did not answer in {} s", timeout.as_secs()),
+        Failure::Cancelled => "cancelled".into(),
+        Failure::Spawn(e) => format!("kludge: {e}"),
+    })
+}
+
 /// A detail's text: stdout, or stderr when stdout is empty (Kludge prints
 /// its `--help` on stderr).
 fn text_of(o: Output) -> (String, bool) {
@@ -730,6 +910,14 @@ impl KludgeSource {
             picker: None,
             revealed: None,
             last_level: None,
+            clip_curl: None,
+            scan: Scan::default(),
+            home: home_dir(),
+            armed: None,
+            env: HashMap::new(),
+            env_reveal: None,
+            edit: None,
+            edit_seq: 0,
             status: Vec::new(),
             epoch: 0,
             tx,
@@ -801,6 +989,21 @@ impl KludgeSource {
         Some(at)
     }
 
+    /// Whether `path` stops resolving at a level that is (about to be)
+    /// loading.
+    fn reloading(&self, path: &[usize]) -> bool {
+        let mut at = 0;
+        for &i in path {
+            match self.child(at, i) {
+                Some(c) => at = c,
+                None => {
+                    return matches!(self.nodes[at].kids, Kids::Lazy(Load::Idle | Load::Loading));
+                }
+            }
+        }
+        false
+    }
+
     fn child(&self, at: usize, i: usize) -> Option<usize> {
         if i == PICK {
             self.picker
@@ -863,6 +1066,10 @@ impl KludgeSource {
             // (its end is still reported).
             self.runs.retain(|_, r| r.running());
             self.revealed = None;
+            self.env.clear();
+            self.env_reveal = None;
+            self.edit = None;
+            self.armed = None;
         }
         self.details.clear();
         for q in self.queries.values() {
@@ -944,8 +1151,17 @@ impl KludgeSource {
                             None => "Kludge's active".into(),
                         };
                         let mut v = vec![Built::leaf(&follow, "", Item::ProfileFollow)];
+                        let names: Vec<String> = list.iter().map(|(n, _)| n.clone()).collect();
                         v.extend(list.into_iter().map(|(name, hint)| {
                             Built::leaf(&name, &hint, Item::Profile(name.clone()))
+                        }));
+                        // Then each profile's keys, to look at and edit.
+                        v.extend(names.into_iter().map(|name| {
+                            Built::lazy(
+                                &format!("{name} env"),
+                                "its HTTP and Env keys",
+                                Item::ProfileEnv { name },
+                            )
                         }));
                         v
                     });
@@ -1001,6 +1217,74 @@ impl KludgeSource {
                         s.cancel = None;
                     }
                 }
+                (
+                    Target::Kids(n),
+                    Payload::Env {
+                        profile,
+                        revealed,
+                        entries,
+                    },
+                ) => {
+                    let r = entries.map(|list| {
+                        let groups = env_groups(&profile, &list);
+                        self.env.insert(
+                            profile,
+                            EnvValues {
+                                revealed,
+                                entries: list,
+                            },
+                        );
+                        groups
+                    });
+                    self.loaded(n, r);
+                }
+                (
+                    Target::EnvValues,
+                    Payload::Env {
+                        profile,
+                        entries,
+                        revealed,
+                    },
+                ) => match entries {
+                    // Still wanted: the reveal was not undone meanwhile.
+                    Ok(list) if self.env_reveal.as_deref() == Some(profile.as_str()) => {
+                        self.env.insert(
+                            profile,
+                            EnvValues {
+                                revealed,
+                                entries: list,
+                            },
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        self.env_reveal = None;
+                        self.status.push(e.lines().next().unwrap_or("").to_string());
+                    }
+                },
+                (Target::Edit(seq), Payload::EditValue(r)) => {
+                    if let Some(e) = self.edit.as_mut().filter(|e| e.seq == seq) {
+                        e.value = Some(r);
+                    }
+                }
+                (_, Payload::Saved { profile, status }) => {
+                    self.status.push(status);
+                    if let Some(n) = self.find(&Item::ProfileEnv { name: profile }) {
+                        self.idle_below(n);
+                    }
+                }
+                (Target::Scan, Payload::Scan(found)) => {
+                    let home = self.home.clone();
+                    let now = SystemTime::now();
+                    let ids = found
+                        .into_iter()
+                        .map(|c| self.insert(candidate_row(&c, home.as_deref(), now)))
+                        .collect();
+                    self.scan = Scan {
+                        running: false,
+                        ids: Some(ids),
+                    };
+                }
                 (_, Payload::Status(msg)) => self.status.push(msg),
                 (_, Payload::Tokens { list, copied }) => {
                     let (mut ok, mut bad, mut newer) = (0, 0, false);
@@ -1037,6 +1321,15 @@ impl KludgeSource {
         if ok && matches!(kind, Some(RunKind::Login | RunKind::Logout)) {
             self.reset_cloud();
         }
+        // An import adds a collection (or a request to `curl`).
+        if ok
+            && kind == Some(RunKind::Import)
+            && let Some(http) = self.find(&Item::Http)
+            && matches!(self.nodes[http].kids, Kids::Lazy(Load::Ready { .. }))
+        {
+            self.nodes[http].kids = Kids::Lazy(Load::Idle);
+            self.details.clear();
+        }
         if let (Item::Preset { prefix }, Some(info)) = (item, token) {
             self.tokens.insert(prefix.clone(), info);
         }
@@ -1052,10 +1345,14 @@ impl KludgeSource {
                 // The menu's own rows around what was listed.
                 match item {
                     Item::Http => {
+                        // Before the collections: an import that adds one
+                        // leaves these rows where they were.
                         v.insert(
                             0,
                             Built::lazy("Tokens", "the profile's token presets", Item::Tokens),
                         );
+                        v.insert(1, Built::leaf("Import curl", "", Item::ImportCurl));
+                        v.insert(2, Built::query("Import file…", QueryKind::ImportFile));
                         v.push(Built::help(Some("http")));
                     }
                     Item::Notes => {
@@ -1112,6 +1409,16 @@ impl KludgeSource {
                 wake,
                 list(with_p(a(&["http", "ls", "--json"])), parse::http_tree),
             ),
+            Item::ProfileEnv { name } => {
+                let revealed = self.env_reveal.as_deref() == Some(name.as_str());
+                let args = env_show_args(&name, None, revealed);
+                self.spawn(target, wake, move |r| Payload::Env {
+                    entries: call(r, &args, LIST_TIMEOUT, None)
+                        .and_then(|o| parse::env_entries(&o.text)),
+                    profile: name,
+                    revealed,
+                })
+            }
             Item::Notes => self.spawn(
                 target,
                 wake,
@@ -1319,6 +1626,10 @@ impl KludgeSource {
     /// A query level: debounce what is typed, then run the verb on it,
     /// killing the call it replaces.
     fn drive_query(&mut self, node: usize, kind: QueryKind, q: &str, wake: &Waker) {
+        if kind == QueryKind::ImportFile {
+            self.drive_import(node, q);
+            return;
+        }
         if let QueryKind::Run(verb) = kind {
             let have = self
                 .queries
@@ -1438,11 +1749,19 @@ impl KludgeSource {
                 Some(p) => parse::preset_hint(p, self.tokens.get(prefix), now_secs()),
                 None => node.hint.clone(),
             },
+            Item::ImportCurl => match &self.clip_curl {
+                Some(c) => format!("from the clipboard: {}", parse::curl_target(c)),
+                None => "no curl command on the clipboard".into(),
+            },
+            Item::EnvKey {
+                profile, part, key, ..
+            } => self.env_hint(profile, part, key),
             _ => node.hint.clone(),
         };
-        // A leaf with a run says how it is going.
+        // A leaf (or a collection) with a run says how it is going.
         let tag = match self.runs.get(&node.item) {
             Some(r) if tag.is_empty() && matches!(node.kids, Kids::Leaf) => run_tag(r),
+            Some(r) if matches!(node.item, Item::Folder { .. }) => run_tag(r),
             _ => tag,
         };
         Row::Node {
@@ -1526,6 +1845,9 @@ impl KludgeSource {
     }
 
     fn query_rows(&self, n: usize, kind: QueryKind, q: &str) -> Vec<Row> {
+        if kind == QueryKind::ImportFile {
+            return self.import_rows(n, q);
+        }
         if q.is_empty() {
             return vec![Self::info(kind.prompt(), INFO_ID)];
         }
@@ -1574,7 +1896,24 @@ impl KludgeSource {
             return Vec::new();
         };
         if child.is_some() {
-            return vec!["Enter open".into(), format!("{m}r reload")];
+            let mut v = vec!["Enter open".to_string()];
+            match self.node_of(*id).map(|n| &n.item) {
+                Some(item @ Item::Folder { path }) => {
+                    v.push(if costs_money(path) {
+                        format!("{m}Enter run (twice: costs money)")
+                    } else {
+                        format!("{m}Enter run")
+                    });
+                    if self.runs.contains_key(item) {
+                        v.push(format!("{m}o last run"));
+                    }
+                }
+                Some(Item::EnvPart { .. }) => v.push(format!("{m}n new key")),
+                Some(Item::ProfileEnv { name }) => v.push(self.reveal_key(name)),
+                _ => {}
+            }
+            v.push(format!("{m}r reload"));
+            return v;
         }
         if *dim {
             return if id & ERROR_ID != 0 && *id != INFO_ID {
@@ -1592,9 +1931,13 @@ impl KludgeSource {
                 .then(|| format!("{m}o last {what}"))
         };
         let mut v: Vec<String> = match &node.item {
-            Item::Request { .. } => vec![
+            Item::Request { path } => vec![
                 "Enter details".into(),
-                format!("{m}Enter send"),
+                if costs_money(path) {
+                    format!("{m}Enter send (twice: costs money)")
+                } else {
+                    format!("{m}Enter send")
+                },
                 format!("{m}c copy curl"),
                 format!("{m}t copy token"),
             ],
@@ -1617,12 +1960,26 @@ impl KludgeSource {
             Item::Profile(_) | Item::ProfileFollow => vec!["Enter use it".into()],
             Item::Session { .. } => vec!["Enter type it there".into()],
             Item::Run { .. } => vec!["Enter run".into()],
+            Item::ImportCurl => vec!["Enter import".into()],
+            Item::ImportPath { bruno: true, .. } => vec![
+                "Enter import".into(),
+                format!("{m}Enter import linked (--link)"),
+            ],
+            Item::ImportPath { .. } => vec!["Enter import".into()],
+            Item::EnvKey { profile, .. } => vec![
+                "Enter edit".into(),
+                format!("{m}c copy value"),
+                self.reveal_key(profile),
+                format!("{m}n new key"),
+                format!("{m}Backspace delete"),
+            ],
             _ => vec!["Enter details".into()],
         };
         let what = match &node.item {
             Item::Request { .. } => "send",
             Item::Preset { .. } => "fetch",
             Item::Login | Item::Logout => "run",
+            Item::ImportCurl | Item::ImportPath { .. } => "import",
             _ => "",
         };
         if !what.is_empty() {
@@ -1641,7 +1998,11 @@ impl KludgeSource {
             | Item::IndexRoot { .. }
             | Item::Login
             | Item::Logout
-            | Item::Preset { .. } => Some(Op::Run(n)),
+            | Item::Preset { .. }
+            | Item::Folder { .. }
+            | Item::ImportCurl
+            | Item::ImportPath { bruno: false, .. } => Some(Op::Run(n)),
+            Item::ImportPath { bruno: true, .. } => Some(Op::Link(n)),
             Item::Hit { file, line, .. } => Some(Op::Pick(vec![
                 self.bin.to_string_lossy().into_owned(),
                 format!("{file}:{line}"),
@@ -1661,7 +2022,12 @@ impl KludgeSource {
         match item {
             Item::Profile(p) => Action::Kludge(Op::SetProfile(p.clone())),
             Item::ProfileFollow => Action::Kludge(Op::SetProfile(String::new())),
-            Item::Login | Item::Logout | Item::Preset { .. } => Action::Kludge(Op::Run(n)),
+            Item::Login
+            | Item::Logout
+            | Item::Preset { .. }
+            | Item::ImportCurl
+            | Item::ImportPath { .. } => Action::Kludge(Op::Run(n)),
+            Item::EnvKey { .. } => Action::Kludge(Op::EditKey(n)),
             Item::FetchAll => Action::Kludge(Op::FetchAll),
             Item::IndexAll | Item::IndexRoot { .. } if self.runs.contains_key(item) => {
                 Action::Kludge(Op::LastRun(n))
@@ -1683,6 +2049,51 @@ impl KludgeSource {
     /// The output streams into the run while it goes; leaving the view
     /// does not stop it (`stop` does).
     pub fn start_run(&mut self, n: usize, wake: &Waker) -> Option<u64> {
+        self.launch(n, false, None, wake)
+    }
+
+    /// `start_run` with `--link` (a Bruno folder's import).
+    pub fn start_linked(&mut self, n: usize, wake: &Waker) -> Option<u64> {
+        self.launch(n, true, None, wake)
+    }
+
+    /// Clipboard `Ctrl+i`: import this curl command (`Import curl`'s run).
+    pub fn import_curl(&mut self, text: &str, wake: &Waker) -> Option<u64> {
+        let n = match self.find(&Item::ImportCurl) {
+            Some(n) => n,
+            // HTTP not loaded yet: a row of its own holds the run.
+            None => self.insert(Built::leaf("Import curl", "", Item::ImportCurl)),
+        };
+        self.launch(n, false, Some(text.to_string()), wake)
+    }
+
+    /// The newest curl command on the clipboard (None: there is none).
+    pub fn set_clipboard_curl(&mut self, cmd: Option<String>) {
+        self.clip_curl = cmd;
+    }
+
+    /// Whether a second press within `CONFIRM` of a first one for `what`
+    /// confirms it; a first press arms it.
+    fn confirm(&mut self, what: String) -> bool {
+        match &self.armed {
+            Some((w, at)) if *w == what && at.elapsed() < CONFIRM => {
+                self.armed = None;
+                true
+            }
+            _ => {
+                self.armed = Some((what, Instant::now()));
+                false
+            }
+        }
+    }
+
+    fn launch(
+        &mut self,
+        n: usize,
+        linked: bool,
+        input: Option<String>,
+        wake: &Waker,
+    ) -> Option<u64> {
         let node = self.nodes.get(n)?;
         let item = node.item.clone();
         let id = RUN_ID | n as u64;
@@ -1699,6 +2110,7 @@ impl KludgeSource {
             .map(str::to_string)
             .into_iter()
             .collect();
+        let mut stdin = None;
         let (kind, title, mut args, timeout) = match &item {
             Item::Request { path } => (
                 RunKind::Send,
@@ -1745,10 +2157,67 @@ impl KludgeSource {
                 s(&["kg", "index", root]),
                 INDEX_TIMEOUT,
             ),
+            Item::Folder { path } => {
+                let mut a = s(&["http", "run", path]);
+                // `http run` names the profile `--env`.
+                if !self.profile.is_empty() {
+                    a.extend(s(&["--env", &self.profile]));
+                }
+                (
+                    RunKind::Collection,
+                    format!("kludge http run {path}"),
+                    a,
+                    COLLECTION_TIMEOUT,
+                )
+            }
+            Item::ImportCurl => {
+                let Some(cmd) = input.or_else(|| self.clip_curl.clone()) else {
+                    self.status.push("no curl command on the clipboard".into());
+                    return None;
+                };
+                // On stdin, never on the command line (it can hold a token).
+                stdin = Some(cmd);
+                (
+                    RunKind::Import,
+                    "kludge http import --curl -".into(),
+                    s(&["http", "import", "--curl", "-"]),
+                    IMPORT_TIMEOUT,
+                )
+            }
+            Item::ImportPath { path, bruno } => {
+                let mut a = s(&["http", "import", path]);
+                let link = linked && *bruno;
+                if link {
+                    a.push("--link".into());
+                }
+                let short = files::shorten(Path::new(path), self.home.as_deref());
+                (
+                    RunKind::Import,
+                    format!(
+                        "kludge http import {short}{}",
+                        if link { " --link" } else { "" }
+                    ),
+                    a,
+                    IMPORT_TIMEOUT,
+                )
+            }
             _ => return None,
         };
         if matches!(kind, RunKind::Send | RunKind::Token) {
             args.extend(p);
+        }
+        // A REAL AWS collection: the first press only arms it.
+        let money = match &item {
+            Item::Request { path } | Item::Folder { path } => costs_money(path),
+            _ => false,
+        };
+        if money && !self.confirm(format!("run {item:?}")) {
+            self.status.push(COSTS_MONEY.into());
+            return None;
+        }
+        if !money {
+            // Something else ran: a first press waiting is forgotten.
+            self.armed = None;
         }
         let out = Arc::new(Mutex::new(RunOut {
             viewing: true,
@@ -1768,7 +2237,8 @@ impl KludgeSource {
         let wake = wake.clone();
         let epoch = self.epoch;
         std::thread::spawn(move || {
-            let payload = run_thread(&*runner, &args, timeout, &cancel, &out, kind, &title);
+            let input = stdin.as_deref().map(str::as_bytes);
+            let payload = run_thread(&*runner, &args, input, timeout, &cancel, &out, kind, &title);
             let _ = tx.send(Done {
                 epoch,
                 target: Target::Run(item),
@@ -1929,8 +2399,384 @@ impl KludgeSource {
                     Err(e) => e,
                 })
             }
+            // A profile's value: the real one, through the copy history
+            // skips; fetched revealed when only the mask is here.
+            (
+                Item::EnvKey {
+                    profile, part, key, ..
+                },
+                false,
+            ) => {
+                if let Some(v) = self.real_value(profile, part, key) {
+                    return Some(match crate::paste::copy_text(&v, false) {
+                        Ok(()) => format!("copied {key}"),
+                        Err(e) => e,
+                    });
+                }
+                let args = env_show_args(profile, Some(part), true);
+                let (part, key) = (part.clone(), key.clone());
+                self.spawn(Target::Status, wake, move |r| {
+                    let got = call(r, &args, LIST_TIMEOUT, None)
+                        .and_then(|o| parse::env_entries(&o.text))
+                        .and_then(|list| find_value(list, &part, &key));
+                    Payload::Status(match got.and_then(|v| crate::paste::copy_text(&v, false)) {
+                        Ok(()) => format!("copied {key}"),
+                        Err(e) => e.lines().next().unwrap_or("").to_string(),
+                    })
+                });
+                Some("fetching the value…".into())
+            }
             _ => None,
         }
+    }
+
+    // ───────── Import file… (3.9.0) ─────────
+
+    /// The typed text's row (a path), and a scan when the level is new.
+    fn drive_import(&mut self, node: usize, q: &str) {
+        let have = self
+            .queries
+            .get(&node)
+            .and_then(|s| s.results.as_ref())
+            .is_some_and(|(rq, _)| rq == q);
+        if have {
+            return;
+        }
+        let ids = if q.starts_with('/') || q.starts_with('~') {
+            let path = files::expand(q, self.home.as_deref());
+            let bruno = files::kind_of(&path, path.is_dir()) == Some(files::Kind::Bruno);
+            let hint = if bruno {
+                "Bruno folder · Ctrl+Enter keeps it linked"
+            } else if path.exists() {
+                "Enter imports it"
+            } else {
+                "not found (yet)"
+            };
+            let item = Item::ImportPath {
+                path: path.to_string_lossy().into_owned(),
+                bruno,
+            };
+            vec![self.insert(Built::leaf(&format!("Import {q}"), hint, item))]
+        } else {
+            Vec::new()
+        };
+        self.query_state(node).results = Some((q.to_string(), Ok(ids)));
+    }
+
+    /// Look in `~/Downloads` and `~/Desktop` on a thread (each time the
+    /// level is entered; what was found before shows meanwhile).
+    fn start_scan(&mut self, wake: &Waker) {
+        if self.scan.running {
+            return;
+        }
+        let Some(home) = self.home.clone() else {
+            self.scan.ids = Some(Vec::new());
+            return;
+        };
+        self.scan.running = true;
+        let roots = vec![home.join("Downloads"), home.join("Desktop")];
+        self.spawn(Target::Scan, wake, move |_| {
+            let t = Instant::now();
+            let found = files::scan(&roots, SystemTime::now());
+            say!(
+                "kludge: {} import candidates in {} ms",
+                found.len(),
+                t.elapsed().as_millis()
+            );
+            Payload::Scan(found)
+        });
+    }
+
+    fn import_rows(&self, n: usize, q: &str) -> Vec<Row> {
+        let mut out: Vec<Row> = match self.queries.get(&n).and_then(|s| s.results.as_ref()) {
+            Some((rq, Ok(ids))) if rq == q => ids
+                .iter()
+                .map(|&i| self.row(i, None, String::new()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let ql = q.to_lowercase();
+        let home = self.home.clone();
+        match &self.scan.ids {
+            None => out.push(Self::info("looking in ~/Downloads and ~/Desktop…", INFO_ID)),
+            Some(ids) => {
+                for &i in ids {
+                    let Item::ImportPath { path, .. } = &self.nodes[i].item else {
+                        continue;
+                    };
+                    let short = files::shorten(Path::new(path), home.as_deref());
+                    if super::matches(&short, &ql) || super::matches(path, &ql) {
+                        out.push(self.row(i, None, String::new()));
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            out.push(Self::info(QueryKind::ImportFile.prompt(), INFO_ID));
+        }
+        out
+    }
+
+    // ───────── profile env (3.9.0) ─────────
+
+    /// A key row's hint: its value, a secret one masked unless revealed.
+    fn env_hint(&self, profile: &str, part: &str, key: &str) -> String {
+        let Some(e) = self.entry(profile, part, key) else {
+            return String::new();
+        };
+        if e.secret && !self.shows_secrets(profile) {
+            super::mask(&e.value)
+        } else {
+            parse::one_line(&e.value)
+        }
+    }
+
+    fn entry(&self, profile: &str, part: &str, key: &str) -> Option<&parse::EnvEntry> {
+        self.env
+            .get(profile)?
+            .entries
+            .iter()
+            .find(|e| e.part == part && e.key == key)
+    }
+
+    fn shows_secrets(&self, profile: &str) -> bool {
+        self.env_reveal.as_deref() == Some(profile)
+            && self.env.get(profile).is_some_and(|v| v.revealed)
+    }
+
+    /// The real value when it is here (not secret, or revealed).
+    fn real_value(&self, profile: &str, part: &str, key: &str) -> Option<String> {
+        let e = self.entry(profile, part, key)?;
+        (!e.secret || self.shows_secrets(profile)).then(|| e.value.clone())
+    }
+
+    fn reveal_key(&self, profile: &str) -> String {
+        if self.env_reveal.as_deref() == Some(profile) {
+            format!("{MOD_LABEL}e hide")
+        } else {
+            format!("{MOD_LABEL}e reveal")
+        }
+    }
+
+    /// The profile whose keys `path` is in (its `<name> env` level or
+    /// below).
+    pub fn env_scope(&self, path: &[usize]) -> Option<String> {
+        let mut at = 0;
+        let mut found = None;
+        for &i in path {
+            at = self.child(at, i)?;
+            if let Item::ProfileEnv { name } = &self.nodes[at].item {
+                found = Some(name.clone());
+            }
+        }
+        found
+    }
+
+    /// `Ctrl+e` in a profile's keys: fetch them revealed, or mask them
+    /// again (the real values are dropped). The footer line.
+    pub fn toggle_env_reveal(&mut self, path: &[usize], wake: &Waker) -> Option<String> {
+        let profile = self.env_scope(path)?;
+        // Nothing listed (an older Kludge, a failed load): nothing to show.
+        if !self.env.contains_key(&profile) {
+            return None;
+        }
+        if self.env_reveal.as_deref() == Some(profile.as_str()) {
+            self.unreveal();
+            return Some("values hidden".into());
+        }
+        self.unreveal();
+        self.env_reveal = Some(profile.clone());
+        let args = env_show_args(&profile, None, true);
+        self.spawn(Target::EnvValues, wake, move |r| Payload::Env {
+            entries: call(r, &args, LIST_TIMEOUT, None).and_then(|o| parse::env_entries(&o.text)),
+            profile,
+            revealed: true,
+        });
+        Some("revealing…".into())
+    }
+
+    /// Mask the revealed profile again: its real secret values go.
+    fn unreveal(&mut self) {
+        let Some(p) = self.env_reveal.take() else {
+            return;
+        };
+        if let Some(v) = self.env.get_mut(&p) {
+            for e in v.entries.iter_mut().filter(|e| e.secret) {
+                e.value = KLUDGE_MASK.to_string();
+            }
+            v.revealed = false;
+        }
+    }
+
+    /// `Enter` on a key: fetch its real value for the edit field.
+    pub fn begin_edit(&mut self, n: usize, wake: &Waker) -> Option<String> {
+        let Item::EnvKey {
+            profile,
+            part,
+            key,
+            secret,
+        } = self.nodes.get(n)?.item.clone()
+        else {
+            return None;
+        };
+        self.edit_seq += 1;
+        let seq = self.edit_seq;
+        let args = env_show_args(&profile, Some(&part), true);
+        let (p2, k2) = (part.clone(), key.clone());
+        self.spawn(Target::Edit(seq), wake, move |r| {
+            Payload::EditValue(
+                call(r, &args, LIST_TIMEOUT, None)
+                    .and_then(|o| parse::env_entries(&o.text))
+                    .and_then(|list| find_value(list, &p2, &k2)),
+            )
+        });
+        let msg = format!("fetching {key}…");
+        self.edit = Some(EnvEdit {
+            profile,
+            part,
+            key,
+            secret,
+            new: false,
+            seq,
+            value: None,
+        });
+        Some(msg)
+    }
+
+    /// `Ctrl+n` at `path` with `row` highlighted: a new key in the part
+    /// the level (or the highlighted group) is. False when it is not one.
+    pub fn begin_new(&mut self, path: &[usize], row: Option<u64>) -> bool {
+        let level = self.resolve(path).map(|n| self.nodes[n].item.clone());
+        let at_row = row.and_then(|id| self.node_of(id)).map(|n| n.item.clone());
+        let target = match (level, at_row) {
+            (Some(Item::EnvPart { profile, part }), _) => Some((profile, part)),
+            (
+                Some(Item::ProfileEnv { .. }),
+                Some(Item::EnvPart { profile, part } | Item::EnvKey { profile, part, .. }),
+            ) => Some((profile, part)),
+            _ => None,
+        };
+        let Some((profile, part)) = target else {
+            return false;
+        };
+        self.edit_seq += 1;
+        self.edit = Some(EnvEdit {
+            profile,
+            part,
+            key: String::new(),
+            secret: false,
+            new: true,
+            seq: self.edit_seq,
+            value: None,
+        });
+        true
+    }
+
+    /// The new key's name, typed: checked, kept. Err: why not.
+    pub fn name_edit(&mut self, name: &str) -> Result<(), String> {
+        let e = self.edit.as_mut().ok_or("nothing being added")?;
+        let name = name.trim();
+        if !parse::valid_key(name) {
+            return Err("a key is letters, digits and _, not starting with a digit".into());
+        }
+        e.key = name.to_string();
+        Ok(())
+    }
+
+    pub fn editing(&self) -> Option<&EnvEdit> {
+        self.edit.as_ref()
+    }
+
+    /// The fetched value an edit starts from, once (the panel puts it in
+    /// its field); an error ends the edit.
+    pub fn take_edit_value(&mut self) -> Option<Result<String, String>> {
+        self.receive();
+        let r = self.edit.as_mut()?.value.take()?;
+        if r.is_err() {
+            self.edit = None;
+        }
+        Some(r)
+    }
+
+    pub fn toggle_edit_secret(&mut self) {
+        if let Some(e) = self.edit.as_mut() {
+            e.secret = !e.secret;
+        }
+    }
+
+    pub fn cancel_edit(&mut self) {
+        self.edit = None;
+    }
+
+    /// Enter in the value field: `profile set` with the value on stdin
+    /// and the part always named. The footer line.
+    pub fn save_edit(&mut self, value: &str, wake: &Waker) -> Option<String> {
+        let e = self.edit.take()?;
+        if e.key.is_empty() {
+            return None;
+        }
+        let args: Vec<String> = [
+            "profile",
+            "set",
+            &e.profile,
+            &e.key,
+            part_flag(&e.part),
+            if e.secret { "--secret" } else { "--plain" },
+            "--json",
+        ]
+        .iter()
+        .map(|x| x.to_string())
+        .collect();
+        let input = value.as_bytes().to_vec();
+        let (profile, key) = (e.profile.clone(), e.key.clone());
+        self.spawn(Target::Status, wake, move |r| {
+            let got = call_in(r, &args, Some(&input), LIST_TIMEOUT)
+                .and_then(|o| parse::set_answer(&o.text));
+            Payload::Saved {
+                profile,
+                status: match got {
+                    Ok(line) => line,
+                    Err(e) => format!("{key}: {}", e.lines().next().unwrap_or("")),
+                },
+            }
+        });
+        Some(format!("saving {}…", e.key))
+    }
+
+    /// `Ctrl+Backspace` on a key: a second press within `CONFIRM`
+    /// deletes it (`profile unset`, the part named). The footer line.
+    pub fn delete_key(&mut self, id: u64, wake: &Waker) -> Option<String> {
+        let Item::EnvKey {
+            profile, part, key, ..
+        } = self.node_of(id)?.item.clone()
+        else {
+            return None;
+        };
+        if !self.confirm(format!("unset {profile} {part} {key}")) {
+            return Some(format!("Ctrl+Backspace again within 3 s to delete {key}"));
+        }
+        let args: Vec<String> = [
+            "profile",
+            "unset",
+            &profile,
+            &key,
+            part_flag(&part),
+            "--json",
+        ]
+        .iter()
+        .map(|x| x.to_string())
+        .collect();
+        self.spawn(Target::Status, wake, move |r| {
+            let got = call(r, &args, LIST_TIMEOUT, None).and_then(|o| parse::unset_answer(&o.text));
+            Payload::Saved {
+                profile,
+                status: match got {
+                    Ok(line) => line,
+                    Err(e) => format!("{key}: {}", e.lines().next().unwrap_or("")),
+                },
+            }
+        });
+        Some("deleting…".into())
     }
 
     /// `Fetch all`: each preset's token in turn, in the background; the
@@ -1999,6 +2845,7 @@ fn empty_line(item: &Item) -> &'static str {
         Item::Table { .. } => "no items",
         Item::Valkey => "no keys",
         Item::Vault | Item::VaultPath { .. } => "nothing here",
+        Item::ProfileEnv { .. } | Item::EnvPart { .. } => "no keys (Ctrl+n adds one)",
         _ => "nothing here",
     }
 }
@@ -2064,7 +2911,12 @@ impl Source for KludgeSource {
 
     fn rows_at(&self, path: &[usize], _section: usize, query: &str) -> Vec<Row> {
         let Some(n) = self.resolve(path) else {
-            return Vec::new();
+            // A level above is loading again (HTTP after an import).
+            return if self.reloading(path) {
+                vec![Self::info("loading…", INFO_ID)]
+            } else {
+                Vec::new()
+            };
         };
         let q = query.trim();
         if let Item::Query(kind) = self.nodes[n].item {
@@ -2169,16 +3021,33 @@ impl Source for KludgeSource {
         if let Some(pm) = self.find(&Item::ProfileMenu) {
             self.ensure(pm, wake);
         }
-        let Some(n) = self.resolve(path) else {
-            return;
-        };
-        // The Ply sessions are listed afresh each time the level is entered.
+        // Every level along the path loads (one above the shown level can
+        // be loading again: HTTP after an import, a profile after a save).
+        let mut n = 0;
+        for &i in path {
+            self.ensure(n, wake);
+            let Some(c) = self.child(n, i) else {
+                return;
+            };
+            n = c;
+        }
+        // Leaving a profile's keys masks them again.
+        if let Some(p) = &self.env_reveal
+            && self.env_scope(path).as_ref() != Some(p)
+        {
+            self.unreveal();
+        }
+        // The Ply sessions are listed afresh each time the level is
+        // entered; `Import file…` looks for files again.
         if self.last_level != Some(n) {
             self.last_level = Some(n);
             if matches!(self.nodes[n].item, Item::Sessions { .. })
                 && !matches!(self.nodes[n].kids, Kids::Lazy(Load::Loading))
             {
                 self.nodes[n].kids = Kids::Lazy(Load::Idle);
+            }
+            if self.nodes[n].item == Item::Query(QueryKind::ImportFile) {
+                self.start_scan(wake);
             }
         }
         if let Item::Query(kind) = self.nodes[n].item {
@@ -2290,6 +3159,12 @@ impl Source for KludgeSource {
     fn take_status(&mut self) -> Option<String> {
         self.receive();
         self.status.pop()
+    }
+
+    /// Revealed profile values and an edit do not outlive the panel.
+    fn on_hide(&mut self) {
+        self.unreveal();
+        self.edit = None;
     }
 
     /// A token view drops its token; a revealed `http show` goes.
@@ -2416,6 +3291,112 @@ impl KludgeSource {
         a.extend(self.pflag());
         Some(a)
     }
+}
+
+/// A collection whose name says it costs money (`… (REAL AWS - costs
+/// money …)`): its runs and sends need a second press.
+pub fn costs_money(path: &str) -> bool {
+    path.split('/')
+        .next()
+        .is_some_and(|c| c.to_ascii_uppercase().contains("REAL AWS"))
+}
+
+fn home_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf())
+}
+
+/// An `Import file…` candidate's row: its name, then what it looks like,
+/// where it is and how old.
+fn candidate_row(c: &files::Candidate, home: Option<&Path>, now: SystemTime) -> Built {
+    let name = c.path.file_name().map_or_else(
+        || c.path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let bruno = c.kind == files::Kind::Bruno;
+    let text = if bruno { format!("{name}/") } else { name };
+    let dir = c
+        .path
+        .parent()
+        .map_or(String::new(), |d| files::shorten(d, home));
+    let hint = format!(
+        "{} · {dir} · {}",
+        c.kind.label(),
+        files::age_words(c.modified, now)
+    );
+    Built::leaf(
+        &text,
+        &hint,
+        Item::ImportPath {
+            path: c.path.to_string_lossy().into_owned(),
+            bruno,
+        },
+    )
+}
+
+fn part_flag(part: &str) -> &'static str {
+    if part == "http" { "--http" } else { "--env" }
+}
+
+/// `profile show <name> [--http|--env | --all] [--reveal] --json`.
+fn env_show_args(name: &str, part: Option<&str>, reveal: bool) -> Vec<String> {
+    let mut a: Vec<String> = ["profile", "show", name]
+        .iter()
+        .map(|x| x.to_string())
+        .collect();
+    a.push(part.map_or("--all", part_flag).to_string());
+    if reveal {
+        a.push("--reveal".into());
+    }
+    a.push("--json".into());
+    a
+}
+
+/// A profile's level: `HTTP`, then `Env`, each with its keys in
+/// Kludge's order.
+fn env_groups(profile: &str, list: &[parse::EnvEntry]) -> Vec<Built> {
+    [("HTTP", "http"), ("Env", "env")]
+        .into_iter()
+        .map(|(label, part)| {
+            let keys = list
+                .iter()
+                .filter(|e| e.part == part)
+                .map(|e| {
+                    Built::leaf(
+                        &e.key,
+                        "",
+                        Item::EnvKey {
+                            profile: profile.to_string(),
+                            part: part.to_string(),
+                            key: e.key.clone(),
+                            secret: e.secret,
+                        },
+                    )
+                })
+                .collect();
+            let hint = if part == "http" {
+                "the HTTP tab's {{KEY}}"
+            } else {
+                "the environment of what a session spawns"
+            };
+            Built::group(
+                label,
+                hint,
+                Item::EnvPart {
+                    profile: profile.to_string(),
+                    part: part.to_string(),
+                },
+                keys,
+            )
+        })
+        .collect()
+}
+
+/// The value of `part`/`key` in a `profile show` answer.
+fn find_value(list: Vec<parse::EnvEntry>, part: &str, key: &str) -> Result<String, String> {
+    list.into_iter()
+        .find(|e| e.part == part && e.key == key)
+        .map(|e| e.value)
+        .ok_or_else(|| format!("{key} is no longer in the profile"))
 }
 
 fn at_elapsed(k: &Kids) -> Duration {

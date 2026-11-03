@@ -1,0 +1,32 @@
+kludge profile - profiles (KEY=value sets, stored in ~/.kludge/kludge.db)
+
+A profile has two parts: http (the HTTP tab's {{KEY}}) and env (the
+environment of what a session spawns: the inline terminal, chat !sh,
+debug launches, git, the coder loop's test command).
+
+USAGE:
+  kludge profile list                          Profiles: http / env var counts,
+                                                  secrets, last saved.
+  kludge profile export <name> [--http|--env|--all]
+                                                  Print a part as .env text (real
+                                                  values; default --env; --all marks
+                                                  both with # [http] / # [env]).
+  kludge profile import <name> <file> [--http|--env]
+                                                  Merge a .env file (`-` = stdin) into
+                                                  a part (default --env; # [http] /
+                                                  # [env] markers in the file win);
+                                                  existing keys are overwritten, bad
+                                                  lines refused.
+
+Each session's active profile is its own (profile:<name> in the tab bar;
+`s` in the Settings tab, Enter in the HTTP sidebar's Profiles view);
+[profiles] active is where a session starts. With a server running,
+import saves through it and every session re-reads.
+Error: 
+   0: [91mprofile: unknown or malformed subcommand - see above[0m
+
+Location:
+   [35mcrates/kludge-core/src/profile_cmd.rs[0m:[35m206[0m
+
+Backtrace omitted. Run with RUST_BACKTRACE=1 environment variable to display it.
+Run with RUST_BACKTRACE=full to include source snippets.

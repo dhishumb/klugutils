@@ -1,0 +1,2 @@
+imported curl (curl): 1 request(s), 0 folder(s)
+  request `GET /ping` added to the curl collection

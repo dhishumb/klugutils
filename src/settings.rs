@@ -327,8 +327,8 @@ impl Form {
         }
         note(
             ui,
-            "Passed as --profile to Kludge's HTTP and Cloud verbs. The panel's \
-             Kludge › Profile row picks one too.",
+            "Passed as --profile to Kludge's HTTP and Cloud verbs (as --env to a \
+             collection run). The panel's Kludge › Profile row picks one too.",
         );
     }
 }

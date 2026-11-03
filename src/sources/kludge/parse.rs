@@ -3,7 +3,10 @@
 //! real output from this machine, except the 3.8.0 verbs (`http presets`,
 //! `http token --preset`, `cloud login`), written from the shapes Kludge
 //! 5.18.0 announced, with fake values; `kludge-old-*.txt` are what 5.17.0
-//! says to them.
+//! says to them. 3.9.0: `http import` and `http run` output measured
+//! against a scratch store with 5.18.0; the profile verbs (`profile
+//! show/set/unset`, planned for 5.19.0) from their announced shapes, with
+//! fake values, and `kludge-old-profile.txt` what 5.18.0 says to them.
 
 use std::collections::BTreeMap;
 
@@ -32,14 +35,16 @@ pub fn http_tree(json: &str) -> Result<Vec<Built>, String> {
         let parts: Vec<&str> = r.path.split('/').collect();
         let (name, groups) = parts.split_last().ok_or("http ls: an empty path")?;
         let mut level = &mut top;
-        for g in groups {
+        for (depth, g) in groups.iter().enumerate() {
             let i = match level
                 .iter()
-                .position(|b| b.item == Item::Folder && b.text == *g)
+                .position(|b| matches!(b.item, Item::Folder { .. }) && b.text == *g)
             {
                 Some(i) => i,
                 None => {
-                    level.push(Built::group(g, "", Item::Folder, Vec::new()));
+                    // What `http run` takes: `collection[/folder…]`.
+                    let path = groups[..=depth].join("/");
+                    level.push(Built::group(g, "", Item::Folder { path }, Vec::new()));
                     level.len() - 1
                 }
             };
@@ -780,6 +785,131 @@ pub fn one_line(t: &str) -> String {
         .collect()
 }
 
+/// A curl command in clipboard text: `curl ` after trimming, a shell
+/// prompt (`$ `) allowed in front. The command without the prompt.
+pub fn curl_command(text: &str) -> Option<&str> {
+    let t = text.trim();
+    let t = t.strip_prefix('$').map_or(t, str::trim_start);
+    let rest = t.strip_prefix("curl")?;
+    rest.starts_with([' ', '\t', '\\']).then_some(t)
+}
+
+/// What a curl command is shown as: its method and URL, the URL's query
+/// cut (`?…`); never its headers or body, which can hold tokens.
+pub fn curl_target(cmd: &str) -> String {
+    let words: Vec<String> = cmd
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c| c == '\'' || c == '"').to_string())
+        .collect();
+    let mut method = None;
+    let mut data = false;
+    let mut url = None;
+    let mut i = 1;
+    while i < words.len() {
+        let w = words[i].as_str();
+        match w {
+            "-X" | "--request" => {
+                method = words.get(i + 1).cloned();
+                i += 1;
+            }
+            _ if w.starts_with("-X") && w.len() > 2 => method = Some(w[2..].to_string()),
+            "-d" | "--data" | "--data-raw" | "--data-binary" | "--json" | "-F" | "--form" => {
+                data = true
+            }
+            _ if url.is_none() && (w.starts_with("http://") || w.starts_with("https://")) => {
+                url = Some(w.to_string())
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let method = method.unwrap_or_else(|| if data { "POST" } else { "GET" }.into());
+    let url = url.map_or("(no URL)".to_string(), |u| match u.split_once('?') {
+        Some((base, _)) => format!("{base}?…"),
+        None => u,
+    });
+    format!("{} {url}", method.to_uppercase())
+}
+
+/// The line an import ends with on stderr (`imported curl (curl): 1
+/// request(s), 0 folder(s)`), for the footer.
+pub fn imported_line(text: &str) -> Option<&str> {
+    text.lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("imported "))
+}
+
+/// The line `http run` ends with (`run Fake: 1 passed, 1 failed | 5
+/// ms`), for the footer.
+pub fn run_line(text: &str) -> Option<&str> {
+    text.lines()
+        .map(str::trim)
+        .rfind(|l| l.starts_with("run ") && l.contains(" passed"))
+}
+
+/// One key of a profile (`profile show --json`): `part` is `http` or
+/// `env`; `value` is `********` for a secret unless `--reveal`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct EnvEntry {
+    pub part: String,
+    pub key: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub secret: bool,
+}
+
+/// `profile show <name> --all --json`: `[{part, key, value, secret}]`.
+pub fn env_entries(json: &str) -> Result<Vec<EnvEntry>, String> {
+    serde_json::from_str(json).map_err(|e| format!("profile show: {e}"))
+}
+
+/// `profile set … --json`: `{profile, part, key, secret, created}` (the
+/// value is never in it). The footer line.
+pub fn set_answer(json: &str) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct A {
+        key: String,
+        #[serde(default)]
+        secret: bool,
+        #[serde(default)]
+        created: bool,
+    }
+    let a: A = serde_json::from_str(json).map_err(|e| format!("profile set: {e}"))?;
+    let what = if a.created { "added" } else { "saved" };
+    let secret = if a.secret { " (secret)" } else { "" };
+    Ok(format!("{what} {}{secret}", a.key))
+}
+
+/// `profile unset … --json`: `{profile, removed: [{part, key}]}`. The
+/// footer line.
+pub fn unset_answer(json: &str) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct Gone {
+        key: String,
+    }
+    #[derive(Deserialize)]
+    struct A {
+        #[serde(default)]
+        removed: Vec<Gone>,
+    }
+    let a: A = serde_json::from_str(json).map_err(|e| format!("profile unset: {e}"))?;
+    let keys: Vec<String> = a.removed.into_iter().map(|g| g.key).collect();
+    Ok(if keys.is_empty() {
+        "nothing removed".into()
+    } else {
+        format!("deleted {}", keys.join(", "))
+    })
+}
+
+/// A profile key name Kludge takes: `[A-Za-z_][A-Za-z0-9_]*`.
+pub fn valid_key(k: &str) -> bool {
+    let mut c = k.chars();
+    c.next()
+        .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
+        && c.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::BuiltKids;
@@ -1105,5 +1235,102 @@ mod tests {
         let l = r#"  "client_secret": "a\"b", "n": 1"#;
         assert_eq!(secret_span(l).map(|r| &l[r]), Some(r#"a\"b"#));
         assert_eq!(secret_span(r#""password": """#), None);
+    }
+
+    const IMPORT: &str = include_str!("../testdata/kludge-http-import.txt");
+    const IMPORT_CURL: &str = include_str!("../testdata/kludge-http-import-curl.txt");
+    const IMPORT_CURL_BAD: &str = include_str!("../testdata/kludge-http-import-curl-bad.txt");
+    const HTTP_RUN: &str = include_str!("../testdata/kludge-http-run.txt");
+    const OLD_PROFILE: &str = include_str!("../testdata/kludge-old-profile.txt");
+    const PROFILE_SHOW: &str = include_str!("../testdata/kludge-profile-show.json");
+    const PROFILE_SHOW_REVEAL: &str = include_str!("../testdata/kludge-profile-show-reveal.json");
+    const PROFILE_SET: &str = include_str!("../testdata/kludge-profile-set.json");
+    const PROFILE_UNSET: &str = include_str!("../testdata/kludge-profile-unset.json");
+
+    #[test]
+    fn curl_commands_are_told_from_other_text_and_shown_without_headers() {
+        assert_eq!(curl_command("  curl http://x\n"), Some("curl http://x"));
+        assert_eq!(curl_command("$ curl -s http://x"), Some("curl -s http://x"));
+        assert_eq!(curl_command("$curl http://x"), Some("curl http://x"));
+        assert_eq!(
+            curl_command("curl \\\n  http://x"),
+            Some("curl \\\n  http://x")
+        );
+        assert_eq!(curl_command("curly braces"), None);
+        assert_eq!(curl_command("curl"), None);
+        assert_eq!(curl_command("echo curl http://x"), None);
+        let c = "curl -X post 'https://api.test/v1/items?api_key=fake-key-1234' \
+                 -H 'Authorization: Bearer fake-token-5678' -d '{}'";
+        assert_eq!(curl_target(c), "POST https://api.test/v1/items?…");
+        assert!(!curl_target(c).contains("fake"));
+        assert_eq!(
+            curl_target("curl -d a=1 http://127.0.0.1:8080/ping"),
+            "POST http://127.0.0.1:8080/ping"
+        );
+        assert_eq!(curl_target("curl -XPUT http://h/x"), "PUT http://h/x");
+        assert_eq!(curl_target("curl localhost"), "GET (no URL)");
+    }
+
+    #[test]
+    fn import_and_run_end_with_a_line_for_the_footer() {
+        assert_eq!(
+            imported_line(IMPORT),
+            Some("imported Fake Postman (2) (Postman v2.1): 2 request(s), 1 folder(s)")
+        );
+        assert_eq!(
+            imported_line(IMPORT_CURL),
+            Some("imported curl (curl): 1 request(s), 0 folder(s)")
+        );
+        assert_eq!(imported_line(IMPORT_CURL_BAD), None);
+        assert_eq!(
+            error_text(IMPORT_CURL_BAD),
+            "http import --curl: the command starts with `curl`"
+        );
+        assert_eq!(
+            run_line(HTTP_RUN),
+            Some("run Fake Postman: 1 passed, 1 failed | 4 ms")
+        );
+        assert_eq!(run_line("PASS  GET  ping  200  0 ms"), None);
+    }
+
+    #[test]
+    fn profile_verbs_old_and_new() {
+        assert!(needs_newer(OLD_PROFILE), "5.18.0 knows no profile show");
+        let masked = env_entries(PROFILE_SHOW).unwrap();
+        let keys: Vec<(&str, &str, bool)> = masked
+            .iter()
+            .map(|e| (e.part.as_str(), e.key.as_str(), e.secret))
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                ("http", "baseUrl", false),
+                ("http", "API_TOKEN", true),
+                ("env", "AWS_REGION", false),
+                ("env", "DB_PASSWORD", true),
+            ]
+        );
+        assert!(
+            masked
+                .iter()
+                .filter(|e| e.secret)
+                .all(|e| e.value == "********")
+        );
+        let real = env_entries(PROFILE_SHOW_REVEAL).unwrap();
+        assert_eq!(real[1].value, "fake-api-token-0000-abcd");
+        assert_eq!(set_answer(PROFILE_SET).unwrap(), "added NEW_KEY (secret)");
+        assert_eq!(
+            set_answer(r#"{"profile":"p","part":"env","key":"K","secret":false,"created":false}"#)
+                .unwrap(),
+            "saved K"
+        );
+        assert_eq!(unset_answer(PROFILE_UNSET).unwrap(), "deleted AWS_REGION");
+        assert!(env_entries("not json").is_err());
+        for good in ["A", "_x", "AWS_REGION_2", "baseUrl"] {
+            assert!(valid_key(good), "{good}");
+        }
+        for bad in ["", "2A", "A-B", "A B", "é"] {
+            assert!(!valid_key(bad), "{bad}");
+        }
     }
 }

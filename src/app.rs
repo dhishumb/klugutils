@@ -47,6 +47,12 @@ enum Mode {
         id: u64,
         is_secret: bool,
     },
+    /// The search field is the name of a new key of a Kludge profile
+    /// (3.9.0; where it goes is `KludgeSource::editing`).
+    KludgeKey,
+    /// The search field is the value of a Kludge profile's key, drawn as
+    /// a password for a secret until Ctrl+e (`value_shown`).
+    KludgeValue,
 }
 
 /// Where the panel is: the list of sources, or inside one.
@@ -352,6 +358,18 @@ fn hint_text(view: &View, reg: &Registry, mode: Mode) -> String {
             is_secret: true, ..
         } => "Rename secret, then Enter".into(),
         Mode::Rename { .. } => "Name this item (empty clears), then Enter".into(),
+        Mode::KludgeKey | Mode::KludgeValue => {
+            let Some(e) = reg.kludge.as_ref().and_then(|k| k.editing()) else {
+                return String::new();
+            };
+            let part = if e.part == "http" { "HTTP" } else { "Env" };
+            let new = if e.new { "new " } else { "" };
+            if mode == Mode::KludgeKey {
+                format!("Name the new {part} key of {}, then Enter", e.profile)
+            } else {
+                format!("Value of {new}{} ({} {part}), then Enter", e.key, e.profile)
+            }
+        }
         Mode::Search => match view {
             View::Root => "Search".into(),
             View::In { source, trail, .. } => match reg.get(*source) {
@@ -463,6 +481,8 @@ pub struct PluckApp {
     detail: Option<OpenDetail>,
     /// The detail's secrets are shown (`Ctrl+e`); off when it closes.
     revealed: bool,
+    /// A Kludge key's value field shows a secret as typed (`Ctrl+e`).
+    value_shown: bool,
     /// The detail's scroll offset last frame, and one asked for by a key.
     detail_offset: f32,
     detail_scroll: Option<f32>,
@@ -549,6 +569,7 @@ impl PluckApp {
             status: None,
             detail: None,
             revealed: false,
+            value_shown: false,
             detail_offset: 0.0,
             detail_scroll: None,
             search_from: None,
@@ -592,6 +613,7 @@ impl PluckApp {
             status: None,
             detail: None,
             revealed: false,
+            value_shown: false,
             detail_offset: 0.0,
             detail_scroll: None,
             search_from: None,
@@ -650,6 +672,10 @@ impl PluckApp {
                 let live: std::collections::HashSet<u64> =
                     snap.items.iter().map(|i| i.id).collect();
                 self.thumbs.retain(|id, _| live.contains(id));
+                let curl = newest_curl(&snap.items);
+                if let Some(k) = self.registry.kludge.as_mut() {
+                    k.set_clipboard_curl(curl);
+                }
             }
         }
     }
@@ -781,7 +807,9 @@ impl PluckApp {
     fn rows(&self) -> Vec<Row> {
         let q = match self.mode {
             Mode::Search => self.query.trim(),
-            Mode::SaveSecret { .. } | Mode::Rename { .. } => "",
+            Mode::SaveSecret { .. } | Mode::Rename { .. } | Mode::KludgeKey | Mode::KludgeValue => {
+                ""
+            }
         };
         match &self.view {
             View::Root => root_rows(&self.registry, q),
@@ -821,6 +849,11 @@ impl PluckApp {
         }
         self.query.clear();
         self.mode = Mode::Search;
+        self.value_shown = false;
+        // A Kludge key edit does not follow to another view.
+        if let Some(k) = self.registry.kludge.as_mut() {
+            k.cancel_edit();
+        }
         self.selected = 0;
         self.scroll_to_selected = true;
         self.focus_search = true;
@@ -933,7 +966,12 @@ impl PluckApp {
             return;
         }
         let wake = self.waker(ctx);
-        let query = self.query.trim().to_string();
+        // While the field holds a name or a value it is not a search (a
+        // Kludge value never reaches a source's query).
+        let query = match self.mode {
+            Mode::Search => self.query.trim().to_string(),
+            _ => String::new(),
+        };
         let ids: Vec<SourceId> = match &self.view {
             View::Root => self
                 .registry
@@ -962,6 +1000,37 @@ impl PluckApp {
             }
             if let Some(msg) = s.take_status() {
                 self.status = Some((msg, Instant::now()));
+            }
+        }
+        // A run view shown over another source (Clipboard's Ctrl+i) still
+        // reports its end.
+        if let Some(d) = &self.detail
+            && Some(d.source) != self.open_source()
+            && let Some(msg) = self
+                .registry
+                .get_mut(d.source)
+                .and_then(|s| s.take_status())
+        {
+            self.status = Some((msg, Instant::now()));
+        }
+        // A Kludge key's value arrived: edit it in the search field.
+        if self.open_source() == Some(SourceId::Kludge)
+            && self.mode == Mode::Search
+            && let Some(got) = self
+                .registry
+                .kludge
+                .as_mut()
+                .and_then(|k| k.take_edit_value())
+        {
+            match got {
+                Ok(v) => {
+                    self.mode = Mode::KludgeValue;
+                    self.query = v;
+                    self.value_shown = false;
+                    self.focus_search = true;
+                    self.status = None;
+                }
+                Err(e) => self.status = Some((e, Instant::now())),
             }
         }
     }
@@ -1013,6 +1082,16 @@ impl PluckApp {
             Op::Run(n) => {
                 if let Some(id) = k.start_run(n, &wake) {
                     self.open_detail(ctx, SourceId::Kludge, id);
+                }
+            }
+            Op::Link(n) => {
+                if let Some(id) = k.start_linked(n, &wake) {
+                    self.open_detail(ctx, SourceId::Kludge, id);
+                }
+            }
+            Op::EditKey(n) => {
+                if let Some(msg) = k.begin_edit(n, &wake) {
+                    self.status = Some((msg, Instant::now()));
                 }
             }
             Op::LastRun(n) => {
@@ -1366,8 +1445,17 @@ impl PluckApp {
     fn hide(&mut self, ctx: &egui::Context) {
         // Every way out of the editor saves it (Esc, Ctrl+Enter, focus lost).
         self.commit_note();
-        // A detail's token or secret does not outlive the panel.
+        // A detail's token or secret does not outlive the panel; nor do
+        // revealed profile values or a value being typed.
         self.drop_detail();
+        if matches!(self.mode, Mode::KludgeKey | Mode::KludgeValue) {
+            self.mode = Mode::Search;
+            self.query.clear();
+        }
+        self.value_shown = false;
+        if let Some(k) = self.registry.kludge.as_mut() {
+            k.on_hide();
+        }
         if self.visible {
             say!("panel hidden");
         }
@@ -1974,17 +2062,58 @@ impl PluckApp {
         row: Option<&Row>,
         chord: &impl Fn(Key) -> bool,
     ) -> bool {
+        let wake = self.waker(ctx);
+        let path = self
+            .view
+            .trail()
+            .map(|t| t.path.clone())
+            .unwrap_or_default();
+        let inside = self.open_source() == Some(SourceId::Kludge);
+        let row_id = match row {
+            Some(Row::Node {
+                source: SourceId::Kludge,
+                id,
+                dim: false,
+                ..
+            }) => Some(*id),
+            _ => None,
+        };
+        // A profile's keys: Ctrl+e reveals them, Ctrl+n adds one (also
+        // on an empty part's dim row).
+        if inside && chord(Key::E) {
+            if let Some(msg) = self
+                .registry
+                .kludge
+                .as_mut()
+                .and_then(|k| k.toggle_env_reveal(&path, &wake))
+            {
+                self.status = Some((msg, Instant::now()));
+            }
+            return true;
+        }
+        if inside
+            && chord(Key::N)
+            && let Some(k) = self.registry.kludge.as_mut()
+        {
+            if k.begin_new(&path, row_id) {
+                self.mode = Mode::KludgeKey;
+                self.query.clear();
+                self.focus_search = true;
+            }
+            return true;
+        }
         let Some(Row::Node {
             source: SourceId::Kludge,
             id,
-            child: None,
+            child,
             dim: false,
             ..
         }) = row
         else {
             return false;
         };
-        let id = *id;
+        let (id, group) = (*id, child.is_some());
+        // Ctrl+Enter and Ctrl+o work on a collection or folder too (a run).
         if chord(Key::Enter) {
             if let Some(op) = self.registry.kludge.as_ref().and_then(|k| k.ctrl_enter(id)) {
                 self.kludge_op(ctx, op);
@@ -1998,9 +2127,22 @@ impl PluckApp {
             }
             return true;
         }
+        if group {
+            return false;
+        }
+        if chord(Key::Backspace) || chord(Key::Delete) {
+            if let Some(msg) = self
+                .registry
+                .kludge
+                .as_mut()
+                .and_then(|k| k.delete_key(id, &wake))
+            {
+                self.status = Some((msg, Instant::now()));
+            }
+            return true;
+        }
         for (key, token) in [(Key::C, false), (Key::T, true)] {
             if chord(key) {
-                let wake = self.waker(ctx);
                 if let Some(msg) = self
                     .registry
                     .kludge
@@ -2036,11 +2178,28 @@ impl PluckApp {
         let in_save = !matches!(self.mode, Mode::Search);
         if consume(Modifiers::NONE, Key::Escape) {
             if in_save {
+                if matches!(self.mode, Mode::KludgeKey | Mode::KludgeValue)
+                    && let Some(k) = self.registry.kludge.as_mut()
+                {
+                    k.cancel_edit();
+                }
                 self.mode = Mode::Search;
                 self.query.clear();
+                self.value_shown = false;
             } else {
                 self.back_or_close(ctx);
                 return;
+            }
+        }
+        // A Kludge key's value: Ctrl+s secret or not, Ctrl+e shows it.
+        if self.mode == Mode::KludgeValue {
+            if chord(Key::S)
+                && let Some(k) = self.registry.kludge.as_mut()
+            {
+                k.toggle_edit_secret();
+            }
+            if chord(Key::E) {
+                self.value_shown = !self.value_shown;
             }
         }
         if !in_save {
@@ -2102,6 +2261,22 @@ impl PluckApp {
                 {
                     let id = r.id;
                     self.open_detail(ctx, SourceId::Clipboard, id);
+                    return;
+                }
+                // Ctrl+i on a curl command: import it into Kludge.
+                if let Some(cmd) = items.get(self.selected).and_then(curl_of)
+                    && self.registry.kludge.is_some()
+                    && chord(Key::I)
+                {
+                    let wake = self.waker(ctx);
+                    if let Some(id) = self
+                        .registry
+                        .kludge
+                        .as_mut()
+                        .and_then(|k| k.import_curl(&cmd, &wake))
+                    {
+                        self.open_detail(ctx, SourceId::Kludge, id);
+                    }
                     return;
                 }
                 self.clipboard_chords(items, &chord);
@@ -2179,6 +2354,39 @@ impl PluckApp {
                         self.mode = Mode::Search;
                         self.query.clear();
                         self.hide(ctx);
+                    }
+                }
+                Mode::KludgeKey => {
+                    let named = self
+                        .registry
+                        .kludge
+                        .as_mut()
+                        .map(|k| k.name_edit(&self.query));
+                    match named {
+                        Some(Ok(())) => {
+                            self.mode = Mode::KludgeValue;
+                            self.query.clear();
+                            self.value_shown = false;
+                            self.focus_search = true;
+                        }
+                        Some(Err(e)) => self.status = Some((e, Instant::now())),
+                        None => self.mode = Mode::Search,
+                    }
+                }
+                Mode::KludgeValue => {
+                    // The value leaves the field at once, saved or not.
+                    let value = std::mem::take(&mut self.query);
+                    let wake = self.waker(ctx);
+                    let msg = self
+                        .registry
+                        .kludge
+                        .as_mut()
+                        .and_then(|k| k.save_edit(&value, &wake));
+                    self.mode = Mode::Search;
+                    self.value_shown = false;
+                    self.focus_search = true;
+                    if let Some(msg) = msg {
+                        self.status = Some((msg, Instant::now()));
                     }
                 }
                 Mode::Rename { id, is_secret } => {
@@ -2310,12 +2518,22 @@ impl PluckApp {
             }
             _ => hint_text(&self.view, &self.registry, self.mode),
         };
+        // A Kludge secret's value is dots until Ctrl+e.
+        let password = self.mode == Mode::KludgeValue
+            && !self.value_shown
+            && self
+                .registry
+                .kludge
+                .as_ref()
+                .and_then(|k| k.editing())
+                .is_some_and(|e| e.secret);
         let edit = egui::TextEdit::singleline(&mut self.query)
             .hint_text(RichText::new(hint).color(pal.dim))
             .text_color(pal.fg)
             .font(FontId::proportional(15.0))
             .frame(egui::Frame::NONE)
             .lock_focus(true)
+            .password(password)
             .desired_width(width);
         let resp = ui.add(edit);
         // The search box owns keyboard focus whenever the list is
@@ -2409,8 +2627,31 @@ impl PluckApp {
             return self.note_footer_text();
         }
         let m = MOD_LABEL;
-        if !matches!(self.mode, Mode::Search) {
-            return "Enter save   Esc cancel".to_string();
+        match self.mode {
+            Mode::Search => {}
+            Mode::KludgeKey => return "Enter next: its value   Esc cancel".to_string(),
+            Mode::KludgeValue => {
+                let secret = self
+                    .registry
+                    .kludge
+                    .as_ref()
+                    .and_then(|k| k.editing())
+                    .is_some_and(|e| e.secret);
+                let mut v = vec![
+                    "Enter save".to_string(),
+                    format!("{m}s secret: {}", if secret { "on" } else { "off" }),
+                ];
+                if secret {
+                    v.push(if self.value_shown {
+                        format!("{m}e hide")
+                    } else {
+                        format!("{m}e show")
+                    });
+                }
+                v.push("Esc cancel".into());
+                return v.join("   ");
+            }
+            _ => return "Enter save   Esc cancel".to_string(),
         }
         if let Some(d) = &self.detail {
             let mut hints = vec!["Up Down scroll".to_string(), format!("{m}c copy")];
@@ -2448,13 +2689,20 @@ impl PluckApp {
                         format!("{m}, settings"),
                     ]
                 } else {
-                    vec![
+                    let mut v = vec![
                         format!("Enter {enter}"),
                         format!("{m}p pin"),
                         format!("{m}s secret"),
                         format!("{m}n name"),
-                        format!("{m}, settings"),
-                    ]
+                    ];
+                    // Only on a curl command, and only with Kludge found.
+                    if self.registry.kludge.is_some()
+                        && self.rows().get(self.selected).and_then(curl_of).is_some()
+                    {
+                        v.push(format!("{m}i import into Kludge"));
+                    }
+                    v.push(format!("{m}, settings"));
+                    v
                 }
             }
             Some(SourceId::Menu) => vec!["Enter pick".into()],
@@ -2868,6 +3116,31 @@ fn apply_typed(field: &mut String, events: &[egui::Event]) -> bool {
 
 /// ⌃⇧v and `pluck show`: the clipboard, on the section last used, with no
 /// root above it.
+/// The curl command a clipboard row holds (a text item; never a secret).
+fn curl_of(row: &Row) -> Option<String> {
+    match row {
+        Row::Item(Item {
+            kind: Kind::Text(t),
+            ..
+        }) => sources::kludge::curl_command(t).map(str::to_string),
+        _ => None,
+    }
+}
+
+/// The newest text item on the clipboard that is a curl command.
+fn newest_curl(items: &[Item]) -> Option<String> {
+    items
+        .iter()
+        .filter_map(|e| match &e.kind {
+            Kind::Text(t) => {
+                sources::kludge::curl_command(t).map(|c| (e.captured_at, c.to_string()))
+            }
+            _ => None,
+        })
+        .max_by_key(|(at, _)| *at)
+        .map(|(_, c)| c)
+}
+
 fn clipboard_view() -> View {
     View::open(SourceId::Clipboard, clip_section(), false)
 }
@@ -3350,11 +3623,12 @@ mod tests {
         key(&mut app, &ctx, Key::ArrowDown);
         key(&mut app, &ctx, Key::Enter); // into HTTP
         assert_eq!(path(&app), [1]);
-        assert_eq!(texts(&app)[2], "cfaas-local (no AWS)");
-        key(&mut app, &ctx, Key::ArrowDown);
-        key(&mut app, &ctx, Key::ArrowDown);
+        assert_eq!(texts(&app)[4], "cfaas-local (no AWS)");
+        for _ in 0..4 {
+            key(&mut app, &ctx, Key::ArrowDown);
+        }
         key(&mut app, &ctx, Key::ArrowRight); // into cfaas-local
-        assert_eq!(path(&app), [1, 2]);
+        assert_eq!(path(&app), [1, 4]);
         assert_eq!(texts(&app), ["agentcore-addition", "bedrock-sim-addition"]);
         assert_eq!(
             super::hint_text(&app.view, &app.registry, app.mode),
@@ -3369,7 +3643,7 @@ mod tests {
         key(&mut app, &ctx, Key::ArrowLeft); // back to HTTP
         assert_eq!(
             (path(&app), app.selected),
-            (vec![1], 2),
+            (vec![1], 4),
             "cfaas-local again"
         );
         key(&mut app, &ctx, Key::Escape); // back to the top
@@ -3441,7 +3715,7 @@ mod tests {
         app.enter_view(View::open(SourceId::Kludge, 0, true));
         app.selected = 1;
         key(&mut app, &ctx, Key::Enter); // HTTP
-        app.selected = 2;
+        app.selected = 4;
         key(&mut app, &ctx, Key::Enter); // cfaas-local
         app.selected = 1;
         app.query = "ping".into();
@@ -3464,7 +3738,7 @@ mod tests {
         );
         // Left moves the caret while something is typed.
         key(&mut app, &ctx, Key::ArrowLeft);
-        assert_eq!(path(&app), [1, 2]);
+        assert_eq!(path(&app), [1, 4]);
         app.query.clear();
         app.track_query();
         assert_eq!(app.selected, 1, "the row from before the search");
@@ -3563,6 +3837,8 @@ mod tests {
                     id: 1,
                     is_secret: true,
                 },
+                Mode::KludgeKey,
+                Mode::KludgeValue,
             ] {
                 app.enter_view(v.clone());
                 app.mode = mode;
@@ -3577,7 +3853,16 @@ mod tests {
         }
         // Every Kludge row's keys, at a few levels.
         app.enter_view(View::open(SourceId::Kludge, 0, true));
-        for p in [vec![], vec![1], vec![1, 2, 0], vec![3], vec![4]] {
+        for p in [
+            vec![],
+            vec![0],
+            vec![1],
+            vec![1, 2],
+            vec![1, 3],
+            vec![1, 4, 0],
+            vec![3],
+            vec![4],
+        ] {
             if let View::In { trail, .. } = &mut app.view {
                 trail.path = p.clone();
             }
@@ -3706,5 +3991,166 @@ mod tests {
         key(&mut app, &ctx, Key::Escape);
         assert_eq!(path(&app), [3, 0]);
         assert_eq!(app.query, "main", "the search is back");
+    }
+
+    // ───────── 3.9.0 ─────────
+
+    #[test]
+    fn ctrl_i_imports_a_curl_command_from_the_clipboard_and_only_there() {
+        let ctx = egui::Context::default();
+        let mut reg = registry();
+        reg.clipboard = ClipboardSource::new(Snapshot {
+            items: vec![
+                text_item(1, "$ curl http://127.0.0.1:8080/ping"),
+                text_item(2, "Hello world"),
+            ],
+            secrets: Vec::new(),
+        });
+        let (k, f) = fake();
+        reg.kludge = Some(k);
+        let mut app = PluckApp::for_test(reg);
+        app.enter_view(View::open(SourceId::Clipboard, 0, false));
+        assert!(app.footer_text().contains("Ctrl+i import into Kludge"));
+        app.selected = 1;
+        assert!(!app.footer_text().contains("Ctrl+i"), "not on other text");
+        press(&mut app, &ctx, Key::I, Modifiers::CTRL);
+        assert!(app.detail.is_none());
+        app.selected = 0;
+        press(&mut app, &ctx, Key::I, Modifiers::CTRL);
+        assert!(matches!(
+            app.detail,
+            Some(OpenDetail {
+                source: SourceId::Kludge,
+                ..
+            })
+        ));
+        let t = Instant::now();
+        while f.inputs.lock().unwrap().is_empty() && t.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            f.inputs.lock().unwrap()[0].1,
+            "curl http://127.0.0.1:8080/ping",
+            "the item, without its prompt, on stdin"
+        );
+        // Without Kludge the key is not offered.
+        app.registry.kludge = None;
+        app.detail = None;
+        assert!(!app.footer_text().contains("Ctrl+i"));
+    }
+
+    #[test]
+    fn a_profile_value_is_typed_in_the_field_and_never_outlives_esc_or_hide() {
+        let ctx = egui::Context::default();
+        let mut reg = registry();
+        let (k, f) = fake();
+        reg.kludge = Some(k);
+        let mut app = PluckApp::for_test(reg);
+        app.enter_view(View::open(SourceId::Kludge, 0, true));
+        settle_app(&mut app, &ctx, |a| {
+            a.registry
+                .kludge
+                .as_ref()
+                .unwrap()
+                .rows_at(&[0], 0, "")
+                .len()
+                > 1
+        });
+        if let View::In { trail, .. } = &mut app.view {
+            trail.path = vec![0];
+        }
+        settle_app(&mut app, &ctx, |a| texts(a).len() > 2);
+        let i = texts(&app).iter().position(|t| t == "local env").unwrap();
+        let http = vec![0, i, 0];
+        if let View::In { trail, .. } = &mut app.view {
+            trail.path = http.clone();
+        }
+        settle_app(&mut app, &ctx, |a| texts(a) == ["baseUrl", "API_TOKEN"]);
+        app.selected = 1;
+        assert!(app.footer_text().contains("Ctrl+Backspace delete"));
+        key(&mut app, &ctx, Key::Enter);
+        settle_app(&mut app, &ctx, |a| a.mode == Mode::KludgeValue);
+        assert_eq!(app.query, "fake-api-token-0000-abcd");
+        let footer = app.footer_text();
+        assert!(
+            footer.contains("Ctrl+s secret: on") && footer.contains("Ctrl+e show"),
+            "{footer}"
+        );
+        assert_eq!(
+            super::hint_text(&app.view, &app.registry, app.mode),
+            "Value of API_TOKEN (local HTTP), then Enter"
+        );
+        press(&mut app, &ctx, Key::E, Modifiers::CTRL);
+        assert!(app.value_shown);
+        press(&mut app, &ctx, Key::S, Modifiers::CTRL);
+        assert!(app.footer_text().contains("Ctrl+s secret: off"));
+        key(&mut app, &ctx, Key::Escape);
+        assert_eq!(app.mode, Mode::Search);
+        assert!(app.query.is_empty() && !app.value_shown);
+        assert!(app.registry.kludge.as_ref().unwrap().editing().is_none());
+        // Hiding clears it too.
+        key(&mut app, &ctx, Key::Enter);
+        settle_app(&mut app, &ctx, |a| a.mode == Mode::KludgeValue);
+        app.hide(&ctx);
+        assert_eq!(app.mode, Mode::Search);
+        assert!(app.query.is_empty());
+        // Ctrl+n in Env: a name, checked, then a value, saved over stdin.
+        app.visible = true;
+        if let View::In { trail, .. } = &mut app.view {
+            trail.path = vec![0, i, 1];
+        }
+        settle_app(&mut app, &ctx, |a| texts(a).len() == 2);
+        press(&mut app, &ctx, Key::N, Modifiers::CTRL);
+        assert_eq!(app.mode, Mode::KludgeKey);
+        assert_eq!(app.footer_text(), "Enter next: its value   Esc cancel");
+        app.query = "BAD-1".into();
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.mode, Mode::KludgeKey, "a bad name is refused");
+        app.query = "NEW_KEY".into();
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.mode, Mode::KludgeValue);
+        assert!(app.query.is_empty());
+        app.query = "fake-v".into();
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.mode, Mode::Search);
+        assert!(app.query.is_empty(), "the value leaves the field");
+        let t = Instant::now();
+        while f.inputs.lock().unwrap().is_empty() && t.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (args, input) = f.inputs.lock().unwrap()[0].clone();
+        assert_eq!(input, "fake-v");
+        assert_eq!(args[..5], ["profile", "set", "local", "NEW_KEY", "--env"]);
+    }
+
+    #[test]
+    fn ctrl_enter_and_ctrl_o_work_on_a_collection_row() {
+        let ctx = egui::Context::default();
+        let mut app = tree_app();
+        app.enter_view(View::open(SourceId::Kludge, 0, true));
+        if let View::In { trail, .. } = &mut app.view {
+            trail.path = vec![1];
+        }
+        app.selected = 4; // cfaas-local (no AWS)
+        assert!(app.footer_text().contains("Ctrl+Enter run"));
+        press(&mut app, &ctx, Key::Enter, Modifiers::CTRL);
+        assert!(app.detail.is_some(), "the run view");
+        key(&mut app, &ctx, Key::Escape);
+        assert!(app.detail.is_none());
+        press(&mut app, &ctx, Key::O, Modifiers::CTRL);
+        assert!(app.detail.is_some(), "Ctrl+o: the last run");
+        key(&mut app, &ctx, Key::Escape);
+        // The run's own end line first.
+        settle_app(&mut app, &ctx, |a| a.status.is_some());
+        app.status = None;
+        // REAL AWS: the first press only says so.
+        app.selected = 3;
+        press(&mut app, &ctx, Key::Enter, Modifiers::CTRL);
+        assert!(app.detail.is_none());
+        settle_app(&mut app, &ctx, |a| a.status.is_some());
+        assert_eq!(
+            app.status.as_ref().map(|s| s.0.as_str()),
+            Some(sources::kludge::COSTS_MONEY)
+        );
     }
 }

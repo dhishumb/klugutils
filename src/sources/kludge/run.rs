@@ -1,7 +1,9 @@
 //! A Kludge run (3.8.0): a command started for a row (a send, a token
-//! fetch, Login, Logout, an index), its output streaming into a run view
-//! in the panel. Captured with stdin closed and no TTY; kept per row
-//! until the source resets, so leaving the view does not stop it.
+//! fetch, Login, Logout, an index; 3.9.0: an import, a collection run),
+//! its output streaming into a run view in the panel. Captured with no
+//! TTY and stdin closed (an import of a curl command gets the command on
+//! stdin); kept per row until the source resets, so leaving the view does
+//! not stop it.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -18,6 +20,10 @@ pub(super) enum RunKind {
     Login,
     Logout,
     Index,
+    /// `http import <path>` / `http import --curl -` (3.9.0).
+    Import,
+    /// `http run <collection[/folder]>` (3.9.0).
+    Collection,
 }
 
 impl RunKind {
@@ -128,9 +134,11 @@ impl RunOut {
 /// and time (never its output), then the end line, the summary of a JSON
 /// verb (a fetched token is kept only while its view is open) and what
 /// the footer says.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_thread(
     r: &dyn Runner,
     args: &[String],
+    input: Option<&[u8]>,
     timeout: Duration,
     cancel: &AtomicBool,
     out: &Mutex<RunOut>,
@@ -139,7 +147,7 @@ pub(super) fn run_thread(
 ) -> Payload {
     let t = Instant::now();
     let json = kind.json();
-    let (code, res) = r.stream(args, timeout, Some(cancel), &mut |pipe, b| {
+    let (code, res) = r.stream(args, input, timeout, Some(cancel), &mut |pipe, b| {
         lock(out).take(pipe, b, json)
     });
     let took = t.elapsed();
@@ -195,8 +203,34 @@ pub(super) fn run_thread(
                 }
             },
             RunKind::Logout => o.summary = vec!["logged out (stored credentials removed)".into()],
-            RunKind::Send | RunKind::Index => {}
+            RunKind::Send | RunKind::Index | RunKind::Import | RunKind::Collection => {}
         }
+    }
+    // An import says what it imported; a collection run how its steps went
+    // (also when one failed: exit 1).
+    let said = match kind {
+        RunKind::Import => parse::imported_line(&o.stderr()).map(str::to_string),
+        RunKind::Collection => {
+            let out: Vec<&str> = o
+                .lines
+                .iter()
+                .filter(|(e, _)| !*e)
+                .map(|(_, l)| l.as_str())
+                .collect();
+            parse::run_line(&out.join("\n")).map(str::to_string)
+        }
+        _ => None,
+    };
+    // A coloured error report (`Error:` / `0: …` / `Location:` …) shows
+    // as its message only (3.9.0: a refused import said `Error:`).
+    if !o.ok
+        && o.lines
+            .iter()
+            .any(|(e, l)| *e && l.trim_start().starts_with("Location:"))
+    {
+        let msg = parse::error_text(&o.stderr());
+        o.lines.retain(|(e, _)| !*e);
+        o.lines.extend(msg.lines().map(|l| (true, l.to_string())));
     }
     let first_err = o
         .stderr()
@@ -206,6 +240,8 @@ pub(super) fn run_thread(
         .map(str::to_string);
     let status = if o.newer {
         NEEDS_NEWER.to_string()
+    } else if let Some(line) = said.filter(|_| o.ok || kind == RunKind::Collection) {
+        line
     } else if o.ok && matches!(kind, RunKind::Login | RunKind::Logout) {
         o.summary.first().cloned().unwrap_or_default()
     } else if o.ok && kind == RunKind::Token {

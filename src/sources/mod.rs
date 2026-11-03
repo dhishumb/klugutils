@@ -251,6 +251,9 @@ pub trait Source {
     /// The detail view of `id` closed (or the panel hid): drop what it
     /// held (a token, a revealed request, a secret's value).
     fn close_detail(&mut self, _id: u64) {}
+    /// The panel hid (3.9.0): drop what was shown revealed outside a
+    /// detail view (Kludge's profile values) and any edit under way.
+    fn on_hide(&mut self) {}
     /// `Ctrl+e` in the detail of `id` (`on`: revealed). Masked spans need
     /// nothing from the source; a view Kludge masks itself (`http show`)
     /// is fetched again revealed.

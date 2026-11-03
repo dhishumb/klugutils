@@ -2,10 +2,12 @@
 //! and `terminal.rs` shell out to `podman`, `docker` and `ply`, any of
 //! which can hang (a wedged VM, a daemon that never answers). Both pipes
 //! are drained on threads so a large listing cannot fill a pipe and stall
-//! the child while we wait for it. `stream` (3.8.0) hands the output over
-//! as it arrives, for the Kludge run view.
+//! the child while we wait for it. `stream_input` (3.8.0 as `stream`)
+//! hands the output over as it arrives, for the Kludge run view. Since
+//! 3.9.0 it and `run_input` can give the child a stdin (a value to store,
+//! a curl command), so that never goes on the command line.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -79,15 +81,46 @@ pub fn run_with(
     cancel: Option<&AtomicBool>,
     cap: usize,
 ) -> (Option<i32>, Result<Output, Failure>) {
-    let mut child = match Command::new(bin)
+    run_input(bin, args, None, timeout, cancel, cap)
+}
+
+/// Start `bin args…`, both output pipes captured; `input` (None: stdin
+/// closed) is written to its stdin on a thread, which then closes it, so
+/// a child that writes before it reads cannot deadlock us.
+fn spawn(bin: &Path, args: &[&str], input: Option<&[u8]>) -> Result<std::process::Child, Failure> {
+    let mut child = Command::new(bin)
         .args(args)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-    {
+        .map_err(|e| Failure::Spawn(e.to_string()))?;
+    if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
+        let data = data.to_vec();
+        std::thread::spawn(move || {
+            // A child that exits without reading gives EPIPE: not ours to report.
+            let _ = stdin.write_all(&data);
+        });
+    }
+    Ok(child)
+}
+
+/// `run_with`, with `input` on the child's stdin.
+pub fn run_input(
+    bin: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    cap: usize,
+) -> (Option<i32>, Result<Output, Failure>) {
+    let mut child = match spawn(bin, args, input) {
         Ok(c) => c,
-        Err(e) => return (None, Err(Failure::Spawn(e.to_string()))),
+        Err(f) => return (None, Err(f)),
     };
     let pipe = |r: Option<Box<dyn Read + Send>>, cap: usize| {
         std::thread::spawn(move || {
@@ -154,30 +187,26 @@ pub enum Pipe {
     Err,
 }
 
-/// How long `stream` keeps reading after the child is gone (a grandchild
+/// How long `stream_input` keeps reading after the child is gone (a grandchild
 /// can hold the pipes open).
 const DRAIN: Duration = Duration::from_secs(2);
 
-/// `run_with`, streaming: each chunk of stdout or stderr goes to `sink` in
-/// the order it arrived, while the child runs. Stdin is closed. The exit
-/// code comes first, as in `run_with`; a non-zero exit is
-/// `Failure::Exit` with an empty text (the sink has seen stderr).
-pub fn stream(
+/// `run_input`, streaming: each chunk of stdout or stderr goes to `sink`
+/// in the order it arrived, while the child runs. `input` (None: stdin
+/// closed) goes to its stdin. The exit code comes first, as in
+/// `run_with`; a non-zero exit is `Failure::Exit` with an empty text (the
+/// sink has seen stderr).
+pub fn stream_input(
     bin: &Path,
     args: &[&str],
+    input: Option<&[u8]>,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
     sink: &mut dyn FnMut(Pipe, &[u8]),
 ) -> (Option<i32>, Result<(), Failure>) {
-    let mut child = match Command::new(bin)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
+    let mut child = match spawn(bin, args, input) {
         Ok(c) => c,
-        Err(e) => return (None, Err(Failure::Spawn(e.to_string()))),
+        Err(f) => return (None, Err(f)),
     };
     let (tx, rx) = mpsc::channel::<(Pipe, Vec<u8>)>();
     let reader = |r: Option<Box<dyn Read + Send>>, pipe: Pipe| {
@@ -314,12 +343,13 @@ mod tests {
         let sh = Path::new("/bin/sh");
         let t = Duration::from_secs(5);
         let mut got: Vec<(Pipe, String)> = Vec::new();
-        let (code, r) = stream(
+        let (code, r) = stream_input(
             sh,
             &[
                 "-c",
                 "echo one; sleep 0.1; echo two >&2; sleep 0.1; echo three; exit 4",
             ],
+            None,
             t,
             None,
             &mut |p, b| got.push((p, String::from_utf8_lossy(b).into_owned())),
@@ -336,18 +366,42 @@ mod tests {
         );
         let stop = AtomicBool::new(true);
         let started = Instant::now();
-        let (code, r) = stream(sh, &["-c", "sleep 5"], t, Some(&stop), &mut |_, _| {});
+        let (code, r) = stream_input(sh, &["-c", "sleep 5"], None, t, Some(&stop), &mut |_, _| {});
         assert_eq!((code, r), (None, Err(Failure::Cancelled)));
         assert!(started.elapsed() < Duration::from_secs(3));
-        let (_, r) = stream(
+        let (_, r) = stream_input(
             sh,
             &["-c", "sleep 5"],
+            None,
             Duration::from_millis(100),
             None,
             &mut |_, _| {},
         );
         assert_eq!(r, Err(Failure::TimedOut));
-        let (code, r) = stream(sh, &["-c", "printf x"], t, None, &mut |_, _| {});
+        let (code, r) = stream_input(sh, &["-c", "printf x"], None, t, None, &mut |_, _| {});
         assert_eq!((code, r), (Some(0), Ok(())));
+    }
+
+    #[test]
+    fn input_reaches_the_childs_stdin_and_is_closed_after() {
+        let sh = Path::new("/bin/sh");
+        let t = Duration::from_secs(5);
+        // `cat` ends only when stdin is closed.
+        let (code, o) = run_input(sh, &["-c", "cat"], Some(b"fake value\n"), t, None, 1024);
+        assert_eq!((code, o.unwrap().text.as_str()), (Some(0), "fake value\n"));
+        let mut got = Vec::new();
+        let (code, _) = stream_input(
+            sh,
+            &["-c", "tr a-z A-Z"],
+            Some(b"curl x"),
+            t,
+            None,
+            &mut |_, b| got.extend_from_slice(b),
+        );
+        assert_eq!((code, got.as_slice()), (Some(0), b"CURL X".as_slice()));
+        // A child that never reads: no hang, no error of ours.
+        let big = vec![b'x'; 1 << 20];
+        let (code, _) = run_input(sh, &["-c", "exit 0"], Some(&big), t, None, 16);
+        assert_eq!(code, Some(0));
     }
 }
