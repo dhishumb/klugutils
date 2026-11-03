@@ -9,6 +9,13 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Security
+
+- Ermine ran Chromium 156.0.8078.48 (CEF 156.0.14), which lacks the security fixes the
+  156 branch has had since. It now runs Chromium 156.0.8078.80 (CEF 156.0.15, `cef` crate
+  156.3.0), the newest CEF build, with those fixes; Chromium is where a hostile page
+  attacks, so a stale one is Ermine's main real-world risk. No Ermine code changed.
+
 ## [1.7.1] — 2026-11-02
 
 ### Fixed

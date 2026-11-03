@@ -63,7 +63,7 @@ pane unless they are given a `pane`.
 
 | Method | Params | Result |
 |---|---|---|
-| `version` | | `{ermine, chromium, cef, protocol, socket, chromium_stable?}`; `chromium` is the full version (`156.0.8078.48`); `chromium_stable` (since 1.5, once the daily update check has an answer, `chromium.update_check.enabled`) is `{latest, checked, behind, message}`: the newest Chrome stable release for the platform (`chromium` when none is newer), the Unix time of the check, whether Ermine's Chromium is behind, and the statusbar text for it (`null` when current) |
+| `version` | | `{ermine, chromium, cef, protocol, socket, chromium_stable?}`; `chromium` is the full version (`156.0.8078.80`); `chromium_stable` (since 1.5, once the daily update check has an answer, `chromium.update_check.enabled`) is `{latest, checked, behind, message}`: the newest Chrome stable release for the platform (`chromium` when none is newer), the Unix time of the check, whether Ermine's Chromium is behind, and the statusbar text for it (`null` when current) |
 | `command.run` | `command` (the line as typed after `:`), `count?` | `{messages: [{level, text}]}`; error `-32000` with the same `data` when the command reported an error |
 | `instance.open` | `urls: []`, `commands: []`, `cwd?`, `target?` | what a second `ermine URL...` does: opens per `new_instance_open_target` (`tab`, `tab-bg`, `tab-silent`, `tab-bg-silent`, `window`, `private-window`), relative file paths against `cwd`, raises the window unless silent, runs the `:commands`; `{messages}` |
 | `config.get` | `name`, `url?` (apply per-site overrides for this URL) | `{name, value}` |
