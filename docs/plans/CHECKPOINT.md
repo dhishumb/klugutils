@@ -4,6 +4,16 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-11-03)
 
+- **1.11.0 published and installed** (v1.11.0 = ce42551): `colors.theme` (ermine, light,
+  catppuccin-mocha/latte, gruvbox-dark/light, nord, tokyo-night; `ermine_core::themes`,
+  `ui::Palette` resolved in `apply_config`), 66 `colors.*` keys now drawn, `ermine://themes`
+  switcher, themed `ermine://` pages; fixed `ermine://` pages in private windows
+  (`scheme::register_on` per private request context). megabox vk 109/109, gl 109/109 on
+  rerun (`:tab-select 1.3` flaked once on gl).
+- **In flight:** `phishing` builder (branch from 8dd5a95): the user chose all four (known-bad
+  lists, fake Microsoft sign-in, look-alike domains, ClickFix clipboard traps) with a
+  warning page (Go back / Continue once / Always allow). -> 1.12.0.
+
 - **1.10.0 published and installed** (v1.10.0 = 5aafad3): third-party cookies blocked by
   default (`no-3rdparty`; `[[pattern]] "content.cookies.accept" = "all"` allows them on a
   top-level site via `*,SITE` entries written into
@@ -16,8 +26,6 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
   `ermine::upgrade` debug lines: Chromium's preconnect opens sockets to a learned https
   origin, so counting listener connections was flaky. The user still has to verify
   Teams/Outlook/SharePoint sign-in with third-party cookies blocked.
-- Next: phishing warnings (proposal sent to the user, waiting for their choices), then
-  themes.
 
 - **1.9.0 published and installed** (v1.9.0 = 83b955d): `content.retention.keep` /
   `forget_after` (off by default), `ermine://retention`, `:retention-forget`; also fixed
