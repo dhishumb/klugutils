@@ -2,7 +2,14 @@
 
 Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedback.
 
-## State (2026-11-02, evening)
+## State (2026-11-02, night)
+
+- **1.9.0 published and installed** (v1.9.0 = 83b955d): `content.retention.keep` /
+  `forget_after` (off by default), `ermine://retention`, `:retention-forget`; also fixed
+  the first page of a new tab missing from history, and a wipe drops the forgotten sites'
+  closed tabs from the undo list. megabox 102/102 vk+gl. Known limits: frame storage
+  pairs only for this run, HTTP cache not cleared, CHIPS cookies untested.
+- Still in flight: the `privacy` builder (3P cookies, tracking params, HTTPS upgrade).
 
 - **1.8.0 published and installed** (v1.8.0 = 7bf7cf9): `window.fullscreen`; `fullscreen
   --leave` (Escape) leaves only page element fullscreen; starter `config.toml` of commented
