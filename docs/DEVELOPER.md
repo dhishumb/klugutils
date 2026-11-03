@@ -163,8 +163,8 @@ at most 103 bytes, gotcha 13), and usually `PLUCK_ISOLATED=1`:
 | `ipc.rs`         | `Request`/`Response`/`WireItem`/`WireKind` (serde, base64 image bytes), the daemon's socket server thread and `request()` / `request_timeout(req, Option<Duration>)` for clients; `Menu` waits for the pick with no timeout; `request_cap` (the request-size limit, also checked by `pluck menu`); Windows stubs return "unsupported" |
 | `app.rs`         | `PluckApp`: the centred panel (38 pt header, 30 pt rows, 20 pt footer), show/hide, resize-to-content, keyboard handling, paste flow; `View` (`Root`, `In { source, section, from_root, trail }` or `Note { id, from }`, the note editor), `Trail` (a tree source's path and each level's selection), `OpenDetail` (the detail view), `NoteEdit` (the editor's buffers, focus, autosave clock), `Row` (`Item`, `Secret`, `Line`, `Source`, `Node`), tree navigation (`descend`, `ascend`, `track_query`, `drive_trees`), the breadcrumb (`fit_crumbs`), the root's rows and search (`root_rows`, `root_action`, `root_prefix`), the search hint (`hint_text`), `Action` execution; `rows_on_show(panel_rows, event)` for the native show path |
 | `notes.rs`       | Notes (3.5.0): `Note`, the pure `Notes` model (`create` refuses a blank note, `update` reports `Changed`/`Unchanged`/`Missing` and moves `updated` only on a change, `delete`), `read_file`/`write_file` with the cipher passed in (tests use a fixed key), and the daemon's copy behind a `Mutex` + generation counter; each change is written on a worker thread under a save lock (`crypto::encrypt` → `atomic_write`). An unreadable file goes to `notes.json.corrupt` |
-| `sources/`       | The launcher's sources (see "The launcher" below). `mod.rs`: `Source` trait (`id`, `name`, `sections`, `rows`, `activate`, `hint`; for trees `is_tree`, `rows_at`, `crumbs`, `detail`, `on_open`, `visit`, `visit_root`, `reload`, `open_detail`, `take_status`; 3.8.0: `close_detail`, `can_reveal`, `reveal`, `copy_detail`, `detail_keys`), `Action`, `SourceId`, `Detail`/`Body` (`Body::Rich`: `Span`s, dim or secret, and a run's `RunState`; `mask`), `Waker`, `Registry` (Clipboard, Notes, Processes, Tatami when found, Containers when Podman or Docker was found, Kludge when found, then Menu while one is pending; `get_mut`). `kludge/` (3.7.0): `mod.rs` the tree (an arena of `Node`s with `Kids` static, lazy or a query level), the `Runner` (real binary or a test fake), jobs on threads (`spawn`, `receive`, an epoch drops stale work), query levels (`drive_query`: debounce, cancel), `Op`s for the panel (a run, the last run, a profile, Fetch all, the Ply session level, typing into a session), `keys`/`ctrl_enter`/`ctrl_o`/`copy`, `start_run`/`stop`/`run_detail`, the Ply session level (`Item::Sessions`, child `PICK` for a code hit); `run.rs` (3.8.0) a run's output (`RunOut`: lines per pipe, `\r` and ANSI cleaned, the cap, a JSON verb's stdout aside, the token while its view is open) and its thread (`run_thread`); `parse.rs` the CLI output (`http_tree`, `notes_tree`, `kg_hits`, `db_tables`, `profiles`, `s3_page`, `presets`, `token`, `login`, `needs_newer`, `secret_span`, `error_text`, …). `clipboard.rs` also holds a secret's detail view (3.8.0). `notes.rs`: rows from a notes snapshot, ages. `tatami.rs`: `find_binary`/`detect`, `parse` of `list-windows --all --json` + `list-monitors --json`, `run` with a timeout, `act` (focus, then `close` / `move-node-to-workspace`). `clipboard.rs`: `Tab` and the four sections, rows from the store snapshot. `processes.rs`: `ps` parsing (`parse_ps`, `display_name`), refresh, signals via `/bin/kill`, the refusal for our own pid. `menu.rs`: the pending `pluck menu` (`submit`, `answer`, `current`, sequence numbers) and `MenuSource`. `containers.rs` (3.6.0): `find_engine`/`detect`, `parse_podman` / `parse_docker` / `parse_machines`, `merge` (dedupe by full id, order), `short_image`, `list` (the three CLIs side by side), `act` (stop/start), the `Worker` thread and its `Update`s, `ContainersSource` (`apply` keeps the last rows on a failed listing), `ContainerOp` and its terminal argv |
-| `command.rs`     | `run(bin, args, timeout)`: an external command with stdin closed, both pipes drained on threads, killed at the deadline; `run_with` adds a cancel flag, a stdout cap and returns the exit code (`Output` keeps stderr); `stream` (3.8.0) hands each stdout / stderr chunk to a sink as it arrives (`Pipe`); `Failure` (`Spawn`, `TimedOut`, `Exit(stderr)`, `Cancelled`); `is_executable` |
+| `sources/`       | The launcher's sources (see "The launcher" below). `mod.rs`: `Source` trait (`id`, `name`, `sections`, `rows`, `activate`, `hint`; for trees `is_tree`, `rows_at`, `crumbs`, `detail`, `on_open`, `visit`, `visit_root`, `reload`, `open_detail`, `take_status`; 3.8.0: `close_detail`, `can_reveal`, `reveal`, `copy_detail`, `detail_keys`; 3.9.0: `on_hide`), `Action`, `SourceId`, `Detail`/`Body` (`Body::Rich`: `Span`s, dim or secret, and a run's `RunState`; `mask`), `Waker`, `Registry` (Clipboard, Notes, Processes, Tatami when found, Containers when Podman or Docker was found, Kludge when found, then Menu while one is pending; `get_mut`). `kludge/` (3.7.0): `mod.rs` the tree (an arena of `Node`s with `Kids` static, lazy or a query level), the `Runner` (real binary or a test fake), jobs on threads (`spawn`, `receive`, an epoch drops stale work), query levels (`drive_query`: debounce, cancel), `Op`s for the panel (a run, the last run, a profile, Fetch all, the Ply session level, typing into a session), `keys`/`ctrl_enter`/`ctrl_o`/`copy`, `start_run`/`stop`/`run_detail`, the Ply session level (`Item::Sessions`, child `PICK` for a code hit); 3.9.0: `launch` (every run, the REAL AWS `confirm`, stdin), `import_curl`, `Import file…` (`drive_import`, `start_scan`, `import_rows`), a profile's keys (`env`, `env_reveal`, `toggle_env_reveal`, `begin_edit`/`begin_new`/`name_edit`/`save_edit`, `delete_key`); `files.rs` (3.9.0) the import candidates (`scan`, `kind_of` with an 8 KiB sniff, `expand`, `shorten`); `run.rs` (3.8.0) a run's output (`RunOut`: lines per pipe, `\r` and ANSI cleaned, the cap, a JSON verb's stdout aside, the token while its view is open) and its thread (`run_thread`); `parse.rs` the CLI output (`http_tree`, `notes_tree`, `kg_hits`, `db_tables`, `profiles`, `s3_page`, `presets`, `token`, `login`, `needs_newer`, `secret_span`, `error_text`; 3.9.0: `curl_command`, `curl_target`, `imported_line`, `run_line`, `env_entries`, `set_answer`, `unset_answer`, `valid_key`, …). `clipboard.rs` also holds a secret's detail view (3.8.0). `notes.rs`: rows from a notes snapshot, ages. `tatami.rs`: `find_binary`/`detect`, `parse` of `list-windows --all --json` + `list-monitors --json`, `run` with a timeout, `act` (focus, then `close` / `move-node-to-workspace`). `clipboard.rs`: `Tab` and the four sections, rows from the store snapshot. `processes.rs`: `ps` parsing (`parse_ps`, `display_name`), refresh, signals via `/bin/kill`, the refusal for our own pid. `menu.rs`: the pending `pluck menu` (`submit`, `answer`, `current`, sequence numbers) and `MenuSource`. `containers.rs` (3.6.0): `find_engine`/`detect`, `parse_podman` / `parse_docker` / `parse_machines`, `merge` (dedupe by full id, order), `short_image`, `list` (the three CLIs side by side), `act` (stop/start), the `Worker` thread and its `Update`s, `ContainersSource` (`apply` keeps the last rows on a failed listing), `ContainerOp` and its terminal argv |
+| `command.rs`     | `run(bin, args, timeout)`: an external command with stdin closed, both pipes drained on threads, killed at the deadline; `run_with` adds a cancel flag, a stdout cap and returns the exit code (`Output` keeps stderr); `stream_input` (3.8.0 as `stream`) hands each stdout / stderr chunk to a sink as it arrives (`Pipe`); 3.9.0: `run_input` and `stream_input` write an input to the child's stdin on a thread, then close it (a value for `profile set`, a curl command); `Failure` (`Spawn`, `TimedOut`, `Exit(stderr)`, `Cancelled`); `is_executable` |
 | `terminal.rs`    | Open a command in a terminal window (3.6.0): `Kind`, `Installed::detect`, `choose`/`resolve` (config `terminal`, `auto` order), `shell_quote`/`shell_line`, `session_name`, `open` and the Plyterm recipe (`open_plyterm`, `plyterm_script`, `typed_line`); 3.8.0: `parse_ply_sessions` (attached marks), `is_pluck_session`, `reap` / `reap_in_background` (delete `pluck-` sessions without a window), `type_into` (`ply send` into a user's session, then Plyterm forward; never creates one). 3.7.0's `hold` is gone |
 | `settings.rs`    | The Settings sections General / Capture / Hotkeys / Containers / Appearance (egui widgets; every change goes through `config::update` and is reported in `Edits`; hotkey fields are drafts committed when the field is left) |
 | `settings_app.rs`| `pluck settings`: the `Pluck Settings` window (own eframe process, 520×620, decorated, resizable, Regular activation policy, one at a time via `settings.lock`); draws `settings.rs`'s sections plus Daemon (polled `Status` + agent state + restart count; Start / Restart / Quit / Open log on a worker thread) and About; sends `Reload` after each change (300 ms debounce, at once for hotkeys) |
@@ -668,6 +668,44 @@ each:
     matches those, not a bare `unknown` (an unknown preset prefix is an
     ordinary error), and `call` turns them into `NEEDS_NEWER`, shown as
     a dim row that does nothing, or as a run view's one line.
+23. **Kludge busy work (3.9.0).** "can i use kludge import into
+    collections maybe edit env those kind of things". Measured against a
+    scratch store: Kludge's CLI takes `KLUDGE_DB_PATH`, and with
+    `XDG_RUNTIME_DIR` and `HOME` in a scratch directory it finds no
+    server socket and writes that file (with a server, `http import`
+    saves through the server into the real store); Kludge's own tests
+    isolate the same way. `http import` and `http run` reject `--help`,
+    so their output was learned that way. An import is a run
+    (`RunKind::Import`); its stderr's `imported …` line is the footer's,
+    and when it ends HTTP loads again. `visit` loads every lazy level on
+    the path, and `rows_at` shows `loading…` for a path under a level
+    loading again, so the open `Import file…` level comes back by
+    itself; the two import rows sit before the collections, so a new
+    collection does not move them. `Item::Folder` carries
+    `collection/folder`, which `http run` takes (`--env`, not
+    `--profile`, for the profile). A run or send whose collection name
+    has `REAL AWS` is armed by the first `launch` and started by a second
+    within `CONFIRM` (3 s); any other run disarms it; the guard is in
+    `launch`, so the row, its detail and a root search hit all pass it
+    (3.8.0 had none). A run's coloured error report (`Error:` / `0:` /
+    `Location:`) is replaced by `parse::error_text` of it.
+24. **A profile's keys (3.9.0, Kludge 5.19.0).** `profile show <name>
+    --all --json` builds `HTTP` and `Env` groups of `EnvKey` rows; the
+    values live in `KludgeSource::env` (by profile), never in the arena's
+    nodes (which outlive a level). `Ctrl+e` refetches with `--reveal`;
+    `unreveal` overwrites the secret values with Kludge's `********`, on
+    a second `Ctrl+e`, on leaving the profile's subtree (`visit` checks
+    `env_scope`) and on `on_hide`. An edit fetches the real value with
+    `--reveal` (`take_edit_value`, polled by the panel), the panel's
+    field holds it (`Mode::KludgeValue`, a password field for a secret
+    until `Ctrl+e`), and `save_edit` sends it on stdin through
+    `Runner::run_in`; `profile set` and `unset` always get `--http` or
+    `--env` from the group (without one Kludge guesses from a unique
+    existing key). The field never feeds a source's query (`drive_trees`
+    passes an empty one outside `Mode::Search`) and is cleared on `Esc`,
+    on save, on hide and on any view change. Until Kludge 5.19.0 the
+    verbs are unknown (`profile: unknown or malformed subcommand`,
+    fixture `kludge-old-profile.txt`) and the level is one dim row.
 
 ## Gotchas, in the order we hit them
 
@@ -869,8 +907,21 @@ session slugs, the Plyterm script and its tail after an interrupt, run
 for real with a fake `ply`; `reap` deleting only windowless `pluck-`
 sessions and `type_into` sending the quoted line only to a listed
 session, both with a fake `ply`), `command::run` (output, stderr's first
-line, the deadline) and `command::stream` (pipes in arrival order,
-cancel, the deadline), Kludge 3.8.0 (fixtures of the announced 5.18.0
+line, the deadline), `command::stream_input` (pipes in arrival order,
+cancel, the deadline) and stdin reaching the child (`run_input`, a
+child that never reads it), Kludge 3.9.0 (import and `http run` output
+measured on a scratch store, the announced profile verbs' shapes with
+fake values and 5.18.0's answer to them: curl detection and its
+method-and-URL hint, Import curl and Clipboard `Ctrl+i` sending the
+command on stdin and HTTP loading again, Import file… over a scratch
+home (sniffed, filtered, a typed path, `--link`), a refused import's
+message, a collection or folder run with `--env`, REAL AWS needing a
+second press within 3 s for runs and sends, a profile's keys masked,
+revealed and masked again on leaving or hiding, an edit fetched with
+`--reveal` and saved over stdin with its part flag, a new key's name
+checked, a delete on the second press, the newer-Kludge row; in
+`app::tests` the value field cleared on `Esc` and hide, `Ctrl+Enter`
+and `Ctrl+o` on a collection row), Kludge 3.8.0 (fixtures of the announced 5.18.0
 shapes with fake values and 5.17.0's usage errors: presets, the token
 view masked and dropped on close, Login's lines and its call never
 being `cloud check`, a send's secret spans, a run stopped with its key,
@@ -941,6 +992,18 @@ keychain is manual:
   `kludge`, with a server on 127.0.0.1:8080 for the `cfaas-local` ping):
   Tokens and Login on Kludge 5.17.0 say `needs a newer Kludge`, the ping
   send streams with `set-cookie` and the like masked
+- `kludge_live_scratch_imports_a_run_and_profile_env` (3.9.0) writes, so
+  it runs only against a scratch store: build the tests, then run the
+  test binary itself with `KLUDGE_DB_PATH=$S/home/.kludge/kludge.db
+  XDG_RUNTIME_DIR=$S/run HOME=$S/home` (it refuses a `/Users/<name>`
+  home), collections to offer in `$S/home/Downloads` and
+  `$S/home/Desktop`, and a throwaway server on 127.0.0.1:8080. It imports
+  a curl command and each file, links a Bruno folder, runs `Fake
+  Postman`, and prints what the profile verbs say. Measured 2026-11-02
+  (5.18.0): each import 10–12 ms, the run 16 ms (`1 passed, 1 failed`
+  against `python3 -m http.server`, which answers POST with 501), the
+  scan 0 ms for 5 entries; `profile show` is unknown there. Never point
+  it at `~/.kludge`
 - `printf 'a\nb\n' | pluck menu` → `↓ ⏎` prints `b`, exit 0; `Esc`
   prints nothing, exit 1; the terminal is frontmost again
 - Filter, ↓/↑, Enter — pastes the right item into a target app

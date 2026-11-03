@@ -62,17 +62,24 @@ short-lived clients that talk to it over a private Unix socket
 - **Kludge** — with Kludge installed (`kludge`
   in `PATH` or `~/.local/bin`), the **Kludge** source puts its command
   line in menus and submenus: **Profile** (the profile HTTP and Cloud
-  use), **HTTP** (the collections tree; `Enter` shows the request as it
-  would be sent, secrets masked; `Ctrl+Enter` sends it; `Ctrl+c` copies
-  it as curl; **Tokens** lists the profile's token presets and fetches
-  them), **Notes** (text and related search, the category tree), **Code
+  use, and each profile's keys to look at, reveal, edit, add and
+  delete), **HTTP** (the collections tree; `Enter` shows the request as
+  it would be sent, secrets masked; `Ctrl+Enter` sends it, or runs a
+  whole collection or folder; `Ctrl+c` copies it as curl; **Tokens**
+  lists the profile's token presets and fetches them; **Import curl**
+  imports the curl command you last copied; **Import file…** imports a
+  Postman, Insomnia, OpenAPI, HAR or Bruno export, offering the recent
+  ones in Downloads and Desktop), **Notes** (text and related search, the category tree), **Code
   index (kg)** (search, symbol, show, why, neighbourhood, links, hub,
   deps, roots, index), **Cloud** (Login, which only stores credentials,
   Logout, S3, DynamoDB, Valkey, Vault, read-only), **DB** (`db list`), a
   **Help** row in each, and **Open Kludge** (in one of your Ply
-  sessions). Sends, token fetches, Login, Logout and indexing run inside
-  the panel, no terminal: their output streams into a run view
-  (`Ctrl+k` stops one, `Esc` leaves it running). Levels load in the
+  sessions). Sends, collection runs, imports, token fetches, Login,
+  Logout and indexing run inside the panel, no terminal: their output streams into a run view
+  (`Ctrl+k` stops one, `Esc` leaves it running). Anything in a
+  collection named `REAL AWS` needs `Ctrl+Enter` twice within 3 s.
+  In the Clipboard, `Ctrl+i` imports a copied curl command into Kludge.
+  Levels load in the
   background; `Ctrl+r` reloads one. It complements the command line, it
   does not replace it.
 - **Hidden until you reveal** — tokens, auth headers and cookies in a
@@ -226,6 +233,10 @@ command line.
 | `Enter` | Containers, `podman machine` row | `podman machine ssh` into the VM |
 | `Enter` · `Ctrl+Enter` · `Ctrl+c` · `Ctrl+t` | Kludge, HTTP request | Details (`http show`) · send, in the panel · copy as curl · copy its token |
 | `Enter` · `Ctrl+c` | Kludge, HTTP › Tokens preset | Fetch it and show it (hidden) · fetch and copy it |
+| `Ctrl+Enter` · `Ctrl+o` | Kludge, HTTP collection or folder | Run it (`http run`), in the panel · its last run |
+| `Enter` · `Ctrl+Enter` | Kludge, HTTP › Import file… | Import the file or folder · a Bruno folder, kept linked |
+| `Ctrl+i` | Clipboard, a curl command | Import it into Kludge (HTTP › `curl`) |
+| `Enter` · `Ctrl+c` · `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` | Kludge, a profile's key | Edit its value · copy the value · reveal or hide the values · new key · delete (press twice) |
 | `Enter` · `Ctrl+Enter` · `Ctrl+c` | Kludge, code search hit | Its source (`kg show`) · open Kludge at the line in a Ply session · copy `path:line` |
 | `Ctrl+o` | Kludge row · Clipboard secret | The row's last run · view the secret (hidden) |
 | `Up` `Down` `PageUp` `PageDown` · `Ctrl+c` · `Left`/`Esc` | detail view | Scroll · copy the text (the real values) · back |

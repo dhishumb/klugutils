@@ -1,5 +1,45 @@
 # Changelog
 
+## v3.9.0 — 2026-11-02
+
+Kludge's busy work without opening Kludge: import a curl command or a
+collection file, run a collection, and edit a profile's keys.
+
+- **Import curl.** Kludge › HTTP › **Import curl** imports the curl
+  command you copied last (its grey text names it by method and URL
+  only) into Kludge's `curl` collection: `kludge http import --curl -`,
+  the command on stdin, never on a command line. In the Clipboard,
+  `Ctrl+i` on a curl command imports that one (the footer offers it only
+  there, and only with Kludge installed). Secrets are never offered.
+- **Import file…** Type a path (`~` works), or pick one of the
+  collections in `~/Downloads` and `~/Desktop` changed in the last 30
+  days: Postman and Insomnia `.json`, OpenAPI `.yaml`/`.yml`, `.har`,
+  Bruno folders. `Enter` imports it (`kludge http import`), `Ctrl+Enter`
+  on a Bruno folder keeps it linked (`--link`). macOS may ask once
+  whether Pluck may read Downloads and Desktop.
+- **Run a collection.** `Ctrl+Enter` on a collection or folder runs
+  every request in it (`kludge http run`, `--env` for the profile you
+  picked) in the run view: a line per step, then `run …: 1 passed, 1
+  failed`, also in the footer. `Ctrl+k` stops it, `Ctrl+o` shows it
+  again.
+- **Costs money: press twice.** A run or a send in a collection named
+  `REAL AWS` starts only on a second `Ctrl+Enter` within 3 s; the first
+  says `costs money: Ctrl+Enter again within 3 s to run`. 3.8.0 sent
+  such requests on one press.
+- **A profile's keys.** Profile › **<name> env** lists the profile's
+  HTTP and Env keys (`kludge profile show`), secret values as
+  `••••••••` until `Ctrl+e` (hidden again when you leave or close the
+  panel). `Ctrl+c` copies the real value, kept out of the history.
+  `Enter` edits a value in the search field (dots for a secret until
+  `Ctrl+e`, `Ctrl+s` secret on or off), saved with `kludge profile set`,
+  the value on stdin. `Ctrl+n` adds a key, `Ctrl+Backspace` twice
+  deletes one. These need Kludge 5.19.0; until then the level says
+  `needs a newer Kludge (update Kludge)`.
+- After an import, HTTP loads again; a level being reloaded above the
+  one shown says `loading…` and comes back by itself. A refused run
+  shows Kludge's message instead of its error report.
+- `command::run_input` and `command::stream_input` (stdin for a child).
+
 ## v3.8.0 — 2026-10-30
 
 Kludge after a day at work: tokens are the presets, Login only logs in,
