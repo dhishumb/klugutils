@@ -199,20 +199,33 @@ work (M4 Pro, 48 GB):  kludge fetch-models --llm   (once)
      Lockfiles (`Cargo.lock`, `*.lock`, `package-lock.json`, `yarn.lock`)
      and binary files are left out of the count, so a version bump doesn't
      look big.
-   - If the next role holder is a `local`-kind agent and the change exceeds
-     `[router.local] max_changed_lines` (default 300) or `max_files`
-     (default 8), that holder is skipped for this draft and the walk moves
-     on to Copilot.
-   - The draft's status line says why: `drafting via copilot (412 lines >
-     300 for local)`.
+   - **Repeated hunks are collapsed first.** Work commits can be one line
+     changed across 30 files: a version, a renamed key, an import path. Hunks
+     whose `+` / `-` lines are identical across files become one hunk headed
+     `same change in 30 files: a.py, b.py, ... (+27)`. The size is measured
+     on that collapsed diff, so the rule counts the *distinct* change, not
+     the file count.
+     - The collapse is part of the local budget in `commit_user_prompt`,
+       golden-tested. The dataset uses it too, so training sees the same
+       shape.
+     - Copilot's prompt is unchanged.
+   - If the next role holder is a `local`-kind agent and the collapsed change
+     exceeds `[router.local] max_changed_lines` (default 300) or its prompt
+     exceeds `max_prompt_tokens` (default 2500, estimated as characters / 4),
+     that holder is skipped for this draft and the walk moves on to Copilot.
+   - There is no file-count limit. 30 files of the same one-line change is a
+     small, local job.
+   - The draft's status line says why: `drafting via copilot (412 distinct
+     lines > 300 for local)`.
    - Small diffs mean short prompts, which is exactly where the local model
      is fast (Measurement) and accurate. Big, cross-cutting changes, where a
      small model both slows down and loses the thread, go to Copilot.
    - The home repos: 56% of 596 commits are 300 changed lines or fewer
-     (median 206, p90 2,971; lockfiles excluded), and 52% are 300 or fewer
-     *and* 8 files or fewer. Work commits are expected to be smaller.
+     (median 206, p90 2,971; lockfiles excluded; counted before any
+     collapse).
    - The dataset keeps only commits within the limits, so the model trains
-     on the sizes it will be sent. That leaves about 314 commits from home.
+     on the sizes it will be sent. That leaves about 336 commits from home,
+     more once collapsing shrinks the repetitive ones.
    - `slm eval` reports every agent's ratings per size bucket (1-50, 51-150,
      151-300, over 300 lines). The defaults get re-set from that: the local
      limit is the largest bucket where `local` stays within 10 points of
