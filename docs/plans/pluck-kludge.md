@@ -447,3 +447,157 @@ of existing buckets and dynamo tables".
   `exit N · time`; kg index of one root runs in the run view; the Ply
   picker against a throwaway session (created, sent to, `ply delete`d).
 - With 5.18.0, when it lands: presets list, a fetch, Login.
+
+## 3.9.0: Kludge busy work from the panel
+
+The user, 2026-11-02: "can i use kludge import into collections maybe
+edit env those kind of things. some of the busy work that i am just do
+with this instead of opening a kludge sesison". They chose: import a
+curl command from the clipboard, import a file and run a collection,
+and edit a profile's env.
+
+### Facts (2026-11-02, Kludge 5.18.0 installed)
+
+- `kludge http import <path> [--link]` and `kludge http import --curl
+  <cmd|->` exist; `http import --help` and `http run --help` are usage
+  errors (`unknown flag`), so the shapes come from `kludge http --help`
+  and runs against a scratch store. Kludge's own tests isolate a store
+  with `KLUDGE_DB_PATH`, `XDG_RUNTIME_DIR` and `HOME` (the CLI then finds
+  no server socket and writes the scratch file); every import and run
+  below was measured that way, never against `~/.kludge`.
+  - `import --curl -` reads the command from stdin; it says on stderr
+    `imported curl (curl): 1 request(s), 0 folder(s)` and `request \`GET
+    /ping\` added to the curl collection`, exit 0. Not curl: exit 1,
+    `the command starts with \`curl\``. A `$ ` prompt and `\` line
+    continuations are accepted.
+  - `import <path>`: `imported <name> (Postman v2.1|OpenAPI 3|HAR
+    1.2|Bruno): N request(s), M folder(s)[, linked]` on stderr, exit 0;
+    an unknown file is exit 1 (`not a Postman v2.1 collection, an OpenAPI
+    3 document, an Insomnia v4 export, a HAR file or a curl command`); a
+    name taken gets ` (2)`.
+  - `http run <collection[/folder]> [--env <profile>]`: one stdout line
+    per step (`PASS  GET     ping   200   0 ms`, `FAIL …`), then `run
+    <path>: 1 passed, 1 failed | 5 ms`; exit 1 when a step failed; an
+    unknown collection is exit 1 naming the ones there are.
+- The profile verbs (`profile show/set/unset`) are planned for Kludge
+  5.19.0 (another session adds them; shapes from the coordinator):
+  - `profile show <name> [--http|--env|--all] [--reveal] [--json]`:
+    `[{part, key, value, secret}]`, http first; secret values are
+    `********` unless `--reveal`; an unknown profile is exit 1.
+  - `profile set <name> <KEY> [--http|--env] [--secret|--plain]
+    [--json]`: the value on stdin (a terminal stdin is exit 2; never
+    prompts). Without a part flag it uses the part of a unique existing
+    key, so Pluck always passes the part. JSON `{profile, part, key,
+    secret, created}`, never the value.
+  - `profile unset <name> <KEY>... [--http|--env] [--json]`: all or
+    nothing; JSON `{profile, removed: [{part, key}]}`.
+  - 5.18.0 answers all three with `profile: unknown or malformed
+    subcommand` (exit 1; fixture `kludge-old-profile.txt`), which
+    `parse::needs_newer` already knows.
+
+### Decisions
+
+1. **HTTP gets two rows, after Tokens and before the collections**
+   (their place stays put when an import adds a collection): `Import
+   curl` and `Import file…`. Help stays last.
+2. **Import curl.** The row's hint is the newest clipboard text that is
+   a curl command (`parse::curl_command`: `curl ` after trimming,
+   a `$ ` prompt allowed), shown only as its method and URL (headers can
+   hold tokens), or `no curl command on the clipboard`. Enter runs
+   `http import --curl -` with the command on stdin (never argv) in the
+   run view. Secrets (`Row::Secret`) are not clipboard items and are
+   never offered. In the Clipboard, `Ctrl+i import into Kludge` on a text
+   item that looks like curl does the same for that item; the footer
+   names the key only on such a row and only when Kludge is found
+   (`Ctrl+i` is free in the panel; the global hotkeys are all
+   Ctrl+Shift+…).
+3. **Import file…** is a query level: type a path (`~` expanded); a row
+   `Import <path>` for it, then candidates from `~/Downloads` and
+   `~/Desktop`, modified in the last 30 days: `*.json` (Postman,
+   Insomnia), `*.yaml`/`*.yml` (OpenAPI), `*.har`, and folders with a
+   `bruno.json`. Scanned on a thread when the level is entered, depth 2,
+   hidden entries skipped, at most 5000 entries looked at and 200 kept,
+   newest first, filtered by the typed text. Enter runs `http import
+   <path>`; on a Bruno folder Ctrl+Enter runs it with `--link` (the hint
+   says so). The first scan may make macOS ask whether Pluck may read
+   Downloads and Desktop.
+4. **After an import** the HTTP level loads again. `visit` now loads
+   every lazy level along the path, so a level being reloaded under
+   the one shown comes back by itself.
+5. **Run a collection or folder.** Ctrl+Enter on a collection or folder
+   row runs `http run <collection[/folder]>` (plus `--env <profile>`
+   when a profile is chosen in Pluck; `http run` takes `--env`) in the
+   run view, 10 min limit; the footer reports its last line (`run …: 1
+   passed, 1 failed`). Ctrl+k stops it, Ctrl+o shows it again, the
+   group's tag shows the run while there is one. `Item::Folder` gains
+   its path.
+6. **REAL AWS needs two presses.** A run or a send whose collection name
+   has `REAL AWS` (any case) starts only on a second Ctrl+Enter within
+   3 s; the first says `costs money: Ctrl+Enter again within 3 s to
+   run`. 3.8.0 had no such guard on sends; it is in `start_run`, so every
+   way to start one (row, detail view, root search hit) goes through it.
+7. **Profile env.** The Profile level lists, after the profiles, one
+   group per profile, `<name> env`: `profile show <name> --all --json`,
+   as two groups, `HTTP` and `Env`, each key a row `KEY  value`, secret
+   values drawn with `sources::mask`. Values live in a map beside the
+   tree, never in the arena's nodes.
+   - `Ctrl+e` (in the `<name> env` level or under it) fetches `--reveal`
+     values into the map; again, or leaving that subtree, or hiding the
+     panel, masks them and drops the real ones.
+   - `Ctrl+c` on a key copies the real value (fetched with `--reveal`
+     when not shown) through the copy that history skips.
+   - `Enter` on a key fetches its real value (`--reveal`) and puts it in
+     the search field as an edit field (password-style for a secret
+     until `Ctrl+e`); `Ctrl+s` toggles secret; `Enter` saves with
+     `profile set <name> <KEY> --http|--env --secret|--plain --json`, the
+     value on stdin; `Esc` cancels; the field is cleared either way.
+   - `Ctrl+n` in `HTTP` or `Env` (or on one of them in `<name> env`)
+     adds a key: the field takes the name (`[A-Za-z_][A-Za-z0-9_]*`),
+     then the value as above.
+   - `Ctrl+Backspace` on a key deletes it on a second press within 3 s
+     (`profile unset <name> <KEY> --http|--env --json`).
+   - The part flag is always passed, from the group the row is in.
+   - An older Kludge: the level shows one dim `needs a newer Kludge
+     (update Kludge)` row and nothing else.
+8. **stdin.** `command::run_with` and `command::stream` gain an input
+   (`run_input`, `stream_input`), written on a thread and closed; the
+   `Runner` trait passes it. Values and curl commands never reach argv
+   or the log.
+
+### Files
+
+- `src/command.rs`: `run_input`, `stream_input`.
+- `src/sources/kludge/mod.rs`: rows, runs, guard, env level, edits.
+- `src/sources/kludge/files.rs` (new): the import candidates scan.
+- `src/sources/kludge/parse.rs`: `curl_command`, `curl_target`,
+  `env_entries`, `set_answer`, `unset_answer`, `run_summary`,
+  `valid_key`, fixtures in `src/sources/testdata/`.
+- `src/sources/mod.rs`: `Source::on_hide`.
+- `src/app.rs`: `Ctrl+i` in the Clipboard, Ctrl+Enter / Ctrl+o on
+  group rows, the env keys, the value and key modes.
+- Docs: README, USER_GUIDE, DEVELOPER, CHANGELOG 3.9.0, Cargo.toml.
+
+### Tests
+
+- Parsers on fixtures: curl detection, import and run output, the
+  old-Kludge profile answer, `profile show` / `set` / `unset` shapes
+  (fake values).
+- Fake runner: Import curl sends the text on stdin and reloads HTTP; the
+  file level lists a scratch Downloads (fixtures in a temp dir), filters,
+  imports, links a Bruno folder; Ctrl+Enter on a folder runs `http run`
+  with `--env` when a profile is chosen; REAL AWS needs two presses
+  for runs and sends; env level masks, reveals, copies without history,
+  edits over stdin with the part flag, adds, deletes on a second press;
+  an older Kludge shows only the newer-Kludge row.
+- `command`: stdin reaches the child.
+- `app::tests`: Ctrl+i only on curl rows; the env value mode clears the
+  field on Esc and hide; no glyph in any new hint or footer.
+
+### Measurement
+
+- Live with Kludge 5.18.0 against a scratch store (`KLUDGE_DB_PATH`,
+  `XDG_RUNTIME_DIR`, `HOME` in a scratch dir): import a curl command and
+  each file kind, run a collection against a throwaway server on
+  127.0.0.1:8080. Never `~/.kludge`, never a REAL AWS collection.
+- Profile env: 5.18.0 shows the newer-Kludge row; the 5.19.0 shapes only
+  by fixtures until it is installed.
