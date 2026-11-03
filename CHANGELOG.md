@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.9.0] — 2026-11-02
+
 ### Added
 
 - Ermine can forget the sites you do not want to keep. Until now every site's cookies,
