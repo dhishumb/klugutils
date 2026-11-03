@@ -6,6 +6,50 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [6.0.0] — 2026-11-03
+
+**6.0.0** (major): kludge can run a small language model inside the
+server, with no ollama and nothing else to start, for commit messages
+and PR text. A major version because it adds a large vendored engine
+and changes how the Git tab picks the agent for a draft. With no model
+configured (the default), drafts behave exactly as in 5.19.
+
+### Upgrading
+
+`git fetch --tags && git checkout v6.0.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. The protocol is unchanged (v17).
+Nothing else to run. The first build after the upgrade takes longer: the
+engine is about 40,000 lines of vendored Rust plus Metal shaders.
+
+### Added
+
+- **`kind = "local"` agents** (feature `bundled-llm`, on by default): a
+  GGUF model run in-process by `vendor/aalpaca-lite`, copied from
+  aalpaca 6252f9b. Metal on Apple silicon, with a CPU fallback. Nothing
+  loads until the first local turn; the model is dropped after
+  `[router.local] idle_unload_minutes` (15) without one. `kludge server
+  status` shows whether it is loaded and how much memory it holds.
+- **`[router.local]`**: the model, the release it comes from, the
+  context window, the reply cap, and the size limits below. Empty by
+  default: a local agent with no model says `local: no model (kludge
+  fetch-models --llm)` and the next agent drafts.
+- **`kludge fetch-models --llm`**: downloads the model release (split
+  into parts over GitHub's 2 GiB limit, joined, sha256-checked).
+- **`kludge slm dataset | eval --set commits | bench`**: build training
+  pairs from a repo's history, rate drafts blind, time the model. See
+  `docs/guides/local-model.md`.
+
+### Changed
+
+- **Git drafts try every agent with the role, in config order**, before
+  the ollama rescue (they used to try only the first). A `local` agent is
+  skipped for a change over `max_changed_lines` (300) or a prompt over
+  `max_prompt_tokens` (2500). Identical hunks across files count once,
+  and lockfiles and binaries not at all, so a one-line change to 30
+  files is small. The status line says why: `drafting via copilot (412
+  distinct lines > 300 for local)`. Other agents get the same prompts
+  as in 5.19, byte for byte.
+
 ## [5.19.1] — 2026-11-03
 
 **5.19.1** (patch): a pull request created from the Git tab now has its
