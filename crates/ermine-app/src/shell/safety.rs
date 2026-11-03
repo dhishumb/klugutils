@@ -77,6 +77,7 @@ const REVOKE_FOR: Duration = Duration::from_secs(2);
 const REVOKE_EVERY: Duration = Duration::from_millis(50);
 
 /// Take `text` off the clipboard if it is there (and nothing the user copied since).
+#[cfg(not(target_os = "linux"))]
 fn revoke(text: &str) -> bool {
     match clipboard_get() {
         Ok(cur) if cur.trim() == text.trim() || (text.len() >= 8000 && cur.starts_with(text)) => {
@@ -85,6 +86,17 @@ fn revoke(text: &str) -> bool {
         _ => false,
     }
 }
+
+/// X11: reading the clipboard while Chromium owns it waits for Chromium to answer, which it
+/// cannot while the main thread waits (arboard times out). The clipboard is cleared instead,
+/// now and once more `X11_AGAIN` later, after the page's write has surely landed.
+#[cfg(target_os = "linux")]
+fn revoke(_text: &str) -> bool {
+    clipboard_set("").is_ok()
+}
+
+#[cfg(target_os = "linux")]
+const X11_AGAIN: Duration = Duration::from_millis(300);
 
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -332,6 +344,11 @@ impl Shell {
         if !revoked {
             let now = Instant::now();
             self.safety.revoke = Some((text.to_string(), now + REVOKE_FOR, now + REVOKE_EVERY));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let again = Instant::now() + X11_AGAIN;
+            self.safety.revoke = Some((text.to_string(), again, again));
         }
         let key = (browser, ermine_core::safety::lists::hash(text.trim()));
         let now = Instant::now();

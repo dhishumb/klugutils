@@ -1460,7 +1460,7 @@ cli :click-element id trap >/dev/null
 if retry 10 on_warning && retry 5 grep -qE 'safety: (a page copied a command \(it runs PowerShell\); taken off the clipboard|took the command off the clipboard)' "$saf_log"; then
     pass "clipboard: the 'I am not a robot' command taken off the clipboard, ermine://warning shown"
 else
-    fail "clipboard: trap: now on $(cli eval location.href); $(grep 'safety: .*clipboard\|copied a command' "$saf_log" | tail -n 2)"
+    fail "clipboard: trap: now on $(cli eval location.href); $(grep -a 'safety: .*clipboard\|copied a command' "$saf_log" | tail -n 4)"
 fi
 for i in 1 2 3 4 5; do
     cli ":open http://www.ermine-test.com/land/visit$i" >/dev/null
@@ -1469,12 +1469,12 @@ done
 cli ":open http://www.ermlne-test.com/land/x" >/dev/null
 lookalike_ok=no
 retry 10 on_warning &&
-    [[ $(cli eval "document.body.innerText.includes('looks like ermine-test.com')") == true ]] && lookalike_ok=yes
+    retry 5 grep -q 'safety warning: ermlne-test.com looks like ermine-test.com' "$saf_log" && lookalike_ok=yes
 cli ":open http://other.ermine-test.com/land/y" >/dev/null
 if [[ $lookalike_ok == yes ]] && retry 10 href_is http://other.ermine-test.com/land/y; then
     pass "look-alike: ermlne-test.com warned about after 5 visits to ermine-test.com, ermine-test.com not"
 else
-    fail "look-alike: ermlne-test.com warned: $lookalike_ok; now on $(cli eval location.href)"
+    fail "look-alike: ermlne-test.com warned: $lookalike_ok; now on $(cli eval location.href); $(grep -a 'safety' "$saf_log" | tail -n 4)"
 fi
 cli ":open ermine://security" >/dev/null
 if retry 10 eval_is "['continued once', 'bad.ermine-test.com', 'login.ermine-test.com', 'clipboard.html', 'ermlne-test.com'].every(t => document.body.innerText.includes(t))" true; then
