@@ -1029,10 +1029,11 @@ impl Shell {
                 crate::cookies::prune();
                 self.load_greasemonkey(true);
                 self.sync_blocking_config();
+                let safety_lists = self.core.config.get_str_list("content.safety.lists");
                 crate::blocking::load_caches(
                     |result| call_on_main(move |s| s.blocking_loaded(result)),
-                    || {
-                        let cache = crate::safety::load_cache();
+                    move || {
+                        let cache = crate::safety::load_cache(&safety_lists);
                         call_on_main(move |s| s.safety_loaded(cache));
                     },
                 );

@@ -373,9 +373,13 @@ pub fn retain_sources(sources: &[String]) {
     }
 }
 
-/// Read the cache (the startup thread `blocking::load_caches` runs). Returns the lists'
-/// sources and the oldest download time, None when there is no usable cache.
-pub fn load_cache() -> Option<(Vec<String>, u64)> {
+/// Read the cache (the startup thread `blocking::load_caches` runs), keeping the lists of
+/// `configured` (`content.safety.lists`; nothing is read when it is empty). Returns the
+/// cached lists' sources and the oldest download time, None when there is no usable cache.
+pub fn load_cache(configured: &[String]) -> Option<(Vec<String>, u64)> {
+    if configured.is_empty() {
+        return None;
+    }
     let bytes = std::fs::read(cache_path()).ok()?;
     let Some(lists) = Lists::decode(&bytes) else {
         tracing::warn!("{} is not a lists cache; ignored", cache_path().display());
@@ -384,6 +388,14 @@ pub fn load_cache() -> Option<(Vec<String>, u64)> {
     drop(bytes);
     let sources = lists.all().iter().map(|l| l.source.clone()).collect();
     let oldest = lists.all().iter().map(|l| l.fetched).min().unwrap_or(0);
+    let lists = Lists::new(
+        lists
+            .all()
+            .iter()
+            .filter(|l| configured.contains(&l.source))
+            .cloned()
+            .collect(),
+    );
     tracing::info!(
         lists = lists.all().len(),
         entries = lists.entries(),
