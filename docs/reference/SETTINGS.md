@@ -1954,6 +1954,13 @@ Set the main window background to transparent.
 - Type: `Bool`
 - Default: `false`
 
+### window.fullscreen
+
+Open every window fullscreen: the first one at startup, new ones (`:open -w`, a restored session) and private windows. On macOS that is the system's full-screen mode, the window in its own Space. `:fullscreen` still toggles it; Escape does not leave it (`fullscreen --leave` leaves only fullscreen a page asked for, as in qutebrowser). Applies to windows opened after a change.
+
+- Type: `Bool`
+- Default: `false`
+
 ## zoom
 
 ### zoom.default

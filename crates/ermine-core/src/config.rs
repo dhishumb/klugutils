@@ -128,6 +128,21 @@ pub fn no_such_setting(name: &str) -> ConfigError {
 
 /// Values qutebrowser allows that Ermine does not implement, `(setting, value, why)`:
 /// setting one is refused with the sentence, so the old value stays in effect.
+/// The `config.toml` Ermine writes when there is none: every line commented out, so it
+/// changes nothing until the user uncomments one (`config_template.toml`).
+pub const CONFIG_TEMPLATE: &str = include_str!("config_template.toml");
+
+/// The one-line `config.toml` Ermine wrote before 1.8.0; it is replaced by
+/// [`CONFIG_TEMPLATE`], since it holds nothing of the user's.
+pub const OLD_CONFIG_HEADER: &str =
+    "# Ermine configuration. Setting names follow qutebrowser; see README.md.\n";
+
+/// Whether `config.toml` holding `text` should become [`CONFIG_TEMPLATE`]: it is missing
+/// (`None`), empty, or Ermine's old one-line header.
+pub fn wants_template(text: Option<&str>) -> bool {
+    text.is_none_or(|t| t.trim().is_empty() || t == OLD_CONFIG_HEADER)
+}
+
 pub const UNSUPPORTED_VALUES: &[(&str, &str, &str)] = &[
     (
         "tabs.position",
@@ -1005,6 +1020,52 @@ pub fn validate(spec: &SettingSpec, value: &Value) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// The template's commented lines with the "# " taken off: what a user gets who
+    /// uncomments everything (the comments after a value stay comments).
+    fn template_uncommented() -> String {
+        CONFIG_TEMPLATE
+            .lines()
+            .filter_map(|l| l.strip_prefix("# "))
+            .filter(|l| {
+                l.starts_with('"')
+                    || l.starts_with('[')
+                    || l.split_once(" = ").is_some_and(|(k, _)| {
+                        k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    })
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn config_template_changes_nothing_as_written() {
+        let mut c = Config::new();
+        assert_eq!(c.load_toml(CONFIG_TEMPLATE, Scope::File), Ok(vec![]));
+        for name in ["window.fullscreen", "tabs.show", "content.cookies.accept"] {
+            assert!(!c.is_customized(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn config_template_lines_are_valid_settings() {
+        let text = template_uncommented();
+        assert!(text.contains("\"window.fullscreen\" = true"), "{text}");
+        let mut c = Config::new();
+        assert_eq!(c.load_toml(&text, Scope::File), Ok(vec![]), "{text}");
+        assert!(c.get_bool("window.fullscreen"));
+        assert_eq!(c.get_string("tabs.show"), "switching");
+    }
+
+    #[test]
+    fn template_replaces_only_nothing_or_the_old_header() {
+        assert!(wants_template(None));
+        assert!(wants_template(Some("")));
+        assert!(wants_template(Some(OLD_CONFIG_HEADER)));
+        assert!(!wants_template(Some("# my notes\n")));
+        assert!(!wants_template(Some("\"tabs.show\" = \"never\"\n")));
+    }
+
     use super::*;
 
     /// Found by a size sweep after the `config` fuzz target: every binding was checked

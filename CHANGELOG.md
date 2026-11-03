@@ -9,6 +9,32 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Added
+
+- `window.fullscreen`: every window opens fullscreen, the first at startup as well as new,
+  restored and private ones (on macOS the system's full-screen mode, in its own Space).
+  With `tabs.show = "switching"` (or `never`, and `xt` to bring the tab bar back) Ermine is
+  all page.
+- A starter `config.toml`. Ermine used to write a one-line header and leave the rest to the
+  docs; a first start now writes a file of commented-out examples (fullscreen, the tab bar,
+  third-party cookies, the JIT, search engines, Tab/Shift-Tab for tabs, a per-site
+  setting), grouped and explained, so a setting is one deleted `# ` away. Every line is a
+  comment: nothing changes until one is uncommented. A `config.toml` that is only the old
+  header (it holds nothing of yours) is replaced by it at the next start; any other file is
+  left alone. `:config-edit` creates it too.
+
+### Fixed
+
+- Escape left fullscreen. Normal mode's Escape runs `fullscreen --leave`, which took the
+  window out of fullscreen whatever had entered it; qutebrowser's `--leave` leaves only
+  fullscreen a page asked for. It now does that (a video or slideshow element's fullscreen)
+  and leaves the window's own fullscreen alone, which `window.fullscreen` needs.
+
+### Upgrading
+
+- `:fullscreen --leave` (and so Escape) no longer leaves window fullscreen entered with
+  `:fullscreen` or the window's button; `:fullscreen` toggles it.
+
 ## [1.7.2] — 2026-11-02
 
 ### Security

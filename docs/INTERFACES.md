@@ -81,6 +81,7 @@ Ermine's own settings (`EXTRA` in `tools/gen-settings.py`):
 | `tabs.discard.after` | int, minutes, per-site (background tabs unused this long are discarded; `0` never) | `30` |
 | `extras.enabled` | bool (start the bundled `ermine-extras`: `:jump`, `:prs`, `:term`) | `true` |
 | `chromium.update_check.enabled` | bool (once a day, ask Google's version history API whether Chrome stable is ahead of Ermine's Chromium) | `true` |
+| `window.fullscreen` | bool (every window opens fullscreen) | `false` |
 
 New settings may arrive in minor releases with defaults that keep the old behaviour.
 `docs/SSO.md` describes the `auth.*` settings. The setting names 1.0.0 removed are listed

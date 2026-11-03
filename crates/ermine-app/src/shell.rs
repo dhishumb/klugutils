@@ -265,6 +265,7 @@ fn after(event_loop: &ActiveEventLoop) {
     // `window.hide_decoration`: no title bar or frame (new windows).
     let decorated =
         !with_shell(|s| s.core.config.get_bool("window.hide_decoration")).unwrap_or(false);
+    let fullscreen = with_shell(|s| s.core.config.get_bool("window.fullscreen")).unwrap_or(false);
     for p in pending {
         let mut attrs = Window::default_attributes()
             .with_title(if p.private {
@@ -273,7 +274,8 @@ fn after(event_loop: &ActiveEventLoop) {
                 "Ermine"
             })
             .with_decorations(decorated)
-            .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0));
+            .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0))
+            .with_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
         // A restored window goes back where it was (session geometry).
         if let Some(g) = p.geometry {
             attrs = attrs.with_inner_size(winit::dpi::LogicalSize::new(g.width, g.height));
@@ -1183,7 +1185,13 @@ impl Shell {
         let attrs = Window::default_attributes()
             .with_title("Ermine")
             .with_decorations(!self.core.config.get_bool("window.hide_decoration"))
-            .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0));
+            .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0))
+            .with_fullscreen(
+                self.core
+                    .config
+                    .get_bool("window.fullscreen")
+                    .then_some(Fullscreen::Borderless(None)),
+            );
         let window = Arc::new(event_loop.create_window(attrs).expect("window"));
         self.gfx = Some(ui::Gfx::new(window.clone()));
         self.window = Some(window);
@@ -2887,11 +2895,15 @@ impl Shell {
             "message-warning" | "message-error" => {
                 self.error(args.pos(0).unwrap_or("").to_string())
             }
+            // `--leave` (Escape in normal mode) leaves only fullscreen a page asked for, as in
+            // qutebrowser: a video's or a slideshow's element fullscreen. It used to take the
+            // window out of fullscreen too, which `window.fullscreen` users hit at every Escape.
+            "fullscreen" if args.flag("leave") => {
+                self.eval_js("document.fullscreenElement && document.exitFullscreen()");
+            }
             "fullscreen" => {
                 if let Some(w) = &self.window {
-                    let on = if args.flag("leave") {
-                        false
-                    } else if args.flag("enter") {
+                    let on = if args.flag("enter") {
                         true
                     } else {
                         w.fullscreen().is_none()

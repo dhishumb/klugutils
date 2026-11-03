@@ -1,0 +1,57 @@
+# Ermine configuration (~/.ermine/config.toml)
+#
+# Everything below is commented out, so Ermine runs on its defaults. To use a line,
+# delete the "# " in front of it. :config-edit (⌘, on macOS, Alt-, on Linux) opens
+# this file and applies it when you save; :config-source applies it by hand.
+#
+# Every setting with its value: ermine://settings; :help NAME describes one.
+# :set NAME VALUE tries a value for this run and saves it to autoconfig.toml.
+#
+# TOML rule: the "name" = value lines must stay above the first [table] line
+# ([url.searchengines], [bindings.normal], [[pattern]] at the end).
+
+# --- Window and tabs ---------------------------------------------------------------
+# "window.fullscreen" = true         # open every window fullscreen
+# "tabs.show" = "switching"          # never | always | multiple | switching (shown briefly
+#                                    # when you change tabs); xt toggles always/never
+# "tabs.position" = "top"            # top | bottom | left | right
+# "window.hide_decoration" = true    # no title bar
+
+# --- Start page --------------------------------------------------------------------
+# "url.start_pages" = ["ermine://start"]
+# "url.default_page" = "ermine://start"
+
+# --- Privacy and security ----------------------------------------------------------
+# "content.cookies.accept" = "no-3rdparty"   # all | no-3rdparty | no-unknown-3rdparty | never
+# "content.blocking.enabled" = true          # ad and tracker blocking (EasyList, EasyPrivacy)
+# "content.javascript.jit" = false           # V8 without its JIT; allow it per site below
+# "content.autoplay" = false
+
+# --- Memory and speed --------------------------------------------------------------
+# "tabs.discard.after" = 30                  # minutes before an unused background tab sleeps
+# "qt.chromium.process_model" = "process-per-site"
+
+# --- Look --------------------------------------------------------------------------
+# "colors.webpage.preferred_color_scheme" = "dark"   # auto | light | dark
+# "fonts.default_size" = "11pt"
+# "zoom.default" = "110%"
+
+# --- Downloads ---------------------------------------------------------------------
+# "downloads.location.directory" = "~/Downloads"
+
+# --- Search engines: `o gh ermine` searches GitHub ---------------------------------
+# A table replaces the defaults as a whole, so keep DEFAULT.
+# [url.searchengines]
+# DEFAULT = "https://duckduckgo.com/?q={}"
+# g = "https://www.google.com/search?q={}"
+# gh = "https://github.com/search?q={}"
+
+# --- Keys --------------------------------------------------------------------------
+# [bindings.normal]
+# "<Tab>" = "tab-next"               # in normal mode Tab then no longer moves between
+# "<Shift-Tab>" = "tab-prev"         # a page's links and fields (f and gI still do)
+
+# --- Per-site settings -------------------------------------------------------------
+# [[pattern]]
+# match = "*://teams.microsoft.com/*"
+# "content.javascript.jit" = true

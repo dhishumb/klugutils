@@ -271,10 +271,7 @@ impl Shell {
     pub(super) fn cmd_config_edit(&mut self, no_source: bool) {
         let path = crate::ermine_dir().join("config.toml");
         if !path.exists()
-            && let Err(e) = std::fs::write(
-                &path,
-                "# Ermine configuration. Setting names follow qutebrowser; see README.md.\n",
-            )
+            && let Err(e) = std::fs::write(&path, ermine_core::config::CONFIG_TEMPLATE)
         {
             return self.error(format!(
                 "config-edit: cannot create {}: {e}",

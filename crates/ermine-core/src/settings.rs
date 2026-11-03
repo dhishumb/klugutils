@@ -4552,6 +4552,18 @@ pub static SETTINGS: &[SettingSpec] = &[
         restart: false,
         desc: "Once a day, some seconds after the first page has loaded, ask Google's version history API (`versionhistory.googleapis.com`, a request of under a kilobyte) which Chrome stable releases for this platform are newer than the Chromium Ermine runs on. When there are, the statusbar says so once a day (a security update of the same major, or a newer major) and `ermine://version` shows the latest stable release: the cue to update Ermine, or to ask for a release that carries it. Nothing else is sent; the answer is kept in `cache/chromium-check.json`. Failures (offline, a timeout) are logged at debug level only.",
     },
+    SettingSpec {
+        name: "window.fullscreen",
+        ty: "Bool",
+        elem: "",
+        valid: &[],
+        min: None,
+        max: None,
+        none_ok: false,
+        supports_pattern: false,
+        restart: false,
+        desc: "Open every window fullscreen: the first one at startup, new ones (`:open -w`, a restored session) and private windows. On macOS that is the system's full-screen mode, the window in its own Space. `:fullscreen` still toggles it; Escape does not leave it (`fullscreen --leave` leaves only fullscreen a page asked for, as in qutebrowser). Applies to windows opened after a change.",
+    },
 ];
 
 /// The default value of a setting, or None for an unknown name.
@@ -4931,6 +4943,7 @@ pub fn default_value(name: &str) -> Option<Value> {
         "tabs.discard.after" => Value::Int(30),
         "extras.enabled" => Value::Bool(true),
         "chromium.update_check.enabled" => Value::Bool(true),
+        "window.fullscreen" => Value::Bool(false),
         _ => return None,
     })
 }

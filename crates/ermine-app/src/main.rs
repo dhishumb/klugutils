@@ -101,6 +101,18 @@ fn make_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A first start (or one after an older Ermine left only its one-line header) gets a
+/// `config.toml` of commented-out examples to start from: every line is a comment, so
+/// nothing changes until the user uncomments one. A file with anything else in it is
+/// the user's and is never touched.
+fn write_config_template() {
+    let path = ermine_dir().join("config.toml");
+    let text = std::fs::read_to_string(&path).ok();
+    if ermine_core::config::wants_template(text.as_deref()) {
+        let _ = std::fs::write(&path, ermine_core::config::CONFIG_TEMPLATE);
+    }
+}
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The Chromium version CEF was built from, in full (`156.0.8078.80`). The user agent keeps
@@ -405,6 +417,7 @@ fn main() {
         .is_some_and(|a| a.starts_with("--type="))
     {
         let _ = make_private_dir(&ermine_dir());
+        write_config_template();
     }
     detach_from_terminal();
     wait_for_profile_unlock();

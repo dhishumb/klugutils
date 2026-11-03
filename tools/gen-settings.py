@@ -51,8 +51,8 @@ def desc_for(name, desc):
     return desc.replace("qutebrowser", "Ermine")
 
 # Ermine-only settings (the `auth.*` and `panes.*` namespaces, which qutebrowser does not
-# have, `content.javascript.jit`, `content.viewer.*`, `tabs.discard.*`, `extras.enabled` and
-# `chromium.update_check.enabled`); same shape as configdata.yml entries.
+# have, `content.javascript.jit`, `content.viewer.*`, `tabs.discard.*`, `extras.enabled`,
+# `chromium.update_check.enabled` and `window.fullscreen`); same shape as configdata.yml entries.
 EXTRA = {
     "auth.kerberos.server_allowlist": {
         "type": {"name": "List", "valtype": "String"}, "default": [], "restart": True,
@@ -130,6 +130,10 @@ EXTRA = {
     "chromium.update_check.enabled": {
         "type": "Bool", "default": True,
         "desc": "Once a day, some seconds after the first page has loaded, ask Google's version history API (`versionhistory.googleapis.com`, a request of under a kilobyte) which Chrome stable releases for this platform are newer than the Chromium Ermine runs on. When there are, the statusbar says so once a day (a security update of the same major, or a newer major) and `ermine://version` shows the latest stable release: the cue to update Ermine, or to ask for a release that carries it. Nothing else is sent; the answer is kept in `cache/chromium-check.json`. Failures (offline, a timeout) are logged at debug level only.",
+    },
+    "window.fullscreen": {
+        "type": "Bool", "default": False,
+        "desc": "Open every window fullscreen: the first one at startup, new ones (`:open -w`, a restored session) and private windows. On macOS that is the system's full-screen mode, the window in its own Space. `:fullscreen` still toggles it; Escape does not leave it (`fullscreen --leave` leaves only fullscreen a page asked for, as in qutebrowser). Applies to windows opened after a change.",
     },
 }
 

@@ -1140,6 +1140,55 @@ else
     fail "process-per-site: $per_site renderers (process-per-site-instance: $per_instance), site isolation $per_site_iso"
 fi
 
+# A first start writes the commented starter config.toml, which changes nothing.
+tpl_home=$work/template
+mkdir -p "$tpl_home"
+ERMINE_DIR=$tpl_home timeout 60 "$bundle/ermine" about:blank ':later 1500 quit' >"$tpl_home/ermine.log" 2>&1
+if head -1 "$tpl_home/config.toml" 2>/dev/null | grep -q '^# Ermine configuration' &&
+    ! grep -qv '^#\|^$' "$tpl_home/config.toml"; then
+    pass "a first start writes the commented starter config.toml"
+else
+    fail "starter config.toml: $(head -3 "$tpl_home/config.toml" 2>&1)"
+fi
+
+# window.fullscreen: the window opens fullscreen (the page as wide as the screen; X11 needs a
+# window manager for it, so openbox runs for this check only), `fullscreen --leave` (what
+# Escape runs) leaves it so, and `:fullscreen` leaves it.
+if command -v openbox >/dev/null; then
+    openbox >"$work/openbox.log" 2>&1 &
+    wm_pid=$!
+    fs_home=$work/fullscreen
+    mkdir -p "$fs_home"
+    printf '"window.fullscreen" = true\n' >"$fs_home/config.toml"
+    ERMINE_DIR=$fs_home "$bundle/ermine" about:blank ':later 60000 quit' >"$fs_home/ermine.log" 2>&1 &
+    fs_pid=$!
+    fs_full() { [[ $(ERMINE_DIR=$fs_home cli eval 'innerWidth >= screen.width' 2>/dev/null) == "$1" ]]; }
+    if ERMINE_DIR=$fs_home retry 60 has_tabs 1 && retry 10 fs_full true; then
+        ERMINE_DIR=$fs_home cli ':fullscreen --leave' >/dev/null
+        sleep 1
+        if fs_full true; then
+            ERMINE_DIR=$fs_home cli ':fullscreen' >/dev/null
+            if retry 10 fs_full false; then
+                pass "window.fullscreen: opens fullscreen, fullscreen --leave keeps it, :fullscreen leaves"
+            else
+                fail "window.fullscreen: :fullscreen did not leave fullscreen"
+            fi
+        else
+            fail "window.fullscreen: fullscreen --leave (Escape) left window fullscreen"
+        fi
+    else
+        fail "window.fullscreen: the window did not open fullscreen ($(ERMINE_DIR=$fs_home cli eval 'innerWidth + "/" + screen.width' 2>&1))"
+    fi
+    ERMINE_DIR=$fs_home cli :quit >/dev/null 2>&1
+    deadline=$((SECONDS + 10))
+    while kill -0 "$fs_pid" 2>/dev/null && ((SECONDS < deadline)); do
+        sleep 0.2
+    done
+    kill "$wm_pid" 2>/dev/null
+else
+    echo "SKIP window.fullscreen (no openbox)"
+fi
+
 if ((failures > 0)); then
     echo "$failures check(s) failed"
     exit 1

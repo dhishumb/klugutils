@@ -8,7 +8,7 @@ them; `:help NAME` shows one in the browser).
 
 | File | Who writes it | What |
 |---|---|---|
-| `~/.ermine/config.toml` | you | your settings, bindings, per-site overrides, startup scripts. Ermine never rewrites it. |
+| `~/.ermine/config.toml` | you | your settings, bindings, per-site overrides, startup scripts. Ermine writes it once, as a file of commented-out examples, when there is none (or only the one-line header Ermine wrote before 1.8.0), and never touches it again. |
 | `~/.ermine/autoconfig.toml` | Ermine | what `:set` and `:bind` change, loaded after `config.toml` |
 
 `ERMINE_DIR` moves the whole directory. A value is looked up in this order: `:set -t`

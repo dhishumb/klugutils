@@ -114,7 +114,8 @@ Insert mode follows the page: clicking a text field enters it
 mode, except the ones a text field needs (see [Copy and paste](#copy-and-paste)).
 
 `<Escape>` in normal mode runs its binding (clear the keychain and the search highlights,
-leave fullscreen) and then reaches the page too, so a menu, dropdown or popover a click
+leave a video's or other page element's fullscreen; the window's own fullscreen stays)
+and then reaches the page too, so a menu, dropdown or popover a click
 opened closes, as in Chrome. In the other modes it only leaves the mode: in insert mode
 the field never sees it, so a menu that focused its own search field takes two
 (`<Shift-Escape>` sends one to the page without leaving insert mode).
@@ -216,7 +217,9 @@ Tabs work as in qutebrowser: `J`/`K`, `d`, `u`, `gm`, `T`, and the `<Meta-t>` gr
 inside their tab: `:tab-select 2.3` focuses the third pane of tab 2, and the `:tab-select`
 completion (`gt`) lists each tab's panes under it. `ermine://tabs` shows the same list as
 links. `tabs.show` and `tabs.position` (`top` or `bottom`) place the tab bar; `xt` hides
-and shows it. `xb` toggles `panes.borders`: with `false` a tab's panes sit edge to edge,
+and shows it, and `tabs.show = "switching"` hides it except for a moment after a tab
+switch. `window.fullscreen = true` opens every window fullscreen (`:fullscreen` toggles).
+`xb` toggles `panes.borders`: with `false` a tab's panes sit edge to edge,
 with no gaps and no focus border.
 
 ## Memory
