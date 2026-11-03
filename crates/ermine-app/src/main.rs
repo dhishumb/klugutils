@@ -35,6 +35,7 @@ mod session;
 mod shell;
 mod site_settings;
 mod spellcheck;
+mod tracking;
 mod ui;
 
 use cef::{args::Args, *};

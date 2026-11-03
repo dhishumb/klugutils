@@ -13,8 +13,8 @@
 //! ([`editor`]), `--check-config` ([`check`]), the JSON and Markdown viewers ([`viewer`]),
 //! the names 1.0.0 removed ([`removed`]), the settings accepted without effect
 //! ([`support`]), the tab focus stack ([`focusstack`]), URL arithmetic ([`navigate`]), the
-//! external file picker's command ([`fileselect`]) and the Chromium update comparison
-//! ([`chromium`]). The browser (`crates/ermine-app`) owns all I/O and turns the values and
+//! external file picker's command ([`fileselect`]), the Chromium update comparison
+//! ([`chromium`]) and the tracking parameters taken out of navigations ([`urlclean`]). The browser (`crates/ermine-app`) owns all I/O and turns the values and
 //! events returned here into CEF calls.
 //!
 //! The developer documentation starts at `docs/dev/README.md`; `docs/dev/ARCHITECTURE.md`
@@ -47,6 +47,7 @@ pub mod search;
 pub mod settings;
 pub mod split;
 pub mod support;
+pub mod urlclean;
 pub mod urlmarks;
 pub mod urlmatch;
 pub mod viewer;

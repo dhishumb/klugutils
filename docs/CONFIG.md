@@ -197,6 +197,38 @@ effect. To go back to the old behaviour everywhere:
 "content.cookies.accept" = "all"
 ```
 
+### Tracking parameters
+
+Links from ads, social sites and mail campaigns carry click ids (`?fbclid=...`,
+`&gclid=...`, `msclkid`, `mc_eid`, ...) so the site you land on, and the network that
+placed the link, can tell where you came from. `content.tracking_params` lists the
+parameters Ermine takes out of a page's or frame's URL before the request goes out. The
+default is Brave's list (its query filter's rule for every site, plus Instagram's
+`igsh`/`igshid`): about 70 click and campaign ids that carry no page content. The request
+is redirected to the URL without them; its other parameters keep their order and
+encoding, and the fragment stays.
+
+An entry ending in `*` names a prefix. The `utm_*` tags (`utm_source`, `utm_medium`, ...)
+are left alone by default, since some sites read them, for example to show a landing page
+for a campaign; to drop them too:
+
+```toml
+"content.tracking_params" = ["fbclid", "gclid", "msclkid", "utm_*"]
+```
+
+That replaces the list; `:config-list-add content.tracking_params utm_*` adds to the
+default one instead. A site that needs one of the parameters (a mail service's
+unsubscribe link, say) gets its own list, which replaces the global one on its pages:
+
+```toml
+[[pattern]]
+match = "*://*.example-mail.com/*"
+"content.tracking_params" = []
+```
+
+`ermine=debug` logs each one: `stripped fbclid from https://...`. Only top-level and frame
+navigations are changed (a page's scripts and images keep their URLs), and only GET ones.
+
 ## Key bindings
 
 ```toml

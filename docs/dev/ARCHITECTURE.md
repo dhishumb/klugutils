@@ -45,6 +45,7 @@ ported qutebrowser test suites runnable without a browser, and it is why
 | `removed` | `REMOVED`: names 1.0.0 removed, kept for their messages |
 | `check` | `ermine --check-config` |
 | `urlmatch` | `UrlPattern`, Chromium match patterns |
+| `urlclean` | the tracking parameters taken out of a navigation's URL (`content.tracking_params`) |
 | `completion` | the completion menu model |
 | `hints` | `HintSession`, label generation, filtering, `HintTarget` |
 | `keyhint` | what the which-key sheet lists for a pending sequence |
@@ -58,7 +59,8 @@ The browser process and everything with side effects. `main.rs` is the entry poi
 `shell.rs` plus `shell/*.rs` the shell (one `Shell` type split over files by topic), and
 the rest are subsystems with their own threads or global state: `rpc.rs`, `history.rs`,
 `scheme.rs`, `blocking.rs`, `entra.rs`, `auth.rs`, `early.rs`, `cookies.rs`, `process.rs`,
-`session.rs`, `greasemonkey.rs`, `fetch.rs`, `keymap.rs`, `ui.rs`, `logbuf.rs`, `mac.rs`.
+`session.rs`, `greasemonkey.rs`, `fetch.rs`, `tracking.rs`, `keymap.rs`, `ui.rs`, `logbuf.rs`,
+`mac.rs`.
 Page-side JavaScript lives in `src/js/` and is compiled in with `include_str!`.
 
 ### ermine-rpc, ermine-cli, SDKs
@@ -649,6 +651,13 @@ resource_request_handler` hands out an `ErmineResourceRequestHandler` for naviga
 always and for every request only while blocking is enabled, so subresources otherwise
 stay on Chromium's fast path. The `adblock` crate is built without its default
 `single-thread` feature, which would make `Engine` `!Send`.
+
+**Tracking parameters** (`tracking.rs`, `ermine_core::urlclean`): `on_before_resource_load`
+takes `content.tracking_params` out of a GET navigation's URL (a page or a frame) by
+changing the request's URL, which CEF turns into a redirect; the redirected request comes
+back through `on_before_resource_load` with nothing left to strip, so Entra and blocking
+see the clean URL. A URL without a query returns before any lock; the config is copied
+for the IO thread only while a `[[pattern]]` sets the list.
 
 **Processes** (`process.rs`, `shell/spawn.rs`): `:spawn`, userscripts (qutebrowser's
 `QUTE_*` environment and FIFO protocol) and the external editor run on their own threads;

@@ -9,6 +9,19 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Added
+
+- Tracking parameters are taken out of links. Ads, social sites and mail campaigns add
+  click ids to the links they hand out (`fbclid`, `gclid`, `msclkid`, `mc_eid`, ...), so
+  the site you land on and the network that placed the link can tell where you came from.
+  `content.tracking_params` lists the parameters Ermine removes from a page's or frame's
+  URL before the request goes out, as Brave's query filter does; the default is Brave's
+  list. The request is redirected to the clean URL with its other parameters, their order
+  and encoding, and its fragment exactly as they were. `utm_*` tags stay unless you add
+  `utm_*` (an entry ending in `*` is a prefix); a `[[pattern]]` list replaces the global
+  one for a site, `[]` keeps everything there. Logged at debug level: `stripped fbclid
+  from ...`.
+
 ### Changed
 
 - Third-party cookies are blocked. `content.cookies.accept` defaulted to qutebrowser's
@@ -33,6 +46,9 @@ their `Upgrading` part here names each one.
 
 ### Upgrading
 
+- Navigations lose the tracking parameters in `content.tracking_params` (Brave's list of
+  click ids). A site that reads one of them on purpose gets its own list by `[[pattern]]`
+  (`"content.tracking_params" = []` keeps them all there).
 - Third-party cookies are now blocked by default. A site whose sign-in runs in a frame of
   another site (Microsoft Teams, Outlook web, SharePoint) may ask you to sign in again or
   loop: allow third-party cookies on its pages with a `[[pattern]]`, as in

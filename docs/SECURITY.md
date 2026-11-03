@@ -29,6 +29,10 @@ is mostly Chromium's; what Ermine adds must not open holes around it.
   (`content.cookies.accept = "no-3rdparty"`, Chromium's own blocking, in private windows
   too). A site whose sign-in needs them gets them on its pages by `[[pattern]]`;
   [CONFIG.md](CONFIG.md#third-party-cookies) has the recipe for Microsoft's web apps.
+- **Tracking parameters taken out of links.** The click ids ad networks and mail
+  campaigns add to links (`fbclid`, `gclid`, `msclkid`, ...) are removed from a page's
+  or frame's URL before the request goes out (`content.tracking_params`, Brave's list),
+  so the next site cannot tell where you came from by them.
 - **An audit of Ermine's own layer** (below), with a test for every fix.
 
 What that means in practice:

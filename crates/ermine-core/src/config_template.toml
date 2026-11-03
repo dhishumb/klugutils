@@ -26,6 +26,8 @@
 #                                            # a page embeds) | all | never
 # "content.blocking.enabled" = true          # ad and tracker blocking (EasyList, EasyPrivacy)
 # "content.javascript.jit" = false           # V8 without its JIT; allow it per site below
+# "content.tracking_params" = []             # keep fbclid, gclid & co. in links (default:
+#                                            # Brave's list is taken out)
 # "content.autoplay" = false
 
 # --- Memory and speed --------------------------------------------------------------

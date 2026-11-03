@@ -135,6 +135,7 @@ cargo +nightly fuzz list     # (in fuzz/) the targets
 | `bookmarks` | bookmarks.toml, quickmarks, the folder operations | what is written reads back the same; every bookmark's folder exists |
 | `importers` | Chrome JSON, Netscape HTML, qutebrowser `bookmarks/urls` | the import writes a bookmarks.toml that reads back the same |
 | `markdown` | the help-page renderer, `is_script_url` | only the renderer's tags and attributes; no `<script`; every `href` http(s), mailto, `ermine://` or relative, as a browser decodes it |
+| `urlclean` | a URL and a `content.tracking_params` list | a stripped URL is shorter, keeps its scheme and fragment, and a second pass strips nothing |
 | `json_view` | the JSON viewer (`viewer::json_html`, `classify`), fed whatever a site serves as JSON | renders exactly what serde_json parses; only the viewer's tags and attributes; no `<script`; every `href` http(s) |
 | `rpc` | `ermine_rpc::Message::parse`, every line on the socket | a message written back is one line that parses again |
 | `session` | session TOML (`crates/ermine-app/src/session.rs`, compiled in as a module; no CEF), restored into the core pane model | written sessions read back and write the same |

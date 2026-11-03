@@ -52,8 +52,9 @@ def desc_for(name, desc):
     return desc.replace("qutebrowser", "Ermine")
 
 # Ermine-only settings (the `auth.*` and `panes.*` namespaces, which qutebrowser does not
-# have, `content.javascript.jit`, `content.viewer.*`, `tabs.discard.*`, `extras.enabled`,
-# `chromium.update_check.enabled` and `window.fullscreen`); same shape as configdata.yml entries.
+# have, `content.javascript.jit`, `content.viewer.*`, `content.tracking_params`,
+# `tabs.discard.*`, `extras.enabled`, `chromium.update_check.enabled` and
+# `window.fullscreen`); same shape as configdata.yml entries.
 EXTRA = {
     "auth.kerberos.server_allowlist": {
         "type": {"name": "List", "valtype": "String"}, "default": [], "restart": True,
@@ -111,6 +112,27 @@ EXTRA = {
     "content.javascript.jit": {
         "type": "Bool", "default": True, "supports_pattern": True,
         "desc": "Compile JavaScript with V8's JIT compilers. `false` runs a site's scripts in V8's interpreter only (Chromium's per-site JIT setting, the renderer gets `--jitless`): compute-heavy scripts run many times slower and WebAssembly is unavailable, but the compilers behind most browser exploits are out of reach. Takes URL patterns, so the JIT can be off by default and on for chosen sites. A change applies to pages loaded after it (`:reload` applies it to an open page).",
+    },
+    "content.tracking_params": {
+        "type": {"name": "List", "valtype": "String"},
+        # Brave's query filter (brave-core components/query_filter: the list it shipped
+        # in utils.cc until May 2026, now its component's global rule), plus Instagram's
+        # share ids, which Brave strips on instagram.com only. Not `mkt_tok`: Brave keeps
+        # it on unsubscribe pages, which need it (brave-browser#9018).
+        "default": ["__hsfp", "__hssc", "__hstc", "__s", "_bhlid", "_branch_match_id",
+                    "_branch_referrer", "_gl", "_hsenc", "_openstat", "at_recipient_id",
+                    "at_recipient_list", "bbeml", "bsft_clkid", "bsft_uid", "dclid", "et_rid",
+                    "fb_action_ids", "fb_comment_id", "fbclid", "gclid", "guce_referrer",
+                    "guce_referrer_sig", "hsCtaTracking", "igsh", "igshid", "irclickid",
+                    "mc_eid", "ml_subscriber", "ml_subscriber_hash", "msclkid", "mtm_cid",
+                    "oft_c", "oft_ck", "oft_d", "oft_id", "oft_ids", "oft_k", "oft_lk", "oft_sk",
+                    "oly_anon_id", "oly_enc_id", "pk_cid", "rb_clickid", "s_cid", "sc_customer",
+                    "sc_eh", "sc_uid", "sfmc_activityid", "sfmc_id", "sms_click", "sms_source",
+                    "sms_uph", "srsltid", "ss_email_id", "syclid", "ttclid", "twclid",
+                    "unicorn_click_id", "vero_conv", "vero_id", "vgo_ee", "wbraid", "wickedid",
+                    "yclid", "ymclid", "ysclid"],
+        "supports_pattern": True,
+        "desc": "Query parameters taken out of a page's or frame's URL before the request goes out, as Brave's query filter does: the click ids that ad networks and mail campaigns add to links so the next site can tell where you came from (`fbclid`, `gclid`, `msclkid`, ...). The request is redirected to the URL without them; its other parameters, their order and the fragment stay as they were. A parameter goes only as `name=value` with a value. An entry ending in `*` names a prefix: add `utm_*` to drop the `utm_source`-style campaign tags too (not by default, since some sites read them). `[]` turns it off. Takes URL patterns, matched against the URL loaded; a pattern's list replaces the global one for those pages. Only GET navigations; scripts and images keep their URLs.",
     },
     "content.viewer.json": {
         "type": "Bool", "default": True, "supports_pattern": True,

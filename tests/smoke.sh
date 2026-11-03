@@ -900,6 +900,17 @@ else
     fail "third-party cookies: default '$c_default', localhost pattern '$c_site', other site '$c_other'"
 fi
 
+# --- content.tracking_params: click ids taken out of a navigation's URL (a redirect before
+# the request goes out); the other parameters keep their order and encoding, the fragment
+# stays, and the server never sees the click id.
+cli ":open $pages/land/track?a=1&fbclid=abc&b=%20x+y&gclid=z#frag" >/dev/null
+if retry 10 eval_is 'location.href' "$pages/land/track?a=1&b=%20x+y#frag" &&
+    ! grep -q 'fbclid' "$work/pages.log"; then
+    pass "tracking parameters: fbclid and gclid stripped, the rest kept"
+else
+    fail "tracking parameters: now on $(cli eval location.href); server log: $(grep track "$work/pages.log")"
+fi
+
 # --- content.javascript.jit: Chromium's per-site JIT setting. Off here, on by pattern for
 # localhost (a second site on the same server): the 127.0.0.1 renderer starts --jitless
 # (no WebAssembly, the typed-array loop many times slower), the localhost one has the JIT.

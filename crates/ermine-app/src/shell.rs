@@ -438,6 +438,7 @@ impl Core {
         crate::entra::sync(cfg);
         crate::hardening::sync_jit(cfg);
         crate::site_settings::sync(cfg);
+        crate::tracking::sync(cfg);
         fileselect::sync(cfg);
         crate::spellcheck::sync(cfg);
         crate::cookies::configure(
@@ -5527,6 +5528,16 @@ wrap_resource_request_handler! {
             let url = userfree(&req.url());
             let kind = req.resource_type();
             let navigation = kind == ResourceType::MAIN_FRAME || kind == ResourceType::SUB_FRAME;
+            // content.tracking_params: a changed URL is a redirect, which comes back here
+            // (with nothing left to strip) before it goes out.
+            if navigation
+                && let Some((clean, removed)) = crate::tracking::strip(&url)
+                && userfree(&req.method()) == "GET"
+            {
+                tracing::debug!("stripped {} from {url}", removed.join(", "));
+                req.set_url(Some(&CefString::from(clean.as_str())));
+                return ReturnValue::CONTINUE;
+            }
             let parsed = url::Url::parse(&url).ok();
             if navigation
                 && let Some(headers) = parsed.as_ref().and_then(crate::entra::test_headers)

@@ -907,6 +907,14 @@ Automatically mute tabs. Note that if the `:tab-mute` command is used, the mute 
 - Default: `true`
 - Per-site (`[[pattern]]`, `:set -u`)
 
+### content.tracking_params
+
+Query parameters taken out of a page's or frame's URL before the request goes out, as Brave's query filter does: the click ids that ad networks and mail campaigns add to links so the next site can tell where you came from (`fbclid`, `gclid`, `msclkid`, ...). The request is redirected to the URL without them; its other parameters, their order and the fragment stay as they were. A parameter goes only as `name=value` with a value. An entry ending in `*` names a prefix: add `utm_*` to drop the `utm_source`-style campaign tags too (not by default, since some sites read them). `[]` turns it off. Takes URL patterns, matched against the URL loaded; a pattern's list replaces the global one for those pages. Only GET navigations; scripts and images keep their URLs.
+
+- Type: `List of String`
+- Default: `["__hsfp", "__hssc", "__hstc", "__s", "_bhlid", "_branch_match_id", "_branch_referrer", "_gl", "_hsenc", "_openstat", "at_recipient_id", "at_recipient_list", "bbeml", "bsft_clkid", "bsft_uid", "dclid", "et_rid", "fb_action_ids", "fb_comment_id", "fbclid", "gclid", "guce_referrer", "guce_referrer_sig", "hsCtaTracking", "igsh", "igshid", "irclickid", "mc_eid", "ml_subscriber", "ml_subscriber_hash", "msclkid", "mtm_cid", "oft_c", "oft_ck", "oft_d", "oft_id", "oft_ids", "oft_k", "oft_lk", "oft_sk", "oly_anon_id", "oly_enc_id", "pk_cid", "rb_clickid", "s_cid", "sc_customer", "sc_eh", "sc_uid", "sfmc_activityid", "sfmc_id", "sms_click", "sms_source", "sms_uph", "srsltid", "ss_email_id", "syclid", "ttclid", "twclid", "unicorn_click_id", "vero_conv", "vero_id", "vgo_ee", "wbraid", "wickedid", "yclid", "ymclid", "ysclid"]`
+- Per-site (`[[pattern]]`, `:set -u`)
+
 ### content.viewer.json
 
 **Ermine** · Show JSON documents (`application/json`, `text/json`, `*+json`) pretty-printed: indented, coloured, objects and arrays collapsible, http(s) URLs as links. The page stays in its own origin and keeps its text: the Raw checkbox at the top shows it as served. Takes URL patterns. Documents over 5 MB stay raw. Applies to pages loaded after a change.

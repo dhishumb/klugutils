@@ -76,6 +76,7 @@ Ermine's own settings (`EXTRA` in `tools/gen-settings.py`):
 | `auth.client_cert.rules` | list of `{pattern, subject?, issuer?}` | `[]` |
 | `auth.entra.enabled` | bool | `true` |
 | `auth.entra.authorities` | list of hosts | the Entra authorities |
+| `content.tracking_params` | list of query parameter names, `prefix*` allowed, per-site (taken out of navigations' URLs) | Brave's query filter list |
 | `content.javascript.jit` | bool, per-site (V8's JIT compilers; `false` runs the site `--jitless`) | `true` |
 | `content.viewer.json` | bool, per-site (JSON documents shown pretty-printed, Raw toggle) | `true` |
 | `content.viewer.markdown` | bool, per-site (Markdown documents shown rendered, Raw toggle) | `true` |
