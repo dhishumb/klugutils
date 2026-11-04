@@ -6,7 +6,8 @@
 //! `o` / `l` on a request in the sidebar focus the tab that already has
 //! it, reuse a blank active tab, or open a new one (at most
 //! [`MAX_TABS`]); `gt` / `gT` (and `}` / `{`) switch, `x` closes (asks
-//! first when the tab has unsaved edits), `+` marks a dirty tab.
+//! first when the tab has unsaved edits), `+` marks a dirty tab and `+!`
+//! one whose request another window saved since (`S` overwrites it).
 //!
 //! The strip is per session and saved like the editor's auto-workspace:
 //! one `http/tabs` row keyed by the session's directory
@@ -75,6 +76,15 @@ impl HttpTab {
             self.dirty
         } else {
             self.slots.get(i).is_some_and(|s| s.dirty)
+        }
+    }
+
+    /// Tab `i` is dirty and its stored request was saved elsewhere since.
+    fn tab_elsewhere(&self, i: usize) -> bool {
+        if i == self.active_slot {
+            self.elsewhere
+        } else {
+            self.slots.get(i).is_some_and(|s| s.elsewhere)
         }
     }
 
@@ -198,7 +208,14 @@ impl HttpTab {
         let chips: Vec<(String, bool)> = (0..self.slots.len())
             .map(|i| {
                 let (m, label, dirty) = self.tab_label(i);
-                let mark = if dirty { "+" } else { "" };
+                // `+!`: unsaved here, and saved in another window since.
+                let mark = if self.tab_elsewhere(i) {
+                    "+!"
+                } else if dirty {
+                    "+"
+                } else {
+                    ""
+                };
                 (
                     format!(" {} {m} {label}{mark} ", i + 1),
                     i == self.active_slot,

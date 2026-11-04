@@ -139,7 +139,7 @@ kept in the `http/ui` table).
 | `R`             | Re-read a linked collection's folder          |
 | `v`             | Edit the collection's vars (the grid under the tree) |
 | `A` (any pane)  | New collection                               |
-| `S` (any pane)  | Save the currently-loaded request            |
+| `S` (any pane)  | Save the currently-loaded request - every window has it then ([Saving](#saving-and-other-windows)) |
 
 Names are asked for in a small form (`Enter` confirms, `Esc` cancels);
 a name already used in that folder is refused and the form stays open.
@@ -1697,7 +1697,9 @@ Several requests can be open at once, in the strip above the URL bar:
 | `gt` / `gT`, `}` / `{` | Next / previous tab (wrapping)                 |
 | `x`                 | Close the tab; with unsaved edits it asks first (`y/n`). The last one resets to blank |
 
-`+` marks a tab with unsaved edits (`S` saves). The response, its view,
+`+` marks a tab with unsaved edits (`S` saves) and `+!` one whose
+request another window saved since your edit (see [Saving and other
+windows](#saving-and-other-windows)). The response, its view,
 the sub-tabs and the cursors belong to the tab, and a send that finishes
 in a tab you have left is merged in the background. A chip shows the
 request's name, or the URL's path for an unsaved request. When the
@@ -1711,6 +1713,33 @@ working copy. It is written when the strip changes, two seconds after
 you stop typing, and when the session ends; a new session started in
 the same directory opens with it. A request deleted in the meantime is
 dropped (its unsaved copy, if any, stays as an unsaved tab).
+
+### Saving and other windows
+
+Every window (every attached `kludge`) shares the collections, but a
+request tab's edits are that window's alone until `S` saves them. So:
+
+- **An unsaved edit stays in this window.** While the tab in front has
+  one, the request pane's border says ` unsaved - S saves ` (yellow), the
+  chip ends in `+`, and a send says `sent unsaved edits - S saves them
+  for every window` - the request went out with your edits, but no other
+  window has them.
+- **A save reaches every window.** `S` says `saved - every window has
+  it now`. Another window with that request open and no unsaved edits of
+  its own takes the saved request at once (status `<collection>/<name>
+  reloaded: saved in another window`), in the tab in front and in the
+  tabs behind it; its response, sub-tab and cursors stay. Its next send
+  uses what you saved. An import that replaces a request is a save like
+  any other.
+- **Your unsaved edit is never overwritten.** If the other window saved
+  the request while this one has unsaved edits (or a body editor open),
+  the tab keeps your copy, its chip says `+!` and the border says
+  ` saved in another window since your edit - S overwrites it `. `S`
+  then saves your copy over theirs (and their window, clean, follows
+  yours); closing the tab (`x`, `y`) drops your copy.
+- **A request deleted or renamed in another window** leaves your tab as
+  an unsaved draft: the fields stay, the chip shows the URL's path with
+  `+`, and `a` in the sidebar saves it as a new request.
 
 ## Help overlay
 

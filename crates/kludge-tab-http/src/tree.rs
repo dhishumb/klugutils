@@ -197,6 +197,27 @@ impl TreeState {
     }
 }
 
+/// A tab's cursors back inside its (re-filled) rows.
+macro_rules! clamp_tab_cursors {
+    ($d:expr) => {{
+        $d.headers_cursor = $d.headers_cursor.min($d.headers.len().saturating_sub(1));
+        $d.params_cursor = $d.params_cursor.min($d.params.len().saturating_sub(1));
+        $d.form_cursor = $d.form_cursor.min($d.body_form.len().saturating_sub(1));
+        $d.multipart_cursor = $d
+            .multipart_cursor
+            .min($d.body_multipart.len().saturating_sub(1));
+    }};
+}
+
+/// What a request tab holds of `r` (`fill_from_request!` then
+/// `request_of!`): two stored requests a tab cannot tell apart compare
+/// equal (a linked file's hash, the name, the folder are not tab fields).
+pub(crate) fn tab_fields(r: &SavedRequest) -> SavedRequest {
+    let mut s = crate::RequestSlot::fresh();
+    fill_from_request!(s, r);
+    request_of!(s)
+}
+
 pub(crate) fn parent_of(folder: &str) -> &str {
     folder.rsplit_once('/').map_or("", |(p, _)| p)
 }
@@ -648,6 +669,103 @@ impl HttpTab {
         self.current = it.next().flatten();
         for s in self.slots.iter_mut() {
             s.current = it.next().flatten();
+        }
+    }
+
+    /// The stored request behind each ref [`HttpTab::capture_refs`] took,
+    /// as this tab's copy of the rows has it now.
+    pub(crate) fn stored_behind(&self, keys: &[Option<RefKey>]) -> Vec<Option<SavedRequest>> {
+        keys.iter()
+            .map(|k| match self.resolve_key(k.as_ref()?)? {
+                SidebarRef::Request { col, req } => {
+                    self.collections.get(col)?.requests.get(req).cloned()
+                }
+                SidebarRef::Collection { .. } => None,
+            })
+            .collect()
+    }
+
+    /// After the rows were re-read (another window's write, a linked
+    /// refresh): every open tab whose stored request changed from
+    /// `before` (what [`HttpTab::stored_behind`] gave for `keys` before
+    /// the change) follows the store when clean - the store wins over a
+    /// clean copy - and is kept and marked (`elsewhere`, the chip's `+!`)
+    /// when dirty or mid-edit. A request gone (deleted, renamed away)
+    /// leaves its tab a draft: the fields kept, dirty, no request. The
+    /// response, its view, the sub-tab and the cursors stay.
+    pub(crate) fn follow_store(
+        &mut self,
+        keys: &[Option<RefKey>],
+        before: Vec<Option<SavedRequest>>,
+    ) {
+        let mut notes: Vec<String> = Vec::new();
+        let mut changed = false;
+        for (i, (key, old)) in keys.iter().zip(before).enumerate() {
+            let Some(RefKey::Request { col, name, .. }) = key else {
+                continue;
+            };
+            let Some(old) = old else { continue };
+            let label = format!("{col}/{name}");
+            // 0 is the live tab; `i` the parked slot `i - 1`.
+            let now_ref = if i == 0 {
+                self.current
+            } else {
+                self.slots.get(i - 1).and_then(|s| s.current)
+            };
+            let now = match now_ref {
+                Some(SidebarRef::Request { col, req }) => self
+                    .collections
+                    .get(col)
+                    .and_then(|c| c.requests.get(req))
+                    .cloned(),
+                _ => None,
+            };
+            let Some(new) = now else {
+                if i == 0 {
+                    self.dirty = true;
+                    self.elsewhere = false;
+                } else if let Some(s) = self.slots.get_mut(i - 1) {
+                    s.dirty = true;
+                    s.elsewhere = false;
+                }
+                notes.push(format!(
+                    "{label} was deleted or renamed in another window - kept here as an unsaved draft"
+                ));
+                changed = true;
+                continue;
+            };
+            if tab_fields(&new) == tab_fields(&old) {
+                continue;
+            }
+            changed = true;
+            if i == 0 {
+                let editing = self.body_edit.is_some() || self.edit_target.is_some();
+                if self.dirty || editing {
+                    self.dirty = true;
+                    self.elsewhere = true;
+                    notes.push(format!("{label}: {}", crate::ELSEWHERE_TITLE.trim()));
+                } else {
+                    fill_from_request!(self, &new);
+                    clamp_tab_cursors!(self);
+                    self.fill_preset_memo();
+                    notes.push(format!("{label} reloaded: saved in another window"));
+                }
+            } else if let Some(s) = self.slots.get_mut(i - 1) {
+                if s.dirty || s.edit_target.is_some() {
+                    s.dirty = true;
+                    s.elsewhere = true;
+                } else {
+                    fill_from_request!(s, &new);
+                    clamp_tab_cursors!(s);
+                }
+            }
+        }
+        if let Some(first) = notes.into_iter().next() {
+            self.set_status(first, StatusKind::Info);
+        }
+        if changed {
+            // A draft (or a marked tab) belongs in the saved strip.
+            self.strip_touched = Some(Instant::now());
         }
     }
 
@@ -1587,9 +1705,11 @@ impl HttpTab {
         };
         let (merged, counts) = import::merge_linked(&self.collections[col], imp.collection);
         let keys = self.capture_refs();
+        let before = self.stored_behind(&keys);
         let changed = merged != self.collections[col];
         self.collections[col] = merged;
-        self.restore_refs(keys, &|k| k);
+        self.restore_refs(keys.clone(), &|k| k);
+        self.follow_store(&keys, before);
         self.clamp_cursor();
         if changed && !self.save_or_status(col) {
             return;
@@ -1615,6 +1735,7 @@ impl HttpTab {
             .map(|(c, e)| (c.name.clone(), *e))
             .collect();
         let keys = self.capture_refs();
+        let before = self.stored_behind(&keys);
         self.collections = collections;
         let open = self.tree.start == TreeStart::Open;
         self.expanded = self
@@ -1634,7 +1755,8 @@ impl HttpTab {
                 }
             }
         }
-        self.restore_refs(keys, &|k| k);
+        self.restore_refs(keys.clone(), &|k| k);
+        self.follow_store(&keys, before);
         self.clamp_cursor();
         // The imported collection, once a load has it. A load that began
         // before the import's write (another session's or test's write
@@ -1766,6 +1888,8 @@ impl HttpTab {
     }
 }
 
+#[cfg(test)]
+mod follow_tests;
 #[cfg(test)]
 mod tests;
 

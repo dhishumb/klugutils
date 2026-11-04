@@ -5860,7 +5860,7 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Esc, NONE);
 
             // The request strip: `ping` (dirty) and `stats` open; Enter on
-            // `ping` focuses its tab.
+            // `ping` focuses its tab, whose request pane says it is unsaved.
             press(&mut app, KeyCode::Char('j'), NONE);
             press(&mut app, KeyCode::Enter, NONE);
             let buf = snapshot(&mut app, W, H);
@@ -5869,6 +5869,7 @@ mod glyph_guard_tests {
                 t.contains(" 1 GET ping+ ") && t.contains(" 2 GET stats "),
                 "{t}"
             );
+            assert!(t.contains(" unsaved - S saves "), "{t}");
             out.push(("http:request-strip".into(), buf));
 
             // A 400-line JSON response, full size (`f`), then a search.

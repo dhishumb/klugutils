@@ -15,7 +15,8 @@ underneath.
   folder a request names. Every write bumps
   `import::collections_generation()`; another session's tab re-reads the
   rows off-thread (`drain_tree` / `adopt_collections`, refs re-pointed by
-  name, a load older than the tab's own last write dropped).
+  name, a load older than the tab's own last write dropped). Open
+  request tabs follow the rows (`follow_store`, below).
 - `http/history` — append-only request history (capped at 1024): each
   `history::HistoryEntry` carries the request as sent from the tab and
   the response's status line and headers; the body is in
@@ -228,6 +229,33 @@ switches, so `gt` is not a store write per press (`strip_touched`,
 (`RefKey`), so a tab never re-points at another request; a request gone
 since is dropped unless the tab had a draft. Two sessions in the same
 directory: last writer wins, like the auto-workspace.
+
+**Open tabs follow the store** (`tree.rs` `follow_store`, run by
+`adopt_collections` and `merge_refresh` after `restore_refs`): the
+session's own `collections` copy is each tab's baseline, so before a
+re-read `stored_behind(capture_refs())` keeps what every tab's request
+was, and after it each tab (the live one, index 0, and every parked
+slot) whose stored request changed - compared as `tree::tab_fields`
+(`fill_from_request!` then `request_of!`, so a linked file's hash or a
+legacy `body_kind` is no change) - is handled by the root rule "a clean
+copy is only a cache": **clean** -> `fill_from_request!` from the store
+(response, `resp_view`, sub-tabs kept, cursors clamped, the live tab's
+`fill_preset_memo`), status `<col>/<name> reloaded: saved in another
+window`; **dirty, or mid-edit** (`body_edit` open or an `edit_target`
+on that tab) -> kept, `dirty` and the slot flag `elsewhere` set (chip
+`+!`, request-pane border ` saved in another window since your edit -
+S overwrites it `); `S` / `load_request` clear it. A request gone
+(deleted, renamed away) leaves the tab a draft (`dirty`, no `current`).
+Any change touches the strip. The session's own save never reloads its
+tab: `save_current` writes into `collections` first, so the reload of
+that write finds no difference (and a load older than the write is
+dropped by `tree.writes`). An import is a write like any other.
+Unsaved is shown, not only marked: the request pane's border title is
+` unsaved - S saves ` (LightYellow) while the tab in front is dirty, a
+send from a dirty tab says `sent unsaved edits - S saves them for every
+window` (and its result line carries it, before the checks / token notes), `S` says `saved - every
+window has it now`, and the request pane's Here leads with the `S` row
+(`REQUEST_SAVE_HERE`). Tests: `tree/follow_tests.rs`.
 
 `request_of!` / `fill_from_request!` (lib.rs, top) copy between a
 `SavedRequest` and a tab's fields - the live ones or a parked slot's,

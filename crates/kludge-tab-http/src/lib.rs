@@ -169,6 +169,18 @@ const Z_CHORDS: &[(&str, &str)] = &[
     ("z M", "close every folder"),
     ("z a", "fold this row"),
 ];
+/// The request pane's Here title, and its `S` row.
+const REQUEST_PANE_HERE: &str = "Here: request pane";
+const REQUEST_SAVE_HERE: (&str, &str) = (
+    "S",
+    "save the request (other windows follow a saved request; unsaved edits stay in this window)",
+);
+/// The status line of a send from a tab with unsaved edits.
+const UNSAVED_SENT: &str = "sent unsaved edits - S saves them for every window";
+/// The request pane's border title while the active tab is dirty.
+const UNSAVED_TITLE: &str = " unsaved - S saves ";
+/// ... and the stored request changed underneath (`elsewhere`).
+const ELSEWHERE_TITLE: &str = " saved in another window since your edit - S overwrites it ";
 const METHODS: &[&str] =
     &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "WS"];
 
@@ -224,6 +236,7 @@ macro_rules! with_http_slot_fields {
             ; vars_post: take
             ; current: opt
             ; dirty: copy
+            ; elsewhere: copy
             ; edit_target: opt
             ; edit_cursor: copy
             ; request_tab: copy
@@ -1369,6 +1382,10 @@ pub struct HttpTab {
     vars_post: Vec<KvPair>,
     current: Option<SidebarRef>,
     dirty: bool,
+    /// Dirty, and the stored request changed underneath since the tab
+    /// loaded it (another window saved it): the chip shows `+!` and `S`
+    /// overwrites (`follow_store`).
+    elsewhere: bool,
 
     sidebar_cursor: usize,
     request_tab: usize,
@@ -1543,6 +1560,7 @@ struct RequestSlot {
     vars_post: Vec<KvPair>,
     current: Option<SidebarRef>,
     dirty: bool,
+    elsewhere: bool,
     edit_target: Option<EditTarget>,
     edit_cursor: usize,
     request_tab: usize,
@@ -1663,6 +1681,7 @@ impl HttpTab {
             vars_post: Vec::new(),
             current: None,
             dirty: false,
+            elsewhere: false,
             sidebar_cursor: 0,
             request_tab: 0,
             response_tab: 0,
@@ -2282,7 +2301,7 @@ impl HttpTab {
             Pane::Sidebar if self.coll_vars_focused() => ("Here: collection vars", HttpHere::Pane),
             Pane::Sidebar => ("Here: Collections tree", HttpHere::Table(HTTP_TREE_HERE)),
             Pane::Url => ("Here: URL bar", HttpHere::Pane),
-            Pane::Request => ("Here: request pane", HttpHere::Pane),
+            Pane::Request => (REQUEST_PANE_HERE, HttpHere::Pane),
             Pane::Response => ("Here: response", HttpHere::Table(HTTP_RESPONSE_HERE)),
         }
     }
@@ -2420,6 +2439,7 @@ impl HttpTab {
         self.auth_cursor = 0;
         self.current = Some(SidebarRef::Request { col, req });
         self.dirty = false;
+        self.elsewhere = false;
         let label = format!("{}/{}", self.collections[col].name, r.name);
         self.set_status(format!("loaded: {label}"), StatusKind::Info);
         self.fill_preset_memo();
@@ -2459,14 +2479,13 @@ impl HttpTab {
             r.vars_pre = self.vars_pre.clone();
             r.vars_post = self.vars_post.clone();
         }
-        let label = format!(
-            "{}/{}",
-            self.collections[col].name, self.collections[col].requests[req].name
-        );
         match self.save_collection(col) {
             Ok(()) => {
                 self.dirty = false;
-                self.set_status(format!("saved: {label}"), StatusKind::Info);
+                self.elsewhere = false;
+                // Every other session reloads the row and a clean tab of
+                // theirs follows (`follow_store`); say so, it is not obvious.
+                self.set_status("saved - every window has it now".into(), StatusKind::Info);
             }
             Err(e) => self.set_status(format!("save failed: {e}"), StatusKind::Error),
         }
@@ -2660,6 +2679,7 @@ impl HttpTab {
                 self.expanded[col] = true;
                 self.current = Some(SidebarRef::Request { col, req: req_idx });
                 self.dirty = false;
+                self.elsewhere = false;
                 let col_name = self.collections[col].name.clone();
                 self.select_req(col, req_idx);
                 self.set_status(format!("saved: {col_name}/{name}"), StatusKind::Info);
@@ -4611,7 +4631,12 @@ impl HttpTab {
         };
         self.script_logs = ScriptLogs::default();
         if job.conn.notes.is_empty() {
-            self.set_status(format!("sending: {method} {url_raw}"), StatusKind::Info);
+            if self.dirty {
+                // The edits live in this window only until `S`.
+                self.set_status(UNSAVED_SENT.into(), StatusKind::Info);
+            } else {
+                self.set_status(format!("sending: {method} {url_raw}"), StatusKind::Info);
+            }
         }
         let task = self.rt.spawn(run_send_pipeline(tx, job));
         self.send_abort = Some(task.abort_handle());
@@ -4820,9 +4845,14 @@ impl HttpTab {
                     };
                     let token = self.apply_oauth_result(oauth, None);
                     let token = format!("{token}{}", self.note_preset(preset));
+                    let unsaved = if self.dirty {
+                        format!(" | {UNSAVED_SENT}")
+                    } else {
+                        String::new()
+                    };
                     self.set_status(
                         format!(
-                            "{} {} | {} ms{checks}{token}",
+                            "{} {} | {} ms{unsaved}{checks}{token}",
                             response.status, response.status_text, response.elapsed_ms
                         ),
                         if passed < total || token.starts_with(" | token refresh failed") {
@@ -5964,10 +5994,15 @@ impl Tab for HttpTab {
         let (title, rows) = self.here();
         match rows {
             HttpHere::Table(t) => kludge_tab_api::here_section(title, t),
-            HttpHere::Pane => HelpSection {
-                title,
-                bindings: self.pane_hints_first(),
-            },
+            HttpHere::Pane => {
+                let mut bindings = self.pane_hints_first();
+                if title == REQUEST_PANE_HERE {
+                    // Saving is per window until `S`: say what it shares.
+                    bindings.retain(|(k, _)| *k != "S");
+                    bindings.insert(0, REQUEST_SAVE_HERE);
+                }
+                HelpSection { title, bindings }
+            }
             HttpHere::State => HelpSection {
                 title,
                 bindings: self.hints(),
@@ -6605,6 +6640,18 @@ impl HttpTab {
         kludge_tab_api::place_cursor_at_mark(frame, inner, &[line], false);
     }
 
+    /// The request pane's title while the active tab has unsaved edits:
+    /// they live in this window only until `S`.
+    fn unsaved_note(&self) -> Option<&'static str> {
+        if self.elsewhere {
+            Some(ELSEWHERE_TITLE)
+        } else if self.dirty {
+            Some(UNSAVED_TITLE)
+        } else {
+            None
+        }
+    }
+
     fn render_request_pane(&self, frame: &mut Frame, area: Rect) {
         let (border_color, _) = pane_colors(self.focused == Pane::Request);
         let v = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).split(area);
@@ -6615,9 +6662,12 @@ impl HttpTab {
             .highlight_style(Style::default().fg(Color::LightMagenta).bold());
         frame.render_widget(tabs, v[0]);
 
-        let block = Block::default()
+        let mut block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(border_color));
+        if let Some(note) = self.unsaved_note() {
+            block = block.title(Span::styled(note, Style::default().fg(Color::LightYellow)));
+        }
 
         match REQUEST_TABS[self.request_tab] {
             "Scripts" => {
