@@ -256,6 +256,59 @@ match = "*://legacy.example.com/*"
 A pattern can only turn the upgrade off: with it off globally, a `true` pattern has no
 effect.
 
+### Fingerprinting
+
+A site that cannot keep a cookie can still recognise a browser by what its scripts read:
+the pixels a canvas or WebGL draws text and shapes with (they differ by GPU, driver and
+fonts), the samples of a short audio render, the GPU's name, the number of cores, the
+memory, the exact browser and system versions. Together these single out most browsers.
+`content.fingerprinting` disguises them the way Brave does ("farbling"): the values a
+page reads change a little, the same way for one site and differently for every other
+site, so the site sees a stable browser and two sites cannot match their notes.
+
+| | `standard` (default) | `strict` |
+|---|---|---|
+| Canvas: `toDataURL`, `toBlob`, `getImageData`, `OffscreenCanvas.convertToBlob` | the low bits of one pixel in every 32×16 block, taken from a copy: what is drawn on screen never changes | as standard |
+| WebGL: `readPixels` | as the canvas | as the canvas |
+| WebGL: unmasked vendor and renderer | the renderer without the GPU's model (`ANGLE (Apple, ANGLE Metal Renderer, Unspecified Version)`); the vendor, the graphics API and a software renderer's name stay | `Google Inc. (Google)` and `ANGLE (Google, Generic Renderer, Unspecified Version)` |
+| Web Audio: an `AudioBuffer`'s samples, an `AnalyserNode`'s data | moved by less than 2^-15 (far below hearing) | as standard |
+| `navigator.hardwareConcurrency` | between half the cores (at least 2) and all of them | as standard |
+| `navigator.deviceMemory` | 4 or 8 on a machine with 8 GB or more | as standard |
+| `navigator.userAgentData.getHighEntropyValues` | versions without their minor numbers (`156.0.0.0`, `15.0.0`) | also no architecture and bitness |
+| `screen` | as it is | the window's size, at the screen's corner, 24-bit colour |
+| `navigator.getBattery` | as it is | not there |
+| `navigator.mediaDevices.enumerateDevices` | as it is | before a permission, one device per kind |
+
+The noise is keyed on the site (the registrable domain: `mail.example.com` and
+`www.example.com` are one site) of the page in the tab, and its frames follow the page: an
+embedded frame from another site reads what the page would. The key is new at every
+start, and every private window has its own, so a site cannot link your visits across
+runs or across a private window by these values. Repeated reads agree, and reading a
+canvas in pieces gives what reading it whole gives.
+
+Per site, or off:
+
+```toml
+# "content.fingerprinting" = "strict"      # everywhere
+
+[[pattern]]
+match = "*://*.example.com/*"              # a site that misbehaves
+"content.fingerprinting" = "off"
+```
+
+Patterns are matched against the page in the tab, on scheme, host and port (a frame
+knows its page's origin, not its path). A change applies to pages loaded after it;
+`ermine://security` lists each open page's level and whether its document got it.
+
+What it does not cover: scripts in workers (a worker's `navigator.hardwareConcurrency`
+and `OffscreenCanvas` are the real ones), WebGL's other parameters (limits, extensions,
+shader precision), WebGPU, the fonts installed (measured through text widths), CSS media
+queries (`device-width`, colour depth) and the HTTP client hints a site asks for with
+`Accept-CH`. A site with a canvas-based check that compares exact pixel values (rare)
+can fail at `standard`: turn it off for that site. The script runs before the page's own
+in every document, adds no process or thread, and costs about 0.2 ms per document (0.6 ms
+where V8 compiles it afresh).
+
 ## Phishing and malware warnings
 
 Ermine stops four kinds of trap with a warning page, `ermine://warning`, which says what

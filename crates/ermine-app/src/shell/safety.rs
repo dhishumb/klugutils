@@ -657,6 +657,7 @@ impl Shell {
             on("content.safety.clipboard"),
             self.safety.refused,
         ));
+        body.push_str(&self.fingerprint_section());
         let lists = crate::safety::list_status();
         body.push_str("<h2>Block lists</h2>");
         if lists.is_empty() {

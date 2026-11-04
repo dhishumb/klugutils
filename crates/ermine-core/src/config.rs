@@ -362,6 +362,23 @@ impl Config {
         out
     }
 
+    /// Every pattern override of `name` in the order `get_for` tries them (temp, auto,
+    /// file; later patterns first within a layer): the first that matches a URL decides.
+    /// For code that matches elsewhere (the fingerprinting script matches in the page).
+    pub fn pattern_rules(&self, name: &str) -> Vec<(UrlPattern, Value)> {
+        let mut out = Vec::new();
+        for scope in [Scope::Temp, Scope::Auto, Scope::File] {
+            for (pat, sc, values) in self.patterns.iter().rev() {
+                if *sc == scope
+                    && let Some(v) = values.get(name)
+                {
+                    out.push((pat.clone(), v.clone()));
+                }
+            }
+        }
+        out
+    }
+
     /// `aliases` as (alias, command) pairs.
     pub fn get_aliases(&self) -> Vec<(String, String)> {
         match self.get("aliases") {

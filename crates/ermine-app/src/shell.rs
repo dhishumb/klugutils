@@ -583,6 +583,11 @@ pub struct Pane {
     page_scripts: Vec<String>,
     /// The DevTools sessions of its cross-site frames and their page scripts (`frames.rs`).
     frames: Vec<frames::FrameSession>,
+    /// The fingerprinting levels (`content.fingerprinting`) of the script installed for
+    /// the documents it loads next, None without one (`scripts.rs`).
+    fp_next: Option<ermine_core::fingerprint::Plan>,
+    /// The same for the document it shows: `fp_next` when its load started.
+    fp_doc: Option<ermine_core::fingerprint::Plan>,
 }
 
 /// A popup CEF is creating as a child view of window `window` (`Shell::popup_parent`).
@@ -835,6 +840,11 @@ pub struct Shell {
     /// The greasemonkey bundle (None when no scripts) and the user stylesheet CSS.
     greasemonkey: Option<String>,
     user_css: Option<String>,
+    /// The fingerprinting key of this run's normal windows and of each private window,
+    /// by window id, and the levels last installed (`scripts.rs`).
+    fp_key: [u32; 4],
+    fp_private_keys: HashMap<u32, [u32; 4]>,
+    fp_plan: Option<ermine_core::fingerprint::Plan>,
     /// `hints.dictionary` contents, keyed by path.
     word_hinter: Option<(String, WordHinter)>,
     /// DevTools calls waiting for their result, by message id, with the browser they went
@@ -928,6 +938,9 @@ impl Shell {
             rpc_waiters: Vec::new(),
             greasemonkey: None,
             user_css: None,
+            fp_key: ermine_core::fingerprint::key_from_hex(&urlmarks::new_token()),
+            fp_private_keys: HashMap::new(),
+            fp_plan: None,
             win_id: 1,
             next_win_id: 1,
             others: Vec::new(),
@@ -1173,6 +1186,9 @@ impl Shell {
                     BrowserEvent::Loading { id, is_loading } => {
                         if let Some(t) = self.pane_mut(id) {
                             t.loading = is_loading;
+                            if is_loading {
+                                t.fp_doc = t.fp_next.clone();
+                            }
                         }
                         if !is_loading && self.current_id() == Some(id) {
                             self.apply_pending_mark();

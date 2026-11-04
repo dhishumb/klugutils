@@ -462,13 +462,18 @@ Two kinds, by how they reach the page:
   `fire`, the click fallbacks; `hint_js`): they use `find`'s element table, so they mean
   nothing on another document and go without the prefix, as
   `window.__ermine_hints && __ermine_hints.method(..)`.
-- **Installed into every document**: `insert.js` (`INSERT_JS` in `shell/marks.rs`), the
+- **Installed into every document**: `farble.js` (`content.fingerprinting`, first, so
+  it runs before any other script), `insert.js` (`INSERT_JS` in `shell/marks.rs`), the
   greasemonkey bundle (`greasemonkey.rs` + `js/greasemonkey.js`) and
   `content.user_stylesheets`. `install_page_scripts` (`shell/scripts.rs`) sends
-  `Page.enable` and then `Page.addScriptToEvaluateOnNewDocument` (with `runImmediately`)
-  per source; `Page.enable` is required, without it the scripts are injected only into the
+  `Page.enable` and then `Page.addScriptToEvaluateOnNewDocument` (with `runImmediately`,
+  except `farble.js`: run twice in one document its noise would cancel) per source;
+  `Page.enable` is required, without it the scripts are injected only into the
   current document and not into future ones. The identifiers go into `Pane::page_scripts`
-  so `reinstall_page_scripts` can remove and replace them.
+  so `reinstall_page_scripts` can remove and replace them. One source serves every site
+  a tab visits, so `farble.js` carries the run's key and the per-site levels
+  (`ermine_core::fingerprint::Plan`) and works out the page's level and site itself, from
+  `location` or, in a frame, `location.ancestorOrigins`.
 
   That session covers the main frame and the frames in its renderer. A cross-site frame
   (out of process under site isolation) is reached through DevTools auto-attach

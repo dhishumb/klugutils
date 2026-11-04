@@ -145,6 +145,17 @@ impl UrlPattern {
         Url::parse(url).map(|u| self.matches(&u)).unwrap_or(false)
     }
 
+    /// The origin part of the pattern: its scheme (None: any), its host (None: any;
+    /// `(true, d)`: `d` and its subdomains; `(false, h)`: exactly `h`) and its port.
+    pub fn origin_parts(&self) -> (Option<&str>, Option<(bool, &str)>, Option<u16>) {
+        let host = match &self.host {
+            Host::Any => None,
+            Host::Subdomains(d) => Some((true, d.as_str())),
+            Host::Exact(h) => Some((false, h.as_str())),
+        };
+        (self.scheme.as_deref(), host, self.port)
+    }
+
     /// The pattern as a Chromium content settings pattern (`[scheme://][[*.]]host[:port]`,
     /// what `profile.content_settings.exceptions.*` keys are made of), for the web sites it
     /// names: `None` for a scheme other than http(s) and for any host (which would not be
