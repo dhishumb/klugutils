@@ -748,3 +748,194 @@ The user wants to see what is in a table.
   with their UTC time, revealed; a 13-digit hex prefix found 1 row. The
   3.9.0 scratch live tests (imports, a collection run, profile env)
   pass on 6.2.0 too.
+
+## 3.11.0: an Import curl form, and the collection that did not show
+
+The user, after trying Import curl at work (2026-11-04): "tested the
+import today at work. it imported but the whole experience is a little
+goofy and tough to interpret. i was super confused and pasted the curl
+and edited in kludge." What they had to change in Kludge afterwards:
+"name of the colletion, name of the request. i did not get what was
+being asked so i just pasted the request and pressed enter. it created a
+collection called curl which did not even show in pluck i had to open kl
+to seeit".
+
+### Facts (2026-11-04, Kludge 6.3.1 installed; the new flags are announced for 6.4.0 or 6.5.0)
+
+- Measured on a scratch store (`KLUDGE_DB_PATH`, `HOME`, `XDG_RUNTIME_DIR`
+  in the scratch dir): `printf '%s' 'curl -X POST
+  https://api.example.test/v1/orders …' | kludge http import --curl -`
+  says `request `POST /v1/orders` added to the curl collection`, exit 0;
+  `http ls --json` then lists `{"method": "POST", "path": "curl/POST
+  /v1/orders", …}`. The name holds `/`; `path` is
+  `collection/folder…/name` with nothing to tell the name's `/` from a
+  folder's. A second import of the same command is `POST /v1/orders (2)`.
+  A Postman request named `reset a/b` in folder `v1/admin` lists as
+  `Fake Orders/v1/admin/reset a/b`. (Fixture `kludge-http-ls-6.3.json`.)
+- **The bug.** `parse::http_tree` split `path` on every `/`: the request
+  became `curl` › `POST ` › `v1` › `POST orders`, a folder named `POST `
+  holding a folder `v1`. kludge-99 confirmed that `import` exiting 0
+  means a later `http ls` sees the request, also with a server (it writes
+  SQLite before it answers). With a scratch server
+  (`XDG_RUNTIME_DIR` under `$TMPDIR` for a short socket path; the
+  server's log says `kludge server: imported curl (curl)`) the import
+  took 14 ms and `http ls` saw it at once. The reload after an import
+  fired on the right node; it did skip a listing that was on its way
+  when the import ended (only a `Ready` level was reset), whose answer
+  could predate the import.
+- 6.3.1's answers to the new flags (fixtures `kludge-old-import-*.txt`):
+  `http import --help` is `unknown flag --help` (exit 1, which
+  `needs_newer` knows); `--curl - --dry-run --json` and `--collection` are
+  `http import --curl takes one argument: the command (or -)` (exit 1,
+  which `needs_newer` does not know).
+- Announced by kludge-99 (shapes, may change; fixtures with fake values):
+  - `http ls --json` rows gain `collection`, `folder` (`a/b`, null at the
+    top) and `name`.
+  - `http import --curl <cmd|-> [--collection <name>] [--folder <a/b>]
+    [--name <n>] [--replace] [--dry-run] [--json]`: `--collection`
+    defaults to `curl`, made when missing; `--folder` nests on `/`; a
+    taken name is exit 1 with one stderr line, nothing written;
+    `--replace` overwrites in place.
+  - `--dry-run --json` writes nothing and needs no server: `{method, url,
+    name, headers: [{key, value, masked}], query: [...], body: {kind:
+    json|form|text|none, preview (200 chars at most, secret JSON fields
+    masked)}, auth: bearer|basic|null}`.
+  - A real import's `--json`: `{collection, folder, name, path,
+    created_collection}`, `path` as `http ls` prints it.
+  - `http import --help` prints the usage. The server protocol goes 17 →
+    18; a client and server that differ refuse to talk, and Kludge says
+    so (shown as it is).
+- With a server running, the CLI hands the command to the server in a
+  temporary file (`$TMPDIR/kludge-curl-<pid>.curl`, named in the server's
+  log); it was gone after the import.
+
+### Decisions
+
+1. **The tree is keyed on Kludge's fields.** When a row has
+   `collection` and `name`, the groups are the collection and the
+   folder's parts, and `path` is never split. Without them (6.3.1) the
+   first segment is the collection and the name starts at the first
+   later segment that starts with the request's method and a space, or
+   is empty (a name `/v1/orders`); otherwise at the last segment, as
+   before. A name like `reset a/b` still reads as folder `reset a` there;
+   only the fields can tell. A request row shows its name alone when the
+   name starts with its method (`POST /v1/orders`, not `POST POST
+   /v1/orders`).
+2. **A reload is never lost.** `reload_http` (after any import) resets a
+   listed level, and marks one being listed `stale`: its answer is
+   dropped and it lists again.
+3. **The form.** `Import curl` (`Enter` or `Ctrl+Enter`), Clipboard
+   `Ctrl+i` on a curl command (that item in it) and `pluck import-curl`
+   (`Request::ImportCurl`, `Event::ImportCurl`) open a view of the panel,
+   as the note editor is one: the same window (`AXFloatingWindow`,
+   floating level), 14 rows high whatever `panel_rows` says, the focus
+   moved before the fields are drawn with the keys typed before the move
+   kept in the old field (3.5.0's fix). Top to bottom, each with a label:
+   - **Curl command**, multi-line: the newest clipboard curl, else empty
+     with `paste a curl command`.
+   - **Preview**, read-only: `--dry-run --json` with the command on stdin,
+     400 ms after typing stops, on a thread, the call it replaces
+     killed: method and URL, headers, query, body kind and preview,
+     auth; masked values drawn with `sources::mask`. Kludge's message in
+     its place when it refuses the command.
+   - **Collection**, required (an empty one is said under it and the
+     focus goes there; nothing lands in `curl` by accident): suggestions
+     from HTTP's collections (`http ls`, listed when the form opens),
+     prefix matches first, at most 5; `new collection` when the name is
+     not there. Its default is the last collection imported into from
+     the form, config `kludge_import_collection`.
+   - **Folder**, optional: the collection's folders (`a`, `a/b`) as
+     suggestions; `new folder` likewise.
+   - **Request name**: the dry run's name until the user types one (an
+     emptied name follows the preview again).
+4. **Keys**, in the footer for the field with focus: `Tab` / `Shift+Tab`
+   go round the fields; `Up` `Down` highlight a suggestion and `Tab` (or
+   `Enter`) puts it in the field and moves on; `Enter` is a newline in the
+   command and the next field elsewhere (in the last it stays and the
+   footer says `Ctrl+Enter imports`); `Ctrl+Enter` imports; `Esc` drops a
+   highlighted suggestion, else cancels: back to the view it was opened
+   from, or hidden when it opened on a hidden panel. Hiding the panel
+   drops the form and the command in it.
+5. **The import** runs `http import --curl - --collection <c> [--folder
+   <f>] --name <n> --json` with the command on stdin, never argv or the
+   log. Gone through: the form closes; Kludge › HTTP opens and lists
+   again, and once the request is in the listing (found by the answer's
+   `path`) the levels down to it open with it highlighted; the footer
+   says `added <name> to <collection>`. Refused: the form stays, with
+   Kludge's message under the field it is about (`taken`, `already`,
+   `--replace` → name; `folder`; `collection`; `curl`, `command`, `url` →
+   the command; `protocol`, `server` and anything else under the form).
+   A taken name, when `--help` lists `--replace`, offers `Ctrl+Enter
+   again replaces it` until the collection, folder or name changes.
+   The run view is gone for curl imports; Import file… keeps it.
+6. **An older Kludge.** What `http import` takes is asked once per run
+   (`--help`: `--collection` → newer, `--replace` too; else older; an
+   older answer to a dry run or an import also makes it older). Older,
+   the form has the command alone, the preview is Pluck's own method
+   and URL (`curl_target`), a line says `needs a newer Kludge to name
+   the collection and request: Kludge names it and puts it in the curl
+   collection`, and `Ctrl+Enter` runs `http import --curl -`. The new
+   request is found from `request `…` added to the … collection`
+   (`parse::added_request`), and the panel jumps to it as above.
+
+### Files
+
+- `src/sources/kludge/parse.rs`: `http_tree` on the fields,
+  `path_parts`, `request_text`; `CurlPreview`, `Pair`, `BodyPreview`,
+  `curl_preview`, `Imported`, `imported`, `added_request`, `old_import`,
+  `import_flags`, `About`, `refusal_about`, `name_taken`.
+- `src/sources/kludge/form.rs` (new): `ImportForm`, `Field`, `Support`,
+  `Preview`, `filter`, `clean_folder`, `import_args`; the source's
+  `open_form`, `drive_form`, `collections`, `folders`, `suggestions`,
+  `is_new`, `submit_form`, `take_imported`, `close_form`, `form_done`.
+- `src/sources/kludge/mod.rs`: `Op::ImportForm`, `Target::Form` /
+  `Support`, the form's payloads (taken whatever the epoch),
+  `reload_http`, `stale`, `jump_to`, `take_jump`, `http_index`; the curl
+  run and `import_curl` gone.
+- `src/app.rs`: `View::ImportCurl`, `FormUi`, `form_back`,
+  `open_import_form`, `handle_form_keys`, `drive_form`, `form_imported`,
+  `draw_form`, `preview_job`, `form_footer_text`, `FORM_ROWS`.
+- `src/main.rs`, `src/ipc.rs`, `src/cli.rs`: `pluck import-curl`.
+- `src/config.rs`: `kludge_import_collection`, `try_update`.
+- Docs: README, USER_GUIDE, DEVELOPER, CHANGELOG 3.11.0, Cargo.toml.
+
+### Tests
+
+- Parsers: 6.3.1's listing with `/` in names (the regression: one row
+  `POST /v1/orders` under `curl`, not `POST ` › `v1`), the announced
+  fields shape, `request_text`.
+- Fake runner (announced shapes, and 6.3.1's answers with `old_import`):
+  the row opens the form, the clipboard curl and the dry run's preview
+  and name, the command on stdin only, a non-curl command's message, a
+  typed name kept; suggestions, `new collection` / `new folder`; a
+  required collection, the import's arguments, HTTP listed again and
+  the jump to the request; a taken name under the name and `--replace`
+  on the second `Ctrl+Enter`, dropped by an edit; the older Kludge: the
+  command alone, no dry run, `--curl -`, the jump from the `added`
+  line; a reload asked for while HTTP lists lists it again.
+- `app::tests`: the row and `pluck import-curl` open the form, Esc goes
+  back (or hides), hiding drops it; Tab, Shift+Tab and Enter with keys
+  typed in the same frame, Up/Down and Tab picking a suggestion, Enter
+  in the last field; Clipboard `Ctrl+i`, `Ctrl+Enter`, the panel at the
+  new request with the footer line and the collection remembered; the
+  older Kludge's form; no key glyph in the form's footers.
+- `config`, `cli`, `ipc`: the new field, command and request.
+
+### Measurement
+
+- Live (`kludge_live_scratch_import_form`), scratch store, Kludge 6.3.1,
+  no server: `--help` 22 ms (older), import 16 ms, HTTP listed again 25
+  ms, the jump lands on `curl` › `POST /v1/orders` (one row). With a
+  scratch server (its own socket under `$TMPDIR`, stopped afterwards; the
+  user's server untouched): `--help` 15 ms, import 14 ms through the
+  server, `http ls` 12 ms, the same jump.
+- A scratch daemon (`PLUCK_HOME`, `PLUCK_ISOLATED=1`) opened over its
+  socket with `pluck import-curl`: `panel shown (import curl, 14 rows)`,
+  `AXFloatingWindow`. With a fake `kludge` answering the announced
+  shapes: the four fields, the preview with the masked header and query
+  value drawn as dots, `required`, the dry run's name (dry run 30 ms).
+  With 6.3.1: the command alone and the newer-Kludge line. Nothing was
+  typed into the panel (no synthesized keys); the suggestion list and
+  the jump are measured by the tests above, not by eye.
+- With 6.4.0, when it is installed: the dry run, a named import, a
+  taken name and `--replace`, against a scratch store.
