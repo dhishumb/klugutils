@@ -117,9 +117,12 @@ mode, except the ones a text field needs (see [Copy and paste](#copy-and-paste))
 `<Escape>` in normal mode runs its binding (clear the keychain and the search highlights,
 leave a video's or other page element's fullscreen; the window's own fullscreen stays)
 and then reaches the page too, so a menu, dropdown or popover a click
-opened closes, as in Chrome. In the other modes it only leaves the mode: in insert mode
-the field never sees it, so a menu that focused its own search field takes two
-(`<Shift-Escape>` sends one to the page without leaving insert mode).
+opened closes, as in Chrome. In insert mode it leaves the mode and reaches the page too,
+so the menu under a search field you are typing in closes on the one Escape; the page
+then does what Chrome does with Escape (a search field may clear itself, an inline
+editor may cancel). `<Ctrl-[>` leaves insert mode without the page seeing a key, and
+`<Shift-Escape>` sends an Escape to the page without leaving insert mode. In the other
+modes Escape only leaves the mode.
 
 ## The command line
 

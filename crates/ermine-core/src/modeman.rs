@@ -289,13 +289,19 @@ impl ModeManager {
         filter_this
     }
 
-    /// Ermine: a bare `<Escape>` in normal mode runs its binding (`clear-keychain ;;
-    /// search ;; fullscreen --leave`) and also reaches the page, as it does in Chrome:
-    /// dropdowns, popovers and menus a click opened close on Escape keydown, and a
-    /// consumed Escape left them open. Every other mode keeps it (insert mode's Escape
-    /// leaves the mode and the field never sees it, as in qutebrowser).
+    /// Ermine: a bare `<Escape>` in normal and insert mode runs its binding (normal:
+    /// `clear-keychain ;; search ;; fullscreen --leave`, insert: `mode-leave`) and also
+    /// reaches the page, as the real key event, as it does in Chrome: dropdowns, popovers
+    /// and menus close on Escape keydown, and a consumed Escape left them open. In insert
+    /// mode that was the menu around a focused search field (since 1.14.1; before, the
+    /// field never saw the Escape, as in qutebrowser, and the menu took a second one). The
+    /// binding runs first, so the mode is left whatever the page does with the key.
+    /// `<Ctrl-[>` (mapped to `<Escape>`) still leaves insert mode unseen. Every other mode
+    /// keeps its Escape.
     pub fn escape_reaches_page(mode: KeyMode, ev: &KeyEvent) -> bool {
-        mode == KeyMode::Normal && ev.key == Key::ESCAPE && ev.modifiers == Modifiers::NONE
+        matches!(mode, KeyMode::Normal | KeyMode::Insert)
+            && ev.key == Key::ESCAPE
+            && ev.modifiers == Modifiers::NONE
     }
 
     // --- keyhint clock ------------------------------------------------------------------------
@@ -601,20 +607,57 @@ mod tests {
         // A modified Escape is an ordinary key.
         let shift = key_event(Key::ESCAPE, Modifiers::SHIFT);
         assert!(!ModeManager::escape_reaches_page(KeyMode::Normal, &shift));
-        // Insert and prompt mode keep it: it leaves the mode, the page never sees it.
-        mm.enter(KeyMode::Insert, "test", false);
-        assert!(mm.handle_keypress(&key_event(Key::ESCAPE, NONE), false, Instant::now()));
-        mm.mode_leave().unwrap();
+        // Prompt mode keeps it: it leaves the mode, the page never sees it.
         mm.enter(KeyMode::Prompt, "test", false);
         assert!(mm.handle_keypress(&key_event(Key::ESCAPE, NONE), false, Instant::now()));
         for mode in KeyMode::ALL {
             let esc = key_event(Key::ESCAPE, NONE);
             assert_eq!(
                 ModeManager::escape_reaches_page(mode, &esc),
-                mode == KeyMode::Normal,
+                matches!(mode, KeyMode::Normal | KeyMode::Insert),
                 "{mode}"
             );
         }
+    }
+
+    /// 1.14.1: insert mode's Escape leaves the mode and reaches the page too, so the menu
+    /// of a focused search field closes on the one Escape; `<Ctrl-[>`, mapped to
+    /// `<Escape>`, leaves the mode without the page seeing a key.
+    #[test]
+    fn insert_mode_escape_leaves_the_mode_and_reaches_the_page() {
+        let mut mm = ModeManager::new(config());
+        mm.enter(KeyMode::Insert, "test", false);
+        mm.take_events();
+        assert!(!mm.handle_keypress(&key_event(Key::ESCAPE, NONE), false, Instant::now()));
+        assert_eq!(
+            significant(&mut mm),
+            vec![ModeEvent::Execute {
+                command: "mode-leave".into(),
+                count: None
+            }]
+        );
+        mm.mode_leave().unwrap();
+        assert_eq!(mm.mode, KeyMode::Normal);
+        // The release arrives in normal mode and goes to the page, once.
+        assert!(!mm.handle_keyrelease(&key_event(Key::ESCAPE, NONE)));
+        assert!(mm.handle_keyrelease(&key_event(Key::ESCAPE, NONE)));
+        // Shift-Escape is insert mode's "send Escape" key, not this one.
+        let shift = key_event(Key::ESCAPE, Modifiers::SHIFT);
+        assert!(!ModeManager::escape_reaches_page(KeyMode::Insert, &shift));
+        let mut cfg = config();
+        cfg.key_mappings.insert(seq("<Ctrl-[>"), seq("<Escape>"));
+        let mut mm = ModeManager::new(cfg);
+        mm.enter(KeyMode::Insert, "test", false);
+        mm.take_events();
+        let ctrl_bracket = key_event(Key(b'[' as u32), Modifiers::CTRL);
+        assert!(mm.handle_keypress(&ctrl_bracket, false, Instant::now()));
+        assert_eq!(
+            significant(&mut mm),
+            vec![ModeEvent::Execute {
+                command: "mode-leave".into(),
+                count: None
+            }]
+        );
     }
 
     #[test]
@@ -623,7 +666,7 @@ mod tests {
         mm.enter(KeyMode::Insert, "test", false);
         assert_eq!(mm.take_events(), vec![ModeEvent::Entered(KeyMode::Insert)]);
         assert!(!mm.handle_keypress(&key_event(A, NONE), false, Instant::now()));
-        assert!(mm.handle_keypress(&key_event(Key::ESCAPE, NONE), false, Instant::now()));
+        assert!(!mm.handle_keypress(&key_event(Key::ESCAPE, NONE), false, Instant::now()));
         assert_eq!(
             significant(&mut mm),
             vec![ModeEvent::Execute {

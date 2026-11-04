@@ -34,6 +34,25 @@ their `Upgrading` part here names each one.
   in the file's directory instead of the home directory, so an editor plugin that looks
   through its working directory does not make Ghostty ask for the Documents, Desktop or
   Downloads folders. `open -W` still returns when the editor exits.
+- `<Escape>` did not close the dropdown of a search field you had clicked into (an
+  intranet's "Quick links / top searches" panel, most site search boxes). The click put
+  you in insert mode, and insert mode's Escape only left the mode: the page never saw the
+  key, so the panel stayed open until a second Escape, which nothing on screen asked for
+  (1.6.0 sent normal mode's Escape to the page and kept insert mode's, as qutebrowser
+  does). Insert mode's Escape now leaves the mode and then reaches the page as the real
+  key, the way normal mode's does, so one Escape closes the panel however the page checks
+  for it (`key`, `keyCode`, `which`, keydown or keyup, on the field or the document,
+  trusted events only). The mode is left before the page sees the key, so a page that
+  keeps Escape to itself cannot hold you in insert mode. `<Ctrl-[>` leaves insert mode
+  without the page seeing a key.
+
+### Upgrading
+
+- `<Escape>` in insert mode reaches the page after it leaves the mode, as it does in
+  normal mode since 1.6.0 (see Fixed): what Chrome does on Escape now happens too, so a
+  search field (`type=search`) may clear itself and an inline editor (a wiki's or an issue
+  tracker's) may cancel its edit. To leave insert mode without the page seeing a key, use
+  `<Ctrl-[>`, or bind another key to `mode-leave` in `[bindings.insert]`.
 
 ## [1.14.0] — 2026-11-04
 

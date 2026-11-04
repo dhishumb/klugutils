@@ -29,6 +29,7 @@ config needs translating.
 | IPC socket, `:spawn`/userscripts for scripting | the same, plus a JSON-RPC socket with Python, Node and Rust SDKs ([RPC.md](RPC.md)) |
 | sessions in YAML | sessions in TOML under `~/.ermine/sessions/` |
 | `tabs.position` `left`/`right` | refused: the tab bar is top or bottom |
+| `<Escape>` in normal and insert mode is only the binding | the binding runs, then the page gets the key too, so menus and dropdowns close as in Chrome; `<Ctrl-[>` leaves insert mode unseen |
 
 Ermine also accepts every setting, but does not act on all of them; a setting that
 describes QtWebEngine or a part of qutebrowser Ermine does not have is stored and

@@ -788,6 +788,77 @@ else
 fi
 cli :mode-leave >/dev/null 2>&1
 
+# --- Escape reaches the page (tools/testpages/escape.html, menu.html): a search field's
+# dropdown closes on one Escape whether the page checks key, keyCode or which, listens on
+# the field or the document, on keydown or keyup, or ignores untrusted events: from
+# insert mode (a click into the field; the Escape also leaves insert mode) and from normal
+# mode with the field still focused. A click-opened menu closes on Escape in normal mode.
+# A page that closes itself on Escape gets its tab back. Real keys, through xdotool.
+esc_modes=$work/esc-modes.txt
+: >"$esc_modes"
+timeout 300 "$bundle/ermine-cli" events mode.entered mode.left >>"$esc_modes" 2>&1 &
+esc_modes_pid=$!
+last_mode_is() { tail -n 1 "$esc_modes" | grep -q "$1"; }
+dd_is() { eval_is "JSON.parse(state()).$1" "$2"; }
+if command -v xdotool >/dev/null; then
+    for start in insert normal; do
+        closed=""
+        for v in a b c d e f; do
+            open_page escape.html
+            cli ":click-element id q$v" >/dev/null
+            if ! retry 5 last_mode_is 'mode.entered {"mode":"insert"}' || ! retry 5 dd_is "$v" open; then
+                closed+=" $v:not-opened"
+                continue
+            fi
+            if [[ $start == normal ]]; then
+                cli :mode-leave >/dev/null
+                retry 5 last_mode_is 'mode.left' || closed+=" $v:still-insert"
+            fi
+            xdotool key Escape
+            if retry 5 dd_is "$v" closed:escape && retry 5 last_mode_is 'mode.left'; then
+                closed+=" $v"
+            else
+                closed+=" $v:$(cli eval 'state()')"
+            fi
+        done
+        if [[ $closed == " a b c d e f" ]]; then
+            pass "Escape from $start mode closes a search field's dropdown, all six ways (a-f)"
+        else
+            fail "Escape from $start mode: closed:$closed; page saw $(cli eval 'JSON.stringify(__log.slice(-4))')"
+        fi
+    done
+    open_page menu.html
+    cli :click-element id open >/dev/null
+    if retry 5 eval_is 'JSON.parse(state()).menu' true; then
+        xdotool key Escape
+        if retry 5 eval_is 'JSON.parse(state()).menu' false; then
+            pass "Escape in normal mode closes a click-opened menu"
+        else
+            fail "menu.html: still open after Escape: $(cli eval 'JSON.stringify(__log)')"
+        fi
+    else
+        fail "menu.html: click-element did not open the menu"
+    fi
+    tabs_before=$(cli tabs | wc -l)
+    cli ":open -t $pages/escape.html?close" >/dev/null
+    retry 15 eval_is "location.search === '?close' && document.readyState === 'complete'" true
+    tabs_open=$(cli tabs | wc -l)
+    cli ":click-element id qa" >/dev/null
+    retry 5 last_mode_is 'mode.entered {"mode":"insert"}'
+    xdotool key Escape
+    sleep 2
+    if ((tabs_open == tabs_before + 1)) && retry 10 eval_is "location.search === '?close'" true &&
+        [[ $(cli tabs | wc -l) == "$tabs_open" ]]; then
+        pass "a page that closes itself on Escape (from insert mode) is reopened"
+    else
+        fail "window.close on Escape: tabs $tabs_before -> $tabs_open -> $(cli tabs | wc -l), now on $(cli eval location.href)"
+    fi
+    cli :tab-close >/dev/null
+else
+    fail "Escape: no xdotool to press it with"
+fi
+kill "$esc_modes_pid" 2>/dev/null
+
 # --- tab discarding (tabs.discard.after, :tab-discard): a discarded background tab gives
 # its renderer back and keeps its tab and pane ids; showing it loads the same URL again;
 # js.eval refuses it; a session opens its background tabs discarded. The tab is on localhost,
