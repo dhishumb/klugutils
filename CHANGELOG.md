@@ -11,6 +11,18 @@ their `Upgrading` part here names each one.
 
 ### Fixed
 
+- A `config.toml` of your own never showed the plugins. Since 1.13.0 the starter
+  `config.toml` lists the bundled plugins and how to turn them on, but Ermine writes the
+  starter only when there is no `config.toml`, so everyone who had one got the plugin
+  lines only in `config.example.toml`, a file nobody opens. At the first start of this
+  version a `config.toml` without the plugin section gets it, once: every line a comment,
+  so nothing changes until you uncomment one, placed above your first `[table]` so an
+  uncommented `startup = [...]` is still a top-level key, and nothing else in the file
+  touched. A file that has a `startup` key or an `extras.enabled` line already is left
+  alone, and so is one that does not parse (until it does). `config-offered` in the home
+  directory records the offer, so the section does not come back once deleted.
+  `config.example.toml` still has the whole template, and `extras.toml` is still written
+  (every key commented out) when it is missing.
 - `:config-edit` (and `edit-text`, `edit-url`) with a terminal editor in Ghostty asked
   "Allow Ghostty to execute ...?" over the editor, and Allow ended the editor's window.
   Ermine started Ghostty as `open -na Ghostty.app --args -e nvim FILE`; macOS hands an

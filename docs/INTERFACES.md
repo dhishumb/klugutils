@@ -14,7 +14,7 @@ Every change to this list is called out in `CHANGELOG.md`. `tools/check-interfac
 
 | Path | What | Written by Ermine |
 |---|---|---|
-| `config.toml` | the user's configuration (below) | never, but for a starter of commented-out examples when it is missing |
+| `config.toml` | the user's configuration (below) | never, but for a starter of commented-out examples when it is missing, and once (1.14.1) the starter's commented-out plugin section when it has none |
 | `config.example.toml` | that starter as this version writes it, never read | yes, at every start when it differs |
 | `extras.toml` | the bundled `ermine-extras`' settings (`extras/README.md`) | once, every key commented out, when it is missing |
 | `autoconfig.toml` | `:set` / `:bind` overrides, loaded after `config.toml` | yes |
@@ -37,7 +37,7 @@ through a temporary file and a rename, and never writes it when it could not rea
 
 Ermine 1.x reads the files that any earlier 1.x wrote. The contents of `cache/`, and the
 files Ermine keeps in the home directory for itself (`runtime/`, `blocked-hosts`,
-`adblock-cache.dat`, `safety-lists.dat`), are not part of the interface.
+`adblock-cache.dat`, `safety-lists.dat`, `config-offered`), are not part of the interface.
 
 ## Configuration
 

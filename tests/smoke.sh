@@ -1597,6 +1597,41 @@ else
     fail "starter plugin lines: $(grep -n 'plugins\|example-tabs' "$tpl_home/config.toml" 2>&1 | head -4); files: $(ls "$tpl_home")"
 fi
 
+# A config.toml of the user's without the plugin section gets it once (1.14.1), above its
+# first table and the comment on it, the rest untouched; `config-offered` records it, so
+# a start after the user deleted it leaves the file as it is.
+offer_home=$work/offer
+mkdir -p "$offer_home"
+cat >"$offer_home/config.toml" <<'TOML'
+"tabs.show" = "never"
+"zoom.default" = "110%"
+
+# my keys
+[bindings.normal]
+"<Tab>" = "tab-next"
+TOML
+cp "$offer_home/config.toml" "$work/offer-orig.toml"
+ERMINE_DIR=$offer_home timeout 60 "$bundle/ermine" about:blank ':later 1500 quit' >"$offer_home/ermine.log" 2>&1
+marker_line=$(grep -n '^# --- Plugins' "$offer_home/config.toml" | cut -d: -f1)
+keys_line=$(grep -nxF '# my keys' "$offer_home/config.toml" | cut -d: -f1)
+stripped=$(grep -v '^#\|^$' "$offer_home/config.toml")
+if [[ $(grep -c '^# --- Plugins' "$offer_home/config.toml") == 1 && -n $keys_line ]] &&
+    ((marker_line < keys_line)) &&
+    grep -qxF "$tpl_line" "$offer_home/config.toml" &&
+    [[ $stripped == "$(grep -v '^#\|^$' "$work/offer-orig.toml")" ]] &&
+    grep -qx plugins "$offer_home/config-offered" 2>/dev/null; then
+    pass "an existing config.toml gets the commented plugin section once, above its first table"
+else
+    fail "plugin section offer: $(head -12 "$offer_home/config.toml"); offered: $(cat "$offer_home/config-offered" 2>&1)"
+fi
+cp "$work/offer-orig.toml" "$offer_home/config.toml"
+ERMINE_DIR=$offer_home timeout 60 "$bundle/ermine" about:blank ':later 1500 quit' >>"$offer_home/ermine.log" 2>&1
+if cmp -s "$work/offer-orig.toml" "$offer_home/config.toml"; then
+    pass "a deleted plugin section stays deleted (config-offered)"
+else
+    fail "plugin section came back: $(diff "$work/offer-orig.toml" "$offer_home/config.toml" | head -5)"
+fi
+
 # --- the plugins in the bundle: config.toml's commented startup lines, uncommented, start
 # them; each registers its commands and binds its key (tab_search.py `,/`, reader.js `,r`).
 plugins_ok=yes

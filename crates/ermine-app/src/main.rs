@@ -135,14 +135,38 @@ pub fn config_template() -> String {
 /// the user's and is never touched; `config.example.toml` is the current template for
 /// them, rewritten when it differs (a new version, a moved bundle). `extras.toml` gets
 /// the bundled ermine-extras' settings, commented out, when it is missing.
+///
+/// Since 1.14.1 a `config.toml` of the user's that predates the template's plugin section
+/// gets that section inserted once (`offer_plugin_section`: comments only, above the first
+/// table). `config-offered` in the home directory records that the offer was made (a line
+/// `plugins`), so a section the user deleted stays deleted.
 fn write_config_template() {
     let dir = ermine_dir();
     let path = dir.join("config.toml");
     let text = std::fs::read_to_string(&path).ok();
-    if ermine_core::config::wants_template(text.as_deref()) {
-        let _ = std::fs::write(&path, config_template());
-    }
     let (plugins, bin) = plugin_dirs();
+    let offered_path = dir.join("config-offered");
+    let offered = std::fs::read_to_string(&offered_path).unwrap_or_default();
+    let already = offered.lines().any(|l| l == "plugins");
+    let settled = if ermine_core::config::wants_template(text.as_deref()) {
+        std::fs::write(&path, config_template()).is_ok()
+    } else if let Some(text) = text.as_deref().filter(|_| !already) {
+        use ermine_core::config::PluginOffer;
+        match ermine_core::config::offer_plugin_section(
+            text,
+            &plugins.to_string_lossy(),
+            &bin.to_string_lossy(),
+        ) {
+            PluginOffer::Insert(new) => std::fs::write(&path, new).is_ok(),
+            PluginOffer::Settled => true,
+            PluginOffer::Unparsable => false,
+        }
+    } else {
+        false
+    };
+    if settled && !already {
+        let _ = std::fs::write(&offered_path, format!("{offered}plugins\n"));
+    }
     let example =
         ermine_core::config::config_example(&plugins.to_string_lossy(), &bin.to_string_lossy());
     let path = dir.join("config.example.toml");
