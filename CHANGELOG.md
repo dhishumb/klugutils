@@ -6,6 +6,12 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [6.6.0] — 2026-11-04
+
+The Cloud tab's Valkey client understands Valkey Cluster (an ElastiCache
+configuration endpoint): keys on another shard open, and the key list
+covers every primary (docs/plans/valkey-cluster.md).
+
 ### Fixed
 
 - The Valkey view on an ElastiCache **cluster** (a `clustercfg.*`
@@ -32,6 +38,13 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   only` once and `kl cloud valkey keys` prints it on stderr. Any other
   refusal of `CLUSTER SLOTS` is shown as an error
   (docs/plans/valkey-cluster.md).
+
+### Upgrading
+
+`git fetch --tags && git checkout v6.6.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. The protocol is unchanged (v18);
+keep the saved `clustercfg.*` endpoint - nothing else to do. A standalone
+server behaves as before.
 
 ## [6.5.0] — 2026-11-04
 
