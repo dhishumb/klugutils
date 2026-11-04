@@ -1,5 +1,51 @@
 # Changelog
 
+## v3.11.0 — 2026-11-04
+
+Import curl is a form that says what it is asking for, and an imported
+request shows where Kludge put it. "the whole experience is a little
+goofy and tough to interpret … it created a collection called curl which
+did not even show in pluck".
+
+- **Fixed: a request whose name has `/` landed in folders that are not
+  there.** Kludge names an imported `curl -X POST …/v1/orders` `POST
+  /v1/orders`, and Pluck split the request's path on every `/`, so it
+  showed as `curl` › `POST ` › `v1` › `POST orders`. With a Kludge that
+  lists each request's collection, folder and name, Pluck builds HTTP
+  from those; with 6.3.1 a name that starts with its method (or with `/`)
+  stays one name. Requests whose name starts with their method show the
+  name alone (`POST /v1/orders`).
+- **Fixed: a reload could be lost.** An import that ended while HTTP was
+  being listed did not list it again, so the new collection could be
+  missing until `Ctrl+r`.
+- **The Import curl form.** Kludge › HTTP › **Import curl**, `Ctrl+i` on
+  a curl command in the Clipboard, or `pluck import-curl` opens it in the
+  panel, as the note editor opens: **Curl command** (the newest one you
+  copied, editable, so pasting works), **Preview** (method and URL,
+  headers, query, body and auth as Kludge would store them, secrets as
+  dots, from a dry run as you type), **Collection** (required; your
+  collections offered as you type, `new collection` for a name that is
+  not there; the last one you used is filled in), **Folder** (optional;
+  that collection's folders offered) and **Request name** (Kludge's name
+  for it until you type your own). `Tab` / `Shift+Tab` move between
+  fields, `Up` `Down` and `Tab` pick a suggestion, `Enter` is a newline
+  in the command and the next field elsewhere, `Ctrl+Enter` imports,
+  `Esc` cancels; the footer spells them out.
+- **After the import** the panel opens at Kludge › HTTP › the collection
+  › the folder with the new request highlighted, and the footer says
+  `added <name> to <collection>`. When Kludge refuses (a name that is
+  taken, say), the form stays with Kludge's message under that field;
+  `Ctrl+Enter` again replaces the request when Kludge can (`--replace`).
+  The run view is gone for curl imports (Import file… keeps it).
+- **With Kludge 6.3.1 and older,** which cannot name the collection or
+  the request: the form has the command and its method and URL, says
+  `needs a newer Kludge to name the collection and request`, and
+  `Ctrl+Enter` imports into `curl` as before, then shows the request.
+  Naming, the dry run and `--replace` need the newer Kludge (announced
+  for 6.4.0).
+- The command goes to Kludge on stdin, never on a command line or in the
+  log; closing the panel drops it.
+
 ## v3.10.0 — 2026-11-03
 
 Kludge › DB shows the store's data, not only its tables. "the database

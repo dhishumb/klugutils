@@ -404,7 +404,7 @@ is dropped when its view closes; none is ever written to the log.
 | **Profile: local** | The profile HTTP and Cloud use (`--profile`). `Enter` lists `kludge profile list`; picking one saves it as `kludge_profile`; **Kludge's active** follows Kludge's own `[profiles] active`. The search field then says `Search Kludge (dev)`. |
 | **HTTP** | **Tokens**, **Import curl**, **Import file…**, then your collections, folders and requests (`kludge http ls`), then **Help**. `Ctrl+Enter` on a collection or folder runs every request in it (`kludge http run`, with `--env <profile>` when you picked one under Profile) into a run view: a line per step (`PASS  GET  ping  200  0 ms`), then `run …: 1 passed, 1 failed`, which the footer repeats; `Ctrl+o` shows the last run; its grey tag says how it ended. On a request: `Enter` shows it as it would be sent, `{{KEY}}` resolved and secrets masked (`http show`); `Ctrl+e` there shows it with the secrets (`http show --reveal`), and `Ctrl+c` copies it that way; `Ctrl+Enter` sends it (`http send -i`) into a run view, the headers and body as received with auth headers and cookies hidden — never `Enter`, because some requests cost money; `Ctrl+o` shows the last send; `Ctrl+c` copies it as curl; `Ctrl+t` copies its bearer token. |
 | **HTTP › Tokens** | The profile's token presets (`kludge http presets`): each with its expiry, grant and host (`expires in 54m · client_credentials · login.example.com`, or `no token cached`). `Enter` fetches the token (`http token --preset`, Kludge caches it so later sends are fast) and shows it, hidden until `Ctrl+e`, with its source and expiry; `Ctrl+c` fetches it and copies it; **Fetch all** fetches each in turn (`3 fetched, 1 failed`). A copied token or curl command is kept out of Pluck's history. With a Kludge older than 5.18.0 the level says `needs a newer Kludge (update Kludge)`. |
-| **HTTP › Import curl** | Its grey text names the newest curl command on your clipboard, by method and URL only (`from the clipboard: POST https://api.example.com/items?…`; headers and body can hold tokens, so they are never shown), or says `no curl command on the clipboard`. `Enter` imports it (`kludge http import --curl -`, the command on stdin, never on a command line) into Kludge's `curl` collection, in a run view; then HTTP loads again. A curl command is text that starts with `curl ` once trimmed (a `$ ` prompt in front is fine). Clipboard Secrets are never offered. In the **Clipboard**, `Ctrl+i` on such an item imports that one (the footer shows the key only on a curl command, and only with Kludge installed). |
+| **HTTP › Import curl** | Opens the **Import curl form** (below). Its grey text names the newest curl command on your clipboard by method and URL only (`from the clipboard: POST https://api.example.com/items?…`; headers and body can hold tokens, so they are never shown). A curl command is text that starts with `curl ` once trimmed (a `$ ` prompt in front is fine); clipboard Secrets are never offered. In the **Clipboard**, `Ctrl+i` on such an item opens the form on that one (the footer shows the key only on a curl command, and only with Kludge installed); `pluck import-curl` opens it from a terminal. |
 | **HTTP › Import file…** | Type a path (`~` works) for an **Import …** row, or pick one of the files offered below: what `kludge http import` takes in `~/Downloads` and `~/Desktop` (and one folder level below), changed in the last 30 days, newest first — `.json` exports from Postman or Insomnia, OpenAPI `.yaml`/`.yml`, `.har`, and Bruno folders (with a `bruno.json`). A `.json` or `.yaml` is offered only when its start looks like such an export. Typing filters them. `Enter` imports into a run view (`imported Fake API (OpenAPI 3): 4 request(s), 1 folder(s)`), then HTTP loads again with the new collection; on a Bruno folder `Ctrl+Enter` imports it linked (`--link`: Kludge re-reads it later). The first time, macOS may ask whether Pluck may read Downloads and Desktop. |
 | **Profile › *name* env** | After the profiles, one level per profile with its keys (`kludge profile show`, Kludge 5.19.0 or newer), in two groups, **HTTP** (the HTTP tab's `{{KEY}}`s) and **Env** (the environment of what a Kludge session starts). Each row is `KEY  value`; a secret value, or one Kludge hides because its name looks secret, shows as `••••••••` until `Ctrl+e`, which fetches the real values for that profile and hides them again on a second press, when you leave the profile's levels or when the panel closes. `Ctrl+c` copies a key's real value, kept out of Pluck's history. `Enter` edits a value: the search field becomes the value (dots for a secret until `Ctrl+e`), filled with the real value; `Ctrl+s` turns secret on or off; `Enter` saves it (`kludge profile set`, the value on stdin, never on a command line), `Esc` cancels. `Ctrl+n` in **HTTP** or **Env** adds a key: type its name (letters, digits and `_`, not starting with a digit), `Enter`, then its value as above. `Ctrl+Backspace` deletes a key once you press it a second time within 3 s (`kludge profile unset`). With an older Kludge the level says `needs a newer Kludge (update Kludge)` and nothing else. |
 | **Notes** | **Search text…** and **Related (vector)…** (type, and `kludge notes search` runs after a short pause), then the category tree (`a/b/c` → nested levels; pinned notes first, then newest), then **Help**. `Enter` on a note shows its markdown (`notes show --raw`); `Ctrl+c` copies it. |
@@ -419,6 +419,45 @@ time limit; the log notes the verb, exit code and time
 (`kludge: http ls exit 0 in 38 ms`), never what it printed. Only
 `Ctrl+Enter`, Login, Logout, token fetches, Open Kludge, the imports and
 a profile key's save or delete change anything.
+
+### The Import curl form
+
+HTTP › **Import curl**, `Ctrl+i` on a curl command in the Clipboard, or
+`pluck import-curl` opens the panel as a small form, the way
+`Ctrl+Shift+n` opens it as the note editor. Top to bottom:
+
+| Field | What it is |
+| --- | --- |
+| **Curl command** | The newest curl command you copied (or the item you pressed `Ctrl+i` on), or empty with `paste a curl command`. Edit it, or paste another one. |
+| **Preview** | What Kludge will store, worked out by Kludge without writing anything (`kludge http import --curl - --dry-run --json`) a moment after you stop typing: method and URL, headers, query, the body's kind and start, the auth. Secret values show as dots. When Kludge cannot read the command, its message stands here instead. |
+| **Collection** | Required, so nothing lands in a collection called `curl` by accident. Your collections are offered as you type; a name that is not there yet says `new collection`, and the import makes it. The last collection you imported into is filled in. |
+| **Folder** | Optional. That collection's folders are offered (`v1`, `v1/admin`); a new one is made. |
+| **Request name** | Kludge's name for it (from the preview) until you type your own. |
+
+Keys (the footer spells out the ones for the field you are in):
+
+| Key | Does |
+| --- | --- |
+| `Tab` · `Shift+Tab` | Next field · previous field (round the four) |
+| `Up` `Down`, then `Tab` or `Enter` | Highlight one of the suggestions under Collection or Folder, then put it in the field and move on |
+| `Enter` | A new line in the curl command; the next field anywhere else |
+| `Ctrl+Enter` | Import |
+| `Esc` | Drop a highlighted suggestion; otherwise cancel (back where you opened the form, or the panel closes) |
+
+When the import goes through, the form closes and the panel opens at
+Kludge › HTTP › the collection › the folder with the new request
+highlighted; the footer says `added <name> to <collection>`. When Kludge
+refuses (a name already taken, say), the form stays and its message
+sits under that field; for a taken name, `Ctrl+Enter again replaces it`
+(`--replace`) until you change the name, collection or folder. The
+command goes to Kludge on stdin, never on a command line or in the log,
+and closing the panel drops it.
+
+Naming the collection and request, the preview and `--replace` need a
+newer Kludge (announced for 6.4.0). With 6.3.1 or older the form has the
+command and its method and URL only, says `needs a newer Kludge to name
+the collection and request`, and `Ctrl+Enter` imports it into `curl`
+under Kludge's own name, then shows it there.
 
 **A hotkey for it.** Settings → Hotkeys → **Show Kludge**
 (`kludge_hotkey`) opens the panel straight into Kludge. It is off
@@ -478,7 +517,7 @@ git branch --format='%(refname:short)' | pluck menu | xargs git switch
 | `Ctrl+s`            | Convert the highlighted clip into a Secret (enter Save-Secret mode)     |
 | `Ctrl+Backspace`            | Delete the highlighted clip, pinned item or secret (also `Cmd+` + forward delete) |
 | `Ctrl+o`            | On a secret: view it, hidden until `Ctrl+e`                             |
-| `Ctrl+i`            | On a curl command (with Kludge installed): import it into Kludge        |
+| `Ctrl+i`            | On a curl command (with Kludge installed): the Import curl form on it   |
 | `Ctrl+,`            | Close the panel and open the Settings window                            |
 
 The `Ctrl+p Ctrl+n Ctrl+1–9 Ctrl+s Ctrl+Backspace` rows apply inside the
@@ -575,6 +614,7 @@ store files itself. If the daemon is not running every command says
 | `pluck clear` | Remove every unpinned item. Pinned items and secrets stay. |
 | `pluck show` | Open the panel (on the Clipboard; if a menu or the launcher is up, switch to the Clipboard). |
 | `pluck note` | Open the panel as the note editor on a new note (what `Ctrl+Shift+n` does). See [Notes](#notes). |
+| `pluck import-curl` | Open the panel on the Import curl form, with the newest curl command you copied in it. See [The Import curl form](#the-import-curl-form). |
 | `… \| pluck menu [--prompt TEXT]` | Show stdin's lines in the panel; print the picked one (exit 0), nothing on `Esc` (exit 1); errors exit 2. See [`pluck menu`](#pluck-menu). |
 | `pluck menu` | In a terminal (nothing piped in): open the launcher's root. |
 | `pluck status` | `running`, pid, uptime, item / pinned / secret counts, hotkeys, version, then `agent: installed, loaded, pid …` (the LaunchAgent) and `restarts since <first log line>: N` (daemon starts in the current `pluck.log`). Without a daemon it prints `not running` and the agent lines, and exits 1. |

@@ -67,7 +67,9 @@ short-lived clients that talk to it over a private Unix socket
   it would be sent, secrets masked; `Ctrl+Enter` sends it, or runs a
   whole collection or folder; `Ctrl+c` copies it as curl; **Tokens**
   lists the profile's token presets and fetches them; **Import curl**
-  imports the curl command you last copied; **Import file…** imports a
+  opens a form: the curl command you last copied, a preview of what
+  Kludge will store, the collection, folder and request name, then
+  `Ctrl+Enter` imports it and the panel shows the new request; **Import file…** imports a
   Postman, Insomnia, OpenAPI, HAR or Bruno export, offering the recent
   ones in Downloads and Desktop), **Notes** (text and related search, the category tree), **Code
   index (kg)** (search, symbol, show, why, neighbourhood, links, hub,
@@ -80,7 +82,8 @@ short-lived clients that talk to it over a private Unix socket
   Logout and indexing run inside the panel, no terminal: their output streams into a run view
   (`Ctrl+k` stops one, `Esc` leaves it running). Anything in a
   collection named `REAL AWS` needs `Ctrl+Enter` twice within 3 s.
-  In the Clipboard, `Ctrl+i` imports a copied curl command into Kludge.
+  In the Clipboard, `Ctrl+i` opens the Import curl form on a copied curl
+  command; `pluck import-curl` opens it from a terminal.
   Levels load in the
   background; `Ctrl+r` reloads one. It complements the command line, it
   does not replace it.
@@ -197,6 +200,7 @@ deletes nothing. Details in the
 | `pluck rm N` · `pluck pin N` · `pluck clear` | Remove item N · pin/unpin it · remove every unpinned item. |
 | `pluck show` | Open the panel. A bare `pluck` in a terminal does the same. |
 | `pluck note` | Open the panel as the note editor on a new note. |
+| `pluck import-curl` | Open the panel on the Import curl form (Kludge), with the newest curl command you copied in it. |
 | `… \| pluck menu [--prompt TEXT]` | Pick one of stdin's lines in the panel; prints it (exit 0), or nothing on `Esc` (exit 1); errors exit 2. From a terminal, opens the launcher. |
 | `pluck status` | Running? pid, uptime, counts, hotkeys, the LaunchAgent, restarts. |
 | `pluck settings` | The Settings window (also: Spotlight → Pluck). |
@@ -237,7 +241,8 @@ command line.
 | `Enter` · `Ctrl+c` | Kludge, HTTP › Tokens preset | Fetch it and show it (hidden) · fetch and copy it |
 | `Ctrl+Enter` · `Ctrl+o` | Kludge, HTTP collection or folder | Run it (`http run`), in the panel · its last run |
 | `Enter` · `Ctrl+Enter` | Kludge, HTTP › Import file… | Import the file or folder · a Bruno folder, kept linked |
-| `Ctrl+i` | Clipboard, a curl command | Import it into Kludge (HTTP › `curl`) |
+| `Ctrl+i` | Clipboard, a curl command | The Import curl form, on it |
+| `Tab` `Shift+Tab` · `Up` `Down` · `Enter` · `Ctrl+Enter` · `Esc` | Import curl form | Next or previous field · a suggestion (`Tab` picks it) · newline in the command, next field elsewhere · import · cancel |
 | `Enter` · `Ctrl+c` · `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` | Kludge, a profile's key | Edit its value · copy the value · reveal or hide the values · new key · delete (press twice) |
 | `Enter` · `Ctrl+Enter` · `Ctrl+c` | Kludge, code search hit | Its source (`kg show`) · open Kludge at the line in a Ply session · copy `path:line` |
 | `Ctrl+o` | Kludge row · Clipboard secret | The row's last run · view the secret (hidden) |
