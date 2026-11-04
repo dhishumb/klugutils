@@ -33,7 +33,7 @@ DESC_FIXES = [
      "Which cookies to accept. `no-3rdparty` (Ermine's default): a page's own site sets and reads cookies, the sites it embeds (frames, scripts, images from elsewhere) get none, which is how a tracker follows you across sites (Chromium's third-party cookie blocking); `no-unknown-3rdparty` is the same. `all`: the embedded sites get theirs too. `never`: no cookies at all. Takes URL patterns, matched against the page in the tab (the top-level site): `all` for a site lets the sites its pages embed use their cookies there, which sign-ins that run in a frame need (Microsoft Teams, Outlook and SharePoint: docs/CONFIG.md, \"Third-party cookies\"); `never` for a site refuses its own cookies. A pattern cannot block third-party cookies on one site while the global value is `all`. Applies to pages loaded after a change."),
     ("spellcheck.languages",
      ". You can check for available languages and install dictionaries using scripts/dictcli.py. Run the script with -h/--help for instructions.",
-     ", as Chromium's dictionaries. Empty: Chromium's default (checking on). macOS checks with the system spell checker, which detects the language itself; Linux uses a Hunspell dictionary per language."),
+     ", as Chromium's dictionaries. Empty: the languages of `content.headers.accept_language` that name a region (`en-US`), else the locale's. macOS checks with the system spell checker, which detects the language itself; Linux uses a Hunspell dictionary per language, which Chromium downloads into the profile."),
     ("completion.timestamp_format",
      ", qutebrowser uses both sqlite and Python to format its timestamps.",
      "."),

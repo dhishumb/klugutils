@@ -2,40 +2,183 @@
 //! (`src/js/caret.js`), the `move-to-*` and `selection-*` commands map onto
 //! `Selection.modify` granularities, `yank selection` and `selection-follow` read the
 //! selection back through DevTools.
+//!
+//! The page's `caret.js` works in the page or in the same-origin frame the focus is in
+//! (shadow roots included). When the focus is in a cross-site frame, which runs in a
+//! renderer of its own, `enable` answers `{remote: true, focused: true}`; the page's
+//! `<iframe>` element the focus went into (`remoteFrame`, by reference) gives its frame id
+//! (`DOM.describeNode`), the target id of one of the pane's frame sessions (`frames.rs`).
+//! Caret mode then runs in that session through `Runtime.evaluate`
+//! (`CaretTarget::Frame`), where `caret.js` draws the caret in the frame's document. A
+//! frame inside that frame is found the same way from its session. A search match no
+//! same-origin document holds (`focused: false`), or a frame id no session has: every frame
+//! session is asked which one has the selection or the focus (`PROBE_JS`).
 
 use super::*;
+use std::cell::RefCell;
+use std::rc::Rc;
 
 const CARET_JS: &str = include_str!("../js/caret.js");
 
+/// Asked of every cross-site frame of the pane when `caret.js` cannot name the frame:
+/// `focus` from the document the keyboard focus is in (down through its same-origin
+/// frames, not on into another cross-site frame), `selection` from one that holds a
+/// selection (a search match), else "".
+const PROBE_JS: &str = r#"(() => {
+    const s = getSelection();
+    const selected = !!s && s.rangeCount > 0 && (!s.isCollapsed || String(s) !== "")
+        ? "selection" : "";
+    if (!document.hasFocus()) {
+        return selected;
+    }
+    for (let w = window;;) {
+        let a = w.document.activeElement;
+        while (a && a.shadowRoot && a.shadowRoot.activeElement) {
+            a = a.shadowRoot.activeElement;
+        }
+        if (!a || (a.tagName !== "IFRAME" && a.tagName !== "FRAME")) {
+            return "focus";
+        }
+        let d = null;
+        try {
+            d = a.contentDocument;
+        } catch (e) {}
+        if (!d) {
+            return selected;
+        }
+        w = d.defaultView;
+    }
+})()"#;
+
+/// Where caret mode runs. The page's `caret.js` covers the page and its same-origin
+/// frames; a cross-site frame runs in another renderer, reached through its DevTools
+/// session (`frames.rs`).
+#[derive(Default)]
+pub(super) enum CaretTarget {
+    /// The current pane's page (its own session).
+    #[default]
+    Page,
+    /// A cross-site frame of pane `pane`.
+    Frame { pane: i32, session: String },
+    /// Caret mode is starting: `enable` went to pane `pane`'s page (`session` None) or a
+    /// frame, and maybe on into a cross-site frame; calls made meanwhile wait for it.
+    Finding {
+        queue: Vec<Waiting>,
+        pane: i32,
+        session: Option<String>,
+    },
+}
+
+/// A caret call made while caret mode is starting.
+type Waiting = Box<dyn FnOnce(&mut Shell)>;
+
+fn caret_code(call: &str) -> String {
+    format!("{CARET_JS}\n__ermine_caret.{call}")
+}
+
+/// `caret.js`'s answer when the focus (or the search match) is in a cross-site frame:
+/// Some(whether the focus is, so `remoteFrame` names the frame).
+fn remote(v: &serde_json::Value) -> Option<bool> {
+    if v.get("remote").and_then(|r| r.as_bool()) != Some(true) {
+        return None;
+    }
+    Some(v.get("focused").and_then(|f| f.as_bool()) == Some(true))
+}
+
+/// DevTools' object group for the frame element `caret_locate` asks for.
+const GROUP: &str = "ermine-caret";
+
+/// Which frame session caret mode goes to, from the frames' `PROBE_JS` answers in the
+/// order they came: the focused document's, or the one holding a selection; `search`
+/// (the find's match is the selection) prefers the selection.
+fn choose_frame(answers: &[(String, String)], search: bool) -> Option<String> {
+    let first = |kind: &str| {
+        answers
+            .iter()
+            .find(|(_, a)| a == kind)
+            .map(|(s, _)| s.clone())
+    };
+    if search {
+        first("selection").or_else(|| first("focus"))
+    } else {
+        first("focus").or_else(|| first("selection"))
+    }
+}
+
 impl Shell {
-    fn caret_js(&self, call: &str) {
-        self.eval_js(&format!("{CARET_JS}\n__ermine_caret.{call}"));
+    /// A caret call nobody waits for: in the page through CEF (the fast path, a key's
+    /// move), in a cross-site frame through its session. Once `caret.js` is installed in
+    /// the page (`caret_installed`) a key sends only its call: the script with the call
+    /// appended was a new 34 kB source for V8 to parse on every key (0.2 ms; Blink's
+    /// `execute_java_script` finds no compiled copy of an identical source either). A page
+    /// that lost it (a new document under caret mode) says so (`caret-lost`, `page_signal`)
+    /// and the next key brings it again.
+    fn caret_js(&mut self, call: &str) {
+        let installed = self.caret_installed;
+        match &mut self.caret_target {
+            CaretTarget::Page if installed => self.eval_js(&format!(
+                "window.__ermine_caret ? __ermine_caret.{call} : console.log('__ermine:caret-lost')"
+            )),
+            CaretTarget::Page => self.eval_js(&caret_code(call)),
+            CaretTarget::Frame { pane, session } => {
+                let (pane, session) = (*pane, session.clone());
+                self.caret_eval(pane, Some(&session), call, |_s, r| {
+                    if let Err(e) = r {
+                        tracing::debug!("caret in a frame: {e}");
+                    }
+                });
+            }
+            CaretTarget::Finding { queue, .. } => {
+                let call = call.to_string();
+                queue.push(Box::new(move |s| s.caret_js(&call)));
+            }
+        }
     }
 
-    /// Run a caret call and hand its answer to `callback`; the calls answer Promises (they
-    /// wait for `enable`), so DevTools awaits them.
+    /// Run a caret call in pane `pane` (`session`: a frame's) and hand its answer to
+    /// `callback`; the calls answer Promises (they wait for `enable`), so DevTools awaits
+    /// them.
+    fn caret_eval(
+        &mut self,
+        pane: i32,
+        session: Option<&str>,
+        call: &str,
+        callback: impl FnOnce(&mut Shell, Result<serde_json::Value, String>) + 'static,
+    ) {
+        let params = serde_json::json!({
+            "expression": caret_code(call), "returnByValue": true, "awaitPromise": true,
+        });
+        self.devtools_call(pane, session, "Runtime.evaluate", params, callback);
+    }
+
+    /// Run a caret call where caret mode runs and hand its answer to `callback`.
     fn caret_call(
         &mut self,
         call: &str,
         callback: impl FnOnce(&mut Shell, Result<serde_json::Value, String>) + 'static,
     ) {
-        let Some(id) = self.current_id() else {
-            return callback(self, Err("no tab".into()));
-        };
-        let code = format!("{CARET_JS}\n__ermine_caret.{call}");
-        self.devtools_call_in(
-            id,
-            "Runtime.evaluate",
-            serde_json::json!({"expression": code, "returnByValue": true, "awaitPromise": true}),
-            callback,
-        );
+        match &mut self.caret_target {
+            CaretTarget::Page => match self.current_id() {
+                Some(id) => self.caret_eval(id, None, call, callback),
+                None => callback(self, Err("no tab".into())),
+            },
+            CaretTarget::Frame { pane, session } => {
+                let (pane, session) = (*pane, session.clone());
+                self.caret_eval(pane, Some(&session), call, callback);
+            }
+            CaretTarget::Finding { queue, .. } => {
+                let call = call.to_string();
+                queue.push(Box::new(move |s| s.caret_call(&call, callback)));
+            }
+        }
     }
 
     /// Run a caret call that answers the selection state (`off`/`chars`/`lines`) and
     /// show it in the mode indicator.
     fn caret_state_js(&mut self, call: &str) {
-        self.caret_call(call, |s, result| {
-            if s.core.modeman.mode != KeyMode::Caret {
+        let generation = self.caret_gen;
+        self.caret_call(call, move |s, result| {
+            if s.core.modeman.mode != KeyMode::Caret || s.caret_gen != generation {
                 return;
             }
             if let Ok(serde_json::Value::String(state)) = result {
@@ -44,22 +187,221 @@ impl Shell {
         });
     }
 
+    /// The cross-site frame session the focus went into from session `from` (None: the
+    /// page's) in pane `pane` (`focused`), else the one the frames say has the focus or
+    /// (`search`) the selection. `then` gets it, or None.
+    fn caret_locate(
+        &mut self,
+        pane: i32,
+        from: Option<String>,
+        focused: bool,
+        search: bool,
+        then: impl FnOnce(&mut Shell, Option<String>) + 'static,
+    ) {
+        if !focused {
+            return self.caret_find_frame(pane, search, then);
+        }
+        let at = Instant::now();
+        let params = serde_json::json!({
+            "expression": caret_code("remoteFrame()"), "objectGroup": GROUP,
+        });
+        let session = from.clone();
+        self.devtools_call(
+            pane,
+            session.as_deref(),
+            "Runtime.evaluate",
+            params,
+            move |s, r| {
+                let object = r
+                    .ok()
+                    .and_then(|v| v["objectId"].as_str().map(str::to_string));
+                let Some(object) = object else {
+                    return s.caret_find_frame(pane, search, then);
+                };
+                let params = serde_json::json!({"objectId": object});
+                let release = from.clone();
+                s.devtools_call(pane, from.as_deref(), "DOM.describeNode", params, move |s, r| {
+                let frame = r
+                    .ok()
+                    .and_then(|v| v["node"]["frameId"].as_str().map(str::to_string));
+                let session = frame.as_deref().and_then(|f| s.frame_session(pane, f));
+                tracing::debug!(pane, ?frame, ?session, elapsed = ?at.elapsed(), "caret frame");
+                let params = serde_json::json!({"objectGroup": GROUP});
+                s.devtools_call(
+                    pane,
+                    release.as_deref(),
+                    "Runtime.releaseObjectGroup",
+                    params,
+                    |_s, _r| {},
+                );
+                match session {
+                    Some(session) => then(s, Some(session)),
+                    None => s.caret_find_frame(pane, search, then),
+                }
+            });
+            },
+        );
+    }
+
+    /// Ask every frame session of pane `pane` at once which one has the focus (`search`:
+    /// first the one holding the selection, the find's match); `then` gets its session,
+    /// or None.
+    fn caret_find_frame(
+        &mut self,
+        pane: i32,
+        search: bool,
+        then: impl FnOnce(&mut Shell, Option<String>) + 'static,
+    ) {
+        let sessions = self.frame_sessions(pane);
+        if sessions.is_empty() {
+            return then(self, None);
+        }
+        type Then = Box<dyn FnOnce(&mut Shell, Option<String>)>;
+        let left = Rc::new(RefCell::new((
+            sessions.len(),
+            Vec::new(),
+            Some(Box::new(then) as Then),
+        )));
+        let at = Instant::now();
+        for session in sessions {
+            let left = left.clone();
+            let id = session.clone();
+            let params = serde_json::json!({"expression": PROBE_JS, "returnByValue": true});
+            self.devtools_call(pane, Some(&session), "Runtime.evaluate", params, move |s, r| {
+                let done = {
+                    let mut l = left.borrow_mut();
+                    l.0 -= 1;
+                    match r {
+                        Ok(serde_json::Value::String(a)) => l.1.push((id, a)),
+                        Ok(v) => tracing::debug!(session = id, "caret frame probe: {v}"),
+                        Err(e) => tracing::debug!(session = id, "caret frame probe: {e}"),
+                    }
+                    (l.0 == 0).then(|| (l.2.take(), choose_frame(&l.1, search), l.1.clone()))
+                };
+                if let Some((Some(then), found, answers)) = done {
+                    tracing::debug!(pane, ?answers, ?found, elapsed = ?at.elapsed(), "caret frame probe");
+                    then(s, found);
+                }
+            });
+        }
+    }
+
+    /// Send `enable(from)` to pane `pane`'s page (`session` None) or frame, while the calls
+    /// made meanwhile wait (`CaretTarget::Finding`).
+    fn caret_enable(&mut self, pane: i32, session: Option<String>, from: &str, search: bool) {
+        let queue = match std::mem::take(&mut self.caret_target) {
+            CaretTarget::Finding { queue, .. } => queue,
+            _ => Vec::new(),
+        };
+        self.caret_target = CaretTarget::Finding {
+            queue,
+            pane,
+            session: session.clone(),
+        };
+        let generation = self.caret_gen;
+        let at = session.clone();
+        self.caret_eval(
+            pane,
+            at.as_deref(),
+            &format!("enable({from})"),
+            move |s, r| s.caret_enabled(generation, pane, session, search, r),
+        );
+    }
+
+    /// `enable`'s answer from pane `pane`'s page or frame `session`: caret mode runs
+    /// there, and the calls that waited go to it; or the focus (or the search match) is in
+    /// a cross-site frame, which is looked up and enabled in turn. No frame found: caret
+    /// mode starts where it was asked after all (`enable('here')`).
+    fn caret_enabled(
+        &mut self,
+        generation: u64,
+        pane: i32,
+        session: Option<String>,
+        search: bool,
+        result: Result<serde_json::Value, String>,
+    ) {
+        if self.caret_gen != generation || self.core.modeman.mode != KeyMode::Caret {
+            return;
+        }
+        let state = match result {
+            Ok(v) => {
+                if let Some(focused) = remote(&v) {
+                    let from = session.clone();
+                    return self.caret_locate(pane, from, focused, search, move |s, found| {
+                        if s.caret_gen != generation {
+                            return;
+                        }
+                        match found {
+                            Some(frame) => {
+                                let call = if search { "true" } else { "false" };
+                                s.caret_enable(pane, Some(frame), call, search)
+                            }
+                            None => s.caret_enable(pane, session, "'here'", search),
+                        }
+                    });
+                }
+                v
+            }
+            Err(e) => {
+                tracing::debug!("caret: {e}");
+                serde_json::Value::Null
+            }
+        };
+        if let serde_json::Value::String(state) = &state {
+            self.state.caret_selection = ui::CaretSelection::from_js(state);
+            self.caret_installed = session.is_none();
+        }
+        let queue = match std::mem::take(&mut self.caret_target) {
+            CaretTarget::Finding { queue, .. } => queue,
+            _ => Vec::new(),
+        };
+        self.caret_target = match session {
+            Some(session) => CaretTarget::Frame { pane, session },
+            None => CaretTarget::Page,
+        };
+        for call in queue {
+            call(self);
+        }
+    }
+
     /// Where caret mode starts: the text of the hint the caret target fired; else the
     /// active search match, selected, so `/word` Return `v` `y` copies it; else what the
     /// page script picks (`caret.js` `start`: a selection, the focused element, the first
-    /// line of readable text in view).
+    /// line of readable text in view), in the document the focus is in: the page's, a
+    /// same-origin frame's or a cross-site frame's (`caret_enabled`). Keys pressed before
+    /// that is known wait for it (one DevTools round trip, the frame lookup's 2 ms more).
     pub(super) fn caret_enter(&mut self) {
         let start = match self.caret_hint.take() {
             Some(id) => format!("{{hint:{id}}}"),
             None => self.search_to_selection().to_string(),
         };
+        self.caret_gen += 1;
         self.state.caret_selection = ui::CaretSelection::Off;
-        self.caret_state_js(&format!("enable({start})"));
+        self.caret_target = CaretTarget::Page;
+        self.caret_installed = false;
+        let Some(pane) = self.current_id() else {
+            return;
+        };
+        let search = start == "true";
+        self.caret_enable(pane, None, &start, search);
     }
 
     pub(super) fn caret_leave(&mut self) {
         self.state.caret_selection = ui::CaretSelection::Off;
-        self.caret_js("disable()");
+        self.caret_gen += 1;
+        match std::mem::take(&mut self.caret_target) {
+            // Still starting: the calls that waited go; `disable` follows the `enable` sent
+            // (a page or frame that sent caret mode on was not enabled, and ignores it).
+            CaretTarget::Finding { pane, session, .. } => {
+                self.caret_eval(pane, session.as_deref(), "disable()", |_s, _r| {});
+            }
+            target => {
+                self.caret_target = target;
+                self.caret_js("disable()");
+                self.caret_target = CaretTarget::Page;
+            }
+        }
+        self.caret_installed = false;
     }
 
     /// `move-to-*` commands (caret mode only), repeated `count` times.
@@ -117,9 +459,37 @@ impl Shell {
     }
 
     /// `yank selection [-s] [--keep]`: the page's current selection (any mode). As in
-    /// qutebrowser, a yank leaves caret mode unless `--keep`.
+    /// qutebrowser, a yank leaves caret mode unless `--keep`. Outside caret mode with the
+    /// focus in a cross-site frame, that frame's selection.
     pub(super) fn yank_selection(&mut self, primary: bool, quiet: bool, keep: bool) {
         self.caret_call("selectedText()", move |s, result| match result {
+            Ok(v) if remote(&v).is_some() => {
+                let Some(pane) = s.current_id() else {
+                    return;
+                };
+                let focused = remote(&v) == Some(true);
+                s.caret_locate(pane, None, focused, false, move |s, found| match found {
+                    Some(session) => {
+                        s.caret_eval(pane, Some(&session), "selectedText()", move |s, r| {
+                            s.yanked(r, primary, quiet, keep)
+                        })
+                    }
+                    None => s.error("Nothing to yank".into()),
+                });
+            }
+            r => s.yanked(r, primary, quiet, keep),
+        });
+    }
+
+    /// The selected text `yank selection` asked for.
+    fn yanked(
+        &mut self,
+        result: Result<serde_json::Value, String>,
+        primary: bool,
+        quiet: bool,
+        keep: bool,
+    ) {
+        match result {
             Ok(serde_json::Value::String(text)) if !text.is_empty() => {
                 let target = if primary {
                     "primary selection"
@@ -131,18 +501,58 @@ impl Shell {
                         if !quiet {
                             let n = text.chars().count();
                             let chars = if n == 1 { "char" } else { "chars" };
-                            s.info(format!("{n} {chars} yanked to {target}"));
+                            self.info(format!("{n} {chars} yanked to {target}"));
                         }
                         if !keep {
-                            let _ = s.core.modeman.leave(KeyMode::Caret, "yank selected", true);
-                            s.process_mode_events();
+                            let _ = self
+                                .core
+                                .modeman
+                                .leave(KeyMode::Caret, "yank selected", true);
+                            self.process_mode_events();
                         }
                     }
-                    Err(e) => s.error(format!("Clipboard: {e}")),
+                    Err(e) => self.error(format!("Clipboard: {e}")),
                 }
             }
-            Ok(_) => s.error("Nothing to yank".into()),
-            Err(e) => s.error(format!("yank selection: {e}")),
-        });
+            Ok(_) => self.error("Nothing to yank".into()),
+            Err(e) => self.error(format!("yank selection: {e}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn chooses_the_focused_frame() {
+        let a = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter()
+                .map(|(s, k)| (s.to_string(), k.to_string()))
+                .collect()
+        };
+        let answers = a(&[("S1", ""), ("S2", "selection"), ("S3", "focus")]);
+        assert_eq!(choose_frame(&answers, false).as_deref(), Some("S3"));
+        assert_eq!(choose_frame(&answers, true).as_deref(), Some("S2"));
+        assert_eq!(
+            choose_frame(&a(&[("S1", "focus")]), true).as_deref(),
+            Some("S1")
+        );
+        assert_eq!(choose_frame(&a(&[("S1", ""), ("S2", "")]), false), None);
+    }
+
+    #[test]
+    fn reads_remote_answers() {
+        assert_eq!(remote(&json!("off")), None);
+        assert_eq!(
+            remote(&json!({"remote": true, "focused": true})),
+            Some(true)
+        );
+        assert_eq!(
+            remote(&json!({"remote": true, "focused": false})),
+            Some(false)
+        );
+        assert_eq!(remote(&json!({"remote": false})), None);
     }
 }

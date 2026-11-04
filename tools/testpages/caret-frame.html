@@ -1,0 +1,43 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>caret frame</title>
+<!-- Framed by caret-frames.html: a line of text at the frame's vertical centre (NAME
+     first, so a check knows where the caret is; a click on the frame's centre lands on
+     it) and one at the bottom. With ?nest=1 the centre holds a nested same-origin frame
+     instead (name nested) and the NAME line moves to the top. Reports {sel, caret,
+     focused} to the top page as results[name]. -->
+<style>
+  html, body { height: 100%; margin: 0; }
+  body { font: 16px Georgia, serif; display: flex; flex-direction: column;
+         justify-content: center; }
+  p, iframe { margin: 0 8px; }
+  #b { position: absolute; bottom: 4px; left: 8px; }
+  .nest #a { position: absolute; top: 4px; left: 8px; }
+  iframe { height: 40px; border: 1px solid #888; }
+  @media (max-height: 80px) { #b { display: none; } }
+</style>
+<p id="a"></p>
+<p id="b">Second line india juliet kilo.</p>
+<script>
+const q = new URLSearchParams(location.search);
+const name = q.get("name") || "frame";
+document.getElementById("a").textContent = name + " frame golf hotel.";
+if (q.get("nest")) {
+  document.body.className = "nest";
+  const f = document.createElement("iframe");
+  f.src = "caret-frame.html?name=nested";
+  document.body.appendChild(f);
+}
+function report() {
+  const c = document.getElementById("ermine-caret");
+  top.postMessage({
+    caretFrame: name,
+    sel: String(getSelection()),
+    caret: !!c && c.style.display !== "none",
+    focused: document.hasFocus(),
+  }, "*");
+}
+document.addEventListener("selectionchange", () => setTimeout(report, 0));
+addEventListener("load", report);
+setInterval(report, 300);
+</script>

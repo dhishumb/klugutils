@@ -2079,7 +2079,7 @@ pub static SETTINGS: &[SettingSpec] = &[
         none_ok: true,
         supports_pattern: false,
         restart: false,
-        desc: "Languages to use for spell checking, as Chromium's dictionaries. Empty: Chromium's default (checking on). macOS checks with the system spell checker, which detects the language itself; Linux uses a Hunspell dictionary per language.",
+        desc: "Languages to use for spell checking, as Chromium's dictionaries. Empty: the languages of `content.headers.accept_language` that name a region (`en-US`), else the locale's. macOS checks with the system spell checker, which detects the language itself; Linux uses a Hunspell dictionary per language, which Chromium downloads into the profile.",
     },
     SettingSpec {
         name: "statusbar.show",

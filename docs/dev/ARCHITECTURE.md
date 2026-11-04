@@ -485,8 +485,25 @@ Two kinds, by how they reach the page:
   frames' answers (`frames::route`: prefix checks, a parse only for those) and passes
   everything else on; the answers become `BrowserEvent::JsResult` with the message id they
   were sent with. `Pane::frames` keeps each frame's session and script identifiers for
-  `reinstall_page_scripts`; `Target.detachedFromTarget` drops one. Hints, scrolling and
-  caret mode still reach only the tab's own renderer.
+  `reinstall_page_scripts`; `Target.detachedFromTarget` drops one. Hints and scrolling
+  still reach only the tab's own renderer.
+
+  Caret mode (`shell/caret.rs`, `js/caret.js`) works in the document the focus is in:
+  the page's `caret.js` follows `activeElement` down through same-origin frames and runs
+  there itself (its `W`/`D`). When it reaches an `<iframe>` it cannot enter, `enable`
+  answers `{remote: true, focused: true}`; the shell asks for that element by reference
+  (`remoteFrame()`, `Runtime.evaluate` without `returnByValue`, which `js_result` hands
+  back as the remote object for a node), turns it into its frame id with
+  `DOM.describeNode` (`node.frameId`, the frame's target id, kept in `FrameSession::frame`)
+  and from then on runs every caret call in that frame's session (`CaretTarget::Frame`).
+  Calls made before `enable` has answered, here or in the frame, wait for it
+  (`CaretTarget::Finding`). In the page a key goes through `execute_java_script` with only
+  its call once `enable` answered there (the 34 kB script with a call appended cost V8 a
+  0.2 ms parse per key); a frame's calls carry the whole script. A search match in a
+  cross-site frame the focus did not follow is found by asking every frame session
+  (`PROBE_JS`). Text in open shadow roots needs no session: an end of the selection there
+  may read as a position next to its host, so `caret.js` reads the ends from
+  `getComposedRanges` with the hosts' shadow roots (`ends`).
 
 ### Signals from the page: console messages
 
@@ -499,7 +516,9 @@ Console messages of every frame reach `on_console_message`, cross-site frames in
 Each document reports only while it holds the focus: focus moving into a child frame or
 into another document sends nothing from the one it left (`document.hasFocus`), and a
 document that gets it back on something not editable sends `blur`, so a page's and a
-cross-site frame's messages (two renderers) cannot race.
+cross-site frame's messages (two renderers) cannot race. A caret key that finds no
+`caret.js` in the page (a new document under caret mode) sends `caret-lost`, and the
+next key brings the script along again (`Shell::caret_installed`).
 This protocol is internal (`docs/INTERFACES.md`, "Not promised").
 
 ## Hints

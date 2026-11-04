@@ -1,0 +1,42 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>caret frames</title>
+<!-- Caret mode where the text is not in the page's light DOM: a web component's open
+     shadow root (#card), a same-origin frame (#same), a same-origin frame with another
+     one nested at its centre (#nest) and a cross-site frame (#cross: localhost and
+     127.0.0.1 are different sites, so under site isolation an out-of-process iframe).
+     A click on an element's centre lands on a line of its text. Each frame
+     (caret-frame.html) reports {sel, caret, focused} to this page as
+     window.results[name] on every selection change. -->
+<style>
+  body { font: 16px Georgia, serif; margin: 20px; }
+  word-card { display: block; margin: 8px 0; }
+  iframe { display: block; margin: 8px 0; border: 1px solid #888; }
+</style>
+<h1>Caret in frames</h1>
+<p id="top">Top page words alpha bravo charlie.</p>
+<word-card id="card"></word-card>
+<iframe id="same" width="520" height="110"></iframe>
+<iframe id="nest" width="520" height="110"></iframe>
+<iframe id="cross" width="520" height="110"></iframe>
+<script>
+customElements.define("word-card", class extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({mode: "open"}).innerHTML =
+      "<style>p { border: 1px dashed #4a8; padding: 6px; margin: 0; }</style>" +
+      "<p id=\"inner\">Shadow text delta echo foxtrot.</p>";
+  }
+});
+const other = location.hostname === "localhost" ? "127.0.0.1" : "localhost";
+window.results = {};
+addEventListener("message", (e) => {
+  if (e.data && e.data.caretFrame) {
+    window.results[e.data.caretFrame] = e.data;
+  }
+});
+document.getElementById("same").src = "/caret-frame.html?name=same";
+document.getElementById("nest").src = "/caret-frame.html?name=nest&nest=1";
+document.getElementById("cross").src =
+  `http://${other}:${location.port}/caret-frame.html?name=cross`;
+</script>

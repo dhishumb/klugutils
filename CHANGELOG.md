@@ -9,6 +9,32 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Fixed
+
+- Caret mode in frames and web components. `v` always started in the page's own text:
+  with the focus in a frame (an embedded article, a comment widget) the caret went to the
+  page around it, a search match inside a frame was lost, and text inside a web
+  component could not be started in or have its caret drawn. Caret mode now starts in
+  the document the focus is in, a frame of the same site (nested ones too) or of another
+  site (its own renderer, reached through the frame's DevTools session, looked up in about
+  2 ms), and draws the caret there; moves and selections stay in that document and
+  `yank selection` copies from it. Text in open shadow roots starts, moves and draws like
+  any other (Chromium reports a selection there as sitting next to the component, so the
+  ends are read from the composed range). A selection still stops at a component's edge
+  while it grows, which is Chromium's rule. Each key in caret mode now sends the page only
+  its move instead of the whole caret script with the move appended, which V8 parsed anew
+  on every key: a move reaches the screen in about 0.65 ms against 0.73 before
+  (`perf.py --ab`, four rounds).
+- Spell checking on Linux. Misspelt words were never underlined: Chromium checks with a
+  Hunspell dictionary it downloads for each language named in its `spellcheck.dictionaries`
+  preference, and with `spellcheck.languages` left empty (the default) nothing named one,
+  since in Chrome its language settings fill that list and CEF has none. An empty
+  `spellcheck.languages` now stands for the regional languages of
+  `content.headers.accept_language` (`en-US` by default), else the locale's; the
+  dictionary downloads on first start (`cache/cef/Dictionaries`), misspelt words are
+  underlined and a right click offers corrections and "Add to dictionary". macOS was not
+  affected: its system spell checker needs no dictionary.
+
 ## [1.13.0] — 2026-11-03
 
 ### Added

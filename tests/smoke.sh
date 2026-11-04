@@ -647,16 +647,140 @@ if retry 5 eval_is 'String(getSelection()) + "@" + __ermine_caret.state()' 'need
 else
     fail "caret mode after /needle: selection $(cli eval 'String(getSelection())')"
 fi
-yanked=$(grep -c '6 chars yanked to clipboard' "$log")
+# yanked_count N: how many "N chars yanked" messages the log has; yanked_more N BEFORE:
+# more than BEFORE (a function, so `retry` counts again each time).
+yanked_count() { grep -cE "(^|[^0-9])$1 chars yanked to clipboard" "$log"; }
+yanked_more() { (($(yanked_count "$1") > $2)); }
+yanked=$(yanked_count 6)
 cli ':yank selection' >/dev/null
 # The log, not the clipboard: without a clipboard manager (Xvfb) X11 drops the text as soon
 # as arboard's handle goes, so it cannot be read back here.
-if retry 5 eval_is 'String(getSelection())' '' &&
-    retry 5 test "$(grep -c '6 chars yanked to clipboard' "$log")" -gt "$yanked"; then
+if retry 5 eval_is 'String(getSelection())' '' && retry 5 yanked_more 6 "$yanked"; then
     pass "yank selection in caret mode: 6 chars yanked to clipboard, caret mode left"
 else
     fail "yank selection: no '6 chars yanked' message or the selection stayed"
 fi
+
+# --- caret mode where the text is: a web component's open shadow root, a same-origin
+# frame, a frame nested in one, and a cross-site frame (a renderer of its own, reached
+# through its DevTools session). A click on each element's centre lands on a line of its
+# text; caret mode starts there, `0` `v` `e` `e` selects the line's first two words in that
+# document (each frame reports its selection and whether the caret is drawn in it), and
+# `yank selection` copies them. A search match in the cross-site frame starts caret mode
+# there too.
+open_page caret-frames.html
+retry 15 eval_is '["same", "nested", "cross"].every(k => window.results[k])' true
+caret_check() { # caret_check ID WHERE TEXT: WHERE is `top` (the page) or a frame's name
+    local id=$1 where=$2 want=$3 n=${#3} before sel_js caret_js c
+    if [[ $where == top ]]; then
+        sel_js='String(getSelection())'
+        caret_js='!!document.getElementById("ermine-caret")'
+    else
+        sel_js="window.results.$where.sel"
+        caret_js="window.results.$where.caret"
+    fi
+    before=$(yanked_count "$n")
+    cli :click-element id "$id" >/dev/null
+    # The click is a DevTools mouse event: wait for the frame to have the focus.
+    [[ $where == top ]] || retry 5 eval_is 'document.activeElement.id' "$id"
+    cli ':mode-enter caret' >/dev/null
+    for c in move-to-start-of-line selection-toggle move-to-end-of-word move-to-end-of-word; do
+        cli ":$c" >/dev/null
+    done
+    if ! retry 5 eval_is "$sel_js" "$want" || ! eval_is "$caret_js" true; then
+        fail "caret mode in #$id: selection '$(cli eval "$sel_js")', caret drawn: $(cli eval "$caret_js")"
+        cli :mode-leave >/dev/null 2>&1
+        return
+    fi
+    cli ':yank selection' >/dev/null
+    if retry 5 yanked_more "$n" "$before"; then
+        pass "caret mode in #$id ($4): '$want' selected, caret drawn there, $n chars yanked"
+    else
+        fail "caret mode in #$id: no '$n chars yanked' message"
+        cli :mode-leave >/dev/null 2>&1
+    fi
+}
+caret_check card top "Shadow text" "a shadow root"
+caret_check same same "same frame" "a same-origin frame"
+caret_check nest nested "nested frame" "a frame nested in a same-origin frame"
+caret_check cross cross "cross frame" "a cross-site frame"
+before=$(yanked_count 16)
+cli :click-element id top >/dev/null
+cli ':/cross frame' >/dev/null
+cli ':mode-enter caret' >/dev/null
+cli :move-to-end-of-word >/dev/null
+if retry 5 eval_is 'window.results.cross.sel' 'cross frame golf' && cli ':yank selection' >/dev/null &&
+    retry 5 yanked_more 16 "$before"; then
+    pass "caret mode after /cross frame starts on the match in the cross-site frame; e extends it, 16 chars yanked"
+else
+    fail "caret mode after a search into the cross-site frame: $(cli eval 'JSON.stringify(window.results.cross)')"
+    cli :mode-leave >/dev/null 2>&1
+fi
+# The localhost frame's renderer goes with its frame (the page stays in the back-forward
+# cache): the tab discarding check below counts a localhost renderer.
+cli eval 'document.getElementById("cross").remove()' >/dev/null
+
+# --- spell checking: with spellcheck.languages empty (the default) the dictionaries are the
+# Accept-Language header's regional languages (en-US): Chromium downloads its Hunspell
+# dictionary into the profile and underlines the misspelt words of a field that had focus.
+# Nothing set them before, so Linux had no dictionary and no underlines. The underline is
+# counted as red pixels in a page screenshot of the field (needs the network for the
+# dictionary).
+red_pixels() { # red_pixels PNG X Y W H: reddish pixels in the rectangle (stdlib PNG reader)
+    python3 -I -c '
+import struct, sys, zlib
+data = open(sys.argv[1], "rb").read()
+x0, y0, w, h = (int(float(v)) for v in sys.argv[2:6])
+pos, idat = 8, b""
+while pos < len(data):
+    n, kind = struct.unpack(">I4s", data[pos:pos + 8])
+    chunk = data[pos + 8:pos + 8 + n]
+    if kind == b"IHDR":
+        width, height, depth, ctype = struct.unpack(">IIBB", chunk[:10])
+    elif kind == b"IDAT":
+        idat += chunk
+    pos += 12 + n
+bpp = {2: 3, 6: 4}[ctype]
+raw, stride, rows, prev = zlib.decompress(idat), width * bpp, [], bytearray(width * bpp)
+for y in range(min(y0 + h, height)):
+    f, line = raw[y * (stride + 1)], bytearray(raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)])
+    for i in range(stride):
+        a = line[i - bpp] if i >= bpp else 0
+        b, c = prev[i], prev[i - bpp] if i >= bpp else 0
+        if f == 1: line[i] = (line[i] + a) & 255
+        elif f == 2: line[i] = (line[i] + b) & 255
+        elif f == 3: line[i] = (line[i] + (a + b) // 2) & 255
+        elif f == 4:
+            p = a + b - c
+            pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+            line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
+    rows.append(line)
+    prev = line
+print(sum(1 for y in range(max(y0, 0), len(rows)) for x in range(max(x0, 0), min(x0 + w, width))
+          if rows[y][x * bpp] > 180 and rows[y][x * bpp + 1] < 100 and rows[y][x * bpp + 2] < 100))
+' "$@"
+}
+spell_red=0
+spelled() {
+    rm -f "$work/spell.png"
+    cli :click-element id c >/dev/null
+    cli :click-element id t >/dev/null
+    sleep 1
+    cli ":screenshot -f $work/spell.png" >/dev/null
+    retry 5 test -s "$work/spell.png" || return 1
+    read -r sx sy sw sh <<<"$(cli eval '(() => { const r = document.getElementById("t").getBoundingClientRect(); return [r.x, r.y, r.width, r.height].join(" "); })()')"
+    spell_red=$(red_pixels "$work/spell.png" "$sx" "$sy" "$sw" "$sh")
+    ((spell_red > 20))
+}
+open_page spell.html
+if grep -q 'spellcheck: en-US' "$log" &&
+    retry 30 compgen -G "$ERMINE_DIR/cache/cef/Dictionaries/en-US-*.bdic" >/dev/null &&
+    retry 20 spelled; then
+    pass "spell checking: en-US from Accept-Language, $(basename "$(compgen -G "$ERMINE_DIR/cache/cef/Dictionaries/en-US-*.bdic")") downloaded, misspelt words underlined ($spell_red red pixels)"
+else
+    fail "spell checking: log '$(grep -a -o 'spellcheck: .*' "$log" | head -n 1)', dictionaries: $(ls "$ERMINE_DIR/cache/cef/Dictionaries" 2>&1), red pixels in the field: $spell_red"
+fi
+cli :mode-leave >/dev/null 2>&1
 
 # --- tab discarding (tabs.discard.after, :tab-discard): a discarded background tab gives
 # its renderer back and keeps its tab and pane ids; showing it loads the same URL again;
