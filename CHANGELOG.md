@@ -9,6 +9,20 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Fixed
+
+- `:config-edit` (and `edit-text`, `edit-url`) with a terminal editor in Ghostty asked
+  "Allow Ghostty to execute ...?" over the editor, and Allow ended the editor's window.
+  Ermine started Ghostty as `open -na Ghostty.app --args -e nvim FILE`; macOS hands an
+  app every argument that names an existing file as a document to open, and Ghostty
+  (since 1.2.0, a security fix) asks before it runs such a document and then runs it in a
+  tab of its own, which failed on the config file. Ghostty 1.4.0 skips the paths after
+  `-e` only when the path macOS reports matches the one passed. The editor now goes to
+  Ghostty as one `--initial-command` line, so no argument is a path, and its window starts
+  in the file's directory instead of the home directory, so an editor plugin that looks
+  through its working directory does not make Ghostty ask for the Documents, Desktop or
+  Downloads folders. `open -W` still returns when the editor exits.
+
 ## [1.14.0] — 2026-11-04
 
 ### Added

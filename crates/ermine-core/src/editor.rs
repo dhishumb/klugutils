@@ -53,12 +53,30 @@ struct Terminal {
     macos: bool,
     /// Argv before the editor's own argv; `{probe}` is the found path.
     prefix: &'static [&'static str],
+    /// The editor's argv goes into the prefix's last argument as one shell command line
+    /// (each word quoted, the file as `'{file}'`, see [`fill`]) instead of after it.
+    joined: bool,
 }
 
 /// Only terminals whose argv was verified on a real machine are listed (2026-10-28, macOS
 /// 27, Ghostty 1.4.0: `open -W` returns when the editor exits, because the instance quits
 /// with its last window). kitty, WezTerm, Alacritty and Ghostty on Linux were not
 /// installed anywhere they could be checked; plyterm has no CLI that runs a command.
+///
+/// Ghostty gets the editor as `--initial-command`, not as `-e EDITOR FILE`: AppKit takes
+/// every positional argument that names an existing file as a document to open, and
+/// Ghostty (since 1.2.0, GHSA-q9fg-cpmh-c78x) answers a document that is a file with
+/// "Allow Ghostty to execute FILE?" and, on Allow, a tab that runs it through the shell
+/// (`AppDelegate.application(_:openFile:)`): for the config file, "permission denied".
+/// 1.4.0 skips the paths after `-e` (`CommandLineOpenFileFilter`, ghostty 90154e289) by
+/// comparing paths, which needs AppKit to report the spelling Ermine passed; with no
+/// positional argument there is nothing to open. `-e` also set `shell-integration` (here
+/// none: an editor needs none) and quit-after-last-window-closed (kept). The window
+/// starts in the file's directory (`{dir}`) rather than the home directory, so an editor
+/// plugin that indexes its working directory does not walk into the folders macOS guards
+/// (Documents, Desktop, Downloads, other apps' data) and make Ghostty ask for access.
+/// Without a `direct:`/`shell:` prefix, every Ghostty with `initial-command` runs the
+/// line through a shell.
 const TERMINALS: &[Terminal] = &[Terminal {
     term_program: "ghostty",
     probe: "/Applications/Ghostty.app",
@@ -70,9 +88,40 @@ const TERMINALS: &[Terminal] = &[Terminal {
         "{probe}",
         "--args",
         "--quit-after-last-window-closed=true",
-        "-e",
+        "--shell-integration=none",
+        "--working-directory={dir}",
+        "--initial-command=",
     ],
+    joined: true,
 }];
+
+/// `s` as one word of a POSIX shell line: single-quoted, a `'` inside written `'\''`.
+pub fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// A resolved argv with the file filled in: `'{file}'` (a word of a joined command line)
+/// becomes the file shell-quoted, then `{file}`, `{dir}` (the directory holding the
+/// file) and qutebrowser's `{line}`, `{line0}`, `{column}`, `{column0}` (1-based, then
+/// 0-based) are replaced in every argument.
+pub fn fill(argv: &[String], file: &str, line: usize, column: usize) -> Vec<String> {
+    let dir = match file.rfind('/') {
+        Some(0) => "/",
+        Some(i) => &file[..i],
+        None => ".",
+    };
+    argv.iter()
+        .map(|a| {
+            a.replace("'{file}'", &shell_quote(file))
+                .replace("{file}", file)
+                .replace("{dir}", dir)
+                .replace("{line}", &line.to_string())
+                .replace("{line0}", &line.saturating_sub(1).to_string())
+                .replace("{column}", &column.to_string())
+                .replace("{column0}", &column.saturating_sub(1).to_string())
+        })
+        .collect()
+}
 
 fn base_name(program: &str) -> &str {
     program.rsplit('/').next().unwrap_or(program)
@@ -156,13 +205,31 @@ fn from_env_var(
         return Ok(argv);
     }
     argv.push("{file}".into());
-    let terminal = terminal(env, which).ok_or("a terminal editor, and no terminal was found")?;
-    Ok(terminal.into_iter().chain(argv).collect())
+    let (mut terminal, joined) =
+        terminal(env, which).ok_or("a terminal editor, and no terminal was found")?;
+    if !joined {
+        return Ok(terminal.into_iter().chain(argv).collect());
+    }
+    let words: Vec<String> = argv
+        .iter()
+        .map(|w| match w.as_str() {
+            "{file}" => "'{file}'".to_string(),
+            w => shell_quote(w),
+        })
+        .collect();
+    if let Some(last) = terminal.last_mut() {
+        last.push_str(&words.join(" "));
+    }
+    Ok(terminal)
 }
 
-/// The prefix that runs a command in a new terminal window: `$TERM_PROGRAM`'s terminal
-/// first, then the table's order.
-fn terminal(env: &EditorEnv, which: &dyn Fn(&str) -> Option<String>) -> Option<Vec<String>> {
+/// The prefix that runs a command in a new terminal window, and whether the command goes
+/// into its last argument (`Terminal::joined`): `$TERM_PROGRAM`'s terminal first, then
+/// the table's order.
+fn terminal(
+    env: &EditorEnv,
+    which: &dyn Fn(&str) -> Option<String>,
+) -> Option<(Vec<String>, bool)> {
     let preferred = env.term_program.as_deref().unwrap_or("").to_lowercase();
     let mut candidates: Vec<&Terminal> =
         TERMINALS.iter().filter(|t| t.macos == env.macos).collect();
@@ -180,7 +247,7 @@ fn terminal(env: &EditorEnv, which: &dyn Fn(&str) -> Option<String>) -> Option<V
                 argv.push(part.to_string());
             }
         }
-        Some(argv)
+        Some((argv, t.joined))
     })
 }
 
@@ -327,10 +394,60 @@ mod tests {
                 "/Applications/Ghostty.app",
                 "--args",
                 "--quit-after-last-window-closed=true",
-                "-e",
-                "/bin/nvim",
-                "{file}"
+                "--shell-integration=none",
+                "--working-directory={dir}",
+                "--initial-command='/bin/nvim' '{file}'",
             ]))
+        );
+    }
+
+    /// No argument after `--args` is a path: AppKit would hand an existing one to
+    /// Ghostty as a document to open, which Ghostty offers to execute ("Allow Ghostty to
+    /// execute ...?") and then runs in a tab of its own. The editor and the file are one
+    /// shell line in `--initial-command`, quoted however odd the paths are.
+    #[test]
+    fn ghostty_gets_no_positional_paths() {
+        let which = |name: &str| match name {
+            "nvim" => Some("/Users/a b/bin/n'vim".to_string()),
+            "open" => Some("/usr/bin/open".to_string()),
+            "/Applications/Ghostty.app" => Some(name.to_string()),
+            _ => None,
+        };
+        let argv = resolve(&default_cmd(), &mac(None, Some("nvim -p")), &which).unwrap();
+        let args = &argv[argv.iter().position(|a| a == "--args").unwrap() + 1..];
+        assert!(args.iter().all(|a| a.starts_with("--")), "{args:?}");
+        let filled = fill(&argv, "/Users/a b/.ermine/it's.toml", 1, 1);
+        let line = filled
+            .last()
+            .unwrap()
+            .strip_prefix("--initial-command=")
+            .unwrap();
+        assert_eq!(
+            split(line, false),
+            v(&["/Users/a b/bin/n'vim", "-p", "/Users/a b/.ermine/it's.toml"]),
+            "{line}"
+        );
+        assert!(filled.contains(&"--working-directory=/Users/a b/.ermine".to_string()));
+    }
+
+    #[test]
+    fn fill_replaces_the_placeholders() {
+        let argv = v(&[
+            "gvim",
+            "-f",
+            "{file}",
+            "-c",
+            "normal {line}G{column0}l",
+            "{dir}",
+        ]);
+        assert_eq!(
+            fill(&argv, "/tmp/x/e.txt", 3, 5),
+            v(&["gvim", "-f", "/tmp/x/e.txt", "-c", "normal 3G4l", "/tmp/x"])
+        );
+        assert_eq!(fill(&v(&["{dir}"]), "/e.txt", 1, 1), v(&["/"]));
+        assert_eq!(
+            fill(&v(&["sh", "-c", "vi '{file}'"]), "/t/a'b", 1, 1),
+            v(&["sh", "-c", r"vi '/t/a'\''b'"])
         );
     }
 
@@ -354,7 +471,10 @@ mod tests {
             &env,
             &which_of(&["hx", "open", "/Applications/Ghostty.app"]),
         );
-        assert_eq!(got.unwrap()[7..], v(&["/bin/hx", "{file}"]));
+        assert_eq!(
+            got.unwrap().last().unwrap(),
+            "--initial-command='/bin/hx' '{file}'"
+        );
     }
 
     #[test]
