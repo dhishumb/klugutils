@@ -1,0 +1,31 @@
+kludge db - look after the store (~/.kludge/kludge.db, $KLUDGE_DB_PATH)
+
+USAGE:
+  kludge db list                        Tables: rows, bytes; the full-text
+                                        indexes; the file's size.
+  kludge db rows <table> [--prefix <key>] [-n 200] [--after <key>] [--json]
+                                        Rows in key order: key, bytes, a one-line
+                                        preview (secrets masked); `next: <key>`
+                                        when more follow (pass it to --after).
+  kludge db get <table> <key> [--reveal] [--json]
+                                        One row's value (secrets masked unless
+                                        --reveal). rows / get read the file
+                                        read-only, never through the server.
+  kludge db delete <table> <key> [--prefix]
+                                        Delete a row (every row whose key starts
+                                        with <key>, with --prefix).
+  kludge db drop <table> [--force]      Drop a table. A table with rows needs its
+                                        name typed; config/docs and env/profiles
+                                        need --force.
+  kludge db compact [table]             Give the space deleted rows held back to
+                                        the file system (no table: VACUUM).
+  kludge db clear-history [config|profiles|http] [--keep N]
+                                        Keep the newest N (5) history rows per
+                                        document / profile / of the HTTP log.
+  kludge db clear-index                 Empty the coder index (`!index` rebuilds).
+  kludge db vacuum                      Remove leftovers of tables that are gone.
+
+Destructive commands print what they will do, then need `y` typed (a
+terminal) or --yes (a script). With a server running they run through
+it, so every session sees the result.
+db: unknown or malformed subcommand - see above

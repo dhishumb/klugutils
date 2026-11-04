@@ -26,18 +26,29 @@ const PROFILE_SHOW: &str = include_str!("../testdata/kludge-profile-show.json");
 const PROFILE_SHOW_REVEAL: &str = include_str!("../testdata/kludge-profile-show-reveal.json");
 const PROFILE_SET: &str = include_str!("../testdata/kludge-profile-set.json");
 const PROFILE_UNSET: &str = include_str!("../testdata/kludge-profile-unset.json");
-const DB_LIST: &str = include_str!("../testdata/kludge-db-list.txt");
+// Kludge 6.2.0 on a scratch store, fake values only.
+const DB_LIST: &str = include_str!("../testdata/kludge-db-list-6.2.txt");
 const DB_ROWS: &str = include_str!("../testdata/kludge-db-rows.json");
 const DB_ROWS_AFTER: &str = include_str!("../testdata/kludge-db-rows-after.json");
+const DB_ROWS_LAST: &str = include_str!("../testdata/kludge-db-rows-last.json");
+const DB_ROWS_HISTORY: &str = include_str!("../testdata/kludge-db-rows-history.json");
 const DB_GET: &str = include_str!("../testdata/kludge-db-get.json");
+const DB_GET_STDERR: &str = include_str!("../testdata/kludge-db-get-masked-stderr.txt");
 const DB_GET_REVEAL: &str = include_str!("../testdata/kludge-db-get-reveal.json");
+const DB_GET_HISTORY: &str = include_str!("../testdata/kludge-db-get-history.json");
+const DB_NO_ROW: &str = include_str!("../testdata/kludge-db-no-row.txt");
 const OLD_DB_ROWS: &str = include_str!("../testdata/kludge-old-db-rows.txt");
 const OLD_DB_GET: &str = include_str!("../testdata/kludge-old-db-get.txt");
 
-/// `db rows <table> --prefix <p>`: the fixtures' rows whose key starts
-/// with `p`, one page.
+/// `db rows <table> --prefix <p>`: the table's fixture rows whose key
+/// starts with `p`, one page.
 fn db_prefix_page(table: &str, p: &str) -> String {
-    let rows: Vec<serde_json::Value> = [DB_ROWS, DB_ROWS_AFTER]
+    let pages: &[&str] = if table == "http/history" {
+        &[DB_ROWS_HISTORY]
+    } else {
+        &[DB_ROWS, DB_ROWS_AFTER, DB_ROWS_LAST]
+    };
+    let rows: Vec<serde_json::Value> = pages
         .iter()
         .flat_map(|j| {
             let v: serde_json::Value = serde_json::from_str(j).unwrap();
@@ -160,18 +171,38 @@ impl Runner for Fake {
                 }
             }
             ["db", "rows", t, "--prefix", p, ..] => ok(&db_prefix_page(t, p)),
-            ["db", "rows", _, rest @ ..] if rest.contains(&"--after") => ok(DB_ROWS_AFTER),
+            ["db", "rows", "http/history", ..] => ok(DB_ROWS_HISTORY),
+            ["db", "rows", .., "--after", "local", "--json"] => ok(DB_ROWS_AFTER),
+            ["db", "rows", .., "--after", "prod", "--json"] => ok(DB_ROWS_LAST),
             ["db", "rows", ..] => ok(DB_ROWS),
-            ["db", "get", _, "dev", "--reveal", "--json"] => ok(DB_GET_REVEAL),
-            ["db", "get", _, "dev", ..] => ok(DB_GET),
-            ["db", "get", t, k @ ("local" | "qa"), ..] => {
-                ok(&db_plain(t, k, "{\n  \"env\": {}\n}"))
-            }
+            [
+                "db",
+                "get",
+                "env/profiles",
+                "pluck-scratch",
+                "--reveal",
+                "--json",
+            ] => ok(DB_GET_REVEAL),
+            // Masked: exit 0, a line on stderr.
+            ["db", "get", "env/profiles", "pluck-scratch", "--json"] => (
+                Some(0),
+                Ok(Output {
+                    text: DB_GET.to_string(),
+                    truncated: false,
+                    stderr: DB_GET_STDERR.to_string(),
+                }),
+            ),
+            ["db", "get", "http/history", "hex:00065f6bb26479e1", ..] => ok(DB_GET_HISTORY),
+            [
+                "db",
+                "get",
+                t,
+                k @ ("dev" | "local" | "prod" | "qa" | "sandbox"),
+                ..,
+            ] => ok(&db_plain(t, k, "{\n  \"cookies\": []\n}")),
             // A value past the detail's cap (1.5 MiB).
             ["db", "get", t, k @ "big", ..] => ok(&db_plain(t, k, &"x".repeat(CAP + CAP / 2))),
-            ["db", "get", t, k, ..] => {
-                usage(1, &format!("Error: \n   0: db get: no row `{k}` in {t}\n"))
-            }
+            ["db", "get", ..] => usage(1, DB_NO_ROW),
             ["profile", "show" | "set" | "unset", ..] if self.old => usage(1, OLD_PROFILE),
             ["profile", "show", .., "--reveal", "--json"] => ok(PROFILE_SHOW_REVEAL),
             ["profile", "show", ..] => ok(PROFILE_SHOW),
@@ -1744,7 +1775,7 @@ fn a_db_table_is_a_level_of_its_rows_paged_and_filtered_by_key_prefix() {
     let (mut k, f) = fake();
     settle(&mut k, &[5], "", |k| !loading(k, &[5]));
     let tables = k.rows_at(&[5], 0, "");
-    assert_eq!(tables.len(), 21, "20 tables and Help");
+    assert_eq!(tables.len(), 7, "6 tables and Help");
     assert!(texts(&tables).iter().all(|t| !t.starts_with("fts_")));
     assert!(
         matches!(&tables[0], Row::Node { child: Some(0), .. }),
@@ -1759,15 +1790,12 @@ fn a_db_table_is_a_level_of_its_rows_paged_and_filtered_by_key_prefix() {
     let p = vec![5, i];
     assert_eq!(
         k.crumbs(&p).last().unwrap(),
-        "env/profiles · 5 rows  4.2 KiB  (config)"
+        "env/profiles · 6 rows  3.2 KiB  (config)"
     );
     let rows = rows_of(&mut k, &p, "");
     assert_eq!(texts(&rows), ["dev", "local", "more…"]);
-    assert_eq!(hint_of(&rows[0]), "812 B · ••••••••", "masked: hidden");
-    assert_eq!(
-        hint_of(&rows[1]),
-        r#"301 B · {"env":{},"http":{"baseUrl":"http://127.0.0.1:8080"}}"#
-    );
+    assert!(hint_of(&rows[0]).starts_with(r#"489 B · {"cookies":[],"env":[{"key":"AWS_REGION""#));
+    assert!(hint_of(&rows[0]).ends_with("..."), "Kludge's cut");
     assert!(calls(&f).contains(&args(&[
         "db",
         "rows",
@@ -1778,32 +1806,46 @@ fn a_db_table_is_a_level_of_its_rows_paged_and_filtered_by_key_prefix() {
     ])));
     assert_eq!(k.keys(&rows[0]), ["Enter value", "Ctrl+c copy key"]);
     assert_eq!(k.keys(&rows[2]), ["Enter load more"]);
-    // more…: the next page, after the last key, where the row was.
-    let Action::Kludge(Op::More(n)) = k.activate(&rows[2]) else {
-        panic!("Enter on more… loads the next page")
+    // more…: the next page, after the last key shown, where the row was.
+    let more = |k: &mut KludgeSource, row: &Row| {
+        let Action::Kludge(Op::More(n)) = k.activate(row) else {
+            panic!("Enter on more… loads the next page")
+        };
+        k.more_rows(n, &waker());
     };
-    k.more_rows(n, &waker());
+    more(&mut k, &rows[2]);
     let rows = rows_of(&mut k, &p, "");
-    assert_eq!(texts(&rows), ["dev", "local", "qa"]);
-    assert!(hint_of(&rows[2]).ends_with("chara..."), "Kludge's cut");
-    assert!(calls(&f).contains(&args(&[
-        "db",
-        "rows",
-        "env/profiles",
-        "-n",
-        "200",
-        "--after",
-        "local",
-        "--json"
-    ])));
+    assert_eq!(
+        texts(&rows),
+        ["dev", "local", "pluck-scratch", "prod", "more…"]
+    );
+    assert_eq!(hint_of(&rows[2]), "833 B · ••••••••", "masked: hidden");
+    more(&mut k, &rows[4]);
+    let rows = rows_of(&mut k, &p, "");
+    assert_eq!(
+        texts(&rows),
+        ["dev", "local", "pluck-scratch", "prod", "qa", "sandbox"]
+    );
+    for after in ["local", "prod"] {
+        assert!(calls(&f).contains(&args(&[
+            "db",
+            "rows",
+            "env/profiles",
+            "-n",
+            "200",
+            "--after",
+            after,
+            "--json"
+        ])));
+    }
     // Typing: a key prefix Kludge filters by, once typing pauses.
-    assert_eq!(texts(&rows_of(&mut k, &p, "l")), ["local"]);
+    assert_eq!(texts(&rows_of(&mut k, &p, "p")), ["pluck-scratch", "prod"]);
     assert!(calls(&f).contains(&args(&[
         "db",
         "rows",
         "env/profiles",
         "--prefix",
-        "l",
+        "p",
         "-n",
         "200",
         "--json"
@@ -1825,6 +1867,48 @@ fn a_db_table_is_a_level_of_its_rows_paged_and_filtered_by_key_prefix() {
             .filter(|c| c[0] == "db")
             .all(|c| c[1] == "list" || c[1] == "rows")
     );
+}
+
+#[test]
+fn binary_keys_go_back_to_kludge_as_they_are_and_time_keys_read_as_utc() {
+    let (mut k, f) = fake();
+    let p = db_table(&mut k, "http/history");
+    let rows = rows_of(&mut k, &p, "");
+    assert_eq!(
+        texts(&rows),
+        ["hex:00065f6bb26479e1", "hex:00065f6bb264b9d1"]
+    );
+    assert_eq!(
+        hint_of(&rows[0]),
+        "2026-11-04 04:20:19 UTC · 1.3 KiB · ••••••••"
+    );
+    let Action::Detail(id) = k.activate(&rows[0]) else {
+        panic!()
+    };
+    k.open_detail(id, &waker());
+    assert!(loaded(&mut k, id).body.has_secret(), "a masked header");
+    assert!(calls(&f).contains(&args(&[
+        "db",
+        "get",
+        "http/history",
+        "hex:00065f6bb26479e1",
+        "--json"
+    ])));
+    // Half a byte typed: Kludge gets whole bytes, the rows the whole text.
+    assert_eq!(
+        texts(&rows_of(&mut k, &p, "hex:00065f6bb264b")),
+        ["hex:00065f6bb264b9d1"]
+    );
+    assert!(calls(&f).contains(&args(&[
+        "db",
+        "rows",
+        "http/history",
+        "--prefix",
+        "hex:00065f6bb264",
+        "-n",
+        "200",
+        "--json"
+    ])));
 }
 
 #[test]
@@ -1854,44 +1938,51 @@ fn a_newer_key_prefix_kills_the_listing_it_replaces() {
 fn a_db_value_is_masked_until_ctrl_e_fetches_it_with_reveal() {
     let (mut k, f) = fake();
     let p = db_table(&mut k, "env/profiles");
-    let rows = rows_of(&mut k, &p, "");
+    let rows = rows_of(&mut k, &p, "pluck-");
+    assert_eq!(texts(&rows), ["pluck-scratch"]);
     let Action::Detail(id) = k.activate(&rows[0]) else {
         panic!("Enter shows the value")
     };
     k.open_detail(id, &waker());
     let d = loaded(&mut k, id);
-    assert_eq!(d.title, "dev");
+    assert_eq!(d.title, "pluck-scratch");
     assert!(d.body.has_secret(), "drawn hidden");
     let looks = shown(&d);
     assert!(looks.starts_with("••••••••") && looks.ends_with("masked by Kludge"));
-    assert!(calls(&f).contains(&args(&["db", "get", "env/profiles", "dev", "--json"])));
+    // Kludge's stderr line on a masked answer is not an error.
+    assert!(!looks.contains("secret values masked"));
+    assert!(calls(&f).contains(&args(&[
+        "db",
+        "get",
+        "env/profiles",
+        "pluck-scratch",
+        "--json"
+    ])));
     assert!(k.can_reveal(id));
     assert_eq!(k.db_value_here(id), None, "the mask is never copied");
     assert!(real_db_value(parse::db_value(DB_GET).unwrap()).is_err());
     // Ctrl+e: fetched again with --reveal.
     k.reveal(id, true, &waker());
     let d = loaded(&mut k, id);
-    assert_eq!(d.title, "dev (revealed)");
+    assert_eq!(d.title, "pluck-scratch (revealed)");
     let Body::Rich { spans, .. } = &d.body else {
         panic!("a secret span")
     };
     assert!(spans.len() == 1 && spans[0].secret);
-    assert!(spans[0].text.contains("fake-dev-token-0000-abcd"));
+    assert!(spans[0].text.contains("fake-api-token-1234"));
     assert!(calls(&f).contains(&args(&[
         "db",
         "get",
         "env/profiles",
-        "dev",
+        "pluck-scratch",
         "--reveal",
         "--json"
     ])));
-    assert!(
-        k.db_value_here(id)
-            .is_some_and(|v| v.contains("fake-dev-token-0000-abcd"))
-    );
+    let real = k.db_value_here(id).unwrap();
+    assert!(real.contains("fake-db-password-5678") && !real.contains("********"));
     // Ctrl+e again: masked, the real value gone.
     k.reveal(id, false, &waker());
-    assert_eq!(k.detail(id).unwrap().title, "dev");
+    assert_eq!(k.detail(id).unwrap().title, "pluck-scratch");
     assert_eq!(k.db_value_here(id), None);
     // Revealed, then closed (Esc, or the panel hiding): all of it goes.
     k.reveal(id, true, &waker());
@@ -1901,12 +1992,15 @@ fn a_db_value_is_masked_until_ctrl_e_fetches_it_with_reveal() {
     assert!(k.details.is_empty());
     // A plain row: its text, nothing to reveal, the value is what Ctrl+c
     // copies.
-    let Action::Detail(plain) = k.activate(&rows[1]) else {
+    let rows = rows_of(&mut k, &p, "");
+    let Action::Detail(plain) = k.activate(&rows[0]) else {
         panic!()
     };
     k.open_detail(plain, &waker());
     let d = loaded(&mut k, plain);
-    assert!(matches!(&d.body, Body::Text { text, truncated: false } if text.contains("\"env\"")));
+    assert!(
+        matches!(&d.body, Body::Text { text, truncated: false } if text.contains("\"cookies\""))
+    );
     assert!(!k.can_reveal(plain));
     assert!(k.db_value_here(plain).is_some());
 }
@@ -1919,7 +2013,7 @@ fn a_big_db_value_is_cut_in_the_view_but_whole_for_ctrl_c_and_a_missing_key_says
             key,
             "",
             Item::DbRow {
-                table: "coder/index/chunks".into(),
+                table: "env/profiles".into(),
                 key: key.into(),
                 masked: false,
             },
@@ -1936,7 +2030,7 @@ fn a_big_db_value_is_cut_in_the_view_but_whole_for_ctrl_c_and_a_missing_key_says
     k.open_detail(nope, &waker());
     assert_eq!(
         loaded(&mut k, nope).body,
-        Body::Failed("db get: no row `nope` in coder/index/chunks".into())
+        Body::Failed("no row `nope` in `env/profiles`".into())
     );
 }
 
@@ -1966,12 +2060,16 @@ fn an_older_kludge_shows_only_the_newer_kludge_row_in_a_table() {
     assert!(calls(&f).iter().any(|c| c[..2] == ["db", "get"]));
 }
 
-/// Live (3.10.0), a SCRATCH store only (as above), with a fake profile
-/// imported and a fake curl command imported there. DB lists the
-/// tables; each table's level its rows (Kludge 6.2.0) or the
-/// newer-Kludge row (6.0.1); a row's value masked, then revealed. Prints
-/// table names, keys, sizes and whether a value was masked, never a
-/// value or a preview.
+/// Live (3.10.0, Kludge 6.2.0), a SCRATCH store only (as above), holding
+/// a profile `pluck-scratch` with fake secrets (`API_TOKEN`,
+/// `DB_PASSWORD`) and a sent fake curl request (`http/history`). DB lists
+/// the tables; each table's level its rows; each value masked or plain,
+/// then revealed, and the revealed value compared with `kludge db get
+/// --reveal` and the fake secrets; `Ctrl+c` only with `PLUCK_ISOLATED`
+/// set (the system clipboard, and so the running Pluck's history, is
+/// never written); `http/history`'s binary keys and a half-byte prefix.
+/// Prints names, keys, sizes and yes/no answers, never a value or a
+/// preview.
 #[test]
 #[ignore]
 fn kludge_live_scratch_db_rows() {
@@ -1981,11 +2079,15 @@ fn kludge_live_scratch_db_rows() {
         db.starts_with(&home) && Path::new(&home).parent() != Some(Path::new("/Users")),
         "a scratch HOME and store only"
     );
-    let mut k = KludgeSource::new(detect().expect("kludge installed"));
+    let bin = detect().expect("kludge installed");
+    let direct = Bin(bin.clone());
+    let mut k = KludgeSource::new(bin);
+    let t = Instant::now();
     settle(&mut k, &[5], "", |k| !loading(k, &[5]));
+    eprintln!("db list in {} ms", t.elapsed().as_millis());
     let tables = k.rows_at(&[5], 0, "");
     eprintln!("tables: {:?}", texts(&tables));
-    for name in ["env/profiles", "http/collections"] {
+    for name in ["env/profiles", "http/collections", "http/history"] {
         let Some(i) = tables
             .iter()
             .position(|r| texts(std::slice::from_ref(r))[0] == name)
@@ -2006,42 +2108,90 @@ fn kludge_live_scratch_db_rows() {
                 eprintln!("  dim row: {}", hint_of(r));
                 continue;
             };
-            let Item::DbRow { key, masked, .. } = &node.item else {
+            let Item::DbRow { table, key, masked } = &node.item else {
                 eprintln!("  {}", node.text);
                 continue;
             };
-            let size = hint_of(r).split(" · ").next().unwrap_or("").to_string();
-            eprintln!("  {key}  {size}  preview masked: {masked}");
+            let hint = hint_of(r);
+            let size: Vec<&str> = hint
+                .split(" · ")
+                .filter(|w| !w.starts_with(['{', '[']))
+                .collect();
+            eprintln!("  {key}  {}  preview masked: {masked}", size.join(" · "));
             let id = id_of(r);
+            let t = Instant::now();
             k.open_detail(id, &waker());
             let d = loaded(&mut k, id);
             let what = match &d.body {
                 Body::Text { text, truncated } => {
                     format!("plain, {} B, cut {truncated}", text.len())
                 }
-                Body::Rich { .. } => "masked by Kludge".to_string(),
+                Body::Rich { .. } => "masked by Kludge, drawn hidden".to_string(),
                 Body::Failed(e) => format!("failed: {e}"),
                 Body::Loading => "still loading".to_string(),
             };
-            eprintln!("    value: {what}");
-            if k.can_reveal(id) {
-                k.reveal(id, true, &waker());
-                loaded(&mut k, id);
-                let real = k.db_value_here(id);
+            eprintln!("    value: {what} ({} ms)", t.elapsed().as_millis());
+            if !k.can_reveal(id) {
+                continue;
+            }
+            assert_eq!(
+                k.db_value_here(id),
+                None,
+                "{key}: no real value before Ctrl+e"
+            );
+            // Ctrl+e, then what Ctrl+c would copy against Kludge's own
+            // `--reveal` answer.
+            k.reveal(id, true, &waker());
+            loaded(&mut k, id);
+            let real = k.db_value_here(id).expect("revealed");
+            let theirs = get_value(&direct, table, key, true).expect("db get --reveal");
+            assert!(!theirs.masked);
+            eprintln!(
+                "    revealed: {} B, the same as `db get --reveal`: {}, the mask gone: {}",
+                real.len(),
+                real == theirs.value,
+                !real.contains(KLUDGE_MASK)
+            );
+            if key == "pluck-scratch" {
+                let fakes = ["fake-api-token-1234", "fake-db-password-5678"];
                 eprintln!(
-                    "    revealed: {}",
-                    match &real {
-                        Some(v) =>
-                            format!("{} B, the mask gone: {}", v.len(), !v.contains(KLUDGE_MASK)),
-                        None => "no value".into(),
+                    "    the fake secrets: in the revealed value {}, in the masked one {}",
+                    fakes.iter().all(|f| real.contains(f)),
+                    match get_value(&direct, table, key, false) {
+                        Ok(v) => fakes.iter().any(|f| v.value.contains(f)),
+                        Err(e) => panic!("{e}"),
                     }
                 );
-                k.close_detail(id);
             }
+            if crate::store::isolated() {
+                eprintln!("    Ctrl+c revealed: {:?}", k.copy_detail(id, &waker()));
+                k.close_detail(id);
+                // Not revealed: Ctrl+c fetches with --reveal.
+                k.open_detail(id, &waker());
+                loaded(&mut k, id);
+                eprintln!("    Ctrl+c masked: {:?}", k.copy_detail(id, &waker()));
+                eprintln!("    then: {:?}", status_soon(&mut k));
+            }
+            k.close_detail(id);
+            assert_eq!(k.db_value_here(id), None, "dropped on close");
         }
-        if rows.len() > 1 {
+        if name == "http/history"
+            && let Some(first) = rows
+                .first()
+                .map(|r| texts(std::slice::from_ref(r))[0].clone())
+        {
+            // Half a byte past whole ones: Kludge gets whole bytes.
+            let q: String = first.chars().take(first.len() - 3).collect();
+            let hits = texts(&rows_of(&mut k, &p, &q));
+            eprintln!(
+                "  prefix of {} hex digits: {} rows, all starting with it: {}",
+                q.len() - 4,
+                hits.len(),
+                hits.iter().all(|h| h.starts_with(&q))
+            );
+        } else if rows.len() > 1 {
             let q = texts(&rows[..1])[0].chars().take(2).collect::<String>();
-            eprintln!("  prefix {q}: {} rows", rows_of(&mut k, &p, &q).len());
+            eprintln!("  prefix {q}: {:?}", texts(&rows_of(&mut k, &p, &q)));
         }
     }
 }

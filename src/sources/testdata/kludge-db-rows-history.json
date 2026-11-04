@@ -1,0 +1,18 @@
+{
+  "next": null,
+  "rows": [
+    {
+      "bytes": 1314,
+      "key": "hex:00065f6bb26479e1",
+      "masked": true,
+      "preview": "{\"collection\":\"curl\",\"elapsed_ms\":1,\"env_name\":\"local\",\"method\":\"GET\",\"request\":{\"auth\":{\"api_key_in\":\"********\",\"api..."
+    },
+    {
+      "bytes": 1314,
+      "key": "hex:00065f6bb264b9d1",
+      "masked": true,
+      "preview": "{\"collection\":\"curl\",\"elapsed_ms\":0,\"env_name\":\"local\",\"method\":\"GET\",\"request\":{\"auth\":{\"api_key_in\":\"********\",\"api..."
+    }
+  ],
+  "table": "http/history"
+}

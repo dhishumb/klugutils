@@ -1,0 +1,13 @@
+TABLE                   ROWS        SIZE
+env/history                2     1.4 KiB
+env/meta                  14       399 B
+env/profiles               6     3.2 KiB  (config)
+http/collections           1       898 B
+http/history               2     2.6 KiB
+http/history_body          2        26 B
+total (6 tables)          27     8.5 KiB
+fts_notes: 0 row(s), 0 B of text (full-text index)
+fts_http_history: 2 row(s), 74 B of text (full-text index)
+fts_kg_symbols: 0 row(s), 0 B of text (full-text index)
+fts_kg_chunks: 0 row(s), 0 B of text (full-text index)
+/Users/me/.kludge/kludge.db: 160.1 KiB on disk (with its write-ahead log)

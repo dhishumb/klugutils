@@ -1,0 +1,18 @@
+{
+  "next": null,
+  "rows": [
+    {
+      "bytes": 488,
+      "key": "qa",
+      "masked": false,
+      "preview": "{\"cookies\":[],\"env\":[{\"key\":\"AWS_REGION\",\"secret\":false,\"value\":\"\"},{\"key\":\"CLOUD_LOGIN_URL\",\"secret\":false,\"value\":\"..."
+    },
+    {
+      "bytes": 493,
+      "key": "sandbox",
+      "masked": false,
+      "preview": "{\"cookies\":[],\"env\":[{\"key\":\"AWS_REGION\",\"secret\":false,\"value\":\"\"},{\"key\":\"CLOUD_LOGIN_URL\",\"secret\":false,\"value\":\"..."
+    }
+  ],
+  "table": "env/profiles"
+}

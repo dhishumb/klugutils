@@ -730,7 +730,17 @@ each:
     the highlight lands on its first row. The table's crumb carries its
     `db list` line instead of a dim header row, which the selection
     would start on. Kludge masks every preview; a `masked` one is drawn
-    as `••••••••`. `Enter` on a row is `db get <table> <key> --json` into
+    as `••••••••`. A key that is not text comes as `hex:<hex>` and goes
+    back to `--prefix`, `--after` and `get` as it is; Kludge matches it
+    by whole bytes (`hex:0` finds nothing, `hex:00` does), so
+    `parse::db_prefix` sends a half-byte prefix without its last digit
+    and `table_rows` keeps the rows whose key starts with the typed
+    text. An 8-byte key that reads as microseconds between 2000 and 2100
+    (`http/history`'s) gets its UTC time first in the hint
+    (`parse::time_key`; the label stays the key, so typing and copying
+    still match it). A masked `db get` says `db get: secret values
+    masked (--reveal shows them)` on stderr with exit 0, not an error.
+    `Enter` on a row is `db get <table> <key> --json` into
     `details` as `DetailState::Value`, through `Runner::run_cap` with a
     16 MiB cap (a cut JSON answer would not parse), shown cut to `CAP`
     (`value_body`); the value is dropped on close. `masked` decides, as
@@ -744,7 +754,13 @@ each:
     row's `Ctrl+c` copies its key. Nothing calls `db delete`, `drop` or
     `compact`. Kludge 6.0.1 answers the new verbs with its usage error
     (`db: unknown flag --json` / `--reveal`, exit 1; fixtures
-    `kludge-old-db-rows.txt`, `kludge-old-db-get.txt`), which
+    `kludge-old-db-rows.txt`, `kludge-old-db-get.txt`; 6.2.0's unknown
+    `db` verb is `db: unknown or malformed subcommand`, exit 2,
+    `kludge-db-unknown-verb-6.2.txt`; its ordinary errors, exit 1 `` no
+    table `x` (kludge db list names them) ``, `` no row `k` in `t` ``,
+    `<name> is a full-text index, not a table`, and `-n 0`'s usage, exit
+    2, are shown as Kludge says them; the other fixtures are 6.2.0's
+    output on a scratch store with fake values), which
     `needs_newer` already knows, so a table's level is the one dim row.
 
 ## Gotchas, in the order we hit them
@@ -962,13 +978,16 @@ revealed and masked again on leaving or hiding, an edit fetched with
 checked, a delete on the second press, the newer-Kludge row; in
 `app::tests` the value field cleared on `Esc` and hide, `Ctrl+Enter`
 and `Ctrl+o` on a collection row), Kludge 3.10.0 (the announced `db rows`
-/ `db get` shapes with fake values and 6.0.1's answer to them: a table
+/ `db get` output of 6.2.0 on a scratch store with fake values, its
+errors and 6.0.1's answer to the verbs: a table
 as a level found by name, `fts_*` never a table, the first page, `more…`
 loading the next with `--after`, a key prefix after the debounce, a
 newer prefix killing the listing it replaces, a masked preview and value
 hidden, `Ctrl+e` fetching `--reveal` and dropping it on close, the mask
 never the copied value, a big value cut in the view and whole for
-copying, a missing key's message, the newer-Kludge row), Kludge 3.8.0 (fixtures of the announced 5.18.0
+copying, a missing key's message, the newer-Kludge row, `hex:` keys
+passed back as they are, a half-byte hex prefix, a time key's UTC hint),
+Kludge 3.8.0 (fixtures of the announced 5.18.0
 shapes with fake values and 5.17.0's usage errors: presets, the token
 view masked and dropped on close, Login's lines and its call never
 being `cloud check`, a send's secret spans, a run stopped with its key,
@@ -1063,11 +1082,17 @@ keychain is manual:
 - `kludge_live_scratch_db_rows` (3.10.0), the same scratch setup with a
   fake profile (`kludge profile import pluck-scratch - --http`, then
   `--env`) and a fake curl command (`kludge http import --curl -`)
-  imported there: DB's tables, each table's rows with their sizes, each
-  value masked or plain, revealed, and a prefix. It prints names, keys,
-  sizes and states, never a value or a preview. Measured 2026-11-03
-  (6.0.1): `db list` 20 ms; `db rows` exit 1 in 18 ms, the level one
-  `needs a newer Kludge (update Kludge)` row
+  imported there and sent once (a throwaway server on 127.0.0.1:8080,
+  for `http/history`): DB's tables, each table's rows with their sizes,
+  each value masked or plain, revealed and compared with `kludge db get
+  --reveal` and the fake secrets, `Ctrl+c` (only with `PLUCK_ISOLATED=1`,
+  so the system clipboard and the running Pluck's history are never
+  written), `http/history`'s `hex:` keys and a half-byte prefix. It
+  prints names, keys, sizes and yes/no answers, never a value or a
+  preview. Measured 2026-11-04 (6.2.0): `db list` 17–18 ms, `db rows`
+  11–20 ms, `db get` 11–17 ms; revealed values equal `db get --reveal`'s,
+  the masked ones hold none of the fake secrets. With 6.0.1 (2026-11-03)
+  each table's level was one `needs a newer Kludge (update Kludge)` row
 - `printf 'a\nb\n' | pluck menu` → `↓ ⏎` prints `b`, exit 0; `Esc`
   prints nothing, exit 1; the terminal is frontmost again
 - Filter, ↓/↑, Enter — pastes the right item into a target app

@@ -1987,7 +1987,8 @@ impl KludgeSource {
         st.cancel = Some(flag.clone());
         st.loading = true;
         let seq = st.seq;
-        let args = parse::db_rows_args(&name, st.prefix.as_deref().unwrap_or(""), after.as_deref());
+        let prefix = parse::db_prefix(st.prefix.as_deref().unwrap_or(""));
+        let args = parse::db_rows_args(&name, prefix, after.as_deref());
         self.spawn(Target::DbPage { node: n, seq }, wake, move |r| {
             Payload::DbPage(
                 call(r, &args, LIST_TIMEOUT, Some(&flag))
@@ -2005,9 +2006,14 @@ impl KludgeSource {
         if st.prefix.as_deref() != Some(q) {
             return vec![Self::info("searching…", INFO_ID)];
         }
+        // Kludge filtered by the prefix sent (`db_prefix`); the typed text
+        // can be half a byte longer.
         let mut out: Vec<Row> = st
             .rows
             .iter()
+            .filter(
+                |&&i| matches!(&self.nodes[i].item, Item::DbRow { key, .. } if key.starts_with(q)),
+            )
             .map(|&i| self.row(i, None, String::new()))
             .collect();
         match (&st.error, st.more) {

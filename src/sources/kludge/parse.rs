@@ -7,8 +7,8 @@
 //! against a scratch store with 5.18.0; the profile verbs (`profile
 //! show/set/unset`, planned for 5.19.0) from their announced shapes, with
 //! fake values, and `kludge-old-profile.txt` what 5.18.0 says to them.
-//! 3.10.0: `db rows` and `db get` (planned for 6.2.0) from their announced
-//! shapes, with fake values; `kludge-old-db-*.txt` what 6.0.1 says.
+//! 3.10.0: `db rows` and `db get` measured with Kludge 6.2.0 on a scratch
+//! store holding only fake values; `kludge-old-db-*.txt` what 6.0.1 says.
 
 use std::collections::BTreeMap;
 
@@ -607,11 +607,62 @@ pub fn db_get_args(table: &str, key: &str, reveal: bool) -> Vec<String> {
     a
 }
 
-/// `db rows … --json` (Kludge 6.2.0, announced): `{table, rows: [{key,
-/// bytes, preview, masked}], next}`; `next` is the key the next page
-/// starts after (`--after`), null at the end. Kludge masks every preview
-/// (there is no `--reveal` on rows); a `masked` one is drawn hidden all
-/// the same. The rows, and `next`.
+/// What `--prefix` gets for the typed text: the text itself, except a
+/// `hex:` prefix ending in half a byte, which goes without that digit
+/// (Kludge matches a binary key by whole bytes: `hex:0` finds nothing,
+/// `hex:00` finds them); `table_rows` then keeps the rows whose key
+/// starts with the typed text.
+pub fn db_prefix(q: &str) -> &str {
+    match q.strip_prefix("hex:") {
+        Some(h) if h.len() % 2 == 1 && h.chars().all(|c| c.is_ascii_hexdigit()) => {
+            &q[..q.len() - 1]
+        }
+        _ => q,
+    }
+}
+
+/// A binary key of 8 bytes that reads as microseconds since 1970 between
+/// 2000 and 2100 (`http/history`'s keys, `hex:00065f6bb26479e1`): that
+/// time in UTC, for the row's hint. The key itself is never changed.
+pub fn time_key(key: &str) -> Option<String> {
+    let h = key.strip_prefix("hex:")?;
+    if h.len() != 16 || !h.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let secs = (u64::from_str_radix(h, 16).ok()? / 1_000_000) as i64;
+    (946_684_800..4_102_444_800)
+        .contains(&secs)
+        .then(|| utc_words(secs))
+}
+
+/// `2026-11-04 04:20:19 UTC` (days to a date: Howard Hinnant's
+/// `civil_from_days`).
+pub fn utc_words(secs: i64) -> String {
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// `db rows … --json` (Kludge 6.2.0, measured 2026-11-04 on a scratch
+/// store): `{next, rows: [{bytes, key, masked, preview}], table}`; `next`
+/// is the last key shown, for `--after`, null at the end. A key that is
+/// not text reads `hex:<hex>` and goes back to Kludge as it is. The
+/// preview is the masked value on one line, cut at 120 characters with
+/// `...`; a `masked` one is drawn hidden all the same. The rows, and
+/// `next`.
 pub fn db_page(json: &str, table: &str) -> Result<(Vec<Built>, Option<String>), String> {
     #[derive(Deserialize)]
     struct Row {
@@ -639,12 +690,13 @@ pub fn db_page(json: &str, table: &str) -> Result<(Vec<Built>, Option<String>), 
             } else {
                 one_line(&r.preview)
             };
-            let size = human_size(r.bytes);
-            let hint = if preview.is_empty() {
-                size
-            } else {
-                format!("{size} · {preview}")
-            };
+            let mut hint = human_size(r.bytes);
+            if let Some(t) = time_key(&r.key) {
+                hint = format!("{t} · {hint}");
+            }
+            if !preview.is_empty() {
+                hint = format!("{hint} · {preview}");
+            }
             Built::leaf(
                 &r.key,
                 &hint,
@@ -659,10 +711,12 @@ pub fn db_page(json: &str, table: &str) -> Result<(Vec<Built>, Option<String>), 
     Ok((rows, p.next.filter(|k| !k.is_empty())))
 }
 
-/// `db get … --json` (Kludge 6.2.0, announced): `{table, key, value,
-/// masked, bytes}`. `value` is pretty JSON when the row parses, else its
+/// `db get … --json` (Kludge 6.2.0, measured): `{bytes, key, masked,
+/// table, value}`. `value` is pretty JSON when the row parses, else its
 /// text (`(binary, N bytes)` when it is not UTF-8); `masked`: Kludge put
-/// `********` in place of something in it, so it is never copied.
+/// `********` in place of something in it, so it is never copied. With
+/// something masked, stderr says `db get: secret values masked
+/// (--reveal shows them)` and the exit is 0: not an error.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DbValue {
     pub value: String,
@@ -1380,43 +1434,112 @@ mod tests {
     const PROFILE_UNSET: &str = include_str!("../testdata/kludge-profile-unset.json");
     const UNSET_MISSING: &str = include_str!("../testdata/kludge-profile-unset-missing.txt");
     const UNKNOWN_VERB_519: &str = include_str!("../testdata/kludge-unknown-verb-5.19.txt");
+    // Kludge 6.2.0 on a scratch store (fake values only), and 6.0.1.
+    const DB_LIST_62: &str = include_str!("../testdata/kludge-db-list-6.2.txt");
     const DB_ROWS: &str = include_str!("../testdata/kludge-db-rows.json");
     const DB_ROWS_AFTER: &str = include_str!("../testdata/kludge-db-rows-after.json");
+    const DB_ROWS_LAST: &str = include_str!("../testdata/kludge-db-rows-last.json");
+    const DB_ROWS_HISTORY: &str = include_str!("../testdata/kludge-db-rows-history.json");
     const DB_GET: &str = include_str!("../testdata/kludge-db-get.json");
     const DB_GET_REVEAL: &str = include_str!("../testdata/kludge-db-get-reveal.json");
+    const DB_GET_HISTORY: &str = include_str!("../testdata/kludge-db-get-history.json");
+    const DB_NO_ROW: &str = include_str!("../testdata/kludge-db-no-row.txt");
+    const DB_NO_TABLE: &str = include_str!("../testdata/kludge-db-no-table.txt");
+    const DB_FTS: &str = include_str!("../testdata/kludge-db-fts.txt");
+    const DB_N0: &str = include_str!("../testdata/kludge-db-n0.txt");
+    const UNKNOWN_VERB_62: &str = include_str!("../testdata/kludge-db-unknown-verb-6.2.txt");
     const OLD_DB_ROWS: &str = include_str!("../testdata/kludge-old-db-rows.txt");
     const OLD_DB_GET: &str = include_str!("../testdata/kludge-old-db-get.txt");
 
     #[test]
-    fn db_rows_and_get_shapes_and_what_6_0_1_says_to_them() {
-        // 6.0.1 (installed 2026-11-03): `db: unknown flag --json`, exit 1.
+    fn db_rows_and_get_as_6_2_0_gives_them_and_what_6_0_1_says() {
+        // 6.0.1: `db: unknown flag --json`, exit 1; 6.2.0, an unknown
+        // `db` verb: `db: unknown or malformed subcommand`, exit 2.
         assert!(needs_newer(OLD_DB_ROWS));
         assert!(needs_newer(OLD_DB_GET));
-        assert!(!needs_newer("db get: no row `x` in env/profiles"));
+        assert!(needs_newer(UNKNOWN_VERB_62));
+        // Ordinary errors, said as Kludge says them.
+        for (e, said) in [
+            (DB_NO_ROW, "no row `nope` in `env/profiles`"),
+            (DB_NO_TABLE, "no table `nope` (kludge db list names them)"),
+            (DB_FTS, "fts_notes is a full-text index, not a table"),
+        ] {
+            assert!(!needs_newer(e), "{said}");
+            assert_eq!(error_text(e), said);
+        }
+        assert!(
+            !needs_newer(DB_N0),
+            "-n 0 is a usage error, not an old Kludge"
+        );
+        // 6.2.0's `db list` reads as before.
+        let t = db_tables(DB_LIST_62);
+        assert_eq!(
+            texts(&t),
+            [
+                "env/history",
+                "env/meta",
+                "env/profiles",
+                "http/collections",
+                "http/history",
+                "http/history_body"
+            ]
+        );
         let (rows, next) = db_page(DB_ROWS, "env/profiles").unwrap();
         assert_eq!(texts(&rows), ["dev", "local"]);
+        assert_eq!(next.as_deref(), Some("local"), "the last key shown");
+        assert!(rows[0].hint.starts_with("489 B · {\"cookies\":[]"));
+        let (rows, next) = db_page(DB_ROWS_AFTER, "env/profiles").unwrap();
+        assert_eq!(texts(&rows), ["pluck-scratch", "prod"]);
         assert_eq!(
-            rows[0].hint, "812 B · ••••••••",
+            rows[0].hint, "833 B · ••••••••",
             "a masked preview is hidden"
         );
         assert_eq!(
             rows[0].item,
             Item::DbRow {
                 table: "env/profiles".into(),
-                key: "dev".into(),
+                key: "pluck-scratch".into(),
                 masked: true
             }
         );
-        assert!(rows[1].hint.starts_with("301 B · {\"env\""));
-        assert_eq!(next.as_deref(), Some("local"));
-        let (rows, next) = db_page(DB_ROWS_AFTER, "env/profiles").unwrap();
-        assert_eq!(next, None);
-        assert_eq!(rows[0].hint.split(" · ").next(), Some("2.0 KiB"));
+        assert_eq!(next.as_deref(), Some("prod"));
+        assert_eq!(db_page(DB_ROWS_LAST, "env/profiles").unwrap().1, None);
         assert!(db_page("[]", "t").is_err());
+        // Binary keys: as Kludge gives them; a time key's hint is its time.
+        let (rows, _) = db_page(DB_ROWS_HISTORY, "http/history").unwrap();
+        assert_eq!(rows[0].text, "hex:00065f6bb26479e1");
+        assert_eq!(rows[0].hint, "2026-11-04 04:20:19 UTC · 1.3 KiB · ••••••••");
+        assert_eq!(
+            time_key("hex:00065f6bb26479e1").as_deref(),
+            Some("2026-11-04 04:20:19 UTC")
+        );
+        assert_eq!(time_key("hex:0001"), None, "not 8 bytes");
+        assert_eq!(
+            time_key("hex:ffffffffffffffff"),
+            None,
+            "not a plausible time"
+        );
+        assert_eq!(time_key("dev"), None);
+        assert_eq!(utc_words(0), "1970-01-01 00:00:00 UTC");
+        assert_eq!(utc_words(951_782_400), "2000-02-29 00:00:00 UTC");
+        // Kludge matches binary keys by whole bytes.
+        assert_eq!(db_prefix("hex:00065f6bb264b"), "hex:00065f6bb264");
+        assert_eq!(db_prefix("hex:0"), "hex:");
+        assert_eq!(db_prefix("hex:00"), "hex:00");
+        assert_eq!(db_prefix("hex:0z1"), "hex:0z1");
+        assert_eq!(db_prefix("dev"), "dev");
+        // Values: masked holds Kludge's mask, never the fake secrets.
         let v = db_value(DB_GET).unwrap();
-        assert!(v.masked && v.value.contains("********") && v.bytes == 812);
+        assert!(v.masked && v.value.contains("********") && v.bytes == 833);
+        for fake in ["fake-api-token-1234", "fake-db-password-5678"] {
+            assert!(!v.value.contains(fake), "{fake}");
+        }
         let v = db_value(DB_GET_REVEAL).unwrap();
-        assert!(!v.masked && v.value.contains("fake-dev-token-0000-abcd"));
+        assert!(!v.masked && v.value.contains("fake-api-token-1234"));
+        assert!(!v.value.contains("********"));
+        // An HTTP header's value (`{key, value}`) is masked in a history row.
+        let v = db_value(DB_GET_HISTORY).unwrap();
+        assert!(v.masked && !v.value.contains("fake-bearer-9999"));
         // A value given as JSON, not a string: pretty, as itself.
         let v = db_value(r#"{"table":"t","key":"k","value":{"a":1},"masked":false,"bytes":7}"#)
             .unwrap();
@@ -1432,8 +1555,15 @@ mod tests {
             ]
         );
         assert_eq!(
-            db_get_args("t", "k", true),
-            ["db", "get", "t", "k", "--reveal", "--json"]
+            db_get_args("http/history", "hex:00065f6bb26479e1", true),
+            [
+                "db",
+                "get",
+                "http/history",
+                "hex:00065f6bb26479e1",
+                "--reveal",
+                "--json"
+            ]
         );
         // A full-text index is never a table, wherever its line is.
         let t = db_tables(

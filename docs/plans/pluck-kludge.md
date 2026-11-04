@@ -650,6 +650,27 @@ The user wants to see what is in a table.
     Both verbs read the store directly, without the server. Vector
     tables give the payload without the embedding.
 
+- 6.2.0 as installed (2026-11-04, measured on a scratch store with a
+  fake profile, a fake curl and one send): the shapes above, keys
+  sorted (`{next, rows: [{bytes, key, masked, preview}], table}`,
+  `{bytes, key, masked, table, value}`); `next` is the last key shown,
+  for `--after`. The preview is the masked value on one line
+  (whitespace collapsed, control characters `?`, 120 characters with
+  `...`). A key that is not UTF-8 is `hex:<hex>` (`http/history`'s are
+  8-byte microsecond times) and `--prefix`, `--after` and `get` take
+  that form back; a prefix matches whole bytes (`hex:0` finds nothing,
+  `hex:00` finds them). A masked `get` says `db get: secret values
+  masked (--reveal shows them)` on stderr, exit 0. Masking also covers
+  `{key, value[, secret]}` objects (profile vars, HTTP headers and
+  params, Authorization / Cookie / Set-Cookie), arrays under
+  secret-looking keys and every `env/profiles` cookie value. Exit 1:
+  `` no table `x` (kludge db list names them) ``, `` no row `k` in `t`
+  ``, `<name> is a full-text index, not a table`; exit 2: `-n 0`, and an
+  unknown `db` verb (`db: unknown or malformed subcommand`, which
+  `needs_newer` matches). 6.1.0 removed `migrate-lance`, `db
+  restore-lance` and `migrate-sled`; Pluck never named them (Help rows
+  are Kludge's own `--help`).
+
 ### Decisions
 
 1. **A table is a level of its rows.** `Item::DbTable { name }` is a
@@ -679,6 +700,11 @@ The user wants to see what is in a table.
    level; a value view says the same.
 7. Typing at the DB level finds tables by name (still levels); `fts_*`
    are never tables, wherever their line is.
+8. **Binary keys** are passed through as Kludge gives them (`hex:…`).
+   A typed `hex:` prefix ending in half a byte is sent without its last
+   digit and the rows are filtered by the whole text. An 8-byte key
+   that reads as a time between 2000 and 2100 gets its UTC time first
+   in the hint; the label stays the key.
 
 ### Files
 
@@ -712,6 +738,13 @@ The user wants to see what is in a table.
 - Live, scratch store (`KLUDGE_DB_PATH`, `XDG_RUNTIME_DIR`, `HOME` in a
   scratch dir) with a fake profile and a fake curl imported, Kludge
   6.0.1: `db list` 20 ms, each table's level the newer-Kludge row (`db
-  rows` exit 1 in 18 ms). The 6.2.0 shapes only by fixtures until it
-  is installed; `kludge_live_scratch_db_rows` then shows rows, values
-  masked and revealed, and a prefix.
+  rows` exit 1 in 18 ms).
+- Live, the same with 6.2.0 (2026-11-04), `PLUCK_ISOLATED=1` so nothing
+  reaches the system clipboard: `db list` 17–18 ms, `db rows` 11–20
+  ms, `db get` 11–17 ms. The masked `pluck-scratch` row hidden and
+  holding none of its fake secrets; revealed, equal to `db get
+  --reveal`'s value and holding them; `Ctrl+c` revealed and masked
+  (fetched) both `copied the value`. `http/history`'s two `hex:` keys
+  with their UTC time, revealed; a 13-digit hex prefix found 1 row. The
+  3.9.0 scratch live tests (imports, a collection run, profile env)
+  pass on 6.2.0 too.

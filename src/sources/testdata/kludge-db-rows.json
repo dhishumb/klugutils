@@ -1,1 +1,18 @@
-{"table":"env/profiles","rows":[{"key":"dev","bytes":812,"preview":"{\"env\":{\"AWS_REGION\":\"eu-west-1\"},\"http\":{\"API_TOKEN\":\"********\",\"baseUrl\":\"http://127.0.0.1:8080\"}}","masked":true},{"key":"local","bytes":301,"preview":"{\"env\":{},\"http\":{\"baseUrl\":\"http://127.0.0.1:8080\"}}","masked":false}],"next":"local"}
+{
+  "next": "local",
+  "rows": [
+    {
+      "bytes": 489,
+      "key": "dev",
+      "masked": false,
+      "preview": "{\"cookies\":[],\"env\":[{\"key\":\"AWS_REGION\",\"secret\":false,\"value\":\"\"},{\"key\":\"CLOUD_LOGIN_URL\",\"secret\":false,\"value\":\"..."
+    },
+    {
+      "bytes": 491,
+      "key": "local",
+      "masked": false,
+      "preview": "{\"cookies\":[],\"env\":[{\"key\":\"AWS_REGION\",\"secret\":false,\"value\":\"\"},{\"key\":\"CLOUD_LOGIN_URL\",\"secret\":false,\"value\":\"..."
+    }
+  ],
+  "table": "env/profiles"
+}

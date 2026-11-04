@@ -11,7 +11,9 @@ view does not actually show data".
   The search field names the table with its rows and size. 200 rows at
   a time; a last **more…** row loads the next 200 (`--after`). Typing
   lists the keys that start with it (`--prefix`, after a short pause).
-  `Ctrl+c` copies a row's key. 3.9.0 repeated the `db list` line.
+  `Ctrl+c` copies a row's key. A key that is not text shows as Kludge
+  gives it (`hex:…`, passed back as it is); `http/history`'s time keys
+  show their time in grey. 3.9.0 repeated the `db list` line.
 - **A row's value.** `Enter` on a row shows it (`kludge db get`, pretty
   JSON when it is JSON). A value Kludge masked is hidden until
   `Ctrl+e`, which fetches it with `--reveal`; a second `Ctrl+e`, leaving
@@ -21,7 +23,8 @@ view does not actually show data".
   in the view, `… truncated`, and copied whole.
 - **Read-only.** Nothing deletes, drops or compacts from Pluck.
 - These need Kludge 6.2.0 (`db rows`, `db get`); with an older one a
-  table's level says `needs a newer Kludge (update Kludge)`.
+  table's level says `needs a newer Kludge (update Kludge)`. Measured
+  with 6.2.0 on a scratch store: `db rows` and `db get` 11–20 ms.
 - At the DB level, typing finds tables by name; the full-text indexes
   `db list` prints after its total are never listed as tables.
 
