@@ -6,6 +6,8 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [6.4.0] — 2026-11-04
+
 ### Added
 
 - `kludge http import --curl <cmd|-> [--collection <name>] [--folder
@@ -38,9 +40,10 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ### Upgrading
 
-**Protocol 18** (`HttpCurlImport` / `HttpCurlImported`): restart the
-server after installing (`kludge server restart`); an old server
-refuses the new client with that advice.
+`git fetch --tags && git checkout v6.4.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. **Protocol 18** (`HttpCurlImport` /
+`HttpCurlImported`): the restart is needed; an old server refuses the
+new client with that advice. Nothing else to do.
 
 ## [6.3.1] — 2026-11-04
 
