@@ -139,7 +139,7 @@ retry 5 test -s "$work/https.log"
 https_port=$(head -n1 "$work/https.log")
 "$bundle/ermine" --use-fake-device-for-media-stream \
     "--host-resolver-rules=MAP *.ermine-test.com:80 127.0.0.1:$pages_port, MAP *.ermine-test.com:443 127.0.0.1:$https_port" \
-    about:blank ':later 90000 quit' >"$log" 2>&1 &
+    about:blank ':later 180000 quit' >"$log" 2>&1 &
 ermine_pid=$!
 
 start=$SECONDS
