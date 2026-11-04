@@ -1,0 +1,62 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>webrtc</title>
+<body style="font: 15px sans-serif; margin: 20px">
+<h1>WebRTC loopback</h1>
+<p>Two peer connections in this page connect to each other the way a video call's two ends
+do (offer, answer, ICE candidates handed over directly, no STUN or TURN server) and send
+a message over a data channel. <code>window.rtc</code> holds <code>{state, message,
+candidates}</code>: the connection state (<code>connected</code> when it worked), the
+message received, and the candidates each end gathered (type and address), which
+<code>content.webrtc_ip_handling_policy</code> decides. The title becomes
+<code>rtc STATE</code>.</p>
+<pre id="log"></pre>
+<script>
+"use strict";
+const rtc = { state: "new", message: null, candidates: [] };
+window.rtc = rtc;
+function done(state) {
+    rtc.state = state;
+    document.getElementById("log").textContent = JSON.stringify(rtc, null, 1);
+    document.title = "rtc " + state;
+}
+async function run() {
+    // `?media`: with the camera and microphone granted first, as in a call, the candidates
+    // carry the machine's addresses; without, Chromium hides them behind mDNS names
+    // (`*.local`).
+    if (new URLSearchParams(location.search).has("media")) {
+        const s = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+        rtc.media = s.getTracks().length;
+    }
+    const a = new RTCPeerConnection(), b = new RTCPeerConnection();
+    for (const [from, to, name] of [[a, b, "a"], [b, a, "b"]]) {
+        from.onicecandidate = (e) => {
+            if (e.candidate) {
+                const c = e.candidate;
+                rtc.candidates.push(name + " " + c.type + " " + c.protocol + " " + c.address);
+                to.addIceCandidate(c).catch((err) => rtc.candidates.push("error " + err));
+            }
+        };
+    }
+    a.onconnectionstatechange = () => {
+        if (a.connectionState === "failed") {
+            done("failed");
+        }
+    };
+    b.ondatachannel = (e) => {
+        e.channel.onmessage = (m) => {
+            rtc.message = m.data;
+            done(a.connectionState === "connected" ? "connected" : a.connectionState);
+        };
+    };
+    const ch = a.createDataChannel("call");
+    ch.onopen = () => ch.send("hello over " + a.sctp.transport.iceTransport.getSelectedCandidatePair().local.type);
+    await a.setLocalDescription(await a.createOffer());
+    await b.setRemoteDescription(a.localDescription);
+    await b.setLocalDescription(await b.createAnswer());
+    await a.setRemoteDescription(b.localDescription);
+    setTimeout(() => rtc.state === "new" && done("timeout " + a.connectionState), 15000);
+}
+run().catch((e) => done("error " + e));
+</script>
+</body>
