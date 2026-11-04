@@ -769,7 +769,7 @@ each:
     every `/`, so the request sat under folders `POST ` › `v1` that do
     not exist. kludge-99 confirmed the import is not async (with a server
     it writes SQLite before it answers), and a scratch server measured
-    the same. Kludge's announced `collection` / `folder` / `name` fields
+    the same. Kludge 6.4.0's `collection` / `folder` / `name` fields
     key the tree; without them `path_parts` ends the folders at the
     first segment that starts with the method and a space, or is empty.
     A reload asked for while HTTP is being listed marks it `stale`
@@ -799,8 +799,20 @@ each:
     lists it, until the collection, folder or name is edited. Config
     `kludge_import_collection` is the collection last imported into
     (`config::try_update`, which a unit test's panel, with no loaded
-    config, skips). With a server running, Kludge hands the command to
-    it in `$TMPDIR/kludge-curl-<pid>.curl`, gone after the import.
+    config, skips). 6.4.0 (measured on a scratch store): a refusal is one
+    plain line naming the flag first (`http import: --collection `a/b`:
+    a collection name has no /`, `--folder `a//b`: an empty folder name`,
+    `--curl: the command starts with `curl``, `--name: a name, not
+    empty`, exit 2 with the usage after it, which `error_text` now stops
+    at; a taken name `request `x` already exists in shop/orders (--replace
+    overwrites it)`, exit 1), so `refusal_about` reads the flag. A `/` in
+    the collection and an empty folder part are refused by the form
+    before Kludge is asked. Collection and folder names match ignoring
+    case (`--collection Shop` imports into `shop`), so `is_new` and the
+    suggestions compare that way. Kludge trims each folder part and the
+    slashes at the ends. The dry run's `url` has no query (`query` has
+    it). With a server the command goes over the socket (6.3.1 used a
+    temporary file).
 
 ## Gotchas, in the order we hit them
 
@@ -1027,8 +1039,8 @@ never the copied value, a big value cut in the view and whole for
 copying, a missing key's message, the newer-Kludge row, `hex:` keys
 passed back as they are, a half-byte hex prefix, a time key's UTC hint),
 Kludge 3.11.0 (6.3.1's `http ls` with `/` in request names on a scratch
-store, and the announced `collection`/`folder`/`name` listing, dry run
-and import answers with fake values: one row `POST /v1/orders` under
+store, and 6.4.0's `collection`/`folder`/`name` listing, dry run,
+import answers and refusals on a scratch store with fake values: one row `POST /v1/orders` under
 `curl`, not folders `POST ` › `v1`; the Import curl row and `Ctrl+Enter`
 opening the form; the clipboard curl, the dry run's preview and name on
 stdin only, Kludge's message for a non-curl command, a typed name kept;
@@ -1161,7 +1173,12 @@ keychain is manual:
   command-only form): no server, `--help` 22 ms, import 16 ms, `http ls`
   25 ms; through a scratch server (its log says `kludge server:
   imported curl (curl)`), 15, 14 and 12 ms; both land on `curl` › `POST
-  /v1/orders`
+  /v1/orders`. With 6.4.0 it also runs a dry run (12–19 ms, nothing
+  fake in it), a named import into a new collection and folder, the
+  collection in other case reused, a taken name then `--replace`, a name
+  with `/` (one row `POST GET a/b`), each import 17–19 ms and each jump
+  12–46 ms, without a server and through a scratch 6.4.0 server (its
+  log: `imported`, `imported`, `replaced`, `imported`)
 - The form by eye: a scratch daemon (`PLUCK_HOME` under `$TMPDIR`,
   `PLUCK_ISOLATED=1`), `pluck copy` a fake curl, `pluck import-curl`, then
   `screencapture -x -R<x>,<y>,640,478` with the position from the log's

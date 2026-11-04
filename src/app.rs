@@ -2301,6 +2301,12 @@ impl PluckApp {
                 let tag = match f {
                     Field::Curl => String::new(),
                     Field::Collection if form.collection.trim().is_empty() => "required".into(),
+                    Field::Collection if form.collection.contains('/') => {
+                        "a collection name has no /".into()
+                    }
+                    Field::Folder if form::folder_problem(&form.folder).is_some() => {
+                        "an empty folder name".into()
+                    }
                     Field::Collection if k.is_new(f) => "new collection".into(),
                     Field::Folder if k.is_new(f) => "new folder".into(),
                     Field::Folder => "optional".into(),
@@ -4745,7 +4751,7 @@ mod tests {
         assert_eq!(app.wanted_rows(0), FORM_ROWS);
         settle_form(&mut app, &ctx, known);
         assert_eq!(app.form_fields(), Field::ALL);
-        assert_eq!(form(&app).name, "POST /v1/orders");
+        assert_eq!(form(&app).name, "POST /v1/login");
         let footer = app.footer_text();
         assert_eq!(
             footer,
@@ -4859,10 +4865,10 @@ mod tests {
         // (The first crumb names the profile once `profile list` is back.)
         let crumbs = app.registry.kludge.as_ref().unwrap().crumbs(&path(&app));
         assert_eq!(crumbs[1..], ["HTTP", "Orders", "v1"]);
-        assert_eq!(texts(&app)[app.selected], "POST /v1/orders");
+        assert_eq!(texts(&app)[app.selected], "POST /v1/login");
         assert_eq!(
             app.status.as_ref().map(|s| s.0.as_str()),
-            Some("added POST /v1/orders to Orders")
+            Some("added POST /v1/login to Orders")
         );
         assert_eq!(
             app.cfg.kludge_import_collection, "Orders",

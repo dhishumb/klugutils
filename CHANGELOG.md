@@ -10,8 +10,8 @@ did not even show in pluck".
 - **Fixed: a request whose name has `/` landed in folders that are not
   there.** Kludge names an imported `curl -X POST …/v1/orders` `POST
   /v1/orders`, and Pluck split the request's path on every `/`, so it
-  showed as `curl` › `POST ` › `v1` › `POST orders`. With a Kludge that
-  lists each request's collection, folder and name, Pluck builds HTTP
+  showed as `curl` › `POST ` › `v1` › `POST orders`. Kludge 6.4.0 lists
+  each request's collection, folder and name, and Pluck builds HTTP
   from those; with 6.3.1 a name that starts with its method (or with `/`)
   stays one name. Requests whose name starts with their method show the
   name alone (`POST /v1/orders`).
@@ -23,7 +23,7 @@ did not even show in pluck".
   panel, as the note editor opens: **Curl command** (the newest one you
   copied, editable, so pasting works), **Preview** (method and URL,
   headers, query, body and auth as Kludge would store them, secrets as
-  dots, from a dry run as you type), **Collection** (required; your
+  dots; the query as its own lines, from a dry run as you type), **Collection** (required; your
   collections offered as you type, `new collection` for a name that is
   not there; the last one you used is filled in), **Folder** (optional;
   that collection's folders offered) and **Request name** (Kludge's name
@@ -41,8 +41,12 @@ did not even show in pluck".
   the request: the form has the command and its method and URL, says
   `needs a newer Kludge to name the collection and request`, and
   `Ctrl+Enter` imports into `curl` as before, then shows the request.
-  Naming, the dry run and `--replace` need the newer Kludge (announced
-  for 6.4.0).
+  Naming, the dry run and `--replace` need Kludge 6.4.0.
+- **Kludge's names are checked before it is asked:** a `/` in a
+  collection name and an empty folder part (`a//b`) are said under the
+  field, as 6.4.0 would say them. A collection or folder in other case
+  (`Shop` for `shop`) is the same one, as in Kludge, so it is not marked
+  `new collection`.
 - The command goes to Kludge on stdin, never on a command line or in the
   log; closing the panel drops it.
 

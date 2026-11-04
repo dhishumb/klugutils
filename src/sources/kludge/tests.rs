@@ -39,13 +39,16 @@ const DB_GET_HISTORY: &str = include_str!("../testdata/kludge-db-get-history.jso
 const DB_NO_ROW: &str = include_str!("../testdata/kludge-db-no-row.txt");
 const OLD_DB_ROWS: &str = include_str!("../testdata/kludge-old-db-rows.txt");
 const OLD_DB_GET: &str = include_str!("../testdata/kludge-old-db-get.txt");
-// 3.11.0: what 6.3.1 says to the form's flags (measured on a scratch
-// store), and the announced shapes of the newer ones (fake values).
+// 3.11.0: what 6.3.1 and 6.4.0 say to the form's flags (measured on a
+// scratch store, fake values only).
 const OLD_IMPORT_HELP: &str = include_str!("../testdata/kludge-old-import-help.txt");
 const OLD_IMPORT_DRY_RUN: &str = include_str!("../testdata/kludge-old-import-dry-run.txt");
 const IMPORT_HELP: &str = include_str!("../testdata/kludge-import-help.txt");
 const DRY_RUN: &str = include_str!("../testdata/kludge-import-dry-run.json");
 const IMPORT_TAKEN: &str = include_str!("../testdata/kludge-import-taken.txt");
+const IMPORT_NOT_CURL: &str = include_str!("../testdata/kludge-import-not-curl.txt");
+const IMPORT_SLASH: &str = include_str!("../testdata/kludge-import-slash-collection.txt");
+const IMPORT_EMPTY_FOLDER: &str = include_str!("../testdata/kludge-import-empty-folder.txt");
 
 /// `db rows <table> --prefix <p>`: the table's fixture rows whose key
 /// starts with `p`, one page.
@@ -103,11 +106,16 @@ impl Fake {
                 }),
             )
         };
+        let old = self.old_import.load(Ordering::Relaxed);
         if curl_command(cmd).is_none() {
-            return fail(1, IMPORT_BAD);
+            return if old {
+                fail(1, IMPORT_BAD)
+            } else {
+                fail(2, IMPORT_NOT_CURL)
+            };
         }
         let flag = |f: &str| a.iter().position(|x| *x == f).and_then(|i| a.get(i + 1));
-        if self.old_import.load(Ordering::Relaxed) {
+        if old {
             if a.len() > 4 {
                 return fail(1, OLD_IMPORT_DRY_RUN);
             }
@@ -122,6 +130,21 @@ impl Fake {
         let (Some(c), Some(n)) = (flag("--collection"), flag("--name")) else {
             return fail(2, "http import: usage");
         };
+        if c.contains('/') {
+            return fail(2, IMPORT_SLASH);
+        }
+        if flag("--folder").is_some_and(|f| f.contains("//")) {
+            return fail(2, IMPORT_EMPTY_FOLDER);
+        }
+        // A collection is matched ignoring case (`Shop` is `shop`).
+        let listed: Vec<serde_json::Value> = serde_json::from_str(&self.http_ls()).unwrap();
+        let known = listed.iter().find_map(|r| {
+            let c0 = r["path"].as_str()?.split('/').next()?;
+            (c0.to_lowercase() == c.to_lowercase()).then(|| c0.to_string())
+        });
+        let created = known.is_none();
+        let c = known.unwrap_or_else(|| c.to_string());
+        let c = c.as_str();
         if *n == "taken" && !a.contains(&"--replace") {
             return fail(1, IMPORT_TAKEN);
         }
@@ -136,7 +159,7 @@ impl Fake {
         }));
         let answer = serde_json::json!({
             "collection": c, "folder": folder, "name": n, "path": path,
-            "created_collection": true
+            "created_collection": created
         });
         ok(answer.to_string(), "")
     }
@@ -291,7 +314,7 @@ impl Runner for Fake {
             ["http", "import", "--help"] if self.old_import.load(Ordering::Relaxed) => {
                 usage(1, OLD_IMPORT_HELP)
             }
-            ["http", "import", "--help"] => said(IMPORT_HELP),
+            ["http", "import", "--help"] => ok(IMPORT_HELP),
             ["http", "import", p] if p.ends_with("random.json") => usage(1, IMPORT_BAD),
             ["http", "import", ..] => said(IMPORT),
             ["http", "run", ..] => ok(HTTP_RUN),
@@ -1161,10 +1184,10 @@ fn the_import_curl_row_opens_the_form_with_the_clipboard_curl_and_a_preview() {
     };
     assert_eq!(
         (p.method.as_str(), p.name.as_str()),
-        ("POST", "POST /v1/orders")
+        ("POST", "POST /v1/login")
     );
-    assert!(p.headers[1].masked && p.query[1].masked);
-    assert_eq!(form.name, "POST /v1/orders", "the preview's name");
+    assert!(p.headers[0].masked && p.query[1].masked);
+    assert_eq!(form.name, "POST /v1/login", "the preview's name");
     assert!(!form.name_typed);
     // The dry run had the command on stdin, never on the command line.
     let inputs = f.inputs.lock().unwrap().clone();
@@ -1193,7 +1216,7 @@ fn the_import_curl_row_opens_the_form_with_the_clipboard_curl_and_a_preview() {
     }
     assert_eq!(
         k.form().unwrap().preview,
-        form::Preview::Failed("http import --curl: the command starts with `curl`".into())
+        form::Preview::Failed("http import: --curl: the command starts with `curl`".into())
     );
     // A name of one's own is kept when the preview comes back.
     let fm = k.form_mut().unwrap();
@@ -1317,7 +1340,7 @@ fn a_taken_name_is_said_under_the_name_and_ctrl_enter_again_replaces_it() {
     assert_eq!(
         form.refusal(About::Name),
         Some(
-            "http import: a request `create order` is already in Orders/v1/admin (--replace overwrites it)"
+            "http import: request `POST /v1/items` already exists in shop/orders/new (--replace overwrites it)"
         )
     );
     assert!(form.offers_replace());
@@ -1337,6 +1360,44 @@ fn a_taken_name_is_said_under_the_name_and_ctrl_enter_again_replaces_it() {
     assert_eq!(imp.name, "taken");
     let last = form_imports(&f).pop().unwrap().0;
     assert_eq!(last.last().map(String::as_str), Some("--replace"));
+}
+
+/// Kludge 6.4.0 matches a collection ignoring case, and refuses a `/` in
+/// one and an empty folder part (exit 2): the form says so first, under
+/// the field, and calls nothing.
+#[test]
+fn a_collection_in_other_case_is_reused_and_bad_names_are_said_before_kludge() {
+    let (mut k, f) = fake();
+    open_form(&mut k, Some(ORDER_CURL), "MYTESTCOLLECTION");
+    use form::Field::{Collection, Folder};
+    assert!(!k.is_new(Collection), "MyTestCollection, in other case");
+    assert!(k.suggestions(Collection).is_empty(), "not itself again");
+    k.submit_form(&waker()).unwrap();
+    let imp = imported_soon(&mut k).expect("imported");
+    assert_eq!(imp.collection, "MyTestCollection");
+    assert!(!imp.created_collection);
+    // A `/` in the collection, an empty folder part: refused here.
+    let before = form_imports(&f).len();
+    k.form_mut().unwrap().collection = "a/b".into();
+    assert_eq!(k.submit_form(&waker()), Err(Collection));
+    assert_eq!(
+        k.form().unwrap().refusal(About::Collection),
+        Some("`a/b`: a collection name has no /")
+    );
+    let fm = k.form_mut().unwrap();
+    fm.collection = "shop".into();
+    fm.folder = "orders//new".into();
+    assert_eq!(k.submit_form(&waker()), Err(Folder));
+    assert_eq!(
+        k.form().unwrap().refusal(About::Folder),
+        Some("`orders//new`: an empty folder name")
+    );
+    assert_eq!(form_imports(&f).len(), before, "Kludge was not asked");
+    // Outer slashes and spaces are fine (Kludge trims them too).
+    assert_eq!(form::folder_problem(" /orders/new/ "), None);
+    assert_eq!(form::folder_problem(""), None);
+    assert_eq!(form::clean_folder(" /Orders / new/ "), "Orders/new");
+    assert!(form::same_name("Shop", "shop"));
 }
 
 #[test]
@@ -2538,9 +2599,11 @@ fn kludge_live_scratch_db_rows() {
 /// Live (3.11.0), a SCRATCH store only (as above): the Import curl form
 /// against the installed Kludge, with or without a scratch server
 /// (`XDG_RUNTIME_DIR` short, in the scratch dir: never the real one).
-/// Imports a fake `curl -X POST …/v1/orders` (its name has `/`s), then
-/// finds it in HTTP as one row. Prints names, paths and yes/no answers,
-/// never the command or a value.
+/// 6.4.0 and newer: a dry run; a named import into a new collection and
+/// folder; the same collection in other case reused; a taken name, then
+/// `--replace`; a name with `/` one row; each found by the jump. Older:
+/// the import into `curl` and its jump. Prints names, paths and yes/no
+/// answers, never the command or a value.
 #[test]
 #[ignore]
 fn kludge_live_scratch_import_form() {
@@ -2553,14 +2616,11 @@ fn kludge_live_scratch_import_form() {
     let bin = detect().expect("kludge installed");
     let mut k = KludgeSource::new(bin);
     settle(&mut k, &[], "", |k| k.active.is_some());
+    let cmd = "curl -X POST 'https://h.test/v1/login?page=2&api_key=fake-key-1111' \
+        -H 'Authorization: Bearer fake-token-0000' -H 'Content-Type: application/json' \
+        -d '{\"user\":\"me\",\"password\":\"fake-pass-2222\"}'";
     let t = Instant::now();
-    open_form(
-        &mut k,
-        Some(
-            "curl -X POST https://api.example.test/v1/orders -H 'Authorization: Bearer fake-token-0000' -d '{\"item\":\"x\"}'",
-        ),
-        "",
-    );
+    open_form(&mut k, Some(cmd), "");
     eprintln!(
         "support: {:?}, collections: {:?} ({} ms)",
         k.import_support(),
@@ -2569,47 +2629,101 @@ fn kludge_live_scratch_import_form() {
     );
     let newer = k.import_support().is_some_and(form::Support::newer);
     match &k.form().unwrap().preview {
-        form::Preview::Ready(p) => eprintln!(
-            "preview: {} {} name {:?}, {} headers ({} masked), body {:?}",
-            p.method,
-            p.url,
-            p.name,
-            p.headers.len(),
-            p.headers.iter().filter(|h| h.masked).count(),
-            p.body.as_ref().map(|b| b.kind.clone())
-        ),
+        form::Preview::Ready(p) => {
+            let shown = format!("{p:?}");
+            eprintln!(
+                "preview: {} {} name {:?}; headers {:?}; query {:?}; body {:?}; auth {:?}; \
+                 a fake secret in it: {}",
+                p.method,
+                p.url,
+                p.name,
+                p.headers
+                    .iter()
+                    .map(|h| (&h.key, h.masked))
+                    .collect::<Vec<_>>(),
+                p.query
+                    .iter()
+                    .map(|h| (&h.key, h.masked))
+                    .collect::<Vec<_>>(),
+                p.body.as_ref().map(|b| b.kind.clone()),
+                p.auth,
+                shown.contains("fake-")
+            );
+            assert!(!shown.contains("fake-"), "secrets masked by Kludge");
+        }
         other => eprintln!("preview: {other:?}"),
     }
-    if newer {
-        let f = k.form_mut().unwrap();
-        f.collection = "Fake Orders".into();
-        f.folder = "v1".into();
+    // One import as the form does it; where it went, and the jump to it.
+    let import = |k: &mut KludgeSource, c: &str, folder: &str, name: &str| {
+        // As typing would: only what changes is edited (an edit
+        // withdraws the offer to replace).
+        if newer {
+            let f = k.form_mut().unwrap();
+            for (field, v) in [
+                (form::Field::Collection, c),
+                (form::Field::Folder, folder),
+                (form::Field::Name, name),
+            ] {
+                if !(field == form::Field::Name && v.is_empty()) && f.text(field) != v {
+                    *f.text_mut(field) = v.into();
+                    f.edited(field);
+                }
+            }
+        }
+        let t = Instant::now();
+        k.submit_form(&waker()).unwrap();
+        let imp = imported_soon(k);
+        let ms = t.elapsed().as_millis();
+        let Some(imp) = imp else {
+            let f = k.form().unwrap();
+            eprintln!(
+                "refused in {ms} ms: {:?}; offers --replace: {}",
+                f.refused,
+                f.offers_replace()
+            );
+            return None;
+        };
+        eprintln!(
+            "imported in {ms} ms: collection {:?} folder {:?} name {:?} path {:?} new {}",
+            imp.collection, imp.folder, imp.name, imp.path, imp.created_collection
+        );
+        let t = Instant::now();
+        k.jump_to(imp.path.clone());
+        let (path, row) = jump_soon(k).expect("the jump");
+        let rows = k.rows_at(&path, 0, "");
+        eprintln!(
+            "  jump in {} ms: {:?} row {:?}",
+            t.elapsed().as_millis(),
+            &k.crumbs(&path)[1..],
+            texts(&rows).get(row)
+        );
+        assert!(
+            texts(&rows)[row].ends_with(&imp.name),
+            "one row, named as Kludge named it"
+        );
+        Some(imp)
+    };
+    if !newer {
+        import(&mut k, "", "", "").expect("imported into curl");
+        k.close_form();
+        return;
     }
-    let t = Instant::now();
-    k.submit_form(&waker()).unwrap();
-    let imp = imported_soon(&mut k).expect("imported");
-    eprintln!(
-        "imported in {} ms: collection {:?} folder {:?} name {:?} path {:?} new {}",
-        t.elapsed().as_millis(),
-        imp.collection,
-        imp.folder,
-        imp.name,
-        imp.path,
-        imp.created_collection
-    );
-    let t = Instant::now();
-    k.jump_to(imp.path.clone());
-    let (path, row) = jump_soon(&mut k).expect("the jump");
-    let rows = k.rows_at(&path, 0, "");
-    eprintln!(
-        "jump in {} ms: {:?} row {:?}",
-        t.elapsed().as_millis(),
-        k.crumbs(&path),
-        texts(&rows).get(row)
-    );
+    let first = import(&mut k, "Fake Shop", "orders/new", "").expect("a new collection");
+    assert!(first.created_collection);
+    let again = import(&mut k, "FAKE SHOP", "Orders/New", "second").expect("reused");
+    assert_eq!(again.collection, "Fake Shop", "the same collection");
+    assert!(!again.created_collection);
     assert!(
-        texts(&rows)[row].ends_with(&imp.name),
-        "one row, named as Kludge named it"
+        import(&mut k, "Fake Shop", "orders/new", "second").is_none(),
+        "taken"
     );
+    assert!(k.form().unwrap().offers_replace());
+    let replaced = import(&mut k, "Fake Shop", "orders/new", "second").expect("replaced");
+    assert_eq!(replaced.path, again.path);
+    let slash = import(&mut k, "Fake Shop", "", "GET a/b").expect("a name with /");
+    assert_eq!(slash.path, "Fake Shop/GET a/b");
+    // Refused before Kludge is asked.
+    k.form_mut().unwrap().collection = "a/b".into();
+    eprintln!("a/b: {:?}", k.submit_form(&waker()));
     k.close_form();
 }

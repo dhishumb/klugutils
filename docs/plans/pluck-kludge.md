@@ -805,9 +805,26 @@ to seeit".
   - `http import --help` prints the usage. The server protocol goes 17 →
     18; a client and server that differ refuse to talk, and Kludge says
     so (shown as it is).
-- With a server running, the CLI hands the command to the server in a
-  temporary file (`$TMPDIR/kludge-curl-<pid>.curl`, named in the server's
-  log); it was gone after the import.
+- With a server running, 6.3.1's CLI hands the command to the server in
+  a temporary file (`$TMPDIR/kludge-curl-<pid>.curl`, named in the
+  server's log); it was gone after the import.
+- **6.4.0 as installed** (same day, protocol v18; measured on a scratch
+  store with fake values, fixtures `kludge-import-*`,
+  `kludge-http-ls-fields.json`): the shapes above, keys sorted.
+  `--help` prints the usage on stdout, exit 0. The dry run's `url` has
+  no query string (the query is in `query`); its stderr says `http
+  import: dry run, nothing saved; secret values masked`. An import says
+  `http import: added `POST /v1/items` in shop/orders/new (new
+  collection)` (`replaced …` with `--replace`). Collection and folder
+  names match ignoring case (`--collection Shop --folder Orders/New`
+  went into `shop/orders/new`), each folder part and the slashes at the
+  ends are trimmed. Refusals are one plain line naming the flag: exit 1
+  `request `x` already exists in shop/orders/new (--replace overwrites
+  it)`; exit 2, followed by the usage, `--collection `a/b`: a collection
+  name has no /`, `--folder `a//b`: an empty folder name`, `--curl: the
+  command starts with `curl``, `--collection: a name, not empty`,
+  `--name: a name, not empty`. A default name taken gets ` (2)`. With a
+  server the command goes over the socket; no temporary file.
 
 ### Decisions
 
@@ -862,9 +879,15 @@ to seeit".
    again, and once the request is in the listing (found by the answer's
    `path`) the levels down to it open with it highlighted; the footer
    says `added <name> to <collection>`. Refused: the form stays, with
-   Kludge's message under the field it is about (`taken`, `already`,
-   `--replace` → name; `folder`; `collection`; `curl`, `command`, `url` →
-   the command; `protocol`, `server` and anything else under the form).
+   Kludge's message under the field it is about: the flag 6.4.0 names
+   first (`--collection`, `--folder`, `--name`, `--curl`), a taken name
+   (`already exists in … (--replace overwrites it)`) under the name,
+   anything else (a protocol mismatch, a timeout) under the form; a
+   usage error's usage text is left out (`error_text` stops at
+   `usage:`). A `/` in the collection and an empty folder part are said
+   under their field before Kludge is asked, in Kludge's words. Names
+   compare ignoring case, as Kludge matches them, for `new collection`,
+   `new folder` and the suggestions.
    A taken name, when `--help` lists `--replace`, offers `Ctrl+Enter
    again replaces it` until the collection, folder or name changes.
    The run view is gone for curl imports; Import file… keeps it.
@@ -937,5 +960,18 @@ to seeit".
   With 6.3.1: the command alone and the newer-Kludge line. Nothing was
   typed into the panel (no synthesized keys); the suggestion list and
   the jump are measured by the tests above, not by eye.
-- With 6.4.0, when it is installed: the dry run, a named import, a
-  taken name and `--replace`, against a scratch store.
+- Live with 6.4.0 (2026-11-04), scratch store, without a server and
+  through a scratch 6.4.0 server: `--help` 11–12 ms (newer, `--replace`),
+  the dry run 12–19 ms (method, url without the query, two headers and
+  two query parameters with the secret ones masked, json body, bearer;
+  no fake value in it), a named import into the new collection `Fake
+  Shop`, folder `orders/new` (`created_collection` true), the same
+  collection as `FAKE SHOP` / `Orders/New` reused (false), the taken name
+  refused under the name with `--replace` offered, then replaced (same
+  path; the server's log says `replaced`), a name `GET a/b` one row
+  `POST GET a/b` under `Fake Shop`, `a/b` as a collection refused by the
+  form; each import 17–19 ms, each jump 12–46 ms and on the new request.
+  The 3.9.0 and 3.10.0 scratch live tests (imports, a collection run
+  against a throwaway server on 127.0.0.1:8080, profile env, DB rows)
+  pass on 6.4.0. The form in a scratch daemon against 6.4.0: the real
+  dry run's preview, the query on its own lines, the secrets as dots.

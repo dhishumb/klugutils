@@ -7,9 +7,10 @@
 //! (`--collection --folder --name --json`). The command goes on stdin,
 //! never on the command line or in the log.
 //!
-//! What this Kludge's `http import` takes is asked once (`--help`): an
-//! older one (6.3.1) only imports into the `curl` collection, under a
-//! name of its own, so the form then offers only that. Either way the
+//! What this Kludge's `http import` takes is asked once (`--help`;
+//! 6.4.0 lists the flags): an older one (6.3.1) only imports into the
+//! `curl` collection, under a name of its own, so the form then offers
+//! only that. Either way the
 //! panel then opens at the new request (`KludgeSource::jump_to`).
 //!
 //! The text fields live here, with the preview and Kludge's refusals;
@@ -213,14 +214,37 @@ impl ImportForm {
     }
 }
 
-/// A folder as `--folder` takes it: `a/b`, no blank parts or slashes at
-/// the ends.
+/// A folder as `--folder` takes it: `a/b`, each part trimmed, no slash at
+/// the ends (Kludge 6.4.0 trims them too). Blank parts are dropped here;
+/// `folder_problem` refuses them before an import.
 pub fn clean_folder(f: &str) -> String {
     f.split('/')
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .collect::<Vec<_>>()
         .join("/")
+}
+
+/// Why Kludge would refuse this folder (6.4.0, exit 2: `--folder `a//b`:
+/// an empty folder name`): a blank part between two others.
+pub fn folder_problem(f: &str) -> Option<String> {
+    let t = f.trim().trim_matches('/');
+    t.split('/')
+        .any(|p| p.trim().is_empty() && !t.trim().is_empty())
+        .then(|| format!("`{}`: an empty folder name", f.trim()))
+}
+
+/// Why Kludge would refuse this collection name (6.4.0, exit 2:
+/// `--collection `a/b`: a collection name has no /`).
+pub fn collection_problem(c: &str) -> Option<String> {
+    c.contains('/')
+        .then(|| format!("`{}`: a collection name has no /", c.trim()))
+}
+
+/// Kludge matches collection and folder names ignoring case (6.4.0:
+/// `--collection Shop` imports into `shop`).
+pub fn same_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
 }
 
 /// `http import --curl - --collection <c> [--folder <f>] --name <n>
@@ -423,7 +447,8 @@ impl KludgeSource {
         let http = self.find(&Item::Http)?;
         self.collections()?;
         let c = self.kids_of(http)?.iter().copied().find(|&c| {
-            matches!(self.nodes[c].item, Item::Folder { .. }) && self.nodes[c].text == collection
+            matches!(self.nodes[c].item, Item::Folder { .. })
+                && same_name(&self.nodes[c].text, collection)
         });
         let mut out = Vec::new();
         if let Some(c) = c {
@@ -473,7 +498,7 @@ impl KludgeSource {
             ),
             _ => return false,
         };
-        !typed.is_empty() && known.is_some_and(|k| !k.contains(&typed))
+        !typed.is_empty() && known.is_some_and(|k| !k.iter().any(|x| same_name(x, &typed)))
     }
 
     /// Ctrl+Enter: import what the form says. Err: the field to fix
@@ -506,6 +531,13 @@ impl KludgeSource {
                 let (c, folder, name) = f.target();
                 if c.is_empty() {
                     return missing(f, Field::Collection, "name the collection it goes in");
+                }
+                // What Kludge would refuse, said before it is asked.
+                if let Some(p) = collection_problem(&c) {
+                    return missing(f, Field::Collection, &p);
+                }
+                if let Some(p) = folder_problem(&f.folder) {
+                    return missing(f, Field::Folder, &p);
                 }
                 if name.is_empty() {
                     return missing(f, Field::Name, "name the request");

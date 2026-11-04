@@ -9,6 +9,8 @@
 //! fake values, and `kludge-old-profile.txt` what 5.18.0 says to them.
 //! 3.10.0: `db rows` and `db get` measured with Kludge 6.2.0 on a scratch
 //! store holding only fake values; `kludge-old-db-*.txt` what 6.0.1 says.
+//! 3.11.0: `http ls` and `http import`'s form flags measured with 6.3.1
+//! and 6.4.0 on a scratch store, fake values only.
 
 use std::collections::BTreeMap;
 
@@ -21,7 +23,7 @@ use super::{Built, BuiltKids, Item, RunVerb, TokenInfo};
 pub const NEEDS_NEWER: &str = "needs a newer Kludge (update Kludge)";
 
 /// `kludge http ls --json`: `[{method, path, url}]`, `path` =
-/// `collection/folder/…/name`; a newer Kludge (announced for 6.4.0) adds
+/// `collection/folder/…/name`; Kludge 6.4.0 adds
 /// `collection`, `folder` (`a/b`, null at the collection's top) and
 /// `name`. Collections, then folders, then requests, all in the order
 /// the listing gives them (Kludge's tree order).
@@ -986,7 +988,9 @@ pub fn error_text(stderr: &str) -> String {
         if t.is_empty() || t == "Error:" {
             continue;
         }
-        if t.starts_with("Location:") || t.starts_with("Backtrace omitted") {
+        // A usage error (6.4.0's `http import`, exit 2) prints the usage
+        // after its message.
+        if t.starts_with("Location:") || t.starts_with("Backtrace omitted") || t == "usage:" {
             break;
         }
         let t = t
@@ -1095,7 +1099,8 @@ pub struct BodyPreview {
     pub preview: String,
 }
 
-/// `http import --curl - --dry-run --json` (announced for Kludge 6.4.0):
+/// `http import --curl - --dry-run --json` (Kludge 6.4.0; `url` without
+/// its query, which is `query`):
 /// what the import would add, nothing written. `name` is the name
 /// Kludge would give it; `auth` `bearer`, `basic` or null.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -1182,22 +1187,23 @@ pub enum About {
 }
 
 pub fn refusal_about(msg: &str) -> About {
-    let t = msg.to_lowercase();
-    if t.contains("protocol") || t.contains("server") {
-        About::Form
-    } else if t.contains("--replace")
-        || t.contains("taken")
-        || t.contains("already")
-        || t.contains("--name")
-    {
-        About::Name
-    } else if t.contains("folder") {
-        About::Folder
-    } else if t.contains("collection") {
+    // Kludge 6.4.0 names the flag first: `http import: --collection
+    // `a/b`: a collection name has no /`, `--folder `a//b`: an empty
+    // folder name`, `--name: a name, not empty`, `--curl: the command
+    // starts with `curl``; a taken name is `request `x` already exists in
+    // shop/orders (--replace overwrites it)`.
+    let first = msg.lines().next().unwrap_or("").trim();
+    let t = first.strip_prefix("http import: ").unwrap_or(first);
+    if t.starts_with("--collection") {
         About::Collection
-    } else if t.contains("curl") || t.contains("command") || t.contains("url") {
+    } else if t.starts_with("--folder") {
+        About::Folder
+    } else if t.starts_with("--name") || name_taken(t) {
+        About::Name
+    } else if t.starts_with("--curl") {
         About::Curl
     } else {
+        // A protocol mismatch, a timeout, anything else: under the form.
         About::Form
     }
 }
@@ -1205,7 +1211,7 @@ pub fn refusal_about(msg: &str) -> About {
 /// A name already taken (exit 1, nothing written): `--replace` would
 /// overwrite it.
 pub fn name_taken(msg: &str) -> bool {
-    refusal_about(msg) == About::Name
+    msg.contains("already exists in") && msg.contains("--replace")
 }
 
 /// The line `http run` ends with (`run Fake: 1 passed, 1 failed | 5
@@ -1391,9 +1397,10 @@ mod tests {
         );
     }
 
-    /// The newer listing's `collection` / `folder` / `name` (announced
-    /// shape, fake values): the tree follows them, `path` is kept whole
-    /// for `http show` / `send`, a folder's path is what `http run` takes.
+    /// The newer listing's `collection` / `folder` / `name` (Kludge 6.4.0
+    /// on a scratch store, fake values): the tree follows them, `path` is
+    /// kept whole for `http show` / `send`, a folder's path is what `http
+    /// run` takes.
     #[test]
     fn a_newer_listing_is_keyed_on_its_fields_never_a_split_path() {
         let t = http_tree(HTTP_LS_FIELDS).unwrap();
@@ -1402,27 +1409,27 @@ mod tests {
         assert_eq!(
             o,
             [
-                "curl",
-                "  POST /v1/orders",
-                "Fake Orders",
-                "  v1",
-                "    admin",
-                "      POST reset a/b",
-                "    GET /v1/orders",
-                "  GET ping",
+                "shop",
+                "  orders",
+                "    new",
+                "      POST /v1/items",
+                "      POST second",
+                "  POST GET a/b",
+                "  POST /v1/login",
+                "  POST /v1/login (2)",
             ]
         );
-        let admin = &kids(&kids(&t[1])[0])[0];
+        let new = &kids(&kids(&t[0])[0])[0];
         assert_eq!(
-            admin.item,
+            new.item,
             Item::Folder {
-                path: "Fake Orders/v1/admin".into()
+                path: "shop/orders/new".into()
             }
         );
         assert_eq!(
-            kids(admin)[0].item,
+            kids(&t[0])[1].item,
             Item::Request {
-                path: "Fake Orders/v1/admin/reset a/b".into()
+                path: "shop/GET a/b".into()
             }
         );
         assert_eq!(request_text("GET", "get orders"), "GET get orders");
@@ -1430,8 +1437,8 @@ mod tests {
         assert_eq!(request_text("POST", "POST /x"), "POST /x");
     }
 
-    /// The form's answers: 6.3.1's (measured on a scratch store) and the
-    /// announced ones (fake values).
+    /// The form's answers: 6.3.1's and 6.4.0's, measured on a scratch
+    /// store (fake values).
     #[test]
     fn import_answers_old_and_new() {
         let again = include_str!("../testdata/kludge-http-import-curl-again.txt");
@@ -1442,11 +1449,15 @@ mod tests {
         );
         assert!(added_request("imported curl (curl): 1 request(s)").is_none());
         let i = imported(include_str!("../testdata/kludge-import-curl.json")).unwrap();
-        assert_eq!(i.path, "Orders/v1/admin/create order");
-        assert_eq!(i.folder.as_deref(), Some("v1/admin"));
+        assert_eq!(i.path, "shop/orders/new/POST /v1/items");
+        assert_eq!(i.folder.as_deref(), Some("orders/new"));
         assert!(i.created_collection);
         let p = curl_preview(include_str!("../testdata/kludge-import-dry-run.json")).unwrap();
         assert_eq!(p.auth.as_deref(), Some("bearer"));
+        assert_eq!(p.url, "https://h.test/v1/login", "the query is in `query`");
+        assert_eq!(p.name, "POST /v1/login");
+        let q: Vec<(&str, bool)> = p.query.iter().map(|x| (x.key.as_str(), x.masked)).collect();
+        assert_eq!(q, [("page", false), ("api_key", true)]);
         assert_eq!(p.body.map(|b| b.kind), Some("json".into()));
         // 6.3.1 to the new flags: an older import, also where
         // `needs_newer` does not know the words.
@@ -1462,21 +1473,36 @@ mod tests {
             import_flags("usage: kludge http import <path>"),
             (false, false)
         );
-        // A refusal goes under the field its words name.
+        // A refusal goes under the field Kludge 6.4.0 names (measured on
+        // a scratch store); a usage error's usage text is left out.
+        let field = |f: &str| refusal_about(&error_text(f));
         let taken = error_text(include_str!("../testdata/kludge-import-taken.txt"));
+        assert_eq!(
+            taken,
+            "http import: request `POST /v1/items` already exists in shop/orders/new (--replace overwrites it)"
+        );
         assert_eq!(refusal_about(&taken), About::Name);
         assert!(name_taken(&taken));
+        let slash = error_text(include_str!(
+            "../testdata/kludge-import-slash-collection.txt"
+        ));
         assert_eq!(
-            refusal_about("http import --curl: the command starts with `curl`"),
-            About::Curl
+            slash,
+            "http import: --collection `a/b`: a collection name has no /"
         );
+        assert_eq!(refusal_about(&slash), About::Collection);
+        assert!(!name_taken(&slash));
         assert_eq!(
-            refusal_about("no folder `x/`: a folder name is empty"),
+            field(include_str!("../testdata/kludge-import-empty-folder.txt")),
             About::Folder
         );
         assert_eq!(
-            refusal_about("collection names cannot be empty"),
-            About::Collection
+            field(include_str!("../testdata/kludge-import-not-curl.txt")),
+            About::Curl
+        );
+        assert_eq!(
+            field(include_str!("../testdata/kludge-import-empty-name.txt")),
+            About::Name
         );
         assert_eq!(
             refusal_about("kludge server speaks protocol 18, this client 17"),

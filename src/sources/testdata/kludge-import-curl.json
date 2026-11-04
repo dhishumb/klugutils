@@ -1,7 +1,7 @@
 {
-  "collection": "Orders",
+  "collection": "shop",
   "created_collection": true,
-  "folder": "v1/admin",
-  "name": "create order",
-  "path": "Orders/v1/admin/create order"
+  "folder": "orders/new",
+  "name": "POST /v1/items",
+  "path": "shop/orders/new/POST /v1/items"
 }

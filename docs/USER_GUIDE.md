@@ -430,8 +430,8 @@ HTTP › **Import curl**, `Ctrl+i` on a curl command in the Clipboard, or
 | --- | --- |
 | **Curl command** | The newest curl command you copied (or the item you pressed `Ctrl+i` on), or empty with `paste a curl command`. Edit it, or paste another one. |
 | **Preview** | What Kludge will store, worked out by Kludge without writing anything (`kludge http import --curl - --dry-run --json`) a moment after you stop typing: method and URL, headers, query, the body's kind and start, the auth. Secret values show as dots. When Kludge cannot read the command, its message stands here instead. |
-| **Collection** | Required, so nothing lands in a collection called `curl` by accident. Your collections are offered as you type; a name that is not there yet says `new collection`, and the import makes it. The last collection you imported into is filled in. |
-| **Folder** | Optional. That collection's folders are offered (`v1`, `v1/admin`); a new one is made. |
+| **Collection** | Required, so nothing lands in a collection called `curl` by accident. Your collections are offered as you type; a name that is not there yet says `new collection`, and the import makes it. Case does not matter (`Shop` is your `shop`, as in Kludge). No `/` in it. The last collection you imported into is filled in. |
+| **Folder** | Optional. That collection's folders are offered (`v1`, `v1/admin`); a new one is made. No empty part (`a//b`). |
 | **Request name** | Kludge's name for it (from the preview) until you type your own. |
 
 Keys (the footer spells out the ones for the field you are in):
@@ -454,7 +454,7 @@ command goes to Kludge on stdin, never on a command line or in the log,
 and closing the panel drops it.
 
 Naming the collection and request, the preview and `--replace` need a
-newer Kludge (announced for 6.4.0). With 6.3.1 or older the form has the
+Kludge 6.4.0 or newer. With 6.3.1 or older the form has the
 command and its method and URL only, says `needs a newer Kludge to name
 the collection and request`, and `Ctrl+Enter` imports it into `curl`
 under Kludge's own name, then shows it there.

@@ -2,22 +2,22 @@
   "auth": "bearer",
   "body": {
     "kind": "json",
-    "preview": "{\"item\":\"x\",\"client_secret\":\"********\"}"
+    "preview": "{\"password\":\"********\",\"user\":\"me\"}"
   },
   "headers": [
-    {
-      "key": "Content-Type",
-      "masked": false,
-      "value": "application/json"
-    },
     {
       "key": "Authorization",
       "masked": true,
       "value": "********"
+    },
+    {
+      "key": "Content-Type",
+      "masked": false,
+      "value": "application/json"
     }
   ],
   "method": "POST",
-  "name": "POST /v1/orders",
+  "name": "POST /v1/login",
   "query": [
     {
       "key": "page",
@@ -30,5 +30,5 @@
       "value": "********"
     }
   ],
-  "url": "https://api.example.test/v1/orders?page=2&api_key=********"
+  "url": "https://h.test/v1/login"
 }

@@ -1,34 +1,42 @@
 [
   {
-    "collection": "curl",
+    "collection": "shop",
+    "folder": "orders/new",
+    "method": "POST",
+    "name": "POST /v1/items",
+    "path": "shop/orders/new/POST /v1/items",
+    "url": "https://h.test/v1/login"
+  },
+  {
+    "collection": "shop",
+    "folder": "orders/new",
+    "method": "POST",
+    "name": "second",
+    "path": "shop/orders/new/second",
+    "url": "https://h.test/v1/login"
+  },
+  {
+    "collection": "shop",
     "folder": null,
     "method": "POST",
-    "name": "POST /v1/orders",
-    "path": "curl/POST /v1/orders",
-    "url": "https://api.example.test/v1/orders"
+    "name": "GET a/b",
+    "path": "shop/GET a/b",
+    "url": "https://h.test/v1/login"
   },
   {
-    "collection": "Fake Orders",
-    "folder": "v1/admin",
-    "method": "POST",
-    "name": "reset a/b",
-    "path": "Fake Orders/v1/admin/reset a/b",
-    "url": "https://api.example.test/v1/admin/reset"
-  },
-  {
-    "collection": "Fake Orders",
-    "folder": "v1",
-    "method": "GET",
-    "name": "GET /v1/orders",
-    "path": "Fake Orders/v1/GET /v1/orders",
-    "url": "https://api.example.test/v1/orders"
-  },
-  {
-    "collection": "Fake Orders",
+    "collection": "shop",
     "folder": null,
-    "method": "GET",
-    "name": "ping",
-    "path": "Fake Orders/ping",
-    "url": "https://api.example.test/ping"
+    "method": "POST",
+    "name": "POST /v1/login",
+    "path": "shop/POST /v1/login",
+    "url": "https://h.test/v1/login"
+  },
+  {
+    "collection": "shop",
+    "folder": null,
+    "method": "POST",
+    "name": "POST /v1/login (2)",
+    "path": "shop/POST /v1/login (2)",
+    "url": "https://h.test/v1/login"
   }
 ]
