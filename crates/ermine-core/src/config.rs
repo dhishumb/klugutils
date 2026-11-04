@@ -164,6 +164,194 @@ pub fn config_example(plugins: &str, bin: &str) -> String {
     )
 }
 
+/// The line that starts the template's plugin section; a `config.toml` that has it already
+/// shows the plugins.
+pub const PLUGIN_SECTION_MARKER: &str = "# --- Plugins ";
+
+/// What [`offer_plugin_section`] decided for an existing `config.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PluginOffer {
+    /// The file with the plugin section inserted.
+    Insert(String),
+    /// Nothing to do, now or later: the section is there, or plugins are configured
+    /// already (a `startup` key, an `extras.enabled` line).
+    Settled,
+    /// The file does not parse; it is left alone and the offer stands for a later start.
+    Unparsable,
+}
+
+/// [`config_template`]'s `# --- Plugins` section as it would be inserted into an existing
+/// `config.toml` (1.14.1): every line a comment, under a note that Ermine added it once.
+pub fn plugin_section(plugins: &str, bin: &str) -> String {
+    let template = config_template(plugins, bin);
+    let mut lines = template
+        .lines()
+        .skip_while(|l| !l.starts_with(PLUGIN_SECTION_MARKER));
+    let mut out = String::new();
+    if let Some(header) = lines.next() {
+        out.push_str(header);
+        out.push('\n');
+    }
+    out.push_str(
+        "# (Added once by Ermine 1.14.1, every line commented out: delete it if you like, it\n\
+         # does not come back. config.example.toml next to this file is the whole template.)\n",
+    );
+    let body: Vec<&str> = lines.take_while(|l| !l.starts_with("# --- ")).collect();
+    let end = body
+        .iter()
+        .rposition(|l| !l.trim().is_empty())
+        .map_or(0, |i| i + 1);
+    for l in &body[..end] {
+        out.push_str(l);
+        out.push('\n');
+    }
+    out
+}
+
+/// Whether an existing `config.toml` (`text`) should get the template's plugin section,
+/// so a user who wrote their own file before 1.13.0 sees the bundled plugins and how to
+/// turn them on. Only inserts, never changes a byte of the user's text: the section goes
+/// above the first table header (`[...]`/`[[...]]` outside any multi-line value), where a
+/// `startup = [...]` the user uncomments is still a top-level key, together with the
+/// comment lines right above that header; with no table it is appended. A blank line
+/// separates it from what is around it. The result parses to the same TOML as `text`
+/// (checked: anything else leaves the file alone). The caller records that the offer was
+/// made, so deleting the section keeps it deleted.
+pub fn offer_plugin_section(text: &str, plugins: &str, bin: &str) -> PluginOffer {
+    let Ok(doc) = toml::from_str::<toml::Table>(text) else {
+        return PluginOffer::Unparsable;
+    };
+    let extras_table = doc
+        .get("extras")
+        .and_then(|e| e.as_table())
+        .is_some_and(|t| t.contains_key("enabled"));
+    if text.lines().any(|l| l.starts_with(PLUGIN_SECTION_MARKER))
+        || text.contains("extras.enabled")
+        || extras_table
+        || doc.contains_key("startup")
+    {
+        return PluginOffer::Settled;
+    }
+    let at = top_level_end(text);
+    let mut out = String::with_capacity(text.len() + 2048);
+    out.push_str(&text[..at]);
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    if !out.is_empty() && !out.ends_with("\n\n") {
+        out.push('\n');
+    }
+    out.push_str(&plugin_section(plugins, bin));
+    if at < text.len() {
+        out.push('\n');
+        out.push_str(&text[at..]);
+    }
+    match toml::from_str::<toml::Table>(&out) {
+        Ok(after) if after == doc => PluginOffer::Insert(out),
+        _ => PluginOffer::Unparsable,
+    }
+}
+
+/// The byte offset where `text`'s top-level keys end: the start of the first table header
+/// line, or of the comment lines directly above it, else `text.len()`. A line counts as a
+/// header when it starts (after spaces) with `[` outside a multi-line string, array or
+/// inline table. If the scan loses track (an unterminated string), the first line starting
+/// with `[` in column 0.
+fn top_level_end(text: &str) -> usize {
+    #[derive(PartialEq)]
+    enum In {
+        Top,
+        Basic3,
+        Literal3,
+    }
+    let mut state = In::Top;
+    let mut depth = 0usize;
+    // (offset, the line starts at top level, is a comment line)
+    let mut seen: Vec<(usize, bool, bool)> = Vec::new();
+    let mut offset = 0;
+    let mut header = None;
+    for line in text.split_inclusive('\n') {
+        let top = state == In::Top && depth == 0;
+        let trimmed = line.trim_start();
+        if top && trimmed.starts_with('[') {
+            header = Some(seen.len());
+            seen.push((offset, top, false));
+            break;
+        }
+        seen.push((offset, top, trimmed.starts_with('#')));
+        let b = line.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            match state {
+                In::Basic3 => {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    } else if b[i..].starts_with(b"\"\"\"") {
+                        state = In::Top;
+                        i += 2;
+                    }
+                }
+                In::Literal3 => {
+                    if b[i..].starts_with(b"'''") {
+                        state = In::Top;
+                        i += 2;
+                    }
+                }
+                In::Top => match b[i] {
+                    b'#' => break,
+                    b'"' if b[i..].starts_with(b"\"\"\"") => {
+                        state = In::Basic3;
+                        i += 2;
+                    }
+                    b'\'' if b[i..].starts_with(b"'''") => {
+                        state = In::Literal3;
+                        i += 2;
+                    }
+                    b'"' => {
+                        i += 1;
+                        while i < b.len() && b[i] != b'"' {
+                            if b[i] == b'\\' {
+                                i += 1;
+                            }
+                            i += 1;
+                        }
+                    }
+                    b'\'' => {
+                        i += 1;
+                        while i < b.len() && b[i] != b'\'' {
+                            i += 1;
+                        }
+                    }
+                    b'[' | b'{' => depth += 1,
+                    b']' | b'}' => depth = depth.saturating_sub(1),
+                    _ => {}
+                },
+            }
+            i += 1;
+        }
+        offset += line.len();
+    }
+    let Some(h) = header else {
+        if state == In::Top && depth == 0 {
+            return text.len();
+        }
+        // Lost track: the first `[` in column 0, else the end.
+        let mut offset = 0;
+        for line in text.split_inclusive('\n') {
+            if line.starts_with('[') {
+                return offset;
+            }
+            offset += line.len();
+        }
+        return text.len();
+    };
+    let mut start = h;
+    while start > 0 && seen[start - 1].1 && seen[start - 1].2 {
+        start -= 1;
+    }
+    seen[start].0
+}
+
 /// `path` as part of a word in a `startup` entry (split like a shell line, inside a TOML
 /// basic string): as it is when it has no character either would take, else single-quoted
 /// for the split and escaped for TOML.
@@ -1201,6 +1389,178 @@ mod tests {
         assert!(wants_template(Some(OLD_CONFIG_HEADER)));
         assert!(!wants_template(Some("# my notes\n")));
         assert!(!wants_template(Some("\"tabs.show\" = \"never\"\n")));
+    }
+
+    /// `config.toml` loaded as the shell loads it: the settings, patterns, startup lines
+    /// and warnings, in a form two loads can be compared by.
+    fn loaded(text: &str) -> String {
+        let mut c = Config::new();
+        let warnings = c.load_toml(text, Scope::File);
+        format!("{warnings:?} {c:?}")
+    }
+
+    /// Inserts the section and checks what every insertion must hold: only inserted (the
+    /// user's text is still there, in order, byte for byte), loads the same settings,
+    /// the section appears once, and a second offer finds it settled.
+    fn offer(text: &str) -> String {
+        let PluginOffer::Insert(out) = offer_plugin_section(text, "/p", "/b") else {
+            panic!("no insert into {text:?}");
+        };
+        let section = plugin_section("/p", "/b");
+        let at = out.find(&section).expect("section inserted whole");
+        // Around the section only newlines were added: at most a line end and a blank
+        // line before it, a blank line after it.
+        let (before, after) = (&out[..at], &out[at + section.len()..]);
+        let after = after.strip_prefix('\n').unwrap_or(after);
+        let user = format!("{before}{after}");
+        assert!(
+            [text.to_string(), format!("{text}\n"), format!("{text}\n\n")].contains(&user)
+                || (text.len() < user.len() && {
+                    // Inserted before a line: `before` got one blank line.
+                    let cut = before.len() - 1;
+                    format!("{}{}", &user[..cut], &user[cut + 1..]) == text
+                }),
+            "user text changed:\n{out}"
+        );
+        assert_eq!(loaded(&out), loaded(text), "{out}");
+        assert_eq!(out.matches(PLUGIN_SECTION_MARKER).count(), 1, "{out}");
+        assert_eq!(
+            offer_plugin_section(&out, "/p", "/b"),
+            PluginOffer::Settled,
+            "{out}"
+        );
+        out
+    }
+
+    /// The inserted section with its `startup` lines and the tab_search entry
+    /// uncommented, as the template tells the user to.
+    fn uncomment_startup(text: &str) -> String {
+        text.lines()
+            .map(|l| match l {
+                "# startup = [" => "startup = [",
+                "# ]" => "]",
+                "#   \"python3 /p/python/tab_search.py\"," => {
+                    "  \"python3 /p/python/tab_search.py\","
+                }
+                l => l,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn plugin_section_is_the_templates_commented_out() {
+        let s = plugin_section("/p", "/b");
+        assert!(s.starts_with(PLUGIN_SECTION_MARKER), "{s}");
+        assert!(s.contains("Ermine 1.14.1"), "{s}");
+        assert!(
+            s.contains("#   \"python3 /p/python/tab_search.py\","),
+            "{s}"
+        );
+        assert!(s.contains("#   \"/b/ermine-example-tabs\","), "{s}");
+        assert!(s.contains("# \"extras.enabled\" = false"), "{s}");
+        assert!(!s.contains("# --- Search engines"), "{s}");
+        assert!(s.ends_with("# ]\n"), "{s}");
+        assert!(s.lines().all(|l| l.starts_with('#')), "{s}");
+        assert!(config_template("/p", "/b").contains(s.lines().nth(4).unwrap()));
+    }
+
+    #[test]
+    fn plugin_section_goes_at_the_end_of_plain_settings() {
+        let text = "\"tabs.show\" = \"never\"\n\"zoom.default\" = \"110%\"\n";
+        let out = offer(text);
+        assert!(
+            out.starts_with(&format!("{text}\n{PLUGIN_SECTION_MARKER}")),
+            "{out}"
+        );
+        // No newline at the end of the file: one is added, nothing else changes.
+        let out = offer("\"tabs.show\" = \"never\"");
+        assert!(
+            out.starts_with("\"tabs.show\" = \"never\"\n\n# --- Plugins"),
+            "{out}"
+        );
+        // Only comments: appended too.
+        offer("# my notes\n");
+    }
+
+    #[test]
+    fn plugin_section_goes_above_the_first_table() {
+        let text = "\"tabs.show\" = \"never\"\n\n# sites\n[[pattern]]\nmatch = \"*://a.com/*\"\n\"content.javascript.jit\" = true\n";
+        let out = offer(text);
+        // Above the header and the comment that belongs to it, a blank line either side.
+        assert!(
+            out.starts_with(&format!(
+                "\"tabs.show\" = \"never\"\n\n{PLUGIN_SECTION_MARKER}"
+            )),
+            "{out}"
+        );
+        assert!(out.ends_with("# ]\n\n# sites\n[[pattern]]\nmatch = \"*://a.com/*\"\n\"content.javascript.jit\" = true\n"), "{out}");
+        // A startup the user uncomments there is a top-level key: it loads, and the
+        // pattern still applies.
+        let mut c = Config::new();
+        assert_eq!(
+            c.load_toml(&uncomment_startup(&out), Scope::File),
+            Ok(vec![])
+        );
+        assert_eq!(c.startup, vec!["python3 /p/python/tab_search.py"]);
+        assert_eq!(c.patterns.len(), 1);
+
+        let text = "\"tabs.show\" = \"never\"\n[bindings.normal]\n\"<Tab>\" = \"tab-next\"\n";
+        let out = offer(text);
+        assert!(
+            out.ends_with("# ]\n\n[bindings.normal]\n\"<Tab>\" = \"tab-next\"\n"),
+            "{out}"
+        );
+        let mut c = Config::new();
+        assert_eq!(
+            c.load_toml(&uncomment_startup(&out), Scope::File),
+            Ok(vec![])
+        );
+        assert_eq!(c.startup.len(), 1);
+        // A file that is all tables gets it first.
+        let out = offer("[bindings.normal]\n\"x\" = \"tab-close\"\n");
+        assert!(out.starts_with(PLUGIN_SECTION_MARKER), "{out}");
+    }
+
+    /// A `[` at the start of a line inside a multi-line string or array is no table.
+    #[test]
+    fn plugin_section_skips_brackets_inside_values() {
+        let text = "\"content.user_stylesheets\" = [\n  \"a.css\",\n]\n\"url.start_pages\" = [\n[\"x\"][0] # not toml anyway\n]\n";
+        assert_eq!(
+            offer_plugin_section(text, "/p", "/b"),
+            PluginOffer::Unparsable
+        );
+        let text = "\"content.headers.user_agent\" = \"\"\"\n[not a table]\n\"\"\"\n\"url.start_pages\" = [\n  \"ermine://start\",\n  # [x]\n]\n[bindings.normal]\n\"x\" = \"tab-close\"\n";
+        let out = offer(text);
+        assert!(out.contains("  # [x]\n]\n\n# --- Plugins"), "{out}");
+        assert!(out.contains("\"\"\"\n[not a table]\n\"\"\"\n"), "{out}");
+        let text = "\"content.headers.user_agent\" = '''\n[x] ''\n'''\n[[pattern]]\nmatch = \"*://b.com/*\"\n\"zoom.default\" = \"90%\"\n";
+        let out = offer(text);
+        assert!(out.contains("'''\n\n# --- Plugins"), "{out}");
+    }
+
+    #[test]
+    fn configured_plugins_are_left_alone() {
+        for text in [
+            // A startup list of their own, multi-line.
+            "\"tabs.show\" = \"never\"\nstartup = [\n  \"python3 ~/x.py\",\n]\n[bindings.normal]\n\"x\" = \"tab-close\"\n",
+            "startup = []\n",
+            "\"extras.enabled\" = false\n",
+            "# \"extras.enabled\" = false   (copied from config.example.toml)\n",
+            "[extras]\nenabled = false\n",
+            // Already offered, or a config written from the template.
+            &config_template("/p", "/b"),
+        ] {
+            assert_eq!(
+                offer_plugin_section(text, "/p", "/b"),
+                PluginOffer::Settled,
+                "{text}"
+            );
+        }
+        assert_eq!(
+            offer_plugin_section("\"tabs.show\" = \n", "/p", "/b"),
+            PluginOffer::Unparsable
+        );
     }
 
     use super::*;

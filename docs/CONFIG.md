@@ -8,7 +8,7 @@ them; `:help NAME` shows one in the browser).
 
 | File | Who writes it | What |
 |---|---|---|
-| `~/.ermine/config.toml` | you | your settings, bindings, per-site overrides, startup scripts. Ermine writes it once, as a file of commented-out examples, when there is none (or only the one-line header Ermine wrote before 1.8.0), and never touches it again. |
+| `~/.ermine/config.toml` | you | your settings, bindings, per-site overrides, startup scripts. Ermine writes it once, as a file of commented-out examples, when there is none (or only the one-line header Ermine wrote before 1.8.0). A `config.toml` of yours without the plugin section gets that section once (1.14.1), every line a comment, above your first `[table]`; deleted, it stays deleted. Nothing else is ever changed. |
 | `~/.ermine/autoconfig.toml` | Ermine | what `:set` and `:bind` change, loaded after `config.toml` |
 | `~/.ermine/config.example.toml` | Ermine | the `config.toml` this Ermine would write for a new user, rewritten at every start when it differs (a new version adds sections, such as the plugin lines). Never read: copy what you want from it into `config.toml`. |
 | `~/.ermine/extras.toml` | you | the settings of the bundled `ermine-extras` (`:jump`, `:prs`, `:term`). Ermine writes it once, every key commented out at its default, when there is none. |
@@ -578,8 +578,10 @@ and bindings a script adds go away when it exits.
 ### Plugins
 
 Besides `ermine-extras`, the bundle ships four plugins, off until a `startup` line names
-them. The starter `config.toml` (and `config.example.toml`, for a `config.toml` that
-predates them) lists each one commented out, with this installation's path:
+them. The starter `config.toml` lists each one commented out, with this installation's
+path; a `config.toml` that predates them got the same section once, at the first start of
+1.14.1 or later (not when it already had a `startup` key or an `extras.enabled` line),
+and `config.example.toml` always has it:
 
 | Plugin | Adds | Needs |
 |---|---|---|

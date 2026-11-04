@@ -136,7 +136,7 @@ folder; **rename** renames or nests one (`Work` to `Archive/Work`).
 
 | Key or command | Does |
 |---|---|
-| `i` `<Escape>` | insert mode, back to normal |
+| `i` `<Escape>` | insert mode, back to normal (the page gets the Escape too; `<Ctrl-[>` leaves unseen) |
 | `<Ctrl-e>` | in insert mode: edit the focused field in your editor (`:edit-text`) |
 | `:config-edit`, `<Meta-,>` | edit `config.toml`; it is reloaded when you save |
 | `<Meta-c>` `<Meta-v>` `<Meta-x>` `<Meta-a>` `<Meta-z>` | macOS, in a text field: copy, paste, cut, select all, undo |

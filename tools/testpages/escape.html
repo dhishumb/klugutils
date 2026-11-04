@@ -1,0 +1,101 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>escape search menus</title>
+<!-- (u) Search fields whose dropdown opens when the field gets the focus and closes on
+     Escape, the way intranet and SharePoint-style search boxes do (a "Quick links / top
+     searches" panel under the field). Each variant checks Escape its own way:
+       a  keydown on the field, e.key === "Escape"
+       b  keydown on the field, e.keyCode === 27 (jQuery, older widgets)
+       c  keydown on the field, e.which === 27
+       d  keydown on document, e.key === "Escape"
+       e  keyup on the field, e.key === "Escape"
+       f  keydown on the field, e.keyCode === 27, ignoring untrusted (script-made) events
+     A dropdown also closes on a mousedown outside it (as such widgets do), never on blur,
+     so a dropdown that closed on Escape says so: `ermine-cli eval 'state()'` gives each
+     variant's state ("open", "closed:escape", "closed:outside" or "" before it opened),
+     the focused element and the mode-independent log of what the page saw
+     (`JSON.stringify(__log)`). With `?close` the page also calls window.close() on
+     Escape. -->
+<style>
+  body { font: 15px sans-serif; margin: 20px; }
+  .box { position: relative; display: inline-block; margin: 0 14px 120px 0; }
+  .box input { width: 150px; padding: 5px 8px; border-radius: 14px; border: 1px solid #888; }
+  .dd { display: none; position: absolute; top: 34px; left: 0; width: 170px; background: #fff;
+        border: 1px solid #888; border-radius: 6px; padding: 6px;
+        box-shadow: 0 4px 12px rgba(0,0,0,.2); z-index: 1; }
+  .dd.open { display: block; }
+  #log { white-space: pre; background: #eee; padding: 6px; font-size: 12px; }
+</style>
+<div id="boxes"></div>
+<div id="log"></div>
+<script src="common.js"></script>
+<script>
+  const variants = {
+    a: { on: "field", type: "keydown", test: (e) => e.key === "Escape" },
+    b: { on: "field", type: "keydown", test: (e) => e.keyCode === 27 },
+    c: { on: "field", type: "keydown", test: (e) => e.which === 27 },
+    d: { on: "document", type: "keydown", test: (e) => e.key === "Escape" },
+    e: { on: "field", type: "keyup", test: (e) => e.key === "Escape" },
+    f: { on: "field", type: "keydown", test: (e) => e.isTrusted && e.keyCode === 27 },
+  };
+  const st = {};
+  for (const [v, spec] of Object.entries(variants)) {
+    const box = document.createElement("div");
+    box.className = "box";
+    box.innerHTML = `<input id="q${v}" type="search" placeholder="search ${v}">` +
+      `<div class="dd" id="dd${v}"><b>Quick links ${v}</b><div>Workday</div>` +
+      `<div>Recognition</div><div>Who's who</div></div>`;
+    document.getElementById("boxes").appendChild(box);
+    const input = box.querySelector("input");
+    const dd = box.querySelector(".dd");
+    st[v] = "";
+    const open = () => {
+      if (!dd.classList.contains("open")) {
+        dd.classList.add("open");
+        st[v] = "open";
+        log(v + ":open");
+      }
+    };
+    const close = (why) => {
+      if (dd.classList.contains("open")) {
+        dd.classList.remove("open");
+        st[v] = "closed:" + why;
+        log(v + ":closed:" + why);
+      }
+    };
+    input.addEventListener("focus", open);
+    input.addEventListener("click", open);
+    document.addEventListener("mousedown", (e) => {
+      if (!box.contains(e.target)) {
+        close("outside");
+      }
+    }, true);
+    const target = spec.on === "document" ? document : input;
+    target.addEventListener(spec.type, (e) => {
+      if (spec.test(e)) {
+        close("escape");
+      }
+    });
+  }
+  for (const type of ["keydown", "keyup"]) {
+    document.addEventListener(type, (e) => {
+      const a = document.activeElement;
+      log(`${type} key=${e.key} code=${e.code} keyCode=${e.keyCode} which=${e.which} ` +
+          `trusted=${e.isTrusted} on=${a && a.id}`);
+    }, true);
+  }
+  // `escape.html?close`: the page closes itself on Escape, as some pop-out pages do;
+  // Ermine reopens such a tab (content.javascript.can_close_tabs).
+  if (location.search === "?close") {
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        log("window.close");
+        window.close();
+      }
+    });
+  }
+  function state() {
+    const a = document.activeElement;
+    return JSON.stringify(Object.assign({ focus: a && a.id }, st));
+  }
+</script>

@@ -542,17 +542,7 @@ pub fn edit_file(
     let Some((cmd, args)) = command.split_first() else {
         return Err("editor.command is empty".into());
     };
-    let file_str = file.to_string_lossy().into_owned();
-    let args: Vec<String> = args
-        .iter()
-        .map(|a| {
-            a.replace("{file}", &file_str)
-                .replace("{line}", &line.to_string())
-                .replace("{line0}", &(line - 1).to_string())
-                .replace("{column}", &column.to_string())
-                .replace("{column0}", &(column - 1).to_string())
-        })
-        .collect();
+    let args = ermine_core::editor::fill(args, &file.to_string_lossy(), line, column);
     let cmd = expand_user(cmd);
     let started = std::time::Instant::now();
     let mut child = Command::new(&cmd)
