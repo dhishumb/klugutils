@@ -4,6 +4,21 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-11-03)
 
+- **1.15.0 published and installed** (2026-11-04): `]f`/`[f`/`gF` (`frame-focus`),
+  scroll/`gi`/`gI`/insert-text follow Chromium's focus chain into frames (cross-site via
+  `framemap.rs` + `frames.js`, tags learnt per `FrameSession`), hints in cross-site frames
+  (100 ms `FRAME_WAIT`); insert-mode Escape reaches the page (one press closes a search
+  dropdown; `<Ctrl-[>` leaves unseen); `config::offer_plugin_section` adds the plugin block
+  to an existing config.toml once (`config-offered`); Ghostty gets the editor as
+  `--initial-command` (no positional path: AppKit made it an "Allow Ghostty to execute"
+  document). User must confirm Ghostty `:config-edit`. Test knob `ERMINE_TEST_BACKGROUND=1`
+  (accessory app, never activated): test instances otherwise take the user's typing; the
+  macOS perf A/B was skipped for that reason (builders' A/B both orders flat). Smoke main
+  instance timer 90 -> 180 s. megabox 172/172 vk+gl.
+- Next: passwords (builder running, 1.16.0: Ermine save/fill in Keychain / Secret
+  Service), then PDF hints (low value: plugin-drawn links), drop `__ermine_*` page globals
+  and `__ermineFrameTag`, WebRTC policy no-op under Alloy.
+
 - **1.14.0 published and installed** (2026-11-04, v1.14.0 = cf37bf7): fingerprinting
   protection, `content.fingerprinting` standard (default) | strict | off, per site.
   `src/js/farble.js` is the first page script (`runImmediately: false`: run twice its
