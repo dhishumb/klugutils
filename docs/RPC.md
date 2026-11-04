@@ -69,7 +69,7 @@ pane unless they are given a `pane`.
 | `config.get` | `name`, `url?` (apply per-site overrides for this URL) | `{name, value}` |
 | `config.set` | `name`, `value` (a string is parsed like `:set` does, any other JSON is taken as the typed value), `pattern?`, `temp?` | `{name, value}` |
 | `config.unset` | `name`, `pattern?`, `temp?` | `{name, removed, value}` |
-| `tab.list` | | `[tab]` for every window, active window first |
+| `tab.list` | | `[tab]` for every window, active window first, then the others in the order they were opened |
 | `tab.current` | | `tab` |
 | `tab.open` | `url`, `background?`, `related?`, `window?: "new"`, `private?` | `tab` (`null` for a new window) |
 | `tab.close` | tab, `force?` | `{closed}`; every pane of the tab closes |
@@ -90,7 +90,7 @@ pane unless they are given a `pane`.
 | `keys.unbind` | `key`, `mode?` | `{key, mode}` |
 | `events.subscribe` | `types?: []` (empty = all; `tab.*` matches every `tab.` event, `pane.*` every `pane.` event) | `null` |
 | `events.unsubscribe` | | `null` |
-| `window.list` | | `[{id, active, private, tabs, current}]` |
+| `window.list` | | `[{id, active, private, tabs, current}]`: the active window, then the others in the order they were opened (by `id`) |
 | `bookmark.list` | `folder?` (only that folder and its subfolders) | `[bookmark]` in file order |
 | `bookmark.add` | `url?` (default: the current page), `title?` (default: the page title, or empty with `url`), `folder?` (a path like `Work/Jira`, created when missing; default the top level), `toggle?` | `bookmark`, or `null` when `toggle` removed an existing one; `-32000` with qutebrowser's text (`Bookmark already exists!`) |
 | `window.raise` | | `null` |

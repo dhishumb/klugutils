@@ -3974,7 +3974,8 @@ impl Shell {
         }
     }
 
-    /// Every non-private window: the active one first, the rest as `windows`.
+    /// Every non-private window: the active one first, the rest as `windows` in the order
+    /// they were opened.
     fn snapshot_session(&self) -> Session {
         fn tabs_of(tabs: &[Tab]) -> Vec<SessionTab> {
             tabs.iter().map(session_tab).collect()
@@ -3988,7 +3989,11 @@ impl Shell {
                 geometry: self.window.as_deref().and_then(windows::geometry_of),
             });
         }
-        for o in self.others.iter().filter(|o| !o.private && !o.closing) {
+        for o in self
+            .others_in_order()
+            .into_iter()
+            .filter(|o| !o.private && !o.closing)
+        {
             let w = session::SessionWindow {
                 tabs: tabs_of(&o.tabs),
                 current: o.current,
@@ -4013,28 +4018,25 @@ impl Shell {
     /// whether any tab was opened. The session's other windows open as new windows, and
     /// every window goes back where it was.
     ///
-    /// When the session replaces all of this window's tabs (startup, `--clear`), this
-    /// window takes the session's last window and the first one, which was the active
-    /// one, opens last: a new window becomes the active one, and that is the only order
-    /// X11 window managers agree with (a window opened behind the active one got the
-    /// window manager's focus and bounced it with the active one forever).
+    /// When the session replaces all of this window's tabs (startup, `--clear`), the
+    /// windows open in `Session::restore_order`: the first one, which was the active one,
+    /// opens last: a new window becomes the active one, and that is the only order X11
+    /// window managers agree with (a window opened behind the active one got the window
+    /// manager's focus and bounced it with the active one forever).
     fn load_session_tabs(&mut self, s: &Session, clear: bool) -> bool {
         let old = if clear { self.tabs.len() } else { 0 };
         let first = self.tabs.len();
-        let mut windows: Vec<session::SessionWindow> = s.windows.clone();
-        let mut here = session::SessionWindow {
-            tabs: s.tabs.clone(),
-            current: s.current,
-            geometry: s.geometry,
-        };
-        if old == first {
-            if let Some(last) = windows.pop() {
-                windows.push(std::mem::replace(&mut here, last));
-            }
+        let (here, windows) = if old == first {
+            let (here, windows) = s.restore_order();
             if let (Some(g), Some(w)) = (here.geometry, self.window.clone()) {
                 windows::place_window(&w, g);
             }
-        }
+            (here, windows)
+        } else {
+            let mut all = s.all_windows();
+            let here = all.remove(0);
+            (here, all)
+        };
         let mut opened = 0;
         self.restoring = true;
         for (i, tab) in here.tabs.iter().enumerate() {

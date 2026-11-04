@@ -1357,6 +1357,48 @@ while kill -0 "$plug_pid" 2>/dev/null && ((SECONDS < deadline)); do
     sleep 0.2
 done
 
+# --- session restore keeps the window order: three windows (1, 2, 3 tabs; the last opened
+# active) saved, Ermine restarted on the session, window.list lists them as before. The
+# others used to come back rotated.
+ord_home=$work/order
+mkdir -p "$ord_home"
+printf '"content.safety.lists" = []\n"extras.enabled" = false\n' >"$ord_home/config.toml"
+ord_cli() { ERMINE_DIR=$ord_home cli "$@"; }
+ord_list() { ERMINE_DIR=$ord_home jcli call window.list | pyj '" ".join(str(w["tabs"]) + ("*" if w["active"] else "") for w in v)'; }
+ord_windows() { [[ $(ERMINE_DIR=$ord_home jcli call window.list | pyj 'len(v)') == "$1" ]]; }
+ord_run() {
+    ERMINE_DIR=$ord_home "$bundle/ermine" "$@" ':later 60000 quit' >>"$ord_home/ermine.log" 2>&1 &
+    ord_pid=$!
+    ERMINE_DIR=$ord_home retry 60 has_tabs 1
+}
+ord_quit() {
+    ord_cli :quit >/dev/null 2>&1
+    local deadline=$((SECONDS + 15))
+    while kill -0 "$ord_pid" 2>/dev/null && ((SECONDS < deadline)); do
+        sleep 0.2
+    done
+}
+ord_run about:blank
+for n in 2 3; do
+    ord_cli ":open -w about:blank" >/dev/null
+    retry 10 ord_windows "$n"
+    for _ in $(seq 2 "$n"); do ord_cli ":open -t about:blank" >/dev/null; done
+done
+sleep 1
+ord_before=$(ord_list)
+ord_cli ':session-save order' >/dev/null
+ord_quit
+ord_run ':session-load order'
+retry 15 ord_windows 3
+sleep 2
+ord_after=$(ord_list)
+ord_quit
+if [[ $ord_before == "3* 1 2" && $ord_after == "$ord_before" ]]; then
+    pass "session restore keeps the window order and the active window ($ord_after)"
+else
+    fail "session restore: windows (tab counts, * active) before '$ord_before', after '$ord_after'"
+fi
+
 # window.fullscreen: the window opens fullscreen (the page as wide as the screen; X11 needs a
 # window manager for it, so openbox runs for this check only), `fullscreen --leave` (what
 # Escape runs) leaves it so, and `:fullscreen` leaves it.

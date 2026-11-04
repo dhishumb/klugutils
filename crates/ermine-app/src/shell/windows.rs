@@ -142,6 +142,16 @@ impl Shell {
         std::mem::swap(&mut self.search, &mut o.search);
     }
 
+    /// The windows that are not active, in the order they were opened (by window id).
+    /// `others` itself is reshuffled by every activation (`swap_slot`), focus events
+    /// included, so lists and sessions use this order: a restore opens the windows in it
+    /// (`Session::restore_order`) and they come back as they were.
+    pub(super) fn others_in_order(&self) -> Vec<&WindowSlot> {
+        let mut v: Vec<&WindowSlot> = self.others.iter().collect();
+        v.sort_by_key(|o| o.win_id);
+        v
+    }
+
     /// `Some(None)` = the active window, `Some(Some(i))` = `others[i]`, `None` = unknown.
     fn window_pos(&self, id: WindowId) -> Option<Option<usize>> {
         if self.window.as_ref().is_some_and(|w| w.id() == id) {

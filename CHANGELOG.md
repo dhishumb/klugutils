@@ -43,6 +43,13 @@ their `Upgrading` part here names each one.
   was answered only by the timeout. Each window now has its own search, as each has its
   own find bar in Chrome: `n`/`N` go on with the search of the window they are pressed
   in, and `:search` clears that window's highlights.
+- A restored session with three windows or more brought the windows that were not active
+  back in another order, a different one at each restore (`:session-load`, `:restart`,
+  `install.sh`'s upgrade). The restore opened the last saved window first, and Ermine
+  listed and saved its other windows in the order of an internal list that every focus
+  change reshuffles. Windows are now listed (`window.list`, `tab.list`) and saved as the
+  active one, then the others in the order they were opened, and a restore opens them in
+  that order with the active one last: they come back as they were saved.
 
 ### Upgrading
 

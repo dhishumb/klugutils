@@ -498,7 +498,7 @@ impl Shell {
 
     fn rpc_tabs(&self) -> Vec<Json> {
         let mut out: Vec<Json> = (0..self.tabs.len()).map(|i| self.rpc_tab(i)).collect();
-        for o in &self.others {
+        for o in self.others_in_order() {
             for (i, tab) in o.tabs.iter().enumerate() {
                 out.push(tab_json(tab, i, i == o.current, o.win_id, o.private));
             }
@@ -668,7 +668,7 @@ impl Shell {
             "id": self.win_id, "active": true, "private": self.private,
             "tabs": self.tabs.len(), "current": self.current + 1,
         })];
-        for o in &self.others {
+        for o in self.others_in_order() {
             out.push(json!({
                 "id": o.win_id, "active": false, "private": o.private,
                 "tabs": o.tabs.len(), "current": o.current + 1,
