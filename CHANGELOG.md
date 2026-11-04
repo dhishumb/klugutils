@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.13.1] — 2026-11-04
+
 ### Fixed
 
 - Caret mode in frames and web components. `v` always started in the page's own text:
