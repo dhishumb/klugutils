@@ -28,7 +28,8 @@ their `Upgrading` part here names each one.
   window's size as the screen's, no `navigator.getBattery` and one media device per kind
   before a permission; `off` injects nothing. Per site through `[[pattern]]`, matched on
   the page in the tab; `ermine://security` shows each open page's level. No process or
-  thread is added; the script costs about 0.2 ms per document (the WebGL part is
+  thread is added, memory and new-tab time are unchanged (`perf.py --ab`); the script
+  costs about 0.2 ms per document, 0.6 ms where V8 compiles it afresh (the WebGL part is
   installed when a page first makes a WebGL context, since preparing Blink's WebGL
   interfaces in every document cost 1 ms). Workers, fonts and WebGPU are not covered
   (docs/SECURITY.md).

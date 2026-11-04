@@ -306,7 +306,8 @@ shader precision), WebGPU, the fonts installed (measured through text widths), C
 queries (`device-width`, colour depth) and the HTTP client hints a site asks for with
 `Accept-CH`. A site with a canvas-based check that compares exact pixel values (rare)
 can fail at `standard`: turn it off for that site. The script runs before the page's own
-in every document, adds no process or thread, and costs about 0.2 ms per document.
+in every document, adds no process or thread, and costs about 0.2 ms per document (0.6 ms
+where V8 compiles it afresh).
 
 ## Phishing and malware warnings
 
