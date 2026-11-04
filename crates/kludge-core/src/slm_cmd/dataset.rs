@@ -28,6 +28,12 @@ use crate::cli_out::{Args, Out, Usage, table};
 /// `slm dataset`'s flags.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct DatasetArgs {
+    /// `commits` (the default) or `chat` (`dataset_chat.rs`).
+    pub set: String,
+    /// `--set chat`: how many items in all.
+    pub n: usize,
+    /// `--set chat`: the guide items' file (default: the shipped one).
+    pub guides: Option<PathBuf>,
     pub repos: Vec<PathBuf>,
     pub all: bool,
     pub since: Option<String>,
@@ -38,12 +44,19 @@ pub(crate) struct DatasetArgs {
 }
 
 pub(super) fn parse(a: &mut Args) -> Result<DatasetArgs, Usage> {
+    let set = a.value(&["--set"])?.unwrap_or_else(|| "commits".into());
+    if !matches!(set.as_str(), "commits" | "chat") {
+        return Err(Usage(format!("--set: `{set}` is not commits or chat")));
+    }
     let repos: Vec<PathBuf> = a.values(&["--repo"])?.into_iter().map(PathBuf::from).collect();
     let all = a.flag(&["--all"]);
-    if repos.is_empty() && !all {
+    if set == "commits" && repos.is_empty() && !all {
         return Err(Usage("name a repo (--repo <root>) or --all".into()));
     }
     Ok(DatasetArgs {
+        n: a.number(&["--n", "-n"], 400)?,
+        guides: a.value(&["--guides"])?.map(PathBuf::from),
+        set,
         repos,
         all,
         since: a.value(&["--since"])?,
@@ -339,6 +352,9 @@ pub(crate) fn configured_repos(roots: &[String]) -> Vec<PathBuf> {
 }
 
 pub(super) fn exec(env: &SlmEnv, a: &DatasetArgs, json: bool) -> Out {
+    if a.set == "chat" {
+        return super::dataset_chat::exec(env, a, json);
+    }
     let started = std::time::Instant::now();
     let mut repos = a.repos.clone();
     if a.all {

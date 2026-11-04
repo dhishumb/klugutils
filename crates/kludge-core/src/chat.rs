@@ -298,6 +298,10 @@ pub struct ChatPane {
     /// The vector store holding `notes/items` (`!why --explain`'s linked
     /// decision bodies), read on its worker.
     notes_vec: Option<Arc<dyn kludge_storage::VectorStore>>,
+    /// The help corpus `retrieved` agents answer from (shared with
+    /// `Services`, which feeds it the live tab help). Built on the first
+    /// retrieved turn, on that turn's worker.
+    help: Arc<crate::help_corpus::HelpSlot>,
 }
 
 /// How many finished tracked turns the pane remembers.
@@ -321,6 +325,10 @@ struct InFlightTurn {
     /// RAG context retrieved for this turn, reused by a timeout
     /// fallback instead of re-embedding under the chat lock.
     rag: Option<Attachment>,
+    /// The key-reference excerpts (`retrieved` agents) and the local
+    /// agents' smaller code RAG, kept for a fallback the same way.
+    help: Option<Attachment>,
+    local_rag: Option<Attachment>,
     fallback_attempted: bool,
     /// Non-zero: a view waits for this turn's answer (`finished_turns`).
     turn: u64,
@@ -340,16 +348,23 @@ struct PendingPrompt {
 }
 
 /// What a worker works out for a turn: who gets it, and the RAG hits.
+#[derive(Default)]
 struct PreparedTurn {
     targets: Vec<String>,
     explanation: String,
     rag: Option<Attachment>,
+    /// The key-reference excerpts for `help = "retrieved"` agents.
+    help: Option<Attachment>,
+    /// Code RAG at `[router.local] chat_rag_tokens`, for local agents.
+    local_rag: Option<Attachment>,
 }
 
 /// Inputs for [`prepare_turn`], owned so it can run on a worker.
 struct PrepareJob {
     config: Arc<Config>,
     index: Arc<Index>,
+    /// The help corpus `retrieved` agents' excerpts come from.
+    help: Arc<crate::help_corpus::HelpSlot>,
     rt: Handle,
     /// `Some` when routing is by embeddings; `None` means `targets` is set.
     router: Option<EmbeddingsRouter>,
@@ -693,11 +708,21 @@ impl ChatPane {
         let config = hub.config();
         let config_warning = hub.warnings().config;
         let config_gen = hub.generation();
-        let agents = AgentManager::with_registry(
+        let mut agents = AgentManager::with_registry(
             config.clone(),
             rt.clone(),
             registry,
             ctx.clone(),
+        );
+        // `retrieved` agents' fixed system prompt: the same text for the
+        // life of the process (prefix reuse reads it once per model load).
+        agents.set_help_compact(Arc::new(crate::help_corpus::compact_system_prompt()));
+        // Nothing is built here: the corpus is chunked and embedded on the
+        // first retrieved turn.
+        let help = crate::help_corpus::HelpSlot::new(
+            Some(kv.clone()),
+            kludge_agents::embeddings::KgEmbedder::shared(embed.clone(), rt.clone()),
+            embed.model_id(),
         );
         let coder = Coder::new(config.clone());
         // Bootstrap load only for its parse warnings. Behaviour uses the
@@ -749,6 +774,7 @@ impl ChatPane {
             finished_turns: std::collections::VecDeque::new(),
             note_writer: None,
             notes_vec: None,
+            help,
         };
         chat.refresh_embeddings();
         chat.notify_in_flight_runs();
@@ -781,6 +807,18 @@ impl ChatPane {
         self.agents.set_help_text(text);
     }
 
+    /// The help corpus slot (`Services` keeps the same `Arc`).
+    pub(crate) fn help_slot(&self) -> Arc<crate::help_corpus::HelpSlot> {
+        self.help.clone()
+    }
+
+    /// Answer `retrieved` turns from `slot` instead (tests inject a slot
+    /// over a counting or gated embedder).
+    #[cfg(test)]
+    pub(crate) fn set_help_slot(&mut self, slot: Arc<crate::help_corpus::HelpSlot>) {
+        self.help = slot;
+    }
+
     /// Transcript length — lets tests prove a flow never wrote to the
     /// shared conversation.
     #[cfg(test)]
@@ -797,6 +835,20 @@ impl ChatPane {
             #[allow(unreachable_patterns)]
             _ => false,
         })
+    }
+
+    /// The transcript's lines containing `needle` (assistant bodies
+    /// included). For tests.
+    #[cfg(test)]
+    pub fn transcript_lines(&self, needle: &str) -> Vec<String> {
+        self.transcript
+            .iter()
+            .map(|e| match e {
+                Entry::User(t) | Entry::System(t) | Entry::Error(t) => t.clone(),
+                Entry::Assistant { agent, body, .. } => format!("{agent}> {body}"),
+            })
+            .filter(|t| t.contains(needle))
+            .collect()
     }
 
     /// Send `text` as a prompt from `view`, as Enter in the input would.
@@ -1245,13 +1297,19 @@ impl ChatPane {
                 AgentEvent::Error(e) => {
                     self.finalize_assistant(&agent, None);
                     self.muted.remove(&agent);
-                    if let Some(t) = self.in_flight.remove(&agent)
-                        && t.turn != 0
-                    {
-                        self.finish_turn(t.turn, None);
-                    }
+                    let turn = self.in_flight.remove(&agent);
                     self.transcript.push(Entry::Error(format!("{agent}: {e}")));
                     self.handle_broadcast_finish(&agent);
+                    let Some(t) = turn else { continue };
+                    let tracked = t.turn;
+                    // A local turn that failed (no model file, a failed
+                    // load, a prompt over its window) goes to the fallback
+                    // like a timed-out one, once; other kinds just end.
+                    let local = self.config.agent(&agent).is_some_and(|a| a.kind == "local");
+                    let fell_back = local && self.timeout_fallback(&agent, t);
+                    if !fell_back && tracked != 0 {
+                        self.finish_turn(tracked, None);
+                    }
                 }
             }
         }
@@ -1594,9 +1652,14 @@ impl ChatPane {
             Some(self.pick_targets(&input, view, broadcast))
         };
         let rag = !skip_rag && self.rag_possible(&text);
+        // `retrieved` agents' excerpts search the help corpus (and may
+        // embed the question): on the worker too.
         let needs_worker = match &rules_targets {
             None => true,
-            Some((targets, _)) => rag && self.rag_wanted(targets),
+            Some((targets, _)) => {
+                (rag && self.rag_wanted(targets))
+                    || targets.iter().any(|t| wants_help_excerpts(&self.config, t))
+            }
         };
         // An earlier turn from this view still preparing: queue behind
         // it, so turns reach agents in the order they were sent.
@@ -1606,7 +1669,7 @@ impl ChatPane {
                 PreparedTurn {
                     targets,
                     explanation,
-                    rag: None,
+                    ..Default::default()
                 },
                 text,
                 attach_ctx,
@@ -1626,6 +1689,7 @@ impl ChatPane {
             let job = PrepareJob {
                 config: self.config.clone(),
                 index: self.index.clone(),
+                help: self.help.clone(),
                 rt: self.agents.rt().clone(),
                 router: if embed_route {
                     self.embeddings.clone()
@@ -1656,7 +1720,7 @@ impl ChatPane {
             let _ = tx.send(PreparedTurn {
                 targets,
                 explanation,
-                rag: None,
+                ..Default::default()
             });
         }
         view.pending_prompts.push_back(PendingPrompt {
@@ -1677,9 +1741,9 @@ impl ChatPane {
 
     /// Does any of `targets` (or the timeout fallback) take RAG context?
     fn rag_wanted(&self, targets: &[String]) -> bool {
-        targets.iter().any(|t| wants_rag(&self.config, t))
-            || (!self.config.router.fallback.is_empty()
-                && wants_rag(&self.config, &self.config.router.fallback))
+        let fb = &self.config.router.fallback;
+        let wants = |t: &str| wants_rag(&self.config, t) || wants_local_rag(&self.config, t);
+        targets.iter().any(|t| wants(t)) || (!fb.is_empty() && wants(fb))
     }
 
     /// Dispatch prepared turns whose worker has finished, oldest first.
@@ -1725,6 +1789,8 @@ impl ChatPane {
             targets,
             explanation,
             rag,
+            help,
+            local_rag,
         } = prepared;
         if targets.is_empty() {
             self.transcript.push(Entry::Error(
@@ -1792,11 +1858,28 @@ impl ChatPane {
             // the "help" role (the local kludge-assistant tier).
             // Coding agents (claude / aider) skip this; their context
             // budget shouldn't be burned on speculative chunks.
-            let mut per_agent_atts = attachments.clone();
-            if let Some(rag) = &rag
-                && wants_rag(&self.config, name)
+            let per_agent_atts =
+                self.agent_attachments(name, &attachments, &rag, &help, &local_rag);
+            let turn = InFlightTurn {
+                started: std::time::Instant::now(),
+                timeout_ms,
+                text: text.clone(),
+                ctx: attach_ctx.clone(),
+                attachments: attachments.clone(),
+                rag: rag.clone(),
+                help: help.clone(),
+                local_rag: local_rag.clone(),
+                fallback_attempted: false,
+                turn: 0,
+                framing: None,
+            };
+            // A local agent's message over `[router.local]
+            // max_prompt_tokens` goes to the fallback, with the reason.
+            if let Some(reason) = self.local_oversize(name, &attach_ctx, &per_agent_atts, &text)
+                && self.fallback_target(name).is_some()
             {
-                per_agent_atts.push(rag.clone());
+                self.send_to_fallback(name, turn, Some(reason));
+                continue;
             }
             if let Err(e) = self.agents.prompt_with_model(
                 name,
@@ -1808,24 +1891,78 @@ impl ChatPane {
                 errors.push(format!("{name}: {e}"));
                 continue;
             }
-            self.in_flight.insert(
-                name.clone(),
-                InFlightTurn {
-                    started: std::time::Instant::now(),
-                    timeout_ms,
-                    text: text.clone(),
-                    ctx: attach_ctx.clone(),
-                    attachments: attachments.clone(),
-                    rag: rag.clone(),
-                    fallback_attempted: false,
-                    turn: 0,
-                    framing: None,
-                },
-            );
+            self.in_flight.insert(name.clone(), turn);
         }
         for e in errors {
             self.transcript.push(Entry::Error(e));
         }
+    }
+
+    /// What agent `name` gets with a turn: the base attachments, then the
+    /// code RAG it takes (`help`-role agents; a local one only at `[router.
+    /// local] chat_rag_tokens`), then a `retrieved` agent's excerpts.
+    fn agent_attachments(
+        &self,
+        name: &str,
+        base: &[Attachment],
+        rag: &Option<Attachment>,
+        help: &Option<Attachment>,
+        local_rag: &Option<Attachment>,
+    ) -> Vec<Attachment> {
+        let mut out = base.to_vec();
+        if let Some(r) = rag
+            && wants_rag(&self.config, name)
+        {
+            out.push(r.clone());
+        }
+        if let Some(r) = local_rag
+            && wants_local_rag(&self.config, name)
+        {
+            out.push(r.clone());
+        }
+        if let Some(h) = help
+            && wants_help_excerpts(&self.config, name)
+        {
+            out.push(h.clone());
+        }
+        out
+    }
+
+    /// For a local agent: why this turn's message is too big for it
+    /// (estimated tokens over `[router.local] max_prompt_tokens`), as the
+    /// transcript line names it; `None` when it fits or the agent is not
+    /// local.
+    fn local_oversize(
+        &self,
+        name: &str,
+        ctx: &Option<ChatContext>,
+        atts: &[Attachment],
+        text: &str,
+    ) -> Option<String> {
+        let a = self.config.agent(name)?;
+        if a.kind != "local" {
+            return None;
+        }
+        let limit = self.config.router.local.max_prompt_tokens;
+        let tokens = kludge_kg::est_tokens(&kludge_agents::local::user_message(ctx, atts, text));
+        if limit == 0 || tokens <= limit {
+            return None;
+        }
+        let via = self.fallback_target(name).unwrap_or_default();
+        Some(format!(
+            "{name}: {}-token context > {} - via {via} (send just the function: select it (v / V) \
+             and <leader> t a)",
+            thousands(tokens),
+            thousands(limit)
+        ))
+    }
+
+    /// `[router] fallback` when a turn of `agent` may go there: configured,
+    /// another agent, known.
+    fn fallback_target(&self, agent: &str) -> Option<String> {
+        let fallback = &self.config.router.fallback;
+        (!fallback.is_empty() && fallback != agent && self.config.agent(fallback).is_some())
+            .then(|| fallback.clone())
     }
 
     fn drain_timeouts(&mut self) {
@@ -1877,34 +2014,38 @@ impl ChatPane {
         }
     }
 
-    /// Re-send a timed-out turn to `[router] fallback`; whether it went.
+    /// Re-send a timed-out (or, for a local agent, failed) turn to
+    /// `[router] fallback`; whether it went.
     fn timeout_fallback(&mut self, agent: &str, turn: InFlightTurn) -> bool {
+        self.send_to_fallback(agent, turn, None)
+    }
+
+    /// Send `turn` (of `agent`) to `[router] fallback`, once: `line` says
+    /// why in the transcript (default `-> falling back to <fallback>`).
+    fn send_to_fallback(&mut self, agent: &str, turn: InFlightTurn, line: Option<String>) -> bool {
         if turn.fallback_attempted {
             return false;
         }
-        let fallback = self.config.router.fallback.clone();
-        if fallback.is_empty() || fallback == agent {
+        let Some(fallback) = self.fallback_target(agent) else {
             return false;
-        }
-        if self.config.agent(&fallback).is_none() {
-            return false;
-        }
-        self.transcript.push(Entry::System(format!(
-            "  -> falling back to {fallback}"
-        )));
+        };
+        self.transcript.push(Entry::System(
+            line.unwrap_or_else(|| format!("  -> falling back to {fallback}")),
+        ));
         let timeout_ms = self
             .config
             .agent(&fallback)
             .map(|a| a.timeout_ms)
             .unwrap_or(0);
-        let mut fb_atts = turn.attachments.clone();
         // Reuse the turn's retrieval: re-embedding here would do it
         // under the chat lock.
-        if let Some(rag) = &turn.rag
-            && wants_rag(&self.config, &fallback)
-        {
-            fb_atts.push(rag.clone());
-        }
+        let fb_atts = self.agent_attachments(
+            &fallback,
+            &turn.attachments,
+            &turn.rag,
+            &turn.help,
+            &turn.local_rag,
+        );
         if let Err(e) = self.agents.prompt_framed(
             &fallback,
             None,
@@ -1926,6 +2067,8 @@ impl ChatPane {
                 ctx: turn.ctx,
                 attachments: turn.attachments,
                 rag: turn.rag,
+                help: turn.help,
+                local_rag: turn.local_rag,
                 fallback_attempted: true,
                 turn: turn.turn,
                 framing: turn.framing,
@@ -6248,12 +6391,44 @@ fn hub_layout_text(hub: Option<&kludge_kg::RepoHub>, cap: usize) -> String {
 
 /// Agents tagged with the `help` role get RAG context — the local
 /// assistant tier. Coding agents skip it: their context budget
-/// shouldn't be burned on speculative chunks they didn't ask for.
+/// shouldn't be burned on speculative chunks they didn't ask for. A
+/// `local` agent gets its own, smaller pack instead ([`wants_local_rag`]).
 fn wants_rag(config: &Config, agent: &str) -> bool {
     config
         .agent(agent)
-        .map(|a| a.roles.iter().any(|r| r == "help"))
+        .map(|a| a.kind != "local" && a.roles.iter().any(|r| r == "help"))
         .unwrap_or(false)
+}
+
+/// A `help`-role `local` agent takes code RAG only when `[router.local]
+/// chat_rag_tokens` asks for it (packed to that budget).
+fn wants_local_rag(config: &Config, agent: &str) -> bool {
+    config.router.local.chat_rag_tokens > 0
+        && config
+            .agent(agent)
+            .is_some_and(|a| a.kind == "local" && a.roles.iter().any(|r| r == "help"))
+}
+
+/// A `help`-role agent with `help = "retrieved"` gets the key-reference
+/// excerpts each turn (in place of the whole reference).
+pub(crate) fn wants_help_excerpts(config: &Config, agent: &str) -> bool {
+    config.agent(agent).is_some_and(|a| {
+        a.roles.iter().any(|r| r == "help")
+            && a.help_mode() == kludge_config::HelpMode::Retrieved
+    })
+}
+
+/// `4100` -> `4,100`.
+fn thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Apply the broadcast setting to a routing decision.
@@ -6293,11 +6468,32 @@ fn prepare_turn(mut job: PrepareJob) -> PreparedTurn {
             shape_targets(&job.config, decision, job.broadcast)
         }
     };
-    let wanted = targets.iter().any(|t| wants_rag(&job.config, t))
-        || (!job.config.router.fallback.is_empty()
-            && wants_rag(&job.config, &job.config.router.fallback));
-    let rag = if job.rag && wanted {
-        rag_attachment(&job.index, &job.config, &job.text)
+    let fb = &job.config.router.fallback;
+    let any = |f: &dyn Fn(&Config, &str) -> bool| {
+        targets.iter().any(|t| f(&job.config, t)) || (!fb.is_empty() && f(&job.config, fb))
+    };
+    let rag = if job.rag && any(&wants_rag) {
+        rag_attachment(&job.index, &job.config, &job.text, job.config.chat.rag_budget_tokens)
+    } else {
+        None
+    };
+    let local_rag = if job.rag && any(&wants_local_rag) {
+        rag_attachment(&job.index, &job.config, &job.text, job.config.router.local.chat_rag_tokens)
+    } else {
+        None
+    };
+    // The excerpts, for the targets that retrieve (never for the
+    // fallback alone: a turn that falls back takes what was sent).
+    let help = if targets.iter().any(|t| wants_help_excerpts(&job.config, t)) {
+        // The router embedded this text already with the same model:
+        // reuse its vector.
+        let qv = job
+            .router
+            .as_ref()
+            .filter(|r| r.client().model_id() == job.help.model_id())
+            .and_then(|r| r.prompt_vector(&job.text));
+        job.help
+            .excerpts(&job.text, qv, job.config.router.local.chat_budget_tokens)
     } else {
         None
     };
@@ -6305,7 +6501,37 @@ fn prepare_turn(mut job: PrepareJob) -> PreparedTurn {
         targets,
         explanation,
         rag,
+        help,
+        local_rag,
     }
+}
+
+/// The excerpt attachment [`prepare_turn`] builds for `text` sent to
+/// `targets` (rules-routed, no code RAG): what `slm dataset --set chat`
+/// must reproduce byte for byte. For tests.
+#[cfg(test)]
+pub(crate) fn prepared_excerpts_for_test(
+    config: Arc<Config>,
+    index: Arc<Index>,
+    help: Arc<crate::help_corpus::HelpSlot>,
+    rt: Handle,
+    targets: Vec<String>,
+    text: &str,
+) -> Option<Attachment> {
+    prepare_turn(PrepareJob {
+        config,
+        index,
+        help,
+        rt,
+        router: None,
+        targets: Some((targets, "test".into())),
+        text: text.to_string(),
+        tab_kind: None,
+        extensions: Vec::new(),
+        broadcast: false,
+        rag: false,
+    })
+    .help
 }
 
 /// RAG context for `text`: the code graph around it
@@ -6315,7 +6541,7 @@ fn prepare_turn(mut job: PrepareJob) -> PreparedTurn {
 /// chunks), as one attachment. `None` when nothing matched, the search
 /// failed or not even the first section fits the budget. Blocks on the
 /// embed - workers only.
-fn rag_attachment(index: &Index, config: &Config, text: &str) -> Option<Attachment> {
+fn rag_attachment(index: &Index, config: &Config, text: &str, budget: usize) -> Option<Attachment> {
     let top_k = config.chat.rag_top_k;
     if top_k == 0 || text.trim().is_empty() {
         return None;
@@ -6337,7 +6563,7 @@ fn rag_attachment(index: &Index, config: &Config, text: &str) -> Option<Attachme
             0.0
         }
     });
-    rag_body(text, &n.with_hits(ranked), config.chat.rag_budget_tokens)
+    rag_body(text, &n.with_hits(ranked), budget)
 }
 
 /// `hits` (in the index's hybrid order) re-ranked with the recency
@@ -6974,7 +7200,7 @@ mod kg_chat_tests {
             &["decision"],
         );
         let att =
-            rag_attachment(&s.index, &Config::default(), "where is load_user defined").unwrap();
+            rag_attachment(&s.index, &Config::default(), "where is load_user defined", 2000).unwrap();
         let (label, body) = body_of(&att);
         let headers: Vec<&str> = body.lines().filter(|l| l.starts_with("--- ")).collect();
         assert!(

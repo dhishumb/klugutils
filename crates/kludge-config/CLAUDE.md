@@ -70,7 +70,10 @@ no-op.
   whole), `idle_unload_minutes` (15; 0 = keep), `max_tokens` (512), `ctx`
   (8192), `threads` (0 = one per core), `compute` (`auto` / `cpu` /
   `metal`), and the Git tab's size routing: `max_changed_lines` (300),
-  `max_prompt_tokens` (2500), `commit_budget` (400). `model_path(models
+  `max_prompt_tokens` (2500), `commit_budget` (400); the chat (6.3):
+  `chat_budget_tokens` (700: a retrieved turn's excerpts, chars / 3.5)
+  and `chat_rag_tokens` (0: no code RAG for a local chat turn unless set;
+  `max_prompt_tokens` also caps a local chat turn's message). `model_path(models
   dir)`, `idle_unload()`. `DEFAULT_TOML` carries the block (model, asset,
   sha empty until the release exists). Test:
   `router_local_defaults_parse_and_default_toml_round_trips` (struct =
@@ -81,7 +84,11 @@ no-op.
 - `[[agents]]` — ollama / claude / copilot / aider / azure-oauth / local
   table. Each carries `models[]`, `policy`, `roles`, weight. A `local`
   agent's `model` overrides `[router.local]`'s (a dir name or a `.gguf`
-  path).
+  path). `help` (6.3, `Option<String>`, serde default, never serialized
+  when unset): `"full"` / `"retrieved"`; `AgentConfig::help_mode()` ->
+  `HelpMode`, unset or unknown = `Retrieved` for `kind = "local"`, `Full`
+  for every other kind, so every 6.2 document keeps its behaviour. Test:
+  `local_defaults_to_retrieved`.
 - `[coder]` — index + RAG + run / ship config. `auto_index` (default
   `true`): the Editor posts `IndexProject` the first time it opens a file
   in a project (a `.git` / `.kludge` / `.hg` / `.svn` root, never a

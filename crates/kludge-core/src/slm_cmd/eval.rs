@@ -1,4 +1,5 @@
-//! `kludge slm eval`: a blind 1-3 human rating of commit drafts.
+//! `kludge slm eval`: a blind 1-3 human rating of commit drafts (the
+//! chat and tests sets: `eval_chat.rs`).
 //!
 //! The items are a repo's newest commits (`--repo <root> --n 30`: any
 //! repo, so at work they are commits the model never saw) or a dataset's
@@ -22,14 +23,6 @@ use sha2::{Digest, Sha256};
 use super::{Io, SlmEnv, commit_change, git, percentile, private_dir, private_file};
 use crate::cli_out::{Args, Out, Usage, table};
 
-/// Why `--set chat|tests` is refused (docs/plans/local-model.md: "if it
-/// can't be called without a behaviour change, stop and report").
-pub(crate) const CHAT_BLOCKED: &str = "the chat's turn assembly is not callable headless: its system \
-     prompt is the key reference `App::note_tab_help` builds from live tab instances (every \
-     tab's `help_sections()`, collected as sessions build tabs), so a CLI eval would have to \
-     construct every tab - LSP, git, the store - or a new protocol message would have to \
-     fetch it from a running server. Rate the commits set; the chat / tests sets wait for that";
-
 /// `slm eval`'s flags.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct EvalArgs {
@@ -40,6 +33,8 @@ pub(crate) struct EvalArgs {
     pub n: usize,
     pub no_rate: bool,
     pub seed: u64,
+    /// `--items <file>`: a chat / tests set in place of the shipped one.
+    pub items: Option<PathBuf>,
 }
 
 pub(super) fn parse(a: &mut Args) -> Result<EvalArgs, Usage> {
@@ -54,13 +49,15 @@ pub(super) fn parse(a: &mut Args) -> Result<EvalArgs, Usage> {
         return Err(Usage("name at least one --agent".into()));
     }
     Ok(EvalArgs {
-        set,
         agents,
         repo: a.value(&["--repo"])?.map(PathBuf::from),
         data: a.value(&["--data"])?.map(PathBuf::from),
-        n: a.number(&["--n", "-n"], 30)?,
+        // Commits: the newest 30; a chat / tests set: all of it.
+        n: a.number(&["--n", "-n"], if set == "commits" { 30 } else { usize::MAX })?,
         no_rate: a.flag(&["--no-rate"]),
         seed: a.number(&["--seed"], 7)? as u64,
+        items: a.value(&["--items"])?.map(PathBuf::from),
+        set,
     })
 }
 
@@ -147,7 +144,7 @@ pub(crate) fn bucket(lines: usize) -> &'static str {
 const BUCKETS: [&str; 4] = ["1-50", "51-150", "151-300", "over 300"];
 
 /// Item `i`'s order of the agents (seeded, so a rerun shows the same).
-fn order(agents: &[String], seed: u64, i: usize) -> Vec<usize> {
+pub(super) fn order(agents: &[String], seed: u64, i: usize) -> Vec<usize> {
     let mut idx: Vec<(String, usize)> = (0..agents.len())
         .map(|k| {
             let h = Sha256::digest(format!("{seed}:{i}:{k}").as_bytes());
@@ -158,12 +155,12 @@ fn order(agents: &[String], seed: u64, i: usize) -> Vec<usize> {
     idx.into_iter().map(|(_, k)| k).collect()
 }
 
-fn label(n: usize) -> String {
+pub(super) fn label(n: usize) -> String {
     ((b'A' + (n % 26) as u8) as char).to_string()
 }
 
 /// Read one rating (`1`..`3`) for `label`; `None` at the end of input.
-fn rate(io: &mut Io, label: &str) -> Option<u8> {
+pub(super) fn rate(io: &mut Io, label: &str) -> Option<u8> {
     for _ in 0..3 {
         let _ = write!(io.display, "{label}: ");
         let _ = io.display.flush();
@@ -181,7 +178,7 @@ fn rate(io: &mut Io, label: &str) -> Option<u8> {
 
 /// Per agent: rated count, mean, share of 3s, share of 2s and 3s, p50
 /// latency (ms).
-fn tally(ratings: &[u8], latencies: &[f64]) -> serde_json::Value {
+pub(super) fn tally(ratings: &[u8], latencies: &[f64]) -> serde_json::Value {
     let n = ratings.len();
     let f = |pred: &dyn Fn(u8) -> bool| {
         if n == 0 {
@@ -201,7 +198,7 @@ fn tally(ratings: &[u8], latencies: &[f64]) -> serde_json::Value {
 
 pub(super) fn exec(env: &SlmEnv, a: &EvalArgs, json: bool, io: &mut Io) -> Out {
     if a.set != "commits" {
-        return Out::failure(format!("slm eval --set {}: {CHAT_BLOCKED}", a.set));
+        return super::eval_chat::exec(env, a, json, io);
     }
     let mut agents = Vec::new();
     for name in &a.agents {
@@ -372,6 +369,6 @@ fn err_shown(text: &str) -> bool {
     text.trim().is_empty()
 }
 
-fn pct(v: Option<f64>) -> String {
+pub(super) fn pct(v: Option<f64>) -> String {
     format!("{:.0}%", v.unwrap_or(0.0) * 100.0)
 }

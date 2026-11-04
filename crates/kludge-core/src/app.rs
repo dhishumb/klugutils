@@ -381,6 +381,10 @@ pub struct Services {
     /// key reference (`build_help_text`). Filled as sessions build tabs
     /// (tabs are lazy, so no one session holds them all); it only grows.
     pub(crate) tab_help: Mutex<HashMap<String, String>>,
+    /// The help corpus `help = "retrieved"` agents answer from (the same
+    /// `Arc` as the chat pane's): nothing built until the first retrieved
+    /// turn; `note_tab_help` hands it the live tab help.
+    pub(crate) help: Arc<crate::help_corpus::HelpSlot>,
     /// The Cloud tab's shared state: the credential cache, the Valkey
     /// connection pool, the HTTP client, the bucket / table lists. Every
     /// session's `CloudTab` holds this `Arc`; the active profile, cursors
@@ -705,6 +709,17 @@ impl Services {
         self.hub.reload()
     }
 
+    /// Answer `retrieved` turns from `slot` (tests: a slot over a counting
+    /// embedder, never the configured one).
+    #[cfg(test)]
+    pub(crate) fn use_help_slot(&mut self, slot: Arc<crate::help_corpus::HelpSlot>) {
+        self.chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_help_slot(slot.clone());
+        self.help = slot;
+    }
+
     /// [`Services::new`] around an existing embedding client — tests
     /// inject a fake lazily-loaded model through this.
     pub fn with_embed(
@@ -771,6 +786,7 @@ impl Services {
             agents_registry.clone(),
         );
         chat.set_index_hook(index_upgrade.hook());
+        let help = chat.help_slot();
         // `!why` reads note titles / bodies; `!design` saves decision
         // notes (both on their workers).
         chat.set_notes_vec(vec.clone());
@@ -808,6 +824,7 @@ impl Services {
             chat,
             agents_registry,
             tab_help: Mutex::new(HashMap::new()),
+            help,
             update: Arc::new(crate::update_check::UpdateCheck::default()),
             index_upgrade,
             store_desc: Mutex::new(None),
@@ -1026,6 +1043,9 @@ impl App {
         }
         let names: Vec<&str> = self.tabs.iter().map(TabSlot::name).collect();
         let text = Arc::new(build_help_text(&names, &known));
+        // The retrieved agents' corpus follows the live sections (a
+        // map copy; the corpus is rebuilt on the next retrieved turn).
+        self.services.help.set_live(&known);
         drop(known);
         self.chat
             .lock()
@@ -3823,6 +3843,18 @@ pub(crate) mod test_support {
     /// A fresh, isolated `Services` over `config`.
     pub(crate) fn test_services_with(config: Config) -> Arc<Services> {
         Arc::new(build_test_services(config))
+    }
+
+    /// [`test_services_with`] whose help corpus embeds with `embedder`
+    /// (no model, no network) into its own store.
+    pub(crate) fn test_services_with_help(
+        config: Config,
+        embedder: Arc<dyn kludge_kg::Embedder>,
+    ) -> Arc<Services> {
+        let mut s = build_test_services(config);
+        let slot = crate::help_corpus::HelpSlot::new(Some(s.kv.clone()), embedder, "test:hash".into());
+        s.use_help_slot(slot);
+        Arc::new(s)
     }
 
     fn build_test_services(config: Config) -> Services {
@@ -11990,18 +12022,20 @@ mod git_status_key_tests {
 #[path = "app_edit_session_tests.rs"]
 mod app_edit_session_tests;
 
-/// PROBE (ignored): the size of the key reference a `help`-role agent
-/// gets as its system prompt once every tab is built - what a local
-/// model's chat turn would have to fit in `[router.local] ctx`.
-/// `cargo test -p kludge-core --bin kludge probe_help_text_size -- --ignored --nocapture`
 #[cfg(test)]
-mod help_size_probe {
+#[path = "app_local_chat_tests.rs"]
+mod app_local_chat_tests;
+
+/// The shipped key reference (`help_reference.md`, read in by
+/// `help_corpus`) against the one every tab of the default build gives,
+/// and the PROBE of its size.
+#[cfg(test)]
+mod help_reference_tests {
     use super::test_support::*;
     use super::*;
 
-    #[test]
-    #[ignore]
-    fn probe_help_text_size() {
+    /// The reference a session with every tab built hands a `full` agent.
+    pub(crate) fn every_tab_reference() -> String {
         let services = test_services();
         let mut app = test_app(services.clone(), std::env::temp_dir());
         for i in 0..app.tabs.len() {
@@ -12009,13 +12043,54 @@ mod help_size_probe {
         }
         let known = services.tab_help.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let names: Vec<&str> = app.tabs.iter().map(TabSlot::name).collect();
-        let text = build_help_text(&names, &known);
+        build_help_text(&names, &known)
+    }
+
+    /// Plan test 3: `help_reference.md` is the reference built from every
+    /// tab of the default build. On drift it fails with the bless
+    /// command; `KLUDGE_BLESS=1` rewrites the file.
+    #[cfg(all(
+        feature = "tab-http",
+        feature = "tab-db",
+        feature = "tab-notes",
+        feature = "tab-settings",
+        feature = "tab-cloud"
+    ))]
+    #[test]
+    fn help_reference_is_current() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/help_reference.md");
+        let built = every_tab_reference();
+        if std::env::var_os("KLUDGE_BLESS").is_some() {
+            std::fs::write(path, &built).unwrap();
+        }
+        let shipped = std::fs::read_to_string(path).unwrap_or_default();
+        assert!(
+            shipped == built,
+            "src/help_reference.md is stale (a tab's keys changed): run\n  \
+             KLUDGE_BLESS=1 cargo test -p kludge-core --bin kludge help_reference_is_current\n\
+             and commit the file"
+        );
+        assert_eq!(crate::help_corpus::HELP_REFERENCE, built, "the binary holds what the file says");
+    }
+
+    /// PROBE (ignored): the size of the full reference (a `full` agent's
+    /// system prompt) and of the compact one a `retrieved` agent gets.
+    /// `cargo test -p kludge-core --bin kludge probe_help_text_size -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn probe_help_text_size() {
+        let text = every_tab_reference();
         let chars = text.chars().count();
         eprintln!(
-            "help text: {} tabs, {chars} chars, ~{} tokens (chars / 4), ~{} (chars / 3.5)",
-            names.len(),
+            "full reference: {chars} chars, ~{} tokens (chars / 4), ~{} (chars / 3.5)",
             chars / 4,
-            (chars as f64 / 3.5) as usize
+            kludge_kg::est_tokens(&text)
+        );
+        let compact = crate::help_corpus::compact_system_prompt();
+        eprintln!(
+            "compact system prompt: {} chars, ~{} tokens (chars / 3.5)",
+            compact.chars().count(),
+            kludge_kg::est_tokens(&compact)
         );
         assert!(chars > 0);
     }

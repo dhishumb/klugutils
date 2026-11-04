@@ -18,6 +18,19 @@
 //!   after configuring `[router.local]` (no load), while loaded and after
 //!   the model is dropped;
 //! - each of the Metal and the portable path (`--compute both`).
+//!
+//! `--set chat` / `--set tests` (docs/plans/local-chat.md, Measurement)
+//! time the local chat turn instead, over `docs/slm/chat-eval.jsonl` /
+//! `tests-eval.jsonl` (`--items` another file, `--n` the first n): the
+//! fixed system prompt and the user message a live `retrieved` turn
+//! sends (the same functions), per `--budgets` (`[router.local]
+//! chat_budget_tokens` values, default 700; the sweep is `400,700,1000`)
+//! - time to first text and to the whole answer, p50 / p95 across items
+//! of each item's median over `--runs`; the prompt tokens per turn split
+//! into fixed (reused from the last prompt) and new; retrieval (the query
+//! embedded, ranked, packed); the cold costs - the help index's build
+//! (the corpus embedded) and its cached size, the first turn after a load
+//! - and the RSS the index adds.
 
 use std::path::PathBuf;
 
@@ -27,6 +40,12 @@ use crate::cli_out::{Args, Out, Usage};
 /// `slm bench`'s flags.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct BenchArgs {
+    /// `commits` (the default), `chat` or `tests`.
+    pub set: String,
+    /// `--items <file>`: a chat / tests set in place of the shipped one.
+    pub items: Option<PathBuf>,
+    /// `--n` as given (`None`: 20 commits, every chat / tests item).
+    pub n_given: Option<usize>,
     pub model: PathBuf,
     pub commits: Option<PathBuf>,
     pub n: usize,
@@ -40,11 +59,17 @@ pub(super) fn parse(a: &mut Args) -> Result<BenchArgs, Usage> {
         .value(&["--model"])?
         .map(PathBuf::from)
         .ok_or_else(|| Usage("--model <gguf> is required".into()))?;
+    let set = a.value(&["--set"])?.unwrap_or_else(|| "commits".into());
+    if !matches!(set.as_str(), "commits" | "chat" | "tests") {
+        return Err(Usage(format!("--set: `{set}` is not commits, chat or tests")));
+    }
     let compute = a.value(&["--compute"])?.unwrap_or_else(|| "both".into());
     if !matches!(compute.as_str(), "both" | "auto" | "metal" | "cpu") {
         return Err(Usage(format!("--compute: `{compute}` is not both, auto, metal or cpu")));
     }
     let budgets = match a.value(&["--budgets"])? {
+        None if set == "chat" => vec![700],
+        None if set == "tests" => vec![700],
         None => vec![800, 400, 200],
         Some(s) => s
             .split(',')
@@ -55,10 +80,17 @@ pub(super) fn parse(a: &mut Args) -> Result<BenchArgs, Usage> {
             })
             .collect::<Result<Vec<_>, _>>()?,
     };
+    let n_given = match a.value(&["--n", "-n"])? {
+        None => None,
+        Some(v) => Some(v.parse().map_err(|_| Usage(format!("--n: not a number: {v}")))?),
+    };
     Ok(BenchArgs {
+        set,
+        items: a.value(&["--items"])?.map(PathBuf::from),
+        n_given,
         model,
         commits: a.value(&["--commits"])?.map(PathBuf::from),
-        n: a.number(&["--n", "-n"], 20)?,
+        n: n_given.unwrap_or(20),
         runs: a.number(&["--runs"], 3)?.max(1),
         compute,
         budgets,
@@ -79,7 +111,7 @@ pub(super) fn exec(env: &SlmEnv, a: &BenchArgs, json: bool, io: &mut Io) -> Out 
 }
 
 #[cfg(feature = "bundled-llm")]
-mod real {
+pub(crate) mod real {
     use std::time::Instant;
 
     use kludge_agents::aalpaca_lite::model::ComputeChoice;
@@ -92,7 +124,7 @@ mod real {
     use crate::cli_out::table;
 
     /// This process's resident set, in bytes.
-    pub(super) fn rss() -> u64 {
+    pub(crate) fn rss() -> u64 {
         use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
         let pid = sysinfo::Pid::from_u32(std::process::id());
         let mut sys = System::new();
@@ -145,7 +177,7 @@ mod real {
         last
     }
 
-    fn mb(b: u64) -> String {
+    pub(crate) fn mb(b: u64) -> String {
         format!("{} MB", b >> 20)
     }
 
@@ -153,16 +185,16 @@ mod real {
         percentile(v, 50.0)
     }
 
-    struct Draft {
-        first: f64,
-        total: f64,
-        decode_tps: f64,
-        prompt_tokens: usize,
-        reused: usize,
-        text: String,
+    pub(crate) struct Draft {
+        pub first: f64,
+        pub total: f64,
+        pub decode_tps: f64,
+        pub prompt_tokens: usize,
+        pub reused: usize,
+        pub text: String,
     }
 
-    fn draft(m: &mut Model, system: &str, user: &str, max_tokens: usize) -> Result<Draft, String> {
+    pub(crate) fn draft(m: &mut Model, system: &str, user: &str, max_tokens: usize) -> Result<Draft, String> {
         let msgs = [ChatMessage::system(system), ChatMessage::user(user)];
         let opts = GenOpts {
             max_tokens,
@@ -233,6 +265,9 @@ mod real {
     pub(super) fn run(env: &SlmEnv, a: &BenchArgs, io: &mut Io) -> Result<(serde_json::Value, String), String> {
         if !a.model.is_file() {
             return Err(format!("no model at {}", a.model.display()));
+        }
+        if a.set != "commits" {
+            return crate::slm_cmd::chat_bench::run(env, a, io);
         }
         let rss_start = rss();
         let fp_start = footprint();

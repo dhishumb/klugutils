@@ -1900,11 +1900,45 @@ symbols, indexed with the hash embedder).
     rating; `--no-rate` drafts only). `<slm dir>/evals/<stamp>.json`
     (0600): per item the drafts with latency, the label map, ratings; the
     summary per agent (rated, mean, share of 3s, of 2s + 3s, p50 latency)
-    and per size bucket (1-50, 51-150, 151-300, over 300). `--set chat |
-    tests` exits 1 with `eval::CHAT_BLOCKED`: the chat's system prompt is
-    the key reference `App::note_tab_help` builds from live tab instances,
-    so it can't be assembled headless without building every tab or a new
-    protocol message.
+    and per size bucket (1-50, 51-150, 151-300, over 300).
+  - `eval --set chat | tests [--items <file>]` (6.3, `eval_chat.rs`): the
+    chat's own turn, headless - an `AgentManager` with the help the pane
+    installs (`set_help_text(HELP_REFERENCE)`: the prompt of a session
+    with every tab built; `set_help_compact(compact_system_prompt())`),
+    a `retrieved` help agent's excerpts from `HelpIndex` over the shipped
+    corpus (`sets::cli_index`, embedded in this process with
+    `SlmEnv::embedder` = `[router.embeddings]`'s client), one fresh
+    session per item (`mgr.reset`), the reply collected by `sets::ask`.
+    Chat items show the question, reference answer and source; tests
+    items are sent as the selection (`selection | <name>.py:1-n`) with
+    `sets::TESTS_PROMPT`, and Python ones run `pytest` on the function +
+    the generated tests (imports of it dropped, `pytest_file`) in a temp
+    dir when `SlmEnv::pytest` found one on `PATH` (60 s cap), else `not
+    run`. Same labels / ratings / file as commits; the summary adds
+    `first_p50_ms` and, for chat, per kind (`kludge` / `absent`). An agent
+    without the `help` role is counted on the display (never named) and
+    listed in the file.
+  - `dataset --set chat [--n 400] [--guides <file>] [--seed 7]` (6.3,
+    `dataset_chat.rs`): `<slm dir>/data/<stamp>-chat/{train,valid}.jsonl`
+    (90 / 10 by a seeded hash) + `manifest.json`; system =
+    `compact_system_prompt()`, user = `local::user_message(None,
+    [excerpts], q)` through `dataset_chat::messages` - the live turn's
+    functions, no copy. Items: the guide / absent lines of
+    `chat-train-guides.jsonl` (a near-duplicate of a `chat-eval` question
+    - token Jaccard >= 0.8 - is refused naming both), then key items
+    generated from the key tables (`help_corpus::binding`: "How do I
+    <description> in <place>?" or "What does `<key>` do in <place>?",
+    answer "In <place>, press `<key>`: <description>.") up to `--n`, a
+    near-duplicate key question skipped and counted. The source part that
+    ranks best is injected when retrieval missed it (`PackAdjust::
+    include`); about one item in ten with a source is built without it
+    (`PackAdjust::exclude`) and answers `NOT_COVERED`.
+  - The sets (`sets.rs`): `docs/slm/{chat-eval,tests-eval,chat-train-
+    guides}.jsonl` read in with `include_str!`; formats and the source
+    forms in its module docs; every line checked (kinds, unique ids,
+    sources resolving against the full shipped corpus, a guide answer's
+    backticked keys present in its source section), errors naming the
+    line.
   - `bench --model <gguf> [--commits <repo>] [--n 20] [--runs 3]
     [--compute both|auto|metal|cpu] [--budgets 800,400,200]` (feature
     `bundled-llm`; `aalpaca_lite::Model` directly): load first / reload,
@@ -1926,11 +1960,86 @@ symbols, indexed with the hash embedder).
     `eval_labels_are_blind_and_ratings_tally` and
     `eval_commits_from_any_repo_takes_the_newest_n` (two `local` agents on
     two tiny fixture GGUFs: milliseconds, no network),
-    `the_shipped_slm_sets_parse` (`docs/slm/*.jsonl`, written in phase B;
-    none yet), `utc_stamps_and_percentiles`; the contract row
+    `the_shipped_slm_sets_parse` (the three `docs/slm/*.jsonl`, the
+    binary's copy = the file), `a_bad_set_line_is_refused_with_its_line`,
+    `eval_chat_and_tests_run_headless` (two tiny-fixture local agents with
+    `help`: every turn is the overflow notice, labels blind),
+    `the_chat_dataset_holds_out_the_eval`,
+    `the_chat_dataset_files_are_private_and_split`, the ignored
+    `measure_local_chat` (`KLUDGE_SLM_MODEL`), `utc_stamps_and_percentiles`; the contract row
     `cli_out::tests::every_slm_verb_prints_json_and_a_usage_error_exits_2`;
     `completions::tests::slm_completes_verbs_and_agent_names` (`--agent`
     from the stored config's `[[agents]]`, `Names::agent_names`).
+
+## The chat's help corpus (`help_corpus.rs`, 6.3)
+
+`docs/plans/local-chat.md`. A `help`-role agent whose `help_mode()` is
+`Retrieved` (`kind = "local"`'s default) answers from a short fixed system
+prompt plus excerpts retrieved per turn, instead of the whole key
+reference (`full`, every other kind, byte-identical to 6.2 - golden
+`kludge-agents` `prompt_tests::copilot_prompt_is_unchanged`).
+
+- **The shipped reference** `src/help_reference.md` = `build_help_text`
+  over every tab of the default build in a test `App`
+  (`app::help_reference_tests::help_reference_is_current`, gated to the
+  default features; `KLUDGE_BLESS=1 cargo test -p kludge-core --bin kludge
+  help_reference_is_current` rewrites it, and a tab whose keys change
+  must bless it). `HELP_REFERENCE` / `GUIDES` (`docs/guides/*.md`) are
+  `include_str!`.
+- **Corpus** (`corpus_chunks(live)`): the reference's `### sections`
+  (25 bindings a chunk, headed `<tab> tab > <section>`, source `ref:...`;
+  `Global keys > Global` marked `in_system`: retrieved, never packed),
+  a tab the live `Services::tab_help` has replaced by its live sections,
+  tabs not in the build dropped (`tab_in_build`; the slim build has no
+  HTTP / Cloud / Notes / Settings / DB chunk, guides included), then the
+  guides by heading (fences respected), split at ~180 words, headed
+  `<title> > <heading path>`, source `docs/guides/x.md#<last heading>`.
+  `resolve_source` maps a set's source to every part of its section.
+- **`HelpIndex`**: BM25 (`k1` 1.2, `b` 0.75; headings counted twice;
+  backticked spans kept whole as tokens; light stemming; a small synonym
+  table at half weight: switch -> picker, end -> quit ...), the vectors
+  (`OnceLock`), `rank` = a weighted score fusion (`VEC_WEIGHT` 0.3: BM25
+  over its best, cosine min-max over the corpus), `pack` = the best
+  chunks whole up to the budget (intro counted, `MAX_EXCERPTS` 8). The
+  relevance floor: the best BM25 hit over what the query could score at
+  most, 0 when every query word is general programming vocabulary
+  (`GENERIC`: write / test / function / code ...) - then no excerpt.
+  Label `kludge reference (N excerpts, ~T tokens[, lexical only])`.
+- **`HelpSlot`** (one per server: `ChatPane::help` = `Services::help`):
+  nothing at start; `index()` builds BM25 on the calling worker (a corpus
+  whose sha is unchanged keeps the old index), loads the vectors from KV
+  `chat/help_vectors` key `<corpus sha256>:<EmbeddingClient::model_id>`
+  (`KHV1` blob), else embeds on a `kludge-help-index` thread (chunks the
+  previous corpus had keep their vectors), writes the blob, keeps only
+  this corpus's and the shipped one's. A turn meanwhile is lexical only.
+  `note_tab_help` hands it the live tab help (`set_live`).
+- **The fixed prompt** `compact_system_prompt()` = `LOCAL_HELP_PROMPT` +
+  this build's tabs (one line each) + the `Global` keys, ~1,000
+  estimated tokens (test: at most 1,800); `ChatPane::new` installs it
+  (`AgentManager::set_help_compact`).
+- **Chat** (`chat.rs`): `prepare_turn` (the `kludge-chat-prepare` worker)
+  builds `PreparedTurn::help` for retrieved targets - reusing the
+  embeddings router's vector of the same text (`EmbeddingsRouter::
+  prompt_vector`, same `model_id`) - and `local_rag` (code RAG at
+  `[router.local] chat_rag_tokens`; `wants_rag` no longer covers local
+  agents). Rules-routed turns go to the worker when a target retrieves.
+  `dispatch_prompt` -> `agent_attachments` per agent; a local agent whose
+  `local::user_message` estimate passes `max_prompt_tokens` goes to
+  `send_to_fallback` with `local: N-token context > M - via <fallback>
+  (send just the function: ...)`. A `local` agent's `AgentEvent::Error`
+  goes through `timeout_fallback` once (`fallback_attempted`); other
+  kinds unchanged. `InFlightTurn` keeps `help` / `local_rag` for the
+  fallback.
+- Tests: `help_corpus::tests` (`retrieval_finds_the_key`,
+  `packing_respects_the_budget`, `slim_corpus_drops_tabs_not_built`,
+  `the_system_prompt_is_fixed_across_turns`,
+  `help_index_builds_lazily_and_caches_vectors`,
+  `a_turn_mid_build_is_lexical_only`, the chunking and live-section
+  tests; the `Counting` / gated embedder) and `app_local_chat_tests`
+  (a retrieved echo agent: built on first use, off the lock, one fixed
+  prompt; the oversize reason; a local error falling back once; the
+  dataset line = the live prompt). The echo agent takes
+  `env.KLUDGE_ECHO_DELAY_MS` (tests: 0).
 
 ## The Valkey reader (`valkey_reader.rs`, feature `tab-cloud`)
 

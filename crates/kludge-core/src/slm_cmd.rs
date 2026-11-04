@@ -5,11 +5,13 @@
 //!   built with the Git tab's exact commit prompt at the local budget
 //!   (`kludge_tab_git::draft_prompt`), with the plan's skip, strip, secret
 //!   and holdout rules (`dataset.rs`).
+//! - `dataset --set chat` writes the chat lines a live `retrieved` turn
+//!   would send (`dataset_chat.rs`, `sets.rs`).
 //! - `eval` drafts each held-back (or newest) commit through every
 //!   `--agent` on the tab's own path (`draft_prompt::draft_once`), shows
 //!   the drafts blind as `A` / `B` / `C`, reads 1-3 ratings and writes the
-//!   tally (`eval.rs`). `--set chat|tests` is refused: the chat's turn
-//!   assembly is not callable headless (see `eval::CHAT_BLOCKED`).
+//!   tally (`eval.rs`); `--set chat|tests` asks the chat's own turn,
+//!   headless, over `docs/slm/{chat,tests}-eval.jsonl` (`eval_chat.rs`).
 //! - `bench` (feature `bundled-llm`) measures a GGUF in this process on
 //!   the plan's runtime rows (`bench.rs`).
 //!
@@ -18,8 +20,13 @@
 //! -> `Out`; usage errors exit 2, failures 1.
 
 mod bench;
+#[cfg(feature = "bundled-llm")]
+mod chat_bench;
 mod dataset;
+pub(crate) mod dataset_chat;
 mod eval;
+mod eval_chat;
+pub(crate) mod sets;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -38,15 +45,15 @@ pub(crate) use eval::EvalArgs;
 pub(crate) const VERBS: &[(&str, &str)] = &[
     (
         "dataset",
-        "kludge slm dataset (--repo <root>... | --all) [--since <date>] [--author <email>] [--holdout 30] [--max-chars 12000] [--seed 7] [--json]",
+        "kludge slm dataset (--repo <root>... | --all) [--since <date>] [--author <email>] [--holdout 30] [--max-chars 12000] [--seed 7] [--json]\n  kludge slm dataset --set chat [--n 400] [--guides <file>] [--seed 7] [--json]",
     ),
     (
         "eval",
-        "kludge slm eval --set commits|chat|tests --agent <name>... [--repo <root>] [--data <dir>] [--n 30] [--no-rate] [--seed 7] [--json]",
+        "kludge slm eval --set commits|chat|tests --agent <name>... [--repo <root>] [--data <dir>] [--items <file>] [--n 30] [--no-rate] [--seed 7] [--json]",
     ),
     (
         "bench",
-        "kludge slm bench --model <gguf> [--commits <repo>] [--n 20] [--runs 3] [--compute both|auto|metal|cpu] [--budgets 800,400,200] [--json]",
+        "kludge slm bench --model <gguf> [--set commits|chat|tests] [--commits <repo>] [--items <file>] [--n 20] [--runs 3] [--compute both|auto|metal|cpu] [--budgets 800,400,200] [--json]",
     ),
 ];
 
@@ -163,6 +170,11 @@ pub(crate) struct SlmEnv {
     pub ctx: kludge_tab_api::SessionCtx,
     /// The stamp new datasets / evals are named by.
     pub stamp: String,
+    /// What the help corpus is embedded with (`[router.embeddings]`'s
+    /// client; tests: the hash embedder). `None`: lexical only.
+    pub embedder: Option<Arc<dyn kludge_kg::Embedder>>,
+    /// `pytest` on `PATH` (the tests set's check); `None`: not run.
+    pub pytest: Option<PathBuf>,
 }
 
 /// The interactive half of a verb: `eval` shows drafts on `display` and
@@ -207,12 +219,21 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
         eprintln!("slm: config warning - {w}");
     }
     configure_local(&config);
+    // The help corpus's vectors come from the configured embedder, as
+    // the server's do (only the chat / tests sets use it).
+    let client = Arc::new(kludge_agents::embeddings::EmbeddingClient::new_with_network(
+        config.router.embeddings.clone(),
+        &config.network,
+    ));
+    let embedder = kludge_agents::embeddings::KgEmbedder::shared(client, rt.clone());
     let env = SlmEnv {
         config: Arc::new(config),
         dir: slm_dir(),
         rt,
         ctx: kludge_tab_api::SessionCtx::from_process_env(),
         stamp: utc_stamp(now_secs()),
+        embedder: Some(embedder),
+        pytest: on_path("pytest"),
     };
     let stdin = std::io::stdin();
     let mut input = stdin.lock();
@@ -232,6 +253,14 @@ fn usage_error(verb: &str, why: Usage) -> Out {
         usage_of(verb).to_string()
     };
     Out::usage_error(&help, why)
+}
+
+/// `prog` on `PATH`, when it is there.
+pub(crate) fn on_path(prog: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(prog))
+        .find(|p| p.is_file())
 }
 
 /// A private directory (0700), made with its parents.

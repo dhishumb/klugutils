@@ -94,14 +94,35 @@ portable CPU path elsewhere; see its `VENDORED.md`). Default-on;
   (metal), 2.4 GB` / `llm: not loaded` / `llm: loading` / `llm: failed:
   <why>`.
 - Turns are greedy (`temperature = 0`), `max_tokens` from `[router.local]`;
-  the system prompt and the context block go in as the chat template's
-  system / user messages (`aalpaca_lite::Model::generate`, think off).
+  the system prompt and the user message (`local::user_message`: the
+  context block, a blank line, the question - the chat's size check and
+  `slm dataset --set chat` build it with the same function) go in as the
+  chat template's system / user messages (think off).
+- **The exact check** (6.3): the `Generator` for `aalpaca_lite::Model`
+  encodes the prompt once with the model's tokenizer and refuses it whole
+  when `tokens > window - max_tokens` (`check_fits`: `prompt is N tokens,
+  over the M that fit (ctx W - max_tokens K)`), then generates from those
+  ids (`generate_ids`) - one `Notice` and `Done(None)`, never a cut
+  prompt. The chat sends such a turn to `[router] fallback`.
+- **The repeat guard** (6.3, every local turn, chat and Git drafts):
+  `RepeatGuard` watches the streamed pieces; per period `p` in
+  `REPEAT_MIN..=REPEAT_MAX` (8..=48) it counts the trailing pieces equal
+  to the piece `p` back and holds them back while they match (released
+  when the match breaks), so when the last `p` pieces repeat back to back
+  for the third time the turn stops at the end of the first copy: one
+  `Notice(REPEAT_STOPPED)` (`local: stopped a repeat`, forwarded as an
+  `AgentEvent::System`, not an error) and `Done`. The vendored sampler
+  has no repetition penalty and stays untouched.
 - `kludge_agents::aalpaca_lite` re-exports the vendored crate (feature
   `bundled-llm`) for callers that drive a model directly (`kludge slm
   bench`).
 
 Tests (`local::tests`, a fake `Generator` behind an injected loader and
-clock, no model file read): `loads_on_first_turn_not_at_start`,
+clock, no model file read): `a_repeat_stops_the_turn` (a phrase forever:
+one copy shown, one notice; a list sharing a prefix never cut),
+`the_overflow_check_names_its_numbers`,
+`the_local_overflow_is_a_notice_not_a_truncation` (the tiny fixture GGUF,
+`ctx` 256), `loads_on_first_turn_not_at_start`,
 `idle_unload_is_driven_by_an_injected_clock`,
 `two_queued_turns_run_in_order` (a gate holds the first),
 `a_missing_model_file_is_one_notice_and_no_panic` (also through a
@@ -210,3 +231,17 @@ coder prompts take the same pack: `PromptInputs::context` /
 `AgentManager::prompt_framed` appends a one-send framing to the agent's
 system prompt (`!design`, `!why --explain`). See
 `docs/guides/indexing.md`.
+
+## How a `help`-role agent gets the key reference (6.3)
+
+`AgentConfig::help_mode()` (`kludge-config`): `full` - `prompt_framed`
+puts the whole `help_text` (`set_help_text`) before the agent's own
+system prompt, byte-identical to 6.2 (golden:
+`prompt_tests::copilot_prompt_is_unchanged`, `src/golden/`) - or
+`retrieved` (a `local` agent's default) - the compact fixed text
+(`set_help_compact`, kludge-core's `help_corpus::compact_system_prompt`)
+in its place; the turn's excerpts arrive as an attachment built by the
+chat. `prompt_tests::a_retrieved_agent_gets_the_compact_prompt`.
+`EmbeddingClient::model_id()` (`<backend>:<model>`) keys the help
+corpus's cached vectors; `EmbeddingsRouter::prompt_vector(text)` hands
+back the vector the last `route` made, so the turn's retrieval reuses it.

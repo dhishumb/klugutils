@@ -168,6 +168,12 @@ impl EmbeddingClient {
         !matches!(self.backend, Backend::Disabled(_))
     }
 
+    /// Which vectors this client makes: `<backend>:<model>`. Two clients
+    /// with the same id make comparable vectors (a cache key's half).
+    pub fn model_id(&self) -> String {
+        format!("{}:{}", self.backend_label(), self.cfg.model)
+    }
+
     /// Short backend name for status output.
     pub fn backend_label(&self) -> &'static str {
         match &self.backend {
@@ -471,6 +477,9 @@ pub struct EmbeddingsRouter {
     client: Arc<EmbeddingClient>,
     cache: Arc<Mutex<BTreeMap<String, Vec<f32>>>>,
     top_k: usize,
+    /// The last prompt routed and its vector, so the turn's retrieval
+    /// reuses it instead of embedding the same text again.
+    last_prompt: Arc<Mutex<Option<(String, Vec<f32>)>>>,
 }
 
 impl EmbeddingsRouter {
@@ -481,6 +490,7 @@ impl EmbeddingsRouter {
             client,
             cache: Arc::new(Mutex::new(BTreeMap::new())),
             top_k,
+            last_prompt: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -491,7 +501,15 @@ impl EmbeddingsRouter {
             client,
             cache: Arc::new(Mutex::new(BTreeMap::new())),
             top_k: top_k.max(1),
+            last_prompt: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// The vector [`Self::route`] made for `text`, when it was the last
+    /// prompt routed (`None` otherwise).
+    pub fn prompt_vector(&self, text: &str) -> Option<Vec<f32>> {
+        let last = self.last_prompt.lock().unwrap_or_else(|e| e.into_inner());
+        last.as_ref().filter(|(t, _)| t == text).map(|(_, v)| v.clone())
     }
 
     #[allow(dead_code)]
@@ -510,6 +528,8 @@ impl EmbeddingsRouter {
             return None;
         }
         let prompt_embed = self.client.embed(input.prompt).await.ok()?;
+        *self.last_prompt.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((input.prompt.to_string(), prompt_embed.clone()));
 
         for agent in &config.agents {
             let needs = !self

@@ -2,7 +2,7 @@
 # Build the local model: LoRA train -> fuse -> GGUF -> Q4_K_M -> tarball.
 # Home Mac only. See scripts/slm/README.md and docs/plans/local-model.md (Design 5).
 #
-#   build-model.sh --base <bf16 hf dir> --out <dir> [--data <dir>] [--iters N] [--no-train]
+#   build-model.sh --base <bf16 hf dir> --out <dir> [--data <dir>]... [--iters N] [--fuse-best] [--no-train]
 #
 # Needs: ~/.kludge/slm/venv (mlx-lm, torch, gguf, transformers, sentencepiece),
 # llama-quantize (brew install llama.cpp) and llama.cpp's convert_hf_to_gguf.py
@@ -19,26 +19,33 @@ BATCH_SIZE="${BATCH_SIZE:-2}"
 GRAD_ACCUM="${GRAD_ACCUM:-1}" # BATCH_SIZE=1 GRAD_ACCUM=2 halves the peak GPU memory for the same effective batch
 MAX_SEQ="${MAX_SEQ:-4096}"
 RESUME_ADAPTER="${RESUME_ADAPTER:-}" # a checkpoint (adapters/0000100_adapters.safetensors) to continue from after a crash
+SAVE_EVERY="${SAVE_EVERY:-100}" # a checkpoint (and a validation loss) every N iterations
 
 usage() {
   cat <<'USAGE'
-usage: build-model.sh --base <dir> --out <dir> [--data <dir>] [--iters N] [--no-train] [--license <file>]
-  --base     bf16 Hugging Face model directory (safetensors)
-  --out      output directory (created); gets model.gguf, the tarball(s), SHA256SUMS
-  --data     directory with train.jsonl and valid.jsonl (chat "messages" lines); needed unless --no-train
-  --iters    LoRA iterations (default 600)
-  --no-train convert the vanilla base only (no LoRA, no fuse)
-  --license  LICENSE file for the tarball (default: the base's LICENSE*)
+usage: build-model.sh --base <dir> --out <dir> [--data <dir>]... [--iters N] [--fuse-best] [--no-train] [--license <file>]
+  --base      bf16 Hugging Face model directory (safetensors)
+  --out       output directory (created); gets model.gguf, the tarball(s), SHA256SUMS, train.log
+  --data      directory with train.jsonl and valid.jsonl (chat "messages" lines); needed unless --no-train.
+              Give it more than once to mix sets (commits + chat): their lines are concatenated
+              and shuffled (seed 7) into <out>/work/data
+  --iters     LoRA iterations (default 600)
+  --fuse-best fuse the checkpoint with the lowest validation loss (from train.log), not the last
+  --no-train  convert the vanilla base only (no LoRA, no fuse)
+  --license   LICENSE file for the tarball (default: the base's LICENSE*)
 Env: LEARNING_RATE (1e-5) NUM_LAYERS (16) BATCH_SIZE (2) GRAD_ACCUM (1) MAX_SEQ (4096; the longest prompt+reply must fit or its
-     masked reply is cut and the loss is nan) RESUME_ADAPTER CONVERT_PY LLAMA_QUANTIZE SLM_VENV
+     masked reply is cut and the loss is nan) SAVE_EVERY (100: a checkpoint and a validation loss every N iterations)
+     RESUME_ADAPTER CONVERT_PY LLAMA_QUANTIZE SLM_VENV
 USAGE
 }
 
-BASE="" DATA="" OUT="" ITERS=600 TRAIN=1 LICENSE_FILE=""
+BASE="" DATA="" OUT="" ITERS=600 TRAIN=1 LICENSE_FILE="" FUSE_BEST=0
+DATAS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --base) BASE="$2"; shift 2 ;;
-    --data) DATA="$2"; shift 2 ;;
+    --data) DATAS+=("$2"); shift 2 ;;
+    --fuse-best) FUSE_BEST=1; shift ;;
     --out) OUT="$2"; shift 2 ;;
     --iters) ITERS="$2"; shift 2 ;;
     --no-train) TRAIN=0; shift ;;
@@ -50,8 +57,11 @@ done
 [ -n "$BASE" ] && [ -n "$OUT" ] || { usage >&2; exit 2; }
 [ -d "$BASE" ] || { echo "no such base: $BASE" >&2; exit 2; }
 if [ "$TRAIN" = 1 ]; then
-  [ -n "$DATA" ] || { echo "--data is required unless --no-train" >&2; exit 2; }
-  [ -f "$DATA/train.jsonl" ] && [ -f "$DATA/valid.jsonl" ] || { echo "$DATA needs train.jsonl and valid.jsonl" >&2; exit 2; }
+  [ "${#DATAS[@]}" -gt 0 ] || { echo "--data is required unless --no-train" >&2; exit 2; }
+  for d in "${DATAS[@]}"; do
+    [ -f "$d/train.jsonl" ] && [ -f "$d/valid.jsonl" ] || { echo "$d needs train.jsonl and valid.jsonl" >&2; exit 2; }
+  done
+  case "$SAVE_EVERY" in '' | *[!0-9]* | 0) echo "SAVE_EVERY must be a positive number" >&2; exit 2 ;; esac
 fi
 
 PY="$VENV/bin/python"
@@ -71,15 +81,63 @@ WORK="$OUT/work"
 mkdir -p "$WORK"
 
 SRC="$BASE"
+FUSED_FROM=""
 if [ "$TRAIN" = 1 ]; then
+  if [ "${#DATAS[@]}" -eq 1 ]; then
+    DATA="${DATAS[0]}"
+  else
+    # Mixed sets (e.g. the commit lines and the chat lines): concatenated,
+    # then shuffled with a fixed seed, so a rerun trains on the same order.
+    DATA="$WORK/data"
+    mkdir -p "$DATA"
+    for part in train valid; do
+      files=()
+      for d in "${DATAS[@]}"; do files+=("$d/$part.jsonl"); done
+      echo "+ shuffle (seed 7) ${files[*]} > $DATA/$part.jsonl" >&2
+      "$PY" -I -c 'import random, sys
+lines = [l for f in sys.argv[2:] for l in open(f, encoding="utf-8") if l.strip()]
+random.Random(7).shuffle(lines)
+open(sys.argv[1], "w", encoding="utf-8").writelines(lines)' "$DATA/$part.jsonl" "${files[@]}"
+    done
+  fi
   resume=()
   [ -z "$RESUME_ADAPTER" ] || resume=(--resume-adapter-file "$RESUME_ADAPTER")
-  run "$PY" -m mlx_lm lora --model "$BASE" --train --data "$DATA" "${resume[@]}" \
+  # The log keeps every validation loss --fuse-best reads.
+  echo "+ $PY -m mlx_lm lora ... 2>&1 | tee $OUT/train.log" >&2
+  "$PY" -m mlx_lm lora --model "$BASE" --train --data "$DATA" "${resume[@]}" \
     --iters "$ITERS" --batch-size "$BATCH_SIZE" --grad-accumulation-steps "$GRAD_ACCUM" --num-layers "$NUM_LAYERS" \
     --learning-rate "$LEARNING_RATE" --max-seq-length "$MAX_SEQ" \
-    --mask-prompt --grad-checkpoint --steps-per-report 10 --steps-per-eval 100 \
-    --save-every 100 --adapter-path "$OUT/adapters" --seed 7
-  run "$PY" -m mlx_lm fuse --model "$BASE" --adapter-path "$OUT/adapters" \
+    --mask-prompt --grad-checkpoint --steps-per-report 10 --steps-per-eval "$SAVE_EVERY" \
+    --save-every "$SAVE_EVERY" --adapter-path "$OUT/adapters" --seed 7 2>&1 | tee "$OUT/train.log"
+  ADAPTERS="$OUT/adapters"
+  FUSED_FROM="the last iteration ($ITERS)"
+  if [ "$FUSE_BEST" = 1 ]; then
+    # `<iter> <val loss>` per evaluation, from either log shape mlx-lm
+    # prints: the old `Iter N: Val loss X` lines or the table rows
+    # (`  100    val 2.447`, colour codes stripped).
+    val_losses() {
+      perl -ne 's/\e\[[0-9;]*m//g;
+        print "$1 $2\n" if /^Iter (\d+): Val loss ([0-9.]+)/ || /^\s*(\d+)\s+val\s+([0-9.]+)/' "$1"
+    }
+    # The checkpoint with the lowest validation loss, best first, the
+    # first whose checkpoint file exists.
+    best=""
+    while read -r it loss; do
+      ck="$OUT/adapters/$(printf '%07d' "$it")_adapters.safetensors"
+      [ "$it" = "$ITERS" ] && [ ! -f "$ck" ] && ck="$OUT/adapters/adapters.safetensors"
+      if [ -f "$ck" ]; then best="$it $loss $ck"; break; fi
+    done < <(val_losses "$OUT/train.log" | sort -k2 -g)
+    [ -n "$best" ] || { echo "--fuse-best: no checkpoint with a validation loss in $OUT/train.log" >&2; exit 1; }
+    read -r it loss ck <<<"$best"
+    echo "fuse-best: iteration $it (val loss $loss): $ck" >&2
+    ADAPTERS="$WORK/best-adapter"
+    rm -rf "$ADAPTERS"
+    mkdir -p "$ADAPTERS"
+    run cp "$OUT/adapters/adapter_config.json" "$ADAPTERS/adapter_config.json"
+    run cp "$ck" "$ADAPTERS/adapters.safetensors"
+    FUSED_FROM="iteration $it (lowest val loss $loss)"
+  fi
+  run "$PY" -m mlx_lm fuse --model "$BASE" --adapter-path "$ADAPTERS" \
     --save-path "$WORK/fused" --dequantize
   SRC="$WORK/fused"
 fi
@@ -112,7 +170,7 @@ fi
 {
   echo "base: $(basename "$BASE")"
   if [ "$TRAIN" = 1 ]; then
-    echo "trained: LoRA, $ITERS iters, data $DATA (train $(wc -l <"$DATA/train.jsonl" | tr -d ' ') lines)"
+    echo "trained: LoRA, $ITERS iters, fused from $FUSED_FROM, data ${DATAS[*]} (train $(wc -l <"$DATA/train.jsonl" | tr -d ' ') lines)"
   else
     echo "trained: no (vanilla conversion)"
   fi

@@ -620,6 +620,10 @@ mod tests {
                 s(&["dataset", "--repo", &repo, "--holdout", "1", "--json"]),
                 s(&["bench"]),
             ),
+            (
+                s(&["dataset", "--set", "chat", "--n", "20", "--json"]),
+                s(&["dataset", "--set", "chat", "--n", "many"]),
+            ),
         ];
         if cfg!(feature = "bundled-llm") {
             rows.push((

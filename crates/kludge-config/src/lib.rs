@@ -1035,6 +1035,12 @@ pub struct LocalLlmConfig {
     /// Diff lines the local agent's commit prompt carries (50 per file);
     /// Copilot's prompt keeps the tab's 800.
     pub commit_budget: usize,
+    /// Estimated tokens (chars / 3.5) of key-reference and guide excerpts
+    /// a `help = "retrieved"` agent's chat turn carries.
+    pub chat_budget_tokens: usize,
+    /// Code RAG (`[chat] rag_*`) for a local agent's chat turn, packed to
+    /// this many estimated tokens; 0 = none.
+    pub chat_rag_tokens: usize,
 }
 
 impl Default for LocalLlmConfig {
@@ -1054,6 +1060,8 @@ impl Default for LocalLlmConfig {
             max_changed_lines: 300,
             max_prompt_tokens: 2500,
             commit_budget: 400,
+            chat_budget_tokens: 700,
+            chat_rag_tokens: 0,
         }
     }
 }
@@ -1219,6 +1227,22 @@ pub struct AgentConfig {
     /// `[policy.roles]` table still wins for role-tagged routes.
     #[serde(default)]
     pub policy: AgentPolicy,
+    /// How a `help`-role agent takes the key reference: `"full"` (the
+    /// whole reference in its system prompt) or `"retrieved"` (a short
+    /// fixed system prompt plus a few retrieved excerpts per turn). Unset:
+    /// `retrieved` for `kind = "local"`, `full` for every other kind
+    /// ([`AgentConfig::help_mode`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+}
+
+/// How a `help`-role agent gets the key reference (`AgentConfig::help`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HelpMode {
+    /// The whole reference prepended to the system prompt (6.0's way).
+    Full,
+    /// A compact fixed system prompt; excerpts retrieved per turn.
+    Retrieved,
 }
 
 /// One model entry in `[[agents.models]]`. `multiplier` is the cost
@@ -1270,6 +1294,19 @@ pub struct AgentPolicy {
 }
 
 impl AgentConfig {
+    /// How this agent takes the key reference when it holds the `help`
+    /// role: an explicit `help = "full" | "retrieved"` wins; unset, a
+    /// `local` agent retrieves and every other kind gets it in full. An
+    /// unknown value counts as unset.
+    pub fn help_mode(&self) -> HelpMode {
+        match self.help.as_deref().map(str::trim) {
+            Some(h) if h.eq_ignore_ascii_case("full") => HelpMode::Full,
+            Some(h) if h.eq_ignore_ascii_case("retrieved") => HelpMode::Retrieved,
+            _ if self.kind == "local" => HelpMode::Retrieved,
+            _ => HelpMode::Full,
+        }
+    }
+
     /// Resolve `key` (either a `models[].id` or one of its `aliases`)
     /// to the matching entry. Case-sensitive — model ids and aliases
     /// are stable identifiers, not display text.
@@ -1424,6 +1461,7 @@ impl Default for AgentConfig {
             default_model: None,
             fallback_model: None,
             policy: AgentPolicy::default(),
+            help: None,
         }
     }
 }
@@ -1658,6 +1696,13 @@ threads             = 4
 # `max_changed_lines` changed lines, or its prompt is over
 # `max_prompt_tokens` (characters / 4). `commit_budget` caps the diff
 # lines of the local agent's commit prompt (Copilot's keeps 800).
+# Chat (6.3): a `help`-role local agent answers from a short fixed system
+# prompt plus excerpts of the key reference and the guides retrieved per
+# turn, at most `chat_budget_tokens` (characters / 3.5); a turn whose
+# message would pass `max_prompt_tokens` goes to `[router] fallback` with
+# the reason. `chat_rag_tokens` adds code RAG to a local turn (0 = none).
+# An agent's `help = "full" | "retrieved"` overrides the default
+# (`retrieved` for `kind = "local"`, `full` for every other kind).
 # See docs/guides/local-model.md.
 [router.local]
 model               = ""        # filled in when the models-v2 release exists
@@ -1674,6 +1719,8 @@ compute             = "auto"    # "auto" (Metal, else the CPU) | "cpu" | "metal"
 max_changed_lines   = 300
 max_prompt_tokens   = 2500
 commit_budget       = 400
+chat_budget_tokens  = 700
+chat_rag_tokens     = 0
 
 # Local Ollama 8B - general-purpose chat + answers kludge usage questions.
 # `roles = [..., "help", ...]` opts this agent into the auto-generated
@@ -3125,6 +3172,8 @@ mod tests {
         assert_eq!(d.release_repo, "dhishumb/kludge");
         assert_eq!(d.max_changed_lines, 300);
         assert_eq!(d.max_prompt_tokens, 2500);
+        assert_eq!(d.chat_budget_tokens, 700);
+        assert_eq!(d.chat_rag_tokens, 0);
         assert!(d.model.is_empty() && d.release_asset.is_empty() && d.sha256.is_empty());
         // An older document (no [router.local]) parses unchanged.
         let old: Config = toml::from_str("[router]\nmode = \"rules\"\n").unwrap();
@@ -3149,5 +3198,38 @@ mod tests {
             ..set.router.local.clone()
         };
         assert_eq!(explicit.model_path(dir).unwrap(), std::path::Path::new("/x/y.gguf"));
+    }
+
+    #[test]
+    fn local_defaults_to_retrieved() {
+        let parsed: Config = toml::from_str(
+            "[[agents]]\nname = \"local\"\nkind = \"local\"\n\n\
+             [[agents]]\nname = \"copilot\"\nkind = \"acp\"\n\n\
+             [[agents]]\nname = \"o\"\nkind = \"ollama\"\n\n\
+             [[agents]]\nname = \"big\"\nkind = \"acp\"\nhelp = \"retrieved\"\n\n\
+             [[agents]]\nname = \"small-full\"\nkind = \"local\"\nhelp = \"full\"\n",
+        )
+        .unwrap();
+        let mode = |n: &str| parsed.agent(n).unwrap().help_mode();
+        assert_eq!(mode("local"), HelpMode::Retrieved);
+        assert_eq!(mode("copilot"), HelpMode::Full);
+        assert_eq!(mode("o"), HelpMode::Full);
+        // An explicit value wins, either way.
+        assert_eq!(mode("big"), HelpMode::Retrieved);
+        assert_eq!(mode("small-full"), HelpMode::Full);
+        // Every kind of the shipped document keeps 6.0's behaviour.
+        let shipped: Config = toml::from_str(DEFAULT_TOML).unwrap();
+        for a in &shipped.agents {
+            assert!(a.help.is_none(), "{}", a.name);
+            assert_eq!(a.help_mode(), HelpMode::Full, "{}", a.name);
+        }
+        let echo = AgentConfig::default();
+        assert_eq!(echo.help_mode(), HelpMode::Full);
+        let bogus = AgentConfig {
+            kind: "local".into(),
+            help: Some("sometimes".into()),
+            ..Default::default()
+        };
+        assert_eq!(bogus.help_mode(), HelpMode::Retrieved, "an unknown value counts as unset");
     }
 }

@@ -50,11 +50,29 @@ scripts/slm/build-model.sh --no-train \
 scripts/slm/build-model.sh --iters 600 \
     --base ~/.kludge/slm/base/qwen3-4b-instruct-2507 \
     --data ~/.kludge/slm/data/<stamp> --out ~/.kludge/slm/out/qwen3-4b-trained
+
+# one model for commits and chat (6.3): both sets mixed, the best checkpoint fused
+kludge slm dataset --all                     # -> ~/.kludge/slm/data/<stamp>/
+kludge slm dataset --set chat --n 400        # -> ~/.kludge/slm/data/<stamp>-chat/
+SAVE_EVERY=50 scripts/slm/build-model.sh --iters 600 --fuse-best \
+    --base ~/.kludge/slm/base/llama3.2-3b-instruct --license <Meta's LICENSE> \
+    --data ~/.kludge/slm/data/<stamp> --data ~/.kludge/slm/data/<stamp>-chat \
+    --out ~/.kludge/slm/out/llama3.2-3b-trained
 ```
 
-Flags: `--base` `--data` `--out` `--iters` (default 600) `--no-train` `--license`.
+Flags: `--base` `--data` (repeatable) `--out` `--iters` (default 600) `--fuse-best` `--no-train` `--license`.
 Environment: `LEARNING_RATE` (1e-5), `NUM_LAYERS` (16), `BATCH_SIZE` (2), `GRAD_ACCUM` (1), `RESUME_ADAPTER` (continue from a checkpoint),
-`MAX_SEQ` (4096), `CONVERT_PY`, `LLAMA_QUANTIZE`, `SLM_VENV`.
+`MAX_SEQ` (4096), `SAVE_EVERY` (100), `CONVERT_PY`, `LLAMA_QUANTIZE`, `SLM_VENV`.
+
+- **Mixing sets.** `--data` given more than once: each set's `train.jsonl`
+  lines are concatenated and shuffled (seed 7) into `<out>/work/data/`,
+  and the same for `valid.jsonl`; one `--data` is used as it is.
+- **The best checkpoint.** Training writes a checkpoint and a validation
+  loss every `SAVE_EVERY` iterations and logs to `<out>/train.log`.
+  `--fuse-best` reads the `Iter N: Val loss X` lines and fuses the
+  checkpoint with the lowest loss (`adapters/000NNNN_adapters.safetensors`,
+  copied into `work/best-adapter/` with `adapter_config.json`) instead of
+  the last; `SOURCE` in the tarball names the iteration.
 
 Each command is printed (`+ ...`) before it runs; `set -euo pipefail` stops
 at the first failure. LoRA trains on the bf16 base with the prompt masked

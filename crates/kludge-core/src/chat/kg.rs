@@ -322,6 +322,8 @@ impl ChatPane {
                 ctx: None,
                 attachments: vec![att],
                 rag: None,
+                help: None,
+                local_rag: None,
                 fallback_attempted: false,
                 turn,
                 framing: Some(framing),

@@ -82,6 +82,9 @@ impl Repo {
 
 fn args(holdout: usize, max_chars: usize) -> DatasetArgs {
     DatasetArgs {
+        set: "commits".into(),
+        n: 400,
+        guides: None,
         repos: Vec::new(),
         all: false,
         since: None,
@@ -337,6 +340,8 @@ pub(crate) fn env_over(dir: &Path, rt: tokio::runtime::Handle, agents: &str) -> 
         rt,
         ctx: kludge_tab_api::SessionCtx::from_process_env(),
         stamp: "20261102T210000Z".into(),
+        embedder: Some(Arc::new(kludge_kg::HashEmbedder)),
+        pytest: None,
     }
 }
 
@@ -370,10 +375,19 @@ fn the_verbs_parse_and_a_usage_error_exits_2() {
     let super::Cmd::Bench(b) = cmd else { panic!() };
     assert_eq!(b.budgets, [800, 200]);
     assert_eq!((b.n, b.runs, b.compute.as_str()), (20, 3, "both"));
-    // chat / tests: refused with the reason (exit 1), not a usage error.
+    // An agent the config lacks is a usage error for every set.
     let out = run_verb(&env, &s(&["eval", "--set", "chat", "--agent", "a"]), &mut io);
-    assert_eq!(out.code(), 1);
-    assert!(out.notes[0].contains("not callable headless"), "{:?}", out.notes);
+    assert_eq!(out.code(), 2, "{:?}", out.notes);
+    for bad in [&["dataset", "--set", "poems"][..], &["bench", "--model", "m.gguf", "--set", "x"]] {
+        assert_eq!(run_verb(&env, &s(bad), &mut io).code(), 2, "{bad:?}");
+    }
+    // `--set chat` needs no repo; a chat bench parses its sets and budgets.
+    let (cmd, _) = super::parse_verb(&s(&["dataset", "--set", "chat", "--n", "50"])).unwrap();
+    let super::Cmd::Dataset(d) = cmd else { panic!() };
+    assert_eq!((d.set.as_str(), d.n), ("chat", 50));
+    let (cmd, _) = super::parse_verb(&s(&["bench", "--model", "m.gguf", "--set", "chat"])).unwrap();
+    let super::Cmd::Bench(b) = cmd else { panic!() };
+    assert_eq!((b.set.as_str(), b.budgets.as_slice(), b.n_given), ("chat", &[700][..], None));
 }
 
 /// Two local agents over two tiny fixture models (different seeds, so
@@ -505,34 +519,335 @@ fn eval_commits_from_any_repo_takes_the_newest_n() {
     assert_eq!(super::eval::bucket(301), "over 300");
 }
 
-/// `docs/slm/*-eval.jsonl` (the chat / tests sets, written at home in
-/// phase B) have the fields `slm eval` would read: `question` + `answer`
-/// (chat) or `function` + `test` (tests). None are shipped yet.
+/// `docs/slm/*.jsonl` - the chat and tests eval sets and the guide
+/// training items - parse in the formats `slm eval` and `slm dataset`
+/// read: kinds known, ids unique, every source resolving, every key a
+/// guide answer names present in its source section.
 #[test]
 fn the_shipped_slm_sets_parse() {
+    use super::sets;
+    let chat = sets::parse_chat_eval(sets::CHAT_EVAL, "chat-eval.jsonl").unwrap();
+    assert!(!chat.is_empty());
+    assert!(chat.iter().any(|c| c.kind == "absent"));
+    assert!(chat.iter().all(|c| c.kind == "absent" || c.source.is_some()));
+    let tests = sets::parse_tests_eval(sets::TESTS_EVAL, "tests-eval.jsonl").unwrap();
+    assert!(tests.iter().any(|t| t.lang == "python"));
+    let guides = sets::parse_train_guides(sets::TRAIN_GUIDES, "chat-train-guides.jsonl").unwrap();
+    assert!(guides.iter().any(|g| g.kind == "guide"));
+    // The files on disk are the ones in the binary.
     let docs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/slm");
-    let Ok(rd) = std::fs::read_dir(&docs) else {
-        return;
-    };
-    for e in rd.flatten() {
-        let p = e.path();
-        let name = p.file_name().unwrap().to_string_lossy().into_owned();
-        if !name.ends_with(".jsonl") {
-            continue;
+    for (f, text) in [
+        ("chat-eval.jsonl", sets::CHAT_EVAL),
+        ("tests-eval.jsonl", sets::TESTS_EVAL),
+        ("chat-train-guides.jsonl", sets::TRAIN_GUIDES),
+    ] {
+        assert_eq!(std::fs::read_to_string(docs.join(f)).unwrap(), text, "{f}");
+    }
+    // No training question near-duplicates an eval one.
+    for g in &guides {
+        for c in &chat {
+            assert!(sets::jaccard(&g.q, &c.q) < super::dataset_chat::NEAR_DUP, "{} ~ {}", g.q, c.q);
         }
-        let want: &[&str] = if name.starts_with("chat") {
-            &["question", "answer"]
-        } else if name.starts_with("tests") {
-            &["function", "test"]
-        } else {
-            &[]
+    }
+}
+
+/// A bad line is refused, naming its line.
+#[test]
+fn a_bad_set_line_is_refused_with_its_line() {
+    use super::sets;
+    let ok = r#"{"id": "c1", "kind": "kludge", "q": "q?", "a": "a.", "source": "ref:Git tab > Git tab - Preview pane"}"#;
+    let cases = [
+        (
+            r#"{"id": "c2", "kind": "kludge", "q": "q?", "a": "a.", "source": "docs/guides/git.md#No such heading"}"#,
+            "names no section",
+        ),
+        (r#"{"id": "c2", "kind": "kludge", "q": "q?", "a": "a.", "source": null}"#, "null only for"),
+        (r#"{"id": "c2", "kind": "maybe", "q": "q?", "a": "a.", "source": null}"#, "not kludge or absent"),
+        (r#"{"id": "c1", "kind": "absent", "q": "q?", "a": "a.", "source": null}"#, "id `c1` again"),
+        (
+            r#"{"id": "c2", "kind": "kludge", "q": "", "a": "a.", "source": "ref:Global keys > Global"}"#,
+            "`q` is missing",
+        ),
+    ];
+    for (bad, want) in cases {
+        let text = format!("{ok}\n{bad}\n");
+        let e = sets::parse_chat_eval(&text, "x.jsonl").unwrap_err();
+        assert!(e.starts_with("x.jsonl:2: "), "{e}");
+        assert!(e.contains(want), "{want}: {e}");
+    }
+    let e = sets::parse_tests_eval(r#"{"id": "t", "lang": "cobol", "name": "f", "code": "x"}"#, "t.jsonl")
+        .unwrap_err();
+    assert!(e.contains("t.jsonl:1: `lang` is `cobol`"), "{e}");
+    // A guide answer naming a key its source section lacks.
+    let e = sets::parse_train_guides(
+        r#"{"kind": "guide", "q": "How do I rename a stash?", "a": "Press `F12` in the Stashes pane.", "source": "docs/guides/git.md#Stashes"}"#,
+        "g.jsonl",
+    )
+    .unwrap_err();
+    assert!(e.contains("g.jsonl:1: the answer names `F12`"), "{e}");
+    assert!(sets::parse_train_guides(
+        r#"{"kind": "guide", "q": "How do I rename a stash?", "a": "Press `r` in the Stashes pane.", "source": "docs/guides/git.md#Stashes"}"#,
+        "g.jsonl",
+    )
+    .is_ok());
+}
+
+/// Plan test 14: `slm eval --set chat` and `--set tests` run headless -
+/// two local agents on tiny fixture models (with the `help` role, so they
+/// retrieve), `--no-rate`: blind labels, the file and the summary per
+/// agent, `pytest` not run without one.
+#[cfg(feature = "bundled-llm")]
+#[test]
+fn eval_chat_and_tests_run_headless() {
+    let dir = temp("ev-chat-slm");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let cfg = two_local_agents(&dir).replace("roles = [\"commit\"]", "roles = [\"commit\", \"help\"]");
+    let env = env_over(&dir, rt.handle().clone(), &cfg);
+    super::configure_local(&env.config);
+    let chat = super::sets::parse_chat_eval(super::sets::CHAT_EVAL, "c").unwrap();
+    let tests = super::sets::parse_tests_eval(super::sets::TESTS_EVAL, "t").unwrap();
+    for (set, n) in [("chat", chat.len()), ("tests", tests.len())] {
+        let mut inp = std::io::Cursor::new(Vec::<u8>::new());
+        let mut display = Vec::new();
+        let mut io = Io {
+            input: &mut inp,
+            display: &mut display,
         };
-        for (i, l) in std::fs::read_to_string(&p).unwrap().lines().enumerate() {
-            let v: serde_json::Value = serde_json::from_str(l).unwrap_or_else(|e| panic!("{name}:{}: {e}", i + 1));
-            for k in want {
-                assert!(v[*k].is_string(), "{name}:{}: no {k}", i + 1);
+        let out = run_verb(
+            &env,
+            &s(&["eval", "--set", set, "--agent", "alpha", "--agent", "beta", "--no-rate", "--json"]),
+            &mut io,
+        );
+        assert_eq!(out.code(), 0, "{set}: {:?}", out.notes);
+        let shown = String::from_utf8(display).unwrap();
+        // Blind: no agent name as a word (a function may say
+        // "alphanumeric").
+        let named = shown
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w == "alpha" || w == "beta");
+        assert!(!named, "{set}: blind: {shown}");
+        assert!(shown.contains("-- A --") && shown.contains("-- B --"), "{shown}");
+        let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(v["set"], set);
+        assert_eq!(v["rated"], false);
+        let items = v["items"].as_array().unwrap();
+        assert_eq!(items.len(), n, "{set}: every item");
+        for it in items {
+            let l = it["labels"].as_object().unwrap();
+            assert_eq!(l.len(), 2);
+            for agent in ["alpha", "beta"] {
+                let d = &it["drafts"][agent];
+                assert!(d["latency_ms"].as_f64().is_some(), "{d}");
+                // The tiny model's window (256) cannot hold the fixed
+                // prompt: each turn is the overflow notice, never cut.
+                assert!(
+                    d["error"].as_str().is_some_and(|e| e.contains("tokens, over the")),
+                    "{set}: {d}"
+                );
             }
         }
+        for agent in ["alpha", "beta"] {
+            assert!(v["summary"][agent]["rated"].is_number(), "{set}: {}", v["summary"]);
+        }
+        if set == "chat" {
+            assert!(shown.contains("-- reference answer ("), "{shown}");
+            assert!(items
+                .iter()
+                .any(|i| i["excerpts"]["chunks"].as_array().is_some_and(|c| !c.is_empty())));
+            assert!(items.iter().any(|i| i["kind"] == "absent"));
+        } else {
+            let t = &tests[0];
+            let head = format!("-- function ({}, {}) --", t.lang, t.name);
+            assert!(shown.contains(&head), "{shown}");
+        }
+        assert!(dir.join("evals/20261102T210000Z.json").exists());
+    }
+    // The pytest check's file: the function, then the tests without their
+    // import of it.
+    let f = super::eval_chat::pytest_file(
+        "def add(a, b):\n    return a + b\n",
+        "Here you go:\n```python\nfrom solution import add\nimport pytest\n\ndef test_add():\n    assert add(1, 2) == 3\n```\n",
+    );
+    assert!(f.starts_with("def add(a, b):"), "{f}");
+    assert!(!f.contains("from solution import"), "{f}");
+    assert!(f.contains("import pytest") && f.contains("def test_add"), "{f}");
+}
+
+/// Plan test 17: the chat dataset holds the eval out (a near-duplicate
+/// guide question is refused, naming both), refuses a guide answer
+/// naming a key its source lacks, injects a source retrieval missed, and
+/// leaves about one item in ten without its source.
+#[test]
+fn the_chat_dataset_holds_out_the_eval() {
+    use super::dataset_chat::{NOT_COVERED, build};
+    use super::sets;
+    let emb: Arc<dyn kludge_kg::Embedder> = Arc::new(kludge_kg::HashEmbedder);
+    let eval = sets::parse_chat_eval(sets::CHAT_EVAL, "chat-eval.jsonl").unwrap();
+    // A near-duplicate of the first sourced eval question: the same
+    // words, a question mark added.
+    let held = eval.iter().find(|c| c.source.is_some()).unwrap();
+    let line = serde_json::json!({
+        "kind": "guide",
+        "q": format!("{}?", held.q),
+        "a": held.a,
+        "source": held.source,
+    })
+    .to_string();
+    let dup = sets::parse_train_guides(&line, "g.jsonl").unwrap();
+    let e = build(Some(&emb), &dup, "g.jsonl", &eval, 10, 7, 700).unwrap_err();
+    assert!(e.contains("g.jsonl:1"), "{e}");
+    assert!(e.contains(&held.id) && e.contains(&held.q), "{e}");
+    // A missing key, through the verb: exit 1, the line named.
+    let dir = temp("ds-chat-bad");
+    std::fs::write(
+        dir.join("g.jsonl"),
+        r#"{"kind": "guide", "q": "How do I rename a stash?", "a": "Press `F12`.", "source": "docs/guides/git.md#Stashes"}"#,
+    )
+    .unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let env = env_over(&dir, rt.handle().clone(), "");
+    let mut inp = std::io::Cursor::new(Vec::<u8>::new());
+    let mut display = Vec::new();
+    let mut io = Io {
+        input: &mut inp,
+        display: &mut display,
+    };
+    let guides = dir.join("g.jsonl").display().to_string();
+    let out = run_verb(&env, &s(&["dataset", "--set", "chat", "--guides", &guides]), &mut io);
+    assert_eq!(out.code(), 1);
+    assert!(out.notes[0].contains("the answer names `F12`"), "{:?}", out.notes);
+
+    // A source retrieval misses is injected: the terminal section for a
+    // question about bookmarks.
+    let odd = sets::parse_train_guides(
+        r#"{"kind": "guide", "q": "Where do my directory bookmarks live?", "a": "Hiding the terminal keeps the shell; it goes away when you `exit` it.", "source": "docs/guides/terminal.md#Toggle / resize"}"#,
+        "g.jsonl",
+    )
+    .unwrap();
+    let b = build(Some(&emb), &odd, "g.jsonl", &eval, 1, 7, 700).unwrap();
+    let ex = &b.examples[0];
+    assert!(ex.injected || ex.excluded, "the source was not retrieved");
+    if ex.injected {
+        assert!(
+            ex.user.contains("--- Inline terminal > Toggle / resize (docs/guides/terminal.md) ---"),
+            "{}",
+            ex.user
+        );
+    }
+
+    // The shipped set at 400: keys fill it up; about 10% go without their
+    // source and answer so; the system prompt is the live one.
+    let guides = sets::parse_train_guides(sets::TRAIN_GUIDES, "g").unwrap();
+    let b = build(Some(&emb), &guides, "g", &eval, 400, 7, 700).unwrap();
+    assert_eq!(b.examples.len(), 400);
+    let excluded = b.examples.iter().filter(|e| e.excluded).count();
+    assert!((20..=60).contains(&excluded), "{excluded} of 400 left out");
+    for e in &b.examples {
+        assert_eq!(e.system, crate::help_corpus::compact_system_prompt());
+        assert!(e.user.ends_with(&e.q), "the question last");
+        if e.excluded {
+            assert_eq!(e.answer, NOT_COVERED);
+        }
+        for c in &eval {
+            assert!(sets::jaccard(&e.q, &c.q) < super::dataset_chat::NEAR_DUP, "{}", e.q);
+        }
+    }
+    assert!(b.examples.iter().any(|e| e.kind == "keys" && e.answer.contains(", press `")));
+    let absent = guides.iter().filter(|g| g.kind == "absent").count();
+    assert_eq!(b.examples.iter().filter(|e| e.kind == "absent").count(), absent);
+    assert!(b.lexical_only.is_none());
+    // Deterministic.
+    let again = build(Some(&emb), &guides, "g", &eval, 400, 7, 700).unwrap();
+    assert_eq!(
+        b.examples.iter().map(|e| (&e.q, &e.user, &e.answer)).collect::<Vec<_>>(),
+        again.examples.iter().map(|e| (&e.q, &e.user, &e.answer)).collect::<Vec<_>>()
+    );
+}
+
+/// `slm dataset --set chat` writes `<stamp>-chat/` (0700) with 90 / 10
+/// train / valid lines (0600), each a three-message chat, and a manifest.
+#[test]
+fn the_chat_dataset_files_are_private_and_split() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp("ds-chat-files");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let env = env_over(&dir, rt.handle().clone(), "");
+    let mut inp = std::io::Cursor::new(Vec::<u8>::new());
+    let mut display = Vec::new();
+    let mut io = Io {
+        input: &mut inp,
+        display: &mut display,
+    };
+    let out = run_verb(&env, &s(&["dataset", "--set", "chat", "--n", "300", "--json"]), &mut io);
+    assert_eq!(out.code(), 0, "{:?}", out.notes);
+    let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    let set = PathBuf::from(v["path"].as_str().unwrap());
+    assert_eq!(set, dir.join("data").join("20261102T210000Z-chat"));
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&set), 0o700);
+    let train = read_lines(&set.join("train.jsonl"));
+    let valid = read_lines(&set.join("valid.jsonl"));
+    // 300 items (the guide lines, then keys), about one in ten held for
+    // validation by the seeded hash.
+    assert_eq!(train.len() + valid.len(), 300);
+    assert!((15..=45).contains(&valid.len()), "{} valid", valid.len());
+    for f in ["train.jsonl", "valid.jsonl", "manifest.json"] {
+        assert_eq!(mode(&set.join(f)), 0o600, "{f}");
+    }
+    for l in train.iter().chain(&valid) {
+        let roles: Vec<&str> = l["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["role"].as_str().unwrap())
+            .collect();
+        assert_eq!(roles, ["system", "user", "assistant"]);
+    }
+    let shipped =
+        super::sets::parse_train_guides(super::sets::TRAIN_GUIDES, "g").unwrap();
+    let absent = shipped.iter().filter(|g| g.kind == "absent").count();
+    assert_eq!(v["items"], 300);
+    assert_eq!(v["guides"], (shipped.len() - absent) as u64);
+    assert_eq!(v["absent"], absent as u64);
+}
+
+/// MEASUREMENT (ignored): the local chat and tests turns on a real GGUF,
+/// as `kludge slm bench --set chat | tests` prints them - here with the
+/// hash embedder (retrieval timed without a model load). The model:
+/// `KLUDGE_SLM_MODEL`; `KLUDGE_SLM_BUDGETS` (default `400,700,1000`),
+/// `KLUDGE_SLM_RUNS` (3), `KLUDGE_SLM_COMPUTE` (`auto`).
+/// `KLUDGE_SLM_MODEL=$HOME/.kludge/slm/out/llama3.2-3b-vanilla/model.gguf cargo test --release -p kludge-core --bin kludge measure_local_chat -- --ignored --nocapture`
+#[cfg(feature = "bundled-llm")]
+#[test]
+#[ignore]
+fn measure_local_chat() {
+    let Some(model) = std::env::var_os("KLUDGE_SLM_MODEL") else {
+        eprintln!("measure_local_chat: set KLUDGE_SLM_MODEL to a GGUF");
+        return;
+    };
+    let budgets = std::env::var("KLUDGE_SLM_BUDGETS").unwrap_or_else(|_| "400,700,1000".into());
+    let runs = std::env::var("KLUDGE_SLM_RUNS").unwrap_or_else(|_| "3".into());
+    let compute = std::env::var("KLUDGE_SLM_COMPUTE").unwrap_or_else(|_| "auto".into());
+    let dir = temp("measure-chat");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let env = env_over(&dir, rt.handle().clone(), "[router.local]\nmax_tokens = 512\n");
+    let model = model.to_string_lossy().into_owned();
+    for (set, b) in [("chat", budgets.as_str()), ("tests", "700")] {
+        let mut inp = std::io::Cursor::new(Vec::<u8>::new());
+        let mut display = Vec::new();
+        let mut io = Io {
+            input: &mut inp,
+            display: &mut display,
+        };
+        let out = run_verb(
+            &env,
+            &s(&[
+                "bench", "--model", &model, "--set", set, "--budgets", b, "--runs", &runs, "--compute", &compute,
+            ]),
+            &mut io,
+        );
+        eprintln!("== {set}\n{}{}", out.stdout, out.notes.join("\n"));
+        assert_eq!(out.code(), 0);
     }
 }
 

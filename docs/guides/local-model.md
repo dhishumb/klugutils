@@ -119,14 +119,63 @@ fallback = "copilot"        # anything the router can't place, and a local turn 
 The bundled embedder does the routing (it works at work); the chat names
 the agent that answered.
 
-**Do not give `local` the `help` role yet.** That role prepends the
-chat's whole key reference (every tab's keys) to the system prompt:
-68,000 characters, about 17,000-19,000 tokens with every tab built -
-more than twice the local model's 8,192-token `ctx`, so every such turn
-would fail with a context overflow and fall back. Without the role it
-gets neither the reference nor the chat's RAG (both go to `help`-role
-agents only), so it cannot answer kludge questions well either: keep
-them on Copilot until the reference is cut down for the local model.
+**Nothing goes local until you say so.** Without a `kind = "local"`
+agent holding the `help` role, every chat question stays on Copilot,
+exactly as before - its prompt is unchanged.
+
+### Questions about kludge, and small unit tests (6.3)
+
+Give the local agent the `help` role and a description that says what it
+is for:
+
+```toml
+[[agents]]
+name        = "local"
+kind        = "local"
+roles       = ["commit", "pr_comment", "help"]
+description = "how to use kludge, keys and commands; small unit tests for a given function"
+timeout_ms  = 8000
+
+[router]
+mode     = "embeddings"
+fallback = "copilot"
+```
+
+A local agent takes the help differently from Copilot (`help =
+"retrieved"`, the default for `kind = "local"`):
+
+- Its system prompt is short and the same on every turn: what kludge is,
+  how to answer, the tabs with a line each, and the global keys (about
+  1,000 tokens). The model reads it once per load and reuses it.
+- Each question brings a few excerpts of the key reference and of these
+  guides - the ones that match it best - at most `[router.local]
+  chat_budget_tokens` (700), sent as one context block labelled
+  `kludge reference (3 excerpts, ~640 tokens)`. The first such question
+  after a start builds the index (the corpus embedded once, then cached
+  in the database); until then the excerpts come from word matching
+  alone (`lexical only`).
+- A question that is not about kludge ("write unit tests for this")
+  brings no excerpts at all.
+- Copilot (`help = "full"`, every other kind's default) still gets the
+  whole reference, byte for byte as before. A big remote model can opt
+  into the short form with `help = "retrieved"`.
+
+**Unit tests for a function: send just the function.** Select it in the
+Editor (`v` / `V`) and press `<leader> t a`: the selection is queued for
+your next chat turn. Then ask "write unit tests for this". The Editor's
+whole-file context usually won't fit the local model.
+
+**What doesn't fit goes to Copilot, with the reason.** A turn whose
+message (excerpts, attachments, question) would pass `[router.local]
+max_prompt_tokens` (2,500) goes to `router.fallback`, and the transcript
+says why: `local: 4,100-token context > 2,500 - via copilot (send just
+the function: select it (v / V) and <leader> t a)`. If the model itself
+fails - no model file, a failed load, a prompt over its window - the turn
+falls back once, the same way (`-> falling back to copilot`).
+
+**Loops stop.** When the model starts repeating the same phrase, the
+answer stops after its first copy, with one line `local: stopped a
+repeat`.
 
 ## 5. Rate it: `kludge slm eval`
 
@@ -153,9 +202,22 @@ only when its share of 2s and 3s is within 10 points of Copilot's and its
 p50 latency is under 10 s. The over-300 bucket says whether
 `copilot-cheap` is good enough for the big diffs.
 
-(`--set chat` and `--set tests` are not available yet: the chat's prompt
-is built inside a live session, so it can't be rated from the command
-line.)
+**Chat and tests** (6.3) are rated the same way, through the chat's own
+turn (the local agent gets its excerpts, Copilot the whole reference):
+
+```sh
+kludge slm eval --set chat  --agent local --agent copilot   # docs/slm/chat-eval.jsonl
+kludge slm eval --set tests --agent local --agent copilot   # docs/slm/tests-eval.jsonl
+```
+
+- `chat`: you see the question, the reference answer and where it comes
+  from; "not in kludge" questions are right when the answer says so. The
+  summary is split by kind (`kludge` / `absent`).
+- `tests`: each function is sent as the selection with "write unit tests
+  for this"; for Python you also see whether the tests ran green
+  (`pytest`, when it is installed) - information, not a score.
+- An agent without the `help` role answers without the reference, as in
+  the chat.
 
 ## 6. Measure it: `kludge slm bench`
 
@@ -170,12 +232,19 @@ and 200 diff lines, a chat-sized answer, and memory - on Metal and on the
 CPU path. The bars: a commit draft's first words under 3 s and the whole
 draft under 6 s (p50), a chat answer under 2 s.
 
+`kludge slm bench --model <gguf> --set chat --budgets 400,700,1000` times
+the chat turn instead: first words and the whole answer (p50 / p95), the
+prompt tokens per turn (fixed and new), retrieval, the cold costs.
+
 ## 7. Roll back
 
 Remove `"commit"` / `"pr_comment"` from the `local` agent's roles (or
 delete the agent) and `kludge config edit` saves it: the next draft goes
 to Copilot. The model file can stay; with no local turn it is never
 loaded. To drop the feature from a build: `--no-default-features`.
+
+Chat questions are back on Copilot the same way: remove `"help"` from the
+`local` agent's roles.
 
 ## Reference: `[router.local]`
 
@@ -194,3 +263,9 @@ loaded. To drop the feature from a build: `--no-default-features`.
 | `max_changed_lines` | 300 | size routing: pass the local agent over above this |
 | `max_prompt_tokens` | 2500 | ... or above this prompt size (chars / 4) |
 | `commit_budget` | 400 | diff lines in the local agent's commit prompt |
+| `chat_budget_tokens` | 700 | the excerpts a retrieved chat turn carries (characters / 3.5) |
+| `chat_rag_tokens` | 0 | code RAG for a local chat turn (0 = none) |
+
+An agent's own `help = "full" | "retrieved"` picks how a `help`-role agent
+gets the key reference (default: `retrieved` for `kind = "local"`, `full`
+for every other kind).

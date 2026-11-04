@@ -18,6 +18,7 @@ mod glyph_probe;
 #[cfg(test)]
 mod glyph_scan;
 mod help;
+mod help_corpus;
 #[cfg(test)]
 mod key_scan;
 #[cfg(feature = "tab-http")]

@@ -185,6 +185,10 @@ pub struct AgentManager {
     /// list includes `"help"` — so the user can ask "how do I make a
     /// PR?" and get the actual current keybindings answered back.
     help_text: Option<Arc<String>>,
+    /// The compact fixed help prompt a `help = "retrieved"` agent gets in
+    /// place of `help_text` (the excerpts come per turn, as an
+    /// attachment). Fixed for the process, so prefix reuse covers it.
+    help_compact: Option<Arc<String>>,
 }
 
 impl AgentManager {
@@ -224,6 +228,7 @@ impl AgentManager {
             session_models: Default::default(),
             registry,
             help_text: None,
+            help_compact: None,
             ctx,
         }
     }
@@ -231,6 +236,12 @@ impl AgentManager {
     /// Install the kludge-help system prompt. See `help_text` field doc.
     pub fn set_help_text(&mut self, text: Arc<String>) {
         self.help_text = Some(text);
+    }
+
+    /// Install the compact fixed help prompt `retrieved` agents get. See
+    /// the `help_compact` field doc.
+    pub fn set_help_compact(&mut self, text: Arc<String>) {
+        self.help_compact = Some(text);
     }
 
     pub fn config(&self) -> &Config {
@@ -338,7 +349,17 @@ impl AgentManager {
         let wants_help = cfg_ref
             .map(|a| a.roles.iter().any(|r| r == "help"))
             .unwrap_or(false);
-        let system_prompt = match (wants_help, self.help_text.as_deref()) {
+        // A `retrieved` agent's help is the compact fixed text (its
+        // excerpts ride the turn as an attachment); a `full` one keeps
+        // 6.0's whole reference, byte for byte.
+        let retrieved = cfg_ref
+            .is_some_and(|a| a.help_mode() == kludge_config::HelpMode::Retrieved);
+        let help = if retrieved {
+            self.help_compact.as_deref()
+        } else {
+            self.help_text.as_deref()
+        };
+        let system_prompt = match (wants_help, help) {
             (true, Some(help)) => match base_prompt {
                 Some(base) if !base.trim().is_empty() => {
                     Some(format!("{help}\n\n{base}"))
@@ -496,3 +517,7 @@ fn push_attachment(out: &mut String, a: &Attachment) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "prompt_tests.rs"]
+mod prompt_tests;

@@ -6,6 +6,58 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+The in-process local model answers chat turns: questions about kludge
+and small unit tests (docs/plans/local-chat.md). Nothing changes until a
+`kind = "local"` agent holds the `help` role; Copilot's prompt is byte
+for byte what it was.
+
+### Added
+
+- `[[agents]] help = "full" | "retrieved"`: how a `help`-role agent gets
+  the key reference. `retrieved` (the default for `kind = "local"`) is a
+  short fixed system prompt (what kludge is, how to answer, the tabs, the
+  global keys - about 1,000 tokens, the same every turn so the model reads
+  it once) plus a few excerpts of the key reference and the guides
+  retrieved for each question, up to `[router.local] chat_budget_tokens`
+  (700). `full` (every other kind's default) is the whole reference, as
+  before.
+- The reference ships in the binary (`help_reference.md`, kept current by
+  a test) with the user guides; the excerpts come from an in-memory index
+  (word matching fused with the shared embedder's vectors), built on the
+  first such turn on its worker and cached in the database
+  (`chat/help_vectors`); a question that is not about kludge gets none.
+- A local chat turn whose message would pass `[router.local]
+  max_prompt_tokens` goes to `[router] fallback`, saying why (`local:
+  4,100-token context > 2,500 - via copilot (send just the function:
+  ...)`); a local turn that fails (no model file, a failed load, a prompt
+  over the model's window) falls back once, as a timed-out one does.
+- `[router.local] chat_rag_tokens` (0): code RAG for a local chat turn,
+  off by default.
+- The local model counts a prompt with its own tokenizer and refuses one
+  that leaves no room for the reply (one notice, never a cut prompt), and
+  stops a reply that repeats the same phrase a third time (`local:
+  stopped a repeat`, the first copy kept).
+- `kludge slm eval --set chat | tests` (over `docs/slm/chat-eval.jsonl` /
+  `tests-eval.jsonl`), the chat's own turn run headless; Python tests are
+  run with `pytest` for the rater when it is installed.
+- `kludge slm dataset --set chat`: training lines built by the same
+  functions as a live turn, from the key tables and
+  `docs/slm/chat-train-guides.jsonl`, the eval questions held out.
+- `kludge slm bench --set chat | tests`: the chat turn's timings per
+  excerpt budget, the cold costs.
+- `scripts/slm/build-model.sh`: `--data` more than once (the sets
+  mixed and shuffled), `SAVE_EVERY` (100) and `--fuse-best` (fuse the
+  checkpoint with the lowest validation loss).
+
+### Changed
+
+- A `help`-role `local` agent no longer gets the chat's code RAG (2,000
+  tokens) unless `chat_rag_tokens` asks for it.
+
+Upgrading: nothing to do. To move kludge questions to the local model,
+add `"help"` to the `local` agent's roles (docs/guides/local-model.md,
+section 4); removing it again is the rollback.
+
 ## [6.2.0] — 2026-11-03
 
 **6.2.0** (minor): `kludge db rows` / `db get` (read-only, for the Pluck

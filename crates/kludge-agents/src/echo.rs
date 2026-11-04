@@ -23,7 +23,19 @@ impl AgentFactory for EchoFactory {
     }
 }
 
+/// The pause between streamed words: 15 ms, or the agent's
+/// `env.KLUDGE_ECHO_DELAY_MS` (tests that echo long prompts set 0).
+fn word_delay(cfg: &AgentConfig) -> Duration {
+    let ms = cfg
+        .env
+        .get("KLUDGE_ECHO_DELAY_MS")
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(15);
+    Duration::from_millis(ms)
+}
+
 pub fn spawn(cfg: &AgentConfig, rt: &Handle) -> Session {
+    let delay = word_delay(cfg);
     let (event_tx, event_rx) = mpsc::channel::<AgentEvent>();
     let (user_tx, mut user_rx) = tokio::sync::mpsc::unbounded_channel::<UserMsg>();
     let name = cfg.name.clone();
@@ -89,7 +101,9 @@ pub fn spawn(cfg: &AgentConfig, rt: &Handle) -> Session {
                         if event_tx.send(AgentEvent::Token(word.to_string())).is_err() {
                             return;
                         }
-                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
                     }
                     let usage = if cancel_for_pump.load(Ordering::Relaxed) {
                         let est = (output_tokens as f32

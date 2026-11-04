@@ -310,6 +310,17 @@ mod walk {
 
     /// Run the walk; every message it sent, the deltas joined.
     fn walk(holders: Vec<AgentConfig>, p: DraftPrompts, rescue: &str) -> (Vec<String>, String) {
+        // The tiny model's window is 256 tokens: a reply of the default
+        // 512 would leave no room for any prompt (6.3's exact check
+        // refuses a prompt over `window - max_tokens`). Every test here
+        // sets the same, so the process-wide settings never disagree.
+        kludge_agents::local::configure(kludge_agents::local::LocalSettings {
+            config: LocalLlmConfig {
+                max_tokens: 8,
+                ..LocalLlmConfig::default()
+            },
+            models_dir: std::env::temp_dir(),
+        });
         let (tx, rx) = std::sync::mpsc::channel();
         let r = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)

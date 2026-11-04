@@ -44,6 +44,15 @@ pub const IDLE_POLL: Duration = Duration::from_secs(30);
 /// The notice a turn gets when no model file is there.
 pub const NO_MODEL: &str = "local: no model (kludge fetch-models --llm)";
 
+/// The notice a turn gets when the repeat guard cut it short (the text
+/// before the loop stands: not a failure).
+pub const REPEAT_STOPPED: &str = "local: stopped a repeat";
+
+/// The shortest run of pieces the repeat guard counts as a loop.
+pub const REPEAT_MIN: usize = 8;
+/// The longest.
+pub const REPEAT_MAX: usize = 48;
+
 /// Who wrote a message of a local turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MsgRole {
@@ -303,12 +312,33 @@ impl LocalLlm {
             return;
         };
         self.touch();
-        let tx = turn.tx.clone();
-        let cancel = turn.cancel.clone();
-        let mut on_token = move |t: &str| -> bool {
-            !cancel.load(Ordering::Relaxed) && tx.send(TurnEvent::Token(t.to_string())).is_ok()
+        // The repeat guard holds back pieces that repeat what came just
+        // before, so a loop cut at its third copy leaves one copy shown.
+        let mut guard = RepeatGuard::default();
+        let out = {
+            let tx = turn.tx.clone();
+            let cancel = turn.cancel.clone();
+            let guard = &mut guard;
+            let mut on_token = move |t: &str| -> bool {
+                if cancel.load(Ordering::Relaxed) {
+                    return false;
+                }
+                let (release, stop) = guard.push(t);
+                if !release.is_empty() && tx.send(TurnEvent::Token(release)).is_err() {
+                    return false;
+                }
+                !stop
+            };
+            model.generate(&turn.messages, &turn.params, &mut on_token)
         };
-        let out = model.generate(&turn.messages, &turn.params, &mut on_token);
+        if guard.stopped() {
+            let _ = turn.tx.send(TurnEvent::Notice(REPEAT_STOPPED.into()));
+        } else {
+            let rest = guard.finish();
+            if !rest.is_empty() {
+                let _ = turn.tx.send(TurnEvent::Token(rest));
+            }
+        }
         if let Slot::Resident {
             model: slot_model,
             bytes,
@@ -399,6 +429,85 @@ impl LocalLlm {
         drop(slot);
         log(&format!("llm: unloaded {label} (idle {} s)", idle_for.as_secs()));
         true
+    }
+}
+
+/// Watches a turn's streamed pieces for a loop - greedy decoding with no
+/// repetition penalty can repeat a phrase until the token cap. When the
+/// last `p` pieces (`REPEAT_MIN..=REPEAT_MAX`) repeat back to back for the
+/// third time, the turn stops at the end of the first copy. Pieces that
+/// match the piece `p` back are held until the match breaks (then they
+/// pass on), so the shown text never holds the second or third copy.
+#[derive(Debug)]
+pub struct RepeatGuard {
+    pieces: Vec<String>,
+    /// Per period `p`: how many trailing pieces equal the piece `p` back.
+    runs: Vec<usize>,
+    /// Pieces passed on so far.
+    emitted: usize,
+    stopped: bool,
+}
+
+impl Default for RepeatGuard {
+    fn default() -> Self {
+        Self {
+            pieces: Vec::new(),
+            runs: vec![0; REPEAT_MAX + 1],
+            emitted: 0,
+            stopped: false,
+        }
+    }
+}
+
+impl RepeatGuard {
+    /// Take one piece: the text now safe to pass on (maybe empty), and
+    /// whether the turn must stop (a third back-to-back copy).
+    pub fn push(&mut self, piece: &str) -> (String, bool) {
+        if self.stopped {
+            return (String::new(), true);
+        }
+        let n = self.pieces.len();
+        self.pieces.push(piece.to_string());
+        let mut hold = 0;
+        for p in REPEAT_MIN..=REPEAT_MAX {
+            if n >= p && self.pieces[n] == self.pieces[n - p] {
+                self.runs[p] += 1;
+            } else {
+                self.runs[p] = 0;
+            }
+            if self.runs[p] >= 2 * p {
+                // Three copies of the last `p` pieces: keep the first.
+                self.stopped = true;
+                let cut = self.pieces.len() - 2 * p;
+                return (self.release(cut), true);
+            }
+            hold = hold.max(self.runs[p]);
+        }
+        let upto = self.pieces.len().saturating_sub(hold);
+        (self.release(upto), false)
+    }
+
+    /// Everything still held (the turn ended without a loop).
+    pub fn finish(&mut self) -> String {
+        if self.stopped {
+            return String::new();
+        }
+        let n = self.pieces.len();
+        self.release(n)
+    }
+
+    /// Whether a loop stopped the turn.
+    pub fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    fn release(&mut self, upto: usize) -> String {
+        if upto <= self.emitted {
+            return String::new();
+        }
+        let s = self.pieces[self.emitted..upto].concat();
+        self.emitted = upto;
+        s
     }
 }
 
@@ -562,7 +671,13 @@ impl Generator for aalpaca_lite::Model {
             think: false,
             stop: Vec::new(),
         };
-        aalpaca_lite::Model::generate(self, &msgs, &opts, on_token).map_err(|e| e.to_string())?;
+        // The exact check, with the model's own tokenizer: the prompt and
+        // the longest reply must fit the window. Over it, the turn is
+        // refused whole (one notice), never truncated.
+        let ids = self.encode_prompt(&msgs, opts.think);
+        check_fits(ids.len(), params.max_tokens, self.window())?;
+        self.generate_ids(&ids, &opts, None, on_token)
+            .map_err(|e| e.to_string())?;
         let s = self.last_stats();
         Ok(GenReport {
             prompt_tokens: s.prompt_tokens,
@@ -581,6 +696,34 @@ impl Generator for aalpaca_lite::Model {
     fn path_label(&self) -> &'static str {
         self.compute_path().as_str()
     }
+}
+
+/// The user message a local turn sends: the context block (the tab's
+/// context, then the attachments), a blank line, the question. The chat's
+/// size check and `kludge slm dataset --set chat` build it with this too.
+pub fn user_message(
+    ctx: &Option<kludge_tab_api::ChatContext>,
+    attachments: &[kludge_tab_api::Attachment],
+    text: &str,
+) -> String {
+    let mut user = render_context_block(ctx, attachments);
+    if !user.is_empty() {
+        user.push('\n');
+    }
+    user.push_str(text);
+    user
+}
+
+/// Whether a prompt of `prompt` tokens leaves room for a `max_tokens`
+/// reply in a `window`-token K/V window; the refusal names the numbers.
+pub fn check_fits(prompt: usize, max_tokens: usize, window: usize) -> Result<(), String> {
+    let room = window.saturating_sub(max_tokens);
+    if prompt > room {
+        return Err(format!(
+            "prompt is {prompt} tokens, over the {room} that fit (ctx {window} - max_tokens {max_tokens})"
+        ));
+    }
+    Ok(())
 }
 
 /// The `local` kind's factory (registered under `bundled-llm`).
@@ -632,11 +775,7 @@ pub fn spawn_on(llm: Arc<LocalLlm>, settings: LocalSettings, cfg: &AgentConfig, 
                         let _ = event_tx.send(AgentEvent::Done { usage: None });
                         continue;
                     };
-                    let mut user = render_context_block(&ctx, &attachments);
-                    if !user.is_empty() {
-                        user.push('\n');
-                    }
-                    user.push_str(&text);
+                    let user = user_message(&ctx, &attachments, &text);
                     let mut messages = Vec::new();
                     if let Some(sp) = system_prompt.filter(|s| !s.trim().is_empty()) {
                         messages.push((MsgRole::System, sp));
@@ -654,6 +793,9 @@ pub fn spawn_on(llm: Arc<LocalLlm>, settings: LocalSettings, cfg: &AgentConfig, 
                         let done = matches!(ev, TurnEvent::Done(_));
                         let out = match ev {
                             TurnEvent::Token(t) => AgentEvent::Token(t),
+                            // A cut loop is a note, not a failure: the
+                            // text before it stands.
+                            TurnEvent::Notice(n) if n == REPEAT_STOPPED => AgentEvent::System(n),
                             TurnEvent::Notice(n) => AgentEvent::Error(n),
                             TurnEvent::Done(r) => AgentEvent::Done {
                                 usage: r.map(|r| Usage {
@@ -970,6 +1112,164 @@ mod tests {
         assert!(none.key_for(&AgentConfig::default()).is_none());
         assert_eq!(model_label(Path::new("/m/llm/qwen3-4b/model.gguf")), "qwen3-4b");
         assert_eq!(model_label(Path::new("/x/blob.gguf")), "blob");
+    }
+
+    /// Emits `phrase` (pieces) after `intro`, over and over, until told to
+    /// stop (or a hang-catching cap).
+    struct Looper {
+        intro: Vec<&'static str>,
+        phrase: Vec<&'static str>,
+    }
+
+    impl Generator for Looper {
+        fn generate(
+            &mut self,
+            _: &[(MsgRole, String)],
+            _: &GenParams,
+            on_token: &mut (dyn FnMut(&str) -> bool + Send),
+        ) -> Result<GenReport, String> {
+            let mut n = 0;
+            for p in self.intro.iter().chain(self.phrase.iter().cycle()) {
+                n += 1;
+                if !on_token(p) || n > 100_000 {
+                    break;
+                }
+            }
+            Ok(GenReport {
+                generated_tokens: n,
+                ..Default::default()
+            })
+        }
+        fn resident_bytes(&self) -> u64 {
+            1
+        }
+        fn path_label(&self) -> &'static str {
+            "cpu"
+        }
+    }
+
+    #[test]
+    fn a_repeat_stops_the_turn() {
+        let phrase: Vec<&'static str> = vec![
+            "status", " status", " --status", "-format", "=raw", " --all", " --verbose", " -q", " and",
+            " more",
+        ];
+        let dir = std::env::temp_dir().join(format!("kludge-local-{}-loop", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.gguf"), b"not read").unwrap();
+        let ph = phrase.clone();
+        let loader: Loader = Arc::new(move |_k: &ModelKey| {
+            Ok(Box::new(Looper {
+                intro: vec!["Run", " this", ":\n"],
+                phrase: ph.clone(),
+            }) as Box<dyn Generator>)
+        });
+        let llm = LocalLlm::new(loader, Arc::new(Instant::now), Duration::ZERO);
+        let (t, rx) = turn(&dir, "x");
+        llm.submit(t);
+        let evs = drain(rx);
+        let text: String = evs
+            .iter()
+            .filter_map(|e| match e {
+                TurnEvent::Token(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, format!("Run this:\n{}", phrase.concat()), "one copy");
+        let notices: Vec<&TurnEvent> = evs.iter().filter(|e| matches!(e, TurnEvent::Notice(_))).collect();
+        assert_eq!(notices, [&TurnEvent::Notice(REPEAT_STOPPED.into())]);
+        assert!(matches!(evs.last(), Some(TurnEvent::Done(Some(r))) if r.generated_tokens == 3 + 3 * phrase.len()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A list whose lines share a prefix is never cut, and nothing is
+        // lost to the hold-back.
+        let mut g = RepeatGuard::default();
+        let mut shown = String::new();
+        let mut want = String::new();
+        for i in 0..40 {
+            let n = format!(" {i}");
+            for p in ["-", " fix", " the", " broken", " test", " in", " module", n.as_str(), "\n"] {
+                want.push_str(p);
+                let (out, stop) = g.push(p);
+                assert!(!stop, "line {i}");
+                shown.push_str(&out);
+            }
+        }
+        shown.push_str(&g.finish());
+        assert_eq!(shown, want);
+        // A phrase seen twice is held, not cut: the turn ending there
+        // shows both copies.
+        let mut g = RepeatGuard::default();
+        let mut shown = String::new();
+        for p in phrase.iter().chain(phrase.iter()) {
+            let (out, stop) = g.push(p);
+            assert!(!stop);
+            shown.push_str(&out);
+        }
+        assert_eq!(shown, phrase.concat(), "the second copy is held");
+        shown.push_str(&g.finish());
+        assert_eq!(shown, phrase.concat().repeat(2));
+    }
+
+    #[test]
+    fn the_overflow_check_names_its_numbers() {
+        assert!(check_fits(248, 8, 256).is_ok());
+        let e = check_fits(249, 8, 256).unwrap_err();
+        assert_eq!(e, "prompt is 249 tokens, over the 248 that fit (ctx 256 - max_tokens 8)");
+        assert!(check_fits(1, 512, 256).is_err(), "a reply longer than the window fits nothing");
+    }
+
+    /// The real model path on the tiny fixture GGUF (`ctx` 256): a prompt
+    /// past `ctx - max_tokens` is one notice and `Done(None)` - nothing
+    /// generated, nothing cut off - and a short one still answers.
+    #[cfg(feature = "bundled-llm")]
+    #[test]
+    fn the_local_overflow_is_a_notice_not_a_truncation() {
+        let dir = std::env::temp_dir().join(format!("kludge-local-{}-overflow", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gguf = dir.join("model.gguf");
+        aalpaca_lite::fixture::write_tiny_llama(&gguf, 7, Some(aalpaca_lite::fixture::LLAMA3_TEMPLATE)).unwrap();
+        let llm = LocalLlm::new(real_loader(), Arc::new(Instant::now), Duration::ZERO);
+        let mk = |text: String| {
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            (
+                Turn {
+                    key: ModelKey {
+                        path: gguf.clone(),
+                        ctx: 256,
+                        threads: 1,
+                        compute: "cpu".into(),
+                    },
+                    messages: vec![(MsgRole::System, "sys".into()), (MsgRole::User, text)],
+                    params: GenParams {
+                        max_tokens: 8,
+                        temperature: 0.0,
+                        seed: 0,
+                    },
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    tx,
+                },
+                rx,
+            )
+        };
+        let (t, rx) = mk("word ".repeat(300));
+        llm.submit(t);
+        let evs = drain(rx);
+        assert_eq!(evs.len(), 2, "{evs:?}");
+        match &evs[0] {
+            TurnEvent::Notice(n) => {
+                assert!(n.starts_with("local: prompt is "), "{n}");
+                assert!(n.contains("over the 248 that fit (ctx 256 - max_tokens 8)"), "{n}");
+            }
+            e => panic!("not a notice: {e:?}"),
+        }
+        assert_eq!(evs[1], TurnEvent::Done(None));
+        let (t, rx) = mk("hi".into());
+        llm.submit(t);
+        let evs = drain(rx);
+        assert!(matches!(evs.last(), Some(TurnEvent::Done(Some(_)))), "{evs:?}");
+        assert!(!evs.iter().any(|e| matches!(e, TurnEvent::Notice(_))), "{evs:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
