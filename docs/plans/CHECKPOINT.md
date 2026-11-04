@@ -4,6 +4,28 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-11-03)
 
+- **1.13.0 published and installed** (v1.13.0 = b1a4868): page scripts (insert.js, the
+  safety checks, user CSS, greasemonkey) reach cross-site frames (`shell/frames.rs`:
+  `Target.setAutoAttach` flatten + waitForDebuggerOnStart, resume always sent; flattened
+  answers carry a trailing `sessionId` that CEF's result parser can't read, so
+  `on_dev_tools_message` routes them); user CSS now applies to pages loaded after it is
+  set; example plugins ship in the bundle (`plugins/`, `ermine-example-tabs`), the starter
+  config has a Plugins section, `config.example.toml` kept current, starter `extras.toml`;
+  search per window (`WindowSlot.search`); window order kept on restore
+  (`others_in_order`, `Session::restore_order`); open ermine:// pages follow a theme
+  change (`<style id="ermine-theme">`, `push_page_theme`); late `on_got_focus` echoes
+  ignored (`stale_focus`, 500 ms) — the `:tab-select 1.3` flake was this real race.
+  megabox 139/139 vk+gl; perf flat (memory, threads, processes), command line shown
+  2.7 -> 3.1 ms in the quiet swapped run.
+  - Found: `:tab-merge` already had `<Meta-p>M` since 1.5.0. "Teardown watchdog
+    expired" (exit 2) is Chromium's 10 s limit in `cef::shutdown` waiting on helpers; it
+    fires only when the CPU is saturated (load 40+); Ermine's own quit is ~30 ms.
+  - Chromium 156.0.8078.81 (security) is out with no CEF build yet; ship it when one exists.
+- Next (the user's order, 2026-11-03): rough edges first — caret in frames/shadow roots and
+  the spell-check investigation (builder running on top of f39512a) — then fingerprinting
+  protection, then password fill for the user's manager (`pass` already works through
+  the bundled `pass_fill.py`; ask which manager), then hints in cross-site frames / PDF.
+
 - **1.12.0 published and installed** (v1.12.0 = 1453a09; changelog fixed in the next
   commit): phishing and malware warnings, `ermine_core::safety` (lists as sorted FNV
   hashes, look-alike skeletons/typos, Microsoft sign-in signals, clickfix), `ermine://warning`
@@ -13,8 +35,6 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
   "not a robot" comment. megabox 121/121 vk+gl; +2 MB main, no new threads.
   Known gaps: cross-site iframes (OOPIF) don't get the page scripts; Linux clipboard
   clearing verified from the log only.
-- Next: nothing queued from the user. Candidates: CEF 157 when a build exists; the
-  flaky gl smoke check `:tab-select 1.3`; perf A/B 1.7.1 vs 1.7.2 (optional).
 
 - **1.11.0 published and installed** (v1.11.0 = ce42551): `colors.theme` (ermine, light,
   catppuccin-mocha/latte, gruvbox-dark/light, nord, tokyo-night; `ermine_core::themes`,
