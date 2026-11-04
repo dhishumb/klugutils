@@ -422,10 +422,23 @@ if retry 10 links_are 3; then
 else
     fail "ermine://tabs: expected 3 pane links, got $(links)"
 fi
-if cli :tab-select 1.3 && [[ $(jcli panes | pyj '[p["id"] for p in v if p["focused"]]') == "[$p2]" ]]; then
-    pass ":tab-select 1.3 focused pane $p2"
+# The focus moves at once and stays: CEF's late report that 1.1 got the focus (it trails
+# the command by some 30 ms on the GL path) is not a click that takes it back (the 1.11.0
+# flake). Staying is checked after that report's time is up.
+if cli :tab-select 1.3 && focused_is "$p2" && sleep 0.6 && focused_is "$p2"; then
+    pass ":tab-select 1.3 focused pane $p2, and it stayed"
 else
     fail ":tab-select 1.3: $(cli panes)"
+fi
+# Both in one command line: CEF reports both focus changes after the line ran, and the
+# report for 1.1 used to focus it again for a moment (two more pane.focused events).
+focus_events() { grep -c '"type": "pane.focused"' "$events"; }
+before=$(focus_events)
+if cli ':tab-select 1.1 ;; tab-select 1.3' && sleep 0.6 && focused_is "$p2" &&
+    (($(focus_events) - before == 2)); then
+    pass ":tab-select 1.1 ;; tab-select 1.3: pane $p2 focused, 2 pane.focused events"
+else
+    fail ":tab-select 1.1 ;; tab-select 1.3: $(($(focus_events) - before)) pane.focused events; $(cli panes)"
 fi
 if [[ $(jcli pane-close "$p2" | pyj 'v["closed"]') == True && $(jcli pane-close "$p1" | pyj 'v["closed"]') == True &&
     $(jcli panes | pyj 'len(v)') == 1 ]] && event pane.closed "d == {'tab': $tab, 'pane': $p1}"; then

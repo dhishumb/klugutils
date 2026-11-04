@@ -16,6 +16,46 @@ pub type Tab = model::Tab<Pane>;
 /// Pixels between panes under `panes.borders`; the chrome paints the borders there.
 const GAP: i32 = 3;
 
+/// How long CEF's report that a browser got the focus may trail the `focus_page` that gave
+/// it (32 ms seen on X11 under llvmpipe).
+const FOCUS_ECHO: Duration = Duration::from_millis(500);
+
+thread_local! {
+    /// The browsers `focus_page` gave the keyboard to in the last `FOCUS_ECHO`, oldest first.
+    static FOCUS_REQUESTS: std::cell::RefCell<Vec<(i32, Instant)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// `focus_page` gives browser `id` the keyboard.
+pub(super) fn focus_requested(id: i32) {
+    let now = Instant::now();
+    FOCUS_REQUESTS.with(|r| {
+        let mut r = r.borrow_mut();
+        r.retain(|(_, t)| now.duration_since(*t) < FOCUS_ECHO);
+        r.push((id, now));
+    });
+}
+
+/// A "got focus" for browser `id` is the late echo of an earlier `focus_page` when the
+/// shell gave `id` the keyboard within `FOCUS_ECHO` and has given it to another browser
+/// since: two focus commands in quick succession (`tab-select 1.1`, then `1.3`), whose
+/// first report arrives after the second.
+fn stale_focus(requests: &[(i32, Instant)], id: i32, now: Instant) -> bool {
+    let mut recent = requests
+        .iter()
+        .filter(|(_, t)| now.duration_since(*t) < FOCUS_ECHO)
+        .map(|(b, _)| *b)
+        .peekable();
+    let mut asked = false;
+    while let Some(b) = recent.next() {
+        asked |= b == id;
+        if recent.peek().is_none() {
+            return asked && b != id;
+        }
+    }
+    false
+}
+
 fn to_core(r: &Rect) -> model::Rect {
     model::Rect::new(r.x, r.y, r.width, r.height)
 }
@@ -155,6 +195,26 @@ impl Shell {
     }
 
     // --- focus -------------------------------------------------------------------------------
+
+    /// CEF reports that browser `id` got the focus (`FocusHandler::on_got_focus`): a click
+    /// into another pane or window makes that one the focused pane. The late echo of a
+    /// focus the shell has moved on from (`stale_focus`) changes nothing; the keyboard,
+    /// which the echo took back to that pane's view, returns to the focused pane, or the
+    /// next key would land there and move the focus after all.
+    pub(super) fn got_focus(&mut self, id: i32) {
+        if FOCUS_REQUESTS.with(|r| stale_focus(&r.borrow(), id, Instant::now())) {
+            tracing::debug!(
+                id,
+                "late focus report for a pane the focus has left; ignored"
+            );
+            if self.core.modeman.mode != KeyMode::Command {
+                self.focus_page();
+            }
+            return;
+        }
+        self.activate_browser_window(id);
+        self.pane_focus_browser(id, "got focus");
+    }
 
     /// A key or click landed in browser `id`: make it the focused pane of the current tab.
     /// The page's own focus signals decide about insert mode, so the mode is left alone.
@@ -617,5 +677,33 @@ impl Shell {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `tab-select 1.1` focuses browser 1, `tab-select 1.3` browser 3 right after: CEF's
+    /// late report that 1 got the focus is an echo, not a click. Once the echo window has
+    /// passed, or for a browser the shell did not focus, it is a click again.
+    #[test]
+    fn late_focus_echoes() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let reqs = [(1, t0), (3, ms(20))];
+        assert!(stale_focus(&reqs, 1, ms(32)));
+        assert!(
+            !stale_focus(&reqs, 3, ms(32)),
+            "the pane the shell focused last"
+        );
+        assert!(!stale_focus(&reqs, 2, ms(32)), "a click into a third pane");
+        assert!(!stale_focus(&reqs, 1, ms(600)), "a click long after");
+        assert!(!stale_focus(
+            &[(1, t0), (3, ms(20)), (1, ms(30))],
+            1,
+            ms(40)
+        ));
+        assert!(!stale_focus(&[], 1, t0));
     }
 }

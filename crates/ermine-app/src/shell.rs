@@ -2049,6 +2049,9 @@ impl Shell {
         }
         tracing::trace!(id = self.current_id(), "focus page");
         windows::page_focused(self.win_id);
+        if let Some(id) = self.current_id() {
+            panes::focus_requested(id);
+        }
         if let Some(host) = self.host() {
             host.set_focus(1);
             platform::focus_child(host.window_handle());
@@ -4975,13 +4978,11 @@ wrap_focus_handler! {
     struct ErmineFocusHandler;
 
     impl FocusHandler {
-        /// A click into another pane: make it the focused pane (UI thread, re-entrant).
+        /// A click into another pane, or the late report of a focus `focus_page` gave
+        /// (`Shell::got_focus` tells them apart; UI thread, re-entrant).
         fn on_got_focus(&self, browser: Option<&mut Browser>) {
             let id = browser_id(browser);
-            shell_call(move |s| {
-                s.activate_browser_window(id);
-                s.pane_focus_browser(id, "got focus");
-            });
+            shell_call(move |s| s.got_focus(id));
         }
     }
 }

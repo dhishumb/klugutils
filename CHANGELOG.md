@@ -18,6 +18,15 @@ their `Upgrading` part here names each one.
   `colors.theme` changes what the pages look like, Ermine now replaces the theme style in
   every open `ermine://` page, in every window, private ones too; the pages are not
   reloaded, so their scroll position and what you typed in them stay put.
+- Two pane or tab focus commands in quick succession (`:tab-select 1.1` then
+  `:tab-select 1.3`, both in one command line or a binding, a script driving Ermine)
+  could leave the focus on the first pane, or flip it there and back. Chromium reports
+  that a view got the keyboard some time after Ermine gives it, and Ermine took the late
+  report for the first pane as a click into it. A report for a pane Ermine focused less
+  than half a second ago and has moved on from is now ignored, and the keyboard goes back
+  to the focused pane. Seen on Linux: the smoke test's `:tab-select 1.3` check failed
+  once in six runs on the GL path, and with both commands on one line the focus flipped
+  back and forth every time.
 
 ## [1.12.0] — 2026-11-03
 
