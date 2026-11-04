@@ -6,6 +6,12 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [6.2.0] — 2026-11-03
+
+**6.2.0** (minor): `kludge db rows` / `db get` (read-only, for the Pluck
+app) and one masking rule shared with the DB view, which closes the
+view's plain-text profile secrets.
+
 ### Added
 
 - `kludge db rows <table> [--prefix <key>] [-n 200] [--after <key>]
@@ -37,6 +43,11 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   it does a stored token, and the chat gets the masked form.
 - An unknown or malformed `kludge db` subcommand exits 2 (a usage
   error), as the other areas do; it exited 1.
+
+### Upgrading
+
+`git fetch --tags && git checkout v6.2.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. The protocol is unchanged (v17).
 
 ## [6.1.0] — 2026-11-03
 
