@@ -206,6 +206,11 @@ impl Shell {
                 }
                 return;
             }
+            // A caret key found no `caret.js` (a new document): the next one brings it.
+            if signal == "caret-lost" {
+                s.caret_installed = false;
+                return;
+            }
             let mode = s.core.modeman.mode;
             let cfg = &s.core.config;
             match signal {

@@ -772,6 +772,13 @@ pub struct Shell {
     cmdline_from_caret: bool,
     /// The hint the caret target fired: caret mode starts at its text.
     caret_hint: Option<u32>,
+    /// Where caret mode runs: the page, or a cross-site frame's DevTools session.
+    caret_target: caret::CaretTarget,
+    /// Counts caret mode entries and exits: a frame search answering late is dropped.
+    caret_gen: u64,
+    /// `caret.js` is installed in the page's document (its `enable` answered there): a
+    /// key sends only its call (`caret::Shell::caret_js`).
+    caret_installed: bool,
     /// The running hint session, if any.
     hinting: Option<Hinting>,
     /// Quickmarks and bookmarks (`~/.ermine/quickmarks`, `~/.ermine/bookmarks/urls`).
@@ -889,6 +896,9 @@ impl Shell {
             cmdline_accepted: false,
             cmdline_from_caret: false,
             caret_hint: None,
+            caret_target: caret::CaretTarget::Page,
+            caret_gen: 0,
+            caret_installed: false,
             hinting: None,
             word_hinter: None,
             urlmarks: Urlmarks::load(),
@@ -2202,6 +2212,14 @@ impl Shell {
                         Err(text.lines().next().unwrap_or(text).to_string())
                     } else {
                         Ok(match v.get("result") {
+                            // A DOM node asked for by reference (no `returnByValue`, which
+                            // gives `{}` for one): the remote object, for its `objectId`.
+                            Some(r)
+                                if r.get("subtype").and_then(|s| s.as_str()) == Some("node")
+                                    && r.get("value").is_none() =>
+                            {
+                                r.clone()
+                            }
                             Some(r) if r.get("type").is_some() => {
                                 r.get("value").cloned().unwrap_or(serde_json::Value::Null)
                             }

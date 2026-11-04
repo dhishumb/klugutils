@@ -634,16 +634,78 @@ if retry 5 eval_is 'String(getSelection()) + "@" + __ermine_caret.state()' 'need
 else
     fail "caret mode after /needle: selection $(cli eval 'String(getSelection())')"
 fi
-yanked=$(grep -c '6 chars yanked to clipboard' "$log")
+# yanked_count N: how many "N chars yanked" messages the log has; yanked_more N BEFORE:
+# more than BEFORE (a function, so `retry` counts again each time).
+yanked_count() { grep -cE "(^|[^0-9])$1 chars yanked to clipboard" "$log"; }
+yanked_more() { (($(yanked_count "$1") > $2)); }
+yanked=$(yanked_count 6)
 cli ':yank selection' >/dev/null
 # The log, not the clipboard: without a clipboard manager (Xvfb) X11 drops the text as soon
 # as arboard's handle goes, so it cannot be read back here.
-if retry 5 eval_is 'String(getSelection())' '' &&
-    retry 5 test "$(grep -c '6 chars yanked to clipboard' "$log")" -gt "$yanked"; then
+if retry 5 eval_is 'String(getSelection())' '' && retry 5 yanked_more 6 "$yanked"; then
     pass "yank selection in caret mode: 6 chars yanked to clipboard, caret mode left"
 else
     fail "yank selection: no '6 chars yanked' message or the selection stayed"
 fi
+
+# --- caret mode where the text is: a web component's open shadow root, a same-origin
+# frame, a frame nested in one, and a cross-site frame (a renderer of its own, reached
+# through its DevTools session). A click on each element's centre lands on a line of its
+# text; caret mode starts there, `0` `v` `e` `e` selects the line's first two words in that
+# document (each frame reports its selection and whether the caret is drawn in it), and
+# `yank selection` copies them. A search match in the cross-site frame starts caret mode
+# there too.
+open_page caret-frames.html
+retry 15 eval_is '["same", "nested", "cross"].every(k => window.results[k])' true
+caret_check() { # caret_check ID WHERE TEXT: WHERE is `top` (the page) or a frame's name
+    local id=$1 where=$2 want=$3 n=${#3} before sel_js caret_js c
+    if [[ $where == top ]]; then
+        sel_js='String(getSelection())'
+        caret_js='!!document.getElementById("ermine-caret")'
+    else
+        sel_js="window.results.$where.sel"
+        caret_js="window.results.$where.caret"
+    fi
+    before=$(yanked_count "$n")
+    cli :click-element id "$id" >/dev/null
+    # The click is a DevTools mouse event: wait for the frame to have the focus.
+    [[ $where == top ]] || retry 5 eval_is 'document.activeElement.id' "$id"
+    cli ':mode-enter caret' >/dev/null
+    for c in move-to-start-of-line selection-toggle move-to-end-of-word move-to-end-of-word; do
+        cli ":$c" >/dev/null
+    done
+    if ! retry 5 eval_is "$sel_js" "$want" || ! eval_is "$caret_js" true; then
+        fail "caret mode in #$id: selection '$(cli eval "$sel_js")', caret drawn: $(cli eval "$caret_js")"
+        cli :mode-leave >/dev/null 2>&1
+        return
+    fi
+    cli ':yank selection' >/dev/null
+    if retry 5 yanked_more "$n" "$before"; then
+        pass "caret mode in #$id ($4): '$want' selected, caret drawn there, $n chars yanked"
+    else
+        fail "caret mode in #$id: no '$n chars yanked' message"
+        cli :mode-leave >/dev/null 2>&1
+    fi
+}
+caret_check card top "Shadow text" "a shadow root"
+caret_check same same "same frame" "a same-origin frame"
+caret_check nest nested "nested frame" "a frame nested in a same-origin frame"
+caret_check cross cross "cross frame" "a cross-site frame"
+before=$(yanked_count 16)
+cli :click-element id top >/dev/null
+cli ':/cross frame' >/dev/null
+cli ':mode-enter caret' >/dev/null
+cli :move-to-end-of-word >/dev/null
+if retry 5 eval_is 'window.results.cross.sel' 'cross frame golf' && cli ':yank selection' >/dev/null &&
+    retry 5 yanked_more 16 "$before"; then
+    pass "caret mode after /cross frame starts on the match in the cross-site frame; e extends it, 16 chars yanked"
+else
+    fail "caret mode after a search into the cross-site frame: $(cli eval 'JSON.stringify(window.results.cross)')"
+    cli :mode-leave >/dev/null 2>&1
+fi
+# The localhost frame's renderer goes with its frame (the page stays in the back-forward
+# cache): the tab discarding check below counts a localhost renderer.
+cli eval 'document.getElementById("cross").remove()' >/dev/null
 
 # --- tab discarding (tabs.discard.after, :tab-discard): a discarded background tab gives
 # its renderer back and keeps its tab and pane ids; showing it loads the same URL again;

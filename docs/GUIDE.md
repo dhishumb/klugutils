@@ -407,6 +407,15 @@ or `<Escape>` returns to normal mode, where `<Return>` follows a link inside the
 and `<Ctrl-Return>` opens it in a new tab. While in caret mode the statusbar shows
 `-- CARET MODE --` or `-- CARET MODE (selection) --` and the keys for that state.
 
+Caret mode works in the document you are reading: click on text inside a frame (an
+embedded article, a comment widget, a frame from another site) and `v` starts there,
+the caret drawn in the frame; a search match inside a frame does the same. Moves and
+selections stay inside that frame, which scrolls to keep the caret in view. Text inside
+web components (open shadow roots) is reached like any other text, but a selection
+cannot reach out of a component, or into one, while it grows: Chromium stops it at the
+component's edge. Hints (`;c`) reach into frames of the same site only, so `;c` and
+`f` cannot put the caret into a frame of another site; click there or search instead.
+
 Text selected with the mouse copies with ⌘C on macOS (Ctrl+C on Linux), as in Chrome.
 
 ## Userscripts and greasemonkey

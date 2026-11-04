@@ -45,6 +45,8 @@ pub(super) struct Attached {
     pub session: String,
     /// The session whose auto-attach found it (None: the tab's own).
     pub parent: Option<String>,
+    /// `targetInfo.targetId`: for a frame, its frame id (`Page.getFrameTree`).
+    pub target: String,
     /// `targetInfo.type`: `iframe` for a frame (anything else is let go).
     pub kind: String,
     pub url: String,
@@ -54,6 +56,8 @@ pub(super) struct Attached {
 /// A frame session of a pane and the page scripts installed in it.
 pub(super) struct FrameSession {
     pub session: String,
+    /// The frame's id (its target id).
+    pub frame: String,
     pub scripts: Vec<String>,
 }
 
@@ -86,6 +90,7 @@ pub(super) fn route(msg: &[u8]) -> Route {
         return Route::Attached(Attached {
             session: session.to_string(),
             parent: v["sessionId"].as_str().map(str::to_string),
+            target: info["targetId"].as_str().unwrap_or_default().to_string(),
             kind: info["type"].as_str().unwrap_or_default().to_string(),
             url: info["url"].as_str().unwrap_or_default().to_string(),
             waiting: p["waitingForDebugger"].as_bool().unwrap_or(false),
@@ -181,6 +186,7 @@ impl Shell {
                 match s.pane_mut(id) {
                     Some(p) => p.frames.push(FrameSession {
                         session: session.to_string(),
+                        frame: a.target.clone(),
                         scripts: Vec::new(),
                     }),
                     None => tracing::debug!(id, "frame attached to a pane that is gone"),
@@ -229,6 +235,15 @@ impl Shell {
         });
     }
 
+    /// The session of pane `id`'s cross-site frame with frame id `frame`.
+    pub(super) fn frame_session(&self, id: i32, frame: &str) -> Option<String> {
+        self.pane_by_id(id)?
+            .frames
+            .iter()
+            .find(|f| f.frame == frame)
+            .map(|f| f.session.clone())
+    }
+
     /// The frame sessions of pane `id`.
     pub(super) fn frame_sessions(&self, id: i32) -> Vec<String> {
         self.pane_by_id(id)
@@ -249,6 +264,7 @@ mod tests {
             Route::Attached(Attached {
                 session: "S1".into(),
                 parent: None,
+                target: "T".into(),
                 kind: "iframe".into(),
                 url: "http://localhost:1/f.html".into(),
                 waiting: true,

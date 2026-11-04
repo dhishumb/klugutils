@@ -25,6 +25,20 @@ their `Upgrading` part here names each one.
 - `content.user_stylesheets` applied only to the pages open when it was set: the style
   was added before a new page had any element to hold it, so every page loaded later
   went without. It now goes in as soon as the page has one.
+- Caret mode in frames and web components. `v` always started in the page's own text:
+  with the focus in a frame (an embedded article, a comment widget) the caret went to the
+  page around it, a search match inside a frame was lost, and text inside a web
+  component could not be started in or have its caret drawn. Caret mode now starts in
+  the document the focus is in, a frame of the same site (nested ones too) or of another
+  site (its own renderer, reached through the frame's DevTools session, looked up in about
+  2 ms), and draws the caret there; moves and selections stay in that document and
+  `yank selection` copies from it. Text in open shadow roots starts, moves and draws like
+  any other (Chromium reports a selection there as sitting next to the component, so the
+  ends are read from the composed range). A selection still stops at a component's edge
+  while it grows, which is Chromium's rule. Each key in caret mode now sends the page only
+  its move instead of the whole caret script with the move appended, which V8 parsed anew
+  on every key: a move reaches the screen in about 0.65 ms against 0.73 before
+  (`perf.py --ab`, four rounds).
 
 ### Changed
 
