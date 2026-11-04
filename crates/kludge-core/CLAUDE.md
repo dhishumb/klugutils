@@ -1893,10 +1893,28 @@ symbols, indexed with the hash embedder).
   `join_check_place(parts, sha256, dest, tarball)`: one sha256 over the
   parts joined in order (a mismatch installs nothing), then extracted (a
   `.tar.gz` holding `model.gguf`, its LICENSE and SOURCE) or joined into
-  `model.gguf`; the parts are removed either way. `already_present(dir,
-  marker, force)` is the embedder's check, generalised. Tests:
+  `model.gguf`; the parts are removed either way (`join_check_place` =
+  `check_place` + the removal). `already_present(dir, marker, force)` is
+  the embedder's check, generalised. **`--from <file>...`**
+  (`parse_args` pure; `--from` needs `--llm`): `install_from(files,
+  sha256, dest, force)` - the files must exist, then `check_place` over
+  them (the same sha / extract path; tarball by name or the gzip magic,
+  so `split`'s `xaa` / `xab` work) and the files are **never** removed.
+  `[router.local]` defaults to the published `llama3.2-3b-v2` (`models-v2`,
+  one tarball, its sha; the repo is private). A download that fails with
+  404 / 401 / 403 (`DownloadFailed { status }`) adds
+  `private_release_hint(status, repo, tag, assets)`: `the release may be
+  private: download <asset> yourself (gh release download <tag> -R <repo>
+  -p '<asset>', or the release page) and run kludge fetch-models --llm
+  --from <asset>` - no token, no `gh` spawned. `FLAGS` feeds
+  `completions.rs`. Tests:
   `fetch_models::tests::{fetch_llm_joins_parts_and_checks_the_sha,
-  a_part_sha_mismatch_is_refused}` (local files only).
+  a_part_sha_mismatch_is_refused,
+  fetch_llm_from_a_local_tarball_installs_and_keeps_the_source,
+  from_with_a_wrong_sha_installs_nothing, from_parts_in_order,
+  the_args_parse, a_404_names_the_private_release_route}` (local files in
+  temp dirs: the config's `model_dir` set, never `~/.kludge`),
+  `completions::tests::fetch_models_completes_its_flags`.
 - **`kludge slm`** (`slm_cmd.rs` + `slm_cmd/{dataset,eval,bench,tests}.rs`),
   the `cli_out` contract (`VERBS`, `usage_of`, `parse_verb` pure, `SlmEnv
   { config, dir, rt, ctx, stamp }`, `exec(env, cmd, json, Io { input,

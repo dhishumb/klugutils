@@ -12,9 +12,11 @@ see `docs/plans/local-model.md`.)
 
 ## 1. Fetch the model (once)
 
-The model ships as a private release asset, `models-v2` on
-`dhishumb/kludge`. When the release exists, the `[router.local]` block of
-your config names it (`model`, `release_asset`, `sha256`). Then:
+The model ships as a release asset: `llama3.2-3b-v2.tar.gz` (about 2 GB:
+the GGUF, its LICENSE and SOURCE) under the tag `models-v2` on
+`dhishumb/kludge`. The `[router.local]` defaults name it - `model =
+"llama3.2-3b-v2"`, `release_asset = ["llama3.2-3b-v2.tar.gz"]` and its
+`sha256` - so there is nothing to configure. Then:
 
 ```sh
 kludge fetch-models --llm
@@ -24,8 +26,30 @@ It downloads through your `[network]` settings (proxy, CA bundle,
 headers - the same as the embedder's fetch), joins the parts when the
 asset is split, checks the sha256 of the whole and installs
 `~/.kludge/models/llm/<model>/model.gguf`. A mismatch installs nothing.
-If GitHub is blocked, fetch the asset by hand and put the GGUF at that
-path; or point `[router.local] path` at any GGUF you have.
+
+**The repo is private**, so that download only works where GitHub lets
+you in without a login; elsewhere it fails with a 404 and says so. Fetch
+the asset yourself - with `gh` (logged in) or from the release page in a
+browser - and install it from the file:
+
+```sh
+gh release download models-v2 -R dhishumb/kludge -p 'llama3.2-3b-v2.tar.gz'
+kludge fetch-models --llm --from llama3.2-3b-v2.tar.gz
+```
+
+`--from` takes the same path as the download: one sha256 over the
+file(s) against `[router.local] sha256` (a mismatch installs nothing and
+exits 1), then the tarball unpacked into
+`~/.kludge/models/llm/llama3.2-3b-v2/`. Your file is left where it is.
+For a split asset, list the parts in order (`--from a.part1 a.part2`).
+`--force` re-installs over a model already there.
+
+A config saved before the defaults named the model (its `[router.local]`
+block says `model = ""`, `release_asset = []`, `sha256 = ""`) keeps
+those empty values: delete the three lines (`kludge config edit`) to get
+the defaults back.
+
+Or skip all of it and point `[router.local] path` at any GGUF you have.
 
 Check it with `kludge server status`: `llm: not loaded` until the first
 local turn, then `llm: <model> resident (metal), 2.4 GB`.
@@ -206,6 +230,19 @@ only when its share of 2s and 3s is within 10 points of Copilot's and its
 p50 latency is under 10 s. The over-300 bucket says whether
 `copilot-cheap` is good enough for the big diffs.
 
+**The home result** (blind rating, 2026-11-04, the trained
+`llama3.2-3b-v2` against the vanilla Llama 3.2 3B it was trained from;
+share of 2s and 3s):
+
+| Set | v2 | vanilla | Bar | |
+|---|---|---|---|---|
+| commits | 80% | 47% | 70% | passes |
+| chat | 42% | 50% | 80% | not yet |
+
+So the recommended local roles are `commit` and `pr_comment`. `help` is
+opt-in while the chat's retrieval is improved: add it to the local
+agent's roles only if your own `--set chat` rating says so.
+
 **Chat and tests** (6.3) are rated the same way, through the chat's own
 turn (the local agent gets its excerpts, Copilot the whole reference):
 
@@ -254,11 +291,11 @@ Chat questions are back on Copilot the same way: remove `"help"` from the
 
 | Key | Default | Meaning |
 |---|---|---|
-| `model` | `""` | directory under `~/.kludge/models/llm/` |
+| `model` | `llama3.2-3b-v2` | directory under `~/.kludge/models/llm/` |
 | `path` | `""` | a GGUF to use instead |
 | `release_repo` / `release_tag` | `dhishumb/kludge` / `models-v2` | where `fetch-models --llm` downloads from |
-| `release_asset` | `[]` | the asset file(s), in order |
-| `sha256` | `""` | of the whole asset |
+| `release_asset` | `["llama3.2-3b-v2.tar.gz"]` | the asset file(s), in order |
+| `sha256` | `b8475feb...519f` | of the whole asset (also checked by `--from`) |
 | `idle_unload_minutes` | 15 | drop the model after this long unused (0 = keep) |
 | `max_tokens` | 512 | longest reply |
 | `ctx` | 8192 | prompt + reply window, tokens |

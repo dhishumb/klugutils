@@ -74,10 +74,16 @@ no-op.
   `chat_budget_tokens` (700: a retrieved turn's excerpts, chars / 3.5)
   and `chat_rag_tokens` (0: no code RAG for a local chat turn unless set;
   `max_prompt_tokens` also caps a local chat turn's message). `model_path(models
-  dir)`, `idle_unload()`. `DEFAULT_TOML` carries the block (model, asset,
-  sha empty until the release exists). Test:
+  dir)`, `idle_unload()`. The model keys default to the published model
+  (`LOCAL_MODEL` `llama3.2-3b-v2`, `LOCAL_ASSET`
+  `llama3.2-3b-v2.tar.gz`, `LOCAL_SHA256`); `DEFAULT_TOML` carries the
+  same block. A document that sets the keys keeps them (the 6.0-6.3
+  template's `model = ""` stays "no model"). Nothing reads the model but
+  a `kind = "local"` agent's turn, and no default agent is local. Test:
   `router_local_defaults_parse_and_default_toml_round_trips` (struct =
-  `DEFAULT_TOML`, an old document, a partial block, the paths).
+  `DEFAULT_TOML`, an old document, the old template's empty block,
+  explicit values, no local agent by default, a partial block, the
+  paths).
 - `Config::agents_with_role(role)` — every holder of a role in config
   order (the Git tab's draft walk); `agent_with_role` is still the first.
   Test: `agents_with_role_keeps_config_order`.

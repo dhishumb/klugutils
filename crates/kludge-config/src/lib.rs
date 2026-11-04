@@ -1001,9 +1001,10 @@ pub struct RouterConfig {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct LocalLlmConfig {
-    /// Model directory name: the GGUF is `<models>/llm/<model>/model.gguf`.
-    /// Empty (and `path` empty) = no model; a local agent says so and the
-    /// next holder of the role answers.
+    /// Model directory name: the GGUF is `<models>/llm/<model>/model.gguf`
+    /// (default [`LOCAL_MODEL`], the `models-v2` release's). Empty (and
+    /// `path` empty) or a missing file = no model; a local agent says so
+    /// and the next holder of the role answers.
     pub model: String,
     /// A GGUF path used instead of the `model` directory (tilde-expanded).
     pub path: String,
@@ -1043,15 +1044,24 @@ pub struct LocalLlmConfig {
     pub chat_rag_tokens: usize,
 }
 
+/// `[router.local] model`'s default: the trained model the `models-v2`
+/// release publishes.
+pub const LOCAL_MODEL: &str = "llama3.2-3b-v2";
+/// `[router.local] release_asset`'s default: one file, the tarball
+/// holding `model.gguf`, its LICENSE and SOURCE.
+pub const LOCAL_ASSET: &str = "llama3.2-3b-v2.tar.gz";
+/// `[router.local] sha256`'s default: the whole tarball's.
+pub const LOCAL_SHA256: &str = "b8475feb494a9a1bc59e2f25710b0d71f33641331a811539e5c95e41008b519f";
+
 impl Default for LocalLlmConfig {
     fn default() -> Self {
         Self {
-            model: String::new(),
+            model: LOCAL_MODEL.into(),
             path: String::new(),
             release_repo: "dhishumb/kludge".into(),
             release_tag: "models-v2".into(),
-            release_asset: Vec::new(),
-            sha256: String::new(),
+            release_asset: vec![LOCAL_ASSET.into()],
+            sha256: LOCAL_SHA256.into(),
             idle_unload_minutes: 15,
             max_tokens: 512,
             ctx: 8192,
@@ -1688,8 +1698,13 @@ threads             = 4
 # dropped again after `idle_unload_minutes` without one (0 = keep it).
 # `kludge fetch-models --llm` downloads it into
 # ~/.kludge/models/llm/<model>/model.gguf; `path` names a GGUF directly
-# instead. With both empty a local agent answers "local: no model
-# (kludge fetch-models --llm)" and the next holder of the role drafts.
+# instead. With no file there (or both empty) a local agent answers
+# "local: no model (kludge fetch-models --llm)" and the next holder of
+# the role drafts. The defaults name the trained model of the models-v2
+# release. Its repo is private, so the plain download gets a 404 without
+# access: fetch the asset yourself (`gh release download models-v2 -R
+# dhishumb/kludge -p 'llama3.2-3b-v2.tar.gz'`, or the release page) and
+# run `kludge fetch-models --llm --from llama3.2-3b-v2.tar.gz`.
 # Size routing (the Git tab's commit / PR drafts): a local holder is
 # passed over for the next one when the change - identical hunks across
 # files counted once, lockfiles and binaries left out - has more than
@@ -1705,12 +1720,12 @@ threads             = 4
 # (`retrieved` for `kind = "local"`, `full` for every other kind).
 # See docs/guides/local-model.md.
 [router.local]
-model               = ""        # filled in when the models-v2 release exists
+model               = "llama3.2-3b-v2"
 path                = ""
 release_repo        = "dhishumb/kludge"
 release_tag         = "models-v2"
-release_asset       = []        # the release's file(s), in order
-sha256              = ""        # of the whole asset, parts joined
+release_asset       = ["llama3.2-3b-v2.tar.gz"]  # the release's file(s), in order
+sha256              = "b8475feb494a9a1bc59e2f25710b0d71f33641331a811539e5c95e41008b519f"  # of the whole asset, parts joined
 idle_unload_minutes = 15
 max_tokens          = 512
 ctx                 = 8192
@@ -3174,11 +3189,40 @@ mod tests {
         assert_eq!(d.max_prompt_tokens, 2500);
         assert_eq!(d.chat_budget_tokens, 700);
         assert_eq!(d.chat_rag_tokens, 0);
-        assert!(d.model.is_empty() && d.release_asset.is_empty() && d.sha256.is_empty());
-        // An older document (no [router.local]) parses unchanged.
+        // The published model: models-v2's one tarball and its sha.
+        assert_eq!(d.model, "llama3.2-3b-v2");
+        assert_eq!(d.release_asset, ["llama3.2-3b-v2.tar.gz"]);
+        assert_eq!(
+            d.sha256,
+            "b8475feb494a9a1bc59e2f25710b0d71f33641331a811539e5c95e41008b519f"
+        );
+        assert!(d.path.is_empty());
+        // An older document (no [router.local]) parses unchanged, onto the
+        // defaults.
         let old: Config = toml::from_str("[router]\nmode = \"rules\"\n").unwrap();
         assert_eq!(old.router.local, LocalLlmConfig::default());
         assert_eq!(old.router.mode, "rules");
+        // A document that sets the keys keeps its values: the 6.0..=6.3
+        // template's empty block stays "no model".
+        let template_63: Config = toml::from_str(
+            "[router.local]\nmodel = \"\"\npath = \"\"\nrelease_repo = \"dhishumb/kludge\"\n\
+             release_tag = \"models-v2\"\nrelease_asset = []\nsha256 = \"\"\nidle_unload_minutes = 15\n",
+        )
+        .unwrap();
+        let l = &template_63.router.local;
+        assert!(l.model.is_empty() && l.release_asset.is_empty() && l.sha256.is_empty());
+        assert_eq!(l.model_path(std::path::Path::new("/m")), None);
+        let own: Config = toml::from_str(
+            "[router.local]\nmodel = \"mine\"\nrelease_asset = [\"a.gguf\"]\nsha256 = \"abc\"\n",
+        )
+        .unwrap();
+        assert_eq!(own.router.local.model, "mine");
+        assert_eq!(own.router.local.sha256, "abc");
+        assert_eq!(own.router.local.release_asset, ["a.gguf"]);
+        // The default model reaches a turn only through a `kind = "local"`
+        // agent, and the shipped document configures none.
+        assert!(shipped.agents.iter().all(|a| a.kind != "local"));
+        assert!(Config::default().agents.iter().all(|a| a.kind != "local"));
         // A partial block keeps the rest default; a list of parts parses.
         let set: Config = toml::from_str(
             "[router.local]\nmodel = \"qwen3-4b\"\nrelease_asset = [\"m.part1\", \"m.part2\"]\nidle_unload_minutes = 0\n",
@@ -3192,7 +3236,15 @@ mod tests {
             set.router.local.model_path(dir).unwrap(),
             std::path::Path::new("/m/llm/qwen3-4b/model.gguf")
         );
-        assert_eq!(LocalLlmConfig::default().model_path(dir), None);
+        assert_eq!(
+            LocalLlmConfig::default().model_path(dir).unwrap(),
+            std::path::Path::new("/m/llm/llama3.2-3b-v2/model.gguf")
+        );
+        let none = LocalLlmConfig {
+            model: String::new(),
+            ..LocalLlmConfig::default()
+        };
+        assert_eq!(none.model_path(dir), None);
         let explicit = LocalLlmConfig {
             path: "/x/y.gguf".into(),
             ..set.router.local.clone()

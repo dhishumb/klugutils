@@ -636,6 +636,12 @@ fn area_words(n: &Names, area: &str, rest: &[String], cur: &str) -> Vec<String> 
             ),
         },
         "completions" if rest.is_empty() => SHELLS.iter().map(|s| s.to_string()).collect(),
+        // Its flags; a file after `--from` is the script's file fallback.
+        "fetch-models" if cur.starts_with('-') => crate::fetch_models::FLAGS
+            .iter()
+            .filter(|f| !rest.iter().any(|w| w == *f))
+            .map(|f| f.to_string())
+            .collect(),
         _ => Vec::new(),
     }
 }
@@ -1125,6 +1131,23 @@ mod tests {
         assert!(candidates(&n, false, &w("profile list ")).is_empty());
         assert!(candidates(&n, false, &w("profile import dev ")).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `fetch-models`: its flags (`--from` among them), each once; a word
+    /// that is not a flag falls back to file names. Opens no store.
+    #[test]
+    fn fetch_models_completes_its_flags() {
+        let n = Names::open(std::env::temp_dir().join("kludge-complete-none/kludge.db"));
+        assert!(candidates(&n, false, &w("fetch")).contains(&"fetch-models".to_string()));
+        assert_eq!(
+            candidates(&n, false, &w("fetch-models --")),
+            ["--llm", "--from", "--force", "--model", "--help"]
+        );
+        assert_eq!(
+            candidates(&n, false, &w("fetch-models --llm --f")),
+            ["--from", "--force"]
+        );
+        assert!(candidates(&n, false, &w("fetch-models --llm --from ")).is_empty());
     }
 
     /// `slm`: the verbs, each verb's flags, `--set` / `--compute` choices

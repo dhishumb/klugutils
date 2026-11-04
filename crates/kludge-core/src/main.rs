@@ -407,6 +407,7 @@ fn help_text() -> String {
              kludge cloud logout [profile|--all]  Remove stored temporary cloud credentials.\n  \
              kludge completions zsh|bash|fish  A completion script for kludge and kl: source <(kludge completions zsh).\n  \
              kludge fetch-models [opts]    Download the bundled-embedder model from GitHub Releases.\n  \
+             kludge fetch-models --llm [--from <file>...]  The local model: download it, or install it from files on disk.\n  \
              kludge init [--force]         Interactive first-run wizard (config overlay + embedding backend).\n  \
              kludge models <list|refresh>  Inspect or refresh the per-agent models[] catalog.\n  \
              kludge --help                 Show this help.\n  \

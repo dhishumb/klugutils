@@ -125,6 +125,8 @@ one copy shown, one notice; a list sharing a prefix never cut),
 `ctx` 256), `loads_on_first_turn_not_at_start`,
 `idle_unload_is_driven_by_an_injected_clock`,
 `two_queued_turns_run_in_order` (a gate holds the first),
+`the_default_model_loads_nothing_without_a_local_turn` (`[router.local]`
+names the published model by default: the settings alone load nothing),
 `a_missing_model_file_is_one_notice_and_no_panic` (also through a
 session), `generation_never_runs_on_the_caller_thread`,
 `an_agents_own_model_overrides_the_config`,

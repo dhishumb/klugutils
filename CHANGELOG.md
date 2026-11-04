@@ -6,6 +6,42 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `kludge fetch-models --llm --from <file>...` installs the local model
+  from files already on disk - the release asset, or its parts in order -
+  through the download's own path: one sha256 over them against
+  `[router.local] sha256` (a mismatch installs nothing, exit 1), then
+  unpacked into `~/.kludge/models/llm/<model>/`. The files are left where
+  they are; `--force` re-installs. Completions offer the flag.
+- A `--llm` download that GitHub answers with 404, 401 or 403 adds the
+  way round a private release: `the release may be private: download
+  llama3.2-3b-v2.tar.gz yourself (gh release download models-v2 -R
+  dhishumb/kludge -p 'llama3.2-3b-v2.tar.gz', or the release page) and
+  run kludge fetch-models --llm --from llama3.2-3b-v2.tar.gz`.
+
+### Changed
+
+- `[router.local]` names the published model by default: `model =
+  "llama3.2-3b-v2"`, `release_asset = ["llama3.2-3b-v2.tar.gz"]` and its
+  `sha256` (`models-v2` on `dhishumb/kludge`). Nothing loads or downloads
+  because of it: the model is read only on a `kind = "local"` agent's
+  turn, and no agent is local unless the config says so.
+- `docs/guides/local-model.md`: the private-repo route (`gh release
+  download` then `--from`), and the home rating of 2026-11-04 (share of
+  2s + 3s): commits v2 80% vs vanilla 47% (bar 70%: passes), chat v2 42%
+  vs vanilla 50% (bar 80%: not yet). The recommended local roles are
+  `commit` / `pr_comment`; `help` is opt-in while retrieval is improved.
+
+### Upgrading
+
+A saved `config` document whose `[router.local]` block sets `model =
+""`, `release_asset = []`, `sha256 = ""` (the 6.0-6.3 template's lines)
+keeps them: delete those three lines in `kludge config edit` to take the
+new defaults. Then, where the release download gets a 404: `gh release
+download models-v2 -R dhishumb/kludge -p 'llama3.2-3b-v2.tar.gz' &&
+kludge fetch-models --llm --from llama3.2-3b-v2.tar.gz`.
+
 ## [6.4.0] — 2026-11-04
 
 ### Added

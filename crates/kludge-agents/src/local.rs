@@ -1046,7 +1046,10 @@ mod tests {
             .build()
             .unwrap();
         let settings = LocalSettings {
-            config: LocalLlmConfig::default(),
+            config: LocalLlmConfig {
+                model: String::new(),
+                ..LocalLlmConfig::default()
+            },
             models_dir: r.dir.clone(),
         };
         let cfg = AgentConfig {
@@ -1106,12 +1109,45 @@ mod tests {
         cfg.model = Some("/x/blob.gguf".into());
         assert_eq!(settings.key_for(&cfg).unwrap().path, Path::new("/x/blob.gguf"));
         let none = LocalSettings {
-            config: LocalLlmConfig::default(),
+            config: LocalLlmConfig {
+                model: String::new(),
+                ..LocalLlmConfig::default()
+            },
             models_dir: PathBuf::from("/m"),
         };
         assert!(none.key_for(&AgentConfig::default()).is_none());
         assert_eq!(model_label(Path::new("/m/llm/qwen3-4b/model.gguf")), "qwen3-4b");
         assert_eq!(model_label(Path::new("/x/blob.gguf")), "blob");
+    }
+
+    /// `[router.local] model` names the published model by default now;
+    /// the settings (what start and every reload hand over) still load
+    /// nothing and start no thread - a turn reaches the slot only from a
+    /// `kind = "local"` session (`spawn_on`). With the file absent, that
+    /// turn is the one `NO_MODEL` notice.
+    #[test]
+    fn the_default_model_loads_nothing_without_a_local_turn() {
+        let r = rig("default-model", None);
+        let settings = LocalSettings {
+            config: LocalLlmConfig::default(),
+            models_dir: r.dir.clone(),
+        };
+        r.llm.set_idle(settings.config.idle_unload());
+        let key = settings.key_for(&AgentConfig::default()).unwrap();
+        assert_eq!(key.path, r.dir.join("llm/llama3.2-3b-v2/model.gguf"));
+        assert_eq!(r.llm.load_count(), 0);
+        assert_eq!(r.llm.worker_count(), 0, "no thread without a local turn");
+        assert_eq!(r.llm.state(), LlmState::NotLoaded);
+        // A local turn on the default key, the file absent: one notice,
+        // still nothing loaded.
+        let (mut t, rx) = turn(&r.dir, "x");
+        t.key = key;
+        r.llm.submit(t);
+        assert_eq!(
+            drain(rx),
+            [TurnEvent::Notice(NO_MODEL.into()), TurnEvent::Done(None)]
+        );
+        assert_eq!(r.llm.load_count(), 0);
     }
 
     /// Emits `phrase` (pieces) after `intro`, over and over, until told to
