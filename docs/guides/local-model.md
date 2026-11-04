@@ -154,6 +154,10 @@ A local agent takes the help differently from Copilot (`help =
   after a start builds the index (the corpus embedded once, then cached
   in the database); until then the excerpts come from word matching
   alone (`lexical only`).
+- The budget is a speed trade. Measured on an M1 Max (Metal, Llama 3.2
+  3B, 40 questions), the first words come at 0.61 s p50 with 400
+  tokens, 1.08 s with 700 and 1.55 s with 1,000; a Mac that reads
+  prompts more slowly needs the margin, so 700 is the default.
 - A question that is not about kludge ("write unit tests for this")
   brings no excerpts at all.
 - Copilot (`help = "full"`, every other kind's default) still gets the

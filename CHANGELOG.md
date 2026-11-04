@@ -6,6 +6,29 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [6.3.1] — 2026-11-04
+
+### Fixed
+
+- `scripts/slm/build-model.sh` ran only under a newer bash: macOS's
+  bash 3.2 stopped at the training step with `resume[@]: unbound
+  variable` (an empty array under `set -u`) when no `--resume-adapter`
+  was given. The empty array now expands to nothing.
+
+### Changed
+
+- `docs/guides/local-model.md` gives the `chat_budget_tokens` sweep's
+  numbers. The default stays 700: on the home M1 Max (Metal, Llama 3.2
+  3B) a chat answer's first words come at 1.08 s p50 with 700 and
+  1.55 s with 1,000, which leaves no room for a Mac that reads prompts
+  up to a third slower.
+
+### Upgrading
+
+`git fetch --tags && git checkout v6.3.1 && ./scripts/install.sh
+--upgrade && kludge server restart`. The protocol is unchanged (v17);
+nothing else to do.
+
 ## [6.3.0] — 2026-11-04
 
 The in-process local model answers chat turns: questions about kludge

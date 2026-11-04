@@ -104,7 +104,7 @@ open(sys.argv[1], "w", encoding="utf-8").writelines(lines)' "$DATA/$part.jsonl" 
   [ -z "$RESUME_ADAPTER" ] || resume=(--resume-adapter-file "$RESUME_ADAPTER")
   # The log keeps every validation loss --fuse-best reads.
   echo "+ $PY -m mlx_lm lora ... 2>&1 | tee $OUT/train.log" >&2
-  "$PY" -m mlx_lm lora --model "$BASE" --train --data "$DATA" "${resume[@]}" \
+  "$PY" -m mlx_lm lora --model "$BASE" --train --data "$DATA" ${resume[@]+"${resume[@]}"} \
     --iters "$ITERS" --batch-size "$BATCH_SIZE" --grad-accumulation-steps "$GRAD_ACCUM" --num-layers "$NUM_LAYERS" \
     --learning-rate "$LEARNING_RATE" --max-seq-length "$MAX_SEQ" \
     --mask-prompt --grad-checkpoint --steps-per-report 10 --steps-per-eval "$SAVE_EVERY" \
