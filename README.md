@@ -102,11 +102,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v1.3.1             # optional: pin to the latest tagged release
+git checkout v1.4.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v1.3.1 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v1.4.0 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -174,7 +174,25 @@ issei story add PAY-12 --repos payments,web      # fetch from Jira (or --from-fi
 issei story prep PAY-12         # every repo onto its feature branch
 issei story plan PAY-12         # the plan file, with kludge's related code when it has an index
 issei story list | show PAY-12 | remove PAY-12
+issei env show payments --app api --env qa     # values, secrets masked; --reveal shows them
+printf '%s' 'sk-live' | issei env set payments api qa STRIPE_KEY   # the value on stdin, never argv
+issei env unset payments api qa OLD_KEY OTHER  # all or nothing
 ```
+
+**Driving issei from a program** (Pluck's launcher does, the way it
+drives kludge): `list`, `env show`, `profile list`, `story list`,
+`story show`, `lint` and `doctor` take `--json` and print one JSON
+value with stable field names; `launch --json` prints one event per
+line (`type`: `preflight`, `planned`, `env`, `spawned`, `output`, `up`,
+`fail`, `all_up`, `stopping`, `down`). Data goes to stdout, messages to
+stderr; exit 0 is success, 1 the thing failed (not found, lint errors,
+an app that died), 2 a usage error (an unknown verb or flag says
+`unrecognized`). `env set` reads the value from stdin and refuses a
+terminal, so a secret is never in a command line or a shell history.
+Secrets are masked in `env show` unless `--reveal`. A headless `launch`
+stops on SIGINT, SIGTERM or SIGHUP alike: every app's process group is
+killed and every `.env` put back before it exits. Without a terminal
+its text output is plain ASCII.
 
 ## How a launch works
 

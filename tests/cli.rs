@@ -398,3 +398,389 @@ fn doctor_reports_servers_acp_and_the_agent_setting() {
     // Without --apply nothing is written; the store exists now.
     assert!(home.path().join("issei.db").is_file());
 }
+
+fn json_of(out: &assert_cmd::assert::Assert) -> serde_json::Value {
+    let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{e}: {text}"))
+}
+
+#[test]
+fn json_on_list_profile_story_lint_and_doctor() {
+    let home = tempfile::tempdir().unwrap();
+    let issei = || {
+        let mut c = Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path());
+        c
+    };
+    issei()
+        .arg("add")
+        .arg(fixture("mixed-mono"))
+        .assert()
+        .success();
+    let v = json_of(&issei().args(["list", "--json"]).assert().success());
+    assert_eq!(v[0]["slug"], "mixed-mono");
+    let apps = v[0]["apps"].as_array().unwrap();
+    assert_eq!(apps.len(), 3);
+    let backend = apps.iter().find(|a| a["id"] == "backend").unwrap();
+    for field in [
+        "name",
+        "dir",
+        "kind",
+        "role",
+        "enabled",
+        "port_key",
+        "default_port",
+        "ports",
+        "run",
+        "test",
+        "debug",
+        "env_target",
+    ] {
+        assert!(backend.get(field).is_some(), "app.{field} in {backend}");
+    }
+    assert!(backend["ports"]["local"].is_number(), "{backend}");
+    assert!(backend["run"].is_array());
+
+    issei()
+        .args(["profile", "save", "all", "mixed-mono"])
+        .assert()
+        .success();
+    let v = json_of(
+        &issei()
+            .args(["profile", "list", "--json"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(v[0]["name"], "all");
+    assert_eq!(v[0]["env"], "local");
+    assert_eq!(v[0]["mode"], "run");
+    assert_eq!(v[0]["apps"][0]["project"], "mixed-mono");
+    assert!(v[0]["apps"][0]["app"].is_string());
+
+    let text = home.path().join("s.txt");
+    std::fs::write(&text, "Make it faster\n\nThe body.\n").unwrap();
+    issei()
+        .args([
+            "story",
+            "add",
+            "PRRP-9",
+            "--repos",
+            "mixed-mono",
+            "--from-file",
+        ])
+        .arg(&text)
+        .assert()
+        .success();
+    let v = json_of(&issei().args(["story", "list", "--json"]).assert().success());
+    assert_eq!(v[0]["key"], "PRRP-9");
+    assert_eq!(v[0]["summary"], "Make it faster");
+    assert_eq!(v[0]["state"], "new");
+    assert_eq!(v[0]["repos"][0]["project"], "mixed-mono");
+    assert!(v[0]["repos"][0]["branch"].is_null());
+    assert!(v[0].get("description").is_none(), "list is the summary");
+    let v = json_of(
+        &issei()
+            .args(["story", "show", "PRRP-9", "--json"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(v["description"], "The body.");
+    assert_eq!(v["transcript_lines"], 0);
+    assert!(v["notes"].is_string());
+
+    // Lint: the JSON is printed whichever way it exits.
+    let out = issei().args(["lint", "--json"]).assert();
+    let v = json_of(&out);
+    assert!(v["findings"].is_array());
+    assert!(v["errors"].is_number());
+    let code = out.get_output().status.code();
+    assert_eq!(code, Some(if v["errors"] == 0 { 0 } else { 1 }), "{v}");
+    if let Some(f) = v["findings"].as_array().unwrap().first() {
+        for field in [
+            "severity", "kind", "label", "project", "app", "env", "key", "detail",
+        ] {
+            assert!(f.get(field).is_some(), "finding.{field} in {f}");
+        }
+    }
+
+    let v = json_of(&issei().args(["doctor", "--json"]).assert().success());
+    assert!(v["servers"].is_array());
+    assert_eq!(v["acp"]["command"][0], "copilot");
+    assert_eq!(v["agent"], "auto");
+    assert!(matches!(
+        v["verdict"]["action"].as_str(),
+        Some("keep" | "set")
+    ));
+
+    // An unknown verb or flag: exit 2, "unrecognized" on stderr.
+    let out = issei().args(["nope"]).assert().failure();
+    assert_eq!(out.get_output().status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("unrecognized"));
+    let out = issei().args(["list", "--nope"]).assert().failure();
+    assert_eq!(out.get_output().status.code(), Some(2));
+}
+
+#[test]
+fn env_show_set_and_unset() {
+    let home = tempfile::tempdir().unwrap();
+    let issei = || {
+        let mut c = Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path());
+        c
+    };
+    issei()
+        .arg("add")
+        .arg(fixture("node-single"))
+        .assert()
+        .success();
+    issei()
+        .args(["env", "set", "node-single", "web", "dev", "API_KEY"])
+        .write_stdin("sk-dev\n")
+        .assert()
+        .success();
+    // Masked by default, the flag and the mask both visible.
+    let v = json_of(
+        &issei()
+            .args(["env", "show", "node-single", "--env", "dev", "--json"])
+            .assert()
+            .success(),
+    );
+    let row = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["key"] == "API_KEY")
+        .unwrap();
+    assert_eq!(row["app"], "web");
+    assert_eq!(row["env"], "dev");
+    assert_eq!(row["secret"], true);
+    assert_eq!(row["masked"], true);
+    assert_eq!(row["value"], issei::cli_out::MASK);
+    let v = json_of(
+        &issei()
+            .args([
+                "env",
+                "show",
+                "node-single",
+                "--app",
+                "web",
+                "--env",
+                "dev",
+                "--reveal",
+                "--json",
+            ])
+            .assert()
+            .success(),
+    );
+    let row = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["key"] == "API_KEY")
+        .unwrap();
+    assert_eq!(row["value"], "sk-dev");
+    assert_eq!(row["masked"], false);
+    // Text output masks too.
+    let out = issei()
+        .args(["env", "show", "node-single", "--env", "dev"])
+        .assert()
+        .success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(text.contains("API_KEY"), "{text}");
+    assert!(!text.contains("sk-dev"), "{text}");
+
+    // A new key is created; a trailing newline from echo is not part of
+    // the value; --plain / --secret flip the flag.
+    issei()
+        .args([
+            "env",
+            "set",
+            "node-single",
+            "web",
+            "dev",
+            "NEW_KEY",
+            "--secret",
+        ])
+        .write_stdin("v=1\n")
+        .assert()
+        .success();
+    issei()
+        .args([
+            "env",
+            "set",
+            "node-single",
+            "web",
+            "dev",
+            "API_KEY",
+            "--plain",
+        ])
+        .write_stdin("sk-dev")
+        .assert()
+        .success();
+    let db = issei::db::Db::open(home.path()).unwrap();
+    let id = db.get_project("node-single").unwrap().unwrap().apps[0]
+        .id
+        .unwrap();
+    use issei::model::EnvName::*;
+    let new = db.env_get(id, Dev, "NEW_KEY").unwrap().unwrap();
+    assert_eq!((new.value.as_str(), new.secret), ("v=1", true));
+    assert!(!db.env_get(id, Dev, "API_KEY").unwrap().unwrap().secret);
+    drop(db);
+
+    // Unknown project / app: exit 1. A bad key or env: not accepted.
+    for args in [
+        ["env", "set", "nope", "web", "dev", "K"],
+        ["env", "set", "node-single", "nope", "dev", "K"],
+        ["env", "set", "node-single", "web", "dev", "9bad"],
+    ] {
+        let out = issei().args(args).write_stdin("x").assert().failure();
+        assert_eq!(out.get_output().status.code(), Some(1), "{args:?}");
+    }
+    let out = issei()
+        .args(["env", "set", "node-single", "web", "staging", "K"])
+        .write_stdin("x")
+        .assert()
+        .failure();
+    assert_eq!(out.get_output().status.code(), Some(2));
+
+    // Unset is all or nothing.
+    let out = issei()
+        .args([
+            "env",
+            "unset",
+            "node-single",
+            "web",
+            "dev",
+            "NEW_KEY",
+            "NOPE",
+        ])
+        .assert()
+        .failure();
+    assert_eq!(out.get_output().status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("NOPE"));
+    let db = issei::db::Db::open(home.path()).unwrap();
+    assert!(db.env_get(id, Dev, "NEW_KEY").unwrap().is_some(), "kept");
+    drop(db);
+    issei()
+        .args(["env", "unset", "node-single", "web", "dev", "NEW_KEY"])
+        .assert()
+        .success();
+    let db = issei::db::Db::open(home.path()).unwrap();
+    assert!(db.env_get(id, Dev, "NEW_KEY").unwrap().is_none());
+}
+
+/// `issei launch` without a terminal, stopped with SIGTERM the way a
+/// launcher stops it: JSON events, the app's `.env` put back.
+#[test]
+fn headless_launch_streams_json_and_sigterm_restores_env() {
+    use std::{
+        io::{BufRead, BufReader},
+        net::{Ipv4Addr, TcpListener},
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+
+    use issei::model::{App, AppKind, AppRole, Project};
+
+    let home = tempfile::tempdir().unwrap();
+    let repo = tempfile::tempdir().unwrap();
+    std::fs::write(repo.path().join(".env"), "ORIGINAL=1\n").unwrap();
+    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut app = App::new("svc", ".", AppKind::Custom);
+    app.role = AppRole::Service;
+    app.default_port = Some(port);
+    app.port_key = Some("PORT".into());
+    app.run = vec![
+        env!("CARGO_BIN_EXE_issei").to_string(),
+        "fake".into(),
+        "listen".into(),
+        "{port}".into(),
+    ];
+    let mut p = Project {
+        id: None,
+        slug: "p".into(),
+        name: "p".into(),
+        root: repo.path().to_path_buf(),
+        apps: vec![app],
+        added_at: String::new(),
+    };
+    issei::db::Db::open(home.path())
+        .unwrap()
+        .insert_project(&mut p)
+        .unwrap();
+
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_issei"))
+        .env("ISSEI_HOME", home.path())
+        .args(["launch", "p", "--force", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut seen: Vec<serde_json::Value> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !seen.iter().any(|e| e["type"] == "all_up") {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let line = rx
+            .recv_timeout(left)
+            .unwrap_or_else(|_| panic!("no all_up in time; got {seen:?}"));
+        seen.push(serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}")));
+    }
+    let types: Vec<&str> = seen.iter().filter_map(|e| e["type"].as_str()).collect();
+    assert!(types.contains(&"planned"), "{types:?}");
+    assert!(types.contains(&"env"), "{types:?}");
+    assert!(types.contains(&"spawned"), "{types:?}");
+    assert!(types.contains(&"up"), "{types:?}");
+    let written = std::fs::read_to_string(repo.path().join(".env")).unwrap();
+    assert!(written.contains(&format!("PORT={port}")), "{written}");
+
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id() as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+    let status = loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "issei did not exit after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    while let Ok(line) = rx.recv_timeout(Duration::from_millis(500)) {
+        seen.push(serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}")));
+    }
+    assert!(status.success(), "{status:?}: {seen:?}");
+    assert!(
+        seen.iter()
+            .any(|e| e["type"] == "stopping" && e["signal"] == "SIGTERM"),
+        "{seen:?}"
+    );
+    let down = seen
+        .iter()
+        .find(|e| e["type"] == "down")
+        .unwrap_or_else(|| panic!("no down: {seen:?}"));
+    assert_eq!(down["restored"], 1, "{down}");
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join(".env")).unwrap(),
+        "ORIGINAL=1\n"
+    );
+    // Nothing is left behind for `issei restore`.
+    let db = issei::db::Db::open(home.path()).unwrap();
+    assert!(db.runs_open().unwrap().is_empty());
+}

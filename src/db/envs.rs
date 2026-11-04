@@ -145,6 +145,35 @@ impl Db {
         )? > 0)
     }
 
+    /// Remove `keys` from one env, all or nothing: when any of them is
+    /// not there nothing is removed and the missing ones come back as
+    /// the error.
+    pub fn env_remove_many(
+        &self,
+        app_row_id: i64,
+        env: EnvName,
+        keys: &[String],
+    ) -> anyhow::Result<Result<(), Vec<String>>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut missing = Vec::new();
+        for key in keys {
+            let n = tx.execute(
+                "DELETE FROM env_vars WHERE app_id = ?1 AND env = ?2 AND key = ?3",
+                params![app_row_id, env.as_str(), key],
+            )?;
+            if n == 0 {
+                missing.push(key.clone());
+            }
+        }
+        if missing.is_empty() {
+            tx.commit()?;
+            Ok(Ok(()))
+        } else {
+            tx.rollback()?;
+            Ok(Err(missing))
+        }
+    }
+
     /// Copy every value of `from` into `to` for one app (keys missing in
     /// `to` are created). Returns how many rows were written.
     pub fn env_copy(&self, app_row_id: i64, from: EnvName, to: EnvName) -> anyhow::Result<usize> {
@@ -251,6 +280,28 @@ mod tests {
         db.insert_project(&mut p).unwrap();
         let id = p.apps[0].id.unwrap();
         (dir, db, id)
+    }
+
+    #[test]
+    fn remove_many_is_all_or_nothing() {
+        let (_d, db, id) = db_with_app();
+        db.env_upsert(id, EnvName::Dev, &EnvVar::new("A", "1"))
+            .unwrap();
+        db.env_upsert(id, EnvName::Dev, &EnvVar::new("B", "2"))
+            .unwrap();
+        let r = db
+            .env_remove_many(id, EnvName::Dev, &["A".into(), "NOPE".into()])
+            .unwrap();
+        assert_eq!(r, Err(vec!["NOPE".to_string()]));
+        assert!(
+            db.env_get(id, EnvName::Dev, "A").unwrap().is_some(),
+            "rolled back"
+        );
+        let r = db
+            .env_remove_many(id, EnvName::Dev, &["A".into(), "B".into()])
+            .unwrap();
+        assert_eq!(r, Ok(()));
+        assert!(db.env_list(id, EnvName::Dev).unwrap().is_empty());
     }
 
     #[test]

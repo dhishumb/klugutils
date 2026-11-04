@@ -12,6 +12,7 @@
 //! - `work`: stories → feature branches → an ACP coding agent.
 
 pub mod cli;
+pub mod cli_out;
 pub mod config;
 pub mod db;
 pub mod debug;

@@ -73,6 +73,12 @@ trap 'rm -rf "$tmp"' EXIT
 git clone -q "$PWD" "$tmp/issei"
 (
   cd "$tmp/issei"
-  CARGO_TARGET_DIR="$OLDPWD/target/fresh-clone" cargo test -q 2>&1 | tail -5
+  # The whole log on a failure (a flaky test's panic is in it), the
+  # last lines otherwise.
+  if ! CARGO_TARGET_DIR="$OLDPWD/target/fresh-clone" cargo test -q > "$tmp/test.log" 2>&1; then
+    cat "$tmp/test.log"
+    exit 1
+  fi
+  tail -5 "$tmp/test.log"
 )
 echo; echo "all checks passed: HEAD builds and tests from a fresh clone"

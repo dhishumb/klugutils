@@ -1,10 +1,17 @@
-//! Command line surface. No subcommand = the TUI.
+//! Command line surface. No subcommand = the TUI. The verbs a program
+//! drives (Pluck's launcher does) follow [`crate::cli_out`]: data on
+//! stdout, `--json` for one JSON value, exit 1 when the thing failed
+//! and 2 for a usage error.
 
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
-use crate::{config::Config, db::Db};
+use crate::{
+    cli_out::{self, print_json},
+    config::Config,
+    db::Db,
+};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -27,14 +34,28 @@ pub enum Command {
         dry_run: bool,
     },
     /// List stored projects and their apps.
-    List,
+    List {
+        /// One JSON array: projects with their apps and ports per env.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Env values: show them (secrets masked), set one from stdin,
+    /// unset some.
+    Env {
+        #[command(subcommand)]
+        cmd: EnvCmd,
+    },
     /// Remove a project from the store (the repo is untouched).
     Remove { slug: String },
     /// Give a project a short name to go by everywhere (sidebar, CLI,
     /// stories), e.g. `issei alias payments-service-backend pay`.
     Alias { slug: String, alias: String },
     /// Check env hygiene across every project (exit 1 on errors).
-    Lint,
+    Lint {
+        /// `{"findings": [...], "errors": n}`.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the agents kludge's store knows and, with `--apply`, copy
     /// them into the settings (local servers, ACP command; never claude).
     Kludge {
@@ -48,9 +69,13 @@ pub enum Command {
     Doctor {
         #[arg(long)]
         apply: bool,
+        /// The report as one JSON object.
+        #[arg(long)]
+        json: bool,
     },
     /// Launch the apps of one or more projects headlessly, together;
-    /// Ctrl-C stops them all. `--profile` starts a saved run profile.
+    /// Ctrl-C or SIGTERM stops them all and puts the `.env` files back.
+    /// `--profile` starts a saved run profile.
     Launch {
         /// Project slugs; several start as one set.
         slugs: Vec<String>,
@@ -69,6 +94,11 @@ pub enum Command {
         /// Start even when pre-flight reports warnings.
         #[arg(long)]
         force: bool,
+        /// One JSON event per line instead of text (`type`: preflight,
+        /// planned, env, pre, spawned, output, up, done, exited, fail,
+        /// all_up, teardown, down).
+        #[arg(long)]
+        json: bool,
     },
     /// Run profiles: a named set of apps with an env and a mode, started
     /// with one pick on the Run tab or `issei launch --profile`.
@@ -97,9 +127,56 @@ pub enum Command {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum EnvCmd {
+    /// The env values of a project's apps, secrets masked unless
+    /// `--reveal`.
+    Show {
+        slug: String,
+        /// One app only.
+        #[arg(long)]
+        app: Option<String>,
+        /// One env only.
+        #[arg(long)]
+        env: Option<crate::model::EnvName>,
+        /// Print secret values instead of the mask.
+        #[arg(long)]
+        reveal: bool,
+        /// `[{"app","env","key","value","secret","masked"}]`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Set (or create) one value; the value is read from stdin, never
+    /// from the command line (a terminal stdin is an error).
+    Set {
+        slug: String,
+        app: String,
+        env: crate::model::EnvName,
+        key: String,
+        /// Mark the key secret (masked) in every env of the app.
+        #[arg(long, conflicts_with = "plain")]
+        secret: bool,
+        /// Mark the key not secret in every env of the app.
+        #[arg(long)]
+        plain: bool,
+    },
+    /// Remove keys from one env of an app, all or nothing.
+    Unset {
+        slug: String,
+        app: String,
+        env: crate::model::EnvName,
+        #[arg(required = true)]
+        keys: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum ProfileCmd {
     /// List the saved profiles.
-    List,
+    List {
+        /// One JSON array: name, env, mode, apps.
+        #[arg(long)]
+        json: bool,
+    },
     /// Save (or replace) a profile from project slugs; `--apps` picks
     /// within one project.
     Save {
@@ -132,9 +209,18 @@ pub enum StoryCmd {
         repos: Vec<String>,
     },
     /// List stored stories with their state, repos and branches.
-    List,
+    List {
+        /// One JSON array of stories.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print a story: text, state, repos, branches, transcript size.
-    Show { key: String },
+    Show {
+        key: String,
+        /// The story as one JSON object (with its text and notes).
+        #[arg(long)]
+        json: bool,
+    },
     /// Put every repo of the story on its feature branch.
     Prep {
         key: String,
@@ -160,10 +246,11 @@ pub fn main() -> anyhow::Result<()> {
         None => tui_main(),
         Some(Command::Story { cmd }) => story(cmd),
         Some(Command::Add { path, dry_run }) => add(&path, dry_run),
-        Some(Command::List) => list(),
-        Some(Command::Lint) => lint(),
+        Some(Command::List { json }) => list(json),
+        Some(Command::Env { cmd }) => env_cmd(cmd),
+        Some(Command::Lint { json }) => lint(json),
         Some(Command::Kludge { apply }) => kludge(apply),
-        Some(Command::Doctor { apply }) => doctor(apply),
+        Some(Command::Doctor { apply, json }) => doctor(apply, json),
         Some(Command::Launch {
             slugs,
             profile,
@@ -171,7 +258,8 @@ pub fn main() -> anyhow::Result<()> {
             mode,
             apps,
             force,
-        }) => launch(&slugs, profile.as_deref(), env, mode, &apps, force),
+            json,
+        }) => launch(&slugs, profile.as_deref(), env, mode, &apps, force, json),
         Some(Command::Profile { cmd }) => profile(cmd),
         Some(Command::Import {
             slug,
@@ -268,9 +356,17 @@ fn import(
     Ok(())
 }
 
-fn list() -> anyhow::Result<()> {
+fn list(json: bool) -> anyhow::Result<()> {
     let db = Db::open_default()?;
     let projects = db.list_projects()?;
+    if json {
+        let v: Vec<_> = projects
+            .iter()
+            .map(|p| cli_out::project_json(&db, p))
+            .collect();
+        print_json(&serde_json::Value::Array(v));
+        return Ok(());
+    }
     if projects.is_empty() {
         println!("no projects yet — `issei add <path>`");
         return Ok(());
@@ -291,16 +387,153 @@ fn list() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn lint() -> anyhow::Result<()> {
+/// The app row id of `app` in `slug`.
+fn app_row(db: &Db, slug: &str, app: &str) -> anyhow::Result<i64> {
+    let project = db
+        .get_project(slug)?
+        .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?;
+    project
+        .apps
+        .iter()
+        .find(|a| a.app_id == app)
+        .and_then(|a| a.id)
+        .ok_or_else(|| anyhow::anyhow!("no app `{app}` in `{slug}`"))
+}
+
+/// `env set`'s value: all of stdin less one trailing newline. A
+/// terminal stdin is a usage error: the value is never typed in the
+/// clear or passed on the command line.
+fn value_from_stdin() -> anyhow::Result<String> {
+    use std::io::{IsTerminal, Read};
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        cli_out::usage(
+            "env set reads the value from stdin: pipe it, e.g. printf '%s' 'the value' | issei env set …",
+        );
+    }
+    let mut s = String::new();
+    stdin.lock().read_to_string(&mut s)?;
+    Ok(strip_one_newline(&s).to_string())
+}
+
+/// `s` without one trailing `\n` or `\r\n` (what `echo` and a heredoc
+/// add; a value that ends in a newline on purpose sends two).
+fn strip_one_newline(s: &str) -> &str {
+    s.strip_suffix("\r\n")
+        .or_else(|| s.strip_suffix('\n'))
+        .unwrap_or(s)
+}
+
+fn env_cmd(cmd: EnvCmd) -> anyhow::Result<()> {
+    let db = Db::open_default()?;
+    match cmd {
+        EnvCmd::Show {
+            slug,
+            app,
+            env,
+            reveal,
+            json,
+        } => {
+            let project = db
+                .get_project(&slug)?
+                .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?;
+            if let Some(a) = &app
+                && !project.apps.iter().any(|x| &x.app_id == a)
+            {
+                anyhow::bail!("no app `{a}` in `{slug}`");
+            }
+            let rows = cli_out::env_rows(&db, &project, app.as_deref(), env, reveal)?;
+            if json {
+                print_json(&serde_json::to_value(&rows)?);
+                return Ok(());
+            }
+            for r in &rows {
+                println!(
+                    "{:<14} {:<5} {:<28} {}",
+                    r.app,
+                    r.env,
+                    r.key,
+                    if r.value.is_empty() {
+                        "(blank)"
+                    } else {
+                        &r.value
+                    }
+                );
+            }
+            Ok(())
+        }
+        EnvCmd::Set {
+            slug,
+            app,
+            env,
+            key,
+            secret,
+            plain,
+        } => {
+            if !crate::envfile::is_valid_key(&key) {
+                anyhow::bail!(
+                    "`{key}` is not an env key (letters, digits and _, not starting with a digit)"
+                );
+            }
+            let id = app_row(&db, &slug, &app)?;
+            let value = value_from_stdin()?;
+            let existed = db.env_get(id, env, &key)?.is_some();
+            db.env_set_across(&[id], env, &key, &value)?;
+            if secret || plain {
+                db.env_set_secret(id, &key, secret)?;
+            }
+            let flag = db
+                .env_get(id, env, &key)?
+                .map(|v| v.secret)
+                .unwrap_or(false);
+            println!(
+                "{slug}/{app} {env} {key}: {}{}",
+                if existed { "set" } else { "created" },
+                if flag { " (secret)" } else { "" }
+            );
+            Ok(())
+        }
+        EnvCmd::Unset {
+            slug,
+            app,
+            env,
+            keys,
+        } => {
+            let id = app_row(&db, &slug, &app)?;
+            match db.env_remove_many(id, env, &keys)? {
+                Ok(()) => {
+                    println!("{slug}/{app} {env}: removed {}", keys.join(" "));
+                    Ok(())
+                }
+                Err(missing) => anyhow::bail!(
+                    "{slug}/{app} {env} has no {}; nothing removed",
+                    missing.join(", ")
+                ),
+            }
+        }
+    }
+}
+
+fn lint(json: bool) -> anyhow::Result<()> {
     use crate::lint::Severity;
     let db = Db::open_default()?;
     let projects = db.list_projects()?;
     let findings = crate::lint::lint(&db, &projects)?;
-    let mut errors = 0;
-    for f in &findings {
-        if f.severity == Severity::Error {
-            errors += 1;
+    let errors = findings
+        .iter()
+        .filter(|f| f.severity == Severity::Error)
+        .count();
+    if json {
+        print_json(&serde_json::json!({
+            "findings": findings.iter().map(cli_out::finding_json).collect::<Vec<_>>(),
+            "errors": errors,
+        }));
+        if errors > 0 {
+            std::process::exit(1);
         }
+        return Ok(());
+    }
+    for f in &findings {
         println!(
             "{:<5} {:<18} {}/{} {:<5} {:<24} {}",
             match f.severity {
@@ -322,7 +555,7 @@ fn lint() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn doctor(apply: bool) -> anyhow::Result<()> {
+fn doctor(apply: bool, json: bool) -> anyhow::Result<()> {
     use crate::work::doctor::{self, Verdict};
     let db = Db::open_default()?;
     let mut cfg = Config::load(&db)?;
@@ -334,6 +567,10 @@ fn doctor(apply: bool) -> anyhow::Result<()> {
         cfg.work.agent = to.clone();
         cfg.save(&db)?;
         applied = true;
+    }
+    if json {
+        print_json(&cli_out::doctor_json(&report, &verdict, applied));
+        return Ok(());
     }
     for l in doctor::lines(&report, &verdict, applied) {
         println!("{l}");
@@ -446,8 +683,11 @@ fn launch(
     mode: Option<crate::model::Mode>,
     apps: &[String],
     force: bool,
+    json: bool,
 ) -> anyhow::Result<()> {
-    use crate::launch::{RunEvent, Stream, plan, ports, preflight};
+    use std::io::IsTerminal;
+
+    use crate::launch::{RunEvent, plan, ports, preflight};
     let db = Db::open_default()?;
     let cfg = Config::load(&db)?;
     let profile = match profile {
@@ -471,15 +711,19 @@ fn launch(
     let plan = plan::build_many(&db, &cfg, &selection, env, mode, &ports::is_free)?;
     let findings = preflight::check(&plan, &ports::is_free);
     for f in &findings {
-        println!(
-            "{:<5} {:<16} {}",
-            match f.level {
-                preflight::Level::Error => "error",
-                preflight::Level::Warn => "warn",
-            },
-            f.app_id.clone().unwrap_or_default(),
-            f.text
-        );
+        if json {
+            println!("{}", cli_out::preflight_json(f));
+        } else {
+            println!(
+                "{:<5} {:<16} {}",
+                match f.level {
+                    preflight::Level::Error => "error",
+                    preflight::Level::Warn => "warn",
+                },
+                f.app_id.clone().unwrap_or_default(),
+                f.text
+            );
+        }
     }
     if preflight::has_errors(&findings) {
         anyhow::bail!("pre-flight failed");
@@ -487,45 +731,65 @@ fn launch(
     if !findings.is_empty() && !force {
         anyhow::bail!("pre-flight has warnings; pass --force to start anyway");
     }
+    let tty = std::io::stdout().is_terminal();
+    let say = move |ev: &RunEvent| {
+        if json {
+            println!("{}", cli_out::run_event_json(ev));
+        } else {
+            println!("{}", cli_out::run_event_text(ev, tty));
+        }
+    };
     let root = db.root().to_path_buf();
     drop(db);
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
+        use tokio::signal::unix::{SignalKind, signal};
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let sup = crate::launch::spawn_supervisor(root, tx);
+        // SIGTERM (a parent that stops us, `kill`) tears down like Ctrl-C:
+        // every child group is killed and every .env put back.
+        let mut term = signal(SignalKind::terminate())?;
+        let mut hup = signal(SignalKind::hangup())?;
         sup.launch(plan, cfg);
         let mut failed = false;
         let mut stopping = false;
+        let stop_line = |sig: &str| {
+            if json {
+                println!("{}", serde_json::json!({"type": "stopping", "signal": sig}));
+            } else {
+                println!("issei: {sig}: stopping…");
+            }
+        };
         loop {
             tokio::select! {
                 _ = tokio::signal::ctrl_c(), if !stopping => {
-                    println!("issei: stopping…");
+                    stop_line("SIGINT");
+                    stopping = true;
+                    sup.stop();
+                }
+                _ = term.recv(), if !stopping => {
+                    stop_line("SIGTERM");
+                    stopping = true;
+                    sup.stop();
+                }
+                _ = hup.recv(), if !stopping => {
+                    stop_line("SIGHUP");
                     stopping = true;
                     sup.stop();
                 }
                 ev = rx.recv() => {
                     let Some(ev) = ev else { break };
+                    say(&ev);
                     match &ev {
-                        RunEvent::Output { app_id, stream, line } => {
-                            let tag = match stream { Stream::Stdout => "│", Stream::Stderr => "┃" };
-                            println!("{app_id:<14}{tag} {line}");
-                        }
-                        RunEvent::Failed { app_id, reason } => {
-                            failed = true;
-                            println!("issei: {app_id}: FAILED: {reason}");
-                        }
+                        RunEvent::Failed { .. } => failed = true,
                         RunEvent::AllReady => {
-                            println!("issei: all apps are up (Ctrl-C stops them)");
                             if mode == crate::model::Mode::Test {
                                 sup.stop();
                                 stopping = true;
                             }
                         }
-                        RunEvent::Stopped { restored, errors } => {
-                            println!("issei: stopped; {restored} .env file(s) restored{}", if errors.is_empty() { String::new() } else { format!("; errors: {}", errors.join(", ")) });
-                            break;
-                        }
-                        other => println!("issei: {other:?}"),
+                        RunEvent::Stopped { .. } => break,
+                        _ => {}
                     }
                 }
             }
@@ -545,8 +809,14 @@ fn tui_main() -> anyhow::Result<()> {
 fn profile(cmd: ProfileCmd) -> anyhow::Result<()> {
     let db = Db::open_default()?;
     match cmd {
-        ProfileCmd::List => {
+        ProfileCmd::List { json } => {
             let all = db.list_profiles()?;
+            if json {
+                print_json(&serde_json::Value::Array(
+                    all.iter().map(cli_out::profile_json).collect(),
+                ));
+                return Ok(());
+            }
             if all.is_empty() {
                 println!("no profiles (issei profile save <name> <slugs…>, or p on the Run tab)");
             }
@@ -687,8 +957,17 @@ fn story(cmd: StoryCmd) -> anyhow::Result<()> {
             );
             Ok(())
         }
-        StoryCmd::List => {
-            for s in db.list_stories()? {
+        StoryCmd::List { json } => {
+            let all = db.list_stories()?;
+            if json {
+                print_json(&serde_json::Value::Array(
+                    all.iter()
+                        .map(|s| cli_out::story_json(s, None, false))
+                        .collect(),
+                ));
+                return Ok(());
+            }
+            for s in all {
                 println!(
                     "{:<12} {:<9} {:<40} {}",
                     s.key,
@@ -742,10 +1021,15 @@ fn story(cmd: StoryCmd) -> anyhow::Result<()> {
             );
             Ok(())
         }
-        StoryCmd::Show { key } => {
+        StoryCmd::Show { key, json } => {
             let s = db
                 .get_story(&key)?
                 .ok_or_else(|| anyhow::anyhow!("no story `{key}`"))?;
+            if json {
+                let turns = db.list_turns(s.id.unwrap_or_default())?;
+                print_json(&cli_out::story_json(&s, Some(turns.len()), true));
+                return Ok(());
+            }
             println!("{}: {}", s.key, s.summary);
             println!(
                 "state: {}   source: {}",

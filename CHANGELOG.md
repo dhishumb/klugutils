@@ -7,6 +7,52 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [1.4.0] — 2026-11-04
+
+**1.4.0** (minor): a CLI a program can drive. Pluck's launcher gets an
+issei entry the way it has a kludge one: `--json` on the listing
+verbs, `env show | set | unset`, and a headless `launch` that streams
+events and stops cleanly on SIGTERM.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.4.0 && ./scripts/install.sh
+--upgrade`. **Nothing to run.** Nothing in the TUI or the store moved.
+
+### Added
+- **`--json`** on `list` (projects, apps, each app's port per env and
+  its run / test / debug commands), `profile list`, `story list`,
+  `story show` (with the text and the notes), `lint`
+  (`{"findings": [...], "errors": n}`, still exit 1 on errors) and
+  `doctor` (servers, ACP command, kludge store, agent, verdict). One
+  pretty-printed value with stable field names; see `cli_out`.
+- **`issei env show <project> [--app <id>] [--env <env>] [--reveal]
+  [--json]`**: `[{"app","env","key","value","secret","masked"}]`;
+  secrets are the mask unless `--reveal`.
+- **`issei env set <project> <app> <env> <KEY> [--secret|--plain]`**:
+  the value on stdin (one trailing newline dropped), never on the
+  command line; a terminal stdin is refused with exit 2. A new key is
+  created and flagged secret by its name; `--secret` / `--plain` set
+  the flag in every env of the app.
+- **`issei env unset <project> <app> <env> <KEY>...`**: all or nothing;
+  the missing keys are named and nothing is removed.
+- **`issei launch --json`**: one event per line (`preflight`, `planned`,
+  `env`, `pre`, `spawned`, `output`, `up`, `done`, `exited`, `fail`,
+  `all_up`, `teardown`, `stopping`, `down`).
+- Exit codes a program can rely on: 1 when the thing failed (an unknown
+  project / app / story, lint errors, an app that died), 2 for a usage
+  error (clap's `unrecognized …` on stderr for an unknown verb or flag).
+
+### Fixed
+- **A headless `launch` ignored SIGTERM**: only Ctrl-C (SIGINT) stopped
+  it, so a launcher or `kill` that sent SIGTERM left the apps running
+  and the `.env` files replaced. SIGTERM and SIGHUP now tear down like
+  Ctrl-C and put every `.env` back before exit (tested end to end:
+  `issei launch` under SIGTERM restores the file and leaves no open
+  run).
+- Its progress lines are the same words for every event (no `Debug`
+  dumps), and plain ASCII when stdout is not a terminal.
+
 ## [1.3.1] — 2026-10-30
 
 **1.3.1** (patch): the story API's bearer token is fetched once and

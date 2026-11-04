@@ -1,0 +1,463 @@
+//! What the CLI prints for a program (Pluck's launcher drives issei this
+//! way, as it drives kludge): kludge's contract, copied. Data goes to
+//! stdout, messages to stderr; `--json` prints one JSON value with
+//! stable field names instead of the text; exit 0 is success, 1 the
+//! thing failed (not found, lint errors, an app that died), 2 a usage
+//! error (clap's, and [`usage`] for one clap cannot see). Secrets are
+//! masked here unless the verb was told to reveal them, with
+//! [`MASK`] like the store tab.
+//!
+//! `issei launch --json` is the exception to one value: it is a stream,
+//! one event object per line ([`run_event_json`]), since the run goes on
+//! until it is stopped.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Value, json};
+
+use crate::{
+    db::Db,
+    launch::{RunEvent, Stream, preflight},
+    lint::{Finding, Severity},
+    model::{App, EnvName, Profile, Project, Story},
+    work::doctor::{Report, Verdict},
+};
+
+pub use crate::db::browse::MASK;
+
+/// Print `v` pretty, with a trailing newline.
+pub fn print_json(v: &Value) {
+    println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+}
+
+/// A usage error clap cannot see (a value that must come on a pipe):
+/// the message on stderr, exit 2.
+pub fn usage(msg: &str) -> ! {
+    eprintln!("issei: {msg}");
+    std::process::exit(2)
+}
+
+/// A project with its apps; each app's port per env (the port key's
+/// value there, else the default port).
+pub fn project_json(db: &Db, p: &Project) -> Value {
+    json!({
+        "slug": p.slug,
+        "name": p.name,
+        "root": p.root,
+        "added_at": p.added_at,
+        "apps": p.apps.iter().map(|a| app_json(db, a)).collect::<Vec<_>>(),
+    })
+}
+
+fn app_json(db: &Db, a: &App) -> Value {
+    let mut ports: BTreeMap<&str, Value> = BTreeMap::new();
+    for env in EnvName::ALL {
+        let from_store = match (&a.port_key, a.id) {
+            (Some(k), Some(id)) => db
+                .env_get(id, env, k)
+                .ok()
+                .flatten()
+                .map(|v| v.value.trim().to_string())
+                .filter(|v| !v.is_empty()),
+            _ => None,
+        };
+        let port = match from_store {
+            Some(v) => v.parse::<u16>().map(Value::from).unwrap_or(Value::from(v)),
+            None => a.default_port.map(Value::from).unwrap_or(Value::Null),
+        };
+        ports.insert(env.as_str(), port);
+    }
+    json!({
+        "id": a.app_id,
+        "name": a.name,
+        "dir": a.dir,
+        "kind": a.kind.to_string(),
+        "role": a.role.to_string(),
+        "enabled": a.enabled,
+        "env_target": a.env_target,
+        "sample": a.sample,
+        "port_key": a.port_key,
+        "default_port": a.default_port,
+        "ports": ports,
+        "run": a.run,
+        "test": a.test,
+        "debug": a.debug,
+        "debug_pre": a.debug_pre,
+        "debug_kind": a.debug_kind.to_string(),
+        "debug_program": a.debug_program,
+        "required_keys": a.required_keys,
+    })
+}
+
+pub fn profile_json(p: &Profile) -> Value {
+    json!({
+        "name": p.name,
+        "env": p.env.as_str(),
+        "mode": p.mode.to_string(),
+        "apps": p.apps.iter().map(|(s, a)| json!({"project": s, "app": a})).collect::<Vec<_>>(),
+        "created_at": p.created_at,
+    })
+}
+
+/// A story; `transcript` is how many turns it has (`show` counts them,
+/// `list` does not), and `show` adds the text and the notes.
+pub fn story_json(s: &Story, transcript: Option<usize>, full: bool) -> Value {
+    let mut v = json!({
+        "key": s.key,
+        "summary": s.summary,
+        "state": s.state.as_str(),
+        "source": s.source.as_str(),
+        "url": s.url,
+        "status": s.status,
+        "issue_type": s.issue_type,
+        "fetched_at": s.fetched_at,
+        "created_at": s.created_at,
+        "repos": s.repos.iter().map(|r| json!({
+            "project": r.slug,
+            "root": r.root,
+            "branch": r.branch,
+        })).collect::<Vec<_>>(),
+    });
+    if let Some(n) = transcript {
+        v["transcript_lines"] = json!(n);
+    }
+    if full {
+        v["description"] = json!(s.description);
+        v["notes"] = json!(s.notes);
+    }
+    v
+}
+
+/// One row of `issei env show`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct EnvRow {
+    pub app: String,
+    pub env: &'static str,
+    pub key: String,
+    /// [`MASK`] when `masked`.
+    pub value: String,
+    /// The store's secret flag (set by the key's name at import, or by
+    /// hand in the grid / `env set --secret`).
+    pub secret: bool,
+    /// Whether `value` is the mask: `secret` and not revealed.
+    pub masked: bool,
+}
+
+/// The vars of `p`'s apps (`app` narrows to one, `env` to one env),
+/// secrets masked unless `reveal`.
+pub fn env_rows(
+    db: &Db,
+    p: &Project,
+    app: Option<&str>,
+    env: Option<EnvName>,
+    reveal: bool,
+) -> anyhow::Result<Vec<EnvRow>> {
+    let mut out = Vec::new();
+    for a in p
+        .apps
+        .iter()
+        .filter(|a| app.is_none_or(|id| a.app_id == id))
+    {
+        let Some(id) = a.id else { continue };
+        for e in EnvName::ALL
+            .into_iter()
+            .filter(|e| env.is_none_or(|x| x == *e))
+        {
+            for v in db.env_list(id, e)? {
+                let masked = v.secret && !reveal;
+                out.push(EnvRow {
+                    app: a.app_id.clone(),
+                    env: e.as_str(),
+                    key: v.key,
+                    value: if masked { MASK.to_string() } else { v.value },
+                    secret: v.secret,
+                    masked,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn finding_json(f: &Finding) -> Value {
+    json!({
+        "severity": match f.severity { Severity::Error => "error", Severity::Warn => "warn" },
+        "kind": f.kind,
+        "label": f.kind.label(),
+        "project": f.project,
+        "app": f.app_id,
+        "env": f.env.map(EnvName::as_str),
+        "key": f.key,
+        "detail": f.detail,
+    })
+}
+
+pub fn doctor_json(r: &Report, v: &Verdict, applied: bool) -> Value {
+    let verdict = match v {
+        Verdict::Keep(why) => {
+            json!({"action": "keep", "to": Value::Null, "why": why, "applied": false})
+        }
+        Verdict::Set(to, why) => json!({"action": "set", "to": to, "why": why, "applied": applied}),
+    };
+    json!({
+        "servers": r.servers.iter().map(|s| json!({
+            "name": s.name,
+            "url": s.url,
+            "ok": s.models.is_ok(),
+            "models": s.models.as_ref().ok(),
+            "error": s.models.as_ref().err(),
+        })).collect::<Vec<_>>(),
+        "acp": {"command": r.acp, "path": r.acp_path},
+        "kludge": r.kludge.as_ref().map(|(p, n)| json!({"path": p, "repos": n})),
+        "agent": r.agent,
+        "verdict": verdict,
+    })
+}
+
+/// A pre-flight finding as one line of the `launch --json` stream.
+pub fn preflight_json(f: &preflight::Finding) -> Value {
+    json!({
+        "type": "preflight",
+        "level": match f.level { preflight::Level::Error => "error", preflight::Level::Warn => "warn" },
+        "app": f.app_id,
+        "text": f.text,
+    })
+}
+
+/// One run event as one line of the `launch --json` stream. `type` is
+/// `planned`, `env`, `pre`, `spawned`, `output`, `up` (one app is
+/// ready), `done` (a task finished with 0), `exited`, `fail`, `all_up`,
+/// `teardown`, `launch_json` or `down` (the end: `.env` files are back).
+pub fn run_event_json(ev: &RunEvent) -> Value {
+    match ev {
+        RunEvent::Planned { apps } => json!({
+            "type": "planned",
+            "apps": apps.iter().map(|a| json!({
+                "app": a.app_id,
+                "kind": a.kind.to_string(),
+                "role": a.role.to_string(),
+                "port": a.port,
+                "debug_port": a.debug_port,
+                "argv": a.argv,
+            })).collect::<Vec<_>>(),
+        }),
+        RunEvent::EnvWritten { app_id, backed_up } => {
+            json!({"type": "env", "app": app_id, "backed_up": backed_up})
+        }
+        RunEvent::PreStarted { app_id } => {
+            json!({"type": "pre", "app": app_id, "phase": "start"})
+        }
+        RunEvent::PreDone { app_id, ok } => {
+            json!({"type": "pre", "app": app_id, "phase": "done", "ok": ok})
+        }
+        RunEvent::Spawned { app_id, pid } => json!({"type": "spawned", "app": app_id, "pid": pid}),
+        RunEvent::Output {
+            app_id,
+            stream,
+            line,
+        } => json!({
+            "type": "output",
+            "app": app_id,
+            "stream": match stream { Stream::Stdout => "stdout", Stream::Stderr => "stderr" },
+            "line": line,
+        }),
+        RunEvent::Ready { app_id } => json!({"type": "up", "app": app_id}),
+        RunEvent::Done { app_id } => json!({"type": "done", "app": app_id}),
+        RunEvent::Exited {
+            app_id,
+            code,
+            signal,
+        } => json!({"type": "exited", "app": app_id, "code": code, "signal": signal}),
+        RunEvent::Failed { app_id, reason } => {
+            json!({"type": "fail", "app": app_id, "reason": reason})
+        }
+        RunEvent::AllReady => json!({"type": "all_up"}),
+        RunEvent::LaunchJsonWritten(p) => json!({"type": "launch_json", "path": p}),
+        RunEvent::Teardown { reason, culprits } => {
+            json!({"type": "teardown", "reason": reason, "culprits": culprits})
+        }
+        RunEvent::Stopped { restored, errors } => {
+            json!({"type": "down", "restored": restored, "errors": errors})
+        }
+    }
+}
+
+/// One run event as a line of text: an app's output as `app │ line`
+/// (`┃` for stderr; `|` and `!` when stdout is not a terminal), the
+/// rest as `issei: …`.
+pub fn run_event_text(ev: &RunEvent, tty: bool) -> String {
+    match ev {
+        RunEvent::Output {
+            app_id,
+            stream,
+            line,
+        } => {
+            let tag = match (stream, tty) {
+                (Stream::Stdout, true) => "│",
+                (Stream::Stderr, true) => "┃",
+                (Stream::Stdout, false) => "|",
+                (Stream::Stderr, false) => "!",
+            };
+            format!("{app_id:<14}{tag} {line}")
+        }
+        RunEvent::Planned { apps } => format!(
+            "issei: starting {}",
+            apps.iter()
+                .map(|a| match a.port {
+                    Some(p) => format!("{}:{p}", a.app_id),
+                    None => a.app_id.clone(),
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        ),
+        RunEvent::EnvWritten { app_id, backed_up } => format!(
+            "issei: {app_id}: .env written{}",
+            if *backed_up {
+                " (original backed up)"
+            } else {
+                ""
+            }
+        ),
+        RunEvent::PreStarted { app_id } => format!("issei: {app_id}: pre-step running"),
+        RunEvent::PreDone { app_id, ok } => format!(
+            "issei: {app_id}: pre-step {}",
+            if *ok { "done" } else { "failed" }
+        ),
+        RunEvent::Spawned { app_id, pid } => format!("issei: {app_id}: started (pid {pid})"),
+        RunEvent::Ready { app_id } => format!("issei: {app_id}: up"),
+        RunEvent::Done { app_id } => format!("issei: {app_id}: done"),
+        RunEvent::Exited {
+            app_id,
+            code,
+            signal,
+        } => format!(
+            "issei: {app_id}: exited ({})",
+            match (code, signal) {
+                (Some(c), _) => format!("code {c}"),
+                (None, Some(s)) => format!("signal {s}"),
+                (None, None) => "no status".to_string(),
+            }
+        ),
+        RunEvent::Failed { app_id, reason } => format!("issei: {app_id}: FAILED: {reason}"),
+        RunEvent::AllReady => "issei: all apps are up (Ctrl-C stops them)".to_string(),
+        RunEvent::LaunchJsonWritten(p) => format!("issei: wrote {}", p.display()),
+        RunEvent::Teardown { reason, culprits } => format!(
+            "issei: tearing down: {reason}{}",
+            if culprits.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", culprits.join(", "))
+            }
+        ),
+        RunEvent::Stopped { restored, errors } => format!(
+            "issei: stopped; {restored} .env file(s) restored{}",
+            if errors.is_empty() {
+                String::new()
+            } else {
+                format!("; errors: {}", errors.join(", "))
+            }
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::launch::AppSummary;
+    use crate::model::{AppKind, AppRole};
+
+    #[test]
+    fn run_events_have_a_type_and_plain_text() {
+        let evs = [
+            RunEvent::Planned {
+                apps: vec![AppSummary {
+                    app_id: "web".into(),
+                    kind: AppKind::Node,
+                    role: AppRole::Service,
+                    port: Some(3000),
+                    debug_port: None,
+                    argv: vec!["npm".into(), "start".into()],
+                }],
+            },
+            RunEvent::EnvWritten {
+                app_id: "web".into(),
+                backed_up: true,
+            },
+            RunEvent::PreStarted {
+                app_id: "web".into(),
+            },
+            RunEvent::PreDone {
+                app_id: "web".into(),
+                ok: true,
+            },
+            RunEvent::Spawned {
+                app_id: "web".into(),
+                pid: 7,
+            },
+            RunEvent::Output {
+                app_id: "web".into(),
+                stream: Stream::Stderr,
+                line: "warn".into(),
+            },
+            RunEvent::Ready {
+                app_id: "web".into(),
+            },
+            RunEvent::Done {
+                app_id: "web".into(),
+            },
+            RunEvent::Exited {
+                app_id: "web".into(),
+                code: None,
+                signal: Some(15),
+            },
+            RunEvent::Failed {
+                app_id: "web".into(),
+                reason: "port".into(),
+            },
+            RunEvent::AllReady,
+            RunEvent::LaunchJsonWritten("/r/.vscode/launch.json".into()),
+            RunEvent::Teardown {
+                reason: "web died".into(),
+                culprits: vec!["web".into()],
+            },
+            RunEvent::Stopped {
+                restored: 1,
+                errors: vec![],
+            },
+        ];
+        let types: Vec<String> = evs
+            .iter()
+            .map(|e| run_event_json(e)["type"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(
+            types,
+            [
+                "planned",
+                "env",
+                "pre",
+                "pre",
+                "spawned",
+                "output",
+                "up",
+                "done",
+                "exited",
+                "fail",
+                "all_up",
+                "launch_json",
+                "teardown",
+                "down"
+            ]
+        );
+        assert_eq!(run_event_text(&evs[5], true), "web           ┃ warn");
+        assert_eq!(run_event_text(&evs[5], false), "web           ! warn");
+        assert_eq!(
+            run_event_text(&evs[8], false),
+            "issei: web: exited (signal 15)"
+        );
+        assert!(run_event_text(&evs[0], false).contains("web:3000"));
+        for e in &evs {
+            let t = run_event_text(e, false);
+            assert!(t.is_ascii() || matches!(e, RunEvent::Output { .. }), "{t}");
+        }
+    }
+}
