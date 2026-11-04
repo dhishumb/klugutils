@@ -64,6 +64,22 @@ their `Upgrading` part here names each one.
   change reshuffles. Windows are now listed (`window.list`, `tab.list`) and saved as the
   active one, then the others in the order they were opened, and a restore opens them in
   that order with the active one last: they come back as they were saved.
+- An open `ermine://` page kept the old theme's colours after a theme change until it was
+  reloaded: a click on `ermine://themes` recoloured the chrome and that page, but the start
+  page, the settings and every other open Ermine page in any window stayed as they were.
+  A page takes the theme's colours when it is drawn, and nothing told the open ones. When
+  `colors.theme` changes what the pages look like, Ermine now replaces the theme style in
+  every open `ermine://` page, in every window, private ones too; the pages are not
+  reloaded, so their scroll position and what you typed in them stay put.
+- Two pane or tab focus commands in quick succession (`:tab-select 1.1` then
+  `:tab-select 1.3`, both in one command line or a binding, a script driving Ermine)
+  could leave the focus on the first pane, or flip it there and back. Chromium reports
+  that a view got the keyboard some time after Ermine gives it, and Ermine took the late
+  report for the first pane as a click into it. A report for a pane Ermine focused less
+  than half a second ago and has moved on from is now ignored, and the keyboard goes back
+  to the focused pane. Seen on Linux: the smoke test's `:tab-select 1.3` check failed
+  once in six runs on the GL path, and with both commands on one line the focus flipped
+  back and forth every time.
 
 ### Changed
 

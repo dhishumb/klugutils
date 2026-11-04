@@ -601,7 +601,8 @@ pages. The themes:
 
 `ermine://themes` (the `themes` link at the top of every `ermine://` page) shows each one
 with a strip of its colours: click one to use it. That and `:set colors.theme NAME`
-(`<Tab>` completes the names) apply at once and save the choice in `autoconfig.toml`.
+(`<Tab>` completes the names) apply at once, also to the `ermine://` pages already open
+(without reloading them), and save the choice in `autoconfig.toml`.
 Web pages keep their own colours; `colors.webpage.preferred_color_scheme` tells them
 which scheme you prefer.
 

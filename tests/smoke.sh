@@ -422,10 +422,23 @@ if retry 10 links_are 3; then
 else
     fail "ermine://tabs: expected 3 pane links, got $(links)"
 fi
-if cli :tab-select 1.3 && [[ $(jcli panes | pyj '[p["id"] for p in v if p["focused"]]') == "[$p2]" ]]; then
-    pass ":tab-select 1.3 focused pane $p2"
+# The focus moves at once and stays: CEF's late report that 1.1 got the focus (it trails
+# the command by some 30 ms on the GL path) is not a click that takes it back (the 1.11.0
+# flake). Staying is checked after that report's time is up.
+if cli :tab-select 1.3 && focused_is "$p2" && sleep 0.6 && focused_is "$p2"; then
+    pass ":tab-select 1.3 focused pane $p2, and it stayed"
 else
     fail ":tab-select 1.3: $(cli panes)"
+fi
+# Both in one command line: CEF reports both focus changes after the line ran, and the
+# report for 1.1 used to focus it again for a moment (two more pane.focused events).
+focus_events() { grep -c '"type": "pane.focused"' "$events"; }
+before=$(focus_events)
+if cli ':tab-select 1.1 ;; tab-select 1.3' && sleep 0.6 && focused_is "$p2" &&
+    (($(focus_events) - before == 2)); then
+    pass ":tab-select 1.1 ;; tab-select 1.3: pane $p2 focused, 2 pane.focused events"
+else
+    fail ":tab-select 1.1 ;; tab-select 1.3: $(($(focus_events) - before)) pane.focused events; $(cli panes)"
 fi
 if [[ $(jcli pane-close "$p2" | pyj 'v["closed"]') == True && $(jcli pane-close "$p1" | pyj 'v["closed"]') == True &&
     $(jcli panes | pyj 'len(v)') == 1 ]] && event pane.closed "d == {'tab': $tab, 'pane': $p1}"; then
@@ -1101,6 +1114,27 @@ if retry 5 theme_is nord && retry 10 themes_listed && [[ $(current_theme) == nor
 else
     fail "ermine://themes click: $(cli get colors.theme), current $(current_theme)"
 fi
+# Open pages follow a theme change without a reload (the shell replaces their
+# `<style id="ermine-theme">`): ermine://themes here, under Nord (#2e3440), and a private
+# window's start page. The theme is set from the private window, so the themes page is in
+# an inactive window; a marker set in each page before the change survives it.
+windows() { jcli call window.list | pyj 'len(v)'; }
+windows_are() { [[ $(windows) == "$1" ]]; }
+page_look() { cli eval "getComputedStyle(document.body).backgroundColor + '/' + window.__mark"; }
+look_is() { [[ $(page_look) == "$1" ]]; }
+cli eval "window.__mark = 1" >/dev/null
+if retry 5 look_is "rgb(46, 52, 64)/1" && cli :open -p ermine://start && retry 10 windows_are 2 &&
+    retry 10 look_is "rgb(46, 52, 64)/undefined" && cli eval "window.__mark = 2" >/dev/null &&
+    cli :set colors.theme gruvbox-dark && retry 5 look_is "rgb(40, 40, 40)/2"; then
+    if cli :close && retry 10 windows_are 1 && retry 5 look_is "rgb(40, 40, 40)/1"; then
+        pass "open pages follow colors.theme: the private start page and the themes page in the other window, no reload"
+    else
+        fail "open pages follow colors.theme: the themes page in the inactive window: $(page_look), windows $(windows)"
+    fi
+else
+    fail "open pages follow colors.theme: $(page_look) in window $(windows) of 2"
+    windows_are 2 && cli :close >/dev/null && retry 10 windows_are 1
+fi
 if cli :set colors.theme ermine && retry 5 bar_is '#1e1e21'; then
     pass "colors.theme ermine: the status bar is #1e1e21 again"
 else
@@ -1108,8 +1142,6 @@ else
 fi
 
 # --- windows: :close closes the current window only; Ermine quits with the last one
-windows() { jcli call window.list | pyj 'len(v)'; }
-windows_are() { [[ $(windows) == "$1" ]]; }
 if cli :open -w ermine://version && retry 10 windows_are 2; then
     pass ":open -w: 2 windows"
 else

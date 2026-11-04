@@ -74,16 +74,46 @@ p.warn{background:color-mix(in srgb,#e05252 18%,var(--bg));\
 border-color:color-mix(in srgb,#e05252 45%,var(--bg))}";
 
 thread_local! {
-    /// The active theme's page style (`sync_theme`); empty while the pages keep their own.
+    /// The active theme's page style (`sync_theme`), the text of every page's
+    /// `<style id="ermine-theme">`; empty while the pages keep their own.
     static THEME_STYLE: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
+/// The id of the `<style>` element that carries the theme on every page `page` renders.
+const THEME_STYLE_ID: &str = "ermine-theme";
+
 /// The config changed: the pages take the colours of the theme `colors.theme` names.
-pub(super) fn sync_theme(cfg: &Config) {
+/// True when their style changed, so open pages need `theme_js` (an unrelated setting
+/// leaves them alone).
+pub(super) fn sync_theme(cfg: &Config) -> bool {
     let style = ermine_core::themes::page_css(cfg)
-        .map(|vars| format!("<style>{vars}{THEMED}</style>"))
+        .map(|vars| format!("{vars}{THEMED}"))
         .unwrap_or_default();
-    THEME_STYLE.with(|s| *s.borrow_mut() = style);
+    THEME_STYLE.with(|s| {
+        let mut s = s.borrow_mut();
+        let changed = *s != style;
+        *s = style;
+        changed
+    })
+}
+
+/// JavaScript that gives an open page the current theme style: it replaces the text of
+/// the page's theme element, so the page looks as it would reloaded and keeps its scroll
+/// and form state. Documents that are not Ermine's pages (a pane whose URL is out of
+/// date, a resource `page` did not render) have no such element and are left alone.
+pub(super) fn theme_js() -> String {
+    let css = THEME_STYLE.with(|s| s.borrow().clone());
+    format!(
+        "(function(){{if(!/^(ermine|qute):$/.test(location.protocol))return;\
+         var s=document.getElementById({id});if(s)s.textContent={css};}})()",
+        id = serde_json::to_string(THEME_STYLE_ID).unwrap_or_default(),
+        css = serde_json::to_string(&css).unwrap_or_default(),
+    )
+}
+
+/// Whether a pane showing `url` shows one of Ermine's pages (which carry the theme).
+pub(super) fn is_page_url(url: &str) -> bool {
+    url.starts_with("ermine:") || url.starts_with("qute:")
 }
 
 /// `(mode, command line)` pairs, one per key of a chip.
@@ -162,6 +192,7 @@ const START_BOOKMARKS: usize = 24;
 
 pub(super) fn page(title: &str, body: &str) -> Page {
     let theme = THEME_STYLE.with(|s| s.borrow().clone());
+    let theme = format!("<style id=\"{THEME_STYLE_ID}\">{theme}</style>");
     Page::html(format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>{}</title><style>{CSS}</style>\
          </head><body><nav><a href=\"ermine://start\">start</a><a href=\"ermine://bookmarks\">bookmarks</a>\
@@ -203,6 +234,27 @@ pub(super) fn time_str(atime: i64) -> String {
 }
 
 impl Shell {
+    /// The pages' theme style changed (`Core::page_theme_changed`): every open Ermine page
+    /// in every window, private ones included, takes it without a reload. A discarded pane
+    /// has no browser and renders the new style when it loads again.
+    pub(super) fn push_page_theme(&mut self) {
+        if !std::mem::take(&mut self.core.page_theme_changed) {
+            return;
+        }
+        let js = theme_js();
+        self.for_each_window(|s| {
+            let frames = s
+                .tabs
+                .iter()
+                .flat_map(|t| t.panes())
+                .filter(|p| is_page_url(&p.url))
+                .filter_map(|p| p.browser.as_ref()?.main_frame());
+            for frame in frames {
+                frame.execute_java_script(Some(&CefString::from(js.as_str())), None, 0);
+            }
+        });
+    }
+
     /// Render `url` (`ermine://path?query#fragment`; `qute://` is accepted too).
     /// `initiator` is the URL of the frame the request came from (page actions check it).
     pub fn render_page(&mut self, url: &str, initiator: &str) -> Page {
@@ -1356,6 +1408,38 @@ mod tests {
         assert_eq!(key_label("<Ctrl-T>"), "Ctrl-T");
         assert_eq!(key_label("gM"), "gM");
         assert_eq!(key_label("<Space>?"), "<Space>?");
+    }
+
+    /// Only a change of the pages' style counts (an unrelated setting pushes nothing), and
+    /// the live update writes the same text into the same element a render carries.
+    #[test]
+    fn theme_changes_reach_open_pages() {
+        let mut cfg = Config::new();
+        sync_theme(&cfg);
+        let plain = String::from_utf8(page("t", "").body).unwrap();
+        assert!(plain.contains("<style id=\"ermine-theme\"></style>"));
+        assert!(!sync_theme(&cfg), "nothing changed");
+        cfg.set_str("colors.theme", "nord", None, Scope::Temp)
+            .unwrap();
+        assert!(sync_theme(&cfg));
+        assert!(!sync_theme(&cfg));
+        cfg.set_str("tabs.show", "never", None, Scope::Temp)
+            .unwrap();
+        assert!(!sync_theme(&cfg), "an unrelated setting");
+        let css = THEME_STYLE.with(|s| s.borrow().clone());
+        assert!(css.starts_with(":root{color-scheme:dark;--bg:"), "{css}");
+        let html = String::from_utf8(page("t", "").body).unwrap();
+        assert!(html.contains(&format!("<style id=\"ermine-theme\">{css}</style>")));
+        let js = theme_js();
+        assert!(js.contains("getElementById(\"ermine-theme\")"), "{js}");
+        assert!(js.contains(&serde_json::to_string(&css).unwrap()), "{js}");
+        // Back to the default theme: the pages drop the theme's style.
+        cfg.set_str("colors.theme", "ermine", None, Scope::Temp)
+            .unwrap();
+        assert!(sync_theme(&cfg));
+        assert!(theme_js().contains("s.textContent=\"\""));
+        assert!(is_page_url("ermine://start") && is_page_url("qute://settings"));
+        assert!(!is_page_url("https://ermine.example/"));
     }
 
     #[test]
