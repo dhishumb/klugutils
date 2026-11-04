@@ -33,6 +33,11 @@ is mostly Chromium's; what Ermine adds must not open holes around it.
   campaigns add to links (`fbclid`, `gclid`, `msclkid`, ...) are removed from a page's
   or frame's URL before the request goes out (`content.tracking_params`, Brave's list),
   so the next site cannot tell where you came from by them.
+- **Fingerprints disguised.** What a page reads to tell your browser from others (canvas
+  and WebGL pixels, audio samples, the GPU's model, cores, memory, exact versions) comes
+  with a little noise, the same for one site and different for every other site and every
+  run, as Brave does (`content.fingerprinting`, `standard` by default, `strict` hides
+  more). [Fingerprinting](#fingerprinting) below says what it covers and what not.
 - **http:// pages tried over https first.** A page asked for as `http://` loads over
   `https://` when the server has it, and falls back to `http://` silently when it does
   not (`content.https_upgrade`, Chromium's HTTPS-Upgrades; local and intranet hosts are
@@ -63,6 +68,46 @@ What that means in practice:
   web page cannot press them or allow itself;
 - the Entra ID sign-in headers go to the configured sign-in hosts over https, and to no
   other host.
+
+## Fingerprinting
+
+`content.fingerprinting` ([CONFIG.md](CONFIG.md#fingerprinting) has the table per level)
+is a script that runs first in every document, frames of other sites included, and
+replaces the functions a fingerprinting script reads with versions that add noise to what
+they return. Its noise depends on a key that is new at every start (and per private
+window) and on the site of the page in the tab, so the same site sees the same values
+during a run and no two sites see the same ones. Cover Your Tracks
+(coveryourtracks.eff.org) reports "your browser has a randomized fingerprint" with it, "a
+unique fingerprint" without; browserleaks.com's canvas signature changes with the site
+and the run and stays put on reloads.
+
+Covered: canvas readback (`toDataURL`, `toBlob`, `getImageData`, also through an
+`OffscreenCanvas` and through another frame's functions), WebGL `readPixels` and the
+unmasked vendor and renderer, Web Audio samples and analyser data, the number of cores,
+the device memory, the high-entropy client hints read from JavaScript, and in `strict`
+the screen, the battery and the media device list.
+
+Not covered:
+
+- **Workers.** The script runs in documents only: in a dedicated, shared or service
+  worker, `navigator.hardwareConcurrency` and an `OffscreenCanvas` give real values.
+  Covering them would mean attaching to every worker before it starts, which holds each
+  worker until DevTools answers.
+- **Fonts.** The installed fonts can be measured through text widths
+  (`measureText`, element sizes); nothing changes them.
+- **WebGL's other parameters, WebGPU, CSS media queries** (`device-width`,
+  `color-gamut`), `matchMedia`, and the HTTP client hints a site asks for with
+  `Accept-CH` (they carry the full version).
+- **Detection.** A script can tell the functions were replaced: a function of this page
+  read through another frame's `Function.prototype.toString` shows no name, and the
+  noise can be found by drawing a known picture. It learns that the browser disguises
+  itself, not who you are. Ermine's own page scripts leave `__ermine_*` names on
+  `window`, so a page can tell it runs in Ermine.
+- **Sites.** The site a key belongs to is worked out without the public-suffix list (too
+  big to put in every document): the last two labels of the host, three under a
+  country's second-level names (`example.co.uk`) and under common hosting domains
+  (`alice.github.io`). Two sites under a hosting domain that list does not know share
+  their noise.
 
 ## Reporting a problem
 

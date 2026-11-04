@@ -1,4 +1,5 @@
-//! Page scripts and request blocking in the shell: the greasemonkey bundle and
+//! Page scripts and request blocking in the shell: the fingerprinting protection
+//! (`farble.js`, `content.fingerprinting`), the greasemonkey bundle and
 //! `content.user_stylesheets` installed per tab through DevTools
 //! (`Page.addScriptToEvaluateOnNewDocument`; in cross-site frames through their own
 //! sessions, `frames.rs`), `:greasemonkey-reload`, the blocking
@@ -6,7 +7,27 @@
 
 use super::*;
 use crate::blocking;
-use std::sync::{Arc, Mutex};
+use ermine_core::fingerprint::{self, Plan};
+use std::sync::{Arc, Mutex, OnceLock};
+
+/// `farble.js` without its comments and indentation (a third of its size), so every
+/// document parses less. The configuration goes where `/*CONFIG*/ null` stands.
+fn farble_template() -> &'static str {
+    static JS: OnceLock<String> = OnceLock::new();
+    JS.get_or_init(|| {
+        include_str!("../js/farble.js")
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    })
+}
+
+/// `farble.js` with its configuration.
+pub(super) fn farble_source(plan: &Plan, key: [u32; 4]) -> String {
+    farble_template().replacen("/*CONFIG*/ null", &plan.script_config(key), 1)
+}
 
 impl Shell {
     /// Read the greasemonkey directories and rebuild the bundle.
@@ -63,9 +84,76 @@ impl Shell {
         (!css.is_empty()).then_some(css)
     }
 
-    /// The scripts every new document in a tab gets, in order.
-    fn page_script_sources(&self) -> Vec<String> {
-        let mut out = vec![super::marks::INSERT_JS.to_string()];
+    /// `ermine://security`'s fingerprinting section: the levels and every open page's.
+    pub(super) fn fingerprint_section(&self) -> String {
+        use super::pages::esc;
+        let now = Plan::from_config(&self.core.config);
+        let mut body = format!(
+            "<h2>Fingerprinting</h2><p class=\"desc\"><code>content.fingerprinting</code> is \
+             <b>{}</b>{} (<a href=\"ermine://help/config#fingerprinting\">docs</a>). Pages \
+             read canvas, WebGL and audio data with a little noise, and fewer details of the \
+             hardware, the same for one site during this run and different for every other \
+             site and run. A page's frames follow it. A change applies to pages loaded after \
+             it.</p>",
+            now.default.name(),
+            match now.rules.len() {
+                0 => String::new(),
+                1 => ", one site pattern".to_string(),
+                n => format!(", {n} site patterns"),
+            }
+        );
+        body.push_str("<table><tr><th>Page</th><th>Level</th></tr>");
+        let windows = std::iter::once((self.private, &self.tabs))
+            .chain(self.others.iter().map(|w| (w.private, &w.tabs)));
+        for (private, tabs) in windows {
+            for tab in tabs {
+                for p in tab.panes() {
+                    let level = if p.browser.is_none() {
+                        "not loaded".to_string()
+                    } else {
+                        fingerprint::applied(p.fp_doc.as_ref(), &now, &p.url)
+                    };
+                    let title = if p.title.is_empty() { &p.url } else { &p.title };
+                    body.push_str(&format!(
+                        "<tr><td>{}{}<br><span class=\"desc\">{}</span></td><td>{}</td></tr>",
+                        esc(title),
+                        if private { " (private)" } else { "" },
+                        esc(&p.url),
+                        esc(&level)
+                    ));
+                }
+            }
+        }
+        body.push_str("</table>");
+        body
+    }
+
+    /// The fingerprinting key of the active window: the run's, or a private window's own.
+    fn fp_key(&mut self) -> [u32; 4] {
+        if self.private {
+            *self
+                .fp_private_keys
+                .entry(self.win_id)
+                .or_insert_with(|| fingerprint::key_from_hex(&super::urlmarks::new_token()))
+        } else {
+            self.fp_key
+        }
+    }
+
+    /// The scripts every new document in a tab gets, in order, each with whether it also
+    /// runs in the document already there (`runImmediately`), and the fingerprinting
+    /// levels (None: no `farble.js`, every page is off). `farble.js` goes first, so it
+    /// runs before the page's scripts and the user's, and only in new documents: run again
+    /// in one (a reinstall), its noise would be applied twice and cancel out.
+    fn page_script_sources(&mut self) -> (Vec<(String, bool)>, Option<Plan>) {
+        let plan = Plan::from_config(&self.core.config);
+        let plan = plan.any_on().then_some(plan);
+        let mut out = Vec::new();
+        if let Some(plan) = &plan {
+            let key = self.fp_key();
+            out.push((farble_source(plan, key), false));
+        }
+        out.push((super::marks::INSERT_JS.to_string(), true));
         // The safety checks as one source: one DevTools call per tab, not two.
         let safety: Vec<&str> = [
             (self.safety.scripts.0, super::safety::SIGNIN_JS),
@@ -76,12 +164,12 @@ impl Shell {
         .map(|(_, js)| *js)
         .collect();
         if !safety.is_empty() {
-            out.push(safety.join("\n"));
+            out.push((safety.join("\n"), true));
         }
         if let Some(css) = &self.user_css {
             // A new document has no element yet when this runs: the style goes in once the
             // parser made `<html>`. Run again (a reinstall), it replaces the text.
-            out.push(format!(
+            out.push((format!(
                 "(function(){{var css={};function add(){{\
                  var s=document.getElementById('ermine-user-css');if(s){{s.textContent=css;return true;}}\
                  var r=document.head||document.documentElement;if(!r)return false;\
@@ -90,12 +178,12 @@ impl Shell {
                  if(!add()){{var o=new MutationObserver(function(){{if(add())o.disconnect();}});\
                  o.observe(document,{{childList:true}});}}}})();",
                 serde_json::to_string(css).unwrap_or_default()
-            ));
+            ), true));
         }
         if let Some(gm) = &self.greasemonkey {
-            out.push(gm.clone());
+            out.push((gm.clone(), true));
         }
-        out
+        (out, plan)
     }
 
     /// Install the page scripts in `tab_id` (a new pane's browser) and have its cross-site
@@ -109,7 +197,12 @@ impl Shell {
     /// tab's own, which covers the main frame and the frames in its process; Some: a
     /// cross-site frame's) and note their identifiers.
     pub(super) fn install_scripts_in(&mut self, tab_id: i32, session: Option<&str>) {
-        let sources = self.page_script_sources();
+        let (sources, plan) = self.page_script_sources();
+        if session.is_none()
+            && let Some(pane) = self.pane_mut(tab_id)
+        {
+            pane.fp_next = plan;
+        }
         // Scripts for *new* documents are only injected once the Page domain is enabled on
         // the session (`runImmediately` works without it, future documents do not).
         self.devtools_call(
@@ -119,13 +212,13 @@ impl Shell {
             serde_json::json!({}),
             |_s, _r| {},
         );
-        for source in sources {
+        for (source, now) in sources {
             let owner = session.map(str::to_string);
             self.devtools_call(
                 tab_id,
                 session,
                 "Page.addScriptToEvaluateOnNewDocument",
-                serde_json::json!({"source": source, "runImmediately": true}),
+                serde_json::json!({"source": source, "runImmediately": now}),
                 move |s, result| match result {
                     Ok(v) => {
                         let (Some(id), Some(pane)) = (
@@ -217,9 +310,11 @@ impl Shell {
         });
         let css = self.user_stylesheet_css();
         let scripts = self.safety_scripts_wanted();
-        if css != self.user_css || scripts != self.safety.scripts {
+        let plan = Some(Plan::from_config(&self.core.config));
+        if css != self.user_css || scripts != self.safety.scripts || plan != self.fp_plan {
             self.user_css = css;
             self.safety.scripts = scripts;
+            self.fp_plan = plan;
             if self.cef_ready {
                 self.reinstall_page_scripts();
             }
@@ -353,5 +448,67 @@ impl Shell {
                 Err(e) => s.error(format!("adblock: {e}")),
             });
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The script's site rule against the public-suffix list (the adblock engine's): the
+    /// hosts that matter agree.
+    #[test]
+    fn sites_agree_with_the_public_suffix_list() {
+        for host in [
+            "example.com",
+            "a.example.com",
+            "www.google.com",
+            "mail.google.co.uk",
+            "news.bbc.co.uk",
+            "www.abc.net.au",
+            "www.amazon.co.jp",
+            "www.mext.go.jp",
+            "www.gov.uk",
+            "login.microsoftonline.com",
+            "teams.microsoft.com",
+            "contoso.sharepoint.com",
+            "www.example.de",
+            "en.wikipedia.org",
+            "alice.github.io",
+            "docs.alice.github.io",
+            "my-app.herokuapp.com",
+            "site.netlify.app",
+            "app.vercel.app",
+            "x.pages.dev",
+            "bucket.s3.amazonaws.com",
+            "foo.blogspot.com",
+            "abc.cloudfront.net",
+            "www.example.com.br",
+            "www.example.co.in",
+            "www.example.co.za",
+            "www.example.com.mx",
+            "127.0.0.1",
+            "localhost",
+        ] {
+            assert_eq!(
+                fingerprint::site(host),
+                crate::cookies::site_of(host),
+                "{host}"
+            );
+        }
+    }
+
+    #[test]
+    fn farble_source_is_configured_and_compact() {
+        let plan = Plan::from_config(&Config::new());
+        let src = farble_source(&plan, [1, 2, 3, 4]);
+        assert!(src.starts_with("(function (C) {"), "{}", &src[..40]);
+        assert!(src.ends_with(&format!("}})({});", plan.script_config([1, 2, 3, 4]))));
+        assert!(!src.contains("/*CONFIG*/"));
+        assert!(
+            !src.lines()
+                .any(|l| l.starts_with("//") || l.starts_with(' '))
+        );
+        assert!(src.len() < 16 * 1024, "{} bytes", src.len());
     }
 }

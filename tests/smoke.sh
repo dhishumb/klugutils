@@ -726,8 +726,9 @@ cli eval 'document.getElementById("cross").remove()' >/dev/null
 # Nothing set them before, so Linux had no dictionary and no underlines. The underline is
 # counted as red pixels in a page screenshot of the field (needs the network for the
 # dictionary).
-red_pixels() { # red_pixels PNG X Y W H: reddish pixels in the rectangle (stdlib PNG reader)
-    python3 -I -c '
+# A stdlib PNG reader: `png.py PNG X Y W H` counts reddish pixels in the rectangle,
+# `png.py PNG X Y W H R G B` the pixels of exactly that colour (and prints the total).
+cat >"$work/png.py" <<'PY'
 import struct, sys, zlib
 data = open(sys.argv[1], "rb").read()
 x0, y0, w, h = (int(float(v)) for v in sys.argv[2:6])
@@ -756,10 +757,15 @@ for y in range(min(y0 + h, height)):
             line[i] = (line[i] + (a if pa <= pb and pa <= pc else b if pb <= pc else c)) & 255
     rows.append(line)
     prev = line
-print(sum(1 for y in range(max(y0, 0), len(rows)) for x in range(max(x0, 0), min(x0 + w, width))
-          if rows[y][x * bpp] > 180 and rows[y][x * bpp + 1] < 100 and rows[y][x * bpp + 2] < 100))
-' "$@"
-}
+px = [rows[y][x * bpp:x * bpp + 3] for y in range(max(y0, 0), len(rows)) for x in range(max(x0, 0), min(x0 + w, width))]
+if len(sys.argv) > 6:
+    want = bytearray(int(v) for v in sys.argv[6:9])
+    print(sum(1 for p in px if p == want), len(px))
+else:
+    print(sum(1 for p in px if p[0] > 180 and p[1] < 100 and p[2] < 100))
+PY
+red_pixels() { python3 -I "$work/png.py" "$@"; } # red_pixels PNG X Y W H
+pixels_equal() { python3 -I "$work/png.py" "$@"; } # pixels_equal PNG X Y W H R G B
 spell_red=0
 spelled() {
     rm -f "$work/spell.png"
@@ -1120,6 +1126,135 @@ if [[ -z $bad ]]; then
 else
     fail "content.javascript.jit: $bad; off $jit_off, on $jit_on"
 fi
+
+# --- content.fingerprinting (farble.js, in every document before the page's scripts):
+# tools/testpages/fingerprint.html hashes what a fingerprinting script reads. With the
+# default `standard` a site reads the same values on a reload and in another tab, another
+# site (localhost against 127.0.0.1) different ones, a cross-site frame its page's; `off`
+# gives the raw values, the same on both sites; `[[pattern]]` levels apply per site;
+# `strict` hides WebGL's vendor and renderer; a new start gives new values. What the page
+# shows stays as drawn: a canvas quarter painted rgb(10, 200, 30) is exact in a screenshot.
+cat >"$work/fpcheck.py" <<'PY'
+import json, sys
+# A checker error is a failure: it prints, and the check passes only on no output.
+sys.excepthook = lambda kind, e, tb: print("checker error: %s %r" % (kind.__name__, e))
+NOISE =["canvas", "image", "blob", "offscreen", "webgl", "webglImage", "audio"]
+KNOWN = {"__ermine_insert", "__ermine_signin", "__ermine_clip"}
+what, *paths = sys.argv[1:]
+v = []
+for p in paths:
+    try:
+        v.append(json.load(open(p)))
+    except Exception as e:
+        sys.exit(print("%s: %s" % (p, e)))
+sig = lambda x: {k: x.get(k) for k in NOISE + ["hc", "dm"]}
+same = lambda k: [n for n in NOISE if v[0].get(n) is not None and v[0].get(n) == v[k].get(n)]
+bad = []
+if what == "same":
+    bad += ["%s differs" % p for p, x in zip(paths[1:], v[1:]) if sig(x) != sig(v[0])]
+elif what == "differ":
+    bad += ["%s equal" % n for n in same(1)]
+elif what == "frame":
+    if not isinstance(v[1].get("frame"), dict) or sig(v[1]["frame"]) != sig(v[0]):
+        bad.append("frame %s" % v[1].get("frame"))
+elif what == "native":
+    a = v[0]
+    if a["native"]:
+        bad.append("not native: %s" % a["native"])
+    for k in ("tiles", "canvasAgain", "audioAgain"):
+        if not a[k]:
+            bad.append("%s false" % k)
+    if a["realm"] != a["canvas"]:
+        bad.append("another realm's toDataURL %s" % a["realm"])
+    if not set(a["globals"]) <= KNOWN:
+        bad.append("globals %s" % a["globals"])
+    if a["renderer"] is not None and not a["renderer"].endswith(", Unspecified Version)"):
+        bad.append("renderer %s" % a["renderer"])
+elif what == "off":
+    if sig(v[0]) != sig(v[1]):
+        bad.append("sites differ: %s %s" % (sig(v[0]), sig(v[1])))
+    bad += ["%s equal to standard" % n for n in NOISE if v[0].get(n) is not None and v[0].get(n) == v[2].get(n)]
+elif what == "equal":
+    if sig(v[0]) != sig(v[1]):
+        bad.append("%s != %s" % (sig(v[0]), sig(v[1])))
+elif what == "strict":
+    s, a = v[0], v[1]
+    if s["vendor"] is not None and (s["vendor"], s["renderer"]) != ("Google Inc. (Google)", "ANGLE (Google, Generic Renderer, Unspecified Version)"):
+        bad.append("WebGL %s / %s" % (s["vendor"], s["renderer"]))
+    if s["battery"] != "undefined":
+        bad.append("getBattery %s" % s["battery"])
+    if s["screen"][:2] != s["window"] or s["screen"][5:] != [0, 0]:
+        bad.append("screen %s window %s" % (s["screen"], s["window"]))
+    if s["native"]:
+        bad.append("not native: %s" % s["native"])
+    if s["canvas"] != a["canvas"]:
+        bad.append("canvas %s, standard %s" % (s["canvas"], a["canvas"]))
+print(", ".join(bad))
+PY
+fp_get() { # fp_get URL OUT [-t]: open URL (a new tab with -t), save fingerprint.html's fp in OUT
+    if [[ ${3:-} == -t ]]; then cli ":open -t $1" >/dev/null; else cli ":open $1" >/dev/null; fi
+    retry 30 eval_is "location.href === '$1' && !!(window.fp && fp.done)" true
+    cli eval 'JSON.stringify(fp)' >"$2" 2>&1
+}
+fp_check() { # fp_check WHAT LABEL FILES...
+    local what=$1 label=$2 bad
+    shift 2
+    bad=$(python3 -I "$work/fpcheck.py" "$what" "$@")
+    if [[ -z $bad ]]; then pass "content.fingerprinting: $label"; else fail "content.fingerprinting: $label: $bad"; fi
+}
+fp=$work/fp
+fp_tabs=$(tab_count)
+lh=http://localhost:$pages_port
+fp_get "$pages/fingerprint.html" "$fp-a.json"
+fp_get "$pages/fingerprint.html?again" "$fp-a2.json"
+fp_get "$pages/fingerprint.html?tab" "$fp-a3.json" -t
+fp_check same "standard: a reload and another tab of the site read the same $(pyj 'v["canvas"], v["webgl"], v["audio"], v["hc"], v["dm"]' <"$fp-a.json")" "$fp-a.json" "$fp-a2.json" "$fp-a3.json"
+fp_check native "patched functions look native, tiles and repeated reads agree, another realm's toDataURL is farbled too, no new globals" "$fp-a.json"
+rm -f "$work/fp-show.png"
+cli ":screenshot -f $work/fp-show.png" >/dev/null
+retry 5 test -s "$work/fp-show.png"
+shown=$(pixels_equal "$work/fp-show.png" 62 302 36 36 10 200 30)
+if [[ $shown == "1296 1296" ]]; then
+    pass "content.fingerprinting: the canvas on screen is as drawn after its reads ($shown pixels exact)"
+else
+    fail "content.fingerprinting: canvas quarter on screen: $shown pixels exact"
+fi
+fp_get "$lh/fingerprint.html" "$fp-b.json" -t
+fp_check differ "localhost reads other values than 127.0.0.1 $(pyj 'v["canvas"], v["webgl"], v["audio"], v["hc"], v["dm"]' <"$fp-b.json")" "$fp-a.json" "$fp-b.json"
+fp_get "$pages/fingerprint.html?frame=$lh/fingerprint.html%3Fchild" "$fp-f.json" -t
+fp_check frame "a localhost frame in a 127.0.0.1 page reads the page's values" "$fp-a.json" "$fp-f.json"
+cli :set -t content.fingerprinting off >/dev/null
+fp_get "$pages/fingerprint.html?off" "$fp-o.json"
+fp_get "$lh/fingerprint.html?off" "$fp-o2.json"
+fp_check off "off: the raw values, the same for both sites $(pyj 'v["canvas"], v["webgl"], v["audio"], v["hc"], v["dm"], v["renderer"]' <"$fp-o.json")" "$fp-o.json" "$fp-o2.json" "$fp-a.json"
+cli :set -t content.fingerprinting standard >/dev/null
+cli ":set -t -u *://localhost/* content.fingerprinting off" >/dev/null
+cli ":set -t -u *://127.0.0.1/* content.fingerprinting strict" >/dev/null
+fp_get "$lh/fingerprint.html?pattern" "$fp-po.json"
+fp_check equal "a pattern turns it off for localhost (raw values)" "$fp-po.json" "$fp-o.json"
+fp_get "$pages/fingerprint.html?pattern" "$fp-ps.json"
+fp_check strict "strict by pattern: generic WebGL vendor and renderer, no getBattery, the window as the screen" "$fp-ps.json" "$fp-a.json"
+cli ":open ermine://security" >/dev/null
+if retry 10 eval_is "document.body.innerText.includes('content.fingerprinting is standard, 2 site patterns') && document.body.innerText.includes('strict, applied')" true; then
+    pass "content.fingerprinting: ermine://security shows the level of each page"
+else
+    fail "content.fingerprinting: ermine://security: $(cli text | grep -A8 Fingerprinting | head -c 600)"
+fi
+cli ":config-unset -t -u *://localhost/* content.fingerprinting" >/dev/null
+cli ":config-unset -t -u *://127.0.0.1/* content.fingerprinting" >/dev/null
+for _ in 1 2 3 4 5; do (($(tab_count) > fp_tabs)) && cli :tab-close >/dev/null; done
+# A new start: a new key, new values for the same site.
+fp_home=$work/fp-home
+mkdir -p "$fp_home"
+printf '"content.safety.lists" = []\n' >"$fp_home/config.toml"
+ERMINE_DIR=$fp_home "$bundle/ermine" about:blank ':later 60000 quit' >"$fp_home/ermine.log" 2>&1 &
+if ERMINE_DIR=$fp_home retry 60 has_tabs 1; then
+    ERMINE_DIR=$fp_home fp_get "$pages/fingerprint.html" "$fp-n.json"
+    fp_check differ "a new start reads other values $(pyj 'v["canvas"], v["webgl"], v["audio"], v["hc"], v["dm"]' <"$fp-n.json")" "$fp-a.json" "$fp-n.json"
+else
+    fail "content.fingerprinting: the second instance did not start"
+fi
+ERMINE_DIR=$fp_home cli :quit >/dev/null 2>&1
 
 # --- `]]` / `[[` (navigate next/prev, through the key binding): a rel=next <link> wins,
 # then the link texts (hints.next_regexes / prev_regexes).

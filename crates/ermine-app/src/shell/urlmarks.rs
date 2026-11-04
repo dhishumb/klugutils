@@ -41,7 +41,8 @@ pub fn now_rfc3339() -> String {
 
 /// 128 bits from the OS's random source (`getentropy`, else `/dev/urandom`) as hex, new
 /// each run. Without either there is no safe token, so the browser does not start.
-fn new_token() -> String {
+/// Also the fingerprinting key (`scripts.rs`).
+pub(super) fn new_token() -> String {
     let mut buf = [0u8; 16];
     // SAFETY: `buf` is 16 writable bytes; getentropy takes up to 256.
     let ok = unsafe { libc::getentropy(buf.as_mut_ptr().cast(), buf.len()) } == 0

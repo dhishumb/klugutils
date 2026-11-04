@@ -9,6 +9,38 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Added
+
+- Fingerprinting protection, as Brave's. With third-party cookies blocked a site could
+  still recognise Ermine across sites and visits by what its scripts read: the pixels of
+  a canvas or WebGL drawing (they differ by GPU, driver and fonts), the samples of an
+  audio render, the GPU's model in WebGL's renderer string, the number of cores, the
+  memory and the exact browser and system versions; Cover Your Tracks called the
+  fingerprint unique. `content.fingerprinting` (`standard` by default) now runs a script
+  first in every document, frames of other sites included, that adds a little noise to
+  canvas, WebGL and audio readback (on a copy: what is drawn and played stays), leaves the
+  GPU's model out of the renderer, reports a value at or below the real one for cores and
+  memory, and the client hints without minor version numbers. The noise is the same for
+  one site in all its tabs and frames and different for every other site, and its key is
+  new at every start and per private window, so a site sees a stable browser and two
+  sites cannot match their notes; Cover Your Tracks now says "your browser has a
+  randomized fingerprint". `strict` also gives WebGL a generic vendor and renderer, the
+  window's size as the screen's, no `navigator.getBattery` and one media device per kind
+  before a permission; `off` injects nothing. Per site through `[[pattern]]`, matched on
+  the page in the tab; `ermine://security` shows each open page's level. No process or
+  thread is added; the script costs about 0.2 ms per document (the WebGL part is
+  installed when a page first makes a WebGL context, since preparing Blink's WebGL
+  interfaces in every document cost 1 ms). Workers, fonts and WebGPU are not covered
+  (docs/SECURITY.md).
+
+### Upgrading
+
+- `content.fingerprinting` is on (`standard`) for every site: canvas, WebGL and audio
+  data that pages read back carry a little noise, and pages see fewer cores, less memory
+  and shorter version numbers than before. A site that checks exact pixel values can
+  misbehave; `"content.fingerprinting" = "off"` in a `[[pattern]]` for it, or globally,
+  restores the old behaviour.
+
 ## [1.13.1] — 2026-11-04
 
 ### Fixed

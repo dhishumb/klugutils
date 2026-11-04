@@ -1,0 +1,285 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>fingerprint</title>
+<body style="font: 15px sans-serif; margin: 20px">
+<h1>Fingerprint readback</h1>
+<p>What a fingerprinting script reads, hashed (FNV-1a), in <code>window.fp</code> once
+<code>fp.done</code> (the title becomes <code>fp done</code>): a canvas (<code>toDataURL</code>,
+<code>getImageData</code>, <code>toBlob</code>, <code>OffscreenCanvas.convertToBlob</code>), WebGL
+(<code>readPixels</code>, the canvas's <code>toDataURL</code>, the unmasked vendor and renderer),
+an <code>OfflineAudioContext</code> render, <code>hardwareConcurrency</code>,
+<code>deviceMemory</code>, the high-entropy client hints, the screen, the battery API.
+<code>fp.native</code> lists the functions whose <code>toString</code>, <code>name</code> or
+<code>length</code> does not look native (empty: all do); <code>fp.tiles</code> is whether reading
+the canvas in tiles gives what one read gives; <code>fp.realm</code> is the hash an
+<code>about:blank</code> frame's <code>toDataURL</code> gives for the same canvas.
+<code>?frame=URL</code> embeds <code>URL</code> (this page with <code>?child</code>) and puts its
+<code>fp</code> in <code>fp.frame</code>. The square below is drawn in pure colours
+(<code>#show</code>: red, green, blue and rgb(10, 200, 30) quarters) and read back: what is
+shown must stay exact (a screenshot tells).</p>
+<canvas id="show" width="80" height="80" style="position: absolute; left: 20px; top: 260px"></canvas>
+<pre id="log" style="margin-top: 120px"></pre>
+<script>
+"use strict";
+const params = new URLSearchParams(location.search);
+const fp = { done: false };
+window.fp = fp;
+
+function fnv(input) {
+    let h = 0x811c9dc5;
+    const bytes = typeof input === "string" ? new TextEncoder().encode(input) : input;
+    for (let i = 0; i < bytes.length; i++) {
+        h ^= bytes[i];
+        h = Math.imul(h, 0x01000193);
+    }
+    return (h >>> 0).toString(16).padStart(8, "0");
+}
+async function blobHash(blob) {
+    return blob ? fnv(new Uint8Array(await blob.arrayBuffer())) : null;
+}
+
+function draw2d(ctx, w, h) {
+    ctx.textBaseline = "top";
+    ctx.font = "14px Arial";
+    ctx.fillStyle = "#f60";
+    ctx.fillRect(125, 1, 62, 20);
+    ctx.fillStyle = "#069";
+    ctx.fillText("Cwm fjordbank glyphs vext quiz, \u{1F603}", 2, 15);
+    ctx.fillStyle = "rgba(102, 204, 0, 0.7)";
+    ctx.fillText("Cwm fjordbank glyphs vext quiz, \u{1F603}", 4, 17);
+    ctx.globalCompositeOperation = "multiply";
+    for (const [c, x, y] of [["#f2f", 40, 40], ["#2ff", 80, 40], ["#ff2", 60, 80]]) {
+        ctx.fillStyle = c;
+        ctx.beginPath();
+        ctx.arc(x, y, 40, 0, Math.PI * 2, true);
+        ctx.closePath();
+        ctx.fill();
+    }
+    ctx.globalCompositeOperation = "source-over";
+    const g = ctx.createLinearGradient(0, 0, w, h);
+    g.addColorStop(0, "#123456");
+    g.addColorStop(1, "#abcdef");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, h - 30, w, 30);
+}
+
+function canvasChecks() {
+    const c = document.createElement("canvas");
+    c.width = 240;
+    c.height = 140;
+    // willReadFrequently: Chromium would move a GPU canvas to the CPU at the second read,
+    // and the text drawn again there differs in a few pixels.
+    const ctx = c.getContext("2d", { willReadFrequently: true });
+    draw2d(ctx, c.width, c.height);
+    fp.canvas = fnv(c.toDataURL());
+    fp.canvasAgain = fnv(c.toDataURL()) === fp.canvas;
+    const whole = ctx.getImageData(0, 0, c.width, c.height).data;
+    fp.image = fnv(whole);
+    // The same pixels read in 50x30 tiles.
+    const tiled = new Uint8ClampedArray(whole.length);
+    for (let y = 0; y < c.height; y += 30) {
+        for (let x = 0; x < c.width; x += 50) {
+            const w = Math.min(50, c.width - x), h = Math.min(30, c.height - y);
+            const part = ctx.getImageData(x, y, w, h).data;
+            for (let row = 0; row < h; row++) {
+                tiled.set(part.subarray(row * w * 4, (row + 1) * w * 4), ((y + row) * c.width + x) * 4);
+            }
+        }
+    }
+    fp.tiles = fnv(tiled) === fp.image;
+    // Another realm's method on this canvas.
+    const f = document.createElement("iframe");
+    document.body.appendChild(f);
+    try {
+        fp.realm = fnv(f.contentWindow.HTMLCanvasElement.prototype.toDataURL.call(c));
+        fp.realmToString = f.contentWindow.Function.prototype.toString.call(HTMLCanvasElement.prototype.toDataURL);
+    } catch (e) {
+        fp.realm = "error " + e;
+    }
+    f.remove();
+    return c;
+}
+
+function showCheck() {
+    const c = document.getElementById("show");
+    const ctx = c.getContext("2d");
+    for (const [color, x, y] of [["#ff0000", 0, 0], ["#00ff00", 40, 0], ["#0000ff", 0, 40], ["rgb(10, 200, 30)", 40, 40]]) {
+        ctx.fillStyle = color;
+        ctx.fillRect(x, y, 40, 40);
+    }
+    // Reads that farble must leave the canvas itself alone.
+    c.toDataURL();
+    ctx.getImageData(0, 0, 80, 80);
+    c.toBlob(() => {});
+}
+
+function webglChecks() {
+    const c = document.createElement("canvas");
+    c.width = c.height = 64;
+    const gl = c.getContext("webgl", { preserveDrawingBuffer: true });
+    if (!gl) {
+        fp.webgl = fp.webglImage = fp.vendor = fp.renderer = null;
+        return;
+    }
+    const vs = gl.createShader(gl.VERTEX_SHADER);
+    gl.shaderSource(vs, "attribute vec2 p; attribute vec3 c; varying vec3 v; void main() { v = c; gl_Position = vec4(p, 0.0, 1.0); }");
+    gl.compileShader(vs);
+    const fs = gl.createShader(gl.FRAGMENT_SHADER);
+    gl.shaderSource(fs, "precision mediump float; varying vec3 v; void main() { gl_FragColor = vec4(v, 1.0); }");
+    gl.compileShader(fs);
+    const prog = gl.createProgram();
+    gl.attachShader(prog, vs);
+    gl.attachShader(prog, fs);
+    gl.linkProgram(prog);
+    gl.useProgram(prog);
+    const buf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, 0.2, 0.3, 1, -1, 0.3, 0.9, 0.1, 0, 1, 0.1, 0.4, 0.8]), gl.STATIC_DRAW);
+    const p = gl.getAttribLocation(prog, "p"), col = gl.getAttribLocation(prog, "c");
+    gl.enableVertexAttribArray(p);
+    gl.vertexAttribPointer(p, 2, gl.FLOAT, false, 20, 0);
+    gl.enableVertexAttribArray(col);
+    gl.vertexAttribPointer(col, 3, gl.FLOAT, false, 20, 8);
+    gl.clearColor(0.2, 0.4, 0.6, 1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    const px = new Uint8Array(64 * 64 * 4);
+    gl.readPixels(0, 0, 64, 64, gl.RGBA, gl.UNSIGNED_BYTE, px);
+    fp.webgl = fnv(px);
+    fp.webglImage = fnv(c.toDataURL());
+    const info = gl.getExtension("WEBGL_debug_renderer_info");
+    fp.vendor = info ? gl.getParameter(info.UNMASKED_VENDOR_WEBGL) : null;
+    fp.renderer = info ? gl.getParameter(info.UNMASKED_RENDERER_WEBGL) : null;
+}
+
+async function audioCheck() {
+    if (!window.OfflineAudioContext) {
+        fp.audio = null;
+        return;
+    }
+    const ctx = new OfflineAudioContext(1, 5000, 44100);
+    const osc = ctx.createOscillator();
+    osc.type = "triangle";
+    osc.frequency.value = 10000;
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -50;
+    comp.knee.value = 40;
+    comp.ratio.value = 12;
+    comp.attack.value = 0;
+    comp.release.value = 0.25;
+    osc.connect(comp);
+    comp.connect(ctx.destination);
+    osc.start(0);
+    const buffer = await ctx.startRendering();
+    const data = buffer.getChannelData(0);
+    let sum = 0;
+    for (let i = 4500; i < 5000; i++) {
+        sum += Math.abs(data[i]);
+    }
+    fp.audio = sum.toString();
+    const copy = new Float32Array(5000);
+    buffer.copyFromChannel(copy, 0);
+    fp.audioAgain = fnv(new Uint8Array(copy.buffer)) === fnv(new Uint8Array(buffer.getChannelData(0).slice().buffer));
+}
+
+function nativeChecks() {
+    const bad = [];
+    const fns = [
+        [Function.prototype, "toString", 0],
+        [HTMLCanvasElement.prototype, "toDataURL", 0],
+        [HTMLCanvasElement.prototype, "toBlob", 1],
+        [HTMLCanvasElement.prototype, "getContext", 1],
+        [CanvasRenderingContext2D.prototype, "getImageData", 4],
+        [OffscreenCanvas.prototype, "convertToBlob", 0],
+        [WebGLRenderingContext.prototype, "readPixels", 7],
+        [WebGLRenderingContext.prototype, "getParameter", 1],
+        [AudioBuffer.prototype, "getChannelData", 1],
+        [AnalyserNode.prototype, "getFloatFrequencyData", 1],
+    ];
+    for (const [obj, name, len] of fns) {
+        const d = Object.getOwnPropertyDescriptor(obj, name);
+        const f = d && d.value;
+        const s = Function.prototype.toString.call(f);
+        if (s !== `function ${name}() { [native code] }` || f.name !== name || f.length !== len ||
+            !d.writable || d.enumerable !== (obj !== Function.prototype) || !d.configurable ||
+            "prototype" in f || String(f) !== s) {
+            bad.push(`${name}: ${s} ${f.name} ${f.length} ${JSON.stringify(d)}`);
+        }
+    }
+    const g = Object.getOwnPropertyDescriptor(Navigator.prototype, "hardwareConcurrency").get;
+    if (Function.prototype.toString.call(g) !== "function get hardwareConcurrency() { [native code] }" || g.name !== "get hardwareConcurrency") {
+        bad.push("get hardwareConcurrency: " + Function.prototype.toString.call(g));
+    }
+    if (Function.prototype.toString.toString() !== "function toString() { [native code] }") {
+        bad.push("toString.toString");
+    }
+    try {
+        HTMLCanvasElement.prototype.toDataURL.call({});
+        bad.push("toDataURL on an object did not throw");
+    } catch (e) {
+        if (!(e instanceof TypeError)) {
+            bad.push("toDataURL on an object: " + e);
+        }
+    }
+    if (!(document.createElement("canvas").getContext("2d") instanceof CanvasRenderingContext2D)) {
+        bad.push("instanceof");
+    }
+    fp.native = bad;
+    fp.globals = Object.getOwnPropertyNames(window).filter((n) => /ermine|farbl|fp_/i.test(n) && n !== "fp");
+}
+
+async function run() {
+    try {
+        const c = canvasChecks();
+        fp.blob = await blobHash(await new Promise((r) => c.toBlob(r)));
+        const oc = new OffscreenCanvas(240, 140);
+        draw2d(oc.getContext("2d"), 240, 140);
+        fp.offscreen = await blobHash(await oc.convertToBlob());
+        showCheck();
+        webglChecks();
+        await audioCheck();
+        fp.hc = navigator.hardwareConcurrency;
+        fp.dm = navigator.deviceMemory;
+        fp.ua = navigator.userAgentData
+            ? await navigator.userAgentData.getHighEntropyValues(["platformVersion", "fullVersionList", "uaFullVersion", "architecture", "bitness", "model"])
+            : null;
+        fp.screen = [screen.width, screen.height, screen.availWidth, screen.availHeight, screen.colorDepth, screenX, screenY];
+        fp.window = [outerWidth, outerHeight];
+        fp.battery = typeof navigator.getBattery;
+        nativeChecks();
+    } catch (e) {
+        fp.error = String(e && e.stack || e);
+    }
+    const frame = params.get("frame");
+    if (frame) {
+        const f = document.createElement("iframe");
+        f.src = frame;
+        f.style.cssText = "width: 300px; height: 100px";
+        window.addEventListener("message", (e) => {
+            if (e.data && e.data.fpChild) {
+                fp.frame = e.data.fp;
+                finish();
+            }
+        });
+        document.body.appendChild(f);
+        setTimeout(() => {
+            if (!fp.frame) {
+                fp.frame = "no answer";
+                finish();
+            }
+        }, 10000);
+    } else {
+        finish();
+    }
+}
+function finish() {
+    fp.done = true;
+    document.getElementById("log").textContent = JSON.stringify(fp, null, 1);
+    document.title = "fp done";
+    if (params.has("child") && window.parent !== window) {
+        window.parent.postMessage({ fpChild: true, fp: JSON.parse(JSON.stringify(fp)) }, "*");
+    }
+}
+run();
+</script>
+</body>

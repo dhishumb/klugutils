@@ -82,6 +82,8 @@ impl Pane {
             devtools: None,
             page_scripts: Vec::new(),
             frames: Vec::new(),
+            fp_next: None,
+            fp_doc: None,
         }
     }
 }
