@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.14.0] — 2026-11-04
+
 ### Added
 
 - Fingerprinting protection, as Brave's. With third-party cookies blocked a site could
