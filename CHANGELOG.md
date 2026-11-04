@@ -6,7 +6,9 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-The two dead legacy stores leave the build: the 3.x LanceDB migrator
+## [6.1.0] — 2026-11-03
+
+**6.1.0** (minor): the two dead legacy stores leave the build: the 3.x LanceDB migrator
 (on by default since 4.0, meant to go in 4.1) and the pre-v2 sled
 reader (compiled into every build). Nothing a current store uses
 changes.
@@ -46,7 +48,7 @@ changes.
 
 ### Upgrading
 
-`git fetch --tags && git checkout vX.Y.Z && ./scripts/install.sh
+`git fetch --tags && git checkout v6.1.0 && ./scripts/install.sh
 --upgrade && kludge server restart`. Anyone still on 3.x (a
 `~/.kludge/lance/` and no `kludge.db`) or on a pre-v2 sled store must
 pass through v6.0.1 first: install it, start the server once (sled:

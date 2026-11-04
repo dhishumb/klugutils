@@ -1,4 +1,4 @@
-# Local model in the chat (6.1)
+# Local model in the chat (6.3)
 
 ## Goal
 
@@ -8,7 +8,7 @@ characters, or 17,000-19,000 tokens once every tab is built. That is
 more than twice its 8,192-token window. Without the role, it gets no
 reference and no RAG at all.
 
-6.1 makes two chat uses fit the window and the 2 s chat bar:
+6.3 makes two chat uses fit the window and the 2 s chat bar:
 - questions about kludge, answered from a short fixed prompt plus a few
   retrieved excerpts of the reference and the guides;
 - trivial unit tests for a function the user sends to the chat.
@@ -248,7 +248,7 @@ nothing changes at work until the user configures a local agent.
       A comparison against Copilot can run at work once models-v2
       exists; it is optional.
 
-12. **Version: 6.1.0 (minor).** The change is additive: a new field with a
+12. **Version: 6.3.0 (minor).** The change is additive: a new field with a
    default that preserves today's behaviour, new verbs, and a fallback
    path. The protocol is unchanged.
 
@@ -304,7 +304,7 @@ nothing changes at work until the user configures a local agent.
   the rollback.
 - The `CLAUDE.md` of kludge-core, kludge-agents and kludge-config; the
   root `CLAUDE.md` (a line in the stack table).
-- `CHANGELOG.md`, `README` pin, version bump (6.1.0).
+- `CHANGELOG.md`, `README` pin, version bump (6.3.0).
 
 ## Tests that must pass
 
@@ -410,7 +410,7 @@ item, then p50 / p95 across items:
 - **Memory:**
   - idle RSS unchanged before the first retrieved turn;
   - after first use, at most +10 MB beyond the model (vectors and BM25).
-- **The release binary's size,** 6.0.0 against 6.1.0. Bar: under +1 MB.
+- **The release binary's size,** 6.2.0 against 6.3.0. Bar: under +1 MB.
 - **Noise:**
   - nothing else on the GPU during runs. aalpaca and ollama hold models;
     don't stop them, say what they held.
@@ -437,7 +437,7 @@ builder and the mechanic generate drafts with `--no-rate` and report the
 
 ## Builder brief
 
-You are implementing kludge 6.1.0: the in-process local model answering
+You are implementing kludge 6.3.0: the in-process local model answering
 chat turns. Read the root `CLAUDE.md`, the `CLAUDE.md` of every crate you
 touch, `docs/plans/local-chat.md` (this plan, in full; its Design
 decisions are the spec), `docs/plans/local-model.md` (the 6.0 background)
