@@ -53,6 +53,7 @@ def desc_for(name, desc):
 
 # Ermine-only settings (the `auth.*` and `panes.*` namespaces, which qutebrowser does not
 # have, `content.javascript.jit`, `content.viewer.*`, `content.tracking_params`,
+# `content.fingerprinting`,
 # `content.https_upgrade`, `tabs.discard.*`, `extras.enabled`,
 # `chromium.update_check.enabled`, `content.retention.*`, `window.fullscreen`,
 # `colors.theme` and `content.safety.*`); same shape as configdata.yml entries.
@@ -134,6 +135,10 @@ EXTRA = {
                     "yclid", "ymclid", "ysclid"],
         "supports_pattern": True,
         "desc": "Query parameters taken out of a page's or frame's URL before the request goes out, as Brave's query filter does: the click ids that ad networks and mail campaigns add to links so the next site can tell where you came from (`fbclid`, `gclid`, `msclkid`, ...). The request is redirected to the URL without them; its other parameters, their order and the fragment stay as they were. A parameter goes only as `name=value` with a value. An entry ending in `*` names a prefix: add `utm_*` to drop the `utm_source`-style campaign tags too (not by default, since some sites read them). `[]` turns it off. Takes URL patterns, matched against the URL loaded; a pattern's list replaces the global one for those pages. Only GET navigations; scripts and images keep their URLs.",
+    },
+    "content.fingerprinting": {
+        "type": {"name": "String", "valid_values": ["standard", "strict", "off"]}, "default": "standard", "supports_pattern": True,
+        "desc": "Disguise what a page can read to tell this browser apart from others, as Brave's fingerprinting protection does. `standard`: what a page reads back from a canvas (`toDataURL`, `toBlob`, `getImageData`), from WebGL (`readPixels`) and from Web Audio (an `AudioBuffer`'s samples, an analyser's data) carries a little noise no one sees or hears, the GPU's model is left out of WebGL's renderer string, `navigator.hardwareConcurrency` and `navigator.deviceMemory` report a value at or below the real one, and `navigator.userAgentData.getHighEntropyValues` reports versions without their minor numbers. The noise is the same for one site (registrable domain) in all its tabs and frames, different for every other site and new at every start (and in every private window), so sites cannot recognise you across sites or runs by it. `strict` also gives WebGL a generic vendor and renderer, reports the window's size as the screen's and the window at the screen's corner, removes `navigator.getBattery` and lists one media device per kind before a permission. `off` leaves pages alone. Takes URL patterns, matched against the page in the tab (its frames follow it) on scheme, host and port. Applies to pages loaded after a change. `ermine://security` shows the level of each open page.",
     },
     "content.https_upgrade": {
         "type": "Bool", "default": True, "supports_pattern": True,

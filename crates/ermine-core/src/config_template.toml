@@ -32,6 +32,8 @@
 # "content.tracking_params" = []             # keep fbclid, gclid & co. in links (default:
 #                                            # Brave's list is taken out)
 # "content.https_upgrade" = false            # load http:// pages as asked, not https first
+# "content.fingerprinting" = "strict"        # standard (default: canvas, WebGL and audio
+#                                            # reads get per-site noise) | strict | off
 # "content.autoplay" = false
 # "content.retention.forget_after" = 30      # minutes after a site's last tab closes: its
 #                                            # cookies, storage and history are forgotten

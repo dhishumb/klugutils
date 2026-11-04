@@ -915,6 +915,15 @@ Query parameters taken out of a page's or frame's URL before the request goes ou
 - Default: `["__hsfp", "__hssc", "__hstc", "__s", "_bhlid", "_branch_match_id", "_branch_referrer", "_gl", "_hsenc", "_openstat", "at_recipient_id", "at_recipient_list", "bbeml", "bsft_clkid", "bsft_uid", "dclid", "et_rid", "fb_action_ids", "fb_comment_id", "fbclid", "gclid", "guce_referrer", "guce_referrer_sig", "hsCtaTracking", "igsh", "igshid", "irclickid", "mc_eid", "ml_subscriber", "ml_subscriber_hash", "msclkid", "mtm_cid", "oft_c", "oft_ck", "oft_d", "oft_id", "oft_ids", "oft_k", "oft_lk", "oft_sk", "oly_anon_id", "oly_enc_id", "pk_cid", "rb_clickid", "s_cid", "sc_customer", "sc_eh", "sc_uid", "sfmc_activityid", "sfmc_id", "sms_click", "sms_source", "sms_uph", "srsltid", "ss_email_id", "syclid", "ttclid", "twclid", "unicorn_click_id", "vero_conv", "vero_id", "vgo_ee", "wbraid", "wickedid", "yclid", "ymclid", "ysclid"]`
 - Per-site (`[[pattern]]`, `:set -u`)
 
+### content.fingerprinting
+
+Disguise what a page can read to tell this browser apart from others, as Brave's fingerprinting protection does. `standard`: what a page reads back from a canvas (`toDataURL`, `toBlob`, `getImageData`), from WebGL (`readPixels`) and from Web Audio (an `AudioBuffer`'s samples, an analyser's data) carries a little noise no one sees or hears, the GPU's model is left out of WebGL's renderer string, `navigator.hardwareConcurrency` and `navigator.deviceMemory` report a value at or below the real one, and `navigator.userAgentData.getHighEntropyValues` reports versions without their minor numbers. The noise is the same for one site (registrable domain) in all its tabs and frames, different for every other site and new at every start (and in every private window), so sites cannot recognise you across sites or runs by it. `strict` also gives WebGL a generic vendor and renderer, reports the window's size as the screen's and the window at the screen's corner, removes `navigator.getBattery` and lists one media device per kind before a permission. `off` leaves pages alone. Takes URL patterns, matched against the page in the tab (its frames follow it) on scheme, host and port. Applies to pages loaded after a change. `ermine://security` shows the level of each open page.
+
+- Type: `String`
+- Default: `"standard"`
+- Values: `standard`, `strict`, `off`
+- Per-site (`[[pattern]]`, `:set -u`)
+
 ### content.https_upgrade
 
 Load a page asked for as `http://` (typed, a link, a bookmark, a redirect) over `https://` first: Chromium's HTTPS-Upgrades. When that fails (no connection, a certificate or TLS error, no answer within 3 seconds) or the server sends it back to `http://`, the `http://` page loads, and that host stays on http until Ermine restarts. Never upgraded: `localhost` and loopback addresses, names without a public suffix (`*.local`, `*.internal`, `*.lan`, single-label intranet names), private, link-local and shared addresses, and URLs with a port other than 80. Only top-level navigations. Takes URL patterns, without paths: `false` for a site keeps it on http (a pattern cannot turn the upgrade on for a site while it is off globally).
