@@ -9,6 +9,16 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Fixed
+
+- An open `ermine://` page kept the old theme's colours after a theme change until it was
+  reloaded: a click on `ermine://themes` recoloured the chrome and that page, but the start
+  page, the settings and every other open Ermine page in any window stayed as they were.
+  A page takes the theme's colours when it is drawn, and nothing told the open ones. When
+  `colors.theme` changes what the pages look like, Ermine now replaces the theme style in
+  every open `ermine://` page, in every window, private ones too; the pages are not
+  reloaded, so their scroll position and what you typed in them stay put.
+
 ## [1.12.0] — 2026-11-03
 
 ### Added

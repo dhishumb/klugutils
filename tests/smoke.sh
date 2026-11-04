@@ -1101,6 +1101,27 @@ if retry 5 theme_is nord && retry 10 themes_listed && [[ $(current_theme) == nor
 else
     fail "ermine://themes click: $(cli get colors.theme), current $(current_theme)"
 fi
+# Open pages follow a theme change without a reload (the shell replaces their
+# `<style id="ermine-theme">`): ermine://themes here, under Nord (#2e3440), and a private
+# window's start page. The theme is set from the private window, so the themes page is in
+# an inactive window; a marker set in each page before the change survives it.
+windows() { jcli call window.list | pyj 'len(v)'; }
+windows_are() { [[ $(windows) == "$1" ]]; }
+page_look() { cli eval "getComputedStyle(document.body).backgroundColor + '/' + window.__mark"; }
+look_is() { [[ $(page_look) == "$1" ]]; }
+cli eval "window.__mark = 1" >/dev/null
+if retry 5 look_is "rgb(46, 52, 64)/1" && cli :open -p ermine://start && retry 10 windows_are 2 &&
+    retry 10 look_is "rgb(46, 52, 64)/undefined" && cli eval "window.__mark = 2" >/dev/null &&
+    cli :set colors.theme gruvbox-dark && retry 5 look_is "rgb(40, 40, 40)/2"; then
+    if cli :close && retry 10 windows_are 1 && retry 5 look_is "rgb(40, 40, 40)/1"; then
+        pass "open pages follow colors.theme: the private start page and the themes page in the other window, no reload"
+    else
+        fail "open pages follow colors.theme: the themes page in the inactive window: $(page_look), windows $(windows)"
+    fi
+else
+    fail "open pages follow colors.theme: $(page_look) in window $(windows) of 2"
+    windows_are 2 && cli :close >/dev/null && retry 10 windows_are 1
+fi
 if cli :set colors.theme ermine && retry 5 bar_is '#1e1e21'; then
     pass "colors.theme ermine: the status bar is #1e1e21 again"
 else
@@ -1108,8 +1129,6 @@ else
 fi
 
 # --- windows: :close closes the current window only; Ermine quits with the last one
-windows() { jcli call window.list | pyj 'len(v)'; }
-windows_are() { [[ $(windows) == "$1" ]]; }
 if cli :open -w ermine://version && retry 10 windows_are 2; then
     pass ":open -w: 2 windows"
 else

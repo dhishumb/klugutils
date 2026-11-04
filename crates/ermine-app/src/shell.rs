@@ -262,6 +262,8 @@ fn pump() {
 }
 
 fn after(event_loop: &ActiveEventLoop) {
+    // A theme change reaches the open `ermine://` pages, whichever path changed the config.
+    with_shell(|s| s.push_page_theme());
     // Windows asked for by commands are created here, where the event loop is at hand.
     let pending = with_shell(|s| s.take_pending_windows()).unwrap_or_default();
     // `window.hide_decoration`: no title bar or frame (new windows).
@@ -362,6 +364,9 @@ pub struct Core {
     pub config_warnings: Vec<String>,
     /// The chrome's colours (`colors.theme` and `colors.*`), resolved by `apply_config`.
     pub palette: ui::Palette,
+    /// `apply_config` changed the `ermine://` pages' theme style; `after` pushes it into
+    /// the open pages (`push_page_theme`) once the event is handled.
+    pub page_theme_changed: bool,
 }
 
 impl Core {
@@ -382,6 +387,7 @@ impl Core {
             config: Config::new(),
             config_warnings: Vec::new(),
             palette: ui::Palette::default(),
+            page_theme_changed: false,
         };
         core.load_config_files(None);
         core
@@ -448,7 +454,9 @@ impl Core {
         fileselect::sync(cfg);
         crate::spellcheck::sync(cfg);
         self.palette = ui::Palette::from_config(cfg);
-        pages::sync_theme(cfg);
+        if pages::sync_theme(cfg) {
+            self.page_theme_changed = true;
+        }
         crate::cookies::configure(
             cfg.get_str_list("auth.cookies.persist_session")
                 .iter()
@@ -6032,6 +6040,7 @@ mod tests {
             config: Config::new(),
             config_warnings: Vec::new(),
             palette: ui::Palette::default(),
+            page_theme_changed: false,
         }
     }
 
