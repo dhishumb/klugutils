@@ -72,7 +72,9 @@ short-lived clients that talk to it over a private Unix socket
   ones in Downloads and Desktop), **Notes** (text and related search, the category tree), **Code
   index (kg)** (search, symbol, show, why, neighbourhood, links, hub,
   deps, roots, index), **Cloud** (Login, which only stores credentials,
-  Logout, S3, DynamoDB, Valkey, Vault, read-only), **DB** (`db list`), a
+  Logout, S3, DynamoDB, Valkey, Vault, read-only), **DB** (each table's
+  rows, filtered by key prefix, and a row's value, Kludge's masked
+  secrets hidden until `Ctrl+e`; read-only), a
   **Help** row in each, and **Open Kludge** (in one of your Ply
   sessions). Sends, collection runs, imports, token fetches, Login,
   Logout and indexing run inside the panel, no terminal: their output streams into a run view

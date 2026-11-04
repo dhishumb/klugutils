@@ -163,7 +163,7 @@ at most 103 bytes, gotcha 13), and usually `PLUCK_ISOLATED=1`:
 | `ipc.rs`         | `Request`/`Response`/`WireItem`/`WireKind` (serde, base64 image bytes), the daemon's socket server thread and `request()` / `request_timeout(req, Option<Duration>)` for clients; `Menu` waits for the pick with no timeout; `request_cap` (the request-size limit, also checked by `pluck menu`); Windows stubs return "unsupported" |
 | `app.rs`         | `PluckApp`: the centred panel (38 pt header, 30 pt rows, 20 pt footer), show/hide, resize-to-content, keyboard handling, paste flow; `View` (`Root`, `In { source, section, from_root, trail }` or `Note { id, from }`, the note editor), `Trail` (a tree source's path and each level's selection), `OpenDetail` (the detail view), `NoteEdit` (the editor's buffers, focus, autosave clock), `Row` (`Item`, `Secret`, `Line`, `Source`, `Node`), tree navigation (`descend`, `ascend`, `track_query`, `drive_trees`), the breadcrumb (`fit_crumbs`), the root's rows and search (`root_rows`, `root_action`, `root_prefix`), the search hint (`hint_text`), `Action` execution; `rows_on_show(panel_rows, event)` for the native show path |
 | `notes.rs`       | Notes (3.5.0): `Note`, the pure `Notes` model (`create` refuses a blank note, `update` reports `Changed`/`Unchanged`/`Missing` and moves `updated` only on a change, `delete`), `read_file`/`write_file` with the cipher passed in (tests use a fixed key), and the daemon's copy behind a `Mutex` + generation counter; each change is written on a worker thread under a save lock (`crypto::encrypt` → `atomic_write`). An unreadable file goes to `notes.json.corrupt` |
-| `sources/`       | The launcher's sources (see "The launcher" below). `mod.rs`: `Source` trait (`id`, `name`, `sections`, `rows`, `activate`, `hint`; for trees `is_tree`, `rows_at`, `crumbs`, `detail`, `on_open`, `visit`, `visit_root`, `reload`, `open_detail`, `take_status`; 3.8.0: `close_detail`, `can_reveal`, `reveal`, `copy_detail`, `detail_keys`; 3.9.0: `on_hide`), `Action`, `SourceId`, `Detail`/`Body` (`Body::Rich`: `Span`s, dim or secret, and a run's `RunState`; `mask`), `Waker`, `Registry` (Clipboard, Notes, Processes, Tatami when found, Containers when Podman or Docker was found, Kludge when found, then Menu while one is pending; `get_mut`). `kludge/` (3.7.0): `mod.rs` the tree (an arena of `Node`s with `Kids` static, lazy or a query level), the `Runner` (real binary or a test fake), jobs on threads (`spawn`, `receive`, an epoch drops stale work), query levels (`drive_query`: debounce, cancel), `Op`s for the panel (a run, the last run, a profile, Fetch all, the Ply session level, typing into a session), `keys`/`ctrl_enter`/`ctrl_o`/`copy`, `start_run`/`stop`/`run_detail`, the Ply session level (`Item::Sessions`, child `PICK` for a code hit); 3.9.0: `launch` (every run, the REAL AWS `confirm`, stdin), `import_curl`, `Import file…` (`drive_import`, `start_scan`, `import_rows`), a profile's keys (`env`, `env_reveal`, `toggle_env_reveal`, `begin_edit`/`begin_new`/`name_edit`/`save_edit`, `delete_key`); `files.rs` (3.9.0) the import candidates (`scan`, `kind_of` with an 8 KiB sniff, `expand`, `shorten`); `run.rs` (3.8.0) a run's output (`RunOut`: lines per pipe, `\r` and ANSI cleaned, the cap, a JSON verb's stdout aside, the token while its view is open) and its thread (`run_thread`); `parse.rs` the CLI output (`http_tree`, `notes_tree`, `kg_hits`, `db_tables`, `profiles`, `s3_page`, `presets`, `token`, `login`, `needs_newer`, `secret_span`, `error_text`; 3.9.0: `curl_command`, `curl_target`, `imported_line`, `run_line`, `env_entries`, `set_answer`, `unset_answer`, `valid_key`, …). `clipboard.rs` also holds a secret's detail view (3.8.0). `notes.rs`: rows from a notes snapshot, ages. `tatami.rs`: `find_binary`/`detect`, `parse` of `list-windows --all --json` + `list-monitors --json`, `run` with a timeout, `act` (focus, then `close` / `move-node-to-workspace`). `clipboard.rs`: `Tab` and the four sections, rows from the store snapshot. `processes.rs`: `ps` parsing (`parse_ps`, `display_name`), refresh, signals via `/bin/kill`, the refusal for our own pid. `menu.rs`: the pending `pluck menu` (`submit`, `answer`, `current`, sequence numbers) and `MenuSource`. `containers.rs` (3.6.0): `find_engine`/`detect`, `parse_podman` / `parse_docker` / `parse_machines`, `merge` (dedupe by full id, order), `short_image`, `list` (the three CLIs side by side), `act` (stop/start), the `Worker` thread and its `Update`s, `ContainersSource` (`apply` keeps the last rows on a failed listing), `ContainerOp` and its terminal argv |
+| `sources/`       | The launcher's sources (see "The launcher" below). `mod.rs`: `Source` trait (`id`, `name`, `sections`, `rows`, `activate`, `hint`; for trees `is_tree`, `rows_at`, `crumbs`, `detail`, `on_open`, `visit`, `visit_root`, `reload`, `open_detail`, `take_status`; 3.8.0: `close_detail`, `can_reveal`, `reveal`, `copy_detail`, `detail_keys`; 3.9.0: `on_hide`), `Action`, `SourceId`, `Detail`/`Body` (`Body::Rich`: `Span`s, dim or secret, and a run's `RunState`; `mask`), `Waker`, `Registry` (Clipboard, Notes, Processes, Tatami when found, Containers when Podman or Docker was found, Kludge when found, then Menu while one is pending; `get_mut`). `kludge/` (3.7.0): `mod.rs` the tree (an arena of `Node`s with `Kids` static, lazy or a query level), the `Runner` (real binary or a test fake), jobs on threads (`spawn`, `receive`, an epoch drops stale work), query levels (`drive_query`: debounce, cancel), `Op`s for the panel (a run, the last run, a profile, Fetch all, the Ply session level, typing into a session), `keys`/`ctrl_enter`/`ctrl_o`/`copy`, `start_run`/`stop`/`run_detail`, the Ply session level (`Item::Sessions`, child `PICK` for a code hit); 3.9.0: `launch` (every run, the REAL AWS `confirm`, stdin), `import_curl`, `Import file…` (`drive_import`, `start_scan`, `import_rows`), a profile's keys (`env`, `env_reveal`, `toggle_env_reveal`, `begin_edit`/`begin_new`/`name_edit`/`save_edit`, `delete_key`); 3.10.0: a DB table's level (`DbRows`, `drive_db`, `db_page`, `more_rows`, `table_rows`) and a row's value (`get_value` through `Runner::run_cap`, `value_body`, `copy_value`, `db_value_here`); `files.rs` (3.9.0) the import candidates (`scan`, `kind_of` with an 8 KiB sniff, `expand`, `shorten`); `run.rs` (3.8.0) a run's output (`RunOut`: lines per pipe, `\r` and ANSI cleaned, the cap, a JSON verb's stdout aside, the token while its view is open) and its thread (`run_thread`); `parse.rs` the CLI output (`http_tree`, `notes_tree`, `kg_hits`, `db_tables`, `profiles`, `s3_page`, `presets`, `token`, `login`, `needs_newer`, `secret_span`, `error_text`; 3.9.0: `curl_command`, `curl_target`, `imported_line`, `run_line`, `env_entries`, `set_answer`, `unset_answer`, `valid_key`; 3.10.0: `db_page`, `db_value`, `db_rows_args`, `db_get_args`, …). `clipboard.rs` also holds a secret's detail view (3.8.0). `notes.rs`: rows from a notes snapshot, ages. `tatami.rs`: `find_binary`/`detect`, `parse` of `list-windows --all --json` + `list-monitors --json`, `run` with a timeout, `act` (focus, then `close` / `move-node-to-workspace`). `clipboard.rs`: `Tab` and the four sections, rows from the store snapshot. `processes.rs`: `ps` parsing (`parse_ps`, `display_name`), refresh, signals via `/bin/kill`, the refusal for our own pid. `menu.rs`: the pending `pluck menu` (`submit`, `answer`, `current`, sequence numbers) and `MenuSource`. `containers.rs` (3.6.0): `find_engine`/`detect`, `parse_podman` / `parse_docker` / `parse_machines`, `merge` (dedupe by full id, order), `short_image`, `list` (the three CLIs side by side), `act` (stop/start), the `Worker` thread and its `Update`s, `ContainersSource` (`apply` keeps the last rows on a failed listing), `ContainerOp` and its terminal argv |
 | `command.rs`     | `run(bin, args, timeout)`: an external command with stdin closed, both pipes drained on threads, killed at the deadline; `run_with` adds a cancel flag, a stdout cap and returns the exit code (`Output` keeps stderr); `stream_input` (3.8.0 as `stream`) hands each stdout / stderr chunk to a sink as it arrives (`Pipe`); 3.9.0: `run_input` and `stream_input` write an input to the child's stdin on a thread, then close it (a value for `profile set`, a curl command); `Failure` (`Spawn`, `TimedOut`, `Exit(stderr)`, `Cancelled`); `is_executable` |
 | `terminal.rs`    | Open a command in a terminal window (3.6.0): `Kind`, `Installed::detect`, `choose`/`resolve` (config `terminal`, `auto` order), `shell_quote`/`shell_line`, `session_name`, `open` and the Plyterm recipe (`open_plyterm`, `plyterm_script`, `typed_line`); 3.8.0: `parse_ply_sessions` (attached marks), `is_pluck_session`, `reap` / `reap_in_background` (delete `pluck-` sessions without a window), `type_into` (`ply send` into a user's session, then Plyterm forward; never creates one). 3.7.0's `hold` is gone |
 | `settings.rs`    | The Settings sections General / Capture / Hotkeys / Containers / Appearance (egui widgets; every change goes through `config::update` and is reported in `Edits`; hotkey fields are drafts committed when the field is left) |
@@ -716,6 +716,36 @@ each:
     `kludge-old-profile.txt`, `kludge-unknown-verb-5.19.txt`) and the
     level is one dim row. A missing key on `unset` (exit 1, `` `NOPE` is
     not in the env part of profile … ``) is an ordinary error.
+25. **A DB table's data (3.10.0, Kludge 6.2.0).** "the database view
+    does not actually show data". A table (`Item::DbTable`, from `db
+    list`; the `fts_*` lines after `total` are skipped) is a
+    `Kids::Query` node with its own state, `DbRows` in
+    `KludgeSource::db`, not a `QueryState`: an empty query lists too,
+    and pages append. `drive_db` lists the first page at once and a
+    typed key prefix after `DB_DEBOUNCE` (300 ms), `db rows <table>
+    [--prefix <q>] -n 200 [--after <key>] --json`; a new prefix bumps
+    `seq` and kills the call on its way, so an older page is dropped
+    when it lands. `next` makes a `more…` row (`Item::DbMore`, `Op::More`
+    to the panel, `more_rows`), replaced in place by the next page, so
+    the highlight lands on its first row. The table's crumb carries its
+    `db list` line instead of a dim header row, which the selection
+    would start on. Kludge masks every preview; a `masked` one is drawn
+    as `••••••••`. `Enter` on a row is `db get <table> <key> --json` into
+    `details` as `DetailState::Value`, through `Runner::run_cap` with a
+    16 MiB cap (a cut JSON answer would not parse), shown cut to `CAP`
+    (`value_body`); the value is dropped on close. `masked` decides, as
+    for a profile's keys: a masked value is a secret span (Kludge's
+    `********` is inside it, never the value), `can_reveal` is true, and
+    `reveal` fetches `--reveal` into `details[REVEAL_ID | id]`, dropped
+    by `close_detail` (Esc, another detail, the panel hiding).
+    `copy_detail` always answers for a row: the real value when one is
+    here (`db_value_here`), else a `--reveal` fetch; `real_db_value`
+    refuses a masked answer. Copies go through `copy_text(_, false)`. A
+    row's `Ctrl+c` copies its key. Nothing calls `db delete`, `drop` or
+    `compact`. Kludge 6.0.1 answers the new verbs with its usage error
+    (`db: unknown flag --json` / `--reveal`, exit 1; fixtures
+    `kludge-old-db-rows.txt`, `kludge-old-db-get.txt`), which
+    `needs_newer` already knows, so a table's level is the one dim row.
 
 ## Gotchas, in the order we hit them
 
@@ -931,7 +961,14 @@ revealed and masked again on leaving or hiding, an edit fetched with
 `--reveal` and saved over stdin with its part flag, a new key's name
 checked, a delete on the second press, the newer-Kludge row; in
 `app::tests` the value field cleared on `Esc` and hide, `Ctrl+Enter`
-and `Ctrl+o` on a collection row), Kludge 3.8.0 (fixtures of the announced 5.18.0
+and `Ctrl+o` on a collection row), Kludge 3.10.0 (the announced `db rows`
+/ `db get` shapes with fake values and 6.0.1's answer to them: a table
+as a level found by name, `fts_*` never a table, the first page, `more…`
+loading the next with `--after`, a key prefix after the debounce, a
+newer prefix killing the listing it replaces, a masked preview and value
+hidden, `Ctrl+e` fetching `--reveal` and dropping it on close, the mask
+never the copied value, a big value cut in the view and whole for
+copying, a missing key's message, the newer-Kludge row), Kludge 3.8.0 (fixtures of the announced 5.18.0
 shapes with fake values and 5.17.0's usage errors: presets, the token
 view masked and dropped on close, Login's lines and its call never
 being `cloud check`, a send's secret spans, a run stopped with its key,
@@ -1023,6 +1060,14 @@ keychain is manual:
   again (the missing-key error). It prints key names and states, never a
   value. Measured 2026-11-02: every `profile` verb 12 ms. Re-linking a
   Bruno folder says `refreshed <name>: +0 ~0 -0`
+- `kludge_live_scratch_db_rows` (3.10.0), the same scratch setup with a
+  fake profile (`kludge profile import pluck-scratch - --http`, then
+  `--env`) and a fake curl command (`kludge http import --curl -`)
+  imported there: DB's tables, each table's rows with their sizes, each
+  value masked or plain, revealed, and a prefix. It prints names, keys,
+  sizes and states, never a value or a preview. Measured 2026-11-03
+  (6.0.1): `db list` 20 ms; `db rows` exit 1 in 18 ms, the level one
+  `needs a newer Kludge (update Kludge)` row
 - `printf 'a\nb\n' | pluck menu` → `↓ ⏎` prints `b`, exit 0; `Esc`
   prints nothing, exit 1; the terminal is frontmost again
 - Filter, ↓/↑, Enter — pastes the right item into a target app

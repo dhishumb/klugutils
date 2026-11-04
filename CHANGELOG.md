@@ -1,5 +1,30 @@
 # Changelog
 
+## v3.10.0 — 2026-11-03
+
+Kludge › DB shows the store's data, not only its tables. "the database
+view does not actually show data".
+
+- **A table's rows.** `Enter` on a table under Kludge › DB lists its
+  rows (`kludge db rows`): the key, then the size and the start of the
+  value (`812 B · {"env":…`), `••••••••` where Kludge masked a secret.
+  The search field names the table with its rows and size. 200 rows at
+  a time; a last **more…** row loads the next 200 (`--after`). Typing
+  lists the keys that start with it (`--prefix`, after a short pause).
+  `Ctrl+c` copies a row's key. 3.9.0 repeated the `db list` line.
+- **A row's value.** `Enter` on a row shows it (`kludge db get`, pretty
+  JSON when it is JSON). A value Kludge masked is hidden until
+  `Ctrl+e`, which fetches it with `--reveal`; a second `Ctrl+e`, leaving
+  the view or closing the panel hides it again. `Ctrl+c` copies the
+  real value (fetched with `--reveal` when only the masked one is
+  there; never the mask), kept out of the history. Over 1 MiB it is cut
+  in the view, `… truncated`, and copied whole.
+- **Read-only.** Nothing deletes, drops or compacts from Pluck.
+- These need Kludge 6.2.0 (`db rows`, `db get`); with an older one a
+  table's level says `needs a newer Kludge (update Kludge)`.
+- At the DB level, typing finds tables by name; the full-text indexes
+  `db list` prints after its total are never listed as tables.
+
 ## v3.9.0 — 2026-11-02
 
 Kludge's busy work without opening Kludge: import a curl command or a
