@@ -4,14 +4,29 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-11-03)
 
+- **1.14.0 published and installed** (2026-11-04, v1.14.0 = cf37bf7): fingerprinting
+  protection, `content.fingerprinting` standard (default) | strict | off, per site.
+  `src/js/farble.js` is the first page script (`runImmediately: false`: run twice its
+  noise cancels), seeded per run (per private window) and site of the top-level page
+  (`location.ancestorOrigins` in frames); core `fingerprint.rs` (levels, site rule without
+  the public-suffix list). Canvas/WebGL/audio readback noise, GPU model dropped, cores and
+  memory reduced, short client-hint versions; strict adds generic WebGL, window as screen,
+  no getBattery. WebGL patched lazily (eager cost 1 ms/document). Workers, fonts, WebGPU
+  not covered. Headless Xvfb has no WebGL: WebGL checks macOS only. megabox 155/155 vk+gl;
+  perf flat (page opens looked +5 ms in one order, -2..-15% swapped: order noise).
+
 - **1.13.1 published and installed** (2026-11-04, v1.13.1 = 3815a77): caret mode in the
   focused document (same-site/cross-site frames via the frame's DevTools session, open
   shadow roots via `getComposedRanges`); caret keys send only the call (0.65 -> 0.5 ms);
   Linux spell checking names `spellcheck.dictionaries` from Accept-Language (CEF never
   fills it; macOS underlines with the system checker; right-click has CEF's default
   menu with suggestions). megabox 145/145 vk+gl.
-- Next: fingerprinting protection (1.14.0, builder), then password fill (ask the user's
-  manager), then hints in cross-site frames / PDF.
+- Next: password fill (ask the user's manager; `pass` works via `pass_fill.py`), then
+  hints in cross-site frames / PDF. Follow-ups from 1.14.0: drop the page-visible
+  globals `__ermine_insert`/`__ermine_signin`/`__ermine_clip` (they identify Ermine);
+  `content.webrtc_ip_handling_policy` has no effect under Alloy (CEF never sets the
+  renderer's `webrtc_ip_handling_policy`; `tools/testpages/webrtc.html` connects over UDP
+  with `disable-non-proxied-udp`), local IPs are already mDNS names.
 
 - **1.13.0 published and installed** (v1.13.0 = b1a4868): page scripts (insert.js, the
   safety checks, user CSS, greasemonkey) reach cross-site frames (`shell/frames.rs`:
