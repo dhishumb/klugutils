@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.15.0] — 2026-11-04
+
 ### Added
 
 - Keyboard access to frames. With `<Tab>` bound to tab switching (as the config template
