@@ -6,6 +6,13 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [6.5.0] — 2026-11-04
+
+The trained local model is the default `[router.local]` model and installs
+from a downloaded file; the local help chat can answer for other tools
+from their docs (docs/plans/help-other-tools.md); an HTTP request open in
+a second window follows a save made in the first.
+
 ### Added
 
 - `kludge fetch-models --llm --from <file>...` installs the local model
@@ -19,55 +26,6 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   llama3.2-3b-v2.tar.gz yourself (gh release download models-v2 -R
   dhishumb/kludge -p 'llama3.2-3b-v2.tar.gz', or the release page) and
   run kludge fetch-models --llm --from llama3.2-3b-v2.tar.gz`.
-
-### Changed
-
-- `[router.local]` names the published model by default: `model =
-  "llama3.2-3b-v2"`, `release_asset = ["llama3.2-3b-v2.tar.gz"]` and its
-  `sha256` (`models-v2` on `dhishumb/kludge`). Nothing loads or downloads
-  because of it: the model is read only on a `kind = "local"` agent's
-  turn, and no agent is local unless the config says so.
-- `docs/guides/local-model.md`: the private-repo route (`gh release
-  download` then `--from`), and the home rating of 2026-11-04 (share of
-  2s + 3s): commits v2 80% vs vanilla 47% (bar 70%: passes), chat v2 42%
-  vs vanilla 50% (bar 80%: not yet). The recommended local roles are
-  `commit` / `pr_comment`; `help` is opt-in while retrieval is improved.
-
-### Upgrading
-
-A saved `config` document whose `[router.local]` block sets `model =
-""`, `release_asset = []`, `sha256 = ""` (the 6.0-6.3 template's lines)
-keeps them: delete those three lines in `kludge config edit` to take the
-new defaults. Then, where the release download gets a 404: `gh release
-download models-v2 -R dhishumb/kludge -p 'llama3.2-3b-v2.tar.gz' &&
-kludge fetch-models --llm --from llama3.2-3b-v2.tar.gz`.
-
-### Fixed
-
-- HTTP: a request open in a second window kept its old copy after the
-  first window saved it, so a send there went out with the old URL,
-  headers or body. An open request tab with no unsaved edits now takes
-  the saved request as soon as the other window's save lands - the tab
-  in front and the ones behind it, response and sub-tab kept. A tab with
-  unsaved edits keeps them and is marked `+!` (`saved in another window
-  since your edit - S overwrites it`); a request deleted or renamed in
-  the other window leaves the tab an unsaved draft.
-
-### Changed
-
-- HTTP: unsaved is evident. The request pane's border says ` unsaved -
-  S saves ` (yellow) while the tab in front has unsaved edits, a send
-  from such a tab says `sent unsaved edits - S saves them for every
-  window`, and `S` says `saved - every window has it now`. The request
-  pane's `?` Here section leads with what `S` shares. See
-  `docs/guides/http.md`, "Saving and other windows".
-
-The local help chat answers for the owner's other tools too, from their
-own markdown docs on disk (docs/plans/help-other-tools.md). Nothing
-changes until a `[[chat.help_docs]]` table is added.
-
-### Added
-
 - `[[chat.help_docs]]` (`name`, `about`, `docs`): a tool whose docs a
   `help = "retrieved"` agent (the local model) also answers from - files,
   or directories whose `*.md` files are taken (`CHANGELOG*`, `CLAUDE.md`
@@ -85,11 +43,54 @@ changes until a `[[chat.help_docs]]` table is added.
   `<tool>:<path>#<heading>`); `slm bench --set chat` measures with the
   config's tools in the corpus and the prompt.
 
+### Changed
+
+- `[router.local]` names the published model by default: `model =
+  "llama3.2-3b-v2"`, `release_asset = ["llama3.2-3b-v2.tar.gz"]` and its
+  `sha256` (`models-v2` on `dhishumb/kludge`). Nothing loads or downloads
+  because of it: the model is read only on a `kind = "local"` agent's
+  turn, and no agent is local unless the config says so.
+- `docs/guides/local-model.md`: the private-repo route (`gh release
+  download` then `--from`), and the home rating of 2026-11-04 (share of
+  2s + 3s): commits v2 80% vs vanilla 47% (bar 70%: passes), chat v2 42%
+  vs vanilla 50% (bar 80%: not yet). The recommended local roles are
+  `commit` / `pr_comment`; `help` is opt-in while retrieval is improved.
+- HTTP: unsaved is evident. The request pane's border says ` unsaved -
+  S saves ` (yellow) while the tab in front has unsaved edits, a send
+  from such a tab says `sent unsaved edits - S saves them for every
+  window`, and `S` says `saved - every window has it now`. The request
+  pane's `?` Here section leads with what `S` shares. See
+  `docs/guides/http.md`, "Saving and other windows".
+
+### Fixed
+
+- HTTP: a request open in a second window kept its old copy after the
+  first window saved it, so a send there went out with the old URL,
+  headers or body. An open request tab with no unsaved edits now takes
+  the saved request as soon as the other window's save lands - the tab
+  in front and the ones behind it, response and sub-tab kept. A tab with
+  unsaved edits keeps them and is marked `+!` (`saved in another window
+  since your edit - S overwrites it`); a request deleted or renamed in
+  the other window leaves the tab an unsaved draft.
+
 ### Unchanged
 
 - With no `[[chat.help_docs]]` the local agent's system prompt and
   excerpts are byte for byte 6.3's (a golden test), and Copilot's
   (`help = "full"`) prompt never gets the tools' docs.
+
+### Upgrading
+
+`git fetch --tags && git checkout v6.5.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. The protocol is unchanged (v18).
+A saved `config` document whose `[router.local]` block sets `model =
+""`, `release_asset = []`, `sha256 = ""` (the 6.0-6.3 template's lines)
+keeps them: delete those three lines in `kludge config edit` to take the
+new defaults. Then, where the release download gets a 404: `gh release
+download models-v2 -R dhishumb/kludge -p 'llama3.2-3b-v2.tar.gz' &&
+kludge fetch-models --llm --from llama3.2-3b-v2.tar.gz`.
+To try the help chat for other tools, add a `[[chat.help_docs]]` table per
+tool (docs/guides/local-model.md, section 4); removing it is the rollback.
 
 ## [6.4.0] — 2026-11-04
 
