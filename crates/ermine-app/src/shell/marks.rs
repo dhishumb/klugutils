@@ -156,21 +156,41 @@ impl Shell {
         );
     }
 
-    /// `insert-text TEXT`: type into the focused editable element.
+    /// `insert-text TEXT`: type into the focused editable element, in the document the
+    /// keyboard focus is in (a frame's, of another site too: `eval_focused`).
     pub(super) fn cmd_insert_text(&mut self, text: &str) {
-        let code = format!(
-            "(function(t){{var el=document.activeElement;\
-             if(!el||!(el.isContentEditable||/^(INPUT|TEXTAREA)$/.test(el.tagName)))return false;\
-             if(document.execCommand)document.execCommand('insertText',false,t);\
-             else{{var s=el.selectionStart||0;el.value=el.value.slice(0,s)+t+el.value.slice(el.selectionEnd||s);}}\
-             return true;}})({})",
-            serde_json::to_string(text).unwrap_or_default()
-        );
-        self.eval_js_result(&code, |s, result| match result {
-            Ok(serde_json::Value::Bool(true)) => {}
-            Ok(_) => s.error("No element focused!".into()),
-            Err(e) => s.error(format!("insert-text: {e}")),
+        let Some(pane) = self.current_id() else {
+            return self.error("No element focused!".into());
+        };
+        let text = serde_json::to_string(text).unwrap_or_default();
+        let code: framemap::FocusedCode = Rc::new(move |outer| {
+            format!(
+                "{}\n(function(t,outer){{var w=window,el;\
+                 for(;;){{el=w.document.activeElement;\
+                 while(el&&el.shadowRoot&&el.shadowRoot.activeElement)el=el.shadowRoot.activeElement;\
+                 if(!el||!/^I?FRAME$/.test(el.tagName))break;\
+                 var d=null;try{{d=el.contentDocument;}}catch(e){{}}\
+                 if(!d){{if(outer)break;return{{remote:__ermine_frames.tag(el)}};}}\
+                 w=d.defaultView;}}\
+                 if(!el||!(el.isContentEditable||/^(INPUT|TEXTAREA)$/.test(el.tagName)))return false;\
+                 var doc=w.document;\
+                 if(doc.execCommand)doc.execCommand('insertText',false,t);\
+                 else{{var s=el.selectionStart||0;el.value=el.value.slice(0,s)+t+el.value.slice(el.selectionEnd||s);}}\
+                 return true;}})({text},{outer})",
+                framemap::FRAMES_JS
+            )
         });
+        self.eval_focused(
+            pane,
+            None,
+            code,
+            true,
+            Box::new(|s, _at, result| match result {
+                Ok(serde_json::Value::Bool(true)) => {}
+                Ok(_) => s.error("No element focused!".into()),
+                Err(e) => s.error(format!("insert-text: {e}")),
+            }),
+        );
     }
 
     /// A `__ermine:` console message from the page script in `browser` (UI thread, via

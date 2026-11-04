@@ -80,6 +80,9 @@ Commands marked **Ermine** are Ermine's own; everything else is qutebrowser's de
 | `;c` | `hint text caret` |
 | `gi` | `hint inputs --first` |
 | `gI` | `focus-input` **Ermine** |
+| `]f` | `frame-focus next` **Ermine** |
+| `[f` | `frame-focus prev` **Ermine** |
+| `gF` | `frame-focus main` **Ermine** |
 | `h` | `scroll left` |
 | `j` | `scroll down` |
 | `k` | `scroll up` |

@@ -381,7 +381,11 @@
     // the element table (ids 0..n in document order) and answers by `detail`: 0 the count,
     // 1 the texts (number mode filters on them), 2 every element's description (word hints
     // read attributes); {error} for a bad selector. `sess` names the shell's hint session.
-    function find(selector, onlyVisible, extra, detail, sess) {
+    // With `opts` (the page has frames of other sites, `shell/hints.rs`) the answer is
+    // {items: that answer, rects: [[x, y, w, h]] with `opts.rects`}: a frame of another
+    // site answers its elements' places for the labels the page draws (`addRemote`);
+    // `opts.focusFirst` (`gi`) puts the elements of the frame the focus is in first.
+    function find(selector, onlyVisible, extra, detail, sess, opts) {
         elements = [];
         session = sess || 0;
         try {
@@ -484,18 +488,115 @@
             candidates = shown;
         }
         // Document order across roots is the walk order; keep it.
+        if (opts && opts.focusFirst) {
+            candidates = focusedFirst(candidates);
+        }
         for (const f of candidates) {
             elements.push({elem: f.elem, rect: elemRect(f.elem, f.offset)});
         }
+        let items = elements.length;
         if (detail === 2) {
-            return elements.map(function (e) {
+            items = elements.map(function (e) {
                 return describe(e.elem);
             });
-        }
-        if (detail === 1) {
-            return elements.map(function (e) {
+        } else if (detail === 1) {
+            items = elements.map(function (e) {
                 return textOf(e.elem);
             });
+        }
+        if (!opts) {
+            return items;
+        }
+        const out = {items: items};
+        if (opts.rects) {
+            out.rects = elements.map(function (e) {
+                const r = e.rect;
+                return [Math.round(r.x), Math.round(r.y), Math.round(r.width),
+                    Math.round(r.height)];
+            });
+        }
+        return out;
+    }
+
+    // The windows from the top down to the one the keyboard focus is in (same-origin
+    // frames), and the element of a frame of another site it went on into (null: none).
+    function focusChain() {
+        const wins = [window];
+        for (;;) {
+            let a = wins[wins.length - 1].document.activeElement;
+            while (a && a.shadowRoot && a.shadowRoot.activeElement) {
+                a = a.shadowRoot.activeElement;
+            }
+            const tag = a ? tagName(a) : "";
+            if (tag !== "iframe" && tag !== "frame") {
+                return {wins: wins, remote: null};
+            }
+            let w = null;
+            try {
+                w = a.contentDocument && a.contentDocument.documentElement ? a.contentWindow : null;
+            } catch (e) {
+                w = null;
+            }
+            if (!w) {
+                return {wins: wins, remote: a};
+            }
+            wins.push(w);
+        }
+    }
+
+    // Whether `elem` is in window `w` or a frame inside it.
+    function inWindow(elem, w) {
+        let v = elem.ownerDocument ? elem.ownerDocument.defaultView : null;
+        while (v) {
+            if (v === w) {
+                return true;
+            }
+            let fe = null;
+            try {
+                fe = v.frameElement;
+            } catch (e) {
+                fe = null;
+            }
+            v = fe ? fe.ownerDocument.defaultView : null;
+        }
+        return false;
+    }
+
+    // `find`'s candidates with those in the frame the focus is in first (stable).
+    function focusedFirst(candidates) {
+        const wins = focusChain().wins;
+        if (wins.length < 2) {
+            return candidates;
+        }
+        const w = wins[wins.length - 1];
+        const inside = candidates.filter(function (f) {
+            return inWindow(f.elem, w);
+        });
+        return inside.concat(candidates.filter(function (f) {
+            return !inWindow(f.elem, w);
+        }));
+    }
+
+    // The tag `frames.js` names a frame of another site by (the same property).
+    const FRAME_TAG = "__ermineFrameTag";
+    const tagSalt = Math.random().toString(36).slice(2, 8);
+    let tagSeq = 0;
+    function frameTag(el) {
+        if (!el[FRAME_TAG]) {
+            try {
+                Object.defineProperty(el, FRAME_TAG, {value: tagSalt + "." + (++tagSeq)});
+            } catch (e) {
+                return "";
+            }
+        }
+        return el[FRAME_TAG];
+    }
+
+    // Labels for the elements of frames of other sites, ids `base`.. (the shell measured
+    // them there: `rects` are [x, y] in this viewport); they have no element here.
+    function addRemote(base, rects) {
+        for (let i = 0; i < rects.length; i++) {
+            elements[base + i] = {elem: null, rect: {x: rects[i][0], y: rects[i][1]}};
         }
         return elements.length;
     }
@@ -858,8 +959,20 @@
     }
 
     // `focus-input`: focus the first visible text field of the topmost open dialog,
-    // popover, menu or dropdown, else of the page. Returns a short description or null.
-    function focusInput() {
+    // popover, menu or dropdown, else of the page; of the frame the keyboard focus is in
+    // when it has one. Returns a short description or null. With `remote`, {remote: tag}
+    // when the focus is in a frame of another site (the shell asks that frame).
+    function focusInput(remote) {
+        const chain = focusChain();
+        if (remote && chain.remote) {
+            return {remote: frameTag(chain.remote)};
+        }
+        const w = chain.wins[chain.wins.length - 1];
+        return (w !== window && focusInputIn(w)) || focusInputIn(null);
+    }
+
+    // `focusInput` among the fields of window `w` and its frames (null: everywhere).
+    function focusInputIn(w) {
         const controlled = new Set();
         const inputs = [];
         walkRoots(function (root, doc, win, offset, all) {
@@ -888,6 +1001,9 @@
                 continue;
             }
             if (modal && !composedContains(modal, f.elem)) {
+                continue;
+            }
+            if (w && !inWindow(f.elem, w)) {
                 continue;
             }
             const key = layerOf(f.elem, f.win, controlled);
@@ -953,6 +1069,7 @@
         fire: fire,
         focus: focus,
         focusInput: focusInput,
+        addRemote: addRemote,
         removeBlankTarget: removeBlankTarget,
         remove: remove,
         html: html,

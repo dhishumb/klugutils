@@ -153,6 +153,23 @@ pub fn builtin_commands() -> CommandRegistry {
         "Focus the first text field of the topmost open dialog, popover, menu or dropdown (else of the page) and enter insert mode.",
     ));
     // Ermine-only end.
+    // Ermine-only: keyboard access to frames (`]f`, `[f`, `gF`); Tab is often bound to
+    // tab switching, and qutebrowser has no frame command.
+    r.register(
+        CommandSpec::new(
+            "frame-focus",
+            "Move the keyboard focus into the next or previous frame on screen (frames of other sites and nested frames included, in document order; past the last back to the page) or back to the page's own document; scrolling, gi, gI, insert-text and yank selection then act in that frame.",
+        )
+        .arg(
+            ArgSpec::optional(
+                "which",
+                "next (the default), prev, or main: the page's own document.",
+            )
+            .choices(&["next", "prev", "main"]),
+        )
+        .count(),
+    );
+    // Ermine-only end.
     // Ermine-only: tab discarding (`tabs.discard.after`).
     r.register(
         CommandSpec::new(

@@ -9,6 +9,7 @@ use ermine_core::hints::{
     WordHinter,
 };
 use ermine_core::themes;
+use framemap::{FRAMES_JS, FocusedCode, FrameMap, Gathered, Rect};
 
 /// The page-side script (`__ermine_hints`), prepended to every call so a fresh page gets
 /// it installed; its own guard makes that idempotent.
@@ -68,6 +69,109 @@ static HINT_SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::ne
 
 /// The labels of a followed hint, still drawn: browser id and `Hinting::seq`.
 type LabelsUp = Option<(i32, u32)>;
+
+/// A hinted element in a frame of another site: that frame's session and the element's
+/// id in that document's table.
+pub(super) type InFrame = Option<(String, u32)>;
+
+/// Which hints of the last session are in frames of other sites (`Shell::hint_frames`;
+/// kept after the session, which a followed hint has left before it fires): ids from
+/// `top` on, in pane `tab`.
+#[derive(Default)]
+pub struct HintFrames {
+    tab: i32,
+    top: u32,
+    remote: Vec<(String, u32)>,
+}
+
+impl HintFrames {
+    fn get(&self, tab: i32, id: u32) -> InFrame {
+        if tab != self.tab || id < self.top {
+            return None;
+        }
+        self.remote.get((id - self.top) as usize).cloned()
+    }
+}
+
+/// The hintable elements of one frame of another site: ids in its document's table, and
+/// where each label goes in the page's viewport.
+#[derive(Debug, PartialEq)]
+struct FramePart {
+    session: String,
+    elems: Vec<HintElem>,
+    places: Vec<(f64, f64)>,
+}
+
+/// The parts of the frames of other sites on screen that answered (`map` order), with
+/// the elements on screen: inside the frame's own viewport (the frame checked) and in the
+/// part of it the page shows. A label sits at its element's corner, or at the frame's
+/// edge when the element starts outside.
+fn frame_parts(map: &FrameMap, answers: &HashMap<String, serde_json::Value>) -> Vec<FramePart> {
+    let mut parts = Vec::new();
+    for f in &map.frames {
+        let (Some(session), Some(clip)) = (&f.session, f.visible) else {
+            continue;
+        };
+        let Some(hints) = answers.get(session).and_then(|a| a.get("hints")) else {
+            continue;
+        };
+        let elems = elems_from_find(hints.get("items").unwrap_or(&serde_json::Value::Null));
+        let rects = hints.get("rects").and_then(|r| r.as_array());
+        let mut part = FramePart {
+            session: session.clone(),
+            elems: Vec::new(),
+            places: Vec::new(),
+        };
+        for (elem, rect) in elems.into_iter().zip(rects.into_iter().flatten()) {
+            let Some(r) = Rect::from_json(rect).map(|r| r.shifted(f.rect.x, f.rect.y)) else {
+                continue;
+            };
+            if clip.intersect(&r).is_none() && !clip.contains(r.x, r.y) {
+                continue;
+            }
+            part.places.push((r.x.max(clip.x), r.y.max(clip.y)));
+            part.elems.push(elem);
+        }
+        if !part.elems.is_empty() {
+            parts.push(part);
+        }
+    }
+    parts
+}
+
+/// `merge_parts`' answer: the elements, the frame and id of each one from `top` on, and
+/// where their labels go.
+type Merged = (Vec<HintElem>, Vec<(String, u32)>, Vec<(f64, f64)>);
+
+/// The session's elements: the page's (ids 0..`top`, the page's table) and the frames'
+/// (ids from `top` on, `remote[id - top]` naming each one's frame and id there, its label
+/// at `places[id - top]`). `first`: the frame of another site whose elements go first
+/// (`gi` with the focus in it).
+fn merge_parts(mut top: Vec<HintElem>, parts: Vec<FramePart>, first: Option<&str>) -> Merged {
+    let mut next = top.len() as u32;
+    let mut remote = Vec::new();
+    let mut places = Vec::new();
+    let mut ahead = Vec::new();
+    let mut behind = Vec::new();
+    for part in parts {
+        let list = if first == Some(part.session.as_str()) {
+            &mut ahead
+        } else {
+            &mut behind
+        };
+        for (mut elem, place) in part.elems.into_iter().zip(part.places) {
+            remote.push((part.session.clone(), elem.id));
+            places.push(place);
+            elem.id = next;
+            next += 1;
+            list.push(elem);
+        }
+    }
+    let mut elems = ahead;
+    elems.append(&mut top);
+    elems.append(&mut behind);
+    (elems, remote, places)
+}
 
 impl Shell {
     /// `:hint [--rapid] [--first] [--mode m] [--add-history] [group] [target] [args...]`.
@@ -175,30 +279,167 @@ impl Shell {
             HintMode::Letter => 0,
         };
         let seq = HINT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-        let code = format!(
-            "{HINTS_JS}\n__ermine_hints.find({}, true, {rule}, {detail}, {seq})",
-            js_string(&selector),
-        );
-        self.eval_js_result(&code, move |s, result| match result {
-            Ok(value) => s.hint_start(tab, seq, ctx, settings, value),
-            Err(e) => s.error(format!("hint: {e}")),
+        let selector = js_string(&selector);
+        if self.frame_sessions(tab).is_empty() {
+            let code = format!(
+                "{HINTS_JS}\n__ermine_hints.find({selector}, true, {rule}, {detail}, {seq})"
+            );
+            return self.eval_js_result(&code, move |s, result| match result {
+                Ok(value) => s.hint_start(tab, seq, ctx, settings, value),
+                Err(e) => s.error(format!("hint: {e}")),
+            });
+        }
+        // Frames of other sites: each finds its own elements and answers where they are;
+        // the page draws all the labels (`framemap` for the frames' places).
+        let first = ctx.first;
+        let call = |opts: &str| {
+            format!(
+                "{HINTS_JS}\n{FRAMES_JS}\n({{hints: __ermine_hints.find({selector}, true, {rule}, \
+                 {detail}, {seq}, {{focusFirst: {first}{opts}}}), frames: __ermine_frames.list()}})"
+            )
+        };
+        let (top, frame) = (call(""), call(", rects: true"));
+        self.frame_gather(tab, top, frame, move |s, g| {
+            s.hint_start_frames(tab, seq, ctx, settings, g)
         });
+    }
+
+    /// `hint_start` for a page with frames of other sites: the page's elements, then the
+    /// frames' (`frame_parts`); their labels are placed in the page's table (`addRemote`)
+    /// before the first draw.
+    fn hint_start_frames(
+        &mut self,
+        tab: i32,
+        seq: u32,
+        ctx: HintContext,
+        settings: HintSettings,
+        g: Gathered,
+    ) {
+        if self.current_id() != Some(tab) {
+            tracing::debug!("hint: tab changed while finding elements");
+            return;
+        }
+        let hints = match &g.top {
+            Ok(v) => v.get("hints").cloned().unwrap_or_default(),
+            Err(e) => return self.error(format!("hint: {e}")),
+        };
+        if let Some(e) = hints.get("error").and_then(|e| e.as_str()) {
+            return self.error(format!("hint: {e}"));
+        }
+        let top = elems_from_find(hints.get("items").unwrap_or(&serde_json::Value::Null));
+        let top_count = top.len() as u32;
+        let parts = frame_parts(&g.map, &g.frames);
+        let first = ctx.first.then(|| g.map.focused_session()).flatten();
+        let (elems, remote, places) = merge_parts(top, parts, first);
+        tracing::debug!(
+            page = top_count,
+            frames = remote.len(),
+            "hint elements in frames of other sites"
+        );
+        if !places.is_empty() {
+            let places: Vec<[f64; 2]> = places.iter().map(|&(x, y)| [x, y]).collect();
+            let places = serde_json::to_string(&places).unwrap_or_default();
+            self.eval_js_in(
+                tab,
+                &format!(
+                    "window.__ermine_hints && __ermine_hints.addRemote({top_count}, {places})"
+                ),
+            );
+        }
+        self.hint_frames = HintFrames {
+            tab,
+            top: top_count,
+            remote,
+        };
+        self.hint_begin(tab, seq, ctx, settings, elems);
     }
 
     /// `focus-input` (`gI`): focus the text field of the topmost open dialog, popover, menu
     /// or dropdown (else the page's first) and enter insert mode. `gi` takes the page's
     /// first field, which is rarely the search box of a dropdown that just opened.
+    ///
+    /// In the document the keyboard focus is in: a frame's (`frame-focus`, a click), of
+    /// another site too (`eval_focused`), else the page's. A frame without a field passes
+    /// on to the page's documents, and those to the frames of other sites on screen, in
+    /// order.
     pub(super) fn cmd_focus_input(&mut self) {
-        let code = format!("{HINTS_JS}\n__ermine_hints.focusInput()");
-        self.eval_js_result(&code, |s, result| match result {
+        let Some(pane) = self.current_id() else {
+            return self.error("No text field found".into());
+        };
+        if self.frame_sessions(pane).is_empty() {
+            let code = format!("{HINTS_JS}\n__ermine_hints.focusInput()");
+            return self.eval_js_result(&code, |s, result| s.focus_input_done(result));
+        }
+        let code: FocusedCode =
+            Rc::new(|outer| format!("{HINTS_JS}\n__ermine_hints.focusInput({})", !outer));
+        self.eval_focused(
+            pane,
+            None,
+            code,
+            true,
+            Box::new(move |s, at, r| match (r, at) {
+                (Ok(serde_json::Value::Null), None) => s.focus_input_frames(pane, None),
+                (Ok(serde_json::Value::Null), Some(frame)) => {
+                    let code = format!("{HINTS_JS}\n__ermine_hints.focusInput(false)");
+                    s.eval_js_result_in(pane, &code, move |s, r| match r {
+                        Ok(serde_json::Value::Null) => s.focus_input_frames(pane, Some(frame)),
+                        r => s.focus_input_done(r),
+                    });
+                }
+                (r, _) => s.focus_input_done(r),
+            }),
+        );
+    }
+
+    /// `focus-input` found no field in the page's documents (nor in frame `tried`): the
+    /// frames of other sites on screen, one after the other.
+    fn focus_input_frames(&mut self, pane: i32, tried: Option<String>) {
+        let code = format!("{FRAMES_JS}\n({{frames: __ermine_frames.list()}})");
+        self.frame_gather(pane, code.clone(), code, move |s, g| {
+            let sessions: VecDeque<String> = g
+                .map
+                .frames
+                .iter()
+                .filter(|f| f.visible.is_some())
+                .filter_map(|f| f.session.clone())
+                .filter(|f| Some(f) != tried.as_ref())
+                .collect();
+            s.focus_input_next(pane, sessions);
+        });
+    }
+
+    fn focus_input_next(&mut self, pane: i32, mut sessions: VecDeque<String>) {
+        let Some(session) = sessions.pop_front() else {
+            return self.error("No text field found".into());
+        };
+        let params = serde_json::json!({
+            "expression": format!("{HINTS_JS}\n__ermine_hints.focusInput(false)"),
+            "returnByValue": true, "userGesture": true,
+        });
+        self.devtools_call(
+            pane,
+            Some(&session),
+            "Runtime.evaluate",
+            params,
+            move |s, r| match r {
+                Ok(serde_json::Value::String(_)) => s.focus_input_done(r),
+                _ => s.focus_input_next(pane, sessions),
+            },
+        );
+    }
+
+    fn focus_input_done(&mut self, result: Result<serde_json::Value, String>) {
+        match result {
             Ok(serde_json::Value::String(what)) => {
                 tracing::debug!("focus-input: {what}");
-                s.core.modeman.enter(KeyMode::Insert, "focus-input", false);
-                s.process_mode_events();
+                self.core
+                    .modeman
+                    .enter(KeyMode::Insert, "focus-input", false);
+                self.process_mode_events();
             }
-            Ok(_) => s.error("No text field found".into()),
-            Err(e) => s.error(format!("focus-input: {e}")),
-        });
+            Ok(_) => self.error("No text field found".into()),
+            Err(e) => self.error(format!("focus-input: {e}")),
+        }
     }
 
     /// `:hint-follow [--select] [keystring]`.
@@ -259,7 +500,19 @@ impl Shell {
         if let Some(e) = value.get("error").and_then(|e| e.as_str()) {
             return self.error(format!("hint: {e}"));
         }
-        let elems = elems_from_find(&value);
+        self.hint_frames = HintFrames::default();
+        self.hint_begin(tab, seq, ctx, settings, elems_from_find(&value));
+    }
+
+    /// Build the session from the elements found and enter hint mode.
+    fn hint_begin(
+        &mut self,
+        tab: i32,
+        seq: u32,
+        ctx: HintContext,
+        settings: HintSettings,
+        elems: Vec<HintElem>,
+    ) {
         let words = if settings.mode == HintMode::Word {
             self.word_hinter().cloned()
         } else {
@@ -402,6 +655,7 @@ impl Shell {
                         args,
                         first_run,
                         labels: labels_up.take(),
+                        frame: None,
                     };
                     self.hint_fire(elem.id, fired);
                 }
@@ -541,13 +795,15 @@ impl Shell {
     /// Act on a fired hint (`HintActions`). The session only has the element's index:
     /// one call (`__ermine_hints.fire`) gets its description and, for the targets that
     /// click or hover, where it is now (`prepare`).
-    fn hint_fire(&mut self, id: u32, fired: HintFired) {
+    fn hint_fire(&mut self, id: u32, mut fired: HintFired) {
         let Some(tab) = self.current_id() else {
             return self.hint_labels_off(fired.labels);
         };
+        fired.frame = self.hint_frames.get(tab, id);
         if fired.target == HintTarget::Delete {
             tracing::info!(target = fired.target.name(), id, "hint fired");
-            self.hint_js(tab, &format!("remove({id})"));
+            let frame = fired.frame.clone();
+            self.hint_elem_js(tab, &frame, id, |id| format!("remove({id})"));
             return self.hint_labels_off(fired.labels);
         }
         let measure = match fired.target {
@@ -562,9 +818,15 @@ impl Shell {
             _ => "false",
         };
         let remove_blank = fired.target == HintTarget::Current;
-        let code = format!(
-            "window.__ermine_hints ? __ermine_hints.fire({id}, {measure}, {remove_blank}) : null"
-        );
+        let fire = |id: u32| {
+            format!(
+                "window.__ermine_hints ? __ermine_hints.fire({id}, {measure}, {remove_blank}) : null"
+            )
+        };
+        if let Some((session, local)) = fired.frame.clone() {
+            return self.hint_fire_in_frame(tab, id, session, fire(local), fired);
+        }
+        let code = fire(id);
         self.eval_js_result_in(tab, &code, move |s, result| {
             let described = match result {
                 Ok(v) if v.is_object() => Some(v),
@@ -585,6 +847,83 @@ impl Shell {
         });
     }
 
+    /// `hint_fire` for an element of a frame of another site: the frame describes and
+    /// measures it (`prepare` scrolls it into view there, which may scroll the page too),
+    /// then the frame is measured again and the click point moved into the page's
+    /// viewport, where Chromium's input routing delivers the DevTools mouse event to the
+    /// frame. The frame's hit test stands, unless the point is outside the part of the
+    /// frame the page shows (then the click is the element's own `click()`, in the frame).
+    fn hint_fire_in_frame(
+        &mut self,
+        tab: i32,
+        id: u32,
+        session: String,
+        code: String,
+        fired: HintFired,
+    ) {
+        let params = serde_json::json!({"expression": code, "returnByValue": true});
+        let at = session.clone();
+        self.devtools_call(
+            tab,
+            Some(&at),
+            "Runtime.evaluate",
+            params,
+            move |s, result| {
+                let v = match result {
+                    Ok(v) if v.is_object() => v,
+                    other => {
+                        if let Err(e) = other {
+                            tracing::warn!("hint: fire in a frame: {e}");
+                        }
+                        s.hint_labels_off(fired.labels);
+                        return s.error("The element is gone from the page.".into());
+                    }
+                };
+                let mut elem = elem_from_json(&v);
+                elem.id = id;
+                let Some(p) = v.get("point").and_then(point_from_json) else {
+                    return s.hint_act(tab, elem, None, fired);
+                };
+                let code = format!("{FRAMES_JS}\n({{frames: __ermine_frames.list()}})");
+                s.frame_gather(tab, code.clone(), code, move |s, g| {
+                    let point = match g.map.by_session(&session) {
+                        Some(f) => {
+                            let (x, y) = (p.x + f.rect.x, p.y + f.rect.y);
+                            let shown = f.visible.is_some_and(|v| v.contains(x, y));
+                            ClickPoint {
+                                x,
+                                y,
+                                hit: p.hit && shown,
+                            }
+                        }
+                        None => ClickPoint { hit: false, ..p },
+                    };
+                    tracing::debug!(session, ?p, ?point, "hint in a frame");
+                    s.hint_act(tab, elem, Some(point), fired);
+                });
+            },
+        );
+    }
+
+    /// A call on the hint script for element `id`: in the page, or in its frame's
+    /// document (`frame`), with user activation there (a focus, a click from script).
+    fn hint_elem_js(&mut self, tab: i32, frame: &InFrame, id: u32, call: impl Fn(u32) -> String) {
+        match frame {
+            None => self.hint_js(tab, &call(id)),
+            Some((session, local)) => {
+                let params = serde_json::json!({
+                    "expression": format!("window.__ermine_hints && __ermine_hints.{}", call(*local)),
+                    "userGesture": true,
+                });
+                self.devtools_call(tab, Some(session), "Runtime.evaluate", params, |_s, r| {
+                    if let Err(e) = r {
+                        tracing::debug!("hint call in a frame: {e}");
+                    }
+                });
+            }
+        }
+    }
+
     /// `hint_fire` once the page described the element (`point`: where to click it, for
     /// the targets that measure). Removes labels left up for this follow when done.
     fn hint_act(&mut self, tab: i32, elem: HintElem, point: Option<ClickPoint>, fired: HintFired) {
@@ -595,6 +934,7 @@ impl Shell {
             ref args,
             first_run,
             labels,
+            ref frame,
         } = fired;
         tracing::info!(target = target.name(), tag = elem.tag, url = ?elem.url, rapid, "hint fired");
         let url_for = |elem: &HintElem| -> Result<String, String> {
@@ -606,7 +946,7 @@ impl Shell {
         match target {
             HintTarget::Normal | HintTarget::Current => {
                 if elem.editable {
-                    self.hint_js(tab, &format!("focus({})", elem.id));
+                    self.hint_elem_js(tab, frame, elem.id, |id| format!("focus({id})"));
                     if self.core.config.get_bool("input.insert_mode.auto_enter") {
                         self.core
                             .modeman
@@ -614,7 +954,7 @@ impl Shell {
                         self.process_mode_events();
                     }
                 } else {
-                    return self.hint_click(tab, elem, 0, point, labels);
+                    return self.hint_click(tab, elem, 0, point, labels, frame.clone());
                 }
             }
             HintTarget::Tab | HintTarget::TabFg | HintTarget::TabBg | HintTarget::Window => {
@@ -624,7 +964,7 @@ impl Shell {
                     _ => false,
                 };
                 let modifiers = MOD_NEW_TAB | if background { 0 } else { MOD_SHIFT };
-                return self.hint_click(tab, elem, modifiers, point, labels);
+                return self.hint_click(tab, elem, modifiers, point, labels, frame.clone());
             }
             HintTarget::Hover | HintTarget::RightClick => {
                 if let Some(p) = point {
@@ -708,10 +1048,13 @@ impl Shell {
                 let args = hint_args_for_command_line(args, &url);
                 self.hint_spawn(&args);
             }
-            HintTarget::Userscript => self.hint_userscript(tab, &elem, args),
+            HintTarget::Userscript => self.hint_userscript(tab, &elem, frame, args),
             // Caret mode starts at the element's text (`caret_enter` asks the page).
             HintTarget::Caret => {
-                self.caret_hint = Some(elem.id);
+                self.caret_hint = Some(match frame {
+                    Some((session, local)) => (Some(session.clone()), *local),
+                    None => (None, elem.id),
+                });
                 self.core.modeman.enter(KeyMode::Caret, "caret hint", false);
                 self.process_mode_events();
             }
@@ -748,6 +1091,7 @@ impl Shell {
         modifiers: u32,
         point: Option<ClickPoint>,
         labels: LabelsUp,
+        frame: InFrame,
     ) {
         // A `javascript:` link has nothing to open in a tab, and Chromium ignores a
         // modified click on it: run it in place.
@@ -783,7 +1127,7 @@ impl Shell {
                 Some(url) if elem.attr("target") == Some("_blank") => {
                     self.popup_requested(url, false, true)
                 }
-                _ => self.hint_js(tab, &format!("click({})", elem.id)),
+                _ => self.hint_elem_js(tab, &frame, elem.id, |id| format!("click({id})")),
             }
         } else {
             match url {
@@ -791,16 +1135,14 @@ impl Shell {
                     let pos = self.new_tab_index(true);
                     self.open_tab(&url, modifiers & MOD_SHIFT == 0, pos);
                 }
-                None => self.hint_js(
-                    tab,
-                    &format!(
-                        "clickModified({}, {}, {}, {})",
-                        elem.id,
+                None => self.hint_elem_js(tab, &frame, elem.id, |id| {
+                    format!(
+                        "clickModified({id}, {}, {}, {})",
                         modifiers & MOD_META != 0,
                         modifiers & MOD_CTRL != 0,
                         modifiers & MOD_SHIFT != 0
-                    ),
-                ),
+                    )
+                }),
             }
         }
         self.hint_labels_off(labels);
@@ -873,6 +1215,8 @@ struct HintFired {
     args: Vec<String>,
     first_run: bool,
     labels: LabelsUp,
+    /// The element's frame of another site (`hint_fire` fills it in).
+    frame: InFrame,
 }
 
 /// Whether following a link means loading its `href`: not for `href="#"`, an empty
@@ -1130,6 +1474,90 @@ mod tests {
             })
         );
         assert_eq!(point_from_json(&serde_json::Value::Null), None);
+    }
+
+    #[test]
+    fn frame_hints_are_placed_in_the_page() {
+        use framemap::{FrameList, compose};
+        // A frame of another site at (100, 200), 300x100 of it on screen (cut at the
+        // bottom), and a hidden one.
+        let top = FrameList::from_json(&serde_json::json!({
+            "frames": [
+                {"x": 100, "y": 200, "w": 300, "h": 150, "v": [100, 200, 300, 100], "t": "a"},
+                {"x": 0, "y": 0, "w": 300, "h": 150, "v": null, "t": "b"},
+            ],
+            "focus": 0,
+        }))
+        .unwrap();
+        let links = vec![
+            ("SA".to_string(), None, Some("a".to_string())),
+            ("SB".to_string(), None, Some("b".to_string())),
+        ];
+        let map = compose(&top, &HashMap::new(), &links);
+        let mut answers = HashMap::new();
+        answers.insert(
+            "SA".to_string(),
+            serde_json::json!({"hints": {"items": 4, "rects": [
+                [10, 10, 50, 20],
+                // Below the part on screen: dropped.
+                [10, 120, 50, 20],
+                // Starts above the frame's top edge: its label goes on the edge.
+                [10, -5, 50, 20],
+                [200, 50, 50, 20],
+            ]}}),
+        );
+        answers.insert(
+            "SB".to_string(),
+            serde_json::json!({"hints": {"items": 1, "rects": [[0, 0, 5, 5]]}}),
+        );
+        let parts = frame_parts(&map, &answers);
+        assert_eq!(parts.len(), 1);
+        assert_eq!(parts[0].session, "SA");
+        assert_eq!(
+            parts[0].elems.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![0, 2, 3]
+        );
+        assert_eq!(
+            parts[0].places,
+            vec![(110.0, 210.0), (110.0, 200.0), (300.0, 250.0)]
+        );
+        let page: Vec<HintElem> = (0..2)
+            .map(|id| HintElem {
+                id,
+                ..Default::default()
+            })
+            .collect();
+        // The page's elements first, the frame's after them with ids from 2 on.
+        let (elems, remote, places) = merge_parts(page.clone(), frame_parts(&map, &answers), None);
+        assert_eq!(
+            elems.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4]
+        );
+        assert_eq!(
+            remote,
+            vec![
+                ("SA".to_string(), 0),
+                ("SA".to_string(), 2),
+                ("SA".to_string(), 3)
+            ]
+        );
+        assert_eq!(places.len(), 3);
+        let frames = HintFrames {
+            tab: 7,
+            top: 2,
+            remote,
+        };
+        assert_eq!(frames.get(7, 1), None);
+        assert_eq!(frames.get(7, 3), Some(("SA".to_string(), 2)));
+        assert_eq!(frames.get(8, 3), None);
+        assert_eq!(frames.get(7, 5), None);
+        // `gi` with the focus in the frame: its elements first, ids unchanged.
+        let (elems, _, _) = merge_parts(page, frame_parts(&map, &answers), Some("SA"));
+        assert_eq!(
+            elems.iter().map(|e| e.id).collect::<Vec<_>>(),
+            vec![2, 3, 4, 0, 1]
+        );
+        assert_eq!(map.focused_session(), Some("SA"));
     }
 
     #[test]

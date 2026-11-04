@@ -32,6 +32,7 @@ mod discard;
 mod downloads;
 mod extra;
 mod fileselect;
+mod framemap;
 mod frames;
 pub use downloads::DOWNLOAD_ROW_H;
 mod hints;
@@ -55,6 +56,7 @@ use std::collections::VecDeque;
 use std::{
     cell::RefCell,
     collections::HashMap,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -725,6 +727,8 @@ pub struct Shell {
     pending_popups: Vec<PendingPopup>,
     /// `:later` queue: command lines to run once their time comes.
     delayed: Vec<(Instant, String)>,
+    /// Calls to make once their time comes (`call_after`).
+    timers: Vec<(Instant, Deferred)>,
     /// Process start, for the startup budget log lines.
     started: Instant,
     first_frame_logged: bool,
@@ -783,8 +787,9 @@ pub struct Shell {
     /// Command mode was entered from caret mode: a search typed there returns to caret
     /// mode at the match.
     cmdline_from_caret: bool,
-    /// The hint the caret target fired: caret mode starts at its text.
-    caret_hint: Option<u32>,
+    /// The hint the caret target fired: caret mode starts at its text (in the page, or
+    /// in a frame of another site's session).
+    caret_hint: Option<(Option<String>, u32)>,
     /// Where caret mode runs: the page, or a cross-site frame's DevTools session.
     caret_target: caret::CaretTarget,
     /// Counts caret mode entries and exits: a frame search answering late is dropped.
@@ -794,6 +799,8 @@ pub struct Shell {
     caret_installed: bool,
     /// The running hint session, if any.
     hinting: Option<Hinting>,
+    /// The hints of the last session in frames of other sites.
+    hint_frames: hints::HintFrames,
     /// Quickmarks and bookmarks (`~/.ermine/quickmarks`, `~/.ermine/bookmarks/urls`).
     urlmarks: Urlmarks,
     /// Downloads in list order (`download-*` counts are 1-based indexes into it).
@@ -881,6 +888,7 @@ impl Shell {
             select_prev_on_close: false,
             pending_popups: Vec::new(),
             delayed: Vec::new(),
+            timers: Vec::new(),
             started: Instant::now(),
             first_frame_logged: false,
             painting: false,
@@ -914,6 +922,7 @@ impl Shell {
             cmdline_accepted: false,
             cmdline_from_caret: false,
             caret_hint: None,
+            hint_frames: Default::default(),
             caret_target: caret::CaretTarget::Page,
             caret_gen: 0,
             caret_installed: false,
@@ -996,6 +1005,7 @@ impl Shell {
             self.core.modeman.next_deadline(),
             self.quit_deadline,
             self.delayed.iter().map(|d| d.0).min(),
+            self.timers.iter().map(|d| d.0).min(),
             self.downloads_cleanup_deadline(),
             self.autosave_deadline(),
             self.tabbar_deadline(),
@@ -1037,6 +1047,21 @@ impl Shell {
                 self.run_command_line(&cmd, None);
             }
         }
+        if self.timers.iter().any(|d| d.0 <= now) {
+            let (due, later): (Vec<_>, Vec<_>) = std::mem::take(&mut self.timers)
+                .into_iter()
+                .partition(|d| d.0 <= now);
+            self.timers = later;
+            for (_, call) in due {
+                call(self);
+            }
+        }
+    }
+
+    /// Run `f` on the shell after `delay` (from `tick`; the active window's fields are
+    /// whichever window is active then).
+    fn call_after(&mut self, delay: Duration, f: impl FnOnce(&mut Shell) + 'static) {
+        self.timers.push((Instant::now() + delay, Box::new(f)));
     }
 
     fn user_event(&mut self, event: UserEvent) -> bool {
@@ -2109,9 +2134,34 @@ impl Shell {
     }
 
     /// A call on `js/scroll.js` (`__ermine_scroll`) in the current tab: scrolls the focused
-    /// element's scroller, the window, or the largest scrollable element.
-    fn scroll_js(&self, call: &str) {
-        self.eval_js(&format!("{SCROLL_JS}\n__ermine_scroll.{call}"));
+    /// element's scroller, the window, or the largest scrollable element, in the document
+    /// the keyboard focus is in. A page without frames of other sites gets it fire and
+    /// forget, as before frames counted (a frame of the same site but another origin,
+    /// which it cannot see into, scrolls the page around it); with them it goes through
+    /// `eval_focused`, which follows the focus into those frames (two DevTools round trips
+    /// for a key in such a frame: the page says which frame, the frame scrolls).
+    fn scroll_js(&mut self, call: &str) {
+        let Some(pane) = self.current_id() else {
+            return;
+        };
+        if self.frame_sessions(pane).is_empty() {
+            return self.eval_js(&format!("{SCROLL_JS}\n__ermine_scroll.outer.{call}"));
+        }
+        let call = call.to_string();
+        let code: framemap::FocusedCode = Rc::new(move |outer| {
+            let at = if outer { "outer." } else { "" };
+            format!("{SCROLL_JS}\n__ermine_scroll.{at}{call}")
+        });
+        self.eval_focused(
+            pane,
+            None,
+            code,
+            false,
+            Box::new(|_s, at, r| match r {
+                Ok(v) => tracing::trace!(frame = ?at, "scrolled {v}"),
+                Err(e) => tracing::debug!(frame = ?at, "scroll: {e}"),
+            }),
+        );
     }
 
     /// Run JavaScript in the pane with browser id `id` (fire and forget).
@@ -3523,6 +3573,7 @@ impl Shell {
                 self.cmd_insert_text(&text);
             }
             "focus-input" => self.cmd_focus_input(),
+            "frame-focus" => self.cmd_frame_focus(args.pos(0), count.unwrap_or(1)),
             "clear-messages" => {
                 self.state.message = None;
                 self.request_redraw();

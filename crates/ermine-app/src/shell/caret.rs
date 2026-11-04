@@ -371,9 +371,9 @@ impl Shell {
     /// same-origin frame's or a cross-site frame's (`caret_enabled`). Keys pressed before
     /// that is known wait for it (one DevTools round trip, the frame lookup's 2 ms more).
     pub(super) fn caret_enter(&mut self) {
-        let start = match self.caret_hint.take() {
-            Some(id) => format!("{{hint:{id}}}"),
-            None => self.search_to_selection().to_string(),
+        let (frame, start) = match self.caret_hint.take() {
+            Some((frame, id)) => (frame, format!("{{hint:{id}}}")),
+            None => (None, self.search_to_selection().to_string()),
         };
         self.caret_gen += 1;
         self.state.caret_selection = ui::CaretSelection::Off;
@@ -383,7 +383,7 @@ impl Shell {
             return;
         };
         let search = start == "true";
-        self.caret_enable(pane, None, &start, search);
+        self.caret_enable(pane, frame, &start, search);
     }
 
     pub(super) fn caret_leave(&mut self) {
