@@ -284,7 +284,7 @@ from a shell) imports a collection; the format is detected:
 | Source | Detected by | Becomes |
 | --- | --- | --- |
 | Bruno collection folder | a directory with `bruno.json` | folders, `.bru` requests (query and path params, headers, JSON / text / XML / form / multipart / GraphQL bodies, bearer / basic / API-key / `inherit` auth, pre / post scripts, `tests`, `assert`, `vars:pre-request` / `vars:post-response`, `docs`), `collection.bru`'s and each `folder.bru`'s auth, headers, vars, pre / post scripts and tests (what the requests inherit); `environments/<name>.bru` into profile `<name>`'s `[http]` part; a template `environments/<name>.example.bru` (or `-example` / `_example`) fills profile `<name>` instead (see below) |
-| A curl command | a file whose text starts with `curl` (what `kludge http import --curl` writes) | one request in the `curl` collection (made when missing), named `METHOD /path` |
+| A curl command | a file whose text starts with `curl` | one request in the `curl` collection (made when missing), named `METHOD /path` (made unique) |
 | Postman v2.1 export | a `.json` with `info.schema` | folders, requests (query in params, disabled rows kept), raw / urlencoded / formdata / GraphQL bodies, bearer / basic / API-key auth (inherited from a folder), pre-request / test scripts, the collection's `variable` list |
 | OpenAPI 3 (YAML or JSON) | `openapi:` | one request per operation, the first tag as folder, `{{baseUrl}}` (the first server, a collection var) + the path with `{id}` as `{{id}}`, query / header parameters with their example, the JSON example as body, bearer / basic / API-key security as `{{token}}` / `{{username}}` / `{{apiKey}}` |
 | Insomnia v4 export | a `.json` with `"_type": "export"` and `resources` | the workspace as the collection, request groups as folders (nested), requests with params (disabled kept), headers, JSON / text / form / multipart (file parts) / GraphQL bodies, bearer / basic / API key / Digest / NTLM / AWS IAM (as SigV4) / OAuth 2.0 auth, the description as docs, `preRequestScript` / `afterResponseScript`; the base environment as the collection's vars, each sub-environment into the same-named profile's `[http]` part. `{{ _.name }}` becomes `{{name}}`; a template tag (`{% ... %}`) is kept as written and noted |
@@ -313,9 +313,70 @@ as they do in Bruno, through kludge's `bru` / `req` / `res` / `test` /
 `expect` shim ([Scripts](#scripts)).
 
 `kludge http import --curl '<command>'` (or `--curl -` to read it from
-stdin) adds one request to the `curl` collection: the command is
-written to a temp file and imported like a path, through the running
-server when there is one.
+stdin) adds the one request the command makes:
+
+```
+kludge http import --curl <cmd|-> [--collection <name>] [--folder <a/b>]
+    [--name <request name>] [--replace] [--dry-run] [--json]
+```
+
+| Flag | Does |
+| --- | --- |
+| `--collection <name>` | The collection (default `curl`); an existing one is matched exactly, then in any case; made when missing. No `/` in it |
+| `--folder <a/b>` | The folder, nested by `/`; each level matched in any case, made when missing. Default: the collection's root |
+| `--name <request name>` | The request's name. Default `METHOD /path` (`POST /v1/items`), made unique (`GET /x (2)`) when taken. A `--name` already used in that folder (any case) is refused: exit 1, one stderr line - ``http import: request `list` already exists in api/users (--replace overwrites it)`` - and nothing is written |
+| `--replace` | Overwrite the request of that name in that folder, where it stands |
+| `--dry-run` | Parse only: nothing is written and no server is needed. Prints the request with secret values masked (below) |
+| `--json` | Print JSON on stdout (below) |
+
+The command never goes into a file: with a server running it travels
+over the socket (`ClientMsg::HttpCurlImport`) and the server saves it
+**before** it replies, so when `import` exits 0 a separate `kludge http
+ls` already lists it, and every terminal's HTTP tab re-reads its
+collections. Without a server it is written to the store directly.
+`kludge http import --help` prints the usage. A usage error (an unknown
+flag, a `--collection` with `/`, an empty `--folder` level, a command
+that does not start with `curl`) is exit 2 before anything is read;
+a failure (a taken name, a command without a URL) exit 1.
+
+Without `--json` a real import prints the request's path on stdout and
+``http import: added `<name>` in <collection>/<folder>`` on stderr. With
+`--json`:
+
+```json
+{"collection": "shop", "folder": "orders/new", "name": "POST /v1/items",
+ "path": "shop/orders/new/POST /v1/items", "created_collection": true}
+```
+
+`folder` is `null` at the collection's root; `path` is exactly the path
+`kludge http ls` prints; `created_collection` says the collection was
+made by this import.
+
+`--dry-run --json` prints what would be imported:
+
+```json
+{"method": "POST", "url": "https://api.test/v1/login", "name": "POST /v1/login",
+ "headers": [{"key": "Authorization", "value": "********", "masked": true},
+             {"key": "Content-Type", "value": "application/json", "masked": false}],
+ "query": [{"key": "api_key", "value": "********", "masked": true}],
+ "body": {"kind": "json", "preview": "{\"password\":\"********\",\"user\":\"me\"}"},
+ "auth": "bearer"}
+```
+
+Values are masked by the rule `kludge db get` and the DB view use: a
+secret-looking key (`token`, `password`, `api_key`, `secret`, ...), the
+credential headers (`Authorization`, `Proxy-Authorization`, `Cookie`),
+a secret-looking JSON field of the body, a password in the URL. `url`
+is without the query (that is `query`). `body.kind` is `json` / `form`
+/ `text` / `none` and `preview` at most 200 characters. `auth` is
+`bearer` for an `Authorization: Bearer` header, `basic` for `-u
+user:pass` or `Authorization: Basic`, else `null`. Without `--json`, the
+same as a few lines of text.
+
+**`kludge http ls --json`** rows carry `collection`, `folder` (`null` at
+the root) and `name` beside `method`, `path` and `url`. A request name
+may hold a `/` (the default `POST /v1/items` does), so a script reads
+those three and never splits `path`.
 
 ### Linked folders
 
@@ -1512,7 +1573,8 @@ cURL works both ways:
 - **`I`** from any pane but the Collections sidebar (where `I` imports
   a collection) imports one from the system clipboard.
 - **`kludge http import --curl '<command>'`** adds it to the `curl`
-  collection.
+  collection, or to `--collection` / `--folder` as `--name`
+  ([Import](#import)); `--dry-run` shows what it would add.
 
 kludge tokenises with shell-words rules, then maps the flags it
 recognises onto the request:

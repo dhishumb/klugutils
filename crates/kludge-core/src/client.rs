@@ -245,6 +245,18 @@ pub fn http_import(
     }
 }
 
+/// Import one curl command into the HTTP store through the running
+/// server (saved before it replies). `Err` carries the server's reason.
+#[cfg(feature = "tab-http")]
+pub fn http_curl_import(
+    req: kludge_ipc::CurlImport,
+) -> color_eyre::Result<kludge_ipc::CurlImported> {
+    match control(ClientMsg::HttpCurlImport(req))? {
+        ServerMsg::HttpCurlImported(done) => Ok(done),
+        other => Err(color_eyre::eyre::eyre!("unexpected reply: {other:?}")),
+    }
+}
+
 /// Ask a running server for its status.
 fn fetch_status() -> color_eyre::Result<ServerStatus> {
     match control(ClientMsg::Status)? {
@@ -472,6 +484,7 @@ fn paint_loop(
                 | Ok(ServerMsg::DbOpOk { .. })
                 | Ok(ServerMsg::KgIndexed(_))
                 | Ok(ServerMsg::HttpImportOk { .. })
+                | Ok(ServerMsg::HttpCurlImported(_))
                 | Ok(ServerMsg::NoteAdded { .. }) => {}
                 Err(TryRecvError::Empty) => break,
                 // Server went away.

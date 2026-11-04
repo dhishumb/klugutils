@@ -6,6 +6,42 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `kludge http import --curl <cmd|-> [--collection <name>] [--folder
+  <a/b>] [--name <request name>] [--replace] [--dry-run] [--json]`: the
+  request goes into the collection and folder you name (both made when
+  missing; default still the `curl` collection's root) under the name
+  you give (default still `METHOD /path`). A `--name` already used in
+  that folder exits 1 with one line naming it, nothing written;
+  `--replace` overwrites it in place. `--dry-run` parses only - no
+  store, no server - and prints the method, URL, name, headers, query,
+  a 200-character body preview and the auth kind, every secret value
+  masked by the `kludge db get` rule. `--json` prints `{collection,
+  folder, name, path, created_collection}`, `path` exactly as `kludge
+  http ls` prints it. `kludge http import --help` prints the usage (it
+  was `unknown flag --help`).
+- `kludge http ls --json` rows add `collection`, `folder` (`null` at the
+  root) and `name`: a request name may hold `/` (`POST /v1/items`), so a
+  script never needs to split `path`.
+
+### Changed
+
+- `kludge http import --curl` with a server running sends the command
+  over the socket (`ClientMsg::HttpCurlImport`) instead of writing it
+  to a temp file first; the server saves the request before it replies,
+  so a `kludge http ls` started after `import` exits lists it. The
+  server's log names the request's path, never the command.
+- Shell completion: `kludge http ls` / `hurl` no longer offer a request
+  name's `/` as a folder (`curl/POST `); `import --curl` completes
+  `--collection` and `--folder`.
+
+### Upgrading
+
+**Protocol 18** (`HttpCurlImport` / `HttpCurlImported`): restart the
+server after installing (`kludge server restart`); an old server
+refuses the new client with that advice.
+
 ## [6.3.1] — 2026-11-04
 
 ### Fixed

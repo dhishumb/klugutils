@@ -22,6 +22,7 @@
 //! too, so they show up to be filled in) and never overwrites one.
 
 pub mod bruno;
+pub mod curl_import;
 pub mod har;
 pub mod insomnia;
 pub mod openapi;
@@ -34,6 +35,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use kludge_storage::{EnvProfile, EnvStore, EnvVar, KvStore, Section, is_valid_profile_name};
 
 use crate::{Collection, KvPair, SavedRequest, TREE_COLLECTIONS};
+
+pub use curl_import::{
+    CurlImportOpts, CurlImported, CurlPreview, PreviewBody, PreviewVar, curl_request, import_curl,
+    is_curl_command, preview_curl,
+};
 
 /// Files larger than this are refused (a collection export, not a dump).
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -294,10 +300,10 @@ pub fn import_into_store(
             format.label()
         ));
     }
-    let existing = crate::load_collections(&**kv);
     if format == Format::Curl {
-        return add_curl_request(kv, existing, imp);
+        return add_curl_request(kv, imp);
     }
+    let existing = crate::load_collections(&**kv);
     let mut lines = std::mem::take(&mut imp.notes);
     lines.extend(merge_envs(&EnvStore::new(kv.clone()), &imp.envs));
 
@@ -348,40 +354,30 @@ pub fn import_into_store(
 /// Where `kludge http import --curl` puts its requests.
 pub const CURL_COLLECTION: &str = "curl";
 
-/// A curl import: its one request into the `curl` collection (made when
-/// missing), named `METHOD /path` (made unique there).
+/// A curl import from a file: its one request into the `curl` collection
+/// (made when missing), named `METHOD /path` (made unique there) -
+/// [`curl_import::place_request`] with the default options.
 fn add_curl_request(
     kv: &std::sync::Arc<dyn KvStore>,
-    existing: Vec<Collection>,
     imp: Imported,
 ) -> Result<ImportReport, String> {
-    let mut c = existing
+    let r = imp
+        .collection
+        .requests
         .into_iter()
-        .find(|c| c.name == CURL_COLLECTION)
-        .unwrap_or_else(|| Collection {
-            name: CURL_COLLECTION.into(),
-            ..Collection::default()
-        });
-    let mut added = 0;
-    let mut name = String::new();
-    for mut r in imp.collection.requests {
-        let taken: Vec<String> = c.requests.iter().map(|r| r.name.clone()).collect();
-        r.name = unique_name(&r.name, &taken);
-        name.clone_from(&r.name);
-        c.requests.push(r);
-        added += 1;
-    }
-    c.normalize();
-    save_row(&**kv, &c)?;
+        .next()
+        .ok_or_else(|| "the curl command made no request".to_string())?;
+    let done = curl_import::place_request(kv, r, &CurlImportOpts::default())?;
     Ok(ImportReport {
-        collection: c.name.clone(),
+        collection: done.collection.clone(),
         format: Format::Curl.label(),
-        requests: added,
+        requests: 1,
         folders: 0,
         linked: false,
         refreshed: None,
         lines: vec![format!(
-            "request `{name}` added to the {CURL_COLLECTION} collection"
+            "request `{}` added to the {} collection",
+            done.name, done.collection
         )],
     })
 }

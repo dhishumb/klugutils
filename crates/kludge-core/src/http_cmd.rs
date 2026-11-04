@@ -53,6 +53,7 @@ use std::sync::Arc;
 use color_eyre::eyre::eyre;
 use kludge_storage::{EnvStore, KvStore};
 use kludge_tab_api::ValkeyReader;
+use kludge_tab_http::import::{CurlImportOpts, CurlImported, is_curl_command};
 use kludge_tab_http::{CodeLang, ExportFormat, HeadlessReq};
 use serde_json::json;
 
@@ -75,23 +76,19 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
             crate::cli_out::exit(exec(&env, cmd).emit())
         }
         Some("import") => {
-            let (path, link, temp) = match curl_arg(&args[1..])? {
-                Some(cmd) => {
-                    let p = std::env::temp_dir()
-                        .join(format!("kludge-curl-{}.curl", std::process::id()));
-                    std::fs::write(&p, cmd)?;
-                    (p.clone(), false, Some(p))
-                }
-                None => {
-                    let (p, l) = parse_import(&args[1..])?;
-                    (p, l, None)
-                }
-            };
-            let result = import(&path, link);
-            if let Some(t) = temp {
-                let _ = std::fs::remove_file(t);
+            let rest = &args[1..];
+            if rest.iter().any(|a| a == "--help" || a == "-h") {
+                println!("{IMPORT_USAGE}");
+                return Ok(());
             }
-            result
+            if rest
+                .iter()
+                .any(|a| a == "--curl" || a.starts_with("--curl="))
+            {
+                return crate::cli_out::exit(import_curl_cli(rest));
+            }
+            let (path, link) = parse_import(rest)?;
+            import(&path, link)
         }
         Some("run") => {
             let (mut opts, report) = parse_run(&args[1..])?;
@@ -193,8 +190,29 @@ fn is_verb(word: &str) -> bool {
     VERBS.iter().any(|(v, _)| *v == word)
 }
 
+/// `kludge http import`'s usage (`import --help`, its usage errors and
+/// the shell completion's flags).
+pub(crate) const IMPORT_USAGE: &str = "\
+kludge http import <path> [--link]
+kludge http import --curl <cmd|-> [--collection <name>] [--folder <a/b>] [--name <request name>] [--replace] [--dry-run] [--json]
+Import a collection: a Bruno folder (with bruno.json), a Postman v2.1
+export, an OpenAPI 3 file, an Insomnia v4 export or a HAR 1.2 file; --link
+keeps a Bruno folder linked.
+--curl adds the request one curl command makes (- reads it from stdin):
+into --collection (default `curl`, made when missing), --folder a/b (made
+when missing), named --name (default `METHOD /path`). A --name already
+used in that folder is refused (exit 1) unless --replace, which overwrites
+that request; a default name is made unique. --dry-run parses only and
+prints the request, secret values masked; nothing is saved and no server
+is needed. --json prints {collection, folder, name, path, created_collection}
+(path exactly as `kludge http ls` prints it). With a server running the
+request is saved through it before this exits.";
+
 /// Verb `verb`'s usage lines.
 pub(crate) fn usage_of(verb: &str) -> &'static str {
+    if verb == "import" {
+        return IMPORT_USAGE;
+    }
     VERBS
         .iter()
         .find(|(v, _)| *v == verb)
@@ -503,6 +521,20 @@ fn valkey_reader(
 #[cfg(test)]
 pub(crate) fn run_verb(env: &CliEnv, args: &[String]) -> Out {
     let verb = args.first().map(String::as_str).unwrap_or("");
+    if verb == "import" {
+        // `import --curl`, saved straight into `env`'s store (no server).
+        let cmd = match parse_curl_import(args.get(1..).unwrap_or(&[])) {
+            Ok(c) => c,
+            Err(u) => return usage(verb, u),
+        };
+        let text = match curl_text(&cmd.source, || Ok(String::new())) {
+            Ok(t) => t,
+            Err(out) => return out,
+        };
+        return curl_import_out(&cmd, &text, |text, opts| {
+            kludge_tab_http::import::import_curl(&env.kv, text, opts).map(|d| (d, false))
+        });
+    }
     match parse_verb(verb, args.get(1..).unwrap_or(&[])) {
         Ok(cmd) => exec(env, cmd),
         Err(u) => usage(verb, u),
@@ -955,27 +987,190 @@ fn execute_run(
     Ok(out.exit_code())
 }
 
-/// `--curl <command>` / `--curl -` (stdin): the command.
-fn curl_arg(args: &[String]) -> color_eyre::Result<Option<String>> {
-    let Some(i) = args.iter().position(|a| a == "--curl") else {
-        return Ok(None);
+/// `import --curl <cmd|-> [--collection c] [--folder a/b] [--name n]
+/// [--replace] [--dry-run] [--json]` parsed (pure: `-` is kept as the
+/// source, read by the caller).
+#[derive(Debug, Clone, PartialEq)]
+struct CurlCmd {
+    /// The command, or `-` for stdin.
+    source: String,
+    /// Checked ([`CurlImportOpts::checked`]).
+    opts: CurlImportOpts,
+    dry_run: bool,
+    json: bool,
+}
+
+fn parse_curl_import(args: &[String]) -> Result<CurlCmd, Usage> {
+    let mut a = Args::new(args);
+    let json = a.flag(&["--json"]);
+    let dry_run = a.flag(&["--dry-run"]);
+    let replace = a.flag(&["--replace"]);
+    if a.flag(&["--link"]) {
+        return Err(Usage("--link is for a Bruno folder, not --curl".into()));
+    }
+    let source = a
+        .value(&["--curl"])?
+        .ok_or_else(|| Usage("needs --curl <cmd|->".into()))?;
+    let opts = CurlImportOpts {
+        collection: a.value(&["--collection"])?,
+        folder: a.value(&["--folder"])?,
+        name: a.value(&["--name"])?,
+        replace,
+    }
+    .checked()
+    .map_err(Usage)?;
+    a.positionals(0, 0)?;
+    if source != "-" && !is_curl_command(&source) {
+        return Err(Usage("--curl: the command starts with `curl`".into()));
+    }
+    Ok(CurlCmd {
+        source,
+        opts,
+        dry_run,
+        json,
+    })
+}
+
+/// The command `source` names: itself, or stdin (`stdin()`) for `-`;
+/// trimmed. Not a curl command: a usage error.
+fn curl_text(source: &str, stdin: impl FnOnce() -> std::io::Result<String>) -> Result<String, Out> {
+    let text = if source == "-" {
+        stdin().map_err(|e| Out::failure(format!("http import: stdin: {e}")))?
+    } else {
+        source.to_string()
     };
-    if args.len() != 2 {
-        return Err(eyre!(
-            "http import --curl takes one argument: the command (or -)"
+    let text = text.trim().to_string();
+    if !is_curl_command(&text) {
+        return Err(usage(
+            "import",
+            Usage("--curl: the command starts with `curl`".into()),
         ));
     }
-    let cmd = args.get(i + 1).cloned().unwrap_or_default();
-    let cmd = if cmd == "-" {
-        std::io::read_to_string(std::io::stdin())?
-    } else {
-        cmd
+    Ok(text)
+}
+
+/// `kludge http import --curl ...`: parse (a usage error answers before
+/// stdin or the store), then preview or save - through the running
+/// server when there is one, else into the store here.
+fn import_curl_cli(args: &[String]) -> i32 {
+    let cmd = match parse_curl_import(args) {
+        Ok(c) => c,
+        Err(u) => return usage("import", u).emit(),
     };
-    let cmd = cmd.trim().to_string();
-    if !cmd.trim_start_matches("$ ").starts_with("curl") {
-        return Err(eyre!("http import --curl: the command starts with `curl`"));
+    let text = match curl_text(&cmd.source, || std::io::read_to_string(std::io::stdin())) {
+        Ok(t) => t,
+        Err(out) => return out.emit(),
+    };
+    curl_import_out(&cmd, &text, save_curl).emit()
+}
+
+/// Save one curl command's request: through the running server (it
+/// writes before it replies), else into the store here after the
+/// server's first-start work. The flag says which.
+fn save_curl(text: &str, opts: &CurlImportOpts) -> Result<(CurlImported, bool), String> {
+    if crate::server::server_running() {
+        let done = crate::client::http_curl_import(kludge_ipc::CurlImport {
+            text: text.to_string(),
+            collection: opts.collection.clone(),
+            folder: opts.folder.clone(),
+            name: opts.name.clone(),
+            replace: opts.replace,
+        })
+        .map_err(|e| e.to_string())?;
+        let done = CurlImported {
+            collection: done.collection,
+            folder: done.folder,
+            name: done.name,
+            path: done.path,
+            created_collection: done.created_collection,
+            replaced: done.replaced,
+        };
+        return Ok((done, true));
     }
-    Ok(Some(cmd))
+    let cli = crate::config_cmd::open_store().map_err(|e| e.to_string())?;
+    let kv: Arc<dyn KvStore> = cli.kv.clone();
+    for line in EnvStore::new(kv.clone()).prepare() {
+        eprintln!("kludge: {line}");
+    }
+    kludge_tab_http::import::import_curl(&kv, text, opts).map(|d| (d, false))
+}
+
+/// What `import --curl` prints: the dry run's preview (nothing saved), or
+/// what `save` did - `path` on stdout, or with `--json` `{collection,
+/// folder, name, path, created_collection}`; a failure is exit 1, one
+/// stderr line.
+fn curl_import_out(
+    cmd: &CurlCmd,
+    text: &str,
+    save: impl FnOnce(&str, &CurlImportOpts) -> Result<(CurlImported, bool), String>,
+) -> Out {
+    if cmd.dry_run {
+        return match kludge_tab_http::import::preview_curl(text, cmd.opts.name.as_deref()) {
+            Err(e) => Out::failure(format!("http import: {e}")),
+            Ok(p) => {
+                let note = if p.masked() {
+                    "http import: dry run, nothing saved; secret values masked"
+                } else {
+                    "http import: dry run, nothing saved"
+                };
+                Out::data(cmd.json, json!(p), preview_text(&p)).note(note)
+            }
+        };
+    }
+    match save(text, &cmd.opts) {
+        Err(e) => Out::failure(format!("http import: {e}")),
+        Ok((d, via_server)) => {
+            let value = json!({
+                "collection": d.collection,
+                "folder": d.folder,
+                "name": d.name,
+                "path": d.path,
+                "created_collection": d.created_collection,
+            });
+            let place = match &d.folder {
+                Some(f) => format!("{}/{f}", d.collection),
+                None => d.collection.clone(),
+            };
+            let note = format!(
+                "http import: {} `{}` in {place}{}{}",
+                if d.replaced { "replaced" } else { "added" },
+                d.name,
+                if d.created_collection {
+                    " (new collection)"
+                } else {
+                    ""
+                },
+                if via_server {
+                    " (through the running server)"
+                } else {
+                    ""
+                },
+            );
+            Out::data(cmd.json, value, format!("{}\n", d.path)).note(note)
+        }
+    }
+}
+
+/// A dry run's text: the request line, then `name` / `auth` / `query` /
+/// `header` / `body` rows (values as masked).
+fn preview_text(p: &kludge_tab_http::import::CurlPreview) -> String {
+    let mut rows = vec![
+        vec!["name".to_string(), p.name.clone()],
+        vec!["auth".into(), p.auth.unwrap_or("-").to_string()],
+    ];
+    for q in &p.query {
+        rows.push(vec!["query".into(), format!("{}={}", q.key, q.value)]);
+    }
+    for h in &p.headers {
+        rows.push(vec!["header".into(), format!("{}: {}", h.key, h.value)]);
+    }
+    let body = if p.body.preview.is_empty() {
+        p.body.kind.to_string()
+    } else {
+        format!("{}  {}", p.body.kind, p.body.preview)
+    };
+    rows.push(vec!["body".into(), body]);
+    format!("{} {}\n{}", p.method, p.url, table(&rows))
 }
 
 /// Import `path` through the running server, else into the store here.
@@ -1055,15 +1250,17 @@ fn help_text() -> String {
          \n\
          USAGE:\n  \
              kludge http import <path> [--link]\n  \
-             kludge http import --curl '<curl command>' | --curl -\n      \
+             kludge http import --curl '<curl command>'|- [--collection <name>]\n      \
+                 [--folder <a/b>] [--name <request name>] [--replace] [--dry-run] [--json]\n      \
                  Import a collection: a Bruno folder (with bruno.json; its\n      \
                  environments/*.bru go into the same-named profiles' [http] part,\n      \
                  existing keys kept), a Postman v2.1 export (.json), an OpenAPI 3\n      \
                  file (YAML or JSON), an Insomnia v4 export or a HAR 1.2 file.\n      \
                  --link keeps a Bruno folder linked: R in the HTTP sidebar\n      \
                  re-reads it ([http] watch_linked = true watches it).\n      \
-                 --curl adds one request (the command, or - for stdin) to the\n      \
-                 `curl` collection; a file holding a curl command works too.\n  \
+                 --curl adds one request (the command, or - for stdin), by default\n      \
+                 to the `curl` collection; a file holding a curl command works too.\n      \
+                 `kludge http import --help` lists its flags.\n  \
              kludge http run <collection[/folder]> [--data rows.csv|rows.json]\n      \
                  [--env <profile>] [--report out.xml|out.json] [--iterations n]\n      \
                  [--delay ms] [--bail]\n      \
@@ -1093,13 +1290,6 @@ pub(crate) mod tests {
         assert!(parse_import(&[d.clone(), "--bad".into()]).is_err());
         assert!(parse_import(&[d.clone(), d]).is_err());
         assert!(parse_import(&["/no/such/kludge/path".into()]).is_err());
-        assert_eq!(curl_arg(&["/tmp".into()]).unwrap(), None);
-        assert_eq!(
-            curl_arg(&["--curl".into(), "curl https://x.invalid".into()]).unwrap(),
-            Some("curl https://x.invalid".into())
-        );
-        assert!(curl_arg(&["--curl".into(), "wget x".into()]).is_err());
-        assert!(curl_arg(&["--curl".into()]).is_err());
     }
 
     fn args(v: &[&str]) -> Vec<String> {
@@ -1523,6 +1713,321 @@ pub(crate) mod tests {
         for (v, _) in VERBS {
             assert!(help.contains(&format!("kludge http {v}")), "{v}");
         }
+    }
+
+    /// Every `import --curl` flag parses (`=` forms too); a bad one is a
+    /// usage error naming it, exit 2 with the import usage, nothing on
+    /// stdout.
+    #[test]
+    fn import_curl_flags_parse() {
+        let p = |a: &[&str]| parse_curl_import(&args(a));
+        let c = p(&[
+            "--curl",
+            "curl https://h.test/x",
+            "--collection",
+            " shop ",
+            "--folder=/a/b/",
+            "--name",
+            "list",
+            "--replace",
+            "--dry-run",
+            "--json",
+        ])
+        .unwrap();
+        assert_eq!(
+            c,
+            CurlCmd {
+                source: "curl https://h.test/x".into(),
+                opts: CurlImportOpts {
+                    collection: Some("shop".into()),
+                    folder: Some("a/b".into()),
+                    name: Some("list".into()),
+                    replace: true,
+                },
+                dry_run: true,
+                json: true,
+            }
+        );
+        let c = p(&["--curl", "-"]).unwrap();
+        assert_eq!(c.source, "-");
+        assert_eq!(c.opts, CurlImportOpts::default());
+        assert!(!c.dry_run && !c.json);
+        for (bad, why) in [
+            (&["--curl"][..], "--curl needs a value"),
+            (&["--json"][..], "needs --curl"),
+            (&["--curl", "wget x"][..], "starts with `curl`"),
+            (&["--curl", "curl h", "--collection", "a/b"][..], "has no /"),
+            (
+                &["--curl", "curl h", "--collection", ""][..],
+                "--collection",
+            ),
+            (
+                &["--curl", "curl h", "--folder", "a//b"][..],
+                "empty folder",
+            ),
+            (&["--curl", "curl h", "--name", " "][..], "--name"),
+            (&["--curl", "curl h", "--link"][..], "--link"),
+            (
+                &["--curl", "curl h", "--bogus"][..],
+                "unknown flag `--bogus`",
+            ),
+            (&["--curl", "curl h", "/some/path"][..], "unexpected"),
+        ] {
+            let e = p(bad).unwrap_err();
+            assert!(e.0.contains(why), "{bad:?}: {e}");
+        }
+        // Through `run_verb`: exit 2, the import usage on stderr.
+        let fx = Fixture::new();
+        let env = fx.env();
+        let out = verb(&env, &["import", "--curl", "curl h", "--folder", "a//b"]);
+        assert_eq!(out.code(), 2);
+        assert!(out.stdout.is_empty());
+        let err = out.notes.join("\n");
+        assert!(err.contains("kludge http import --curl <cmd|->"), "{err}");
+        // `-` with a stdin that is no curl command: usage too.
+        let bad = curl_text("-", || Ok("wget x\n".into())).unwrap_err();
+        assert_eq!(bad.code(), 2);
+        assert_eq!(
+            curl_text("-", || Ok("  curl https://h.test/\n".into())).unwrap(),
+            "curl https://h.test/"
+        );
+    }
+
+    /// The collection rows as stored, for "nothing was written".
+    fn collection_rows(kv: &Arc<dyn KvStore>) -> Vec<(Vec<u8>, Vec<u8>)> {
+        kv.iter("http/collections", 0, usize::MAX).unwrap()
+    }
+
+    /// `--collection` / `--folder` / `--name` into a new collection and a
+    /// nested folder: `created_collection` true, then false for a second
+    /// request into it; the JSON shape is exactly the five fields.
+    #[test]
+    fn import_curl_into_a_new_collection_and_folder() {
+        let fx = Fixture::new();
+        let env = fx.env();
+        let out = verb(
+            &env,
+            &[
+                "import",
+                "--curl",
+                "curl -X POST https://h.test/v1/items -d '{\"a\":1}'",
+                "--collection",
+                "shop",
+                "--folder",
+                "orders/new",
+                "--name",
+                "create item",
+                "--json",
+            ],
+        );
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "collection": "shop",
+                "folder": "orders/new",
+                "name": "create item",
+                "path": "shop/orders/new/create item",
+                "created_collection": true,
+            })
+        );
+        assert_eq!(
+            out.notes,
+            ["http import: added `create item` in shop/orders/new (new collection)"]
+        );
+        // A second one, default name, into the same folder.
+        let out = verb(
+            &env,
+            &[
+                "import",
+                "--curl",
+                "curl https://h.test/v1/items",
+                "--collection",
+                "shop",
+                "--folder",
+                "orders/new",
+                "--json",
+            ],
+        );
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(out.value["created_collection"], false);
+        assert_eq!(out.value["name"], "GET /v1/items");
+        // Plain: the path on stdout.
+        let out = verb(&env, &["import", "--curl", "curl https://h.test/ping"]);
+        assert_eq!(out.stdout, "curl/GET /ping\n");
+        let c = collection_rows(&fx.kv);
+        let shop: kludge_tab_http::Collection =
+            serde_json::from_slice(&c.iter().find(|(k, _)| k == b"shop").unwrap().1).unwrap();
+        assert_eq!(shop.folders, ["orders", "orders/new"]);
+        assert_eq!(shop.requests.len(), 2);
+    }
+
+    /// A `--name` already used in that folder: exit 1, one stderr line
+    /// naming it and `--replace`, nothing written. `--replace` overwrites
+    /// it in place: still one request, the new URL.
+    #[test]
+    fn a_taken_name_exits_1_and_replace_overwrites() {
+        let fx = Fixture::new();
+        let env = fx.env();
+        let base = [
+            "import",
+            "--collection",
+            "api",
+            "--folder",
+            "users",
+            "--name",
+            "list",
+        ];
+        let with = |cmd: &str, extra: &[&str]| {
+            let mut a: Vec<&str> = base.to_vec();
+            a.extend(["--curl", cmd]);
+            a.extend(extra);
+            verb(&env, &a)
+        };
+        let before = collection_rows(&fx.kv);
+        let out = with("curl https://h.test/v2/users", &["--json"]);
+        assert_eq!(out.code(), 1);
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            out.notes,
+            ["http import: request `list` already exists in api/users (--replace overwrites it)"]
+        );
+        assert_eq!(collection_rows(&fx.kv), before, "nothing written");
+        let out = with("curl https://h.test/v2/users", &["--replace", "--json"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(out.value["path"], "api/users/list");
+        assert_eq!(out.value["created_collection"], false);
+        let rows = verb(&env, &["ls", "api/users", "--json"]);
+        let lists: Vec<&serde_json::Value> = rows
+            .value
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["name"] == "list")
+            .collect();
+        assert_eq!(lists.len(), 1);
+        assert_eq!(lists[0]["url"], "https://h.test/v2/users");
+        // In place: still the first request of the folder.
+        assert_eq!(rows.value[0]["name"], "list");
+    }
+
+    /// `--dry-run --json` parses only: no row changes, and the
+    /// `Authorization` header, `?api_key=` and a JSON body's `password`
+    /// are masked; auth bearer / basic / null.
+    #[test]
+    fn dry_run_writes_nothing_and_masks() {
+        let fx = Fixture::new();
+        let env = fx.env();
+        let before = collection_rows(&fx.kv);
+        let profiles = fx.kv.iter("env/profiles", 0, usize::MAX).unwrap();
+        let cmd = "curl -X POST 'https://h.test/v1/login?api_key=k-SECRET-1&page=2' \
+                   -H 'Authorization: Bearer tok-SECRET-2' -H 'Accept: application/json' \
+                   -H 'Content-Type: application/json' \
+                   -d '{\"user\":\"me\",\"password\":\"pw-SECRET-3\"}'";
+        let out = verb(&env, &["import", "--curl", cmd, "--dry-run", "--json"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(collection_rows(&fx.kv), before, "nothing written");
+        assert_eq!(fx.kv.iter("env/profiles", 0, usize::MAX).unwrap(), profiles);
+        let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(
+            v,
+            json!({
+                "method": "POST",
+                "url": "https://h.test/v1/login",
+                "name": "POST /v1/login",
+                "headers": [
+                    {"key": "Authorization", "value": "********", "masked": true},
+                    {"key": "Accept", "value": "application/json", "masked": false},
+                    {"key": "Content-Type", "value": "application/json", "masked": false},
+                ],
+                "query": [
+                    {"key": "api_key", "value": "********", "masked": true},
+                    {"key": "page", "value": "2", "masked": false},
+                ],
+                "body": {"kind": "json", "preview": "{\"password\":\"********\",\"user\":\"me\"}"},
+                "auth": "bearer",
+            })
+        );
+        let all = format!("{}{}", out.stdout, out.notes.join("\n"));
+        assert!(!all.contains("SECRET"), "{all}");
+        // The text form masks the same.
+        let out = verb(&env, &["import", "--curl", cmd, "--dry-run"]);
+        assert!(
+            out.stdout.starts_with("POST https://h.test/v1/login\n"),
+            "{}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains("header  Authorization: ********"),
+            "{}",
+            out.stdout
+        );
+        assert!(!out.stdout.contains("SECRET"), "{}", out.stdout);
+        let auth = |cmd: &str| {
+            verb(&env, &["import", "--curl", cmd, "--dry-run", "--json"]).value["auth"].clone()
+        };
+        assert_eq!(auth("curl -u me:pw-SECRET https://h.test/"), "basic");
+        assert_eq!(auth("curl https://h.test/"), serde_json::Value::Null);
+        assert_eq!(collection_rows(&fx.kv), before, "still nothing written");
+    }
+
+    /// A real import's `path` is the row `http ls` prints; `ls --json`
+    /// has `collection` / `folder` / `name` for a root request, a
+    /// foldered one and a name holding `/`.
+    #[test]
+    fn the_import_path_is_the_ls_row_and_ls_json_names_its_parts() {
+        let fx = Fixture::new();
+        let env = fx.env();
+        let out = verb(
+            &env,
+            &[
+                "import",
+                "--curl",
+                "curl -X POST https://h.test/v1/items",
+                "--json",
+            ],
+        );
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        let path = out.value["path"].as_str().unwrap().to_string();
+        assert_eq!(path, "curl/POST /v1/items");
+        let ls = verb(&env, &["ls"]);
+        assert!(
+            ls.stdout
+                .lines()
+                .any(|l| l.split("  ").map(str::trim).any(|c| c == path)),
+            "{}",
+            ls.stdout
+        );
+        let rows = verb(&env, &["ls", "--json"]).value;
+        let row = |p: &str| {
+            rows.as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["path"] == p)
+                .unwrap_or_else(|| panic!("{p} in {rows}"))
+                .clone()
+        };
+        let r = row(&path);
+        assert_eq!(
+            (&r["collection"], &r["folder"], &r["name"], &r["method"]),
+            (
+                &json!("curl"),
+                &serde_json::Value::Null,
+                &json!("POST /v1/items"),
+                &json!("POST")
+            )
+        );
+        let r = row("api/ping");
+        assert_eq!(
+            (&r["collection"], &r["folder"], &r["name"]),
+            (&json!("api"), &serde_json::Value::Null, &json!("ping"))
+        );
+        let r = row("api/users/list");
+        assert_eq!(
+            (&r["collection"], &r["folder"], &r["name"]),
+            (&json!("api"), &json!("users"), &json!("list"))
+        );
     }
 
     /// `http ls` lists the two-folder fixture in tree order (folders in

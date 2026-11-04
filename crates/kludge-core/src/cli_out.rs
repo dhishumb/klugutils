@@ -464,6 +464,38 @@ mod tests {
                 &["providers", "show", "provider-001", "--json"],
                 &["providers", "show"],
             ),
+            (
+                &[
+                    "import",
+                    "--curl",
+                    "curl https://h.test/x",
+                    "--dry-run",
+                    "--json",
+                ],
+                &["import", "--curl"],
+            ),
+            (
+                &[
+                    "import",
+                    "--curl",
+                    "curl https://h.test/x",
+                    "--collection",
+                    "new",
+                    "--folder",
+                    "a/b",
+                    "--name",
+                    "x",
+                    "--replace",
+                    "--json",
+                ],
+                &[
+                    "import",
+                    "--curl",
+                    "curl https://h.test/x",
+                    "--collection",
+                    "a/b",
+                ],
+            ),
         ];
         for (ok, bad) in rows {
             let out = run(ok);

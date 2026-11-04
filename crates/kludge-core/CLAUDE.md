@@ -1654,6 +1654,27 @@ more of them under load (counting them failed the test there).
   answers before the store opens), then opens and execs. Tests drive
   `run_verb(env, args)` in-process over a temp store.
 
+**`http import --curl`** (`http_cmd.rs`; not a `VERBS` row - `import`
+keeps its path form - but the contract: `IMPORT_USAGE` is
+`usage_of("import")`, so its usage errors and the completion's flags
+come from it; `import --help` / `-h` prints it on stdout, exit 0).
+`parse_curl_import` (pure, `Args`: `--curl <cmd|->`, `--collection`,
+`--folder`, `--name`, `--replace`, `--dry-run`, `--json`; the options
+through `CurlImportOpts::checked`; a command not starting `curl` is a
+usage error) -> `curl_text` (`-` = stdin, read only after the parse;
+trimmed, checked again) -> `curl_import_out(cmd, text, save)`: a dry run
+is `kludge_tab_http::import::preview_curl` (no store, no server); else
+`save_curl` - `client::http_curl_import` (`ClientMsg::HttpCurlImport`,
+saved before the reply) with a server running, else the store opened
+here (`EnvStore::prepare` first) and `import_curl`. Stdout: the path
+(`--json`: `{collection, folder, name, path, created_collection}`);
+stderr ``http import: added `<name>` in <coll>/<folder>`` (`(new
+collection)`, `(through the running server)`); a failure is one
+`http import: ...` line, exit 1. No temp file. `run_verb` (tests)
+routes `import` here over the fixture's store. `ls --json` rows carry
+`collection` / `folder` / `name` (`RequestRow`); the completion's
+`folders` / `collections` / `folders_in` read those, never split a path.
+
 **HTTP verbs** (`http_cmd.rs`, feature `tab-http`): `ls`, `show`, `send`,
 `token`, `curl`, `code`, `hurl`, `history [show]`, `providers [show]` over the
 `kludge_tab_http::*_headless` functions (the tab driven without a
@@ -1680,7 +1701,15 @@ recording bodies, the Adapt mocks behind a `CloudValkeyReader`;
 `curl_and_code`, `providers_list_show_and_send`,
 `providers_without_the_cloud_addon`, `hurl_exports_and_runs_a_fake_hurl`
 - a fake `hurl` on the profile's `[env]` `PATH` recording argv, the
-variables file, its mode and the child env),
+variables file, its mode and the child env; `import_curl_flags_parse`,
+`import_curl_into_a_new_collection_and_folder`,
+`a_taken_name_exits_1_and_replace_overwrites`,
+`dry_run_writes_nothing_and_masks`,
+`the_import_path_is_the_ls_row_and_ls_json_names_its_parts`),
+`server::tests::http_curl_import_is_saved_before_the_reply` (a
+read-only open of the server's store file lists the request the reply
+names - what a separate `kludge http ls` sees),
+`completions::tests::http_import_completes_the_curl_flags_collections_and_folders`,
 `edit_args::tests::kl_http_is_the_tab_and_kl_http_ls_the_subcommand`.
 
 **Notes verbs** (`notes_cmd.rs`, feature `tab-notes`; `cli_out`'s gate is

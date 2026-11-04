@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 17;
+pub const PROTOCOL_VERSION: u32 = 18;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -276,6 +276,50 @@ pub enum EnvEdited {
     Unset { removed: Vec<(String, String)> },
 }
 
+/// `kludge http import --curl`'s request (protocol 18): the command
+/// itself (sent over the 0600 socket, never written to a file) and where
+/// the request goes. `None` = the default: the `curl` collection, its
+/// root, `METHOD /path`. The command often holds a credential: the
+/// `Debug` below shows its length only.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurlImport {
+    pub text: String,
+    pub collection: Option<String>,
+    /// `a/b`.
+    pub folder: Option<String>,
+    pub name: Option<String>,
+    /// Overwrite a request of that name in that folder.
+    pub replace: bool,
+}
+
+impl std::fmt::Debug for CurlImport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CurlImport")
+            .field(
+                "text",
+                &format_args!("<{} bytes, not shown>", self.text.len()),
+            )
+            .field("collection", &self.collection)
+            .field("folder", &self.folder)
+            .field("name", &self.name)
+            .field("replace", &self.replace)
+            .finish()
+    }
+}
+
+/// What a [`CurlImport`] saved.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurlImported {
+    pub collection: String,
+    /// `a/b`, `None` at the collection's root.
+    pub folder: Option<String>,
+    pub name: String,
+    /// `collection/folder/name`, as `kludge http ls` prints it.
+    pub path: String,
+    pub created_collection: bool,
+    pub replaced: bool,
+}
+
 /// One file `kludge <file>[:line[:col]]` asks to edit: `path` absolute
 /// (resolved in the client's cwd, never the server's), `line` / `col`
 /// 1-based.
@@ -435,6 +479,14 @@ pub enum ClientMsg {
     NotesAdd {
         note: NoteDraft,
     },
+    /// Import one curl command into the HTTP tab's store (control
+    /// connection only; protocol 18): `kludge http import --curl` sends
+    /// this when a server runs, so every session's HTTP tab re-reads its
+    /// collections. Saved before the reply: answered with
+    /// [`ServerMsg::HttpCurlImported`] or `Refused { reason }` (a taken
+    /// name without `replace`, a command kludge cannot read: nothing
+    /// saved).
+    HttpCurlImport(CurlImport),
 }
 
 /// Server → client.
@@ -516,4 +568,7 @@ pub enum ServerMsg {
     NoteAdded { id: String },
     /// Reply to [`ClientMsg::EnvEdit`]: saved.
     EnvEditOk(EnvEdited),
+    /// Reply to [`ClientMsg::HttpCurlImport`]: saved (the row is in the
+    /// store before this is sent).
+    HttpCurlImported(CurlImported),
 }

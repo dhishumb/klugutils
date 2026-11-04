@@ -76,6 +76,18 @@ without `tab-http` refuses). Sessions follow through the collections
 generation (`import::collections_generation`) and, for environments, the
 env store's.
 
+`ClientMsg::HttpCurlImport(CurlImport { text, collection, folder, name,
+replace })` (v18, control only) is `kludge http import --curl` against a
+running server: the command itself rides the 0600 socket (no temp
+file); the server runs `kludge_tab_http::import::import_curl` on its
+store and answers - after the row is written -
+`HttpCurlImported(CurlImported { collection, folder, name, path,
+created_collection, replaced })` or `Refused { reason }` (a taken name
+without `replace`, bad options, no URL: nothing saved). `CurlImport`'s
+`Debug` is hand-written and shows the command's length only
+(`a_curl_import_debug_never_shows_the_command`); the server's log line
+names the request's path, never the command.
+
 `ClientMsg::OpenTab { name }` (v6, attached clients) is sent right
 after `Attached` by `kludge config edit` with a server running
 (`ClientMode::NewWithTab("Settings")`): `WireFrontend::absorb` parks
@@ -171,7 +183,10 @@ a plain copy of the Notes tab's `NewNote`) to 15;
 `ClientMsg::OpenFiles` / `OpenFileTarget` and `ServerMsg::Quit { code }`
 (the edit session, codec test `edit_session_messages_round_trip`) to 16;
 `ClientMsg::EnvEdit` / `EnvEdit` / `ServerMsg::EnvEditOk(EnvEdited)`
-(`kludge profile set` / `unset`) to 17.
+(`kludge profile set` / `unset`) to 17; `ClientMsg::HttpCurlImport` /
+`CurlImport` / `ServerMsg::HttpCurlImported(CurlImported)` (`kludge http
+import --curl`; codec tests `control_messages_round_trip`,
+`welcome_carries_client_settings`, `the_protocol_is_18`) to 18.
 
 ## Why the cell types are mirrored
 

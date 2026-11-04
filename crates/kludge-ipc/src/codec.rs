@@ -194,6 +194,22 @@ mod tests {
             ServerMsg::EnvEditOk(crate::proto::EnvEdited::Unset {
                 removed: vec![("env".into(), "A".into()), ("http".into(), "B".into())],
             }),
+            ServerMsg::HttpCurlImported(crate::proto::CurlImported {
+                collection: "shop".into(),
+                folder: Some("a/b".into()),
+                name: "POST /v1/items".into(),
+                path: "shop/a/b/POST /v1/items".into(),
+                created_collection: true,
+                replaced: false,
+            }),
+            ServerMsg::HttpCurlImported(crate::proto::CurlImported {
+                collection: "curl".into(),
+                folder: None,
+                name: "GET /".into(),
+                path: "curl/GET /".into(),
+                created_collection: false,
+                replaced: true,
+            }),
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();
@@ -283,6 +299,20 @@ mod tests {
                     keys: vec!["A".into(), "B".into()],
                 },
             },
+            ClientMsg::HttpCurlImport(crate::proto::CurlImport {
+                text: "curl -H 'Authorization: Bearer t' https://h.test/v1/items".into(),
+                collection: Some("shop".into()),
+                folder: Some("a/b".into()),
+                name: Some("POST /v1/items".into()),
+                replace: true,
+            }),
+            ClientMsg::HttpCurlImport(crate::proto::CurlImport {
+                text: "curl https://h.test/".into(),
+                collection: None,
+                folder: None,
+                name: None,
+                replace: false,
+            }),
         ] {
             let mut buf = Vec::new();
             write_msg(&mut buf, &msg).unwrap();
@@ -449,5 +479,28 @@ mod tests {
         let shown = format!("{msg:?}");
         assert!(shown.contains("API_KEY"), "{shown}");
         assert!(!shown.contains("hunter2"), "{shown}");
+    }
+
+    /// The curl command often holds a credential: a `Debug` of the
+    /// request (a log line, a panic) shows its length, never its text.
+    #[test]
+    fn a_curl_import_debug_never_shows_the_command() {
+        let msg = ClientMsg::HttpCurlImport(crate::proto::CurlImport {
+            text: "curl -H 'Authorization: Bearer hunter2-token' https://h.test/x".into(),
+            collection: Some("shop".into()),
+            folder: None,
+            name: Some("list".into()),
+            replace: false,
+        });
+        let shown = format!("{msg:?}");
+        assert!(shown.contains("shop") && shown.contains("list"), "{shown}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(!shown.contains("h.test"), "{shown}");
+    }
+
+    /// `HttpCurlImport` / `HttpCurlImported` changed the protocol's shape.
+    #[test]
+    fn the_protocol_is_18() {
+        assert_eq!(crate::proto::PROTOCOL_VERSION, 18);
     }
 }

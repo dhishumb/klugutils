@@ -350,9 +350,9 @@ impl Names {
             .collect()
     }
 
-    /// Every request's `collection/folder/name`, in tree order.
+    /// Every request, in tree order (`kl http ls`'s rows).
     #[cfg(feature = "tab-http")]
-    fn requests(&self) -> Vec<String> {
+    fn request_rows(&self) -> Vec<kludge_tab_http::RequestRow> {
         let Some(kv) = self.kv() else {
             return Vec::new();
         };
@@ -361,15 +361,48 @@ impl Names {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread().build() else {
             return Vec::new();
         };
-        kludge_tab_http::list_headless(kv, rt.handle().clone(), "")
-            .map(|rows| rows.into_iter().map(|r| r.path).collect())
-            .unwrap_or_default()
+        kludge_tab_http::list_headless(kv, rt.handle().clone(), "").unwrap_or_default()
+    }
+
+    /// Every request's `collection/folder/name`, in tree order.
+    #[cfg(feature = "tab-http")]
+    fn requests(&self) -> Vec<String> {
+        self.request_rows().into_iter().map(|r| r.path).collect()
     }
 
     /// Every `collection` and `collection/folder` the requests are in.
     #[cfg(feature = "tab-http")]
     fn folders(&self) -> Vec<String> {
-        folders_of(&self.requests())
+        folders_of(&self.request_rows())
+    }
+
+    /// The collections' names (`import --curl --collection`).
+    #[cfg(feature = "tab-http")]
+    fn collections(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for r in self.request_rows() {
+            if !out.contains(&r.collection) {
+                out.push(r.collection);
+            }
+        }
+        out
+    }
+
+    /// The folders of `collection` (any case), without its name
+    /// (`import --curl --folder`).
+    #[cfg(feature = "tab-http")]
+    fn folders_in(&self, collection: &str) -> Vec<String> {
+        let rows: Vec<_> = self
+            .request_rows()
+            .into_iter()
+            .filter(|r| r.collection.eq_ignore_ascii_case(collection))
+            .collect();
+        let prefix = rows.first().map(|r| r.collection.len() + 1).unwrap_or(0);
+        folders_of(&rows)
+            .into_iter()
+            .filter_map(|f| f.get(prefix..).map(str::to_string))
+            .filter(|f| !f.is_empty())
+            .collect()
     }
 
     /// The saved provider entries' names (never the Valkey listing).
@@ -454,14 +487,21 @@ impl Names {
 /// `paths`' parents: `api`, `api/users` for `api/users/list`, each once,
 /// in order.
 #[cfg(feature = "tab-http")]
-fn folders_of(paths: &[String]) -> Vec<String> {
+fn folders_of(rows: &[kludge_tab_http::RequestRow]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for p in paths {
-        for (i, _) in p.match_indices('/') {
-            let f = &p[..i];
-            if !out.iter().any(|o| o == f) {
-                out.push(f.to_string());
-            }
+    let mut add = |f: String| {
+        if !out.contains(&f) {
+            out.push(f);
+        }
+    };
+    // From the row's parts, never by splitting `path`: a request name
+    // may hold a `/` (`POST /v1/items`).
+    for r in rows {
+        add(r.collection.clone());
+        let mut acc = r.collection.clone();
+        for level in r.folder.iter().flat_map(|f| f.split('/')) {
+            acc = format!("{acc}/{level}");
+            add(acc.clone());
         }
     }
     out
@@ -700,6 +740,13 @@ fn http_words(n: &Names, rest: &[String], cur: &str) -> Vec<String> {
                 .collect(),
             "--provider" => n.providers(),
             "--preset" => n.presets(profile),
+            "--collection" => n.collections(),
+            "--folder" => n.folders_in(
+                rest.windows(2)
+                    .rev()
+                    .find(|w| w[0] == "--collection")
+                    .map_or(kludge_tab_http::import::CURL_COLLECTION, |w| w[1].as_str()),
+            ),
             _ => Vec::new(),
         },
         |i, pos| match (verb.as_str(), i) {
@@ -934,6 +981,68 @@ mod tests {
         );
         assert!(candidates(&n, false, &w("http token -")).contains(&"--preset".to_string()));
         assert_eq!(candidates(&n, false, &w("http pre")), ["presets"]);
+    }
+
+    /// `http import` completes `--curl`'s flags (from its usage line),
+    /// `--collection` the collections, `--folder` that collection's
+    /// folders; a request name holding `/` makes no folder.
+    #[cfg(feature = "tab-http")]
+    #[test]
+    fn http_import_completes_the_curl_flags_collections_and_folders() {
+        let fx = crate::http_cmd::tests::Fixture::new();
+        kludge_tab_http::import::import_curl(
+            &fx.kv,
+            "curl -X POST https://h.test/v1/items",
+            &kludge_tab_http::import::CurlImportOpts::default(),
+        )
+        .unwrap();
+        let f = flags_of(crate::http_cmd::usage_of("import"));
+        for (flag, takes) in [
+            ("--link", false),
+            ("--curl", true),
+            ("--collection", true),
+            ("--folder", true),
+            ("--name", true),
+            ("--replace", false),
+            ("--dry-run", false),
+            ("--json", false),
+        ] {
+            assert!(f.contains(&(flag.to_string(), takes)), "{flag} in {f:?}");
+        }
+        let ro = Arc::new(
+            kludge_storage::SqliteStore::open_read_only(fx.dir.join("kludge.db")).unwrap(),
+        );
+        let n = Names::over(ro.clone(), ro);
+        let v = candidates(&n, false, &w("http import --curl x --"));
+        for want in [
+            "--collection",
+            "--folder",
+            "--name",
+            "--replace",
+            "--dry-run",
+        ] {
+            assert!(v.iter().any(|t| t == want), "{want} in {v:?}");
+        }
+        assert_eq!(
+            candidates(&n, false, &w("http import --curl x --collection ")),
+            ["api", "curl", "providers"]
+        );
+        assert_eq!(
+            candidates(
+                &n,
+                false,
+                &w("http import --curl x --collection api --folder ")
+            ),
+            ["users", "admin"]
+        );
+        assert!(
+            candidates(&n, false, &w("http import --curl x --folder ")).is_empty(),
+            "the curl collection has no folder: `POST /v1/items` is a name"
+        );
+        assert_eq!(
+            candidates(&n, false, &w("http ls ")),
+            ["api", "api/users", "api/admin", "curl", "providers"]
+        );
     }
 
     /// `kl cloud s3 ls` / `ddb scan` complete the names the profile

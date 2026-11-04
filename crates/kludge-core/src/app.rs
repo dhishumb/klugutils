@@ -3858,8 +3858,18 @@ pub(crate) mod test_support {
     }
 
     fn build_test_services(config: Config) -> Services {
+        build_test_services_in(config, &crate::search::test_dir("store"))
+    }
+
+    /// A fresh `Services` over the store `<dir>/kludge.db`, for a test
+    /// that also opens that file itself (as another process would).
+    #[cfg(feature = "tab-http")]
+    pub(crate) fn test_services_in(dir: &std::path::Path) -> Arc<Services> {
+        Arc::new(build_test_services_in(Config::default(), dir))
+    }
+
+    fn build_test_services_in(config: Config, dir: &std::path::Path) -> Services {
         let rt = runtime();
-        let dir = crate::search::test_dir("store");
         let db =
             Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).expect("sqlite"));
         let kv: Arc<dyn KvStore> = db.clone();

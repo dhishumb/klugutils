@@ -218,6 +218,7 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
             }
         }
         ClientMsg::HttpImport { path, link } => http_import(services, &path, link),
+        ClientMsg::HttpCurlImport(req) => http_curl_import(services, &req),
         ClientMsg::BundleImport { text, mode, only } => bundle_import(services, &text, &mode, only),
         ClientMsg::DbOp(op) => match crate::db_cmd::perform(&*services.kv, &op) {
             Ok(lines) => {
@@ -232,7 +233,7 @@ fn handle_control(msg: ClientMsg, services: &Services, registry: &Registry) -> S
         ClientMsg::NotesAdd { note } => notes_add(services, note),
         _ => ServerMsg::Refused {
             reason:
-                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / EnvEdit / BundleImport / DbOp / KgIndex / HttpImport / NotesAdd)"
+                "expected a control request (EndSession / EndDetached / Status / ConfigPut / EnvPut / EnvEdit / BundleImport / DbOp / KgIndex / HttpImport / HttpCurlImport / NotesAdd)"
                     .into(),
         },
     }
@@ -355,6 +356,49 @@ fn http_import(services: &Services, path: &std::path::Path, link: bool) -> Serve
 
 #[cfg(not(feature = "tab-http"))]
 fn http_import(_: &Services, _: &std::path::Path, _: bool) -> ServerMsg {
+    ServerMsg::Refused {
+        reason: "this kludge was built without the HTTP tab (feature tab-http)".into(),
+    }
+}
+
+/// `ClientMsg::HttpCurlImport`: `kludge http import --curl` against a
+/// running server, the same store step as the CLI's direct path
+/// (`import_curl`), saved before the reply. The log names the request's
+/// path only - never the command, which may hold a credential.
+#[cfg(feature = "tab-http")]
+fn http_curl_import(services: &Services, req: &kludge_ipc::CurlImport) -> ServerMsg {
+    let opts = kludge_tab_http::import::CurlImportOpts {
+        collection: req.collection.clone(),
+        folder: req.folder.clone(),
+        name: req.name.clone(),
+        replace: req.replace,
+    };
+    match kludge_tab_http::import::import_curl(&services.kv, &req.text, &opts) {
+        Ok(done) => {
+            eprintln!(
+                "kludge server: {} `{}` (`kludge http import --curl`)",
+                if done.replaced {
+                    "replaced"
+                } else {
+                    "imported"
+                },
+                done.path
+            );
+            ServerMsg::HttpCurlImported(kludge_ipc::CurlImported {
+                collection: done.collection,
+                folder: done.folder,
+                name: done.name,
+                path: done.path,
+                created_collection: done.created_collection,
+                replaced: done.replaced,
+            })
+        }
+        Err(reason) => ServerMsg::Refused { reason },
+    }
+}
+
+#[cfg(not(feature = "tab-http"))]
+fn http_curl_import(_: &Services, _: &kludge_ipc::CurlImport) -> ServerMsg {
     ServerMsg::Refused {
         reason: "this kludge was built without the HTTP tab (feature tab-http)".into(),
     }
@@ -1622,6 +1666,77 @@ mod tests {
                 .contains("## Decisions\n- [[Decision: one actor]]")
         );
         assert_eq!(services.after_index(), 0, "unchanged: nothing written");
+    }
+
+    /// Pluck's question: with a server running, is the import saved and
+    /// visible to a separate `kludge http ls` process by the time `import`
+    /// exits 0? The handler writes before it replies, so the reply means
+    /// the row is in the file: a separate read-only open of the store (what
+    /// `http ls` / the completion do from another process) lists it at
+    /// once. A taken `--name` is refused with nothing written; `replace`
+    /// overwrites; the reason names the flag.
+    #[cfg(feature = "tab-http")]
+    #[test]
+    fn http_curl_import_is_saved_before_the_reply() {
+        let dir = crate::search::test_dir("curl-import-server");
+        let services = crate::app::test_support::test_services_in(&dir);
+        let registry = Arc::new(Registry::new());
+        let req = |name: Option<&str>, replace: bool| {
+            ClientMsg::HttpCurlImport(kludge_ipc::CurlImport {
+                text: "curl -H 'Authorization: Bearer tok-SECRET' https://h.test/v1/items".into(),
+                collection: Some("shop".into()),
+                folder: Some("orders/new".into()),
+                name: name.map(String::from),
+                replace,
+            })
+        };
+        let g = kludge_tab_http::import::collections_generation();
+        let reply = handle_control(req(Some("list items"), false), &services, &registry);
+        let done = match reply {
+            ServerMsg::HttpCurlImported(d) => d,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            done,
+            kludge_ipc::CurlImported {
+                collection: "shop".into(),
+                folder: Some("orders/new".into()),
+                name: "list items".into(),
+                path: "shop/orders/new/list items".into(),
+                created_collection: true,
+                replaced: false,
+            }
+        );
+        assert!(kludge_tab_http::import::collections_generation() > g);
+        // Another process's view: a read-only open of the same file, and
+        // `http ls`'s own listing over it.
+        let ro: Arc<dyn kludge_storage::KvStore> =
+            Arc::new(kludge_storage::SqliteStore::open_read_only(dir.join("kludge.db")).unwrap());
+        let rt = crate::app::test_support::runtime();
+        let rows = kludge_tab_http::list_headless(ro, rt.clone(), "").unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r.path == done.path)
+            .unwrap_or_else(|| panic!("{} in {rows:?}", done.path));
+        assert_eq!(row.url, "https://h.test/v1/items");
+        // Taken: refused, nothing written; replace overwrites.
+        let before = services.kv.iter("http/collections", 0, usize::MAX).unwrap();
+        match handle_control(req(Some("list items"), false), &services, &registry) {
+            ServerMsg::Refused { reason } => assert_eq!(
+                reason,
+                "request `list items` already exists in shop/orders/new (--replace overwrites it)"
+            ),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            services.kv.iter("http/collections", 0, usize::MAX).unwrap(),
+            before
+        );
+        match handle_control(req(Some("list items"), true), &services, &registry) {
+            ServerMsg::HttpCurlImported(d) => assert!(d.replaced && !d.created_collection),
+            other => panic!("{other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// `kludge http import` against a running server: the collection row

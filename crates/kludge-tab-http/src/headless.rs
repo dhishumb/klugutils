@@ -176,6 +176,13 @@ pub struct RequestRow {
     pub path: String,
     /// As stored (`{{KEY}}` kept).
     pub url: String,
+    /// The collection's name.
+    pub collection: String,
+    /// `a/b`, `None` at the collection's root.
+    pub folder: Option<String>,
+    /// The request's name - it may hold a `/` (`POST /v1/items`), so a
+    /// client reads these three, never splits `path`.
+    pub name: String,
 }
 
 /// The requests under `target` (`""` = every collection; `collection` or
@@ -207,6 +214,9 @@ pub fn list_headless(
                 method: r.method.to_ascii_uppercase(),
                 path: format!("{}/{}", c.name, request_rel(r)),
                 url: r.url.clone(),
+                collection: c.name.clone(),
+                folder: (!r.folder.is_empty()).then(|| r.folder.clone()),
+                name: r.name.clone(),
             });
         }
     }

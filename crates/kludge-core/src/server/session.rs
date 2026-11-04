@@ -530,7 +530,8 @@ impl WireFrontend {
                 | ClientMsg::DbOp(_)
                 | ClientMsg::KgIndex { .. }
                 | ClientMsg::NotesAdd { .. }
-                | ClientMsg::HttpImport { .. },
+                | ClientMsg::HttpImport { .. }
+                | ClientMsg::HttpCurlImport(_),
             ) => None,
         }
     }

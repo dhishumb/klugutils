@@ -578,9 +578,41 @@ request + response panes; `captures_input` while open), `gr` reopens.
 `parse_curl` (lib.rs) gained `-F`; `apply_curl` is shared by `I` and a
 URL-field paste (`paste_curl_into_url`, in `insert_pasted_text`).
 `import::Format::Curl` (a file starting `curl`) adds a request to the
-`curl` collection (`add_curl_request`); `kludge http import --curl`
-writes the command to a temp file and imports that path, so the server
-route (`ClientMsg::HttpImport`) needed no new message.
+`curl` collection (`add_curl_request` -> `curl_import::place_request`
+with the default options).
+
+**`kludge http import --curl`** (`import/curl_import.rs`, re-exported
+from `import`): `import_curl(kv, text, &CurlImportOpts { collection,
+folder, name, replace }) -> CurlImported { collection, folder, name,
+path, created_collection, replaced }`. `CurlImportOpts::checked` tidies
+and refuses (empty / `/` in the collection, an empty folder level, an
+empty name; the message names the flag - the CLI's usage error, the
+server's refusal). `place_request`: the collection matched exactly, then
+any case, else made (`created_collection`); the folder level by level in
+any case (`resolve_folder`), else made; the name `--name` else `METHOD
+/path`; a clash in that folder (any case) is overwritten in place with
+`replace`, refused when the name was given (``request `x` already
+exists in <coll>/<folder> (--replace overwrites it)``), made unique
+(`unique_name`) when it is the default. `path` = `collection/folder/name`,
+`list_headless`'s. One `save_row` (the generation bump). The CLI has
+no temp file any more: the command goes over the wire
+(`ClientMsg::HttpCurlImport`, protocol 18) or straight to the store.
+`preview_curl(text, name) -> CurlPreview { method, url, name, headers,
+query, body: PreviewBody { kind, preview }, auth }` is `--dry-run`:
+nothing read or written; each header / query pair through
+`kludge_storage::mask_value` as a `{key, value, secret}` object (the DB
+view's rule: `is_masked_var`, the credential headers), a JSON body
+through `mask_value` then compact, a form body pair by pair, a URL's
+userinfo password masked, the preview cut at `PREVIEW_CHARS` (200, `...`
+included); `kind` `json` / `form` (urlencoded, `--data-urlencode`,
+multipart) / `text` / `none` (a Raw body without a Content-Type is
+sniffed: JSON, then `k=v&...`); `auth` `bearer` / `basic` (`-u
+user:pass`, `Authorization: Basic`) / `None`. `is_curl_command` is the
+format detection's rule. Tests: `import::curl_import::tests`
+(`the_options_are_checked_and_tidied`,
+`a_name_folder_and_collection_place_the_request`,
+`the_default_name_is_made_unique_a_given_one_is_refused`,
+`the_preview_masks_and_names_the_auth`).
 
 **Response tools** (`resp_tools.rs`): `RespView` gained `filter_input`,
 `filter` (its doc replaces the body: `resp_doc()` is filtered,
@@ -1031,7 +1063,10 @@ profile's `[http]` part in memory. `request_of_path` resolves
 `resolve_run_target`, then `folder/name` exact, then any case; a miss
 names ten candidates); `load_path` = `load_request` (never
 `open_request_tab`: that saves the strip). Then, through the tab's own
-code: `list_headless` (`requests_in_order`, no profile read),
+code: `list_headless` (`requests_in_order`, no profile read; a
+`RequestRow { method, path, url, collection, folder, name }` -
+`folder` `None` at the root - so a caller never splits `path`: a name may
+hold `/`),
 `show_headless` (`codegen::resolve` over `live_job`; masked unless
 `reveal`: every value of a secret var - flagged or `is_secret_key` - of
 the active profile, `shared` and the collection, `Authorization`
