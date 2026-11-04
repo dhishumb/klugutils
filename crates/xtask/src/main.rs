@@ -36,6 +36,37 @@ fn workspace_root() -> PathBuf {
         .unwrap()
 }
 
+/// Executables besides `ermine` (and the macOS helpers) that ship next to it.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const BUNDLED_BINS: [&str; 3] = ["ermine-cli", "ermine-extras", "ermine-example-tabs"];
+
+/// The example RPC scripts and the SDKs they import, `(source, destination)` relative to
+/// the repository and to the bundle's plugin directory. Each script looks for its SDK in
+/// `../sdks/` (this layout) before `../../sdks/` (the repository's).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const PLUGINS: &[(&str, &str)] = &[
+    ("examples/python/tab_search.py", "python/tab_search.py"),
+    ("examples/python/pass_fill.py", "python/pass_fill.py"),
+    ("examples/node/reader.js", "node/reader.js"),
+    ("sdks/python/ermine.py", "sdks/python/ermine.py"),
+    ("sdks/node/index.js", "sdks/node/index.js"),
+    ("sdks/node/package.json", "sdks/node/package.json"),
+];
+
+/// Copy [`PLUGINS`] into `dest` (replaced as a whole, so a dropped file goes too).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn copy_plugins(root: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+    if dest.exists() {
+        std::fs::remove_dir_all(dest)?;
+    }
+    for (from, to) in PLUGINS {
+        let to = dest.join(to);
+        std::fs::create_dir_all(to.parent().unwrap())?;
+        std::fs::copy(root.join(from), &to).with_context(|| format!("copying {from}"))?;
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 fn bundle(release: bool) -> Result<()> {
     use cef::build_util::mac::{BundleInfo, bundle};
@@ -60,6 +91,10 @@ fn bundle(release: bool) -> Result<()> {
         "ermine-extras",
         "--bin",
         "ermine-extras",
+        "-p",
+        "ermine-example-tabs",
+        "--bin",
+        "ermine-example-tabs",
     ]);
     if release {
         cmd.arg("--release");
@@ -105,14 +140,19 @@ fn bundle(release: bool) -> Result<()> {
     std::fs::rename(&staging, &final_app)?;
     browser_plist(&final_app.join("Contents").join("Info.plist"))?;
     // The RPC client ships inside the bundle (install.sh puts a launcher on PATH), and so
-    // does ermine-extras, which Ermine starts itself (`extras.enabled`).
-    for bin in ["ermine-cli", "ermine-extras"] {
+    // do ermine-extras, which Ermine starts itself (`extras.enabled`), and the plugins
+    // config.toml's commented `startup` lines name (`copy_plugins`).
+    for bin in BUNDLED_BINS {
         std::fs::copy(
             target_path.join(bin),
             final_app.join("Contents").join("MacOS").join(bin),
         )
         .with_context(|| format!("copying {bin}"))?;
     }
+    copy_plugins(
+        &root,
+        &final_app.join("Contents").join("Resources").join("plugins"),
+    )?;
     println!("bundle ready: {}", final_app.display());
     Ok(())
 }
@@ -181,6 +221,10 @@ fn bundle(release: bool) -> Result<()> {
         "ermine-extras",
         "--bin",
         "ermine-extras",
+        "-p",
+        "ermine-example-tabs",
+        "--bin",
+        "ermine-example-tabs",
     ]);
     if release {
         cmd.arg("--release");
@@ -194,13 +238,14 @@ fn bundle(release: bool) -> Result<()> {
         cef::build_util::linux::bundle(&app_dir, &root.join("target").join(profile), "ermine")
             .map_err(|e| anyhow::anyhow!("{e}"))
             .context("assembling bundle")?;
-    for bin in ["ermine-cli", "ermine-extras"] {
+    for bin in BUNDLED_BINS {
         std::fs::copy(
             root.join("target").join(profile).join(bin),
             app_dir.join(bin),
         )
         .with_context(|| format!("copying {bin}"))?;
     }
+    copy_plugins(&root, &app_dir.join("plugins"))?;
     std::fs::copy(
         root.join("assets").join("ermine.png"),
         app_dir.join("ermine.png"),

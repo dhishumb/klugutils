@@ -8,10 +8,19 @@ line (or the entry's basename) the username. `-u` fills only the username. Field
 filled by JavaScript: the first password input and the text input before it.
 """
 import os
+import shutil
 import subprocess
 import sys
 
-sys.path.insert(0, os.environ.get("ERMINE_SDK", os.path.join(os.path.dirname(__file__), "..", "..", "sdks", "python")))
+# No __pycache__ next to the SDK: in Ermine's bundle that would change the signed app.
+sys.dont_write_bytecode = True
+# ERMINE_SDK, else the SDK beside the scripts: plugins/sdks in Ermine's bundle, sdks/ in
+# the repository (or an installed ermine-sdk).
+_here = os.path.dirname(os.path.abspath(__file__))
+sys.path[:0] = [os.environ["ERMINE_SDK"]] if os.environ.get("ERMINE_SDK") else [
+    os.path.join(_here, "..", "sdks", "python"),
+    os.path.join(_here, "..", "..", "sdks", "python"),
+]
 import ermine  # noqa: E402
 
 STORE = os.environ.get("PASSWORD_STORE_DIR", os.path.expanduser("~/.password-store"))
@@ -68,7 +77,12 @@ def pass_fill(inv):
     if not candidates:
         return [{"level": "error", "text": f"pass: no entry for {host}"}]
     entry = candidates[0] if len(candidates) == 1 else candidates[e.choose("pass entry:", candidates)]
-    out = subprocess.run(["pass", "show", entry], capture_output=True, text=True)
+    # Started from the Dock, Ermine (and so this script) has launchd's bare $PATH.
+    prog = shutil.which("pass", path=os.pathsep.join(
+        [os.environ.get("PATH", ""), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"]))
+    if not prog:
+        return [{"level": "error", "text": "pass: the pass program is not installed (brew install pass)"}]
+    out = subprocess.run([prog, "show", entry], capture_output=True, text=True)
     if out.returncode != 0:
         return [{"level": "error", "text": f"pass show {entry}: {out.stderr.strip()}"}]
     lines = out.stdout.splitlines()

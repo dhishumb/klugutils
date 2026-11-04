@@ -1266,6 +1266,70 @@ if head -1 "$tpl_home/config.toml" 2>/dev/null | grep -q '^# Ermine configuratio
 else
     fail "starter config.toml: $(head -3 "$tpl_home/config.toml" 2>&1)"
 fi
+# ...naming the bundle's plugins by their real paths, with config.example.toml (the same
+# template under its own header) and a starter extras.toml of comments next to it.
+tpl_line="#   \"python3 $bundle/plugins/python/tab_search.py\","
+if grep -qxF "$tpl_line" "$tpl_home/config.toml" &&
+    grep -qxF "#   \"$bundle/ermine-example-tabs\"," "$tpl_home/config.toml" &&
+    head -1 "$tpl_home/config.example.toml" 2>/dev/null | grep -q '^# config.example.toml' &&
+    grep -qxF "$tpl_line" "$tpl_home/config.example.toml" &&
+    head -1 "$tpl_home/extras.toml" 2>/dev/null | grep -q '^# ermine-extras configuration' &&
+    ! grep -qv '^#\|^$' "$tpl_home/extras.toml"; then
+    pass "starter config.toml names $bundle/plugins; config.example.toml and extras.toml written"
+else
+    fail "starter plugin lines: $(grep -n 'plugins\|example-tabs' "$tpl_home/config.toml" 2>&1 | head -4); files: $(ls "$tpl_home")"
+fi
+
+# --- the plugins in the bundle: config.toml's commented startup lines, uncommented, start
+# them; each registers its commands and binds its key (tab_search.py `,/`, reader.js `,r`).
+plugins_ok=yes
+for p in python/tab_search.py python/pass_fill.py node/reader.js sdks/python/ermine.py sdks/node/index.js; do
+    [[ -f $bundle/plugins/$p ]] || plugins_ok="no $p"
+done
+[[ -x $bundle/ermine-example-tabs ]] || plugins_ok="no ermine-example-tabs"
+if [[ $plugins_ok == yes ]]; then
+    pass "bundle has plugins/ (scripts and SDKs) and ermine-example-tabs"
+else
+    fail "bundle plugins: $plugins_ok"
+fi
+plug_home=$work/plugins
+mkdir -p "$plug_home"
+plug_lines=$(sed -n 's/^#   \("python3 .*tab_search.py",\)$/\1/p; s/^#   \(".*ermine-example-tabs",\)$/\1/p' "$tpl_home/config.toml")
+if command -v node >/dev/null; then
+    plug_lines+=$'\n'$(sed -n 's/^#   \("node .*reader.js",\)$/\1/p' "$tpl_home/config.toml")
+fi
+printf '"content.safety.lists" = []\nstartup = [\n%s\n]\n' "$plug_lines" >"$plug_home/config.toml"
+ERMINE_DIR=$plug_home "$bundle/ermine" about:blank ':later 60000 quit' >"$plug_home/ermine.log" 2>&1 &
+plug_pid=$!
+plug_bound() { [[ $(ERMINE_DIR=$plug_home cli ":bind $1" 2>/dev/null) == *"bound to '$2'"* ]]; }
+if ERMINE_DIR=$plug_home retry 60 has_tabs 1 && retry 20 plug_bound ,/ tab-search &&
+    [[ $(ERMINE_DIR=$plug_home cli ':tab-search blank' 2>&1) == "tab 1: "* ]]; then
+    pass "plugin tab_search.py from the starter's startup line: :tab-search (,/) answers"
+else
+    fail "plugin tab_search.py: $(ERMINE_DIR=$plug_home cli ':bind ,/' 2>&1); $(grep -a 'startup' "$plug_home/ermine.log" | tail -n 3)"
+fi
+if [[ $(ERMINE_DIR=$plug_home cli ':tab-count' 2>&1) == *": 1"* ]]; then
+    pass "plugin ermine-example-tabs: :tab-count answers"
+else
+    fail "plugin ermine-example-tabs: $(ERMINE_DIR=$plug_home cli ':tab-count' 2>&1)"
+fi
+if ! command -v node >/dev/null; then
+    echo "SKIP plugin reader.js (no node)"
+elif retry 20 plug_bound ,r reader; then
+    pass "plugin reader.js from the starter's startup line: :reader bound to ,r"
+else
+    fail "plugin reader.js: $(ERMINE_DIR=$plug_home cli ':bind ,r' 2>&1); $(grep -a 'reader\|startup' "$plug_home/ermine.log" | tail -n 3)"
+fi
+if [[ -z $(find "$bundle/plugins" -name __pycache__) ]]; then
+    pass "the Python plugins leave no __pycache__ in the bundle"
+else
+    fail "plugins: __pycache__ written into the bundle: $(find "$bundle/plugins" -name __pycache__)"
+fi
+ERMINE_DIR=$plug_home cli :quit >/dev/null 2>&1
+deadline=$((SECONDS + 10))
+while kill -0 "$plug_pid" 2>/dev/null && ((SECONDS < deadline)); do
+    sleep 0.2
+done
 
 # window.fullscreen: the window opens fullscreen (the page as wide as the screen; X11 needs a
 # window manager for it, so openbox runs for this check only), `fullscreen --leave` (what

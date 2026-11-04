@@ -10,6 +10,8 @@ them; `:help NAME` shows one in the browser).
 |---|---|---|
 | `~/.ermine/config.toml` | you | your settings, bindings, per-site overrides, startup scripts. Ermine writes it once, as a file of commented-out examples, when there is none (or only the one-line header Ermine wrote before 1.8.0), and never touches it again. |
 | `~/.ermine/autoconfig.toml` | Ermine | what `:set` and `:bind` change, loaded after `config.toml` |
+| `~/.ermine/config.example.toml` | Ermine | the `config.toml` this Ermine would write for a new user, rewritten at every start when it differs (a new version adds sections, such as the plugin lines). Never read: copy what you want from it into `config.toml`. |
+| `~/.ermine/extras.toml` | you | the settings of the bundled `ermine-extras` (`:jump`, `:prs`, `:term`). Ermine writes it once, every key commented out at its default, when there is none. |
 
 `ERMINE_DIR` moves the whole directory. A value is looked up in this order: `:set -t`
 (this run only), `autoconfig.toml`, `config.toml`, the default. So a `:set` wins over
@@ -517,6 +519,34 @@ its place.
 Each entry is a command line run once the first tab exists, with `ERMINE_RPC_SOCKET` and
 `ERMINE_DIR` set, typically an RPC script that adds commands ([RPC.md](RPC.md)). Commands
 and bindings a script adds go away when it exits.
+
+### Plugins
+
+Besides `ermine-extras`, the bundle ships four plugins, off until a `startup` line names
+them. The starter `config.toml` (and `config.example.toml`, for a `config.toml` that
+predates them) lists each one commented out, with this installation's path:
+
+| Plugin | Adds | Needs |
+|---|---|---|
+| `python3 PLUGINS/python/tab_search.py` | `:tab-search [TEXT]` (`,/`): focus the first tab or pane whose title or URL has the text; `:tab-dedupe`: close panes that repeat a URL | `python3` |
+| `python3 PLUGINS/python/pass_fill.py` | `:pass [-u]`: fill the login form from `pass` (`-u` the username only) | `python3`, `pass` |
+| `node PLUGINS/node/reader.js` | `:reader [-p]` (`,r`): the page's text in a clean tab (`-p` a pane); `:summarize`: a summary by Claude | `node`; `ANTHROPIC_API_KEY` for `:summarize` |
+| `BIN/ermine-example-tabs` | `:tab-sort`: sort the window's tabs by URL; `:tab-count`: tabs per host | nothing |
+
+`PLUGINS` is `/Applications/Ermine.app/Contents/Resources/plugins` on macOS and
+`~/.local/lib/ermine/plugins` on Linux; `BIN` is `/Applications/Ermine.app/Contents/MacOS`
+and `~/.local/lib/ermine`. The scripts find the SDKs they import next to them
+(`PLUGINS/sdks/`). On macOS, `python3` without Homebrew's or the Xcode command line tools
+is a stub that offers to install the tools, so none of the plugins runs by default.
+
+```toml
+startup = [
+  "python3 /Applications/Ermine.app/Contents/Resources/plugins/python/tab_search.py",
+]
+```
+
+A plugin's keys are bound only where nothing binds them already, as `ermine-extras` does.
+Their sources are under `examples/` in the repository, a starting point for your own.
 
 ## Search engines
 

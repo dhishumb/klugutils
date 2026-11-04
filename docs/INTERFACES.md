@@ -14,9 +14,12 @@ Every change to this list is called out in `CHANGELOG.md`. `tools/check-interfac
 
 | Path | What | Written by Ermine |
 |---|---|---|
-| `config.toml` | the user's configuration (below) | never |
+| `config.toml` | the user's configuration (below) | never, but for a starter of commented-out examples when it is missing |
+| `config.example.toml` | that starter as this version writes it, never read | yes, at every start when it differs |
+| `extras.toml` | the bundled `ermine-extras`' settings (`extras/README.md`) | once, every key commented out, when it is missing |
 | `autoconfig.toml` | `:set` / `:bind` overrides, loaded after `config.toml` | yes |
-| `sessions/<name>.toml` | sessions; `_autosave` (`auto_save.session`), `_restart` (`:restart`) and `_upgrade` (`install.sh --upgrade`) are Ermine's | yes || `quickmarks` | qutebrowser format: one `name url` per line | yes |
+| `sessions/<name>.toml` | sessions; `_autosave` (`auto_save.session`), `_restart` (`:restart`) and `_upgrade` (`install.sh --upgrade`) are Ermine's | yes |
+| `quickmarks` | qutebrowser format: one `name url` per line | yes |
 | `bookmarks.toml` | bookmarks with folders (below) | yes |
 | `bookmarks/urls` | qutebrowser's format, read once into the top level while `bookmarks.toml` does not exist | never |
 | `history.sqlite` | browsing history, qutebrowser's schema | yes |

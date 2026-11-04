@@ -9,6 +9,37 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Added
+
+- The example plugins ship with Ermine and the starter `config.toml` names them. They
+  lived only in a source checkout (`examples/`), so a user who installed a release had
+  no `:tab-search`, `:pass` or `:reader` to turn on, and the config Ermine wrote did
+  not mention them or `ermine-extras`. The bundle now carries `tab_search.py`
+  (`:tab-search` on `,/`, `:tab-dedupe`), `pass_fill.py` (`:pass`), `reader.js`
+  (`:reader` on `,r`, `:summarize`) with the Python and Node SDKs in `plugins/`
+  (`Ermine.app/Contents/Resources/plugins` on macOS, `~/.local/lib/ermine/plugins` on
+  Linux), and `ermine-example-tabs` (`:tab-sort`, `:tab-count`) next to `ermine`. The
+  starter `config.toml` has a Plugins section: `extras.enabled` with what `:jump`,
+  `:prs` and `:term` do, and a commented `startup` list with one line per plugin, its
+  installed path, keys and what it needs (python3, node, `pass`, `ANTHROPIC_API_KEY`).
+  They stay off until uncommented: on macOS a missing `python3` is a stub that pops up
+  the Xcode tools installer.
+- `~/.ermine/config.example.toml`: the starter `config.toml` as the running Ermine would
+  write it, rewritten at every start when it differs. Ermine never changes a
+  `config.toml` that is yours, so sections added since you got it (such as the plugins)
+  never reached you; this file shows them, to copy from.
+- A starter `~/.ermine/extras.toml` when there is none: every setting of the bundled
+  `ermine-extras` (`github.host`, `repos.roots`, `repos.clone_root`,
+  `terminal.command`) commented out at its default with what it does. Finding them
+  meant reading `extras/README.md`.
+
+### Upgrading
+
+- Ermine now writes two files into its home directory: `config.example.toml` (at every
+  start when it is out of date; never read) and `extras.toml` (once, when it is
+  missing; all comments, so the defaults hold). `docs/INTERFACES.md` lists both. The
+  bundle has a `plugins/` directory and an `ermine-example-tabs` executable.
+
 ## [1.12.0] — 2026-11-03
 
 ### Added

@@ -11,8 +11,10 @@ exist while it is connected and go when it exits.
 
 ## Using it
 
-Nothing to install: `ermine-extras` ships inside the Ermine bundle (next to `ermine-cli`)
-and Ermine starts it once the first tab is open. Then:
+Nothing to install: `ermine-extras` ships inside the Ermine bundle (next to `ermine-cli`:
+`/Applications/Ermine.app/Contents/MacOS/ermine-extras` on macOS,
+`~/.local/lib/ermine/ermine-extras` on Linux) and Ermine starts it once the first tab is
+open. Then:
 
 | Key | Command | What |
 |---|---|---|
@@ -67,8 +69,9 @@ commands are registered twice and the second registration is refused.
 ## Configuration
 
 `~/.ermine/extras.toml` (`$ERMINE_DIR/extras.toml`). Every key has a default and the file
-may be missing. An unknown key or a wrong type is reported when the script starts, and the
-script then runs with the defaults.
+may be missing; Ermine writes one when it is, every key below commented out at its default
+with what it does. An unknown key or a wrong type is reported when the script starts, and
+the script then runs with the defaults.
 
 ```toml
 [github]

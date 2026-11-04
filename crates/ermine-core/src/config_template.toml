@@ -6,6 +6,9 @@
 #
 # Every setting with its value: ermine://settings; :help NAME describes one.
 # :set NAME VALUE tries a value for this run and saves it to autoconfig.toml.
+# Ermine never changes this file again. config.example.toml next to it is this
+# template as the current Ermine writes it, kept up to date at every start: look there
+# for sections added since (plugins, new settings).
 #
 # TOML rule: the "name" = value lines must stay above the first [table] line
 # ([url.searchengines], [bindings.normal], [[pattern]] at the end).
@@ -57,6 +60,32 @@
 
 # --- Downloads ---------------------------------------------------------------------
 # "downloads.location.directory" = "~/Downloads"
+
+# --- Plugins -----------------------------------------------------------------------
+# ermine-extras ships with Ermine and starts by itself: :jump (<Space>o) picks a tab,
+# pane or bookmark, :prs (<Space>p) one of your open pull requests (needs GitHub's gh),
+# :term (<Space>T) opens a terminal in the clone of the GitHub repository on the page.
+# Its own settings are in extras.toml, next to this file.
+# "extras.enabled" = false           # don't start ermine-extras
+#
+# More plugins ship in Ermine's bundle, off until you list them here: startup runs each
+# line once the first tab is open. To use one, delete the "# " in front of the
+# `startup = [` line, of the plugin's line and of the `]` line.
+# startup = [
+#   # :tab-search (,/) focuses the first tab or pane whose title or URL has the text,
+#   # :tab-dedupe closes panes that repeat a URL. Needs python3 (on macOS from Homebrew
+#   # or the Xcode command line tools).
+#   "python3 {plugins}/python/tab_search.py",
+#   # :pass (no key; :pass -u the username only) fills the login form from pass, the
+#   # Unix password manager. Needs python3 and pass.
+#   "python3 {plugins}/python/pass_fill.py",
+#   # :reader (,r) shows the page's text in a clean tab (-p: in a pane beside it),
+#   # :summarize asks Claude for a summary. Needs node; :summarize ANTHROPIC_API_KEY.
+#   "node {plugins}/node/reader.js",
+#   # :tab-sort sorts this window's tabs by URL, :tab-count counts the tabs per host (no
+#   # keys). Built in Rust, needs nothing.
+#   "{bin}/ermine-example-tabs",
+# ]
 
 # --- Search engines: `o gh ermine` searches GitHub ---------------------------------
 # A table replaces the defaults as a whole, so keep DEFAULT.
