@@ -148,7 +148,13 @@ impl Shell {
     }
 
     /// Hint target `userscript`: `QUTE_MODE=hints` with the element's text, HTML and URL.
-    pub(super) fn hint_userscript(&mut self, tab: i32, elem: &HintElem, args: &[String]) {
+    pub(super) fn hint_userscript(
+        &mut self,
+        tab: i32,
+        elem: &HintElem,
+        frame: &super::hints::InFrame,
+        args: &[String],
+    ) {
         let words = ermine_core::split::split(&args.join(" "), false);
         let Some((cmd, rest)) = words.split_first() else {
             return self.error("hint userscript: script name is required".into());
@@ -162,15 +168,25 @@ impl Shell {
         if let Some(url) = &elem.url {
             env.push(("QUTE_URL".into(), url.clone()));
         }
-        let id = elem.id;
+        // The element's own document: the page's, or its frame's of another site.
+        let (session, id) = match frame {
+            Some((session, local)) => (Some(session.clone()), *local),
+            None => (None, elem.id),
+        };
         let code = format!("{}\n__ermine_hints.html({id})", super::hints::HINTS_JS);
-        let _ = tab;
-        self.eval_js_result(&code, move |s, result| {
-            if let Ok(serde_json::Value::String(html)) = result {
-                env.push(("QUTE_SELECTED_HTML".into(), html));
-            }
-            s.run_userscript(&cmd, rest, env, Report::default());
-        });
+        let params = serde_json::json!({"expression": code, "returnByValue": true});
+        self.devtools_call(
+            tab,
+            session.as_deref(),
+            "Runtime.evaluate",
+            params,
+            move |s, result| {
+                if let Ok(serde_json::Value::String(html)) = result {
+                    env.push(("QUTE_SELECTED_HTML".into(), html));
+                }
+                s.run_userscript(&cmd, rest, env, Report::default());
+            },
+        );
     }
 
     /// The editor argv for `what` (`config-edit`, `edit-text`, ...): `editor.command`, or,

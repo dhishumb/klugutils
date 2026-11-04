@@ -166,8 +166,10 @@ match, press `v` then `y` (see [Caret mode](#caret-mode)).
 ## Hints
 
 `f` labels every link and button; type a label to click it. Labels reach into web
-components and above open dialogs and popovers, and into frames of the page's own site,
-not into frames of other sites (an embedded video's controls, a card form). `:hint GROUP TARGET` picks what to label and
+components and above open dialogs and popovers, and into the page's frames, those of
+other sites included (an embedded video's controls, a card form, a web part of a portal):
+a frame scrolled away or hidden gets none, and one that does not answer within 0.1 s is
+left out rather than holding the labels up. `:hint GROUP TARGET` picks what to label and
 what to do with it:
 
 - groups: `all`, `links`, `images`, `media`, `url`, `inputs`, plus your own in
@@ -186,6 +188,20 @@ what to do with it:
 
 `gI` (`:focus-input`) focuses the text field of the topmost open dialog, popover, menu or
 dropdown and enters insert mode: the search box of a combobox that hints cannot reach.
+
+### Frames
+
+Keys act in the document the keyboard focus is in. `]f` (`:frame-focus`) moves it into
+the next frame on screen, `[f` into the previous one, in the order of the page, frames of
+other sites and frames inside frames included (tiny and hidden ones are skipped); past
+the last one it comes back to the page, and `gF` (`:frame-focus main`) goes there at
+once. The frame is outlined for a moment and the statusbar names its host
+(`Frame 2/3: outlook.office.com`). Clicking into a frame, or following a hint into one,
+focuses it the same way. Then `j`/`k`, `<Ctrl-d>`/`<Ctrl-u>`, `<Ctrl-f>`/`<Ctrl-b>`,
+`gg`/`G` scroll that frame (one with nothing to scroll passes the scroll on to the page
+around it), `gi` and `gI` take its first text field, and `:insert-text` and
+`:yank selection` work there. With `<Tab>` bound to tab switching this is the way into
+an embedded mail list, a Jira gadget or a docs site's demo.
 
 ## Tabs and panes
 
@@ -420,8 +436,8 @@ the caret drawn in the frame; a search match inside a frame does the same. Moves
 selections stay inside that frame, which scrolls to keep the caret in view. Text inside
 web components (open shadow roots) is reached like any other text, but a selection
 cannot reach out of a component, or into one, while it grows: Chromium stops it at the
-component's edge. Hints (`;c`) reach into frames of the same site only, so `;c` and
-`f` cannot put the caret into a frame of another site; click there or search instead.
+component's edge. `;c` labels text in frames of other sites too and starts caret mode
+there.
 
 Text selected with the mouse copies with ⌘C on macOS (Ctrl+C on Linux), as in Chrome.
 

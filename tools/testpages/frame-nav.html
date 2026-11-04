@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>frame nav</title>
+<!-- Keyboard access to frames (`frame-focus`, scrolling, hints, gI in frames). Served from
+     127.0.0.1; `localhost` is another site, so its frames are out-of-process iframes
+     under site isolation. In document order:
+       #same      a same-origin frame (frame-page.html: three links, a field, scrollable)
+       #cross     a frame of another site (the same page from localhost)
+       #outer     a same-origin frame with a frame of another site nested in it (#inner,
+                  reported as `nested`)
+       #tiny      a 10x10 frame of another site (no links): frame-focus skips it
+       #hidden    display: none, and #invisible, visibility: hidden (both of another
+                  site, with links): skipped by frame-focus and by hints
+     The page itself is tall (it scrolls) and has one link and one field. Every frame
+     reports {name, scrollY, active, value, landed, href} to this page as
+     window.results[name]. -->
+<style>
+  body { font: 15px sans-serif; margin: 20px; }
+  iframe { display: block; margin: 6px 0; border: 1px solid #888; }
+  .tall { height: 2400px; }
+</style>
+<h1>Frames</h1>
+<p><a id="toplink" href="/land/top">a link of the page</a>
+  <input id="topfield" placeholder="a field of the page"></p>
+<iframe id="same" width="460" height="140"></iframe>
+<iframe id="cross" width="460" height="140"></iframe>
+<iframe id="outer" width="460" height="200"></iframe>
+<iframe id="tiny" width="10" height="10"></iframe>
+<iframe id="hidden" style="display: none"></iframe>
+<iframe id="invisible" style="visibility: hidden" width="300" height="80"></iframe>
+<div class="tall"></div>
+<script>
+const other = location.hostname === "localhost" ? "127.0.0.1" : "localhost";
+const there = `http://${other}:${location.port}`;
+window.results = {};
+addEventListener("message", (e) => {
+  if (e.data && e.data.frameNav) {
+    window.results[e.data.frameNav] = e.data;
+  }
+});
+const src = {
+  same: "/frame-page.html?name=same",
+  cross: `${there}/frame-page.html?name=cross`,
+  outer: "/frame-page.html?name=outer&nest=1",
+  tiny: `${there}/frame-page.html?name=tiny&bare=1`,
+  hidden: `${there}/frame-page.html?name=hidden`,
+  invisible: `${there}/frame-page.html?name=invisible`,
+};
+for (const [id, url] of Object.entries(src)) {
+  document.getElementById(id).src = url;
+}
+</script>

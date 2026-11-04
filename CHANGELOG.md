@@ -9,6 +9,38 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Added
+
+- Keyboard access to frames. With `<Tab>` bound to tab switching (as the config template
+  suggests) there was no way to move the keyboard into a frame: `j`, `<Ctrl-d>` and `gg`
+  scrolled the page around an embedded mail list or a Jira gadget, and hints did not
+  reach into frames of other sites at all. `]f` (`:frame-focus`) now moves the focus
+  into the next frame on screen, `[f` into the previous one, in the page's order, frames
+  of other sites and frames inside frames included (tiny and hidden ones skipped); past
+  the last it comes back to the page, and `gF` (`:frame-focus main`) goes there at once.
+  The frame is outlined for 0.6 s and the statusbar names its host. Scrolling, `gi`,
+  `gI`, `:insert-text` and `:yank selection` act in the frame the focus is in, however it
+  got there (the command, a click, a followed hint); a frame with nothing to scroll
+  passes the scroll on to the page around it. Each document with a renderer of its own
+  describes the frames it can see and Ermine puts the descriptions together through the
+  frames' DevTools sessions; a key in a frame of another site costs a second DevTools
+  round trip, and a page without such frames scrolls exactly as before.
+- Hints in frames of other sites: `f`, `F`, `;y`, `;o`, `gi`, `;c` and the other targets
+  label and follow links, buttons and fields there too (an embedded video's controls, a
+  card form, a portal's web parts), placed at the frame's offset in the page and clipped
+  to the part of it on screen; a followed link is clicked where it is, which Chromium
+  routes into the frame. The frames are asked in parallel with the page, and one that has
+  not answered 0.1 s after the page did is left out, so a hung frame cannot hold the
+  labels up; a page without frames of other sites is hinted as before (same call, same
+  labels).
+
+### Changed
+
+- With the focus in a frame of the page's own site, `j`/`k`, `<Ctrl-d>`, `gg`/`G` and
+  `scroll-to-perc` scroll that frame instead of the page, and `gI`, `gi` and
+  `:insert-text` take its field first (they used the page's), as a browser does once
+  you clicked into a frame.
+
 ## [1.14.0] — 2026-11-04
 
 ### Added

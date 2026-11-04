@@ -720,6 +720,157 @@ fi
 # cache): the tab discarding check below counts a localhost renderer.
 cli eval 'document.getElementById("cross").remove()' >/dev/null
 
+# --- keyboard access to frames (tools/testpages/frame-nav.html: a same-origin frame, a
+# frame of another site, a same-origin frame with one of another site nested in it, and a
+# tiny, a display:none and a visibility:hidden frame, which are skipped). `frame-focus`
+# walks the four in document order and back to the page, naming each one's host; `j`
+# scrolls the focused frame and not the page; hints reach the links of the frames of other
+# sites, a followed one navigates inside its frame and `F` opens the right URL; `gI`
+# focuses the field of the focused frame and insert mode follows; a frame that hangs
+# leaves hints to the page within FRAME_WAIT.
+# frame_message N TEXT: a statusbar line with TEXT came after log line N (the frame
+# commands answer after the page did, so command.run returns before their message).
+frame_message() { tail -n +$(($1 + 1)) "$log" | grep -q "$2"; }
+log_lines() { wc -l <"$log"; }
+fnav_is() { eval_is "window.results && window.results.$1 && window.results.$1.$2" "$3"; }
+fnav_js() { cli eval "JSON.stringify([scrollY, window.results.same.scrollY, window.results.cross.scrollY])"; }
+open_page frame-nav.html
+retry 15 eval_is '["same", "cross", "outer", "nested", "tiny", "hidden", "invisible"].every(k => window.results[k])' true
+seen=""
+for want in "Frame 1/4: 127.0.0.1:$pages_port@same" "Frame 2/4: localhost:$pages_port@cross" \
+    "Frame 3/4: 127.0.0.1:$pages_port@outer" "Frame 4/4: localhost:$pages_port@outer" \
+    "Main document focused@"; do
+    n=$(log_lines)
+    cli :frame-focus >/dev/null
+    if retry 5 frame_message "$n" "${want%@*}" && retry 5 eval_is 'document.activeElement.id' "${want#*@}"; then
+        seen="$seen|${want%@*}"
+    else
+        seen="$seen|MISSING ${want%@*} (active: $(cli eval 'document.activeElement.id'))"
+    fi
+done
+if [[ $seen != *MISSING* ]]; then
+    pass "frame-focus: same, cross, outer, nested (tiny and hidden frames skipped), then the page"
+else
+    fail "frame-focus: $seen"
+fi
+n=$(log_lines)
+cli :frame-focus prev >/dev/null
+if retry 5 frame_message "$n" "Frame 4/4: localhost" && retry 5 eval_is 'window.results.outer.active' 'inner'; then
+    pass "frame-focus prev from the page: the last frame (nested in #outer)"
+else
+    fail "frame-focus prev: $(cli eval 'JSON.stringify(window.results.outer)')"
+fi
+cli ':frame-focus main' >/dev/null
+for which in same cross; do
+    cli ':frame-focus main' >/dev/null
+    [[ $which == cross ]] && cli :frame-focus >/dev/null
+    cli :frame-focus >/dev/null
+    retry 5 eval_is 'document.activeElement.id' "$which"
+    cli ':scroll down' >/dev/null
+    cli ':scroll down' >/dev/null
+    if retry 5 eval_is "window.results.$which.scrollY === 80 && scrollY === 0" true; then
+        pass "j in the focused frame ($which) scrolls it, not the page"
+    else
+        fail "j in the focused frame ($which): [page, same, cross] scrollY $(fnav_js)"
+    fi
+    cli ':scroll-to-perc 0' >/dev/null
+done
+cli ':frame-focus main' >/dev/null
+cli ':scroll down' >/dev/null
+if retry 5 eval_is "scrollY === 40 && window.results.cross.scrollY === 0" true; then
+    pass "j after frame-focus main scrolls the page again"
+else
+    fail "j after frame-focus main: [page, same, cross] scrollY $(fnav_js)"
+fi
+cli ':scroll-to-perc 0' >/dev/null
+# The labels inside #cross (LABELS_IN cross): those of the frame's own elements.
+labels_in() {
+    cli eval "(() => { const r = document.getElementById('$1').getBoundingClientRect();
+        return Array.from(document.querySelectorAll('[data-ermine-hint]')).filter(s => {
+            const b = s.getBoundingClientRect();
+            return s.style.display !== 'none' && b.left >= r.left && b.top >= r.top &&
+                b.left < r.right && b.top < r.bottom; }).map(s => s.textContent).join(' '); })()"
+}
+n=$(hint_count links)
+cross_labels=$(labels_in cross)
+if [[ $n == 13 && $(wc -w <<<"$cross_labels") == 3 ]]; then
+    pass "hints: 13 links (the page's 1, 3 in each of the four frames, of other sites too; none from the hidden frames)"
+else
+    fail "hints: expected 13 links with 3 in #cross, got $n (#cross: $cross_labels)"
+fi
+cli ":hint-follow ${cross_labels%% *}" >/dev/null
+if retry 5 fnav_is cross landed 1 && eval_is 'location.pathname' '/frame-nav.html'; then
+    pass "hints: following a link of the frame of another site navigates inside that frame"
+else
+    fail "hints: follow in #cross: $(cli eval 'JSON.stringify(window.results.cross)')"
+fi
+cli ':hint links tab' >/dev/null
+retry 5 eval_is "$labels_js > 0" true
+outer_labels=$(labels_in outer)
+# #outer's labels: its own three links, then those of the frame nested in it.
+nested=$(awk '{print $5}' <<<"$outer_labels")
+cli ":hint-follow $nested" >/dev/null
+nested_tab() { cli tabs | grep -qF "localhost:$pages_port/frame-page.html?name=nested&landed=2"; }
+if retry 10 nested_tab; then
+    pass "hints: F on a link of a frame nested in a frame opens its URL in a new tab"
+else
+    fail "hints: F in the nested frame (label ${nested:-none} of '$outer_labels'): tabs $(cli tabs)"
+fi
+nested_at=$(cli tabs | grep -n 'name=nested' | cut -d: -f1 | head -n1)
+[[ -n $nested_at ]] && cli ":cmd-run-with-count $nested_at tab-close" >/dev/null 2>&1
+fmodes=$work/frame-nav-modes.txt
+: >"$fmodes"
+timeout 60 "$bundle/ermine-cli" events mode.entered mode.left >>"$fmodes" 2>&1 &
+fmodes_pid=$!
+sleep 0.5
+cli ':frame-focus main' >/dev/null
+cli :frame-focus >/dev/null
+cli :frame-focus >/dev/null
+retry 5 eval_is 'document.activeElement.id' cross
+cli :focus-input >/dev/null
+if retry 5 fnav_is cross active field && retry 5 grep -q '"mode":"insert"' "$fmodes"; then
+    cli ':insert-text typed' >/dev/null
+    if retry 5 fnav_is cross value typed; then
+        pass "gI in the focused frame of another site focuses its field, insert mode follows, insert-text types there"
+    else
+        fail "insert-text in the frame: $(cli eval 'JSON.stringify(window.results.cross)')"
+    fi
+else
+    fail "gI in the focused frame: $(cli eval 'JSON.stringify(window.results.cross)'); modes: $(tr '\n' ' ' <"$fmodes")"
+fi
+cli :mode-leave >/dev/null 2>&1
+kill "$fmodes_pid" 2>/dev/null
+cli ':frame-focus main' >/dev/null
+# A hung frame (its renderer busy for 3 s; every frame of localhost shares it) holds hints
+# up by FRAME_WAIT at most: the page's own 7 links are labelled at once.
+cli eval 'document.getElementById("cross").contentWindow.postMessage({hang: 3000}, "*")' >/dev/null
+sleep 0.3
+start_ms=$(date +%s%3N)
+cli ':hint links' >/dev/null
+retry 5 eval_is "$labels_js > 0" true
+took=$(($(date +%s%3N) - start_ms))
+n=$(cli eval "$labels_js")
+cli :mode-leave >/dev/null 2>&1
+if [[ $n == 7 ]] && ((took < 1500)); then
+    pass "hints with a hung frame of another site: the page's 7 labels after $took ms"
+else
+    fail "hints with a hung frame: $n labels after $took ms"
+fi
+sleep 3
+# The localhost renderer goes with its frames (the tab discarding check below counts one).
+cli eval '["cross", "outer", "tiny", "hidden", "invisible"].forEach(id => document.getElementById(id).remove())' >/dev/null
+# No frames: the labels and their order are as before frames counted.
+open_page shadow.html
+cli ':hint' >/dev/null
+retry 5 eval_is "$labels_js > 0" true
+order=$(cli eval 'Array.from(document.querySelectorAll("[data-ermine-hint]")).map(s => s.dataset.ermineHint + s.textContent).join(" ")')
+cli :mode-leave >/dev/null 2>&1
+if [[ $order == "0a 1s 2d 3f 4g 5h 6j 7k" ]]; then
+    pass "hints on a page without frames: unchanged ($order)"
+else
+    fail "hints on a page without frames: $order"
+fi
+
 # --- spell checking: with spellcheck.languages empty (the default) the dictionaries are the
 # Accept-Language header's regional languages (en-US): Chromium downloads its Hunspell
 # dictionary into the profile and underlines the misspelt words of a field that had focus.

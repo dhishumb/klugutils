@@ -75,6 +75,12 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
             (";c", "hint text caret"),
             ("gi", "hint inputs --first"),
             ("gI", "focus-input"),
+            // Ermine: into the frames of the page and back (vimium's `gF` is the main
+            // frame; its `gf`, next frame, is qutebrowser's view-source here, so next
+            // and previous are `]f`/`[f`, like `]]`/`[[`).
+            ("]f", "frame-focus next"),
+            ("[f", "frame-focus prev"),
+            ("gF", "frame-focus main"),
             ("h", "scroll left"),
             ("j", "scroll down"),
             ("k", "scroll up"),

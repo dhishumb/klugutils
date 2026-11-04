@@ -58,6 +58,11 @@ pub(super) struct FrameSession {
     pub session: String,
     /// The frame's id (its target id).
     pub frame: String,
+    /// The session of the document holding its `<iframe>` (None: the tab's own).
+    pub parent: Option<String>,
+    /// The tag `frames.js` gave its `<iframe>` element there, once learnt
+    /// (`Shell::frame_tags`).
+    pub owner: Option<String>,
     pub scripts: Vec<String>,
 }
 
@@ -187,6 +192,8 @@ impl Shell {
                     Some(p) => p.frames.push(FrameSession {
                         session: session.to_string(),
                         frame: a.target.clone(),
+                        parent: a.parent.clone(),
+                        owner: None,
                         scripts: Vec::new(),
                     }),
                     None => tracing::debug!(id, "frame attached to a pane that is gone"),
