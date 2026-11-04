@@ -31,6 +31,7 @@ use crate::platform::{self, MOD_LABEL, MonitorRect};
 use crate::secrets::SecretRef;
 use crate::sources::clipboard::Tab;
 use crate::sources::containers::{INFO_ROW, RowKind};
+use crate::sources::kludge::form::{self, Field};
 use crate::sources::{self, Action, ContainerOp, Registry, Source, SourceId, TatamiThen, menu};
 use crate::store::{self, Item, Kind, SlotItem};
 use crate::{Event, focus, notes, paste, terminal};
@@ -74,6 +75,10 @@ enum View {
         id: Option<u64>,
         from: NoteFrom,
     },
+    /// The Import curl form (3.11.0): the command, a preview, the
+    /// collection, folder and name (`sources::kludge::form`); where Esc
+    /// goes is `PluckApp::form_back`.
+    ImportCurl,
 }
 
 impl View {
@@ -163,6 +168,27 @@ impl NoteEdit {
             field: NoteField::Label,
             focus: Some(NoteField::Label),
             changed_at: None,
+        }
+    }
+}
+
+/// Where the Import curl form's keyboard is (its text is the Kludge
+/// source's, `form::ImportForm`).
+struct FormUi {
+    /// The field with keyboard focus (as of the last frame).
+    field: Field,
+    /// Give this field focus on the next frame.
+    focus: Option<Field>,
+    /// The highlighted suggestion (Up, Down) under the focused field.
+    pick: Option<usize>,
+}
+
+impl FormUi {
+    fn new() -> FormUi {
+        FormUi {
+            field: Field::Curl,
+            focus: Some(Field::Curl),
+            pick: None,
         }
     }
 }
@@ -292,6 +318,8 @@ pub fn rows_on_show(panel_rows: usize, event: Event) -> usize {
         Event::ShowContainers => 1,
         // Kludge's top level: Profile … Open Kludge.
         Event::ShowKludge => sources::kludge::TOP_ROWS,
+        // The form has its own height.
+        Event::ImportCurl => return FORM_ROWS.max(panel_rows),
         Event::Menu => menu::pending_len().unwrap_or(0),
         _ => {
             let c = store::counts();
@@ -378,6 +406,7 @@ fn hint_text(view: &View, reg: &Registry, mode: Mode) -> String {
                 None => "Search".into(),
             },
             View::Note { .. } => "Label".into(),
+            View::ImportCurl => String::new(),
         },
     }
 }
@@ -414,6 +443,9 @@ const PROCESS_REFRESH: Duration = Duration::from_secs(2);
 const STATUS_FOR: Duration = Duration::from_secs(2);
 /// The note editor saves this long after the last keystroke.
 const NOTE_AUTOSAVE: Duration = Duration::from_secs(1);
+/// The Import curl form's height in rows, whatever `panel_rows` says
+/// (the command, the preview, three fields and their suggestions).
+pub const FORM_ROWS: usize = 14;
 const HEADER_HEIGHT: f32 = platform::PANEL_HEADER as f32;
 const ROW_HEIGHT: f32 = platform::PANEL_ROW as f32;
 const FOOTER_HEIGHT: f32 = platform::PANEL_FOOTER as f32;
@@ -494,6 +526,10 @@ pub struct PluckApp {
     /// The note editor's fields (meaningful in `View::Note`).
     note: NoteEdit,
     notes_gen: u64,
+    /// The Import curl form's focus, and what Esc goes back to (None:
+    /// it opened on a hidden panel, so Esc hides).
+    form_ui: FormUi,
+    form_back: Option<(View, usize)>,
 
     snap_gen: u64,
     cfg: Config,
@@ -576,6 +612,8 @@ impl PluckApp {
             waker: None,
             note: NoteEdit::new(String::new(), String::new()),
             notes_gen: u64::MAX,
+            form_ui: FormUi::new(),
+            form_back: None,
             snap_gen: u64::MAX,
             cfg_gen: config::generation(),
             cfg,
@@ -620,6 +658,8 @@ impl PluckApp {
             waker: None,
             note: NoteEdit::new(String::new(), String::new()),
             notes_gen: u64::MAX,
+            form_ui: FormUi::new(),
+            form_back: None,
             snap_gen: u64::MAX,
             cfg_gen: 0,
             cfg: Config::default(),
@@ -766,13 +806,17 @@ impl PluckApp {
     /// The source open right now (None at the root).
     fn open_source(&self) -> Option<SourceId> {
         match self.view {
-            View::Root | View::Note { .. } => None,
+            View::Root | View::Note { .. } | View::ImportCurl => None,
             View::In { source, .. } => Some(source),
         }
     }
 
     fn in_note(&self) -> bool {
         matches!(self.view, View::Note { .. })
+    }
+
+    fn in_form(&self) -> bool {
+        self.view == View::ImportCurl
     }
 
     /// The list length the panel sizes for: the editor always takes the
@@ -823,15 +867,21 @@ impl PluckApp {
                 .get(*source)
                 .map(|s| s.rows_at(&trail.path, *section, q))
                 .unwrap_or_default(),
-            View::Note { .. } => Vec::new(),
+            View::Note { .. } | View::ImportCurl => Vec::new(),
         }
     }
 
     /// Switch to `view` with a fresh search. The Processes source re-runs
     /// `ps` on entry.
     fn enter_view(&mut self, view: View) {
-        // Leaving (or replacing) the editor saves it.
+        // Leaving (or replacing) the editor saves it; the Import curl form
+        // and the command in it go.
         self.commit_note();
+        if self.in_form()
+            && let Some(k) = self.registry.kludge.as_mut()
+        {
+            k.close_form();
+        }
         self.view = view;
         if let View::Note { id, .. } = self.view {
             let (label, body) = id
@@ -981,7 +1031,7 @@ impl PluckApp {
                 .map(|s| s.id())
                 .collect(),
             View::In { .. } => self.open_tree().into_iter().collect(),
-            View::Note { .. } => Vec::new(),
+            View::Note { .. } | View::ImportCurl => Vec::new(),
         };
         let path = self
             .view
@@ -1002,8 +1052,21 @@ impl PluckApp {
                 self.status = Some((msg, Instant::now()));
             }
         }
-        // A run view shown over another source (Clipboard's Ctrl+i) still
-        // reports its end.
+        // An import just went through: open the levels down to it.
+        if self.open_source() == Some(SourceId::Kludge)
+            && let Some((path, row)) = self.registry.kludge.as_mut().and_then(|k| k.take_jump())
+            && let View::In { trail, .. } = &mut self.view
+        {
+            *trail = Trail {
+                above: path.iter().map(|&i| (i, String::new())).collect(),
+                path,
+            };
+            self.query.clear();
+            self.search_from = None;
+            self.selected = row;
+            self.scroll_to_selected = true;
+        }
+        // A run view shown over another source still reports its end.
         if let Some(d) = &self.detail
             && Some(d.source) != self.open_source()
             && let Some(msg) = self
@@ -1100,6 +1163,7 @@ impl PluckApp {
                 }
             }
             Op::FetchAll => k.fetch_all(&wake),
+            Op::ImportForm => self.open_import_form(ctx, None),
             Op::More(n) => k.more_rows(n, &wake),
             Op::Pick(argv) => {
                 k.set_picker(argv);
@@ -1222,7 +1286,7 @@ impl PluckApp {
         let wanted = match self.view {
             View::Root => !self.query.trim().is_empty(),
             View::In { source, .. } => source == SourceId::Processes,
-            View::Note { .. } => false,
+            View::Note { .. } | View::ImportCurl => false,
         };
         self.visible
             && wanted
@@ -1259,7 +1323,7 @@ impl PluckApp {
         let wanted = match self.view {
             View::Root => !self.query.trim().is_empty(),
             View::In { source, .. } => source == SourceId::Tatami,
-            View::Note { .. } => false,
+            View::Note { .. } | View::ImportCurl => false,
         };
         self.visible
             && wanted
@@ -1295,7 +1359,7 @@ impl PluckApp {
         let shown = match self.view {
             View::Root => !self.query.trim().is_empty(),
             View::In { source, .. } => source == SourceId::Containers,
-            View::Note { .. } => false,
+            View::Note { .. } | View::ImportCurl => false,
         };
         let keep = if shown {
             self.rows().get(self.selected).and_then(Row::container_row)
@@ -1390,6 +1454,9 @@ impl PluckApp {
 
     /// Rows the panel should have room for right now.
     fn wanted_rows(&self, items: usize) -> usize {
+        if self.in_form() {
+            return FORM_ROWS.max(self.cfg.panel_rows);
+        }
         platform::visible_rows(items, self.cfg.panel_rows)
     }
 
@@ -1431,6 +1498,7 @@ impl PluckApp {
             View::Root => "root",
             View::In { source, .. } => source.log_name(),
             View::Note { .. } => "note",
+            View::ImportCurl => "import curl",
         };
         say!("panel shown ({what}, {rows} rows)");
         if !self.visible {
@@ -1456,6 +1524,14 @@ impl PluckApp {
         self.value_shown = false;
         if let Some(k) = self.registry.kludge.as_mut() {
             k.on_hide();
+            // Nor does a curl command typed in the form (it can hold a
+            // token).
+            if self.view == View::ImportCurl {
+                k.close_form();
+            }
+        }
+        if self.view == View::ImportCurl {
+            self.form_back = None;
         }
         if self.visible {
             say!("panel hidden");
@@ -1529,6 +1605,13 @@ impl PluckApp {
                 self.cancel_menu();
                 self.show(ctx, View::open(SourceId::Kludge, 0, false));
             }
+            Event::ImportCurl if self.registry.kludge.is_none() => {
+                say!("import curl: no kludge CLI was found; nothing to show");
+            }
+            Event::ImportCurl => {
+                self.cancel_menu();
+                self.open_import_form(ctx, None);
+            }
             Event::ShowContainers if self.registry.containers.is_none() => {
                 say!("containers hotkey: no podman or docker was found; nothing to show");
             }
@@ -1564,7 +1647,7 @@ impl PluckApp {
                 .registry
                 .get(*source)
                 .map_or(Action::Nothing, |s| s.activate(&row)),
-            View::Note { .. } => Action::Nothing,
+            View::Note { .. } | View::ImportCurl => Action::Nothing,
         };
         match action {
             Action::Paste => self.paste_item(ctx, row),
@@ -1915,6 +1998,500 @@ impl PluckApp {
         }
     }
 
+    // ───────────────────────── the Import curl form (3.11.0) ─────────────────────────
+
+    /// The form's fields with this Kludge: all four, or the command alone
+    /// (an older Kludge names nothing; also while it is being asked).
+    fn form_fields(&self) -> Vec<Field> {
+        let newer = self
+            .registry
+            .kludge
+            .as_ref()
+            .and_then(|k| k.import_support())
+            .is_some_and(|s| s.newer());
+        if newer {
+            Field::ALL.to_vec()
+        } else {
+            vec![Field::Curl]
+        }
+    }
+
+    fn form_suggestions(&self, f: Field) -> Vec<String> {
+        self.registry
+            .kludge
+            .as_ref()
+            .map_or_else(Vec::new, |k| k.suggestions(f))
+    }
+
+    /// Open the form on `curl` (None: the newest curl command on the
+    /// clipboard). Esc comes back to what the panel showed, or hides it
+    /// when it was hidden.
+    fn open_import_form(&mut self, ctx: &egui::Context, curl: Option<String>) {
+        if self.registry.kludge.is_none() {
+            return;
+        }
+        let back = if !self.visible {
+            None
+        } else if self.in_form() {
+            self.form_back.take()
+        } else {
+            Some((self.view.clone(), self.selected))
+        };
+        self.show(ctx, View::ImportCurl);
+        self.form_back = back;
+        self.form_ui = FormUi::new();
+        let wake = self.waker(ctx);
+        let last = self.cfg.kludge_import_collection.clone();
+        if let Some(k) = self.registry.kludge.as_mut() {
+            k.open_form(curl, &last, &wake);
+        }
+    }
+
+    /// Esc in the form: back where it was opened from, or hide.
+    fn form_cancel(&mut self, ctx: &egui::Context) {
+        match self.form_back.take() {
+            Some((view, selected)) => {
+                self.enter_view(view);
+                self.selected = selected;
+                self.scroll_to_selected = true;
+            }
+            None => self.hide(ctx),
+        }
+    }
+
+    /// Ctrl+Enter in the form.
+    fn form_submit(&mut self, ctx: &egui::Context) {
+        let wake = self.waker(ctx);
+        let Some(k) = self.registry.kludge.as_mut() else {
+            return;
+        };
+        if let Err(f) = k.submit_form(&wake) {
+            self.form_ui.focus = Some(f);
+        }
+    }
+
+    /// While the form shows: its preview and suggestions, and when the
+    /// import went through, the panel at the new request.
+    fn drive_form(&mut self, ctx: &egui::Context) {
+        if !self.visible || !self.in_form() {
+            return;
+        }
+        let wake = self.waker(ctx);
+        let Some(k) = self.registry.kludge.as_mut() else {
+            return;
+        };
+        k.drive_form(&wake);
+        let newer = k.import_support().is_some_and(|s| s.newer());
+        if let Some(imp) = k.take_imported() {
+            self.form_imported(imp, newer);
+        }
+    }
+
+    /// The import went through: Kludge › HTTP › its collection › folder,
+    /// the new request highlighted once HTTP is listed again
+    /// (`take_jump`), and the footer says where it went.
+    fn form_imported(&mut self, imp: sources::kludge::Imported, newer: bool) {
+        let from_root = matches!(
+            self.form_back,
+            Some((
+                View::In {
+                    source: SourceId::Kludge,
+                    from_root: true,
+                    ..
+                },
+                _
+            ))
+        );
+        // Offered next time (an older Kludge chose `curl` itself).
+        if newer && self.cfg.kludge_import_collection != imp.collection {
+            let c = imp.collection.clone();
+            self.cfg.kludge_import_collection = c.clone();
+            config::try_update(|cfg| cfg.kludge_import_collection = c.clone());
+        }
+        self.form_back = None;
+        self.enter_view(View::open(SourceId::Kludge, 0, from_root));
+        if let Some(k) = self.registry.kludge.as_mut() {
+            k.jump_to(imp.path.clone());
+            // HTTP's level (loading again) until the request is found.
+            if let Some(h) = k.http_index()
+                && let View::In { trail, .. } = &mut self.view
+            {
+                *trail = Trail {
+                    path: vec![h],
+                    above: vec![(h, String::new())],
+                };
+            }
+        }
+        self.status = Some((
+            format!("added {} to {}", imp.name, imp.collection),
+            Instant::now(),
+        ));
+    }
+
+    /// The form's keys, consumed before its fields are drawn.
+    fn handle_form_keys(&mut self, ctx: &egui::Context) {
+        let consume = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        let chord = |k: Key| {
+            (cfg!(target_os = "macos") && consume(Modifiers::COMMAND, k))
+                || consume(Modifiers::CTRL, k)
+        };
+        if chord(Key::Enter) {
+            self.form_submit(ctx);
+            return;
+        }
+        if consume(Modifiers::NONE, Key::Escape) {
+            // A highlighted suggestion first, then the form.
+            if self.form_ui.pick.take().is_none() {
+                self.form_cancel(ctx);
+            }
+            return;
+        }
+        let fields = self.form_fields();
+        if !fields.contains(&self.form_ui.field) {
+            self.form_ui.field = Field::Curl;
+            self.form_ui.focus = Some(Field::Curl);
+        }
+        let field = self.form_ui.field;
+        // Up and Down go through the suggestions under the field.
+        if field.suggests() {
+            let n = self.form_suggestions(field).len();
+            if n == 0 {
+                self.form_ui.pick = None;
+            } else {
+                if consume(Modifiers::NONE, Key::ArrowDown) {
+                    self.form_ui.pick = Some(self.form_ui.pick.map_or(0, |p| (p + 1).min(n - 1)));
+                }
+                if consume(Modifiers::NONE, Key::ArrowUp) {
+                    self.form_ui.pick = self.form_ui.pick.and_then(|p| p.checked_sub(1));
+                }
+                self.form_ui.pick = self.form_ui.pick.filter(|&p| p < n);
+            }
+        }
+        // Tab, Shift+Tab, and Enter in a single-line field move to another
+        // field now, before the fields are drawn, so keys typed after it
+        // in the same frame land in the new one; what was typed before it
+        // goes to the old one (the 3.5.0 typing-focus fix).
+        let switch = |e: &egui::Event| match e {
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } if !modifiers.ctrl && !modifiers.command && !modifiers.alt => {
+                *key == Key::Tab || (*key == Key::Enter && !modifiers.shift && field.single_line())
+            }
+            _ => false,
+        };
+        let found = ctx.input_mut(|i| {
+            let at = i.events.iter().position(switch)?;
+            let before: Vec<egui::Event> = i.events.drain(..at).collect();
+            let ev = i.events.remove(0);
+            Some((before, ev))
+        });
+        if let Some((before, ev)) = found {
+            let (back, enter) = match &ev {
+                egui::Event::Key { key, modifiers, .. } => {
+                    (*key == Key::Tab && modifiers.shift, *key == Key::Enter)
+                }
+                _ => (false, false),
+            };
+            let picked = if back {
+                None
+            } else {
+                self.form_ui
+                    .pick
+                    .take()
+                    .and_then(|p| self.form_suggestions(field).get(p).cloned())
+            };
+            if let Some(f) = self.registry.kludge.as_mut().and_then(|k| k.form_mut()) {
+                if apply_typed(f.text_mut(field), &before) {
+                    f.edited(field);
+                }
+                // A highlighted suggestion fills the field first.
+                if let Some(p) = picked {
+                    *f.text_mut(field) = p;
+                    f.edited(field);
+                }
+            }
+            let n = fields.len();
+            let i = fields.iter().position(|&f| f == field).unwrap_or(0);
+            let to = if back {
+                fields[(i + n - 1) % n]
+            } else if enter && i + 1 == n {
+                // Enter in the last field stays; Ctrl+Enter imports.
+                self.status = Some((format!("{MOD_LABEL}Enter imports"), Instant::now()));
+                field
+            } else {
+                fields[(i + 1) % n]
+            };
+            self.form_ui.focus = Some(to);
+            self.form_ui.pick = None;
+        }
+        // Give focus where it is wanted (opening, a switch, a click that
+        // left nothing focused) before anything is drawn.
+        let nothing_focused = ctx.memory(|m| m.focused().is_none());
+        let want = self
+            .form_ui
+            .focus
+            .take()
+            .or(nothing_focused.then_some(self.form_ui.field));
+        if let Some(f) = want {
+            let id = form_field_id(f);
+            ctx.memory_mut(|m| m.request_focus(id));
+            // The caret goes to the end, to carry on writing.
+            let len = self
+                .registry
+                .kludge
+                .as_ref()
+                .and_then(|k| k.form())
+                .map_or(0, |form| form.text(f).chars().count());
+            let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(len),
+                )));
+            state.store(ctx, id);
+            self.form_ui.field = f;
+        }
+    }
+
+    /// 38 pt: what the form is for, and `importing…` while it runs.
+    fn draw_form_header(&mut self, ui: &mut Ui, pal: &Palette) {
+        ui.label(
+            RichText::new("Import a curl command into Kludge")
+                .size(15.0)
+                .color(pal.fg),
+        );
+        let importing = self
+            .registry
+            .kludge
+            .as_ref()
+            .and_then(|k| k.form())
+            .is_some_and(|f| f.importing());
+        if importing {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.label(RichText::new("importing…").size(11.0).color(pal.dim));
+                ui.add(egui::Spinner::new().size(11.0).color(pal.dim));
+            });
+        }
+    }
+
+    /// The rows band: each field under its label, the preview after the
+    /// command, Kludge's refusal under the field it is about, the
+    /// suggestions under the field with focus.
+    fn draw_form(&mut self, ui: &mut Ui, pal: &Palette) {
+        let fields = self.form_fields();
+        let focused = self.form_ui.field;
+        let Some(k) = self.registry.kludge.as_ref() else {
+            return;
+        };
+        let Some(form) = k.form() else {
+            return;
+        };
+        let older = k.import_support() == Some(form::Support::Older);
+        let suggestions = if focused.suggests() {
+            k.suggestions(focused)
+        } else {
+            Vec::new()
+        };
+        let tags: Vec<(Field, String)> = Field::ALL
+            .iter()
+            .map(|&f| {
+                let tag = match f {
+                    Field::Curl => String::new(),
+                    Field::Collection if form.collection.trim().is_empty() => "required".into(),
+                    Field::Collection if k.is_new(f) => "new collection".into(),
+                    Field::Folder if k.is_new(f) => "new folder".into(),
+                    Field::Folder => "optional".into(),
+                    Field::Name if !form.name_typed && !form.name.is_empty() => {
+                        "Kludge's name for it; type your own".into()
+                    }
+                    Field::Name if form.name.trim().is_empty() => "required".into(),
+                    _ => String::new(),
+                };
+                (f, tag)
+            })
+            .collect();
+        let preview = preview_job(&form.preview, older, pal);
+        let refusals: Vec<(Field, Option<String>)> = Field::ALL
+            .iter()
+            .map(|&f| (f, form.refusal(f.about()).map(str::to_string)))
+            .collect();
+        let general = form
+            .refusal(sources::kludge::About::Form)
+            .map(str::to_string);
+        let replace = form.offers_replace();
+        let error = Color32::from_rgb(230, 80, 70);
+        let rect = ui.max_rect().shrink2(egui::vec2(PAD, 6.0));
+        let mut clicked: Option<String> = None;
+        let mut edited: Vec<Field> = Vec::new();
+        let mut has_focus = None;
+        let Some(form) = self.registry.kludge.as_mut().and_then(|k| k.form_mut()) else {
+            return;
+        };
+        ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .id_salt("pluck-form")
+                .show(ui, |ui| {
+                    ui.set_width(rect.width());
+                    ui.spacing_mut().item_spacing.y = 3.0;
+                    for &f in &fields {
+                        let tag = tags.iter().find(|(t, _)| *t == f).map_or("", |(_, t)| t);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(f.label()).size(11.0).color(pal.fg));
+                            if !tag.is_empty() {
+                                ui.label(RichText::new(tag).size(10.5).color(pal.dim));
+                            }
+                        });
+                        let frame = egui::Frame::new()
+                            .fill(pal.hover)
+                            .stroke(Stroke::new(
+                                1.0,
+                                if f == focused { pal.accent } else { pal.border },
+                            ))
+                            .corner_radius(4.0)
+                            .inner_margin(egui::Margin::symmetric(6, 4));
+                        let edit = if f == Field::Curl {
+                            egui::TextEdit::multiline(form.text_mut(f))
+                                .desired_rows(4)
+                                .font(FontId::monospace(12.0))
+                                .hint_text(RichText::new("paste a curl command").color(pal.dim))
+                        } else {
+                            egui::TextEdit::singleline(form.text_mut(f))
+                                .font(FontId::proportional(13.0))
+                        };
+                        let resp = ui.add(
+                            edit.id(form_field_id(f))
+                                .text_color(pal.fg)
+                                .frame(frame)
+                                .lock_focus(true)
+                                .desired_width(f32::INFINITY),
+                        );
+                        if resp.changed() {
+                            edited.push(f);
+                        }
+                        if resp.has_focus() {
+                            has_focus = Some(f);
+                        }
+                        if let Some(Some(msg)) =
+                            refusals.iter().find(|(t, _)| *t == f).map(|(_, m)| m)
+                        {
+                            ui.add(
+                                egui::Label::new(RichText::new(msg).size(11.0).color(error)).wrap(),
+                            );
+                        }
+                        if f == Field::Name && replace {
+                            ui.label(
+                                RichText::new(format!("{MOD_LABEL}Enter again replaces it"))
+                                    .size(11.0)
+                                    .color(pal.accent),
+                            );
+                        }
+                        // The suggestions of the field with focus.
+                        if f == focused && !suggestions.is_empty() {
+                            for (i, sug) in suggestions.iter().enumerate() {
+                                let (r, resp) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), 20.0),
+                                    Sense::click(),
+                                );
+                                if self.form_ui.pick == Some(i) {
+                                    ui.painter().rect_filled(r, 4.0, pal.selection);
+                                } else if resp.hovered() {
+                                    ui.painter().rect_filled(r, 4.0, pal.hover);
+                                }
+                                ui.painter().text(
+                                    egui::pos2(r.left() + 8.0, r.center().y),
+                                    egui::Align2::LEFT_CENTER,
+                                    sug,
+                                    FontId::proportional(12.5),
+                                    pal.fg,
+                                );
+                                if resp.clicked() {
+                                    clicked = Some(sug.clone());
+                                }
+                            }
+                        }
+                        // The preview, after the command.
+                        if f == Field::Curl {
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Preview").size(11.0).color(pal.fg));
+                            ui.add(egui::Label::new(preview.clone()).wrap());
+                        }
+                        ui.add_space(6.0);
+                    }
+                    if older {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{}: Kludge names it and puts it in the curl collection; \
+                                     {MOD_LABEL}Enter imports",
+                                    form::OLDER
+                                ))
+                                .size(11.0)
+                                .color(pal.dim),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    if let Some(msg) = &general {
+                        ui.add(egui::Label::new(RichText::new(msg).size(11.0).color(error)).wrap());
+                    }
+                });
+        });
+        for f in edited {
+            form.edited(f);
+            self.form_ui.pick = None;
+        }
+        // A clicked suggestion fills the field; on to the next one.
+        if let Some(sug) = clicked {
+            *form.text_mut(focused) = sug;
+            form.edited(focused);
+            let i = fields.iter().position(|&f| f == focused).unwrap_or(0);
+            self.form_ui.focus = Some(fields[(i + 1).min(fields.len() - 1)]);
+            self.form_ui.pick = None;
+        }
+        if let Some(f) = has_focus {
+            self.form_ui.field = f;
+        }
+    }
+
+    /// The form's footer: the keys for the field with focus.
+    fn form_footer_text(&self) -> String {
+        let m = MOD_LABEL;
+        let field = self.form_ui.field;
+        let several = self.form_fields().len() > 1;
+        let replace = self
+            .registry
+            .kludge
+            .as_ref()
+            .and_then(|k| k.form())
+            .is_some_and(|f| f.offers_replace());
+        let mut v: Vec<String> = Vec::new();
+        if field.suggests() && !self.form_suggestions(field).is_empty() {
+            v.push("Up Down suggestions".into());
+            v.push("Tab pick".into());
+        } else if several {
+            v.push("Tab next field".into());
+        }
+        v.push(if field.single_line() {
+            "Enter next field".into()
+        } else {
+            "Enter newline".into()
+        });
+        if several {
+            v.push("Shift+Tab back".into());
+        }
+        v.push(if replace {
+            format!("{m}Enter replace it")
+        } else {
+            format!("{m}Enter import")
+        });
+        v.push("Esc cancel".into());
+        v.join("   ")
+    }
+
     /// Signal a process, report it in the footer, stay open.
     fn signal(&mut self, pid: u32, force: bool) {
         let msg = self.registry.processes.signal(pid, force);
@@ -2163,6 +2740,10 @@ impl PluckApp {
             self.handle_note_keys(ctx);
             return;
         }
+        if self.in_form() {
+            self.handle_form_keys(ctx);
+            return;
+        }
         if self.detail.is_some() {
             self.handle_detail_keys(ctx);
             return;
@@ -2242,7 +2823,7 @@ impl PluckApp {
             let n = self.sections().len();
             let section = match self.view {
                 View::In { section, .. } => section,
-                View::Root | View::Note { .. } => 0,
+                View::Root | View::Note { .. } | View::ImportCurl => 0,
             };
             if consume(Modifiers::NONE, Key::Tab) && n > 0 {
                 self.switch_section((section + 1) % n);
@@ -2264,20 +2845,12 @@ impl PluckApp {
                     self.open_detail(ctx, SourceId::Clipboard, id);
                     return;
                 }
-                // Ctrl+i on a curl command: import it into Kludge.
+                // Ctrl+i on a curl command: the Import curl form, on it.
                 if let Some(cmd) = items.get(self.selected).and_then(curl_of)
                     && self.registry.kludge.is_some()
                     && chord(Key::I)
                 {
-                    let wake = self.waker(ctx);
-                    if let Some(id) = self
-                        .registry
-                        .kludge
-                        .as_mut()
-                        .and_then(|k| k.import_curl(&cmd, &wake))
-                    {
-                        self.open_detail(ctx, SourceId::Kludge, id);
-                    }
+                    self.open_import_form(ctx, Some(cmd));
                     return;
                 }
                 self.clipboard_chords(items, &chord);
@@ -2548,7 +3121,7 @@ impl PluckApp {
         }
         let current = match self.view {
             View::In { section, .. } => section,
-            View::Root | View::Note { .. } => 0,
+            View::Root | View::Note { .. } | View::ImportCurl => 0,
         };
         let labels: Vec<String> = self.sections().iter().map(|s| s.to_string()).collect();
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2626,6 +3199,9 @@ impl PluckApp {
     fn footer_text(&self) -> String {
         if self.in_note() {
             return self.note_footer_text();
+        }
+        if self.in_form() {
+            return self.form_footer_text();
         }
         let m = MOD_LABEL;
         match self.mode {
@@ -2774,7 +3350,7 @@ impl PluckApp {
 
     fn empty_message(&self) -> String {
         match self.view {
-            View::Root | View::Note { .. } => "No matches.".to_string(),
+            View::Root | View::Note { .. } | View::ImportCurl => "No matches.".to_string(),
             View::In {
                 source: SourceId::Clipboard,
                 section,
@@ -3089,6 +3665,73 @@ fn note_field_id(f: NoteField) -> egui::Id {
     })
 }
 
+/// The form's preview: the method and URL, then the headers, query,
+/// body and auth Kludge would store, masked values drawn with
+/// `sources::mask`; or what Kludge said instead.
+fn preview_job(p: &form::Preview, older: bool, pal: &Palette) -> LayoutJob {
+    let mono = FontId::monospace(12.0);
+    let fg = egui::TextFormat::simple(mono.clone(), pal.fg);
+    let dim = egui::TextFormat::simple(mono.clone(), pal.dim);
+    let bad = egui::TextFormat::simple(mono, Color32::from_rgb(230, 80, 70));
+    let mut job = LayoutJob::default();
+    match p {
+        form::Preview::Empty => job.append("what Kludge makes of the command shows here", 0.0, dim),
+        form::Preview::Waiting => job.append("previewing…", 0.0, dim),
+        form::Preview::Failed(e) => job.append(e, 0.0, bad),
+        form::Preview::Local(t) => {
+            job.append(t, 0.0, fg);
+            if older {
+                job.append("\nheaders and body as the command says", 0.0, dim);
+            }
+        }
+        form::Preview::Ready(p) => {
+            job.append(&format!("{} {}", p.method, p.url), 0.0, fg.clone());
+            let pairs = |job: &mut LayoutJob, what: &str, list: &[sources::kludge::Pair]| {
+                for (i, h) in list.iter().enumerate() {
+                    let head = if i == 0 { what } else { "" };
+                    job.append(&format!("\n{head:<9}"), 0.0, dim.clone());
+                    job.append(&format!("{}: ", h.key), 0.0, fg.clone());
+                    if h.masked {
+                        job.append(&sources::mask(&h.value), 0.0, dim.clone());
+                    } else {
+                        job.append(&parse_one_line(&h.value), 0.0, fg.clone());
+                    }
+                }
+            };
+            pairs(&mut job, "headers", &p.headers);
+            pairs(&mut job, "query", &p.query);
+            match &p.body {
+                Some(b) if b.kind != "none" && !b.kind.is_empty() => {
+                    job.append(&format!("\n{:<9}", "body"), 0.0, dim.clone());
+                    job.append(&format!("{} · ", b.kind), 0.0, dim.clone());
+                    job.append(&parse_one_line(&b.preview), 0.0, fg.clone());
+                }
+                _ => job.append(&format!("\n{:<9}none", "body"), 0.0, dim.clone()),
+            }
+            if let Some(a) = &p.auth {
+                job.append(&format!("\n{:<9}", "auth"), 0.0, dim.clone());
+                job.append(a, 0.0, fg);
+            }
+        }
+    }
+    job
+}
+
+/// One line of at most 200 characters (a header value, a body preview).
+fn parse_one_line(t: &str) -> String {
+    one_line(t).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The form's text fields have fixed ids, as the editor's do.
+fn form_field_id(f: Field) -> egui::Id {
+    egui::Id::new(match f {
+        Field::Curl => "pluck-form-curl",
+        Field::Collection => "pluck-form-collection",
+        Field::Folder => "pluck-form-folder",
+        Field::Name => "pluck-form-name",
+    })
+}
+
 /// Apply the typing in `events` to the end of `field` (where the caret is
 /// while someone types): text is appended, Backspace removes the last
 /// character. True when `field` changed. Used for the keys that arrive in
@@ -3268,6 +3911,7 @@ impl eframe::App for PluckApp {
         self.drive_containers(&ctx);
         self.track_query();
         self.drive_trees(&ctx);
+        self.drive_form(&ctx);
 
         let items = self.rows();
         self.selected = self.selected.min(items.len().saturating_sub(1));
@@ -3275,6 +3919,7 @@ impl eframe::App for PluckApp {
         // Keys can hide the panel or leave the source: stop listing now.
         self.drive_containers(&ctx);
         self.drive_trees(&ctx);
+        self.drive_form(&ctx);
         // Keys can change what the list shows (view, section, mode, Settings).
         let items = if self.visible { self.rows() } else { items };
         self.selected = self.selected.min(items.len().saturating_sub(1));
@@ -3304,6 +3949,7 @@ impl eframe::App for PluckApp {
                     egui::pos2(full.right(), footer.top()),
                 );
                 let in_note = self.in_note();
+                let in_form = self.in_form();
                 ui.scope_builder(
                     UiBuilder::new()
                         .max_rect(header.shrink2(egui::vec2(PAD, 0.0)))
@@ -3311,6 +3957,8 @@ impl eframe::App for PluckApp {
                     |ui| {
                         if in_note {
                             self.draw_note_header(ui, &pal)
+                        } else if in_form {
+                            self.draw_form_header(ui, &pal)
                         } else {
                             self.draw_header(ui, &pal)
                         }
@@ -3325,6 +3973,9 @@ impl eframe::App for PluckApp {
                     .scope_builder(UiBuilder::new().max_rect(list), |ui| {
                         if in_note {
                             self.draw_note_body(ui, &pal);
+                            None
+                        } else if in_form {
+                            self.draw_form(ui, &pal);
                             None
                         } else if self.detail.is_some() {
                             self.draw_detail(ui, &pal);
@@ -3905,6 +4556,12 @@ mod tests {
         app.note.field = NoteField::Body;
         seen.push(app.footer_text());
         seen.push(crate::settings::panel_keys_note());
+        // The Import curl form's footer, field by field.
+        app.view = View::ImportCurl;
+        for f in Field::ALL {
+            app.form_ui.field = f;
+            seen.push(app.footer_text());
+        }
         for s in &seen {
             assert!(
                 !s.chars().any(|c| GLYPHS.contains(&c)),
@@ -3996,48 +4653,256 @@ mod tests {
 
     // ───────── 3.9.0 ─────────
 
-    #[test]
-    fn ctrl_i_imports_a_curl_command_from_the_clipboard_and_only_there() {
-        let ctx = egui::Context::default();
+    // ───────── 3.11.0: the Import curl form ─────────
+
+    const CURL: &str = "curl -X POST https://api.example.test/v1/orders?page=2 \
+        -H 'Authorization: Bearer fake-token-5678' -d '{\"item\":\"x\"}'";
+
+    /// The test panel with a clipboard holding a curl command, and Kludge
+    /// on a fake CLI (`old`: 6.3.1's `http import`).
+    fn form_app(old: bool) -> (PluckApp, Arc<crate::sources::kludge::tests::Fake>) {
         let mut reg = registry();
         reg.clipboard = ClipboardSource::new(Snapshot {
             items: vec![
-                text_item(1, "$ curl http://127.0.0.1:8080/ping"),
+                text_item(1, &format!("$ {CURL}")),
                 text_item(2, "Hello world"),
             ],
             secrets: Vec::new(),
         });
-        let (k, f) = fake();
+        let (mut k, f) = fake();
+        f.old_import.store(old, Ordering::Relaxed);
+        k.set_clipboard_curl(newest_curl(&reg.clipboard.snap.items));
         reg.kludge = Some(k);
-        let mut app = PluckApp::for_test(reg);
+        (PluckApp::for_test(reg), f)
+    }
+
+    fn form(app: &PluckApp) -> &form::ImportForm {
+        app.registry
+            .kludge
+            .as_ref()
+            .unwrap()
+            .form()
+            .expect("the form")
+    }
+
+    /// Drive the form until `done` (2 s at most).
+    fn settle_form(app: &mut PluckApp, ctx: &egui::Context, done: impl Fn(&PluckApp) -> bool) {
+        let t = Instant::now();
+        while !done(app) && t.elapsed() < Duration::from_secs(2) {
+            app.drive_form(ctx);
+            app.drive_trees(ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn known(app: &PluckApp) -> bool {
+        let k = app.registry.kludge.as_ref().unwrap();
+        k.import_support() != Some(form::Support::Asking)
+            && k.collections().is_some()
+            && k.form()
+                .is_some_and(|f| !matches!(f.preview, form::Preview::Waiting))
+    }
+
+    /// One frame's keys, as egui gets them: several events at once.
+    fn events(app: &mut PluckApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+        ctx.begin_pass(egui::RawInput {
+            events,
+            ..Default::default()
+        });
+        app.handle_keys(ctx, &[]);
+        ctx.end_pass().textures_delta.clear();
+    }
+
+    fn key_event(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn the_import_curl_row_opens_the_form_and_esc_comes_back() {
+        let ctx = egui::Context::default();
+        let (mut app, _) = form_app(false);
+        app.enter_view(View::open(SourceId::Kludge, 0, true));
+        settle_app(&mut app, &ctx, |a| texts(a).len() > 1);
+        if let View::In { trail, .. } = &mut app.view {
+            trail.path = vec![1];
+        }
+        settle_app(&mut app, &ctx, |a| texts(a).len() > 3);
+        app.selected = 1;
+        assert_eq!(texts(&app)[1], "Import curl");
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.view, View::ImportCurl);
+        assert_eq!(
+            form(&app).curl,
+            CURL,
+            "the clipboard's curl, its prompt gone"
+        );
+        assert_eq!(app.wanted_rows(0), FORM_ROWS);
+        settle_form(&mut app, &ctx, known);
+        assert_eq!(app.form_fields(), Field::ALL);
+        assert_eq!(form(&app).name, "POST /v1/orders");
+        let footer = app.footer_text();
+        assert_eq!(
+            footer,
+            "Tab next field   Enter newline   Shift+Tab back   Ctrl+Enter import   Esc cancel"
+        );
+        key(&mut app, &ctx, Key::Escape);
+        assert_eq!(path(&app), [1], "back at HTTP");
+        assert_eq!(app.selected, 1, "on Import curl");
+        assert!(app.registry.kludge.as_ref().unwrap().form().is_none());
+        // Opened on a hidden panel (`pluck import-curl`): Esc hides.
+        app.visible = false;
+        app.handle_event(&ctx, Event::ImportCurl);
+        assert!(app.visible && app.in_form());
+        key(&mut app, &ctx, Key::Escape);
+        assert!(!app.visible);
+        // Hiding drops the command typed in it.
+        app.handle_event(&ctx, Event::ImportCurl);
+        app.hide(&ctx);
+        assert!(app.registry.kludge.as_ref().unwrap().form().is_none());
+    }
+
+    #[test]
+    fn tab_and_enter_move_between_fields_keeping_what_was_typed_before() {
+        let ctx = egui::Context::default();
+        let (mut app, _) = form_app(false);
+        app.open_import_form(&ctx, None);
+        settle_form(&mut app, &ctx, known);
+        app.form_ui.field = Field::Collection;
+        // Typed, then Tab, in one frame: the text stays in Collection.
+        events(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Text("Ord".into()),
+                key_event(Key::Tab, Modifiers::NONE),
+                egui::Event::Text("v1".into()),
+            ],
+        );
+        assert_eq!(form(&app).collection, "Ord");
+        assert_eq!(app.form_ui.field, Field::Folder);
+        // Shift+Tab back; Down and Tab pick a suggestion.
+        events(&mut app, &ctx, vec![key_event(Key::Tab, Modifiers::SHIFT)]);
+        assert_eq!(app.form_ui.field, Field::Collection);
+        app.registry
+            .kludge
+            .as_mut()
+            .unwrap()
+            .form_mut()
+            .unwrap()
+            .collection = "local".into();
+        assert!(
+            app.footer_text()
+                .starts_with("Up Down suggestions   Tab pick")
+        );
+        key(&mut app, &ctx, Key::ArrowDown);
+        assert_eq!(app.form_ui.pick, Some(0));
+        events(&mut app, &ctx, vec![key_event(Key::Tab, Modifiers::NONE)]);
+        assert_eq!(form(&app).collection, "cfaas-local (no AWS)");
+        assert_eq!(app.form_ui.field, Field::Folder);
+        // Enter: the next field; in the last one it stays.
+        events(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(app.form_ui.field, Field::Name);
+        events(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(app.form_ui.field, Field::Name);
+        assert_eq!(
+            app.status.as_ref().map(|s| s.0.as_str()),
+            Some("Ctrl+Enter imports")
+        );
+        // Tab from the last field goes round to the command.
+        events(&mut app, &ctx, vec![key_event(Key::Tab, Modifiers::NONE)]);
+        assert_eq!(app.form_ui.field, Field::Curl);
+        // Enter in the command is a newline (not consumed here).
+        events(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(app.form_ui.field, Field::Curl);
+        // Esc first drops a highlighted suggestion, then the form.
+        app.form_ui.field = Field::Collection;
+        app.form_ui.pick = Some(0);
+        key(&mut app, &ctx, Key::Escape);
+        assert!(app.in_form() && app.form_ui.pick.is_none());
+    }
+
+    #[test]
+    fn ctrl_enter_imports_and_the_panel_opens_at_the_new_request() {
+        let ctx = egui::Context::default();
+        let (mut app, f) = form_app(false);
         app.enter_view(View::open(SourceId::Clipboard, 0, false));
         assert!(app.footer_text().contains("Ctrl+i import into Kludge"));
         app.selected = 1;
         assert!(!app.footer_text().contains("Ctrl+i"), "not on other text");
         press(&mut app, &ctx, Key::I, Modifiers::CTRL);
-        assert!(app.detail.is_none());
+        assert!(!app.in_form());
         app.selected = 0;
         press(&mut app, &ctx, Key::I, Modifiers::CTRL);
-        assert!(matches!(
-            app.detail,
-            Some(OpenDetail {
-                source: SourceId::Kludge,
-                ..
-            })
-        ));
-        let t = Instant::now();
-        while f.inputs.lock().unwrap().is_empty() && t.elapsed() < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert_eq!(
-            f.inputs.lock().unwrap()[0].1,
-            "curl http://127.0.0.1:8080/ping",
-            "the item, without its prompt, on stdin"
+        assert!(app.in_form(), "Ctrl+i opens the form on that item");
+        settle_form(&mut app, &ctx, known);
+        // No collection yet: said under it, focus goes there.
+        press(&mut app, &ctx, Key::Enter, Modifiers::CTRL);
+        assert_eq!(app.form_ui.focus, Some(Field::Collection));
+        assert!(
+            form(&app)
+                .refusal(sources::kludge::About::Collection)
+                .is_some()
         );
-        // Without Kludge the key is not offered.
-        app.registry.kludge = None;
-        app.detail = None;
-        assert!(!app.footer_text().contains("Ctrl+i"));
+        let fm = app.registry.kludge.as_mut().unwrap().form_mut().unwrap();
+        fm.collection = "Orders".into();
+        fm.folder = "v1".into();
+        press(&mut app, &ctx, Key::Enter, Modifiers::CTRL);
+        settle_form(&mut app, &ctx, |a| !a.in_form());
+        settle_app(&mut app, &ctx, |a| path(a).len() == 3);
+        assert_eq!(app.open_source(), Some(SourceId::Kludge));
+        // (The first crumb names the profile once `profile list` is back.)
+        let crumbs = app.registry.kludge.as_ref().unwrap().crumbs(&path(&app));
+        assert_eq!(crumbs[1..], ["HTTP", "Orders", "v1"]);
+        assert_eq!(texts(&app)[app.selected], "POST /v1/orders");
+        assert_eq!(
+            app.status.as_ref().map(|s| s.0.as_str()),
+            Some("added POST /v1/orders to Orders")
+        );
+        assert_eq!(
+            app.cfg.kludge_import_collection, "Orders",
+            "offered next time"
+        );
+        // Esc goes up the levels it opened.
+        key(&mut app, &ctx, Key::Escape);
+        assert_eq!(path(&app).len(), 2);
+        // The command went on stdin only.
+        let (args, input) = f.inputs.lock().unwrap().last().unwrap().clone();
+        assert_eq!(args[..5], ["http", "import", "--curl", "-", "--collection"]);
+        assert_eq!(input, CURL);
+        // The next form starts with the collection used.
+        app.open_import_form(&ctx, None);
+        assert_eq!(form(&app).collection, "Orders");
+    }
+
+    #[test]
+    fn with_an_older_kludge_the_form_has_the_command_alone_and_imports_into_curl() {
+        let ctx = egui::Context::default();
+        let (mut app, _) = form_app(true);
+        app.open_import_form(&ctx, Some("curl http://127.0.0.1:8080/ping".into()));
+        settle_form(&mut app, &ctx, known);
+        assert_eq!(app.form_fields(), [Field::Curl]);
+        assert_eq!(
+            app.footer_text(),
+            "Enter newline   Ctrl+Enter import   Esc cancel"
+        );
+        // Tab goes nowhere (and inserts nothing).
+        events(&mut app, &ctx, vec![key_event(Key::Tab, Modifiers::NONE)]);
+        assert_eq!(app.form_ui.field, Field::Curl);
+        press(&mut app, &ctx, Key::Enter, Modifiers::CTRL);
+        settle_form(&mut app, &ctx, |a| !a.in_form());
+        settle_app(&mut app, &ctx, |a| path(a).len() == 2);
+        assert_eq!(texts(&app)[app.selected], "GET /ping");
+        assert_eq!(
+            app.status.as_ref().map(|s| s.0.as_str()),
+            Some("added GET /ping to curl")
+        );
+        assert_eq!(app.cfg.kludge_import_collection, "", "Kludge chose curl");
     }
 
     #[test]

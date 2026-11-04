@@ -56,6 +56,9 @@ pub enum Event {
     ShowContainers,
     /// Open the panel straight into Kludge (`kludge_hotkey`).
     ShowKludge,
+    /// Open the Import curl form (`pluck import-curl`, 3.11.0) on the
+    /// newest curl command on the clipboard.
+    ImportCurl,
     /// Open the pending `pluck menu` (`sources::menu::submit` holds it).
     Menu,
     ShowSettings,
@@ -248,6 +251,7 @@ fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
         | Event::ShowTatami
         | Event::ShowContainers
         | Event::ShowKludge
+        | Event::ImportCurl
         | Event::Menu
             if !visible =>
         {

@@ -39,6 +39,13 @@ const DB_GET_HISTORY: &str = include_str!("../testdata/kludge-db-get-history.jso
 const DB_NO_ROW: &str = include_str!("../testdata/kludge-db-no-row.txt");
 const OLD_DB_ROWS: &str = include_str!("../testdata/kludge-old-db-rows.txt");
 const OLD_DB_GET: &str = include_str!("../testdata/kludge-old-db-get.txt");
+// 3.11.0: what 6.3.1 says to the form's flags (measured on a scratch
+// store), and the announced shapes of the newer ones (fake values).
+const OLD_IMPORT_HELP: &str = include_str!("../testdata/kludge-old-import-help.txt");
+const OLD_IMPORT_DRY_RUN: &str = include_str!("../testdata/kludge-old-import-dry-run.txt");
+const IMPORT_HELP: &str = include_str!("../testdata/kludge-import-help.txt");
+const DRY_RUN: &str = include_str!("../testdata/kludge-import-dry-run.json");
+const IMPORT_TAKEN: &str = include_str!("../testdata/kludge-import-taken.txt");
 
 /// `db rows <table> --prefix <p>`: the table's fixture rows whose key
 /// starts with `p`, one page.
@@ -75,6 +82,71 @@ pub struct Fake {
     pub calls: Mutex<Vec<Vec<String>>>,
     pub inputs: Mutex<Vec<(Vec<String>, String)>>,
     pub old: bool,
+    /// `http import` as 6.3.1 has it (no `--collection`, `--dry-run`,
+    /// `--help`); else the announced flags.
+    pub old_import: AtomicBool,
+    /// What was imported, as `http ls` rows (listed after the fixture's).
+    pub imported: Mutex<Vec<serde_json::Value>>,
+}
+
+impl Fake {
+    /// `http import --curl - …` with `cmd` on stdin.
+    fn import(&self, a: &[&str], cmd: &str) -> (Option<i32>, Result<Output, Failure>) {
+        let fail = |code: i32, t: &str| (Some(code), Err(Failure::Exit(t.to_string())));
+        let ok = |text: String, stderr: &str| {
+            (
+                Some(0),
+                Ok(Output {
+                    text,
+                    truncated: false,
+                    stderr: stderr.to_string(),
+                }),
+            )
+        };
+        if curl_command(cmd).is_none() {
+            return fail(1, IMPORT_BAD);
+        }
+        let flag = |f: &str| a.iter().position(|x| *x == f).and_then(|i| a.get(i + 1));
+        if self.old_import.load(Ordering::Relaxed) {
+            if a.len() > 4 {
+                return fail(1, OLD_IMPORT_DRY_RUN);
+            }
+            self.imported.lock().unwrap().push(serde_json::json!({
+                "method": "GET", "path": "curl/GET /ping", "url": "http://127.0.0.1:8080/ping"
+            }));
+            return ok(String::new(), IMPORT_CURL);
+        }
+        if a.contains(&"--dry-run") {
+            return ok(DRY_RUN.to_string(), "");
+        }
+        let (Some(c), Some(n)) = (flag("--collection"), flag("--name")) else {
+            return fail(2, "http import: usage");
+        };
+        if *n == "taken" && !a.contains(&"--replace") {
+            return fail(1, IMPORT_TAKEN);
+        }
+        let folder = flag("--folder").map(|f| f.to_string());
+        let path = match &folder {
+            Some(f) => format!("{c}/{f}/{n}"),
+            None => format!("{c}/{n}"),
+        };
+        self.imported.lock().unwrap().push(serde_json::json!({
+            "collection": c, "folder": folder, "name": n, "method": "POST", "path": path,
+            "url": "https://api.example.test/v1/orders"
+        }));
+        let answer = serde_json::json!({
+            "collection": c, "folder": folder, "name": n, "path": path,
+            "created_collection": true
+        });
+        ok(answer.to_string(), "")
+    }
+
+    /// `http ls`: the fixture's requests, then what was imported.
+    fn http_ls(&self) -> String {
+        let mut v: Vec<serde_json::Value> = serde_json::from_str(HTTP_LS).unwrap();
+        v.extend(self.imported.lock().unwrap().iter().cloned());
+        serde_json::Value::Array(v).to_string()
+    }
 }
 
 /// A fake `ply`: `ls` prints `ls`; every call is recorded.
@@ -115,6 +187,12 @@ impl Runner for Fake {
                 .lock()
                 .unwrap()
                 .push((args.to_vec(), String::from_utf8_lossy(i).into_owned()));
+        }
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        if a.starts_with(&["http", "import", "--curl", "-"]) {
+            self.calls.lock().unwrap().push(args.to_vec());
+            let cmd = input.map(String::from_utf8_lossy).unwrap_or_default();
+            return self.import(&a, &cmd);
         }
         self.run(args, timeout, cancel)
     }
@@ -209,6 +287,11 @@ impl Runner for Fake {
             ["profile", "set", ..] => ok(PROFILE_SET),
             ["profile", "unset", ..] => ok(PROFILE_UNSET),
             ["http", "import", "--curl", "-"] => said(IMPORT_CURL),
+            // Kludge prints its help on stderr; 6.3.1 has none for import.
+            ["http", "import", "--help"] if self.old_import.load(Ordering::Relaxed) => {
+                usage(1, OLD_IMPORT_HELP)
+            }
+            ["http", "import", "--help"] => said(IMPORT_HELP),
             ["http", "import", p] if p.ends_with("random.json") => usage(1, IMPORT_BAD),
             ["http", "import", ..] => said(IMPORT),
             ["http", "run", ..] => ok(HTTP_RUN),
@@ -229,7 +312,7 @@ impl Runner for Fake {
                 }
             }
             ["profile", "list", ..] => ok(PROFILES),
-            ["http", "ls", ..] => ok(HTTP_LS),
+            ["http", "ls", ..] => ok(&self.http_ls()),
             ["notes", "ls", ..] => ok(NOTES_LS),
             ["kg", "search", "slow", ..] => {
                 if wait_for_cancel() {
@@ -265,6 +348,8 @@ pub fn fake_kludge(old: bool) -> (KludgeSource, Arc<Fake>) {
         calls: Mutex::new(Vec::new()),
         inputs: Mutex::new(Vec::new()),
         old,
+        old_import: AtomicBool::new(false),
+        imported: Mutex::new(Vec::new()),
     });
     let mut k = KludgeSource::with_runner(f.clone(), PathBuf::from("/x/kludge"));
     k.debounce_scale = 0.1;
@@ -986,44 +1071,109 @@ fn http_ls_count(f: &Fake) -> usize {
     calls(f).iter().filter(|c| c[..2] == ["http", "ls"]).count()
 }
 
+// ───────── 3.11.0: the Import curl form ─────────
+
+const ORDER_CURL: &str = "curl -X POST https://api.example.test/v1/orders?page=2 \
+    -H 'Authorization: Bearer fake-token-5678' -d '{\"item\":\"x\"}'";
+
+/// Open the form (as the panel does) and let it settle: what `http
+/// import` takes known, HTTP listed, the preview back.
+fn open_form(k: &mut KludgeSource, curl: Option<&str>, collection: &str) {
+    let w = waker();
+    k.open_form(curl.map(str::to_string), collection, &w);
+    let t = Instant::now();
+    loop {
+        k.drive_form(&w);
+        let done = k.import_support() != Some(form::Support::Asking)
+            && k.collections().is_some()
+            && k.form()
+                .is_some_and(|f| f.curl.trim().is_empty() || f.preview != form::Preview::Waiting);
+        if done || t.elapsed() > Duration::from_secs(2) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The import's answer (2 s at most).
+fn imported_soon(k: &mut KludgeSource) -> Option<Imported> {
+    let t = Instant::now();
+    loop {
+        if let Some(i) = k.take_imported() {
+            return Some(i);
+        }
+        if k.form().is_some_and(|f| !f.importing()) || t.elapsed() > Duration::from_secs(2) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Where `take_jump` lands once HTTP is listed again (2 s at most).
+fn jump_soon(k: &mut KludgeSource) -> Option<(Vec<usize>, usize)> {
+    let t = Instant::now();
+    loop {
+        let h = k.http_index().unwrap();
+        k.visit(&[h], "", &waker());
+        if let Some(j) = k.take_jump() {
+            return Some(j);
+        }
+        if t.elapsed() > Duration::from_secs(2) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn form_imports(f: &Fake) -> Vec<(Vec<String>, String)> {
+    f.inputs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(a, _)| !a.contains(&"--dry-run".to_string()))
+        .cloned()
+        .collect()
+}
+
 #[test]
-fn import_curl_pipes_the_clipboard_command_on_stdin_then_http_loads_again() {
+fn the_import_curl_row_opens_the_form_with_the_clipboard_curl_and_a_preview() {
     let (mut k, f) = fake();
     settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    k.set_clipboard_curl(Some(ORDER_CURL.into()));
     let row = k.rows_at(&[1], 0, "").remove(1);
     assert_eq!(texts(std::slice::from_ref(&row)), ["Import curl"]);
-    assert_eq!(hint_of(&row), "no curl command on the clipboard");
-    let Action::Kludge(Op::Run(n)) = k.activate(&row) else {
-        panic!("Enter imports")
-    };
-    assert_eq!(k.start_run(n, &waker()), None, "nothing to import");
-    assert_eq!(
-        k.take_status().as_deref(),
-        Some("no curl command on the clipboard")
-    );
-    let cmd = "curl -H 'Authorization: Bearer fake-token-1234' http://127.0.0.1:8080/ping?k=fake";
-    k.set_clipboard_curl(Some(cmd.into()));
-    let row = k.rows_at(&[1], 0, "").remove(1);
     assert_eq!(
         hint_of(&row),
-        "from the clipboard: GET http://127.0.0.1:8080/ping?…"
+        "from the clipboard: POST https://api.example.test/v1/orders?…"
     );
-    let id = k.start_run(n, &waker()).unwrap();
-    let d = finished(&mut k, id);
-    assert_eq!(d.title, "kludge http import --curl -");
-    assert!(
-        shown(&d).contains("added to the curl collection"),
-        "{}",
-        shown(&d)
+    assert_eq!(k.activate(&row), Action::Kludge(Op::ImportForm));
+    assert_eq!(k.ctrl_enter(id_of(&row)), Some(Op::ImportForm));
+    assert_eq!(k.keys(&row), ["Enter fill in and import"]);
+    open_form(&mut k, None, "");
+    assert_eq!(
+        k.import_support(),
+        Some(form::Support::Newer { replace: true })
     );
-    // The command went on stdin; nothing of it is on the command line.
+    let form = k.form().unwrap();
+    assert_eq!(form.curl, ORDER_CURL, "the clipboard's newest curl");
+    let form::Preview::Ready(p) = &form.preview else {
+        panic!("{:?}", form.preview)
+    };
+    assert_eq!(
+        (p.method.as_str(), p.name.as_str()),
+        ("POST", "POST /v1/orders")
+    );
+    assert!(p.headers[1].masked && p.query[1].masked);
+    assert_eq!(form.name, "POST /v1/orders", "the preview's name");
+    assert!(!form.name_typed);
+    // The dry run had the command on stdin, never on the command line.
     let inputs = f.inputs.lock().unwrap().clone();
     assert_eq!(
-        inputs,
-        [(
-            vec!["http".into(), "import".into(), "--curl".into(), "-".into()],
-            cmd.to_string()
-        )]
+        inputs[0],
+        (
+            args(&["http", "import", "--curl", "-", "--dry-run", "--json"]),
+            ORDER_CURL.to_string()
+        )
     );
     assert!(
         calls(&f)
@@ -1031,34 +1181,223 @@ fn import_curl_pipes_the_clipboard_command_on_stdin_then_http_loads_again() {
             .flatten()
             .all(|a| !a.contains("fake-token"))
     );
-    // Its line in the footer, and HTTP listed again.
+    // A command typed later is previewed once typing pauses; Kludge's
+    // message stands in for a preview of something that is not curl.
+    k.form_mut().unwrap().curl = "wget https://x".into();
+    let t = Instant::now();
+    while !matches!(k.form().unwrap().preview, form::Preview::Failed(_))
+        && t.elapsed() < Duration::from_secs(2)
+    {
+        k.drive_form(&waker());
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(
-        status_soon(&mut k).as_deref(),
-        Some("imported curl (curl): 1 request(s), 0 folder(s)")
+        k.form().unwrap().preview,
+        form::Preview::Failed("http import --curl: the command starts with `curl`".into())
     );
-    assert_eq!(http_ls_count(&f), 1);
-    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    assert_eq!(http_ls_count(&f), 2, "HTTP loads again after an import");
+    // A name of one's own is kept when the preview comes back.
+    let fm = k.form_mut().unwrap();
+    fm.name = "mine".into();
+    fm.edited(form::Field::Name);
+    fm.curl = ORDER_CURL.into();
+    let t = Instant::now();
+    while !matches!(k.form().unwrap().preview, form::Preview::Ready(_))
+        && t.elapsed() < Duration::from_secs(2)
+    {
+        k.drive_form(&waker());
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(k.form().unwrap().name, "mine");
+    k.close_form();
+    assert!(k.form().is_none(), "the command goes with the form");
 }
 
 #[test]
-fn clipboard_ctrl_i_imports_that_item_even_before_http_is_loaded() {
+fn the_form_suggests_collections_and_their_folders_and_says_what_is_new() {
+    let (mut k, _) = fake();
+    open_form(&mut k, Some(ORDER_CURL), "");
+    use form::Field::{Collection, Folder};
+    assert_eq!(
+        k.suggestions(Collection),
+        [
+            "cfaas-aws (REAL AWS - costs money - the AWS step only)",
+            "cfaas-local (no AWS)",
+            "MyTestCollection"
+        ]
+    );
+    k.form_mut().unwrap().collection = "LOCAL".into();
+    assert_eq!(k.suggestions(Collection), ["cfaas-local (no AWS)"]);
+    assert!(k.is_new(Collection), "LOCAL is not a collection yet");
+    k.form_mut().unwrap().collection = "cfaas-local (no AWS)".into();
+    assert!(!k.is_new(Collection));
+    assert!(k.suggestions(Collection).is_empty(), "not the name itself");
+    assert_eq!(
+        k.suggestions(Folder),
+        ["agentcore-addition", "bedrock-sim-addition"]
+    );
+    k.form_mut().unwrap().folder = "bed".into();
+    assert_eq!(k.suggestions(Folder), ["bedrock-sim-addition"]);
+    assert!(k.is_new(Folder));
+    assert_eq!(form::clean_folder(" a / b/ "), "a/b");
+    let many: Vec<String> = (0..9).map(|i| format!("c{i}")).collect();
+    assert_eq!(form::filter(&many, "").len(), form::SUGGESTIONS);
+    assert_eq!(
+        form::filter(&["xab".into(), "abc".into()], "ab"),
+        ["abc", "xab"]
+    );
+}
+
+#[test]
+fn the_form_imports_where_it_says_and_the_panel_finds_the_new_request() {
     let (mut k, f) = fake();
-    let id = k
-        .import_curl("curl http://127.0.0.1:8080/a", &waker())
-        .unwrap();
-    let d = finished(&mut k, id);
-    assert!(
-        matches!(&d.body, Body::Rich { run: Some(RunState::Done(e)), .. } if e.starts_with("exit 0"))
+    open_form(&mut k, Some(ORDER_CURL), "Orders");
+    // A collection is required, so nothing lands in `curl` by accident.
+    k.form_mut().unwrap().collection.clear();
+    assert_eq!(k.submit_form(&waker()), Err(form::Field::Collection));
+    assert_eq!(
+        k.form().unwrap().refusal(About::Collection),
+        Some("name the collection it goes in")
+    );
+    assert!(form_imports(&f).is_empty(), "nothing ran");
+    let fm = k.form_mut().unwrap();
+    fm.collection = "Orders".into();
+    fm.folder = "/v1/admin/".into();
+    fm.name = "create order".into();
+    fm.edited(form::Field::Name);
+    assert_eq!(k.submit_form(&waker()), Ok(()));
+    assert!(k.form().unwrap().importing());
+    let imp = imported_soon(&mut k).expect("imported");
+    assert_eq!(imp.path, "Orders/v1/admin/create order");
+    assert_eq!(
+        form_imports(&f),
+        [(
+            args(&[
+                "http",
+                "import",
+                "--curl",
+                "-",
+                "--collection",
+                "Orders",
+                "--folder",
+                "v1/admin",
+                "--name",
+                "create order",
+                "--json"
+            ]),
+            ORDER_CURL.to_string()
+        )]
+    );
+    // HTTP is listed again, and the new request is found by its path.
+    let before = http_ls_count(&f);
+    k.jump_to(imp.path.clone());
+    let (path, row) = jump_soon(&mut k).expect("the jump");
+    assert_eq!(http_ls_count(&f), before + 1, "HTTP listed again");
+    // (The first crumb names the profile once `profile list` is back.)
+    assert_eq!(k.crumbs(&path)[1..], ["HTTP", "Orders", "v1", "admin"]);
+    let rows = k.rows_at(&path, 0, "");
+    assert_eq!(
+        texts(std::slice::from_ref(&rows[row])),
+        ["POST create order"]
+    );
+    // A path that is not there opens HTTP.
+    k.jump_to("Nowhere/x".into());
+    assert_eq!(jump_soon(&mut k), Some((vec![1], 0)));
+}
+
+#[test]
+fn a_taken_name_is_said_under_the_name_and_ctrl_enter_again_replaces_it() {
+    let (mut k, f) = fake();
+    open_form(&mut k, Some(ORDER_CURL), "Orders");
+    let fm = k.form_mut().unwrap();
+    fm.name = "taken".into();
+    fm.edited(form::Field::Name);
+    k.submit_form(&waker()).unwrap();
+    assert!(imported_soon(&mut k).is_none());
+    let form = k.form().unwrap();
+    assert_eq!(
+        form.refusal(About::Name),
+        Some(
+            "http import: a request `create order` is already in Orders/v1/admin (--replace overwrites it)"
+        )
+    );
+    assert!(form.offers_replace());
+    // Editing the name drops the offer.
+    let fm = k.form_mut().unwrap();
+    fm.name = "taken!".into();
+    fm.edited(form::Field::Name);
+    assert!(!k.form().unwrap().offers_replace());
+    assert!(k.form().unwrap().refusal(About::Name).is_none());
+    let fm = k.form_mut().unwrap();
+    fm.name = "taken".into();
+    k.submit_form(&waker()).unwrap();
+    assert!(imported_soon(&mut k).is_none());
+    assert!(k.form().unwrap().offers_replace());
+    k.submit_form(&waker()).unwrap();
+    let imp = imported_soon(&mut k).expect("replaced");
+    assert_eq!(imp.name, "taken");
+    let last = form_imports(&f).pop().unwrap().0;
+    assert_eq!(last.last().map(String::as_str), Some("--replace"));
+}
+
+#[test]
+fn an_older_kludge_offers_only_the_curl_collection_and_still_jumps_to_the_request() {
+    let (mut k, f) = fake();
+    f.old_import.store(true, Ordering::Relaxed);
+    open_form(&mut k, Some("curl http://127.0.0.1:8080/ping"), "Orders");
+    assert_eq!(k.import_support(), Some(form::Support::Older));
+    assert_eq!(
+        k.form().unwrap().preview,
+        form::Preview::Local("GET http://127.0.0.1:8080/ping".into()),
+        "Pluck's own reading: no dry run"
+    );
+    k.submit_form(&waker()).unwrap();
+    let imp = imported_soon(&mut k).expect("imported");
+    assert_eq!(
+        (imp.collection.as_str(), imp.path.as_str()),
+        ("curl", "curl/GET /ping")
     );
     assert_eq!(
-        f.inputs.lock().unwrap()[0].1,
-        "curl http://127.0.0.1:8080/a"
+        form_imports(&f),
+        [(
+            args(&["http", "import", "--curl", "-"]),
+            "curl http://127.0.0.1:8080/ping".to_string()
+        )]
     );
-    // The HTTP row finds the same run once HTTP is listed.
+    assert!(
+        calls(&f)
+            .iter()
+            .all(|c| !c.contains(&"--dry-run".to_string())),
+        "an older Kludge gets no dry run"
+    );
+    // The name with a `/` is one row under `curl`, not a folder `GET `.
+    k.jump_to(imp.path);
+    let (path, row) = jump_soon(&mut k).expect("the jump");
+    assert_eq!(k.crumbs(&path)[1..], ["HTTP", "curl"]);
+    assert_eq!(texts(&k.rows_at(&path, 0, ""))[row], "GET /ping");
+}
+
+/// 3.11.0's bug: an import's reload asked for while a listing was on its
+/// way (begun before the import) was lost, and the listing showed HTTP
+/// without the new collection. Now that answer is dropped and HTTP lists
+/// again.
+#[test]
+fn a_reload_asked_for_while_http_lists_lists_it_again() {
+    let (mut k, f) = fake();
+    let w = waker();
+    k.visit(&[1], "", &w);
+    assert!(loading(&k, &[1]), "the listing is on its way");
+    k.reload_http();
     settle(&mut k, &[1], "", |k| !loading(k, &[1]));
-    let row = k.rows_at(&[1], 0, "").remove(1);
-    assert!(k.ctrl_o(id_of(&row)).is_some());
+    assert_eq!(
+        http_ls_count(&f),
+        2,
+        "the older answer dropped, HTTP listed again"
+    );
+    // A file import's end reloads it too, as before.
+    let before = http_ls_count(&f);
+    k.reload_http();
+    settle(&mut k, &[1], "", |k| !loading(k, &[1]));
+    assert_eq!(http_ls_count(&f), before + 1);
 }
 
 /// A scratch home with a Downloads and a Desktop.
@@ -1549,17 +1888,17 @@ fn kludge_live_scratch_imports_a_run_and_profile_env() {
     settle(&mut k, &[], "", |k| k.active.is_some());
     settle(&mut k, &[1], "", |k| !loading(k, &[1]));
     eprintln!("HTTP: {:?}", texts(&k.rows_at(&[1], 0, "")));
-    // Import curl, the command on stdin.
+    // Import curl (3.11.0: the form), the command on stdin.
     k.set_clipboard_curl(Some("curl http://127.0.0.1:8080/ping".into()));
     let row = k.rows_at(&[1], 0, "").remove(1);
     eprintln!("Import curl row hint: {}", hint_of(&row));
-    let Action::Kludge(Op::Run(n)) = k.activate(&row) else {
-        panic!()
-    };
-    let id = k.start_run(n, &waker()).unwrap();
-    let d = finished(&mut k, id);
-    eprintln!("{}: {:?}\n{}", d.title, d.body_state(), shown(&d));
-    eprintln!("footer: {:?}", status_soon(&mut k));
+    assert_eq!(k.activate(&row), Action::Kludge(Op::ImportForm));
+    open_form(&mut k, None, "");
+    if k.import_support().is_some_and(form::Support::newer) {
+        k.form_mut().unwrap().collection = "Fake curl".into();
+    }
+    k.submit_form(&waker()).unwrap();
+    eprintln!("imported: {:?}", imported_soon(&mut k).map(|i| i.path));
     // Import file…: what the scratch Downloads and Desktop offer.
     settle(&mut k, &[1], "", |k| !loading(k, &[1]));
     let level = [1, 2];
@@ -2194,4 +2533,83 @@ fn kludge_live_scratch_db_rows() {
             eprintln!("  prefix {q}: {:?}", texts(&rows_of(&mut k, &p, &q)));
         }
     }
+}
+
+/// Live (3.11.0), a SCRATCH store only (as above): the Import curl form
+/// against the installed Kludge, with or without a scratch server
+/// (`XDG_RUNTIME_DIR` short, in the scratch dir: never the real one).
+/// Imports a fake `curl -X POST …/v1/orders` (its name has `/`s), then
+/// finds it in HTTP as one row. Prints names, paths and yes/no answers,
+/// never the command or a value.
+#[test]
+#[ignore]
+fn kludge_live_scratch_import_form() {
+    let db = std::env::var("KLUDGE_DB_PATH").expect("KLUDGE_DB_PATH: a scratch store");
+    let home = std::env::var("HOME").unwrap();
+    assert!(
+        db.starts_with(&home) && Path::new(&home).parent() != Some(Path::new("/Users")),
+        "a scratch HOME and store only"
+    );
+    let bin = detect().expect("kludge installed");
+    let mut k = KludgeSource::new(bin);
+    settle(&mut k, &[], "", |k| k.active.is_some());
+    let t = Instant::now();
+    open_form(
+        &mut k,
+        Some(
+            "curl -X POST https://api.example.test/v1/orders -H 'Authorization: Bearer fake-token-0000' -d '{\"item\":\"x\"}'",
+        ),
+        "",
+    );
+    eprintln!(
+        "support: {:?}, collections: {:?} ({} ms)",
+        k.import_support(),
+        k.collections(),
+        t.elapsed().as_millis()
+    );
+    let newer = k.import_support().is_some_and(form::Support::newer);
+    match &k.form().unwrap().preview {
+        form::Preview::Ready(p) => eprintln!(
+            "preview: {} {} name {:?}, {} headers ({} masked), body {:?}",
+            p.method,
+            p.url,
+            p.name,
+            p.headers.len(),
+            p.headers.iter().filter(|h| h.masked).count(),
+            p.body.as_ref().map(|b| b.kind.clone())
+        ),
+        other => eprintln!("preview: {other:?}"),
+    }
+    if newer {
+        let f = k.form_mut().unwrap();
+        f.collection = "Fake Orders".into();
+        f.folder = "v1".into();
+    }
+    let t = Instant::now();
+    k.submit_form(&waker()).unwrap();
+    let imp = imported_soon(&mut k).expect("imported");
+    eprintln!(
+        "imported in {} ms: collection {:?} folder {:?} name {:?} path {:?} new {}",
+        t.elapsed().as_millis(),
+        imp.collection,
+        imp.folder,
+        imp.name,
+        imp.path,
+        imp.created_collection
+    );
+    let t = Instant::now();
+    k.jump_to(imp.path.clone());
+    let (path, row) = jump_soon(&mut k).expect("the jump");
+    let rows = k.rows_at(&path, 0, "");
+    eprintln!(
+        "jump in {} ms: {:?} row {:?}",
+        t.elapsed().as_millis(),
+        k.crumbs(&path),
+        texts(&rows).get(row)
+    );
+    assert!(
+        texts(&rows)[row].ends_with(&imp.name),
+        "one row, named as Kludge named it"
+    );
+    k.close_form();
 }

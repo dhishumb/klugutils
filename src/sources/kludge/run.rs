@@ -1,9 +1,9 @@
 //! A Kludge run (3.8.0): a command started for a row (a send, a token
-//! fetch, Login, Logout, an index; 3.9.0: an import, a collection run),
-//! its output streaming into a run view in the panel. Captured with no
-//! TTY and stdin closed (an import of a curl command gets the command on
-//! stdin); kept per row until the source resets, so leaving the view does
-//! not stop it.
+//! fetch, Login, Logout, an index; 3.9.0: a file import, a collection
+//! run), its output streaming into a run view in the panel. Captured with
+//! no TTY and stdin closed (3.11.0: a curl import is the form's, with no
+//! run view); kept per row until the source resets, so leaving the view
+//! does not stop it.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -20,7 +20,8 @@ pub(super) enum RunKind {
     Login,
     Logout,
     Index,
-    /// `http import <path>` / `http import --curl -` (3.9.0).
+    /// `http import <path>` (3.9.0; a curl command is the form's since
+    /// 3.11.0).
     Import,
     /// `http run <collection[/folder]>` (3.9.0).
     Collection,

@@ -1,0 +1,619 @@
+//! The Import curl form (3.11.0, plan `docs/plans/pluck-kludge.md`):
+//! "the whole experience is a little goofy and tough to interpret". The
+//! curl command (the newest one on the clipboard to start with), a
+//! preview of what Kludge would make of it (`http import --curl -
+//! --dry-run --json`, debounced, on a thread), then the collection, the
+//! folder and the request's name, and `Ctrl+Enter` imports it there
+//! (`--collection --folder --name --json`). The command goes on stdin,
+//! never on the command line or in the log.
+//!
+//! What this Kludge's `http import` takes is asked once (`--help`): an
+//! older one (6.3.1) only imports into the `curl` collection, under a
+//! name of its own, so the form then offers only that. Either way the
+//! panel then opens at the new request (`KludgeSource::jump_to`).
+//!
+//! The text fields live here, with the preview and Kludge's refusals;
+//! which field has the keyboard is the panel's.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use super::parse::{self, About, CurlPreview, Imported};
+use super::{
+    IMPORT_TIMEOUT, Item, Kids, KludgeSource, LIST_TIMEOUT, Load, NEEDS_NEWER, Payload, Target,
+    Waker, call, call_in,
+};
+
+/// The preview runs this long after the last change to the command.
+pub const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(400);
+/// Suggestions listed under a field, at most.
+pub const SUGGESTIONS: usize = 5;
+/// What the form says when this Kludge cannot name things.
+pub const OLDER: &str = "needs a newer Kludge to name the collection and request";
+
+/// The form's fields, top to bottom (the preview between the command
+/// and the collection is read-only).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Field {
+    Curl,
+    Collection,
+    Folder,
+    Name,
+}
+
+impl Field {
+    pub const ALL: [Field; 4] = [Field::Curl, Field::Collection, Field::Folder, Field::Name];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Field::Curl => "Curl command",
+            Field::Collection => "Collection",
+            Field::Folder => "Folder",
+            Field::Name => "Request name",
+        }
+    }
+
+    /// The field a refusal is about.
+    pub fn about(self) -> About {
+        match self {
+            Field::Curl => About::Curl,
+            Field::Collection => About::Collection,
+            Field::Folder => About::Folder,
+            Field::Name => About::Name,
+        }
+    }
+
+    /// Single-line: Enter goes to the next field (the command takes
+    /// newlines).
+    pub fn single_line(self) -> bool {
+        self != Field::Curl
+    }
+
+    /// Up and Down pick from its suggestions.
+    pub fn suggests(self) -> bool {
+        matches!(self, Field::Collection | Field::Folder)
+    }
+}
+
+/// What this Kludge's `http import` takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Support {
+    /// `--help` is on its way.
+    Asking,
+    /// `--collection`, `--folder`, `--name`, `--dry-run`, `--json`;
+    /// `replace`: `--replace` too.
+    Newer { replace: bool },
+    /// Only `--curl -`, into `curl`.
+    Older,
+}
+
+impl Support {
+    pub fn newer(self) -> bool {
+        matches!(self, Support::Newer { .. })
+    }
+}
+
+/// The preview's state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Preview {
+    /// No command typed yet.
+    Empty,
+    Waiting,
+    Ready(CurlPreview),
+    /// Kludge's message (not a curl command, a bad flag).
+    Failed(String),
+    /// An older Kludge: the method and URL Pluck reads itself.
+    Local(String),
+}
+
+/// The form while it is open.
+pub struct ImportForm {
+    pub curl: String,
+    pub collection: String,
+    pub folder: String,
+    pub name: String,
+    /// The user typed the name; until then it is the preview's.
+    pub name_typed: bool,
+    pub preview: Preview,
+    /// The command of the preview shown or on its way, its call's cancel
+    /// flag, and the command as last seen (the debounce).
+    previewed: Option<String>,
+    preview_cancel: Option<Arc<AtomicBool>>,
+    seen: String,
+    changed: Instant,
+    /// The preview call that counts (`Target::Form`).
+    preview_seq: u64,
+    /// Why the last import was refused, and what about.
+    pub refused: Option<(About, String)>,
+    /// The name was taken and Kludge takes `--replace`: the next
+    /// Ctrl+Enter with the same collection, folder and name overwrites it.
+    replace_for: Option<(String, String, String)>,
+    /// An import is on its way (`seq`), or done.
+    import_seq: Option<u64>,
+    done: Option<Imported>,
+}
+
+impl ImportForm {
+    fn new(curl: String, collection: String) -> ImportForm {
+        ImportForm {
+            seen: curl.clone(),
+            curl,
+            collection,
+            folder: String::new(),
+            name: String::new(),
+            name_typed: false,
+            preview: Preview::Empty,
+            previewed: None,
+            preview_cancel: None,
+            // The first preview runs at once.
+            changed: Instant::now() - PREVIEW_DEBOUNCE,
+            preview_seq: 0,
+            refused: None,
+            replace_for: None,
+            import_seq: None,
+            done: None,
+        }
+    }
+
+    pub fn text(&self, f: Field) -> &str {
+        match f {
+            Field::Curl => &self.curl,
+            Field::Collection => &self.collection,
+            Field::Folder => &self.folder,
+            Field::Name => &self.name,
+        }
+    }
+
+    pub fn text_mut(&mut self, f: Field) -> &mut String {
+        match f {
+            Field::Curl => &mut self.curl,
+            Field::Collection => &mut self.collection,
+            Field::Folder => &mut self.folder,
+            Field::Name => &mut self.name,
+        }
+    }
+
+    /// The user changed field `f`: the name is theirs once they type it
+    /// (an emptied one follows the preview again); a refusal goes, and
+    /// with a new target the offer to replace.
+    pub fn edited(&mut self, f: Field) {
+        if f == Field::Name {
+            self.name_typed = !self.name.trim().is_empty();
+        }
+        if f != Field::Curl {
+            self.replace_for = None;
+        }
+        self.refused = None;
+    }
+
+    pub fn importing(&self) -> bool {
+        self.import_seq.is_some()
+    }
+
+    /// The refusal under field `f` (`About::Form`: under the form).
+    pub fn refusal(&self, about: About) -> Option<&str> {
+        match &self.refused {
+            Some((a, msg)) if *a == about => Some(msg),
+            _ => None,
+        }
+    }
+
+    /// Ctrl+Enter again would replace the request that has this name.
+    pub fn offers_replace(&self) -> bool {
+        self.replace_for.as_ref() == Some(&self.target())
+    }
+
+    fn target(&self) -> (String, String, String) {
+        (
+            self.collection.trim().to_string(),
+            clean_folder(&self.folder),
+            self.name.trim().to_string(),
+        )
+    }
+}
+
+/// A folder as `--folder` takes it: `a/b`, no blank parts or slashes at
+/// the ends.
+pub fn clean_folder(f: &str) -> String {
+    f.split('/')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// `http import --curl - --collection <c> [--folder <f>] --name <n>
+/// --json [--replace]`.
+pub fn import_args(collection: &str, folder: &str, name: &str, replace: bool) -> Vec<String> {
+    let mut a: Vec<String> = ["http", "import", "--curl", "-", "--collection", collection]
+        .iter()
+        .map(|x| x.to_string())
+        .collect();
+    if !folder.is_empty() {
+        a.extend(["--folder".to_string(), folder.to_string()]);
+    }
+    a.extend(["--name".to_string(), name.to_string(), "--json".to_string()]);
+    if replace {
+        a.push("--replace".into());
+    }
+    a
+}
+
+/// `options` that `typed` finds (any case): those starting with it,
+/// then those holding it; never `typed` itself; at most `SUGGESTIONS`.
+pub fn filter(options: &[String], typed: &str) -> Vec<String> {
+    let t = typed.trim().to_lowercase();
+    let mut starts = Vec::new();
+    let mut holds = Vec::new();
+    for o in options {
+        let l = o.to_lowercase();
+        if l == t {
+            continue;
+        }
+        if l.starts_with(&t) {
+            starts.push(o.clone());
+        } else if l.contains(&t) {
+            holds.push(o.clone());
+        }
+    }
+    starts.extend(holds);
+    starts.truncate(SUGGESTIONS);
+    starts
+}
+
+impl KludgeSource {
+    /// Open the form on `curl` (the clipboard's newest when None), the
+    /// collection `collection` (the last one used) filled in. Asks what
+    /// `http import` takes the first time, and lists HTTP for the
+    /// suggestions.
+    pub fn open_form(&mut self, curl: Option<String>, collection: &str, wake: &Waker) {
+        self.close_form();
+        let curl = curl.or_else(|| self.clip_curl.clone()).unwrap_or_default();
+        self.form = Some(ImportForm::new(curl, collection.trim().to_string()));
+        if self.support.is_none() {
+            self.support = Some(Support::Asking);
+            let args: Vec<String> = ["http", "import", "--help"]
+                .iter()
+                .map(|x| x.to_string())
+                .collect();
+            self.spawn(Target::Support, wake, move |r| {
+                Payload::Support(match call(r, &args, LIST_TIMEOUT, None) {
+                    Ok(o) => {
+                        let help = format!("{}\n{}", o.text, o.stderr);
+                        match parse::import_flags(&help) {
+                            (true, replace) => Support::Newer { replace },
+                            (false, _) => Support::Older,
+                        }
+                    }
+                    // `unknown flag --help` (6.3.1), or no answer: the
+                    // import every Kludge takes.
+                    Err(_) => Support::Older,
+                })
+            });
+        }
+        self.drive_form(wake);
+    }
+
+    pub fn form(&self) -> Option<&ImportForm> {
+        self.form.as_ref()
+    }
+
+    pub fn form_mut(&mut self) -> Option<&mut ImportForm> {
+        self.form.as_mut()
+    }
+
+    /// What `http import` takes (None before the form first opened).
+    pub fn import_support(&self) -> Option<Support> {
+        self.support
+    }
+
+    /// The form goes, and the command in it; a preview on its way is
+    /// killed (an import on its way finishes, unseen).
+    pub fn close_form(&mut self) {
+        if let Some(f) = self.form.take()
+            && let Some(c) = f.preview_cancel
+        {
+            c.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Each frame the form shows: take in answers, keep HTTP listed (the
+    /// suggestions), and preview the command once typing pauses.
+    pub fn drive_form(&mut self, wake: &Waker) {
+        self.receive();
+        if let Some(h) = self.find(&Item::Http) {
+            self.ensure(h, wake);
+        }
+        let support = self.support;
+        let Some(f) = self.form.as_mut() else {
+            return;
+        };
+        if f.curl != f.seen {
+            f.seen = f.curl.clone();
+            f.changed = Instant::now();
+            let w = wake.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(PREVIEW_DEBOUNCE + Duration::from_millis(10));
+                w();
+            });
+        }
+        let cmd = f.curl.trim().to_string();
+        if cmd.is_empty() {
+            if let Some(c) = f.preview_cancel.take() {
+                c.store(true, Ordering::Relaxed);
+            }
+            f.previewed = None;
+            f.preview = Preview::Empty;
+            return;
+        }
+        match support {
+            None | Some(Support::Asking) => {
+                f.preview = Preview::Waiting;
+                return;
+            }
+            Some(Support::Older) => {
+                f.preview = match parse::curl_command(&cmd) {
+                    Some(c) => Preview::Local(parse::curl_target(c)),
+                    None => Preview::Failed("the command starts with `curl`".into()),
+                };
+                return;
+            }
+            Some(Support::Newer { .. }) => {}
+        }
+        if f.previewed.as_deref() == Some(cmd.as_str()) || f.changed.elapsed() < PREVIEW_DEBOUNCE {
+            return;
+        }
+        if let Some(c) = f.preview_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        let flag = Arc::new(AtomicBool::new(false));
+        f.preview_cancel = Some(flag.clone());
+        f.previewed = Some(cmd.clone());
+        f.preview = Preview::Waiting;
+        self.form_seq += 1;
+        let seq = self.form_seq;
+        f.preview_seq = seq;
+        let args: Vec<String> = ["http", "import", "--curl", "-", "--dry-run", "--json"]
+            .iter()
+            .map(|x| x.to_string())
+            .collect();
+        self.spawn(Target::Form(seq), wake, move |r| {
+            let t = Instant::now();
+            let (code, out) = r.run_in(&args, Some(cmd.as_bytes()), LIST_TIMEOUT, Some(&flag));
+            say!(
+                "kludge: http import --dry-run exit {} in {} ms",
+                code.map_or("none".into(), |c| c.to_string()),
+                t.elapsed().as_millis()
+            );
+            Payload::Preview(match out {
+                Ok(o) => parse::curl_preview(&o.text),
+                Err(crate::command::Failure::Exit(e)) if parse::old_import(&e) => {
+                    Err(NEEDS_NEWER.into())
+                }
+                Err(crate::command::Failure::Exit(e)) => Err(parse::error_text(&e)),
+                Err(crate::command::Failure::Cancelled) => Err("cancelled".into()),
+                Err(crate::command::Failure::TimedOut) => Err(format!(
+                    "kludge http import --dry-run did not answer in {} s",
+                    LIST_TIMEOUT.as_secs()
+                )),
+                Err(crate::command::Failure::Spawn(e)) => Err(format!("kludge: {e}")),
+            })
+        });
+    }
+
+    /// The collections HTTP lists (None while it loads).
+    pub fn collections(&self) -> Option<Vec<String>> {
+        let http = self.find(&Item::Http)?;
+        if !matches!(self.nodes[http].kids, Kids::Lazy(Load::Ready { .. })) {
+            return None;
+        }
+        Some(
+            self.kids_of(http)?
+                .iter()
+                .filter(|&&c| matches!(self.nodes[c].item, Item::Folder { .. }))
+                .map(|&c| self.nodes[c].text.clone())
+                .collect(),
+        )
+    }
+
+    /// Collection `collection`'s folders, as `a` and `a/b` (None while
+    /// HTTP loads; empty for a new collection).
+    pub fn folders(&self, collection: &str) -> Option<Vec<String>> {
+        let http = self.find(&Item::Http)?;
+        self.collections()?;
+        let c = self.kids_of(http)?.iter().copied().find(|&c| {
+            matches!(self.nodes[c].item, Item::Folder { .. }) && self.nodes[c].text == collection
+        });
+        let mut out = Vec::new();
+        if let Some(c) = c {
+            self.folder_paths(c, "", &mut out);
+        }
+        Some(out)
+    }
+
+    fn folder_paths(&self, n: usize, above: &str, out: &mut Vec<String>) {
+        for &c in self.kids_of(n).into_iter().flatten() {
+            if matches!(self.nodes[c].item, Item::Folder { .. }) {
+                let p = if above.is_empty() {
+                    self.nodes[c].text.clone()
+                } else {
+                    format!("{above}/{}", self.nodes[c].text)
+                };
+                out.push(p.clone());
+                self.folder_paths(c, &p, out);
+            }
+        }
+    }
+
+    /// What field `f` suggests for what is typed in it.
+    pub fn suggestions(&self, f: Field) -> Vec<String> {
+        let Some(form) = &self.form else {
+            return Vec::new();
+        };
+        let options = match f {
+            Field::Collection => self.collections(),
+            Field::Folder => self.folders(form.collection.trim()),
+            _ => None,
+        };
+        options.map_or_else(Vec::new, |o| filter(&o, form.text(f)))
+    }
+
+    /// The typed collection (or folder) is not there yet: the import
+    /// makes it. False while HTTP loads or nothing is typed.
+    pub fn is_new(&self, f: Field) -> bool {
+        let Some(form) = &self.form else {
+            return false;
+        };
+        let (typed, known) = match f {
+            Field::Collection => (form.collection.trim().to_string(), self.collections()),
+            Field::Folder => (
+                clean_folder(&form.folder),
+                self.folders(form.collection.trim()),
+            ),
+            _ => return false,
+        };
+        !typed.is_empty() && known.is_some_and(|k| !k.contains(&typed))
+    }
+
+    /// Ctrl+Enter: import what the form says. Err: the field to fix
+    /// (what is missing is said under it).
+    pub fn submit_form(&mut self, wake: &Waker) -> Result<(), Field> {
+        self.receive();
+        let support = self.support;
+        let Some(f) = self.form.as_mut() else {
+            return Ok(());
+        };
+        if f.importing() {
+            return Ok(());
+        }
+        let cmd = f.curl.trim().to_string();
+        let missing = |f: &mut ImportForm, field: Field, msg: &str| {
+            f.refused = Some((field.about(), msg.to_string()));
+            Err(field)
+        };
+        if cmd.is_empty() {
+            return missing(f, Field::Curl, "paste a curl command first");
+        }
+        let (args, newer) = match support {
+            Some(Support::Newer { replace }) => {
+                if !f.name_typed
+                    && f.name.trim().is_empty()
+                    && let Preview::Ready(p) = &f.preview
+                {
+                    f.name = p.name.clone();
+                }
+                let (c, folder, name) = f.target();
+                if c.is_empty() {
+                    return missing(f, Field::Collection, "name the collection it goes in");
+                }
+                if name.is_empty() {
+                    return missing(f, Field::Name, "name the request");
+                }
+                let again = replace && f.offers_replace();
+                (import_args(&c, &folder, &name, again), true)
+            }
+            Some(Support::Older) => (
+                ["http", "import", "--curl", "-"]
+                    .iter()
+                    .map(|x| x.to_string())
+                    .collect(),
+                false,
+            ),
+            // Not known yet: wait for `--help` (a moment).
+            None | Some(Support::Asking) => {
+                return missing(
+                    f,
+                    Field::Curl,
+                    "asking Kludge what it takes; Ctrl+Enter again",
+                );
+            }
+        };
+        f.refused = None;
+        self.form_seq += 1;
+        let seq = self.form_seq;
+        f.import_seq = Some(seq);
+        self.spawn(Target::Form(seq), wake, move |r| {
+            // On stdin, never on the command line (it can hold a token).
+            let out = call_in(r, &args, Some(cmd.as_bytes()), IMPORT_TIMEOUT);
+            Payload::Import(out.and_then(|o| {
+                if newer {
+                    parse::imported(&o.text)
+                } else {
+                    parse::added_request(&o.stderr)
+                        .ok_or_else(|| "Kludge did not say where it put the request".into())
+                }
+            }))
+        });
+        Ok(())
+    }
+
+    /// An import that went through (once): where the request is.
+    pub fn take_imported(&mut self) -> Option<Imported> {
+        self.receive();
+        self.form.as_mut()?.done.take()
+    }
+
+    /// An answer for the form.
+    pub(super) fn form_done(&mut self, target: Target, payload: Payload) {
+        match (target, payload) {
+            (Target::Support, Payload::Support(s)) => {
+                say!("kludge: http import takes {s:?}");
+                self.support = Some(s);
+            }
+            (Target::Form(seq), Payload::Preview(r)) => {
+                let Some(f) = self.form.as_mut().filter(|f| f.preview_seq == seq) else {
+                    return;
+                };
+                f.preview_cancel = None;
+                match r {
+                    Ok(p) => {
+                        if !f.name_typed {
+                            f.name = p.name.clone();
+                        }
+                        f.preview = Preview::Ready(p);
+                    }
+                    // `--help` said more than the verb takes: the old way.
+                    Err(e) if e == NEEDS_NEWER => {
+                        self.support = Some(Support::Older);
+                        f.previewed = None;
+                    }
+                    Err(e) => f.preview = Preview::Failed(e),
+                }
+            }
+            (Target::Form(seq), Payload::Import(r)) => {
+                let Some(f) = self.form.as_mut().filter(|f| f.import_seq == Some(seq)) else {
+                    // The form closed meanwhile: HTTP lists it anyway.
+                    if r.is_ok() {
+                        self.reload_http();
+                    }
+                    return;
+                };
+                f.import_seq = None;
+                match r {
+                    Ok(imp) => {
+                        say!("kludge: imported a curl command into {}", imp.collection);
+                        f.replace_for = None;
+                        f.done = Some(imp);
+                        self.reload_http();
+                    }
+                    Err(e) if e == NEEDS_NEWER => {
+                        self.support = Some(Support::Older);
+                        f.refused = Some((
+                            About::Form,
+                            format!("{OLDER}; Ctrl+Enter imports into curl"),
+                        ));
+                    }
+                    Err(e) => {
+                        let about = parse::refusal_about(&e);
+                        let replace =
+                            matches!(self.support, Some(Support::Newer { replace: true }));
+                        f.replace_for = (replace && parse::name_taken(&e)).then(|| f.target());
+                        f.refused = Some((about, e));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}

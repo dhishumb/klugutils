@@ -24,6 +24,8 @@ pub enum Request {
     ShowMenu,
     /// Open the note editor on a blank note (`pluck note`).
     NewNote,
+    /// Open the Import curl form (`pluck import-curl`, 3.11.0).
+    ImportCurl,
     /// `pluck menu` with piped stdin: show `lines` and answer `Pick` with
     /// the chosen one, or `Cancelled`. Never stored or logged.
     Menu {
@@ -214,6 +216,7 @@ fn handle(req: Request) -> Response {
         Request::Show => crate::dispatch_external(crate::Event::Show),
         Request::ShowMenu => crate::dispatch_external(crate::Event::ShowMenu),
         Request::NewNote => crate::dispatch_external(crate::Event::NewNote),
+        Request::ImportCurl => crate::dispatch_external(crate::Event::ImportCurl),
         Request::Menu { lines, prompt } => menu(lines, prompt),
         Request::ShowSettings => crate::dispatch_external(crate::Event::ShowSettings),
         Request::Copy { kind } => {
@@ -585,6 +588,7 @@ fn request_name(req: &Request) -> &'static str {
         Request::Show => "show",
         Request::ShowMenu => "show menu",
         Request::NewNote => "new note",
+        Request::ImportCurl => "import curl",
         Request::Menu { .. } => "menu",
         Request::ShowSettings => "show settings",
         Request::Copy { .. } => "copy",
@@ -633,6 +637,7 @@ mod tests {
             Request::Show,
             Request::ShowMenu,
             Request::NewNote,
+            Request::ImportCurl,
             Request::Menu {
                 lines: vec!["alpha".into(), String::new(), "a \"quoted\"\tline".into()],
                 prompt: Some("Pick a host".into()),

@@ -21,8 +21,15 @@ use super::{Built, BuiltKids, Item, RunVerb, TokenInfo};
 pub const NEEDS_NEWER: &str = "needs a newer Kludge (update Kludge)";
 
 /// `kludge http ls --json`: `[{method, path, url}]`, `path` =
-/// `collection/folder/…/name`. Collections, then folders, then requests,
-/// all in the order the listing gives them (Kludge's tree order).
+/// `collection/folder/…/name`; a newer Kludge (announced for 6.4.0) adds
+/// `collection`, `folder` (`a/b`, null at the collection's top) and
+/// `name`. Collections, then folders, then requests, all in the order
+/// the listing gives them (Kludge's tree order).
+///
+/// 3.11.0: a name can hold `/` (`POST /v1/orders`, what Kludge calls an
+/// imported `curl -X POST …/v1/orders`), so the tree is built from the
+/// fields and `path` is never split when they are there. Without them
+/// (6.3.1 and older) `path_parts` guesses.
 pub fn http_tree(json: &str) -> Result<Vec<Built>, String> {
     #[derive(Deserialize)]
     struct Req {
@@ -30,14 +37,29 @@ pub fn http_tree(json: &str) -> Result<Vec<Built>, String> {
         path: String,
         #[serde(default)]
         url: String,
+        #[serde(default)]
+        collection: Option<String>,
+        #[serde(default)]
+        folder: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
     }
     let reqs: Vec<Req> = serde_json::from_str(json).map_err(|e| format!("http ls: {e}"))?;
     let mut top: Vec<Built> = Vec::new();
     for r in reqs {
-        let parts: Vec<&str> = r.path.split('/').collect();
-        let (name, groups) = parts.split_last().ok_or("http ls: an empty path")?;
+        let (groups, name) = match (&r.collection, &r.name) {
+            (Some(c), Some(n)) => {
+                let mut g = vec![c.clone()];
+                if let Some(f) = r.folder.as_deref().filter(|f| !f.is_empty()) {
+                    g.extend(f.split('/').map(str::to_string));
+                }
+                (g, n.clone())
+            }
+            _ => path_parts(&r.path, &r.method).ok_or("http ls: an empty path")?,
+        };
         let mut level = &mut top;
-        for (depth, g) in groups.iter().enumerate() {
+        for depth in 0..groups.len() {
+            let g = &groups[depth];
             let i = match level
                 .iter()
                 .position(|b| matches!(b.item, Item::Folder { .. }) && b.text == *g)
@@ -53,7 +75,7 @@ pub fn http_tree(json: &str) -> Result<Vec<Built>, String> {
             level = level[i].kids_mut();
         }
         level.push(Built::leaf(
-            &format!("{} {}", r.method, name),
+            &request_text(&r.method, &name),
             &r.url,
             Item::Request {
                 path: r.path.clone(),
@@ -61,6 +83,45 @@ pub fn http_tree(json: &str) -> Result<Vec<Built>, String> {
         ));
     }
     Ok(top)
+}
+
+/// A request row: `METHOD name`, or the name alone when it starts with
+/// its method already (`POST /v1/orders`).
+pub fn request_text(method: &str, name: &str) -> String {
+    if starts_with_method(name, method) {
+        name.to_string()
+    } else {
+        format!("{method} {name}")
+    }
+}
+
+/// `s` starts with `method` (as Kludge writes it, in capitals) and a
+/// space.
+fn starts_with_method(s: &str, method: &str) -> bool {
+    !method.is_empty()
+        && s.strip_prefix(method)
+            .is_some_and(|rest| rest.starts_with(' '))
+}
+
+/// The groups (collection, folders) and the name of an `http ls` path
+/// that has no `collection`/`name` fields (Kludge 6.3.1 and older). The
+/// first segment is the collection; the name starts at the first later
+/// segment that starts with the request's method and a space (`POST
+/// /v1/orders` splits into `POST ` / `v1` / `orders`) or is empty (a name
+/// `/v1/orders`); else it is the last segment, as before. A name like
+/// `reset a/b` still reads as folder `reset a` and name `b`: only the
+/// fields tell.
+fn path_parts(path: &str, method: &str) -> Option<(Vec<String>, String)> {
+    let segs: Vec<&str> = path.split('/').collect();
+    if segs.len() < 2 {
+        let name = segs.first().filter(|s| !s.is_empty())?;
+        return Some((Vec::new(), name.to_string()));
+    }
+    let at = (1..segs.len())
+        .find(|&i| segs[i].is_empty() || starts_with_method(segs[i], method))
+        .unwrap_or(segs.len() - 1);
+    let groups = segs[..at].iter().map(|s| s.to_string()).collect();
+    Some((groups, segs[at..].join("/")))
 }
 
 /// `http token <path> --json`: the expiry and source, and the token
@@ -1011,6 +1072,142 @@ pub fn imported_line(text: &str) -> Option<&str> {
         .find(|l| l.starts_with("imported ") || l.starts_with("refreshed "))
 }
 
+// ───────── 3.11.0: the Import curl form ─────────
+
+/// One header or query parameter of a dry run; `masked`: `value` is
+/// Kludge's mask, drawn hidden.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Pair {
+    pub key: String,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub masked: bool,
+}
+
+/// A dry run's body: `kind` `json`, `form`, `text` or `none`, and at
+/// most 200 characters of it (secret JSON fields masked by Kludge).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct BodyPreview {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub preview: String,
+}
+
+/// `http import --curl - --dry-run --json` (announced for Kludge 6.4.0):
+/// what the import would add, nothing written. `name` is the name
+/// Kludge would give it; `auth` `bearer`, `basic` or null.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct CurlPreview {
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub headers: Vec<Pair>,
+    #[serde(default)]
+    pub query: Vec<Pair>,
+    #[serde(default)]
+    pub body: Option<BodyPreview>,
+    #[serde(default)]
+    pub auth: Option<String>,
+}
+
+pub fn curl_preview(json: &str) -> Result<CurlPreview, String> {
+    serde_json::from_str(json).map_err(|e| format!("http import --dry-run: {e}"))
+}
+
+/// A real import's `--json` answer: where the request went. `path` is
+/// as `http ls` prints it; the panel finds the row by it.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct Imported {
+    pub collection: String,
+    #[serde(default)]
+    pub folder: Option<String>,
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub created_collection: bool,
+}
+
+pub fn imported(json: &str) -> Result<Imported, String> {
+    serde_json::from_str(json).map_err(|e| format!("http import: {e}"))
+}
+
+/// An older Kludge's `http import --curl -` (6.3.1): the request's name
+/// and collection from `request `POST /v1/orders (2)` added to the curl
+/// collection`, and its `http ls` path. None when the line is not there.
+pub fn added_request(stderr: &str) -> Option<Imported> {
+    let clean = strip_ansi(stderr);
+    let line = clean
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("request `") && l.contains("` added to the "))?;
+    let rest = line.strip_prefix("request `")?;
+    let (name, after) = rest.rsplit_once("` added to the ")?;
+    let collection = after.strip_suffix(" collection")?;
+    Some(Imported {
+        collection: collection.to_string(),
+        folder: None,
+        name: name.to_string(),
+        path: format!("{collection}/{name}"),
+        created_collection: false,
+    })
+}
+
+/// `http import`'s flags are those of an older Kludge: 6.3.1 says
+/// `unknown flag` to `--help` and `--curl takes one argument` to
+/// `--curl - --dry-run` (which `needs_newer` does not know).
+pub fn old_import(stderr: &str) -> bool {
+    needs_newer(stderr) || strip_ansi(stderr).contains("--curl takes one argument")
+}
+
+/// What `http import --help` says this Kludge takes: (`--collection`,
+/// `--replace`). Kludge prints its help on stderr, so both are looked at.
+pub fn import_flags(help: &str) -> (bool, bool) {
+    (help.contains("--collection"), help.contains("--replace"))
+}
+
+/// The form field a refused import is about, by Kludge's words: the
+/// request name (taken), the folder, the collection, else the command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum About {
+    Curl,
+    Collection,
+    Folder,
+    Name,
+    /// Nothing in particular (a protocol mismatch, a timeout).
+    Form,
+}
+
+pub fn refusal_about(msg: &str) -> About {
+    let t = msg.to_lowercase();
+    if t.contains("protocol") || t.contains("server") {
+        About::Form
+    } else if t.contains("--replace")
+        || t.contains("taken")
+        || t.contains("already")
+        || t.contains("--name")
+    {
+        About::Name
+    } else if t.contains("folder") {
+        About::Folder
+    } else if t.contains("collection") {
+        About::Collection
+    } else if t.contains("curl") || t.contains("command") || t.contains("url") {
+        About::Curl
+    } else {
+        About::Form
+    }
+}
+
+/// A name already taken (exit 1, nothing written): `--replace` would
+/// overwrite it.
+pub fn name_taken(msg: &str) -> bool {
+    refusal_about(msg) == About::Name
+}
+
 /// The line `http run` ends with (`run Fake: 1 passed, 1 failed | 5
 /// ms`), for the footer.
 pub fn run_line(text: &str) -> Option<&str> {
@@ -1102,6 +1299,8 @@ mod tests {
     use super::*;
 
     const HTTP_LS: &str = include_str!("../testdata/kludge-http-ls.json");
+    const HTTP_LS_63: &str = include_str!("../testdata/kludge-http-ls-6.3.json");
+    const HTTP_LS_FIELDS: &str = include_str!("../testdata/kludge-http-ls-fields.json");
     const NOTES_LS: &str = include_str!("../testdata/kludge-notes-ls.json");
     const KG_SEARCH: &str = include_str!("../testdata/kludge-kg-search.json");
     const KG_SYMBOL: &str = include_str!("../testdata/kludge-kg-symbol.json");
@@ -1153,6 +1352,136 @@ mod tests {
         // A request straight under its collection.
         assert_eq!(texts(kids(&t[2])), ["GET Testrequest"]);
         assert!(http_tree("not json").is_err());
+    }
+
+    /// The tree of a listing, as `name [kids]` lines.
+    fn outline(b: &[Built], depth: usize, out: &mut Vec<String>) {
+        for x in b {
+            out.push(format!("{}{}", "  ".repeat(depth), x.text));
+            outline(kids(x), depth + 1, out);
+        }
+    }
+
+    /// 3.11.0: a request name with `/` in it (`POST /v1/orders`, what an
+    /// import of `curl -X POST …/v1/orders` is called) is a name, not
+    /// folders `POST ` › `v1` (Kludge 6.3.1's `http ls`, measured on a
+    /// scratch store).
+    #[test]
+    fn a_request_name_with_a_slash_stays_one_name() {
+        let t = http_tree(HTTP_LS_63).unwrap();
+        let mut o = Vec::new();
+        outline(&t, 0, &mut o);
+        assert_eq!(
+            o,
+            [
+                "curl",
+                "  POST /v1/orders",
+                "  POST /v1/orders (2)",
+                "Fake Orders",
+                "  v1",
+                "    admin",
+                // Without Kludge's fields nothing tells this `/` from a
+                // folder's: only a name that starts with its method (or
+                // with `/`) is known to be one.
+                "      reset a",
+                "        POST b",
+                "    GET /v1/orders",
+                "  GET ping",
+            ]
+        );
+    }
+
+    /// The newer listing's `collection` / `folder` / `name` (announced
+    /// shape, fake values): the tree follows them, `path` is kept whole
+    /// for `http show` / `send`, a folder's path is what `http run` takes.
+    #[test]
+    fn a_newer_listing_is_keyed_on_its_fields_never_a_split_path() {
+        let t = http_tree(HTTP_LS_FIELDS).unwrap();
+        let mut o = Vec::new();
+        outline(&t, 0, &mut o);
+        assert_eq!(
+            o,
+            [
+                "curl",
+                "  POST /v1/orders",
+                "Fake Orders",
+                "  v1",
+                "    admin",
+                "      POST reset a/b",
+                "    GET /v1/orders",
+                "  GET ping",
+            ]
+        );
+        let admin = &kids(&kids(&t[1])[0])[0];
+        assert_eq!(
+            admin.item,
+            Item::Folder {
+                path: "Fake Orders/v1/admin".into()
+            }
+        );
+        assert_eq!(
+            kids(admin)[0].item,
+            Item::Request {
+                path: "Fake Orders/v1/admin/reset a/b".into()
+            }
+        );
+        assert_eq!(request_text("GET", "get orders"), "GET get orders");
+        assert_eq!(request_text("GET", "GETTER"), "GET GETTER");
+        assert_eq!(request_text("POST", "POST /x"), "POST /x");
+    }
+
+    /// The form's answers: 6.3.1's (measured on a scratch store) and the
+    /// announced ones (fake values).
+    #[test]
+    fn import_answers_old_and_new() {
+        let again = include_str!("../testdata/kludge-http-import-curl-again.txt");
+        let a = added_request(again).unwrap();
+        assert_eq!(
+            (a.collection.as_str(), a.name.as_str(), a.path.as_str()),
+            ("curl", "POST /v1/orders (3)", "curl/POST /v1/orders (3)")
+        );
+        assert!(added_request("imported curl (curl): 1 request(s)").is_none());
+        let i = imported(include_str!("../testdata/kludge-import-curl.json")).unwrap();
+        assert_eq!(i.path, "Orders/v1/admin/create order");
+        assert_eq!(i.folder.as_deref(), Some("v1/admin"));
+        assert!(i.created_collection);
+        let p = curl_preview(include_str!("../testdata/kludge-import-dry-run.json")).unwrap();
+        assert_eq!(p.auth.as_deref(), Some("bearer"));
+        assert_eq!(p.body.map(|b| b.kind), Some("json".into()));
+        // 6.3.1 to the new flags: an older import, also where
+        // `needs_newer` does not know the words.
+        let help = include_str!("../testdata/kludge-old-import-help.txt");
+        let dry = include_str!("../testdata/kludge-old-import-dry-run.txt");
+        assert!(old_import(help) && old_import(dry));
+        assert!(!needs_newer(dry));
+        assert_eq!(
+            import_flags(include_str!("../testdata/kludge-import-help.txt")),
+            (true, true)
+        );
+        assert_eq!(
+            import_flags("usage: kludge http import <path>"),
+            (false, false)
+        );
+        // A refusal goes under the field its words name.
+        let taken = error_text(include_str!("../testdata/kludge-import-taken.txt"));
+        assert_eq!(refusal_about(&taken), About::Name);
+        assert!(name_taken(&taken));
+        assert_eq!(
+            refusal_about("http import --curl: the command starts with `curl`"),
+            About::Curl
+        );
+        assert_eq!(
+            refusal_about("no folder `x/`: a folder name is empty"),
+            About::Folder
+        );
+        assert_eq!(
+            refusal_about("collection names cannot be empty"),
+            About::Collection
+        );
+        assert_eq!(
+            refusal_about("kludge server speaks protocol 18, this client 17"),
+            About::Form
+        );
     }
 
     #[test]

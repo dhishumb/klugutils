@@ -1,0 +1,34 @@
+[
+  {
+    "collection": "curl",
+    "folder": null,
+    "method": "POST",
+    "name": "POST /v1/orders",
+    "path": "curl/POST /v1/orders",
+    "url": "https://api.example.test/v1/orders"
+  },
+  {
+    "collection": "Fake Orders",
+    "folder": "v1/admin",
+    "method": "POST",
+    "name": "reset a/b",
+    "path": "Fake Orders/v1/admin/reset a/b",
+    "url": "https://api.example.test/v1/admin/reset"
+  },
+  {
+    "collection": "Fake Orders",
+    "folder": "v1",
+    "method": "GET",
+    "name": "GET /v1/orders",
+    "path": "Fake Orders/v1/GET /v1/orders",
+    "url": "https://api.example.test/v1/orders"
+  },
+  {
+    "collection": "Fake Orders",
+    "folder": null,
+    "method": "GET",
+    "name": "ping",
+    "path": "Fake Orders/ping",
+    "url": "https://api.example.test/ping"
+  }
+]

@@ -1,0 +1,34 @@
+{
+  "auth": "bearer",
+  "body": {
+    "kind": "json",
+    "preview": "{\"item\":\"x\",\"client_secret\":\"********\"}"
+  },
+  "headers": [
+    {
+      "key": "Content-Type",
+      "masked": false,
+      "value": "application/json"
+    },
+    {
+      "key": "Authorization",
+      "masked": true,
+      "value": "********"
+    }
+  ],
+  "method": "POST",
+  "name": "POST /v1/orders",
+  "query": [
+    {
+      "key": "page",
+      "masked": false,
+      "value": "2"
+    },
+    {
+      "key": "api_key",
+      "masked": true,
+      "value": "********"
+    }
+  ],
+  "url": "https://api.example.test/v1/orders?page=2&api_key=********"
+}

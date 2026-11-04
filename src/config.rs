@@ -52,6 +52,9 @@ pub struct Config {
     /// empty (the default) follows Kludge's own `[profiles] active`.
     /// Picked in the panel (Kludge › Profile) or set here.
     pub kludge_profile: String,
+    /// The collection the Import curl form (3.11.0) last imported into:
+    /// what it offers next time. Empty: none yet (the form asks).
+    pub kludge_import_collection: String,
     /// The Containers source lists stopped containers too (`Ctrl+a` in
     /// the panel flips it; it sticks across opens and restarts).
     pub containers_show_all: bool,
@@ -113,6 +116,7 @@ impl Default for Config {
             containers_hotkey: String::new(),
             kludge_hotkey: String::new(),
             kludge_profile: String::new(),
+            kludge_import_collection: String::new(),
             containers_show_all: false,
             terminal: "auto".into(),
             copy_hotkey: "Ctrl+Shift+c".into(),
@@ -198,6 +202,14 @@ pub fn update<F: FnOnce(&mut Config)>(f: F) {
     GENERATION.fetch_add(1, Ordering::Release);
     if let Err(e) = save(&to_save) {
         say!("config save failed: {e}");
+    }
+}
+
+/// `update`, when the config is loaded (the daemon); nothing otherwise
+/// (a unit test's panel has none, and never writes `config.json`).
+pub fn try_update<F: FnOnce(&mut Config)>(f: F) {
+    if STATE.get().is_some() {
+        update(f);
     }
 }
 
@@ -311,6 +323,7 @@ impl Config {
             self.notes_hotkey = d.notes_hotkey;
         }
         self.kludge_profile = self.kludge_profile.trim().to_string();
+        self.kludge_import_collection = self.kludge_import_collection.trim().to_string();
         let term = self.terminal.trim().to_lowercase();
         self.terminal = if crate::terminal::CONFIG_VALUES.contains(&term.as_str()) {
             term
@@ -415,6 +428,7 @@ mod tests {
         let (cfg, rewrite) = parse(r#"{"toggle_hotkey": "Ctrl+Shift+v"}"#).unwrap();
         assert_eq!(cfg.kludge_hotkey, "", "missing → off");
         assert_eq!(cfg.kludge_profile, "", "missing → Kludge's active profile");
+        assert_eq!(cfg.kludge_import_collection, "", "missing → none yet");
         assert!(!rewrite);
         let (blank, _) = parse(r#"{"kludge_hotkey": "  "}"#).unwrap();
         assert_eq!(blank.kludge_hotkey.trim(), "", "blank → still off");
@@ -422,6 +436,8 @@ mod tests {
             parse(r#"{"kludge_hotkey": "Ctrl+Shift+k", "kludge_profile": " dev "}"#).unwrap();
         assert_eq!(set.kludge_hotkey, "Ctrl+Shift+k");
         assert_eq!(set.kludge_profile, "dev", "trimmed");
+        let (last, _) = parse(r#"{"kludge_import_collection": " Orders "}"#).unwrap();
+        assert_eq!(last.kludge_import_collection, "Orders", "trimmed");
     }
 
     #[test]

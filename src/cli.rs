@@ -57,6 +57,11 @@ const USAGE_ROWS: &[(&str, &str)] = &[
     ("show", "open the panel"),
     ("note", "open the panel on a new note"),
     (
+        "import-curl",
+        "open the Import curl form (Kludge) on the clipboard's",
+    ),
+    ("", "newest curl command"),
+    (
         "menu [--prompt TEXT]",
         "pick one of stdin's lines in the panel and print it",
     ),
@@ -222,6 +227,8 @@ pub enum Command {
     Show,
     /// `pluck note`: the note editor on a blank note.
     Note,
+    /// `pluck import-curl`: the Import curl form.
+    ImportCurl,
     /// `pluck menu`: dmenu over the panel (piped stdin), or the launcher.
     Menu {
         prompt: Option<String>,
@@ -308,6 +315,7 @@ pub fn parse(args: &[String], launch: &Launch) -> Result<Command, UsageError> {
         "clear" => no_args(Command::Clear),
         "show" => no_args(Command::Show),
         "note" => no_args(Command::Note),
+        "import-curl" => no_args(Command::ImportCurl),
         "status" => no_args(Command::Status),
         "migrate" => no_args(Command::Migrate),
         "menu" => {
@@ -464,6 +472,7 @@ pub fn run(cmd: Command) -> i32 {
         Command::Clear => expect_ok(Request::Clear),
         Command::Show => expect_ok(Request::Show),
         Command::Note => expect_ok(Request::NewNote),
+        Command::ImportCurl => expect_ok(Request::ImportCurl),
         Command::Menu { prompt } => return menu(prompt),
         Command::Status => status(),
         Command::Migrate => match migrate() {
@@ -1097,6 +1106,11 @@ mod tests {
         assert_eq!(p(&["show"]), Ok(Command::Show));
         assert_eq!(p(&["note"]), Ok(Command::Note));
         assert!(p(&["note", "extra"]).is_err(), "no arguments");
+        assert_eq!(p(&["import-curl"]), Ok(Command::ImportCurl));
+        assert!(
+            p(&["import-curl", "curl x"]).is_err(),
+            "never a command in argv"
+        );
         assert_eq!(p(&["status"]), Ok(Command::Status));
         assert_eq!(p(&["migrate"]), Ok(Command::Migrate));
         assert_eq!(p(&["--version"]), Ok(Command::Version));

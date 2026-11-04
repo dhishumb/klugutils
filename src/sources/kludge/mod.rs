@@ -47,14 +47,21 @@
 //! until `Ctrl+e` fetches it with `--reveal`. Nothing in the store is
 //! changed from here.
 //!
+//! 3.11.0: `Import curl` opens a form (`form.rs`): the command, a
+//! preview from a dry run, the collection, folder and request name, then
+//! the panel opens at the new request (`jump_to`). The HTTP tree is built
+//! from `http ls`'s `collection` / `folder` / `name` when Kludge gives
+//! them: a request name can hold `/`, so `path` is not split.
+//!
 //! The tree is an arena of nodes; a row's `id` is its node's index, so a
 //! detail view, a copy or a key can find what the row stands for.
 
 mod files;
+pub mod form;
 mod parse;
 mod run;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,7 +73,7 @@ use super::{Action, Body, Detail, RunState, Source, SourceId, Span, Waker};
 use crate::app::Row;
 use crate::command::{self, Failure, Output, Pipe};
 use crate::platform::MOD_LABEL;
-pub use parse::{NEEDS_NEWER, curl_command};
+pub use parse::{About, CurlPreview, Imported, NEEDS_NEWER, Pair, curl_command};
 use run::{Run, RunKind, RunOut, lock, run_tag, run_thread};
 
 /// The root entry, the breadcrumb's first crumb, the root-search prefix.
@@ -370,7 +377,8 @@ pub enum Item {
     Request {
         path: String,
     },
-    /// `Import curl`: the newest curl command on the clipboard.
+    /// `Import curl`: opens the form (3.11.0), the newest curl command on
+    /// the clipboard in it.
     ImportCurl,
     /// A file or folder `http import` is given (`bruno`: a Bruno folder,
     /// which `--link` can keep linked).
@@ -677,6 +685,8 @@ pub enum Op {
     LastRun(usize),
     /// Load the next page of the DB table at node `n` (`more…`).
     More(usize),
+    /// Open the Import curl form (3.11.0).
+    ImportForm,
     FetchAll,
     /// Open the Ply session level for typing `argv` (a code hit).
     Pick(Vec<String>),
@@ -708,6 +718,10 @@ enum Target {
         node: usize,
         seq: u64,
     },
+    /// The Import curl form's preview or import (`ImportForm::seq`), and
+    /// what `http import --help` says.
+    Form(u64),
+    Support,
 }
 
 /// `profile list`: (name, hint) per profile, and Kludge's active one.
@@ -749,6 +763,11 @@ enum Payload {
         profile: String,
         status: String,
     },
+    /// What `http import` takes (`--help`).
+    Support(form::Support),
+    /// The form's dry run, its import.
+    Preview(Result<CurlPreview, String>),
+    Import(Result<Imported, String>),
 }
 
 /// A profile's values, as `profile show` gave them.
@@ -813,8 +832,19 @@ pub struct KludgeSource {
     /// it is entered).
     last_level: Option<usize>,
     /// The newest curl command on the clipboard (the panel keeps it
-    /// current): what `Import curl` imports.
+    /// current): what the Import curl form starts with.
     clip_curl: Option<String>,
+    /// The Import curl form while it is open, and what `http import`
+    /// takes (asked once per run).
+    form: Option<form::ImportForm>,
+    support: Option<form::Support>,
+    form_seq: u64,
+    /// The `http ls` path of a request just imported: the panel opens
+    /// there once HTTP is listed again.
+    jump: Option<String>,
+    /// Lazy levels whose load on its way began before something changed
+    /// them (an import): its answer is dropped and they load again.
+    stale: HashSet<usize>,
     scan: Scan,
     /// `~`: where `Import file…` looks (`Downloads`, `Desktop`) and what
     /// `~/` in a typed path means.
@@ -1069,6 +1099,11 @@ impl KludgeSource {
             revealed: None,
             last_level: None,
             clip_curl: None,
+            form: None,
+            support: None,
+            form_seq: 0,
+            jump: None,
+            stale: HashSet::new(),
             scan: Scan::default(),
             home: home_dir(),
             armed: None,
@@ -1228,6 +1263,8 @@ impl KludgeSource {
             self.env_reveal = None;
             self.edit = None;
             self.armed = None;
+            // Everything loads again; answers on their way are dropped.
+            self.stale.clear();
         }
         self.details.clear();
         for q in self.queries.values() {
@@ -1309,6 +1346,11 @@ impl KludgeSource {
             if let (Target::Run(item), Payload::Ran { ok, status, token }) = (&d.target, &d.payload)
             {
                 self.ran(item, *ok, status.clone(), token.clone());
+                continue;
+            }
+            // So is the form's (a profile change does not touch it).
+            if matches!(d.target, Target::Form(_) | Target::Support) {
+                self.form_done(d.target, d.payload);
                 continue;
             }
             if d.epoch != self.epoch {
@@ -1531,14 +1573,9 @@ impl KludgeSource {
         if ok && matches!(kind, Some(RunKind::Login | RunKind::Logout)) {
             self.reset_cloud();
         }
-        // An import adds a collection (or a request to `curl`).
-        if ok
-            && kind == Some(RunKind::Import)
-            && let Some(http) = self.find(&Item::Http)
-            && matches!(self.nodes[http].kids, Kids::Lazy(Load::Ready { .. }))
-        {
-            self.nodes[http].kids = Kids::Lazy(Load::Idle);
-            self.details.clear();
+        // An import adds a collection.
+        if ok && kind == Some(RunKind::Import) {
+            self.reload_http();
         }
         if let (Item::Preset { prefix }, Some(info)) = (item, token) {
             self.tokens.insert(prefix.clone(), info);
@@ -1547,6 +1584,11 @@ impl KludgeSource {
 
     fn loaded(&mut self, n: usize, r: Result<Vec<Built>, String>) {
         if !matches!(self.nodes[n].kids, Kids::Lazy(Load::Loading)) {
+            return;
+        }
+        // Asked for before the change that made it stale: once more.
+        if self.stale.remove(&n) {
+            self.nodes[n].kids = Kids::Lazy(Load::Idle);
             return;
         }
         let item = self.nodes[n].item.clone();
@@ -2080,7 +2122,7 @@ impl KludgeSource {
             },
             Item::ImportCurl => match &self.clip_curl {
                 Some(c) => format!("from the clipboard: {}", parse::curl_target(c)),
-                None => "no curl command on the clipboard".into(),
+                None => "paste a curl command, name its collection and request".into(),
             },
             Item::EnvKey {
                 profile, part, key, ..
@@ -2297,7 +2339,7 @@ impl KludgeSource {
             Item::Profile(_) | Item::ProfileFollow => vec!["Enter use it".into()],
             Item::Session { .. } => vec!["Enter type it there".into()],
             Item::Run { .. } => vec!["Enter run".into()],
-            Item::ImportCurl => vec!["Enter import".into()],
+            Item::ImportCurl => vec!["Enter fill in and import".into()],
             Item::ImportPath { bruno: true, .. } => vec![
                 "Enter import".into(),
                 format!("{m}Enter import linked (--link)"),
@@ -2318,7 +2360,7 @@ impl KludgeSource {
             Item::Request { .. } => "send",
             Item::Preset { .. } => "fetch",
             Item::Login | Item::Logout => "run",
-            Item::ImportCurl | Item::ImportPath { .. } => "import",
+            Item::ImportPath { .. } => "import",
             _ => "",
         };
         if !what.is_empty() {
@@ -2339,8 +2381,8 @@ impl KludgeSource {
             | Item::Logout
             | Item::Preset { .. }
             | Item::Folder { .. }
-            | Item::ImportCurl
             | Item::ImportPath { bruno: false, .. } => Some(Op::Run(n)),
+            Item::ImportCurl => Some(Op::ImportForm),
             Item::ImportPath { bruno: true, .. } => Some(Op::Link(n)),
             Item::Hit { file, line, .. } => Some(Op::Pick(vec![
                 self.bin.to_string_lossy().into_owned(),
@@ -2361,11 +2403,10 @@ impl KludgeSource {
         match item {
             Item::Profile(p) => Action::Kludge(Op::SetProfile(p.clone())),
             Item::ProfileFollow => Action::Kludge(Op::SetProfile(String::new())),
-            Item::Login
-            | Item::Logout
-            | Item::Preset { .. }
-            | Item::ImportCurl
-            | Item::ImportPath { .. } => Action::Kludge(Op::Run(n)),
+            Item::Login | Item::Logout | Item::Preset { .. } | Item::ImportPath { .. } => {
+                Action::Kludge(Op::Run(n))
+            }
+            Item::ImportCurl => Action::Kludge(Op::ImportForm),
             Item::EnvKey { .. } => Action::Kludge(Op::EditKey(n)),
             Item::FetchAll => Action::Kludge(Op::FetchAll),
             Item::DbMore { table } => Action::Kludge(Op::More(*table)),
@@ -2389,27 +2430,94 @@ impl KludgeSource {
     /// The output streams into the run while it goes; leaving the view
     /// does not stop it (`stop` does).
     pub fn start_run(&mut self, n: usize, wake: &Waker) -> Option<u64> {
-        self.launch(n, false, None, wake)
+        self.launch(n, false, wake)
     }
 
     /// `start_run` with `--link` (a Bruno folder's import).
     pub fn start_linked(&mut self, n: usize, wake: &Waker) -> Option<u64> {
-        self.launch(n, true, None, wake)
-    }
-
-    /// Clipboard `Ctrl+i`: import this curl command (`Import curl`'s run).
-    pub fn import_curl(&mut self, text: &str, wake: &Waker) -> Option<u64> {
-        let n = match self.find(&Item::ImportCurl) {
-            Some(n) => n,
-            // HTTP not loaded yet: a row of its own holds the run.
-            None => self.insert(Built::leaf("Import curl", "", Item::ImportCurl)),
-        };
-        self.launch(n, false, Some(text.to_string()), wake)
+        self.launch(n, true, wake)
     }
 
     /// The newest curl command on the clipboard (None: there is none).
     pub fn set_clipboard_curl(&mut self, cmd: Option<String>) {
         self.clip_curl = cmd;
+    }
+
+    /// Something was imported: HTTP lists again, also when a listing is
+    /// on its way (it began before the import; its answer is dropped).
+    pub fn reload_http(&mut self) {
+        let Some(http) = self.find(&Item::Http) else {
+            return;
+        };
+        match self.nodes[http].kids {
+            Kids::Lazy(Load::Ready { .. } | Load::Failed(_)) => {
+                self.nodes[http].kids = Kids::Lazy(Load::Idle);
+            }
+            Kids::Lazy(Load::Loading) => {
+                self.stale.insert(http);
+            }
+            _ => {}
+        }
+        self.details.clear();
+    }
+
+    /// HTTP's index in the top level.
+    pub fn http_index(&self) -> Option<usize> {
+        self.kids_of(0)?
+            .iter()
+            .position(|&c| self.nodes[c].item == Item::Http)
+    }
+
+    /// Open the panel at the request with `http ls` path `path` once HTTP
+    /// is listed (`take_jump`).
+    pub fn jump_to(&mut self, path: String) {
+        self.jump = Some(path);
+    }
+
+    /// Where `jump_to` asked to go, once HTTP is listed: the levels to
+    /// open from the top (HTTP's index first) and the row to highlight
+    /// there. HTTP alone when the request is not in the listing. None
+    /// while HTTP loads (or nothing was asked).
+    pub fn take_jump(&mut self) -> Option<(Vec<usize>, usize)> {
+        self.receive();
+        let want = self.jump.clone()?;
+        let top = self.kids_of(0)?;
+        let h = top.iter().position(|&c| self.nodes[c].item == Item::Http)?;
+        let http = top[h];
+        let found = match &self.nodes[http].kids {
+            Kids::Lazy(Load::Ready { .. }) if !self.stale.contains(&http) => {
+                self.request_at(http, &want)
+            }
+            Kids::Lazy(Load::Failed(_)) => None,
+            _ => return None,
+        };
+        self.jump = None;
+        Some(match found {
+            Some((mut path, row)) => {
+                path.insert(0, h);
+                (path, row)
+            }
+            None => (vec![h], 0),
+        })
+    }
+
+    /// The levels below `n` down to request `want` (child indices) and
+    /// its row there.
+    fn request_at(&self, n: usize, want: &str) -> Option<(Vec<usize>, usize)> {
+        let kids = self.kids_of(n)?;
+        for (i, &c) in kids.iter().enumerate() {
+            match &self.nodes[c].item {
+                Item::Request { path } if path == want => return Some((Vec::new(), i)),
+                Item::Folder { .. } => {
+                    if let Some((mut p, row)) = self.request_at(c, want) {
+                        p.insert(0, i);
+                        return Some((p, row));
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     /// Whether a second press within `CONFIRM` of a first one for `what`
@@ -2427,13 +2535,7 @@ impl KludgeSource {
         }
     }
 
-    fn launch(
-        &mut self,
-        n: usize,
-        linked: bool,
-        input: Option<String>,
-        wake: &Waker,
-    ) -> Option<u64> {
+    fn launch(&mut self, n: usize, linked: bool, wake: &Waker) -> Option<u64> {
         let node = self.nodes.get(n)?;
         let item = node.item.clone();
         let id = RUN_ID | n as u64;
@@ -2450,7 +2552,6 @@ impl KludgeSource {
             .map(str::to_string)
             .into_iter()
             .collect();
-        let mut stdin = None;
         let (kind, title, mut args, timeout) = match &item {
             Item::Request { path } => (
                 RunKind::Send,
@@ -2510,20 +2611,6 @@ impl KludgeSource {
                     COLLECTION_TIMEOUT,
                 )
             }
-            Item::ImportCurl => {
-                let Some(cmd) = input.or_else(|| self.clip_curl.clone()) else {
-                    self.status.push("no curl command on the clipboard".into());
-                    return None;
-                };
-                // On stdin, never on the command line (it can hold a token).
-                stdin = Some(cmd);
-                (
-                    RunKind::Import,
-                    "kludge http import --curl -".into(),
-                    s(&["http", "import", "--curl", "-"]),
-                    IMPORT_TIMEOUT,
-                )
-            }
             Item::ImportPath { path, bruno } => {
                 let mut a = s(&["http", "import", path]);
                 let link = linked && *bruno;
@@ -2577,8 +2664,7 @@ impl KludgeSource {
         let wake = wake.clone();
         let epoch = self.epoch;
         std::thread::spawn(move || {
-            let input = stdin.as_deref().map(str::as_bytes);
-            let payload = run_thread(&*runner, &args, input, timeout, &cancel, &out, kind, &title);
+            let payload = run_thread(&*runner, &args, None, timeout, &cancel, &out, kind, &title);
             let _ = tx.send(Done {
                 epoch,
                 target: Target::Run(item),

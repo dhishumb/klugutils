@@ -1,0 +1,8 @@
+Error: 
+   0: [91mhttp import --curl takes one argument: the command (or -)[0m
+
+Location:
+   [35mcrates/kludge-core/src/http_cmd.rs[0m:[35m964[0m
+
+Backtrace omitted. Run with RUST_BACKTRACE=1 environment variable to display it.
+Run with RUST_BACKTRACE=full to include source snippets.

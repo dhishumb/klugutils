@@ -1,0 +1,2 @@
+usage: kludge http import <path> [--link]
+       kludge http import --curl <cmd|-> [--collection <name>] [--folder <a/b>] [--name <n>] [--replace] [--dry-run] [--json]

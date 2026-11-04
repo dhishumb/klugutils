@@ -1,0 +1,7 @@
+{
+  "collection": "Orders",
+  "created_collection": true,
+  "folder": "v1/admin",
+  "name": "create order",
+  "path": "Orders/v1/admin/create order"
+}
