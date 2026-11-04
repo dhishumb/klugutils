@@ -184,7 +184,71 @@ nothing changes at work until the user configures a local agent.
    - Remove the `help` role and chat questions are back on Copilot. That
      is one line, as in the guide's rollback section.
 
-9. **Version: 6.1.0 (minor).** The change is additive: a new field with a
+9. **Loops stop.** Phase B's eval showed greedy decoding with no repeat
+   guard looping on 5 of 150 drafts, e.g. `status status
+   --status-format=raw ...` until the token cap.
+   - `local.rs` watches the decoded stream. When the last 8-48 tokens
+     repeat back to back for the third time, it cuts the text at the end
+     of the first copy and ends the turn: one `Notice` (`local: stopped a
+     repeat`), then `Done`.
+   - It applies to every local turn, chat and Git drafts alike.
+   - The vendored sampler has no repetition penalty, and the vendor tree
+     stays untouched, so the guard lives in `local.rs`.
+
+10. **A chat training set, built by the same code as a live turn.**
+    `kludge slm dataset --set chat [--n 400] [--seed 7]` writes mlx-lm
+    chat lines whose system and user messages come from the function a
+    live `retrieved` turn calls. If the two drift apart, training teaches
+    the wrong prompt. Items come from three sources:
+    - **Keys (about 250), generated from the shipped reference:**
+      - each binding gives one question, phrased from its description
+        ("how do I fold every hunk in the git preview"), or the inverse
+        ("what does `zM` do in the git preview");
+      - the answer is templated: "In the Git preview, press `zM`: <full
+        description>.";
+      - correct by construction, with no teacher model.
+    - **Guides (about 110), from `docs/slm/chat-train-guides.jsonl`:**
+      - question / answer / source chunk, written once by a mechanic from
+        the guide text, reviewed by the session, and committed;
+      - the verb refuses an item whose answer names a backticked key or
+        command missing from its source chunk.
+    - **Not in kludge (about 40):** features kludge lacks, answered as
+      "kludge doesn't do that" plus the nearest thing it does. These
+      come from the same file.
+    - **Excerpts:** each item's excerpts are what `HelpIndex` retrieves
+      for its question with the bundled embedder.
+      - If the source chunk isn't among them, it replaces the lowest hit,
+        so the model learns to answer from the excerpts.
+      - In 10% of items the source is left out on purpose and the answer
+        says the excerpts don't cover it and points to `?`, so the model
+        learns to say so rather than invent.
+    - **Held out:** no training question may near-duplicate a
+      `chat-eval.jsonl` question (token Jaccard 0.8 or more). The verb
+      refuses, naming the pair.
+    - **Output:** `~/.kludge/slm/data/<stamp>-chat/` (0700 / 0600) with a
+      90 / 10 train / valid split, plus the skip and inject counts.
+
+11. **One model, Llama 3.2 3B, trained on both.** The user's decision
+    (2026-11-03): Qwen is dropped.
+    - **Why Llama:** in phase B it was the faster of the two on this Mac
+      (first text p50 1.4 s against 2.0 s, whole drafts 1.7 s against
+      2.6-6.2 s) and smaller (4.0 GB resident against 5.0 GB).
+    - **One LoRA, one GGUF:** the commit lines (the existing `slm
+      dataset` output) and the chat lines are mixed. The local model
+      serves both the Git drafts and the chat.
+    - **Training (a mechanic, after the build):** `scripts/slm/build-model.sh`
+      on `~/.kludge/slm/base/llama3.2-3b-instruct`.
+      - The mixed data is concatenated and shuffled.
+      - Save every 50 iterations, and fuse the checkpoint with the lowest
+        validation loss, not the last. Phase B's Llama run bottomed out
+        at iteration 300 (2.327) and was rising by 320.
+      - `--license` with Meta's Llama 3.2 licence text.
+    - **No Copilot at home.** The home eval rates the trained Llama
+      against the vanilla Llama, and absolute bars decide (Measurement).
+      A comparison against Copilot can run at work once models-v2
+      exists; it is optional.
+
+12. **Version: 6.1.0 (minor).** The change is additive: a new field with a
    default that preserves today's behaviour, new verbs, and a fallback
    path. The protocol is unchanged.
 
@@ -194,8 +258,11 @@ nothing changes at work until the user configures a local agent.
   6.0. A follow-up question re-retrieves. Carrying the last exchange
   would cost about 300 tokens a turn; it waits for the eval to show it's
   needed.
-- **Training on chat or tests.** That is phase B. The sets added here
-  are its eval half.
+- **Training on tests.** The tests set stays eval-only; the user asked
+  for help and git messages.
+- **The training run itself** is not the builder's job. A mechanic does
+  it after the gate (decision 11), and the session decides whether it
+  ships.
 
 ## Files
 
@@ -209,7 +276,13 @@ nothing changes at work until the user configures a local agent.
   `"retrieved"` branch, and `set_help_compact(Arc<String>)` sits beside
   `set_help_text`.
 - `crates/kludge-agents/src/local.rs`: the exact token check and its
-  overflow notice.
+  overflow notice; the repeat guard (decision 9).
+- `crates/kludge-core/src/slm_cmd/dataset.rs`: `--set chat` (decision
+  10), building the prompt through the live turn's function.
+- `docs/slm/chat-train-guides.jsonl` (new): guide and not-in-kludge
+  items, written by a mechanic, reviewed, committed.
+- `scripts/slm/build-model.sh`: `SAVE_EVERY`, and `--fuse-best` (the
+  lowest-validation checkpoint).
 - `crates/kludge-core/src/help_corpus.rs` (new), and the generated
   `crates/kludge-core/src/help_reference.md`:
   - the shipped reference and guides, chunking, `HelpIndex` (BM25,
@@ -290,7 +363,20 @@ nothing changes at work until the user configures a local agent.
     seed sets with two tiny-fixture local agents and `--no-rate`; the
     labels are blind; the eval JSON has the summary per agent;
     `the_shipped_slm_sets_parse` covers both new files.
-15. **The gate:**
+15. **`a_repeat_stops_the_turn`:** with a fake generator that emits a
+    phrase forever, the turn ends after the third back-to-back copy; the
+    text holds one copy, with one notice. A list whose lines share a
+    prefix (`- fix a`, `- fix b`, ...) is not cut.
+16. **`the_chat_dataset_prompt_is_the_live_prompt`:** for one question,
+    the dataset line's system and user messages are byte-equal to what
+    `prepare_turn` builds for a `retrieved` agent (the same
+    `HashEmbedder` in both).
+17. **`the_chat_dataset_holds_out_the_eval`:** a training item that
+    near-duplicates a `chat-eval.jsonl` question is refused, naming both;
+    a guide item whose answer names a key missing from its source chunk
+    is refused; an excluded source is injected; about 10% of items are
+    built without their source.
+18. **The gate:**
     - `cargo test --workspace`;
     - `cargo build -p kludge-core`;
     - `cargo check --no-default-features -p kludge-core`;
@@ -301,9 +387,9 @@ nothing changes at work until the user configures a local agent.
 
 ## Measurement
 
-On the home M1 Max with Metal, warm, using the vanilla Llama-3.2-3B and
-Qwen3-4B-Instruct-2507 GGUFs from phase B
-(`~/.kludge/slm/out/*-vanilla/model.gguf`). Report the median of 3 per
+On the home M1 Max with Metal, warm, using the vanilla Llama 3.2 3B GGUF
+from phase B (`~/.kludge/slm/out/llama3.2-3b-vanilla/model.gguf`), and
+the new trained GGUF once the mechanic has built it (decision 11). Report the median of 3 per
 item, then p50 / p95 across items:
 
 - **Chat, over the 40 chat-eval questions:**
@@ -331,11 +417,23 @@ item, then p50 / p95 across items:
   - the same items, temperature 0;
   - note the load average and whether the machine is on power.
 
-**Quality** is the user's blind rating, `slm eval --set chat --agent
-local --agent copilot` and the same for `tests`, rated in one sitting.
-The rule from `local-model.md` applies: chat moves to local only within
-10 points of Copilot on the share of 2s and 3s. The builder generates the
-drafts with `--no-rate` and reports the command; it doesn't rate.
+**Quality** is the user's blind rating at home, with no Copilot (it
+doesn't run there). The trained Llama is rated against the vanilla Llama
+on three sets in one sitting:
+- `slm eval --set commits` over phase B's 30 held-out commits;
+- `--set chat` over the 40 questions;
+- `--set tests` over the 20 functions (information only, no bar).
+
+**Bars, share of 2s and 3s.** The trained model ships (models-v2) only
+if it beats the vanilla on commits and chat, and:
+- commits: at least 70%;
+- chat: at least 80%;
+- "not in kludge" items: at least 80% rated 2 or better (it says so
+  rather than inventing).
+
+A miss keeps chat on the vanilla model or off local, the user's call. The
+builder and the mechanic generate drafts with `--no-rate` and report the
+`scripts/slm/rate-drafts.py` command. They don't rate.
 
 ## Builder brief
 
@@ -395,8 +493,10 @@ and `docs/guides/local-model.md`.
    - a `local` agent's `AgentEvent::Error` goes through
      `timeout_fallback` once (other kinds unchanged);
    - `chat_rag_tokens` for local code RAG.
-6. **`local.rs`:** the exact token count with the model's tokenizer
-   against `ctx - max_tokens`; over it, one `Notice` and `Done(None)`.
+6. **`local.rs`:**
+   - the exact token count with the model's tokenizer against `ctx -
+     max_tokens`; over it, one `Notice` and `Done(None)`;
+   - the repeat guard per decision 9, for every local turn.
 7. **`slm eval`:**
    - the `chat` and `tests` sets per decision 7;
    - write the seed sets `docs/slm/chat-eval.jsonl` (40 questions, answers
@@ -404,7 +504,15 @@ and `docs/guides/local-model.md`.
      invented; about 6 "not in kludge" items) and
      `docs/slm/tests-eval.jsonl` (20 functions, 12 Python, 6 JS, 2 Rust,
      each trivial: pure, no I/O);
-   - the pytest check for the display.
+   - the pytest check for the display;
+   - `slm dataset --set chat` per decision 10. The prompt goes through
+     the same function `prepare_turn` calls; no copy of it. The keys
+     items are generated from `help_reference.md`, and the guide items
+     are read from `docs/slm/chat-train-guides.jsonl`. Seed that file
+     with 10 items so the tests run; the mechanic writes the rest later.
+   - `scripts/slm/build-model.sh`: `SAVE_EVERY` (default 100) and
+     `--fuse-best`, which picks the checkpoint with the lowest validation
+     loss from the training log.
 8. **Docs:**
    - the guide's chat section: the config, the selection flow, the
      rollback, and that work stays on Copilot until a local agent has the
@@ -430,13 +538,12 @@ and `docs/guides/local-model.md`.
   public API (the tokenizer count). If it lacks one, say so instead of
   patching it.
 
-**Gate:** everything in "Tests that must pass", item 15. Read each
+**Gate:** everything in "Tests that must pass", item 18. Read each
 step's exit status from the command itself, never through a pipe.
 
-**Measure** per the Measurement section, with the phase B vanilla GGUFs
-at `~/.kludge/slm/out/llama3.2-3b-instruct-vanilla/model.gguf` and
-`.../qwen3-4b-instruct-2507-vanilla/model.gguf`. If they aren't there,
-say so and measure with whatever local GGUF exists, named. Generate the
+**Measure** per the Measurement section, with the phase B vanilla GGUF at
+`~/.kludge/slm/out/llama3.2-3b-vanilla/model.gguf` (Llama only; Qwen is
+dropped). If it isn't there, say so. Generate the
 eval drafts with `--no-rate` and report the rating command; don't rate.
 
 **Report back:**
