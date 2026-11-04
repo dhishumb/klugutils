@@ -143,6 +143,45 @@ pub fn wants_template(text: Option<&str>) -> bool {
     text.is_none_or(|t| t.trim().is_empty() || t == OLD_CONFIG_HEADER)
 }
 
+/// [`CONFIG_TEMPLATE`] as Ermine writes it: the plugin lines name the installed plugins,
+/// `{plugins}` the bundle's plugin directory and `{bin}` the one holding the executables
+/// (`Ermine.app/Contents/Resources/plugins` and `Ermine.app/Contents/MacOS` on macOS,
+/// `plugins/` and the bundle directory on Linux). A directory that a `startup` line
+/// would split (spaces, quotes) is quoted for it.
+pub fn config_template(plugins: &str, bin: &str) -> String {
+    CONFIG_TEMPLATE
+        .replace("{plugins}", &startup_word(plugins))
+        .replace("{bin}", &startup_word(bin))
+}
+
+/// `config.example.toml`: [`config_template`] under a header that says what the file is.
+pub fn config_example(plugins: &str, bin: &str) -> String {
+    format!(
+        "# config.example.toml: the config.toml this Ermine would write for a new user. Ermine\n\
+         # rewrites this file at every start when it changes and never reads it; copy the lines\n\
+         # you want into config.toml.\n#\n{}",
+        config_template(plugins, bin)
+    )
+}
+
+/// `path` as part of a word in a `startup` entry (split like a shell line, inside a TOML
+/// basic string): as it is when it has no character either would take, else single-quoted
+/// for the split and escaped for TOML.
+fn startup_word(path: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+@:,%".contains(c);
+    if path.chars().all(plain) {
+        return path.to_string();
+    }
+    format!("'{}'", path.replace('\'', "'\\''"))
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+}
+
+/// The `extras.toml` Ermine writes when there is none: the bundled `ermine-extras`'
+/// settings, each commented out at its default (`extras_template.toml`; ermine-extras
+/// tests that it parses as its defaults).
+pub const EXTRAS_TEMPLATE: &str = include_str!("extras_template.toml");
+
 pub const UNSUPPORTED_VALUES: &[(&str, &str, &str)] = &[
     (
         "tabs.position",
@@ -1049,8 +1088,10 @@ mod tests {
             .lines()
             .filter_map(|l| l.strip_prefix("# "))
             .filter(|l| {
-                l.starts_with('"')
+                // `startup = [` spans lines: its entries and the closing `]`.
+                l.trim_start().starts_with('"')
                     || l.starts_with('[')
+                    || l.starts_with(']')
                     || l.split_once(" = ").is_some_and(|(k, _)| {
                         k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
                     })
@@ -1076,6 +1117,64 @@ mod tests {
         assert_eq!(c.load_toml(&text, Scope::File), Ok(vec![]), "{text}");
         assert!(c.get_bool("window.fullscreen"));
         assert_eq!(c.get_string("tabs.show"), "switching");
+    }
+
+    #[test]
+    fn config_template_names_the_plugins() {
+        let text = template_uncommented();
+        let mut c = Config::new();
+        assert_eq!(c.load_toml(&text, Scope::File), Ok(vec![]), "{text}");
+        assert_eq!(
+            c.startup,
+            vec![
+                "python3 {plugins}/python/tab_search.py",
+                "python3 {plugins}/python/pass_fill.py",
+                "node {plugins}/node/reader.js",
+                "{bin}/ermine-example-tabs",
+            ]
+        );
+        assert!(!c.get_bool("extras.enabled"));
+        let mac = config_template(
+            "/Applications/Ermine.app/Contents/Resources/plugins",
+            "/Applications/Ermine.app/Contents/MacOS",
+        );
+        assert!(!mac.contains("{plugins}") && !mac.contains("{bin}"));
+        assert!(mac.contains(
+            "#   \"python3 /Applications/Ermine.app/Contents/Resources/plugins/python/tab_search.py\","
+        ));
+        assert!(
+            mac.contains("#   \"/Applications/Ermine.app/Contents/MacOS/ermine-example-tabs\",")
+        );
+        let example = config_example("/p", "/b");
+        assert!(example.starts_with("# config.example.toml"));
+        assert!(example.ends_with(&config_template("/p", "/b")));
+    }
+
+    /// A plugin directory with spaces or quotes still makes one word of the script's
+    /// path, after TOML and the startup split.
+    #[test]
+    fn config_template_quotes_odd_plugin_dirs() {
+        for dir in [
+            "/Users/a b/Ermine.app",
+            "/x/it's",
+            "/x/a\"b",
+            "/x/back\\slash",
+        ] {
+            let text: String = config_template(dir, dir)
+                .lines()
+                .filter_map(|l| l.strip_prefix("#   \"python3 "))
+                .take(1)
+                .map(|l| format!("startup = [\"python3 {l}]"))
+                .collect();
+            let mut c = Config::new();
+            assert_eq!(c.load_toml(&text, Scope::File), Ok(vec![]), "{text}");
+            let words = crate::split::split(&c.startup[0], false);
+            assert_eq!(
+                words,
+                vec!["python3".to_string(), format!("{dir}/python/tab_search.py")],
+                "{text}"
+            );
+        }
     }
 
     #[test]

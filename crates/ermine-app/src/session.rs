@@ -32,6 +32,40 @@ pub struct SessionWindow {
     pub geometry: Option<Geometry>,
 }
 
+impl Session {
+    /// The session's windows as saved: the active one first, then the others.
+    pub fn all_windows(&self) -> Vec<SessionWindow> {
+        let first = SessionWindow {
+            tabs: self.tabs.clone(),
+            current: self.current,
+            geometry: self.geometry,
+        };
+        std::iter::once(first)
+            .chain(self.windows.iter().cloned())
+            .collect()
+    }
+
+    /// How a restore that replaces every window opens them, `(here, new)`: the window at
+    /// hand takes the second saved window (the first that was not active), the rest open
+    /// as new windows in their saved order and the active one last, since every new window
+    /// becomes the active one (X11 window managers agree with nothing else). The shell
+    /// lists and saves its windows as the active one, then the others in the order they
+    /// were opened (`Shell::others_in_order`, by window id), so the restored windows list,
+    /// and save again, as they were saved. Taking the last saved window here, and listing
+    /// the others in the order of `Shell::others` (which every activation reshuffles),
+    /// moved the windows around with every restore of three or more.
+    pub fn restore_order(&self) -> (SessionWindow, Vec<SessionWindow>) {
+        let mut all = self.all_windows();
+        if all.len() == 1 {
+            return (all.remove(0), Vec::new());
+        }
+        let active = all.remove(0);
+        let here = all.remove(0);
+        all.push(active);
+        (here, all)
+    }
+}
+
 /// A window's outer position and inner size, in logical pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Geometry {
@@ -371,6 +405,38 @@ mod tests {
         assert_eq!(s.tabs[1].pane_list().len(), 1);
         assert_eq!(s.tabs[1].pane_list()[0].url, "ermine://start");
         assert!(s.tabs[1].pinned);
+    }
+
+    /// A restore lists the windows as they were saved, active one first, for any number of
+    /// windows: `restore_order` opens them, `listed` is how the shell then lists them
+    /// (the window opened last is the active one, the others follow in the order they
+    /// were opened).
+    #[test]
+    fn restore_keeps_the_window_order() {
+        fn listed(here: SessionWindow, new: Vec<SessionWindow>) -> Vec<SessionWindow> {
+            let mut opened: Vec<SessionWindow> = std::iter::once(here).chain(new).collect();
+            let active = opened.pop().unwrap();
+            std::iter::once(active).chain(opened).collect()
+        }
+        let window = |n: usize| SessionWindow {
+            tabs: (0..n)
+                .map(|i| SessionTab::single(&format!("https://{n}.{i}/")))
+                .collect(),
+            current: n - 1,
+            geometry: None,
+        };
+        for count in 1..=5 {
+            let saved: Vec<SessionWindow> = (1..=count).map(window).collect();
+            let s = Session {
+                tabs: saved[0].tabs.clone(),
+                current: saved[0].current,
+                windows: saved[1..].to_vec(),
+                geometry: None,
+            };
+            assert_eq!(s.all_windows(), saved);
+            let (here, new) = s.restore_order();
+            assert_eq!(listed(here, new), saved, "{count} windows");
+        }
     }
 
     /// Hand-edited or hostile files fail or load something sane; nothing panics.

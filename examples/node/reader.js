@@ -3,11 +3,21 @@
 // in a pane next to the page), `:summarize` asks Claude for a summary of it (needs
 // ANTHROPIC_API_KEY).
 //
-// Run from `startup = ["node ~/path/reader.js"]` in config.toml or by hand while Ermine
-// runs. Needs sdks/node (set ERMINE_SDK to its path, or install ermine-sdk).
+// Ermine ships it in its bundle (`plugins/node/`); the starter config.toml (and
+// config.example.toml) has the `startup` line with its path. Or run it by hand while
+// Ermine runs. It finds the SDK (sdks/node) beside it, or set ERMINE_SDK.
 
+const fs = require("fs");
 const path = require("path");
-const { connect } = require(process.env.ERMINE_SDK || path.join(__dirname, "..", "..", "sdks", "node"));
+// ERMINE_SDK, else the SDK beside the scripts: plugins/sdks in Ermine's bundle, sdks/ in
+// the repository; else an installed ermine-sdk.
+const sdk =
+  process.env.ERMINE_SDK ||
+  [path.join(__dirname, "..", "sdks", "node"), path.join(__dirname, "..", "..", "sdks", "node")].find((d) =>
+    fs.existsSync(path.join(d, "index.js")),
+  ) ||
+  "ermine-sdk";
+const { connect } = require(sdk);
 
 // Readability, the small way: the element with the most paragraph text wins.
 const EXTRACT_JS = `

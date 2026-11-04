@@ -1121,6 +1121,32 @@ else
     fail ":close: expected 1 window and a running Ermine; windows: $(windows)"
 fi
 
+# --- find in page is per window: a search in a second window, cleared there with
+# `:search`, leaves the first window's search going (`n` there is its match 2), and the
+# first window's highlights are its own to clear.
+open_page search.html
+w1_tab=$(jcli call tab.current | pyj 'v["id"]')
+out1=$(cli ':/needle' 2>&1)
+search_page() { eval_is "location.pathname === '/search.html' && document.readyState === 'complete'" true; }
+cli ":open -w $pages/search.html" >/dev/null
+retry 10 windows_are 2 && retry 15 search_page
+w2_tab=$(jcli call tab.current | pyj 'v["id"]')
+out2=$(cli ':/needle' 2>&1)
+cli ':search' >/dev/null 2>&1
+cli call tab.focus "{\"id\": $w1_tab}" >/dev/null
+out3=$(cli ':search-next' 2>&1)
+if [[ $out1 == 'match 1 of 4' && $out2 == 'match 1 of 4' && $out3 == 'match 2 of 4' ]]; then
+    pass "search per window: window 2 searched and cleared, n in window 1 goes on (match 2 of 4)"
+else
+    fail "search per window: window 1 '$out1', window 2 '$out2', then n in window 1: '$out3'"
+fi
+cli call tab.focus "{\"id\": $w2_tab}" >/dev/null
+if cli :close && retry 10 windows_are 1; then
+    pass "search per window: second window closed"
+else
+    fail "search per window: closing the second window: $(windows) windows"
+fi
+
 # --- churn: opening and closing tabs and panes leaves nothing behind (ermine://version's
 # counters), the undo stack keeps tabs.undo_stack_size entries, and a DevTools call whose
 # pane closes is answered instead of waiting forever.
@@ -1265,6 +1291,112 @@ if head -1 "$tpl_home/config.toml" 2>/dev/null | grep -q '^# Ermine configuratio
     pass "a first start writes the commented starter config.toml"
 else
     fail "starter config.toml: $(head -3 "$tpl_home/config.toml" 2>&1)"
+fi
+# ...naming the bundle's plugins by their real paths, with config.example.toml (the same
+# template under its own header) and a starter extras.toml of comments next to it.
+tpl_line="#   \"python3 $bundle/plugins/python/tab_search.py\","
+if grep -qxF "$tpl_line" "$tpl_home/config.toml" &&
+    grep -qxF "#   \"$bundle/ermine-example-tabs\"," "$tpl_home/config.toml" &&
+    head -1 "$tpl_home/config.example.toml" 2>/dev/null | grep -q '^# config.example.toml' &&
+    grep -qxF "$tpl_line" "$tpl_home/config.example.toml" &&
+    head -1 "$tpl_home/extras.toml" 2>/dev/null | grep -q '^# ermine-extras configuration' &&
+    ! grep -qv '^#\|^$' "$tpl_home/extras.toml"; then
+    pass "starter config.toml names $bundle/plugins; config.example.toml and extras.toml written"
+else
+    fail "starter plugin lines: $(grep -n 'plugins\|example-tabs' "$tpl_home/config.toml" 2>&1 | head -4); files: $(ls "$tpl_home")"
+fi
+
+# --- the plugins in the bundle: config.toml's commented startup lines, uncommented, start
+# them; each registers its commands and binds its key (tab_search.py `,/`, reader.js `,r`).
+plugins_ok=yes
+for p in python/tab_search.py python/pass_fill.py node/reader.js sdks/python/ermine.py sdks/node/index.js; do
+    [[ -f $bundle/plugins/$p ]] || plugins_ok="no $p"
+done
+[[ -x $bundle/ermine-example-tabs ]] || plugins_ok="no ermine-example-tabs"
+if [[ $plugins_ok == yes ]]; then
+    pass "bundle has plugins/ (scripts and SDKs) and ermine-example-tabs"
+else
+    fail "bundle plugins: $plugins_ok"
+fi
+plug_home=$work/plugins
+mkdir -p "$plug_home"
+plug_lines=$(sed -n 's/^#   \("python3 .*tab_search.py",\)$/\1/p; s/^#   \(".*ermine-example-tabs",\)$/\1/p' "$tpl_home/config.toml")
+if command -v node >/dev/null; then
+    plug_lines+=$'\n'$(sed -n 's/^#   \("node .*reader.js",\)$/\1/p' "$tpl_home/config.toml")
+fi
+printf '"content.safety.lists" = []\nstartup = [\n%s\n]\n' "$plug_lines" >"$plug_home/config.toml"
+ERMINE_DIR=$plug_home "$bundle/ermine" about:blank ':later 60000 quit' >"$plug_home/ermine.log" 2>&1 &
+plug_pid=$!
+plug_bound() { [[ $(ERMINE_DIR=$plug_home cli ":bind $1" 2>/dev/null) == *"bound to '$2'"* ]]; }
+if ERMINE_DIR=$plug_home retry 60 has_tabs 1 && retry 20 plug_bound ,/ tab-search &&
+    [[ $(ERMINE_DIR=$plug_home cli ':tab-search blank' 2>&1) == "tab 1: "* ]]; then
+    pass "plugin tab_search.py from the starter's startup line: :tab-search (,/) answers"
+else
+    fail "plugin tab_search.py: $(ERMINE_DIR=$plug_home cli ':bind ,/' 2>&1); $(grep -a 'startup' "$plug_home/ermine.log" | tail -n 3)"
+fi
+if [[ $(ERMINE_DIR=$plug_home cli ':tab-count' 2>&1) == *": 1"* ]]; then
+    pass "plugin ermine-example-tabs: :tab-count answers"
+else
+    fail "plugin ermine-example-tabs: $(ERMINE_DIR=$plug_home cli ':tab-count' 2>&1)"
+fi
+if ! command -v node >/dev/null; then
+    echo "SKIP plugin reader.js (no node)"
+elif retry 20 plug_bound ,r reader; then
+    pass "plugin reader.js from the starter's startup line: :reader bound to ,r"
+else
+    fail "plugin reader.js: $(ERMINE_DIR=$plug_home cli ':bind ,r' 2>&1); $(grep -a 'reader\|startup' "$plug_home/ermine.log" | tail -n 3)"
+fi
+if [[ -z $(find "$bundle/plugins" -name __pycache__) ]]; then
+    pass "the Python plugins leave no __pycache__ in the bundle"
+else
+    fail "plugins: __pycache__ written into the bundle: $(find "$bundle/plugins" -name __pycache__)"
+fi
+ERMINE_DIR=$plug_home cli :quit >/dev/null 2>&1
+deadline=$((SECONDS + 10))
+while kill -0 "$plug_pid" 2>/dev/null && ((SECONDS < deadline)); do
+    sleep 0.2
+done
+
+# --- session restore keeps the window order: three windows (1, 2, 3 tabs; the last opened
+# active) saved, Ermine restarted on the session, window.list lists them as before. The
+# others used to come back rotated.
+ord_home=$work/order
+mkdir -p "$ord_home"
+printf '"content.safety.lists" = []\n"extras.enabled" = false\n' >"$ord_home/config.toml"
+ord_cli() { ERMINE_DIR=$ord_home cli "$@"; }
+ord_list() { ERMINE_DIR=$ord_home jcli call window.list | pyj '" ".join(str(w["tabs"]) + ("*" if w["active"] else "") for w in v)'; }
+ord_windows() { [[ $(ERMINE_DIR=$ord_home jcli call window.list | pyj 'len(v)') == "$1" ]]; }
+ord_run() {
+    ERMINE_DIR=$ord_home "$bundle/ermine" "$@" ':later 60000 quit' >>"$ord_home/ermine.log" 2>&1 &
+    ord_pid=$!
+    ERMINE_DIR=$ord_home retry 60 has_tabs 1
+}
+ord_quit() {
+    ord_cli :quit >/dev/null 2>&1
+    local deadline=$((SECONDS + 15))
+    while kill -0 "$ord_pid" 2>/dev/null && ((SECONDS < deadline)); do
+        sleep 0.2
+    done
+}
+ord_run about:blank
+for n in 2 3; do
+    ord_cli ":open -w about:blank" >/dev/null
+    retry 10 ord_windows "$n"
+    for _ in $(seq 2 "$n"); do ord_cli ":open -t about:blank" >/dev/null; done
+done
+sleep 1
+ord_before=$(ord_list)
+ord_cli ':session-save order' >/dev/null
+ord_quit
+ord_run ':session-load order'
+retry 15 ord_windows 3
+sleep 2
+ord_after=$(ord_list)
+ord_quit
+if [[ $ord_before == "3* 1 2" && $ord_after == "$ord_before" ]]; then
+    pass "session restore keeps the window order and the active window ($ord_after)"
+else
+    fail "session restore: windows (tab counts, * active) before '$ord_before', after '$ord_after'"
 fi
 
 # window.fullscreen: the window opens fullscreen (the page as wide as the screen; X11 needs a

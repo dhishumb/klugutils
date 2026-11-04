@@ -22,6 +22,10 @@ pub struct WindowSlot {
     pub context: Option<RequestContext>,
     /// All tabs were asked to close; the slot goes away once their browsers are gone.
     pub closing: bool,
+    /// The window's find in page (`search.rs`): each window has its own, as each has its
+    /// own find bar in Chrome, so `n` goes on with the search of the window it is pressed
+    /// in and `:search` clears that window's highlights only.
+    pub(super) search: Option<search::Search>,
 }
 
 /// A window the event loop still has to create (`open -w`, session restore).
@@ -135,6 +139,17 @@ impl Shell {
         std::mem::swap(&mut self.private, &mut o.private);
         std::mem::swap(&mut self.context, &mut o.context);
         std::mem::swap(&mut self.window_closing, &mut o.closing);
+        std::mem::swap(&mut self.search, &mut o.search);
+    }
+
+    /// The windows that are not active, in the order they were opened (by window id).
+    /// `others` itself is reshuffled by every activation (`swap_slot`), focus events
+    /// included, so lists and sessions use this order: a restore opens the windows in it
+    /// (`Session::restore_order`) and they come back as they were.
+    pub(super) fn others_in_order(&self) -> Vec<&WindowSlot> {
+        let mut v: Vec<&WindowSlot> = self.others.iter().collect();
+        v.sort_by_key(|o| o.win_id);
+        v
     }
 
     /// `Some(None)` = the active window, `Some(Some(i))` = `others[i]`, `None` = unknown.
@@ -328,6 +343,7 @@ impl Shell {
             private: p.private,
             context,
             closing: false,
+            search: None,
         };
         self.others.push(slot);
         let i = self.others.len() - 1;
@@ -420,8 +436,18 @@ impl Shell {
             }
         }
         let before = self.others.len();
-        self.others
-            .retain(|o| !(o.closing && o.tabs.is_empty() && o.closing_panes.is_empty()));
+        let gone = |o: &WindowSlot| o.closing && o.tabs.is_empty() && o.closing_panes.is_empty();
+        // A `command.run` waiting for a search in a window that goes is answered now.
+        let waiters: Vec<_> = self
+            .others
+            .iter_mut()
+            .filter(|o| gone(o))
+            .filter_map(|o| o.search.take())
+            .collect();
+        for s in waiters {
+            self.search_dropped(s);
+        }
+        self.others.retain(|o| !gone(o));
         if self.others.len() != before {
             tracing::info!("window closed");
         }

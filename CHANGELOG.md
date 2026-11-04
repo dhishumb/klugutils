@@ -9,6 +9,30 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Added
+
+- The example plugins ship with Ermine and the starter `config.toml` names them. They
+  lived only in a source checkout (`examples/`), so a user who installed a release had
+  no `:tab-search`, `:pass` or `:reader` to turn on, and the config Ermine wrote did
+  not mention them or `ermine-extras`. The bundle now carries `tab_search.py`
+  (`:tab-search` on `,/`, `:tab-dedupe`), `pass_fill.py` (`:pass`), `reader.js`
+  (`:reader` on `,r`, `:summarize`) with the Python and Node SDKs in `plugins/`
+  (`Ermine.app/Contents/Resources/plugins` on macOS, `~/.local/lib/ermine/plugins` on
+  Linux), and `ermine-example-tabs` (`:tab-sort`, `:tab-count`) next to `ermine`. The
+  starter `config.toml` has a Plugins section: `extras.enabled` with what `:jump`,
+  `:prs` and `:term` do, and a commented `startup` list with one line per plugin, its
+  installed path, keys and what it needs (python3, node, `pass`, `ANTHROPIC_API_KEY`).
+  They stay off until uncommented: on macOS a missing `python3` is a stub that pops up
+  the Xcode tools installer.
+- `~/.ermine/config.example.toml`: the starter `config.toml` as the running Ermine would
+  write it, rewritten at every start when it differs. Ermine never changes a
+  `config.toml` that is yours, so sections added since you got it (such as the plugins)
+  never reached you; this file shows them, to copy from.
+- A starter `~/.ermine/extras.toml` when there is none: every setting of the bundled
+  `ermine-extras` (`github.host`, `repos.roots`, `repos.clone_root`,
+  `terminal.command`) commented out at its default with what it does. Finding them
+  meant reading `extras/README.md`.
+
 ### Fixed
 
 - Insert mode in frames of other sites. Focusing a text field inside a frame from another
@@ -25,6 +49,21 @@ their `Upgrading` part here names each one.
 - `content.user_stylesheets` applied only to the pages open when it was set: the style
   was added before a new page had any element to hold it, so every page loaded later
   went without. It now goes in as soon as the page has one.
+- Find in page across windows. There was one search for the whole browser, so a `/` in a
+  second window took over the first window's: `n` back in the first window waited three
+  seconds for an answer that never came ("search: no answer from the page") and then
+  started over at the first match, `:search` without text could not clear the first
+  window's highlights, and a `command.run` waiting for a search in a window that closed
+  was answered only by the timeout. Each window now has its own search, as each has its
+  own find bar in Chrome: `n`/`N` go on with the search of the window they are pressed
+  in, and `:search` clears that window's highlights.
+- A restored session with three windows or more brought the windows that were not active
+  back in another order, a different one at each restore (`:session-load`, `:restart`,
+  `install.sh`'s upgrade). The restore opened the last saved window first, and Ermine
+  listed and saved its other windows in the order of an internal list that every focus
+  change reshuffles. Windows are now listed (`window.list`, `tab.list`) and saved as the
+  active one, then the others in the order they were opened, and a restore opens them in
+  that order with the active one last: they come back as they were saved.
 
 ### Changed
 
@@ -35,6 +74,13 @@ their `Upgrading` part here names each one.
   and the page under "In a frame of". Greasemonkey's `@noframes` keeps a script out of
   every frame as before, and no user script runs in Chromium's own frames (the PDF
   viewer). Hints still do not reach into frames of other sites.
+
+### Upgrading
+
+- Ermine now writes two files into its home directory: `config.example.toml` (at every
+  start when it is out of date; never read) and `extras.toml` (once, when it is
+  missing; all comments, so the defaults hold). `docs/INTERFACES.md` lists both. The
+  bundle has a `plugins/` directory and an `ermine-example-tabs` executable.
 
 ## [1.12.0] — 2026-11-03
 

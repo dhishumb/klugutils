@@ -166,6 +166,31 @@ mod tests {
         assert_eq!(expand_tilde("rel/~", home), PathBuf::from("rel/~"));
     }
 
+    /// The starter `extras.toml` Ermine writes (`ermine_core::config::EXTRAS_TEMPLATE`)
+    /// is the defaults as written, and every line of it, uncommented, still is.
+    #[test]
+    fn ermine_writes_the_defaults() {
+        let template = ermine_core::config::EXTRAS_TEMPLATE;
+        assert_eq!(Config::parse(template), Ok(Config::default()));
+        let uncommented: String = template
+            .lines()
+            .filter_map(|l| l.strip_prefix("# "))
+            .filter(|l| l.starts_with('[') || l.split_once(" = ").is_some())
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert!(
+            uncommented.contains("[terminal]\ncommand = "),
+            "{uncommented}"
+        );
+        let c = Config::parse(&uncommented).unwrap();
+        let home = Path::new("/home/u");
+        let d = Config::default();
+        assert_eq!(c.github, d.github);
+        assert_eq!(c.roots(home), d.roots(home));
+        assert_eq!(c.clone_root(home), d.clone_root(home));
+        assert_eq!(c.terminal_command(), d.terminal_command());
+    }
+
     #[test]
     fn typos_are_errors() {
         assert!(Config::parse("[github]\nhots = \"x\"\n").is_err());

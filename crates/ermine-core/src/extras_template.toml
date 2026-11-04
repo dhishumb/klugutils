@@ -1,0 +1,25 @@
+# ermine-extras configuration (~/.ermine/extras.toml)
+#
+# ermine-extras ships with Ermine and starts with it (extras.enabled in config.toml):
+# :jump (<Space>o) picks a tab, pane or bookmark, :prs (<Space>p) one of your open pull
+# requests (needs the GitHub CLI, `gh auth login`), :term (<Space>T) opens a terminal in
+# the local clone of the GitHub repository on the page.
+#
+# Everything below is commented out at its default. To change a value, delete the "# "
+# in front of its line and of its [table] line. The file is read when ermine-extras
+# starts (with Ermine); a typo or a wrong type is reported in the statusbar and the
+# defaults are used.
+
+# [github]
+# host = "github.com"              # GitHub Enterprise: your host, e.g. "github.example.com",
+#                                  # then `gh auth login --hostname github.example.com`
+
+# [repos]
+# roots = ["~/source"]             # where :term looks for local clones (four levels deep)
+# clone_root = "~/source"          # where :term clones a missing repository (default: the
+#                                  # first of roots)
+
+# [terminal]
+# command = ""                     # the terminal :term opens, {dir} the clone's directory;
+#                                  # empty: plyterm. Ghostty:
+#                                  # "open -na Ghostty.app --args --working-directory={dir}"

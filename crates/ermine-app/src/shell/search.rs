@@ -12,8 +12,10 @@ use ermine_core::search;
 /// How long a `command.run` waits for the page's answer to a search.
 const SEARCH_ANSWER_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The current search: its text and direction, the pane it runs in and the engine's last
-/// final report.
+/// The window's current search: its text and direction, the pane it runs in and the
+/// engine's last final report. `Shell::search` is the active window's; every other
+/// window keeps its own in its `WindowSlot` (`windows.rs` swaps them with the window),
+/// so the find results of a pane, handled with its window swapped in, meet its search.
 pub(super) struct Search {
     text: String,
     reverse: bool,
@@ -342,25 +344,38 @@ impl Shell {
         }
     }
 
+    /// The earliest deadline of a `command.run` waiting for a search, in any window.
     pub(super) fn search_deadline(&self) -> Option<Instant> {
-        self.search
-            .as_ref()
-            .and_then(|s| s.waiter)
+        std::iter::once(&self.search)
+            .chain(self.others.iter().map(|o| &o.search))
+            .filter_map(|s| s.as_ref()?.waiter)
             .map(|(_, at)| at)
+            .min()
     }
 
-    /// A `command.run` whose search got no answer in time is answered without one.
+    /// A `command.run` whose search got no answer in time is answered without one, in
+    /// whichever window it searched.
     pub(super) fn search_tick(&mut self, now: Instant) {
-        let Some(s) = self.search.as_mut() else {
-            return;
-        };
-        if s.waiter.is_some_and(|(_, at)| at <= now) {
-            let waiter = s.waiter.take();
+        let late: Vec<_> = std::iter::once(&mut self.search)
+            .chain(self.others.iter_mut().map(|o| &mut o.search))
+            .filter_map(|s| {
+                let s = s.as_mut()?;
+                s.waiter
+                    .is_some_and(|(_, at)| at <= now)
+                    .then(|| s.waiter.take())
+            })
+            .collect();
+        for waiter in late {
             self.search_answer(
                 waiter,
                 vec![("error".into(), "search: no answer from the page".into())],
             );
         }
+    }
+
+    /// The search of a window that closed: a `command.run` waiting for it gets no answer.
+    pub(super) fn search_dropped(&mut self, s: Search) {
+        self.search_answer(s.waiter, Vec::new());
     }
 
     /// Caret mode starts on the active match: stop finding, keeping it as the page's

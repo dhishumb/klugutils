@@ -104,15 +104,54 @@ fn make_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Where the bundle keeps its plugins and its executables, `(plugins, bin)`: macOS
+/// `Ermine.app/Contents/Resources/plugins` and `Contents/MacOS`, Linux `plugins/` and the
+/// bundle directory (`cargo xtask bundle` copies them there).
+pub fn plugin_dirs() -> (PathBuf, PathBuf) {
+    let bin = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .unwrap_or_default();
+    let plugins = if cfg!(target_os = "macos") {
+        bin.parent()
+            .map(|c| c.join("Resources"))
+            .unwrap_or_default()
+            .join("plugins")
+    } else {
+        bin.join("plugins")
+    };
+    (plugins, bin)
+}
+
+/// The starter `config.toml`, its plugin lines naming this bundle's plugins.
+pub fn config_template() -> String {
+    let (plugins, bin) = plugin_dirs();
+    ermine_core::config::config_template(&plugins.to_string_lossy(), &bin.to_string_lossy())
+}
+
 /// A first start (or one after an older Ermine left only its one-line header) gets a
 /// `config.toml` of commented-out examples to start from: every line is a comment, so
 /// nothing changes until the user uncomments one. A file with anything else in it is
-/// the user's and is never touched.
+/// the user's and is never touched; `config.example.toml` is the current template for
+/// them, rewritten when it differs (a new version, a moved bundle). `extras.toml` gets
+/// the bundled ermine-extras' settings, commented out, when it is missing.
 fn write_config_template() {
-    let path = ermine_dir().join("config.toml");
+    let dir = ermine_dir();
+    let path = dir.join("config.toml");
     let text = std::fs::read_to_string(&path).ok();
     if ermine_core::config::wants_template(text.as_deref()) {
-        let _ = std::fs::write(&path, ermine_core::config::CONFIG_TEMPLATE);
+        let _ = std::fs::write(&path, config_template());
+    }
+    let (plugins, bin) = plugin_dirs();
+    let example =
+        ermine_core::config::config_example(&plugins.to_string_lossy(), &bin.to_string_lossy());
+    let path = dir.join("config.example.toml");
+    if std::fs::read_to_string(&path).ok().as_deref() != Some(example.as_str()) {
+        let _ = std::fs::write(&path, example);
+    }
+    let path = dir.join("extras.toml");
+    if !path.exists() {
+        let _ = std::fs::write(&path, ermine_core::config::EXTRAS_TEMPLATE);
     }
 }
 
