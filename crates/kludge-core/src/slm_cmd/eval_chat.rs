@@ -64,7 +64,18 @@ pub(super) fn exec(env: &SlmEnv, a: &EvalArgs, json: bool, io: &mut Io) -> Out {
             }
         }
     }
-    let items = match load_items(a) {
+    // The `[[chat.help_docs]]` tools the run's config names, read now: the
+    // corpus a server with this config builds, and what a tools set's
+    // sources resolve against.
+    let help_docs = &env.config.chat.help_docs;
+    let tools = sets::tools_corpus(help_docs);
+    if let Some(s) = &tools.status {
+        let _ = writeln!(io.display, "slm eval: {s}");
+    }
+    for p in &tools.problems {
+        let _ = writeln!(io.display, "slm eval: {p}");
+    }
+    let items = match load_items(a, &tools) {
         Ok(i) if !i.is_empty() => i,
         Ok(_) => return Out::failure(format!("slm eval --set {}: no items", a.set)),
         Err(e) => return Out::failure(format!("slm eval: {e}")),
@@ -72,13 +83,15 @@ pub(super) fn exec(env: &SlmEnv, a: &EvalArgs, json: bool, io: &mut Io) -> Out {
     // The help the chat pane hands its agents.
     let mut mgr = AgentManager::new(env.config.clone(), env.rt.clone(), env.ctx.clone());
     mgr.set_help_text(Arc::new(crate::help_corpus::HELP_REFERENCE.to_string()));
-    mgr.set_help_compact(Arc::new(crate::help_corpus::compact_system_prompt()));
+    mgr.set_help_compact(Arc::new(crate::help_corpus::compact_system_prompt_for(
+        help_docs,
+    )));
     let retrieves = cfgs
         .iter()
         .any(|c| crate::chat::wants_help_excerpts(&env.config, &c.name));
     let (ix, lexical) = if retrieves {
         let _ = writeln!(io.display, "slm eval: building the help index...");
-        let (ix, why) = sets::cli_index(env.embedder.as_ref());
+        let (ix, why) = sets::cli_index_with(env.embedder.as_ref(), &tools);
         (Some(ix), why)
     } else {
         (None, None)
@@ -288,7 +301,7 @@ pub(super) fn exec(env: &SlmEnv, a: &EvalArgs, json: bool, io: &mut Io) -> Out {
     Out::data(json, v, text)
 }
 
-fn load_items(a: &EvalArgs) -> Result<Vec<Item>, String> {
+fn load_items(a: &EvalArgs, tools: &sets::ToolsCorpus) -> Result<Vec<Item>, String> {
     if a.set == "chat" {
         let (text, file) = sets::read_set(a.items.as_deref(), sets::CHAT_EVAL)?;
         let file = if file.is_empty() {
@@ -296,7 +309,7 @@ fn load_items(a: &EvalArgs) -> Result<Vec<Item>, String> {
         } else {
             file
         };
-        let items = sets::parse_chat_eval(&text, &file)?;
+        let items = sets::parse_chat_eval_in(&text, &file, tools)?;
         return Ok(items
             .into_iter()
             .take(a.n)

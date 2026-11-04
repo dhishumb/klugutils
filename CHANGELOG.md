@@ -62,6 +62,35 @@ kludge fetch-models --llm --from llama3.2-3b-v2.tar.gz`.
   pane's `?` Here section leads with what `S` shares. See
   `docs/guides/http.md`, "Saving and other windows".
 
+The local help chat answers for the owner's other tools too, from their
+own markdown docs on disk (docs/plans/help-other-tools.md). Nothing
+changes until a `[[chat.help_docs]]` table is added.
+
+### Added
+
+- `[[chat.help_docs]]` (`name`, `about`, `docs`): a tool whose docs a
+  `help = "retrieved"` agent (the local model) also answers from - files,
+  or directories whose `*.md` files are taken (`CHANGELOG*`, `CLAUDE.md`
+  and dot-files skipped). Absolute or `~/` paths only; a relative path, a
+  duplicate or bad name, or `kludge` as a name is refused naming the
+  line. The files are read on the chat's prepare worker on the first
+  retrieved question and re-read when their size or time changes; a file
+  over 256 KB is skipped and a tool stops at 1 MB, both counted. Their
+  excerpts are headed with the tool's name (`plyterm > User guide >
+  Panes`), and the fixed system prompt names the tools in one paragraph.
+- `kludge server status` prints `help docs: plyterm 4 files, ermine 3
+  files (1 missing)` when help docs are configured.
+- `kludge slm eval --set chat --items <file>` takes items about the
+  configured tools (`kind` the tool's name, `source`
+  `<tool>:<path>#<heading>`); `slm bench --set chat` measures with the
+  config's tools in the corpus and the prompt.
+
+### Unchanged
+
+- With no `[[chat.help_docs]]` the local agent's system prompt and
+  excerpts are byte for byte 6.3's (a golden test), and Copilot's
+  (`help = "full"`) prompt never gets the tools' docs.
+
 ## [6.4.0] — 2026-11-04
 
 ### Added

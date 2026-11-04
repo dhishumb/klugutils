@@ -145,6 +145,73 @@ help = "retrieved"
     }
 }
 
+/// help-other-tools test 7: a `[[chat.help_docs]]` tool's docs reach a
+/// retrieved turn's excerpts, and its files are read on the prepare
+/// worker - never under the chat lock or on this (the session's) thread:
+/// with the slot's reads gated, the session ticks freely and nothing is
+/// read; once the gate opens, the worker reads and the turn answers.
+#[test]
+fn help_docs_reach_the_turn_off_the_lock() {
+    let (dir, ply) = crate::help_corpus::tests::ply_tool("local-chat-tools");
+    let mut cfg = config(
+        r#"
+[[agents]]
+name = "helper"
+kind = "echo"
+env = { KLUDGE_ECHO_DELAY_MS = "0" }
+roles = ["help"]
+help = "retrieved"
+
+[routes]
+"contains:pane" = ["helper"]
+"#,
+    );
+    cfg.chat.help_docs = vec![ply];
+    let services = test_services_with_help(cfg, Arc::new(Counting::default()));
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    services.help.gate_reads(gate.clone());
+    let mut app = test_app(
+        services.clone(),
+        crate::search::test_dir("local-chat-tools-app"),
+    );
+
+    send(&mut app, "how do I split a pane in ply");
+    // The worker is held at the read: the session keeps ticking (it takes
+    // the chat lock every tick), nothing was read, no answer yet.
+    for _ in 0..20 {
+        app.poll_async();
+    }
+    assert_eq!(services.help.read_count(), 0, "read only on the worker");
+    assert!(lines(&app, "you said: how do I split").is_empty());
+
+    Counting::open(&gate);
+    assert!(pump(&mut app, |a| idle(a)
+        && !lines(a, "you said: how do I split").is_empty()));
+    let answer = &lines(&app, "you said: how do I split")[0];
+    assert!(
+        answer.contains("--- ply > User guide > Panes (ply: docs/USER_GUIDE.md) ---"),
+        "{answer}"
+    );
+    assert!(answer.contains("`ctrl+b %`"), "{answer}");
+    // The fixed prompt names the tool.
+    assert!(
+        answer.contains("You also answer questions about these tools, from the excerpts only: ply (a terminal emulator)."),
+        "{answer}"
+    );
+    assert_eq!(services.help.read_count(), 2, "the README and the guide");
+    let threads = services.help.read_threads();
+    assert!(!threads.is_empty());
+    assert!(
+        threads.iter().all(|t| t == "kludge-chat-prepare"),
+        "{threads:?}"
+    );
+    assert_eq!(
+        services.help.docs_status().as_deref(),
+        Some("help docs: ply 2 files")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Plan test 10: a 2,000-line attachment on a local turn goes to the
 /// fallback, and the transcript names the token count and the limit.
 #[test]

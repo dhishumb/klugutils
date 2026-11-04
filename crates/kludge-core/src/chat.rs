@@ -716,14 +716,18 @@ impl ChatPane {
         );
         // `retrieved` agents' fixed system prompt: the same text for the
         // life of the process (prefix reuse reads it once per model load).
-        agents.set_help_compact(Arc::new(crate::help_corpus::compact_system_prompt()));
+        // `[[chat.help_docs]]` tools named in it; none: 6.3's text.
+        agents.set_help_compact(Arc::new(crate::help_corpus::compact_system_prompt_for(
+            &config.chat.help_docs,
+        )));
         // Nothing is built here: the corpus is chunked and embedded on the
-        // first retrieved turn.
+        // first retrieved turn, the tools' docs read then too.
         let help = crate::help_corpus::HelpSlot::new(
             Some(kv.clone()),
             kludge_agents::embeddings::KgEmbedder::shared(embed.clone(), rt.clone()),
             embed.model_id(),
         );
+        help.set_help_docs(&config.chat.help_docs);
         let coder = Coder::new(config.clone());
         // Bootstrap load only for its parse warnings. Behaviour uses the
         // per-view rules (see `ChatView::rules`).
@@ -816,6 +820,7 @@ impl ChatPane {
     /// over a counting or gated embedder).
     #[cfg(test)]
     pub(crate) fn set_help_slot(&mut self, slot: Arc<crate::help_corpus::HelpSlot>) {
+        slot.set_help_docs(&self.config.chat.help_docs);
         self.help = slot;
     }
 
@@ -5425,6 +5430,13 @@ impl ChatPane {
         self.config_warning = self.hub.warnings().config;
         // No I/O: a settings swap for the next local turn.
         crate::slm_cmd::configure_local(&cfg);
+        // `[[chat.help_docs]]`: a list swap (the next retrieved turn reads
+        // the files on its worker) and the prompt naming them.
+        self.help.set_help_docs(&cfg.chat.help_docs);
+        self.agents
+            .set_help_compact(Arc::new(crate::help_corpus::compact_system_prompt_for(
+                &cfg.chat.help_docs,
+            )));
         self.agents.replace_config(cfg.clone());
         self.coder.replace_config(cfg);
         self.refresh_embeddings();

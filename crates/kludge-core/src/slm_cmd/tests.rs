@@ -549,6 +549,83 @@ fn the_shipped_slm_sets_parse() {
             assert!(sets::jaccard(&g.q, &c.q) < super::dataset_chat::NEAR_DUP, "{} ~ {}", g.q, c.q);
         }
     }
+    // The tools set (help-other-tools), by shape only: its sources resolve
+    // only where the tools are cloned, which `slm eval` checks. Written
+    // separately: a tree without it skips this part.
+    match std::fs::read_to_string(docs.join("tools-eval.jsonl")) {
+        Ok(text) => {
+            let tools = sets::parse_tools_eval_shape(&text, "tools-eval.jsonl").unwrap();
+            assert!(!tools.is_empty());
+            assert!(tools.iter().any(|t| t.kind != "absent"));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("docs/slm/tools-eval.jsonl not in this tree: its shape check skipped");
+        }
+        Err(e) => panic!("tools-eval.jsonl: {e}"),
+    }
+}
+
+/// help-other-tools design 7: a tools set's items (a tool's name as the
+/// kind, `<tool>:<path>#<heading>` sources) resolve against the tools the
+/// run's config reads, and are refused without them.
+#[test]
+fn a_tools_set_resolves_against_the_configured_tools() {
+    use super::sets;
+    let (dir, ply) = crate::help_corpus::tests::ply_tool("slm-tools-set");
+    let set = concat!(
+        r#"{"id": "p1", "kind": "ply", "q": "How do I split a pane in ply?", "a": "`ctrl+b %`.", "source": "ply:docs/USER_GUIDE.md#Panes"}"#,
+        "\n",
+        r#"{"id": "p2", "kind": "absent", "q": "Can ply print?", "a": "No.", "source": null}"#,
+        "\n",
+        r#"{"id": "k1", "kind": "kludge", "q": "Fold all hunks?", "a": "`zM`.", "source": "ref:Git tab > Git tab - Preview pane"}"#,
+        "\n"
+    );
+    let tools = sets::tools_corpus(std::slice::from_ref(&ply));
+    assert_eq!(tools.names, ["ply"]);
+    assert_eq!(tools.status.as_deref(), Some("help docs: ply 2 files"));
+    let items = sets::parse_chat_eval_in(set, "t.jsonl", &tools).unwrap();
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[0].kind, "ply");
+    // The shape check agrees, except a kludge item is not a tools item.
+    assert_eq!(
+        sets::parse_tools_eval_shape(&set.lines().take(2).collect::<Vec<_>>().join("\n"), "t")
+            .unwrap()
+            .len(),
+        2
+    );
+    assert!(
+        sets::parse_tools_eval_shape(set, "t")
+            .unwrap_err()
+            .contains("t:3: `kind` is `kludge`")
+    );
+    let e = sets::parse_tools_eval_shape(
+        r#"{"id": "x", "kind": "ply", "q": "q", "a": "a", "source": "other:README.md#X"}"#,
+        "t",
+    )
+    .unwrap_err();
+    assert!(e.contains("`source` must be `ply:<path>#<heading>`"), "{e}");
+    // Without the tools configured: refused, naming the line.
+    let e = sets::parse_chat_eval(set, "t.jsonl").unwrap_err();
+    assert!(e.starts_with("t.jsonl:1: `kind` is `ply`"), "{e}");
+    assert!(e.contains("[[chat.help_docs]]"), "{e}");
+    // A heading the tool's docs lack: refused.
+    let bad = set.replace("#Panes", "#Windows");
+    let e = sets::parse_chat_eval_in(&bad, "t.jsonl", &tools).unwrap_err();
+    assert!(e.starts_with("t.jsonl:1: "), "{e}");
+    assert!(e.contains("names no section of the `ply` docs"), "{e}");
+    // The CLI index holds the tool's chunks after kludge's, as a server's.
+    let (ix, why) = sets::cli_index_with(None, &tools);
+    assert!(why.is_some(), "no embedder: lexical");
+    assert!(
+        ix.chunks
+            .iter()
+            .any(|c| c.source == "ply:docs/USER_GUIDE.md#Panes")
+    );
+    assert_eq!(
+        ix.chunks.len(),
+        sets::cli_index(None).0.chunks.len() + tools.chunks.len()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// A bad line is refused, naming its line.

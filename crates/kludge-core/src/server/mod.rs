@@ -436,8 +436,21 @@ fn server_status(services: &Services, registry: &Registry) -> ServerStatus {
             .unwrap_or_default(),
         index: status_tail(
             &index_status(services, std::time::Instant::now()),
-            &kludge_agents::local::status_line(),
+            &help_status(
+                &kludge_agents::local::status_line(),
+                services.help.docs_status().as_deref(),
+            ),
         ),
+    }
+}
+
+/// The LLM's line, then (with `[[chat.help_docs]]`) the help docs' (`help
+/// docs: plyterm 4 files, ermine 3 files (1 missing)` / `help docs: not
+/// read yet`): counts from the slot's last read, no I/O here.
+fn help_status(llm: &str, docs: Option<&str>) -> String {
+    match docs {
+        Some(d) => status_tail(llm, d),
+        None => llm.to_string(),
     }
 }
 
@@ -2312,5 +2325,59 @@ mod tests {
         assert!(kludge_agents::local::settings().is_some(), "Services configured [router.local]");
         assert_eq!(status_tail("", "llm: x"), "llm: x");
         assert_eq!(status_tail("index: y", "llm: x"), "index: y\nllm: x");
+        // No `[[chat.help_docs]]` (the test config): no help-docs line.
+        assert!(!st.index.contains("help docs"), "{:?}", st.index);
+    }
+
+    /// With `[[chat.help_docs]]` configured, `kludge server status` has a
+    /// `help docs:` line: `not read yet` before a retrieved turn read the
+    /// files, then the counts.
+    #[test]
+    fn status_names_the_help_docs() {
+        let dir = crate::search::test_dir("status-help-docs");
+        std::fs::write(dir.join("README.md"), "# Ply\n\nPanes split.\n").unwrap();
+        // The tools come from the config (the chat pane hands them to the
+        // slot); the hash embedder keeps the index off the network.
+        let mut config = kludge_config::Config::default();
+        config.chat.help_docs = vec![kludge_config::HelpDocs {
+            name: "ply".into(),
+            about: String::new(),
+            docs: vec![
+                dir.join("README.md").display().to_string(),
+                dir.join("GONE.md").display().to_string(),
+            ],
+        }];
+        let services = crate::app::test_support::test_services_with_help(
+            config,
+            Arc::new(kludge_kg::HashEmbedder),
+        );
+        let registry = Arc::new(Registry::new());
+        let status = || {
+            let ServerMsg::Status(st) = handle_control(ClientMsg::Status, &services, &registry)
+            else {
+                panic!("expected Status");
+            };
+            st.index
+        };
+        let before = status();
+        assert!(
+            before.lines().any(|l| l == "help docs: not read yet"),
+            "{before:?}"
+        );
+        services.help.index();
+        let after = status();
+        assert!(
+            after
+                .lines()
+                .any(|l| l == "help docs: ply 1 file (1 missing)"),
+            "{after:?}"
+        );
+        assert!(after.lines().any(|l| l.starts_with("llm: ")), "{after:?}");
+        assert_eq!(help_status("llm: x", None), "llm: x");
+        assert_eq!(
+            help_status("llm: x", Some("help docs: y")),
+            "llm: x\nhelp docs: y"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -57,6 +57,14 @@ no-op.
   the `!agent` planner's / each step's packed context (0 = no cap
   everywhere). Each is in `ChatConfig` / `CoderConfig`, their `Default`,
   `DEFAULT_TOML` and `retrieval_defaults_fit_an_8k_window`.
+  `[[chat.help_docs]]` (`Vec<HelpDocs { name, about, docs }>`, default
+  empty, a commented example in `DEFAULT_TOML`): the other tools the
+  local help chat answers for; `HelpDocs::resolved_docs()` expands `~`.
+  `from_value` refuses (an `Err`, so the full load falls back with a
+  warning) a name that is not lowercase `[a-z0-9-]+`, a duplicate,
+  `kludge`, or a `docs` path not absolute / `~/` - naming the line in the
+  document's text (`[[chat.help_docs]] line 7: ...`, `help_docs_line`).
+  Test: `chat_help_docs_parse_and_refuse_with_the_line`.
 - `[router]` — rules vs. embeddings mode + fallback.
 - `[router.embeddings]` — backend pick, `idle_unload_minutes` (5; 0 =
   keep the bundled model resident), `threads` (4; 0 = ORT default),

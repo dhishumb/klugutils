@@ -17,6 +17,10 @@
 //! global keys): a key-table section of the shipped reference. It may be
 //! null only for `absent`; one that resolves to nothing is refused,
 //! naming the line.
+//! - `tools-eval.jsonl` (`--items`, help-other-tools): the chat format
+//!   with `kind` a `[[chat.help_docs]]` tool's name (or `absent`) and the
+//!   source `<tool>:<path under the tool's docs root>#<heading>`, resolved
+//!   against the tools the run's config reads ([`tools_corpus`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -102,12 +106,14 @@ fn field(v: &serde_json::Value, k: &str, file: &str, line: usize) -> Result<Stri
 }
 
 /// `source` checked: null only for the not-in-kludge kind, else one that
-/// resolves.
+/// resolves - a `<tool>:<path>#<heading>` against `tools`' chunks, any
+/// other against the full shipped corpus.
 fn source(
     v: &serde_json::Value,
     absent: bool,
     file: &str,
     line: usize,
+    tools: &ToolsCorpus,
 ) -> Result<Option<String>, String> {
     match v.get("source") {
         None | Some(serde_json::Value::Null) if absent => Ok(None),
@@ -115,8 +121,12 @@ fn source(
             "{file}:{line}: `source` may be null only for a not-in-kludge item"
         )),
         Some(serde_json::Value::String(s)) => {
-            help_corpus::resolve_source(full_corpus(), s)
-                .map_err(|e| format!("{file}:{line}: {e}"))?;
+            let corpus = if help_corpus::tool_of_source(s).is_some() {
+                tools.chunks.as_slice()
+            } else {
+                full_corpus()
+            };
+            help_corpus::resolve_source(corpus, s).map_err(|e| format!("{file}:{line}: {e}"))?;
             Ok(Some(s.clone()))
         }
         Some(_) => Err(format!("{file}:{line}: `source` is not a string")),
@@ -125,21 +135,91 @@ fn source(
 
 /// `chat-eval.jsonl`'s items, checked (kinds, sources, unique ids).
 pub(crate) fn parse_chat_eval(text: &str, file: &str) -> Result<Vec<ChatItem>, String> {
+    parse_chat_eval_in(text, file, &ToolsCorpus::default())
+}
+
+/// [`parse_chat_eval`] with the `[[chat.help_docs]]` tools read: an item's
+/// kind may also be a tool's name, its source `<tool>:<path>#<heading>`
+/// (`docs/slm/tools-eval.jsonl`; it resolves only where the tools are
+/// cloned and configured).
+pub(crate) fn parse_chat_eval_in(
+    text: &str,
+    file: &str,
+    tools: &ToolsCorpus,
+) -> Result<Vec<ChatItem>, String> {
     let mut out = Vec::new();
     let mut ids = BTreeSet::new();
     for (n, v) in lines(text, file)? {
         let id = field(&v, "id", file, n)?;
         let kind = field(&v, "kind", file, n)?;
-        if !matches!(kind.as_str(), "kludge" | "absent") {
-            return Err(format!(
-                "{file}:{n}: `kind` is `{kind}`, not kludge or absent"
-            ));
+        if !matches!(kind.as_str(), "kludge" | "absent") && !tools.names.contains(&kind) {
+            return Err(if tools.names.is_empty() {
+                format!(
+                    "{file}:{n}: `kind` is `{kind}`, not kludge or absent (a tool's items need its \
+                     [[chat.help_docs]] table)"
+                )
+            } else {
+                format!(
+                    "{file}:{n}: `kind` is `{kind}`, not kludge, absent or a [[chat.help_docs]] \
+                     tool ({})",
+                    tools.names.join(", ")
+                )
+            });
         }
         if !ids.insert(id.clone()) {
             return Err(format!("{file}:{n}: id `{id}` again"));
         }
         out.push(ChatItem {
-            source: source(&v, kind == "absent", file, n)?,
+            source: source(&v, kind == "absent", file, n, tools)?,
+            q: field(&v, "q", file, n)?,
+            a: field(&v, "a", file, n)?,
+            id,
+            kind,
+        });
+    }
+    Ok(out)
+}
+
+/// A tools eval set (`docs/slm/tools-eval.jsonl`) checked for its shape
+/// only - its sources resolve only where the tools are cloned, so `slm
+/// eval` resolves them: unique ids; `kind` a tool's name (`[a-z0-9-]+`,
+/// not kludge) or `absent`; a tool item's source `<kind>:<path>#<heading>`,
+/// null only for `absent`.
+#[cfg(test)]
+pub(crate) fn parse_tools_eval_shape(text: &str, file: &str) -> Result<Vec<ChatItem>, String> {
+    let mut out = Vec::new();
+    let mut ids = BTreeSet::new();
+    for (n, v) in lines(text, file)? {
+        let id = field(&v, "id", file, n)?;
+        let kind = field(&v, "kind", file, n)?;
+        let tool_name = kind != "kludge"
+            && kind
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !tool_name {
+            return Err(format!(
+                "{file}:{n}: `kind` is `{kind}`, not a tool's name or absent"
+            ));
+        }
+        if !ids.insert(id.clone()) {
+            return Err(format!("{file}:{n}: id `{id}` again"));
+        }
+        let source = match v.get("source") {
+            None | Some(serde_json::Value::Null) if kind == "absent" => None,
+            Some(serde_json::Value::String(s))
+                if help_corpus::tool_of_source(s) == Some(kind.as_str()) =>
+            {
+                Some(s.clone())
+            }
+            Some(serde_json::Value::String(s)) if kind == "absent" => Some(s.clone()),
+            _ => {
+                return Err(format!(
+                    "{file}:{n}: `source` must be `{kind}:<path>#<heading>`"
+                ));
+            }
+        };
+        out.push(ChatItem {
+            source,
             q: field(&v, "q", file, n)?,
             a: field(&v, "a", file, n)?,
             id,
@@ -186,7 +266,7 @@ pub(crate) fn parse_train_guides(text: &str, file: &str) -> Result<Vec<GuideItem
                 "{file}:{n}: `kind` is `{kind}`, not guide or absent"
             ));
         }
-        let src = source(&v, kind == "absent", file, n)?;
+        let src = source(&v, kind == "absent", file, n, &ToolsCorpus::default())?;
         let a = field(&v, "a", file, n)?;
         if let Some(s) = &src {
             let chunks = full_corpus();
@@ -274,7 +354,46 @@ pub(crate) fn read_set(
 pub(crate) fn cli_index(
     embedder: Option<&Arc<dyn kludge_kg::Embedder>>,
 ) -> (HelpIndex, Option<String>) {
-    let ix = HelpIndex::new(help_corpus::corpus_chunks(&HashMap::new()));
+    cli_index_with(embedder, &ToolsCorpus::default())
+}
+
+/// The `[[chat.help_docs]]` tools' docs as the CLI reads them (now, on
+/// this thread): their chunks, names, `kludge server status`'s line and
+/// the files left out.
+#[derive(Default)]
+pub(crate) struct ToolsCorpus {
+    pub names: Vec<String>,
+    pub chunks: Vec<Chunk>,
+    /// `help docs: plyterm 4 files, ...`; `None` with no tools.
+    pub status: Option<String>,
+    /// One line per missing / unreadable / oversized / capped file.
+    pub problems: Vec<String>,
+}
+
+/// Read `docs` (the run's config's `[[chat.help_docs]]`) into a
+/// [`ToolsCorpus`].
+pub(crate) fn tools_corpus(docs: &[kludge_config::HelpDocs]) -> ToolsCorpus {
+    if docs.is_empty() {
+        return ToolsCorpus::default();
+    }
+    let read = help_corpus::DocsReader::default().read(docs);
+    ToolsCorpus {
+        names: read.tools.iter().map(|t| t.name.clone()).collect(),
+        chunks: help_corpus::tool_chunks(&read.tools),
+        status: Some(help_corpus::docs_status_line(&read.counts)),
+        problems: read.problems,
+    }
+}
+
+/// [`cli_index`] over the shipped corpus and `tools`' chunks after it -
+/// the corpus a server with the same `[[chat.help_docs]]` builds.
+pub(crate) fn cli_index_with(
+    embedder: Option<&Arc<dyn kludge_kg::Embedder>>,
+    tools: &ToolsCorpus,
+) -> (HelpIndex, Option<String>) {
+    let mut chunks = help_corpus::corpus_chunks(&HashMap::new());
+    chunks.extend(tools.chunks.iter().cloned());
+    let ix = HelpIndex::with_tools(chunks, &tools.names);
     let Some(e) = embedder else {
         return (ix, Some("no embedder".into()));
     };

@@ -20,7 +20,7 @@ struct Turn {
     fixed: Vec<kludge_tab_api::Attachment>,
 }
 
-fn turns(a: &BenchArgs) -> Result<Vec<Turn>, String> {
+fn turns(a: &BenchArgs, tools: &sets::ToolsCorpus) -> Result<Vec<Turn>, String> {
     let n = a.n_given.unwrap_or(usize::MAX);
     if a.set == "chat" {
         let (text, file) = sets::read_set(a.items.as_deref(), sets::CHAT_EVAL)?;
@@ -29,7 +29,7 @@ fn turns(a: &BenchArgs) -> Result<Vec<Turn>, String> {
         } else {
             file
         };
-        return Ok(sets::parse_chat_eval(&text, &file)?
+        return Ok(sets::parse_chat_eval_in(&text, &file, tools)?
             .into_iter()
             .take(n)
             .map(|c| Turn {
@@ -73,7 +73,10 @@ pub(super) fn run(
     a: &BenchArgs,
     io: &mut Io,
 ) -> Result<(serde_json::Value, String), String> {
-    let items = turns(a)?;
+    // The run's config's `[[chat.help_docs]]`: the corpus and the fixed
+    // prompt a server with it uses (none: 6.3's).
+    let tools = sets::tools_corpus(&env.config.chat.help_docs);
+    let items = turns(a, &tools)?;
     if items.is_empty() {
         return Err("no items".into());
     }
@@ -93,7 +96,7 @@ pub(super) fn run(
     let rss0 = rss();
     let _ = writeln!(io.display, "bench: building the help index...");
     let t0 = Instant::now();
-    let (ix, lexical) = sets::cli_index(env.embedder.as_ref());
+    let (ix, lexical) = sets::cli_index_with(env.embedder.as_ref(), &tools);
     let build_s = t0.elapsed().as_secs_f64();
     let blob = ix
         .vectors()
@@ -123,6 +126,14 @@ pub(super) fn run(
     ]);
     v.insert("index_build_s".into(), build_s.into());
     v.insert("index_chunks".into(), ix.chunks.len().into());
+    if let Some(status) = &tools.status {
+        rows.push(vec![
+            "help docs: tool chunks".into(),
+            format!("{} ({status})", tools.chunks.len()),
+        ]);
+        v.insert("tool_chunks".into(), tools.chunks.len().into());
+        v.insert("help_docs".into(), status.clone().into());
+    }
     v.insert("index_blob_bytes".into(), blob.into());
     v.insert("rss_before_index".into(), rss0.into());
     v.insert("rss_after_index".into(), rss_ix.into());
@@ -142,7 +153,7 @@ pub(super) fn run(
     let t0 = Instant::now();
     let mut m = Model::load(&a.model, &opts).map_err(|e| e.to_string())?;
     let load_s = t0.elapsed().as_secs_f64();
-    let system = help_corpus::compact_system_prompt();
+    let system = help_corpus::compact_system_prompt_for(&env.config.chat.help_docs);
     let system_tokens = m
         .encode_prompt(&[ChatMessage::system(system.clone())], false)
         .len();

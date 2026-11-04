@@ -30,6 +30,14 @@
 //!   ([`compact_system_prompt`]): [`LOCAL_HELP_PROMPT`], the tabs with a
 //!   line each and the global keys - the same text every turn, so the
 //!   model's prefix reuse reads it once.
+//! - **Other tools' docs** (`[[chat.help_docs]]`,
+//!   docs/plans/help-other-tools.md): each tool's markdown files, read from
+//!   disk by [`DocsReader`] inside `HelpSlot::index` (a turn's worker,
+//!   never the chat lock), re-read only when a file's (size, mtime)
+//!   changed; chunked as the guides are but headed `<tool> > <title> >
+//!   ...` and sourced `<tool>:<path>#<heading>`, after kludge's corpus.
+//!   [`compact_system_prompt_for`] names the tools; with none configured
+//!   every text here is 6.3's, byte for byte.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -240,6 +248,49 @@ pub(crate) fn compact_system_prompt() -> String {
     .clone()
 }
 
+/// [`compact_system_prompt`] for a config with `[[chat.help_docs]]`: after
+/// [`LOCAL_HELP_PROMPT`]'s first paragraph, a paragraph naming the tools.
+/// No tools: exactly [`compact_system_prompt`] (6.3's text, which the
+/// local model was trained on). The same text for one list, every turn.
+pub(crate) fn compact_system_prompt_for(docs: &[kludge_config::HelpDocs]) -> String {
+    if docs.is_empty() {
+        return compact_system_prompt();
+    }
+    type Key = Vec<(String, String)>;
+    static CACHE: OnceLock<Mutex<HashMap<Key, String>>> = OnceLock::new();
+    let key: Key = docs
+        .iter()
+        .map(|d| (d.name.clone(), d.about.trim().to_string()))
+        .collect();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = cache.get(&key) {
+        return s.clone();
+    }
+    let tools: Vec<String> = key
+        .iter()
+        .map(|(name, about)| {
+            if about.is_empty() {
+                name.clone()
+            } else {
+                format!("{name} ({about})")
+            }
+        })
+        .collect();
+    let para = format!(
+        "You also answer questions about these tools, from the excerpts only: {}. When a question \
+names one of them, never answer with kludge's keys.",
+        tools.join("; ")
+    );
+    let base = compact_system_prompt();
+    let s = match base.split_once("\n\n") {
+        Some((first, rest)) => format!("{first}\n\n{para}\n\n{rest}"),
+        None => format!("{base}\n\n{para}"),
+    };
+    cache.insert(key, s.clone());
+    s
+}
+
 /// The reference's global-keys part, as chunk headings name it.
 pub(crate) const GLOBAL_TOP: &str = "Global keys";
 
@@ -357,12 +408,25 @@ pub(crate) struct Chunk {
     pub text: String,
     /// Already in the fixed system prompt: retrieved, never packed.
     pub in_system: bool,
+    /// For a `[[chat.help_docs]]` tool's chunk: the tool's name and the
+    /// file's path under the tool's docs root (`docs/USER_GUIDE.md`).
+    pub tool: Option<(String, String)>,
 }
 
 impl Chunk {
-    /// The source as an excerpt header names it: `ref` or the guide path.
-    fn short_source(&self) -> &str {
-        self.guide.unwrap_or("ref")
+    /// The source as an excerpt header names it: `ref`, the guide path,
+    /// or `<tool>: <path>`.
+    fn short_source(&self) -> String {
+        match (&self.tool, self.guide) {
+            (Some((name, rel)), _) => format!("{name}: {rel}"),
+            (None, Some(g)) => g.to_string(),
+            (None, None) => "ref".to_string(),
+        }
+    }
+
+    /// A tool chunk's source file as a set names it: `<tool>:<path>`.
+    fn tool_file(&self) -> Option<String> {
+        self.tool.as_ref().map(|(n, r)| format!("{n}:{r}"))
     }
 
     fn excerpt(&self) -> String {
@@ -477,6 +541,7 @@ fn ref_chunks(sections: &[RefSection], out: &mut Vec<Chunk>) {
                 parts: n,
                 text: lines.join("\n"),
                 in_system: s.top == GLOBAL_TOP && s.title == "Global",
+                tool: None,
             });
         }
     }
@@ -492,8 +557,11 @@ fn heading_of(line: &str) -> Option<(usize, &str)> {
     Some((level, rest.trim()))
 }
 
-fn guide_chunks(path: &'static str, text: &str, missing: &[&str], out: &mut Vec<Chunk>) {
-    // (heading path, body lines) per section, fences respected.
+/// A markdown file's `#` title (empty when it has none) and its sections
+/// as (heading path, body lines), fences respected.
+type Sections<'a> = (String, Vec<(Vec<String>, Vec<&'a str>)>);
+
+fn markdown_sections(text: &str) -> Sections<'_> {
     let mut sections: Vec<(Vec<String>, Vec<&str>)> = Vec::new();
     let mut stack: Vec<(usize, String)> = Vec::new();
     let mut body: Vec<&str> = Vec::new();
@@ -533,6 +601,11 @@ fn guide_chunks(path: &'static str, text: &str, missing: &[&str], out: &mut Vec<
     }
     let hp: Vec<String> = stack.iter().map(|(_, t)| t.clone()).collect();
     sections.push((hp, body));
+    (title, sections)
+}
+
+fn guide_chunks(path: &'static str, text: &str, missing: &[&str], out: &mut Vec<Chunk>) {
+    let (mut title, sections) = markdown_sections(text);
     if title.is_empty() {
         // No `# title` (env.md): the file's name.
         let name = path.rsplit('/').next().unwrap_or(path);
@@ -569,8 +642,361 @@ fn guide_chunks(path: &'static str, text: &str, missing: &[&str], out: &mut Vec<
                 parts: n,
                 text,
                 in_system: false,
+                tool: None,
             });
         }
+    }
+}
+
+/// One `[[chat.help_docs]]` file's chunks, as a guide's (headings, fences
+/// respected, about [`CHUNK_WORDS`] a chunk) but headed `<tool> > <doc
+/// title> > <heading path>` and sourced `<tool>:<rel>#<heading>`: the
+/// tool's name in every heading is what tells its panes from kludge's.
+pub(crate) fn tool_doc_chunks(tool: &str, rel: &str, text: &str, out: &mut Vec<Chunk>) {
+    let (mut title, sections) = markdown_sections(text);
+    if title.is_empty() {
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        title = name
+            .strip_suffix(".md")
+            .or_else(|| name.strip_suffix(".MD"))
+            .unwrap_or(name)
+            .to_string();
+    }
+    for (mut hpath, lines) in sections {
+        if lines.iter().all(|l| l.trim().is_empty()) {
+            continue;
+        }
+        if hpath.first() != Some(&title) {
+            hpath.insert(0, title.clone());
+        }
+        let heading = format!("{tool} > {}", hpath.join(" > "));
+        let last = hpath.last().cloned().unwrap_or_default();
+        let parts = split_words(&lines, CHUNK_WORDS);
+        let n = parts.len();
+        for (k, text) in parts.into_iter().enumerate() {
+            out.push(Chunk {
+                heading: heading.clone(),
+                source: format!("{tool}:{rel}#{last}"),
+                guide: None,
+                path: hpath.clone(),
+                part: k,
+                parts: n,
+                text,
+                in_system: false,
+                tool: Some((tool.to_string(), rel.to_string())),
+            });
+        }
+    }
+}
+
+/// Every tool's chunks, in config order.
+pub(crate) fn tool_chunks(tools: &[ToolText]) -> Vec<Chunk> {
+    let mut out = Vec::new();
+    for t in tools {
+        for (rel, text) in &t.files {
+            tool_doc_chunks(&t.name, rel, text, &mut out);
+        }
+    }
+    out
+}
+
+// ------------------------------------------------- the tools' doc files
+
+/// A file over this is skipped (counted).
+pub(crate) const MAX_DOC_BYTES: u64 = 256 * 1024;
+/// A tool's text stops here: the file that would pass it, and every one
+/// after, is skipped (counted).
+pub(crate) const MAX_TOOL_BYTES: u64 = 1024 * 1024;
+
+/// One tool's docs as read: `(path under the tool's docs root, text)`.
+#[derive(Clone, Debug)]
+pub(crate) struct ToolText {
+    pub name: String,
+    pub files: Vec<(String, Arc<str>)>,
+}
+
+/// What one read found for a tool: files taken, and the ones left out by
+/// reason.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ToolCount {
+    pub name: String,
+    pub files: usize,
+    pub missing: usize,
+    pub unreadable: usize,
+    pub oversized: usize,
+    pub capped: usize,
+}
+
+impl ToolCount {
+    /// `plyterm 4 files` / `ermine 3 files (1 missing, 1 over 256 KB)`.
+    fn describe(&self) -> String {
+        let mut s = format!(
+            "{} {} file{}",
+            self.name,
+            self.files,
+            if self.files == 1 { "" } else { "s" }
+        );
+        let mut why = Vec::new();
+        if self.missing > 0 {
+            why.push(format!("{} missing", self.missing));
+        }
+        if self.unreadable > 0 {
+            why.push(format!("{} unreadable", self.unreadable));
+        }
+        if self.oversized > 0 {
+            why.push(format!(
+                "{} over {} KB",
+                self.oversized,
+                MAX_DOC_BYTES / 1024
+            ));
+        }
+        if self.capped > 0 {
+            why.push(format!(
+                "{} past the {} MB cap",
+                self.capped,
+                MAX_TOOL_BYTES / (1024 * 1024)
+            ));
+        }
+        if !why.is_empty() {
+            s.push_str(&format!(" ({})", why.join(", ")));
+        }
+        s
+    }
+}
+
+/// `kludge server status`'s line for one read's counts.
+pub(crate) fn docs_status_line(counts: &[ToolCount]) -> String {
+    let tools: Vec<String> = counts.iter().map(ToolCount::describe).collect();
+    format!("help docs: {}", tools.join(", "))
+}
+
+/// A file's stat signature: a change in either means a re-read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Sig {
+    size: u64,
+    mtime: Option<std::time::SystemTime>,
+}
+
+/// One read of every tool's docs.
+pub(crate) struct DocsRead {
+    pub tools: Vec<ToolText>,
+    pub counts: Vec<ToolCount>,
+    /// Changes with any file's signature, the file list or the tools.
+    pub key: String,
+    /// Files actually read this time (an unchanged one is not).
+    pub fresh: u32,
+    /// New or changed problems, one line each, for the server log.
+    pub problems: Vec<String>,
+}
+
+/// Reads the tools' doc files, re-reading only a file whose (size,
+/// mtime) changed since the last read; a file no longer listed is
+/// dropped from the cache. Blocking file I/O: a worker's, never the chat
+/// lock's.
+#[derive(Default)]
+pub(crate) struct DocsReader {
+    files: HashMap<std::path::PathBuf, (Sig, Arc<str>)>,
+    problems: HashMap<std::path::PathBuf, String>,
+}
+
+/// Whether a directory entry named `name` is one of the docs taken.
+fn doc_file_taken(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    !name.starts_with('.')
+        && low.ends_with(".md")
+        && !low.starts_with("changelog")
+        && name != "CLAUDE.md"
+}
+
+/// The deepest directory holding every one of `dirs`.
+fn common_root(dirs: &[std::path::PathBuf]) -> std::path::PathBuf {
+    let Some(first) = dirs.first() else {
+        return std::path::PathBuf::from("/");
+    };
+    let mut root = first.clone();
+    for d in &dirs[1..] {
+        while !d.starts_with(&root) {
+            if !root.pop() {
+                return std::path::PathBuf::from("/");
+            }
+        }
+    }
+    root
+}
+
+impl DocsReader {
+    /// Read every tool of `docs` (see the type's docs).
+    pub(crate) fn read(&mut self, docs: &[kludge_config::HelpDocs]) -> DocsRead {
+        use std::path::PathBuf;
+        let mut out = DocsRead {
+            tools: Vec::new(),
+            counts: Vec::new(),
+            key: String::new(),
+            fresh: 0,
+            problems: Vec::new(),
+        };
+        let mut seen: HashMap<PathBuf, (Sig, Arc<str>)> = HashMap::new();
+        let mut problems: HashMap<PathBuf, String> = HashMap::new();
+        let mut key = Sha256::new();
+        for d in docs {
+            key.update(d.name.as_bytes());
+            key.update([0]);
+            let mut count = ToolCount {
+                name: d.name.clone(),
+                ..Default::default()
+            };
+            let mut text = ToolText {
+                name: d.name.clone(),
+                files: Vec::new(),
+            };
+            // The docs root (what a chunk's path is relative to) comes from
+            // the entries as written, not from what is on disk, so a file
+            // going missing does not move every other file's source.
+            let entries = d.resolved_docs();
+            let roots: Vec<PathBuf> = entries
+                .iter()
+                .map(|p| {
+                    let is_md = p.extension().is_some_and(|x| x.eq_ignore_ascii_case("md"));
+                    match p.parent() {
+                        Some(parent) if is_md => parent.to_path_buf(),
+                        _ => p.clone(),
+                    }
+                })
+                .collect();
+            let mut files: Vec<PathBuf> = Vec::new();
+            for p in entries {
+                match std::fs::metadata(&p) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        count.missing += 1;
+                        problems.insert(p, "missing".into());
+                    }
+                    Err(e) => {
+                        count.unreadable += 1;
+                        problems.insert(p, format!("unreadable: {e}"));
+                    }
+                    Ok(m) if m.is_dir() => match std::fs::read_dir(&p) {
+                        Ok(rd) => {
+                            let mut v: Vec<PathBuf> = rd
+                                .filter_map(Result::ok)
+                                .filter(|e| e.file_type().is_ok_and(|t| !t.is_dir()))
+                                .filter(|e| doc_file_taken(&e.file_name().to_string_lossy()))
+                                .map(|e| e.path())
+                                .collect();
+                            v.sort();
+                            files.extend(v);
+                        }
+                        Err(e) => {
+                            count.unreadable += 1;
+                            problems.insert(p, format!("unreadable: {e}"));
+                        }
+                    },
+                    Ok(_) => files.push(p),
+                }
+            }
+            let mut uniq: Vec<PathBuf> = Vec::new();
+            for f in files {
+                if !uniq.contains(&f) {
+                    uniq.push(f);
+                }
+            }
+            let root = common_root(&roots);
+            let mut total: u64 = 0;
+            let mut capped = false;
+            for f in uniq {
+                let meta = match std::fs::metadata(&f) {
+                    // A link to a directory in a listed directory.
+                    Ok(m) if m.is_dir() => continue,
+                    Ok(m) => m,
+                    Err(e) => {
+                        count.unreadable += 1;
+                        problems.insert(f, format!("unreadable: {e}"));
+                        continue;
+                    }
+                };
+                let size = meta.len();
+                if size > MAX_DOC_BYTES {
+                    count.oversized += 1;
+                    problems.insert(
+                        f,
+                        format!("{size} bytes, over {} KB: skipped", MAX_DOC_BYTES / 1024),
+                    );
+                    continue;
+                }
+                if capped || total + size > MAX_TOOL_BYTES {
+                    capped = true;
+                    count.capped += 1;
+                    problems.insert(
+                        f,
+                        format!(
+                            "past the tool's {} MB cap: skipped",
+                            MAX_TOOL_BYTES / (1024 * 1024)
+                        ),
+                    );
+                    continue;
+                }
+                let sig = Sig {
+                    size,
+                    mtime: meta.modified().ok(),
+                };
+                let body = match self.files.get(&f).filter(|(s, _)| *s == sig) {
+                    Some((_, t)) => t.clone(),
+                    None => {
+                        out.fresh += 1;
+                        match std::fs::read(&f).map(String::from_utf8) {
+                            Ok(Ok(t)) => Arc::<str>::from(t),
+                            Ok(Err(_)) => {
+                                count.unreadable += 1;
+                                problems.insert(f, "not UTF-8 text".into());
+                                continue;
+                            }
+                            Err(e) => {
+                                count.unreadable += 1;
+                                problems.insert(f, format!("unreadable: {e}"));
+                                continue;
+                            }
+                        }
+                    }
+                };
+                total += size;
+                count.files += 1;
+                let rel = f
+                    .strip_prefix(&root)
+                    .unwrap_or(&f)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                key.update(rel.as_bytes());
+                key.update([0]);
+                key.update(size.to_le_bytes());
+                if let Some(t) = sig
+                    .mtime
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                {
+                    key.update(t.as_nanos().to_le_bytes());
+                }
+                key.update([1]);
+                text.files.push((rel, body.clone()));
+                seen.insert(f, (sig, body));
+            }
+            key.update([2]);
+            out.tools.push(text);
+            out.counts.push(count);
+        }
+        for (p, why) in &problems {
+            if self.problems.get(p) != Some(why) {
+                let tool = docs
+                    .iter()
+                    .find(|d| d.resolved_docs().iter().any(|r| p.starts_with(r) || r == p))
+                    .map_or("?", |d| d.name.as_str());
+                out.problems
+                    .push(format!("help docs: {tool}: {}: {why}", p.display()));
+            }
+        }
+        out.problems.sort();
+        self.problems = problems;
+        // Disk wins, and a file no longer listed leaves the cache.
+        self.files = seen;
+        out.key = format!("{:x}", key.finalize());
+        out
     }
 }
 
@@ -688,10 +1114,11 @@ pub(crate) fn resolve_source(chunks: &[Chunk], src: &str) -> Result<Vec<usize>, 
             .collect()
     } else if let Some((path, h)) = src.split_once('#') {
         let h = h.trim_start_matches('#').trim();
+        let path = path.trim();
         chunks
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.guide == Some(path.trim()))
+            .filter(|(_, c)| c.guide == Some(path) || c.tool_file().as_deref() == Some(path))
             .filter(|(_, c)| c.path.last().is_some_and(|l| l.trim() == h))
             .map(|(i, _)| i)
             .collect()
@@ -701,11 +1128,29 @@ pub(crate) fn resolve_source(chunks: &[Chunk], src: &str) -> Result<Vec<usize>, 
         ));
     };
     if hits.is_empty() {
+        if let Some(tool) = tool_of_source(src) {
+            return Err(format!(
+                "`{src}` names no section of the `{tool}` docs [[chat.help_docs]] configures here"
+            ));
+        }
         return Err(format!(
             "`{src}` names no section of the shipped reference or guides"
         ));
     }
     Ok(hits)
+}
+
+/// The tool a `<tool>:<path>#<heading>` source names (`None` for a
+/// kludge source: `ref:...`, `docs/guides/...`).
+pub(crate) fn tool_of_source(src: &str) -> Option<&str> {
+    let (head, _) = src.trim().split_once('#')?;
+    let (tool, _) = head.split_once(':')?;
+    let ok = !tool.is_empty()
+        && tool != "ref"
+        && tool
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    ok.then_some(tool)
 }
 
 // ---------------------------------------------------------------- BM25
@@ -1023,6 +1468,9 @@ pub(crate) struct HelpIndex {
     pub sha: String,
     bm25: Bm25,
     vectors: OnceLock<Vec<Vec<f32>>>,
+    /// The excerpt attachment's first paragraph: [`EXCERPT_INTRO`], or
+    /// [`excerpt_intro`]'s naming the tools.
+    intro: String,
 }
 
 /// One turn's ranking.
@@ -1056,8 +1504,31 @@ pub(crate) struct Packed {
 pub(crate) const EXCERPT_INTRO: &str = "Excerpts from kludge's key reference and user guides, best first. \
 Answer from these and the keys in your instructions; say so when they do not cover the question.\n\n";
 
+/// The excerpt intro for a corpus with `tools`' docs in it (none:
+/// [`EXCERPT_INTRO`]).
+pub(crate) fn excerpt_intro(tools: &[String]) -> String {
+    let names = match tools {
+        [] => return EXCERPT_INTRO.to_string(),
+        [one] => one.clone(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    format!(
+        "Excerpts from kludge's key reference and user guides and from the docs of {names}, best \
+first. Answer from these and the keys in your instructions; say so when they do not cover the \
+question.\n\n"
+    )
+}
+
 impl HelpIndex {
+    /// An index over kludge's chunks alone (tests).
+    #[cfg(test)]
     pub(crate) fn new(chunks: Vec<Chunk>) -> Self {
+        Self::with_tools(chunks, &[])
+    }
+
+    /// An index over `chunks`, which hold the docs of `tools` (names, in
+    /// config order) after kludge's own.
+    pub(crate) fn with_tools(chunks: Vec<Chunk>, tools: &[String]) -> Self {
         let docs: Vec<String> = chunks.iter().map(Chunk::lexical_text).collect();
         let bm25 = Bm25::new(&docs);
         let sha = corpus_sha(&chunks);
@@ -1066,6 +1537,7 @@ impl HelpIndex {
             sha,
             bm25,
             vectors: OnceLock::new(),
+            intro: excerpt_intro(tools),
         }
     }
 
@@ -1185,7 +1657,7 @@ impl HelpIndex {
         if ranked.relevance < RELEVANCE_FLOOR && adjust.include.is_none() {
             return None;
         }
-        let intro = kludge_kg::est_tokens(EXCERPT_INTRO);
+        let intro = kludge_kg::est_tokens(&self.intro);
         if budget <= intro {
             return None;
         }
@@ -1227,7 +1699,7 @@ impl HelpIndex {
         if picked.is_empty() {
             return None;
         }
-        let mut body = String::from(EXCERPT_INTRO);
+        let mut body = self.intro.clone();
         for (k, &i) in picked.iter().enumerate() {
             if k > 0 {
                 body.push('\n');
@@ -1264,6 +1736,21 @@ pub(crate) struct HelpSlot {
     live: Mutex<HashMap<String, String>>,
     state: Mutex<SlotState>,
     builds: AtomicU32,
+    /// `[[chat.help_docs]]` (`set_help_docs`: a swap, no I/O).
+    docs: Mutex<Vec<kludge_config::HelpDocs>>,
+    /// The tools' files as last read (held only while `index` reads them,
+    /// on a turn's worker).
+    reader: Mutex<DocsReader>,
+    /// The last read's counts and the list they were read for.
+    docs_status: Mutex<Option<(Vec<kludge_config::HelpDocs>, Vec<ToolCount>)>>,
+    /// Doc files read from disk so far (an unchanged file is not re-read).
+    reads: AtomicU32,
+    /// Tests: the threads that read doc files, and a gate held before any
+    /// doc file is touched.
+    #[cfg(test)]
+    read_threads: Mutex<Vec<String>>,
+    #[cfg(test)]
+    read_gate: Mutex<Option<Arc<(Mutex<bool>, std::sync::Condvar)>>>,
 }
 
 #[derive(Default)]
@@ -1295,7 +1782,99 @@ impl HelpSlot {
             live: Mutex::new(HashMap::new()),
             state: Mutex::new(SlotState::default()),
             builds: AtomicU32::new(0),
+            docs: Mutex::new(Vec::new()),
+            reader: Mutex::new(DocsReader::default()),
+            docs_status: Mutex::new(None),
+            reads: AtomicU32::new(0),
+            #[cfg(test)]
+            read_threads: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            read_gate: Mutex::new(None),
         })
+    }
+
+    /// Take `[[chat.help_docs]]` (`ChatPane::new` / `sync_config`): a swap,
+    /// no I/O - the files are read by the next retrieved turn's `index`.
+    pub(crate) fn set_help_docs(&self, docs: &[kludge_config::HelpDocs]) {
+        *self.docs.lock().unwrap_or_else(|e| e.into_inner()) = docs.to_vec();
+    }
+
+    /// `kludge server status`'s help-docs line: `None` with no
+    /// `[[chat.help_docs]]`; `help docs: not read yet` until a retrieved
+    /// turn read the current list; else the last read's counts.
+    pub(crate) fn docs_status(&self) -> Option<String> {
+        let docs = self.docs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if docs.is_empty() {
+            return None;
+        }
+        let st = self.docs_status.lock().unwrap_or_else(|e| e.into_inner());
+        Some(match st.as_ref() {
+            Some((read_for, counts)) if *read_for == docs => docs_status_line(counts),
+            _ => "help docs: not read yet".to_string(),
+        })
+    }
+
+    /// Doc files read from disk so far (tests).
+    #[cfg(test)]
+    pub(crate) fn read_count(&self) -> u32 {
+        self.reads.load(Ordering::Relaxed)
+    }
+
+    /// The threads doc files were read on (tests).
+    #[cfg(test)]
+    pub(crate) fn read_threads(&self) -> Vec<String> {
+        self.read_threads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Hold every doc read until `gate` opens (tests).
+    #[cfg(test)]
+    pub(crate) fn gate_reads(&self, gate: Arc<(Mutex<bool>, std::sync::Condvar)>) {
+        *self.read_gate.lock().unwrap_or_else(|e| e.into_inner()) = Some(gate);
+    }
+
+    /// Read the configured tools' docs (stat each file, re-read the
+    /// changed ones): their text and a key that moves with any change.
+    /// Blocking I/O - only `index`, on a turn's worker.
+    fn read_docs(&self) -> (Vec<ToolText>, String) {
+        let docs = self.docs.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if docs.is_empty() {
+            *self.docs_status.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return (Vec::new(), String::new());
+        }
+        #[cfg(test)]
+        {
+            let gate = self
+                .read_gate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(g) = gate {
+                let open = g.0.lock().unwrap_or_else(|e| e.into_inner());
+                let _ =
+                    g.1.wait_timeout_while(open, std::time::Duration::from_secs(60), |o| !*o);
+            }
+        }
+        let read = self
+            .reader
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .read(&docs);
+        if read.fresh > 0 {
+            self.reads.fetch_add(read.fresh, Ordering::Relaxed);
+            #[cfg(test)]
+            self.read_threads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(std::thread::current().name().unwrap_or("?").to_string());
+        }
+        for p in &read.problems {
+            log(p);
+        }
+        *self.docs_status.lock().unwrap_or_else(|e| e.into_inner()) = Some((docs, read.counts));
+        (read.tools, read.key)
     }
 
     /// The embedder's model id (the cache key's second half).
@@ -1345,7 +1924,10 @@ impl HelpSlot {
     /// `kludge-help-index` thread meanwhile.
     pub(crate) fn index(self: &Arc<Self>) -> Arc<HelpIndex> {
         let live = self.live.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let key = Self::live_key(&live);
+        // The tools' docs: stat every file, re-read the changed ones (disk
+        // wins: an edited doc is in this turn's index).
+        let (tools, docs_key) = self.read_docs();
+        let key = format!("{}:{docs_key}", Self::live_key(&live));
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ix) = st.index.clone()
             && st.live_key == key
@@ -1363,11 +1945,17 @@ impl HelpSlot {
             return ix;
         }
         let previous = st.index.take();
-        let ix = HelpIndex::new(corpus_chunks(&live));
+        let mut chunks = corpus_chunks(&live);
+        chunks.extend(tool_chunks(&tools));
+        let names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
+        let ix = HelpIndex::with_tools(chunks, &names);
         st.live_key = key;
         // Live sections the same as the shipped ones (the usual case): the
         // corpus did not change, nor do its vectors (or their build).
-        if let Some(p) = previous.as_ref().filter(|p| p.sha == ix.sha) {
+        if let Some(p) = previous
+            .as_ref()
+            .filter(|p| p.sha == ix.sha && p.intro == ix.intro)
+        {
             st.index = Some(p.clone());
             return p.clone();
         }

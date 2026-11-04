@@ -2077,6 +2077,43 @@ reference (`full`, every other kind, byte-identical to 6.2 - golden
   goes through `timeout_fallback` once (`fallback_attempted`); other
   kinds unchanged. `InFlightTurn` keeps `help` / `local_rag` for the
   fallback.
+- **Other tools' docs** (`[[chat.help_docs]]`, `docs/plans/help-other-
+  tools.md`): `ChatPane::new` / `sync_config` hand the list to the slot
+  (`HelpSlot::set_help_docs`, a swap, no I/O) and install
+  `compact_system_prompt_for(docs)` (no tools: `compact_system_prompt()`
+  byte for byte - golden `src/golden/compact_system_prompt_6_3.txt`; with
+  tools, a paragraph naming them after `LOCAL_HELP_PROMPT`'s first, cached
+  per list). `HelpSlot::index` - the prepare worker, never the chat lock
+  or the session thread - reads them through `DocsReader`: each entry a
+  file or a directory's `*.md` (one level, sorted; `CHANGELOG*`,
+  `CLAUDE.md`, dot-files skipped), stat'd every turn and re-read only
+  when (size, mtime) moved; a file no longer listed leaves the cache;
+  over `MAX_DOC_BYTES` (256 KB) skipped, past `MAX_TOOL_BYTES` (1 MB a
+  tool) skipped, both counted; a new / changed problem is one server-log
+  line. `tool_doc_chunks` chunks them as the guides (`markdown_sections`
+  + `split_words`), headed `<tool> > <doc title> > <heading path>`,
+  sourced `<tool>:<path under the tool's docs root>#<heading>` (the root:
+  the deepest directory holding every entry - a `.md` entry's parent, any
+  other entry itself - from the config, not the disk, so a missing file
+  moves no other source), `Chunk::tool` set; they
+  follow kludge's corpus, the corpus key = the live key + the files'
+  signatures, so only new chunks embed. The excerpt intro names the tools
+  (`excerpt_intro`). `kludge server status`: `help docs: plyterm 4 files,
+  ermine 3 files (1 missing)` / `help docs: not read yet`
+  (`HelpSlot::docs_status`, the last read's counts; `server::help_status`
+  after the llm line). The `slm` verbs read the run's config's tools
+  (`sets::tools_corpus`, `cli_index_with`; `eval --set chat --items` takes
+  a tool's name as `kind`, `parse_chat_eval_in`); `slm dataset` stays
+  kludge-only. Tests: `help_corpus::tests::{tool_chunks_carry_the_tool_name,
+  retrieval_prefers_the_named_tool, an_edited_doc_is_in_the_next_turn,
+  the_system_prompt_names_the_tools_and_is_6_3_without_them,
+  a_missing_doc_is_counted_not_fatal}`,
+  `app_local_chat_tests::help_docs_reach_the_turn_off_the_lock` (reads
+  gated: `HelpSlot::gate_reads`, `read_count`, `read_threads`),
+  `server::tests::status_names_the_help_docs`,
+  `slm_cmd::tests::a_tools_set_resolves_against_the_configured_tools`,
+  `the_shipped_slm_sets_parse` (`docs/slm/tools-eval.jsonl` by shape only,
+  skipped when absent).
 - Tests: `help_corpus::tests` (`retrieval_finds_the_key`,
   `packing_respects_the_budget`, `slim_corpus_drops_tabs_not_built`,
   `the_system_prompt_is_fixed_across_turns`,

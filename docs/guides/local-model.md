@@ -205,6 +205,55 @@ falls back once, the same way (`-> falling back to copilot`).
 answer stops after its first copy, with one line `local: stopped a
 repeat`.
 
+### Questions about your other tools (`[[chat.help_docs]]`)
+
+The local agent can also answer for other tools - a terminal, a browser,
+a window manager - from their own markdown docs, read where each tool is
+cloned. One table per tool:
+
+```toml
+[[chat.help_docs]]
+name  = "plyterm"
+about = "a terminal emulator: panes, tabs, a which-key sheet"
+docs  = ["~/source/rust/plyterm/README.md", "~/source/rust/plyterm/docs"]
+
+[[chat.help_docs]]
+name  = "tatami"
+about = "a tiling window manager"
+docs  = ["~/source/rust/tatami/docs/USER_GUIDE.md"]
+```
+
+| Key | What it is |
+| --- | --- |
+| `name` | Lowercase letters, digits and `-`; unique; not `kludge`. Every excerpt of the tool is headed with it (`plyterm > User guide > Panes`) |
+| `about` | One line; the system prompt names the tool with it |
+| `docs` | Files, or directories whose `*.md` files are taken (one level, sorted; `CHANGELOG*`, `CLAUDE.md` and dot-files skipped). Absolute or `~/` paths only: the server has no working directory |
+
+- Nothing changes until you add a table. With none, the prompt and the
+  excerpts are exactly what they were.
+- With tables, the fixed system prompt gains one paragraph: `You also
+  answer questions about these tools, from the excerpts only: plyterm
+  (...); tatami (...). When a question names one of them, never answer
+  with kludge's keys.` - still the same text on every turn.
+- The files are read on the first question after a start, never at
+  start, and checked again (size and time) on every question after: an
+  edited doc is in the next answer. A file over 256 KB is skipped, and a
+  tool's docs stop at 1 MB; both are counted, never silent.
+- `kludge server status` has a line for them: `help docs: plyterm 4
+  files, ermine 3 files (1 missing), tatami 2 files` (`not read yet`
+  until the first question). A missing or unreadable file is one line in
+  `~/.kludge/server.log`.
+- **Name the tools in the agent's description**, or the embeddings
+  router never sends their questions local:
+  `description = "how to use kludge, plyterm, ermine and tatami: keys,
+  commands, settings; small unit tests"`.
+- Copilot (`help = "full"`) does not get the tools' docs: its prompt is
+  the kludge reference, as before.
+- `kludge slm eval --set chat --items <file>` takes items about the tools
+  too: `kind` the tool's name, `source` `plyterm:docs/USER_GUIDE.md#Panes`
+  (the path under the directory holding all of a tool's `docs`). They
+  resolve against the tools the config you run it under names.
+
 ## 5. Rate it: `kludge slm eval`
 
 A blind 1-3 rating decides whether a use moves to the local model:

@@ -982,6 +982,123 @@ pub struct ChatConfig {
     pub why_explain_budget_tokens: usize,
     /// The agent `!design` asks; empty = routed like any turn.
     pub design_agent: String,
+    /// `[[chat.help_docs]]`: other tools whose markdown docs a `help =
+    /// "retrieved"` agent also answers from (read from disk on the chat's
+    /// prepare worker). Empty by default: kludge's own corpus only.
+    pub help_docs: Vec<HelpDocs>,
+}
+
+/// One `[[chat.help_docs]]` table: a tool the local help chat answers
+/// for, from its own docs on disk.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(default)]
+pub struct HelpDocs {
+    /// Lowercase `[a-z0-9-]+`, unique, not `kludge`: every chunk's heading
+    /// and source starts with it.
+    pub name: String,
+    /// One line on what the tool is, for the fixed system prompt.
+    pub about: String,
+    /// Files, or directories whose `*.md` files are taken (one level,
+    /// sorted; `CHANGELOG*`, `CLAUDE.md` and dot-files skipped). Absolute
+    /// or `~/`-relative: the server has no meaningful cwd.
+    pub docs: Vec<String>,
+}
+
+impl HelpDocs {
+    /// `docs` with `~` expanded to `$HOME`.
+    pub fn resolved_docs(&self) -> Vec<PathBuf> {
+        self.docs
+            .iter()
+            .map(|d| match d.trim() {
+                "~" => std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("~")),
+                t => expand_tilde(t),
+            })
+            .collect()
+    }
+}
+
+/// A `[[chat.help_docs]]` table's problem: which table (0-based), the
+/// offending value (to find its line) and what is wrong.
+struct HelpDocsError {
+    index: usize,
+    needle: String,
+    message: String,
+}
+
+/// Check `[[chat.help_docs]]`: names lowercase `[a-z0-9-]+`, unique, not
+/// `kludge`; every path absolute or `~/`.
+fn validate_help_docs(docs: &[HelpDocs]) -> Result<(), HelpDocsError> {
+    let mut seen: Vec<&str> = Vec::new();
+    for (i, d) in docs.iter().enumerate() {
+        let name = d.name.as_str();
+        let err = |needle: &str, message: String| HelpDocsError {
+            index: i,
+            needle: needle.to_string(),
+            message,
+        };
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(err(
+                name,
+                format!("name \"{name}\" must be lowercase letters, digits and `-`"),
+            ));
+        }
+        if name == "kludge" {
+            return Err(err(
+                name,
+                "name \"kludge\" is taken: kludge's own docs are always in".into(),
+            ));
+        }
+        if seen.contains(&name) {
+            return Err(err(name, format!("name \"{name}\" is used twice")));
+        }
+        seen.push(name);
+        for p in &d.docs {
+            let t = p.trim();
+            if !(t.starts_with('/') || t == "~" || t.starts_with("~/")) {
+                return Err(err(
+                    p,
+                    format!(
+                        "docs path \"{p}\" is relative: start it with / or ~/ (the server has no working directory)"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The 1-based line of a `[[chat.help_docs]]` problem in `text`: the line
+/// holding its value inside the table, else the table's header, else the
+/// first line holding the value.
+fn help_docs_line(text: &str, e: &HelpDocsError) -> Option<usize> {
+    let lines: Vec<&str> = text.lines().collect();
+    let header = lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| {
+            let t: String = l.chars().filter(|c| !c.is_whitespace()).collect();
+            t.starts_with("[[chat.help_docs]]")
+        })
+        .map(|(n, _)| n)
+        .nth(e.index);
+    let quoted = format!("\"{}\"", e.needle);
+    let holds = |l: &str| !e.needle.is_empty() && l.contains(&quoted);
+    match header {
+        Some(h) => {
+            let end = lines[h + 1..]
+                .iter()
+                .position(|l| l.trim_start().starts_with('['))
+                .map_or(lines.len(), |k| h + 1 + k);
+            Some((h + 1..end).find(|&n| holds(lines[n])).unwrap_or(h) + 1)
+        }
+        None => lines.iter().position(|l| holds(l)).map(|n| n + 1),
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1356,6 +1473,7 @@ impl Default for ChatConfig {
             design_budget_tokens: 4000,
             why_explain_budget_tokens: 2000,
             design_agent: String::new(),
+            help_docs: Vec::new(),
         }
     }
 }
@@ -1634,6 +1752,18 @@ rag_budget_tokens = 2000
 design_budget_tokens      = 4000
 why_explain_budget_tokens = 2000
 design_agent              = ""
+# Other tools the local help chat (a `help = "retrieved"` agent) answers
+# for, from their own markdown docs on disk: one table per tool. `docs`
+# are files, or directories whose *.md files are taken (one level;
+# CHANGELOG*, CLAUDE.md and dot-files skipped); absolute or ~/ paths only.
+# `name` is lowercase, unique and not "kludge"; `about` is one line for
+# the system prompt. Re-read when a file changes; `kludge server status`
+# counts them. Name the tools in the local agent's `description` too.
+#
+# [[chat.help_docs]]
+# name  = "plyterm"
+# about = "a terminal emulator: panes, tabs, a which-key sheet"
+# docs  = ["~/source/rust/plyterm/README.md", "~/source/rust/plyterm/docs"]
 
 [router]
 mode     = "rules"            # "rules" | "embeddings"  (llm: tbd)
@@ -2191,7 +2321,7 @@ impl Config {
     /// partial config, so it validates through this too.
     pub fn from_toml_str(text: &str) -> Result<(Self, Vec<String>), String> {
         let value: toml::Value = toml::from_str(text).map_err(|e| e.to_string())?;
-        Self::from_value(value, Vec::new())
+        Self::from_value(value, Vec::new(), text)
     }
 
     /// The full load over already-fetched text: parse `base`, then (when
@@ -2255,18 +2385,28 @@ impl Config {
                 Err(e) => warnings.push(format!("config overlay {label} unreadable: {e}")),
             }
         }
-        Self::from_value(value, warnings)
+        Self::from_value(value, warnings, base)
     }
 
+    /// `text` is the document the value came from: a refused
+    /// `[[chat.help_docs]]` names its line in it.
     fn from_value(
         mut value: toml::Value,
         mut warnings: Vec<String>,
+        text: &str,
     ) -> Result<(Self, Vec<String>), String> {
         sanitize_which_key_delay(&mut value, &mut warnings);
         migrate_env_table(&mut value, &mut warnings);
         let cfg: Config = value
             .try_into()
             .map_err(|e: toml::de::Error| e.to_string())?;
+        if let Err(e) = validate_help_docs(&cfg.chat.help_docs) {
+            let at = match help_docs_line(text, &e) {
+                Some(n) => format!("line {n}"),
+                None => format!("table {}", e.index + 1),
+            };
+            return Err(format!("[[chat.help_docs]] {at}: {}", e.message));
+        }
         warnings.extend(cfg.editor.warnings());
         warnings.extend(cfg.ui.warnings());
         Ok((cfg, warnings))
@@ -3283,5 +3423,86 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(bogus.help_mode(), HelpMode::Retrieved, "an unknown value counts as unset");
+    }
+
+    /// Plan test 1: two `[[chat.help_docs]]` tables parse; a relative path,
+    /// a duplicate name, `kludge` and a bad name are each refused naming
+    /// the line; a document without the table parses unchanged.
+    #[test]
+    fn chat_help_docs_parse_and_refuse_with_the_line() {
+        let two = "[chat]\nmax_tokens = 4096\n\n\
+                   [[chat.help_docs]]\nname = \"plyterm\"\nabout = \"a terminal\"\n\
+                   docs = [\"~/src/plyterm/README.md\", \"/opt/plyterm/docs\"]\n\n\
+                   [[chat.help_docs]]\nname = \"ermine\"\ndocs = [\"~\"]\n";
+        let (cfg, _) = Config::from_toml_str(two).unwrap();
+        let d = &cfg.chat.help_docs;
+        assert_eq!(d.len(), 2);
+        assert_eq!(d[0].name, "plyterm");
+        assert_eq!(d[0].about, "a terminal");
+        assert_eq!(d[1].about, "", "about is optional");
+        if let Some(home) = std::env::var_os("HOME") {
+            let r = d[0].resolved_docs();
+            assert_eq!(r[0], PathBuf::from(&home).join("src/plyterm/README.md"));
+            assert_eq!(r[1], PathBuf::from("/opt/plyterm/docs"));
+            assert_eq!(d[1].resolved_docs()[0], PathBuf::from(&home));
+        }
+        let (loaded, warn) = Config::load_from(two, &no_profiles);
+        assert_eq!(warn, None);
+        assert_eq!(loaded.chat.help_docs, cfg.chat.help_docs);
+
+        let refused = |doc: &str, line: usize, what: &str| {
+            let e = Config::from_toml_str(doc).unwrap_err();
+            assert!(
+                e.contains(&format!("[[chat.help_docs]] line {line}:")),
+                "{e}"
+            );
+            assert!(e.contains(what), "{e}");
+            // The full load refuses it too (a warning, the defaults).
+            let (c, w) = Config::load_from(doc, &no_profiles);
+            assert!(c.chat.help_docs.is_empty());
+            assert!(w.unwrap().contains(what));
+        };
+        refused(
+            "[[chat.help_docs]]\nname = \"plyterm\"\n\
+             docs = [\"/abs/README.md\",\n  \"docs/USER_GUIDE.md\"]\n",
+            4,
+            "\"docs/USER_GUIDE.md\" is relative",
+        );
+        refused(
+            "[[chat.help_docs]]\nname = \"a\"\n\n[[chat.help_docs]]\nname = \"a\"\n",
+            5,
+            "\"a\" is used twice",
+        );
+        refused(
+            "[[chat.help_docs]]\nname = \"kludge\"\n",
+            2,
+            "\"kludge\" is taken",
+        );
+        refused(
+            "[chat]\n\n[[chat.help_docs]]\nabout = \"x\"\nname = \"Ply Term\"\n",
+            5,
+            "\"Ply Term\" must be lowercase",
+        );
+        refused(
+            "[[chat.help_docs]]\nabout = \"no name\"\n",
+            1,
+            "\"\" must be lowercase",
+        );
+
+        // No table: nothing configured; the shipped document's commented
+        // example, uncommented, parses.
+        let (none, _) = Config::from_toml_str("[chat]\nmax_tokens = 100\n").unwrap();
+        assert!(none.chat.help_docs.is_empty());
+        let (shipped, _) = Config::from_toml_str(DEFAULT_TOML).unwrap();
+        assert!(shipped.chat.help_docs.is_empty());
+        let example: String = DEFAULT_TOML
+            .lines()
+            .skip_while(|l| !l.starts_with("# [[chat.help_docs]]"))
+            .take_while(|l| l.starts_with('#'))
+            .map(|l| format!("{}\n", l.trim_start_matches("# ")))
+            .collect();
+        let (ex, _) = Config::from_toml_str(&example).unwrap();
+        assert_eq!(ex.chat.help_docs.len(), 1, "{example}");
+        assert_eq!(ex.chat.help_docs[0].name, "plyterm");
     }
 }

@@ -138,6 +138,24 @@ In addition, the active tab's `ChatContext` is auto-attached when
 current path / dirty buffer; HTTP tab provides the current request +
 last response summary.
 
+## Help about kludge and your other tools
+
+A `help`-role agent answers questions about kludge itself. A remote one
+(Copilot, `help = "full"`) gets the whole key reference as its system
+prompt; the local model (`help = "retrieved"`) gets a short fixed prompt
+and, per question, the few excerpts of the key reference and these
+guides that match it best (see the [local model guide](local-model.md)).
+
+The local model can also answer for other tools you use - a terminal, a
+browser, a window manager - from their own markdown docs on disk: add a
+`[[chat.help_docs]]` table per tool (`name`, a one-line `about`, the
+`docs` files or directories, absolute or `~/` paths) and name the tools
+in the local agent's `description`. Their excerpts are headed with the
+tool's name (`--- plyterm > User guide > Panes (plyterm:
+docs/USER_GUIDE.md) ---`); an edited doc is in the next answer, and
+`kludge server status` counts the files (`help docs: plyterm 4 files,
+...`). Copilot's prompt does not change.
+
 ## The code graph in the chat
 
 A `help`-role agent's turn (ollama) gets RAG context: the code graph
