@@ -602,10 +602,14 @@ fn exec(env: &CloudCli, cmd: Cmd) -> Reply {
             let label = valkey_reader::shown(&conn);
             match valkey_keys(env, &profile, &conn, &pattern, n) {
                 Err(e) => fail(format!("valkey {label}: {e}")).into(),
-                Ok((keys, more)) => {
+                Ok((keys, more, note)) => {
                     let text: String = keys.iter().map(|k| format!("{k}\n")).collect();
                     let count = keys.len();
                     let mut out = Out::data(json, json!(keys), text);
+                    // A cluster whose topology is not readable: one node.
+                    if let Some(n) = note {
+                        out = out.note(n);
+                    }
                     if more {
                         out = out.note(format!(
                             "cloud valkey keys: the first {count} keys on {label} (-n raises it)"
@@ -891,14 +895,15 @@ fn item_shown(item: &Value, raw: bool) -> Value {
 }
 
 /// `valkey keys`: `SCAN MATCH pattern` pages until done or `n` keys;
-/// the first `n` sorted, and whether there were more.
+/// the first `n` sorted, whether there were more, and the listing's note
+/// (a cluster whose topology is not readable lists one node).
 fn valkey_keys(
     env: &CloudCli,
     profile: &str,
     conn: &str,
     pattern: &str,
     n: usize,
-) -> Result<(Vec<String>, bool), String> {
+) -> Result<(Vec<String>, bool, Option<String>), String> {
     env.rt.block_on(async {
         let a = valkey_reader::valkey_access(
             &env.hub,
@@ -910,17 +915,19 @@ fn valkey_keys(
         .await?;
         let kv = env.hub.backends().kv;
         let mut keys = std::collections::BTreeSet::new();
-        let mut cursor = 0;
+        let mut cursor = valkey::ScanCursor::START;
+        let mut note = None;
         loop {
             let page = kv.scan(&a, cursor, pattern, 1000).await?;
+            note = note.or(page.note);
             keys.extend(page.keys);
             cursor = page.cursor;
-            if cursor == 0 || keys.len() > n {
+            if !cursor.more() || keys.len() > n {
                 break;
             }
         }
-        let more = cursor != 0 || keys.len() > n;
-        Ok((keys.into_iter().take(n).collect(), more))
+        let more = cursor.more() || keys.len() > n;
+        Ok((keys.into_iter().take(n).collect(), more, note))
     })
 }
 

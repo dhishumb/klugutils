@@ -21,6 +21,18 @@
 //! typed detail two (`TYPE TTL OBJECT ENCODING MEMORY USAGE`, then the
 //! length and the value). An entry idle for [`POOL_IDLE`] is dropped on
 //! the next use.
+//!
+//! **Cluster mode.** An entry asks its seed `CLUSTER SLOTS` once (`ERR
+//! ... cluster support disabled` = standalone, as before; `NOPERM` / an
+//! unknown command = "no topology": the seed takes every command and
+//! `MOVED` / `ASK` are followed and learned, `SCAN` lists the seed with
+//! a note - never worse than 6.3.1; any other refusal is an error). On a cluster - an ElastiCache configuration
+//! endpoint - each command with a key goes to the primary owning its
+//! slot ([`cluster`]), a pipeline is split per node and its replies put
+//! back in order, `MOVED` / `ASK` are followed (at most
+//! [`cluster::MAX_REDIRECTS`]), every node has its own list / detail
+//! connections, and `SCAN` walks every primary ([`ScanCursor`]). The
+//! topology is kept [`cluster::TOPOLOGY_TTL`], in memory only.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -28,6 +40,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub mod cluster;
+#[cfg(test)]
+pub(crate) mod cluster_fake;
+#[cfg(test)]
+mod cluster_tests;
+
+use cluster::{MAX_REDIRECTS, Node, Redirect, TOPOLOGY_TTL, Topology, parse_redirect, parse_slots};
 
 use crate::auth::sigv4::{self, AmzTime};
 use crate::auth::{BoxFut, CloudEnv};
@@ -224,6 +244,29 @@ fn timeout_from_env(env: &CloudEnv) -> CloudResult<Duration> {
 }
 
 impl Target {
+    /// The node this target names (an IPv6 host's brackets dropped).
+    pub fn node(&self) -> Node {
+        Node {
+            host: self
+                .host
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string(),
+            port: self.port,
+        }
+    }
+
+    /// The same target on another node of its cluster: only the host and
+    /// port change - TLS (verifying that node's name), timeout, user,
+    /// password, database and the IAM cache name are kept.
+    pub fn on(&self, n: &Node) -> Target {
+        Target {
+            host: n.host.clone(),
+            port: n.port,
+            ..self.clone()
+        }
+    }
+
     /// `host:port` plus the auth mode, for the view's title (no secret).
     pub fn label(&self) -> String {
         let scheme = if self.tls { "rediss" } else { "redis" };
@@ -356,12 +399,74 @@ pub fn target_from_env(env: &CloudEnv) -> CloudResult<Target> {
 
 // ---------------------------------------------------------------- browser
 
+/// Where a `SCAN` listing continues - opaque to the callers. On one
+/// server it is that server's cursor; on a cluster it is a primary (by
+/// index into the primaries sorted by `host:port`) and that primary's
+/// cursor, with the primary list's fingerprint (`epoch`) to notice the
+/// list changing under the listing (restarted once, then an error).
+/// [`ScanCursor::START`] is both the start and the end, as `0` was.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ScanCursor {
+    node: u32,
+    at: u64,
+    epoch: u64,
+    restarted: bool,
+}
+
+impl ScanCursor {
+    /// A new listing; also what a finished one answers.
+    pub const START: ScanCursor = ScanCursor {
+        node: 0,
+        at: 0,
+        epoch: 0,
+        restarted: false,
+    };
+
+    /// One server's own cursor (standalone, the mocks).
+    pub fn single(at: u64) -> ScanCursor {
+        ScanCursor {
+            at,
+            ..ScanCursor::START
+        }
+    }
+
+    /// The server cursor inside (the mocks' offset).
+    pub fn server(&self) -> u64 {
+        self.at
+    }
+
+    /// More pages follow (not the start / end).
+    pub fn more(&self) -> bool {
+        *self != ScanCursor::START
+    }
+
+    /// The listing was started again once because the primaries changed.
+    pub fn restarted(&self) -> bool {
+        self.restarted
+    }
+}
+
+/// One server's cursor as the number it is (`SCAN 0 *` in the mocks'
+/// logs); a cluster's as `primary/cursor`.
+impl std::fmt::Display for ScanCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.epoch == 0 && self.node == 0 {
+            write!(f, "{}", self.at)
+        } else {
+            write!(f, "{}/{}", self.node, self.at)
+        }
+    }
+}
+
 /// One page of `SCAN`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ScanPage {
-    /// `0` = the scan is complete.
-    pub cursor: u64,
+    /// [`ScanCursor::START`] = the listing is complete.
+    pub cursor: ScanCursor,
     pub keys: Vec<String>,
+    /// Why the listing covers less than the server holds (a cluster whose
+    /// topology is not readable: [`limited_note`]).
+    pub note: Option<String>,
 }
 
 /// What the view shows for one key.
@@ -387,11 +492,12 @@ pub const RANGE_CAP: i64 = 1000;
 /// The Valkey operations the view uses. Every call opens (or reuses) a
 /// connection for `a`'s target.
 pub trait KvBrowser: Send + Sync {
-    /// `SCAN cursor MATCH pattern COUNT count`.
+    /// `SCAN cursor MATCH pattern COUNT count` (on a cluster, across
+    /// every primary: [`ScanCursor`]).
     fn scan<'a>(
         &'a self,
         a: &'a Access,
-        cursor: u64,
+        cursor: ScanCursor,
         pattern: &'a str,
         count: u32,
     ) -> BoxFut<'a, CloudResult<ScanPage>>;
@@ -797,6 +903,8 @@ struct Conn {
     /// error once: not asked again on this connection.
     no_encoding: bool,
     no_memory: bool,
+    /// The database `SELECT`ed on this connection (standalone only).
+    db: Option<u32>,
 }
 
 impl Conn {
@@ -863,16 +971,22 @@ fn tls_config() -> CloudResult<Arc<tokio_rustls::rustls::ClientConfig>> {
     .clone()
 }
 
+/// Open a connection to `t` and authenticate it (a password / ACL user,
+/// or an ElastiCache IAM token minted now for `t`'s cache and user).
+/// No `SELECT` here: the pool selects the database on a standalone
+/// server once it knows the server is one.
 async fn connect(t: &Target, a: &Access) -> CloudResult<Conn> {
-    let addr = format!("{}:{}", t.host, t.port);
+    let node = t.node();
+    let addr = node.addr();
     let tcp = tokio::time::timeout(t.timeout, tokio::net::TcpStream::connect(&addr))
         .await
         .map_err(|_| format!("valkey: connect to {addr} timed out"))?
         .map_err(|e| format!("valkey: connect to {addr}: {e}"))?;
     let _ = tcp.set_nodelay(true);
     let stream: Box<dyn Stream> = if t.tls {
-        let name = tokio_rustls::rustls::pki_types::ServerName::try_from(t.host.clone())
-            .map_err(|e| format!("valkey: tls name {}: {e}", t.host))?;
+        // The name verified is this node's (a redirected node's own).
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from(node.host.clone())
+            .map_err(|e| format!("valkey: tls name {}: {e}", node.host))?;
         let tls = tokio::time::timeout(
             t.timeout,
             tokio_rustls::TlsConnector::from(tls_config()?).connect(name, tcp),
@@ -890,6 +1004,7 @@ async fn connect(t: &Target, a: &Access) -> CloudResult<Conn> {
         timeout: t.timeout,
         no_encoding: false,
         no_memory: false,
+        db: None,
     };
     let password = match &t.iam {
         Some((cache, serverless)) => {
@@ -914,18 +1029,13 @@ async fn connect(t: &Target, a: &Access) -> CloudResult<Conn> {
             return Err(format!("valkey: AUTH: {e}"));
         }
     }
-    if let Some(db) = t.db
-        && let Resp::Error(e) = c.call(&[b"SELECT", db.to_string().as_bytes()]).await?
-    {
-        return Err(format!("valkey: SELECT {db}: {e}"));
-    }
     Ok(c)
 }
 
 /// A pool entry idle this long is dropped on the next use of the pool.
 pub const POOL_IDLE: Duration = Duration::from_secs(10 * 60);
 
-/// Which of an entry's two connections a command runs on.
+/// Which of a node's two connections a command runs on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
     /// The key list: `SCAN`, the badges, value search, exports.
@@ -934,25 +1044,229 @@ pub enum Slot {
     Detail,
 }
 
-/// One connection fingerprint's two connections.
+/// One physical node's two connections.
 #[derive(Default)]
-struct Entry {
+struct NodeConns {
     list: tokio::sync::Mutex<Option<Conn>>,
     detail: tokio::sync::Mutex<Option<Conn>>,
+}
+
+impl NodeConns {
+    fn slot(&self, s: Slot) -> &tokio::sync::Mutex<Option<Conn>> {
+        match s {
+            Slot::List => &self.list,
+            Slot::Detail => &self.detail,
+        }
+    }
+}
+
+/// What the seed said it is: `CLUSTER SLOTS` answered `ERR ... cluster
+/// support disabled` (standalone), a topology, or a refusal that leaves
+/// the topology unreadable (`NOPERM`, an unknown command: a restricted
+/// ACL user, a proxy) - then the seed takes every command, as on one
+/// server, and redirects are followed and learned as they come.
+#[derive(Clone)]
+enum Mode {
+    Standalone,
+    Cluster(Arc<Topology>),
+    Limited(Arc<Learned>),
+}
+
+/// "No topology" mode: why, and the slot owners `MOVED` replies taught.
+#[derive(Clone)]
+struct Learned {
+    /// `NOPERM` / `unknown command`.
+    why: &'static str,
+    owners: HashMap<u16, Node>,
+}
+
+/// The note a listing in "no topology" mode carries.
+pub fn limited_note(why: &str) -> String {
+    format!("cluster topology not readable ({why}): listing one node only")
+}
+
+/// `CLUSTER SLOTS` refused in a way that says nothing about the server
+/// being a cluster: `NOPERM`, or an unknown command / subcommand.
+fn unreadable(err: &str) -> Option<&'static str> {
+    let lower = err.to_ascii_lowercase();
+    if err.starts_with("NOPERM") {
+        Some("NOPERM")
+    } else if lower.contains("unknown command") || lower.contains("unknown subcommand") {
+        Some("unknown command")
+    } else {
+        None
+    }
+}
+
+#[derive(Default)]
+struct ModeState {
+    mode: Option<Mode>,
+    /// Ask `CLUSTER SLOTS` again before the next use (a redirect that
+    /// disagreed with the map, an I/O error on a cluster node).
+    stale: bool,
+}
+
+/// One connection fingerprint: its nodes' connections (the seed's
+/// included, keyed by `host:port`) and what the seed is.
+#[derive(Default)]
+struct Entry {
+    nodes: std::sync::Mutex<HashMap<String, Arc<NodeConns>>>,
+    mode: std::sync::Mutex<ModeState>,
+    /// One discovery at a time; never held with a connection's lock.
+    discover: tokio::sync::Mutex<()>,
     used: std::sync::Mutex<Option<Instant>>,
 }
 
+impl Entry {
+    fn conns(&self, node: &Node) -> Arc<NodeConns> {
+        self.nodes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(node.addr())
+            .or_default()
+            .clone()
+    }
+
+    /// The mode while it can be trusted: standalone until a redirect
+    /// says otherwise, a topology for [`TOPOLOGY_TTL`].
+    fn fresh(&self, now: Instant) -> Option<Mode> {
+        let s = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+        if s.stale {
+            return None;
+        }
+        match &s.mode {
+            Some(Mode::Cluster(t)) if now.saturating_duration_since(t.at) >= TOPOLOGY_TTL => None,
+            m => m.clone(),
+        }
+    }
+
+    fn set_mode(&self, m: Mode) {
+        let mut s = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+        s.mode = Some(m);
+        s.stale = false;
+    }
+
+    fn mark_stale(&self) {
+        self.mode.lock().unwrap_or_else(|e| e.into_inner()).stale = true;
+    }
+
+    fn is_cluster(&self) -> bool {
+        matches!(
+            self.mode.lock().unwrap_or_else(|e| e.into_inner()).mode,
+            Some(Mode::Cluster(_))
+        )
+    }
+
+    /// A `MOVED` named `node` for `slot`: the cached map says so now (a
+    /// refresh follows the command).
+    fn moved(&self, slot: u16, node: &Node) {
+        let mut s = self.mode.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut s.mode {
+            Some(Mode::Cluster(t)) => Arc::make_mut(t).moved(slot, node),
+            Some(Mode::Limited(l)) => {
+                Arc::make_mut(l).owners.insert(slot, node.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The real client: a pool of connections keyed by what they were
-/// opened with (target, auth, credentials), two per key ([`Slot`]). One
-/// pool serves every session (the [`crate::hub::CloudHub`]'s): two
-/// sessions on the same connection share it. A connection is reopened
-/// after an I/O error (a server error reply keeps it); a fingerprint that
-/// changes (a new IAM token, an edited connection) opens a new entry, the
-/// old one dropped once idle for [`POOL_IDLE`].
+/// opened with (target, auth, credentials). One pool serves every
+/// session (the [`crate::hub::CloudHub`]'s): two sessions on the same
+/// connection share it. Each entry knows whether its server is a
+/// **cluster** (`CLUSTER SLOTS`, asked once on the first use and again
+/// after [`TOPOLOGY_TTL`] or a redirect) and keeps two connections
+/// ([`Slot`]) per physical node it reached. A connection is reopened
+/// after an I/O error (a server error reply, a redirect included, keeps
+/// it); a fingerprint that changes (a new IAM token, an edited
+/// connection) opens a new entry - topology too -, the old one dropped
+/// once idle for [`POOL_IDLE`].
 #[derive(Default)]
 pub struct RealValkey {
     pool: std::sync::Mutex<HashMap<String, Arc<Entry>>>,
     connects: AtomicUsize,
+}
+
+/// Replies with the index of the command each answers.
+type Placed = Vec<(usize, Resp)>;
+
+/// A batch of a caller's commands bound for one node: `(index, asking)`
+/// - `ASKING` goes before the command on the same connection.
+struct Hop {
+    node: Node,
+    items: Vec<(usize, bool)>,
+}
+
+/// Poll every future to the end, the results in order (the per-node
+/// pipelines run at once, each on its own node's connection).
+async fn join_all<T>(futs: Vec<BoxFut<'_, T>>) -> Vec<T> {
+    use std::task::Poll;
+    let mut futs: Vec<Option<BoxFut<'_, T>>> = futs.into_iter().map(Some).collect();
+    let mut out: Vec<Option<T>> = futs.iter().map(|_| None).collect();
+    std::future::poll_fn(|cx| {
+        let mut pending = false;
+        for (f, o) in futs.iter_mut().zip(out.iter_mut()) {
+            if let Some(fut) = f {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(v) => {
+                        *o = Some(v);
+                        *f = None;
+                    }
+                    Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
+    out.into_iter().flatten().collect()
+}
+
+/// Does the database apply (`SELECT`)? On one server and in "no
+/// topology" mode, as in 6.3.1; never on a known cluster (db 0 only).
+fn one_db(m: &Mode) -> bool {
+    matches!(m, Mode::Standalone | Mode::Limited(_))
+}
+
+/// The error a command gets when its redirects ran out or looped (no
+/// credentials: a slot and a `host:port`).
+fn exhausted(slot: u16, last: &Node, looped: bool) -> String {
+    if looped {
+        format!(
+            "cluster redirect handling exhausted for slot {slot}: a redirect loop back to {last}"
+        )
+    } else {
+        format!(
+            "cluster redirect handling exhausted for slot {slot} after {MAX_REDIRECTS} redirects (last {last})"
+        )
+    }
+}
+
+/// `SCAN`'s reply: the next cursor and the keys.
+fn scan_reply(v: Resp) -> CloudResult<(u64, Vec<String>)> {
+    if let Resp::Error(e) = v {
+        return Err(format!("valkey: {e}"));
+    }
+    let mut parts = want_array(v)?.into_iter();
+    let cursor = parts
+        .next()
+        .and_then(|c| c.text())
+        .and_then(|c| c.parse().ok())
+        .ok_or("valkey: SCAN reply without a cursor")?;
+    let keys = parts
+        .next()
+        .map(bulk_list)
+        .transpose()?
+        .unwrap_or_default()
+        .iter()
+        .map(|k| show(k))
+        .collect();
+    Ok((cursor, keys))
 }
 
 impl RealValkey {
@@ -964,6 +1278,19 @@ impl RealValkey {
     /// Entries in the pool (tests).
     pub fn entries(&self) -> usize {
         self.pool.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Age every cached topology by `by` (tests drive the TTL; never a
+    /// sleep).
+    #[cfg(test)]
+    pub(crate) fn age_topologies(&self, by: Duration) {
+        for e in self.pool.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            let mut s = e.mode.lock().unwrap_or_else(|x| x.into_inner());
+            if let Some(Mode::Cluster(t)) = &mut s.mode {
+                let t = Arc::make_mut(t);
+                t.at = t.at.checked_sub(by).unwrap_or(t.at);
+            }
+        }
     }
 
     /// The fingerprint of `a`'s target (in memory only, never logged).
@@ -1002,20 +1329,52 @@ impl RealValkey {
         e
     }
 
-    /// Run `cmds` as one pipeline on `slot` of `a`'s target: the replies
-    /// in order (server errors as `Resp::Error`).
-    async fn run(&self, slot: Slot, a: &Access, cmds: &[&[&[u8]]]) -> CloudResult<Vec<Resp>> {
-        let t = target_from_env(&a.env)?;
-        let e = self.entry(&Self::print(&t, a));
-        let m = match slot {
-            Slot::List => &e.list,
-            Slot::Detail => &e.detail,
-        };
-        let mut g = m.lock().await;
+    /// Make `g` a live connection to `node` (connect and authenticate on
+    /// first use), on database `db` when one is asked (standalone only).
+    async fn prepare(
+        &self,
+        g: &mut Option<Conn>,
+        t: &Target,
+        a: &Access,
+        node: &Node,
+        db: Option<u32>,
+    ) -> CloudResult<()> {
         if g.is_none() {
-            *g = Some(connect(&t, a).await?);
+            *g = Some(connect(&t.on(node), a).await?);
             self.connects.fetch_add(1, Ordering::Relaxed);
         }
+        if let Some(d) = db
+            && let Some(conn) = g.as_mut()
+            && conn.db != Some(d)
+        {
+            match conn.call(&[b"SELECT", d.to_string().as_bytes()]).await {
+                Ok(Resp::Error(e)) => return Err(format!("valkey: SELECT {d}: {e}")),
+                Ok(_) => conn.db = Some(d),
+                Err(e) => {
+                    *g = None;
+                    return Err(e);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Run `cmds` as one pipeline on `node`'s `slot` connection. An I/O
+    /// failure drops that one connection.
+    #[allow(clippy::too_many_arguments)]
+    async fn on_node(
+        &self,
+        e: &Entry,
+        t: &Target,
+        a: &Access,
+        node: &Node,
+        slot: Slot,
+        db: Option<u32>,
+        cmds: &[&[&[u8]]],
+    ) -> CloudResult<Vec<Resp>> {
+        let nc = e.conns(node);
+        let mut g = nc.slot(slot).lock().await;
+        self.prepare(&mut g, t, a, node, db).await?;
         let Some(conn) = g.as_mut() else {
             return Err("valkey: not connected".into());
         };
@@ -1029,12 +1388,262 @@ impl RealValkey {
         }
     }
 
+    /// The seed's mode: cached, else `CLUSTER SLOTS` on the seed's `slot`
+    /// connection (so discovery opens no connection of its own). A
+    /// cluster with a database other than 0 is refused.
+    async fn mode(&self, e: &Entry, t: &Target, a: &Access, slot: Slot) -> CloudResult<Mode> {
+        let m = match e.fresh(Instant::now()) {
+            Some(m) => m,
+            None => {
+                let _one = e.discover.lock().await;
+                match e.fresh(Instant::now()) {
+                    Some(m) => m,
+                    None => self.discover(e, t, a, slot).await?,
+                }
+            }
+        };
+        if let (Mode::Cluster(_), Some(db)) = (&m, t.db)
+            && db != 0
+        {
+            return Err(format!(
+                "valkey: this is a cluster, which has database 0 only (the connection asks for db {db})"
+            ));
+        }
+        Ok(m)
+    }
+
+    async fn discover(&self, e: &Entry, t: &Target, a: &Access, slot: Slot) -> CloudResult<Mode> {
+        let seed = t.node();
+        let reply = self
+            .on_node(e, t, a, &seed, slot, None, &[&[b"CLUSTER", b"SLOTS"]])
+            .await?
+            .pop()
+            .ok_or("valkey: no reply")?;
+        let m = match reply {
+            Resp::Error(err)
+                if err
+                    .to_ascii_lowercase()
+                    .contains("cluster support disabled") =>
+            {
+                Mode::Standalone
+            }
+            Resp::Error(err) => match unreadable(&err) {
+                Some(why) => Mode::Limited(Arc::new(Learned {
+                    why,
+                    owners: HashMap::new(),
+                })),
+                None => {
+                    return Err(format!("valkey: cluster discovery (CLUSTER SLOTS): {err}"));
+                }
+            },
+            v => Mode::Cluster(Arc::new(parse_slots(v, &seed.host, Instant::now())?)),
+        };
+        e.set_mode(m.clone());
+        Ok(m)
+    }
+
+    /// Ask `CLUSTER SLOTS` again now.
+    async fn refresh(&self, e: &Entry, t: &Target, a: &Access, slot: Slot) -> CloudResult<Mode> {
+        e.mark_stale();
+        self.mode(e, t, a, slot).await
+    }
+
+    /// Run each hop's commands as one pipeline on its node, every hop at
+    /// once: `(index, reply)` per item (an `ASKING` reply dropped).
+    #[allow(clippy::too_many_arguments)]
+    async fn fan_out(
+        &self,
+        e: &Entry,
+        t: &Target,
+        a: &Access,
+        slot: Slot,
+        db: Option<u32>,
+        hops: Vec<Hop>,
+        cmds: &[&[&[u8]]],
+    ) -> CloudResult<Placed> {
+        const ASKING: &[&[u8]] = &[b"ASKING"];
+        let futs: Vec<BoxFut<'_, CloudResult<Placed>>> = hops
+            .into_iter()
+            .map(|hop| {
+                Box::pin(async move {
+                    let mut batch: Vec<&[&[u8]]> = Vec::new();
+                    for &(i, asking) in &hop.items {
+                        if asking {
+                            batch.push(ASKING);
+                        }
+                        batch.push(cmds[i]);
+                    }
+                    let mut replies = self
+                        .on_node(e, t, a, &hop.node, slot, db, &batch)
+                        .await?
+                        .into_iter();
+                    let mut out = Vec::with_capacity(hop.items.len());
+                    for &(i, asking) in &hop.items {
+                        if asking {
+                            replies.next();
+                        }
+                        let r = replies
+                            .next()
+                            .unwrap_or_else(|| Resp::Error("no reply".into()));
+                        out.push((i, r));
+                    }
+                    Ok(out)
+                }) as BoxFut<'_, _>
+            })
+            .collect();
+        let mut out = Vec::new();
+        for r in join_all(futs).await {
+            match r {
+                Ok(v) => out.extend(v),
+                Err(err) => {
+                    if e.is_cluster() {
+                        e.mark_stale();
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Run `cmds` on `slot` of `a`'s target: the replies in the caller's
+    /// order (server errors as `Resp::Error`).
+    ///
+    /// On a cluster each command with a key ([`cluster::key_of`]) goes to
+    /// the primary owning its slot, the rest to the seed; the commands
+    /// bound for one node are one pipeline there, and the replies are put
+    /// back in the caller's order. A `MOVED` is retried on the named node
+    /// (the map updated, `CLUSTER SLOTS` asked again afterwards), an `ASK`
+    /// after `ASKING` on the same connection (the owner kept), at most
+    /// [`MAX_REDIRECTS`] per command; only the redirected command is
+    /// retried, the other replies are kept.
+    ///
+    /// **Invariant:** a caller's pipeline is independent commands - the
+    /// badges, the detail's reads - never an atomic multi-key operation;
+    /// splitting it by node changes nothing a caller relies on. An atomic
+    /// need gets its own API that refuses keys in different slots.
+    async fn run(&self, slot: Slot, a: &Access, cmds: &[&[&[u8]]]) -> CloudResult<Vec<Resp>> {
+        let t = target_from_env(&a.env)?;
+        let e = self.entry(&Self::print(&t, a));
+        let mut mode = self.mode(&e, &t, a, slot).await?;
+        let seed = t.node();
+        let mut hops: Vec<Hop> = Vec::new();
+        for (i, c) in cmds.iter().enumerate() {
+            let node = match (&mode, cluster::key_of(c)) {
+                (Mode::Cluster(topo), Some(k)) => topo.route(k).clone(),
+                (Mode::Limited(l), Some(k)) => l
+                    .owners
+                    .get(&cluster::key_slot(k))
+                    .cloned()
+                    .unwrap_or_else(|| seed.clone()),
+                _ => seed.clone(),
+            };
+            match hops.iter_mut().find(|h| h.node == node) {
+                Some(h) => h.items.push((i, false)),
+                None => hops.push(Hop {
+                    node,
+                    items: vec![(i, false)],
+                }),
+            }
+        }
+        let mut first: Vec<Node> = vec![seed.clone(); cmds.len()];
+        for h in &hops {
+            for &(i, _) in &h.items {
+                first[i] = h.node.clone();
+            }
+        }
+        let db = |m: &Mode| one_db(m).then_some(t.db).flatten();
+        let mut replies: Vec<Option<Resp>> = vec![None; cmds.len()];
+        let mut pending: Vec<(usize, Redirect)> = Vec::new();
+        let take = |got: Vec<(usize, Resp)>,
+                    replies: &mut Vec<Option<Resp>>,
+                    pending: &mut Vec<(usize, Redirect)>| {
+            for (i, r) in got {
+                match &r {
+                    Resp::Error(err) => match parse_redirect(err) {
+                        Some(red) => pending.push((i, red)),
+                        None => replies[i] = Some(r),
+                    },
+                    _ => replies[i] = Some(r),
+                }
+            }
+        };
+        let got = self.fan_out(&e, &t, a, slot, db(&mode), hops, cmds).await?;
+        take(got, &mut replies, &mut pending);
+        // Redirects: per command, the hops taken and the nodes seen.
+        let mut track: HashMap<usize, (usize, Vec<Node>)> = HashMap::new();
+        let mut moved = false;
+        while !pending.is_empty() {
+            if matches!(mode, Mode::Standalone)
+                && pending
+                    .iter()
+                    .any(|(_, r)| matches!(r, Redirect::Moved { .. }))
+            {
+                // A redirect from a "standalone" server: ask again.
+                mode = self.refresh(&e, &t, a, slot).await?;
+            }
+            if matches!(mode, Mode::Standalone) {
+                for (i, r) in pending.drain(..) {
+                    let (s, n) = r.parts();
+                    let word = if matches!(r, Redirect::Moved { .. }) {
+                        "MOVED"
+                    } else {
+                        "ASK"
+                    };
+                    replies[i] = Some(Resp::Error(format!("{word} {s} {n}")));
+                }
+                break;
+            }
+            let mut next: Vec<Hop> = Vec::new();
+            for (i, r) in pending.drain(..) {
+                let (s, to) = r.parts();
+                let (taken, seen) = track
+                    .entry(i)
+                    .or_insert_with(|| (0, vec![first[i].clone()]));
+                let is_moved = matches!(r, Redirect::Moved { .. });
+                let looped = is_moved && seen.contains(to);
+                if looped || *taken >= MAX_REDIRECTS {
+                    replies[i] = Some(Resp::Error(exhausted(s, to, looped)));
+                    continue;
+                }
+                *taken += 1;
+                seen.push(to.clone());
+                if is_moved {
+                    e.moved(s, to);
+                    moved = true;
+                }
+                match next.iter_mut().find(|h| h.node == *to) {
+                    Some(h) => h.items.push((i, !is_moved)),
+                    None => next.push(Hop {
+                        node: to.clone(),
+                        items: vec![(i, !is_moved)],
+                    }),
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            let got = self.fan_out(&e, &t, a, slot, db(&mode), next, cmds).await?;
+            take(got, &mut replies, &mut pending);
+        }
+        if moved && matches!(mode, Mode::Cluster(_)) {
+            // Best effort: the replies are in hand; a failed refresh
+            // leaves the map stale and the next call asks again. (No
+            // topology: the learned owner is all there is.)
+            let _ = self.refresh(&e, &t, a, slot).await;
+        }
+        Ok(replies
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Resp::Error("no reply".into())))
+            .collect())
+    }
+
     /// Run one command on `a`'s target (the list's connection).
     pub async fn command(&self, a: &Access, args: &[&[u8]]) -> CloudResult<Resp> {
         self.command_on(Slot::List, a, args).await
     }
 
-    /// Run one command on `slot`.
+    /// Run one command on `slot` (routed by its key on a cluster).
     pub async fn command_on(&self, slot: Slot, a: &Access, args: &[&[u8]]) -> CloudResult<Resp> {
         match self.run(slot, a, &[args]).await?.pop() {
             Some(Resp::Error(e)) => Err(format!("valkey: {e}")),
@@ -1043,7 +1652,7 @@ impl RealValkey {
         }
     }
 
-    /// Run `cmds` as one pipeline on `slot` (tests, the probe).
+    /// Run `cmds` as one pipeline per node on `slot` (tests, the probe).
     pub async fn pipeline(
         &self,
         slot: Slot,
@@ -1053,30 +1662,190 @@ impl RealValkey {
         self.run(slot, a, cmds).await
     }
 
-    /// The typed detail in two round trips on the detail's connection:
-    /// `TYPE TTL [OBJECT ENCODING] [MEMORY USAGE]`, then the length and
-    /// the value's first page (a set's `SSCAN` may take more to fill a
-    /// page). `OBJECT ENCODING` / `MEMORY USAGE` refused once are not
-    /// asked again on that connection.
+    /// One `SCAN` page: the seed's on a standalone server; on a cluster
+    /// the primaries in `host:port` order, each to its cursor's end, empty
+    /// pages skipped until a key or the end ([`ScanCursor`]).
+    async fn scan_page(
+        &self,
+        a: &Access,
+        cursor: ScanCursor,
+        pattern: &str,
+        count: u32,
+    ) -> CloudResult<ScanPage> {
+        let t = target_from_env(&a.env)?;
+        let e = self.entry(&Self::print(&t, a));
+        let n = count.to_string();
+        let topo = match self.mode(&e, &t, a, Slot::List).await? {
+            m @ (Mode::Standalone | Mode::Limited(_)) => {
+                let note = match &m {
+                    Mode::Limited(l) => Some(limited_note(l.why)),
+                    _ => None,
+                };
+                let cur = cursor.at.to_string();
+                let cmd: &[&[u8]] = &[
+                    b"SCAN",
+                    cur.as_bytes(),
+                    b"MATCH",
+                    pattern.as_bytes(),
+                    b"COUNT",
+                    n.as_bytes(),
+                ];
+                let v = self
+                    .on_node(&e, &t, a, &t.node(), Slot::List, t.db, &[cmd])
+                    .await?
+                    .pop()
+                    .ok_or("valkey: no reply")?;
+                let (next, keys) = scan_reply(v)?;
+                return Ok(ScanPage {
+                    cursor: ScanCursor::single(next),
+                    keys,
+                    note,
+                });
+            }
+            Mode::Cluster(topo) => topo,
+        };
+        let mut c = cursor;
+        if !c.more() {
+            c.epoch = topo.epoch;
+        } else if c.epoch != topo.epoch {
+            // The primaries changed under this listing: start it again,
+            // once (the caller drops the keys it has already).
+            if c.restarted {
+                return Err(
+                    "valkey: the cluster's primaries changed twice during one SCAN - list the keys again"
+                        .into(),
+                );
+            }
+            c = ScanCursor {
+                node: 0,
+                at: 0,
+                epoch: topo.epoch,
+                restarted: true,
+            };
+        }
+        loop {
+            let Some(node) = topo.primaries.get(c.node as usize) else {
+                return Err("valkey: SCAN cursor past the cluster's primaries".into());
+            };
+            let cur = c.at.to_string();
+            let cmd: &[&[u8]] = &[
+                b"SCAN",
+                cur.as_bytes(),
+                b"MATCH",
+                pattern.as_bytes(),
+                b"COUNT",
+                n.as_bytes(),
+            ];
+            let v = match self
+                .on_node(&e, &t, a, node, Slot::List, None, &[cmd])
+                .await
+            {
+                Ok(mut v) => v.pop().ok_or("valkey: no reply")?,
+                Err(err) => {
+                    e.mark_stale();
+                    return Err(err);
+                }
+            };
+            let (next, keys) = scan_reply(v)?;
+            if next != 0 {
+                c.at = next;
+            } else if c.node as usize + 1 < topo.primaries.len() {
+                c.node += 1;
+                c.at = 0;
+            } else {
+                return Ok(ScanPage {
+                    cursor: ScanCursor::START,
+                    keys,
+                    note: None,
+                });
+            }
+            if !keys.is_empty() {
+                return Ok(ScanPage {
+                    cursor: c,
+                    keys,
+                    note: None,
+                });
+            }
+        }
+    }
+
+    /// The typed detail in two round trips on the key's node's detail
+    /// connection: `TYPE TTL [OBJECT ENCODING] [MEMORY USAGE]`, then the
+    /// length and the value's first page (a set's `SSCAN` may take more to
+    /// fill a page). `OBJECT ENCODING` / `MEMORY USAGE` refused once are
+    /// not asked again on that connection. A `MOVED` moves the read to the
+    /// named node (bounded as [`RealValkey::run`]); an `ASK` reads call by
+    /// call ([`inspect_typed_serial`]), each command after `ASKING`.
     async fn typed_pipelined(&self, a: &Access, key: &str) -> CloudResult<Typed> {
         let t = target_from_env(&a.env)?;
         let e = self.entry(&Self::print(&t, a));
-        let mut g = e.detail.lock().await;
-        if g.is_none() {
-            *g = Some(connect(&t, a).await?);
-            self.connects.fetch_add(1, Ordering::Relaxed);
-        }
-        let Some(conn) = g.as_mut() else {
-            return Err("valkey: not connected".into());
+        let mut mode = self.mode(&e, &t, a, Slot::Detail).await?;
+        let mut node = match &mode {
+            Mode::Standalone => t.node(),
+            Mode::Cluster(topo) => topo.route(key.as_bytes()).clone(),
+            Mode::Limited(l) => l
+                .owners
+                .get(&cluster::key_slot(key.as_bytes()))
+                .cloned()
+                .unwrap_or_else(|| t.node()),
         };
-        // A server error reply keeps the connection; an I/O one drops it.
-        match typed_on(conn, key).await {
-            Err(TypedErr::Io(err)) => {
-                *g = None;
-                Err(err)
+        let mut seen = vec![node.clone()];
+        let mut moved = false;
+        loop {
+            let db = one_db(&mode).then_some(t.db).flatten();
+            let r = {
+                let nc = e.conns(&node);
+                let mut g = nc.detail.lock().await;
+                if let Err(err) = self.prepare(&mut g, &t, a, &node, db).await {
+                    if e.is_cluster() {
+                        e.mark_stale();
+                    }
+                    return Err(err);
+                }
+                let Some(conn) = g.as_mut() else {
+                    return Err("valkey: not connected".into());
+                };
+                let r = typed_on(conn, key).await;
+                if let Err(TypedErr::Io(_)) = &r {
+                    // The connection is spent.
+                    *g = None;
+                }
+                r
+            };
+            match r {
+                Ok(typed) => {
+                    if moved && matches!(mode, Mode::Cluster(_)) {
+                        let _ = self.refresh(&e, &t, a, Slot::Detail).await;
+                    }
+                    return Ok(typed);
+                }
+                Err(TypedErr::Io(err)) => {
+                    if e.is_cluster() {
+                        e.mark_stale();
+                    }
+                    return Err(err);
+                }
+                Err(TypedErr::Server(err)) => return Err(err),
+                Err(TypedErr::Redirect(Redirect::Ask { .. })) => {
+                    return inspect_typed_serial(self, a, key).await;
+                }
+                Err(TypedErr::Redirect(Redirect::Moved { slot, node: to })) => {
+                    if matches!(mode, Mode::Standalone) {
+                        mode = self.refresh(&e, &t, a, Slot::Detail).await?;
+                        if matches!(mode, Mode::Standalone) {
+                            return Err(format!("valkey: MOVED {slot} {to}"));
+                        }
+                    }
+                    let looped = seen.contains(&to);
+                    if looped || seen.len() > MAX_REDIRECTS {
+                        return Err(format!("valkey: {}", exhausted(slot, &to, looped)));
+                    }
+                    seen.push(to.clone());
+                    e.moved(slot, &to);
+                    moved = true;
+                    node = to;
+                }
             }
-            Err(TypedErr::Server(err)) => Err(err),
-            Ok(t) => Ok(t),
         }
     }
 }
@@ -1086,6 +1855,16 @@ enum TypedErr {
     Io(String),
     /// A server error reply (the connection is fine).
     Server(String),
+    /// A cluster redirect (the connection is fine).
+    Redirect(Redirect),
+}
+
+/// A server error reply in the typed read: a redirect, or the error.
+fn server_reply(e: &str) -> TypedErr {
+    match parse_redirect(e) {
+        Some(r) => TypedErr::Redirect(r),
+        None => TypedErr::Server(format!("valkey: {e}")),
+    }
 }
 
 async fn typed_on(conn: &mut Conn, key: &str) -> Result<Typed, TypedErr> {
@@ -1108,7 +1887,7 @@ async fn typed_on(conn: &mut Conn, key: &str) -> Result<Typed, TypedErr> {
         .map_err(TypedErr::Io)?
         .into_iter();
     let kind = match r.next() {
-        Some(Resp::Error(e)) => return Err(TypedErr::Server(format!("valkey: {e}"))),
+        Some(Resp::Error(e)) => return Err(server_reply(&e)),
         Some(v) => v
             .text()
             .ok_or_else(|| TypedErr::Server("valkey: TYPE reply".into()))?,
@@ -1116,7 +1895,7 @@ async fn typed_on(conn: &mut Conn, key: &str) -> Result<Typed, TypedErr> {
     };
     let ttl = match r.next() {
         Some(Resp::Int(i)) => i,
-        Some(Resp::Error(e)) => return Err(TypedErr::Server(format!("valkey: {e}"))),
+        Some(Resp::Error(e)) => return Err(server_reply(&e)),
         _ => return Err(TypedErr::Server("valkey: TTL reply".into())),
     };
     let mut t = Typed {
@@ -1179,7 +1958,7 @@ async fn typed_on(conn: &mut Conn, key: &str) -> Result<Typed, TypedErr> {
         _ => None,
     };
     let v = match r.next() {
-        Some(Resp::Error(e)) => return Err(TypedErr::Server(format!("valkey: {e}"))),
+        Some(Resp::Error(e)) => return Err(server_reply(&e)),
         Some(v) => v,
         None => return Err(TypedErr::Io("valkey: no reply".into())),
     };
@@ -1322,42 +2101,11 @@ impl KvBrowser for RealValkey {
     fn scan<'a>(
         &'a self,
         a: &'a Access,
-        cursor: u64,
+        cursor: ScanCursor,
         pattern: &'a str,
         count: u32,
     ) -> BoxFut<'a, CloudResult<ScanPage>> {
-        Box::pin(async move {
-            let cur = cursor.to_string();
-            let n = count.to_string();
-            let v = self
-                .command(
-                    a,
-                    &[
-                        b"SCAN",
-                        cur.as_bytes(),
-                        b"MATCH",
-                        pattern.as_bytes(),
-                        b"COUNT",
-                        n.as_bytes(),
-                    ],
-                )
-                .await?;
-            let mut parts = want_array(v)?.into_iter();
-            let cursor = parts
-                .next()
-                .and_then(|c| c.text())
-                .and_then(|c| c.parse().ok())
-                .ok_or("valkey: SCAN reply without a cursor")?;
-            let keys = parts
-                .next()
-                .map(bulk_list)
-                .transpose()?
-                .unwrap_or_default()
-                .iter()
-                .map(|k| show(k))
-                .collect();
-            Ok(ScanPage { cursor, keys })
-        })
+        Box::pin(self.scan_page(a, cursor, pattern, count))
     }
 
     fn key_type<'a>(&'a self, a: &'a Access, key: &'a str) -> BoxFut<'a, CloudResult<String>> {
@@ -1684,11 +2432,13 @@ pub(crate) mod fake {
         s..e.max(s)
     }
 
-    fn reply(keys: &Keys, args: &[String]) -> Resp {
+    pub(crate) fn reply(keys: &Keys, args: &[String]) -> Resp {
         let val = |k: &str| keys.get(k).map(|(v, _)| v);
         let n = |i: usize| args.get(i).and_then(|a| a.parse::<i64>().ok()).unwrap_or(0);
         match args[0].to_ascii_uppercase().as_str() {
             "AUTH" => Resp::Simple("OK".into()),
+            "CLUSTER" => Resp::Error("ERR This instance has cluster support disabled".into()),
+            "SELECT" => Resp::Simple("OK".into()),
             "PING" => Resp::Simple("PONG".into()),
             "SCAN" => {
                 let all: Vec<&String> = keys.keys().collect();
@@ -1833,6 +2583,17 @@ pub(crate) mod fake {
     /// [`serve`] answering each batch after `latency` (a far-away
     /// server's round trip: the pipeline probe and tests).
     pub async fn serve_with(keys: Keys, latency: std::time::Duration) -> Fake {
+        serve_full(keys, latency, None).await
+    }
+
+    /// [`serve`] answering `CLUSTER` with the error `cluster` instead of
+    /// a standalone server's `cluster support disabled` (a restricted ACL
+    /// user's `NOPERM`, a proxy's unknown command).
+    pub async fn serve_refusing(keys: Keys, cluster: &str) -> Fake {
+        serve_full(keys, std::time::Duration::ZERO, Some(cluster.to_string())).await
+    }
+
+    async fn serve_full(keys: Keys, latency: std::time::Duration, cluster: Option<String>) -> Fake {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = l.local_addr().unwrap().port();
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -1846,6 +2607,7 @@ pub(crate) mod fake {
                 let keys = keys.clone();
                 let seen = seen.clone();
                 let groups = groups.clone();
+                let cluster = cluster.clone();
                 tokio::spawn(async move {
                     let mut buf = Vec::new();
                     loop {
@@ -1867,7 +2629,13 @@ pub(crate) mod fake {
                                 .unwrap_or_else(|e| e.into_inner())
                                 .push(args.join(" "));
                             batch.push(args.join(" "));
-                            out.extend_from_slice(&encode(&reply(&keys, &args)));
+                            let r = match &cluster {
+                                Some(e) if args[0].eq_ignore_ascii_case("CLUSTER") => {
+                                    Resp::Error(e.clone())
+                                }
+                                _ => reply(&keys, &args),
+                            };
+                            out.extend_from_slice(&encode(&r));
                         }
                         if batch.is_empty() {
                             continue;
@@ -2151,6 +2919,9 @@ mod tests {
                     seen.lock().unwrap().push(args.join(" "));
                     let reply = match args[0].as_str() {
                         "AUTH" => Resp::Simple("OK".into()),
+                        "CLUSTER" => {
+                            Resp::Error("ERR This instance has cluster support disabled".into())
+                        }
                         "SCAN" => {
                             // Pages of 10 over the sorted keys + the hash.
                             let mut all: Vec<String> = strings.keys().cloned().collect();
@@ -2217,17 +2988,17 @@ mod tests {
             };
             let kv = RealValkey::default();
             let mut keys = Vec::new();
-            let mut cursor = 0;
+            let mut cursor = ScanCursor::START;
             loop {
                 let page = kv.scan(&a, cursor, "*", 10).await.unwrap();
                 keys.extend(page.keys);
                 cursor = page.cursor;
-                if cursor == 0 {
+                if !cursor.more() {
                     break;
                 }
             }
             assert_eq!(keys.len(), 26);
-            let only = kv.scan(&a, 0, "user:0*", 10).await.unwrap();
+            let only = kv.scan(&a, ScanCursor::START, "user:0*", 10).await.unwrap();
             assert_eq!(only.keys.len(), 10);
 
             let d = inspect(&kv, &a, "user:03").await.unwrap();
@@ -2327,7 +3098,7 @@ mod pipeline_tests {
             let f = fake::serve_with(keys(3), Duration::ZERO).await;
             let a = access(f.port);
             let kv = RealValkey::default();
-            kv.scan(&a, 0, "*", 10).await.unwrap();
+            kv.scan(&a, ScanCursor::START, "*", 10).await.unwrap();
             assert_eq!((f.accepts(), kv.connects()), (1, 1));
             let n = f.batches().len();
             let t = inspect_typed(&kv, &a, "profile:1").await.unwrap();

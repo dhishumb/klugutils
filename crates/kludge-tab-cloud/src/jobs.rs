@@ -22,7 +22,7 @@ use crate::hub::Listed;
 use crate::lambda::{self, FunctionInfo, FunctionSummary, LogTail};
 use crate::s3::{self, Bucket, ListPage, ObjectMeta};
 use crate::scoped;
-use crate::valkey::{self, PageAt, ScanPage, Shape, Typed};
+use crate::valkey::{self, PageAt, ScanCursor, ScanPage, Shape, Typed};
 use crate::vault::{SecretData, VaultConfig, VaultError};
 
 /// Which of the six views.
@@ -231,7 +231,7 @@ const VALUE_PROGRESS: usize = 50;
 #[derive(Clone, Debug)]
 pub enum Job {
     KvScan {
-        cursor: u64,
+        cursor: ScanCursor,
         pattern: String,
         append: bool,
     },
@@ -588,16 +588,21 @@ pub async fn execute(
             let mut page = ScanPage {
                 cursor,
                 keys: Vec::new(),
+                note: None,
             };
             for _ in 0..SCAN_CALLS {
                 let p = b.kv.scan(a, page.cursor, &pattern, SCAN_COUNT).await?;
                 page.keys.extend(p.keys);
                 page.cursor = p.cursor;
-                if page.cursor == 0 || page.keys.len() >= SCAN_BATCH {
+                page.note = page.note.or(p.note);
+                if !page.cursor.more() || page.keys.len() >= SCAN_BATCH {
                     break;
                 }
             }
+            // A cluster's primaries are listed one after another; a key
+            // seen on two of them (a slot moving) is one row.
             page.keys.sort();
+            page.keys.dedup();
             Outcome::KvScan {
                 pattern,
                 page,

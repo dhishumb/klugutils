@@ -183,7 +183,11 @@ fn measure_namespace_tree() {
     use crate::views::View;
     let page = |keys: Vec<String>| Outcome::KvScan {
         pattern: "*".into(),
-        page: crate::valkey::ScanPage { cursor: 0, keys },
+        page: crate::valkey::ScanPage {
+            cursor: crate::valkey::ScanCursor::START,
+            note: None,
+            keys,
+        },
         append: false,
     };
     let mut fresh: Vec<String> = keys.iter().skip(1000).cloned().collect();

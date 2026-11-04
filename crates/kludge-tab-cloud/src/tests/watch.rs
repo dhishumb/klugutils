@@ -280,7 +280,8 @@ fn the_tick_follows_its_interval() {
     v.merge(Outcome::KvScan {
         pattern: "*".into(),
         page: crate::valkey::ScanPage {
-            cursor: 0,
+            cursor: crate::valkey::ScanCursor::START,
+            note: None,
             keys: vec!["a".into(), "b".into()],
         },
         append: false,
@@ -292,7 +293,7 @@ fn the_tick_follows_its_interval() {
     assert!(v.watch_tick(t0 + Duration::from_secs(4)).is_empty());
     let jobs = v.watch_tick(t0 + five);
     assert!(
-        matches!(&jobs[..], [Job::KvScan { cursor: 0, append: false, pattern }] if pattern == "*"),
+        matches!(&jobs[..], [Job::KvScan { cursor: crate::valkey::ScanCursor::START, append: false, pattern }] if pattern == "*"),
         "one SCAN (no value open)"
     );
     assert!(v.watch_tick(t0 + five).is_empty(), "once per tick");

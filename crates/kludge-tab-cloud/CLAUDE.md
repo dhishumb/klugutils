@@ -39,7 +39,9 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 | `connections.rs` | Valkey connections: `ValkeyConn { name, auth: ConnAuth::{Manual, Aws}, host, port, user, password, tls, iam, timeout_ms, db, cache, serverless }` (`new`, `from_url`, `checked`, `apply`, `display`, `to_json` / `from_json` with the v1 migration), `mask_url`, `PASSWORD_KEPT`, `DEFAULT_PORT` / `DEFAULT_TIMEOUT_MS` / `TIMEOUT_RANGE`, `ConnAuth::{section, SECTIONS, infer, parse}` (`aws` / `manual`), `ConnStore` (`cloud/valkey`: `list` / `get` / `save` / `remove` / `replace`), `entries` / `resolve` / `PROFILE_CONN`, `generation()`, the one-time conversion: `convert_aws_rows(conns, envs)` -> `Conversion` (`note`), `CONVERTED_MARKER` |
 | `aws.rs` | `Access` (env + creds for one call; `region()`, `region_for(service)`), `AwsRequest` (sign + send), the lazy process-wide `reqwest::Client` |
 | `scoped.rs` | Resource-scoped browsing: `split_names`, `bucket_name`, `configured_buckets` / `configured_tables`, `prefix_account` / `prefix_buckets`, `is_access_denied`, `hint`, `list_buckets` / `list_tables` (what the `S3Buckets` / `DdbTables` jobs run) |
-| `valkey.rs` | RESP `encode` / `decode`, `Target` / `target_from_env`, `KvBrowser` (+ `typed_fast` / `meta_fast`, default `None`), `inspect` (JSON body: value search, export), `inspect_typed` (fast path, else `inspect_typed_serial`) / `typed_page` -> `Typed { kind, ttl, encoding, memory, len, shape: Shape, next: Option<PageAt> }`, `meta_batch` (the badges), `badge`, `TYPED_PAGE` (200) / `STREAM_LAST` (100), `Conn::pipeline`, `RealValkey` (the pool: `Slot::{List, Detail}`, `command` / `command_on` / `pipeline`, `connects`, `entries`, `POOL_IDLE`), `typed_on` (the two-pipeline detail); `#[cfg(test)] fake` (the loopback fake Valkey of every type, many connections, `MEMORY` refused; `serve_with(keys, latency)` -> `Fake { port, log, batches, accepts }`); `pipeline_tests` |
+| `valkey.rs` | RESP `encode` / `decode`, `Target` / `target_from_env`, `KvBrowser` (+ `typed_fast` / `meta_fast`, default `None`), `inspect` (JSON body: value search, export), `inspect_typed` (fast path, else `inspect_typed_serial`) / `typed_page` -> `Typed { kind, ttl, encoding, memory, len, shape: Shape, next: Option<PageAt> }`, `meta_batch` (the badges), `badge`, `TYPED_PAGE` (200) / `STREAM_LAST` (100), `Conn::pipeline`, `RealValkey` (the pool: `Slot::{List, Detail}`, `command` / `command_on` / `pipeline`, `connects`, `entries`, `POOL_IDLE`), `typed_on` (the two-pipeline detail); `#[cfg(test)] fake` (the loopback fake Valkey of every type, many connections, `MEMORY` refused; `serve_with(keys, latency)` -> `Fake { port, log, batches, accepts }`); `pipeline_tests`; the cluster routing (`Mode`, per-node `NodeConns`, `run` split by node + redirects, `scan_page` over every primary, `ScanCursor`), `RealValkey::age_topologies` (tests) |
+| `valkey/cluster.rs` | Valkey Cluster, pure: `crc16` / `key_slot`, `key_of` (the key table), `Node`, `Redirect` / `parse_redirect`, `parse_slots` -> `Topology`, `TOPOLOGY_TTL`, `MAX_REDIRECTS`; `#[cfg(test)] slots_reply` |
+| `valkey/cluster_fake.rs`, `valkey/cluster_tests.rs` | `#[cfg(test)]`: the loopback fake cluster (seed + primaries, layouts, `ASK` / `MOVED` / ring) and the routing tests - see "Valkey Cluster" |
 | `filter_expr.rs` | DynamoDB condition expressions typed with literals: `parse` -> `Cond` (`Operand`, `Lit`, `Seg`, `Cmp`, `Func`), `render` with `Placeholders` (`#n` / `:v`, or `#k` / `:k` for a key condition), `compile` -> `Compiled { expression, names, values, cond, source }`, `matches` (evaluates a `Cond` on a DynamoDB-JSON item: the mocks) |
 | `s3.rs` | `ObjectStore` (+ `probe`, default over `list`), `parse_buckets` / `parse_list` / `parse_error` / `error_line`, `request` / `list_request` / `probe_request`, `RealS3` |
 | `dynamo.rs` | `TableStore`, `TableDesc` (+ `indexes: Vec<IndexDef>`, `attr_types`, `keys_of(index)`, `attr_type`), `ItemSource::{Scan(Option<Compiled>), Query(QuerySpec)}`, `QuerySpec`, `scan_body` / `query_body` (the request bodies; the mock logs them), `parse_tables` / `parse_describe` / `describe_table` / `parse_items` / `parse_error` / `error_line`, `plain` / `plain_item` / `key_of` / `summary`, `RealDynamo` |
@@ -297,8 +299,10 @@ All three traits return `BoxFut` (they're used as `dyn`), take an
   bounds the TCP connect, the TLS handshake and every read (was a fixed
   15 s).
   `RealValkey` is the server-wide pool (one per `CloudHub`): an entry
-  per connection fingerprint with a list and a detail connection,
-  reopened after an I/O error (a server error reply keeps it).
+  per connection fingerprint with a list and a detail connection per
+  node it reached, reopened after an I/O error (a server error reply,
+  a redirect included, keeps it); a cluster is routed per slot - see
+  "Valkey Cluster". `scan` takes and returns a `ScanCursor`.
 - **`ObjectStore`**: `list_buckets`, `list` (prefix, delimiter,
   continuation), `head`, `get_range`, `put` (<= 5 MB), `delete`,
   `probe` (`ListObjectsV2 max-keys=1`, `kludge cloud check`; the
@@ -1072,6 +1076,107 @@ lists exactly its keys, `h`, `/`), the glyph guard's
   over SSCANs, a gone key), `tests::pipeline::badges_are_one_batch_per_screenful_and_cached`,
   `a_settled_cursor_opens_the_detail_and_a_newer_one_wins`,
   `a_detail_request_cancels_the_pending_badges`.
+
+## Valkey Cluster (`valkey/cluster.rs`, `valkey.rs`)
+
+`docs/plans/valkey-cluster.md`. An ElastiCache cluster is reached
+through its configuration endpoint (the **seed**); the client discovers
+and routes, the saved connection never changes.
+
+- **Pure half** (`valkey/cluster.rs`): `crc16` (XMODEM) / `key_slot`
+  (the first non-empty `{tag}`), `key_of` - the **one key table** for
+  every command `KvBrowser` sends (`TYPE TTL GET HGETALL HGET HLEN
+  LRANGE LLEN SMEMBERS SCARD SSCAN ZRANGE ZCARD XREVRANGE XLEN STRLEN`
+  at argument 1, `OBJECT ENCODING` / `MEMORY USAGE` at 2; anything else,
+  unknown commands included, has no key and goes to the seed: an
+  argument is never guessed to be a key), `Node` (`addr()`: `host:port`,
+  IPv6 bracketed), `parse_redirect` (exactly `MOVED|ASK <slot 0..16383>
+  <host:port | [v6]:port>`, a valid DNS name or IP, port 1..65535; else
+  not followed), `parse_slots` (`CLUSTER SLOTS`: primaries only, an
+  empty host = the seed's, overlapping / uncovered slots and bad ports
+  are one-line errors) -> `Topology { owners, primaries (sorted by
+  addr), at, epoch }` (`route`, `owner`, `moved`), `TOPOLOGY_TTL` 60 s,
+  `MAX_REDIRECTS` 3.
+- **The pool** (`valkey.rs`): an `Entry` per fingerprint holds `nodes:
+  HashMap<addr, NodeConns { list, detail }>` (the seed is one of them),
+  `mode: ModeState { Option<Mode::{Standalone, Cluster(Arc<Topology>)}>,
+  stale }` and a `discover` async mutex (never held with a connection's
+  lock). `mode()` = cached, else `CLUSTER SLOTS` on the seed's
+  connection of the caller's slot (no extra connection): `ERR ...
+  cluster support disabled` -> standalone (never asked again for the
+  entry); `NOPERM` or `unknown command` / `unknown subcommand`
+  (`unreadable`) -> **`Mode::Limited(Learned { why, owners })`, "no
+  topology"**: a release is never worse than 6.3.1 - key commands go to
+  the seed (or a slot owner a `MOVED` taught: `Entry::moved` inserts
+  into `owners`), redirects are followed under the same bound and loop
+  check, never refreshed, `SELECT` applies as on one server (`one_db`),
+  `SCAN` lists the seed with `ScanPage::note` = `limited_note(why)`
+  (`cluster topology not readable (<why>): listing one node only`; the
+  view shows it once per connection - `ValkeyView::scan_note` - plus
+  the keys pane's footer `ONE_NODE`; `kl cloud valkey keys` prints it on
+  stderr); any other error -> `valkey: cluster discovery (CLUSTER
+  SLOTS): <err>`, never a silent standalone. A cluster with `db` other than 0 is
+  refused. `connect` only authenticates (password / ACL, or an IAM token
+  minted per connection for the **seed's** cache name and user); the
+  pool `SELECT`s on a standalone server per connection (`Conn::db`).
+  `Target::on(node)` swaps host and port only; TLS verifies the node's
+  name.
+- **`run(slot, a, cmds)`**: route each command (`key_of` -> the slot's
+  primary, else the seed), one `Hop` per node, every hop's pipeline at
+  once (`join_all`, a `poll_fn` - no `futures` crate), replies put back
+  by index. Then the redirect rounds: `MOVED` updates the cached owner
+  and retries on the named node, `ASK` sends `ASKING` + the command in
+  one pipeline there (owner kept); per command at most three, a `MOVED`
+  back to a node already seen is a loop; either ends as that command's
+  `Resp::Error("cluster redirect handling exhausted for slot N ...")` -
+  the other replies kept. A `MOVED` from a "standalone" entry asks again
+  first. After any `MOVED`, `refresh` (best effort). An I/O error drops
+  only that node's connection and marks the map stale. **Invariant**
+  (doc on `run`): a caller's pipeline is independent commands, never an
+  atomic multi-key operation.
+- **`typed_pipelined`**: the key's node's detail connection; `MOVED`
+  follows like `run` (`TypedErr::Redirect` from `server_reply`), `ASK`
+  falls back to `inspect_typed_serial` (each call routed and `ASKING`ed).
+- **`ScanCursor`** (opaque; `START` is start and end, as `0` was;
+  `single(n)` / `server()` for one server and the mocks; `more()`;
+  `Display` is the number for one server, so the mocks' `SCAN 0 *` logs
+  stand): a cluster's is `(primary index, that primary's cursor, epoch
+  of the primary list, restarted)`. `scan_page` walks the primaries in
+  order, each to 0, skipping empty pages until a key or the end; a
+  changed epoch restarts the listing once (`restarted`), twice is
+  `changed twice during one SCAN`. Consumers drop repeats: `Job::KvScan`
+  sorts + dedups its batch, `ValkeyView::set_keys` skips a key already
+  listed, the CLI / reader collect into a `BTreeSet`.
+- `check.rs` is unchanged: `PING` / `INFO` have no key and go to the
+  seed (after discovery, so a refused `CLUSTER SLOTS` shows there).
+- **Tests**: `valkey::cluster::tests` (Redis' slot vectors, the key
+  table, redirect parsing, `CLUSTER SLOTS` validation),
+  `valkey::cluster_tests` over `valkey::cluster_fake` (`#[cfg(test)]`: a
+  seed + N primaries on loopback, `published` / `then` / `actual`
+  layouts, `migrating`, `ring`, `slots_error`, per-node log / batches /
+  accepts): `a_moved_key_is_retried_on_its_owner_and_then_routed_there`
+  (the steady-state count: one command to the owner, none to the seed),
+  `ask_sends_asking_and_the_command_together_and_keeps_the_owner`,
+  `redirect_loops_and_endless_moves_stop_at_the_bound`,
+  `a_badge_pipeline_is_split_by_node_and_kept_in_order`,
+  `a_cluster_scan_visits_every_primary_to_the_end`,
+  `a_topology_change_restarts_a_scan_once_and_twice_is_an_error` (the
+  TTL driven by `RealValkey::age_topologies`, never slept on),
+  `standalone_is_unchanged_and_other_discovery_failures_show`,
+  `every_node_connection_authenticates`; no topology:
+  `a_refused_cluster_slots_on_one_server_is_6_3_1` (`fake::serve_refusing`:
+  NOPERM / unknown command / unknown subcommand give the same commands
+  and connections as `cluster support disabled`, plus the note),
+  `a_cluster_without_a_readable_topology_follows_and_learns_moves`,
+  `no_topology_mode_keeps_the_redirect_bound`; the tab:
+  `tests::cluster::the_tab_opens_a_second_shard_key_and_everything_works`,
+  `an_unreadable_topology_lists_one_node_and_says_so_once`;
+  kludge-core `cloud_cmd::quick::tests::valkey_keys_and_get_over_a_cluster`,
+  `valkey_keys_and_get_without_a_readable_topology`
+  and `valkey_reader::tests::a_provider_key_on_another_shard_is_read_there`
+  (a small `MiniCluster` of their own: the fake above is `cfg(test)`
+  here). The standalone fakes answer `CLUSTER` like a real standalone
+  server (`ERR This instance has cluster support disabled`).
 
 ## Watch (`w`, `views/valkey.rs`)
 

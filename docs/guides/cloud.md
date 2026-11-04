@@ -483,6 +483,52 @@ connection(s) into ELASTICACHE_CACHES (shared), M into [manual]`.
 The same first read clears the rows of `cloud/valkey_aws`, the removed
 discovery's cache.
 
+### Valkey Cluster (configuration endpoints)
+
+A cluster-mode cache works through its **configuration endpoint**
+(`clustercfg.<name>....cache.amazonaws.com`) - name that, not a node.
+On the first use of a connection kludge asks it `CLUSTER SLOTS`
+(a standalone server answers `cluster support disabled` and nothing
+else changes) and from then on:
+
+- **Routing.** Every read with a key goes to the primary that owns the
+  key's hash slot (CRC16 of the key, or of its `{hash tag}`); `PING` /
+  `INFO` go to the endpoint. A screenful of badges is one pipeline per
+  node it touches, the replies back in order; the detail keeps its own
+  connection on each node, as on one server.
+- **Redirects.** A `MOVED` (the slot changed hands) is retried on the
+  node it names and the slot map is read again; an `ASK` (the slot is
+  migrating) is retried there after `ASKING`, the owner kept. At most
+  three redirects a command; then the error says `cluster redirect
+  handling exhausted for slot N` - never a raw `MOVED` on screen.
+- **The full scan.** `SCAN` walks every primary in `host:port` order,
+  each to its end, so `*  all keys`, the tree, `G`, `R`, the watch, the
+  value search, the export and `kl cloud valkey keys` cover the whole
+  cluster. `MATCH` runs on each node; `COUNT` is a per-node hint. If
+  the primaries change during a listing it starts again once (no row
+  twice); a second change is an error - `R` lists again.
+- **When the map cannot be read.** A user whose ACL refuses `CLUSTER
+  SLOTS` (`NOPERM`), or a proxy that does not know the command, gets
+  what 6.3.1 did and a little more: every read starts at the endpoint,
+  a `MOVED` / `ASK` is still followed (same bound) and the slot it names
+  is remembered, so the next read of that slot goes straight to its
+  node. The key list covers only the node the endpoint reached: the
+  status line says `cluster topology not readable (NOPERM): listing one
+  node only` once, the keys pane's border `one node: topology not
+  readable`, and `kl cloud valkey keys` prints the same line on stderr.
+  Any other refusal is shown as an error.
+- **Database 0 only.** A cluster has one database: a connection with
+  another `db` is refused (`this is a cluster, which has database 0
+  only`).
+- **Auth.** Every node connection authenticates as the endpoint did:
+  the same user and password, or a fresh IAM token for the same cache
+  name and user (never the node's host); TLS checks the node's own
+  name. Replicas are never read.
+
+The map is kept in memory for 60 s per connection (shared by every
+session on the server) and read again after a redirect or a broken
+node connection.
+
 ### Checking a profile: `kludge cloud check`
 
 ```
@@ -1194,6 +1240,8 @@ the copy it holds in memory; a Cloud tab in front then logs in again.
   `TokenExchange` trait is there for it.
 - Valkey writes, S3 multipart uploads, hash paging (`HSCAN`: a hash is
   read whole).
+- Valkey Cluster: replica reads (`READONLY`), sentinel, cross-slot
+  multi-key commands, cluster pub/sub.
 - Vault: other secret engines than KV v2, other auth methods than AWS
   IAM, a token cached across server restarts (by design: memory only).
 - Lambda: invoking a function, any write (configuration, aliases,
@@ -1207,7 +1255,8 @@ the copy it holds in memory; a Cloud tab in front then logs in again.
 
 | What | Limit |
 | --- | --- |
-| A Valkey page | 1000 keys (`SCAN COUNT 1000`, up to 20 calls a page) |
+| A Valkey page | 1000 keys (`SCAN COUNT 1000`, up to 20 calls a page; a cluster: per primary, empty pages skipped) |
+| A Valkey Cluster redirect | 3 per command (`MOVED` / `ASK`); the slot map kept 60 s |
 | A Valkey list / set / sorted set in the detail | 200 a page (`m` more); a stream: the last 100 entries; a hash: whole |
 | A Valkey value on a table row | 80 characters (`Enter` shows it whole) |
 | A DynamoDB query page | the form's `limit` (100), one request (`n` more) |

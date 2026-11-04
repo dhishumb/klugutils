@@ -31,7 +31,10 @@ use crate::connections::{ConnAuth, ConnEntry};
 use crate::detail::Detail;
 use crate::export::{ExportForm, ExportSpec, Pending, file_name};
 use crate::jobs::{Job, Outcome, ViewId, size, ttl_text};
-use crate::valkey::{Typed, badge};
+use crate::valkey::{ScanCursor, Typed, badge};
+
+/// The keys pane's footer while a cluster's topology is not readable.
+pub const ONE_NODE: &str = "one node: topology not readable";
 
 /// A cursor move in the key list opens the detail after this long
 /// without another move (scrolling past keys reads none of them).
@@ -254,8 +257,11 @@ pub struct ValkeyView {
     pub pattern: String,
     /// The namespace chosen on the left (`*` = every key).
     pub ns: String,
-    /// Where the next page continues (`0` = complete).
-    pub cursor: u64,
+    /// Where the next page continues ([`ScanCursor::START`] = complete).
+    pub cursor: ScanCursor,
+    /// A listing's note already shown (a cluster whose topology is not
+    /// readable): said once per connection, not per page.
+    scan_note: Option<String>,
     /// The middle rows' keys.
     keys: Vec<String>,
     index: HashMap<String, usize>,
@@ -318,7 +324,8 @@ impl Default for ValkeyView {
             },
             pattern: "*".into(),
             ns: "*".into(),
-            cursor: 0,
+            cursor: ScanCursor::START,
+            scan_note: None,
             keys: Vec::new(),
             index: HashMap::new(),
             namespaces: BTreeMap::new(),
@@ -383,7 +390,7 @@ pub fn meta_line(t: &Typed) -> String {
 impl ValkeyView {
     fn scan(&self) -> Job {
         Job::KvScan {
-            cursor: 0,
+            cursor: ScanCursor::START,
             pattern: self.pattern.clone(),
             append: false,
         }
@@ -727,6 +734,14 @@ impl ValkeyView {
             self.index.clear();
             self.vsearch = None;
         }
+        // One row per key in a listing: a cluster's SCAN that started
+        // again (its primaries changed) or a key on two primaries (a slot
+        // moving) lists a key twice.
+        let mut fresh = HashSet::new();
+        let keys: Vec<String> = keys
+            .into_iter()
+            .filter(|k| !self.index.contains_key(k) && fresh.insert(k.clone()))
+            .collect();
         for (i, k) in keys.iter().enumerate() {
             self.index.insert(k.clone(), base + i);
         }
@@ -1035,7 +1050,7 @@ impl View for ValkeyView {
     }
 
     fn next_page(&self) -> Option<Job> {
-        (self.cursor != 0).then(|| Job::KvScan {
+        self.cursor.more().then(|| Job::KvScan {
             cursor: self.cursor,
             pattern: self.pattern.clone(),
             append: true,
@@ -1174,7 +1189,7 @@ impl View for ValkeyView {
                     }
                 }
                 let mut tree = self.count_keys(&page.keys);
-                if page.cursor == 0
+                if !page.cursor.more()
                     && let Some((p, missing)) = self.prune.take()
                     && p == pattern
                 {
@@ -1211,7 +1226,18 @@ impl View for ValkeyView {
                 self.cursor = page.cursor;
                 self.base.loaded = true;
                 // The badges follow for the rows on screen (`wanted`).
-                Act::None
+                if page.note.is_some() {
+                    // The keys pane's border keeps saying it (the full
+                    // text went to the status line).
+                    self.base.mid.footer = Some(ONE_NODE.into());
+                }
+                match page.note {
+                    Some(n) if self.scan_note.as_ref() != Some(&n) => {
+                        self.scan_note = Some(n.clone());
+                        Act::Note(n)
+                    }
+                    _ => Act::None,
+                }
             }
             Outcome::KvMeta { meta, skipped } => {
                 self.badge_cancels.retain(|c| !c.load(Ordering::Relaxed));
@@ -1331,7 +1357,7 @@ impl View for ValkeyView {
         let mut t = format!(
             "keys  match {}  {}",
             self.pattern,
-            count(self.keys.len(), self.cursor != 0)
+            count(self.keys.len(), self.cursor.more())
         );
         if let Some(v) = &self.vsearch {
             let state = if v.running { "..." } else { "" };

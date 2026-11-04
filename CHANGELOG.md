@@ -6,6 +6,33 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- The Valkey view on an ElastiCache **cluster** (a `clustercfg.*`
+  configuration endpoint): a key owned by another shard opened as a
+  final `valkey: MOVED 9684 ...` error, and `SCAN` listed only the node
+  that took the connection. The in-crate client is cluster-aware now:
+  `CLUSTER SLOTS` once per connection (cached 60 s, in memory), every
+  keyed read routed to its slot's primary, a pipeline split per node with
+  the replies kept in order, `MOVED` / `ASK` followed (at most three a
+  command, loops caught; the error says `cluster redirect handling
+  exhausted for slot N`), a list and a detail connection per node, and
+  `SCAN` across every primary - so the key list, the tree, `R`, the
+  watch, the value search, the export, `kl cloud valkey keys` / `get` and
+  the HTTP tab's `[http.providers]` reader see the whole cluster. Every
+  node authenticates as the endpoint does (password / ACL, or a fresh IAM
+  token for the same cache); a cluster with a database other than 0 is
+  refused. A standalone server answers `CLUSTER SLOTS` with `cluster
+  support disabled` once per connection and is otherwise unchanged. When
+  `CLUSTER SLOTS` is refused with `NOPERM` (a restricted ACL user) or as
+  an unknown command (a proxy), nothing gets worse than 6.3.1: reads go
+  to the endpoint, a `MOVED` / `ASK` is still followed and its slot
+  remembered, and the key list covers the one node reached - the status
+  line says `cluster topology not readable (NOPERM): listing one node
+  only` once and `kl cloud valkey keys` prints it on stderr. Any other
+  refusal of `CLUSTER SLOTS` is shown as an error
+  (docs/plans/valkey-cluster.md).
+
 ## [6.5.0] — 2026-11-04
 
 The trained local model is the default `[router.local]` model and installs

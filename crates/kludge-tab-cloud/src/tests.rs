@@ -2736,3 +2736,6 @@ mod watch;
 
 /// The Valkey view's `R` per pane: each refreshes its own level.
 mod refresh;
+
+/// The Valkey view over a cluster (the real client, the fake cluster).
+mod cluster;

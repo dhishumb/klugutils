@@ -857,3 +857,246 @@ fn a_prompting_or_hanging_login_command_fails_with_exit_1() {
         "nothing stored"
     );
 }
+
+/// A loopback Valkey Cluster: a seed (the configuration endpoint, no
+/// slots) and two primaries - node 1 slots 0..8191, node 2 the rest -,
+/// each holding the strings `v:<key>` of the keys its slots own.
+/// `CLUSTER SLOTS`, `SCAN` in pages of 10 over a node's own keys, and the
+/// reads `valkey get` / the providers reader send; a key another node
+/// owns answers `MOVED`. Every command is logged per node.
+pub(crate) struct MiniCluster {
+    pub seed: u16,
+    pub logs: Vec<Arc<std::sync::Mutex<Vec<String>>>>,
+}
+
+impl MiniCluster {
+    pub(crate) fn log(&self, n: usize) -> Vec<String> {
+        self.logs[n].lock().unwrap().clone()
+    }
+}
+
+/// The node of `key`'s slot in [`mini_cluster`].
+pub(crate) fn mini_owner(key: &str) -> usize {
+    if kludge_tab_cloud::valkey::cluster::key_slot(key.as_bytes()) < 8192 {
+        1
+    } else {
+        2
+    }
+}
+
+fn mini_reply(
+    n: usize,
+    args: &[String],
+    own: &[String],
+    ports: &[u16],
+    refuse: Option<&str>,
+) -> kludge_tab_cloud::valkey::Resp {
+    use kludge_tab_cloud::valkey::cluster::{key_of, key_slot};
+    use kludge_tab_cloud::valkey::{Resp, glob};
+    let bulk = |s: &str| Resp::Bulk(s.as_bytes().to_vec());
+    let argv: Vec<&[u8]> = args.iter().map(|a| a.as_bytes()).collect();
+    if let Some(k) = key_of(&argv) {
+        let k = String::from_utf8_lossy(k).into_owned();
+        let o = mini_owner(&k);
+        let have = own.contains(&k);
+        return match args[0].as_str() {
+            _ if o != n => Resp::Error(format!(
+                "MOVED {} 127.0.0.1:{}",
+                key_slot(k.as_bytes()),
+                ports[o]
+            )),
+            "TYPE" => Resp::Simple(if have { "string" } else { "none" }.into()),
+            "TTL" => Resp::Int(if have { -1 } else { -2 }),
+            "GET" if have => bulk(&format!("v:{k}")),
+            "STRLEN" => Resp::Int(format!("v:{k}").len() as i64),
+            "OBJECT" => bulk("embstr"),
+            "MEMORY" => Resp::Error("ERR unknown command".into()),
+            _ => Resp::Null,
+        };
+    }
+    match args[0].as_str() {
+        "AUTH" => Resp::Simple("OK".into()),
+        "PING" => Resp::Simple("PONG".into()),
+        "CLUSTER" if refuse.is_some() => Resp::Error(refuse.unwrap_or_default().into()),
+        "CLUSTER" => Resp::Array(
+            [(0, 8191, 1), (8192, 16383, 2)]
+                .iter()
+                .map(|&(a, b, node)| {
+                    Resp::Array(vec![
+                        Resp::Int(a),
+                        Resp::Int(b),
+                        Resp::Array(vec![bulk("127.0.0.1"), Resp::Int(ports[node] as i64)]),
+                    ])
+                })
+                .collect(),
+        ),
+        "SCAN" => {
+            let from: usize = args[1].parse().unwrap_or(0);
+            let page: Vec<Resp> = own
+                .iter()
+                .skip(from)
+                .take(10)
+                .filter(|k| glob(&args[3], k))
+                .map(|k| bulk(k))
+                .collect();
+            let next = if from + 10 >= own.len() { 0 } else { from + 10 };
+            Resp::Array(vec![bulk(&next.to_string()), Resp::Array(page)])
+        }
+        _ => Resp::Error("ERR unknown command".into()),
+    }
+}
+
+/// Start a [`MiniCluster`] over `keys` on `rt`; `refuse`: what every
+/// node answers `CLUSTER SLOTS` with instead of the layout.
+pub(crate) fn mini_cluster(
+    rt: &tokio::runtime::Handle,
+    keys: &[String],
+    refuse: Option<&'static str>,
+) -> MiniCluster {
+    use kludge_tab_cloud::valkey::{Resp, decode, encode};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listeners: Vec<tokio::net::TcpListener> = (0..3)
+        .map(|_| {
+            rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+                .unwrap()
+        })
+        .collect();
+    let ports: Vec<u16> = listeners
+        .iter()
+        .map(|l| l.local_addr().unwrap().port())
+        .collect();
+    let logs: Vec<Arc<std::sync::Mutex<Vec<String>>>> = (0..3).map(|_| Arc::default()).collect();
+    for (n, l) in listeners.into_iter().enumerate() {
+        let mut own: Vec<String> = keys
+            .iter()
+            .filter(|k| n > 0 && mini_owner(k) == n)
+            .cloned()
+            .collect();
+        own.sort();
+        let (ports, log) = (ports.clone(), logs[n].clone());
+        rt.spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let (own, ports, log) = (own.clone(), ports.clone(), log.clone());
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    loop {
+                        let mut chunk = vec![0u8; 16 * 1024];
+                        let got = s.read(&mut chunk).await.unwrap_or(0);
+                        if got == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..got]);
+                        let mut out = Vec::new();
+                        while let Ok(Some((cmd, used))) = decode(&buf) {
+                            buf.drain(..used);
+                            let Resp::Array(parts) = cmd else { return };
+                            let args: Vec<String> = parts.iter().filter_map(|p| p.text()).collect();
+                            log.lock().unwrap().push(args.join(" "));
+                            out.extend_from_slice(&encode(&mini_reply(
+                                n, &args, &own, &ports, refuse,
+                            )));
+                        }
+                        if !out.is_empty() && s.write_all(&out).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+    }
+    MiniCluster {
+        seed: ports[0],
+        logs,
+    }
+}
+
+impl Fixture {
+    /// The verbs' environment with the real Valkey client (the other
+    /// services still the mocks).
+    fn env_real(&self) -> CloudCli {
+        let b = kludge_tab_cloud::Backends {
+            kv: Arc::new(kludge_tab_cloud::valkey::RealValkey::default()),
+            ..self.mocks.backends()
+        };
+        CloudCli::over(
+            self.kv.clone(),
+            &crate::config_hub::Overrides::default(),
+            self.rt.handle().clone(),
+            kludge_tab_cloud::hub::CloudHub::with_parts(Arc::new(CredCache::new()), b),
+            self.dir.clone(),
+            self.tty,
+        )
+    }
+}
+
+/// Plan `valkey-cluster.md` test 12: `valkey keys --conn <cluster>` lists
+/// the keys of every primary (never the seed's SCAN), and `valkey get` of
+/// a key on the second shard reads it there - node 1 never asked.
+#[test]
+fn valkey_keys_and_get_over_a_cluster() {
+    let fx = Fixture::new();
+    let names: Vec<String> = (0..30).map(|i| format!("ck:{i:02}")).collect();
+    assert!(names.iter().any(|k| mini_owner(k) == 1) && names.iter().any(|k| mini_owner(k) == 2));
+    let c = mini_cluster(fx.rt.handle(), &names, None);
+    let url = format!("redis://127.0.0.1:{}", c.seed);
+    let env = fx.env_real();
+    let r = run_reply(&env, &s(&["valkey", "keys", "--conn", &url, "-n", "100"]));
+    assert_eq!(r.out.code(), EXIT_OK, "{:?}", r.out.notes);
+    let want: String = names.iter().map(|k| format!("{k}\n")).collect();
+    assert_eq!(r.out.stdout, want);
+    for n in [1, 2] {
+        assert!(
+            c.log(n).iter().any(|l| l.starts_with("SCAN 0 MATCH *")),
+            "{n}"
+        );
+    }
+    assert!(!c.log(0).iter().any(|l| l.starts_with("SCAN")));
+
+    let k2 = names.iter().find(|k| mini_owner(k) == 2).unwrap();
+    let r = run_reply(&env, &s(&["valkey", "get", k2, "--conn", &url]));
+    assert_eq!(r.out.code(), EXIT_OK, "{:?}", r.out.notes);
+    assert_eq!(r.out.stdout, format!("v:{k2}\n"));
+    assert!(!all_text(&r).contains("MOVED"));
+    assert!(!c.log(1).iter().any(|l| l.ends_with(&format!(" {k2}"))));
+    assert!(c.log(2).contains(&format!("GET {k2}")));
+}
+
+/// `valkey keys` on a cluster whose `CLUSTER SLOTS` the user may not run
+/// (`NOPERM`): the one node reached is listed with the note on stderr,
+/// and `valkey get` of a key on another shard follows its `MOVED`.
+#[test]
+fn valkey_keys_and_get_without_a_readable_topology() {
+    let fx = Fixture::new();
+    let names: Vec<String> = (0..30).map(|i| format!("ck:{i:02}")).collect();
+    let c = mini_cluster(
+        fx.rt.handle(),
+        &names,
+        Some("NOPERM User default has no permissions to run the 'cluster|slots' command"),
+    );
+    let url = format!("redis://127.0.0.1:{}", c.seed);
+    let env = fx.env_real();
+    let r = run_reply(&env, &s(&["valkey", "keys", "--conn", &url, "-n", "100"]));
+    assert_eq!(r.out.code(), EXIT_OK, "{:?}", r.out.notes);
+    assert!(
+        r.out
+            .notes
+            .iter()
+            .any(|n| n == "cluster topology not readable (NOPERM): listing one node only"),
+        "{:?}",
+        r.out.notes
+    );
+    assert!(c.log(0).iter().any(|l| l.starts_with("SCAN 0 MATCH *")));
+    assert!(
+        !c.log(1)
+            .iter()
+            .chain(&c.log(2))
+            .any(|l| l.starts_with("SCAN"))
+    );
+
+    let k2 = names.iter().find(|k| mini_owner(k) == 2).unwrap();
+    let r = run_reply(&env, &s(&["valkey", "get", k2, "--conn", &url]));
+    assert_eq!(r.out.code(), EXIT_OK, "{:?}", r.out.notes);
+    assert_eq!(r.out.stdout, format!("v:{k2}\n"));
+    assert!(!all_text(&r).contains("MOVED"));
+    assert!(c.log(2).contains(&format!("GET {k2}")));
+}

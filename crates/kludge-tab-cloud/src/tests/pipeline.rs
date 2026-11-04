@@ -165,7 +165,8 @@ fn a_detail_request_cancels_the_pending_badges() {
     v.merge(Outcome::KvScan {
         pattern: "*".into(),
         page: crate::valkey::ScanPage {
-            cursor: 0,
+            cursor: crate::valkey::ScanCursor::START,
+            note: None,
             keys: (0..100).map(|i| format!("key:{i:05}")).collect(),
         },
         append: false,

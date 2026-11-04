@@ -15,7 +15,7 @@ use crate::dynamo::{self, ItemsPage, QuerySpec, TableDesc, TableStore, TablesPag
 use crate::filter_expr::{self, Compiled};
 use crate::hub::ValkeyOnce;
 use crate::s3::{Bucket, ListPage, ObjectMeta, ObjectStore, S3Object};
-use crate::valkey::{KvBrowser, Pairs, ScanPage, Scored, StreamEntry, glob};
+use crate::valkey::{KvBrowser, Pairs, ScanCursor, ScanPage, Scored, StreamEntry, glob};
 use crate::vault::VaultHub;
 
 /// The fake Vault on loopback (the Vault view's tests, the glyph guard).
@@ -272,13 +272,13 @@ impl KvBrowser for MockKv {
     fn scan<'a>(
         &'a self,
         _a: &'a Access,
-        cursor: u64,
+        cursor: ScanCursor,
         pattern: &'a str,
         count: u32,
     ) -> BoxFut<'a, CloudResult<ScanPage>> {
         log(&self.calls, format!("SCAN {cursor} {pattern}"));
         self.note_target(_a);
-        let from = cursor as usize;
+        let from = cursor.server() as usize;
         let n = count.max(1) as usize;
         let (keys, len) = self.with_keys(|all| {
             let keys = all
@@ -291,11 +291,15 @@ impl KvBrowser for MockKv {
             (keys, all.len())
         });
         let next = if from + n >= len {
-            0
+            ScanCursor::START
         } else {
-            (from + n) as u64
+            ScanCursor::single((from + n) as u64)
         };
-        let page = Ok(ScanPage { cursor: next, keys });
+        let page = Ok(ScanPage {
+            cursor: next,
+            keys,
+            note: None,
+        });
         match self.scan_hold.clone() {
             Some(hold) => Box::pin(async move {
                 if let Ok(p) = hold.acquire().await {
@@ -1538,7 +1542,7 @@ impl KvBrowser for Down {
     fn scan<'a>(
         &'a self,
         _: &'a Access,
-        _: u64,
+        _: ScanCursor,
         _: &'a str,
         _: u32,
     ) -> BoxFut<'a, CloudResult<ScanPage>> {

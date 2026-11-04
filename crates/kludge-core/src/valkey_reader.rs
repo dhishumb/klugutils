@@ -266,12 +266,12 @@ impl ValkeyReader for CloudValkeyReader {
         self.run(conn, move |kv, a| {
             Box::pin(async move {
                 let mut keys = std::collections::BTreeSet::new();
-                let mut cursor = 0;
+                let mut cursor = valkey::ScanCursor::START;
                 loop {
                     let page = kv.scan(&a, cursor, &pattern, SCAN_COUNT).await?;
                     keys.extend(page.keys);
                     cursor = page.cursor;
-                    if cursor == 0 || keys.len() >= SCAN_CAP {
+                    if !cursor.more() || keys.len() >= SCAN_CAP {
                         break;
                     }
                 }
@@ -456,5 +456,34 @@ mod tests {
         wait(r.scan("profile", "adaptv2:qa:*")).unwrap();
         let t = mock.targets.lock().unwrap().clone();
         assert!(t.iter().all(|t| t.contains("own.local")), "{t:?}");
+    }
+
+    /// The providers reader goes through the cluster routing: a provider
+    /// key on the second shard reads there (node 1 never asked), and the
+    /// listing holds every primary's keys.
+    #[test]
+    fn a_provider_key_on_another_shard_is_read_there() {
+        use crate::cloud_cmd::quick::tests::{mini_cluster, mini_owner};
+        let rt = rt();
+        let names: Vec<String> = (0..20).map(|i| format!("adaptv2:dev:P{i:02}")).collect();
+        let c = mini_cluster(rt.handle(), &names, None);
+        let kv: Arc<dyn KvStore> = kludge_tab_cloud::mock::MemStore::handle();
+        EnvStore::new(kv.clone()).seed_defaults().unwrap();
+        let b = kludge_tab_cloud::Backends {
+            kv: Arc::new(kludge_tab_cloud::valkey::RealValkey::default()),
+            ..Mocks::sample().backends()
+        };
+        let hub = CloudHub::with_parts(Arc::new(CredCache::new()), b);
+        let r = CloudValkeyReader::new(hub, kv, rt.handle().clone(), SessionCtx::default());
+        r.set_profile("dev");
+        let url = format!("redis://127.0.0.1:{}", c.seed);
+        let keys = wait(r.scan(&url, "adaptv2:dev:*")).unwrap();
+        assert_eq!(keys, names);
+        let k2 = names.iter().find(|k| mini_owner(k) == 2).unwrap();
+        let v = wait(r.read(&url, k2, None)).unwrap();
+        assert_eq!(v.as_deref(), Some(format!("v:{k2}").as_str()));
+        assert_eq!(wait(r.key_type(&url, k2)).unwrap(), "string");
+        assert!(!c.log(1).iter().any(|l| l.ends_with(&format!(" {k2}"))));
+        assert!(c.log(2).contains(&format!("GET {k2}")));
     }
 }
