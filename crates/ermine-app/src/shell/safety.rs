@@ -108,6 +108,24 @@ fn host_of(url: &str) -> Option<String> {
     ermine_core::retention::host_of(url)
 }
 
+/// Whether one of `b`'s frames shows a document of `host`.
+fn frame_shows(b: &Browser, host: &str) -> bool {
+    let mut ids = cef::CefStringList::new();
+    b.frame_identifiers(Some(&mut ids));
+    ids.into_iter().any(|id| {
+        b.frame_by_identifier(Some(&CefString::from(id.as_str())))
+            .is_some_and(|f| {
+                host_of(&CefString::from(&f.url()).to_string()).as_deref() == Some(host)
+            })
+    })
+}
+
+/// The warning's row naming the page when the report came from a frame of another host.
+fn framed_in(page_url: &str, host: &str) -> Option<(&'static str, String)> {
+    let page = host_of(page_url)?;
+    (page != host).then_some(("In a frame of", page))
+}
+
 /// Whether a switch is on anywhere (globally or for some pattern): its page script is then
 /// installed.
 fn wanted(cfg: &Config, name: &str) -> bool {
@@ -258,29 +276,45 @@ impl Shell {
             );
             return true;
         }
-        if let Some(text) = signal.strip_prefix("clip:write:") {
-            self.safety_clipboard(browser, text, false);
-            return true;
-        }
-        if let Some(text) = signal.strip_prefix("clip:shown:") {
-            self.safety_clipboard(browser, text, true);
-            return true;
+        // `clip:write:HREF TEXT`: HREF is the reporting document's address (a frame's).
+        for (prefix, shown) in [("clip:write:", false), ("clip:shown:", true)] {
+            if let Some(rest) = signal.strip_prefix(prefix) {
+                let (href, text) = rest.split_once(' ').unwrap_or(("", rest));
+                self.safety_clipboard(browser, href, text, shown);
+                return true;
+            }
         }
         false
     }
 
-    /// The pane's URL (the page in the tab), if the browser is one of ours.
-    fn safety_pane_url(&mut self, browser: i32) -> Option<String> {
+    /// The pane's URL (the page in the tab) and the address of the document that reported
+    /// from it: `href` when one of the pane's frames shows a document of its host (a frame
+    /// of another site, `frames.rs`), else the pane's URL. A report's address is the page's
+    /// word; CEF's frame list is not, so a page cannot name a host it does not show.
+    fn safety_urls(&mut self, browser: i32, href: &str) -> Option<(String, String)> {
         self.with_browser_window(Some(browser), |s| {
-            s.pane_by_id(browser).map(|p| p.url.clone())
+            let pane = s.pane_by_id(browser)?;
+            let page = pane.url.clone();
+            let shown = match (host_of(href), &pane.browser) {
+                (Some(h), _) if host_of(&page).as_deref() == Some(h.as_str()) => true,
+                (Some(h), Some(b)) => frame_shows(b, &h),
+                _ => false,
+            };
+            let doc = if shown {
+                href.to_string()
+            } else {
+                page.clone()
+            };
+            Some((page, doc))
         })
     }
 
     /// The sign-in check reported Microsoft's sign-in signs in a document at `href`.
     fn safety_signin(&mut self, browser: i32, names: &str, href: &str) {
-        let Some(page_url) = self.safety_pane_url(browser) else {
+        let Some((page_url, href)) = self.safety_urls(browser, href) else {
             return;
         };
+        let href = href.as_str();
         if !self
             .core
             .config
@@ -313,16 +347,17 @@ impl Shell {
             "{host} shows a page dressed as Microsoft's sign-in ({}), but it is not Microsoft's.",
             signals.describe()
         );
-        let rows = vec![
+        let mut rows = vec![
             ("Host", host.clone()),
             ("Signs of Microsoft's page", signals.describe()),
         ];
+        rows.extend(framed_in(&page_url, &host));
         self.safety_warn(browser, page_url, host, Kind::Signin, what, rows, true);
     }
 
-    /// A page wrote `text` to the clipboard (with user activation).
-    fn safety_clipboard(&mut self, browser: i32, text: &str, shown: bool) {
-        let Some(page_url) = self.safety_pane_url(browser) else {
+    /// A document at `href` wrote `text` to the clipboard (with user activation).
+    fn safety_clipboard(&mut self, browser: i32, href: &str, text: &str, shown: bool) {
+        let Some((page_url, doc_url)) = self.safety_urls(browser, href) else {
             return;
         };
         if !self
@@ -334,7 +369,7 @@ impl Shell {
         {
             return;
         }
-        let host = host_of(&page_url).unwrap_or_default();
+        let host = host_of(&doc_url).unwrap_or_default();
         if crate::safety::allowed(&host) || crate::safety::exempted(&host, Kind::Clipboard) {
             return;
         }
@@ -391,7 +426,8 @@ impl Shell {
             "The page put a command on the clipboard and wants you to run it: {why}. Ermine \
              took it off the clipboard."
         );
-        let rows = vec![("Copied text", short(text, 600)), ("Page", host.clone())];
+        let mut rows = vec![("Copied text", short(text, 600)), ("Page", host.clone())];
+        rows.extend(framed_in(&page_url, &host));
         self.safety_warn(browser, page_url, host, Kind::Clipboard, what, rows, true);
     }
 

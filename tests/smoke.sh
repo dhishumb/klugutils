@@ -1398,8 +1398,9 @@ mkdir -p "$ERMINE_DIR"
 printf '"content.safety.lists" = ["file://%s/tools/testpages/safety/list.txt"]\n"content.safety.signin_hosts" = ["sso.ermine-test.com"]\n' \
     "$root" >"$ERMINE_DIR/config.toml"
 saf_log=$work/safety.log
-"$bundle/ermine" "--host-resolver-rules=MAP *.ermine-test.com:80 127.0.0.1:$saf_port, MAP *.ermine-test.com:443 127.0.0.1:$https_port, MAP *.ermlne-test.com:80 127.0.0.1:$saf_port, MAP *.ermlne-test.com:443 127.0.0.1:$https_port" \
-    about:blank ':later 120000 quit' >"$saf_log" 2>&1 &
+# The frames module at debug: the cross-site frame checks below read its attach lines.
+RUST_LOG=$RUST_LOG,ermine::shell::frames=debug "$bundle/ermine" "--host-resolver-rules=MAP *.ermine-test.com:80 127.0.0.1:$saf_port, MAP *.ermine-test.com:443 127.0.0.1:$https_port, MAP *.ermlne-test.com:80 127.0.0.1:$saf_port, MAP *.ermlne-test.com:443 127.0.0.1:$https_port" \
+    about:blank ':later 180000 quit' >"$saf_log" 2>&1 &
 ermine_pid=$!
 retry 60 has_tabs 1
 on_warning() { [[ $(cli eval location.href 2>/dev/null) == ermine://warning* ]]; }
@@ -1482,6 +1483,81 @@ if [[ $lookalike_ok == yes ]] && retry 10 href_is http://other.ermine-test.com/l
 else
     fail "look-alike: ermlne-test.com warned: $lookalike_ok; now on $(cli eval location.href); $(grep -a 'safety' "$saf_log" | tail -n 4)"
 fi
+
+# --- cross-site frames (tools/testpages/xframe.html on 127.0.0.1 framing localhost, another
+# site, so an out-of-process iframe under site isolation): the frame is attached through
+# DevTools before its first document, gets the page scripts and is resumed. Its text field
+# enters insert mode and takes typed letters (a bound key types, it does not run); a click
+# on the page's button leaves insert mode; the same-origin frame works as before. A fake
+# sign-in and a clipboard trap in such a frame are warned about, naming the frame's host.
+modes=$work/frame-modes.txt
+: >"$modes"
+timeout 120 "$bundle/ermine-cli" events mode.entered mode.left >>"$modes" 2>&1 &
+modes_pid=$!
+xf=http://127.0.0.1:$saf_port/xframe.html
+frame_is() { eval_is "window.results && window.results.$1 && window.results.$1.$2" "$3"; }
+mode_lines() { wc -l <"$modes"; }
+# mode_after N EVENT: an event line containing EVENT came after line N.
+mode_after() { tail -n +$(($1 + 1)) "$modes" | grep -q "$2"; }
+cli ":open $xf" >/dev/null
+if retry 15 frame_is cross loaded true && frame_is cross ermine true && frame_is same ermine true &&
+    grep -q 'frame attached' "$saf_log" && grep -q 'frame resumed' "$saf_log"; then
+    attach=$(sed 's/\x1b\[[0-9;]*m//g' "$saf_log" | grep -o 'frame resumed.*elapsed=[^ ]*' | tail -n 1 | grep -o 'elapsed=.*')
+    pass "cross-site frame: attached, resumed (it loaded) and given the page scripts; same-origin frame too ($attach)"
+else
+    fail "cross-site frame: results $(cli eval 'JSON.stringify(window.results)'); $(grep -a 'frames' "$saf_log" | tail -n 3)"
+fi
+n=$(mode_lines)
+cli :click-element id cross >/dev/null
+if retry 5 mode_after "$n" '"mode":"insert"' && retry 5 frame_is cross focused true; then
+    pass "cross-site frame: focusing its text field enters insert mode"
+else
+    fail "cross-site frame: click on its field: mode events $(tail -n +$((n + 1)) "$modes" | tr '\n' ' '), $(cli eval 'JSON.stringify(window.results.cross)')"
+fi
+if command -v xdotool >/dev/null; then
+    xdotool type --delay 50 jd
+    if retry 5 frame_is cross value jd && [[ $(cli eval location.href) == "$xf" ]]; then
+        pass "cross-site frame: j and d (bound) typed into its field, nothing run"
+    else
+        fail "cross-site frame: typing jd: $(cli eval 'JSON.stringify(window.results.cross)'), now on $(cli eval location.href)"
+    fi
+else
+    fail "cross-site frame: no xdotool to type with"
+fi
+n=$(mode_lines)
+cli :click-element id plain >/dev/null
+if retry 5 mode_after "$n" 'mode.left'; then
+    pass "cross-site frame: a click on the page's button leaves insert mode"
+else
+    fail "cross-site frame: click on the button: mode events $(tail -n +$((n + 1)) "$modes" | tr '\n' ' ')"
+fi
+n=$(mode_lines)
+cli :click-element id same >/dev/null
+ok=no
+retry 5 mode_after "$n" '"mode":"insert"' && ok=yes
+n=$(mode_lines)
+cli :click-element id plain >/dev/null
+if [[ $ok == yes ]] && retry 5 mode_after "$n" 'mode.left'; then
+    pass "same-origin frame: its field enters insert mode, the page's button leaves it"
+else
+    fail "same-origin frame: entered: $ok; then $(tail -n +$((n + 1)) "$modes" | tr '\n' ' ')"
+fi
+kill "$modes_pid" 2>/dev/null
+cli ":open $xf?src=http://login.ermine-test.com/safety/signin.html" >/dev/null
+if retry 10 on_warning && retry 5 eval_is "document.body.innerText.includes('login.ermine-test.com shows a page dressed') && document.body.innerText.includes('In a frame of')" true; then
+    pass "fake sign-in in a cross-site frame: warned about, naming the frame's host"
+else
+    fail "fake sign-in in a frame: now on $(cli eval location.href)"
+fi
+cli ":open $xf?src=safety/clipboard.html%3Fbig%3Dtrap" >/dev/null
+retry 10 frame_is clip 'results.load' 'refused NotAllowedError'
+cli :click-element id cross >/dev/null
+if retry 10 on_warning && retry 5 eval_is "document.body.innerText.includes('localhost') && document.body.innerText.includes('In a frame of')" true; then
+    pass "clipboard trap in a cross-site frame: taken back, ermine://warning names localhost"
+else
+    fail "clipboard trap in a frame: now on $(cli eval location.href); $(grep -a 'copied a command' "$saf_log" | tail -n 2)"
+fi
+
 cli ":open ermine://security" >/dev/null
 if retry 10 eval_is "['continued once', 'bad.ermine-test.com', 'login.ermine-test.com', 'clipboard.html', 'ermlne-test.com'].every(t => document.body.innerText.includes(t))" true; then
     pass "ermine://security lists this run's warnings"

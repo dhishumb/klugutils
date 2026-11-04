@@ -12,8 +12,10 @@
     const href = window.location.href;
     // Ermine's own pages are privileged (their links carry the page-action token): no
     // user script runs there, whatever its @include says (nor in an about:blank frame
-    // that inherits such a page's origin).
-    if (/^(ermine|qute):/i.test(href) || /^(ermine|qute):/i.test(String(window.origin))) {
+    // that inherits such a page's origin). Nor in Chromium's (the PDF viewer is an
+    // extension frame, which a cross-site frame's session reaches).
+    const own = /^(ermine|qute|chrome|chrome-extension|devtools):/i;
+    if (own.test(href) || own.test(String(window.origin))) {
         return;
     }
     const inFrame = window.top !== window;

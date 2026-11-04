@@ -1,6 +1,7 @@
 //! Page scripts and request blocking in the shell: the greasemonkey bundle and
 //! `content.user_stylesheets` installed per tab through DevTools
-//! (`Page.addScriptToEvaluateOnNewDocument`), `:greasemonkey-reload`, the blocking
+//! (`Page.addScriptToEvaluateOnNewDocument`; in cross-site frames through their own
+//! sessions, `frames.rs`), `:greasemonkey-reload`, the blocking
 //! configuration pushed into `crate::blocking`, and `:adblock-update`.
 
 use super::*;
@@ -78,9 +79,16 @@ impl Shell {
             out.push(safety.join("\n"));
         }
         if let Some(css) = &self.user_css {
+            // A new document has no element yet when this runs: the style goes in once the
+            // parser made `<html>`. Run again (a reinstall), it replaces the text.
             out.push(format!(
-                "(function(){{var s=document.createElement('style');s.id='ermine-user-css';\
-                 s.textContent={};(document.head||document.documentElement).appendChild(s);}})();",
+                "(function(){{var css={};function add(){{\
+                 var s=document.getElementById('ermine-user-css');if(s){{s.textContent=css;return true;}}\
+                 var r=document.head||document.documentElement;if(!r)return false;\
+                 s=document.createElement('style');s.id='ermine-user-css';s.textContent=css;\
+                 r.appendChild(s);return true;}}\
+                 if(!add()){{var o=new MutationObserver(function(){{if(add())o.disconnect();}});\
+                 o.observe(document,{{childList:true}});}}}})();",
                 serde_json::to_string(css).unwrap_or_default()
             ));
         }
@@ -90,26 +98,49 @@ impl Shell {
         out
     }
 
-    /// Install the page scripts in `tab_id` (new tab, or after a reload of the sources).
+    /// Install the page scripts in `tab_id` (a new pane's browser) and have its cross-site
+    /// frames attached as they appear (`frames.rs`), each getting them too.
     pub(super) fn install_page_scripts(&mut self, tab_id: i32) {
+        self.install_scripts_in(tab_id, None);
+        self.auto_attach_frames(tab_id, None);
+    }
+
+    /// Install the page scripts in `tab_id`'s DevTools session `session` (None: the
+    /// tab's own, which covers the main frame and the frames in its process; Some: a
+    /// cross-site frame's) and note their identifiers.
+    pub(super) fn install_scripts_in(&mut self, tab_id: i32, session: Option<&str>) {
         let sources = self.page_script_sources();
-        if sources.is_empty() {
-            return;
-        }
         // Scripts for *new* documents are only injected once the Page domain is enabled on
         // the session (`runImmediately` works without it, future documents do not).
-        self.devtools_call_in(tab_id, "Page.enable", serde_json::json!({}), |_s, _r| {});
+        self.devtools_call(
+            tab_id,
+            session,
+            "Page.enable",
+            serde_json::json!({}),
+            |_s, _r| {},
+        );
         for source in sources {
-            self.devtools_call_in(
+            let owner = session.map(str::to_string);
+            self.devtools_call(
                 tab_id,
+                session,
                 "Page.addScriptToEvaluateOnNewDocument",
                 serde_json::json!({"source": source, "runImmediately": true}),
                 move |s, result| match result {
                     Ok(v) => {
-                        if let Some(id) = v.get("identifier").and_then(|i| i.as_str())
-                            && let Some(tab) = s.pane_mut(tab_id)
-                        {
-                            tab.page_scripts.push(id.to_string());
+                        let (Some(id), Some(pane)) = (
+                            v.get("identifier").and_then(|i| i.as_str()),
+                            s.pane_mut(tab_id),
+                        ) else {
+                            return;
+                        };
+                        match &owner {
+                            None => pane.page_scripts.push(id.to_string()),
+                            Some(o) => {
+                                if let Some(f) = pane.frames.iter_mut().find(|f| &f.session == o) {
+                                    f.scripts.push(id.to_string());
+                                }
+                            }
                         }
                     }
                     Err(e) => tracing::warn!("page script install in tab {tab_id}: {e}"),
@@ -118,7 +149,8 @@ impl Shell {
         }
     }
 
-    /// Replace the page scripts in every tab (takes effect on the next document load).
+    /// Replace the page scripts in every tab and in its cross-site frames (takes effect on
+    /// the next document load).
     fn reinstall_page_scripts(&mut self) {
         let ids: Vec<i32> = self
             .tabs
@@ -130,15 +162,29 @@ impl Shell {
                 .pane_mut(id)
                 .map(|t| std::mem::take(&mut t.page_scripts))
                 .unwrap_or_default();
-            for identifier in old {
-                self.devtools_call_in(
-                    id,
-                    "Page.removeScriptToEvaluateOnNewDocument",
-                    serde_json::json!({"identifier": identifier}),
-                    |_s, _r| {},
-                );
+            self.remove_scripts_in(id, None, old);
+            for session in self.frame_sessions(id) {
+                let old = self
+                    .pane_mut(id)
+                    .and_then(|p| p.frames.iter_mut().find(|f| f.session == session))
+                    .map(|f| std::mem::take(&mut f.scripts))
+                    .unwrap_or_default();
+                self.remove_scripts_in(id, Some(&session), old);
+                self.install_scripts_in(id, Some(&session));
             }
-            self.install_page_scripts(id);
+            self.install_scripts_in(id, None);
+        }
+    }
+
+    fn remove_scripts_in(&mut self, id: i32, session: Option<&str>, identifiers: Vec<String>) {
+        for identifier in identifiers {
+            self.devtools_call(
+                id,
+                session,
+                "Page.removeScriptToEvaluateOnNewDocument",
+                serde_json::json!({"identifier": identifier}),
+                |_s, _r| {},
+            );
         }
     }
 

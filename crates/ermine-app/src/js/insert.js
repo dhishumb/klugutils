@@ -33,24 +33,53 @@
         }
         return a;
     }
+    // Each document reports for itself. A cross-site frame runs in another renderer, so its
+    // messages and the page's race: a document says nothing when the focus left it for
+    // another document (`hasFocus`) or went into one of its frames (that frame reports),
+    // and a document that gets the focus back on something not editable reports `blur`.
+    var inFrame = window.top !== window;
+    function frameOwner(el) {
+        return !!el && (el.tagName === "IFRAME" || el.tagName === "FRAME");
+    }
     var lastClick = 0;
     document.addEventListener("mousedown", function () { lastClick = Date.now(); }, true);
     document.addEventListener("focusin", function (e) {
-        if (editable(target(e))) {
-            console.log("__ermine:focus:" + (Date.now() - lastClick < 1000 ? "click" : "auto"));
+        if (!editable(target(e))) {
+            return;
         }
+        var click = Date.now() - lastClick < 1000;
+        // A script focusing a field of a frame the user is not in.
+        if (inFrame && !click && !document.hasFocus()) {
+            return;
+        }
+        console.log("__ermine:focus:" + (click ? "click" : "auto"));
     }, true);
+    function settled() {
+        var a = active();
+        if (document.hasFocus() && !frameOwner(a) && !editable(a)) {
+            console.log("__ermine:blur");
+        }
+    }
     document.addEventListener("focusout", function (e) {
-        if (editable(target(e))) {
-            setTimeout(function () {
-                if (!editable(active())) {
-                    console.log("__ermine:blur");
-                }
-            }, 0);
+        var t = target(e);
+        if (editable(t) || frameOwner(t)) {
+            setTimeout(settled, 0);
         }
     }, true);
+    // The focus coming back from a child frame (no element of this document gets a focus
+    // event when it lands on something unfocusable), or a frame getting it.
+    var childFocused = false;
+    window.addEventListener("blur", function () {
+        setTimeout(function () { childFocused = document.hasFocus(); }, 0);
+    });
+    window.addEventListener("focus", function () {
+        if (inFrame || childFocused) {
+            setTimeout(settled, 0);
+        }
+        childFocused = false;
+    });
     function check() {
-        if (editable(active())) {
+        if (editable(active()) && (!inFrame || document.hasFocus())) {
             console.log("__ermine:focus:load");
         }
     }

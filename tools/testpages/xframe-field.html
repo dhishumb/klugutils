@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>xframe field</title>
+<!-- Framed by xframe.html: one text field filling the frame (so a click on the frame's
+     centre lands in it). Reports {loaded, ermine, css, value, focused} to the parent as
+     results[name]. -->
+<style>
+  html, body { margin: 0; height: 100%; }
+  input { box-sizing: border-box; width: 100%; height: 100%; font-size: 20px; }
+</style>
+<input id="f" placeholder="a field in a frame">
+<script>
+const name = new URLSearchParams(location.search).get("name") || "frame";
+const f = document.getElementById("f");
+function report() {
+  // Nested (xframe.html?src=URL of another xframe.html) it reports to the top page too,
+  // as NAME-nested.
+  const to = top === parent ? [[parent, name]] : [[parent, name], [top, name + "-nested"]];
+  for (const [w, key] of to) w.postMessage({
+    xframe: key,
+    loaded: document.readyState === "complete",
+    host: location.host,
+    ermine: !!window.__ermine_insert,
+    css: !!document.getElementById("ermine-user-css"),
+    value: f.value,
+    focused: document.activeElement === f && document.hasFocus(),
+  }, "*");
+}
+for (const ev of ["input", "focus", "blur"]) {
+  f.addEventListener(ev, () => setTimeout(report, 0));
+}
+addEventListener("load", report);
+// A later check (user stylesheets applied while the page is open).
+setInterval(report, 500);
+</script>

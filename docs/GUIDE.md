@@ -110,7 +110,8 @@ The statusbar shows the mode. Keys mean different things in each.
 Insert mode follows the page: clicking a text field enters it
 (`input.insert_mode.auto_enter`), a field the page focuses by itself does not, unless
 `input.insert_mode.auto_load` is on. Leaving the field leaves insert mode
-(`input.insert_mode.auto_leave`). Pane and tab chords (`<Meta-...>`) keep working in insert
+(`input.insert_mode.auto_leave`). This holds for a field in a frame of another site too
+(a card form, a comment box, an embedded sign-in). Pane and tab chords (`<Meta-...>`) keep working in insert
 mode, except the ones a text field needs (see [Copy and paste](#copy-and-paste)).
 
 `<Escape>` in normal mode runs its binding (clear the keychain and the search highlights,
@@ -165,7 +166,8 @@ match, press `v` then `y` (see [Caret mode](#caret-mode)).
 ## Hints
 
 `f` labels every link and button; type a label to click it. Labels reach into web
-components and above open dialogs and popovers. `:hint GROUP TARGET` picks what to label and
+components and above open dialogs and popovers, and into frames of the page's own site,
+not into frames of other sites (an embedded video's controls, a card form). `:hint GROUP TARGET` picks what to label and
 what to do with it:
 
 - groups: `all`, `links`, `images`, `media`, `url`, `inputs`, plus your own in
@@ -417,7 +419,8 @@ at `ermine://spawn-output`, `-d` detaches it.
 
 Greasemonkey scripts (`*.js` with a `==UserScript==` header) go in `~/.ermine/greasemonkey/`;
 `:greasemonkey-reload` picks up changes. `content.user_stylesheets` adds CSS files to every
-page.
+page. Both reach every frame, frames of other sites included; a script with `@noframes`
+runs only in the page itself.
 
 ## Blocking ads
 

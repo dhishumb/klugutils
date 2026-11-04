@@ -32,6 +32,7 @@ mod discard;
 mod downloads;
 mod extra;
 mod fileselect;
+mod frames;
 pub use downloads::DOWNLOAD_ROW_H;
 mod hints;
 mod marks;
@@ -572,6 +573,8 @@ pub struct Pane {
     devtools: Option<Registration>,
     /// DevTools identifiers of the page scripts (greasemonkey, user stylesheets) installed.
     page_scripts: Vec<String>,
+    /// The DevTools sessions of its cross-site frames and their page scripts (`frames.rs`).
+    frames: Vec<frames::FrameSession>,
 }
 
 /// A popup CEF is creating as a child view of window `window` (`Shell::popup_parent`).
@@ -2124,6 +2127,19 @@ impl Shell {
         params: serde_json::Value,
         callback: impl FnOnce(&mut Shell, Result<serde_json::Value, String>) + 'static,
     ) {
+        self.devtools_call(tab_id, None, method, params, callback);
+    }
+
+    /// `devtools_call_in` to the flattened session `session` of a frame in the tab (None:
+    /// the tab's own session). Answers come with the same message id (`frames::route`).
+    fn devtools_call(
+        &mut self,
+        tab_id: i32,
+        session: Option<&str>,
+        method: &str,
+        params: serde_json::Value,
+        callback: impl FnOnce(&mut Shell, Result<serde_json::Value, String>) + 'static,
+    ) {
         let Some(tab) = self.pane_mut(tab_id) else {
             return callback(self, Err("no tab".into()));
         };
@@ -2139,12 +2155,7 @@ impl Shell {
         }
         self.next_js_id += 1;
         let id = self.next_js_id;
-        let message = serde_json::json!({
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        let bytes = serde_json::to_vec(&message).expect("json");
+        let bytes = frames::message(id, session, method, params);
         if host.send_dev_tools_message(Some(&bytes)) == 0 {
             return callback(self, Err("DevTools rejected the message".into()));
         }
@@ -5081,6 +5092,39 @@ wrap_dev_tools_message_observer! {
     struct ErmineDevToolsObserver;
 
     impl DevToolsMessageObserver {
+        /// The cross-site frames' sessions (`frames.rs`): their target events and the
+        /// answers to calls sent to them, which CEF's parser cannot read. Everything else
+        /// goes on to CEF (a prefix check, no parse).
+        fn on_dev_tools_message(
+            &self,
+            browser: Option<&mut Browser>,
+            message: Option<&[u8]>,
+        ) -> ::std::os::raw::c_int {
+            let Some(message) = message else { return 0 };
+            match frames::route(message) {
+                frames::Route::Pass => 0,
+                frames::Route::Attached(a) => {
+                    let (id, at) = (browser_id(browser), Instant::now());
+                    call_on_main(move |s| s.frame_attached(id, a, at));
+                    1
+                }
+                frames::Route::Detached { session } => {
+                    let id = browser_id(browser);
+                    call_on_main(move |s| s.frame_detached(id, &session));
+                    1
+                }
+                frames::Route::Answer { id: message_id, success, result } => {
+                    send(UserEvent::Browser(BrowserEvent::JsResult {
+                        id: browser_id(browser),
+                        message_id,
+                        success,
+                        result,
+                    }));
+                    1
+                }
+            }
+        }
+
         fn on_dev_tools_method_result(
             &self,
             browser: Option<&mut Browser>,
