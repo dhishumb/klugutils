@@ -42,6 +42,26 @@ new defaults. Then, where the release download gets a 404: `gh release
 download models-v2 -R dhishumb/kludge -p 'llama3.2-3b-v2.tar.gz' &&
 kludge fetch-models --llm --from llama3.2-3b-v2.tar.gz`.
 
+### Fixed
+
+- HTTP: a request open in a second window kept its old copy after the
+  first window saved it, so a send there went out with the old URL,
+  headers or body. An open request tab with no unsaved edits now takes
+  the saved request as soon as the other window's save lands - the tab
+  in front and the ones behind it, response and sub-tab kept. A tab with
+  unsaved edits keeps them and is marked `+!` (`saved in another window
+  since your edit - S overwrites it`); a request deleted or renamed in
+  the other window leaves the tab an unsaved draft.
+
+### Changed
+
+- HTTP: unsaved is evident. The request pane's border says ` unsaved -
+  S saves ` (yellow) while the tab in front has unsaved edits, a send
+  from such a tab says `sent unsaved edits - S saves them for every
+  window`, and `S` says `saved - every window has it now`. The request
+  pane's `?` Here section leads with what `S` shares. See
+  `docs/guides/http.md`, "Saving and other windows".
+
 ## [6.4.0] — 2026-11-04
 
 ### Added
@@ -80,26 +100,6 @@ kludge fetch-models --llm --from llama3.2-3b-v2.tar.gz`.
 --upgrade && kludge server restart`. **Protocol 18** (`HttpCurlImport` /
 `HttpCurlImported`): the restart is needed; an old server refuses the
 new client with that advice. Nothing else to do.
-
-### Fixed
-
-- HTTP: a request open in a second window kept its old copy after the
-  first window saved it, so a send there went out with the old URL,
-  headers or body. An open request tab with no unsaved edits now takes
-  the saved request as soon as the other window's save lands - the tab
-  in front and the ones behind it, response and sub-tab kept. A tab with
-  unsaved edits keeps them and is marked `+!` (`saved in another window
-  since your edit - S overwrites it`); a request deleted or renamed in
-  the other window leaves the tab an unsaved draft.
-
-### Changed
-
-- HTTP: unsaved is evident. The request pane's border says ` unsaved -
-  S saves ` (yellow) while the tab in front has unsaved edits, a send
-  from such a tab says `sent unsaved edits - S saves them for every
-  window`, and `S` says `saved - every window has it now`. The request
-  pane's `?` Here section leads with what `S` shares. See
-  `docs/guides/http.md`, "Saving and other windows".
 
 ## [6.3.1] — 2026-11-04
 
