@@ -6,6 +6,8 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [6.3.0] — 2026-11-04
+
 The in-process local model answers chat turns: questions about kludge
 and small unit tests (docs/plans/local-chat.md). Nothing changes until a
 `kind = "local"` agent holds the `help` role; Copilot's prompt is byte
@@ -54,9 +56,14 @@ for byte what it was.
 - A `help`-role `local` agent no longer gets the chat's code RAG (2,000
   tokens) unless `chat_rag_tokens` asks for it.
 
-Upgrading: nothing to do. To move kludge questions to the local model,
-add `"help"` to the `local` agent's roles (docs/guides/local-model.md,
-section 4); removing it again is the rollback.
+### Upgrading
+
+`git fetch --tags && git checkout v6.3.0 && ./scripts/install.sh
+--upgrade && kludge server restart`. The protocol is unchanged (v17).
+Nothing else to do: the help index builds itself on the first local help
+turn. To move kludge questions to the local model, add `"help"` to the
+`local` agent's roles (docs/guides/local-model.md, section 4); removing
+it again is the rollback.
 
 ## [6.2.0] — 2026-11-03
 
