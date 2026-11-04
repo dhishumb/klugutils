@@ -20,8 +20,8 @@ use objc2::MainThreadMarker;
 use objc2_application_services::AXError;
 use objc2_core_foundation::{CFArray, CFRetained, CFString, CGPoint, CGSize};
 use tatami_core::{
-    AppInfo, EventSink, KeySink, MenuItem, MonitorInfo, OverlayContent, Platform, PlatformError,
-    PlatformEvent, SetOrder, Shape, WindowInfo,
+    AppInfo, EventSink, KeySink, LiveWindow, MenuItem, MonitorInfo, OverlayContent, Platform,
+    PlatformError, PlatformEvent, SetOrder, Shape, WindowInfo,
 };
 use tatami_protocol::{Rect, WindowHandle};
 
@@ -288,11 +288,21 @@ impl Platform for MacPlatform {
         pid > 0 && matches!(kill(Pid::from_raw(pid), None), Ok(()) | Err(Errno::EPERM))
     }
 
-    fn live_windows(&self) -> Vec<WindowHandle> {
-        apps::all_window_ids()
+    fn live_windows(&self) -> Vec<LiveWindow> {
+        apps::all_windows()
             .into_iter()
-            .map(|id| WindowHandle(u64::from(id)))
+            .map(|(id, on_screen)| LiveWindow {
+                handle: WindowHandle(u64::from(id)),
+                on_screen,
+            })
             .collect()
+    }
+
+    /// Asked of the element: the window is on a Space of its own, which
+    /// the app's `AXWindows` does not list from any other.
+    fn window_fullscreen(&self, w: WindowHandle) -> Option<bool> {
+        let (_, el) = self.shared.win(w).ok()?;
+        el.attr_bool("AXFullScreen").ok()
     }
 
     fn window_shape(&self, w: WindowHandle) -> Option<Shape> {

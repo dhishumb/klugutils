@@ -227,7 +227,11 @@ monitor's visible area, the rest of the workspace stays laid out behind
 it, and `alt+f` again puts it back. Focus keys still work while a window
 is fullscreen; the newly focused tile is raised over it. macOS's own
 green-button fullscreen takes the window out of tatami's hands until it
-leaves that mode.
+leaves that mode; its pane closes behind it. From such a window a
+direction key goes back to its workspace's tiles, and `alt+<n>` for
+that same workspace brings the desktop back. A window that is hidden
+(Cmd-H, or put away by its app without closing, as Teams does) gives
+up its pane within a few seconds and gets it back when shown again.
 
 **Float** (`alt+t`) takes a window out of the tree where it is; `alt+t`
 again tiles it back beside the focused tile.

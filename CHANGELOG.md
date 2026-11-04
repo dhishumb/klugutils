@@ -6,6 +6,35 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **Keys work again while an app is in macOS fullscreen, and its window
+  leaves no hole.** tatami looked for a green-button fullscreen window
+  in its app's window list, and macOS leaves a window that sits on its
+  own fullscreen Space out of that list. The window was never seen as
+  fullscreen: it stayed a tile the size of the whole monitor, an empty
+  hole on the desktop with the other tiles squeezed beside it, and the
+  keys acted on that layout behind the fullscreen app. tatami now asks
+  the window itself, when its frame changes and on every 3 s rescan.
+  From a fullscreen window a direction key goes back to its workspace's
+  tiles, and `alt+<n>` for the workspace behind it brings the desktop
+  back.
+- **A hidden window no longer holds an empty pane.** An app hidden with
+  Cmd-H, or a Teams window "closed" to the background, still exists, so
+  it kept its tile: a pane nobody could see into. Off screen on two
+  rescans in a row (3 s apart), such a window now leaves the layout,
+  the way a minimized one does, and gets its pane back when it is shown
+  or focused again. Windows behind a fullscreen app, or around a screen
+  lock, are off screen too and are left alone. `tatami list-windows`
+  marks such a window `hidden` (`"hidden": true` in `--json`).
+- **Switching workspaces no longer leaves a window in front.** Hiding a
+  workspace moves its windows into a corner, and the move was taken as
+  done whatever the app did with it. An app that ignored or errored on
+  that one write stayed on screen over the workspace you
+  switched to, until you switched away and back. A hide that does not
+  land is now written again, like any other frame, and checked even for
+  a window with a known minimum size.
+
 ## [1.3.1] - 2026-10-24
 
 ### Fixed

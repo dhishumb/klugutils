@@ -44,6 +44,16 @@ pub struct WindowInfo {
     pub shape: Shape,
 }
 
+/// A window the window server has, and whether it is on screen: ordered
+/// in on a Space being shown. A parked window is on screen; one whose app
+/// is hidden, one put away without being closed (Teams' close button),
+/// and every window behind a fullscreen Space are not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveWindow {
+    pub handle: WindowHandle,
+    pub on_screen: bool,
+}
+
 /// What a window says about its own shape: the evidence that it is a
 /// dialog (a reminder, a permissions prompt, a settings sheet that calls
 /// itself a standard window) rather than a document.
@@ -281,7 +291,12 @@ pub trait Platform {
     /// app) does not always send the destroy notification for a closed
     /// window, so the window server, which needs no Accessibility, is
     /// what says whether a window still exists.
-    fn live_windows(&self) -> Vec<WindowHandle>;
+    fn live_windows(&self) -> Vec<LiveWindow>;
+    /// Whether the window is in macOS native fullscreen, asked of the
+    /// window itself; `None` when it does not answer. Such a window is on
+    /// a Space of its own, and its app's window list (current Space only)
+    /// does not have it.
+    fn window_fullscreen(&self, w: WindowHandle) -> Option<bool>;
     /// The window's shape as it reports it now; `None` for a window that
     /// is gone or an app that does not answer.
     fn window_shape(&self, w: WindowHandle) -> Option<Shape>;

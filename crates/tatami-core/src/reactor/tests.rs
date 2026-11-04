@@ -3626,3 +3626,239 @@ fn the_overview_is_a_list_and_shows_its_keys_only_on_request() {
     assert!(d.iter().any(|x| x.contains("workspace 1 *")), "{d:?}");
     assert!(d.iter().any(|x| x.contains("workspace 2")), "{d:?}");
 }
+
+/// Two tiles on workspace 1 and a third alone on workspace 2, shown.
+fn two_and_one() -> (T, Vec<WindowHandle>) {
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0), mon("m2", W)],
+        &[
+            win("com.outlook", "outlook", 0.0),
+            win("com.teams", "teams", 300.0),
+            win("com.bruno", "bruno", 600.0),
+        ],
+    );
+    t.focus(h[2]);
+    t.ok("move-node-to-workspace 2");
+    t.ok("workspace 2");
+    assert_eq!(t.frame(h[2]), r(0.0, 0.0, W, H), "bruno has workspace 2");
+    (t, h)
+}
+
+#[test]
+fn a_hide_that_does_not_land_is_asked_again() {
+    // Back on workspace 1, Bruno stayed in front of it: its parking write
+    // answered success and changed nothing, and any frame read back after
+    // a parking write was taken for done.
+    let (mut t, h) = two_and_one();
+    t.fake().set_behaviour(
+        h[2],
+        Behaviour {
+            drop_writes: 1,
+            ..Default::default()
+        },
+    );
+    t.ok("workspace 1");
+    let mons = [r(0.0, 0.0, W, H), r(W, 0.0, W, H)];
+    assert!(
+        is_parked(&t.frame(h[2]), &mons),
+        "bruno is hidden: {:?}",
+        t.frame(h[2])
+    );
+    assert_eq!(t.frame(h[0]), r(0.0, 0.0, 500.0, H));
+    assert_eq!(t.frame(h[1]), r(500.0, 0.0, 500.0, H));
+}
+
+#[test]
+fn a_hide_that_errors_is_tried_again() {
+    let (mut t, h) = two_and_one();
+    t.fake().set_behaviour(
+        h[2],
+        Behaviour {
+            error_writes: 1,
+            ..Default::default()
+        },
+    );
+    t.ok("workspace 1");
+    let mons = [r(0.0, 0.0, W, H), r(W, 0.0, W, H)];
+    assert!(
+        is_parked(&t.frame(h[2]), &mons),
+        "bruno is hidden: {:?}",
+        t.frame(h[2])
+    );
+}
+
+#[test]
+fn a_window_with_a_known_minimum_is_still_checked_when_hidden() {
+    // A refused size skips the read-back of later writes, which is right
+    // for a size and wrong for a hide.
+    let (mut t, h) = two_and_one();
+    let id = t.r.by_handle[&h[2]];
+    t.r.wins[id].stubborn_until = Some(t.now + super::STUBBORN_FOR);
+    t.r.wins[id].w.stubborn = Some(Size { w: W, h: 0.0 });
+    t.fake().set_behaviour(
+        h[2],
+        Behaviour {
+            drop_writes: 1,
+            ..Default::default()
+        },
+    );
+    t.ok("workspace 1");
+    let mons = [r(0.0, 0.0, W, H), r(W, 0.0, W, H)];
+    assert!(
+        is_parked(&t.frame(h[2]), &mons),
+        "bruno is hidden: {:?}",
+        t.frame(h[2])
+    );
+}
+
+/// A monitor with a menu bar: its visible area is not its whole frame,
+/// so only native fullscreen covers the whole frame.
+fn mon_bar(uuid: &str, x: f64) -> MonitorInfo {
+    MonitorInfo {
+        visible: Rect::new(x, 25.0, W, H - 25.0),
+        ..mon(uuid, x)
+    }
+}
+
+#[test]
+fn native_fullscreen_is_seen_although_the_app_no_longer_lists_the_window() {
+    // From the desktop, an app's window list leaves out a window on its
+    // own fullscreen Space. Looked up there, the window was never found:
+    // it stayed a tile the size of the monitor, a hole in the desktop,
+    // and the keys acted on a layout nobody could see.
+    let (f, h) = fake_with(
+        vec![mon_bar("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    let mut t = start(f, cfg(), None);
+    // The frame event comes while a write of ours is still being checked
+    // (the app has not answered it yet).
+    t.focus(h[0]);
+    t.fake().set_behaviour(
+        h[0],
+        Behaviour {
+            drop_writes: 1,
+            ..Default::default()
+        },
+    );
+    let (_, o) =
+        t.r.handle_request(&["resize".into(), "width".into(), "+50".into()], t.now);
+    t.out.extend(o);
+    t.fake()
+        .set_native_fullscreen(h[0], true, r(0.0, 0.0, W, H));
+    t.pump();
+    let id = t.r.by_handle[&h[0]];
+    assert_eq!(
+        t.r.wins[id].w.kind,
+        WindowKind::NativeFullscreen,
+        "seen on the event, not seconds later on a rescan"
+    );
+    t.settle();
+    assert_eq!(
+        t.frame(h[1]),
+        r(0.0, 25.0, W, H - 25.0),
+        "b has the desktop"
+    );
+    // Behind the fullscreen Space, b is off screen; that is not hidden.
+    t.elapse(super::APP_SCAN_EVERY);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.elapse(super::APP_SCAN_EVERY);
+    assert!(!t.r.wins[t.r.by_handle[&h[1]]].w.hidden, "b is not hidden");
+    t.fake()
+        .set_native_fullscreen(h[0], false, r(100.0, 100.0, 300.0, 300.0));
+    t.settle();
+    assert_eq!(t.r.wins[id].w.kind, WindowKind::Tiled);
+    assert_eq!(t.order().len(), 2);
+}
+
+#[test]
+fn a_missed_fullscreen_event_is_caught_on_the_rescan() {
+    let (f, h) = fake_with(
+        vec![mon_bar("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    let mut t = start(f, cfg(), None);
+    t.fake()
+        .set_native_fullscreen(h[0], true, r(0.0, 0.0, W, H));
+    // The move and resize events never arrive.
+    t.fake().take_events();
+    let id = t.r.by_handle[&h[0]];
+    t.r.wins[id].w.frame = r(0.0, 0.0, W, H);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(t.r.wins[id].w.kind, WindowKind::NativeFullscreen);
+    assert_eq!(t.frame(h[1]), r(0.0, 25.0, W, H - 25.0));
+}
+
+#[test]
+fn keys_act_from_a_native_fullscreen_window() {
+    // Focus on a window in native fullscreen: a direction found no
+    // neighbour on its own Space and every key looked dead.
+    let (f, h) = fake_with(
+        vec![mon_bar("m1", 0.0)],
+        &[win("com.a", "a", 0.0), win("com.b", "b", 400.0)],
+    );
+    let mut t = start(f, cfg(), None);
+    t.fake()
+        .set_native_fullscreen(h[0], true, r(0.0, 0.0, W, H));
+    t.settle();
+    t.focus(h[0]);
+    assert_eq!(t.focused(), Some(h[0]));
+    t.calls();
+    t.ok("focus left");
+    assert_eq!(t.focused(), Some(h[1]), "back to the workspace's tile");
+    assert!(t.calls().contains(&FakeCall::Raise(h[1])));
+    // `workspace 1` is a no-op on the desktop; from fullscreen it brings
+    // the desktop back.
+    t.focus(h[0]);
+    t.calls();
+    t.ok("workspace 1");
+    assert!(t.calls().contains(&FakeCall::Raise(h[1])));
+}
+
+#[test]
+fn a_hidden_window_leaves_the_layout_and_rejoins_when_shown() {
+    // Cmd-H, or Teams' close button that only puts the window away: no
+    // AX event says so, the window server still lists it, and as a tile
+    // it was a hole half the monitor wide.
+    let (mut t, h) = setup(
+        vec![mon_bar("m1", 0.0)],
+        &[
+            win("com.outlook", "outlook", 0.0),
+            win("com.teams", "teams", 400.0),
+        ],
+    );
+    t.fake().set_hidden(h[1], true);
+    t.elapse(super::APP_SCAN_EVERY);
+    assert_eq!(t.frame(h[0]).w, 500.0, "one look is not enough");
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(
+        t.frame(h[0]),
+        r(0.0, 25.0, W, H - 25.0),
+        "outlook has the monitor"
+    );
+    assert_eq!(t.order(), vec!["outlook"]);
+    let listed = t.run("list-windows --all").stdout;
+    assert!(
+        listed
+            .lines()
+            .any(|l| l.contains("teams") && l.ends_with(" hidden")),
+        "{listed}"
+    );
+    t.fake().set_hidden(h[1], false);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(t.order().len(), 2);
+    assert_eq!(t.frame(h[0]).w, 500.0);
+    // Cmd-Tab to it brings it back at once.
+    t.fake().set_hidden(h[1], true);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(t.order(), vec!["outlook"]);
+    t.fake().set_hidden(h[1], false);
+    t.focus(h[1]);
+    assert_eq!(t.order().len(), 2);
+    assert_eq!(t.frame(h[1]).w, 500.0);
+}

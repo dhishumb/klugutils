@@ -31,8 +31,8 @@ use crate::ids::{MonitorId, NodeId, WindowId, WorkspaceId};
 use crate::layout::{self, Gaps, Insets, Placement};
 use crate::parking::{self, Corner};
 use crate::platform::{
-    AppInfo, KeyDisposition, MenuItem, Mods, MonitorInfo, OverlayContent, OverlayRow, Platform,
-    PlatformError, PlatformEvent, RawKeyEvent, SetOrder, WindowInfo, distinct_screens,
+    AppInfo, KeyDisposition, LiveWindow, MenuItem, Mods, MonitorInfo, OverlayContent, OverlayRow,
+    Platform, PlatformError, PlatformEvent, RawKeyEvent, SetOrder, WindowInfo, distinct_screens,
 };
 use crate::tree::Tree;
 use crate::window::{Window, WindowKind};
@@ -112,6 +112,10 @@ const STUBBORN_FOR: Duration = Duration::from_secs(30);
 /// as a dialog, and a main window floating with the keys dead to it is
 /// the thing tatami must never do.
 const SHAPE_RECHECK_FOR: Duration = Duration::from_secs(10);
+/// Rescans in a row a window must be off screen before it is taken for
+/// hidden. An app shows a new window a moment after creating it, and a
+/// Space switch takes a moment too; one look is not enough.
+const HIDDEN_AFTER: u8 = 2;
 /// How long the overview's highlight rests on a window before its hidden
 /// workspace is shown: long enough to arrow past, short enough to feel
 /// like a glance.
@@ -160,6 +164,8 @@ struct Managed {
     last_refused: Option<tatami_protocol::Size>,
     /// Floated on the window's own word; asked again until then.
     shape_until: Option<Instant>,
+    /// Rescans in a row that found it off screen (`HIDDEN_AFTER`).
+    off_screen: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -2605,16 +2611,98 @@ impl<P: Platform> Reactor<P> {
         }
         let ours: Vec<(WindowId, WindowHandle)> =
             self.wins.iter().map(|(id, m)| (id, m.w.handle)).collect();
-        if !ours.iter().any(|(_, h)| live.contains(h)) {
+        let listed = |h: WindowHandle| live.iter().any(|l| l.handle == h);
+        if !ours.iter().any(|&(_, h)| listed(h)) {
             return;
         }
         for (id, h) in ours {
-            if !live.contains(&h) {
+            if !listed(h) {
                 let m = &self.wins[id].w;
                 tracing::info!(app = %m.app_name, title = %m.title, "the window server no longer has the window; forgetting it");
                 self.forget_window(id);
             }
         }
+        self.sweep_hidden_windows(&live);
+        self.sweep_native_fullscreen();
+    }
+
+    /// A window its app hid (Cmd-H) or put away without closing it (Teams'
+    /// close button) stays in the window server's list, off screen, and
+    /// kept as a tile it was a hole in the layout that nobody could see
+    /// into. Off screen on `HIDDEN_AFTER` rescans in a row it leaves the
+    /// layout, as a minimized window does; back on screen it rejoins.
+    /// Believed only for a monitor where another window of ours is on
+    /// screen (a parked one counts): behind a fullscreen Space, or around
+    /// a lock, every window is off screen and none of them is hidden. A
+    /// window covering a whole monitor may be a fullscreen Space's own and
+    /// is no such evidence.
+    fn sweep_hidden_windows(&mut self, live: &[LiveWindow]) {
+        let on = |h: WindowHandle| live.iter().any(|l| l.handle == h && l.on_screen);
+        let mut answering: Vec<MonitorId> = Vec::new();
+        for m in self.wins.values() {
+            let mon = self.ws_monitor(m.ws);
+            if m.w.kind != WindowKind::NativeFullscreen
+                && !m.w.minimized
+                && on(m.w.handle)
+                && !self.covers_monitor(&m.w.frame)
+                && !answering.contains(&mon)
+            {
+                answering.push(mon);
+            }
+        }
+        let ids: Vec<WindowId> = self.wins.keys().collect();
+        for id in ids {
+            let mon = self.ws_monitor(self.wins[id].ws);
+            let m = &mut self.wins[id];
+            if m.w.minimized || !(m.w.kind.in_tree() || m.w.kind == WindowKind::Floating) {
+                m.off_screen = 0;
+                continue;
+            }
+            if on(m.w.handle) {
+                m.off_screen = 0;
+                if m.w.hidden {
+                    tracing::info!(app = %m.w.app_name, title = %m.w.title, "a hidden window is back on screen; tiling it again");
+                    self.set_away(id, |w| w.hidden = false);
+                }
+                continue;
+            }
+            if m.w.hidden || !answering.contains(&mon) {
+                continue;
+            }
+            m.off_screen = m.off_screen.saturating_add(1);
+            if m.off_screen >= HIDDEN_AFTER {
+                tracing::info!(app = %m.w.app_name, title = %m.w.title, "window is on no screen (its app hid it); taking it out of the layout");
+                self.set_away(id, |w| w.hidden = true);
+            }
+        }
+    }
+
+    /// A frame event is the usual sign of native fullscreen coming or
+    /// going, but one can be missed (it arrives while a write of ours is
+    /// in flight, or the app sends none); a tile filling its whole monitor,
+    /// and every window already in fullscreen, are asked again here.
+    fn sweep_native_fullscreen(&mut self) {
+        let due: Vec<WindowId> = self
+            .wins
+            .iter()
+            .filter(|(_, m)| {
+                m.w.kind == WindowKind::NativeFullscreen
+                    || (m.w.kind.in_tree() && !m.w.away() && self.covers_monitor(&m.w.frame))
+            })
+            .map(|(id, _)| id)
+            .collect();
+        for id in due {
+            self.check_native_fullscreen(id);
+        }
+    }
+
+    /// `r` is some monitor's whole frame, menu bar and all: what a native
+    /// fullscreen window looks like. A tile does only when it is alone on
+    /// a monitor with no menu bar and no gaps.
+    fn covers_monitor(&self, r: &Rect) -> bool {
+        self.monitors
+            .values()
+            .any(|m| m.info.frame.approx_eq(r, MATCH_EPS))
     }
 
     /// Windows floated on their own word are asked again; one that no
@@ -2829,6 +2917,7 @@ impl<P: Platform> Reactor<P> {
             stubborn_until: None,
             last_refused: None,
             shape_until: on_word.then(|| self.now + SHAPE_RECHECK_FOR),
+            off_screen: 0,
         });
         self.by_handle.insert(handle, id);
         self.dirty = true;
@@ -2972,10 +3061,19 @@ impl<P: Platform> Reactor<P> {
         let Some(id) = self.by_handle.get(&h).copied() else {
             return;
         };
-        if self.wins[id].w.minimized == on {
+        self.set_away(id, |w| w.minimized = on);
+    }
+
+    /// Change what keeps a window out of sight (`f` sets `minimized` or
+    /// `hidden`). Going out of sight it leaves its workspace's layout;
+    /// coming back it rejoins after the focused window.
+    fn set_away(&mut self, id: WindowId, f: impl FnOnce(&mut Window)) {
+        let was = self.wins[id].w.away();
+        f(&mut self.wins[id].w);
+        let on = self.wins[id].w.away();
+        if was == on {
             return;
         }
-        self.wins[id].w.minimized = on;
         let ws = self.wins[id].ws;
         if on {
             self.detach(id);
@@ -3108,20 +3206,10 @@ impl<P: Platform> Reactor<P> {
 
     /// Focus what `ws` last had focused, or clear focus if it is empty.
     fn focus_ws(&mut self, ws: WorkspaceId) {
-        let Some(w) = self.workspaces.get(ws) else {
+        if !self.workspaces.contains_key(ws) {
             return;
-        };
-        let target = w
-            .focused
-            .and_then(|l| self.tree.window_of(l))
-            .or_else(|| {
-                self.tree
-                    .leaves(w.root)
-                    .into_iter()
-                    .find_map(|l| self.tree.window_of(l))
-            })
-            .or_else(|| w.floating.first().copied());
-        match target {
+        }
+        match self.ws_target(ws) {
             Some(id) => self.focus_window(id),
             None => {
                 self.focused_monitor = self.ws_monitor(ws);
@@ -3131,6 +3219,21 @@ impl<P: Platform> Reactor<P> {
                 self.broadcast_focus();
             }
         }
+    }
+
+    /// The window `ws` last had focused, else its first tile, else its
+    /// first float.
+    pub(crate) fn ws_target(&self, ws: WorkspaceId) -> Option<WindowId> {
+        let w = self.workspaces.get(ws)?;
+        w.focused
+            .and_then(|l| self.tree.window_of(l))
+            .or_else(|| {
+                self.tree
+                    .leaves(w.root)
+                    .into_iter()
+                    .find_map(|l| self.tree.window_of(l))
+            })
+            .or_else(|| w.floating.first().copied())
     }
 
     fn on_window_focused(&mut self, h: WindowHandle) {
@@ -3143,8 +3246,21 @@ impl<P: Platform> Reactor<P> {
             return;
         };
         let ws = self.wins[id].ws;
+        // A native fullscreen window is on a Space of its own, not on its
+        // workspace: focus is recorded, so the keys start from it, but no
+        // workspace is switched for it.
+        if self.wins[id].w.kind == WindowKind::NativeFullscreen {
+            self.note_focused(id);
+            return;
+        }
         if !self.wins[id].w.kind.in_tree() && self.wins[id].w.kind != WindowKind::Floating {
             return;
+        }
+        // Focus reaching a window taken for hidden: its app is showing it
+        // again (Cmd-Tab to a hidden app, Teams reopened from the Dock).
+        if self.wins[id].w.hidden {
+            self.wins[id].off_screen = 0;
+            self.set_away(id, |w| w.hidden = false);
         }
         if self.enabled && !self.model.is_visible(ws) {
             // A parked window of the app we just raised another window of:
@@ -3344,7 +3460,13 @@ impl<P: Platform> Reactor<P> {
             return false;
         }
         m.w.expected = Some(rect);
-        let stubborn = m.stubborn_until.is_some_and(|t| t > self.now);
+        // A known minimum makes a size write not worth checking, but
+        // hiding a window or showing it again always is: one that stays
+        // put covers the workspace switched to, or leaves a hole in it.
+        let mons: Vec<Rect> = self.monitors.values().map(|m| m.info.frame).collect();
+        let parking = parking::is_parked(&rect, &mons) || parking::is_parked(&cur, &mons);
+        let m = &mut self.wins[id];
+        let stubborn = !parking && m.stubborn_until.is_some_and(|t| t > self.now);
         let t0 = Instant::now();
         // Position first, then size, then position again: an app that clamps
         // the window to the screen (Chrome) would otherwise refuse a grow from
@@ -3465,12 +3587,15 @@ impl<P: Platform> Reactor<P> {
                 m.w.frame = actual;
                 m.w.expected = None;
                 self.txs.swap_remove(i);
-            } else if parking::is_parked(&tx.target, &mons) {
+            } else if parking::is_parked(&tx.target, &mons) && parking::is_parked(&actual, &mons) {
                 // A parking write asks for the window's own size off the
                 // edge of its monitor, and macOS clamps a window taller
                 // than that screen (a laptop after undocking) to fit. That
                 // says nothing about what the app accepts; the window is
-                // hidden, so wherever it landed is fine.
+                // hidden, so wherever it landed is fine. A window that did
+                // not land parked at all is not hidden, and is asked again
+                // like any other: taken as done, it stayed in front of the
+                // workspace switched to until the next switch.
                 m.w.frame = actual;
                 m.w.expected = None;
                 self.txs.swap_remove(i);
@@ -3522,6 +3647,19 @@ impl<P: Platform> Reactor<P> {
                     }
                 }
                 i += 1;
+            } else if parking::is_parked(&tx.target, &mons) {
+                // Three writes and still on screen. Nothing about its size
+                // is learned from a parking write; the next layout of its
+                // workspace, or its next move, asks again.
+                tracing::warn!(
+                    app = %m.w.app_name,
+                    title = %m.w.title,
+                    got = ?actual,
+                    "window will not hide"
+                );
+                m.w.frame = actual;
+                m.w.expected = None;
+                self.txs.swap_remove(i);
             } else {
                 // Only the refused dimension is a minimum; the other one was
                 // accepted and must stay free to shrink (a column of two).
@@ -3579,26 +3717,28 @@ impl<P: Platform> Reactor<P> {
         let in_flight = self.txs.iter().any(|t| t.win == id);
         let unchanged = m.w.frame.approx_eq(&r, MATCH_EPS);
         m.w.frame = r;
-        if in_flight || !self.enabled {
+        let kind = m.w.kind;
+        if !self.enabled {
             return;
         }
-        if unchanged && m.w.expected.is_none() {
+        // Into native fullscreen: asked before the in-flight check, since a
+        // write of ours to a window going fullscreen is answered only with
+        // errors and its transaction would swallow the one event that
+        // says so.
+        if kind.in_tree() && self.covers_monitor(&r) && self.check_native_fullscreen(id) {
+            return;
+        }
+        let m = &mut self.wins[id];
+        if in_flight || (unchanged && m.w.expected.is_none()) {
             return;
         }
         m.w.expected = None;
-        let (ws, kind) = (m.ws, m.w.kind);
+        let ws = m.ws;
         match kind {
             WindowKind::NativeFullscreen => {
                 self.check_native_fullscreen(id);
             }
             WindowKind::Tiled | WindowKind::Fullscreen => {
-                let full = self
-                    .monitors
-                    .get(self.ws_monitor(ws))
-                    .is_some_and(|mon| mon.info.frame.approx_eq(&r, MATCH_EPS));
-                if full && self.check_native_fullscreen(id) {
-                    return;
-                }
                 // The user is dragging or resizing a tiled window. Decide
                 // once it settles (see `settle_drag`), not on every move
                 // event, or the window fights the pointer.
@@ -3620,26 +3760,33 @@ impl<P: Platform> Reactor<P> {
 
     /// Re-read the window's native-fullscreen flag (only when its frame hints
     /// at a change) and move it in or out of the tree. Returns whether it is
-    /// now in native fullscreen.
+    /// now in native fullscreen. Asked of the window itself: in fullscreen
+    /// it is on a Space of its own, which its app's window list does not
+    /// show from the desktop, and looked up there it was never found; the
+    /// window stayed a tile the size of the monitor, an empty hole on the
+    /// desktop, with the other tiles squeezed beside it.
     fn check_native_fullscreen(&mut self, id: WindowId) -> bool {
-        let (h, pid) = (self.wins[id].w.handle, self.wins[id].w.pid);
-        let Some(info) = self.p.app_windows(pid).into_iter().find(|w| w.handle == h) else {
+        let Some(full) = self.p.window_fullscreen(self.wins[id].w.handle) else {
             return false;
         };
         let ws = self.wins[id].ws;
         let was = self.wins[id].w.kind == WindowKind::NativeFullscreen;
-        if info.fullscreen && !was {
+        if full && !was {
+            tracing::info!(app = %self.wins[id].w.app_name, title = %self.wins[id].w.title, "window went native fullscreen; leaving it to macOS");
             self.detach(id);
-            self.wins[id].w.kind = WindowKind::NativeFullscreen;
+            let m = &mut self.wins[id];
+            m.w.kind = WindowKind::NativeFullscreen;
+            m.w.expected = None;
+            self.txs.retain(|t| t.win != id);
             self.relayout(ws);
             self.dirty = true;
-        } else if !info.fullscreen && was {
+        } else if !full && was {
             self.wins[id].w.kind = WindowKind::Tiled;
             self.attach(id, ws, true);
             self.relayout(ws);
             self.dirty = true;
         }
-        info.fullscreen
+        full
     }
 
     // ---- parking -------------------------------------------------------------

@@ -172,7 +172,13 @@ passes to the app rather than vanish. `KeyState` applies `mode`,
 Color Meter); the first match wins, so a user rule replaces the
 built-in. `ignore` drops the window. Subrole must be `AXStandardWindow`
 (or `AXDialog` if a rule matched). Native fullscreen is left alone
-until it exits; a float rule floats, and so does a window no rule
+until it exits (`check_native_fullscreen` reads `AXFullScreen` from the
+window's own element: on its own Space it is missing from the app's
+`AXWindows`; asked on any frame event that covers a whole monitor,
+before the in-flight check, and on every rescan for such tiles; focus
+on it is recorded, a direction leads back to its workspace's
+`ws_target`, and `workspace` naming the visible workspace raises that
+target, which brings the desktop Space back); a float rule floats, and so does a window no rule
 names whose `Shape` says dialog (`AXModal`, or size not settable with
 the zoom button disabled or absent while the close button answers; an
 unanswering app proves nothing); the rest tile, after the focused leaf
@@ -234,6 +240,15 @@ asks the window server for every window id it has, on any Space
 `kCGWindowListOptionAll`) and forgets a managed window that is not
 there: Chromium, and so every Electron app, closes windows without the
 destroy notification. A list with none of our windows is not believed.
+The same list says whether each window is on screen
+(`kCGWindowIsOnscreen`; a parked window is). `sweep_hidden_windows`
+takes a window off screen on `HIDDEN_AFTER` (2) rescans in a row for
+hidden (its app hid it, or put it away without closing it) and treats
+it as minimized (`Window::away`, `set_away`: out of the tree, back after
+the focused leaf when it is on screen again or gets focus). It is
+believed only on a monitor where another of our windows, not one
+covering the whole monitor, is on screen: behind a fullscreen Space or
+a lock every window is off screen.
 
 **Frame transactions** (`request_frame`, `verify_frames`). A request
 within 1 pt of the current or pending frame is skipped. Every write is
@@ -242,7 +257,7 @@ a mismatch; a second answer with an unchanged size at the right
 position stops early. On giving up, `stubborn` records only the refused
 dimension (the other stays free to shrink) and the workspace is laid
 out again with that minimum. Stubborn holds for `STUBBORN_FOR` (30 s)
-and skips verifies; `expire_stubborn` then forgets it and lays the
+and skips verifies, except for a write into or out of parking; `expire_stubborn` then forgets it and lays the
 workspace out again, so a size ignored while the app was launching is
 asked for once more. A frame event matching `expected` is our own
 echo. A write that returns an AX *error* means the app is busy: the
@@ -331,7 +346,10 @@ their own monitor by 1×1 pt in a corner. `parking_corner` probes BR,
 BL, TR, TL with a square as large as the monitor (at least 2000 pt) and
 takes the first that touches no other display, else the least
 overlapping. A floating window's frame is kept in `float_frame` and
-restored, refitted, when shown. `shutdown` and `enable off` un-park
+restored, refitted, when shown. A parking write is done when the window
+reads back parked anywhere (macOS clamps a window taller than its
+screen); one still on screen is rewritten like any other, and after
+three tries left with a warning, learning no minimum. `shutdown` and `enable off` un-park
 everything. After a `kill -9`, the next start adopts each sliver
 (`monitor_for_rect` falls back to the display it touches) and the first
 layout pulls tiled strays back; a floating stray is not moved.

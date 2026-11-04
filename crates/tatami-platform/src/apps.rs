@@ -86,13 +86,16 @@ pub fn front_window() -> Option<(i32, u32)> {
         .map(|(pid, id, _)| (pid, id))
 }
 
-/// The id of every window the window server has, on any Space, on screen
-/// or not, minimized or not. No Accessibility involved: this is what
-/// says whether a window still exists when its app never said it closed.
-pub fn all_window_ids() -> Vec<u32> {
-    use objc2_core_foundation::CFDictionary;
+/// Every window the window server has, on any Space, on screen or not,
+/// minimized or not, with whether it is on screen (ordered in on a Space
+/// being shown). No Accessibility involved: this is what says whether a
+/// window still exists when its app never said it closed, and whether
+/// one its app hid or put away is still to be seen.
+pub fn all_windows() -> Vec<(u32, bool)> {
+    use objc2_core_foundation::{CFBoolean, CFDictionary, CFString, CFType};
     use objc2_core_graphics::{
-        CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID, kCGWindowNumber,
+        CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID, kCGWindowIsOnscreen,
+        kCGWindowNumber,
     };
     let mut out = Vec::new();
     let Some(list) = CGWindowListCopyWindowInfo(
@@ -101,14 +104,22 @@ pub fn all_window_ids() -> Vec<u32> {
     ) else {
         return out;
     };
-    // SAFETY: a framework constant, valid for the process lifetime.
-    let id_k = unsafe { kCGWindowNumber };
+    // SAFETY: framework constants, valid for the process lifetime.
+    let (id_k, on_k) = unsafe { (kCGWindowNumber, kCGWindowIsOnscreen) };
     for i in 0..list.count() {
         // SAFETY: `i` is in range; each element of this list is a CFDictionary.
         let d = unsafe { &*(list.value_at_index(i) as *const CFDictionary) };
-        if let Some(id) = dict_num(d, id_k) {
-            out.push(id as u32);
-        }
+        let Some(id) = dict_num(d, id_k) else {
+            continue;
+        };
+        // SAFETY: the key is a valid CFString; a present value is a CFBoolean.
+        let v = unsafe { d.value(on_k as *const CFString as *const _) };
+        // SAFETY: non-null values of this dictionary are live CF objects.
+        let on = !v.is_null()
+            && unsafe { &*(v as *const CFType) }
+                .downcast_ref::<CFBoolean>()
+                .is_some_and(|b| b.as_bool());
+        out.push((id as u32, on));
     }
     out
 }

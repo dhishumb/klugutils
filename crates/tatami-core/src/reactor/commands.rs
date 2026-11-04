@@ -97,6 +97,12 @@ impl<P: Platform> Reactor<P> {
             Action::Workspace { target, wrap } => {
                 let ws = self.resolve_ws(target, *wrap)?;
                 let sw = self.model.switch(self.focused_monitor, ws);
+                // The workspace is already shown, but behind the native
+                // fullscreen window in front: raising its window brings
+                // the desktop back.
+                if sw.noop && self.in_native_fullscreen() {
+                    self.focus_ws(ws);
+                }
                 self.apply_switch(sw, true);
                 ok()
             }
@@ -401,6 +407,13 @@ impl<P: Platform> Reactor<P> {
             .ok_or_else(|| "no focused window".to_string())
     }
 
+    /// The focused window is in native fullscreen, on its own Space.
+    fn in_native_fullscreen(&self) -> bool {
+        self.focused
+            .and_then(|f| self.wins.get(f))
+            .is_some_and(|m| m.w.kind == WindowKind::NativeFullscreen)
+    }
+
     fn focused_tiled(&self) -> Result<(WindowId, NodeId), String> {
         let id = self.focused_win()?;
         self.wins[id]
@@ -539,6 +552,12 @@ impl<P: Platform> Reactor<P> {
                     .neighbor(leaf, dir, &frames)
                     .or_else(|| wrap.then(|| self.extreme(leaf, dir)).flatten())
                     .and_then(|l| self.tree.window_of(l))
+            }
+            // In native fullscreen the window is alone on its Space, and
+            // any direction leads back to its workspace's tiles (raising
+            // one brings that Space back).
+            Some((id, None)) if self.wins[id].w.kind == WindowKind::NativeFullscreen => {
+                self.ws_target(self.wins[id].ws)
             }
             Some((id, None)) => self.geometric_neighbor(id, dir),
             // Nothing focused yet (fresh start, or focus left to an app we
@@ -933,14 +952,16 @@ impl<P: Platform> Reactor<P> {
                         "monitor": self.mon_uuid(self.ws_monitor(ws)),
                         "frame": w.frame, "kind": kind_str(w.kind),
                         "focused": self.focused == Some(id), "minimized": w.minimized,
+                        "hidden": w.hidden,
                     }));
                 } else {
                     text.push_str(&format!(
-                        "{} {} {} ws={name} {}\n",
+                        "{} {} {} ws={name} {}{}\n",
                         w.handle.0,
                         w.app_name,
                         w.title,
-                        frame_str(&w.frame)
+                        frame_str(&w.frame),
+                        if w.hidden { " hidden" } else { "" }
                     ));
                 }
             }
