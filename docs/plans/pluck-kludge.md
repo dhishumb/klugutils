@@ -610,3 +610,108 @@ and edit a profile's env.
   127.0.0.1:8080. Never `~/.kludge`, never a REAL AWS collection.
 - Profile env: 5.18.0 shows the newer-Kludge row; the 5.19.0 shapes only
   by fixtures until it is installed.
+
+## 3.10.0: a DB table's data
+
+"the database view does not actually show data in secrets it shows
+cluster information which is nierther here not there". Kludge › DB had
+one row per table; `Enter` showed the `db list` line again (rows, size).
+The user wants to see what is in a table.
+
+### Facts (2026-11-03, Kludge 6.0.1 installed; the new verbs are planned for 6.2.0)
+
+- Installed: `kludge` 6.0.1 (the brief said 5.19.0; `kludge --version`
+  says 6.0.1). Its `db --help` lists `list`, `delete`, `drop`, `compact`,
+  `clear-history`, `clear-index`, `vacuum`, `restore-lance`; no `rows`
+  or `get`.
+- 6.0.1's answer to them, on a scratch store: `db rows <t> -n 200
+  --json` and `db get <t> <k> --json` are exit 1 with `db: unknown flag
+  --json`; `db get … --reveal` says `db: unknown flag --reveal`; `db
+  frob` says `db: unknown or malformed subcommand`. `needs_newer`
+  already matches all three. (Fixtures `kludge-old-db-rows.txt`,
+  `kludge-old-db-get.txt`.)
+- `db list` prints the tables, `total (N tables)`, then `fts_*: N row(s)
+  …` index lines and the file's size; `db_tables` stops at `total`.
+- The verbs as announced by the Kludge session (shapes may change):
+  - `db rows <table> [--prefix <key>] [-n 200] [--after <key>]
+    [--json]`: JSON `{table, rows: [{key, bytes, preview, masked}],
+    next}`; `next` is a key or null; `--after` is strictly after it.
+    The preview is one line, cut to 120 characters with `...`, and
+    always masked; rows have no `--reveal`.
+  - `db get <table> <key> [--reveal] [--json]`: JSON `{table, key,
+    value, masked, bytes}`; `value` is a string, pretty JSON when the
+    row parses, else text, `(binary, N bytes)` when not UTF-8; masked
+    unless `--reveal`.
+  - Masking: every string value in `cloud/creds`, `cloud/valkey` and
+    `http/oauth_tokens` becomes `********` (keys kept); `env/profiles`
+    follows `profile show`; elsewhere any JSON string under a
+    secret-looking key. `masked` is true when anything was replaced.
+  - Exit 1: an unknown table or key, or an `fts_*` name. Exit 2: usage.
+    Both verbs read the store directly, without the server. Vector
+    tables give the payload without the embedding.
+
+### Decisions
+
+1. **A table is a level of its rows.** `Item::DbTable { name }` is a
+   `Kids::Query` node with its own state (`DbRows`): the first page
+   (`db rows <table> -n 200 --json`) at once, a typed key prefix
+   (`--prefix`) after 300 ms, the call it replaces killed. A row is its
+   key, hinted `size · preview`, `••••••••` when `masked`. The table's
+   `db list` line goes into its crumb (`… › DB › env/profiles · 5 rows
+   4.2 KiB  (config)`), not a dim first row, which the selection would
+   start on.
+2. **Pages.** While `next` is set, a last `more…` row; `Enter` on it
+   (`Op::More`) loads the next 200 with `--after <next>`, in its place.
+3. **A row's value.** `Enter` runs `db get <table> <key> --json` into a
+   detail view. Not masked: the text. Masked: a secret span (drawn with
+   `sources::mask`) and a grey `masked by Kludge`; `Ctrl+e` fetches it
+   with `--reveal` (as `http show`), a second `Ctrl+e`, leaving the view
+   or hiding the panel drops it. Over 1 MiB the view is cut (`…
+   truncated`); the answer is read with a 16 MiB cap so its JSON parses.
+4. **Copies.** `Ctrl+c` on a row copies its key. `Ctrl+c` in a value
+   copies the real value through the copy history skips: the one shown
+   when not masked or revealed, else fetched with `--reveal`. `masked`
+   decides, never a guess; a masked answer is never copied.
+5. **Read-only.** Nothing calls `db delete`, `drop`, `compact` or the
+   other writing verbs.
+6. **Older Kludge.** `needs_newer` turns 6.0.1's usage error into the
+   one dim `needs a newer Kludge (update Kludge)` row of the table's
+   level; a value view says the same.
+7. Typing at the DB level finds tables by name (still levels); `fts_*`
+   are never tables, wherever their line is.
+
+### Files
+
+- `src/sources/kludge/mod.rs`: `DbTable`/`DbRow`/`DbMore`, `DbRows`,
+  `drive_db`, `db_page`, `more_rows`, `table_rows`, `get_value`,
+  `value_body`, `copy_value`, `Runner::run_cap`, `Op::More`.
+- `src/sources/kludge/parse.rs`: `db_tables` (levels, `fts_*` skipped),
+  `db_page`, `db_value`, `db_rows_args`, `db_get_args`; fixtures
+  `kludge-db-rows.json`, `kludge-db-rows-after.json`,
+  `kludge-db-get.json`, `kludge-db-get-reveal.json` (announced shapes,
+  fake values), `kludge-old-db-rows.txt`, `kludge-old-db-get.txt`
+  (6.0.1).
+- `src/app.rs`: `Op::More`.
+- Docs: README, USER_GUIDE, DEVELOPER, CHANGELOG 3.10.0, Cargo.toml.
+
+### Tests
+
+- Parsers: the page and value shapes, a masked preview hidden, a value
+  given as JSON, the arguments, `fts_*` skipped, 6.0.1's answers are
+  `needs_newer`.
+- Fake runner: tables are levels and found by name; the first page,
+  `more…` and `--after`; a prefix after the debounce; a newer prefix
+  kills the older listing; a profile change drops every listing; a
+  masked value hidden, revealed with `--reveal`, dropped on close, never
+  the copied value; a plain value copied as shown; a big value cut in
+  the view and whole for copying; a missing key's message; the older
+  Kludge's single row; only `db list` and `db rows` run.
+
+### Measurement
+
+- Live, scratch store (`KLUDGE_DB_PATH`, `XDG_RUNTIME_DIR`, `HOME` in a
+  scratch dir) with a fake profile and a fake curl imported, Kludge
+  6.0.1: `db list` 20 ms, each table's level the newer-Kludge row (`db
+  rows` exit 1 in 18 ms). The 6.2.0 shapes only by fixtures until it
+  is installed; `kludge_live_scratch_db_rows` then shows rows, values
+  masked and revealed, and a prefix.
