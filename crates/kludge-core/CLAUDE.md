@@ -145,12 +145,25 @@ import, a no-op once there is a `config` row; defaults are never
 written as rows) and `load_snapshot` (one `load_all` scan; per
 document: override file -> row -> built-in default, `default_text`). Startup
 is `server::startup_services()` for both the daemon and standalone:
-store (`kludge_storage::open`, which migrates a 3.x store on the first
-4.0 start) -> runtime -> hub -> `Services`. `startup_services_on(opened)`
-is the same over an opened store: its notes go to the log and, as
-`store: ...` system lines, to the chat transcript (test:
-`migrate::tests::a_failed_migration_starts_on_the_old_store_with_a_system_line`);
-`Services::store_desc` feeds `kludge server status`'s `store:` line.
+the legacy-store refusal (below) -> store (`kludge_storage::open`) ->
+runtime -> hub -> `Services`. `startup_services_on(opened)` is the same
+over an opened store; `Services::store_desc` feeds `kludge server
+status`'s `store:` line.
+
+**A home this build cannot read** (`legacy_store.rs`). The 3.x LanceDB
+migrator and the pre-v2 sled reader are gone (after 6.0.1), so a home
+with a live `lance/` directory, or a sled `db/` (its `conf` file), and
+no `kludge.db` would otherwise get an empty database created beside the
+user's data. `legacy_store_notice(db, home)` (pure; a `lance.bak-*`
+backup is a finished migration and never counts; a present `kludge.db`
+always wins) gives the line naming v6.0.1 as the release that still
+converts it; `refuse_legacy_store()` turns it into an error at
+`startup_services` (server and `--standalone`: printed, exit 1),
+`client::ensure_server_running` (before spawning a daemon whose error
+would only reach the log) and `config_cmd::open_db` (every CLI command
+that opens the store). Tests: `legacy_store::tests` (temp homes: live
+`lance/`, a backup only, the database present, sled with and without
+`conf`, a path outside the home).
 
 Reload is pull: `hub.reload()` swaps the snapshot, re-applies the
 overlay background and bumps `generation()`. `ChatPane::sync_config`
@@ -183,7 +196,8 @@ is the one place a `TabAction` is performed (`App::run` calls
 tests drive both with a no-tty `Frontend`).
 
 CLI commands open the store directly (`open_store`, which also does
-the first-start work when no server is running) and write through the
+the first-start work when no server is running; `open_db` refuses a
+home holding only an old store first) and write through the
 server when one is (`put`).
 `cli_config` is what `fetch-models` / `models` read.
 
@@ -388,17 +402,11 @@ Since 4.0 the store is SQLite: `compact <t>` hands free pages back,
 `compact` alone is a `VACUUM` (one `(database)` report), `list` ends
 with `file_lines` (the full-text indexes' rows and the file's size) and
 `vacuum` removes vec0 tables / payload rows no vector table owns.
-`migrate.rs` is the CLI side of the 4.0 migration - `kludge
-migrate-lance [--from] [--to] [--verify-only] [--force]` (refused while
-a server runs, except `--verify-only`) and `kludge db restore-lance
-[<backup>] [--yes]` (lists the backups without one; the backup's name
-typed; refused while a server runs) - and the only file in this crate
-that may name the old store (`kludge-storage`'s guard skips every
-`migrate.rs`). Protocol v13 added `ServerStatus::store` (`kludge server
-status`'s `store: <path> (<n> bytes)` line). The client's
-`ensure_server_running` keeps waiting while `<db>.migrating` is fresh
-(`kludge_storage::migrate::in_progress`), so a first start that migrates
-a big store doesn't time out.
+Protocol v13 added `ServerStatus::store` (`kludge server status`'s
+`store: <path> (<n> bytes)` line). `kludge migrate-lance`, `kludge db
+restore-lance` and `kludge migrate-sled` went with the old stores'
+readers (after 6.0.1): those words are no subcommands any more, so they
+end as the unknown-argument error.
 
 Tests: `config_hub::tests` (defaults + override, profile doc, put),
 `config_reload_tests::a_settings_tab_save_reaches_every_session`

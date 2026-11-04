@@ -1677,8 +1677,7 @@ description = "bounces input back; useful for plumbing tests"
 
 Override paths via:
 
-- `KLUDGE_DB_PATH=…`     — the database file (config included); the 3.x
-  `KLUDGE_LANCE_PATH=<dir>` is still read for 4.0.x (`<its parent>/kludge.db`)
+- `KLUDGE_DB_PATH=…`     — the database file (config included)
 - `KLUDGE_CONFIG_PATH=…` — an override *file* that wins over the stored
   `config` document (tests and isolated daemons; likewise
   `KLUDGE_DEBUG_CONFIG` and `KLUDGE_RULES_PATH`)
@@ -1697,10 +1696,11 @@ Full schema: [`docs/guides/config.md`](docs/guides/config.md).
 | `~/.kludge/imported/`           | Pre-v3.8 `*.toml` files, moved here after their one-time import |
 | `~/.kludge/dap.log`             | DAP / panic log — first place to look when something misbehaves |
 
-`kludge.db` is auto-created on first launch (from 3.x: the first 4.0
-start migrates `~/.kludge/lance/` into it, verified, and keeps the old
-directory as `~/.kludge/lance.bak-<time>/` - see
-[docs/guides/db.md](docs/guides/db.md#upgrading-from-3x-the-migration-and-its-backup));
+`kludge.db` is auto-created on first launch - except over a store this
+build no longer reads: a 3.x `~/.kludge/lance/` (or a pre-v2 sled
+`~/.kludge/db/`) with no `kludge.db` stops the start with a line naming
+v6.0.1, the last release that converts it - see
+[docs/guides/db.md](docs/guides/db.md#upgrading-from-3x-the-migration-and-its-backup);
 a config document you never
 saved loads its built-in default. Sample `[[agents]]` / routing / rules snippets are in
 [`docs/guides/agents.md`](docs/guides/agents.md) and

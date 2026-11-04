@@ -601,28 +601,24 @@ pub struct ServerMeta {
 }
 
 /// Build the shared layers the way the server (and standalone) starts:
-/// the store (`kludge_storage::open`: on the first 4.0 start it migrates
-/// the 3.x store, verified, keeping a backup), the runtime, then the
-/// config store — the one-time legacy import, defaults, and every
-/// document parsed from it — then `Services`. Nothing here reads a
+/// the store (`kludge_storage::open`; refused first when the home holds
+/// only a store this build cannot read - `legacy_store`), the runtime,
+/// then the config store — the one-time legacy import, defaults, and
+/// every document parsed from it — then `Services`. Nothing here reads a
 /// config file unless an override (`$KLUDGE_CONFIG_PATH` & co.) names
 /// one.
 pub fn startup_services() -> color_eyre::Result<Arc<Services>> {
+    crate::legacy_store::refuse_legacy_store()?;
     kludge_tab_git::enable_draft_log();
     let opened =
         kludge_storage::open().map_err(|e| color_eyre::eyre::eyre!("open the store: {e}"))?;
     startup_services_on(opened)
 }
 
-/// [`startup_services`] over an already opened store. Its notes (a
-/// migration's summary, a failed migration, a store this build cannot
-/// read) go to the log and, as system lines, to the chat transcript.
+/// [`startup_services`] over an already opened store.
 pub fn startup_services_on(
     opened: kludge_storage::OpenedStore,
 ) -> color_eyre::Result<Arc<Services>> {
-    for line in opened.notes.iter().chain(&opened.log) {
-        eprintln!("kludge: {line}");
-    }
     let runtime = Runtime::spawn();
     let rt = runtime.handle().clone();
     let kv = opened.kv.clone();
@@ -639,12 +635,6 @@ pub fn startup_services_on(
     }
     let lsp = Arc::new(LspManager::new(rt.clone()));
     let services = Services::new(lsp, kv, vec, rt, hub)?;
-    {
-        let mut chat = services.chat.lock().unwrap_or_else(|e| e.into_inner());
-        for line in &opened.notes {
-            chat.push_system(format!("store: {line}"));
-        }
-    }
     let desc: Box<dyn Fn() -> String + Send + Sync> = Box::new(move || opened.describe());
     *services
         .store_desc

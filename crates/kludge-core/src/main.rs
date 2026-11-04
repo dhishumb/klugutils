@@ -26,7 +26,7 @@ mod index_upgrade;
 mod init;
 mod keymaps;
 mod kg_cmd;
-mod migrate;
+mod legacy_store;
 mod models_cmd;
 #[cfg(feature = "tab-notes")]
 mod notes_cmd;
@@ -51,7 +51,6 @@ mod whichkey;
 use std::sync::Arc;
 
 use app::App;
-use kludge_storage::{KvStore, SledStore};
 use ratatui_image::picker::{Picker, ProtocolType};
 use runtime::Runtime;
 
@@ -77,8 +76,6 @@ fn main() -> color_eyre::Result<()> {
         Err(msg) => return Err(color_eyre::eyre::eyre!("{msg}")),
     }
     match args.first().map(String::as_str) {
-        Some("migrate-sled") => return run_migrate_sled(&args[1..]),
-        Some(word) if migrate::is_migrate_command(word) => return migrate::run_migrate(&args[1..]),
         Some("fetch-models") => {
             let runtime = Runtime::spawn();
             return fetch_models::run(runtime.handle().clone(), &args[1..]);
@@ -408,23 +405,14 @@ fn help_text() -> String {
              kludge cloud login [profile] [--vault] [--json]  Resolve the credentials only (stored set or the login; no AWS call).\n  \
              kludge cloud logout [profile|--all]  Remove stored temporary cloud credentials.\n  \
              kludge completions zsh|bash|fish  A completion script for kludge and kl: source <(kludge completions zsh).\n  \
-             kludge migrate-sled [opts]    Copy data from a sled directory into kludge.db.\n  \
-             {migrate}\n  \
              kludge fetch-models [opts]    Download the bundled-embedder model from GitHub Releases.\n  \
              kludge init [--force]         Interactive first-run wizard (config overlay + embedding backend).\n  \
              kludge models <list|refresh>  Inspect or refresh the per-agent models[] catalog.\n  \
              kludge --help                 Show this help.\n  \
              kludge --version              Print the binary's release version.\n\
          \n\
-         migrate-sled options:\n  \
-             --from <path>     Sled directory       (default: ~/.kludge/db)\n  \
-             --to   <path>     Database file        (default: ~/.kludge/kludge.db)\n  \
-             --dry-run         Report tree counts, don't write.\n  \
-             --yes             Skip the interactive confirmation prompt.\n\
-         \n\
          Override the database file with KLUDGE_DB_PATH=/path/kludge.db.",
         env!("CARGO_PKG_VERSION"),
-        migrate = migrate::help_line(),
         tabs = tab_choices(),
     )
 }
@@ -528,101 +516,6 @@ mod help_tests {
         let e = super::open_tab_session("http").unwrap_err().to_string();
         assert!(e.contains("built without the http tab"), "{e}");
     }
-}
-
-fn run_migrate_sled(args: &[String]) -> color_eyre::Result<()> {
-    let mut from: Option<std::path::PathBuf> = None;
-    let mut to: Option<std::path::PathBuf> = None;
-    let mut dry_run = false;
-    let mut assume_yes = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--dry-run" => {
-                dry_run = true;
-                i += 1;
-            }
-            "--yes" | "-y" => {
-                assume_yes = true;
-                i += 1;
-            }
-            "--from" if i + 1 < args.len() => {
-                from = Some(std::path::PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            "--to" if i + 1 < args.len() => {
-                to = Some(std::path::PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            other => {
-                return Err(color_eyre::eyre::eyre!(
-                    "migrate-sled: unknown arg {other:?}"
-                ));
-            }
-        }
-    }
-
-    let home = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
-    let from = from.unwrap_or_else(|| home.join(".kludge").join("db"));
-    let to = to.unwrap_or_else(kludge_storage::default_db_path);
-
-    eprintln!(
-        "migrate-sled: from {} -> to {}",
-        from.display(),
-        to.display()
-    );
-    if dry_run {
-        eprintln!("(dry run - no writes will happen)");
-    }
-
-    if !from.exists() {
-        return Err(color_eyre::eyre::eyre!(
-            "source sled dir does not exist: {}",
-            from.display()
-        ));
-    }
-
-    let sled = SledStore::open_at(from.clone())
-        .map_err(|e| color_eyre::eyre::eyre!("open sled: {e}"))?;
-    let tables = sled.tables().map_err(|e| color_eyre::eyre::eyre!(e))?;
-    let mut total_keys: usize = 0;
-    for t in &tables {
-        let n = sled.len(t).unwrap_or(0);
-        eprintln!("  - {t:<40} {n} keys");
-        total_keys += n;
-    }
-    eprintln!("-> {} tables | {total_keys} total keys", tables.len());
-
-    if dry_run {
-        return Ok(());
-    }
-
-    if !assume_yes {
-        eprint!("Proceed with copy to {}? [y/N] ", to.display());
-        use std::io::Write;
-        let _ = std::io::stderr().flush();
-        let mut answer = String::new();
-        std::io::stdin().read_line(&mut answer)?;
-        if !matches!(answer.trim(), "y" | "Y" | "yes") {
-            eprintln!("aborted.");
-            return Ok(());
-        }
-    }
-
-    let db = kludge_storage::SqliteStore::open(to.clone())
-        .map_err(|e| color_eyre::eyre::eyre!("open {}: {e}", to.display()))?;
-    let mut copied = 0usize;
-    for t in &tables {
-        let rows = sled
-            .iter(t, 0, usize::MAX)
-            .map_err(|e| color_eyre::eyre::eyre!("iter {t}: {e}"))?;
-        db.put_many(t, &rows)
-            .map_err(|e| color_eyre::eyre::eyre!("put {t}: {e}"))?;
-        copied += rows.len();
-        eprintln!("  - {t}: {} keys", rows.len());
-    }
-    eprintln!("done - {copied} rows copied into {}", to.display());
-    Ok(())
 }
 
 /// Restore the terminal on panic so the user isn't left with a broken

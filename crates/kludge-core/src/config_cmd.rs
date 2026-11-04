@@ -44,15 +44,12 @@ pub(crate) fn open_store() -> color_eyre::Result<CliStore> {
     Ok(CliStore { store, kv, server })
 }
 
-/// Open the database for a CLI command (`kludge_storage::open`: on the
-/// first 4.0 start this migrates the 3.x store), printing what the
-/// opening had to say.
+/// Open the database for a CLI command (`kludge_storage::open`), after
+/// refusing a home that still holds only a store this build cannot read
+/// (`legacy_store`: an empty `kludge.db` must not be created over it).
 pub(crate) fn open_db() -> color_eyre::Result<kludge_storage::OpenedStore> {
-    let opened = kludge_storage::open().map_err(|e| eyre!("open the store: {e}"))?;
-    for line in opened.notes.iter().chain(&opened.log) {
-        eprintln!("kludge: {line}");
-    }
-    Ok(opened)
+    crate::legacy_store::refuse_legacy_store()?;
+    kludge_storage::open().map_err(|e| eyre!("open the store: {e}"))
 }
 
 /// The parsed config for a CLI command (`fetch-models`, `models`): the

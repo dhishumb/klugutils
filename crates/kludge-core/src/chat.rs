@@ -4637,7 +4637,7 @@ impl ChatPane {
             "!file <path[:s[-e]]> read a file (or line range) into next-turn context",
             "!grep <pattern>      run rg/grep across cwd; output queued as attachment",
             "!sh <cmd>            run `sh -c <cmd>`; output queued as attachment",
-            "!save <name>         save current transcript to chat/transcripts in sled",
+            "!save <name>         save current transcript to chat/transcripts in the store",
             "!load <name>         append a saved transcript into the current pane",
             "!transcripts         list saved transcripts",
             "!cancel              send session/cancel to every live agent session",

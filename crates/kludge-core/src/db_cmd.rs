@@ -456,11 +456,6 @@ pub fn run(args: &[String]) -> color_eyre::Result<()> {
         print_help();
         return Ok(());
     }
-    if let Some(s) = sub
-        && crate::migrate::is_restore_subcommand(s)
-    {
-        return crate::migrate::run_restore(&args[1..]);
-    }
     let f = flags(&args[1..])?;
     let pos: Vec<&str> = f.pos.iter().map(String::as_str).collect();
     let op = match (sub, pos.as_slice()) {
@@ -494,10 +489,8 @@ pub fn run(args: &[String]) -> color_eyre::Result<()> {
         for l in list_lines(&*kv).map_err(|e| eyre!(e))? {
             println!("{l}");
         }
-        if let Some(db) = &opened.sqlite {
-            for l in file_lines(db).map_err(|e| eyre!(e))? {
-                println!("{l}");
-            }
+        for l in file_lines(&opened.sqlite).map_err(|e| eyre!(e))? {
+            println!("{l}");
         }
         return Ok(());
     };
@@ -538,16 +531,11 @@ fn print_help() {
              kludge db compact [table]             Give the space deleted rows held back to\n                                        the file system (no table: VACUUM).\n  \
              kludge db clear-history [config|profiles|http] [--keep N]\n                                        Keep the newest N (5) history rows per\n                                        document / profile / of the HTTP log.\n  \
              kludge db clear-index                 Empty the coder index (`!index` rebuilds).\n  \
-             kludge db vacuum                      Remove leftovers of tables that are gone.\n  \
-             kludge db {restore}             Put an old-store backup back (see below).\n\
+             kludge db vacuum                      Remove leftovers of tables that are gone.\n\
          \n\
          Destructive commands print what they will do, then need `y` typed (a\n\
          terminal) or --yes (a script). With a server running they run through\n\
-         it, so every session sees the result.\n\
-         \n\
-         {restore_help}",
-        restore = crate::migrate::restore_usage(),
-        restore_help = crate::migrate::restore_help(),
+         it, so every session sees the result."
     );
 }
 

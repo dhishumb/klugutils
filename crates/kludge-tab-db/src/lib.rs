@@ -10,7 +10,7 @@
 //! Three columns: tree picker on the left, entries (keys) in the
 //! middle, decoded value on the right. Keeps the UI snappy by:
 //!
-//! - discovering tree names cheaply (sled exposes them in O(1)),
+//! - discovering table names cheaply (the store lists them in one query),
 //! - loading keys lazily in batches (default 100 per fetch, M loads more),
 //! - decoding only the value the cursor is sitting on,
 //! - running vector embedding + search on the tokio runtime so the
@@ -94,7 +94,7 @@ pub struct DbTab {
     /// vector results instead of the focused tree's keys.
     vector: Option<VectorState>,
 
-    /// Outgoing → incoming: async results from sled / index.
+    /// Outgoing → incoming: async results from the store / index.
     tx: mpsc::UnboundedSender<DbMsg>,
     rx: mpsc::UnboundedReceiver<DbMsg>,
 
@@ -142,7 +142,7 @@ enum Write {
 
 #[derive(Clone)]
 struct TreeNode {
-    /// Full sled tree name (e.g. "coder/index/chunks").
+    /// Full table name (e.g. "coder/index/chunks").
     name: String,
     /// Display label — the leaf segment of the path for nested trees,
     /// or the full name for top-level ones.
@@ -161,7 +161,7 @@ struct EntriesView {
     tree_name: String,
     /// Loaded keys (raw bytes — formatted on demand).
     keys: Vec<Vec<u8>>,
-    /// Total entries in the tree (sled tells us this without scanning).
+    /// Total entries in the table (`KvStore::len`, one count query).
     total: usize,
     /// Whether more keys remain past `keys.len()`.
     has_more: bool,

@@ -52,17 +52,12 @@ const READERS: usize = 3;
 /// The most rows vec0 returns from one KNN query.
 const KNN_MAX: usize = 4096;
 
-/// The database file: `$KLUDGE_DB_PATH`, else `~/.kludge/kludge.db`
-/// (a deprecated store-location variable from 3.x is honoured too: see
-/// `migrate.rs`).
+/// The database file: `$KLUDGE_DB_PATH`, else `~/.kludge/kludge.db`.
 pub fn default_db_path() -> PathBuf {
     if let Ok(p) = std::env::var("KLUDGE_DB_PATH")
         && !p.is_empty()
     {
         return PathBuf::from(p);
-    }
-    if let Some(p) = crate::migrate::db_path_from_old_env() {
-        return p;
     }
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
     home.join(".kludge").join("kludge.db")
@@ -242,7 +237,7 @@ impl SqliteStore {
     }
 
     /// Open [`default_db_path`]. Prefer `kludge_storage::open()`, which
-    /// also migrates a 3.x store on the first start.
+    /// hands out the trait handles too.
     pub fn open_default() -> StorageResult<Self> {
         Self::open(default_db_path())
     }

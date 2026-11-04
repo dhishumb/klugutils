@@ -54,18 +54,15 @@ pub(crate) const DISPATCH_WORDS: &[&str] = &[
     "init",
     "models",
     "fetch-models",
-    "migrate-sled",
     "completions",
     "env",
     "__complete",
 ];
 
 /// The first words `main` dispatches itself: every subcommand
-/// ([`DISPATCH_WORDS`], the migrator's) and every flag (`-...`).
+/// ([`DISPATCH_WORDS`]) and every flag (`-...`).
 fn is_dispatch_word(word: &str) -> bool {
-    word.starts_with('-')
-        || crate::migrate::is_migrate_command(word)
-        || DISPATCH_WORDS.contains(&word)
+    word.starts_with('-') || DISPATCH_WORDS.contains(&word)
 }
 
 /// Read a command line. `args` are the arguments after `argv[0]`, `kl`

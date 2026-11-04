@@ -12,40 +12,33 @@ history's `/` (response bodies included) and this view's `/` on
 
 ## Upgrading from 3.x: the migration and its backup
 
-Before 4.0 the store was a LanceDB directory, `~/.kludge/lance/`. The
-first 4.0 start (the server, `--standalone`, or any CLI command that
-opens the store) copies it into `kludge.db`:
+Before 4.0 the store was a LanceDB directory, `~/.kludge/lance/`; before
+v2 it was a sled directory, `~/.kludge/db/`. Releases 4.0 through
+**v6.0.1** converted them: the first start copied `lance/` into
+`kludge.db`, verified every row and 20 vector searches per vector table,
+and renamed the old directory **`~/.kludge/lance.bak-<YYYYMMDD-HHMMSS>/`**
+(UTC) - that is your backup; `kludge migrate-sled` copied a sled store
+by hand.
 
-1. every KV table (every row, bytes unchanged) and every vector table
-   (ids, embeddings, payloads) go into `kludge.db.partial`, in one
-   transaction; the full-text indexes are built from the same rows;
-2. the copy is **verified**: each table's row count, then every row read
-   back and compared byte for byte (embeddings bit for bit), and 20
-   vector searches per vector table must find the same nearest row in
-   both stores;
-3. only then does the partial file become `kludge.db`, and
-   `~/.kludge/lance/` is renamed **`~/.kludge/lance.bak-<YYYYMMDD-HHMMSS>/`**
-   (UTC) - that is your backup. The server log and the chat pane say
-   `migrated N tables (R rows), V vectors from Lance; backup at
-   ~/.kludge/lance.bak-...`.
+This build reads neither old store. A home that still holds one - a live
+`~/.kludge/lance/`, or a sled `~/.kludge/db/` - and no `kludge.db` is
+refused instead of starting on an empty database: the server,
+`--standalone`, the client before it starts a server, and every CLI
+command that opens the store stop with one line and exit 1:
 
-If any check fails, nothing changes: the partial file is removed, the
-old directory stays where it was, and kludge keeps running on it with
-`migration failed: <why>; still on Lance, run kludge migrate-lance`
-in the chat pane. The failure stands - later starts stay on the old
-store without retrying (so nothing migrates under a running server) -
-until `kludge migrate-lance` succeeds: it runs the same migration by
-hand, with the server stopped. `--verify-only` copies into memory and
-only reports; `--force` replaces a `kludge.db` that already holds data,
-keeping it as `kludge.db.bak-<time>`. If something looks wrong after a migration,
-`kludge db restore-lance` lists the backups and `kludge db restore-lance
-lance.bak-<time>` (its name typed, or `--yes`) moves `kludge.db` aside
-(kept as `kludge.db.bak-<time>`) and puts the backup back, so the next
-start migrates from it again. Both commands refuse while a server runs
-(`kludge server stop` first). Once you are happy, the backup directory
-can be deleted by hand. `$KLUDGE_LANCE_PATH` still works for one
-release (the database goes next to it, as `kludge.db`), with a
-deprecation line.
+```
+a 3.x store is at ~/.kludge/lance and this build no longer reads it: install
+v6.0.1 once (git checkout v6.0.1 && ./scripts/install.sh --upgrade && kludge
+server start) to convert it, then upgrade - or move it away to start with an
+empty store
+```
+
+(for sled the same line names `kludge migrate-sled` as the step). So
+from 3.x (or older): install v6.0.1, let it convert, then check out this
+release and upgrade as usual. A `lance.bak-<time>/` left by an earlier
+migration is only a backup - nothing reads it, and it can be deleted by
+hand once you are happy. Once `kludge.db` exists, an old directory
+beside it is ignored.
 
 ## Why it grows, and how to shrink it
 
@@ -149,7 +142,6 @@ after exporting a bundle.
 | `kludge db clear-history [config\|profiles\|http] [--keep N]` | `y` | Keep the newest N (default 5) history rows per config document / per profile / of the HTTP request log, then compact what it trimmed. All three without an argument |
 | `kludge db clear-index` | `y` | Empty the coder index tables (`coder/index/*`) and compact them; `!index` rebuilds |
 | `kludge db vacuum` | `y` | Remove leftovers of tables that are gone (a vector index or payload rows no table owns) |
-| `kludge db restore-lance [<backup>]` | the backup's name typed | List the 3.x backups; with one, put it back for the next start to migrate (above) |
 
 Every destructive command prints what it will do first (example output):
 

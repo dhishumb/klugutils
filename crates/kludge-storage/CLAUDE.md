@@ -29,18 +29,23 @@ file), `rusqlite` with the bundled SQLite, `sqlite-vec` (vendored under
 `vendor/sqlite-vec`: the crates.io 0.1.10-alpha.4 package misses two of
 its C files; built with DiskANN / rescore off) and FTS5. Created `0600`
 (an older looser file is tightened on open): it holds profile secrets
-and stored cloud credentials. The legacy `SledStore` is kept purely so
-`kludge migrate-sled` can read a pre-v2 `~/.kludge/db/`.
+and stored cloud credentials. Nothing else is a backend: the 3.x
+LanceDB migrator and the pre-v2 `SledStore` went after 6.0.1, and
+`lib.rs`'s `guard_tests::no_legacy_store_crates` fails when a `lance*` /
+`arrow*` package or `sled` reappears in `Cargo.lock`.
 
 ## Opening: `kludge_storage::open()`
 
-Every path that opens the store goes through `open()` /
-`open_with(&StorePaths, &MigrateOptions)` (`migrate.rs`): the server
-and standalone (`server::startup_services`), and every CLI command
+Every path that opens the store goes through `open()` (the default
+path) / `open_at(db)` (`opening.rs`): the server and standalone
+(`server::startup_services`), and every CLI command
 (`config_cmd::open_db`). It returns an `OpenedStore { kv, vec, sqlite,
-paths, notes, log }` - `notes` are lines for the log *and* the chat
-pane (`store: ...` system lines), `log` for the log only. On the first
-4.0 start it migrates the 3.x store (below).
+db }` (`describe()` is `kludge server status`'s `store:` line). Before
+opening, kludge-core refuses a home that holds only a store this build
+cannot read - a live `lance/` or a sled `db/` beside a missing
+`kludge.db` - so no empty database is created over it
+(`legacy_store::legacy_store_notice`; it names v6.0.1, the last release
+that converts both).
 
 The one exception is `SqliteStore::open_read_only(path)`: an
 existing file only (a missing one is an error, never created), one
@@ -52,7 +57,7 @@ fails. Shell completion (`kludge __complete`, kludge-core
 ## Schema (version 1, `meta.schema_version`)
 
 ```sql
-meta(key TEXT PRIMARY KEY, value TEXT)            -- schema version, fts_version, the migration record
+meta(key TEXT PRIMARY KEY, value TEXT)            -- schema version, fts_version (and a 4.0..6.0.1 migration's record)
 kv(tbl TEXT, key BLOB, value BLOB,
    PRIMARY KEY(tbl, key)) WITHOUT ROWID          -- every KV table is a `tbl` value
 kv_tables(tbl TEXT PRIMARY KEY)                  -- KV tables that exist (an emptied one too)
@@ -90,7 +95,7 @@ fts_kg_chunks USING fts5(id UNINDEXED, path, symbol, content, tokenize='porter u
   indexes `method` / `url` / `status` from the entry's JSON and a
   `http/history_body` put its `body` (the id is the 8-byte key as hex:
   `fts::key_id` / `id_key`). So every writer - the tab, the CLI, the
-  vault sync, the DB browser, the migrator - stays indexed. `fts_rows`
+  vault sync, the DB browser - stays indexed. `fts_rows`
   maps `(fts, id)` to the FTS rowid, so a write touches one row by key.
   `fts::fts_query` quotes each typed word as `"word"*` (punctuation is
   never syntax; nothing searchable left = no results). BM25 weights:
@@ -139,73 +144,6 @@ report is the whole file's, `versions_removed` = pages released.
 `orphans()` / `vacuum_orphans()`: vec0 tables no `vec_dims` row owns
 and `vec_meta` rows of a vector table that is gone. Callers guard the
 protected tables (`config/docs`, `env/profiles`); the store doesn't.
-
-## The 3.x store and the migration (`migrate.rs`)
-
-The only Rust sources that speak Lance are `migrate.rs` and
-`migrate/lance_store.rs` (the old `LanceStore`, behind the cargo feature
-`lance-migrate`, which kludge-core turns on by default for 4.0.x and
-4.1 drops) - `migrate::tests::nothing_outside_the_migrator_names_the_old_store`
-fails on a mention anywhere else in `crates/*/src` (kludge-core's
-`migrate.rs` is the CLI side). `open_with`:
-
-1. no `<db dir>/lance/`, or `kludge.db` records `meta.migrated_from_lance`:
-   open, done;
-2. a `kludge.db` that already holds data and no marker: open it, with a
-   note to run `kludge migrate-lance --force`;
-3. else (one process at a time: `<db>.migrating` lock, stale after 10
-   min; the client waits for it, `migrate::in_progress`) `migrate`:
-   every KV table (all rows, bytes verbatim; an empty table kept) and
-   every vector table (id, embedding, payload text) into
-   `kludge.db.partial` in one transaction, the full-text indexes filling
-   from the same writes; then **verified** - per table the row count,
-   then every row read back and compared (keys and values; ids, payload
-   text and the embedding's bits), and per vector table 20 sampled
-   searches with the row's own embedding must find the same top-1 in
-   both (or a tie); and before any of that, each table's scan must
-   return as many rows as the old store's own count (`len`), so a scan
-   that dropped a batch cannot verify against itself. A failure removes the partial file, leaves Lance as
-   it was and keeps running on it (`LanceStore::open_owned`: its own
-   2-thread runtime) with `migration failed: <why>; still on Lance, run
-   kludge migrate-lance`. The failure is **sticky**: `kludge.db.migration-failed`
-   holds the reason (`migrate::last_failure`) and later opens stay on
-   Lance without retrying (`the last migration failed: ...`), so a CLI
-   command never migrates under a server running on the old store; only
-   `kludge migrate-lance` (refused while a server runs) retries, and its
-   success - or `restore_backup` - removes the marker. Without the
-   feature: open (a fresh) kludge.db and say the old store cannot be read.
-4. success: `meta.migrated_from_lance` = `{at, from, backup, kv_tables,
-   kv_rows, vec_tables, vectors, text_rows, duplicates, elapsed_ms}`, a
-   checkpoint, the partial file becomes `kludge.db` (an existing one is
-   moved to `kludge.db.bak-<time>` when it held data), then `lance/` is
-   renamed `lance.bak-<YYYYMMDD-HHMMSS>` (UTC); the note is `migrated N
-   tables (R rows), V vectors from Lance; backup at ~/.kludge/lance.bak-...`
-   and the log line adds the checks and the time.
-
-`restore_backup(backup, paths)` (`kludge db restore-lance`) moves the
-database files aside to `kludge.db.bak-<time>` (kept, not deleted) and
-the backup back to `lance/`, so the next start migrates again;
-`backups(paths)` lists them. `$KLUDGE_LANCE_PATH=<dir>` is honoured for
-one release as the location of the old directory, the database being
-`<its parent>/kludge.db` (a deprecation line, once). Tests (feature
-on): `migrate::tests::with_the_old_store::*` - a fixture with every
-table kind (text and binary values, 2,000 rows, an empty table, 500
-vectors whose payload holds every JSON type, notes, HTTP history)
-migrates with counts, bytes, top-1 and FTS checked, the backup there
-and Lance gone, a second start doing nothing; a corrupted copy
-(`MigrateOptions::tamper`) rolls back onto Lance and stays there until a
-by-hand `migrate`; `--verify-only` writes
-nothing; a restored backup migrates again; `--force`. Out of process:
-`migrate::tests::stress::build_stress_fixture` (ignored,
-`KLUDGE_STRESS_DIR=<dir>`) writes a work-scale 3.x store with history
-(20k HTTP entries and bodies up to 6 MB, 30k 384-d vectors re-indexed
-and partly deleted, 2k notes, overwritten / cleared / dropped tables,
-binary and NUL keys) and a manifest of what it should hold; migrate it
-with the binary (`kludge migrate-lance --from <dir>/lance --to
-<dir>/kludge.db`) and run `scripts/compare-lance-sqlite.py` (pylance +
-sqlite3 + sqlite-vec through `uv run`; the header has the line) on the
-backup, the database and the manifest. The same script checks a real
-upgrade: `lance.bak-<stamp>` against `kludge.db`.
 
 ## Config store (`config_store.rs`)
 
@@ -406,8 +344,7 @@ shows up automatically.
 
 ## Adding dependencies
 
-This crate no longer needs tokio (only the migrator's reader does,
-behind `lance-migrate`). Removing the LanceDB stack exposed crates that
-had leaned on its feature unification (kludge-tab-http used `tokio::fs`
+This crate needs no tokio. Removing the LanceDB stack (4.0) exposed
+crates that had leaned on its feature unification (kludge-tab-http used `tokio::fs`
 without asking for `fs`); every crate must declare the features it uses -
 `cargo check -p <crate> --tests` on its own catches it.

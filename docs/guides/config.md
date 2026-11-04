@@ -559,7 +559,7 @@ for the full schema.
 
 | Variable               | Effect                                                |
 | ---------------------- | ----------------------------------------------------- |
-| `KLUDGE_DB_PATH`       | Path to the database file (config included) instead of `~/.kludge/kludge.db`. `KLUDGE_LANCE_PATH=<dir>` (3.x) is still read for one release: the database goes to `<its parent>/kludge.db` |
+| `KLUDGE_DB_PATH`       | Path to the database file (config included) instead of `~/.kludge/kludge.db` |
 | `KLUDGE_CONFIG_PATH`   | An override *file* read instead of the `config` document (missing = defaults). Tests and isolated daemons only |
 | `KLUDGE_DEBUG_CONFIG`  | Same, for the `debug` document                        |
 | `KLUDGE_RULES_PATH`    | Same, for the `rules` document                        |

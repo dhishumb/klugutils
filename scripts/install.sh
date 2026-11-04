@@ -236,20 +236,21 @@ if [[ "$MODE" == "upgrade" ]]; then
     echo
     bold "kludge upgraded."
     echo "Run \`kludge\` to attach — a server on the new binary starts automatically."
-    if [[ -d "$KLUDGE_DIR/lance" && ! -e "$KLUDGE_DIR/kludge.db" ]]; then
+    if [[ ! -e "$KLUDGE_DIR/kludge.db" ]] && [[ -d "$KLUDGE_DIR/lance" || -f "$KLUDGE_DIR/db/conf" ]]; then
         echo
-        echo "Its first start moves the 3.x store ($KLUDGE_DIR/lance) into"
-        echo "$KLUDGE_DIR/kludge.db, verifies every row, and keeps the old directory"
-        echo "as $KLUDGE_DIR/lance.bak-<time>/ (\`kludge db restore-lance\` puts it back)."
+        warn "This build no longer reads the old store in $KLUDGE_DIR (lance/ or db/)"
+        echo "and will not start over it. Install v6.0.1 once to convert it"
+        echo "(git checkout v6.0.1 && ./scripts/install.sh --upgrade && kludge server start;"
+        echo "a sled db/ also needs \`kludge migrate-sled\`), then upgrade again."
     fi
     exit 0
 fi
 
 # 5. Nothing to seed: the server creates ~/.kludge/kludge.db on its first
 # start, unsaved config documents use built-in defaults (and a pre-v3.8
-# ~/.kludge/*.toml once, moving the files to ~/.kludge/imported/). An
-# upgrade from 3.x: that first start migrates ~/.kludge/lance/ into
-# kludge.db (every row verified) and keeps it as ~/.kludge/lance.bak-<time>/.
+# ~/.kludge/*.toml once, moving the files to ~/.kludge/imported/). A 3.x
+# ~/.kludge/lance/ (or a pre-v2 sled ~/.kludge/db/) is converted only by
+# v6.0.1; this build refuses to start over one with no kludge.db.
 
 # 6. Tell the user what to do next.
 echo
@@ -305,9 +306,9 @@ Layout under $KLUDGE_DIR (created on first run):
   server.log           daemon stdout/stderr — first place to look if
                        \`kludge\` can't reach a server it just started
   imported/            pre-v3.8 *.toml files, moved here after import
-  lance.bak-<time>/    after a 3.x upgrade: the old store, kept by the first
-                       4.0 start's migration (\`kludge db restore-lance\`
-                       puts it back; delete it once you are happy)
+  lance.bak-<time>/    after a 3.x upgrade: the old store, kept by the
+                       migration (4.0..6.0.1); nothing reads it - delete it
+                       once you are happy
 
 Uninstall: kludge server stop && rm $BIN_DIR/kludge $BIN_DIR/kl
            (and $KLUDGE_DIR if you want a clean slate)

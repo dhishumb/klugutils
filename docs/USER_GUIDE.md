@@ -121,9 +121,10 @@ or text object (`dw`, `ci"`, `da(`), `.` to repeat, `*` / `#`, `>>` /
 | `~/.kludge/*.example/`            | Annotated reference snippets seeded by `scripts/install.sh` |
 
 All auto-created on first run / first install. Override the
-database path with `KLUDGE_DB_PATH=…`. Upgrading from 3.x moves
-`~/.kludge/lance/` into `kludge.db` on the first start and keeps it as
-`~/.kludge/lance.bak-<time>/` ([db.md](guides/db.md#upgrading-from-3x-the-migration-and-its-backup)).
+database path with `KLUDGE_DB_PATH=…`. A 3.x `~/.kludge/lance/` (or a
+pre-v2 sled `~/.kludge/db/`) with no `kludge.db` is no longer read: the
+start stops and names v6.0.1, the last release that converts it
+([db.md](guides/db.md#upgrading-from-3x-the-migration-and-its-backup)).
 
 To inspect what's actually in the database, jump to **tab 5 (DB)**
 in the running app — it discovers tables automatically and decodes

@@ -6,6 +6,52 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+The two dead legacy stores leave the build: the 3.x LanceDB migrator
+(on by default since 4.0, meant to go in 4.1) and the pre-v2 sled
+reader (compiled into every build). Nothing a current store uses
+changes.
+
+### Removed
+
+- `kludge migrate-lance`, `kludge db restore-lance` and `kludge
+  migrate-sled`, their help text and completions. The words now end as
+  the unknown-argument error.
+- The cargo feature `lance-migrate` (kludge-core, kludge-storage), the
+  first-start migration and its `<db>.migrating` wait in the client,
+  `StorePaths` / `MigrateOptions` / `open_with` (now `open_at(db)`;
+  `OpenedStore` lost its `notes` / `log` and its `Option` around the
+  SQLite store), the `SledStore`, and the deprecated
+  `KLUDGE_LANCE_PATH` alias (`KLUDGE_DB_PATH` is the one variable).
+- The dependencies `lancedb`, `arrow`, `arrow-array`, `arrow-schema`
+  and `sled`, plus `futures` / `tokio` in kludge-storage (only the
+  migrator used them): Cargo.lock from 865 packages to 655, the release
+  `kludge` binary from 81,103,344 bytes to 39,426,096 (macOS arm64).
+- `scripts/compare-lance-sqlite.py` (the migration's checker).
+
+### Added
+
+- A refusal instead of an empty database: a home with a live
+  `~/.kludge/lance/` (a `lance.bak-*` backup does not count) or a sled
+  `~/.kludge/db/` and no `kludge.db` stops the server, `--standalone`,
+  the client (before it spawns a server) and every CLI command that
+  opens the store, exit 1, with `a 3.x store is at ~/.kludge/lance and
+  this build no longer reads it: install v6.0.1 once (git checkout
+  v6.0.1 && ./scripts/install.sh --upgrade && kludge server start) to
+  convert it, then upgrade - or move it away to start with an empty
+  store` (sled: the same, with `kludge migrate-sled`). `install.sh
+  --upgrade` warns the same way. `kludge-core` `legacy_store.rs`.
+- `kludge-storage` `guard_tests::no_legacy_store_crates`: fails when a
+  `lance*` / `arrow*` package or `sled` is back in `Cargo.lock` (it
+  replaces the test that kept Lance names inside the migrator's files).
+
+### Upgrading
+
+`git fetch --tags && git checkout vX.Y.Z && ./scripts/install.sh
+--upgrade && kludge server restart`. Anyone still on 3.x (a
+`~/.kludge/lance/` and no `kludge.db`) or on a pre-v2 sled store must
+pass through v6.0.1 first: install it, start the server once (sled:
+`kludge migrate-sled`), then upgrade. The protocol is unchanged (v17).
+
 ## [6.0.1] — 2026-11-03
 
 **6.0.1** (patch): the home-side model build tools. Nothing in the

@@ -193,7 +193,7 @@ flowchart TB
     runtime[kludge-core/runtime.rs<br/>tokio multi-thread runtime]
     config[kludge-config<br/>the config document]
     rules[kludge-core/rules.rs<br/>rules document + project file — incl. AST lints]
-    storage[kludge-storage<br/>KvStore + VectorStore + TextSearch<br/>SqliteStore: sqlite-vec + FTS5<br/>3.x migrator + SledStore]
+    storage[kludge-storage<br/>KvStore + VectorStore + TextSearch<br/>SqliteStore: sqlite-vec + FTS5]
     term[kludge-core/term.rs<br/>portable-pty + vt100 + tui-term]
 
     subgraph tabcrates[crates/kludge-tab-*]
@@ -312,11 +312,13 @@ store keeps in step with `notes/items`, `http/history` +
 code index feeds itself). Schema and details: `crates/kludge-storage/CLAUDE.md`.
 
 4.0 replaced the LanceDB directory (`~/.kludge/lance/`) with this file:
-the first 4.0 start copies every table, verifies every row and 20
-vector searches per table, and keeps the old directory as
-`~/.kludge/lance.bak-<time>/` (`kludge migrate-lance` by hand, `kludge
-db restore-lance` to put a backup back). The old reader is the cargo
-feature `lance-migrate`, default-on in 4.0.x only.
+the first start of 4.0 through 6.0.1 copied every table, verified every
+row and 20 vector searches per table, and kept the old directory as
+`~/.kludge/lance.bak-<time>/`. After 6.0.1 the migrator (and the pre-v2
+sled reader) are gone: a home with a live `lance/` or a sled `db/` and
+no `kludge.db` is refused at start with a line naming v6.0.1, the last
+release that converts it (`kludge-core` `legacy_store.rs`), so no empty
+database is created over it.
 
 | Subsystem     | Table                     | Kind   | Notes                                              |
 | ------------- | ------------------------- | ------ | -------------------------------------------------- |
@@ -341,9 +343,6 @@ The DB tab (tab 5) discovers all of the above via the store's
 generic listing and renders them with a JSON / hex-preview decoder,
 so anything new persistence-wise shows up automatically without
 code changes there.
-
-See `.claude/agents/sled-db-expert.md` for the legacy sled migrator
-schema (sled is read-only via `kludge migrate-sled`).
 
 Config files live next to the DB:
 
@@ -372,8 +371,8 @@ Config files live next to the DB:
   sync trait, and a compaction story (every write a new version). One
   SQLite file answers row-at-a-time calls in microseconds, sqlite-vec
   gives exact cosine KNN for the index sizes kludge has, and FTS5 adds
-  the full-text search the Notes and HTTP history `/` use. (sled is
-  kept for the `kludge migrate-sled` import path; not used at runtime.)
+  the full-text search the Notes and HTTP history `/` use. Neither
+  LanceDB nor sled is in the build any more (a test reads `Cargo.lock`).
 - **Chat as a sibling, not a tab** — the chat pane has to be reachable while
   any tab is focused; making it a tab would force the user to leave their
   work to talk to it.

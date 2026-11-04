@@ -336,7 +336,7 @@ rules = [
 rules = [
   "One module per tab under src/tabs/<name>/.",
   "All new chat commands get a row in !help and the relevant guides.",
-  "Persistence trees in sled are namespaced by tab: http/collections, http/history, etc.",
+  "Persistence tables in the store are namespaced by tab: http/collections, http/history, etc.",
 ]
 
 [code.tests]

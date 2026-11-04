@@ -59,7 +59,7 @@ use std::sync::{Arc, Mutex};
 const GOAL: &str =
     "kludge - a terminal workbench of slightly-hacked-together tools. Tabs hold independent utilities; the chat pane below \
      can drive any tab. Tab 1: yazi-style file explorer. Tab 2: Bruno-style HTTP client \
-     backed by sled. Press Tab/Shift-Tab or 1..9 to switch tabs, i to focus chat, \
+     backed by the SQLite store. Press Tab/Shift-Tab or 1..9 to switch tabs, i to focus chat, \
      Esc to return, q to quit.";
 
 /// The displayed wordmark — a fork-bomb-shaped sigil that spells the

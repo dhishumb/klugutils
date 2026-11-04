@@ -5,12 +5,7 @@
 //! [`TextSearch`] for the full-text indexes beside some of them. All are
 //! satisfied by [`SqliteStore`]: one SQLite file (`~/.kludge/kludge.db`)
 //! with sqlite-vec for the vectors and FTS5 for the text. [`open`] is
-//! how the server and the CLI get it (it migrates a 3.x store on the
-//! first start: see [`migrate`]).
-//!
-//! [`SledStore`] sticks around purely so the `kludge migrate-sled`
-//! one-shot can still read an existing `~/.kludge/db`. Nothing in the
-//! running TUI touches it.
+//! how the server and the CLI get it.
 //!
 //! The trait API is **sync**: a row-at-a-time SQLite call takes
 //! microseconds, so the render loop's neighbours (key handlers,
@@ -20,8 +15,7 @@ mod cloud_creds;
 mod config_store;
 mod env_store;
 pub mod fts;
-pub mod migrate;
-mod sled_store;
+mod opening;
 mod sqlite_store;
 mod traits;
 
@@ -44,10 +38,32 @@ pub use env_store::{
     to_sectioned_dotenv,
 };
 pub use fts::{CODER_CHUNKS_TABLE, KG_CHUNKS_TEXT, KG_SYMBOLS_TABLE};
-pub use migrate::{MigrateOptions, OpenedStore, StorePaths, open, open_with};
-pub use sled_store::SledStore;
+pub use opening::{OpenedStore, open, open_at};
 pub use sqlite_store::{SCHEMA_VERSION, SqliteStore, default_db_path};
 pub use traits::{
     CompactReport, KvHandle, KvStore, SearchHit, StorageError, StorageResult, TableStats, TextHit,
     TextSearch, VectorHandle, VectorRow, VectorStore,
 };
+
+#[cfg(test)]
+mod guard_tests {
+    /// After 6.0.1 the 3.x LanceDB migrator and the pre-v2 sled reader went;
+    /// neither stack may come back into the build (`lancedb`, any
+    /// `lance*` / `arrow*` crate, `sled`), by any crate of the workspace.
+    #[test]
+    fn no_legacy_store_crates() {
+        let lock = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.lock");
+        let text = std::fs::read_to_string(&lock).expect("the workspace Cargo.lock");
+        let names: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("name = \""))
+            .filter_map(|l| l.strip_suffix('"'))
+            .collect();
+        assert!(names.len() > 100, "parsed {} packages", names.len());
+        let bad: Vec<&str> = names
+            .into_iter()
+            .filter(|n| n.starts_with("lance") || n.starts_with("arrow") || *n == "sled")
+            .collect();
+        assert!(bad.is_empty(), "legacy store crates in Cargo.lock: {bad:?}");
+    }
+}

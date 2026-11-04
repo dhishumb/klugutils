@@ -14,8 +14,8 @@ use std::sync::Arc;
 pub type StorageError = String;
 pub type StorageResult<T> = Result<T, StorageError>;
 
-/// Byte-level KV API. Tables are isolated namespaces (sled trees, the
-/// `tbl` column of the SQLite `kv` table - same concept).
+/// Byte-level KV API. Tables are isolated namespaces (the `tbl` column
+/// of the SQLite `kv` table).
 pub trait KvStore: Send + Sync {
     fn get(&self, table: &str, key: &[u8]) -> StorageResult<Option<Vec<u8>>>;
     fn put(&self, table: &str, key: &[u8], value: &[u8]) -> StorageResult<()>;
@@ -49,7 +49,7 @@ pub trait KvStore: Send + Sync {
     // -- maintenance (`kludge db`, the DB tab) --------------------------
     //
     // Defaults work over the methods above, so a backend with nothing
-    // to reclaim (the legacy sled store, test fakes) gets sane behaviour
+    // to reclaim (test fakes) gets sane behaviour
     // for free; `SqliteStore` overrides every one.
 
     /// Every table with its row count and, when the backend can tell,

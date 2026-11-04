@@ -352,8 +352,9 @@ back to substring on title + body.
 
 Everything (notes, attachments, vector embeddings) lives in
 `~/.kludge/kludge.db` via the shared `kludge-storage` SQLite
-backend. Migration from sled (pre-1.0) lands via `kludge
-migrate-sled`. No notes-tab-specific schema versioning: the
+backend (a pre-1.0 sled store is converted only by v6.0.1's
+`kludge migrate-sled`: this build refuses to start over one - see
+[db.md](db.md#upgrading-from-3x-the-migration-and-its-backup)). No notes-tab-specific schema versioning: the
 payload is serde-versioned with `#[serde(default)]` on each
 field so old rows load cleanly when the schema grows.
 

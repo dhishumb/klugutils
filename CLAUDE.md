@@ -99,7 +99,6 @@ one consistent interface:
 | Storage (KV + vec + text) | `rusqlite` 0.37 (`bundled`) | All persistence: one file, `~/.kludge/kludge.db` (WAL). KV tables are `tbl` values of one `kv(tbl, key, value)` table; see `crates/kludge-storage/CLAUDE.md` |
 | Vector search        | `sqlite-vec` 0.1.10-alpha.4, **vendored** in `vendor/sqlite-vec` | One `vec0` table per vector table (`distance_metric=cosine`, exact KNN). Vendored because the crates.io package misses two of its C files; built with DiskANN / rescore off |
 | Full-text search     | SQLite FTS5 (in the bundled SQLite) | `fts_notes` (Notes `/`, the DB view's `/` on `notes/items`), `fts_http_history` (HTTP history `/`, bodies included), `fts_kg_symbols` (the code index's symbols); kept in step by the store itself. `fts_kg_chunks` (the code chunks' text, the full-text half of the hybrid search) is fed by the index run, dropped with its vector by the store |
-| 3.x store migrator   | `lancedb` 0.27 + `arrow` 57, feature `lance-migrate` | Read-only, first-start migration from `~/.kludge/lance/` (default-on in 4.0.x, gone in 4.1). Nothing else in the tree uses them |
 | HTTP                 | `reqwest` 0.12 (rustls)     | HTTP client tab + ollama / openai-compat / azure-oauth chat + embeddings |
 | In-process embeddings | `fastembed` 4 (+ ORT)      | `[router.embeddings] backend = "bundled"` — air-gap-friendly. Behind feature `bundled-embeddings` (default-on), drop with `--no-default-features` |
 | In-process LLM        | `aalpaca-lite`, **vendored** in `vendor/aalpaca-lite` (aalpaca 6252f9b, MIT, the owner's) | `kind = "local"` agents: GGUF, llama 3 / qwen chat templates, the JSON-schema sampler, Metal kernels on macOS (`objc2-metal` 0.3, the only new crate), the portable CPU path elsewhere. Feature `bundled-llm` (default-on); built at `opt-level = 3`. Loads on the first local turn, drops after `[router.local] idle_unload_minutes`. See `vendor/aalpaca-lite/VENDORED.md` |
@@ -122,7 +121,6 @@ one consistent interface:
 | Lint-rule engine     | `regex` 1 + `globset` 0.4   | `[[lints]]` deny / require regexes      |
 | Client/server IPC    | `bincode` 1 + `std::os::unix::net` | Length-prefixed frames over a Unix socket. |
 | Fuzzy matching       | `nucleo-matcher` 0.3        | `?` help modal only — returns match indices for highlighting. The palette keeps its hand-rolled scorer. |
-| Legacy sled (migrator only) | `sled` 0.34          | Read-side only for `kludge migrate-sled` |
 
 Add dependencies only when a tab actually needs them — keep the binary lean.
 
@@ -136,7 +134,7 @@ kludge-core/             # bin crate — app shell, main, chat, runtime, sysmon,
 kludge-tab-api/          # Tab trait, TabAction, ChatContext, SessionCtx (+ child env), shared UI: overlay, whichkey, form, profile_grid
 kludge-profiles/         # the pure profile model: EnvProfile (http + env parts), .env parse / write, the secret-key rule
 kludge-ipc/              # server<->client wire protocol + WireBackend (cell-diff streaming)
-kludge-storage/          # KvStore + VectorStore + TextSearch traits, SqliteStore (sqlite-vec, FTS5), the 3.x migrator, (legacy) SledStore
+kludge-storage/          # KvStore + VectorStore + TextSearch traits, SqliteStore (sqlite-vec, FTS5)
 vendor/sqlite-vec/       # sqlite-vec 0.1.10-alpha.4 (MIT), vendored: the published package misses two C files
 kludge-buffer/           # vim-modal Buffer (shared by editor / git / notes inline edits)
 kludge-lsp/              # async-lsp wrapper, server actor, lang registry
@@ -189,7 +187,7 @@ are touched:
 - [`kludge-ipc`](crates/kludge-ipc/CLAUDE.md) — server/client wire
   protocol, `WireBackend`, why ratatui cells are mirrored
 - [`kludge-storage`](crates/kludge-storage/CLAUDE.md) — KV/vector
-  / full-text traits, the SQLite schema, the 3.x migration
+  / full-text traits, the SQLite schema, opening the store
 - [`kludge-agents`](crates/kludge-agents/CLAUDE.md) — router rules,
   the embedder (`KgEmbedder`), the coder layer
 - [`kludge-kg`](crates/kludge-kg/CLAUDE.md) — the code index: symbols,
@@ -289,7 +287,6 @@ to the server, spawning a detached one first if nothing is listening.
 | `kludge http import <path> [--link]` / `run <collection[/folder]> [--data f] [--env p] [--report out.xml\|.json] [--iterations n] [--delay ms] [--bail]` | Import a collection (Bruno / Postman / OpenAPI / Insomnia / HAR / curl; through the server when one runs) / run one headless like the HTTP tab's runner: a line per step, the JUnit or JSON report, exit 1 when a step failed; read-only (feature `tab-http`) |
 | `kl http ls [collection[/folder]]` / `show <path> [--reveal]` / `send <path> [-i] [--fail] [--provider <name>]` / `token <path>` / `token --preset <PREFIX>` / `presets` / `curl <path>` / `code <path> --lang py\|js\|go\|rust\|httpie` / `history [-n 20] [query]` / `history show <id>` / `providers [filter]` / `providers show <name>` | Quick access (`kl http` alone is still the tab; `docs/plans/cli-quick-access.md`): the tree as `METHOD  collection/folder/name  url`; a request as it goes on the wire (`{{KEY}}` resolved, secrets masked unless `--reveal`); a send through the tab's own pipeline (status to stderr, body to stdout - pretty on a terminal, as received when piped; exit 1 on a failed check, or a non-2xx with `--fail`; recorded in the history); the bearer token its preset / OAuth / Bearer auth gives (cached like a send; `--preset` a preset's token with no request, the same cache); the profile's presets (`PREFIX  grant  host  expiry`, never fetches); the tab's `yc` / `yC`; the history (a query reaches response bodies through `fts_http_history`); the `[http.providers]` names from Valkey and the body the tab would fill (`(needs the Cloud addon)` without it). Every verb: `--profile` / `--env` (default `[profiles] active`), `--var K=V` (in memory), `--json`, exit 0 / 1 / 2 (`kludge-core/src/cli_out.rs`, the shared contract). Store read directly, no server needed; writes only the token cache and the send's history row (feature `tab-http`) |
 | `kl http hurl <path\|collection[/folder]> [-o file] [--run [-- hurl args]]` | The request(s) as a [hurl](https://hurl.dev) file: `{{KEY}}` kept, auth over variables (`Authorization: Bearer {{kludge_token}}`, `[BasicAuth]`, a literal credential as `{{kludge_password}}` / `{{kludge_api_key}}` / `{{kludge_secret}}`), checks as `[Asserts]`, `vars:post-response` as `[Captures]`; scripts, Digest / NTLM / SigV4 and checks hurl cannot say become `#` comments with one stderr warning each; the file holds no profile value. `--run` runs `hurl --test` on it with the profile's values and a fresh token in a 0600 variables file (removed afterwards, never argv) and the profile's `[env]` part; exit 1 when hurl fails or is missing (`hurl not on PATH (brew install hurl)`) (feature `tab-http`) |
-| `kludge migrate-lance [--from <dir>] [--to <file>] [--verify-only] [--force]` | Copy the 3.x store into `kludge.db` by hand (the first 4.0 start does it): every row compared after the copy, 20 vector searches per table; the old directory becomes `lance.bak-<time>/`. `kludge db restore-lance [<backup>]` puts a backup back (kludge.db moved aside, kept) so the next start migrates again; both refuse while a server runs |
 | `kludge db list\|delete\|drop\|compact\|clear-history\|clear-index\|vacuum` | Clean the store (`compact` = free pages back, no table = `VACUUM`; `list` adds the full-text indexes and the file size); destructive ones print the plan and need `y` / `--yes` (a `drop` with rows: the name typed; `config/docs` / `env/profiles`: `--force`); writes go through the server (`ClientMsg::DbOp`) when one runs |
 
 Socket lives at `$XDG_RUNTIME_DIR/kludge/server.sock`, falling back to
@@ -316,9 +313,11 @@ single-controller, so two clients launching one would collide.
 
 ### Config lives in the database
 
-`~/.kludge/` holds no config file (v3.8+): `kludge.db` (4.0+; the
-3.x `lance/` directory becomes `lance.bak-<time>/` when the first 4.0
-start migrates it), `models/`, `run/`, `server.log`, `imported/`. The documents `config`, `keymaps`, `debug`,
+`~/.kludge/` holds no config file (v3.8+): `kludge.db` (4.0+; a
+`lance.bak-<time>/` beside it is a 4.0..=6.0.1 start's migration of the
+3.x store, kept as a backup - this build reads neither it nor a live
+`lance/` or pre-v2 sled `db/`, and refuses to start over one with no
+`kludge.db`: `kludge-core` `legacy_store.rs`), `models/`, `run/`, `server.log`, `imported/`. The documents `config`, `keymaps`, `debug`,
 `rules` and `profile:<name>` are rows of `config/docs` (TOML text,
 verbatim) with 20 versions of history in `config/history`, owned by
 `ConfigStore` (`kludge-storage`) behind `Services::hub`
@@ -814,9 +813,9 @@ them, generalised. Check these before claiming daemon code works.
   LanceDB stack (4.0) exposed one that leaned on its feature unification
   (`tokio::fs` in kludge-tab-http). `cargo check -p <crate> --tests` on
   its own is the check.
-- Nothing outside `crates/kludge-storage/src/migrate*` and
-  `crates/kludge-core/src/migrate.rs` names the 3.x store (a test reads
-  every source for it); the migrator goes away in 4.1.
+- The old stores' crates stay out: `kludge-storage`
+  `guard_tests::no_legacy_store_crates` reads `Cargo.lock` and fails on
+  any `lance*` / `arrow*` package or `sled`.
 - New public functions get a one-line doc comment; private helpers do
   not need comments unless the *why* is non-obvious.
 - Tests live next to the code they cover (`#[cfg(test)] mod tests`).
@@ -836,9 +835,10 @@ them, generalised. Check these before claiming daemon code works.
   count stops the chain like a failed test. Test-only items get
   `#[cfg(test)]`, dead code is removed, never allowed. What the count
   excludes is the macOS linker's `__eh_frame section too large` note on
-  the dev-profile `kludge` binary and the `kludge-storage` test binary
-  (the `lance-migrate` dependency's debug info, not a compiler warning;
-  it leaves with the migrator - the release build prints nothing) and
+  the dev-profile `kludge` *test* binary (`bin "kludge" test`: the
+  binary's debug info, not a compiler warning; since the LanceDB stack
+  left, the dev `kludge` binary and the `kludge-storage` test binary no
+  longer print it, and the release build prints nothing) and
   the per-crate `generated N warning(s)` summary lines, which only
   restate warnings already counted by their own `warning: <message>`
   line. A builder brief says "zero warnings in the crates you touch".
