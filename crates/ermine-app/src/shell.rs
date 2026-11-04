@@ -1142,7 +1142,11 @@ impl Shell {
     fn browser_event(&mut self, ev: BrowserEvent) {
         self.stats.events += 1;
         tracing::trace!(target: "ermine_perf", "browser event {}", {
-            let s = format!("{ev:?}");
+            // A DevTools answer may hold what a page's form held: its id only.
+            let s = match &ev {
+                BrowserEvent::JsResult { id, .. } => format!("JsResult {{ id: {id} }}"),
+                _ => format!("{ev:?}"),
+            };
             s.chars().take(80).collect::<String>()
         });
         {
@@ -1335,7 +1339,12 @@ impl Shell {
             WindowEvent::KeyboardInput {
                 event: key_event, ..
             } if key_event.state == ElementState::Pressed => {
-                tracing::debug!(target: "ermine_perf", key = ?key_event.logical_key, "key in (chrome)");
+                // Named keys only: characters may be a password typed into a prompt.
+                let named = match &key_event.logical_key {
+                    winit::keyboard::Key::Named(n) => Some(*n),
+                    _ => None,
+                };
+                tracing::debug!(target: "ermine_perf", key = ?named, "key in (chrome)");
                 // Chrome keyboard path (macOS: the winit view is first responder in command
                 // mode). Bound keys run commands; the rest reach egui's text edit.
                 let core_ev = keymap::from_winit(key_event, self.winit_modifiers);
@@ -2474,7 +2483,15 @@ impl Shell {
             .modeman
             .handle_keypress(&core_ev, false, Instant::now());
         self.process_mode_events();
-        tracing::trace!("page key {core_ev:?} -> filtered={filtered}");
+        // A key typed into a field (a password, say) is logged without its text.
+        tracing::trace!(
+            "page key {} -> filtered={filtered}",
+            if typing_mode(self.core.modeman.mode) && !core_ev.info().is_special() {
+                "<text>".to_string()
+            } else {
+                format!("{core_ev:?}")
+            }
+        );
         if !filtered && self.edit_chord(&core_ev) {
             return true;
         }
@@ -5052,7 +5069,11 @@ wrap_keyboard_handler! {
             match event.type_ {
                 KeyEventType::RAWKEYDOWN | KeyEventType::KEYDOWN => {
                     // `tools/perf.py` measures interaction latency from here.
-                    tracing::debug!(target: "ermine_perf", code = ev.windows_key_code, "key in");
+                    // The key code only for keys that type nothing: a typed password must
+                    // not reach the log as codes either.
+                    let code = (ev.character < 0x20 || ev.character == 0x7f)
+                        .then_some(ev.windows_key_code);
+                    tracing::debug!(target: "ermine_perf", ?code, "key in");
                     let started = Instant::now();
                     let bid = browser_id(_browser);
                     let consumed = with_shell(|s| {
@@ -5445,6 +5466,14 @@ fn session_tab(t: &Tab) -> SessionTab {
 
 fn browser_id(browser: Option<&mut Browser>) -> i32 {
     browser.map(|b| b.identifier()).unwrap_or(0)
+}
+
+/// Modes whose keys type into a field or a prompt: their log lines leave the text out.
+fn typing_mode(mode: KeyMode) -> bool {
+    matches!(
+        mode,
+        KeyMode::Insert | KeyMode::Passthrough | KeyMode::Prompt
+    )
 }
 
 fn cef_str(s: Option<&CefString>) -> String {

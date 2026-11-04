@@ -9,6 +9,18 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Fixed
+
+- Keys typed into a page or a prompt reached the log: at `RUST_LOG=ermine=debug` the key
+  parser wrote every character typed in insert mode ("giving up with 'p'"), the key
+  latency line carried each key's code and the chrome's line each character of an HTTP
+  sign-in prompt, and at trace level the page key line had the key itself, so a password
+  typed into a field could be read back from `ermine.log` or `ermine://log`. In insert,
+  passthrough and prompt mode the log now shows `<text>` for typed characters at every
+  level; bindings (Ctrl, Alt or Meta chords) and named keys stay visible for debugging,
+  and the latency lines keep their timing. A DevTools answer is no longer printed in the
+  trace of browser events either.
+
 ## [1.15.0] — 2026-11-04
 
 ### Added
