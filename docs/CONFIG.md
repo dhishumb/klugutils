@@ -344,8 +344,9 @@ AD B2C, an ADFS or Okta host on a company domain. Each entry covers its subdomai
 
 A "Sign in with Microsoft" button on another site (Microsoft's logo next to the site's
 own form) is one sign, so it is not warned about. Takes URL patterns, matched against the
-page in the tab. Frames from another site run in their own process, where the check does
-not reach.
+page in the tab. A copy of the sign-in in a frame of another site is warned about too: the
+warning names the frame's host, which Continue once and Always allow apply to, and the
+page under "In a frame of".
 
 ### Paste-this-command traps
 
@@ -361,7 +362,8 @@ line without those (`npm install`, `git clone ...`) copies as usual. So does a c
 the page shows: a copy button next to `curl ... | sh` on rustup.rs, brew.sh or a README
 copies what you can read, while a ClickFix page copies a command it does not show. A
 shown command is still stopped when it ends in an "I am not a robot" comment. Takes URL
-patterns, matched against the page in the tab.
+patterns, matched against the page in the tab. A frame of another site is guarded the same
+way, and its warning names the frame's host.
 
 ### Allowing a site
 

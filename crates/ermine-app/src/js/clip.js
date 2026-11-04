@@ -2,8 +2,9 @@
 // writes the clipboard: `navigator.clipboard.writeText`/`write`,
 // `document.execCommand('copy'|'cut')` and `setData` in a copy or cut event. A write
 // without user activation (no click or key just now) is refused here. Any other write goes
-// ahead and its text is reported to the browser process (`__ermine:clip:write:TEXT`, or
-// `clip:shown:TEXT` when the page shows that text),
+// ahead and its text is reported to the browser process (`__ermine:clip:write:HREF TEXT`,
+// or `clip:shown:HREF TEXT` when the page shows that text; HREF is the document's address,
+// a cross-site frame's own),
 // which decides (ermine_core::safety::clickfix) and takes a command for the Run box or a
 // terminal back off the clipboard. The report follows the write, so the clipboard already
 // holds the text when the shell looks.
@@ -27,7 +28,7 @@
     }
     function post(text) {
         var kind = shown(text) ? "shown:" : "write:";
-        console.log("__ermine:clip:" + kind + String(text).slice(0, 8192));
+        console.log("__ermine:clip:" + kind + location.href + " " + String(text).slice(0, 8192));
     }
     function refused() {
         console.log("__ermine:clip:refused");

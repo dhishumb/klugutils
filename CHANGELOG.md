@@ -9,6 +9,33 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Fixed
+
+- Insert mode in frames of other sites. Focusing a text field inside a frame from another
+  site (a Stripe card form, Disqus comments, a sign-in embedded from elsewhere) did not
+  enter insert mode, so the letters typed into it ran normal-mode bindings: `d` closed the
+  tab. Under site isolation such a frame runs in a renderer of its own, and the page
+  scripts Ermine installs through the tab's DevTools session (among them the one that
+  reports focus) never reached it. Ermine now attaches to each such frame as it starts
+  (DevTools auto-attach, the frame waiting until its scripts are in, 1 to 10 ms) and
+  installs the same scripts there. Each document now reports focus only while it holds
+  it, so the page's and the frame's reports, which come from two processes, cannot race:
+  moving from a field of the page into a frame's field keeps insert mode, a click on the
+  page outside the frame leaves it.
+- `content.user_stylesheets` applied only to the pages open when it was set: the style
+  was added before a new page had any element to hold it, so every page loaded later
+  went without. It now goes in as soon as the page has one.
+
+### Changed
+
+- The fake sign-in check, the clipboard guard, `content.user_stylesheets` and greasemonkey
+  scripts reach frames of other sites too; 1.12.0's checks missed a fake Microsoft
+  sign-in or a "paste this command" trap embedded from another site. A warning about
+  such a frame names the frame's host, which Continue once and Always allow apply to,
+  and the page under "In a frame of". Greasemonkey's `@noframes` keeps a script out of
+  every frame as before, and no user script runs in Chromium's own frames (the PDF
+  viewer). Hints still do not reach into frames of other sites.
+
 ## [1.12.0] — 2026-11-03
 
 ### Added

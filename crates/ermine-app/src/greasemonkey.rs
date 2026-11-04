@@ -335,11 +335,12 @@ mod tests {
     }
 
     /// Ermine's own pages are privileged (they hold the page-action token): user scripts,
-    /// even `@include *` ones, never run there.
+    /// even `@include *` ones, never run there, nor in Chromium's (the PDF viewer).
     #[test]
     fn runtime_skips_ermine_pages() {
         let b = bundle(&[parse("1;")], "0.0.0");
-        assert!(b.contains("/^(ermine|qute):/i.test(href)"));
+        assert!(b.contains("/^(ermine|qute|chrome|chrome-extension|devtools):/i"));
+        assert!(b.contains("own.test(href) || own.test(String(window.origin))"));
     }
 
     #[test]

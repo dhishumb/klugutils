@@ -470,6 +470,24 @@ Two kinds, by how they reach the page:
   current document and not into future ones. The identifiers go into `Pane::page_scripts`
   so `reinstall_page_scripts` can remove and replace them.
 
+  That session covers the main frame and the frames in its renderer. A cross-site frame
+  (out of process under site isolation) is reached through DevTools auto-attach
+  (`shell/frames.rs`): the tab's session sends `Target.setAutoAttach` (iframes only,
+  `waitForDebuggerOnStart`, `flatten`), `Target.attachedToTarget` hands over the frame's
+  session before its first document, and the frame gets `Page.enable`, the same sources,
+  the same auto-attach (frames nested in it) and `Runtime.runIfWaitingForDebugger`, sent
+  in that order without waiting (a session's messages are handled in order; verified that
+  the first document runs the scripts). The resume always goes out: a frame left waiting
+  stays blank. Flattened sessions share the tab's connection; a message to a frame carries
+  `sessionId`, and the frame's answers and events come back with `sessionId` as their last
+  key, which CEF's parser behind `on_dev_tools_method_result` does not read. So
+  `ErmineDevToolsObserver::on_dev_tools_message` takes the two target events and the
+  frames' answers (`frames::route`: prefix checks, a parse only for those) and passes
+  everything else on; the answers become `BrowserEvent::JsResult` with the message id they
+  were sent with. `Pane::frames` keeps each frame's session and script identifiers for
+  `reinstall_page_scripts`; `Target.detachedFromTarget` drops one. Hints, scrolling and
+  caret mode still reach only the tab's own renderer.
+
 ### Signals from the page: console messages
 
 The page talks back through `console.log` lines that start with `__ermine:`.
@@ -477,6 +495,11 @@ The page talks back through `console.log` lines that start with `__ermine:`.
 the log) and hands the rest to `page_signal` (`shell/marks.rs`). `insert.js` sends
 `focus:click`, `focus:auto`, `focus:load` and `blur`; `page_signal` maps them onto
 `input.insert_mode.auto_enter`, `auto_load` and `auto_leave`, only for the current pane.
+Console messages of every frame reach `on_console_message`, cross-site frames included.
+Each document reports only while it holds the focus: focus moving into a child frame or
+into another document sends nothing from the one it left (`document.hasFocus`), and a
+document that gets it back on something not editable sends `blur`, so a page's and a
+cross-site frame's messages (two renderers) cannot race.
 This protocol is internal (`docs/INTERFACES.md`, "Not promised").
 
 ## Hints
@@ -701,7 +724,9 @@ cancelled in `on_before_resource_load`; the request handler is then handed out f
 request while lists are loaded. The two page scripts are one DevTools source per tab: the
 sign-in check reports Microsoft's sign-in signs (`__ermine:signin:`), the clipboard guard
 refuses writes without user activation and reports the text of the others
-(`__ermine:clip:write:`); the shell decides with `signin::fake_signin` and
+(`__ermine:clip:write:HREF TEXT`, HREF the reporting document's, a frame's own); a
+reported address counts only when one of the pane's frames (CEF's frame list) shows its
+host, else the page's is used, so a page cannot name another host. The shell decides with `signin::fake_signin` and
 `clickfix::trap`, takes a command back off the clipboard (looking again for 2 s, since the
 page's write may land after its report: `safety_deadline`) and loads the warning page
 after the page, so Go back goes two steps. The warning page's buttons are
