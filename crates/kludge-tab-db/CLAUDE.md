@@ -38,6 +38,22 @@ full-text index with it).
 
 ## Masked tables (`r` reveals)
 
+**One rule with the CLI.** What is hidden is decided by
+`kludge_storage::mask_value(table, bytes)` (`kludge-storage/src/mask.rs`),
+which `kludge db rows` / `get` call too, so the two never drift: every
+string of a `MASKED_TABLES` value; in any JSON row every var-shaped
+object (string `key` + `value`, optional `secret`: a profile's vars, a
+request's headers / params) by `kludge_profiles::is_masked_var` (flagged
+or `is_secret_key`, an empty value hiding nothing - the `profile show`
+rule), and a non-empty string under an `is_secret_key` object key (or in
+an array there); in `env/profiles` every non-empty cookie value. `decode_value_at` returns `(body, masked)`: a `MASKED_TABLES` row
+renders as below (`commented_json` over the masked value), another
+masked row as the masked JSON pretty plus `(secret values masked: r
+reveals)`, and any masked row gets the `Secret` detail (`r`, title,
+footer, chat masked). Before the shared rule `env/profiles` showed its secrets in
+plain text here. Tests: `write_tests::profile_secrets_are_masked_in_the_detail`,
+`header_and_cookie_secrets_are_masked_in_the_detail`.
+
 `kludge_storage::MASKED_TABLES` (`cloud/creds`, `cloud/valkey`,
 `http/oauth_tokens`) list their keys and counts, but the Detail shows
 the **shape, not the secrets**: `decode_value_at(table, value, now)`

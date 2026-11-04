@@ -135,7 +135,7 @@ impl HttpTab {
             e.name == SHARED_PROFILE || Some(e.name.as_str()) == self.active_env_name_opt()
         }) {
             for v in e.http.iter().chain(e.env.iter()) {
-                if (v.secret || is_secret_key(&v.key)) && !v.value.is_empty() {
+                if v.is_masked() {
                     out.push(v.value.clone());
                 }
             }

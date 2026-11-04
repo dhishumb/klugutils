@@ -119,6 +119,19 @@ impl EnvVar {
             secret: is_secret_key(key),
         }
     }
+
+    /// Whether its value is drawn as [`MASK`] until revealed: the
+    /// [`is_masked_var`] rule.
+    pub fn is_masked(&self) -> bool {
+        is_masked_var(&self.key, &self.value, self.secret)
+    }
+}
+
+/// The one "hide this value" rule for a `key = value` pair (`profile
+/// show`, `http show`, `kludge db`, the DB view): flagged `secret` or a
+/// secret-looking key ([`is_secret_key`]); an empty value hides nothing.
+pub fn is_masked_var(key: &str, value: &str, secret: bool) -> bool {
+    (secret || is_secret_key(key)) && !value.is_empty()
 }
 
 /// A named profile: its HTTP vars, its env vars (both ordered) and its
@@ -796,6 +809,11 @@ mod tests {
         ] {
             assert!(is_secret_key(k), "{k}");
         }
+        assert!(is_masked_var("X-Api-Key", "k", false));
+        assert!(is_masked_var("Accept", "k", true));
+        assert!(!is_masked_var("Accept", "k", false));
+        assert!(!is_masked_var("API_TOKEN", "", true), "empty hides nothing");
+        assert!(!is_secret_key("Authorization"));
         for k in [
             "BASE_URL",
             "HOST",

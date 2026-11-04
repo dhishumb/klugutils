@@ -729,3 +729,58 @@ fn a_read_only_open_reads_and_refuses_writes() {
     drop(ro);
     cleanup(&s);
 }
+
+/// `rows_page` (`kludge db rows`): key order, a prefix, strictly after a
+/// key, on a KV table and a vector table (id order, the payload only).
+#[test]
+fn rows_page_orders_by_key_with_prefix_and_after() {
+    let s = store("rows-page");
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = [&b"b/2"[..], b"a/1", b"b/1", b"c", b"b\xff"]
+        .iter()
+        .map(|k| (k.to_vec(), b"v".to_vec()))
+        .collect();
+    KvStore::put_many(&s, "t", &rows).unwrap();
+    let keys = |t: &str, p: &[u8], after: Option<&[u8]>, n: usize| -> Vec<Vec<u8>> {
+        s.rows_page(t, p, after, n)
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect()
+    };
+    let all = keys("t", b"", None, 10);
+    let want: Vec<Vec<u8>> = [&b"a/1"[..], b"b/1", b"b/2", b"b\xff", b"c"]
+        .iter()
+        .map(|k| k.to_vec())
+        .collect();
+    assert_eq!(all, want);
+    assert_eq!(keys("t", b"", None, 2), all[..2]);
+    assert_eq!(keys("t", b"", Some(b"b/1"), 2), all[2..4]);
+    assert_eq!(keys("t", b"b/", None, 10), all[1..3]);
+    assert_eq!(keys("t", b"b/", Some(b"b/1"), 10), all[2..3]);
+    assert_eq!(
+        keys("t", b"b/", Some(b"a"), 10),
+        all[1..3],
+        "after before the prefix"
+    );
+    assert!(keys("t", b"", Some(b"c"), 10).is_empty());
+    assert!(keys("t", b"", None, 0).is_empty());
+    let vrows: Vec<VectorRow> = ["n2", "n1", "m"]
+        .iter()
+        .map(|id| VectorRow {
+            id: id.to_string(),
+            embedding: vec![1.0, 0.0],
+            payload: serde_json::json!({"id": id}),
+        })
+        .collect();
+    s.upsert("v", &vrows).unwrap();
+    let page = s.rows_page("v", b"n", None, 10).unwrap();
+    assert_eq!(
+        page,
+        vec![
+            (b"n1".to_vec(), br#"{"id":"n1"}"#.to_vec()),
+            (b"n2".to_vec(), br#"{"id":"n2"}"#.to_vec())
+        ]
+    );
+    assert_eq!(keys("v", b"", Some(b"m"), 1), [b"n1".to_vec()]);
+    cleanup(&s);
+}

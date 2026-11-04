@@ -1,6 +1,13 @@
-//! `kludge db list | delete | drop | compact | clear-history |
-//! clear-index | vacuum` - look after the store (`~/.kludge/kludge.db`,
+//! `kludge db list | rows | get | delete | drop | compact | clear-history
+//! | clear-index | vacuum` - look after the store (`~/.kludge/kludge.db`,
 //! one SQLite file).
+//!
+//! `rows` and `get` ([`parse_read`] -> [`exec_read`]) are read-only
+//! peeks for scripts (the Pluck app): they open the file read-only
+//! (`SqliteStore::open_read_only`, never through the server), follow the
+//! `cli_out` contract (`--json`, exit 0 / 1 / 2) and show every value
+//! through `kludge_storage::mask_value` - the rule the DB view's Detail
+//! uses too - so a secret is `********` unless `get --reveal`.
 //!
 //! Reads (`list`, the counts a confirmation shows) go straight to the
 //! database. Writes go through the running server when there is one
@@ -25,7 +32,10 @@ use color_eyre::eyre::eyre;
 use kludge_ipc::DbOp;
 use kludge_storage::{
     CompactReport, DOCS_TABLE, ENV_HISTORY_TABLE, ENV_PROFILES_TABLE, HISTORY_TABLE, KvStore,
+    SqliteStore,
 };
+
+use crate::cli_out::{Args, EXIT_USAGE, Out, Usage, table};
 
 /// Tables `drop` refuses without `--force`: they hold the user's config.
 pub(crate) const PROTECTED: [&str; 2] = [DOCS_TABLE, ENV_PROFILES_TABLE];
@@ -39,6 +49,307 @@ const INDEX_PREFIXES: [&str; 2] = ["coder/index/", "kg/"];
 
 /// Default `--keep` for `clear-history`.
 pub(crate) const HISTORY_KEEP_DEFAULT: usize = 5;
+
+/// Default `-n` for `rows`.
+pub(crate) const ROWS_DEFAULT: usize = 200;
+
+/// A `rows` preview's longest, in characters (`...` included).
+pub(crate) const PREVIEW_CHARS: usize = 120;
+
+/// Each verb's usage (the first line) and what it does: `rows` / `get`
+/// usage errors and shell completion (`completions.rs`) read it.
+pub(crate) const VERBS: &[(&str, &str)] = &[
+    (
+        "list",
+        "kludge db list\n\
+         Tables: rows, bytes; the full-text indexes; the file's size.",
+    ),
+    (
+        "rows",
+        "kludge db rows <table> [--prefix <key>] [-n 200] [--after <key>] [--json]\n\
+         Rows in key order, at most -n: `key  bytes  preview` (the value on one\n\
+         line, cut at 120 characters, secrets masked); `next: <key>` when more\n\
+         follow - pass it to --after. A key that is not text reads hex:<hex>.",
+    ),
+    (
+        "get",
+        "kludge db get <table> <key> [--reveal] [--json]\n\
+         One row's value: pretty JSON, else the text, else (binary, N bytes).\n\
+         Secrets masked unless --reveal.",
+    ),
+    (
+        "delete",
+        "kludge db delete <table> <key> [--prefix] [--yes]\n\
+         Delete a row (every row whose key starts with <key>, with --prefix).",
+    ),
+    (
+        "drop",
+        "kludge db drop <table> [--force] [--yes]\n\
+         Drop a table (config/docs and env/profiles need --force).",
+    ),
+    (
+        "compact",
+        "kludge db compact [table]\n\
+         Give the space deleted rows held back (no table: VACUUM).",
+    ),
+    (
+        "clear-history",
+        "kludge db clear-history [config|profiles|http] [--keep 5] [--yes]\n\
+         Keep the newest N history rows per document / profile / of the HTTP log.",
+    ),
+    (
+        "clear-index",
+        "kludge db clear-index [--yes]\n\
+         Empty the coder index (`!index` rebuilds).",
+    ),
+    (
+        "vacuum",
+        "kludge db vacuum [--yes]\n\
+         Remove leftovers of tables that are gone.",
+    ),
+];
+
+/// The usage of `verb` ("" for an unknown one).
+pub(crate) fn usage_of(verb: &str) -> &'static str {
+    VERBS
+        .iter()
+        .find(|(v, _)| *v == verb)
+        .map_or("", |(_, u)| u)
+}
+
+/// A parsed `rows` / `get`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReadCmd {
+    Rows {
+        table: String,
+        prefix: Vec<u8>,
+        after: Option<Vec<u8>>,
+        n: usize,
+        json: bool,
+    },
+    Get {
+        table: String,
+        /// As typed (`hex:<hex>` tried decoded first).
+        key: String,
+        reveal: bool,
+        json: bool,
+    },
+}
+
+/// The marker of a key shown as hex (not text).
+const HEX_KEY: &str = "hex:";
+
+/// A key as `rows` / `get` show it: the text when it is UTF-8 with no
+/// control character, else `hex:<lowercase hex>` (an 8-byte time key).
+pub(crate) fn key_text(k: &[u8]) -> String {
+    match std::str::from_utf8(k) {
+        Ok(s) if !s.is_empty() && !s.starts_with(HEX_KEY) && !s.chars().any(char::is_control) => {
+            s.to_string()
+        }
+        _ => format!("{HEX_KEY}{}", kludge_storage::fts::key_id(k)),
+    }
+}
+
+/// A key as typed: `hex:<hex>` decoded, anything else its bytes.
+fn key_arg(s: &str) -> Vec<u8> {
+    s.strip_prefix(HEX_KEY)
+        .and_then(kludge_storage::fts::id_key)
+        .unwrap_or_else(|| s.as_bytes().to_vec())
+}
+
+/// Parse `rows` / `get`'s arguments (pure).
+pub(crate) fn parse_read(verb: &str, args: &[String]) -> Result<ReadCmd, Usage> {
+    let mut a = Args::new(args);
+    let json = a.flag(&["--json"]);
+    match verb {
+        "rows" => {
+            let prefix = a
+                .value(&["--prefix"])?
+                .map(|p| key_arg(&p))
+                .unwrap_or_default();
+            let after = a.value(&["--after"])?.map(|k| key_arg(&k));
+            let n = a.number(&["-n"], ROWS_DEFAULT)?;
+            if n == 0 {
+                return Err(Usage("-n: at least 1".into()));
+            }
+            let mut pos = a.positionals(1, 1)?;
+            Ok(ReadCmd::Rows {
+                table: pos.remove(0),
+                prefix,
+                after,
+                n,
+                json,
+            })
+        }
+        "get" => {
+            let reveal = a.flag(&["--reveal"]);
+            let mut pos = a.positionals(2, 2)?;
+            let key = pos.pop().unwrap_or_default();
+            Ok(ReadCmd::Get {
+                table: pos.remove(0),
+                key,
+                reveal,
+                json,
+            })
+        }
+        v => Err(Usage(format!("unknown db verb `{v}`"))),
+    }
+}
+
+/// `s` cut to [`PREVIEW_CHARS`] characters, the cut marked `...`.
+fn cap_preview(s: String) -> String {
+    if s.chars().count() <= PREVIEW_CHARS {
+        return s;
+    }
+    let mut out: String = s.chars().take(PREVIEW_CHARS - 3).collect();
+    out.push_str("...");
+    out
+}
+
+/// `table` is one to read: a full-text index or a name no table has is
+/// exit 1.
+fn readable(db: &SqliteStore, table: &str) -> Result<(), Out> {
+    if kludge_storage::fts::is_text_index(table) {
+        return Err(Out::failure(format!(
+            "{table} is a full-text index, not a table"
+        )));
+    }
+    match db.tables() {
+        Ok(ts) if ts.iter().any(|t| t == table) => Ok(()),
+        Ok(_) => Err(Out::failure(format!(
+            "no table `{table}` (kludge db list names them)"
+        ))),
+        Err(e) => Err(Out::failure(format!("db: {e}"))),
+    }
+}
+
+/// Run a parsed `rows` / `get` over a store opened read-only.
+pub(crate) fn exec_read(db: &SqliteStore, cmd: ReadCmd) -> Out {
+    match cmd {
+        ReadCmd::Rows {
+            table,
+            prefix,
+            after,
+            n,
+            json,
+        } => {
+            if let Err(out) = readable(db, &table) {
+                return out;
+            }
+            let mut page =
+                match db.rows_page(&table, &prefix, after.as_deref(), n.saturating_add(1)) {
+                    Ok(p) => p,
+                    Err(e) => return Out::failure(format!("db: {e}")),
+                };
+            let more = page.len() > n;
+            page.truncate(n);
+            let next = more
+                .then(|| page.last().map(|(k, _)| key_text(k)))
+                .flatten();
+            let mut lines = Vec::new();
+            let mut rows = Vec::new();
+            for (k, v) in &page {
+                let m = kludge_storage::mask_value(&table, v);
+                let key = key_text(k);
+                let preview = cap_preview(m.shown.one_line());
+                lines.push(vec![key.clone(), v.len().to_string(), preview.clone()]);
+                rows.push(serde_json::json!({
+                    "key": key,
+                    "bytes": v.len(),
+                    "preview": preview,
+                    "masked": m.masked,
+                }));
+            }
+            let mut text = table_text(&lines);
+            if let Some(k) = &next {
+                text.push_str(&format!("next: {k}\n"));
+            }
+            Out::data(
+                json,
+                serde_json::json!({"table": table, "rows": rows, "next": next}),
+                text,
+            )
+        }
+        ReadCmd::Get {
+            table,
+            key,
+            reveal,
+            json,
+        } => {
+            if let Err(out) = readable(db, &table) {
+                return out;
+            }
+            let mut tries = vec![key_arg(&key)];
+            if tries[0] != key.as_bytes() {
+                tries.push(key.as_bytes().to_vec());
+            }
+            let mut found = None;
+            for k in tries {
+                match db.get(&table, &k) {
+                    Ok(Some(v)) => {
+                        found = Some((k, v));
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => return Out::failure(format!("db: {e}")),
+                }
+            }
+            let Some((k, v)) = found else {
+                return Out::failure(format!("no row `{key}` in `{table}`"));
+            };
+            let (shown, masked) = if reveal {
+                (kludge_storage::shown_value(&v), false)
+            } else {
+                let m = kludge_storage::mask_value(&table, &v);
+                (m.shown, m.masked)
+            };
+            let value = shown.pretty();
+            let mut text = value.clone();
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            let out = Out::data(
+                json,
+                serde_json::json!({
+                    "table": table,
+                    "key": key_text(&k),
+                    "value": value,
+                    "masked": masked,
+                    "bytes": v.len(),
+                }),
+                text,
+            );
+            if masked {
+                out.note("db get: secret values masked (--reveal shows them)")
+            } else {
+                out
+            }
+        }
+    }
+}
+
+/// [`table`] with no rows as nothing.
+fn table_text(rows: &[Vec<String>]) -> String {
+    if rows.is_empty() {
+        String::new()
+    } else {
+        table(rows)
+    }
+}
+
+/// `kludge db rows | get <args>`: parse (a usage error answers before the
+/// store opens), open the store read-only, run; the exit code.
+fn run_read(verb: &str, args: &[String]) -> i32 {
+    let cmd = match parse_read(verb, args) {
+        Ok(c) => c,
+        Err(u) => return Out::usage_error(usage_of(verb), u).emit(),
+    };
+    let path = kludge_storage::default_db_path();
+    match SqliteStore::open_read_only(&path) {
+        Ok(db) => exec_read(&db, cmd).emit(),
+        Err(e) => Out::failure(format!("no store to read ({e})")).emit(),
+    }
+}
 
 /// What a command needs before it runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -456,7 +767,16 @@ pub fn run(args: &[String]) -> color_eyre::Result<()> {
         print_help();
         return Ok(());
     }
-    let f = flags(&args[1..])?;
+    if let Some(verb @ ("rows" | "get")) = sub {
+        return crate::cli_out::exit(run_read(verb, &args[1..]));
+    }
+    let f = match flags(&args[1..]) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{e}");
+            return crate::cli_out::exit(EXIT_USAGE);
+        }
+    };
     let pos: Vec<&str> = f.pos.iter().map(String::as_str).collect();
     let op = match (sub, pos.as_slice()) {
         (Some("list"), []) => None,
@@ -479,8 +799,11 @@ pub fn run(args: &[String]) -> color_eyre::Result<()> {
         (Some("clear-index"), []) => Some(DbOp::ClearIndex),
         (Some("vacuum"), []) => Some(DbOp::Vacuum),
         _ => {
+            // A usage error (exit 2); the wording is what callers that
+            // feature-detect a verb look for ("unknown").
             print_help();
-            return Err(eyre!("db: unknown or malformed subcommand - see above"));
+            eprintln!("db: unknown or malformed subcommand - see above");
+            return crate::cli_out::exit(EXIT_USAGE);
         }
     };
     let opened = crate::config_cmd::open_db()?;
@@ -526,6 +849,8 @@ fn print_help() {
          \n\
          USAGE:\n  \
              kludge db list                        Tables: rows, bytes; the full-text\n                                        indexes; the file's size.\n  \
+             kludge db rows <table> [--prefix <key>] [-n 200] [--after <key>] [--json]\n                                        Rows in key order: key, bytes, a one-line\n                                        preview (secrets masked); `next: <key>`\n                                        when more follow (pass it to --after).\n  \
+             kludge db get <table> <key> [--reveal] [--json]\n                                        One row's value (secrets masked unless\n                                        --reveal). rows / get read the file\n                                        read-only, never through the server.\n  \
              kludge db delete <table> <key> [--prefix]\n                                        Delete a row (every row whose key starts\n                                        with <key>, with --prefix).\n  \
              kludge db drop <table> [--force]      Drop a table. A table with rows needs its\n                                        name typed; config/docs and env/profiles\n                                        need --force.\n  \
              kludge db compact [table]             Give the space deleted rows held back to\n                                        the file system (no table: VACUUM).\n  \
@@ -770,5 +1095,322 @@ mod tests {
         let ts = kv.text_search().unwrap();
         assert!(ts.search("kg/symbols", "load_user", 5).unwrap().is_empty());
         assert!(ts.search("kg/chunks", "load_user", 5).unwrap().is_empty());
+    }
+
+    /// `rows` / `get` over a temp store: the rows written through a
+    /// writable handle, read through a read-only one as the CLI does.
+    struct ReadFixture {
+        dir: std::path::PathBuf,
+        ro: SqliteStore,
+    }
+
+    impl ReadFixture {
+        fn new(tag: &str, fill: impl FnOnce(&SqliteStore)) -> Self {
+            let dir = crate::search::test_dir(tag);
+            let db = SqliteStore::open(dir.join("kludge.db")).unwrap();
+            fill(&db);
+            drop(db);
+            let ro = SqliteStore::open_read_only(dir.join("kludge.db")).unwrap();
+            Self { dir, ro }
+        }
+
+        /// `kludge db <args>` (a `rows` / `get`), in-process.
+        fn run(&self, args: &[&str]) -> Out {
+            let words: Vec<String> = args[1..].iter().map(|s| s.to_string()).collect();
+            match parse_read(args[0], &words) {
+                Ok(c) => exec_read(&self.ro, c),
+                Err(u) => Out::usage_error(usage_of(args[0]), u),
+            }
+        }
+
+        fn json(&self, args: &[&str]) -> serde_json::Value {
+            let mut a = args.to_vec();
+            a.push("--json");
+            let out = self.run(&a);
+            assert_eq!(out.code(), 0, "{a:?}: {:?}", out.notes);
+            serde_json::from_str(&out.stdout).unwrap()
+        }
+    }
+
+    impl Drop for ReadFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn keys_of(v: &serde_json::Value) -> Vec<String> {
+        v["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["key"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// `-n 2` then `--after <next>` covers every row once, in key order;
+    /// `next` is null on the last page; `--prefix` filters; the text form
+    /// ends with `next: <key>` while more follow.
+    #[test]
+    fn rows_pages_in_key_order() {
+        let fx = ReadFixture::new("db-rows-page", |db| {
+            for k in ["b/2", "a/1", "b/1", "c", "a/2"] {
+                db.put("scratch", k.as_bytes(), b"{\"v\":1}").unwrap();
+            }
+            db.put("scratch", &7u64.to_be_bytes(), b"t").unwrap();
+        });
+        let mut seen = Vec::new();
+        let mut after: Option<String> = None;
+        loop {
+            let mut args = vec!["rows", "scratch", "-n", "2"];
+            if let Some(a) = &after {
+                args.extend(["--after", a.as_str()]);
+            }
+            let v = fx.json(&args);
+            assert_eq!(v["table"], "scratch");
+            let keys = keys_of(&v);
+            assert!(keys.len() <= 2);
+            seen.extend(keys.clone());
+            match v["next"].as_str() {
+                Some(n) => {
+                    assert_eq!(Some(n), keys.last().map(String::as_str));
+                    after = Some(n.to_string());
+                }
+                None => break,
+            }
+        }
+        assert_eq!(
+            seen,
+            ["hex:0000000000000007", "a/1", "a/2", "b/1", "b/2", "c"],
+            "every row once, memcmp order (a binary key as hex)"
+        );
+        let v = fx.json(&["rows", "scratch", "--prefix", "b/"]);
+        assert_eq!(keys_of(&v), ["b/1", "b/2"]);
+        assert!(v["next"].is_null());
+        let v = fx.json(&["rows", "scratch", "--prefix", "hex:00"]);
+        assert_eq!(keys_of(&v), ["hex:0000000000000007"]);
+        let out = fx.run(&["rows", "scratch", "-n", "2"]);
+        assert_eq!(
+            out.stdout,
+            "hex:0000000000000007  1  t\na/1                   7  {\"v\":1}\nnext: a/1\n"
+        );
+        assert_eq!(fx.run(&["rows", "scratch", "--after", "c"]).stdout, "");
+        // The hex key reads back.
+        let v = fx.json(&["get", "scratch", "hex:0000000000000007"]);
+        assert_eq!(v["value"], "t");
+        // Usage: exit 2 with the verb's help.
+        for bad in [
+            &["rows"][..],
+            &["rows", "scratch", "-n", "0"],
+            &["rows", "scratch", "--bogus"],
+            &["rows", "scratch", "--after"],
+            &["get", "scratch"],
+            &["get", "scratch", "a/1", "extra"],
+        ] {
+            let out = fx.run(bad);
+            assert_eq!(out.code(), EXIT_USAGE, "{bad:?}");
+            assert!(out.notes.join("\n").contains("kludge db "), "{bad:?}");
+        }
+    }
+
+    /// The preview is the value on one line (whitespace runs one space),
+    /// at most 120 characters with an ASCII `...`.
+    #[test]
+    fn rows_preview_is_one_line_and_capped() {
+        let long = format!("line one\n\n\tline   two {}", "x".repeat(300));
+        let fx = ReadFixture::new("db-rows-preview", |db| {
+            db.put("t", b"long", long.as_bytes()).unwrap();
+            db.put("t", b"short", b"a\nb").unwrap();
+            db.put("t", b"json", b"{\n  \"a\": [1,\n 2]\n}").unwrap();
+            db.put("t", b"bin", &[0xff, 0, 1]).unwrap();
+        });
+        let v = fx.json(&["rows", "t"]);
+        let rows = v["rows"].as_array().unwrap();
+        let preview = |k: &str| {
+            rows.iter().find(|r| r["key"] == k).unwrap()["preview"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let p = preview("long");
+        assert_eq!(p.chars().count(), PREVIEW_CHARS);
+        assert!(
+            p.starts_with("line one line two xxx") && p.ends_with("..."),
+            "{p}"
+        );
+        assert!(!p.contains('\n') && !p.contains('\t'));
+        assert_eq!(preview("short"), "a b");
+        assert_eq!(preview("json"), r#"{"a":[1,2]}"#);
+        assert_eq!(preview("bin"), "(binary, 3 bytes)");
+        let long_row = rows.iter().find(|r| r["key"] == "long").unwrap();
+        assert_eq!(long_row["bytes"], long.len());
+        assert_eq!(long_row["masked"], false);
+        let text = fx.run(&["rows", "t"]).stdout;
+        assert_eq!(text.lines().count(), 4, "{text}");
+        assert!(text.lines().all(|l| l.chars().count() < 140), "{text}");
+        assert!(text.is_ascii());
+        // `get` of a binary value.
+        assert_eq!(fx.run(&["get", "t", "bin"]).stdout, "(binary, 3 bytes)\n");
+    }
+
+    const PROFILE: &str = r#"{"name":"dev","vars":[{"key":"BASE_URL","value":"http://plain","secret":false},{"key":"PIN","value":"pin-SECRET-1","secret":true}],"env":[{"key":"API_TOKEN","value":"tok-SECRET-2","secret":false},{"key":"DB_PASSWORD","value":"","secret":true}],"cookies":[]}"#;
+
+    fn secret_fixture(tag: &str) -> ReadFixture {
+        ReadFixture::new(tag, |db| {
+            db.put(
+                kludge_storage::CLOUD_CREDS_TABLE,
+                b"dev",
+                br#"{"access_key_id":"AKIA-SECRET-3","secret_access_key":"sk-SECRET-4","expires_at":1792345678}"#,
+            )
+            .unwrap();
+            db.put(ENV_PROFILES_TABLE, b"dev", PROFILE.as_bytes())
+                .unwrap();
+            db.put(
+                "http/collections",
+                b"api",
+                br#"{"name":"api","auth":{"kind":"basic","user":"me","password":"pw-SECRET-5"}}"#,
+            )
+            .unwrap();
+        })
+    }
+
+    /// A `MASKED_TABLES` table, a profile's flagged secret and its
+    /// `is_secret_key` var, and a `password` field elsewhere: no secret
+    /// byte in `rows` or `get`, text or JSON, stdout or stderr; `masked`
+    /// is true; what is not secret still shows.
+    #[test]
+    fn secrets_are_masked_in_rows_and_get() {
+        let fx = secret_fixture("db-secrets");
+        for (table, key, plain) in [
+            (kludge_storage::CLOUD_CREDS_TABLE, "dev", "1792345678"),
+            (ENV_PROFILES_TABLE, "dev", "http://plain"),
+            ("http/collections", "api", "basic"),
+        ] {
+            for args in [
+                vec!["rows", table],
+                vec!["rows", table, "--json"],
+                vec!["get", table, key],
+                vec!["get", table, key, "--json"],
+            ] {
+                let out = fx.run(&args);
+                assert_eq!(out.code(), 0, "{args:?}: {:?}", out.notes);
+                let all = format!("{}{}", out.stdout, out.notes.join("\n"));
+                assert!(!all.contains("SECRET"), "{args:?}: {all}");
+                assert!(all.contains("********"), "{args:?}: {all}");
+                // What is not secret shows (a preview may cut before it).
+                if args[0] == "get" {
+                    assert!(all.contains(plain), "{args:?}: {all}");
+                }
+            }
+            let v = fx.json(&["rows", table]);
+            assert_eq!(v["rows"][0]["masked"], true, "{table}");
+            let v = fx.json(&["get", table, key]);
+            assert_eq!(v["masked"], true, "{table}");
+            assert_eq!(v["table"], table);
+            assert_eq!(v["key"], key);
+            let out = fx.run(&["get", table, key]);
+            assert!(out.notes.iter().any(|n| n.contains("--reveal")), "{table}");
+        }
+        // An empty secret hides nothing.
+        let v = fx.json(&["get", ENV_PROFILES_TABLE, "dev"]);
+        let shown: serde_json::Value = serde_json::from_str(v["value"].as_str().unwrap()).unwrap();
+        assert_eq!(shown["env"][1]["value"], "");
+        assert_eq!(shown["vars"][1]["value"], kludge_storage::MASK);
+        assert_eq!(shown["env"][0]["value"], kludge_storage::MASK);
+    }
+
+    /// `--reveal` shows the stored value, `masked: false`, no note.
+    #[test]
+    fn get_reveal_shows_the_value() {
+        let fx = secret_fixture("db-reveal");
+        let v = fx.json(&["get", ENV_PROFILES_TABLE, "dev", "--reveal"]);
+        assert_eq!(v["masked"], false);
+        assert_eq!(v["bytes"], PROFILE.len());
+        let shown: serde_json::Value = serde_json::from_str(v["value"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            shown,
+            serde_json::from_str::<serde_json::Value>(PROFILE).unwrap()
+        );
+        let out = fx.run(&["get", "http/collections", "api", "--reveal"]);
+        assert!(out.stdout.contains("pw-SECRET-5"), "{}", out.stdout);
+        assert!(out.notes.is_empty(), "{:?}", out.notes);
+        // Pretty JSON, the text as it is.
+        assert!(out.stdout.starts_with("{\n  \""), "{}", out.stdout);
+    }
+
+    /// An unknown table, a missing key: exit 1, one stderr line, nothing
+    /// on stdout.
+    #[test]
+    fn unknown_table_or_key_exits_1() {
+        let fx = secret_fixture("db-unknown");
+        for (args, want) in [
+            (&["rows", "nope"][..], "no table `nope`"),
+            (&["get", "nope", "k"], "no table `nope`"),
+            (
+                &["get", "http/collections", "missing"],
+                "no row `missing` in `http/collections`",
+            ),
+            (
+                &["get", "http/collections", "missing", "--json"],
+                "no row `missing`",
+            ),
+        ] {
+            let out = fx.run(args);
+            assert_eq!(out.code(), 1, "{args:?}");
+            assert_eq!(out.notes.len(), 1, "{args:?}: {:?}", out.notes);
+            assert!(out.notes[0].contains(want), "{args:?}: {:?}", out.notes);
+            assert!(out.stdout.is_empty());
+        }
+    }
+
+    /// A full-text index (`db list` shows them) is not a table.
+    #[test]
+    fn fts_index_is_refused() {
+        let fx = secret_fixture("db-fts");
+        for args in [
+            &["rows", "fts_notes"][..],
+            &["get", "fts_http_history", "k"],
+        ] {
+            let out = fx.run(args);
+            assert_eq!(out.code(), 1, "{args:?}");
+            assert_eq!(
+                out.notes,
+                [format!("{} is a full-text index, not a table", args[1])]
+            );
+        }
+    }
+
+    /// A vector table: the key is the row id, the value the payload -
+    /// never the embedding.
+    #[test]
+    fn vector_table_rows_omit_the_embedding() {
+        use kludge_storage::{VectorRow, VectorStore};
+        let payload = serde_json::json!({"title": "Sourdough", "body_md": "rye"});
+        let fx = ReadFixture::new("db-vector", |db| {
+            db.upsert(
+                kludge_storage::NOTES_TABLE,
+                &[VectorRow {
+                    id: "n1".into(),
+                    embedding: vec![0.123_456_7, 0.765_432_1, 0.5],
+                    payload: payload.clone(),
+                }],
+            )
+            .unwrap();
+        });
+        let v = fx.json(&["rows", kludge_storage::NOTES_TABLE]);
+        assert_eq!(keys_of(&v), ["n1"]);
+        let row = &v["rows"][0];
+        assert_eq!(row["preview"], payload.to_string());
+        assert_eq!(row["bytes"], payload.to_string().len());
+        let v = fx.json(&["get", kludge_storage::NOTES_TABLE, "n1"]);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(v["value"].as_str().unwrap()).unwrap(),
+            payload
+        );
+        for out in [
+            fx.run(&["rows", kludge_storage::NOTES_TABLE, "--json"]),
+            fx.run(&["get", kludge_storage::NOTES_TABLE, "n1", "--reveal"]),
+        ] {
+            assert!(!out.stdout.contains("0.123") && !out.stdout.contains("embedding"));
+        }
     }
 }

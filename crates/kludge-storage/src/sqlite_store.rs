@@ -1046,6 +1046,53 @@ impl SqliteStore {
                 .collect()
         })
     }
+
+    /// Up to `limit` rows of `table` in key order (memcmp), each key
+    /// starting with `prefix` and, with `after`, strictly after it - one
+    /// page of `kludge db rows`. A vector table's rows are `(id, payload)`
+    /// in id order; the embedding is never read.
+    pub fn rows_page(
+        &self,
+        table: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: usize,
+    ) -> StorageResult<Vec<(Vec<u8>, Vec<u8>)>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        // The tighter lower bound (so the key index answers a deep page),
+        // and the prefix's upper one.
+        let (low, op) = match after {
+            Some(a) if a >= prefix => (a, ">"),
+            _ => (prefix, ">="),
+        };
+        let upper = prefix_successor(prefix);
+        self.read(|c| {
+            let (k, v, from) = if vec_info(c, table)?.is_some() {
+                ("CAST(id AS BLOB)", "CAST(payload AS BLOB)", "vec_meta")
+            } else {
+                ("key", "value", "kv")
+            };
+            let below = if upper.is_some() {
+                format!("AND {k} < ?3")
+            } else {
+                "AND ?3 IS NULL".into()
+            };
+            let sql = format!(
+                "SELECT {k}, {v} FROM {from} WHERE tbl = ?1 AND {k} {op} ?2 {below}
+                 ORDER BY {k} LIMIT ?4"
+            );
+            let mut stmt = c.prepare_cached(&sql).map_err(sql_err("rows_page"))?;
+            let rows = stmt
+                .query_map(params![table, low, upper, clamp(limit)], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .map_err(sql_err("rows_page"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(sql_err("rows_page"))
+        })
+    }
 }
 
 // -----------------------------------------------------------------

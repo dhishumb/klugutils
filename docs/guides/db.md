@@ -126,6 +126,19 @@ Vector tables (`notes/items`, `coder/index/chunks`) list their rows
 `cloud/valkey` values are masked in the Detail column, but `e` shows
 the real row, password included - the editor is the place to change it.
 
+The Detail masks a secret wherever it sits, by the same rule `kludge db
+rows` / `get` use (below): every string of `cloud/creds`, `cloud/valkey`
+and `http/oauth_tokens`; any `key` / `value` pair whose key looks like a
+secret or that is flagged secret - a profile's vars (`API_TOKEN`,
+`DB_PASSWORD`), a request's headers and params (`X-Api-Key`, `api_key`,
+and always `Authorization`, `Proxy-Authorization`, `Cookie`,
+`Set-Cookie`); an empty
+value hides nothing; in any JSON row a string under a key that looks
+like a secret (`password`, `api_key`, `client_secret`...); and the
+value of every cookie a profile keeps (its name and domain show). `r` reveals such a row until you leave the Detail;
+the chat always gets the masked form. (`e` on a profile row opens the
+real values, as it does for `cloud/valkey`.)
+
 The writes run off the render path; the list follows when they finish.
 `config/docs` (your config documents) and `env/profiles` (your
 profiles) are never dropped from the tab - use the CLI's `--force`
@@ -136,12 +149,59 @@ after exporting a bundle.
 | Command | Confirms | Does |
 | --- | --- | --- |
 | `kludge db list` | - | Every table: rows, the bytes its rows hold; the total; the full-text indexes; the file's size; leftovers of dropped tables, if any |
+| `kludge db rows <table> [--prefix <key>] [-n 200] [--after <key>] [--json]` | - | Rows in key order, at most `-n`: `key  bytes  preview` (the value on one line, cut at 120 characters with `...`, secrets masked); a last line `next: <key>` when more follow - pass it to `--after` for the next page. Read-only |
+| `kludge db get <table> <key> [--reveal] [--json]` | - | One row's value: pretty JSON, else the text, else `(binary, N bytes)`; secrets masked unless `--reveal`. Read-only |
 | `kludge db delete <table> <key> [--prefix]` | `y` | Delete a row (a KV table's key, a vector table's id); with `--prefix`, every row whose key starts with `<key>` |
 | `kludge db drop <table> [--force]` | the name typed (`y` when empty) | Drop a table and its rows. `config/docs` / `env/profiles` are refused without `--force` |
 | `kludge db compact [table]` | - | Free pages back to the file system (with no table: `VACUUM`, the whole file rewritten); prints before -> after |
 | `kludge db clear-history [config\|profiles\|http] [--keep N]` | `y` | Keep the newest N (default 5) history rows per config document / per profile / of the HTTP request log, then compact what it trimmed. All three without an argument |
 | `kludge db clear-index` | `y` | Empty the coder index tables (`coder/index/*`) and compact them; `!index` rebuilds |
 | `kludge db vacuum` | `y` | Remove leftovers of tables that are gone (a vector index or payload rows no table owns) |
+
+`rows` and `get` are for scripts (the Pluck app shells out to them):
+they open the file read-only, never through the server, need no
+terminal, and follow the quick-access contract - `--json`, exit 1 with
+one stderr line for a table or key that is not there (or a full-text
+index: `fts_notes is a full-text index, not a table`), exit 2 for a
+usage error. A key that is not text (the HTTP history's time keys)
+reads `hex:<hex>`, and is typed back the same way. A vector table's key
+is the row id and its value the payload (never the embedding). With
+`--json`, `get` prints `{table, key, value, masked, bytes}` (`value` the
+text `get` would print). Example output:
+
+```
+$ kludge db rows env/profiles -n 2
+dev    661  {"cookies":[],"env":[{"key":"AWS_REGION","secret":false,"value":""},{"key":"CLOUD_LOGIN_URL","secret":false,"value":"...
+local  491  {"cookies":[],"env":[{"key":"AWS_REGION","secret":false,"value":""},{"key":"CLOUD_LOGIN_URL","secret":false,"value":"...
+next: local
+$ kludge db rows cloud/valkey --json
+{
+  "next": null,
+  "rows": [
+    {
+      "bytes": 124,
+      "key": "cache",
+      "masked": true,
+      "preview": "{\"auth\":\"********\",\"host\":\"********\",\"name\":\"********\",\"password\":\"********\",\"port\":6379,\"timeout_ms\":5000,\"tls\":fals..."
+    }
+  ],
+  "table": "cloud/valkey"
+}
+$ kludge db get http/collections api
+db get: secret values masked (--reveal shows them)
+{
+  "auth": {
+    "kind": "basic",
+    "password": "********",
+    "user": "me"
+  },
+  "name": "api"
+}
+```
+
+The masking is the DB view's rule (above); `masked` says whether
+anything was replaced. kludge keeps no encrypted values (the Vault
+token lives in memory only), so there is no encrypted form to report.
 
 Every destructive command prints what it will do first (example output):
 

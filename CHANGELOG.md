@@ -6,6 +6,38 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `kludge db rows <table> [--prefix <key>] [-n 200] [--after <key>]
+  [--json]`: rows in key order as `key  bytes  preview` (the value on one
+  line, cut at 120 characters), `next: <key>` while more follow (pass it
+  to `--after`). `kludge db get <table> <key> [--reveal] [--json]`: one
+  row's value, pretty JSON, else the text, else `(binary, N bytes)`.
+  Both read the store read-only (never through the server, no terminal
+  needed), follow the quick-access contract (`--json`, exit 1 for a
+  missing table / key or a full-text index, exit 2 for a usage error),
+  show a vector table's payload without its embedding and a non-text key
+  as `hex:<hex>`, and complete in the shell (verbs, flags, table names).
+  For the Pluck app.
+- One masking rule (`kludge_storage::mask_value`) for `db rows` / `get`
+  and the DB view's Detail: every string of `cloud/creds`,
+  `cloud/valkey`, `http/oauth_tokens`; any `key` / `value` pair by the
+  `profile show` rule (`kludge_profiles::is_masked_var`: flagged secret
+  or a secret-looking key) - a profile's vars, an HTTP request's headers
+  and params (`X-Api-Key`, `Authorization`, `Cookie` masked, `Accept` shown); any `password` /
+  `token` / `api_key`-like field in any JSON row; a profile's cookie
+  values (session cookies are credentials). `get --reveal` shows the
+  value.
+
+### Fixed
+
+- The DB view showed `env/profiles` secrets (flagged secret vars, an
+  `API_TOKEN`, cookie values) and secret request headers / params in
+  plain text in the Detail; they are `********` now, `r` reveals them as
+  it does a stored token, and the chat gets the masked form.
+- An unknown or malformed `kludge db` subcommand exits 2 (a usage
+  error), as the other areas do; it exited 1.
+
 ## [6.1.0] — 2026-11-03
 
 **6.1.0** (minor): the two dead legacy stores leave the build: the 3.x LanceDB migrator

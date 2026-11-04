@@ -108,6 +108,12 @@ pub(crate) fn schema_sql() -> String {
     sql
 }
 
+/// Whether `name` is one of the full-text indexes (`fts_notes`, ...):
+/// derived from or fed by a table, never a table itself.
+pub fn is_text_index(name: &str) -> bool {
+    SPECS.iter().any(|s| s.fts == name)
+}
+
 pub(crate) fn spec_of(table: &str) -> Option<&'static Spec> {
     SPECS.iter().find(|s| s.table == table)
 }

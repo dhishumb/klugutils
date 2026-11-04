@@ -386,8 +386,29 @@ from `cli_config`'s `[router.embeddings]`; prints the per-file report
 even with a server running (SQLite orders the two processes' writes on
 its busy timeout; sessions
 see the notes on `R`). Test: `notes_cmd::tests::import_args_parse`.
-`db_cmd.rs` is `kludge db list | delete | drop | compact | clear-history
-| clear-index | vacuum`. `confirm_needed(op, rows)` (pure) is the rule
+`db_cmd.rs` is `kludge db list | rows | get | delete | drop | compact |
+clear-history | clear-index | vacuum`. `rows <table> [--prefix <key>] [-n
+200] [--after <key>] [--json]` and `get <table> <key> [--reveal] [--json]`
+are the read-only pair (for Pluck): `parse_read` (pure, `cli_out::Args`;
+a usage error answers before the store opens) -> `exec_read(&SqliteStore,
+ReadCmd) -> Out` over `SqliteStore::open_read_only(default_db_path())` -
+never the server, no protocol change. `rows` reads one page with
+`SqliteStore::rows_page(table, prefix, after, n + 1)` (key order, memcmp;
+a vector table's ids, its payload only), the extra row deciding `next`
+(the last key shown: what `--after` takes); `key_text` shows a key that
+is not control-free UTF-8 as `hex:<hex>` and `key_arg` reads it back.
+Every value goes through `kludge_storage::mask_value` (the DB view's
+rule), the preview is `Shown::one_line` cut to `PREVIEW_CHARS` (120, `...`
+included); `get` without `--reveal` notes `secret values masked` on
+stderr. An unknown table / key / a full-text index
+(`kludge_storage::fts::is_text_index`) is exit 1; `VERBS` / `usage_of`
+feed the usage errors and `completions.rs` (`db` verbs, flags, live table
+names). An unknown or malformed `db` verb is exit 2 (`unknown or malformed
+subcommand`). Tests: `db_cmd::tests` (`rows_pages_in_key_order`,
+`rows_preview_is_one_line_and_capped`, `secrets_are_masked_in_rows_and_get`,
+`get_reveal_shows_the_value`, `unknown_table_or_key_exits_1`,
+`fts_index_is_refused`, `vector_table_rows_omit_the_embedding`).
+`confirm_needed(op, rows)` (pure) is the rule
 table - `Compact` none, `Drop` of `PROTECTED` without `force` refused,
 `Drop` with rows the name typed, everything else `y` - and
 `confirmed(c, yes, tty, ask)` resolves it (`--yes` answers all; no tty

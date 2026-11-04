@@ -52,6 +52,12 @@ every tab's build. Deps: `serde`, `serde_json` (cookies are opaque JSON),
   `cloud_keys_v1` only `CLOUD_LOGIN_URL`, once, marked `cloud_keys_v2`). The seed, the
   editors' `n` and `C` (clone: the keys it lacks), CLI-created profiles
   and Bruno-created ones use it.
+- **Masking.** `is_masked_var(key, value, secret)` is the one "hide
+  this value" rule (flagged or `is_secret_key`, an empty value hiding
+  nothing); `EnvVar::is_masked` calls it, and so does
+  `kludge_storage::mask_value` for any `{key, value}` JSON object
+  (`kludge db rows` / `get`, the DB view). `is_secret_key("Authorization")`
+  is false.
 - **Text.** `parse_dotenv` (markers are comments), `parse_sections(text,
   default)` (`# [http]` / `# [env]` lines switch the part; before any
   marker = `default`; `section_marker` is the matcher, case-insensitive,

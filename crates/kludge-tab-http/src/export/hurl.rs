@@ -831,7 +831,7 @@ mod tests {
         let dev = EnvStore::new(kv).load("dev").unwrap().unwrap();
         let mut checked = 0;
         for v in dev.http.iter().chain(dev.env.iter()) {
-            if (v.secret || is_secret_key(&v.key)) && !v.value.is_empty() {
+            if v.is_masked() {
                 assert!(!all.contains(&v.value), "{} leaked: {all}", v.key);
                 checked += 1;
             }

@@ -13,7 +13,8 @@
 //! - the first word: the subcommands (`edit_args::DISPATCH_WORDS`, the
 //!   areas this build lacks left out) and, under `kl`, the tabs;
 //! - an area's verb: its `VERBS` table (`http_cmd`, `notes_cmd`,
-//!   `cloud_cmd::quick`, `kg_cmd`) plus the area's older subcommands;
+//!   `cloud_cmd::quick`, `kg_cmd`, `db_cmd`) plus the area's older
+//!   subcommands;
 //! - a verb's flags (`-...`): read from that verb's usage line in the same
 //!   table, which also says which flags take a value;
 //! - live names, read from the store opened read-only
@@ -28,8 +29,9 @@
 //!   `AWS_DYNAMODB_TABLES`), the HTTP token presets' prefixes (`http token
 //!   --preset`), `kg` symbol names
 //!   (`Index::symbol`'s exact-then-prefix lookup) and indexed roots
-//!   (`--repo`), `--lang` / `--tab` / shell names. An area this build
-//!   lacks answers nothing.
+//!   (`--repo`), the store's table names (`db rows` / `get` / `delete` /
+//!   `drop` / `compact`), `--lang` / `--tab` / shell names. An area this
+//!   build lacks answers nothing.
 //!
 //! Measured warm by `cli_out::tests::probe_cli_latency`
 //! (`kludge __complete http send a`, target < 50 ms).
@@ -256,6 +258,13 @@ impl Names {
 
     fn kv(&self) -> Option<Arc<dyn KvStore>> {
         self.store().map(|(kv, _)| kv.clone())
+    }
+
+    /// Every table's name (`kludge db rows <table>`).
+    fn tables(&self) -> Vec<String> {
+        self.kv()
+            .and_then(|kv| kv.tables().ok())
+            .unwrap_or_default()
     }
 
     /// Every profile's name.
@@ -570,6 +579,22 @@ fn area_words(n: &Names, area: &str, rest: &[String], cur: &str) -> Vec<String> 
                 |_, _| Vec::new(),
             ),
         },
+        "db" => match rest.split_first() {
+            None => verb_names(crate::db_cmd::VERBS),
+            Some((verb, rest)) => after_verb(
+                crate::db_cmd::usage_of(verb),
+                rest,
+                cur,
+                |_| Vec::new(),
+                |i, _| match (verb.as_str(), i) {
+                    ("rows" | "get" | "delete" | "drop" | "compact", 0) => n.tables(),
+                    ("clear-history", 0) => {
+                        ["config", "profiles", "http"].map(String::from).to_vec()
+                    }
+                    _ => Vec::new(),
+                },
+            ),
+        },
         "completions" if rest.is_empty() => SHELLS.iter().map(|s| s.to_string()).collect(),
         _ => Vec::new(),
     }
@@ -809,6 +834,15 @@ mod tests {
         );
         assert_eq!(candidates(&n, false, &w("completions ")), SHELLS);
         assert_eq!(candidates(&n, false, &w("--tab fi")), ["files"]);
+        assert_eq!(candidates(&n, false, &w("db r")), ["rows"]);
+        assert_eq!(
+            candidates(&n, false, &w("db rows t -")),
+            ["--prefix", "-n", "--after", "--json"]
+        );
+        assert_eq!(
+            candidates(&n, false, &w("db get t k --")),
+            ["--reveal", "--json"]
+        );
         #[cfg(feature = "tab-http")]
         {
             let v = candidates(&n, false, &w("http "));

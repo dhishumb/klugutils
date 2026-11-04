@@ -15,7 +15,8 @@
 //! stdout, `--json`, exit 0 / 1 / 2). The secret rule: a value never
 //! comes from argv (`set` reads stdin), is never printed without
 //! `show --reveal` (masked as [`MASK`], the HTTP CLI's `show` rule:
-//! flagged secret or [`is_secret_key`]), and never logged.
+//! flagged secret or a secret-looking key, `EnvVar::is_masked`), and
+//! never logged.
 
 use std::io::{IsTerminal, Read, Write};
 use std::sync::Arc;
@@ -23,8 +24,8 @@ use std::sync::Arc;
 use color_eyre::eyre::eyre;
 use kludge_ipc::{EnvEdit, EnvEdited};
 use kludge_storage::{
-    EnvProfile, EnvStore, EnvVar, KvStore, MASK, MergeCounts, Section, is_secret_key, is_valid_key,
-    is_valid_profile_name, parse_sections, to_dotenv, to_sectioned_dotenv,
+    EnvProfile, EnvStore, KvStore, MASK, MergeCounts, Section, is_valid_key, is_valid_profile_name,
+    parse_sections, to_dotenv, to_sectioned_dotenv,
 };
 
 use crate::cli_out::{Args, EXIT_OK, EXIT_USAGE, Out, Usage, table};
@@ -484,12 +485,6 @@ pub(crate) struct Stdin<'a> {
 /// (`client::env_edit`), else the store ([`edit_wire`]).
 pub(crate) type Saver<'a> = &'a dyn Fn(&str, EnvEdit) -> Result<EnvEdited, String>;
 
-/// Whether `show` hides `v` (the HTTP CLI's rule: flagged, or a
-/// secret-looking key; an empty value hides nothing).
-fn masked(v: &EnvVar) -> bool {
-    (v.secret || is_secret_key(&v.key)) && !v.value.is_empty()
-}
-
 /// A value on one text row: a line break shown as `\n` / `\r`.
 fn one_line(v: &str) -> String {
     v.replace('\r', "\\r").replace('\n', "\\n")
@@ -577,7 +572,7 @@ fn show_out(
     let mut any_masked = false;
     for s in parts {
         for v in p.vars(s) {
-            let hide = !reveal && masked(v);
+            let hide = !reveal && v.is_masked();
             any_masked |= hide;
             let value = if hide { MASK } else { v.value.as_str() };
             rows.push(vec![s.label().into(), v.key.clone(), one_line(value)]);
@@ -856,6 +851,7 @@ fn print_help() {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use kludge_storage::EnvVar;
     use serde_json::json;
     use std::cell::RefCell;
 

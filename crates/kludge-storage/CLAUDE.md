@@ -117,6 +117,30 @@ fts_kg_chunks USING fts5(id UNINDEXED, path, symbol, content, tokenize='porter u
   writer leaves one behind. A rebuild (`derived: false`) leaves it
   alone.
 
+## Masking a value for showing (`mask.rs`)
+
+`mask_value(table, bytes) -> Masked { shown: Shown, masked }` is the one
+rule for a stored value shown to a person - `kludge db rows` / `get`
+and the DB view's Detail both call it. `Shown` is `Json(Value)` / `Text`
+/ `Binary(len)` (`shown_value` decodes with nothing hidden: `get
+--reveal`, the view's `r`); `pretty()` / `one_line()` render it. Hidden
+as `MASK`: every string of a `MASKED_TABLES` value (a non-JSON one is
+`MASK` whole); in any JSON every var-shaped object (string `key` +
+`value`, optional `secret`: profile vars, HTTP headers / params) by
+`kludge_profiles::is_masked_var` - the one rule `EnvVar::is_masked`
+calls too - and a non-empty string under an `is_secret_key` key (or in
+an array there); in `env/profiles` every non-empty `cookies[*].value`
+(a session cookie is a credential; name / domain / path show).
+`is_secret_key("Authorization")` is false, so the credential headers
+(`CREDENTIAL_HEADERS`: `Authorization`, `Proxy-Authorization`, `Cookie`,
+`Set-Cookie`, any case) are masked as flagged vars. `masked` = something was replaced. No encryption at rest
+exists, so there is no encrypted marker. `SqliteStore::rows_page(table,
+prefix, after, limit)` is `kludge db rows`' page: key order (memcmp) on
+the `(tbl, key)` index, a vector table's `(id, payload)` in id order, the
+embedding never read; `fts::is_text_index(name)` tells a full-text index
+from a table. Tests: `mask::tests`,
+`sqlite_store::tests::rows_page_orders_by_key_with_prefix_and_after`.
+
 ## Connections and durability
 
 WAL journal, `synchronous=NORMAL`, `busy_timeout` 5 s, `foreign_keys`
