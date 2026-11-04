@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.13.0] — 2026-11-03
+
 ### Added
 
 - The example plugins ship with Ermine and the starter `config.toml` names them. They
