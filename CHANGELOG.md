@@ -17,6 +17,16 @@ All notable changes to plyterm will be documented here. Format adapted from
   output on the top half, blank below, new output landing in the
   middle. A window too small to hold a 20×4 grid is now treated like a
   zero-sized one, and the shells keep the last real size.
+- **A running command's output re-wraps on every resize, not just the
+  first.** With shell integration on, a resize leaves the prompt and
+  command line to the shell and re-wraps the output after them, but the
+  reflow dropped the mark where that output starts. The next resize
+  took the whole command, output included, for the shell's rows and
+  copied them as they were. So a long-running program that was
+  narrowed and widened again (a screen lock that shrinks the window,
+  then gives it back) kept its old output wrapped at half the width,
+  with new output at full width below it. The output mark now survives
+  the reflow.
 
 ## [2.5.1] — 2026-10-23
 

@@ -568,7 +568,11 @@ fn shell_owned_rows(
 }
 
 /// Carry prompt marks across a reflow: rows in the passthrough region keep
-/// a 1:1 mapping (`raw`), everything else was renumbered and is dropped.
+/// a 1:1 mapping (`raw`), and so does the row just past it — the output
+/// mark (`C`) that ends the region, where the re-wrapped output starts.
+/// Everything else was renumbered and is dropped. Losing that `C` made
+/// the next resize treat the running command's output as the shell's,
+/// so it stayed wrapped at whatever width the first resize left it.
 fn remap_marks(marks: &mut Vec<(u64, u8)>, evicted: u64, raw: Option<(usize, usize, usize)>) {
     let Some((k0, k1, o0)) = raw else {
         marks.clear();
@@ -579,7 +583,7 @@ fn remap_marks(marks: &mut Vec<(u64, u8)>, evicted: u64, raw: Option<(usize, usi
             return false;
         };
         let p = p as usize;
-        if p < k0 || p >= k1 {
+        if p < k0 || p > k1 {
             return false;
         }
         *abs = evicted + (o0 + (p - k0)) as u64;
@@ -3382,6 +3386,26 @@ mod tests {
         assert_eq!(row_text(&t, 1).trim_end(), "abcdefgh");
         assert_eq!(row_text(&t, 2).trim_end(), "ijklmnop");
         assert_eq!(t.cursor(), (3, 0));
+    }
+
+    #[test]
+    fn output_unwraps_on_a_second_resize() {
+        // A long-running command narrowed and widened again (a display
+        // going away on lock and coming back): the output must still be
+        // the program's to re-wrap, not frozen at the narrow width.
+        let mut t = Term::new(5, 20);
+        t.feed(b"\x1b]133;A\x1b\\$ \x1b]133;B\x1b\\cmd\r\n\x1b]133;C\x1b\\abcdefghijklmnop\r\n");
+        t.resize(5, 8);
+        assert_eq!(row_text(&t, 1).trim_end(), "abcdefgh");
+        t.resize(5, 20);
+        assert_eq!(row_text(&t, 0).trim_end(), "$ cmd");
+        assert_eq!(row_text(&t, 1).trim_end(), "abcdefghijklmnop");
+        assert_eq!(row_text(&t, 2).trim_end(), "");
+        assert_eq!(t.cursor(), (2, 0));
+        // And again: the output mark keeps following the output.
+        t.resize(5, 6);
+        t.resize(5, 20);
+        assert_eq!(row_text(&t, 1).trim_end(), "abcdefghijklmnop");
     }
 
     #[test]
