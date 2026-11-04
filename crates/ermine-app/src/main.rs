@@ -179,6 +179,13 @@ fn write_config_template() {
     }
 }
 
+/// `ERMINE_TEST_BACKGROUND=1`: a test instance starts behind the app in front and its
+/// windows open inactive, so a test never takes the user's typing (RPC-driven checks need
+/// no activation; macOS only).
+pub fn test_background() -> bool {
+    std::env::var_os("ERMINE_TEST_BACKGROUND").is_some()
+}
+
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The Chromium version CEF was built from, in full (`156.0.8078.80`). The user agent keeps
@@ -530,6 +537,14 @@ fn main() {
         {
             use winit::platform::macos::EventLoopBuilderExtMacOS;
             builder.with_default_menu(true);
+            // Test instances (`ERMINE_TEST_BACKGROUND=1`) never become the active app, so a
+            // test never takes the user's typing; RPC-driven checks need no activation. Not
+            // activating at launch is not enough: something during CEF's start activates a
+            // regular app about 4 s in; an accessory app (no Dock icon) stays behind.
+            if test_background() {
+                builder.with_activate_ignoring_other_apps(false);
+                builder.with_activation_policy(winit::platform::macos::ActivationPolicy::Accessory);
+            }
         }
         #[cfg(target_os = "linux")]
         {

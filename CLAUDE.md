@@ -648,7 +648,11 @@ send while another app is frontmost and stops when focus moves. Run the test Erm
 `ERMINE_FOREGROUND=1 RUST_LOG=ermine=debug` and read `definitive match for ...` in its log.
 The terminal running the harness needs the Accessibility permission. Linux: `xdotool key colon;
 xdotool type --delay 30 "open ..."; xdotool key Return`. Launch the executable by path, not
-`open -a` (Launch Services may pick another copy). `screencapture -x a.png b.png c.png` captures
+`open -a` (Launch Services may pick another copy). On macOS, launch test instances that need no keys with
+`ERMINE_TEST_BACKGROUND=1` (accessory app, never activated): otherwise a test Ermine
+becomes the active app a few seconds after launch and takes whatever the user is typing
+(seen 1.14.1). Posted keys reached a test instance only while it was active (1.14.1), so
+key tests steal focus; keep them short and few. `screencapture -x a.png b.png c.png` captures
 every display; the window position varies per launch.
 
 Keys posted with `--pid` reach a background instance only while its window is still the

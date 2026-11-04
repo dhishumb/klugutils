@@ -281,6 +281,7 @@ fn after(event_loop: &ActiveEventLoop) {
                 "Ermine"
             })
             .with_decorations(decorated)
+            .with_active(!crate::test_background())
             .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0))
             .with_fullscreen(fullscreen.then_some(Fullscreen::Borderless(None)));
         // A restored window goes back where it was (session geometry).
@@ -1292,6 +1293,7 @@ impl Shell {
         let attrs = Window::default_attributes()
             .with_title("Ermine")
             .with_decorations(!self.core.config.get_bool("window.hide_decoration"))
+            .with_active(!crate::test_background())
             .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0))
             .with_fullscreen(
                 self.core
