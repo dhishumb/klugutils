@@ -382,6 +382,13 @@ On Linux, Chromium handles `<Ctrl-c>`, `<Ctrl-v>`, `<Ctrl-x>`. On macOS:
 
 `yy`, `yt` and `ym` yank the URL, title or a Markdown link; `pp` opens the clipboard's URL.
 
+Misspelt words in a text field are underlined in red, and a right click on one offers
+corrections and "Add to dictionary". `spellcheck.languages` picks the languages
+(`["en-US", "de-DE"]`); left empty, they are the regional ones of
+`content.headers.accept_language` (`en-US`). On Linux Chromium downloads each language's
+dictionary into the profile the first time (`cache/cef/Dictionaries`); macOS uses its own
+spell checker, which finds the language itself.
+
 ## Caret mode
 
 Caret mode copies text without the mouse. The quickest way is through a search:

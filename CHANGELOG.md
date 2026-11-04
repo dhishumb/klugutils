@@ -39,6 +39,15 @@ their `Upgrading` part here names each one.
   its move instead of the whole caret script with the move appended, which V8 parsed anew
   on every key: a move reaches the screen in about 0.65 ms against 0.73 before
   (`perf.py --ab`, four rounds).
+- Spell checking on Linux. Misspelt words were never underlined: Chromium checks with a
+  Hunspell dictionary it downloads for each language named in its `spellcheck.dictionaries`
+  preference, and with `spellcheck.languages` left empty (the default) nothing named one,
+  since in Chrome its language settings fill that list and CEF has none. An empty
+  `spellcheck.languages` now stands for the regional languages of
+  `content.headers.accept_language` (`en-US` by default), else the locale's; the
+  dictionary downloads on first start (`cache/cef/Dictionaries`), misspelt words are
+  underlined and a right click offers corrections and "Add to dictionary". macOS was not
+  affected: its system spell checker needs no dictionary.
 
 ### Changed
 
