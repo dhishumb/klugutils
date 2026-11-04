@@ -271,7 +271,7 @@ site, so the site sees a stable browser and two sites cannot match their notes.
 | Canvas: `toDataURL`, `toBlob`, `getImageData`, `OffscreenCanvas.convertToBlob` | the low bits of one pixel in every 32×16 block, taken from a copy: what is drawn on screen never changes | as standard |
 | WebGL: `readPixels` | as the canvas | as the canvas |
 | WebGL: unmasked vendor and renderer | the renderer without the GPU's model (`ANGLE (Apple, ANGLE Metal Renderer, Unspecified Version)`); the vendor, the graphics API and a software renderer's name stay | `Google Inc. (Google)` and `ANGLE (Google, Generic Renderer, Unspecified Version)` |
-| Web Audio: an `AudioBuffer`'s samples, an `AnalyserNode`'s data | moved by less than 2^-16 (far below hearing) | as standard |
+| Web Audio: an `AudioBuffer`'s samples, an `AnalyserNode`'s data | moved by less than 2^-15 (far below hearing) | as standard |
 | `navigator.hardwareConcurrency` | between half the cores (at least 2) and all of them | as standard |
 | `navigator.deviceMemory` | 4 or 8 on a machine with 8 GB or more | as standard |
 | `navigator.userAgentData.getHighEntropyValues` | versions without their minor numbers (`156.0.0.0`, `15.0.0`) | also no architecture and bitness |

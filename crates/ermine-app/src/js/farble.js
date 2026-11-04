@@ -13,7 +13,7 @@
 //
 // Noise is only ever added to what the page reads back (a copy, or the caller's own
 // buffer), never to what is drawn or played, except an AudioBuffer's samples, which
-// `getChannelData` hands out as the buffer itself: they move by less than 2^-16, far
+// `getChannelData` hands out as the buffer itself: they move by less than 2^-15, far
 // below hearing.
 (function (C) {
     "use strict";
@@ -402,19 +402,19 @@
     }
 
     // --- audio -----------------------------------------------------------------------------------
-    // A sample is moved onto a grid of 1/q steps (2^-16 for samples, a 17-bit converter's
-    // resolution, far below hearing) at an offset of 1/8, 3/8, 5/8 or 7/8 of a step chosen
-    // by the seed and the sample's index. The differences between machines are much
-    // smaller than a step, so they are gone; the offset differs per site. Done again it
-    // changes nothing (the result is exact in a float), so every realm and every read
-    // agrees.
+    // A sample is moved onto a grid of 1/q steps (2^-15 for samples, a 16-bit converter's
+    // resolution, far below hearing) at an offset within the step (one of 128) chosen by
+    // the seed and the sample's index. The differences between machines are much smaller
+    // than a step, so they are gone; the offsets differ per site (with 4 of them, two
+    // sites' sums over 500 samples matched one time in fifty). Done again it changes
+    // nothing (the result is exact in a float: 16 bits of steps and 8 of offset), so every
+    // realm and every read agrees.
     function grid(a, q) {
-        // Below 2^20 steps the result fits a float's 24 bits exactly.
-        var lim = 1048576 / q;
+        var lim = 65536 / q;
         for (var i = 0; i < a.length; i++) {
             var x = a[i];
             if (x > -lim && x < lim) {
-                a[i] = (floor(x * q) + ((fmix(S_AUDIO ^ imul(i, 0x9e3779b1)) & 3) * 2 + 1) / 8) / q;
+                a[i] = (floor(x * q) + ((fmix(S_AUDIO ^ imul(i, 0x9e3779b1)) & 127) * 2 + 1) / 256) / q;
             }
         }
     }
@@ -427,7 +427,7 @@
         if (ch < 31 && mask & (1 << ch)) {
             return;
         }
-        grid(data, 65536);
+        grid(data, 32768);
         if (ch < 31) {
             apply(wmSet, done, [buf, mask | (1 << ch)]);
         }
@@ -472,9 +472,9 @@
         } catch (e) {}
         return res;
     }
-    // Decibels on a grid of 1/1024 dB, samples as above.
-    hook(AnP, "getFloatFrequencyData", gridFloats(1024));
-    hook(AnP, "getFloatTimeDomainData", gridFloats(65536));
+    // Decibels on a grid of 1/64 dB (to 1024 dB either way), samples as above.
+    hook(AnP, "getFloatFrequencyData", gridFloats(64));
+    hook(AnP, "getFloatTimeDomainData", gridFloats(32768));
     hook(AnP, "getByteFrequencyData", flipBytes);
     hook(AnP, "getByteTimeDomainData", flipBytes);
 
