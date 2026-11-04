@@ -1,0 +1,1 @@
+{"table":"env/profiles","rows":[{"key":"dev","bytes":812,"preview":"{\"env\":{\"AWS_REGION\":\"eu-west-1\"},\"http\":{\"API_TOKEN\":\"********\",\"baseUrl\":\"http://127.0.0.1:8080\"}}","masked":true},{"key":"local","bytes":301,"preview":"{\"env\":{},\"http\":{\"baseUrl\":\"http://127.0.0.1:8080\"}}","masked":false}],"next":"local"}

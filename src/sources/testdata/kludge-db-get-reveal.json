@@ -1,0 +1,1 @@
+{"table":"env/profiles","key":"dev","value":"{\n  \"env\": {\n    \"AWS_REGION\": \"eu-west-1\"\n  },\n  \"http\": {\n    \"API_TOKEN\": \"fake-dev-token-0000-abcd\",\n    \"baseUrl\": \"http://127.0.0.1:8080\"\n  }\n}","masked":false,"bytes":812}

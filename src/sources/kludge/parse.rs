@@ -7,13 +7,15 @@
 //! against a scratch store with 5.18.0; the profile verbs (`profile
 //! show/set/unset`, planned for 5.19.0) from their announced shapes, with
 //! fake values, and `kludge-old-profile.txt` what 5.18.0 says to them.
+//! 3.10.0: `db rows` and `db get` (planned for 6.2.0) from their announced
+//! shapes, with fake values; `kludge-old-db-*.txt` what 6.0.1 says.
 
 use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{Built, Item, RunVerb, TokenInfo};
+use super::{Built, BuiltKids, Item, RunVerb, TokenInfo};
 
 /// What an older Kludge's usage error turns into.
 pub const NEEDS_NEWER: &str = "needs a newer Kludge (update Kludge)";
@@ -542,8 +544,9 @@ pub fn kg_roots(json: &str) -> Result<Vec<(String, bool)>, String> {
         .collect())
 }
 
-/// `db list` (text; it has no `--json`): one row per table, hint rows and
-/// size. The whole output is the detail of every row.
+/// `db list` (text; it has no `--json`): one level per table, its rows
+/// and size as the hint; the level lists `db rows` (3.10.0). The
+/// full-text indexes (`fts_*`) after `total` are not tables.
 pub fn db_tables(text: &str) -> Vec<Built> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -552,7 +555,7 @@ pub fn db_tables(text: &str) -> Vec<Built> {
         if cols.first() == Some(&"total") {
             break;
         }
-        if cols.len() < 4 || cols[0] == "TABLE" {
+        if cols.len() < 4 || cols[0] == "TABLE" || cols[0].starts_with("fts_") {
             continue;
         }
         // name, rows, size number, size unit, then an optional `(config)`.
@@ -564,15 +567,129 @@ pub fn db_tables(text: &str) -> Vec<Built> {
             hint.push_str("  ");
             hint.push_str(extra);
         }
-        out.push(Built::leaf(
-            cols[0],
-            &hint,
-            Item::DbTable {
-                raw: text.to_string(),
+        out.push(Built {
+            text: cols[0].to_string(),
+            hint,
+            item: Item::DbTable {
+                name: cols[0].to_string(),
             },
-        ));
+            kids: BuiltKids::Query,
+        });
     }
     out
+}
+
+/// Rows in a page of `db rows` (the coder index's chunks run to
+/// thousands; a page stays cheap).
+pub const DB_PAGE: usize = 200;
+
+/// `db rows <table> [--prefix <key>] -n 200 [--after <key>] --json`.
+pub fn db_rows_args(table: &str, prefix: &str, after: Option<&str>) -> Vec<String> {
+    let mut a: Vec<String> = vec!["db".into(), "rows".into(), table.into()];
+    if !prefix.is_empty() {
+        a.extend(["--prefix".into(), prefix.into()]);
+    }
+    a.extend(["-n".into(), DB_PAGE.to_string()]);
+    if let Some(k) = after {
+        a.extend(["--after".into(), k.into()]);
+    }
+    a.push("--json".into());
+    a
+}
+
+/// `db get <table> <key> [--reveal] --json`.
+pub fn db_get_args(table: &str, key: &str, reveal: bool) -> Vec<String> {
+    let mut a: Vec<String> = vec!["db".into(), "get".into(), table.into(), key.into()];
+    if reveal {
+        a.push("--reveal".into());
+    }
+    a.push("--json".into());
+    a
+}
+
+/// `db rows … --json` (Kludge 6.2.0, announced): `{table, rows: [{key,
+/// bytes, preview, masked}], next}`; `next` is the key the next page
+/// starts after (`--after`), null at the end. Kludge masks every preview
+/// (there is no `--reveal` on rows); a `masked` one is drawn hidden all
+/// the same. The rows, and `next`.
+pub fn db_page(json: &str, table: &str) -> Result<(Vec<Built>, Option<String>), String> {
+    #[derive(Deserialize)]
+    struct Row {
+        key: String,
+        #[serde(default)]
+        bytes: u64,
+        #[serde(default)]
+        preview: String,
+        #[serde(default)]
+        masked: bool,
+    }
+    #[derive(Deserialize)]
+    struct Page {
+        rows: Vec<Row>,
+        #[serde(default)]
+        next: Option<String>,
+    }
+    let p: Page = serde_json::from_str(json).map_err(|e| format!("db rows: {e}"))?;
+    let rows = p
+        .rows
+        .into_iter()
+        .map(|r| {
+            let preview = if r.masked {
+                crate::sources::mask("")
+            } else {
+                one_line(&r.preview)
+            };
+            let size = human_size(r.bytes);
+            let hint = if preview.is_empty() {
+                size
+            } else {
+                format!("{size} · {preview}")
+            };
+            Built::leaf(
+                &r.key,
+                &hint,
+                Item::DbRow {
+                    table: table.to_string(),
+                    key: r.key.clone(),
+                    masked: r.masked,
+                },
+            )
+        })
+        .collect();
+    Ok((rows, p.next.filter(|k| !k.is_empty())))
+}
+
+/// `db get … --json` (Kludge 6.2.0, announced): `{table, key, value,
+/// masked, bytes}`. `value` is pretty JSON when the row parses, else its
+/// text (`(binary, N bytes)` when it is not UTF-8); `masked`: Kludge put
+/// `********` in place of something in it, so it is never copied.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DbValue {
+    pub value: String,
+    pub masked: bool,
+    pub bytes: u64,
+}
+
+pub fn db_value(json: &str) -> Result<DbValue, String> {
+    #[derive(Deserialize)]
+    struct A {
+        value: Value,
+        #[serde(default)]
+        masked: bool,
+        #[serde(default)]
+        bytes: u64,
+    }
+    let a: A = serde_json::from_str(json).map_err(|e| format!("db get: {e}"))?;
+    // A string as announced; a JSON value as itself, pretty.
+    let value = match a.value {
+        Value::String(s) => s,
+        other => serde_json::to_string_pretty(&other).unwrap_or_default(),
+    };
+    Ok(DbValue {
+        value,
+        masked: a.masked,
+        bytes: a.bytes,
+    })
 }
 
 /// `kludge profile list` (text): `(name, hint)` per profile, and the one
@@ -1263,6 +1380,68 @@ mod tests {
     const PROFILE_UNSET: &str = include_str!("../testdata/kludge-profile-unset.json");
     const UNSET_MISSING: &str = include_str!("../testdata/kludge-profile-unset-missing.txt");
     const UNKNOWN_VERB_519: &str = include_str!("../testdata/kludge-unknown-verb-5.19.txt");
+    const DB_ROWS: &str = include_str!("../testdata/kludge-db-rows.json");
+    const DB_ROWS_AFTER: &str = include_str!("../testdata/kludge-db-rows-after.json");
+    const DB_GET: &str = include_str!("../testdata/kludge-db-get.json");
+    const DB_GET_REVEAL: &str = include_str!("../testdata/kludge-db-get-reveal.json");
+    const OLD_DB_ROWS: &str = include_str!("../testdata/kludge-old-db-rows.txt");
+    const OLD_DB_GET: &str = include_str!("../testdata/kludge-old-db-get.txt");
+
+    #[test]
+    fn db_rows_and_get_shapes_and_what_6_0_1_says_to_them() {
+        // 6.0.1 (installed 2026-11-03): `db: unknown flag --json`, exit 1.
+        assert!(needs_newer(OLD_DB_ROWS));
+        assert!(needs_newer(OLD_DB_GET));
+        assert!(!needs_newer("db get: no row `x` in env/profiles"));
+        let (rows, next) = db_page(DB_ROWS, "env/profiles").unwrap();
+        assert_eq!(texts(&rows), ["dev", "local"]);
+        assert_eq!(
+            rows[0].hint, "812 B · ••••••••",
+            "a masked preview is hidden"
+        );
+        assert_eq!(
+            rows[0].item,
+            Item::DbRow {
+                table: "env/profiles".into(),
+                key: "dev".into(),
+                masked: true
+            }
+        );
+        assert!(rows[1].hint.starts_with("301 B · {\"env\""));
+        assert_eq!(next.as_deref(), Some("local"));
+        let (rows, next) = db_page(DB_ROWS_AFTER, "env/profiles").unwrap();
+        assert_eq!(next, None);
+        assert_eq!(rows[0].hint.split(" · ").next(), Some("2.0 KiB"));
+        assert!(db_page("[]", "t").is_err());
+        let v = db_value(DB_GET).unwrap();
+        assert!(v.masked && v.value.contains("********") && v.bytes == 812);
+        let v = db_value(DB_GET_REVEAL).unwrap();
+        assert!(!v.masked && v.value.contains("fake-dev-token-0000-abcd"));
+        // A value given as JSON, not a string: pretty, as itself.
+        let v = db_value(r#"{"table":"t","key":"k","value":{"a":1},"masked":false,"bytes":7}"#)
+            .unwrap();
+        assert_eq!(v.value, "{\n  \"a\": 1\n}");
+        assert_eq!(
+            db_rows_args("t", "", None),
+            ["db", "rows", "t", "-n", "200", "--json"]
+        );
+        assert_eq!(
+            db_rows_args("t", "ab", Some("k")),
+            [
+                "db", "rows", "t", "--prefix", "ab", "-n", "200", "--after", "k", "--json"
+            ]
+        );
+        assert_eq!(
+            db_get_args("t", "k", true),
+            ["db", "get", "t", "k", "--reveal", "--json"]
+        );
+        // A full-text index is never a table, wherever its line is.
+        let t = db_tables(
+            "TABLE ROWS SIZE\nfts_notes 3 1.3 KiB\nnotes/items 3 10.7 KiB\ntotal (1 tables) 3 10.7 KiB\n",
+        );
+        assert_eq!(texts(&t), ["notes/items"]);
+        assert!(matches!(t[0].kids, BuiltKids::Query));
+    }
 
     #[test]
     fn curl_commands_are_told_from_other_text_and_shown_without_headers() {

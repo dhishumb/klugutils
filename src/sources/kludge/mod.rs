@@ -11,7 +11,7 @@
 //!   Notes               text / related search, the category tree, Help
 //!   Code index (kg)     the verbs of `kg --help`: Search … Index, Help
 //!   Cloud               Login, Logout, S3, DynamoDB, Valkey, Vault, Help
-//!   DB                  `db list`, Help
+//!   DB                  `db list`; each table its rows (`db rows`), Help
 //!   Help
 //!   Open Kludge         the Ply sessions to type `kludge` into
 //! ```
@@ -40,6 +40,12 @@
 //! A profile's keys (`<name> env`, `profile show/set/unset`) are listed
 //! masked, revealed with `Ctrl+e`, edited with the value on stdin; their
 //! values sit in `env`, beside the tree, never in its nodes.
+//!
+//! 3.10.0 shows the store's data: a DB table is a level of its rows
+//! (`db rows`, 200 at a time, the typed text a key prefix Kludge
+//! filters by), `Enter` on one its value (`db get`), masked by Kludge
+//! until `Ctrl+e` fetches it with `--reveal`. Nothing in the store is
+//! changed from here.
 //!
 //! The tree is an arena of nodes; a row's `id` is its node's index, so a
 //! detail view, a copy or a key can find what the row stands for.
@@ -79,6 +85,11 @@ pub const CAP: usize = 1024 * 1024;
 /// this long; a level loaded longer ago is loaded again on the next open.
 const FRESH: Duration = Duration::from_secs(60);
 pub const NOTES_DEBOUNCE: Duration = Duration::from_millis(300);
+/// A DB table's key prefix (`db rows` reads the store, no server).
+pub const DB_DEBOUNCE: Duration = Duration::from_millis(300);
+/// Most of a `db get` answer kept: its JSON has to be whole to parse;
+/// the detail shows the first `CAP` of the value.
+const GET_CAP: usize = 16 * 1024 * 1024;
 pub const KG_DEBOUNCE: Duration = Duration::from_millis(400);
 /// An error row's id: this bit plus the failed group's node.
 const ERROR_ID: u64 = 1 << 63;
@@ -132,6 +143,18 @@ pub trait Runner: Send + Sync {
         self.run(args, timeout, cancel)
     }
 
+    /// `run`, keeping up to `cap` bytes of stdout (a `db get` value). The
+    /// default keeps what `run` keeps (the fakes).
+    fn run_cap(
+        &self,
+        args: &[String],
+        timeout: Duration,
+        cap: usize,
+    ) -> (Option<i32>, Result<Output, Failure>) {
+        let _ = cap;
+        self.run(args, timeout, None)
+    }
+
     /// `run_in`, handing the output to `sink` as it comes (a run view).
     /// The default hands it over at the end, stdout then stderr (the
     /// fakes).
@@ -170,6 +193,16 @@ impl Runner for Bin {
     ) -> (Option<i32>, Result<Output, Failure>) {
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         command::run_with(&self.0, &a, timeout, cancel, CAP)
+    }
+
+    fn run_cap(
+        &self,
+        args: &[String],
+        timeout: Duration,
+        cap: usize,
+    ) -> (Option<i32>, Result<Output, Failure>) {
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        command::run_with(&self.0, &a, timeout, None, cap)
     }
 
     fn run_in(
@@ -432,8 +465,21 @@ pub enum Item {
         path: String,
     },
     Db,
+    /// A table of the store: its level is its rows (`db rows`), a page at
+    /// a time, for the typed key prefix (3.10.0).
     DbTable {
-        raw: String,
+        name: String,
+    },
+    /// One row of a table; `masked`: Kludge masked its preview.
+    DbRow {
+        table: String,
+        key: String,
+        masked: bool,
+    },
+    /// A table level's last row while there are more: the next page of
+    /// the table at node `table`.
+    DbMore {
+        table: usize,
     },
     Help {
         group: Option<&'static str>,
@@ -593,6 +639,27 @@ enum DetailState {
     Loading,
     Ready(String, bool),
     Failed(String),
+    /// A `db get` answer (the whole value; the view shows `CAP` of it).
+    Value(parse::DbValue),
+}
+
+/// A table's level (3.10.0): `db rows` for the typed key prefix, a page
+/// at a time. The rows' nodes, never their values.
+struct DbRows {
+    /// What was typed, and when it last changed (the debounce).
+    typed: String,
+    changed: Instant,
+    /// The prefix of the listing shown or on its way; `seq` names that
+    /// listing (a page of an older one is dropped).
+    prefix: Option<String>,
+    seq: u64,
+    cancel: Option<Arc<AtomicBool>>,
+    rows: Vec<usize>,
+    /// The key the next page starts after, and its `more…` row.
+    next: Option<String>,
+    more: Option<usize>,
+    loading: bool,
+    error: Option<String>,
 }
 
 /// Something the panel does for a Kludge row.
@@ -608,6 +675,8 @@ pub enum Op {
     EditKey(usize),
     /// Show node `n`'s last run.
     LastRun(usize),
+    /// Load the next page of the DB table at node `n` (`more…`).
+    More(usize),
     FetchAll,
     /// Open the Ply session level for typing `argv` (a code hit).
     Pick(Vec<String>),
@@ -634,6 +703,11 @@ enum Target {
     EnvValues,
     /// The value an edit starts from (`EnvEdit::seq`).
     Edit(u64),
+    /// A page of a DB table's rows (`DbRows::seq`).
+    DbPage {
+        node: usize,
+        seq: u64,
+    },
 }
 
 /// `profile list`: (name, hint) per profile, and Kludge's active one.
@@ -665,6 +739,10 @@ enum Payload {
         entries: Result<Vec<parse::EnvEntry>, String>,
     },
     EditValue(Result<String, String>),
+    /// `db rows`: the rows, and the key the next page starts after.
+    DbPage(Result<(Vec<Built>, Option<String>), String>),
+    /// `db get` (into `details`).
+    DbValue(Result<parse::DbValue, String>),
     /// A `profile set` or `unset` ended: the footer line; the profile's
     /// level loads again.
     Saved {
@@ -717,6 +795,9 @@ pub struct KludgeSource {
     active: Option<String>,
     details: HashMap<u64, DetailState>,
     queries: HashMap<usize, QueryState>,
+    /// DB tables' levels, by node.
+    db: HashMap<usize, DbRows>,
+    db_seq: u64,
     /// Fetched in this open, by preset prefix (never the token).
     tokens: HashMap<String, TokenInfo>,
     /// `http presets`, by prefix (the rows' hints).
@@ -831,6 +912,29 @@ fn call(
 ) -> Result<Output, String> {
     let t = Instant::now();
     let (code, r) = runner.run(args, timeout, cancel);
+    reported(args, timeout, t, code, r)
+}
+
+/// `call` keeping up to `cap` bytes of stdout (`db get`).
+fn call_cap(
+    runner: &dyn Runner,
+    args: &[String],
+    timeout: Duration,
+    cap: usize,
+) -> Result<Output, String> {
+    let t = Instant::now();
+    let (code, r) = runner.run_cap(args, timeout, cap);
+    reported(args, timeout, t, code, r)
+}
+
+/// A call's end in the log, and its failure in words.
+fn reported(
+    args: &[String],
+    timeout: Duration,
+    t: Instant,
+    code: Option<i32>,
+    r: Result<Output, Failure>,
+) -> Result<Output, String> {
     let ms = t.elapsed().as_millis();
     let verb = verb_of(args);
     match (&r, code) {
@@ -846,6 +950,58 @@ fn call(
         Failure::Cancelled => "cancelled".into(),
         Failure::Spawn(e) => format!("kludge: {e}"),
     })
+}
+
+/// `db get <table> <key> [--reveal] --json`: the value, whole (a cut
+/// answer would not parse).
+fn get_value(
+    r: &dyn Runner,
+    table: &str,
+    key: &str,
+    reveal: bool,
+) -> Result<parse::DbValue, String> {
+    let args = parse::db_get_args(table, key, reveal);
+    let o = call_cap(r, &args, LIST_TIMEOUT, GET_CAP)?;
+    if o.truncated {
+        return Err("over 16 MiB: `kludge db get` in a terminal shows it".into());
+    }
+    parse::db_value(&o.text)
+}
+
+/// The real value of a `db get --reveal` answer; never Kludge's mask.
+fn real_db_value(v: parse::DbValue) -> Result<String, String> {
+    if v.masked {
+        Err("Kludge gave its mask, not the value".into())
+    } else {
+        Ok(v.value)
+    }
+}
+
+/// A `db get` answer in the detail view: a masked one hidden (what
+/// Kludge masked is not here; `Ctrl+e` fetches it), a revealed one as a
+/// secret span (the panel shows it revealed), past `CAP` cut.
+fn value_body(v: &parse::DbValue, revealed: bool) -> Body {
+    let mut end = v.value.len().min(CAP);
+    while !v.value.is_char_boundary(end) {
+        end -= 1;
+    }
+    let text = v.value[..end].to_string();
+    let truncated = end < v.value.len();
+    if v.masked {
+        Body::Rich {
+            spans: vec![Span::secret(text), Span::dim("\n\nmasked by Kludge")],
+            truncated,
+            run: None,
+        }
+    } else if revealed {
+        Body::Rich {
+            spans: vec![Span::secret(text)],
+            truncated,
+            run: None,
+        }
+    } else {
+        Body::Text { text, truncated }
+    }
 }
 
 /// `call` with `input` on stdin (a value for `profile set`; it never goes
@@ -903,6 +1059,8 @@ impl KludgeSource {
             active: None,
             details: HashMap::new(),
             queries: HashMap::new(),
+            db: HashMap::new(),
+            db_seq: 0,
             tokens: HashMap::new(),
             presets: HashMap::new(),
             runs: HashMap::new(),
@@ -1078,6 +1236,21 @@ impl KludgeSource {
             }
         }
         self.queries.clear();
+        self.drop_db(None);
+    }
+
+    /// Drop the listing of the DB table at node `n` (None: of every
+    /// table), killing a page on its way; it lists again when next shown.
+    fn drop_db(&mut self, n: Option<usize>) {
+        let gone: Vec<usize> = match n {
+            Some(n) => vec![n],
+            None => self.db.keys().copied().collect(),
+        };
+        for n in gone {
+            if let Some(c) = self.db.remove(&n).and_then(|st| st.cancel) {
+                c.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     /// Drop the Cloud levels (after a login or logout).
@@ -1286,6 +1459,41 @@ impl KludgeSource {
                         running: false,
                         ids: Some(ids),
                     };
+                }
+                (Target::DbPage { node, seq }, Payload::DbPage(r)) => {
+                    if self.db.get(&node).is_none_or(|st| st.seq != seq) {
+                        continue; // a newer prefix replaced it
+                    }
+                    let page = r.map(|(rows, next)| {
+                        let ids = self.insert_all(rows);
+                        let more = next.as_ref().map(|_| {
+                            self.insert(Built::leaf(
+                                "more…",
+                                &format!("the next {} rows", parse::DB_PAGE),
+                                Item::DbMore { table: node },
+                            ))
+                        });
+                        (ids, next, more)
+                    });
+                    if let Some(st) = self.db.get_mut(&node) {
+                        st.loading = false;
+                        st.cancel = None;
+                        match page {
+                            Ok((ids, next, more)) => {
+                                st.rows.extend(ids);
+                                st.next = next;
+                                st.more = more;
+                            }
+                            Err(e) => st.error = Some(e),
+                        }
+                    }
+                }
+                (Target::Detail(id), Payload::DbValue(r)) => {
+                    let st = match r {
+                        Ok(v) => DetailState::Value(v),
+                        Err(e) => DetailState::Failed(e),
+                    };
+                    self.details.insert(id, st);
                 }
                 (_, Payload::Status(msg)) => self.status.push(msg),
                 (_, Payload::Tokens { list, copied }) => {
@@ -1706,6 +1914,119 @@ impl KludgeSource {
         });
     }
 
+    /// A DB table's level: its first page at once, then a page for the
+    /// typed key prefix once typing pauses (the call it replaces killed).
+    fn drive_db(&mut self, node: usize, q: &str, wake: &Waker) {
+        let debounce = DB_DEBOUNCE.mul_f32(self.debounce_scale);
+        let st = self.db.entry(node).or_insert_with(|| DbRows {
+            typed: String::new(),
+            changed: Instant::now(),
+            prefix: None,
+            seq: 0,
+            cancel: None,
+            rows: Vec::new(),
+            next: None,
+            more: None,
+            loading: false,
+            error: None,
+        });
+        if st.typed != q {
+            st.typed = q.to_string();
+            st.changed = Instant::now();
+            if !q.is_empty() {
+                let w = wake.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(debounce + Duration::from_millis(10));
+                    w();
+                });
+            }
+        }
+        if st.prefix.as_deref() == Some(q) || (!q.is_empty() && st.changed.elapsed() < debounce) {
+            return;
+        }
+        if let Some(c) = st.cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        st.prefix = Some(q.to_string());
+        st.rows.clear();
+        st.next = None;
+        st.more = None;
+        st.error = None;
+        self.db_seq += 1;
+        let seq = self.db_seq;
+        if let Some(st) = self.db.get_mut(&node) {
+            st.seq = seq;
+        }
+        self.db_page(node, None, wake);
+    }
+
+    /// `Enter` on `more…`: the next page of the table at node `n`.
+    pub fn more_rows(&mut self, n: usize, wake: &Waker) {
+        let Some(after) = self
+            .db
+            .get(&n)
+            .filter(|st| !st.loading)
+            .and_then(|st| st.next.clone())
+        else {
+            return;
+        };
+        self.db_page(n, Some(after), wake);
+    }
+
+    /// Start a page of `db rows` for the table at node `n`, in its
+    /// current listing.
+    fn db_page(&mut self, n: usize, after: Option<String>, wake: &Waker) {
+        let Item::DbTable { name } = &self.nodes[n].item else {
+            return;
+        };
+        let name = name.clone();
+        let Some(st) = self.db.get_mut(&n) else {
+            return;
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        st.cancel = Some(flag.clone());
+        st.loading = true;
+        let seq = st.seq;
+        let args = parse::db_rows_args(&name, st.prefix.as_deref().unwrap_or(""), after.as_deref());
+        self.spawn(Target::DbPage { node: n, seq }, wake, move |r| {
+            Payload::DbPage(
+                call(r, &args, LIST_TIMEOUT, Some(&flag))
+                    .and_then(|o| parse::db_page(&o.text, &name)),
+            )
+        });
+    }
+
+    /// A DB table's rows for `q`: what is loaded, then `loading…`,
+    /// `more…` or why it stopped.
+    fn table_rows(&self, n: usize, q: &str) -> Vec<Row> {
+        let Some(st) = self.db.get(&n) else {
+            return vec![Self::info("loading…", INFO_ID)];
+        };
+        if st.prefix.as_deref() != Some(q) {
+            return vec![Self::info("searching…", INFO_ID)];
+        }
+        let mut out: Vec<Row> = st
+            .rows
+            .iter()
+            .map(|&i| self.row(i, None, String::new()))
+            .collect();
+        match (&st.error, st.more) {
+            // An older Kludge: that row alone.
+            (Some(e), _) if e == NEEDS_NEWER => return vec![Self::info(NEEDS_NEWER, INFO_ID)],
+            (Some(e), _) => out.push(Self::info(e.lines().next().unwrap_or("failed"), INFO_ID)),
+            _ if st.loading => out.push(Self::info("loading…", INFO_ID)),
+            (None, Some(m)) => out.push(self.row(m, None, String::new())),
+            (None, None) if out.is_empty() && q.is_empty() => {
+                out.push(Self::info("no rows", INFO_ID))
+            }
+            (None, None) if out.is_empty() => {
+                out.push(Self::info(&format!("no key starts with {q}"), INFO_ID))
+            }
+            (None, None) => {}
+        }
+        out
+    }
+
     /// The dim count of what is listed under `n`, when it is loaded.
     fn count(&self, n: usize) -> Option<usize> {
         match &self.nodes[n].kids {
@@ -1827,13 +2148,21 @@ impl KludgeSource {
         let Some(kids) = self.kids_of(n) else {
             return;
         };
-        for &c in kids {
+        for (i, &c) in kids.iter().enumerate() {
             let node = &self.nodes[c];
+            let hit = super::matches(&node.text, q) || super::matches(&node.hint, q);
             match node.kids {
                 Kids::Leaf => {
-                    if super::matches(&node.text, q) || super::matches(&node.hint, q) {
+                    if hit {
                         out.push(self.row(c, None, path.join(" › ")));
                     }
+                }
+                // A DB table is a level of its own: found by its name in
+                // the DB level.
+                Kids::Query
+                    if hit && path.is_empty() && matches!(node.item, Item::DbTable { .. }) =>
+                {
+                    out.push(self.row(c, Some(i), String::new()));
                 }
                 Kids::Query => {}
                 _ if node.item.aside() => {}
@@ -1968,6 +2297,8 @@ impl KludgeSource {
                 format!("{m}Enter import linked (--link)"),
             ],
             Item::ImportPath { .. } => vec!["Enter import".into()],
+            Item::DbRow { .. } => vec!["Enter value".into(), format!("{m}c copy key")],
+            Item::DbMore { .. } => vec!["Enter load more".into()],
             Item::EnvKey { profile, .. } => vec![
                 "Enter edit".into(),
                 format!("{m}c copy value"),
@@ -2031,6 +2362,7 @@ impl KludgeSource {
             | Item::ImportPath { .. } => Action::Kludge(Op::Run(n)),
             Item::EnvKey { .. } => Action::Kludge(Op::EditKey(n)),
             Item::FetchAll => Action::Kludge(Op::FetchAll),
+            Item::DbMore { table } => Action::Kludge(Op::More(*table)),
             Item::IndexAll | Item::IndexRoot { .. } if self.runs.contains_key(item) => {
                 Action::Kludge(Op::LastRun(n))
             }
@@ -2394,6 +2726,11 @@ impl KludgeSource {
                 });
                 None
             }
+            // A DB row: its key (the value is in its detail).
+            (Item::DbRow { key, .. }, false) => Some(match crate::paste::copy_text(key, true) {
+                Ok(()) => format!("copied {key}"),
+                Err(e) => e,
+            }),
             (Item::Hit { file, line, .. }, false) => {
                 let at = format!("{file}:{line}");
                 Some(match crate::paste::copy_text(&at, true) {
@@ -2947,6 +3284,9 @@ impl Source for KludgeSource {
         if let Item::Query(kind) = self.nodes[n].item {
             return self.query_rows(n, kind, q);
         }
+        if matches!(self.nodes[n].item, Item::DbTable { .. }) {
+            return self.table_rows(n, q);
+        }
         if q.is_empty() {
             return self.level_rows(n);
         }
@@ -2965,7 +3305,12 @@ impl Source for KludgeSource {
             let Some(c) = self.child(at, i) else {
                 break;
             };
-            v.push(self.nodes[c].text.clone());
+            let node = &self.nodes[c];
+            // A table's crumb says how big it is (`db list`'s line).
+            v.push(match node.item {
+                Item::DbTable { .. } => format!("{} · {}", node.text, node.hint),
+                _ => node.text.clone(),
+            });
             at = c;
         }
         v
@@ -2996,7 +3341,6 @@ impl Source for KludgeSource {
         let body = match &node.item {
             Item::Dep { text } => local(text.clone()),
             Item::DynamoRow { json } => local(json.clone()),
-            Item::DbTable { raw } => local(raw.clone()),
             Item::VaultPath { path } => local(format!(
                 "{path}\n\nVault values are never read here (Kludge's Vault view is read-only too)."
             )),
@@ -3025,6 +3369,7 @@ impl Source for KludgeSource {
                     truncated: *trunc,
                 },
                 Some(DetailState::Failed(e)) => Body::Failed(e.clone()),
+                Some(DetailState::Value(v)) => value_body(v, self.revealed == Some(id)),
             },
         };
         let title = if self.revealed == Some(id) {
@@ -3077,6 +3422,8 @@ impl Source for KludgeSource {
         }
         if let Item::Query(kind) = self.nodes[n].item {
             self.drive_query(n, kind, query.trim(), wake);
+        } else if matches!(self.nodes[n].item, Item::DbTable { .. }) {
+            self.drive_db(n, query.trim(), wake);
         } else {
             self.ensure(n, wake);
         }
@@ -3098,6 +3445,9 @@ impl Source for KludgeSource {
             return;
         };
         match &self.nodes[n].kids {
+            Kids::Query if matches!(self.nodes[n].item, Item::DbTable { .. }) => {
+                self.drop_db(Some(n));
+            }
             Kids::Query => {
                 if let Some(s) = self.queries.get_mut(&n) {
                     s.ran = None;
@@ -3123,6 +3473,15 @@ impl Source for KludgeSource {
         let Some(node) = self.nodes.get(id as usize) else {
             return;
         };
+        // A DB row's value, masked by Kludge.
+        if let Item::DbRow { table, key, .. } = &node.item {
+            let (table, key) = (table.clone(), key.clone());
+            self.details.insert(id, DetailState::Loading);
+            self.spawn(Target::Detail(id), wake, move |r| {
+                Payload::DbValue(get_value(r, &table, &key, false))
+            });
+            return;
+        }
         let p = self.pflag();
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let mut timeout = LIST_TIMEOUT;
@@ -3192,12 +3551,20 @@ impl Source for KludgeSource {
         self.edit = None;
     }
 
-    /// A token view drops its token; a revealed `http show` goes.
+    /// A token view drops its token; a revealed `http show` or DB value
+    /// goes, and a DB value at all (it can be big; Enter fetches it again).
     fn close_detail(&mut self, id: u64) {
         if self.revealed == Some(id) {
             self.revealed = None;
         }
         self.details.remove(&(REVEAL_ID | id));
+        if self
+            .node_of(id)
+            .is_some_and(|n| matches!(n.item, Item::DbRow { .. }))
+            && id & (ERROR_ID | RUN_ID) == 0
+        {
+            self.details.remove(&id);
+        }
         if id & ERROR_ID == 0
             && id & RUN_ID != 0
             && let Some(r) = self.node_of(id).and_then(|n| self.runs.get(&n.item))
@@ -3208,11 +3575,19 @@ impl Source for KludgeSource {
         }
     }
 
+    /// A request (`http show` masks it), or a DB value Kludge masked.
     fn can_reveal(&self, id: u64) -> bool {
-        id & (ERROR_ID | RUN_ID) == 0
-            && self
-                .node_of(id)
-                .is_some_and(|n| matches!(n.item, Item::Request { .. }))
+        if id & (ERROR_ID | RUN_ID) != 0 {
+            return false;
+        }
+        match self.node_of(id).map(|n| &n.item) {
+            Some(Item::Request { .. }) => true,
+            Some(Item::DbRow { .. }) => {
+                self.revealed == Some(id)
+                    || matches!(self.details.get(&id), Some(DetailState::Value(v)) if v.masked)
+            }
+            _ => false,
+        }
     }
 
     /// `http show` masks secrets itself: revealed, it runs again with
@@ -3231,6 +3606,14 @@ impl Source for KludgeSource {
         if self.details.contains_key(&key) {
             return;
         }
+        if let Some(Item::DbRow { table, key: k, .. }) = self.node_of(id).map(|n| &n.item) {
+            let (table, k) = (table.clone(), k.clone());
+            self.details.insert(key, DetailState::Loading);
+            self.spawn(Target::Detail(key), wake, move |r| {
+                Payload::DbValue(get_value(r, &table, &k, true))
+            });
+            return;
+        }
         let Some(args) = self.reveal_args(id) else {
             return;
         };
@@ -3245,6 +3628,11 @@ impl Source for KludgeSource {
     /// history skips.
     fn copy_detail(&mut self, id: u64, wake: &Waker) -> Option<String> {
         let n = self.node_index(id)?;
+        if let Item::DbRow { table, key, .. } = &self.nodes[n].item
+            && id & RUN_ID == 0
+        {
+            return Some(self.copy_value(id, table.clone(), key.clone(), wake));
+        }
         if id & RUN_ID != 0 {
             let run = self.runs.get(&self.nodes[n].item)?;
             if run.kind != RunKind::Token {
@@ -3304,6 +3692,37 @@ impl Source for KludgeSource {
 }
 
 impl KludgeSource {
+    /// `Ctrl+c` in a DB value: the real value, through the copy history
+    /// skips; the one here unless Kludge masked it, else fetched with
+    /// `--reveal`. Never the mask. The footer line.
+    fn copy_value(&mut self, id: u64, table: String, key: String, wake: &Waker) -> String {
+        if let Some(v) = self.db_value_here(id) {
+            return match crate::paste::copy_text(&v, false) {
+                Ok(()) => "copied the value".into(),
+                Err(e) => e,
+            };
+        }
+        self.spawn(Target::Status, wake, move |r| {
+            let got = get_value(r, &table, &key, true).and_then(real_db_value);
+            Payload::Status(match got.and_then(|v| crate::paste::copy_text(&v, false)) {
+                Ok(()) => "copied the value".into(),
+                Err(e) => e.lines().next().unwrap_or("").to_string(),
+            })
+        });
+        "fetching the value…".into()
+    }
+
+    /// DB row `id`'s real value when it is here: revealed, or not masked
+    /// to begin with.
+    fn db_value_here(&self, id: u64) -> Option<String> {
+        [REVEAL_ID | id, id]
+            .iter()
+            .find_map(|k| match self.details.get(k) {
+                Some(DetailState::Value(v)) if !v.masked => Some(v.value.clone()),
+                _ => None,
+            })
+    }
+
     /// `http show <path> --reveal` for request row `id`.
     fn reveal_args(&self, id: u64) -> Option<Vec<String>> {
         let Item::Request { path } = &self.node_of(id)?.item else {

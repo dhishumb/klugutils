@@ -1100,6 +1100,7 @@ impl PluckApp {
                 }
             }
             Op::FetchAll => k.fetch_all(&wake),
+            Op::More(n) => k.more_rows(n, &wake),
             Op::Pick(argv) => {
                 k.set_picker(argv);
                 self.drop_detail();

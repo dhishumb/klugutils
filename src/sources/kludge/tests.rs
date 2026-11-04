@@ -26,11 +26,40 @@ const PROFILE_SHOW: &str = include_str!("../testdata/kludge-profile-show.json");
 const PROFILE_SHOW_REVEAL: &str = include_str!("../testdata/kludge-profile-show-reveal.json");
 const PROFILE_SET: &str = include_str!("../testdata/kludge-profile-set.json");
 const PROFILE_UNSET: &str = include_str!("../testdata/kludge-profile-unset.json");
+const DB_LIST: &str = include_str!("../testdata/kludge-db-list.txt");
+const DB_ROWS: &str = include_str!("../testdata/kludge-db-rows.json");
+const DB_ROWS_AFTER: &str = include_str!("../testdata/kludge-db-rows-after.json");
+const DB_GET: &str = include_str!("../testdata/kludge-db-get.json");
+const DB_GET_REVEAL: &str = include_str!("../testdata/kludge-db-get-reveal.json");
+const OLD_DB_ROWS: &str = include_str!("../testdata/kludge-old-db-rows.txt");
+const OLD_DB_GET: &str = include_str!("../testdata/kludge-old-db-get.txt");
+
+/// `db rows <table> --prefix <p>`: the fixtures' rows whose key starts
+/// with `p`, one page.
+fn db_prefix_page(table: &str, p: &str) -> String {
+    let rows: Vec<serde_json::Value> = [DB_ROWS, DB_ROWS_AFTER]
+        .iter()
+        .flat_map(|j| {
+            let v: serde_json::Value = serde_json::from_str(j).unwrap();
+            v["rows"].as_array().unwrap().clone()
+        })
+        .filter(|r| r["key"].as_str().unwrap().starts_with(p))
+        .collect();
+    serde_json::json!({"table": table, "rows": rows, "next": null}).to_string()
+}
+
+/// `db get` of a plain row (nothing masked).
+fn db_plain(table: &str, key: &str, value: &str) -> String {
+    serde_json::json!({"table": table, "key": key, "value": value, "masked": false,
+        "bytes": value.len()})
+    .to_string()
+}
 
 /// Answers by the call's first words; records every call (and what went
-/// to stdin). A `slow` query (and `kg index --all`) waits until it is
-/// cancelled (or 2 s). `old`: Kludge 5.17.0, which knows no `http
-/// presets`, `cloud login`, `--preset` or `profile show/set/unset`.
+/// to stdin). A `slow` query (and `kg index --all`, and the DB prefix
+/// `slow`) waits until it is cancelled (or 2 s). `old`: Kludge 5.17.0,
+/// which knows no `http presets`, `cloud login`, `--preset` or `profile
+/// show/set/unset`, nor (as 6.0.1) `db rows` and `db get`.
 pub struct Fake {
     pub calls: Mutex<Vec<Vec<String>>>,
     pub inputs: Mutex<Vec<(Vec<String>, String)>>,
@@ -120,6 +149,29 @@ impl Runner for Fake {
             false
         };
         match a.as_slice() {
+            ["db", "rows", ..] if self.old => usage(1, OLD_DB_ROWS),
+            ["db", "get", ..] if self.old => usage(1, OLD_DB_GET),
+            ["db", "list"] => ok(DB_LIST),
+            ["db", "rows", _, "--prefix", "slow", ..] => {
+                if wait_for_cancel() {
+                    (None, Err(Failure::Cancelled))
+                } else {
+                    ok(r#"{"table":"x","rows":[],"next":null}"#)
+                }
+            }
+            ["db", "rows", t, "--prefix", p, ..] => ok(&db_prefix_page(t, p)),
+            ["db", "rows", _, rest @ ..] if rest.contains(&"--after") => ok(DB_ROWS_AFTER),
+            ["db", "rows", ..] => ok(DB_ROWS),
+            ["db", "get", _, "dev", "--reveal", "--json"] => ok(DB_GET_REVEAL),
+            ["db", "get", _, "dev", ..] => ok(DB_GET),
+            ["db", "get", t, k @ ("local" | "qa"), ..] => {
+                ok(&db_plain(t, k, "{\n  \"env\": {}\n}"))
+            }
+            // A value past the detail's cap (1.5 MiB).
+            ["db", "get", t, k @ "big", ..] => ok(&db_plain(t, k, &"x".repeat(CAP + CAP / 2))),
+            ["db", "get", t, k, ..] => {
+                usage(1, &format!("Error: \n   0: db get: no row `{k}` in {t}\n"))
+            }
             ["profile", "show" | "set" | "unset", ..] if self.old => usage(1, OLD_PROFILE),
             ["profile", "show", .., "--reveal", "--json"] => ok(PROFILE_SHOW_REVEAL),
             ["profile", "show", ..] => ok(PROFILE_SHOW),
@@ -1645,4 +1697,351 @@ fn kludge_live_scratch_profile_env() {
     k.delete_key(id, &waker());
     k.delete_key(id, &waker());
     eprintln!("delete again: {:?}", status_soon(&mut k));
+}
+
+// ───────── 3.10.0: a DB table's rows and values ─────────
+
+/// The path of table `name`'s level under DB.
+fn db_table(k: &mut KludgeSource, name: &str) -> Vec<usize> {
+    settle(k, &[5], "", |k| !loading(k, &[5]));
+    let rows = k.rows_at(&[5], 0, "");
+    let i = rows
+        .iter()
+        .position(|r| texts(std::slice::from_ref(r))[0] == name)
+        .expect("the table");
+    vec![5, i]
+}
+
+/// The rows at `path` for `q` once nothing is loading (2 s at most).
+fn rows_of(k: &mut KludgeSource, path: &[usize], q: &str) -> Vec<Row> {
+    settle(k, path, q, |k| {
+        !texts(&k.rows_at(path, 0, q))
+            .iter()
+            .any(|t| t == "(loading…)" || t == "(searching…)")
+    });
+    k.rows_at(path, 0, q)
+}
+
+/// The detail of `id` once it is not loading (2 s at most).
+fn loaded(k: &mut KludgeSource, id: u64) -> Detail {
+    let t = Instant::now();
+    loop {
+        k.receive();
+        let d = k.detail(id).expect("a detail");
+        if d.body != Body::Loading || t.elapsed() > Duration::from_secs(2) {
+            return d;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn args(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn a_db_table_is_a_level_of_its_rows_paged_and_filtered_by_key_prefix() {
+    let (mut k, f) = fake();
+    settle(&mut k, &[5], "", |k| !loading(k, &[5]));
+    let tables = k.rows_at(&[5], 0, "");
+    assert_eq!(tables.len(), 21, "20 tables and Help");
+    assert!(texts(&tables).iter().all(|t| !t.starts_with("fts_")));
+    assert!(
+        matches!(&tables[0], Row::Node { child: Some(0), .. }),
+        "a table is a level"
+    );
+    // Typed at the DB level: tables by name, still levels.
+    let hits = k.rows_at(&[5], 0, "env/");
+    assert_eq!(texts(&hits), ["env/history", "env/meta", "env/profiles"]);
+    let Action::Descend(i) = k.activate(&hits[2]) else {
+        panic!("Enter opens the table")
+    };
+    let p = vec![5, i];
+    assert_eq!(
+        k.crumbs(&p).last().unwrap(),
+        "env/profiles · 5 rows  4.2 KiB  (config)"
+    );
+    let rows = rows_of(&mut k, &p, "");
+    assert_eq!(texts(&rows), ["dev", "local", "more…"]);
+    assert_eq!(hint_of(&rows[0]), "812 B · ••••••••", "masked: hidden");
+    assert_eq!(
+        hint_of(&rows[1]),
+        r#"301 B · {"env":{},"http":{"baseUrl":"http://127.0.0.1:8080"}}"#
+    );
+    assert!(calls(&f).contains(&args(&[
+        "db",
+        "rows",
+        "env/profiles",
+        "-n",
+        "200",
+        "--json"
+    ])));
+    assert_eq!(k.keys(&rows[0]), ["Enter value", "Ctrl+c copy key"]);
+    assert_eq!(k.keys(&rows[2]), ["Enter load more"]);
+    // more…: the next page, after the last key, where the row was.
+    let Action::Kludge(Op::More(n)) = k.activate(&rows[2]) else {
+        panic!("Enter on more… loads the next page")
+    };
+    k.more_rows(n, &waker());
+    let rows = rows_of(&mut k, &p, "");
+    assert_eq!(texts(&rows), ["dev", "local", "qa"]);
+    assert!(hint_of(&rows[2]).ends_with("chara..."), "Kludge's cut");
+    assert!(calls(&f).contains(&args(&[
+        "db",
+        "rows",
+        "env/profiles",
+        "-n",
+        "200",
+        "--after",
+        "local",
+        "--json"
+    ])));
+    // Typing: a key prefix Kludge filters by, once typing pauses.
+    assert_eq!(texts(&rows_of(&mut k, &p, "l")), ["local"]);
+    assert!(calls(&f).contains(&args(&[
+        "db",
+        "rows",
+        "env/profiles",
+        "--prefix",
+        "l",
+        "-n",
+        "200",
+        "--json"
+    ])));
+    assert_eq!(
+        texts(&rows_of(&mut k, &p, "zz")),
+        ["(no key starts with zz)"]
+    );
+    // Ctrl+r lists it again.
+    let listed = |f: &Fake| calls(f).iter().filter(|c| c[..2] == ["db", "rows"]).count();
+    let before = listed(&f);
+    k.reload(&p);
+    rows_of(&mut k, &p, "");
+    assert_eq!(listed(&f), before + 1);
+    // Read-only: only `db list` and `db rows` ran.
+    assert!(
+        calls(&f)
+            .iter()
+            .filter(|c| c[0] == "db")
+            .all(|c| c[1] == "list" || c[1] == "rows")
+    );
+}
+
+#[test]
+fn a_newer_key_prefix_kills_the_listing_it_replaces() {
+    let (mut k, f) = fake();
+    let p = db_table(&mut k, "env/profiles");
+    rows_of(&mut k, &p, "");
+    let node = k.resolve(&p).unwrap();
+    settle(&mut k, &p, "slow", |_| {
+        calls(&f)
+            .iter()
+            .any(|c| c.get(4).is_some_and(|a| a == "slow"))
+    });
+    assert_eq!(texts(&k.rows_at(&p, 0, "slow")), ["(loading…)"]);
+    let slow = k.db[&node].cancel.clone().expect("the slow listing runs");
+    assert_eq!(texts(&rows_of(&mut k, &p, "de")), ["dev"]);
+    assert!(slow.load(Ordering::Relaxed), "its call was killed");
+    // Leaving the source's levels behind (a profile change) kills too.
+    settle(&mut k, &p, "slow", |k| k.db[&node].loading);
+    let slow = k.db[&node].cancel.clone().unwrap();
+    k.set_profile("dev");
+    assert!(slow.load(Ordering::Relaxed));
+    assert!(k.db.is_empty());
+}
+
+#[test]
+fn a_db_value_is_masked_until_ctrl_e_fetches_it_with_reveal() {
+    let (mut k, f) = fake();
+    let p = db_table(&mut k, "env/profiles");
+    let rows = rows_of(&mut k, &p, "");
+    let Action::Detail(id) = k.activate(&rows[0]) else {
+        panic!("Enter shows the value")
+    };
+    k.open_detail(id, &waker());
+    let d = loaded(&mut k, id);
+    assert_eq!(d.title, "dev");
+    assert!(d.body.has_secret(), "drawn hidden");
+    let looks = shown(&d);
+    assert!(looks.starts_with("••••••••") && looks.ends_with("masked by Kludge"));
+    assert!(calls(&f).contains(&args(&["db", "get", "env/profiles", "dev", "--json"])));
+    assert!(k.can_reveal(id));
+    assert_eq!(k.db_value_here(id), None, "the mask is never copied");
+    assert!(real_db_value(parse::db_value(DB_GET).unwrap()).is_err());
+    // Ctrl+e: fetched again with --reveal.
+    k.reveal(id, true, &waker());
+    let d = loaded(&mut k, id);
+    assert_eq!(d.title, "dev (revealed)");
+    let Body::Rich { spans, .. } = &d.body else {
+        panic!("a secret span")
+    };
+    assert!(spans.len() == 1 && spans[0].secret);
+    assert!(spans[0].text.contains("fake-dev-token-0000-abcd"));
+    assert!(calls(&f).contains(&args(&[
+        "db",
+        "get",
+        "env/profiles",
+        "dev",
+        "--reveal",
+        "--json"
+    ])));
+    assert!(
+        k.db_value_here(id)
+            .is_some_and(|v| v.contains("fake-dev-token-0000-abcd"))
+    );
+    // Ctrl+e again: masked, the real value gone.
+    k.reveal(id, false, &waker());
+    assert_eq!(k.detail(id).unwrap().title, "dev");
+    assert_eq!(k.db_value_here(id), None);
+    // Revealed, then closed (Esc, or the panel hiding): all of it goes.
+    k.reveal(id, true, &waker());
+    loaded(&mut k, id);
+    k.close_detail(id);
+    assert_eq!(k.db_value_here(id), None);
+    assert!(k.details.is_empty());
+    // A plain row: its text, nothing to reveal, the value is what Ctrl+c
+    // copies.
+    let Action::Detail(plain) = k.activate(&rows[1]) else {
+        panic!()
+    };
+    k.open_detail(plain, &waker());
+    let d = loaded(&mut k, plain);
+    assert!(matches!(&d.body, Body::Text { text, truncated: false } if text.contains("\"env\"")));
+    assert!(!k.can_reveal(plain));
+    assert!(k.db_value_here(plain).is_some());
+}
+
+#[test]
+fn a_big_db_value_is_cut_in_the_view_but_whole_for_ctrl_c_and_a_missing_key_says_so() {
+    let (mut k, _) = fake();
+    let row = |k: &mut KludgeSource, key: &str| {
+        k.insert(Built::leaf(
+            key,
+            "",
+            Item::DbRow {
+                table: "coder/index/chunks".into(),
+                key: key.into(),
+                masked: false,
+            },
+        )) as u64
+    };
+    let big = row(&mut k, "big");
+    k.open_detail(big, &waker());
+    let Body::Text { text, truncated } = loaded(&mut k, big).body else {
+        panic!("text")
+    };
+    assert_eq!((text.len(), truncated), (CAP, true));
+    assert_eq!(k.db_value_here(big).map(|v| v.len()), Some(CAP + CAP / 2));
+    let nope = row(&mut k, "nope");
+    k.open_detail(nope, &waker());
+    assert_eq!(
+        loaded(&mut k, nope).body,
+        Body::Failed("db get: no row `nope` in coder/index/chunks".into())
+    );
+}
+
+#[test]
+fn an_older_kludge_shows_only_the_newer_kludge_row_in_a_table() {
+    let (mut k, f) = fake_kludge(true);
+    let p = db_table(&mut k, "env/profiles");
+    let rows = rows_of(&mut k, &p, "");
+    assert_eq!(texts(&rows), [format!("({NEEDS_NEWER})")]);
+    assert_eq!(k.activate(&rows[0]), Action::Nothing);
+    // Typing changes nothing about it.
+    assert_eq!(
+        texts(&rows_of(&mut k, &p, "de")),
+        [format!("({NEEDS_NEWER})")]
+    );
+    let id = k.insert(Built::leaf(
+        "dev",
+        "",
+        Item::DbRow {
+            table: "env/profiles".into(),
+            key: "dev".into(),
+            masked: true,
+        },
+    )) as u64;
+    k.open_detail(id, &waker());
+    assert_eq!(loaded(&mut k, id).body, Body::Failed(NEEDS_NEWER.into()));
+    assert!(calls(&f).iter().any(|c| c[..2] == ["db", "get"]));
+}
+
+/// Live (3.10.0), a SCRATCH store only (as above), with a fake profile
+/// imported and a fake curl command imported there. DB lists the
+/// tables; each table's level its rows (Kludge 6.2.0) or the
+/// newer-Kludge row (6.0.1); a row's value masked, then revealed. Prints
+/// table names, keys, sizes and whether a value was masked, never a
+/// value or a preview.
+#[test]
+#[ignore]
+fn kludge_live_scratch_db_rows() {
+    let db = std::env::var("KLUDGE_DB_PATH").expect("KLUDGE_DB_PATH: a scratch store");
+    let home = std::env::var("HOME").unwrap();
+    assert!(
+        db.starts_with(&home) && Path::new(&home).parent() != Some(Path::new("/Users")),
+        "a scratch HOME and store only"
+    );
+    let mut k = KludgeSource::new(detect().expect("kludge installed"));
+    settle(&mut k, &[5], "", |k| !loading(k, &[5]));
+    let tables = k.rows_at(&[5], 0, "");
+    eprintln!("tables: {:?}", texts(&tables));
+    for name in ["env/profiles", "http/collections"] {
+        let Some(i) = tables
+            .iter()
+            .position(|r| texts(std::slice::from_ref(r))[0] == name)
+        else {
+            eprintln!("{name}: not in the scratch store");
+            continue;
+        };
+        let p = vec![5, i];
+        let t = Instant::now();
+        let rows = rows_of(&mut k, &p, "");
+        eprintln!(
+            "{} in {} ms",
+            k.crumbs(&p).last().unwrap(),
+            t.elapsed().as_millis()
+        );
+        for r in &rows {
+            let Some(node) = k.node_of(id_of(r)).cloned() else {
+                eprintln!("  dim row: {}", hint_of(r));
+                continue;
+            };
+            let Item::DbRow { key, masked, .. } = &node.item else {
+                eprintln!("  {}", node.text);
+                continue;
+            };
+            let size = hint_of(r).split(" · ").next().unwrap_or("").to_string();
+            eprintln!("  {key}  {size}  preview masked: {masked}");
+            let id = id_of(r);
+            k.open_detail(id, &waker());
+            let d = loaded(&mut k, id);
+            let what = match &d.body {
+                Body::Text { text, truncated } => {
+                    format!("plain, {} B, cut {truncated}", text.len())
+                }
+                Body::Rich { .. } => "masked by Kludge".to_string(),
+                Body::Failed(e) => format!("failed: {e}"),
+                Body::Loading => "still loading".to_string(),
+            };
+            eprintln!("    value: {what}");
+            if k.can_reveal(id) {
+                k.reveal(id, true, &waker());
+                loaded(&mut k, id);
+                let real = k.db_value_here(id);
+                eprintln!(
+                    "    revealed: {}",
+                    match &real {
+                        Some(v) =>
+                            format!("{} B, the mask gone: {}", v.len(), !v.contains(KLUDGE_MASK)),
+                        None => "no value".into(),
+                    }
+                );
+                k.close_detail(id);
+            }
+        }
+        if rows.len() > 1 {
+            let q = texts(&rows[..1])[0].chars().take(2).collect::<String>();
+            eprintln!("  prefix {q}: {} rows", rows_of(&mut k, &p, &q).len());
+        }
+    }
 }
