@@ -4,6 +4,15 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-11-03)
 
+- **1.13.1 published and installed** (2026-11-04, v1.13.1 = 3815a77): caret mode in the
+  focused document (same-site/cross-site frames via the frame's DevTools session, open
+  shadow roots via `getComposedRanges`); caret keys send only the call (0.65 -> 0.5 ms);
+  Linux spell checking names `spellcheck.dictionaries` from Accept-Language (CEF never
+  fills it; macOS underlines with the system checker; right-click has CEF's default
+  menu with suggestions). megabox 145/145 vk+gl.
+- Next: fingerprinting protection (1.14.0, builder), then password fill (ask the user's
+  manager), then hints in cross-site frames / PDF.
+
 - **1.13.0 published and installed** (v1.13.0 = b1a4868): page scripts (insert.js, the
   safety checks, user CSS, greasemonkey) reach cross-site frames (`shell/frames.rs`:
   `Target.setAutoAttach` flatten + waitForDebuggerOnStart, resume always sent; flattened
@@ -21,10 +30,6 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
     expired" (exit 2) is Chromium's 10 s limit in `cef::shutdown` waiting on helpers; it
     fires only when the CPU is saturated (load 40+); Ermine's own quit is ~30 ms.
   - Chromium 156.0.8078.81 (security) is out with no CEF build yet; ship it when one exists.
-- Next (the user's order, 2026-11-03): rough edges first — caret in frames/shadow roots and
-  the spell-check investigation (builder running on top of f39512a) — then fingerprinting
-  protection, then password fill for the user's manager (`pass` already works through
-  the bundled `pass_fill.py`; ask which manager), then hints in cross-site frames / PDF.
 
 - **1.12.0 published and installed** (v1.12.0 = 1453a09; changelog fixed in the next
   commit): phishing and malware warnings, `ermine_core::safety` (lists as sorted FNV
