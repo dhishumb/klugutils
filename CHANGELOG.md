@@ -33,6 +33,17 @@ their `Upgrading` part here names each one.
   `terminal.command`) commented out at its default with what it does. Finding them
   meant reading `extras/README.md`.
 
+### Fixed
+
+- Find in page across windows. There was one search for the whole browser, so a `/` in a
+  second window took over the first window's: `n` back in the first window waited three
+  seconds for an answer that never came ("search: no answer from the page") and then
+  started over at the first match, `:search` without text could not clear the first
+  window's highlights, and a `command.run` waiting for a search in a window that closed
+  was answered only by the timeout. Each window now has its own search, as each has its
+  own find bar in Chrome: `n`/`N` go on with the search of the window they are pressed
+  in, and `:search` clears that window's highlights.
+
 ### Upgrading
 
 - Ermine now writes two files into its home directory: `config.example.toml` (at every

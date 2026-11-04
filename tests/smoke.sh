@@ -1121,6 +1121,32 @@ else
     fail ":close: expected 1 window and a running Ermine; windows: $(windows)"
 fi
 
+# --- find in page is per window: a search in a second window, cleared there with
+# `:search`, leaves the first window's search going (`n` there is its match 2), and the
+# first window's highlights are its own to clear.
+open_page search.html
+w1_tab=$(jcli call tab.current | pyj 'v["id"]')
+out1=$(cli ':/needle' 2>&1)
+search_page() { eval_is "location.pathname === '/search.html' && document.readyState === 'complete'" true; }
+cli ":open -w $pages/search.html" >/dev/null
+retry 10 windows_are 2 && retry 15 search_page
+w2_tab=$(jcli call tab.current | pyj 'v["id"]')
+out2=$(cli ':/needle' 2>&1)
+cli ':search' >/dev/null 2>&1
+cli call tab.focus "{\"id\": $w1_tab}" >/dev/null
+out3=$(cli ':search-next' 2>&1)
+if [[ $out1 == 'match 1 of 4' && $out2 == 'match 1 of 4' && $out3 == 'match 2 of 4' ]]; then
+    pass "search per window: window 2 searched and cleared, n in window 1 goes on (match 2 of 4)"
+else
+    fail "search per window: window 1 '$out1', window 2 '$out2', then n in window 1: '$out3'"
+fi
+cli call tab.focus "{\"id\": $w2_tab}" >/dev/null
+if cli :close && retry 10 windows_are 1; then
+    pass "search per window: second window closed"
+else
+    fail "search per window: closing the second window: $(windows) windows"
+fi
+
 # --- churn: opening and closing tabs and panes leaves nothing behind (ermine://version's
 # counters), the undo stack keeps tabs.undo_stack_size entries, and a DevTools call whose
 # pane closes is answered instead of waiting forever.
