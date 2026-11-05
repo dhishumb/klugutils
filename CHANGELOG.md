@@ -6,6 +6,8 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.3.3] - 2026-11-05
+
 ### Security
 
 - **The log keeps the last hour.** It grew for as long as tatami ran
