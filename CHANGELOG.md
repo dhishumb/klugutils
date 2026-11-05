@@ -6,6 +6,10 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [6.13.0] — 2026-11-05
+
+Upgrading: `git fetch --tags && git checkout v6.13.0 && ./scripts/install.sh --upgrade && kludge server restart`.
+
 ### Changed
 
 - `kludge slm dataset --set chat` builds v3 training lines on the real
