@@ -102,11 +102,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v1.7.1             # optional: pin to the latest tagged release
+git checkout v1.8.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v1.7.1 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v1.8.0 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -166,6 +166,8 @@ issei lint                      # env hygiene across every project; exit 1 on er
 issei doctor                    # what the machine has for the agent; --apply pins work: agent
 issei launch payments --env local --mode run     # headless; Ctrl-C stops everything
 issei launch payments billing web --mode debug   # several projects as one set
+issei launch payments --env-policy project-wins  # keep the repo's own .env keys for this run
+issei app set payments api --env-policy issei-wins   # that app's policy from now on (inherit = the setting)
 issei profile save checkout payments billing web --env qa --mode debug
 issei launch --profile checkout                  # the saved set; issei profile list | rm checkout
 issei alias payments-service-backend pay         # the name it goes by from now on
@@ -182,8 +184,8 @@ issei env unset payments api qa OLD_KEY OTHER  # all or nothing
 
 **Driving issei from a program** (Pluck's launcher does, the way it
 drives kludge): `list`, `env show`, `profile list`, `story list`,
-`story show`, `lint`, `doctor`, `restore`, `env set` and `env unset`
-take `--json` and print one JSON value with stable field names;
+`story show`, `lint`, `doctor`, `restore`, `env set`, `env unset` and
+`app set` take `--json` and print one JSON value with stable field names;
 `launch --json` prints one event per line (`type`: `preflight`,
 `planned`, `env`, `spawned`, `output`, `up`, `fail`, `all_up`,
 `stopping`, `down`). Data goes to stdout, messages to stderr; exit 0 is
@@ -210,6 +212,17 @@ and pre-flight see that PATH instead of the system's.
    from several projects make one set; their ids read `project/app`). An
    existing `.env` is moved to `.env.issei.bak` first and the move is
    journaled in the store, so a crash can be undone (`issei restore`).
+   What the file holds is the app's **env policy**: `replace` (the
+   default: the store's values and nothing else, so the repo's own
+   `.env` is out of the picture for the run), `issei-wins` (the repo's
+   file kept line for line, the store's keys written over matching keys
+   and added when missing) or `project-wins` (the repo's non-blank keys
+   stay as they are, the store fills the missing and blank ones). Set it
+   per app (Apps tab, `issei app set … --env-policy`), as the *env
+   policy* setting for every app without one, or for one launch with
+   `launch --env-policy`; the flag wins over the app's, the app's over
+   the setting. Under the merge policies the process env is the merged
+   file's pairs, so the app sees the same values however it loads them.
 2. Every app starts in its own process group with the env injected into
    its environment as well (loaders that do not override existing vars
    see the same values).

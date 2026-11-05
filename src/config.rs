@@ -27,6 +27,10 @@ pub struct Config {
     /// issei that a launcher's daemon runs outside a login shell, where
     /// PATH is the system's and `npm` is not on it.
     pub launch_path: String,
+    /// What a launch does with an app's own env file when the app has
+    /// no policy of its own: `replace`, `issei-wins` or `project-wins`
+    /// (see `model::EnvPolicy`).
+    pub env_policy: String,
     /// The work half: Jira, git rules, the coding agent.
     pub work: WorkConfig,
 }
@@ -193,6 +197,7 @@ impl Default for Config {
             rust_launch_fallback: false,
             browse_dir: String::new(),
             launch_path: String::new(),
+            env_policy: "replace".into(),
             work: WorkConfig::default(),
         }
     }
@@ -269,6 +274,15 @@ impl Config {
             db.settings_set(k, &serde_json::to_string(v)?)?;
         }
         Ok(())
+    }
+
+    /// The *env policy* setting as a policy; anything unreadable is
+    /// `replace`, the safe one.
+    pub fn env_policy_value(&self) -> crate::model::EnvPolicy {
+        self.env_policy
+            .trim()
+            .parse()
+            .unwrap_or(crate::model::EnvPolicy::Replace)
     }
 
     /// The PATH a launch uses: the *launch PATH* setting with `~`

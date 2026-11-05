@@ -46,16 +46,19 @@ pub fn usage(msg: &str) -> ! {
 /// A project with its apps; each app's port per env (the port key's
 /// value there, else the default port).
 pub fn project_json(db: &Db, p: &Project) -> Value {
+    let setting = crate::config::Config::load(db)
+        .map(|c| c.env_policy_value())
+        .unwrap_or(crate::model::EnvPolicy::Replace);
     json!({
         "slug": p.slug,
         "name": p.name,
         "root": p.root,
         "added_at": p.added_at,
-        "apps": p.apps.iter().map(|a| app_json(db, a)).collect::<Vec<_>>(),
+        "apps": p.apps.iter().map(|a| app_json(db, a, setting)).collect::<Vec<_>>(),
     })
 }
 
-fn app_json(db: &Db, a: &App) -> Value {
+fn app_json(db: &Db, a: &App, setting: crate::model::EnvPolicy) -> Value {
     let mut ports: BTreeMap<&str, Value> = BTreeMap::new();
     for env in EnvName::ALL {
         let from_store = match (&a.port_key, a.id) {
@@ -92,6 +95,8 @@ fn app_json(db: &Db, a: &App) -> Value {
         "debug_kind": a.debug_kind.to_string(),
         "debug_program": a.debug_program,
         "required_keys": a.required_keys,
+        "env_policy": a.env_policy.map(|p| p.to_string()),
+        "env_policy_effective": a.env_policy.unwrap_or(setting).to_string(),
     })
 }
 
@@ -337,8 +342,14 @@ pub fn run_event_json(ev: &RunEvent) -> Value {
                 "argv": a.argv,
             })).collect::<Vec<_>>(),
         }),
-        RunEvent::EnvWritten { app_id, backed_up } => {
-            json!({"type": "env", "app": app_id, "backed_up": backed_up})
+        RunEvent::EnvWritten {
+            app_id,
+            backed_up,
+            policy,
+            kept,
+        } => {
+            json!({"type": "env", "app": app_id, "backed_up": backed_up,
+                   "policy": policy.to_string(), "kept": kept})
         }
         RunEvent::PreStarted { app_id } => {
             json!({"type": "pre", "app": app_id, "phase": "start"})
@@ -406,12 +417,22 @@ pub fn run_event_text(ev: &RunEvent, tty: bool) -> String {
                 .collect::<Vec<_>>()
                 .join(" ")
         ),
-        RunEvent::EnvWritten { app_id, backed_up } => format!(
-            "issei: {app_id}: .env written{}",
+        RunEvent::EnvWritten {
+            app_id,
+            backed_up,
+            policy,
+            kept,
+        } => format!(
+            "issei: {app_id}: .env written{}{}",
             if *backed_up {
                 " (original backed up)"
             } else {
                 ""
+            },
+            if *policy == crate::model::EnvPolicy::Replace {
+                String::new()
+            } else {
+                format!(", {policy}: {kept} of its keys kept")
             }
         ),
         RunEvent::PreStarted { app_id } => format!("issei: {app_id}: pre-step running"),
@@ -478,6 +499,8 @@ mod tests {
             RunEvent::EnvWritten {
                 app_id: "web".into(),
                 backed_up: true,
+                policy: crate::model::EnvPolicy::Replace,
+                kept: 0,
             },
             RunEvent::PreStarted {
                 app_id: "web".into(),

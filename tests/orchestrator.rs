@@ -56,6 +56,8 @@ fn app(id: &str, role: AppRole, port: Option<u16>, args: &[String], dir: &Path) 
         env: Vec::new(),
         env_target: dir.join(format!("{id}.env")),
         env_text: format!("APP={id}\n"),
+        env_policy: issei::model::EnvPolicy::Replace,
+        env_kept: 0,
         port,
         debug_port: None,
         ready: match (role, port) {
@@ -166,11 +168,11 @@ async fn two_services_come_up_and_stop_restores_env() {
     let evs = collect(&mut rx, |e| matches!(e, RunEvent::AllReady)).await;
     assert!(has(
         &evs,
-        |e| matches!(e, RunEvent::EnvWritten { app_id, backed_up: true } if app_id == "a")
+        |e| matches!(e, RunEvent::EnvWritten { app_id, backed_up: true, .. } if app_id == "a")
     ));
     assert!(has(
         &evs,
-        |e| matches!(e, RunEvent::EnvWritten { app_id, backed_up: false } if app_id == "b")
+        |e| matches!(e, RunEvent::EnvWritten { app_id, backed_up: false, .. } if app_id == "b")
     ));
     assert!(has(
         &evs,

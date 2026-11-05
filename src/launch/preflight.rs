@@ -191,6 +191,8 @@ mod tests {
             env: Vec::new(),
             env_target: std::env::temp_dir().join(".env"),
             env_text: String::new(),
+            env_policy: crate::model::EnvPolicy::Replace,
+            env_kept: 0,
             port: Some(port),
             debug_port: None,
             ready: ReadyCheck::Tcp(port),

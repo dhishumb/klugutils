@@ -37,6 +37,10 @@ pub enum RunEvent {
     EnvWritten {
         app_id: String,
         backed_up: bool,
+        /// What was done with the app's own file.
+        policy: crate::model::EnvPolicy,
+        /// Keys of the app's own file kept with their own value.
+        kept: usize,
     },
     PreStarted {
         app_id: String,
@@ -371,6 +375,8 @@ async fn start(
                 emit(RunEvent::EnvWritten {
                     app_id: a.app_id.clone(),
                     backed_up: b.backup.is_some(),
+                    policy: a.env_policy,
+                    kept: a.env_kept,
                 });
                 r.backups.push(b);
             }

@@ -6,7 +6,7 @@ use anyhow::Context;
 use rusqlite::{OptionalExtension, Row, params};
 
 use super::{Db, now};
-use crate::model::{App, AppKind, AppRole, DebugKind, Project, slugify};
+use crate::model::{App, AppKind, AppRole, DebugKind, EnvPolicy, Project, slugify};
 
 fn json_vec(v: &[String]) -> String {
     serde_json::to_string(v).expect("Vec<String> serializes")
@@ -48,12 +48,17 @@ fn app_from_row(r: &Row<'_>) -> rusqlite::Result<App> {
         debug_kind: parse_text::<DebugKind>(r.get("debug_kind")?, "debug_kind")?,
         debug_program: r.get("debug_program")?,
         required_keys: vec_json(&r.get::<_, String>("required_json")?),
+        env_policy: match r.get::<_, Option<String>>("env_policy")? {
+            Some(s) if !s.is_empty() => Some(parse_text::<EnvPolicy>(s, "env_policy")?),
+            _ => None,
+        },
     })
 }
 
 const APP_COLS: &str =
     "id, app_id, name, dir, kind, role, enabled, sample, env_target, port_key, default_port,
-    run_json, test_json, debug_json, debug_pre_json, debug_kind, debug_program, required_json";
+    run_json, test_json, debug_json, debug_pre_json, debug_kind, debug_program, required_json,
+    env_policy";
 
 impl Db {
     /// A slug for `root` that no stored project uses: the directory name,
@@ -117,7 +122,8 @@ impl Db {
         self.conn.execute(
             "UPDATE apps SET name=?2, dir=?3, kind=?4, role=?5, enabled=?6, sample=?7, env_target=?8,
              port_key=?9, default_port=?10, run_json=?11, test_json=?12, debug_json=?13,
-             debug_pre_json=?14, debug_kind=?15, debug_program=?16, required_json=?17
+             debug_pre_json=?14, debug_kind=?15, debug_program=?16, required_json=?17,
+             env_policy=?18
              WHERE id = ?1",
             params![
                 id,
@@ -137,6 +143,7 @@ impl Db {
                 a.debug_kind.to_string(),
                 a.debug_program,
                 json_vec(&a.required_keys),
+                a.env_policy.map(|p| p.to_string()),
             ],
         )?;
         Ok(())
@@ -263,8 +270,8 @@ fn insert_app(
     conn.execute(
         "INSERT INTO apps (project_id, app_id, name, dir, kind, role, enabled, sample, env_target,
             port_key, default_port, run_json, test_json, debug_json, debug_pre_json, debug_kind,
-            debug_program, required_json, position)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+            debug_program, required_json, position, env_policy)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
         params![
             project_id,
             a.app_id,
@@ -285,6 +292,7 @@ fn insert_app(
             a.debug_program,
             json_vec(&a.required_keys),
             pos,
+            a.env_policy.map(|p| p.to_string()),
         ],
     )
     .with_context(|| format!("insert app {}", a.app_id))?;

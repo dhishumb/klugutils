@@ -88,6 +88,30 @@ pub enum DebugKind {
     None,
 }
 
+/// What a launch does with an app's own env file when the store's
+/// values are written: see `launch::plan`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EnvPolicy {
+    /// The file is issei's alone: the store's values, nothing else (the
+    /// original is backed up and comes back after the run).
+    Replace,
+    /// The project's file is kept line for line; the store's keys are
+    /// written over matching keys and added when missing.
+    IsseiWins,
+    /// The project's non-blank keys stay as they are; the store fills
+    /// the missing and blank ones.
+    ProjectWins,
+}
+
+impl EnvPolicy {
+    pub const ALL: [EnvPolicy; 3] = [
+        EnvPolicy::Replace,
+        EnvPolicy::IsseiWins,
+        EnvPolicy::ProjectWins,
+    ];
+}
+
 macro_rules! text_enum {
     ($t:ty, [$($v:ident => $s:literal),* $(,)?]) => {
         impl fmt::Display for $t {
@@ -109,6 +133,7 @@ text_enum!(AppKind, [Node => "node", Python => "python", Rust => "rust", Locust 
 text_enum!(AppRole, [Service => "service", Task => "task"]);
 text_enum!(Mode, [Run => "run", Debug => "debug", Test => "test"]);
 text_enum!(DebugKind, [Node => "node", Debugpy => "debugpy", Lldb => "lldb", None => "none"]);
+text_enum!(EnvPolicy, [Replace => "replace", IsseiWins => "issei-wins", ProjectWins => "project-wins"]);
 
 /// A repo issei manages. `root` is absolute; apps are relative to it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -158,6 +183,10 @@ pub struct App {
     pub debug_program: Option<String>,
     /// Blank in the chosen env = pre-flight error.
     pub required_keys: Vec<String>,
+    /// What a launch does with the app's own env file; `None` = the
+    /// *env policy* setting.
+    #[serde(default)]
+    pub env_policy: Option<EnvPolicy>,
 }
 
 impl App {
@@ -189,6 +218,7 @@ impl App {
             debug_kind: DebugKind::None,
             debug_program: None,
             required_keys: Vec::new(),
+            env_policy: None,
         }
     }
 }

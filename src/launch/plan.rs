@@ -9,7 +9,7 @@ use crate::{
     config::Config,
     db::Db,
     envfile::render_vars,
-    model::{App, AppKind, AppRole, DebugKind, EnvName, Mode, Project},
+    model::{App, AppKind, AppRole, DebugKind, EnvName, EnvPolicy, Mode, Project},
 };
 
 use super::ports;
@@ -42,6 +42,11 @@ pub struct AppLaunch {
     /// Absolute path of the `.env` written for this app.
     pub env_target: PathBuf,
     pub env_text: String,
+    /// What was done with the app's own file to get `env_text`.
+    pub env_policy: EnvPolicy,
+    /// Keys of the app's own file kept with their own value (0 under
+    /// `replace`, or when there was no file).
+    pub env_kept: usize,
     pub port: Option<u16>,
     pub debug_port: Option<u16>,
     pub ready: ReadyCheck,
@@ -110,6 +115,20 @@ pub fn build_many(
     mode: Mode,
     is_free: &dyn Fn(u16) -> bool,
 ) -> anyhow::Result<LaunchPlan> {
+    build_many_with(db, cfg, selection, env, mode, None, is_free)
+}
+
+/// [`build_many`] with an env policy for every app of the launch
+/// (`issei launch --env-policy`), over the apps' own and the setting.
+pub fn build_many_with(
+    db: &Db,
+    cfg: &Config,
+    selection: &[(&Project, &[String])],
+    env: EnvName,
+    mode: Mode,
+    policy: Option<EnvPolicy>,
+    is_free: &dyn Fn(u16) -> bool,
+) -> anyhow::Result<LaunchPlan> {
     if selection.is_empty() {
         anyhow::bail!("no apps selected");
     }
@@ -136,7 +155,7 @@ pub fn build_many(
             }
         }
         for app in &selected {
-            let mut l = build_app(db, cfg, project, app, env, mode)?;
+            let mut l = build_app(db, cfg, project, app, env, mode, policy)?;
             if multi {
                 l.app_id = format!("{}/{}", project.slug, l.app_id);
             }
@@ -201,6 +220,7 @@ fn build_app(
     app: &App,
     env: EnvName,
     mode: Mode,
+    policy: Option<EnvPolicy>,
 ) -> anyhow::Result<AppLaunch> {
     let id = app
         .id
@@ -263,16 +283,47 @@ fn build_app(
     }
 
     // Values: non-blank vars, plus the resolved port.
-    let mut env_pairs: Vec<(String, String)> = vars
+    let mut store_pairs: Vec<(String, String)> = vars
         .iter()
         .filter(|v| !v.value.is_empty())
         .map(|v| (v.key.clone(), v.value.clone()))
         .collect();
     if let (Some(k), Some(p)) = (&app.port_key, port)
-        && !env_pairs.iter().any(|(key, _)| key == k)
+        && !store_pairs.iter().any(|(key, _)| key == k)
     {
-        env_pairs.push((k.clone(), p.to_string()));
+        store_pairs.push((k.clone(), p.to_string()));
     }
+    // The app's own file, under the policy: the flag, else the app's,
+    // else the setting.
+    let env_policy = policy
+        .or(app.env_policy)
+        .unwrap_or_else(|| cfg.env_policy_value());
+    let own = match env_policy {
+        EnvPolicy::Replace => None,
+        _ => std::fs::read_to_string(&env_target).ok(),
+    };
+    let merged = merge(env_policy, own.as_deref(), &store_pairs);
+    let mut env_pairs: Vec<(String, String)> = merged.pairs;
+    let env_text = match merged.text {
+        Some(t) => t,
+        // Replace, or no file of the app's own: issei's text alone,
+        // comments and all.
+        None => {
+            let text = render_vars(
+                &vars
+                    .iter()
+                    .filter(|v| !v.value.is_empty())
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            );
+            match (&app.port_key, port) {
+                (Some(k), Some(p)) if !vars.iter().any(|v| &v.key == k && !v.value.is_empty()) => {
+                    format!("{text}{k}={p}\n")
+                }
+                _ => text,
+            }
+        }
+    };
     // Leading KEY=value tokens are env, like `env`.
     while let Some(first) = argv.first() {
         let Some((k, v)) = first.split_once('=') else {
@@ -323,20 +374,6 @@ fn build_app(
         .collect();
     let debug_program = app.debug_program.as_ref().map(|p| PathBuf::from(expand(p)));
 
-    let env_text = render_vars(
-        &vars
-            .iter()
-            .filter(|v| !v.value.is_empty())
-            .cloned()
-            .collect::<Vec<_>>(),
-    );
-    let env_text = match (&app.port_key, port) {
-        (Some(k), Some(p)) if !vars.iter().any(|v| &v.key == k && !v.value.is_empty()) => {
-            format!("{env_text}{k}={p}\n")
-        }
-        _ => env_text,
-    };
-
     let ready = match (role, port) {
         (AppRole::Service, Some(p)) => ReadyCheck::Tcp(p),
         (AppRole::Service, None) => ReadyCheck::Tcp(0),
@@ -355,6 +392,8 @@ fn build_app(
         env: env_pairs,
         env_target,
         env_text,
+        env_policy,
+        env_kept: merged.kept,
         port,
         debug_port: None,
         ready,
@@ -366,6 +405,62 @@ fn build_app(
 }
 
 /// The program an argv runs, for `which`.
+/// What [`merge`] makes of an app's own env file and the store's pairs.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Merged {
+    /// The file to write; `None` = issei's own text (replace, or no
+    /// file to merge with).
+    pub text: Option<String>,
+    /// The pairs the app's process gets: the file's non-blank pairs
+    /// with the store's winners over them (store order, so the
+    /// placeholders expanded later land on the same values).
+    pub pairs: Vec<(String, String)>,
+    /// The file's keys kept with their own value.
+    pub kept: usize,
+}
+
+/// Apply an env policy: `own` is the app's own file (`None` = there is
+/// none), `store` the store's non-blank pairs. Under `replace` the
+/// store is all there is; under `issei-wins` the file is kept line for
+/// line with the store's keys set over it; under `project-wins` the
+/// file's non-blank keys stay and the store fills the rest. The file's
+/// own lines (comments, blank lines, its other keys) are preserved by
+/// [`EnvDoc`](crate::envfile::EnvDoc).
+pub fn merge(policy: EnvPolicy, own: Option<&str>, store: &[(String, String)]) -> Merged {
+    let own = match policy {
+        EnvPolicy::Replace => None,
+        _ => own,
+    };
+    let Some(own) = own else {
+        return Merged {
+            text: None,
+            pairs: store.to_vec(),
+            kept: 0,
+        };
+    };
+    let mut doc = crate::envfile::EnvDoc::parse(own);
+    let wins = |k: &str| match policy {
+        EnvPolicy::ProjectWins => doc.get(k).is_none_or(|v| v.trim().is_empty()),
+        _ => true,
+    };
+    let won: Vec<(String, String)> = store.iter().filter(|(k, _)| wins(k)).cloned().collect();
+    let mut pairs: Vec<(String, String)> = doc
+        .pairs()
+        .into_iter()
+        .filter(|(k, v)| !v.is_empty() && !won.iter().any(|(w, _)| w == k))
+        .collect();
+    let kept = pairs.len();
+    pairs.extend(won.iter().cloned());
+    for (k, v) in &won {
+        doc.upsert(k, v);
+    }
+    Merged {
+        text: Some(doc.render()),
+        pairs,
+        kept,
+    }
+}
+
 pub fn program_of(argv: &[String]) -> Option<&str> {
     argv.first().map(String::as_str)
 }
@@ -453,6 +548,136 @@ mod tests {
         .unwrap();
         assert_eq!(single.apps[0].app_id, "web");
         assert_eq!(single.project_id, projects[0].id);
+    }
+
+    #[test]
+    fn env_policy_merges_the_app_s_own_file_or_replaces_it() {
+        let own = "# theirs\nONLY_THEIRS=a\nSHARED=theirs\nBLANK=\n\nPORT=1\n";
+        let store = vec![
+            ("SHARED".to_string(), "ours".to_string()),
+            ("BLANK".to_string(), "filled".to_string()),
+            ("ONLY_OURS".to_string(), "b".to_string()),
+            ("PORT".to_string(), "8000".to_string()),
+        ];
+        // Replace never looks at the file.
+        let m = merge(EnvPolicy::Replace, Some(own), &store);
+        assert_eq!(
+            m,
+            Merged {
+                text: None,
+                pairs: store.clone(),
+                kept: 0
+            }
+        );
+        // No file of its own: every policy is replace.
+        let m = merge(EnvPolicy::IsseiWins, None, &store);
+        assert_eq!(
+            m,
+            Merged {
+                text: None,
+                pairs: store.clone(),
+                kept: 0
+            }
+        );
+        // issei wins: the file's shape stays, ours over it.
+        let m = merge(EnvPolicy::IsseiWins, Some(own), &store);
+        assert_eq!(
+            m.text.as_deref(),
+            Some("# theirs\nONLY_THEIRS=a\nSHARED=ours\nBLANK=filled\n\nPORT=8000\nONLY_OURS=b\n")
+        );
+        assert_eq!(m.kept, 1);
+        assert_eq!(
+            m.pairs,
+            vec![
+                ("ONLY_THEIRS".to_string(), "a".to_string()),
+                ("SHARED".into(), "ours".into()),
+                ("BLANK".into(), "filled".into()),
+                ("ONLY_OURS".into(), "b".into()),
+                ("PORT".into(), "8000".into()),
+            ]
+        );
+        // project wins: its non-blank keys stay; blank counts as unset.
+        let m = merge(EnvPolicy::ProjectWins, Some(own), &store);
+        assert_eq!(
+            m.text.as_deref(),
+            Some("# theirs\nONLY_THEIRS=a\nSHARED=theirs\nBLANK=filled\n\nPORT=1\nONLY_OURS=b\n")
+        );
+        assert_eq!(m.kept, 3);
+        assert_eq!(
+            m.pairs,
+            vec![
+                ("ONLY_THEIRS".to_string(), "a".to_string()),
+                ("SHARED".into(), "theirs".into()),
+                ("PORT".into(), "1".into()),
+                ("BLANK".into(), "filled".into()),
+                ("ONLY_OURS".into(), "b".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_launch_policy_beats_the_app_s_which_beats_the_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path()).unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::write(repo.path().join(".env"), "THEIRS=1\nPORT=1\n").unwrap();
+        let mut app = crate::model::App::new("svc", ".", crate::model::AppKind::Custom);
+        app.port_key = Some("PORT".into());
+        app.default_port = Some(8000);
+        app.run = vec!["true".into()];
+        let mut p = Project {
+            id: None,
+            slug: "p".into(),
+            name: "p".into(),
+            root: repo.path().to_path_buf(),
+            apps: vec![app],
+            added_at: String::new(),
+        };
+        db.insert_project(&mut p).unwrap();
+        let p = db.get_project("p").unwrap().unwrap();
+        let mut cfg = Config::default();
+        let one = |cfg: &Config, over: Option<EnvPolicy>| {
+            let sel: Vec<(&Project, &[String])> = vec![(&p, &[][..])];
+            let plan = build_many_with(&db, cfg, &sel, EnvName::Local, Mode::Run, over, &|_| true)
+                .unwrap();
+            plan.apps.into_iter().next().unwrap()
+        };
+        // The setting's default: replace.
+        let a = one(&cfg, None);
+        assert_eq!((a.env_policy, a.env_kept), (EnvPolicy::Replace, 0));
+        assert_eq!(a.env_text, "PORT=8000\n");
+        assert!(!a.env.iter().any(|(k, _)| k == "THEIRS"));
+        // The setting.
+        cfg.env_policy = "project-wins".into();
+        let a = one(&cfg, None);
+        assert_eq!((a.env_policy, a.env_kept), (EnvPolicy::ProjectWins, 2));
+        assert_eq!(a.env_text, "THEIRS=1\nPORT=1\n");
+        assert!(a.env.iter().any(|(k, v)| k == "PORT" && v == "1"));
+        // The app's own over the setting.
+        let mut app = p.apps[0].clone();
+        app.env_policy = Some(EnvPolicy::IsseiWins);
+        db.update_app(&app).unwrap();
+        let p = db.get_project("p").unwrap().unwrap();
+        let one = |cfg: &Config, over: Option<EnvPolicy>| {
+            let sel: Vec<(&Project, &[String])> = vec![(&p, &[][..])];
+            let plan = build_many_with(&db, cfg, &sel, EnvName::Local, Mode::Run, over, &|_| true)
+                .unwrap();
+            plan.apps.into_iter().next().unwrap()
+        };
+        let a = one(&cfg, None);
+        assert_eq!((a.env_policy, a.env_kept), (EnvPolicy::IsseiWins, 1));
+        assert_eq!(a.env_text, "THEIRS=1\nPORT=8000\n");
+        assert!(a.env.iter().any(|(k, v)| k == "THEIRS" && v == "1"));
+        assert!(a.env.iter().any(|(k, v)| k == "PORT" && v == "8000"));
+        // The launch's flag over both.
+        let a = one(&cfg, Some(EnvPolicy::Replace));
+        assert_eq!((a.env_policy, a.env_kept), (EnvPolicy::Replace, 0));
+        assert_eq!(a.env_text, "PORT=8000\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join(".env")).unwrap(),
+            "THEIRS=1\nPORT=1\n",
+            "planning touches nothing"
+        );
     }
 
     #[test]

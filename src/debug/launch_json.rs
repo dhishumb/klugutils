@@ -318,6 +318,8 @@ mod tests {
             env: vec![("PORT".into(), "1".into())],
             env_target: PathBuf::from("/repo/.env"),
             env_text: String::new(),
+            env_policy: crate::model::EnvPolicy::Replace,
+            env_kept: 0,
             port: Some(1),
             debug_port,
             ready: ReadyCheck::Tcp(1),

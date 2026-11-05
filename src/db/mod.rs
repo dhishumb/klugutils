@@ -28,7 +28,7 @@ pub use tokens::{CachedToken, EARLY_SECS, NO_EXPIRY_REUSE_SECS, now_secs};
 
 /// Schema version this binary writes. Bump with every entry added to
 /// [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i32 = 8;
+pub const SCHEMA_VERSION: i32 = 9;
 
 /// One SQL script per schema version, applied in order on open.
 const MIGRATIONS: &[&str] = &[
@@ -188,6 +188,11 @@ ALTER TABLE run_backups ADD COLUMN written TEXT;
     // error, a lost original), so the next dry run can still say it.
     r#"
 ALTER TABLE run_backups ADD COLUMN last_error TEXT;
+"#,
+    // v9: what a launch does with an app's own env file (replace,
+    // issei-wins, project-wins); NULL = the *env policy* setting.
+    r#"
+ALTER TABLE apps ADD COLUMN env_policy TEXT;
 "#,
 ];
 

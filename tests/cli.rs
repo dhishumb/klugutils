@@ -1073,6 +1073,92 @@ fn headless_launch_tears_down_when_its_parent_dies() {
 }
 
 #[test]
+fn launch_env_policy_merges_the_project_s_own_env_file() {
+    let (home, repo, port) = launch_fixture();
+    let issei = || {
+        let mut c = Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path());
+        c
+    };
+    // Stored per app; `list --json` shows the stored and the effective.
+    let v = json_of(
+        &issei()
+            .args([
+                "app",
+                "set",
+                "p",
+                "svc",
+                "--env-policy",
+                "issei-wins",
+                "--json",
+            ])
+            .assert()
+            .success(),
+    );
+    assert_eq!(
+        v,
+        serde_json::json!({"project": "p", "app": "svc", "env_policy": "issei-wins",
+                           "env_policy_effective": "issei-wins"})
+    );
+    let v = json_of(&issei().args(["list", "--json"]).assert().success());
+    assert_eq!(v[0]["apps"][0]["env_policy"], "issei-wins", "{v}");
+    assert_eq!(v[0]["apps"][0]["env_policy_effective"], "issei-wins", "{v}");
+    let out = issei()
+        .args(["app", "set", "p", "svc", "--env-policy", "bogus"])
+        .assert()
+        .failure();
+    assert_eq!(out.get_output().status.code(), Some(2), "usage error");
+    // The launch's flag wins over the app's: the project's keys stay,
+    // issei fills the port.
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_issei"));
+    cmd.args([
+        "launch",
+        "p",
+        "--force",
+        "--json",
+        "--env-policy",
+        "project-wins",
+    ]);
+    let (mut child, rx, errs, _stop, _reader) = spawn_launch_with(home.path(), cmd);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let seen = wait_all_up(&rx, &errs, deadline);
+    let env = seen.iter().find(|e| e["type"] == "env").unwrap();
+    assert_eq!(env["policy"], "project-wins", "{env}");
+    assert_eq!(env["kept"], 1, "{env}");
+    assert_eq!(env["backed_up"], true, "{env}");
+    let written = std::fs::read_to_string(repo.path().join(".env")).unwrap();
+    assert_eq!(written, format!("ORIGINAL=1\nPORT={port}\n"));
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(child.id() as i32),
+        nix::sys::signal::Signal::SIGTERM,
+    )
+    .unwrap();
+    wait_exit(&mut child, deadline, "SIGTERM");
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join(".env")).unwrap(),
+        "ORIGINAL=1\n",
+        "the original is back"
+    );
+    // Back to the setting.
+    let v = json_of(
+        &issei()
+            .args([
+                "app",
+                "set",
+                "p",
+                "svc",
+                "--env-policy",
+                "inherit",
+                "--json",
+            ])
+            .assert()
+            .success(),
+    );
+    assert!(v["env_policy"].is_null(), "{v}");
+    assert_eq!(v["env_policy_effective"], "replace", "{v}");
+}
+
+#[test]
 fn restore_reports_a_file_it_could_not_put_back_and_exits_1() {
     let home = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();

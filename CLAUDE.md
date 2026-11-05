@@ -108,7 +108,12 @@ never add a bare name that could match a module or a fixture.
   the cursor is not on.
 - The store is the only persistent state. `.env` text is produced only
   at launch and for the editor round trip; blank values are never
-  exported (blank = unset, lint flags them).
+  exported (blank = unset, lint flags them). At launch the app's own
+  file is read only under a merge env policy (`plan::merge`:
+  `issei-wins` / `project-wins`; the flag > the app's > the setting);
+  the default `replace` never reads it, and the process env is always
+  the written file's pairs plus PATH and the command's `KEY=value`
+  tokens.
 - The supervisor owns every child: `setsid` per app, `killpg` on
   teardown (SIGTERM, grace, SIGKILL), backups journaled *before* a file
   is touched and every spawned group's pid journaled at spawn
@@ -167,7 +172,7 @@ never add a bare name that could match a module or a fixture.
   `SCHEMA_VERSION`, never edit an applied script (v2 added the story
   tables, v3 the story notes and the profiles, v4 the tokens, v5 the
   run pids, v6 the run owner, v7 the backup fingerprint, v8 the last restore
-  error).
+  error, v9 the app env policy).
 - Tests: fixtures under `tests/fixtures/`; views are tested headlessly
   with `TestBackend` (`tests/views.rs`); the orchestrator against
   `issei fake` (`tests/orchestrator.rs`). A test that writes into a

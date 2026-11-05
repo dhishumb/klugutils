@@ -47,6 +47,11 @@ pub enum Command {
     },
     /// Remove a project from the store (the repo is untouched).
     Remove { slug: String },
+    /// An app's settings: `app set <slug> <app> --env-policy …`.
+    App {
+        #[command(subcommand)]
+        cmd: AppCmd,
+    },
     /// Give a project a short name to go by everywhere (sidebar, CLI,
     /// stories), e.g. `issei alias payments-service-backend pay`.
     Alias { slug: String, alias: String },
@@ -94,6 +99,12 @@ pub enum Command {
         /// Start even when pre-flight reports warnings.
         #[arg(long)]
         force: bool,
+        /// What to do with each app's own env file for this launch:
+        /// `replace` (issei's values only), `issei-wins` (the file
+        /// kept, issei's keys written over it) or `project-wins` (its
+        /// non-blank keys kept); over the apps' own and the setting.
+        #[arg(long, value_name = "POLICY")]
+        env_policy: Option<crate::model::EnvPolicy>,
         /// One JSON event per line instead of text (`type`: preflight,
         /// planned, env, pre, spawned, output, up, done, exited, fail,
         /// all_up, teardown, down).
@@ -274,8 +285,19 @@ pub fn main() -> anyhow::Result<()> {
             mode,
             apps,
             force,
+            env_policy,
             json,
-        }) => launch(&slugs, profile.as_deref(), env, mode, &apps, force, json),
+        }) => launch(
+            &slugs,
+            profile.as_deref(),
+            env,
+            mode,
+            &apps,
+            force,
+            env_policy,
+            json,
+        ),
+        Some(Command::App { cmd }) => app_cmd(cmd),
         Some(Command::Profile { cmd }) => profile(cmd),
         Some(Command::Import {
             slug,
@@ -658,6 +680,75 @@ fn kludge(apply: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Subcommand, Debug)]
+pub enum AppCmd {
+    /// Change an app's settings; prints the app's env policy (the
+    /// stored one and the one a launch would use).
+    Set {
+        slug: String,
+        app: String,
+        /// `replace`, `issei-wins`, `project-wins`, or `inherit` to
+        /// use the *env policy* setting again.
+        #[arg(long, value_name = "POLICY")]
+        env_policy: Option<String>,
+        /// `{"project","app","env_policy","env_policy_effective"}`.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
+    use crate::model::EnvPolicy;
+    let db = Db::open_default()?;
+    match cmd {
+        AppCmd::Set {
+            slug,
+            app,
+            env_policy,
+            json,
+        } => {
+            let policy = match env_policy.as_deref().map(str::trim) {
+                None => None,
+                Some("inherit") | Some("") => Some(None),
+                Some(p) => match p.parse::<EnvPolicy>() {
+                    Ok(p) => Some(Some(p)),
+                    Err(_) => cli_out::usage(&format!(
+                        "--env-policy {p}: one of replace, issei-wins, project-wins, inherit"
+                    )),
+                },
+            };
+            let project = db
+                .get_project(&slug)?
+                .ok_or_else(|| anyhow::anyhow!("no project `{slug}`"))?;
+            let mut a = project
+                .apps
+                .into_iter()
+                .find(|a| a.app_id == app)
+                .ok_or_else(|| anyhow::anyhow!("no app `{app}` in `{slug}`"))?;
+            if let Some(p) = policy {
+                a.env_policy = p;
+                db.update_app(&a)?;
+            }
+            let cfg = Config::load(&db)?;
+            let effective = a.env_policy.unwrap_or_else(|| cfg.env_policy_value());
+            if json {
+                print_json(&serde_json::json!({
+                    "project": slug,
+                    "app": app,
+                    "env_policy": a.env_policy.map(|p| p.to_string()),
+                    "env_policy_effective": effective.to_string(),
+                }));
+            } else {
+                match a.env_policy {
+                    Some(p) => println!("{slug}/{app}: env policy {p}"),
+                    None => println!("{slug}/{app}: env policy {effective} (the setting)"),
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 fn restore(dry_run: bool, json: bool, only: &[i64]) -> anyhow::Result<()> {
     use crate::launch::envwrite;
     let db = Db::open_default()?;
@@ -743,6 +834,7 @@ fn launch_selection(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn launch(
     slugs: &[String],
     profile: Option<&str>,
@@ -750,6 +842,7 @@ fn launch(
     mode: Option<crate::model::Mode>,
     apps: &[String],
     force: bool,
+    env_policy: Option<crate::model::EnvPolicy>,
     json: bool,
 ) -> anyhow::Result<()> {
     use std::io::IsTerminal;
@@ -775,7 +868,15 @@ fn launch(
         .iter()
         .map(|(p, ids)| (p, ids.as_slice()))
         .collect();
-    let plan = plan::build_many(&db, &cfg, &selection, env, mode, &ports::is_free)?;
+    let plan = plan::build_many_with(
+        &db,
+        &cfg,
+        &selection,
+        env,
+        mode,
+        env_policy,
+        &ports::is_free,
+    )?;
     let findings = preflight::check(&plan, &ports::is_free);
     for f in &findings {
         if json {

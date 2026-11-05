@@ -111,13 +111,20 @@ impl RunState {
                     })
                     .collect();
             }
-            RunEvent::EnvWritten { app_id, backed_up } => {
-                let t = if *backed_up {
-                    ".env written (original backed up)"
-                } else {
-                    ".env written"
-                };
-                self.push_log(app_id, tracing::Level::INFO, t.into());
+            RunEvent::EnvWritten {
+                app_id,
+                backed_up,
+                policy,
+                kept,
+            } => {
+                let mut t = String::from(".env written");
+                if *backed_up {
+                    t.push_str(" (original backed up)");
+                }
+                if *policy != crate::model::EnvPolicy::Replace {
+                    t.push_str(&format!(", {policy}: {kept} of its keys kept"));
+                }
+                self.push_log(app_id, tracing::Level::INFO, t);
             }
             RunEvent::PreStarted { app_id } => {
                 if let Some(a) = self.app_mut(app_id) {

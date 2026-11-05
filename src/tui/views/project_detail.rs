@@ -45,11 +45,12 @@ pub(crate) enum Field {
     DebugKind,
     DebugProgram,
     RequiredKeys,
+    EnvPolicy,
 }
 
 /// Every editable field; `PromptId::AppField(i)` indexes this. The
 /// first [`APP_FIELDS`] are the app, the rest its debugger.
-pub(crate) const FIELDS: [Field; 16] = [
+pub(crate) const FIELDS: [Field; 17] = [
     Field::Name,
     Field::Dir,
     Field::Kind,
@@ -62,6 +63,7 @@ pub(crate) const FIELDS: [Field; 16] = [
     Field::Run,
     Field::Test,
     Field::RequiredKeys,
+    Field::EnvPolicy,
     Field::Debug,
     Field::DebugPre,
     Field::DebugKind,
@@ -69,7 +71,7 @@ pub(crate) const FIELDS: [Field; 16] = [
 ];
 
 /// Where the debugger group of [`FIELDS`] starts.
-pub(crate) const APP_FIELDS: usize = 12;
+pub(crate) const APP_FIELDS: usize = 13;
 
 impl Field {
     pub(crate) fn label(self) -> &'static str {
@@ -90,6 +92,7 @@ impl Field {
             Field::DebugKind => "debug kind",
             Field::DebugProgram => "debug program",
             Field::RequiredKeys => "required keys",
+            Field::EnvPolicy => "env policy",
         }
     }
 
@@ -115,6 +118,7 @@ impl Field {
             Field::DebugKind => a.debug_kind.to_string(),
             Field::DebugProgram => a.debug_program.clone().unwrap_or_default(),
             Field::RequiredKeys => a.required_keys.join(" "),
+            Field::EnvPolicy => a.env_policy.map(|p| p.to_string()).unwrap_or_default(),
         }
     }
 
@@ -157,6 +161,13 @@ impl Field {
                     .map(String::from)
                     .collect()
             }
+            Field::EnvPolicy => {
+                a.env_policy = if v.is_empty() || v == "inherit" {
+                    None
+                } else {
+                    Some(v.parse::<crate::model::EnvPolicy>()?)
+                }
+            }
         }
         Ok(())
     }
@@ -171,6 +182,9 @@ impl Field {
             }
             Field::DebugKind => "node | debugpy | lldb | none",
             Field::RequiredKeys => "space-separated keys that must not be blank at launch",
+            Field::EnvPolicy => {
+                "replace | issei-wins | project-wins; empty = the env policy setting"
+            }
             _ => "",
         }
     }

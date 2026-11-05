@@ -267,6 +267,22 @@ pub(crate) const FIELDS: &[Field] = &[
             Ok(())
         },
     },
+    Field {
+        label: "env policy",
+        kind: Kind::Text,
+        help: "what a launch does with an app's own env file unless the app says: replace (issei's values only, the original backed up) | issei-wins (the file kept, issei's keys written over it) | project-wins (its non-blank keys kept, issei fills the rest)",
+        get: |c| c.env_policy.clone(),
+        set: |c, v| {
+            let v = v.trim();
+            let p = if v.is_empty() {
+                crate::model::EnvPolicy::Replace
+            } else {
+                v.parse::<crate::model::EnvPolicy>()?
+            };
+            c.env_policy = p.to_string();
+            Ok(())
+        },
+    },
     // ---- work half ----
     Field {
         label: "work: jira url",

@@ -7,6 +7,44 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [1.8.0] — 2026-11-05
+
+**1.8.0** (minor): an env policy says what a launch does with an app's
+own `.env`: replace it (as before), or merge with issei's keys or the
+project's keys winning.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.8.0 && ./scripts/install.sh
+--upgrade`. **Nothing to run**: the store migrates itself (v9 adds
+`env_policy` to `apps`); every app keeps today's behaviour (`replace`)
+until a policy is set.
+
+### Added
+- **Env policy.** Until now a launch replaced an app's `.env` wholesale
+  with the store's values (backed up and put back after), and the
+  project's own file was never read, so none of its values were seen
+  during a run. Three policies now: `replace` (the default, as before),
+  `issei-wins` (the project's file kept line for line, comments and
+  all; the store's keys written over matching keys and added when
+  missing) and `project-wins` (the project's non-blank keys stay as
+  they are; the store fills the missing and blank ones). The merged
+  file is still written over a backup of the original and the original
+  comes back on exit. Under a merge policy the process env is the
+  merged file's pairs, so the app sees the same values whether it reads
+  the file or the environment; PATH and the command's leading
+  `KEY=value` tokens are set by issei on top as before. Set per app
+  (the Apps tab's *env policy* field; `issei app set <slug> <app>
+  --env-policy replace|issei-wins|project-wins|inherit`), for every app
+  without one as the *env policy* setting (launch group), and for one
+  launch with `issei launch --env-policy <p>`; the flag wins over the
+  app's, the app's over the setting.
+- **`issei app set … --json`** prints `{"project","app","env_policy"
+  (the stored one, `null` = inherits),"env_policy_effective"}`;
+  `list --json` apps carry the same two fields; the `launch --json`
+  `env` event gains `"policy"` and `"kept"` (keys of the project's file
+  kept with their own value; 0 under `replace`).
+
 ## [1.7.1] — 2026-11-04
 
 **1.7.1** (patch): a file put back by hand no longer keeps the reason
