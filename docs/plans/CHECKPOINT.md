@@ -2,13 +2,18 @@
 
 Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedback.
 
-## State (2026-11-04)
+## State (2026-11-05)
+
+- **1.18.1 published and installed** (2026-11-05, v1.18.1 = f35cb49): quits on a busy Mac
+  hit Chromium 156's 10 s teardown watchdog (exit 2; starved background-QoS workers and
+  network service). `qos.rs`: `quitting()` overrides browser threads to user-initiated and
+  SIGUSR2s `ermine Helper…` children; `boost_on_signal()` first in `ermine_helper.rs`.
+  Hot swap under load 46-50 ms, exit 0. megabox 205/205 vk+gl.
 
 - **1.18.0 published and installed** (2026-11-04, v1.18.0 = 32bc6f2): bookmark picker
   `<Space>b` = `:bookmark-jump [-t|-b|-w]` (`ermine_core::bookmark_jump`, `PromptKind::Jump`
   in prompt mode, keys in `chrome_key`), `:bookmark-key`, `key` in bookmarks.toml (written
-  only when set) and RPC. megabox 205/205 vk+gl. Open: "Teardown watchdog expired" at
-  quit (exit 2, intermittent since at least 1.16.0, seen in livecheck hot swaps).
+  only when set) and RPC. megabox 205/205 vk+gl.
 
 - **1.17.0 published and installed** (2026-11-04, v1.17.0 = c7038d9): Ermine's page JS in
   the isolated world `ermine` (`shell/world.rs`: `Doc {session, frame}`, `world_eval`/
