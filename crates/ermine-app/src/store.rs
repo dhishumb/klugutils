@@ -2476,10 +2476,14 @@ mod tests {
         assert_eq!(
             err,
             format!(
-                "the store is encrypted but this Mac's Keychain has no key for it (account \
-                 {acct}); restore it with: ermine store recover, or ermine store import <export>"
+                "the store is encrypted but {} has no key for it (account {acct}); restore it \
+                 with: ermine store recover, or ermine store import <export>",
+                keyring_name()
             )
         );
+        if cfg!(target_os = "macos") {
+            assert!(err.starts_with("the store is encrypted but this Mac's Keychain has"));
+        }
         assert!(
             !fake::KEYS.lock().unwrap().contains_key(&acct),
             "no fresh key made over the store"
@@ -2489,8 +2493,9 @@ mod tests {
         assert_eq!(
             err,
             format!(
-                "this Mac's Keychain key does not open the store (account {acct}); restore it \
-                 with: ermine store recover, or ermine store import <export>"
+                "{} key does not open the store (account {acct}); restore it with: ermine \
+                 store recover, or ermine store import <export>",
+                keyring_name()
             )
         );
         assert_eq!(
