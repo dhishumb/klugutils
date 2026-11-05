@@ -1329,12 +1329,157 @@ and `KLUDGE_CONFIG_PATH` all in `$TMPDIR/pk`):
 
 - `kludge ask --repo <root>` from a code root's row, and `--k`; not
   asked for yet.
-- Kludge asks (kludge-99):
-  - `http history show` could mask a response's secret headers and JSON
-    fields as `http show` does (Pluck hides them by itself).
-  - `config export config` could honour `KLUDGE_CONFIG_PATH`, or an
-    `ask --json` dry flag could name the agent it would use, so the
-    doctor need not read TOML.
-  - A code `source` event could carry the root's path (`root`), so no
-    `kg roots` call is needed.
+- Kludge asks (kludge-99), all three done in Kludge 6.12.0 and adopted
+  in 3.14.3 (below):
+  - DONE: `http history show` could mask a response's secret headers
+    and JSON fields as `http show` does (Pluck hides them by itself).
+  - DONE: `config export config` could honour `KLUDGE_CONFIG_PATH`, or
+    an `ask --json` dry flag could name the agent it would use, so the
+    doctor need not read TOML. (Both: `ask --dry-run --json`, and
+    `config export` honours the path.)
+  - DONE: A code `source` event could carry the root's path (`root`),
+    so no `kg roots` call is needed.
 
+## 3.14.3: Kludge 6.12.0 (the three 3.14.0 asks, done)
+
+kludge-99 shipped all three asks of 3.14.0 in Kludge 6.12.0 (protocol
+still 19). Pluck adopts them and drops its workarounds where 6.12.0
+makes them unnecessary; 6.10.0 and 6.11.0 keep the 3.14.0 paths.
+
+### Facts (2026-11-05, Kludge 6.12.0)
+
+Measured on a scratch store (`KLUDGE_DB_PATH`, `HOME`, `XDG_RUNTIME_DIR`
+and `KLUDGE_CONFIG_PATH` in `$TMPDIR/pk3`): two fake notes, a fake code
+root (`fakeproj`) from `kg index`, ollama's nomic-embed-text. The
+requests (`http import --curl`, one Postman file) carried fake secrets
+(`Authorization: Bearer fake-token-123`, `Cookie: sid=fake-cookie-222`,
+`"password":"fake-body-pass-333"`, `?api_key=fake-query-key-111`); the
+sends went to a throwaway `python3` server on 127.0.0.1:18081/18082
+that answered with a fake `access_token`, `password`, `Set-Cookie` and
+`X-Api-Key`. The agents: `echo`, and an `ollama` agent `aalpaca` on the
+local llama3.2:1b (dry runs only). Config variants for `ask_agent =
+"echo"`, `""` (chat default), `"x"` (missing) and `agents = []`.
+
+- **`http history show <id>`** masks: `Authorization: Bearer ********`,
+  `Cookie: ********`, `set-cookie: ********`, `x-api-key: ********`,
+  and in both bodies `"password":"********"`, `"access_token":
+  "********"`, in place (the same lines as `--reveal`). stderr: `http
+  history: secret values masked (--reveal shows them)`, exit 0. No line
+  when nothing was masked. `--reveal` shows everything, no stderr line.
+- **`--json`**: `show` has `"masked": true|false`; the list's rows have
+  `masked`, and a query's `snippet` is masked (`"[access_token]":
+  "********"`). The plain list prints the stderr line too.
+- **No query in the history.** The URL is stored without its query
+  string (`http://127.0.0.1:18082/login`, while the server got
+  `/login?api_key=…&page=2`), from a curl import and from a Postman
+  `url.raw` alike, so the query masking could not be seen.
+- **`http show`**: `?api_key=********`, `Cookie: ********`, an empty
+  `X-Session-Token: ` left as it is; the request body's
+  `"password":"fake-body-pass-333"` is not masked (it is in `history
+  show`).
+- **`ask --dry-run --json`** (no question, stdin never read, 9–14 ms):
+  `{"type":"plan","agent":{"kind":"echo","name":"echo","source":"[search]
+  ask_agent"},"embedder":{"backend":"ollama","model":"nomic-embed-text"},"budget":2000,"k":{"code":8,"http":3,"notes":6}}`,
+  exit 0; `source` `chat default` with `ask_agent = ""`, `--agent` with
+  `--agent aalpaca`; `--budget 0` gives `"budget":0`. No agent:
+  `{"type":"error","message":"no agent configured: set [search]
+  ask_agent or add an [[agents]] entry"}` alone, exit 1, `ask: …` on
+  stderr; a missing one: ``no agent `x` in [[agents]] ([search]
+  ask_agent)``. The plain form is four lines (`agent     echo (kind
+  echo, from [search] ask_agent)`, `embedder`, `budget    2000 tokens`,
+  `k         code 8  notes 6  http 3`).
+- **`config export config`** prints the `KLUDGE_CONFIG_PATH` file (byte
+  for byte) and says `config: from $KLUDGE_CONFIG_PATH <path>` on
+  stderr, plus ` (missing: the built-in default)` without the file.
+- **`ask - --json`**: code sources are `{"type":"source","kind":"code",
+  "ref":"fakeproj:main.py:1-5  fibonacci","root":"/…/code/fakeproj",
+  "score":0.6524}`; notes and http have no `root`. Echo agent: 2.9 s.
+
+### Decisions
+
+1. History: the text form, as before. Kludge masked it when its stderr
+   says so (`parse::history_masked`): each `********` is a secret span,
+   `masked by Kludge` dim below (`DetailState::Masked`). `Ctrl+e` runs
+   `http history show <id> --reveal` (as `http show` is revealed);
+   leaving or hiding masks it again. `Ctrl+c` copies the revealed entry
+   through `copy_text(_, false)`. Pluck's own `secret_span` masking only
+   for a Kludge that answered no dry run (`masks_history` false).
+2. 6.12.0 is known from the dry run answering (a plan or its error),
+   never from a version string: the same probe the Ask row needs.
+3. The Ask row's hint: `Enter: ask <agent> from your notes, code and
+   HTTP history`, `no agent configured: set [search] ask_agent (kludge
+   config edit)`, or Kludge's missing-agent message. The probe runs on
+   a thread when a question is first typed, with the profile flag, at
+   most once a minute (and again after a profile change); `ask --help`
+   when it gives no plan. It never sends a question.
+4. The doctor: `$ kludge ask --dry-run --json`, then `ask: available
+   (agent echo, echo, from [search] ask_agent)` or `ask:
+   <ask_failure>`; else the 3.14.0 `ask --help` and TOML reading.
+5. Code sources: `AskSource::root` first, `kg roots` only for a code
+   source without one.
+6. `http show` masking empty values: nothing relied on it (Pluck never
+   parses `http show`, and `secret_span` skips empty values).
+
+### Files
+
+- `src/sources/kludge/parse.rs`: `AskSource::root`, `AskPlan`
+  (`words`), `ask_plan`, `history_masked`; tests.
+- `src/sources/kludge/mod.rs`: `DetailState::Masked`,
+  `Payload::History`, `Payload::AskVerb`'s plan, `history_view`,
+  `ask_plan` / `masks_history` / `ask_asked` (an `Instant`),
+  `ask_verb_known` (the dry run first), `ask_hint`, `can_reveal` /
+  `reveal_args` / `copy_detail` for a history entry.
+- `src/sources/kludge/run.rs`: `kg roots` only without `root`.
+- `src/sources/kludge/doctor.rs`: `ask` on the dry run, `ask_help` the
+  fallback.
+- `src/sources/kludge/tests.rs`: the fake's `v612` (dry run, history
+  masking, `root`), the 6.12 tests, the live test's hint and history
+  lines.
+- Fixtures (real, scratch paths shortened to `/tmp/pluck-scratch`):
+  `kludge-6.12-history-show{.txt,-stderr.txt,-reveal.txt,.json,
+  -reveal.json}`, `kludge-6.12-history{,-reveal}.json`,
+  `kludge-6.12-http-show.txt`, `kludge-6.12-ask-dry-run{.jsonl,.txt,
+  -chat-default.jsonl,-no-agent.jsonl,-no-agent-stderr.txt,
+  -missing-agent.jsonl,-missing-agent-stderr.txt}`,
+  `kludge-6.12-config-export{,-missing}-stderr.txt`,
+  `kludge-6.12-ask.jsonl` (its text chunks rewritten).
+
+### Tests
+
+- Parsers: `root`, `ask_plan` (ok, chat default, no agent, missing,
+  the plain form, 6.10.0's usage error, 6.6.0), `history_masked`, the
+  fixtures' masks against `--reveal`, `http show`'s empty value.
+- Fake runner: a 6.12 history entry (masks only Kludge's, `Ctrl+e`
+  with `--reveal`, masked again on `Ctrl+e` and on close, the copy's
+  argv); an older one still masked by Pluck; `history_view` with
+  nothing masked; a code source by its root with no `kg roots`, and
+  6.10's with it; the hint for each dry run and for 6.10, once a
+  minute; the doctor's line for each, with no `ask --help`, no `config
+  export` and no real ask.
+- Live: `kludge_live_scratch_ask` against 6.12.0.
+
+### Measurement
+
+- Live, scratch store, echo agent, `PLUCK_ISOLATED=1`: the hint `Enter:
+  ask echo from your notes, code and HTTP history` (dry run 9 ms), the
+  answer in 2.9 s (note 2, code 5, http 1), no `kg roots` call. The
+  HTTP source: 4 of Kludge's masks hidden, `Ctrl+e` fetched it revealed
+  (no mask left), `Ctrl+c` said `copied the history entry (revealed)`
+  (isolated: no clipboard write), closing dropped it. Each code source
+  opened at `<scratch>/code/fakeproj/<file>:<line>`.
+- No agent: the hint `no agent configured: set [search] ask_agent
+  (kludge config edit)`; the doctor `ask: no agent configured: …`.
+  Missing agent: ``no agent `x` in [[agents]] ([search] ask_agent)`` in
+  both.
+- The doctor: `$ kludge ask --dry-run --json`, `ask: available (agent
+  echo, echo, from [search] ask_agent)`.
+- Not measured live: 6.10.0 and 6.11.0 (none installed); their paths
+  are the fakes' and the 3.14.0 fixtures'.
+
+### Kludge asks (kludge-99)
+
+- `http history` drops the request's query string, so its secret query
+  masking never shows; keeping the query (masked) would make the entry
+  the request that was sent.
+- `http show` does not mask a secret JSON field of the request body
+  (`"password"`), while `http history show` does.

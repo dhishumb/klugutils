@@ -1,5 +1,60 @@
 # Changelog
 
+## v3.14.3 — 2026-11-05
+
+Kludge 6.12.0: Pluck stops working around three things Kludge now does
+itself. Kludge masks its own HTTP history, `kludge ask --dry-run` names
+the agent an ask would use, and a code source carries its root. Kludge
+6.10.0 and 6.11.0 still work as in 3.14.0. Every shape below was
+measured on a scratch Kludge store (fake notes and code, fake secrets
+such as `Bearer fake-token-123`, sends to a throwaway localhost server),
+with Kludge's echo agent.
+
+- **An HTTP source's history entry is masked by Kludge.** With 6.12.0,
+  `kludge http history show` masks secrets itself:
+  - Authorization keeps its scheme (`Bearer ••••••••`).
+  - Cookie, Set-Cookie and secret-named headers are masked.
+  - Secret JSON fields are masked in place, in the request and the
+    response.
+
+  Pluck draws Kludge's masks hidden, with `masked by Kludge` in grey
+  below. `Ctrl+e` fetches the entry again with `--reveal`, and it is
+  masked again when you leave it or the panel hides. `Ctrl+c` copies
+  the revealed entry, kept out of the clipboard history. Kludge's
+  `secret values masked` line is not shown as an error. With an older
+  Kludge, Pluck still hides what looks secret itself.
+- **The Ask row names its agent.** The first time you type a question
+  (then at most once a minute), Pluck runs `kludge ask --dry-run --json`
+  on a thread. It retrieves nothing and calls no model. The Ask row's
+  hint then says `Enter: ask aalpaca from your notes, code and HTTP
+  history`. With no agent it says `no agent configured: set [search]
+  ask_agent (kludge config edit)` before you ask, and an `ask_agent`
+  that names a missing agent says ``no agent `x` in [[agents]] ([search]
+  ask_agent)``.
+- **Check Kludge and `pluck doctor kludge`** say `ask: available (agent
+  aalpaca, ollama, from chat default)`, or Kludge's reason there is no
+  agent, from `kludge ask --dry-run --json`. They no longer read
+  Kludge's TOML on 6.12.0, and never run a real ask. With 6.10.0 or
+  6.11.0 they fall back to `ask --help` and the config, as before.
+- **A code source opens from its own root.** 6.12.0's code sources say
+  where their root is (`root`), so an answer no longer asks `kludge kg
+  roots` (an older Kludge's answer still does).
+- `http show` no longer masks empty values in 6.12.0. Pluck never
+  relied on that: it shows `http show` as Kludge prints it, and its own
+  masking never hid an empty value.
+- Under the hood:
+  - Code: `parse::{AskPlan, ask_plan, history_masked}`, and
+    `AskSource::root`; `DetailState::Masked`, `Payload::History`,
+    `history_view`, `KludgeSource::{ask_plan, masks_history, ask_hint}`,
+    and `reveal_args` for a history entry; `doctor::ask_help` as the
+    fallback.
+  - Fixtures: real 6.12.0 output (`kludge-6.12-*`): the history list
+    and an entry, masked and revealed, in text and JSON; `http show`;
+    `ask --dry-run` (ok, chat default, no agent, missing agent, plain);
+    `config export`'s stderr; an ask whose code sources carry `root`.
+    The answer text in `kludge-6.12-ask.jsonl` was rewritten (the echo
+    agent prints the prompt back).
+
 ## v3.14.2 — 2026-11-04
 
 Issei 1.7.0: Restore after a crash stops guessing. Issei 1.7.0 says

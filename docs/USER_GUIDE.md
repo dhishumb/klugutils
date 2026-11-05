@@ -375,6 +375,15 @@ note searches answer below (grouped Code, then Notes). The first row is
 (`kludge ask`, Kludge 6.10.0 or newer). That is one model call per
 question you ask, never one per key you type.
 
+With Kludge 6.12.0 the Ask row's hint names the agent that would
+answer: `Enter: ask aalpaca from your notes, code and HTTP history`.
+Pluck learns it from `kludge ask --dry-run --json` the first time you
+type a question, then at most once a minute. The dry run retrieves
+nothing and calls no model. With no agent the hint says so before you
+ask: `no agent configured: set [search] ask_agent (kludge config
+edit)`, or ``no agent `x` in [[agents]] ([search] ask_agent)`` when
+`ask_agent` names an agent that is not there.
+
 The answer streams into a run view. Kludge's notes come first, in grey:
 `vectors unavailable: …; text matches only` when the embedder is down,
 `ask: nothing in the store matched; answering without context`. Then
@@ -398,7 +407,13 @@ tagged `Source · code 0.43`, `Source · note` or `Source · http`.
 - `Enter` on a note shows the note.
 - `Enter` on an HTTP source shows that history entry (`kludge http
   history show`), with secret headers and token fields hidden until
-  `Ctrl+e`.
+  `Ctrl+e`. Kludge 6.12.0 masks them itself: Authorization keeps its
+  scheme (`Bearer ••••••••`), Cookie, Set-Cookie and secret-named
+  headers and secret JSON fields are masked in place, and `masked by
+  Kludge` is in grey below. `Ctrl+e` then fetches the entry again with
+  `--reveal`; it is masked again when you leave it or the panel hides.
+  `Ctrl+c` copies the revealed entry without recording it in the
+  history. With an older Kludge, Pluck hides what looks secret itself.
 
 `Enter` (or `Ctrl+o`) on an **Ask:** row you already asked shows its
 answer again. With nothing typed, **Ask Kludge…** offers **Last
@@ -513,13 +528,18 @@ says `needs a newer Kludge (update Kludge)`.
 
 **Check Kludge** (the last row of Kludge's top) and `pluck doctor
 kludge` also run the check, `kludge server status` and `kludge ask
---help`. Each adds one line: `embeddings: MISMATCH · ollama llama3.2:1b
-(2048-dim) · mismatched: notes/items`; `server: running · embeddings
-ollama nomic-embed-text (768-dim), remote · re-embedding notes/items …`;
-`ask: available (agent tiny)`, or `ask: needs a newer Kludge`. The agent
-is `[search] ask_agent`, read from the file `KLUDGE_CONFIG_PATH` names,
-or else from `kludge config export config`. They never run a real ask,
-which would cost a model call. They never show the probe's error, the
+--dry-run --json`. Each adds one line: `embeddings: MISMATCH · ollama
+llama3.2:1b (2048-dim) · mismatched: notes/items`; `server: running ·
+embeddings ollama nomic-embed-text (768-dim), remote · re-embedding
+notes/items …`; `ask: available (agent aalpaca, ollama, from chat
+default)` (the agent, its kind, and where Kludge chose it: `--agent`,
+`[search] ask_agent` or `chat default`), or Kludge's reason there is
+none (`ask: no agent configured: …`). With Kludge 6.10.0 or 6.11.0 they
+run `kludge ask --help` instead and say `ask: available (agent tiny)` or
+`ask: needs a newer Kludge`; the agent is then `[search] ask_agent`,
+read from the file `KLUDGE_CONFIG_PATH` names, or else from `kludge
+config export config`. They never run a real ask, which would cost a
+model call. They never show the probe's error, the
 store's path or anything from a note.
 
 Every call runs `kludge` directly (no shell) in the background with a

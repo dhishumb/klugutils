@@ -79,10 +79,13 @@ short-lived clients that talk to it over a private Unix socket
   search fell back to show `text` in place of a score). The first row
   is **Ask: *your question***: `Enter` there asks Kludge's agent
   (`kludge ask`, Kludge 6.10.0 or newer; one model call per question,
-  never per keystroke), the answer streams into the panel (`Ctrl+k`
-  stops it, `Esc` leaves it running, `Ctrl+c` copies it), and its
-  sources become rows to open: code at its file and line, a note, an
-  HTTP history entry. The question goes on stdin and is never logged.
+  never per keystroke; from 6.12.0 its hint names the agent, or says up
+  front that none is configured), the answer streams into the panel
+  (`Ctrl+k` stops it, `Esc` leaves it running, `Ctrl+c` copies it), and
+  its sources become rows to open: code at its file and line, a note,
+  an HTTP history entry (its secrets hidden until `Ctrl+e`; from 6.12.0
+  Kludge masks them itself). The question goes on stdin and is never
+  logged.
   Then **Profile** (the profile HTTP and Cloud
   use, and each profile's keys to look at, reveal, edit, add and
   delete), **HTTP** (the collections tree; `Enter` shows the request as
@@ -251,7 +254,7 @@ deletes nothing. Details in the
 | `pluck show` | Open the panel. A bare `pluck` in a terminal does the same. |
 | `pluck note` | Open the panel as the note editor on a new note. |
 | `pluck import-curl` | Open the panel on the Import curl form (Kludge), with the newest curl command you copied in it. |
-| `pluck doctor kludge` | Run Kludge's calls (`--version`, `kg roots`, `kg search`, `notes ls`, `http ls`) from the daemon and from the terminal: exit codes, times, stderr, sizes, whether Pluck reads each answer, and the environment; then one line each for `kludge embeddings check` (verdict, embedder, mismatched or re-embedding tables), `kludge server status --json` (running, embedder, re-embed) and `kludge ask --help` (available, and the agent from `[search] ask_agent`; never a real ask). Never a note's or code's text. Kludge › **Check Kludge** shows the same in the panel. |
+| `pluck doctor kludge` | Run Kludge's calls (`--version`, `kg roots`, `kg search`, `notes ls`, `http ls`) from the daemon and from the terminal: exit codes, times, stderr, sizes, whether Pluck reads each answer, and the environment; then one line each for `kludge embeddings check` (verdict, embedder, mismatched or re-embedding tables), `kludge server status --json` (running, embedder, re-embed) and `kludge ask --dry-run --json` (available, and the agent, its kind and where it was chosen; with Kludge 6.10.0 or 6.11.0 `kludge ask --help` and `[search] ask_agent`; never a real ask). Never a note's or code's text. Kludge › **Check Kludge** shows the same in the panel. |
 | `… \| pluck menu [--prompt TEXT]` | Pick one of stdin's lines in the panel; prints it (exit 0), or nothing on `Esc` (exit 1); errors exit 2. From a terminal, opens the launcher. |
 | `pluck status` | Running? pid, uptime, counts, hotkeys, the LaunchAgent, restarts. |
 | `pluck settings` | The Settings window (also: Spotlight → Pluck). |
