@@ -1,0 +1,5 @@
+# cargo-audit's project config (read by `scripts/audit.sh`, the release gate). An advisory
+# Ermine cannot get rid of goes in `ignore` with a one-line reason, the same reason in
+# docs/SECURITY.md ("Dependencies"). Empty since 2.0.0: 0 vulnerabilities, 0 warnings.
+[advisories]
+ignore = []

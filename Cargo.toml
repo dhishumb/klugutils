@@ -15,12 +15,17 @@ repository = "https://github.com/dhishumb/ermine"
 [workspace.dependencies]
 adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 cef = { version = "156.3.0", default-features = false, features = ["sandbox", "build-util", "resources"] }
-winit = { version = "0.30", features = ["rwh_06"] }
+# X11 only on Linux (Ermine forces it: CEF parents only into X11 windows; Wayland runs
+# through XWayland). Without winit's Wayland client-side decorations the tree loses
+# sctk-adwaita and with it ttf-parser (RUSTSEC-2026-0192, unmaintained).
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11"] }
 egui = { version = "0.37", features = ["default_fonts"] }
 egui-wgpu = { version = "0.37", features = ["winit"] }
-egui-winit = "0.37"
+# The system clipboard through arboard (X11), without smithay-clipboard (Wayland) and
+# without `links` (egui's own hyperlinks, which Ermine's chrome has none of).
+egui-winit = { version = "0.37", default-features = false, features = ["arboard", "x11"] }
 raw-window-handle = "0.6"
-pollster = "0.4"
+pollster = "1"
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -28,7 +33,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 url = "2"
-toml = "0.9"
+toml = "1"
 arboard = "3"
 ermine-core = { path = "crates/ermine-core" }
 objc2 = "0.6"
@@ -36,7 +41,7 @@ objc2-foundation = "0.3"
 objc2-app-kit = { version = "0.3", default-features = false }
 objc2-authentication-services = { version = "0.3", default-features = false }
 x11rb = "0.13"
-glib-sys = "0.20"
+glib-sys = "0.22"
 libc = "0.2"
 
 [profile.dev]
