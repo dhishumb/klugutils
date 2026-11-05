@@ -163,6 +163,12 @@ for b in "${BINS[@]}"; do
         ply)  PLY_CHANGED=$changed ;;
         plyd) PLYD_CHANGED=$changed ;;
     esac
+    # What was installed before, signed as it was, so a swap that leaves
+    # the daemon worse off can go back to it (`swap_back`). All three: a
+    # new `ply` meeting an old plyd would start the upgrade path again.
+    if [[ -x "$BIN_DIR/$b" ]]; then
+        cp -p "$BIN_DIR/$b" "$BIN_DIR/.$b.prev" 2>/dev/null || rm -f "$BIN_DIR/.$b.prev"
+    fi
     install -m 755 "$SOURCE_DIR/$b" "$BIN_DIR/$b"
     if hash="$(shasum -a 256 "$SOURCE_DIR/$b" 2>/dev/null | awk '{print $1}')" \
         && [[ -n "$hash" ]]; then
@@ -455,6 +461,79 @@ ply_runtime_dir() {
     fi
 }
 
+# Run "$@" for at most $1 seconds; its output on stdout, and 124 if it
+# had to be stopped. macOS has no timeout(1).
+run_with_timeout() {
+    local secs="$1" out p i=0 rc
+    shift
+    out="$(mktemp)"
+    "$@" >"$out" 2>&1 &
+    p=$!
+    while kill -0 "$p" 2>/dev/null && (( i < secs * 10 )); do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    if kill -0 "$p" 2>/dev/null; then
+        kill "$p" 2>/dev/null
+        wait "$p" 2>/dev/null
+        cat "$out"
+        echo "no answer within ${secs}s"
+        rm -f "$out"
+        return 124
+    fi
+    wait "$p"
+    rc=$?
+    cat "$out"
+    rm -f "$out"
+    return "$rc"
+}
+
+# Before a swap: the new plyd must read the session state's key itself.
+# A new build is a new binary to the keychain, so its first read brings
+# up macOS's prompt for it — here, in the foreground, where the user can
+# answer it (Always Allow), never in a daemon with every shell waiting.
+# The swap then hands the key over anyway; this is what lets the next
+# cold start open the state. A build that can't read it isn't swapped in.
+check_new_build_key() {
+    local out
+    info "checking the new plyd can read the session state's key (macOS may ask once: Always Allow)…"
+    if out="$(run_with_timeout 120 "$BIN_DIR/plyd" --check-key)"; then
+        ok "$out"
+        return 0
+    fi
+    warn "the new plyd can't read the session state's key: ${out#plyd: }"
+    warn "the daemon was left on the old build, with every shell, layout and the state as they were"
+    warn "run the installer again where you can answer the keychain prompt"
+    return 1
+}
+
+# The swap went through but the new image couldn't open the state: put
+# the previous build back (all three binaries) and swap the daemon onto
+# it. Returns 0 when the daemon is on the previous build again.
+swap_back() {
+    local pid="$1" dir="$2" b status i=0
+    for b in "${BINS[@]}"; do
+        if [[ ! -x "$BIN_DIR/.$b.prev" ]]; then
+            warn "no previous $b to go back to; the daemon stays on this build, locked"
+            return 1
+        fi
+    done
+    for b in "${BINS[@]}"; do
+        cp -p "$BIN_DIR/.$b.prev" "$BIN_DIR/.$b.back" && mv -f "$BIN_DIR/.$b.back" "$BIN_DIR/$b"
+        # The next install must see this build as changed again.
+        rm -f "$BIN_DIR/.$b.sha256"
+    done
+    printf '%s\n' "$PREV_PLYD_VERSION" > "$PLYD_VERSION_FILE"
+    rm -f "$dir/swap-status"
+    kill -USR1 "$pid" 2>/dev/null || return 1
+    while [[ ! -s "$dir/swap-status" && "$i" -lt 150 ]]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    status="$(head -1 "$dir/swap-status" 2>/dev/null || true)"
+    [[ "$status" == ok\ * ]]
+}
+
 # Swap the running daemon onto the plyd just installed, keeping every
 # shell. Only when that is known to be safe: exactly one plyd, running
 # the installed binary, started since the last install (so it runs the
@@ -479,6 +558,7 @@ hot_swap_daemon() {
     if printf '%s\n' "$PREV_STALE_PIDS" | grep -qx "$pid"; then
         return 1   # running something older than the last install
     fi
+    check_new_build_key || return 1
     dir="$(ply_runtime_dir)"
     rm -f "$dir/swap-status"
     info "switching the running daemon (pid $pid) to the new build in place…"
@@ -502,12 +582,18 @@ hot_swap_daemon() {
                 fi
             fi
             # Safe now that the daemon is this build: a client of another
-            # version would start the upgrade path. The new image reads
-            # the state key without asking; when it can't, it runs
-            # without saving until told to try again.
+            # version would start the upgrade path. The old image handed
+            # the key over, so the state should be open; if it isn't, the
+            # previous build had it open, so go back to that.
             if "$BIN_DIR/ply" store status 2>/dev/null | grep -q '^state: locked'; then
-                warn "the session state is locked, so nothing is being saved: run  ply store unlock"
+                warn "the new daemon couldn't open the session state:"
                 "$BIN_DIR/ply" store status 2>/dev/null | head -1 >&2 || true
+                if swap_back "$pid" "$dir"; then
+                    warn "switched back to plyd $PREV_PLYD_VERSION; every shell, layout and the state are as they were"
+                    warn "this build is not installed; the previous one is back in $BIN_DIR"
+                    return 2
+                fi
+                warn "nothing is being saved until  ply store unlock"
             fi
             return 0
             ;;
@@ -557,9 +643,14 @@ relaunch_running_app() {
     if [[ "$gui" == "0" && "$daemon" == "0" ]]; then
         return   # nothing running; the next launch picks up the new binaries
     fi
-    local swapped=0
-    if [[ -s "$STALE_DAEMONS" && "$daemon" == "1" ]] && hot_swap_daemon; then
+    local swapped=0 rc=1
+    if [[ -s "$STALE_DAEMONS" && "$daemon" == "1" ]]; then
+        hot_swap_daemon && rc=0 || rc=$?
+    fi
+    if [[ "$rc" == "0" ]]; then
         swapped=1   # from here on, as if plyd were unchanged
+    elif [[ "$rc" == "2" ]]; then
+        return   # rolled back: the window is already on the build it had
     fi
     if [[ -s "$STALE_DAEMONS" ]]; then
         echo

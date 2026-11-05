@@ -6,6 +6,25 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **An upgrade can't take a running session out of a known-good
+  state.** 3.0.1's swap came up locked and flattened every tab, because
+  the layout lived only in the state it couldn't open. Now:
+  - each session's layout crosses the swap in the handoff manifest, so
+    even a new image that can't open the state rebuilds every tab,
+    split and name as it was;
+  - the installer has the new `plyd --check-key` read the key in the
+    foreground before swapping (the one keychain prompt a new build
+    needs), and leaves the daemon on the old build if it can't;
+  - after the swap, a state that isn't open makes the installer put the
+    previous build back and swap the daemon onto it;
+  - the first time a new version opens the state it keeps an encrypted
+    copy, `state.db.pre-<version>`; the newest two are kept.
+- **A pane opened while the state was locked stays in its tab** when the
+  saved layout is put back, split beside the pane it shares that tab
+  with, instead of getting a tab of its own at the end.
+
 ## [3.0.2] — 2026-11-05
 
 ### Fixed
