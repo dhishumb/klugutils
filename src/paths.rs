@@ -18,13 +18,131 @@ pub fn home_overridden() -> bool {
     std::env::var_os(HOME_ENV).is_some_and(|d| !d.is_empty())
 }
 
-/// Returns `~/.pluck/` (or `$PLUCK_HOME`), creating it if missing.
+/// Returns `~/.pluck/` (or `$PLUCK_HOME`), creating it (0700) if
+/// missing.
 pub fn dir() -> Option<PathBuf> {
+    // Unit tests never reach the real `~/.pluck`.
+    #[cfg(test)]
     let dir = resolve_dir(std::env::var_os(HOME_ENV), || {
-        Some(directories::BaseDirs::new()?.home_dir().to_path_buf())
+        Some(std::env::temp_dir().join(format!("pluck-unit-{}", std::process::id())))
     })?;
-    let _ = fs::create_dir_all(&dir);
+    #[cfg(not(test))]
+    let dir = resolve_dir(std::env::var_os(HOME_ENV), home)?;
+    create_private_dir(&dir);
     Some(dir)
+}
+
+fn home() -> Option<PathBuf> {
+    Some(directories::BaseDirs::new()?.home_dir().to_path_buf())
+}
+
+/// `~/.pluck`, whatever `$PLUCK_HOME` says.
+pub fn default_dir() -> Option<PathBuf> {
+    Some(home()?.join(crate::brand::DATA_DIR))
+}
+
+/// `create_dir_all`, with the last component owner-only (0700).
+pub fn create_private_dir(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let _ = fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = fs::create_dir_all(dir);
+    }
+}
+
+/// The Keychain account of the data key for `dir` (the account rule of
+/// docs/plans/security-baseline.md): `db-key` for the default `~/.pluck`,
+/// `db-key-<first 12 hex of sha256(canonical dir)>` for any other, so a
+/// scratch `$PLUCK_HOME` (tests, hand-started daemons) can never read,
+/// overwrite or delete the user's real item. Secret values follow the
+/// same rule (`secrets::account`).
+pub fn key_account(dir: &Path) -> String {
+    match dir_tag(dir) {
+        None => KEY_ACCOUNT.to_string(),
+        Some(tag) => format!("{KEY_ACCOUNT}-{tag}"),
+    }
+}
+
+/// The data key's Keychain account for the default data dir.
+pub const KEY_ACCOUNT: &str = "db-key";
+
+/// None for the default data dir; else the first 12 hex digits of the
+/// SHA-256 of the canonical path. A dir that cannot be canonicalized is
+/// hashed as given (and so is never mistaken for the default).
+pub fn dir_tag(dir: &Path) -> Option<String> {
+    let canon = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let default = default_dir().map(|d| fs::canonicalize(&d).unwrap_or(d));
+    tag_unless_default(&canon, default.as_deref())
+}
+
+/// Pure part of `dir_tag`.
+fn tag_unless_default(canon: &Path, default: Option<&Path>) -> Option<String> {
+    if default == Some(canon) {
+        return None;
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(canon.as_os_str().as_encoded_bytes());
+    Some(
+        digest
+            .iter()
+            .take(6)
+            .map(|b| format!("{b:02x}"))
+            .collect(),
+    )
+}
+
+/// Tighten the data dir on start: the dir and every subdirectory 0700,
+/// every file 0600 (data, blobs, logs, config, the lock; the socket is
+/// already 0600). Symlinks are left alone. Returns how many entries were
+/// changed. Unix only.
+pub fn tighten(dir: &Path) -> usize {
+    #[cfg(unix)]
+    {
+        tighten_unix(dir, 0)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        0
+    }
+}
+
+#[cfg(unix)]
+fn tighten_unix(path: &Path, depth: usize) -> usize {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
+        return 0;
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    let want = if ft.is_dir() { 0o700 } else { mode & 0o600 };
+    let mut changed = 0;
+    if mode & 0o077 != 0
+        && fs::set_permissions(path, fs::Permissions::from_mode(want)).is_ok()
+    {
+        changed += 1;
+    }
+    // Deep enough for blobs/ and an aside dir's blobs/; never follows
+    // links out of the data dir.
+    if ft.is_dir()
+        && depth < 4
+        && let Ok(rd) = fs::read_dir(path)
+    {
+        for e in rd.flatten() {
+            changed += tighten_unix(&e.path(), depth + 1);
+        }
+    }
+    changed
 }
 
 /// Pure part of `dir`: the override wins, else `<home>/.pluck`.
@@ -51,7 +169,7 @@ pub const SOCKET_FILE: &str = crate::brand::SOCKET_FILE;
 /// Returns `~/.pluck/blobs/` (created if missing).
 pub fn blobs_dir() -> Option<PathBuf> {
     let d = dir()?.join(BLOBS_DIR);
-    let _ = fs::create_dir_all(&d);
+    create_private_dir(&d);
     Some(d)
 }
 
@@ -92,6 +210,13 @@ fn atomic_write_with(
             opts.mode(0o600);
         }
         let mut f = opts.open(&tmp)?;
+        // `mode` applies only when the file is created: a stale tmp left
+        // by a crash keeps its old mode unless it is set here.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
         f.write_all(bytes)?;
         f.sync_all()?;
     }
@@ -137,6 +262,72 @@ mod tests {
             resolve_dir(Some(OsString::from("/tmp/h")), home),
             Some(PathBuf::from("/tmp/h"))
         );
+    }
+
+    #[test]
+    fn the_default_dir_has_the_plain_account_and_any_other_a_tagged_one() {
+        let real = Path::new("/Users/x/.pluck");
+        assert_eq!(tag_unless_default(real, Some(real)), None);
+        let scratch = tag_unless_default(Path::new("/tmp/pk"), Some(real)).unwrap();
+        assert_eq!(scratch.len(), 12);
+        assert!(scratch.chars().all(|c| c.is_ascii_hexdigit()));
+        // sha256("/tmp/pk"), first 6 bytes: stable across runs.
+        assert_eq!(
+            tag_unless_default(Path::new("/tmp/pk"), Some(real)).unwrap(),
+            scratch
+        );
+        assert_ne!(
+            tag_unless_default(Path::new("/tmp/pk2"), Some(real)).unwrap(),
+            scratch
+        );
+        // No home dir: never the default.
+        assert!(tag_unless_default(real, None).is_some());
+        // A test dir is never the default dir.
+        let d = test_dir("account");
+        assert!(key_account(&d).starts_with("db-key-"));
+        assert_eq!(key_account(&d).len(), "db-key-".len() + 12);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tighten_makes_dirs_0700_and_files_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = test_dir("tighten");
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::create_dir_all(d.join("blobs")).unwrap();
+        fs::set_permissions(d.join("blobs"), fs::Permissions::from_mode(0o755)).unwrap();
+        for f in ["config.json", "pluck.log", "blobs/1.png"] {
+            fs::write(d.join(f), b"x").unwrap();
+            fs::set_permissions(d.join(f), fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        fs::write(d.join("already.json"), b"x").unwrap();
+        fs::set_permissions(d.join("already.json"), fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(tighten(&d), 5);
+        assert_eq!(mode(&d), 0o700);
+        assert_eq!(mode(&d.join("blobs")), 0o700);
+        assert_eq!(mode(&d.join("config.json")), 0o600);
+        assert_eq!(mode(&d.join("pluck.log")), 0o600);
+        assert_eq!(mode(&d.join("blobs/1.png")), 0o600);
+        assert_eq!(tighten(&d), 0, "a second pass changes nothing");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_tmp_with_wide_permissions_still_ends_up_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = test_dir("stale-tmp");
+        let p = d.join("items.json");
+        fs::write(tmp_path(&p), b"old").unwrap();
+        fs::set_permissions(tmp_path(&p), fs::Permissions::from_mode(0o644)).unwrap();
+        atomic_write(&p, b"new").unwrap();
+        assert_eq!(
+            fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

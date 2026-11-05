@@ -354,13 +354,26 @@ pub fn start_capture() {
     advance_next_id(items.iter().map(|e| e.id).max().unwrap_or(0));
     let secret_refs = secrets::load_metadata();
     advance_next_id(secret_refs.iter().map(|s| s.id).max().unwrap_or(0));
-    sweep_orphan_blobs(&items);
+    let open = crypto::available();
+    if open {
+        sweep_orphan_blobs(&items);
+    } else {
+        say!("store: closed, no key: nothing is read, moved, swept or written");
+    }
+    say!(
+        "store: {} items ({} pinned), {} secrets loaded",
+        items.len(),
+        items.iter().filter(|i| i.pinned).count(),
+        secret_refs.len()
+    );
     {
         let mut s = lock(state());
         s.items = items;
         s.secrets = secret_refs;
     }
-    save_items();
+    if open {
+        save_items();
+    }
     bump_generation();
 
     if isolated() {
@@ -1074,6 +1087,10 @@ fn items_path() -> Option<PathBuf> {
 
 fn load_items() -> Option<Vec<Item>> {
     let p = items_path()?;
+    if !crypto::available() {
+        // No key: the file is left exactly as it is (`crypto` logged why).
+        return None;
+    }
     let bytes = std::fs::read(&p).ok()?;
     if let Some(items) =
         crypto::decrypt(&bytes).and_then(|plain| serde_json::from_slice(&plain).ok())

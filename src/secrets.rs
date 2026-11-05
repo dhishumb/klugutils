@@ -1,5 +1,6 @@
 //! Secrets: the value lives in the OS keychain (one entry per secret,
-//! service `brand::KEYCHAIN_SERVICE`, account = the id), the label and
+//! service `brand::KEYCHAIN_SERVICE`, account = the id, or `<id>-<12 hex>`
+//! for a data dir other than `~/.pluck`, see `account`), the label and
 //! slot in `secrets.json` (encrypted like the other data files).
 
 use std::collections::HashMap;
@@ -34,8 +35,24 @@ pub fn service_of(r: &SecretRef) -> &str {
 }
 
 pub fn init() {
-    if let Err(e) = pick_default_store() {
+    if let Err(e) = crate::crypto::keychain_ready() {
         say!("no OS keychain available ({e}); secrets disabled");
+    }
+}
+
+/// The Keychain account of secret `id`'s value: the id for the default
+/// data dir (as every version wrote it), `<id>-<tag>` for any other
+/// (`paths::dir_tag`), so a scratch `$PLUCK_HOME` never reads, overwrites
+/// or deletes the user's values.
+pub fn account(id: u64) -> String {
+    let tag = crate::paths::dir().and_then(|d| crate::paths::dir_tag(&d));
+    account_with(id, tag.as_deref())
+}
+
+fn account_with(id: u64, tag: Option<&str>) -> String {
+    match tag {
+        None => id.to_string(),
+        Some(t) => format!("{id}-{t}"),
     }
 }
 
@@ -44,28 +61,29 @@ pub fn init() {
 // native store per platform straight into `keyring-core` instead.
 
 #[cfg(target_os = "macos")]
-fn pick_default_store() -> Result<(), keyring_core::Error> {
+pub(crate) fn pick_default_store() -> Result<(), keyring_core::Error> {
     use apple_native_keyring_store::keychain::Store;
     keyring_core::set_default_store(Store::new_with_configuration(&HashMap::new())?);
     Ok(())
 }
 
 #[cfg(target_os = "windows")]
-fn pick_default_store() -> Result<(), keyring_core::Error> {
+pub(crate) fn pick_default_store() -> Result<(), keyring_core::Error> {
     use windows_native_keyring_store::Store;
     keyring_core::set_default_store(Store::new_with_configuration(&HashMap::new())?);
     Ok(())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn pick_default_store() -> Result<(), keyring_core::Error> {
+pub(crate) fn pick_default_store() -> Result<(), keyring_core::Error> {
     Err(keyring_core::Error::PlatformFailure(std::sync::Arc::new(
         std::io::Error::other("no keychain store for this platform"),
     )))
 }
 
 fn entry(service: &str, id: u64) -> Result<Entry, String> {
-    Entry::new(service, &id.to_string()).map_err(|e| format!("{e}"))
+    crate::crypto::keychain_ready()?;
+    Entry::new(service, &account(id)).map_err(crate::crypto::describe)
 }
 
 /// Save `value` to the OS keychain under `id` (current service). Returns
@@ -73,7 +91,7 @@ fn entry(service: &str, id: u64) -> Result<Entry, String> {
 pub fn save(id: u64, value: &str) -> Result<(), String> {
     entry(KEYCHAIN_SERVICE, id)?
         .set_password(value)
-        .map_err(|e| format!("{e}"))
+        .map_err(crate::crypto::describe)
 }
 
 /// Fetch the value for `id` from the keychain service `service` (see
@@ -81,7 +99,7 @@ pub fn save(id: u64, value: &str) -> Result<(), String> {
 pub fn fetch_from(service: &str, id: u64) -> Result<String, String> {
     entry(service, id)?
         .get_password()
-        .map_err(|e| format!("{e}"))
+        .map_err(crate::crypto::describe)
 }
 
 /// Delete the value for `id` under `service`. Ignores "not found".
@@ -90,7 +108,7 @@ pub fn delete_from(service: &str, id: u64) -> Result<(), String> {
     match entry.delete_credential() {
         Ok(()) => Ok(()),
         Err(keyring_core::Error::NoEntry) => Ok(()),
-        Err(e) => Err(format!("{e}")),
+        Err(e) => Err(crate::crypto::describe(e)),
     }
 }
 
@@ -137,5 +155,18 @@ pub fn save_metadata(refs: &[SecretRef]) {
     }
     if let Err(e) = crate::paths::atomic_write(&p, &blob) {
         say!("failed to save secrets metadata: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_scratch_dir_tags_its_secret_accounts() {
+        assert_eq!(account_with(7, None), "7");
+        assert_eq!(account_with(7, Some("0123456789ab")), "7-0123456789ab");
+        // Under `cargo test` the data dir is never the default one.
+        assert_ne!(account(7), "7");
     }
 }

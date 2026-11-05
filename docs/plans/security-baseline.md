@@ -48,7 +48,16 @@ key or PEM file in the home directory, files other users can read.
   self-signed identity (`<product>-codesign`, made once by the existing
   `scripts/codesign-lib.sh` pattern; Pluck, Ply and Tatami already do),
   never ad hoc: an ad hoc signature changes every build and the Keychain
-  would prompt or refuse after each rebuild. Every binary that opens the
+  would prompt or refuse after each rebuild.
+  **The signing key itself must not be usable by every app**: since the
+  Keychain trusts whatever that identity signs, a program that can sign
+  with it can read the store key silently. Import it with
+  `security import ... -T /usr/bin/codesign` only: never `-A` and never
+  `-T /usr/bin/security`. `codesign` then asks once on the first signing
+  ("Always Allow"). Identities already made with `-A` keep their
+  certificate (so TCC grants and Keychain ACLs still match) and get
+  their private key's access list narrowed to codesign by the user once
+  in Keychain Access. Every binary that opens the
   store (CLI, daemon, app) is signed with that identity.
 - **Why not a public/private key pair.** The same process reads and
   writes the store, so an asymmetric pair adds nothing over a symmetric

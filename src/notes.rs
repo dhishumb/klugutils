@@ -217,7 +217,9 @@ pub fn generation() -> u64 {
 /// `notes.json.corrupt`, never overwritten, and Pluck starts with none.
 pub fn init() {
     let mut list = Vec::new();
-    if let Some(p) = path() {
+    if !crypto::available() {
+        say!("notes: closed, no key; {NOTES_FILE} is left as it is");
+    } else if let Some(p) = path() {
         match read_file(&p, crypto::decrypt) {
             Ok(l) => list = l,
             Err(e) => {

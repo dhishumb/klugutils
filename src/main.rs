@@ -17,6 +17,7 @@ mod paste;
 mod paths;
 mod platform;
 mod ply;
+mod recovery;
 mod secrets;
 mod settings;
 mod settings_app;
@@ -74,6 +75,9 @@ pub enum Event {
 }
 
 fn main() {
+    // Owner-only from the first file on: data dir 0700, files 0600, the
+    // socket 0600 (docs/security.md).
+    set_umask();
     // Parse first: the installer smoke-tests with `--version`, and no
     // client command may spin up a window, a clipboard watcher, or touch
     // the store files. Only a bare `pluck` looks at its surroundings
@@ -116,6 +120,14 @@ fn main() {
     }
 }
 
+fn set_umask() {
+    #[cfg(unix)]
+    // SAFETY: umask only changes this process's file-creation mask.
+    unsafe {
+        libc::umask(0o077);
+    }
+}
+
 /// A client writing to a closed pipe (`pluck status | head -1`) should
 /// end quietly, as `ls` or `cat` do, instead of panicking in `println!`.
 /// Rust ignores SIGPIPE by default; clients only (the daemon writes to
@@ -150,16 +162,28 @@ fn run_daemon() {
         env!("CARGO_PKG_VERSION"),
         std::process::id()
     );
-    // Before anything reads config.json, the .key or the store: on the
-    // first start after the 3.0 rename this seeds the data dir from the
-    // old one (`migrate`).
-    migrate::run();
+    // Owner-only modes on what earlier versions (or launchd) created.
+    if let Some(dir) = paths::dir() {
+        let n = paths::tighten(&dir);
+        if n > 0 {
+            say!("modes: tightened {n} entries under {} to 0700/0600", dir.display());
+        }
+    }
+    // The store key, before anything reads the store: the Keychain item,
+    // moving a pre-3.17 `.key` into it once (`crypto::resolve`).
+    secrets::init();
+    let key = crypto::init(crypto::Mode::Owner);
+    say!("store key: {}", key.note);
+    // On the first start after the 3.0 rename this seeds the data dir
+    // from the old one (`migrate`), under the key above.
+    migrate::run(key.key());
+    if let Some(k) = key.key() {
+        recovery::seal_on_start(&k);
+    }
     if !paths::home_overridden() && launchagent::legacy_agent_loaded() {
         say!("{}", launchagent::legacy_agent_warning());
     }
     let cfg = config::init();
-
-    secrets::init();
     store::start_capture();
     notes::init();
     ipc::serve();

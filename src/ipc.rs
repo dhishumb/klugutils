@@ -462,7 +462,30 @@ mod imp {
             .expect("spawn ipc thread");
     }
 
+    /// The peer runs as this user (the socket is 0600 in a 0700 dir, so
+    /// this is a second check). Off macOS: true (no `getpeereid` wired).
+    fn peer_is_us(stream: &UnixStream) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::fd::AsRawFd;
+            let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
+            // SAFETY: getpeereid writes two integers for a valid socket fd.
+            let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+            // SAFETY: getuid has no preconditions.
+            rc == 0 && uid == unsafe { libc::getuid() }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = stream;
+            true
+        }
+    }
+
     fn connection(stream: UnixStream) {
+        if !peer_is_us(&stream) {
+            say!("ipc: refused a connection from another user");
+            return;
+        }
         let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
         let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
         let mut line = Vec::new();

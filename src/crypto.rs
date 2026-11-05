@@ -1,14 +1,31 @@
 //! At-rest encryption for the persisted files (`items.json`, the image
-//! blobs, `secrets.json`).
+//! blobs, `notes.json`, `secrets.json`, `artifactory.json`).
 //!
-//! - Key: 32 random bytes generated once and stored in `~/.pluck/.key`
-//!   with mode `0600` (owner-only). On Unix the file permissions are the
-//!   primary access control. We avoid the OS keychain for the *encryption
-//!   key itself* because `cargo run` rebuilds change the binary identity
-//!   and macOS Keychain Services then refuses to hand the entry back —
-//!   awful dev experience. Individual user-defined Secrets still live in
-//!   the keychain (one entry per secret, accessed by the same binary in
-//!   the same session).
+//! - Key: 32 random bytes, made once per data dir and kept in the macOS
+//!   login keychain as a generic password: service `dev.dhishumb.pluck`,
+//!   account `db-key` for the default `~/.pluck`, `db-key-<12 hex>` for
+//!   any other data dir (`paths::key_account`), so a scratch
+//!   `$PLUCK_HOME` never touches the user's item. No key file on disk.
+//!   Up to 3.16 the key lived in `~/.pluck/.key` because ad hoc
+//!   `cargo run` builds change the binary identity and the Keychain then
+//!   refuses the item; every installed binary is now signed with the
+//!   stable `pluck-codesign` identity (`scripts/codesign-lib.sh`), whose
+//!   designated requirement survives rebuilds, so the item's ACL keeps
+//!   trusting it. Dev builds against a scratch dir make their own item
+//!   (or use `PLUCK_TEST_KEY`, debug builds only).
+//! - Accessibility: `keyring_core`'s macOS store writes to the login
+//!   keychain (a file-based keychain, never iCloud synced, locked when
+//!   the user's session locks it). `WhenUnlockedThisDeviceOnly` exists
+//!   only for the data-protection keychain, which needs an entitlement a
+//!   self-signed binary cannot carry, so it is not set.
+//! - Migration (`resolve`): a `.key` left by 3.16 or earlier is written
+//!   into the item, read back, proved against an existing encrypted file,
+//!   and only then deleted. Any failure keeps `.key` and keeps using it.
+//! - No Keychain and no `.key`: the store stays closed (nothing is read,
+//!   moved aside or written). Never plaintext, never a new key file.
+//! - Encrypted data with no item, or an item that does not open it: the
+//!   store stays closed and nothing is overwritten (`pluck store recover`
+//!   or `pluck store import` restores it).
 //! - AEAD: XChaCha20-Poly1305 with a fresh random 24-byte nonce per write.
 //! - File format: `b"HRDR1\0" | nonce(24) | ciphertext+tag`.
 //!
@@ -16,6 +33,7 @@
 //! header — callers can use that to fall back to a legacy plaintext-JSON
 //! parse for one-time migration.
 
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use chacha20poly1305::aead::rand_core::RngCore;
@@ -24,9 +42,453 @@ use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 
 const MAGIC: &[u8; 6] = b"HRDR1\0";
 const NONCE_LEN: usize = 24;
+/// The pre-3.17 key file, read only to move it into the Keychain.
 pub(crate) const KEY_FILE: &str = ".key";
+/// Keychain service of the data key (the Secret values keep theirs,
+/// `brand::KEYCHAIN_SERVICE`).
+pub const KEY_SERVICE: &str = crate::brand::DATA_KEY_SERVICE;
+/// Debug builds only, and only with `$PLUCK_HOME` set: 64 hex digits used
+/// as the key instead of the Keychain (the end-to-end tests). A release
+/// build ignores it.
+pub const TEST_KEY_ENV: &str = "PLUCK_TEST_KEY";
 
-static KEY: OnceLock<Option<[u8; 32]>> = OnceLock::new();
+/// The data files whose header proves a key: the first that exists and
+/// is encrypted is decrypted with a candidate key before anything is
+/// deleted or trusted.
+pub const PROBE_FILES: &[&str] = &[
+    "items.json",
+    "notes.json",
+    "secrets.json",
+    "artifactory.json",
+];
+
+/// A Keychain (or a test double): generic passwords by service and
+/// account. Errors are short descriptions without any secret material.
+pub trait Vault {
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, String>;
+    fn set(&self, service: &str, account: &str, value: &str) -> Result<(), String>;
+    /// Ok when there was nothing to delete.
+    fn delete(&self, service: &str, account: &str) -> Result<(), String>;
+}
+
+/// The OS keychain through `keyring_core` (the login keychain on macOS).
+pub struct Keychain;
+
+/// Set `keyring_core`'s default store once per process.
+pub fn keychain_ready() -> Result<(), String> {
+    static READY: OnceLock<Result<(), String>> = OnceLock::new();
+    READY
+        .get_or_init(|| crate::secrets::pick_default_store().map_err(describe))
+        .clone()
+}
+
+/// A keychain error in words, never with the item's bytes.
+pub fn describe(e: keyring_core::Error) -> String {
+    use keyring_core::Error as E;
+    match e {
+        E::NoStorageAccess(p) => format!("no access to the Keychain: {p}"),
+        E::PlatformFailure(p) => format!("Keychain failure: {p}"),
+        E::NoEntry => "no such Keychain item".into(),
+        E::BadEncoding(_) | E::BadDataFormat(..) => "the Keychain item is not text".into(),
+        E::NoDefaultStore => "no Keychain on this platform".into(),
+        E::Ambiguous(v) => format!("{} Keychain items match", v.len()),
+        other => other.to_string(),
+    }
+}
+
+impl Keychain {
+    fn entry(service: &str, account: &str) -> Result<keyring_core::Entry, String> {
+        keychain_ready()?;
+        keyring_core::Entry::new(service, account).map_err(describe)
+    }
+}
+
+impl Vault for Keychain {
+    fn get(&self, service: &str, account: &str) -> Result<Option<String>, String> {
+        match Self::entry(service, account)?.get_password() {
+            Ok(v) => Ok(Some(v)),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
+            Err(e) => Err(describe(e)),
+        }
+    }
+    fn set(&self, service: &str, account: &str, value: &str) -> Result<(), String> {
+        Self::entry(service, account)?
+            .set_password(value)
+            .map_err(describe)
+    }
+    fn delete(&self, service: &str, account: &str) -> Result<(), String> {
+        match Self::entry(service, account)?.delete_credential() {
+            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
+            Err(e) => Err(describe(e)),
+        }
+    }
+}
+
+/// Where the key came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The Keychain item (the normal case).
+    Keychain,
+    /// `.key`, still on disk: its move into the Keychain failed or is
+    /// pending (a client never moves it; the daemon does at start).
+    KeyFile,
+    /// `PLUCK_TEST_KEY` or a unit test's fixed key.
+    Test,
+    /// No key: the encrypted files are not opened.
+    Closed,
+}
+
+/// Who resolves the key. Only the owner of the data dir (the daemon, or
+/// `pluck store import` / `recover` holding the instance lock) moves
+/// `.key` or makes a new key; everyone else only reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Owner,
+    ReadOnly,
+}
+
+/// The resolved key and one line about it (for the log and `pluck
+/// doctor`; never key material).
+pub struct KeyState {
+    key: Option<zeroize::Zeroizing<[u8; 32]>>,
+    pub source: Source,
+    pub account: String,
+    pub note: String,
+}
+
+impl std::fmt::Debug for KeyState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyState")
+            .field("key", &self.key.as_ref().map(|_| "(hidden)"))
+            .field("source", &self.source)
+            .field("account", &self.account)
+            .field("note", &self.note)
+            .finish()
+    }
+}
+
+impl KeyState {
+    fn with(key: [u8; 32], source: Source, account: &str, note: String) -> KeyState {
+        KeyState {
+            key: Some(zeroize::Zeroizing::new(key)),
+            source,
+            account: account.to_string(),
+            note,
+        }
+    }
+    fn closed(account: &str, note: String) -> KeyState {
+        KeyState {
+            key: None,
+            source: Source::Closed,
+            account: account.to_string(),
+            note,
+        }
+    }
+    pub fn key(&self) -> Option<[u8; 32]> {
+        self.key.as_deref().copied()
+    }
+}
+
+/// The line for encrypted data with no Keychain item (shared wording with
+/// Kludge 7.0, docs/plans/pluck-move-mac.md).
+pub fn no_item_line(account: &str) -> String {
+    format!(
+        "the store is encrypted but this Mac's Keychain has no key for it (account {account}); \
+         restore it with: pluck store recover, or pluck store import <export>"
+    )
+}
+
+/// The line for an item whose key does not open the data.
+pub fn wrong_item_line(account: &str) -> String {
+    format!(
+        "this Mac's Keychain key does not open the store (account {account}); \
+         restore it with: pluck store recover, or pluck store import <export>"
+    )
+}
+
+/// The encrypted files in `dir` that prove a key: `PROBE_FILES` that
+/// exist with the header, then the first image blob. (name, bytes).
+pub fn probes(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut out: Vec<(String, Vec<u8>)> = PROBE_FILES
+        .iter()
+        .filter_map(|n| {
+            let b = std::fs::read(dir.join(n)).ok()?;
+            has_magic(&b).then(|| (n.to_string(), b))
+        })
+        .collect();
+    let blobs = dir.join(crate::paths::BLOBS_DIR);
+    if let Ok(rd) = std::fs::read_dir(&blobs) {
+        let mut names: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        names.sort();
+        if let Some((p, b)) = names
+            .into_iter()
+            .find_map(|p| std::fs::read(&p).ok().filter(|b| has_magic(b)).map(|b| (p, b)))
+        {
+            let name = p
+                .file_name()
+                .map(|n| format!("{}/{}", crate::paths::BLOBS_DIR, n.to_string_lossy()))
+                .unwrap_or_default();
+            out.push((name, b));
+        }
+    }
+    out
+}
+
+/// `key` opens every probe (true when there are none).
+pub fn opens(key: &[u8; 32], probes: &[(String, Vec<u8>)]) -> bool {
+    probes.iter().all(|(_, b)| decrypt_with(key, b).is_some())
+}
+
+fn probe_names(probes: &[(String, Vec<u8>)]) -> String {
+    if probes.is_empty() {
+        "no encrypted file yet".into()
+    } else {
+        let names: Vec<&str> = probes.iter().map(|(n, _)| n.as_str()).collect();
+        format!("checked against {}", names.join(", "))
+    }
+}
+
+/// Find this data dir's key (see the module docs). Pure apart from `dir`
+/// and `vault`, so every branch is tested with a fake vault.
+pub fn resolve(dir: &Path, account: &str, vault: &dyn Vault, mode: Mode) -> KeyState {
+    let key_path = dir.join(KEY_FILE);
+    let file_key = std::fs::read_to_string(&key_path)
+        .ok()
+        .and_then(|s| parse_key(&s));
+    let probes = probes(dir);
+    let item = vault.get(KEY_SERVICE, account);
+    match item {
+        Err(why) => match file_key {
+            Some(f) => KeyState::with(
+                f,
+                Source::KeyFile,
+                account,
+                format!("the Keychain is unavailable ({why}); still using .key"),
+            ),
+            None => KeyState::closed(
+                account,
+                format!(
+                    "the store key is in the macOS Keychain, which is unavailable here ({why}); \
+                     the store stays closed"
+                ),
+            ),
+        },
+        Ok(Some(text)) => {
+            let Some(k) = parse_key(&text) else {
+                return match file_key {
+                    Some(f) => KeyState::with(
+                        f,
+                        Source::KeyFile,
+                        account,
+                        format!("the Keychain item (account {account}) is not a key; still using .key"),
+                    ),
+                    None => KeyState::closed(account, wrong_item_line(account)),
+                };
+            };
+            match file_key {
+                Some(f) if f == k => {
+                    if mode == Mode::Owner {
+                        match remove_key_file(&key_path) {
+                            Ok(()) => KeyState::with(
+                                k,
+                                Source::Keychain,
+                                account,
+                                format!("Keychain (account {account}); deleted .key, which held the same key"),
+                            ),
+                            Err(e) => KeyState::with(
+                                k,
+                                Source::Keychain,
+                                account,
+                                format!("Keychain (account {account}); could not delete .key ({e})"),
+                            ),
+                        }
+                    } else {
+                        KeyState::with(k, Source::Keychain, account, format!("Keychain (account {account})"))
+                    }
+                }
+                Some(f) => {
+                    if !probes.is_empty() && opens(&k, &probes) {
+                        KeyState::with(
+                            k,
+                            Source::Keychain,
+                            account,
+                            format!(
+                                "Keychain (account {account}); a different .key was left in place, untouched"
+                            ),
+                        )
+                    } else if opens(&f, &probes) {
+                        KeyState::with(
+                            f,
+                            Source::KeyFile,
+                            account,
+                            format!(
+                                "the Keychain item (account {account}) does not open the store; \
+                                 still using .key (the item is left as it is)"
+                            ),
+                        )
+                    } else {
+                        KeyState::closed(account, wrong_item_line(account))
+                    }
+                }
+                None if opens(&k, &probes) => {
+                    KeyState::with(k, Source::Keychain, account, format!("Keychain (account {account})"))
+                }
+                None => KeyState::closed(account, wrong_item_line(account)),
+            }
+        }
+        Ok(None) => match file_key {
+            Some(f) if mode == Mode::Owner => move_into_keychain(f, &key_path, account, vault, &probes),
+            Some(f) => KeyState::with(
+                f,
+                Source::KeyFile,
+                account,
+                "still in .key; the daemon moves it into the Keychain at its next start".into(),
+            ),
+            None if !probes.is_empty() => KeyState::closed(account, no_item_line(account)),
+            None if mode == Mode::Owner => {
+                let k = random_key();
+                match store_and_check(vault, account, &k) {
+                    Ok(()) => KeyState::with(
+                        k,
+                        Source::Keychain,
+                        account,
+                        format!("made a new store key in the Keychain (account {account})"),
+                    ),
+                    Err(e) => KeyState::closed(
+                        account,
+                        format!("could not keep a new store key in the Keychain ({e}); the store stays closed"),
+                    ),
+                }
+            }
+            None => KeyState::closed(
+                account,
+                "no store key yet (the daemon makes one at its first start)".into(),
+            ),
+        },
+    }
+}
+
+/// Write `k` as the item and read it back.
+fn store_and_check(vault: &dyn Vault, account: &str, k: &[u8; 32]) -> Result<(), String> {
+    vault.set(KEY_SERVICE, account, &key_file_text(k))?;
+    let back = vault
+        .get(KEY_SERVICE, account)?
+        .ok_or("the item was not there when read back")?;
+    if parse_key(&back) != Some(*k) {
+        return Err("the item read back differs".into());
+    }
+    Ok(())
+}
+
+/// The one-time move of `.key` into the Keychain: write the item, read
+/// it back, prove the read-back key opens the encrypted files, then
+/// delete `.key`. Any failure keeps `.key` (and removes an item this
+/// call wrote).
+fn move_into_keychain(
+    f: [u8; 32],
+    key_path: &Path,
+    account: &str,
+    vault: &dyn Vault,
+    probes: &[(String, Vec<u8>)],
+) -> KeyState {
+    let keep = |why: String| {
+        KeyState::with(
+            f,
+            Source::KeyFile,
+            account,
+            format!("could not move .key into the Keychain ({why}); keeping .key and using it"),
+        )
+    };
+    if !opens(&f, probes) {
+        return keep(".key does not open the encrypted files".into());
+    }
+    if let Err(e) = store_and_check(vault, account, &f) {
+        let _ = vault.delete(KEY_SERVICE, account);
+        return keep(e);
+    }
+    if let Err(e) = remove_key_file(key_path) {
+        // The item is right; the file stays until the next start retries.
+        return KeyState::with(
+            f,
+            Source::Keychain,
+            account,
+            format!("moved the key into the Keychain (account {account}), but could not delete .key ({e})"),
+        );
+    }
+    KeyState::with(
+        f,
+        Source::Keychain,
+        account,
+        format!(
+            "moved .key into the Keychain (service {KEY_SERVICE}, account {account}), {}; .key deleted",
+            probe_names(probes)
+        ),
+    )
+}
+
+fn remove_key_file(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(path)?;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let _ = std::fs::remove_file(PathBuf::from(tmp));
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && let Ok(d) = std::fs::File::open(parent)
+    {
+        let _ = d.sync_all();
+    }
+    Ok(())
+}
+
+static STATE: OnceLock<KeyState> = OnceLock::new();
+
+/// Resolve this process's key once (the first `mode` wins). The daemon
+/// calls it with `Owner` at start; anything else that reads the files
+/// gets `ReadOnly` on first use.
+pub fn init(mode: Mode) -> &'static KeyState {
+    STATE.get_or_init(|| load(mode))
+}
+
+/// The resolved key state (resolving it read-only if nobody has).
+pub fn state() -> &'static KeyState {
+    init(Mode::ReadOnly)
+}
+
+/// The store can be opened (a key was found).
+pub fn available() -> bool {
+    state().key.is_some()
+}
+
+#[cfg(test)]
+fn load(_mode: Mode) -> KeyState {
+    // Unit tests never touch the Keychain.
+    KeyState::with(UNIT_TEST_KEY, Source::Test, "test", "unit test key".into())
+}
+
+/// The fixed key `encrypt`/`decrypt` use under `cargo test`.
+#[cfg(test)]
+pub(crate) const UNIT_TEST_KEY: [u8; 32] = [0x5a; 32];
+
+#[cfg(not(test))]
+fn load(mode: Mode) -> KeyState {
+    let Some(dir) = crate::paths::dir() else {
+        return KeyState::closed("db-key", "no home directory".into());
+    };
+    let account = crate::paths::key_account(&dir);
+    if let Some(k) = test_override() {
+        return KeyState::with(k, Source::Test, &account, format!("{TEST_KEY_ENV} (debug build)"));
+    }
+    resolve(&dir, &account, &Keychain, mode)
+}
+
+/// `PLUCK_TEST_KEY`, honoured only by a debug build with `$PLUCK_HOME` set.
+#[cfg(not(test))]
+fn test_override() -> Option<[u8; 32]> {
+    if !cfg!(debug_assertions) || !crate::paths::home_overridden() {
+        return None;
+    }
+    parse_key(&std::env::var(TEST_KEY_ENV).ok()?)
+}
 
 /// A `.key` file's contents (64 hex digits, surrounding whitespace
 /// ignored) as a key.
@@ -35,7 +497,7 @@ pub(crate) fn parse_key(text: &str) -> Option<[u8; 32]> {
     <[u8; 32]>::try_from(bytes.as_slice()).ok()
 }
 
-/// What a `.key` file holds for `key`.
+/// The hex text of `key`, as the Keychain item (and `.key`) holds it.
 pub(crate) fn key_file_text(key: &[u8; 32]) -> String {
     to_hex(key)
 }
@@ -46,29 +508,15 @@ pub(crate) fn random_key() -> [u8; 32] {
     k
 }
 
-fn load_or_create_key() -> Option<[u8; 32]> {
-    let path = crate::paths::file(KEY_FILE)?;
-    if let Ok(s) = std::fs::read_to_string(&path) {
-        if let Some(k) = parse_key(&s) {
-            return Some(k);
-        }
-        say!("encryption key file is malformed; regenerating");
-    }
-    let k = random_key();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    // Created 0600 from the first byte (atomic_write), never readable by
-    // others even briefly.
-    if let Err(e) = crate::paths::atomic_write(&path, key_file_text(&k).as_bytes()) {
-        say!("failed to write key file: {e}");
-        return None;
-    }
-    Some(k)
+fn key() -> Option<[u8; 32]> {
+    state().key()
 }
 
-fn key() -> Option<[u8; 32]> {
-    *KEY.get_or_init(load_or_create_key)
+/// `n` random bytes (salts, nonces).
+pub fn random_bytes<const N: usize>() -> [u8; N] {
+    let mut b = [0u8; N];
+    OsRng.fill_bytes(&mut b);
+    b
 }
 
 pub fn encrypt(plaintext: &[u8]) -> Option<Vec<u8>> {

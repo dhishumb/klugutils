@@ -51,8 +51,22 @@ fn rotated_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
+/// Owner-only (0600), also when an earlier version left it wider.
 fn open_append(path: &Path) -> io::Result<File> {
-    OpenOptions::new().create(true).append(true).open(path)
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        opts.mode(0o600);
+        let f = opts.open(path)?;
+        f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        Ok(f)
+    }
+    #[cfg(not(unix))]
+    {
+        opts.open(path)
+    }
 }
 
 /// The log file plus the line state needed to prefix timestamps across

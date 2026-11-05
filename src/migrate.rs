@@ -7,10 +7,10 @@
 //! does, and `~/.hoarder` has no `MIGRATED-TO-PLUCK` marker; otherwise it
 //! does nothing, so it is idempotent. When it acts:
 //!
-//! - `.key` is copied (when `~/.pluck` has none yet), so everything,
-//!   image blobs included, decrypts unchanged. If `~/.pluck` already has a
-//!   different key, each file is decrypted with the old key and encrypted
-//!   with the new one instead.
+//! - Everything is written under `~/.pluck`'s own key (since 3.17.0 the
+//!   Keychain item `crypto::init` resolved before this runs): each file is
+//!   decrypted with the old `.key` and encrypted with that key. Only when
+//!   no key is given (tests) is the old `.key` copied as before.
 //! - Items: a 2.7+ `items.json` is carried over as is; the older
 //!   `permanent.json` (→ `pinned: true`) + `history.json` (→ `pinned:
 //!   false`) pair is converted. Encrypted and pre-encryption plaintext
@@ -69,8 +69,12 @@ pub struct Report {
 
 /// Run the migration for the real data dirs and log the outcome. A
 /// scratch daemon (`$PLUCK_HOME`) is never seeded with the user's data.
-pub fn run() {
+pub fn run(key: Option<[u8; 32]>) {
     if paths::home_overridden() {
+        return;
+    }
+    if key.is_none() {
+        // No store key (no Keychain): never seed a key file instead.
         return;
     }
     let Some(home) = directories::BaseDirs::new().map(|b| b.home_dir().to_path_buf()) else {
@@ -80,7 +84,7 @@ pub fn run() {
         return;
     };
     let old_dir = home.join(legacy::DATA_DIR);
-    match migrate_dir(&old_dir, &new_dir, &now_stamp()) {
+    match migrate_dir(&old_dir, &new_dir, &now_stamp(), key) {
         Ok(None) => {}
         Ok(Some(r)) => {
             say!(
@@ -133,8 +137,14 @@ fn now_stamp() -> String {
 }
 
 /// Move `old`'s data into `new` (see the module docs). Ok(None) when there
-/// is nothing to do. `when` goes into the marker.
-pub fn migrate_dir(old: &Path, new: &Path, when: &str) -> Result<Option<Report>, String> {
+/// is nothing to do. `when` goes into the marker. `given`: the new dir's
+/// key (the Keychain's); None reads or makes `new/.key` (tests).
+pub fn migrate_dir(
+    old: &Path,
+    new: &Path,
+    when: &str,
+    given: Option<[u8; 32]>,
+) -> Result<Option<Report>, String> {
     if new.join(ITEMS_FILE).exists() || !old.is_dir() || old.join(MARKER_FILE).exists() {
         return Ok(None);
     }
@@ -144,7 +154,7 @@ pub fn migrate_dir(old: &Path, new: &Path, when: &str) -> Result<Option<Report>,
     // Keys first: everything below is written with `new_key`.
     let old_key = read_key(&old.join(crypto::KEY_FILE));
     let new_key_path = new.join(crypto::KEY_FILE);
-    let new_key = match read_key(&new_key_path) {
+    let new_key = match given.or_else(|| read_key(&new_key_path)) {
         Some(k) => k,
         None => {
             let k = old_key.unwrap_or_else(crypto::random_key);
@@ -460,13 +470,30 @@ mod tests {
     }
 
     #[test]
+    fn with_the_keychain_key_given_no_key_file_is_written() {
+        let root = paths::test_dir("migrate-given");
+        let (old, new) = (root.join("old"), root.join("new"));
+        legacy_fixture(&old);
+        let kc = [3u8; 32];
+        let r = migrate_dir(&old, &new, "now", Some(kc))
+            .unwrap()
+            .expect("migrated");
+        assert_eq!(r.items, 4);
+        assert!(!r.key_copied);
+        assert!(!new.join(crypto::KEY_FILE).exists(), "no .key in the new dir");
+        let items: Vec<Item> = serde_json::from_slice(&dec(&kc, &new.join(ITEMS_FILE))).unwrap();
+        assert_eq!(items.len(), 4);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_legacy_dir_moves_over_and_a_second_run_is_a_noop() {
         let root = paths::test_dir("migrate-full");
         let (old, new) = (root.join("old"), root.join("new"));
         legacy_fixture(&old);
         let before = snapshot(&old);
 
-        let r = migrate_dir(&old, &new, "2026-10-24 10:00:00.000")
+        let r = migrate_dir(&old, &new, "2026-10-24 10:00:00.000", None)
             .unwrap()
             .expect("migrated");
         assert_eq!((r.items, r.pinned, r.secrets, r.blobs), (4, 1, 1, 0));
@@ -520,11 +547,11 @@ mod tests {
 
         // Second run: nothing to do, nothing rewritten.
         let new_before = snapshot(&new);
-        assert_eq!(migrate_dir(&old, &new, "later").unwrap(), None);
+        assert_eq!(migrate_dir(&old, &new, "later", None).unwrap(), None);
         assert_eq!(snapshot(&new), new_before);
         // Even with items.json gone, the marker stops a re-import.
         fs::remove_file(new.join(ITEMS_FILE)).unwrap();
-        assert_eq!(migrate_dir(&old, &new, "later").unwrap(), None);
+        assert_eq!(migrate_dir(&old, &new, "later", None).unwrap(), None);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -584,7 +611,7 @@ mod tests {
         // The old pair is ignored when items.json exists.
         fs::write(old.join(LEGACY_HISTORY), b"[]").unwrap();
 
-        let r = migrate_dir(&old, &new, "now").unwrap().expect("migrated");
+        let r = migrate_dir(&old, &new, "now", None).unwrap().expect("migrated");
         assert_eq!((r.items, r.pinned, r.blobs, r.secrets), (2, 1, 1, 0));
         assert!(!r.key_copied, "the existing key is kept");
         assert_eq!(read_key(&new.join(crypto::KEY_FILE)), Some(new_key));
@@ -617,7 +644,7 @@ mod tests {
             br#"[{"id":4,"text":"plain","captured_at":{"secs_since_epoch":1,"nanos_since_epoch":0}}]"#,
         )
         .unwrap();
-        let r = migrate_dir(&old, &new, "now").unwrap().expect("migrated");
+        let r = migrate_dir(&old, &new, "now", None).unwrap().expect("migrated");
         assert_eq!((r.items, r.pinned), (1, 1));
         assert_eq!(r.skipped.len(), 1);
         assert!(r.skipped[0].starts_with(LEGACY_HISTORY), "{:?}", r.skipped);
@@ -634,7 +661,7 @@ mod tests {
     fn nothing_happens_without_a_legacy_dir() {
         let root = paths::test_dir("migrate-none");
         let (old, new) = (root.join("old"), root.join("new"));
-        assert_eq!(migrate_dir(&old, &new, "now").unwrap(), None);
+        assert_eq!(migrate_dir(&old, &new, "now", None).unwrap(), None);
         assert!(!new.exists(), "no data dir created");
         let _ = fs::remove_dir_all(&root);
     }

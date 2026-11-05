@@ -28,6 +28,9 @@ pub const BUNDLE_ID: &str = "com.dhishumb.pluck";
 pub const AGENT_LABEL: &str = "com.dhishumb.pluck";
 /// Keychain service the secret values are stored under.
 pub const KEYCHAIN_SERVICE: &str = "Pluck";
+/// Keychain service of the data files' key (3.17.0; account `db-key`,
+/// see `paths::key_account`).
+pub const DATA_KEY_SERVICE: &str = "dev.dhishumb.pluck";
 /// The data directory's name under `$HOME`.
 pub const DATA_DIR: &str = ".pluck";
 /// Overrides `~/.pluck` (tests, scratch daemons).
