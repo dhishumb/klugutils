@@ -102,11 +102,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v2.0.3             # optional: pin to the latest tagged release
+git checkout v2.0.4             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v2.0.3 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v2.0.4 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -237,8 +237,13 @@ call never waits on it (it fails with the line that names `store
 unlock`). Before a release first changes the store (encrypting it,
 bumping its schema) issei keeps it as it was beside it, encrypted under
 the same key, as `issei.db.pre-<version>` (the last two stay), and it
-never does so under a running issei; `issei store check` is the dry run
-of all that, which the installer prints before it swaps anything. Over SSH, or with the keychain locked, issei says so and does
+never does so under a running issei. The 2.0 migration keeps the
+plaintext beside the encrypted store as `issei.db.rollback-1x` until
+`issei doctor` has seen the new issei open it, and the installer puts it
+back in place (with the previous binary) if that check fails; `issei
+store check` is the dry run of all that, which the installer prints
+before it swaps anything, and it names a rollback copy still lying
+there. Over SSH, or with the keychain locked, issei says so and does
 not open the store. Keep a way back in: `pluck recovery create` once, and issei
 seals its key to that recovery key (`store seal`); `store recover` puts
 it back into a new Mac's keychain, and `store export` / `store import`

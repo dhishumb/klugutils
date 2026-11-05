@@ -654,9 +654,13 @@ fn doctor(apply: bool, json: bool) -> anyhow::Result<()> {
         cfg.save(&db)?;
         applied = true;
     }
+    // This issei opened the store and did its work: the post-check of
+    // an upgrade. The plaintext kept for a rollback can go now.
+    let cleared = crate::db::upgrade::clear_rollback(db.root())?;
     if json {
         let mut v = cli_out::doctor_json(&report, &verdict, applied);
         v["store"] = cli_out::store_json(db.root());
+        v["store"]["rollback_deleted"] = serde_json::json!(cleared);
         print_json(&v);
         return Ok(());
     }
@@ -664,6 +668,12 @@ fn doctor(apply: bool, json: bool) -> anyhow::Result<()> {
         println!("{l}");
     }
     println!("{}", cli_out::store_line(db.root()));
+    if let Some(p) = cleared {
+        println!(
+            "store: the plaintext copy from before the migration ({}) is deleted",
+            p.display()
+        );
+    }
     Ok(())
 }
 
@@ -823,7 +833,7 @@ pub enum StoreCmd {
     /// migration is tried on a scratch copy and thrown away; nothing
     /// else changes. Exit 1 when something stands in the way.
     Check {
-        /// `{"path","exists","encrypted","schema","schema_wanted","tables","rows","key_account","key_readable","key_error","holders":[{"pid","what"}],"dry_run","would_encrypt","would_migrate_schema","backup","ok","reason"}`.
+        /// `{"path","exists","encrypted","schema","schema_wanted","tables","rows","key_account","key_readable","key_error","holders":[{"pid","what"}],"dry_run","would_encrypt","would_migrate_schema","backup","rollback","ok","reason"}`.
         #[arg(long)]
         json: bool,
     },

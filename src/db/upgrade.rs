@@ -20,6 +20,11 @@ use super::{Db, SCHEMA_VERSION, export_copy, is_plaintext, key, open_encrypted, 
 
 /// The name every pre-migration copy starts with.
 pub const BACKUP_PREFIX: &str = "issei.db.pre-";
+/// The plaintext store as it was before the 2.0 migration, kept until
+/// `issei doctor` has seen the new issei open the encrypted one (the
+/// installer puts it back in place if that fails). The one name the
+/// dhishumb tools use for it.
+pub const ROLLBACK: &str = "issei.db.rollback-1x";
 /// How many pre-migration copies stay.
 pub const KEEP: usize = 2;
 
@@ -91,6 +96,26 @@ pub fn in_use(holders: &[Holder]) -> anyhow::Error {
         "the store is in use by {}; it is left as it is until they are gone (quit the TUI, let the launch finish), then run issei again",
         holders_text(holders)
     )
+}
+
+/// `<root>/issei.db.rollback-1x`.
+pub fn rollback_path(root: &Path) -> PathBuf {
+    root.join(ROLLBACK)
+}
+
+/// Delete the rollback copy (with its sidecars): what `issei doctor`
+/// does once this issei has opened the encrypted store. Says which.
+pub fn clear_rollback(root: &Path) -> std::io::Result<Option<PathBuf>> {
+    let p = rollback_path(root);
+    if !p.exists() {
+        return Ok(None);
+    }
+    std::fs::remove_file(&p)?;
+    for side in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{side}", p.display()));
+    }
+    tracing::info!(path = %p.display(), "store: the plaintext copy from before the migration is deleted");
+    Ok(Some(p))
 }
 
 /// Where this issei keeps the store as it was before it first changed
@@ -168,6 +193,10 @@ pub struct Check {
     pub would_migrate_schema: bool,
     /// Where the copy from before the change would go, when one would.
     pub backup: Option<PathBuf>,
+    /// A plaintext copy from before the 2.0 migration that is still
+    /// here ([`ROLLBACK`]): an install that did not get to its
+    /// `doctor`. Named, never deleted here.
+    pub rollback: Option<PathBuf>,
     /// Nothing stands in the way of the next open.
     pub ok: bool,
     pub reason: Option<String>,
@@ -234,6 +263,12 @@ impl Check {
         } else {
             format!("would: {}", would.join("; "))
         });
+        if let Some(r) = &self.rollback {
+            out.push(format!(
+                "rollback copy: {} (the plaintext from before the migration; issei doctor deletes it once this issei opens the store)",
+                r.display()
+            ));
+        }
         out.push(if self.holders.is_empty() {
             "in use by: nobody".to_string()
         } else {
@@ -278,6 +313,7 @@ pub fn check(root: &Path) -> anyhow::Result<Check> {
         would_encrypt: false,
         would_migrate_schema: false,
         backup: None,
+        rollback: rollback_path(root).exists().then(|| rollback_path(root)),
         ok: false,
         reason: None,
     };

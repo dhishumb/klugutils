@@ -7,6 +7,36 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [2.0.4] — 2026-11-05
+
+**2.0.4** (patch): the 2.0 migration keeps the plaintext as
+`issei.db.rollback-1x` until `issei doctor` has passed, and the
+installer puts it back (with the previous binary) when its check fails
+after the migration, so the user is where they started.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.0.4 && ./scripts/install.sh
+--upgrade`. Nothing to run: the installer's last step, `issei doctor
+--apply`, deletes the rollback copy once it has opened the store.
+
+### Changed
+- **The plaintext is no longer deleted by the migrating open.** It is
+  renamed to `issei.db.rollback-1x` (0600, its WAL with it) beside the
+  encrypted store, and `issei doctor` (the installer's post-check)
+  deletes it once this issei has opened the store, saying so: `store:
+  the plaintext copy from before the migration (…) is deleted`
+  (`doctor --json`: `store.rollback_deleted`). A copy left by an
+  interrupted install is named by `store check` (`rollback copy: …`,
+  JSON `rollback`), by `doctor` and `doctor --json` (`store.rollback`),
+  and by a log line on every open; nothing deletes it silently.
+- **The installer's rollback restores the store too.** When the
+  post-check fails and the rollback copy is there, the previous binary
+  goes back, the encrypted store is set aside as
+  `issei.db.failed-<version>` and the plaintext goes back in its place.
+  Before, the previous issei (1.x) was left with a store it could not
+  read.
+
 ## [2.0.3] — 2026-11-05
 
 **2.0.3** (patch): an upgrade never leaves the issei you have worse off:

@@ -241,9 +241,11 @@ pub fn store_json(root: &std::path::Path) -> Value {
     let path = root.join("issei.db");
     let encrypted = path.exists() && !crate::db::is_plaintext(&path).unwrap_or(true);
     let keychain = key::load(root).ok().flatten().is_some();
+    let rollback = crate::db::upgrade::rollback_path(root);
     let mut v = json!({
         "path": path,
         "encrypted": encrypted,
+        "rollback": rollback.exists().then_some(rollback),
         "key": {
             "service": key::SERVICE,
             "account": key::account_for(root),
@@ -268,8 +270,17 @@ pub fn store_line(root: &std::path::Path) -> String {
     } else {
         "not created yet"
     };
+    let rollback = crate::db::upgrade::rollback_path(root);
+    let leftover = if rollback.exists() {
+        format!(
+            "; the plaintext copy from before the migration is still at {} (issei doctor deletes it)",
+            rollback.display()
+        )
+    } else {
+        String::new()
+    };
     format!(
-        "store: {how}; key in the Keychain ({} / {}); {}",
+        "store: {how}; key in the Keychain ({} / {}); {}{leftover}",
         key::SERVICE,
         key::account_for(root),
         recovery::status(root).line()

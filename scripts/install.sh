@@ -23,6 +23,10 @@
 #   SKIP_BUILD=1           ./scripts/install.sh   # reuse existing target/release/issei
 #   ISSEI_BIN=./issei      ./scripts/install.sh --upgrade   # release-tarball flow
 #
+# For the installer's own test of its rollback (never for an install):
+#   ISSEI_INSTALL_POSTCHECK="list --json"   # run this instead of `doctor --apply` after the swap
+#   ISSEI_INSTALL_FAIL_POSTCHECK=1          # and treat its result as a failure
+#
 # From a clone (the usual path for a private repo):
 #   git clone https://github.com/dhishumb/issei.git && cd issei
 #   ./scripts/install.sh            # first install
@@ -170,22 +174,48 @@ ok "installed $OLD_BIN"
 # setting is never changed. This is also the first open of the store by
 # the new build: it keeps issei.db.pre-<version> (the last two stay)
 # and migrates (a plaintext store is encrypted, the schema brought up).
-# If that open fails, the previous binary goes back.
+# The 2.0 migration keeps the plaintext beside the encrypted store as
+# issei.db.rollback-1x; `doctor` deletes it once it has passed. If this
+# post-check fails, the previous binary goes back and, when the rollback
+# copy is there, so does the plaintext (the encrypted store is kept as
+# issei.db.failed-<version>): the user is where they started.
 echo
-if ! "$OLD_BIN" doctor --apply 2>&1 | sed 's/^/    /'; then
+postcheck() {
+    if [[ -n "${ISSEI_INSTALL_POSTCHECK:-}" ]]; then
+        # shellcheck disable=SC2086
+        "$OLD_BIN" $ISSEI_INSTALL_POSTCHECK 2>&1 | sed 's/^/    /'
+        [[ "${ISSEI_INSTALL_FAIL_POSTCHECK:-0}" != "1" ]]
+    else
+        "$OLD_BIN" doctor --apply 2>&1 | sed 's/^/    /'
+    fi
+}
+if ! postcheck; then
     echo
+    STORE="$ISSEI_DIR/issei.db"
+    ROLLBACK="$ISSEI_DIR/issei.db.rollback-1x"
+    FAILED="$ISSEI_DIR/issei.db.failed-${version_out#issei }"
     if [[ -e "$PREV_BIN" ]]; then
         mv -f "$OLD_BIN" "$NEW_BIN"
         mv -f "$PREV_BIN" "$OLD_BIN"
-        warn "the new issei could not open the store (see above): the previous one"
-        warn "is back at $OLD_BIN; the new one is kept at $NEW_BIN."
-        if [[ -f "$ISSEI_DIR/issei.db" ]] && ! head -c 15 "$ISSEI_DIR/issei.db" | grep -q "SQLite format 3"; then
-            warn "The store was already encrypted by the new build, which the previous"
-            warn "issei cannot read: run \`$NEW_BIN store check\` to see what is wrong,"
-            warn "then the install again. The copy from before is $ISSEI_DIR/issei.db.pre-*."
-        fi
+        warn "the new issei did not pass its check after opening the store (see above):"
+        warn "the previous one is back at $OLD_BIN; the new one is kept at $NEW_BIN."
     else
-        warn "issei could not open the store (see above); try \`issei store check\`."
+        warn "issei did not pass its check after opening the store (see above)."
+    fi
+    if [[ -f "$ROLLBACK" ]]; then
+        mv -f "$STORE" "$FAILED"
+        for side in -wal -shm; do
+            if [[ -e "$STORE$side" ]]; then mv -f "$STORE$side" "$FAILED$side"; fi
+        done
+        mv -f "$ROLLBACK" "$STORE"
+        if [[ -e "$ROLLBACK-wal" ]]; then mv -f "$ROLLBACK-wal" "$STORE-wal"; fi
+        rm -f "$ROLLBACK-shm"
+        warn "The store is back to the plaintext it was ($STORE); the encrypted one the"
+        warn "new issei made is kept at $FAILED."
+        warn "Run \`$NEW_BIN store check\` to see what is wrong, then the install again."
+    elif [[ -f "$STORE" ]] && ! head -c 15 "$STORE" | grep -q "SQLite format 3"; then
+        warn "The store is encrypted (no plaintext copy was left to put back):"
+        warn "run \`$NEW_BIN store check\` to see what is wrong, then the install again."
     fi
     exit 1
 fi
@@ -248,6 +278,7 @@ Layout under $ISSEI_DIR (created on first run):
   issei.db             the store: settings, projects, apps, env values,
                        run history (SQLCipher, 0600; the key is in your login keychain)
   issei.db.pre-<ver>   the store as it was before a release first changed it (the last two)
+  issei.db.rollback-1x the plaintext from before the 2.0 migration, until \`issei doctor\` has passed
   launch/<project>.json  last generated debug attach config
   logs/issei.log       the tool's own log (keys and counts only, never values)
 

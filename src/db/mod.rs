@@ -425,21 +425,31 @@ fn migrate_plaintext(root: &Path, path: &Path, k: &key::Key) -> anyhow::Result<(
             kept.display()
         ));
     }
-    let aside = plaintext_aside(path);
-    std::fs::rename(path, &aside)?;
-    std::fs::rename(&tmp, path)?;
-    remove_with_sidecars(&aside);
-    remove_with_sidecars(path.with_extension("db.plain").as_path());
-    // The plaintext file's own sidecars (its name, not the aside's).
-    for side in ["-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{side}", path.display()));
+    // The plaintext steps aside as the rollback copy (its WAL with it,
+    // its shm not: that is rebuilt) and stays until `issei doctor` has
+    // seen the new issei open the store; the installer puts it back if
+    // that fails, so the user is where they started.
+    let rollback = upgrade::rollback_path(root);
+    std::fs::rename(path, &rollback)?;
+    std::fs::set_permissions(&rollback, std::fs::Permissions::from_mode(0o600))?;
+    let wal = format!("{}-wal", path.display());
+    if Path::new(&wal).exists() {
+        let _ = std::fs::rename(&wal, format!("{}-wal", rollback.display()));
     }
+    let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    std::fs::rename(&tmp, path)?;
+    remove_with_sidecars(path.with_extension("db.plain").as_path());
     let rows: i64 = counts.iter().map(|(_, n)| n).sum();
     tracing::info!(
         tables = counts.len(),
         rows,
-        "store encrypted (SQLCipher); the plaintext file was deleted"
+        "store encrypted (SQLCipher); the plaintext is kept as {} until issei doctor passes",
+        upgrade::ROLLBACK
     );
+    announce(&format!(
+        "store: encrypted; the plaintext from before is kept as {} until issei doctor sees this issei open the store",
+        upgrade::ROLLBACK
+    ));
     Ok(())
 }
 
@@ -456,6 +466,14 @@ impl Db {
         let plain_aside = plaintext_aside(&path);
         if !path.exists() && plain_aside.exists() {
             std::fs::rename(&plain_aside, &path)?;
+        }
+        let rollback = upgrade::rollback_path(root);
+        if !path.exists() && rollback.exists() {
+            std::fs::rename(&rollback, &path)?;
+            let wal = format!("{}-wal", rollback.display());
+            if Path::new(&wal).exists() {
+                let _ = std::fs::rename(&wal, format!("{}-wal", path.display()));
+            }
         }
         // The key first: without it nothing is opened or created. An
         // encrypted store only ever gets the key that is kept for it; a
@@ -523,6 +541,12 @@ impl Db {
             ));
         }
         db.migrate()?;
+        if rollback.exists() {
+            tracing::warn!(
+                "the plaintext copy from before the migration is still here ({}); issei doctor deletes it once this issei opens the store",
+                rollback.display()
+            );
+        }
         Ok(db)
     }
 
@@ -772,6 +796,29 @@ mod tests {
         let copy = open_encrypted(&kept, &k).unwrap();
         assert_eq!(table_counts(&copy).unwrap(), want);
         drop(copy);
+        // The plaintext itself stays as the rollback copy (0600, whole),
+        // named by the check, gone when doctor's clear says so.
+        let rb = upgrade::rollback_path(&root);
+        assert!(rb.exists() && is_plaintext(&rb).unwrap());
+        assert_eq!(
+            std::fs::metadata(&rb).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let raw = Connection::open(&rb).unwrap();
+        assert_eq!(table_counts(&raw).unwrap(), want);
+        drop(raw);
+        let c = upgrade::check(&root).unwrap();
+        assert_eq!(c.rollback, Some(rb.clone()));
+        assert!(c.ok, "{c:?}");
+        assert!(
+            c.lines().iter().any(|l| l.starts_with("rollback copy: ")),
+            "{:?}",
+            c.lines()
+        );
+        assert_eq!(upgrade::clear_rollback(&root).unwrap(), Some(rb.clone()));
+        assert!(!rb.exists());
+        assert_eq!(upgrade::clear_rollback(&root).unwrap(), None);
+        assert!(upgrade::check(&root).unwrap().rollback.is_none());
         let v: String = db
             .conn()
             .query_row("SELECT value FROM settings WHERE key = 'probe'", [], |r| {
@@ -784,7 +831,12 @@ mod tests {
         let left: Vec<String> = std::fs::read_dir(&root)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
-            .filter(|n| n.contains("plain") || n.contains("tmp") || n == "issei.db-wal")
+            .filter(|n| {
+                n.contains("plain")
+                    || n.contains("tmp")
+                    || n == "issei.db-wal"
+                    || n.contains("rollback")
+            })
             .collect();
         assert!(left.is_empty(), "{left:?}");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
