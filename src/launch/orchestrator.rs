@@ -423,6 +423,16 @@ async fn start(
         match child::spawn(&a.argv, &a.cwd, &a.env) {
             Ok(mut ch) => {
                 let pid = ch.id().unwrap_or(0);
+                if let (Some(db), Some(id)) = (&db, run_id) {
+                    let _ = db.run_add_pid(
+                        id,
+                        &crate::db::OpenPid {
+                            app_id: a.app_id.clone(),
+                            pid,
+                            program: a.argv.first().cloned().unwrap_or_default(),
+                        },
+                    );
+                }
                 emit(RunEvent::Spawned {
                     app_id: a.app_id.clone(),
                     pid,

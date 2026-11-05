@@ -223,7 +223,8 @@ mod tests {
                 "story_repos",
                 "story_turns",
                 "profiles",
-                "tokens"
+                "tokens",
+                "run_pids"
             ]
         );
         assert_eq!(t[0], ("settings".into(), 2));

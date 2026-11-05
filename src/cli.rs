@@ -114,7 +114,8 @@ pub enum Command {
         #[arg(long, default_value = "local")]
         env: crate::model::EnvName,
     },
-    /// Put back `.env` files a crashed run left behind.
+    /// Undo a run that never ended (issei was killed): stop the apps it
+    /// left running and put back their `.env` files.
     Restore,
     /// Stories (the work half): add from Jira or a file, list, show,
     /// put their repos on feature branches.
@@ -622,11 +623,15 @@ fn restore() -> anyhow::Result<()> {
         println!("nothing to restore");
         return Ok(());
     }
-    let (restored, errors) = crate::launch::envwrite::restore_open_runs(&db)?;
-    for e in &errors {
+    let cfg = Config::load(&db)?;
+    let r = crate::launch::envwrite::restore_open_runs(
+        &db,
+        std::time::Duration::from_secs(cfg.timeouts.term_grace_secs.max(1)),
+    )?;
+    for e in &r.errors {
         eprintln!("{e}");
     }
-    println!("restored {restored} file(s)");
+    println!("restored {} file(s), stopped {} app(s)", r.files, r.stopped);
     Ok(())
 }
 

@@ -1,7 +1,8 @@
-//! `runs` and `run_backups`: the launch history and the crash-recovery
-//! journal. A backup row is written *before* its `.env` is touched and
-//! removed when the run ends, so rows of a run with no `ended_at` are
-//! exactly the files a crashed issei left behind.
+//! `runs`, `run_backups` and `run_pids`: the launch history and the
+//! crash-recovery journal. A backup row is written *before* its `.env`
+//! is touched, a pid row when an app's process group is spawned, and
+//! both go when the run ends, so the rows of a run with no `ended_at`
+//! are exactly the files and the processes a crashed issei left behind.
 
 use std::path::PathBuf;
 
@@ -18,13 +19,25 @@ pub struct Backup {
     pub backup: Option<PathBuf>,
 }
 
-/// A run that never ended, with its outstanding backups.
+/// One process group a run started: the app, the group's pid (its
+/// leader, after `setsid`) and the program it ran (`argv[0]`), which a
+/// restore checks before signalling a pid the system may have reused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenPid {
+    pub app_id: String,
+    pub pid: u32,
+    pub program: String,
+}
+
+/// A run that never ended, with its outstanding backups and the
+/// process groups it started.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenRun {
     pub run_id: i64,
     pub project_slug: Option<String>,
     pub started_at: String,
     pub backups: Vec<Backup>,
+    pub pids: Vec<OpenPid>,
 }
 
 impl Db {
@@ -53,7 +66,17 @@ impl Db {
         Ok(())
     }
 
-    /// Mark the run finished and drop its backups (they were restored).
+    /// Journal a process group the run started.
+    pub fn run_add_pid(&self, run_id: i64, p: &OpenPid) -> anyhow::Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO run_pids (run_id, app_id, pid, program) VALUES (?1, ?2, ?3, ?4)",
+            params![run_id, p.app_id, p.pid, p.program],
+        )?;
+        Ok(())
+    }
+
+    /// Mark the run finished and drop its backups and pids (the files
+    /// were restored, the groups stopped).
     pub fn run_end(&self, run_id: i64, outcome: &str) -> anyhow::Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
@@ -61,15 +84,17 @@ impl Db {
             params![run_id, now(), outcome],
         )?;
         tx.execute("DELETE FROM run_backups WHERE run_id = ?1", [run_id])?;
+        tx.execute("DELETE FROM run_pids WHERE run_id = ?1", [run_id])?;
         tx.commit()?;
         Ok(())
     }
 
-    /// Runs with no `ended_at` that still own backups.
+    /// Runs with no `ended_at` that still own backups or pids.
     pub fn runs_open(&self) -> anyhow::Result<Vec<OpenRun>> {
         let mut st = self.conn.prepare(
             "SELECT r.id, p.slug, r.started_at FROM runs r LEFT JOIN projects p ON p.id = r.project_id
-             WHERE r.ended_at IS NULL AND EXISTS (SELECT 1 FROM run_backups b WHERE b.run_id = r.id)
+             WHERE r.ended_at IS NULL AND (EXISTS (SELECT 1 FROM run_backups b WHERE b.run_id = r.id)
+                                           OR EXISTS (SELECT 1 FROM run_pids q WHERE q.run_id = r.id))
              ORDER BY r.id",
         )?;
         let runs: Vec<(i64, Option<String>, String)> = st
@@ -88,11 +113,24 @@ impl Db {
                     })
                 })?
                 .collect::<Result<_, _>>()?;
+            let mut ps = self.conn.prepare(
+                "SELECT app_id, pid, program FROM run_pids WHERE run_id = ?1 ORDER BY pid",
+            )?;
+            let pids = ps
+                .query_map([run_id], |r| {
+                    Ok(OpenPid {
+                        app_id: r.get(0)?,
+                        pid: r.get::<_, i64>(1)? as u32,
+                        program: r.get(2)?,
+                    })
+                })?
+                .collect::<Result<_, _>>()?;
             out.push(OpenRun {
                 run_id,
                 project_slug,
                 started_at,
                 backups,
+                pids,
             });
         }
         Ok(out)
@@ -121,14 +159,28 @@ mod tests {
         db.run_add_backup(r1, &b).unwrap();
         db.run_add_backup(r1, &c).unwrap();
         db.run_add_backup(r2, &b).unwrap();
+        let web = OpenPid {
+            app_id: "web".into(),
+            pid: 4242,
+            program: "npm".into(),
+        };
+        db.run_add_pid(r1, &web).unwrap();
         let open = db.runs_open().unwrap();
         assert_eq!(open.len(), 2);
         assert_eq!(open[0].run_id, r1);
         assert_eq!(open[0].backups, vec![b.clone(), c.clone()]);
+        assert_eq!(open[0].pids, vec![web.clone()]);
+        assert!(open[1].pids.is_empty());
         db.run_end(r1, "stopped").unwrap();
         let open = db.runs_open().unwrap();
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].run_id, r2);
+        // A run that only started processes (no .env touched) is open too.
+        let r3 = db.run_start(None, EnvName::Qa, Mode::Run).unwrap();
+        db.run_add_pid(r3, &web).unwrap();
+        assert_eq!(db.runs_open().unwrap().len(), 2);
+        db.run_end(r3, "stopped").unwrap();
+        assert_eq!(db.runs_open().unwrap().len(), 1);
         let (ended, outcome): (Option<String>, Option<String>) = db
             .conn()
             .query_row(

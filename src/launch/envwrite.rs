@@ -60,21 +60,76 @@ pub fn restore(b: &Backup) -> std::io::Result<()> {
     }
 }
 
-/// Restore every backup of every run that never ended, and close those
-/// runs. Returns `(restored, errors)`.
-pub fn restore_open_runs(db: &crate::db::Db) -> anyhow::Result<(usize, Vec<String>)> {
-    let mut restored = 0;
-    let mut errors = Vec::new();
+/// What a restore after a crash did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Restored {
+    /// `.env` files put back.
+    pub files: usize,
+    /// Process groups stopped (apps a crashed run left running).
+    pub stopped: usize,
+    pub errors: Vec<String>,
+}
+
+impl Restored {
+    /// `restored 2 file(s), stopped 1 app(s)`, the errors after it.
+    pub fn line(&self) -> String {
+        let mut s = format!(
+            "restored {} file(s), stopped {} app(s)",
+            self.files, self.stopped
+        );
+        if !self.errors.is_empty() {
+            s.push_str("; errors: ");
+            s.push_str(&self.errors.join(", "));
+        }
+        s
+    }
+}
+
+/// Undo every run that never ended: stop the process groups it started
+/// that are still there (SIGTERM, `grace`, then SIGKILL; a pid that no
+/// longer leads a group running the same program is left alone, see
+/// [`child::looks_like`]), put every `.env` back, close the runs.
+pub fn restore_open_runs(
+    db: &crate::db::Db,
+    grace: std::time::Duration,
+) -> anyhow::Result<Restored> {
+    use nix::sys::signal::Signal;
+
+    use super::child;
+    let mut out = Restored::default();
     for run in db.runs_open()? {
+        let live: Vec<u32> = run
+            .pids
+            .iter()
+            .filter(|p| child::looks_like(p.pid, &p.program))
+            .map(|p| p.pid)
+            .collect();
+        for pid in &live {
+            child::signal_group(*pid, Signal::SIGTERM);
+        }
+        if !live.is_empty() {
+            let deadline = std::time::Instant::now() + grace;
+            while live.iter().any(|p| child::group_alive(*p))
+                && std::time::Instant::now() < deadline
+            {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            for pid in &live {
+                if child::group_alive(*pid) {
+                    child::signal_group(*pid, Signal::SIGKILL);
+                }
+            }
+            out.stopped += live.len();
+        }
         for b in &run.backups {
             match restore(b) {
-                Ok(()) => restored += 1,
-                Err(e) => errors.push(format!("{}: {e}", b.target.display())),
+                Ok(()) => out.files += 1,
+                Err(e) => out.errors.push(format!("{}: {e}", b.target.display())),
             }
         }
         db.run_end(run.run_id, "restored after crash")?;
     }
-    Ok((restored, errors))
+    Ok(out)
 }
 
 #[cfg(test)]

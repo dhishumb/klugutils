@@ -595,13 +595,10 @@ impl View<Msg> for ProjectTab {
             }
             Msg::Confirm(ConfirmId::RestoreBackups, true) => {
                 let mut ws = self.ws.borrow_mut();
-                match crate::launch::envwrite::restore_open_runs(&ws.db) {
-                    Ok((n, errors)) if errors.is_empty() => {
-                        ws.notice(format!("restored {n} .env file(s)"))
-                    }
-                    Ok((n, errors)) => {
-                        ws.error(format!("restored {n}; errors: {}", errors.join(", ")))
-                    }
+                let grace = std::time::Duration::from_secs(ws.cfg.timeouts.term_grace_secs.max(1));
+                match crate::launch::envwrite::restore_open_runs(&ws.db, grace) {
+                    Ok(r) if r.errors.is_empty() => ws.notice(r.line()),
+                    Ok(r) => ws.error(r.line()),
                     Err(e) => ws.error(e.to_string()),
                 }
                 true

@@ -418,7 +418,36 @@ fn crash_recovery_restores_from_the_journal() {
     let db = Db::open(store.path()).unwrap();
     let run = db.run_start(None, EnvName::Local, Mode::Run).unwrap();
     db.run_add_backup(run, &b).unwrap();
+    // An app the crashed run left behind (its own group, like every
+    // app issei spawns), and a pid row whose program is not what runs
+    // there any more (the test itself, standing in for a reused pid).
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let argv = vec![bin(), "fake".into(), "hang".into()];
+    let mut left =
+        rt.block_on(async { issei::launch::child::spawn(&argv, work.path(), &[]).unwrap() });
+    let left_pid = left.id().unwrap();
+    db.run_add_pid(
+        run,
+        &issei::db::OpenPid {
+            app_id: "svc".into(),
+            pid: left_pid,
+            program: bin(),
+        },
+    )
+    .unwrap();
+    db.run_add_pid(
+        run,
+        &issei::db::OpenPid {
+            app_id: "ghost".into(),
+            pid: std::process::id(),
+            program: "/usr/bin/node".into(),
+        },
+    )
+    .unwrap();
     drop(db);
+    // Reap it as it dies (a real orphan is reaped by init; here the
+    // test is its parent, and a zombie would still count as alive).
+    let waiter = rt.spawn(async move { left.wait().await });
     let out = assert_cmd::Command::cargo_bin("issei")
         .unwrap()
         .env("ISSEI_HOME", store.path())
@@ -426,8 +455,19 @@ fn crash_recovery_restores_from_the_journal() {
         .assert()
         .success();
     let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
-    assert!(text.contains("restored 1"), "{text}");
+    assert!(
+        text.contains("restored 1 file(s), stopped 1 app(s)"),
+        "{text}"
+    );
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "ORIGINAL=1\n");
+    let status = rt.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("the leftover app is gone")
+            .unwrap()
+            .unwrap()
+    });
+    assert!(!status.success(), "stopped by a signal: {status:?}");
     let db = Db::open(store.path()).unwrap();
     assert!(db.runs_open().unwrap().is_empty());
     let _ = PathBuf::new();

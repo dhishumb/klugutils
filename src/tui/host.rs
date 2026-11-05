@@ -94,10 +94,11 @@ pub fn run_tui() -> anyhow::Result<()> {
         && !open.is_empty()
     {
         let n: usize = open.iter().map(|r| r.backups.len()).sum();
+        let apps: usize = open.iter().map(|r| r.pids.len()).sum();
         let tx2 = tx.clone();
         app.push_overlay(Box::new(crate::tui::widgets::Confirm::new(
             "restore",
-            format!("A previous issei run did not finish: {n} .env file(s) are still replaced. Restore the originals now?"),
+            format!("A previous issei run did not finish: {n} .env file(s) are still replaced and {apps} app(s) may still be running. Stop them and restore the originals now?"),
             false,
             tx2,
             |yes| Some(crate::tui::msg::Msg::Confirm(crate::tui::msg::ConfirmId::RestoreBackups, yes)),

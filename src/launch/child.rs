@@ -52,6 +52,38 @@ pub fn signal_group(pid: u32, sig: Signal) -> bool {
     }
 }
 
+/// Whether `pid` still leads a process group of its own (as every app
+/// issei spawns does, after `setsid`) and runs `program` (`argv[0]`
+/// as spawned; compared by file name against `ps`'s command). A restore
+/// after a crash asks this before signalling a pid the system may have
+/// given to something else since.
+pub fn looks_like(pid: u32, program: &str) -> bool {
+    let p = Pid::from_raw(pid as i32);
+    if nix::unistd::getpgid(Some(p)) != Ok(p) {
+        return false;
+    }
+    let out = std::process::Command::new("ps")
+        .args(["-o", "command=", "-p"])
+        .arg(pid.to_string())
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    let Ok(out) = out else { return false };
+    let command = String::from_utf8_lossy(&out.stdout);
+    let base = |s: &str| {
+        std::path::Path::new(s)
+            .file_name()
+            .map(|f| f.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    };
+    let want = base(program);
+    !want.is_empty()
+        && command
+            .split_whitespace()
+            .next()
+            .is_some_and(|first| base(first) == want)
+}
+
 /// Whether any process in the group still exists.
 pub fn group_alive(pid: u32) -> bool {
     match killpg(Pid::from_raw(pid as i32), None) {
@@ -85,6 +117,21 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn looks_like_checks_the_group_and_the_program() {
+        let argv: Vec<String> = ["sleep", "30"].iter().map(|s| s.to_string()).collect();
+        let mut child = spawn(&argv, &std::env::temp_dir(), &[]).unwrap();
+        let pid = child.id().unwrap();
+        assert!(looks_like(pid, "sleep"), "the group leader running sleep");
+        assert!(looks_like(pid, "/usr/bin/sleep"), "compared by file name");
+        assert!(!looks_like(pid, "node"), "another program: no");
+        // A pid that is gone: no.
+        assert!(!looks_like(u32::MAX - 1, "sleep"));
+        signal_group(pid, Signal::SIGKILL);
+        let _ = child.wait().await;
+        assert!(!looks_like(pid, "sleep"));
+    }
 
     #[tokio::test]
     async fn spawn_streams_output_and_the_group_dies_like_in_teardown() {

@@ -7,6 +7,37 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [1.5.0] — 2026-11-04
+
+**1.5.0** (minor): `issei restore` stops the apps a killed issei left
+running, not only puts the `.env` files back.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.5.0 && ./scripts/install.sh
+--upgrade`. **Nothing to run**: the store migrates itself (v5 adds the
+`run_pids` table).
+
+### Added
+- **The supervisor journals every app's process group** (`run_pids`:
+  run, app, pid, program) when it spawns it, next to the `.env`
+  backups. **`issei restore`**, and the TUI's prompt at start, now stop
+  those groups first (SIGTERM, the *term grace* setting, SIGKILL) and
+  then put the files back, so an issei that was SIGKILLed, or whose
+  launcher died with it, leaves nothing running once `restore` has
+  run. A journaled pid is signalled only while it still leads a
+  process group of its own and runs the same program (checked with
+  `ps`), so a pid the system reused since is left alone. `restore`
+  prints `restored N file(s), stopped M app(s)`; its exit code is
+  unchanged (0; restore errors go to stderr). A run that started
+  processes but touched no `.env` counts as open too.
+
+### Changed
+- The gate prints the fresh clone's whole test log when a test fails
+  there (it showed the last five lines, which hid the panic).
+- The headless-launch test drains issei's stderr and shows it on
+  failure, and waits up to a minute for the apps to come up.
+
 ## [1.4.0] — 2026-11-04
 
 **1.4.0** (minor): a CLI a program can drive. Pluck's launcher gets an

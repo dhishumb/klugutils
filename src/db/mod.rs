@@ -23,12 +23,12 @@ use anyhow::Context;
 use rusqlite::Connection;
 
 pub use envs::LintRow;
-pub use journal::{Backup, OpenRun};
+pub use journal::{Backup, OpenPid, OpenRun};
 pub use tokens::{CachedToken, EARLY_SECS, NO_EXPIRY_REUSE_SECS, now_secs};
 
 /// Schema version this binary writes. Bump with every entry added to
 /// [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i32 = 4;
+pub const SCHEMA_VERSION: i32 = 5;
 
 /// One SQL script per schema version, applied in order on open.
 const MIGRATIONS: &[&str] = &[
@@ -155,6 +155,18 @@ CREATE TABLE tokens (
     value      TEXT NOT NULL,
     expires_at INTEGER NOT NULL,
     fetched_at INTEGER NOT NULL
+);
+"#,
+    // v5: the process groups a run started, so a restore after a crash
+    // (issei SIGKILLed, the launcher that ran it gone) can stop the apps
+    // it left running, not only put the .env files back.
+    r#"
+CREATE TABLE run_pids (
+    run_id  INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    app_id  TEXT NOT NULL,
+    pid     INTEGER NOT NULL,
+    program TEXT NOT NULL,
+    PRIMARY KEY(run_id, pid)
 );
 "#,
 ];
@@ -387,6 +399,7 @@ mod tests {
                 "profiles",
                 "projects",
                 "run_backups",
+                "run_pids",
                 "runs",
                 "settings",
                 "stories",
