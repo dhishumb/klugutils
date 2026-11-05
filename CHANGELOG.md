@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.18.1] — 2026-11-05
+
 ### Fixed
 
 - On macOS, quitting while the machine was busy (a build running, say) took 10 s and
