@@ -732,7 +732,16 @@ shows the downloaded file in a new tab. A PDF sent as an attachment
 
 ## Chromium updates
 
-Once a day, ten seconds after the first page has loaded, Ermine asks Google's version
+Ermine can tell you when Chrome has a security release that Ermine's Chromium lacks. It is
+off by default (since 2.0.0: a request to Google is something you opt into), and Ermine's
+own releases follow Chromium's anyway. With
+
+```toml
+[chromium.update_check]
+enabled = true
+```
+
+once a day, ten seconds after the first page has loaded, Ermine asks Google's version
 history API (`versionhistory.googleapis.com`) for the Chrome stable releases on your
 platform that are newer than the Chromium it runs on; the request and the answer are each
 under a kilobyte. When Chrome has a security update of the same major (`Chromium security
@@ -741,12 +750,6 @@ is out`), the statusbar says so, at most once a day, and `ermine://version` show
 stable release, when it was checked, and that Ermine is behind: time to update Ermine, or to
 ask for a release with the new Chromium. The last answer is kept in
 `cache/chromium-check.json`, so a restart does not ask again. Being offline shows nothing.
-Turn it off with
-
-```toml
-[chromium.update_check]
-enabled = false
-```
 
 ## Common settings
 

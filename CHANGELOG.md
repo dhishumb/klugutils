@@ -83,6 +83,13 @@ their `Upgrading` part here names each one.
 
 ### Changed
 
+- The daily Chromium update check (`chromium.update_check.enabled`) is off by default: it
+  asked Google's version history API about Ermine's Chromium every day without being asked
+  to, and the security baseline wants every such request listed and opt-in. Ermine's own
+  releases follow Chromium's security releases (`cargo xtask cef-check` before each one).
+  The phishing and malware lists (`content.safety.lists`) stay on: they are what stops a
+  phishing page, and they are checked on your computer, so no page you visit is sent
+  anywhere.
 - The start page's site icons are fetched only for https sites, without a referrer: for an
   http one the request told the network which sites were on the page each time it opened.
 - On Linux a spell-check dictionary is downloaded only for a language `spellcheck.languages`
@@ -133,6 +140,8 @@ their `Upgrading` part here names each one.
 - `{url}`, `{url:pretty}` and `{url:yank}` no longer contain the URL's password.
 - On Linux, with `spellcheck.languages` empty and no dictionary downloaded yet, nothing is
   spell-checked until you name a language.
+- The Chromium update check is off: set `chromium.update_check.enabled = true` to have the
+  statusbar and `ermine://version` say again when Chrome has a newer stable release.
 - `history.sqlite` and `sessions/<name>.toml` are gone after the first start: a userscript
   or tool that read `history.sqlite` (or copied it to qutebrowser) finds nothing; there is
   no plain-text history any more. A session file you edit by hand or drop into

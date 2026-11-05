@@ -103,7 +103,7 @@ Ermine's own settings (`EXTRA` in `tools/gen-settings.py`):
 | `tabs.discard.after` | int, minutes, per-site (background tabs unused this long are discarded; `0` never) | `30` |
 | `extras.enabled` | bool (start the bundled `ermine-extras`: `:jump`, `:prs`, `:term`) | `true` |
 | `chromium.components.enabled` | bool (Chromium's component updater: Widevine, CRLSet and others from `update.googleapis.com`; since 2.0.0) | `false` |
-| `chromium.update_check.enabled` | bool (once a day, ask Google's version history API whether Chrome stable is ahead of Ermine's Chromium) | `true` |
+| `chromium.update_check.enabled` | bool (once a day, ask Google's version history API whether Chrome stable is ahead of Ermine's Chromium; off by default since 2.0.0) | `false` |
 | `content.retention.forget_after` | int, minutes (a site's cookies, storage and history are forgotten this long after its last page closed; `0` never) | `0` |
 | `content.retention.keep` | list of domains (each with its subdomains, never forgotten) | `[]` |
 | `content.safety.lists` | list of block list URLs (https, or local files): phishing and malware sites stopped by a warning page | malware-filter's phishing and online URLhaus lists |
