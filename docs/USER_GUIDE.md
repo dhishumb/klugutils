@@ -382,7 +382,12 @@ ply store seal               # seal the key to your recovery recipient now
   says `state: locked (run: ply store unlock)`. `ply store unlock`
   brings up the macOS prompt; choose Always Allow. It never falls back
   to an unencrypted file. An upgrade's hot-swap doesn't need the
-  keychain: the old daemon hands the key to the new one.
+  keychain: the old daemon hands the key to the new one, and the
+  installer has the new build read it first (that is when macOS asks),
+  leaving the daemon on the old build if it can't.
+- **Backups.** Each new version keeps a copy of the state as it found
+  it, `~/.ply/state.db.pre-<version>`, encrypted the same way; the
+  newest two are kept.
 - **A new Mac.** `ply store export move.plystate` asks for a passphrase
   (12 characters or more) twice; copy the file over and run `ply store
   import move.plystate` there. Import refuses a state that already has

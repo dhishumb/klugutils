@@ -81,10 +81,19 @@ secrets included, so the state is encrypted:
   passes the key to the new one in a pipe whose read end alone crosses
   the exec, named by `--key-fd` (only the fd number is on the command
   line); the new image reads it and closes it before it spawns anything.
-  It is sent only to a build whose `--version` says `keyfd 1`. After an
-  install, the first *cold* start (a reboot, `restart now`) finds the
-  state locked until `ply store unlock`, which lets macOS ask once for
-  that build.
+  It is sent only to a build whose `--version` says `keyfd 1`.
+- **An install asks first, in the foreground.** Before it swaps the
+  daemon, `install.sh` runs the new `plyd --check-key`, which reads the
+  key itself; the macOS prompt a new build needs comes up there (choose
+  Always Allow), and if the new build can't read the key within two
+  minutes the daemon is left on the old build, untouched. After the
+  swap, a state that isn't open makes the installer put the previous
+  build back (all three binaries) and swap the daemon onto it.
+- **Layouts cross the swap in the manifest**, so even a new image that
+  can't open the state rebuilds every tab, split and name as it was.
+- **A copy before each new version writes**: the first time a build
+  opens the state it keeps `state.db.pre-<version>` (same key, `0600`);
+  the newest two are kept.
 - **plyd never waits on the keychain.** It reads the key with user
   interaction turned off and a 5 s bound, at start and on a hot-swap
   that wasn't handed the key. If that fails, it runs with persistence off: sessions work,

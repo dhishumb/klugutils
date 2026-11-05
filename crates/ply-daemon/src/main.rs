@@ -126,6 +126,20 @@ async fn main() -> Result<()> {
                 println!("keyfd 1");
                 return Ok(());
             }
+            // The installer, before a swap: can this build read the state
+            // key? May bring up the keychain's one prompt for it.
+            "--check-key" => {
+                return match storage::check_key(&storage::default_dir()) {
+                    Ok(line) => {
+                        println!("{line}");
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!("plyd: {e:#}");
+                        std::process::exit(1);
+                    }
+                };
+            }
             "--help" | "-h" => {
                 println!("plyd — ply's session daemon");
                 println!();

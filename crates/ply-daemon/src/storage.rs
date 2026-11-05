@@ -189,7 +189,7 @@ pub struct ReplaySnapshot {
     pub panes: std::collections::HashMap<PaneId, Vec<u8>>,
 }
 
-fn decode_layout(bytes: &[u8]) -> Result<LayoutSnapshot> {
+pub(crate) fn decode_layout(bytes: &[u8]) -> Result<LayoutSnapshot> {
     // postcard's `from_bytes` ignores trailing bytes, so an older blob can
     // decode "successfully" as a newer shape with garbage in the added
     // fields — use `take_from_bytes` and insist the whole buffer was
@@ -455,6 +455,7 @@ impl Storage {
             && db.exists()
             && let Ok(conn) = open_db(&db, &key)
         {
+            self.keep_before_upgrade(&conn, &key);
             let n = count(&conn, "layouts")?;
             return Ok((
                 conn,
@@ -485,6 +486,7 @@ impl Storage {
             if legacy.exists() {
                 remove_legacy(&legacy);
             }
+            self.keep_before_upgrade(&conn, &key);
             let n = count(&conn, "layouts")?;
             return Ok((conn, key, format!("open, {n} sessions")));
         }
@@ -506,6 +508,41 @@ impl Storage {
         }
         let conn = open_db(&db, &key)?;
         Ok((conn, key, "created".into()))
+    }
+
+    /// The first time a build opens the state, before it writes anything:
+    /// a copy as the previous build left it, `state.db.pre-<this version>`,
+    /// encrypted under the same key, 0600. The newest two are kept.
+    fn keep_before_upgrade(&self, conn: &Connection, key: &Key) {
+        let this = env!("CARGO_PKG_VERSION");
+        let last: Option<String> = conn
+            .query_row("SELECT value FROM meta WHERE key = 'version'", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .unwrap_or(None);
+        if last.as_deref() == Some(this) {
+            return;
+        }
+        if count(conn, "layouts").unwrap_or(0) > 0 {
+            let bak = self.dir.join(format!("{DB_FILE}.pre-{this}"));
+            if !bak.exists() {
+                match attach_copy(conn, &bak, key) {
+                    Ok(()) => {
+                        ply_config::private::tighten(&bak);
+                        tracing::info!(?bak, "state: kept a copy from before this version");
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %format!("{e:#}"), "state: no pre-upgrade copy")
+                    }
+                }
+            }
+            prune_pre_upgrade(&self.dir, 2);
+        }
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('version', ?1)",
+            [this],
+        );
     }
 
     /// A new key, stored and read back before anything is encrypted with
@@ -904,6 +941,45 @@ impl Storage {
     }
 }
 
+/// `plyd --check-key`: can this binary read the state key and does it
+/// open `state.db`? The installer runs it in the foreground before a
+/// swap, so the one keychain prompt a new build needs is answered there,
+/// by the user, and never by a daemon with every shell waiting on it.
+/// Reads only; nothing is written or created.
+pub fn check_key(dir: &Path) -> Result<String> {
+    let db = dir.join(DB_FILE);
+    if !db.exists() {
+        return Ok("no encrypted state yet; nothing to check".into());
+    }
+    let keystore = Keystore::from_env(dir);
+    let account = crate::keystore::account_for(dir);
+    let opens = |k: &Key| -> bool {
+        Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .and_then(|c| {
+                c.execute_batch(&format!("PRAGMA key = \"x'{}'\";", k.hex()))?;
+                c.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
+                    r.get::<_, i64>(0)
+                })
+            })
+            .is_ok()
+    };
+    let quiet = keystore.read(&account, false);
+    let found = match quiet {
+        Found::Key(k) => Found::Key(k),
+        // The prompt, if there is one, comes up here.
+        _ => keystore.read(&account, true),
+    };
+    match found {
+        Found::Key(k) if opens(&k) => Ok(format!(
+            "this build reads the state key from the {}",
+            keystore.noun()
+        )),
+        Found::Key(_) => bail!("the {} key doesn't open {}", keystore.noun(), db.display()),
+        Found::Missing => bail!("no key for {} in the {}", db.display(), keystore.noun()),
+        Found::Unavailable(why) => bail!("{why}"),
+    }
+}
+
 /// Open (creating if need be) an SQLCipher database with a raw key, and
 /// prove the key is right before anything else touches it.
 fn open_db(path: &Path, key: &Key) -> Result<Connection> {
@@ -919,7 +995,8 @@ fn open_db(path: &Path, key: &Key) -> Result<Connection> {
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          CREATE TABLE IF NOT EXISTS layouts (name TEXT PRIMARY KEY, blob BLOB NOT NULL);
-         CREATE TABLE IF NOT EXISTS replays (name TEXT PRIMARY KEY, blob BLOB NOT NULL);",
+         CREATE TABLE IF NOT EXISTS replays (name TEXT PRIMARY KEY, blob BLOB NOT NULL);
+         CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
     )?;
     // SQLite makes its files 0644; the -wal and -shm exist from here on.
     for suffix in ["", "-wal", "-shm"] {
@@ -1084,6 +1161,22 @@ fn verify(c: &Connection, layouts: usize, replays: usize) -> Result<()> {
         bail!("row counts {l}/{r}, expected {layouts}/{replays}");
     }
     Ok(())
+}
+
+/// Keep the newest `keep` `state.db.pre-*` copies.
+fn prune_pre_upgrade(dir: &Path, keep: usize) {
+    let prefix = format!("{DB_FILE}.pre-");
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    found.sort_by_key(|(t, _)| std::cmp::Reverse(*t));
+    for (_, p) in found.into_iter().skip(keep) {
+        let _ = std::fs::remove_file(p);
+    }
 }
 
 fn remove_db_files(p: &Path) {
@@ -1715,5 +1808,77 @@ mod tests {
         // Stored in this machine's keystore: it opens from there next time.
         let again = Storage::open_with(b.path(), keys_in(b.path()), None);
         assert_eq!(again.status().state, "open");
+    }
+
+    #[test]
+    fn a_new_version_keeps_a_copy_of_the_state_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let this = env!("CARGO_PKG_VERSION");
+        let bak = dir.path().join(format!("{DB_FILE}.pre-{this}"));
+        {
+            let s = Storage::open_with(dir.path(), keys_in(dir.path()), None);
+            s.save_layout("alpha", &layout()).unwrap();
+            // What an older build left: another version, or none at all.
+            s.with_db((), |c| {
+                c.execute("UPDATE meta SET value = '0.0.1' WHERE key = 'version'", [])?;
+                Ok(())
+            })
+            .unwrap();
+            assert!(!bak.exists(), "a fresh state has nothing to keep");
+        }
+        // Two older copies already there, oldest first.
+        for (i, v) in ["0.0.1", "0.0.2"].iter().enumerate() {
+            let p = dir.path().join(format!("{DB_FILE}.pre-{v}"));
+            std::fs::write(&p, "old").unwrap();
+            let t = std::time::SystemTime::now() - std::time::Duration::from_secs(100 - i as u64);
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(t)
+                .unwrap();
+        }
+        let s = Storage::open_with(dir.path(), keys_in(dir.path()), None);
+        assert_eq!(s.status().state, "open");
+        assert!(bak.exists(), "no copy from before this version");
+        assert_eq!(mode(&bak), 0o600);
+        assert!(!std::fs::read(&bak).unwrap().starts_with(b"SQLite format 3"));
+        let key = s.key().unwrap();
+        assert_eq!(count(&open_db(&bak, &key).unwrap(), "layouts").unwrap(), 1);
+        // The newest two are kept: this one and 0.0.2.
+        assert!(!dir.path().join(format!("{DB_FILE}.pre-0.0.1")).exists());
+        assert!(dir.path().join(format!("{DB_FILE}.pre-0.0.2")).exists());
+        drop(s);
+        // Opened again by the same version: no new copy, nothing pruned.
+        let before = std::fs::metadata(&bak).unwrap().modified().unwrap();
+        let s = Storage::open_with(dir.path(), keys_in(dir.path()), None);
+        assert_eq!(s.status().state, "open");
+        assert_eq!(std::fs::metadata(&bak).unwrap().modified().unwrap(), before);
+    }
+
+    #[test]
+    fn check_key_says_whether_this_build_opens_the_state() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(check_key(dir.path()).unwrap().contains("nothing to check"));
+        // Where a debug plyd keeps its keys for this dir.
+        let keys = dir.path().join(".test-keystore");
+        std::fs::create_dir_all(&keys).unwrap();
+        let s = Storage::open_with(dir.path(), Keystore::Dir(keys.clone()), None);
+        s.save_layout("alpha", &layout()).unwrap();
+        assert!(
+            check_key(dir.path())
+                .unwrap()
+                .contains("reads the state key")
+        );
+        drop(s);
+        for e in std::fs::read_dir(&keys).unwrap().flatten() {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+        let e = check_key(dir.path()).unwrap_err();
+        assert!(format!("{e:#}").contains("no key"), "{e:#}");
+        assert!(
+            !keys.read_dir().unwrap().any(|_| true),
+            "check_key made a key"
+        );
     }
 }

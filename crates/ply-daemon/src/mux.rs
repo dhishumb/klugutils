@@ -1696,10 +1696,24 @@ impl Mux {
         let mut pool: HashMap<PaneId, (String, HandoffPane)> = HashMap::new();
         let mut fds = std::collections::HashSet::new();
         let mut names: Vec<String> = Vec::new();
+        let mut handed: HashMap<String, LayoutSnapshot> = HashMap::new();
         let mut max_id = m.next_pane_id;
         for Framed(sess) in m.sessions {
             if !names.contains(&sess.name) {
                 names.push(sess.name.clone());
+            }
+            // The layout as it was at the swap (3.0.3 on). It is what the
+            // old image had live, so it wins over the state's copy, and it
+            // is there even when this image can't open the state.
+            if !sess.layout.is_empty() {
+                match crate::storage::decode_layout(&sess.layout) {
+                    Ok(l) => {
+                        handed.insert(sess.name.clone(), l);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, name = %sess.name, "handed layout unreadable")
+                    }
+                }
             }
             for Framed(p) in sess.panes {
                 // One fd must never back two panes: both would close it.
@@ -1714,7 +1728,9 @@ impl Mux {
         let layouts: Vec<(String, Option<LayoutSnapshot>)> = names
             .into_iter()
             .map(|n| {
-                let l = self.storage.load_layout(&n).ok().flatten();
+                let l = handed
+                    .remove(&n)
+                    .or_else(|| self.storage.load_layout(&n).ok().flatten());
                 (n, l)
             })
             .collect();
@@ -2237,16 +2253,23 @@ async fn hot_swap_inner(
         .listen_fd
         .context("no listening socket to hand over")?;
 
-    let mut gathered: Vec<(String, Vec<Handed>)> = Vec::new();
+    let mut gathered: Vec<Gathered> = Vec::new();
     for (name, sess) in handles {
         let s = sess.lock().await;
         if s.deleted {
             continue;
         }
-        // Layout and replay first: the new image reads the layout from
-        // redb, and if anything goes wrong past the exec, a cold restart
-        // still has the screens.
+        // Layout and replay first: if anything goes wrong past the exec, a
+        // cold restart still has the screens.
         persist_with_replay(&storage, &s);
+        // And the layout itself goes in the manifest, so the new image
+        // rebuilds every tab and split even when it can't open the state.
+        // Not a stopgap one: that session's real layout is on disk.
+        let layout = if s.layout_pending {
+            Vec::new()
+        } else {
+            postcard::to_allocvec(&s.snapshot()).unwrap_or_default()
+        };
         let mut panes = Vec::with_capacity(s.panes.len());
         for pane in s.panes.values() {
             match pane.handoff_handles().await {
@@ -2258,7 +2281,11 @@ async fn hot_swap_inner(
                 None => tracing::warn!(pane = %pane.id, "pane has no master fd; not handed over"),
             }
         }
-        gathered.push((name, panes));
+        gathered.push(Gathered {
+            name,
+            layout,
+            panes,
+        });
     }
     let next_pane_id = mux.lock().await.next_pane.load(Ordering::SeqCst);
     let manifest_path = crate::handoff::path()?;
@@ -2291,6 +2318,13 @@ impl std::fmt::Display for SwapInProgress {
 }
 
 impl std::error::Error for SwapInProgress {}
+
+/// A session on its way across the exec.
+struct Gathered {
+    name: String,
+    layout: Vec<u8>,
+    panes: Vec<Handed>,
+}
 
 /// A pane on its way across the exec: its master fd and child pid, and
 /// the pane itself, held so the fd stays open until the exec.
@@ -2358,14 +2392,19 @@ fn freeze_and_exec(
     manifest_path: &std::path::Path,
     listen_fd: std::os::fd::RawFd,
     next_pane_id: u64,
-    gathered: &[(String, Vec<Handed>)],
+    gathered: &[Gathered],
     key: Option<crate::keystore::Key>,
 ) -> anyhow::Error {
     use std::os::unix::ffi::OsStrExt;
 
     let mut guards = Vec::new();
     let mut sessions = Vec::with_capacity(gathered.len());
-    for (name, panes) in gathered {
+    for Gathered {
+        name,
+        layout,
+        panes,
+    } in gathered
+    {
         let mut entries = Vec::with_capacity(panes.len());
         for Handed { pane, fd, pid } in panes {
             let t = match pane.term.lock() {
@@ -2387,11 +2426,12 @@ fn freeze_and_exec(
         sessions.push(Framed(HandoffSession {
             name: name.clone(),
             panes: entries,
+            layout: layout.clone(),
         }));
     }
     let fds: Vec<i32> = gathered
         .iter()
-        .flat_map(|(_, ps)| ps.iter().map(|h| h.fd))
+        .flat_map(|g| g.panes.iter().map(|h| h.fd))
         .chain(std::iter::once(listen_fd))
         .collect();
     let pane_count = fds.len() - 1;
@@ -3032,7 +3072,7 @@ fn relaid(
     let mut kept = saved.clone();
     kept.windows.clear();
     let mut trees = Vec::new();
-    let mut placed = std::collections::HashSet::new();
+    let mut placed: std::collections::HashSet<PaneId> = std::collections::HashSet::new();
     for w in &saved.windows {
         let mut tree = ply_mux::from_wire(&w.tree);
         for id in leaves(&tree) {
@@ -3066,10 +3106,60 @@ fn relaid(
         .collect();
     orphans.sort();
     for id in orphans {
+        // Opened while locked, in a tab that is being restored: it goes
+        // back beside the pane it shares that tab with, split the way it
+        // is now. Only a pane whose tab didn't exist before gets a new one.
+        if let Some((beside, dir)) = live_neighbour(s, id, &placed)
+            && let Some(w) = windows
+                .iter_mut()
+                .find(|w| leaves(&w.tree).contains(&beside))
+            && w.tree.split(beside, id, dir)
+        {
+            placed.insert(id);
+            continue;
+        }
         let n = windows.len() + 1;
         windows.push(Window::new(n.to_string(), id));
     }
     Some((windows, active))
+}
+
+/// For a pane the saved layout doesn't know: a pane in the same live tab
+/// that the layout does place (the one it was split from when it can be
+/// told, else the nearest before it), and the direction of that split.
+fn live_neighbour(
+    s: &Session,
+    id: PaneId,
+    placed: &std::collections::HashSet<PaneId>,
+) -> Option<(PaneId, SplitDir)> {
+    let w = s.windows.iter().find(|w| leaves(&w.tree).contains(&id))?;
+    let order = leaves(&w.tree);
+    let at = order.iter().position(|p| *p == id)?;
+    let beside = order[..at]
+        .iter()
+        .rev()
+        .chain(order[at + 1..].iter())
+        .find(|p| placed.contains(p))
+        .copied()?;
+    Some((
+        beside,
+        split_dir_of(&w.tree, id).unwrap_or(SplitDir::Vertical),
+    ))
+}
+
+/// The direction of the split that holds `id` directly, if any.
+fn split_dir_of(tree: &PaneTree, id: PaneId) -> Option<SplitDir> {
+    match tree {
+        PaneTree::Split { dir, a, b, .. } => {
+            let direct = |t: &PaneTree| matches!(t, PaneTree::Leaf(l) if *l == id);
+            if direct(a) || direct(b) {
+                Some(*dir)
+            } else {
+                split_dir_of(a, id).or_else(|| split_dir_of(b, id))
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Move a live pane into `window` of `to_name` — another tab of the same
@@ -3740,6 +3830,94 @@ mod tests {
         assert!(fresh.master && fresh.masters == 2);
     }
 
+    /// The old image sends each session's layout in the manifest, so a new
+    /// image that can't open the state at all still rebuilds the tabs and
+    /// splits: nothing is flattened, nothing waits for an unlock.
+    #[tokio::test]
+    async fn a_locked_swap_rebuilds_from_the_handed_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (PaneId(1), PaneId(2));
+        let mut tree = PaneTree::single(a);
+        assert!(tree.split(a, b, SplitDir::Horizontal));
+        let layout = LayoutSnapshot {
+            tree: to_wire(&tree),
+            focused: a,
+            cols: 80,
+            rows: 24,
+            pane_names: [(a, "editor".to_string())].into(),
+            cwds: HashMap::new(),
+            windows: vec![ply_protocol::WindowSnapshot {
+                name: "work".into(),
+                tree: to_wire(&tree),
+                focused: a,
+                zoomed: None,
+                sync: false,
+                floating: Vec::new(),
+                floating_visible: false,
+                master: false,
+                masters: 1,
+            }],
+            active: 0,
+            protocol: PROTOCOL_VERSION,
+        };
+        // No key anywhere: the state can't be opened by this image.
+        let nokeys = dir.path().join("nokeys");
+        std::fs::create_dir_all(&nokeys).unwrap();
+        {
+            let first = crate::storage::scratch(dir.path());
+            first.save_layout("s", &layout).unwrap();
+        }
+        let storage = Arc::new(crate::storage::Storage::open_with(
+            dir.path(),
+            crate::keystore::Keystore::Dir(nokeys),
+            None,
+        ));
+        assert!(!storage.is_open());
+        let ((ma, mut ca), (mb, mut cb)) = (live_pty(), live_pty());
+        let pane = |id: PaneId, fd, pid| {
+            Framed(HandoffPane {
+                id: id.0,
+                master_fd: fd,
+                child_pid: pid,
+                rows: 24,
+                cols: 40,
+                screen: Vec::new(),
+                seq: 1,
+            })
+        };
+        let manifest = Manifest {
+            version: "test".into(),
+            listen_fd: -1,
+            next_pane_id: 3,
+            sessions: vec![Framed(HandoffSession {
+                name: "s".into(),
+                panes: vec![pane(a, ma, ca.id() as i32), pane(b, mb, cb.id() as i32)],
+                layout: postcard::to_allocvec(&layout).unwrap(),
+            })],
+        };
+        let image = SelfImage {
+            path: "/nonexistent/plyd".into(),
+            hash: None,
+            listen_fd: None,
+            adopted_from: None,
+        };
+        let mut mux = Mux::new(storage, image);
+        assert_eq!(mux.adopt_from_manifest(manifest), (2, 1));
+        let sess = mux.snapshot_handles().pop().unwrap().1;
+        {
+            let s = sess.lock().await;
+            assert!(!s.layout_pending);
+            assert_eq!(s.windows.len(), 1);
+            assert_eq!(s.windows[0].name, "work");
+            assert_eq!(leaves(&s.windows[0].tree), [a, b]);
+            assert_eq!(s.pane_names.get(&a).map(String::as_str), Some("editor"));
+        }
+        for c in [&mut ca, &mut cb] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+
     /// A hot-swap whose new image can't read the state key: the panes are
     /// adopted, each in a tab of its own, and nothing writes over the
     /// saved layout. Once the state opens, the layout is put back.
@@ -3786,7 +3964,9 @@ mod tests {
         ));
         assert!(!storage.is_open());
 
-        let ((ma, mut ca), (mb, mut cb)) = (live_pty(), live_pty());
+        let ((ma, mut ca), (mb, mut cb), (mc, mut cc)) = (live_pty(), live_pty(), live_pty());
+        // `c` stands for a pane opened while the state was locked.
+        let c = PaneId(3);
         let pane = |id: PaneId, fd, pid| {
             Framed(HandoffPane {
                 id: id.0,
@@ -3801,10 +3981,15 @@ mod tests {
         let manifest = Manifest {
             version: "test".into(),
             listen_fd: -1,
-            next_pane_id: 3,
+            next_pane_id: 4,
             sessions: vec![Framed(HandoffSession {
+                layout: Vec::new(),
                 name: "s".into(),
-                panes: vec![pane(a, ma, ca.id() as i32), pane(b, mb, cb.id() as i32)],
+                panes: vec![
+                    pane(a, ma, ca.id() as i32),
+                    pane(b, mb, cb.id() as i32),
+                    pane(c, mc, cc.id() as i32),
+                ],
             })],
         };
         let image = SelfImage {
@@ -3814,13 +3999,21 @@ mod tests {
             adopted_from: None,
         };
         let mut m = Mux::new(storage.clone(), image);
-        assert_eq!(m.adopt_from_manifest(manifest), (2, 1));
+        assert_eq!(m.adopt_from_manifest(manifest), (3, 1));
         let mux = Arc::new(Mutex::new(m));
         let sess = mux.lock().await.snapshot_handles().pop().unwrap().1;
         {
-            let s = sess.lock().await;
-            assert_eq!(s.windows.len(), 2, "one tab per pane while locked");
+            let mut s = sess.lock().await;
+            assert_eq!(s.windows.len(), 3, "one tab per pane while locked");
             assert!(s.layout_pending);
+            // While locked, the user split `c` off `b`'s tab.
+            s.windows.retain(|w| !leaves(&w.tree).contains(&c));
+            let w = s
+                .windows
+                .iter_mut()
+                .find(|w| leaves(&w.tree).contains(&b))
+                .unwrap();
+            assert!(w.tree.split(b, c, SplitDir::Horizontal));
         }
         // Still locked: nothing to put back yet.
         assert_eq!(relayout_pending(&mux).await, 0);
@@ -3836,16 +4029,20 @@ mod tests {
         {
             let s = sess.lock().await;
             assert!(!s.layout_pending);
-            assert_eq!(s.windows.len(), 1, "{:?}", s.windows.len());
-            assert_eq!(leaves(&s.windows[0].tree), [a, b]);
+            assert_eq!(s.windows.len(), 1, "a tab of its own for {c}");
+            assert_eq!(leaves(&s.windows[0].tree), [a, b, c]);
+            assert_eq!(
+                split_dir_of(&s.windows[0].tree, c),
+                Some(SplitDir::Horizontal)
+            );
             assert_eq!(s.pane_names.get(&b).map(String::as_str), Some("logs"));
         }
         // And what is saved now is that layout, not the flattened one.
         let saved = storage.load_layout("s").unwrap().unwrap();
         assert_eq!(saved.windows.len(), 1);
-        for c in [&mut ca, &mut cb] {
-            let _ = c.kill();
-            let _ = c.wait();
+        for child in [&mut ca, &mut cb, &mut cc] {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 
@@ -3937,6 +4134,7 @@ mod tests {
             listen_fd: -1,
             next_pane_id: 3,
             sessions: vec![Framed(HandoffSession {
+                layout: Vec::new(),
                 name: "s".into(),
                 panes: vec![pane(good, master, pid), pane(bad, gone, 0)],
             })],

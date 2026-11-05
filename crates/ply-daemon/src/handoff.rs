@@ -2,7 +2,9 @@
 //! `execv` (`Mux::hot_swap` writes it, `Mux::adopt_from_manifest` reads
 //! it). The fds and pids themselves cross the exec on their own; this
 //! names them and carries each pane's screen, which lives only in the old
-//! image's memory. Layouts don't travel here — they are already in redb.
+//! image's memory, and each session's layout: the state on disk holds it
+//! too, but a new image that can't open the state (a locked keychain)
+//! must still rebuild every tab and split as it was.
 //!
 //! On disk: `HANDOFF_MAGIC`, then one length-prefixed postcard blob,
 //! with nothing after it. Every struct inside is framed the same way
@@ -37,6 +39,47 @@ pub struct Manifest {
 pub struct HandoffSession {
     pub name: String,
     pub panes: Vec<Framed<HandoffPane>>,
+    /// The session's `LayoutSnapshot` (postcard) as it was at the swap;
+    /// empty when there is none worth sending. Appended in 3.0.3.
+    pub layout: Vec<u8>,
+}
+
+/// `HandoffSession` before `layout`, as 3.0.2 and earlier write it. A
+/// newer reader has to decode this shape itself; `Framed` only lets an
+/// older reader skip what it doesn't know.
+#[derive(Deserialize)]
+struct HandoffSessionV1 {
+    name: String,
+    panes: Vec<Framed<HandoffPane>>,
+}
+
+#[derive(Deserialize)]
+struct ManifestV1 {
+    version: String,
+    listen_fd: i32,
+    next_pane_id: u64,
+    sessions: Vec<Framed<HandoffSessionV1>>,
+}
+
+impl From<ManifestV1> for Manifest {
+    fn from(m: ManifestV1) -> Manifest {
+        Manifest {
+            version: m.version,
+            listen_fd: m.listen_fd,
+            next_pane_id: m.next_pane_id,
+            sessions: m
+                .sessions
+                .into_iter()
+                .map(|Framed(s)| {
+                    Framed(HandoffSession {
+                        name: s.name,
+                        panes: s.panes,
+                        layout: Vec::new(),
+                    })
+                })
+                .collect(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,7 +137,11 @@ pub fn decode(bytes: &[u8]) -> Result<Manifest> {
     match postcard::take_from_bytes::<Framed<Manifest>>(body) {
         Ok((Framed(m), [])) => Ok(m),
         Ok((_, rest)) => anyhow::bail!("handoff manifest has {} trailing bytes", rest.len()),
-        Err(e) => Err(e).context("decode handoff manifest"),
+        // Written by an image from before `HandoffSession::layout`.
+        Err(e) => match postcard::take_from_bytes::<Framed<ManifestV1>>(body) {
+            Ok((Framed(m), [])) => Ok(m.into()),
+            _ => Err(e).context("decode handoff manifest"),
+        },
     }
 }
 
@@ -179,6 +226,7 @@ mod tests {
                         seq: 0,
                     }),
                 ],
+                layout: b"layout bytes".to_vec(),
             })],
         }
     }
@@ -267,6 +315,46 @@ mod tests {
         let pane = &m.sessions[0].0.panes[0].0;
         assert_eq!((pane.id, pane.master_fd, pane.child_pid), (3, 11, 4242));
         assert_eq!(pane.screen, b"hi");
+    }
+
+    /// What 3.0.2 and earlier write: sessions without `layout`. This build
+    /// is the new image of a swap from one of them, so it must adopt.
+    #[test]
+    fn reads_a_manifest_from_before_session_layouts() {
+        #[derive(Serialize)]
+        struct SessionV1 {
+            name: String,
+            panes: Vec<Framed<HandoffPane>>,
+        }
+        #[derive(Serialize)]
+        struct V1 {
+            version: String,
+            listen_fd: i32,
+            next_pane_id: u64,
+            sessions: Vec<Framed<SessionV1>>,
+        }
+        let new = sample();
+        let old = V1 {
+            version: "3.0.2".into(),
+            listen_fd: new.listen_fd,
+            next_pane_id: new.next_pane_id,
+            sessions: vec![Framed(SessionV1 {
+                name: "main".into(),
+                panes: new.sessions[0].0.panes.clone(),
+            })],
+        };
+        let mut bytes = HANDOFF_MAGIC.to_vec();
+        bytes.extend_from_slice(&postcard::to_allocvec(&Framed(old)).unwrap());
+        let m = decode(&bytes).expect("an older writer's manifest");
+        assert_eq!(m.version, "3.0.2");
+        assert_eq!(m.sessions[0].0.panes, new.sessions[0].0.panes);
+        assert!(m.sessions[0].0.layout.is_empty());
+        // And an older reader still gets what it knows out of ours.
+        let ours = encode(&new).unwrap();
+        let body = ours.strip_prefix(HANDOFF_MAGIC).unwrap();
+        let (Framed(theirs), rest) = postcard::take_from_bytes::<Framed<ManifestV1>>(body).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(theirs.sessions[0].0.name, "main");
     }
 
     #[test]
