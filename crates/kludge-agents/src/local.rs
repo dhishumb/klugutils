@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use kludge_config::{AgentConfig, LocalLlmConfig};
+use kludge_config::{AgentConfig, LocalLlmConfig, SecondLookMode};
 use kludge_tab_api::SessionCtx;
 use tokio::runtime::Handle;
 
@@ -68,9 +68,14 @@ pub const REFUSAL_PREFIX: &str = "The excerpts I have don't cover that";
 pub const HELP_EXCERPTS_LABEL: &str = "kludge reference";
 
 /// What the second look's excerpt attachment starts with, in place of the
-/// first turn's intro.
+/// first turn's intro (`second_look_mode = "ask"`).
 pub const SECOND_LOOK_INTRO: &str = "These excerpts are the best matches for the question. Answer \
 from them; if they do not answer it, say the excerpts don't cover it.\n\n";
+
+/// The second look's intro for `second_look_mode = "insist"` / `"force"`:
+/// no way out to the refusal.
+pub const SECOND_LOOK_INSIST_INTRO: &str = "These excerpts hold the answer to the question. \
+Answer from them: the key or command first, then a sentence.\n\n";
 
 /// Who wrote a message of a local turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +91,13 @@ pub struct GenParams {
     /// `0.0` = greedy.
     pub temperature: f32,
     pub seed: u64,
+    /// Text whose first token (as the model's tokenizer encodes it at the
+    /// start of an assistant turn) the reply may not begin with; the
+    /// worker resolves it into [`Self::ban_first`] with the loaded model.
+    pub ban_first_of: Option<String>,
+    /// Token ids the first sampled token may not be (masked at decode step
+    /// 0 only).
+    pub ban_first: Vec<u32>,
 }
 
 /// What a finished turn took.
@@ -113,6 +125,12 @@ pub trait Generator: Send {
     fn resident_bytes(&self) -> u64;
     /// Its compute path, for status lines (`metal` / `cpu`).
     fn path_label(&self) -> &'static str;
+    /// The token ids a reply starting with `text` begins with (the first
+    /// one, as the tokenizer encodes it at the start of an assistant
+    /// turn); empty when the model cannot say.
+    fn first_token_ids(&self, _text: &str) -> Vec<u32> {
+        Vec::new()
+    }
 }
 
 /// Which model and how to load it: the turn's key; another key means a
@@ -348,7 +366,11 @@ impl LocalLlm {
                 }
                 !stop
             };
-            model.generate(&turn.messages, &turn.params, &mut on_token)
+            let mut params = turn.params.clone();
+            if let Some(text) = &params.ban_first_of {
+                params.ban_first = model.first_token_ids(text);
+            }
+            model.generate(&turn.messages, &params, &mut on_token)
         };
         if guard.stopped() {
             let _ = turn.tx.send(TurnEvent::Notice(REPEAT_STOPPED.into()));
@@ -710,6 +732,7 @@ impl Generator for aalpaca_lite::Model {
             seed: params.seed,
             think: false,
             stop: Vec::new(),
+            ban_first: params.ban_first.clone(),
         };
         // The exact check, with the model's own tokenizer: the prompt and
         // the longest reply must fit the window. Over it, the turn is
@@ -731,6 +754,20 @@ impl Generator for aalpaca_lite::Model {
 
     fn resident_bytes(&self) -> u64 {
         aalpaca_lite::Model::resident_bytes(self)
+    }
+
+    fn first_token_ids(&self, text: &str) -> Vec<u32> {
+        // The assistant turn's opening as the template renders it, then the
+        // same with `text` after it: the token that follows the opening.
+        let msgs = [aalpaca_lite::ChatMessage::user("x".to_string())];
+        let opening = self.render(&msgs, false);
+        let tk = self.tokenizer();
+        let head = tk.encode(&opening);
+        let full = tk.encode(&format!("{opening}{text}"));
+        match full.get(head.len()) {
+            Some(&id) if full.starts_with(&head) => vec![id],
+            _ => tk.encode(text).into_iter().take(1).collect(),
+        }
     }
 
     fn path_label(&self) -> &'static str {
@@ -903,7 +940,9 @@ impl AgentFactory for LocalFactory {
 /// streamed text back while it could still be the fixed refusal
 /// ([`REFUSAL_PREFIX`]) and releases it the moment it diverges. A reply
 /// that is the refusal is asked again once over only the best
-/// `second_look` sections of the excerpts ([`SECOND_LOOK_INTRO`]); that
+/// `second_look` sections of the excerpts ([`SECOND_LOOK_INTRO`], or
+/// [`SECOND_LOOK_INSIST_INTRO`] by `second_look_mode`; `force` also bans
+/// the refusal's first token); that
 /// answer is shown unless it refuses again or (`second_look_guard`) names
 /// a backticked key neither those sections nor the system prompt hold -
 /// then the refusal stands. Every other turn streams as it is generated.
@@ -915,10 +954,14 @@ pub fn spawn_on(llm: Arc<LocalLlm>, settings: LocalSettings, cfg: &AgentConfig, 
         max_tokens: settings.config.max_tokens.max(1),
         temperature: 0.0,
         seed: 0,
+        ban_first_of: None,
+        ban_first: Vec::new(),
     };
     let look = SecondLook {
         sections: cfg.second_look,
-        guard: cfg.second_look_guard,
+        // `force` always guards: it pushes hardest toward an answer.
+        guard: cfg.second_look_guard || cfg.second_look_mode == SecondLookMode::Force,
+        mode: cfg.second_look_mode,
     };
     let name = cfg.name.clone();
     rt.spawn(async move {
@@ -987,11 +1030,32 @@ pub fn spawn_on(llm: Arc<LocalLlm>, settings: LocalSettings, cfg: &AgentConfig, 
 }
 
 /// An agent's second-look settings (`[[agents]] second_look`,
-/// `second_look_guard`).
+/// `second_look_guard`, `second_look_mode`).
 #[derive(Clone, Copy, Debug)]
 struct SecondLook {
     sections: usize,
     guard: bool,
+    mode: SecondLookMode,
+}
+
+impl SecondLook {
+    /// The intro the narrowed excerpts go under.
+    fn intro(&self) -> &'static str {
+        match self.mode {
+            SecondLookMode::Ask => SECOND_LOOK_INTRO,
+            SecondLookMode::Insist | SecondLookMode::Force => SECOND_LOOK_INSIST_INTRO,
+        }
+    }
+
+    /// The second generation's params: `force` bans the refusal's first
+    /// token.
+    fn params(&self, base: &GenParams) -> GenParams {
+        let mut p = base.clone();
+        if self.mode == SecondLookMode::Force {
+            p.ban_first_of = Some(REFUSAL_PREFIX.to_string());
+        }
+        p
+    }
 }
 
 /// What every generation of one session turn shares.
@@ -1006,11 +1070,21 @@ impl Generation<'_> {
     /// Queue one generation of `messages`; its events come back on the
     /// receiver.
     fn submit(&mut self, messages: Vec<(MsgRole, String)>) -> tokio::sync::mpsc::UnboundedReceiver<TurnEvent> {
+        let params = self.params.clone();
+        self.submit_with(messages, params)
+    }
+
+    /// [`Self::submit`] with params of its own (the second look's).
+    fn submit_with(
+        &mut self,
+        messages: Vec<(MsgRole, String)>,
+        params: GenParams,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<TurnEvent> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         self.llm.submit(Turn {
             key: self.key.clone(),
             messages,
-            params: self.params.clone(),
+            params,
             cancel: self.cancel.clone(),
             tx,
         });
@@ -1192,10 +1266,11 @@ async fn help_turn(
         .join("\n");
     let mut attachments = turn.attachments.to_vec();
     if let kludge_tab_api::Attachment::Text { body, .. } = &mut attachments[turn.at] {
-        *body = format!("{SECOND_LOOK_INTRO}{narrowed}");
+        *body = format!("{}{narrowed}", turn.look.intro());
     }
     let user = user_message(turn.ctx, &attachments, turn.text);
-    let mut rx = generation.submit(turn_messages(turn.system, user));
+    let params = turn.look.params(generation.params);
+    let mut rx = generation.submit_with(turn_messages(turn.system, user), params);
     let mut pieces: Vec<String> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     let mut failed = false;
@@ -1366,6 +1441,8 @@ mod tests {
                     max_tokens: 8,
                     temperature: 0.0,
                     seed: 0,
+                    ban_first_of: None,
+                    ban_first: Vec::new(),
                 },
                 cancel: Arc::new(AtomicBool::new(false)),
                 tx,
@@ -1707,6 +1784,8 @@ mod tests {
                         max_tokens: 8,
                         temperature: 0.0,
                         seed: 0,
+                        ban_first_of: None,
+                        ban_first: Vec::new(),
                     },
                     cancel: Arc::new(AtomicBool::new(false)),
                     tx,
@@ -1819,16 +1898,22 @@ mod tests {
     struct Scripted {
         replies: Arc<Mutex<std::collections::VecDeque<String>>>,
         prompts: Arc<Mutex<Vec<Vec<(MsgRole, String)>>>>,
+        /// Each call's `ban_first`, in order.
+        bans: Arc<Mutex<Vec<Vec<u32>>>>,
     }
+
+    /// The id [`Scripted`] says the refusal starts with.
+    const FAKE_REFUSAL_TOKEN: u32 = 791;
 
     impl Generator for Scripted {
         fn generate(
             &mut self,
             messages: &[(MsgRole, String)],
-            _: &GenParams,
+            params: &GenParams,
             on_token: &mut (dyn FnMut(&str) -> bool + Send),
         ) -> Result<GenReport, String> {
             self.prompts.lock().unwrap().push(messages.to_vec());
+            self.bans.lock().unwrap().push(params.ban_first.clone());
             let reply = self.replies.lock().unwrap().pop_front().unwrap_or_default();
             for p in pieces(&reply) {
                 if !on_token(&p) {
@@ -1847,6 +1932,13 @@ mod tests {
         fn path_label(&self) -> &'static str {
             "cpu"
         }
+        fn first_token_ids(&self, text: &str) -> Vec<u32> {
+            if text == REFUSAL_PREFIX {
+                vec![FAKE_REFUSAL_TOKEN]
+            } else {
+                Vec::new()
+            }
+        }
     }
 
     /// `text` four characters a piece, as [`Scripted`] streams it.
@@ -1858,6 +1950,7 @@ mod tests {
     struct LookRig {
         llm: Arc<LocalLlm>,
         prompts: Arc<Mutex<Vec<Vec<(MsgRole, String)>>>>,
+        bans: Arc<Mutex<Vec<Vec<u32>>>>,
         dir: PathBuf,
     }
 
@@ -1873,16 +1966,19 @@ mod tests {
         std::fs::write(dir.join("model.gguf"), b"not read by the fake").unwrap();
         let replies = Arc::new(Mutex::new(replies.iter().map(|r| r.to_string()).collect()));
         let prompts = Arc::new(Mutex::new(Vec::new()));
-        let (r2, p2) = (replies.clone(), prompts.clone());
+        let bans = Arc::new(Mutex::new(Vec::new()));
+        let (r2, p2, b2) = (replies.clone(), prompts.clone(), bans.clone());
         let loader: Loader = Arc::new(move |_k: &ModelKey| {
             Ok(Box::new(Scripted {
                 replies: r2.clone(),
                 prompts: p2.clone(),
+                bans: b2.clone(),
             }) as Box<dyn Generator>)
         });
         LookRig {
             llm: LocalLlm::new(loader, Arc::new(Instant::now), Duration::ZERO),
             prompts,
+            bans,
             dir,
         }
     }
@@ -1965,6 +2061,13 @@ mod tests {
         got
     }
 
+    /// Ask mode over the best two sections (what the ask-mode tests pin,
+    /// whatever the defaults are).
+    fn ask_two(c: &mut AgentConfig) {
+        c.second_look_mode = SecondLookMode::Ask;
+        c.second_look = 2;
+    }
+
     /// The shown text of a turn's events.
     fn shown(events: &[String]) -> String {
         events.iter().filter_map(|e| e.strip_prefix("T:")).collect()
@@ -1982,7 +2085,7 @@ mod tests {
     fn a_refusal_is_held_and_asked_again_with_fewer_excerpts() {
         let answer = "In the Preview pane, press `zM` to fold every hunk.";
         let r = look_rig("again", &[NOT_COVERED, answer]);
-        let events = ask(&r, |_| {}, vec![excerpt_attachment()]);
+        let events = ask(&r, ask_two, vec![excerpt_attachment()]);
         // Only the answer is shown - never a refusal then a replacement -
         // and one Done with both generations' usage.
         assert_eq!(shown(&events), answer, "{events:?}");
@@ -2006,7 +2109,11 @@ mod tests {
         assert_eq!(r.prompts.lock().unwrap()[1][0], (MsgRole::System, SYSTEM.to_string()));
         // `second_look = 1`: section A's parts alone.
         let r = look_rig("again-one", &[NOT_COVERED, answer]);
-        let events = ask(&r, |c| c.second_look = 1, vec![excerpt_attachment()]);
+        let one = |c: &mut AgentConfig| {
+            ask_two(c);
+            c.second_look = 1;
+        };
+        let events = ask(&r, one, vec![excerpt_attachment()]);
         assert_eq!(shown(&events), answer);
         let second = user_of(&r, 1);
         assert!(second.contains(SECTION_A1) && second.contains(SECTION_A2));
@@ -2063,23 +2170,27 @@ mod tests {
         // `gx` is in no excerpt and not in the system prompt.
         let invented = "Press `gx` to open it.";
         let r = look_rig("guard", &[NOT_COVERED, invented]);
-        assert_eq!(shown(&ask(&r, |_| {}, vec![excerpt_attachment()])), NOT_COVERED);
+        assert_eq!(shown(&ask(&r, ask_two, vec![excerpt_attachment()])), NOT_COVERED);
         // `gd` was in the first excerpts, not in the best two sections.
         let dropped = "Press `gd` to go to it.";
         let r = look_rig("guard-dropped", &[NOT_COVERED, dropped]);
-        assert_eq!(shown(&ask(&r, |_| {}, vec![excerpt_attachment()])), NOT_COVERED);
-        // Guard off: the second look's answer stands as it is.
+        assert_eq!(shown(&ask(&r, ask_two, vec![excerpt_attachment()])), NOT_COVERED);
+        // Guard off (ask mode): the second look's answer stands as it is.
         let r = look_rig("guard-off", &[NOT_COVERED, invented]);
-        let off = ask(&r, |c| c.second_look_guard = false, vec![excerpt_attachment()]);
+        let unguarded = |c: &mut AgentConfig| {
+            ask_two(c);
+            c.second_look_guard = false;
+        };
+        let off = ask(&r, unguarded, vec![excerpt_attachment()]);
         assert_eq!(shown(&off), invented);
         // A prose answer with no backticks is kept.
         let prose = "kludge has no Jupyter support; the Files tab opens files.";
         let r = look_rig("guard-prose", &[NOT_COVERED, prose]);
-        assert_eq!(shown(&ask(&r, |_| {}, vec![excerpt_attachment()])), prose);
+        assert_eq!(shown(&ask(&r, ask_two, vec![excerpt_attachment()])), prose);
         // A key the system prompt holds is grounded too.
         let system_key = "Press `?` to search the key help.";
         let r = look_rig("guard-system", &[NOT_COVERED, system_key]);
-        assert_eq!(shown(&ask(&r, |_| {}, vec![excerpt_attachment()])), system_key);
+        assert_eq!(shown(&ask(&r, ask_two, vec![excerpt_attachment()])), system_key);
     }
 
     #[test]
@@ -2123,5 +2234,137 @@ mod tests {
         assert_eq!(keys_grounded("`s` stages", &["`s/u` - stage"]), Some(true));
         assert_eq!(keys_grounded("`a  b`", &[&loose("x a\n b y")]), Some(true));
         assert_eq!(keys_grounded("`zM` and `zR`", &["zM", "zR here"]), Some(true));
+    }
+
+    #[test]
+    fn insist_asks_without_a_way_out() {
+        // The intro holds no "don't cover" wording; ask's does.
+        assert!(SECOND_LOOK_INTRO.contains("don't cover"));
+        for w in ["don't cover", "do not cover", "not answer", "cover it"] {
+            assert!(!SECOND_LOOK_INSIST_INTRO.contains(w), "{w}");
+        }
+        let answer = "Press `zM` in the Preview pane.";
+        let r = look_rig("insist", &[NOT_COVERED, answer]);
+        let insist = |c: &mut AgentConfig| c.second_look_mode = SecondLookMode::Insist;
+        let events = ask(&r, insist, vec![excerpt_attachment()]);
+        assert_eq!(shown(&events), answer);
+        let second = user_of(&r, 1);
+        assert!(second.contains(SECOND_LOOK_INSIST_INTRO), "{second}");
+        assert!(!second.contains(SECOND_LOOK_INTRO), "{second}");
+        // No token is banned outside force.
+        assert_eq!(*r.bans.lock().unwrap(), [Vec::<u32>::new(), Vec::new()]);
+        // The guard and a second refusal work as in ask.
+        let r = look_rig("insist-guard", &[NOT_COVERED, "Press `gx`."]);
+        assert_eq!(shown(&ask(&r, insist, vec![excerpt_attachment()])), NOT_COVERED);
+        let r = look_rig("insist-twice", &[NOT_COVERED, NOT_COVERED]);
+        assert_eq!(shown(&ask(&r, insist, vec![excerpt_attachment()])), NOT_COVERED);
+    }
+
+    #[test]
+    fn force_bans_the_refusals_first_token_on_the_second_generation_only() {
+        let answer = "Press `zM` in the Preview pane.";
+        let r = look_rig("force", &[NOT_COVERED, answer]);
+        let force = |c: &mut AgentConfig| {
+            c.second_look_mode = SecondLookMode::Force;
+            c.second_look = 2;
+        };
+        let events = ask(&r, force, vec![excerpt_attachment()]);
+        assert_eq!(shown(&events), answer);
+        // The fake saw no ban on the first call, the refusal's first token
+        // on the second.
+        assert_eq!(*r.bans.lock().unwrap(), [vec![], vec![FAKE_REFUSAL_TOKEN]]);
+        // Insist's intro, the best sections.
+        let second = user_of(&r, 1);
+        assert!(second.contains(SECOND_LOOK_INSIST_INTRO), "{second}");
+        assert!(second.contains(SECTION_B) && !second.contains(SECTION_C));
+        // An answer on the first try is one generation, nothing banned.
+        let r = look_rig("force-answer", &[answer]);
+        assert_eq!(shown(&ask(&r, force, vec![excerpt_attachment()])), answer);
+        assert_eq!(*r.bans.lock().unwrap(), [Vec::<u32>::new()]);
+        // Force guards even with the guard turned off.
+        let r = look_rig("force-guard", &[NOT_COVERED, "Press `gx` to open it."]);
+        let unguarded = |c: &mut AgentConfig| {
+            c.second_look_mode = SecondLookMode::Force;
+            c.second_look_guard = false;
+        };
+        assert_eq!(shown(&ask(&r, unguarded, vec![excerpt_attachment()])), NOT_COVERED);
+    }
+
+    #[test]
+    fn the_defaults_force_three_sections_guarded() {
+        // The measured defaults (help design 7): force, the best three
+        // sections, the guard on.
+        let d = AgentConfig::default();
+        assert_eq!(d.second_look_mode, SecondLookMode::Force);
+        assert_eq!(d.second_look, 3);
+        assert!(d.second_look_guard);
+        let answer = "Press `gd` to go to the definition.";
+        let r = look_rig("defaults", &[NOT_COVERED, answer]);
+        let events = ask(&r, |_| {}, vec![excerpt_attachment()]);
+        // `gd` is in the third section: three sections reach it.
+        assert_eq!(shown(&events), answer);
+        assert_eq!(*r.bans.lock().unwrap(), [vec![], vec![FAKE_REFUSAL_TOKEN]]);
+        let second = user_of(&r, 1);
+        assert!(second.contains(SECOND_LOOK_INSIST_INTRO), "{second}");
+        for s in [SECTION_A1, SECTION_A2, SECTION_B, SECTION_C] {
+            assert!(second.contains(s), "{s} missing:\n{second}");
+        }
+        // Guarded by default: a key no section holds keeps the refusal.
+        let r = look_rig("defaults-guard", &[NOT_COVERED, "Press `gx`."]);
+        assert_eq!(shown(&ask(&r, |_| {}, vec![excerpt_attachment()])), NOT_COVERED);
+    }
+
+    /// The real model reads the refusal's first token as its tokenizer
+    /// encodes it after the assistant turn's opening (the tiny fixture
+    /// GGUF, a Llama 3 template): one id, whose bytes begin the refusal.
+    #[cfg(feature = "bundled-llm")]
+    #[test]
+    fn the_model_names_the_refusals_first_token() {
+        let dir = std::env::temp_dir().join(format!("kludge-local-{}-first-token", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gguf = dir.join("model.gguf");
+        aalpaca_lite::fixture::write_tiny_llama(&gguf, 7, Some(aalpaca_lite::fixture::LLAMA3_TEMPLATE)).unwrap();
+        let opts = aalpaca_lite::LoadOpts {
+            ctx: 256,
+            threads: 1,
+            compute: aalpaca_lite::model::ComputeChoice::Cpu,
+            ..Default::default()
+        };
+        let model = aalpaca_lite::Model::load(&gguf, &opts).unwrap();
+        let ids = Generator::first_token_ids(&model, REFUSAL_PREFIX);
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        let bytes = model.tokenizer().token_bytes(ids[0]);
+        assert!(!bytes.is_empty() && REFUSAL_PREFIX.as_bytes().starts_with(bytes), "{bytes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn each_mode_shapes_the_second_prompt() {
+        for (mode, intro) in [
+            (SecondLookMode::Ask, SECOND_LOOK_INTRO),
+            (SecondLookMode::Insist, SECOND_LOOK_INSIST_INTRO),
+            (SecondLookMode::Force, SECOND_LOOK_INSIST_INTRO),
+        ] {
+            let r = look_rig(&format!("shape-{mode:?}"), &[NOT_COVERED, "Press `zM`."]);
+            let tune = |c: &mut AgentConfig| {
+                c.second_look_mode = mode;
+                c.second_look = 2;
+            };
+            ask(&r, tune, vec![excerpt_attachment()]);
+            let prompts = r.prompts.lock().unwrap();
+            assert_eq!(prompts.len(), 2, "{mode:?}");
+            // Same system prompt both times.
+            assert_eq!(prompts[0][0], prompts[1][0], "{mode:?}");
+            let second = &prompts[1][1].1;
+            let want = format!(
+                "[text | {HELP_EXCERPTS_LABEL} (4 excerpts, ~60 tokens)]\n{intro}{}\n\n{QUESTION}",
+                [SECTION_A1, SECTION_A2, SECTION_B]
+                    .iter()
+                    .map(|s| format!("{s}\n"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            assert_eq!(second, &want, "{mode:?}");
+        }
     }
 }

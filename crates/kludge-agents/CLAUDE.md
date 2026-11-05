@@ -124,7 +124,7 @@ portable CPU path elsewhere; see its `VENDORED.md`). Default-on;
   `spawn_on` finds a turn's help excerpts by the attachment label
   (`is_help_excerpts`: `HELP_EXCERPTS_LABEL` = `kludge reference`, the
   label kludge-core's `help_corpus` packs under). With
-  `[[agents]] second_look > 0` (`kludge_config::SECOND_LOOK_SECTIONS`, 2)
+  `[[agents]] second_look > 0` (`kludge_config::SECOND_LOOK_SECTIONS`, 3)
   and that attachment, the first generation goes through a
   `RefusalHold`: pieces are held while the text so far is a prefix of
   `REFUSAL_PREFIX` (`NOT_COVERED` up to "cover that"; `NOT_COVERED` lives
@@ -132,7 +132,7 @@ portable CPU path elsewhere; see its `VENDORED.md`). Default-on;
   released the moment it diverges. A finished, clean (no notice, not
   cancelled) reply that `is_refusal` is not shown: the turn is generated
   again once - same system prompt, context, question, params and cancel
-  flag - with the excerpt body replaced by `SECOND_LOOK_INTRO` plus the
+  flag - with the excerpt body replaced by the mode's intro plus the
   best `second_look` sections (`excerpt_sections` splits at `--- <section>
   (<source>) ---` headers, best first as packed; `best_sections` counts a
   section's consecutive parts once). That answer is buffered, then shown
@@ -146,6 +146,29 @@ portable CPU path elsewhere; see its `VENDORED.md`). Default-on;
   event. `has_key` / `keys_grounded` / `backticks` / `loose` are the one
   matcher `kludge slm recall`'s `keys` and the chat dataset's miss test
   use (kludge-core re-exports them).
+  `second_look_mode` (`kludge_config::SecondLookMode`, default `Force`)
+  picks the intro (`SecondLook::intro`): `Ask` -> `SECOND_LOOK_INTRO`
+  (still allows "the excerpts don't cover it"), `Insist` / `Force` ->
+  `SECOND_LOOK_INSIST_INTRO` (no way out). `Force` also sets the second
+  generation's `GenParams::ban_first_of = REFUSAL_PREFIX`
+  (`SecondLook::params`, via `Generation::submit_with`) and forces the
+  guard on. The worker (`run_turn`) resolves `ban_first_of` into
+  `GenParams::ban_first` with the loaded model's
+  `Generator::first_token_ids` (default: none) - for `aalpaca_lite::Model`
+  the token after the assistant turn's opening as its template renders
+  it (`render([user "x"])` encoded, then the same with the text appended;
+  the encoding of the text alone if the opening's ids are not a prefix):
+  791 (`The`) for Llama 3.2's tokenizer - and hands it to the vendored
+  `GenOpts::ban_first` (KLUDGE-PATCH: logits -inf at step 0 only).
+  **The defaults are measured** (2026-11-05, `llama3.2-3b-v3`, bundled
+  BGE-small, blind Opus rating, share of 2s and 3s; off / insist 2 /
+  force 2 / force 3): kludge chat (40) 68 / 75 / 75 / 80%, other tools
+  (36) 61 / 67 / 67 / 69%, absent-eval (20) 90% in every column; `ask`
+  refused again on every second look. Hence force, 3 sections, guard
+  on; the bars were 80% chat (met) and 80% tools (not met). Tests that
+  exercise ask / insist set the mode (and `second_look = 2`) explicitly
+  (`ask_two`); `the_defaults_force_three_sections_guarded` pins the
+  defaults.
 - `kludge_agents::aalpaca_lite` re-exports the vendored crate (feature
   `bundled-llm`) for callers that drive a model directly (`kludge slm
   bench`).
@@ -171,7 +194,13 @@ recorded): `a_refusal_is_held_and_asked_again_with_fewer_excerpts`,
 `a_refusal_without_excerpts_never_looks_again`,
 `the_guard_keeps_the_refusal_for_an_ungrounded_key` (and keeps a prose
 answer, a key of the system prompt), `second_look_zero_streams_as_before`,
-`the_refusal_prefix_and_the_key_matcher`; kludge-core's
+`the_refusal_prefix_and_the_key_matcher`, the modes
+(`insist_asks_without_a_way_out`,
+`force_bans_the_refusals_first_token_on_the_second_generation_only` - the
+fake records each call's `ban_first` -, `each_mode_shapes_the_second_prompt`,
+`the_model_names_the_refusals_first_token` on the tiny fixture GGUF,
+`the_defaults_force_three_sections_guarded`);
+aalpaca-lite's `ban_first_masks_only_the_first_sampled_token`; kludge-core's
 `help_corpus::tests::the_local_split_gives_the_packed_excerpts_back_in_order`
 packs real turns and checks the split. The real model path is covered by
 kludge-tab-git's role-walk tests on the tiny fixture GGUF.

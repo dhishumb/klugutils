@@ -102,6 +102,14 @@ Inside the kept files (each marked `KLUDGE-CUT` / `KLUDGE-MOVED`):
   `tests/real.rs`'s `probe_rss_after_drop`, 326 MB kept after a 1,450-token
   prompt (none under `MallocLargeCache=0`, and
   `malloc_zone_pressure_relief` released 0 bytes); with the mapping, 5 MB.
+- `src/model.rs` (KLUDGE-PATCH, two hunks; the file is kludge's own, the
+  tag marks what a sampler change upstream must keep): `GenOpts::ban_first`
+  (`Vec<u32>`, default empty) - those ids' logits are set to -inf before
+  the first token is sampled, at decode step 0 only, so greedy takes the
+  next best and every later step is as before. kludge's local help turn
+  bans its fixed refusal's first token on a `second_look_mode = "force"`
+  second look. Test: `tests/model.rs`
+  `ban_first_masks_only_the_first_sampled_token`.
 - `aalpaca-kernels-metal`: `whisper.rs` and `shaders/whisper.metal`
   (speech), their `include_str!` and the two kernel names in
   `shader_source_has_every_kernel`. `vision.metal` stays: three pub ops

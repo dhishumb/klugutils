@@ -1419,10 +1419,29 @@ pub struct AgentConfig {
     /// backticked key in it is in those sections or the system prompt;
     /// else the refusal stands.
     pub second_look_guard: bool,
+    /// `kind = "local"`: how the second look asks ([`SecondLookMode`]).
+    pub second_look_mode: SecondLookMode,
+}
+
+/// How a local help turn's second look asks (`[[agents]]
+/// second_look_mode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SecondLookMode {
+    /// The best sections under an intro that still allows "the excerpts
+    /// don't cover it".
+    Ask,
+    /// An intro that says the excerpts hold the answer (no way out).
+    Insist,
+    /// `insist`, and the refusal's first token may not begin the reply;
+    /// the key guard is always on. The default (measured best: kludge
+    /// chat 68% -> 80% 2s + 3s with 3 sections).
+    #[default]
+    Force,
 }
 
 /// [`AgentConfig::second_look`]'s default.
-pub const SECOND_LOOK_SECTIONS: usize = 2;
+pub const SECOND_LOOK_SECTIONS: usize = 3;
 /// [`AgentConfig::second_look_guard`]'s default.
 pub const SECOND_LOOK_GUARD: bool = true;
 
@@ -1655,6 +1674,7 @@ impl Default for AgentConfig {
             help: None,
             second_look: SECOND_LOOK_SECTIONS,
             second_look_guard: SECOND_LOOK_GUARD,
+            second_look_mode: SecondLookMode::Force,
         }
     }
 }
@@ -1915,11 +1935,14 @@ threads             = 4
 # the reason. `chat_rag_tokens` adds code RAG to a local turn (0 = none).
 # An agent's `help = "full" | "retrieved"` overrides the default
 # (`retrieved` for `kind = "local"`, `full` for every other kind).
-# A local agent's `second_look = 2` (0 = off) asks a help turn that
-# answered "The excerpts I have don't cover that" once more over only the
-# best 2 sections of its excerpts; `second_look_guard = true` keeps that
-# answer only when every backticked key in it is in those sections or
-# the system prompt, else the refusal stands.
+# A local agent's `second_look = 3` (the default; 0 = off) asks a help
+# turn that answered "The excerpts I have don't cover that" once more over
+# only the best 3 sections of its excerpts; `second_look_guard = true`
+# keeps that answer only when every backticked key in it is in those
+# sections or the system prompt, else the refusal stands.
+# `second_look_mode = "force"` (the default) tells it the excerpts hold
+# the answer and bans the refusal's first token (always guarded);
+# "insist" only tells it; "ask" still lets it say they don't cover it.
 # See docs/guides/local-model.md.
 [router.local]
 model               = "llama3.2-3b-v3"
@@ -3581,6 +3604,34 @@ mod tests {
             ..LocalLlmConfig::default()
         };
         assert_eq!(none.resolve_model(&m.0), None);
+    }
+
+    #[test]
+    fn second_look_settings_default_and_parse() {
+        let d = AgentConfig::default();
+        assert_eq!(d.second_look, 3);
+        assert_eq!(d.second_look, SECOND_LOOK_SECTIONS);
+        assert!(d.second_look_guard);
+        assert_eq!(d.second_look_guard, SECOND_LOOK_GUARD);
+        assert_eq!(d.second_look_mode, SecondLookMode::Force);
+        let parsed: Config = toml::from_str(
+            "[[agents]]\nname = \"d\"\nkind = \"local\"\n\n\
+             [[agents]]\nname = \"a\"\nkind = \"local\"\nsecond_look_mode = \"ask\"\n\n\
+             [[agents]]\nname = \"i\"\nkind = \"local\"\nsecond_look_mode = \"insist\"\n\n\
+             [[agents]]\nname = \"f\"\nkind = \"local\"\nsecond_look = 3\nsecond_look_mode = \"force\"\n",
+        )
+        .unwrap();
+        let mode = |n: &str| parsed.agent(n).unwrap().second_look_mode;
+        assert_eq!(mode("d"), SecondLookMode::Force);
+        assert_eq!(parsed.agent("d").unwrap().second_look, 3);
+        assert_eq!(mode("a"), SecondLookMode::Ask);
+        assert_eq!(mode("i"), SecondLookMode::Insist);
+        assert_eq!(mode("f"), SecondLookMode::Force);
+        assert_eq!(parsed.agent("f").unwrap().second_look, 3);
+        assert!(
+            toml::from_str::<Config>("[[agents]]\nname = \"x\"\nsecond_look_mode = \"maybe\"\n")
+                .is_err()
+        );
     }
 
     #[test]

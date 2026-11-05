@@ -220,26 +220,58 @@ repeat`.
 **A second look before "not covered".** When the model's answer to a
 question that brought excerpts is the fixed "The excerpts I have don't
 cover that. ..." line, it is asked once more, with only the best
-`second_look` sections of those excerpts (2 by default) under "These
-excerpts are the best matches for the question. Answer from them; ...".
-Fewer, better excerpts are what a small model reads well. You never see
-the first refusal: while the answer could still turn out to be it, its
-first words are held back (a normal answer loses nothing but those few
-words' head start); the refusal costs one more generation, about 1-2 s.
-With `second_look_guard = true` (the default) the new answer is kept only
-when every backticked key in it is in those sections or the system
-prompt - so a feature kludge does not have does not get a key the
-excerpts never named; otherwise, or when it refuses again, the refusal
-stands. Both are per agent (`second_look = 0` turns it off):
+`second_look` sections of those excerpts (3 by default) under "These
+excerpts hold the answer to the question. Answer from them: the key or
+command first, then a sentence.", and the reply may not begin with the
+refusal's first token. Fewer, better excerpts are what a small model
+reads well. You never see the first refusal: while the answer could
+still turn out to be it, its first words are held back (a normal answer
+loses nothing but those few words' head start); the refusal costs one
+more generation, about 1-2 s. The new answer is kept only when every
+backticked key in it is in those sections or the system prompt - so a
+feature kludge does not have does not get a key the excerpts never
+named; otherwise, or when it refuses again, the refusal stands. All per
+agent; the defaults:
 
 ```toml
 [[agents]]
 name              = "local"
 kind              = "local"
 roles             = ["help"]
-second_look       = 2      # sections the second look keeps; 0 = off
-second_look_guard = true   # keep its answer only when its keys are in them
+second_look       = 3        # sections the second look keeps; 0 = off
+second_look_guard = true     # keep its answer only when its keys are in them
+second_look_mode  = "force"  # "force" | "insist" | "ask"
 ```
+
+`second_look_mode` is how the second look asks:
+
+- `force` (the default): the intro above, and the refusal's first token
+  is masked at the reply's first step only, so greedy takes the next
+  best (for Llama 3.2 that is token 791, `The`). It always runs the key
+  guard, whatever `second_look_guard` says.
+- `insist`: the same intro, nothing masked.
+- `ask`: "These excerpts are the best matches for the question. Answer
+  from them; if they do not answer it, say the excerpts don't cover it."
+  In the first measurement every such second look refused again.
+
+Measured 2026-11-05 (the trained `llama3.2-3b-v3`, the bundled BGE-small
+embedder, a blind Opus rating with one rater per set for all four
+agents; share of 2s and 3s):
+
+| Set | off | insist, 2 sections | force, 2 | force, 3 |
+|---|---|---|---|---|
+| kludge chat (40) | 68% | 75% | 75% | 80% |
+| kludge chat, answerable only (34) | 62% | 71% | 71% | 76% |
+| kludge chat, absent (6) | 100% | 100% | 100% | 100% |
+| other tools (36) | 61% | 67% | 67% | 69% |
+| absent-eval (20) | 90% | 90% | 90% | 90% |
+
+The bars were 80% for the kludge chat - met, with `force` over 3
+sections - and 80% for the other tools - not met (69%). The absent
+questions held at 90% in every column: pushing the second look toward an
+answer did not make it invent features. Only refusals pay the second
+generation; commit drafts were
+byte-identical with the second look on and off.
 
 It runs wherever a local turn carries the help excerpts: the chat and
 `kludge slm eval --set chat`. A turn without them (a Git draft, "write

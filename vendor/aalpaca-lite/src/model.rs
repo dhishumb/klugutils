@@ -104,6 +104,11 @@ pub struct GenOpts {
     /// Let a model with a think switch (Qwen 3 hybrid) reason first.
     pub think: bool,
     pub seed: u64,
+    /// KLUDGE-PATCH: token ids the first sampled token may not be (their
+    /// logits set to -inf at decode step 0 only; later steps are as
+    /// usual). kludge's local help turn bans the first token of its fixed
+    /// refusal on a second look. Empty: no effect.
+    pub ban_first: Vec<u32>,
 }
 
 impl Default for GenOpts {
@@ -114,6 +119,7 @@ impl Default for GenOpts {
             stop: Vec::new(),
             think: false,
             seed: 0,
+            ban_first: Vec::new(),
         }
     }
 }
@@ -403,6 +409,12 @@ impl Model {
         let decode_start = Instant::now();
         stats.stop_reason = "length";
         let mut cut = false;
+        // KLUDGE-PATCH: `ban_first` masks the first sampled token only.
+        for &id in &opts.ban_first {
+            if let Some(l) = logits.get_mut(id as usize) {
+                *l = f32::NEG_INFINITY;
+            }
+        }
         while stats.generated_tokens < opts.max_tokens {
             let tok = match constraint.as_mut() {
                 Some(c) => {

@@ -13,18 +13,35 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   `kind = "local"` agent answers a question that brought help excerpts
   with the fixed "The excerpts I have don't cover that. ..." line, the
   turn is asked once more with only the best `second_look` sections of
-  those excerpts (default 2) under a second-look intro; that answer is
-  shown unless it refuses again or - `second_look_guard = true`, the
-  default - it names a backticked key that neither those sections nor
-  the system prompt hold, in which case the refusal stands. The refusal
-  is never shown and then replaced: while a reply could still be it, its
-  first words are held back and released the moment it diverges. Only a
-  refusal pays (one more generation); a turn without excerpts (a Git
-  draft, "write unit tests for this") is unchanged, and `second_look = 0`
-  is the old turn exactly. The same in the chat and `kludge slm eval
-  --set chat` (both send the help excerpts; `kludge ask` sends none, so
-  it never looks twice). New per-agent keys `second_look` and
-  `second_look_guard` (`[[agents]]`; ignored by other kinds).
+  those excerpts (default 3) under an intro that says they hold the
+  answer ("These excerpts hold the answer to the question. Answer from
+  them: the key or command first, then a sentence."), and the reply may
+  not begin with the refusal's first token (masked at the first decode
+  step only). That answer is shown unless it refuses again or names a
+  backticked key that neither those sections nor the system prompt
+  hold, in which case the refusal stands. The refusal is never shown and
+  then replaced: while a reply could still be it, its first words are
+  held back and released the moment it diverges. Only a refusal pays
+  (one more generation); a turn without excerpts (a Git draft, "write
+  unit tests for this") is unchanged - commit drafts were byte-identical
+  with it on and off - and `second_look = 0` is the old turn exactly. The
+  same in the chat and `kludge slm eval --set chat` (both send the help
+  excerpts; `kludge ask` sends none, so it never looks twice). New
+  per-agent keys (`[[agents]]`; ignored by other kinds): `second_look`
+  (3; 0 = off), `second_look_guard` (true) and `second_look_mode`
+  (`"force"`, the default; `"insist"`: the same intro, nothing masked;
+  `"ask"`: an intro that still allows "the excerpts don't cover it" -
+  every such second look refused again when measured). `force` runs the
+  key guard whatever `second_look_guard` says. Measured on
+  `llama3.2-3b-v3` with the bundled BGE-small embedder, a blind Opus
+  rating (share of 2s and 3s; off / insist, 2 sections / force, 2 /
+  force, 3): kludge chat (40) 68% / 75% / 75% / 80%, its answerable 34
+  62% / 71% / 71% / 76%, its absent 6 100% throughout, other tools (36)
+  61% / 67% / 67% / 69%, absent-eval (20) 90% throughout. The bars were
+  80% for the kludge chat (met) and 80% for the other tools (not met,
+  69%); the absent questions stayed at 90%.
+- `vendor/aalpaca-lite`: `GenOpts::ban_first` (KLUDGE-PATCH): token ids
+  the first sampled token may not be (their logits -inf at step 0 only).
 - `docs/slm/absent-eval.jsonl`: 20 held-out questions about features
   that do not exist (10 kludge, 10 for plyterm / ermine / tatami, the
   tool's name as the kind and no source), for `kludge slm eval --set chat

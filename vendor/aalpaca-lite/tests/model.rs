@@ -247,3 +247,68 @@ fn metal_and_portable_agree() {
     assert_eq!(x, y, "greedy replies agree");
     assert!(metal.resident_bytes() > 0);
 }
+
+/// The best id of `logits` outside `banned`, and its lead over the next.
+fn top2(logits: &[f32], banned: &[u32]) -> (u32, f32) {
+    let mut order: Vec<u32> = (0..logits.len() as u32).filter(|i| !banned.contains(i)).collect();
+    order.sort_by(|a, b| logits[*b as usize].total_cmp(&logits[*a as usize]));
+    let (a, b) = (order[0], order[1]);
+    (a, logits[a as usize] - logits[b as usize])
+}
+
+/// KLUDGE-PATCH `GenOpts::ban_first`: greedy with the argmax token banned
+/// takes the next best first token, and from the second token on nothing
+/// is banned - a banned id the second step's argmax picks is taken.
+#[test]
+fn ban_first_masks_only_the_first_sampled_token() {
+    let g = TempGguf::new("ban-first");
+    let mut m = Model::load(&g.0, &cpu()).unwrap();
+    let text_of = |m: &Model, id: u32| -> Option<String> {
+        let b = m.tokenizer().token_bytes(id);
+        let plain = !b.is_empty() && b.iter().all(|c| c.is_ascii_graphic() || *c == b' ');
+        (plain && !m.tokenizer().is_eog(id)).then(|| String::from_utf8(b.to_vec()).unwrap())
+    };
+    let words = [
+        "the tether", "a", "b", "c", "fold", "stage", "commit", "push", "hunk", "pane", "split",
+        "tab", "note", "file", "open", "close", "key", "help", "zoom", "quit",
+    ];
+    let mut checked = 0;
+    for w in words {
+        let ids = m.encode_prompt(&[ChatMessage::user(w.to_string())], false);
+        let l0 = m.logits_after(&ids).unwrap();
+        let (id1, lead1) = top2(&l0, &[]);
+        let (id2, lead2) = top2(&l0, &[id1]);
+        // Clear choices only, so the reuse path's rounding cannot flip one.
+        let Some(t2) = text_of(&m, id2) else { continue };
+        if lead1 < 1e-3 || lead2 < 1e-3 {
+            continue;
+        }
+        let mut ext = ids.clone();
+        ext.push(id2);
+        let (c1, lead3) = top2(&m.logits_after(&ext).unwrap(), &[]);
+        let Some(t3) = text_of(&m, c1) else { continue };
+        if lead3 < 1e-3 || c1 == id2 {
+            continue;
+        }
+        // Unbanned, the first token is the argmax.
+        let one = GenOpts {
+            max_tokens: 1,
+            ..Default::default()
+        };
+        let plain = m.generate_ids(&ids, &one, None, &mut |_| true).unwrap();
+        if let Some(t1) = text_of(&m, id1) {
+            assert_eq!(plain, t1, "{w}");
+        }
+        // Banning the argmax and the second step's choice: the first token
+        // is the runner-up, the second still the (banned) argmax.
+        let opts = GenOpts {
+            max_tokens: 2,
+            ban_first: vec![id1, c1],
+            ..Default::default()
+        };
+        let banned = m.generate_ids(&ids, &opts, None, &mut |_| true).unwrap();
+        assert_eq!(banned, format!("{t2}{t3}"), "{w}: ids {id1} {id2} {c1}");
+        checked += 1;
+    }
+    assert!(checked >= 3, "only {checked} prompts had clear choices");
+}
