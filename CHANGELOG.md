@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [2.8.0] — 2026-11-05
+
 ### Added
 
 - **`ply daemon stop [--force]`.** The only way to stop a plyd was to
