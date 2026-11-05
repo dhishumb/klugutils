@@ -6,6 +6,10 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [6.10.0] — 2026-11-04
+
+Upgrading: `git fetch --tags && git checkout v6.10.0 && ./scripts/install.sh --upgrade && kludge server restart`.
+
 ### Added
 
 - `kludge ask "<question>" [--agent <name>] [--profile <p>] [--repo
