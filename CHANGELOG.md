@@ -1,5 +1,54 @@
 # Changelog
 
+## v3.14.1 — 2026-11-04
+
+Issei 1.6.3: Restore after a crash knows a lost file before any
+restore. Issei 1.6.3 gives every file of an open run a state (`backup`,
+`delete`, `resolved`, `lost`), in the dry run too, and counts
+`resolved` and `lost` next to `restored`. Every shape below was
+measured on a scratch Issei store (four fake Node projects, fake
+values), one run per state.
+
+- **A lost file shows up in the list itself.** A run whose
+  `.env.issei.bak` is gone while its `.env` still holds what issei wrote
+  starts its row with `1 file LOST (backup gone): fix it by hand, then
+  restore again`. You no longer need a failed restore to find out, so
+  it also shows after Pluck's daemon restarts or after a restore in
+  Issei's own TUI. The **Restore N runs** row adds `1 file LOST (backup
+  gone): left as it is, its run stays open`.
+- **`Enter` on a run shows each file's state**, with paths shortened to
+  `~`: `~/src/demo-shop/api/.env  backup` with the backup that goes back
+  over it, `delete` (there was no original), `resolved` (back already:
+  put back by hand, or edited since) and `LOST` with what to do.
+- **Files back already are counted, and nothing reads as restored when
+  nothing was.** The dry run reads `would restore 2 file(s), 1 back
+  already, 1 LOST (backup gone), stop 0 app(s)`. A restore reads
+  `restored 2 file(s), 1 back already, 1 not put back, stopped 0
+  app(s)`, or `no file put back, 1 back already, stopped 0 app(s)` when
+  `restored` is 0. A run whose files were all back already says `closed:
+  1 file back already, 1 app`. In a real restore, Issei's `lost` also
+  counts a file in a directory it cannot write, so Pluck calls it `not
+  put back` there.
+- **A file Issei could not write is still explained.** After a restore
+  fails with `Permission denied`, Issei's next dry run calls that file
+  `backup` again. So the 3.13.1 note of the last restore's errors
+  stays, for those files only: the row says `1 file could not be put
+  back: …` and `Enter` shows the error. A LOST file is said once, from
+  the dry run.
+- **The restore at start restores every run whose issei is gone,
+  whatever its files' states.** A run whose files are all back already
+  is closed, so it leaves the list and Issei's own prompt. A lost file
+  is counted, never a failure: `issei: at start: 4 run(s) whose issei
+  was gone: restored 2 file(s), 1 back already, 1 not put back, stopped
+  0 app(s); lost 1; Run › Restore after a crash shows them`. No path is
+  logged.
+- Issei 1.6.0 to 1.6.2 still work as before (the new fields are
+  optional).
+- Under the hood: `RunFile::state` (`FileState`), `RestorePlan::resolved`
+  / `lost` / `lost_files`, `OpenRun::lost`, `Auto::Restored { lost }`,
+  and fixtures from Issei 1.6.3
+  (`issei-restore-states{,-dry,-after,-gone-dry,-resolved,-unwritable,-unwritable-after}.json`).
+
 ## v3.14.0 — 2026-11-04
 
 Ask Kludge, for real: Kludge 6.10.0's `kludge ask` answers questions

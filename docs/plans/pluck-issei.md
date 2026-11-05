@@ -1,4 +1,4 @@
-# Pluck: Issei source (3.12.0; Issei 1.6.x in 3.13.0, 1.6.2 in 3.13.1)
+# Pluck: Issei source (3.12.0; Issei 1.6.x in 3.13.0, 1.6.2 in 3.13.1, 1.6.3 in 3.14.1)
 
 ## Goal
 
@@ -152,6 +152,64 @@ tears down: `stopping: parent exited`). Real store: `restore --dry-run
   `node server.js` child gone, the port free; the next dry run lists the
   run with `"apps": []` and its file only.
 - Times: `restore` 14–76 ms, dry run 18–19 ms.
+
+## Facts measured with Issei 1.6.3 (2026-11-04, 3.14.1)
+
+Scratch store (`ISSEI_HOME`, `HOME` under the session's scratch dir),
+four fake Node projects (`demo-shop` 4517, `demo-web` 4518, `demo-pay`
+4519, `demo-new` 4520, which has no `.env`; `PORT` and a fake `GREETING`
+set with `env set`). Four crashed runs by the 1.6.1 snapshot, one per
+state: `demo-shop` as left (backup), `demo-web` with `.env.issei.bak`
+deleted (lost), `demo-pay` that and its `.env` rewritten by hand
+(resolved), `demo-new` (delete: issei's `.env` there, no original). The
+store as the last launch had it was kept, so each case starts again
+from it. Real store: one `restore --dry-run --json`: `runs: []`,
+`restored`, `resolved`, `lost` all 0.
+
+- `issei --version`: `issei 1.6.3`. Nothing renamed.
+- **The dry run** (fixture `issei-restore-states-dry.json`): exit 0,
+  `errors: []`, `"restored": 2, "resolved": 1, "lost": 1`; each file
+  `{"backup", "state", "target"}` with `state` `backup`, `lost`,
+  `resolved`, `delete` (`backup: null`). Plain: `run 2 (demo-web,
+  started …): 0 .env file(s) to put back, 1 LOST (backup gone), 0 of 1
+  app(s) still running; would restore`, `run 3 (…): 0 .env file(s) to
+  put back, 1 back already, …`; the last line is still only `would
+  restore 2 file(s), stop 0 app(s), skip 0 run(s)`. The counts are of
+  the runs it would restore (a skipped run's files are not counted).
+- **No original and the file gone already** (`demo-new`'s `.env`
+  deleted; `issei-restore-states-gone-dry.json`): `state: resolved`,
+  `backup: null`.
+- **The restore of all four** (`issei-restore-states.json`): `restore
+  --json` exit 1, stderr empty, `"restored": 2, "resolved": 1, "lost":
+  1`, one error (the 1.6.2 text) for `demo-web`; each file keeps the
+  state found before the restore (`backup`, `lost`, `resolved`,
+  `delete`). `demo-shop`'s original back, `demo-new`'s `.env` deleted,
+  `demo-pay`'s hand-written `.env` untouched, `demo-web`'s left as issei
+  wrote it. 74 ms. The dry run after it
+  (`issei-restore-states-after.json`): only run 2, `"apps": []`, its
+  file `lost`, `"lost": 1, "restored": 0, "resolved": 0`.
+- **Only a file back already** (`restore --run 3 --json`,
+  `issei-restore-states-resolved.json`): exit 0, `"restored": 0,
+  "resolved": 1`, the run closed. `--run 1 --run 3`: exit 0, `restored:
+  1, resolved: 1`. Plain `restore --run 1 --run 4`: `restored 2 file(s),
+  stopped 0 app(s)`.
+- **A dir it cannot write** (`chmod 555` on `demo-shop/api`, with
+  `demo-new`'s file gone too; `issei-restore-states-unwritable.json`):
+  exit 1, `"restored": 0, "resolved": 2, "lost": 2`, two errors
+  (`Permission denied (os error 13)` for `demo-shop`, the lost one).
+  So a real restore's `lost` is every file error, not only state
+  `lost`. The dry run after it (`…-unwritable-after.json`): `demo-shop`'s
+  file `backup` again, `demo-web`'s `lost`, `"lost": 1, "restored": 1`;
+  nothing says the first failed. Plain: `restored 0 file(s), stopped 0
+  app(s), 2 file(s) back already; errors: <both>`, exit 1, the errors
+  also on stderr.
+- **A scratch daemon** (`PLUCK_HOME` under `$TMPDIR`, `PLUCK_ISOLATED=1`,
+  `ISSEI_HOME` the scratch store) on the four runs: `restore --dry-run
+  exit 0 in 22 ms`, `restore --json exit 1 in 16 ms: failed` (the shared
+  call log's word for exit 1 with empty stderr), then `issei: at start:
+  4 run(s) whose issei was gone: restored 2 file(s), 1 back already, 1
+  not put back, stopped 0 app(s); lost 1; Run › Restore after a crash
+  shows them`; the files as above, the next dry run only run 2 `lost`.
 
 ## Design
 
@@ -329,6 +387,33 @@ Issei
     start) and the run's row hint starts `1 file could not be put back:
     fix it by hand, then restore again`; its detail shows the error. The
     error's text never goes in the log.
+17. **A file's state (3.14.1, Issei 1.6.3).** The new fields are
+    optional (`RunFile::state`, `RestorePlan::resolved` / `lost`), so
+    1.6.0–1.6.2 read as before.
+    - **The Restore level** flags a lost file from the dry run, with no
+      failed restore first: the row starts `1 file LOST (backup gone):
+      fix it by hand, then restore again` (a skipped run: without the
+      advice), a resolved one adds `(1 back already)` to its file count,
+      the Restore row adds `1 file LOST (backup gone): left as it is, its
+      run stays open`, and `Enter` shows each file and its state with
+      `~` paths.
+    - **The 3.13.1 note of the last restore's errors stays**, because a
+      file Issei could not write is `backup` again in the next dry run
+      (measured) and only that error says why. It is narrowed to files
+      the dry run still has to put back: a `lost` file is said once,
+      from the dry run, and one `resolved` since says nothing.
+    - **Summaries**: `, 1 back already`; a dry run's `, 1 LOST (backup
+      gone)`, a restore's `, 1 not put back` (its `lost` is every file
+      error, an unwritable dir included), and no `, N error(s)` when
+      `lost` counts them. `restored: 0` is `no file put back` (`no file
+      to put back`), never `restored`. A run with only files back
+      already: `closed: 1 file back already, 1 app`.
+    - **At start** every `crashed` run is restored whatever its files'
+      states: an all-`resolved` run is closed by it (off the level and
+      Issei's own prompt, any app it left stopped), a `lost` one has its
+      apps stopped and stays open. Skipping the all-`resolved` runs
+      would leave them listed for ever; restoring them is harmless. A
+      lost file is a count (`lost N`), never `Failed`, never a path.
 
 ### Asked of Issei (projectrunner-8b owns it; not changed here)
 
@@ -373,7 +458,34 @@ Asked after 3.13.1's measurements:
   text). A separate count (`settled`, say) or 0 would match "`restored`
   counts only the files actually put back".
 
+Done in Issei 1.6.3 and adopted in 3.14.1: both asks above, as a
+per-file `state` (the dry run says LOST) and `resolved` beside
+`restored`.
+
+Asked after 3.14.1's measurements:
+
+- **A real restore's `lost` counts every file error.** A dir it cannot
+  write gives `"lost": 2` with one file in state `lost`, and that
+  file's `state` stays `backup` (the state found before acting). A
+  separate count for files that failed for another reason, or a
+  per-file outcome in a real restore (`put back` | `deleted` |
+  `resolved` | `error: <text>`), would let Pluck say which is which
+  without matching error text to paths.
+- **The next dry run forgets why a `backup` file failed.** After the
+  `Permission denied`, the dry run calls the file `backup` with no
+  hint; Pluck keeps the last restore's error itself, so after its
+  daemon restarts (or a restore in Issei's TUI) it cannot say. A
+  stored last error per file (`"last_error"`) would close that gap.
+- **The plain dry run's last line** (`would restore 2 file(s), stop 0
+  app(s), skip 0 run(s)`) does not count the files back already or
+  LOST, which the run lines and the JSON do.
+
 ## Files
+
+3.14.1: `issei/{restore,mod,parse,tests}.rs`, fixtures
+`issei-restore-states{,-dry,-after,-gone-dry,-resolved,-unwritable,-unwritable-after}.json`;
+docs (USER_GUIDE, DEVELOPER, this plan), CHANGELOG 3.14.1, Cargo.toml,
+Cargo.lock.
 
 3.13.1: `issei/{restore,launch,mod,parse,tests}.rs`, fixtures
 `issei-restore-{lost,lost-dry,lost-stopped,dry-live}.json`; docs
