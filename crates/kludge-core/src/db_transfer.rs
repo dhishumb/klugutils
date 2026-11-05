@@ -243,8 +243,8 @@ pub(crate) fn run(verb: &str, args: &[String]) -> i32 {
     exec(&env, cmd, &mut TermInput).emit()
 }
 
-/// The real terminal / stdin.
-struct TermInput;
+/// The real terminal / stdin (`db recover` reads its secret through it too).
+pub(crate) struct TermInput;
 
 impl PassInput for TermInput {
     fn is_tty(&self) -> bool {

@@ -300,8 +300,13 @@ is what the editor paints from; `plain_output` is the status line's
 `carry_lines` prepends the style a line inherits (from the line before,
 or the category's last output: `Pending::styles`, next to the waiting
 pieces under one lock; forgotten at `flush_partial_output(ZERO)`, i.e.
-when the session ends), so every trace line stands alone. The file and
-the ring keep the SGR bytes (`less -R`). No ratatui here: the editor
+when the session ends), so every trace line stands alone. The ring
+keeps the SGR bytes; since 7.1 the file is plain text (escapes
+stripped), each line stamped with the full UTC date and time
+(`[<kludge_log::stamp>] <prefix> <body>`) and written under the log
+writers' lock, so the server's retention trim keeps the last hour of
+`dap.log` (`!! error` records a day; test
+`trace::tests::the_file_is_stamped_and_plain`). No ratatui here: the editor
 maps `AnsiStyle`. Tests: `ansi::tests`, `trace::tests::
 escapes_and_carriage_returns_are_cleaned`, `a_colour_carries_across_lines`,
 `a_colour_carries_across_events_of_one_category`,

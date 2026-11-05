@@ -2631,3 +2631,77 @@ export -> import across two, a mismatch / short passphrase, a wrong one
 byte-identical, data without `--replace`, `--replace`'s backup under the
 old key, a running server, `a_fresh_store_after_a_server_start_counts_as_empty`
 over `server::startup_services_on`, the passphrase in no output).
+
+## 7.1: recovery verbs, the key handoff, logs, stdin queries
+
+**`db_recovery.rs`** - `kludge db seal [--check] [--json]`, `db recover
+[--json]`, `db unlock [--json]` (routed from `db_cmd::run`, usage in
+`db_cmd::VERBS` - completions list them): `parse` (pure) -> `Env { db,
+provider, server_running, recipient, key, older_server }` -> `exec(env,
+cmd, &mut dyn PassInput) -> Out` over `kludge_storage::recovery`.
+`seal` writes the blob now (`resolve_key_unsealed`, then `recovery::seal`)
+and prints the `recovery:` line, `--check` reads files only (exit 0);
+`db list` ends with `list_line`. `recover` refuses while a server
+answers and before a missing blob is asked for a secret; the secret is
+read through `db_transfer`'s `TermInput` (`/dev/tty` echo off with
+termios restored, else one fd-0 line). `unlock` sets
+`key::set_interaction(true)` (in `run`) and runs the opener path:
+missing store a no-op, plaintext migrated, the key proved. Tests:
+`db_recovery_tests.rs` (a scratch age pair via the `age` dev-dependency,
+a fake provider per Mac, a `Locked` provider for `KEY_NEEDS_PROMPT`; an
+export leaves the blob behind).
+
+`db_recovery.rs` also has `db unlock --dry-run | --no-migrate |
+--keep-rollback | --drop-rollback` (`UnlockMode`, one at a time) and
+`db backup --tag <t> [--keep 2]` over `kludge_storage::upgrade` - the
+steps `scripts/install.sh`'s safe upgrade runs (stage, dry run, the
+prompt, backup, sessions, stop, `--keep-rollback`, install, start,
+post-check, `--drop-rollback`; a failure in 7-10 puts the plaintext and
+the old binary back). Only `Open` / `NoMigrate` / `KeepRollback` allow
+the Keychain prompt. Tests: `the_upgrade_verbs_parse`,
+`dry_run_never_asks_the_keychain_and_changes_nothing` (a provider that
+fails every call), `no_migrate_mints_the_key_and_leaves_the_store_plaintext`
+(an older server running), `keep_rollback_then_drop_rollback_and_a_backup`.
+
+**`key_handoff.rs`** (unix) - `client::spawn_daemon(&key)`: the key the
+foreground resolved (`ensure_server_running`; `kludge`, `server start`,
+`server restart` all come through it) goes into a pipe (`hand_over`:
+both ends `CLOEXEC`, 64 hex digits, write end closed), and the daemon is
+`server --daemonize --key-fd N` (`daemon_command`: `CLOEXEC` cleared in
+the child only, in `pre_exec`). `main` reads it before
+`store_key::install` (`daemon_key`: `read_key_fd` - a zeroed buffer, the
+fd closed - then `key_opens`; a bad or wrong one is a log line and the
+non-interactive Keychain read). `store_key::install(fatal, daemon,
+handed)` sets the prompt policy (`key::interaction_policy`) and wraps
+the platform provider in `key::HandedKey`. Tests: `key_handoff::tests`
+(the key crosses, the fd is closed, argv / env never hold it; a bad
+handoff; the daemon's check).
+
+**`server_log.rs`** - the daemon (`main`, `server --daemonize` only, and
+only when stderr is a regular file) routes fds 1 and 2 through a pipe:
+the `kludge-log-stamp` thread stamps each line (`stamp_line`: ANSI
+stripped, `<stamp> <LEVEL> <text>` by `kludge_log::level_of`, blank /
+indented lines left as continuations, pre-stamped lines passed) and
+writes under the log writers' lock; `flush` (end of `serve`, `atexit`)
+sends a sentinel through the pipe and waits for it (1 s cap).
+`install_panic_hook` (after color_eyre's) writes `ERROR panic: <msg> at
+<location>` first. `Retention::for_server` (server.log, dap.log, a
+configured trace path, this user's `/tmp/kludge-dap.log`, draft.log;
+`*.log.1` / `*.log.old` removed in `~/.kludge`) runs at `serve` start and
+every `kludge_log::EVERY` (5 min) on the `kludge-bg-tick` thread
+(`app::spawn_background_ticker_with`), never in tests. color_eyre gets a
+blank theme when stderr is not a terminal; `client::last_error_in`
+reads the error through the stamps. The standalone panic hook's
+`dap.log` line is a stamped `ERROR` record too. Tests: `server_log::tests`
+(stamping, the panic record kept 23 h and gone at 25 h, retention on
+start and every 5 minutes with an injected clock),
+`client::tests::the_last_error_is_read_through_the_stamps`.
+
+**`stdin_query.rs`** - `kludge notes search -`, `kg search -` / `kg
+symbol -` / `kg show -`, `kl http history -`: `query_words` in each pure
+parser (`-` alone is the marker, `-` among words `DASH_NOT_ALONE`, exit
+2 - kg's old parser maps that one error to exit 2), `resolve` /
+`read_query` before the store opens (`STDIN_IS_TERMINAL`, `QUERY_EMPTY`,
+exit 2). Completions offer `-` (`after_verb`, the verbs' first
+positional; `ask` too). Tests: `stdin_query::tests`, each area's
+`*_takes_its_query_on_stdin`, `completions::tests::a_stdin_query_completes_the_dash`.

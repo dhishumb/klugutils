@@ -107,20 +107,34 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
             eprintln!("{}", usage_of(verb));
             return Ok(());
         }
-        let cmd = match parse_verb(verb, &args[1..], &cwd) {
+        let mut cmd = match parse_verb(verb, &args[1..], &cwd) {
             Ok(c) => c,
             Err(u) => return crate::cli_out::exit(usage(verb, u).emit()),
         };
+        let stdin = &mut crate::stdin_query::RealStdin;
+        if let Err(out) = crate::stdin_query::resolve(&mut cmd.target, stdin) {
+            return crate::cli_out::exit(out.emit());
+        }
         let env = KgEnv::open()?;
         return crate::cli_out::exit(exec(&env, cmd).emit());
     }
-    let cmd = match parse(args, &cwd) {
+    let mut cmd = match parse(args, &cwd) {
         Ok(c) => c,
+        // 7.1: `-` with other words is a usage error (exit 2), as for
+        // every verb that reads its query from stdin.
+        Err(e) if e == crate::stdin_query::DASH_NOT_ALONE => {
+            return crate::cli_out::exit(
+                Out::usage_error(&help_text(), format_args!("kg: {e}")).emit(),
+            );
+        }
         Err(e) => {
             print_help();
             return Err(eyre!("kg: {e}"));
         }
     };
+    if let Err(out) = stdin_query(&mut cmd, &mut crate::stdin_query::RealStdin) {
+        return crate::cli_out::exit(out.emit());
+    }
     let out = match cmd {
         KgCmd::Help => {
             print_help();
@@ -205,6 +219,19 @@ fn open_index(
     );
     index.set_search_exclude(&config.search.exclude);
     Ok((index, opened.kv.clone()))
+}
+
+/// `search -` / `symbol -`: the query from `input` (7.1, `stdin_query`),
+/// before the store opens.
+fn stdin_query(
+    cmd: &mut KgCmd,
+    input: &mut dyn crate::stdin_query::QueryInput,
+) -> Result<(), Out> {
+    match cmd {
+        KgCmd::Search { query, .. } => crate::stdin_query::resolve(query, input),
+        KgCmd::Symbol { name, .. } => crate::stdin_query::resolve(name, input),
+        _ => Ok(()),
+    }
 }
 
 /// `args` after `kg`; paths resolved against `cwd` (the server's cwd is
@@ -296,8 +323,10 @@ fn parse(args: &[String], cwd: &Path) -> Result<KgCmd, String> {
             if pos.is_empty() {
                 return Err("search needs a query".into());
             }
+            // 7.1: `-` alone reads the query from stdin (`stdin_query`).
+            let words: Vec<String> = pos.iter().map(|w| w.to_string()).collect();
             Ok(KgCmd::Search {
-                query: pos.join(" "),
+                query: crate::stdin_query::query_words(&words).map_err(|u| u.0)?,
                 repo,
                 k: k.unwrap_or(DEFAULT_K),
                 json,
@@ -305,6 +334,9 @@ fn parse(args: &[String], cwd: &Path) -> Result<KgCmd, String> {
         }
         Some("symbol") => {
             no("--all / --reset / --k", !all && !reset && k.is_none())?;
+            if pos.len() > 1 && pos.contains(&crate::stdin_query::STDIN) {
+                return Err(crate::stdin_query::DASH_NOT_ALONE.into());
+            }
             match pos.as_slice() {
                 [name] => Ok(KgCmd::Symbol {
                     name: name.to_string(),
@@ -1250,7 +1282,13 @@ fn parse_verb(verb: &str, args: &[String], cwd: &Path) -> Result<ShowCmd, Usage>
     let json = a.flag(&["--json"]);
     let notes = a.flag(&["--notes"]);
     let repo = a.value(&["--repo"])?.map(|v| canonical_root(&cwd.join(v)));
-    let target = a.positionals(1, 1)?.remove(0);
+    let mut pos = a.positionals(1, usize::MAX)?;
+    if pos.len() > 1 {
+        // 7.1: `-` (the target on stdin) stands alone.
+        crate::stdin_query::query_words(&pos)?;
+        return Err(Usage(format!("unexpected `{}`", pos[1])));
+    }
+    let target = pos.remove(0);
     Ok(ShowCmd {
         target,
         repo,
@@ -1451,20 +1489,20 @@ fn print_help() {
 pub(crate) const VERBS: &[(&str, &str)] = &[
     (
         "search",
-        "kludge kg search <query> [--repo <root>] [--k n] [--json]\n\
+        "kludge kg search <query|-> [--repo <root>] [--k n] [--json]\n\
          Hybrid search (vectors, full text, the symbols the query names),\n\
          best first: `score  repo/path:start-end  kind qualname`. --repo\n\
          keeps the hits under one root; --k how many (default 10).",
     ),
     (
         "symbol",
-        "kludge kg symbol <name|path#name> [--repo <root>] [--json]\n\
+        "kludge kg symbol <name|path#name|-> [--repo <root>] [--json]\n\
          Where a symbol is declared: exact qualname, else exact name, else\n\
          a prefix; `path#name` narrows to files ending in `path`.",
     ),
     (
         "show",
-        "kludge kg show <name|path#name|repo:path#symbol> [--notes] [--repo <root>] [--json]\n\
+        "kludge kg show <name|path#name|repo:path#symbol|-> [--notes] [--repo <root>] [--json]\n\
          The symbol's source: exactly the lines the index holds for it, read\n\
          from disk (its location on stderr). --notes appends the titles of\n\
          the notes linking it. Several matches: the candidates, exit 1.",
@@ -1717,6 +1755,35 @@ pub(crate) mod tests {
             assert!(h.contains(&format!("  kludge kg {v}")), "{v} in\n{h}");
         }
         assert!(usage_of("show").starts_with("kludge kg show <name"));
+    }
+
+    #[test]
+    fn search_symbol_and_show_take_their_query_on_stdin() {
+        use crate::stdin_query::{DASH_NOT_ALONE, tests::Piped};
+        let cwd = canonical_root(&tmp("kg-stdin"));
+        let mut c = parse(&args(&["search", "-", "--k", "3"]), &cwd).unwrap();
+        stdin_query(&mut c, &mut Piped::new("load user\n")).unwrap();
+        assert!(matches!(&c, KgCmd::Search { query, k: 3, .. } if query == "load user"));
+        let mut c = parse(&args(&["symbol", "-"]), &cwd).unwrap();
+        stdin_query(&mut c, &mut Piped::new("users.py#find")).unwrap();
+        assert!(matches!(&c, KgCmd::Symbol { name, .. } if name == "users.py#find"));
+        assert_eq!(parse(&args(&["search", "-", "x"]), &cwd).unwrap_err(), DASH_NOT_ALONE);
+        assert_eq!(parse(&args(&["symbol", "x", "-"]), &cwd).unwrap_err(), DASH_NOT_ALONE);
+        let mut s = parse_verb("show", &args(&["-", "--notes"]), &cwd).unwrap();
+        crate::stdin_query::resolve(&mut s.target, &mut Piped::new("load_user\n")).unwrap();
+        assert_eq!(s.target, "load_user");
+        assert_eq!(
+            parse_verb("show", &args(&["-", "x"]), &cwd).unwrap_err().0,
+            DASH_NOT_ALONE
+        );
+        assert_eq!(
+            parse_verb("show", &args(&["a", "b"]), &cwd).unwrap_err().0,
+            "unexpected `b`"
+        );
+        let mut tty = Piped::new("x");
+        tty.tty = true;
+        let mut c = parse(&args(&["search", "-"]), &cwd).unwrap();
+        assert_eq!(stdin_query(&mut c, &mut tty).unwrap_err().code(), 2);
     }
 
     #[test]

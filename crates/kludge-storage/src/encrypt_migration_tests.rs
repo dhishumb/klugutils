@@ -390,7 +390,7 @@ fn an_interrupted_migration_leaves_the_plaintext_and_retries() {
     let db = tmp_db("interrupt");
     let before = plaintext_fixture(&db);
     let fake = FakeKeys::default();
-    let e = migrate_inner(&db, &fake, &no_server, true).err().unwrap();
+    let e = migrate_inner(&db, &fake, &no_server, true, false).err().unwrap();
     assert_eq!(e, OpenRefusal::Failed("stopped before the rename".into()));
     assert_eq!(file_state(&db).unwrap(), FileState::Plaintext);
     assert!(

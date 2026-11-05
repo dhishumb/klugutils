@@ -20,9 +20,11 @@ pub mod fts;
 pub mod key;
 mod mask;
 mod opening;
+pub mod recovery;
 mod sqlite_store;
 mod traits;
 pub mod transfer;
+pub mod upgrade;
 pub mod vec_meta;
 
 pub use cloud_creds::{
@@ -49,7 +51,7 @@ pub use mask::{
     Masked, SECRET_FILE_WITHHELD, Shown, is_secret_header, is_secret_path, mask_query, mask_text,
     mask_value, shown_value,
 };
-pub use opening::{OpenedStore, open, open_at, open_at_with_key, resolve_key};
+pub use opening::{OpenedStore, open, open_at, open_at_with_key, resolve_key, resolve_key_unsealed};
 pub use sqlite_store::{SCHEMA_VERSION, SqliteStore, default_db_path};
 pub use traits::{
     CompactReport, KvHandle, KvStore, Replaced, SearchHit, StorageError, StorageResult, TableStats,

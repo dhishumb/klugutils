@@ -16,4 +16,8 @@ ignore = [
   "RUSTSEC-2024-0320",
   # lru 0.16.4: via ratatui-widgets 0.3.0 (the pinned ratatui 0.30.0); LruCache::pop panic-safety UAF, a cache of UI data, never reached with a panicking drop. Fixed in lru 0.18 (ratatui-widgets 0.3.2), which needs Cell::skip -> CellDiffOption in kludge-ipc first.
   "RUSTSEC-2026-0253",
+  # basic-toml 0.1.10 (7.1): only inside age's i18n proc macro (i18n-embed-fl -> i18n-config), which parses age's own bundled i18n.toml at compile time; not linked into kludge, never parses input at run time. Pluck ignores it for the same reason.
+  "RUSTSEC-2026-0374",
+  # proc-macro-error2 2.0.1 (7.1): also only in i18n-embed-fl, a proc macro the compiler runs; not in the binary.
+  "RUSTSEC-2026-0173",
 ]

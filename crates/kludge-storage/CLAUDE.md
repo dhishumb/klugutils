@@ -187,6 +187,91 @@ passphrase byte-identical, `--replace` and its backup under the old
 key, an unreadable store kept aside, seeded rows not user data, the
 passphrase never shown).
 
+**Prompts (7.1, `key.rs`).** A self-signed binary has no team ID, so
+macOS puts the Keychain item's partition list on the cdhash: every
+rebuild is a new app (a read with the UI off is errSecAuthFailed, one
+with the UI on prompts once; "Always Allow" asks for the login
+password). The process's policy (`set_interaction` /
+`interaction_allowed`, off until set; `interaction_policy(daemon,
+stdin_tty, stderr_tty)` = not the daemon and stdin or stderr a
+terminal - kludge-core's `store_key::install` sets it): with prompts
+off, every `Keychain` call runs on a `kludge-keychain` thread with
+`SecKeychain::disable_user_interaction()` (process-wide, never turned
+back on), at most `HEADLESS_BOUND` (5 s); errSecAuthFailed (-25293),
+errSecInteractionNotAllowed (-25308) or no answer is `KeyError(NEEDS_PROMPT)`
+(`keychain::reason`), which `refusal_line(e, account)` turns into the
+pinned `KEY_NEEDS_PROMPT` (`kludge: this build cannot read the store key
+without a prompt (account <account>); run in a terminal: kludge db
+unlock`). `mint` reads first, so a refused read never mints. Every
+refusal goes through `refusal_line` (`encrypt_migration`, `transfer`,
+`recovery`). `HandedKey::new(account, key, inner)`: the daemon's
+provider when its parent passed the key over `--key-fd` (that account
+from the handed key, the rest from `inner`). Tests: `key::tests::
+{a_locked_item_is_its_own_pinned_line, prompts_only_for_a_caller_at_a_terminal,
+a_handed_key_answers_its_account_only, a_key_needing_a_prompt_never_mints,
+with_the_ui_off_a_locked_item_needs_a_prompt}`.
+
+**The recovery blob (7.1, `recovery.rs`, Pluck section 2c).** The
+store's 32 raw key bytes, `age::encrypt`ed to an X25519 recipient
+(`age` 0.11.5, no default features): `recipient_path()` =
+`$DHISHUMB_RECOVERY_PUB` when set (empty: none), else
+`$HOME/.config/dhishumb/recovery.pub` - never the `$HOME` path in a test
+process (`cfg!(test)` or an exe under `deps/`); `read_recipient` takes
+the first line that is not blank or `#`, checked as a recipient. Files
+beside the store (`blob_path` / `sidecar_path`): `db-key.age` and
+`db-key.age.recipient` (`<recipient>\n`), `0600`, each a temp file
+(`.<name>.tmp-<pid>`) fsynced and renamed in, blob first. `state(db,
+pub)` -> `SealState { status: Sealed|Stale|None, recipient, sealed_to,
+blob }` (`line()`, `json()` - `db seal`'s text and JSON); `None` = no
+recipient configured. `ensure_sealed` seals when `Stale`;
+`auto_seal(db, key)` (from `opening::resolve_key`, so every path opener:
+the server, every CLI verb) prints `kludge: recovery: key sealed to
+<recipient>` or a warning, never fails the open;
+`resolve_key_unsealed` is `resolve_key` without it (`db seal`). A
+Missing store's `prepare`, a migration and an import `forget` the blob
+(their key may be new; the next opener reseals). `recover(db,
+&RecoverySecret, provider)`: no blob -> `NO_SEALED_KEY`; not an
+`AGE-SECRET-KEY-1...` -> `NOT_AN_AGE_SECRET` (`usage: true`, exit 2);
+`NoMatchingKeys` and friends -> `WRONG_SECRET`; the key must open the
+encrypted store (`key_opens`, `cipher_integrity_check` empty, one read)
+else `SEALED_KEY_WRONG`; then an item that opens it is kept (`changed:
+false`), else `set` + read back. `RecoverySecret` is zeroed on drop,
+`Debug` redacted. Every line is a pub const (`SEAL_NO_RECOVERY_KEY`,
+`RECOVER_NEEDS_SERVER_STOPPED`, ...). Tests: `recovery_tests.rs` (a
+scratch age pair per test, `FakeKeys`: seal modes / content, the three
+statuses and their lines, a rotated recipient resealed, recovery into a
+second data dir with equal rows, a wrong item replaced and a good one
+kept, wrong / malformed secrets with the store byte-identical, no blob /
+another store's blob, a new store dropping a stale blob, the secret's
+`Debug`); `write_age_pair_fixture` (`#[ignore]`,
+`KLUDGE_AGE_FIXTURE_DIR`) for `scripts/recovery-proof.sh`.
+
+**The safe upgrade's store steps (7.1, `upgrade.rs`).** `backup(db,
+provider, tag, keep)` -> `kludge.db.pre-<tag>` (`tag_ok`: letters, digits,
+`. _ -`): a plaintext store's key is `mint`ed (written, read back), an
+encrypted one's proved (`existing`); `ATTACH ?1 AS bk KEY ?2` (bound),
+one `BEGIN` snapshot for the counts and `sqlcipher_export('bk')`, the
+temp file (`0600`) reopened with the key (`integrity_check`, counts
+equal), fsynced, renamed; the newest `keep` `kludge.db.pre-*` (by mtime)
+stay (`Backup::line`: `backup: <path> (<N> tables, <M> rows)`).
+`dry_run(db)`: no provider at all - a plaintext store copied with
+rusqlite's backup API (feature `backup`, no new package) into
+`<data dir>/.kludge-dry-run-<pid>/` (`0700`, removed after) and that copy
+`migrate_inner`ed under a `FixedKey` of fresh random bytes (every check of
+the real migration); `DryRun::line()` (`will encrypt ...` / `nothing to
+migrate`). `encrypt_migration::migrate_keeping_rollback` (=
+`migrate_inner(.., keep_rollback: true)`): after the checkpoint the
+plaintext is renamed to `rollback_path(db)` (`kludge.db.rollback-6x`,
+`0600`) instead of replaced, `-wal` / `-shm` removed, the `lance.bak-*`
+dirs left; refused while a rollback copy exists. `drop_rollback(db)`
+removes it and the lance dirs (`ROLLBACK_REMOVED`);
+`rollback_leftover_line(db)` is what `db list` and the server's start
+print while one is left over. Tests: `upgrade_tests.rs` (a plaintext
+backup minting one key and leaving the store byte-identical, an
+encrypted one under its key with an old backup pruned, the refusals, the
+dry run touching nothing, keep / drop rollback, and the installer's
+failure path: `a_failed_first_upgrade_restores_the_plaintext_byte_for_byte`).
+
 ## Schema (version 1, `meta.schema_version`)
 
 ```sql

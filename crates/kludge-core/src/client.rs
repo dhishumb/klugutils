@@ -648,9 +648,12 @@ pub fn ensure_server_running() -> color_eyre::Result<()> {
     // 7.0: the store's key here, where the terminal is - a refusal is
     // its one line and exit 1 (the fatal hook), not a daemon dying in the
     // log - and a plaintext store is encrypted before the daemon opens it.
-    kludge_storage::resolve_key(&kludge_storage::default_db_path())
+    // 7.1: the key itself goes to the daemon over a pipe (`key_handoff`):
+    // the Keychain may prompt here, where the terminal is, never there.
+    let key = kludge_storage::resolve_key(&kludge_storage::default_db_path())
         .map_err(|e| color_eyre::eyre::eyre!("open the store: {e}"))?;
-    spawn_daemon()?;
+    spawn_daemon(&key)?;
+    drop(key);
 
     // Wait for the socket to answer. Startup opens the store and may load
     // an embedding model, so give it room — but not forever.
@@ -684,8 +687,13 @@ pub fn ensure_server_running() -> color_eyre::Result<()> {
 /// which is the line `color_eyre` writes for whatever aborted startup.
 fn last_server_error() -> Option<String> {
     let path = paths::server_log_path().ok()?;
-    let text = std::fs::read_to_string(path).ok()?;
-    let lines: Vec<&str> = text.lines().collect();
+    last_error_in(&std::fs::read_to_string(path).ok()?)
+}
+
+/// [`last_server_error`] over the log's text.
+fn last_error_in(text: &str) -> Option<String> {
+    // 7.1: the daemon's lines are stamped (`<stamp> ERROR Error: ...`).
+    let lines: Vec<&str> = text.lines().map(kludge_log::strip_stamp).collect();
     let idx = lines.iter().rposition(|l| l.trim_start().starts_with("Error:"))?;
     // color_eyre renders `Error:` then an indented, ANSI-coloured
     // `   0: <message>` on the next non-empty line.
@@ -716,21 +724,31 @@ fn strip_ansi(s: &str) -> String {
 }
 
 /// Fork off `kludge server --daemonize`, fully detached from this tty.
-fn spawn_daemon() -> color_eyre::Result<()> {
+/// `key` crosses on a pipe (`--key-fd`, `key_handoff`), never argv or env.
+fn spawn_daemon(key: &kludge_storage::DbKey) -> color_eyre::Result<()> {
     let exe = std::env::current_exe()?;
     let log_path = paths::server_log_path()?;
     if let Some(parent) = log_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)?;
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).append(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    let log = o.open(&log_path)?;
 
-    let mut cmd = std::process::Command::new(exe);
-    cmd.arg("server")
-        .arg("--daemonize")
-        .stdin(std::process::Stdio::null())
+    #[cfg(unix)]
+    let key_fd = crate::key_handoff::hand_over(key)?;
+    #[cfg(unix)]
+    let mut cmd = crate::key_handoff::daemon_command(&exe, &key_fd);
+    #[cfg(not(unix))]
+    let mut cmd = {
+        let _ = key;
+        let mut c = std::process::Command::new(exe);
+        c.arg("server").arg("--daemonize");
+        c
+    };
+    cmd.stdin(std::process::Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
 
@@ -1004,6 +1022,17 @@ mod tests {
     use kludge_ipc::ModelStatus;
 
     use super::*;
+
+    /// The start failure is still found in a stamped log (7.1).
+    #[test]
+    fn the_last_error_is_read_through_the_stamps() {
+        let log = "2026-11-05T14:00:00.000000Z ERROR Error: \n   0: old failure\n\
+                   2026-11-05T15:00:00.000000Z  INFO kludge server 7.1.0 listening\n\
+                   2026-11-05T15:01:00.000000Z ERROR Error: \n\n   0: \x1b[31mthe store stays closed\x1b[0m\n";
+        assert_eq!(last_error_in(log).as_deref(), Some("the store stays closed"));
+        assert_eq!(last_error_in("Error: \n   0: unstamped\n").as_deref(), Some("unstamped"));
+        assert_eq!(last_error_in("2026-11-05T15:00:00Z  INFO fine\n"), None);
+    }
 
     /// The stop guard takes a server started under either installed
     /// name, as a bare name or a path, and nothing else.

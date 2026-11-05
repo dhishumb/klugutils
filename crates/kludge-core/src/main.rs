@@ -11,6 +11,11 @@ mod completions;
 mod config_cmd;
 mod config_hub;
 mod db_cmd;
+#[cfg(unix)]
+mod key_handoff;
+mod server_log;
+mod stdin_query;
+mod db_recovery;
 mod db_transfer;
 mod debug_cmd;
 mod edit_args;
@@ -65,14 +70,48 @@ fn main() -> color_eyre::Result<()> {
     // start's `tighten_data_dir`, not by a process umask: a umask would be
     // inherited by every child (the inline shell, git, `!sh`, builds) and
     // make the files they create in the user's repos 0600.
-    color_eyre::install()?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    // 7.1: the daemon's stdout / stderr go through the stamper (every
+    // server.log line dated, ANSI dropped), and a panic leaves a stamped
+    // error record first.
+    let daemon = args.first().map(String::as_str) == Some("server")
+        && args.get(1).map(String::as_str) == Some("--daemonize");
+    if daemon {
+        server_log::install_stamper();
+    }
+    // Colour only to a terminal (the daemon's stderr is its log).
+    {
+        use std::io::IsTerminal;
+        if std::io::stderr().is_terminal() {
+            color_eyre::install()?;
+        } else {
+            color_eyre::config::HookBuilder::default()
+                .theme(color_eyre::config::Theme::new())
+                .install()?;
+        }
+    }
+    if daemon {
+        server_log::install_panic_hook();
+    }
     install_tty_signal_ignores();
 
     // One-shot subcommands run before the TUI starts.
     let kl = invoked_as_kl(&std::env::args().next().unwrap_or_default());
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    // The store's key (the Keychain) and the data dir's modes.
-    store_key::install(args.first().map(String::as_str) != Some("__complete"));
+    // The store's key (the Keychain, or the daemon's handed key - 7.1),
+    // the prompt policy, and the data dir's modes.
+    #[cfg(unix)]
+    let handed = if daemon {
+        key_handoff::daemon_key(&args, &kludge_storage::default_db_path())
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let handed = None;
+    store_key::install(
+        args.first().map(String::as_str) != Some("__complete"),
+        daemon,
+        handed,
+    );
     paths::tighten_data_dir();
     // `kl <tab>`: one argument that names a tab wins over a subcommand
     // (`kl notes` is the Notes tab; `kludge notes` the subcommand), but a
@@ -401,10 +440,10 @@ fn help_text() -> String {
              kludge server <cmd>           start | stop | status | restart the daemon.\n  \
              kludge config <cmd>           list | export [doc] | import <doc> <file> | edit [doc] | bundle export|import.\n  \
              kludge profile <cmd>          list | show <name> [--reveal] | set <name> <KEY> (value on stdin) | unset <name> <KEY>...\n                                   | import <name> <file|-> [--http|--env] | export <name> [--http|--env|--all].\n  \
-             kludge db <cmd>               list | delete | drop | compact | clear-history | clear-index | vacuum.\n  \
+             kludge db <cmd>               list | rows | get | delete | drop | compact | clear-history | clear-index | vacuum\n                                   | export | import | backup | seal | recover | unlock (`kludge db --help`).\n  \
              kludge debug vscode [dir]     Print .vscode/launch.json as [[launch]] TOML for the `debug` document.\n  \
-             kludge kg search <query> [--repo <root>] [--k n] [--json]  Hybrid search of the code index.\n  \
-             kludge kg symbol <name|path#name> [--repo <root>] [--json]  Where a symbol is declared.\n  \
+             kludge kg search <query|-> [--repo <root>] [--k n] [--json]  Hybrid search of the code index (- : the query on stdin).\n  \
+             kludge kg symbol <name|path#name|-> [--repo <root>] [--json]  Where a symbol is declared.\n  \
              kludge kg neighbourhood <text> [--budget <tokens>] [--k n] [--repo <root>] [--json]  A question's context, packed to a budget.\n  \
              kludge kg why <symbol|repo:path#symbol> [--json]  Notes, uses and commits behind a symbol.\n  \
              kludge kg index [<path>|--all] [--reset] [--json]  Index code roots (through the server when one runs).\n  \
@@ -672,12 +711,7 @@ fn install_panic_hook() {
         let log_path = dirs::home_dir()
             .map(|h| h.join(".kludge").join("dap.log"))
             .unwrap_or_else(|| std::path::PathBuf::from("/tmp/kludge-dap.log"));
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
         {
-            use std::io::Write;
             let thread = std::thread::current();
             let thread_name = thread.name().unwrap_or("<unnamed>");
             let loc = info
@@ -696,9 +730,15 @@ fn install_panic_hook() {
             } else {
                 "[PANIC]"
             };
-            let _ = writeln!(
-                f,
-                "{tag} thread={thread_name} at {loc}: {payload}"
+            // 7.1: a stamped error record (kept a day by the trim), `0600`,
+            // under the log writers' lock.
+            let _ = kludge_log::append(
+                &log_path,
+                &kludge_log::line(
+                    std::time::SystemTime::now(),
+                    kludge_log::Level::Error,
+                    &format!("{tag} panic: {payload} at {loc} (thread {thread_name})"),
+                ),
             );
         }
 

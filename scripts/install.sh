@@ -27,7 +27,17 @@
 #   KLUDGE_BIN=./kludge    ./scripts/install.sh --upgrade   # release-tarball flow
 #   KLUDGE_SKIP_SERVER_STOP=1 ./scripts/install.sh # leave a running server alone
 #   KLUDGE_KEEP_IMAGE_PROTOCOL=1 ./scripts/install.sh # don't touch image_protocol
+#   ./scripts/install.sh --upgrade --yes   # restart without asking (no terminal)
 #
+# With a store (~/.kludge/kludge.db, or $KLUDGE_DB_PATH) the install is the
+# safe upgrade (7.1): the new binary is staged and signed; `db unlock
+# --dry-run` migrates a copy; `db unlock --no-migrate` gets the store key
+# (macOS asks once: login password, Always Allow); `db backup` writes
+# kludge.db.pre-<version>; running sessions are listed with what a
+# restart loses and you are asked (default No; no terminal needs --yes);
+# a plaintext 6.x store is then migrated in the foreground keeping
+# kludge.db.rollback-6x, the binary installed, the server started and
+# checked - and on any failure the old store and binary are put back.
 # v3 fixed inline images on daemon clients, so the `image_protocol =
 # "halfblocks"` workaround this project previously recommended is no
 # longer needed. If your existing config still carries it, this script
@@ -49,12 +59,14 @@
 set -euo pipefail
 
 MODE="full"
+ASSUME_YES=0
 for arg in "$@"; do
     case "$arg" in
         --upgrade) MODE="upgrade" ;;
         --full)    MODE="full" ;;
+        --yes|-y)  ASSUME_YES=1 ;;
         -h|--help)
-            sed -n '2,47p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,57p' "$0" | sed 's/^# \{0,1\}//'
             exit 0
             ;;
         *)
@@ -119,27 +131,234 @@ if [[ ! -x "$SOURCE_BIN" ]]; then
     exit 1
 fi
 
-# 2. Install binary.
-mkdir -p "$BIN_DIR"
-install -m 755 "$SOURCE_BIN" "$BIN_DIR/kludge"
-ok "installed $BIN_DIR/kludge"
-# 2a. Sign it with the stable kludge-codesign identity (7.0): the store
-# key's Keychain item trusts this signature, so a rebuilt binary opens
-# the store without a Keychain prompt. `kl` is a symlink to it, so it is
-# covered. KLUDGE_SKIP_CODESIGN=1 / KLUDGE_CODESIGN_CERT=<name>: see
-# scripts/codesign-lib.sh.
-if [[ "$(uname -s)" == "Darwin" ]]; then
+# The store the server opens; with one, the install is the safe upgrade.
+STORE="${KLUDGE_DB_PATH:-$KLUDGE_DIR/kludge.db}"
+SAFE_UPGRADE=0
+[[ -s "$STORE" ]] && SAFE_UPGRADE=1
+
+sign_binary() {
+    # 2a. Sign with the stable kludge-codesign identity (7.0).
+    # KLUDGE_SKIP_CODESIGN=1 / KLUDGE_CODESIGN_CERT=<name>: see
+    # scripts/codesign-lib.sh.
+    [[ "$(uname -s)" == "Darwin" ]] || return 0
     # shellcheck source=scripts/codesign-lib.sh
     source "$REPO_ROOT/scripts/codesign-lib.sh"
-    if ! sign_for_keychain "$BIN_DIR/kludge"; then
+    if ! sign_for_keychain "$1"; then
         warn "kludge is NOT signed with a stable identity: the Keychain will ask"
         warn "before it hands kludge its store key, again after every rebuild"
     fi
+}
+
+link_kl() {
+    # The second name: `kl` = `kludge`, `kl e` / `kl http` = a new session
+    # on that tab. A relative link, so it follows the binary beside it.
+    ln -sfn kludge "$BIN_DIR/kl"
+    ok "installed $BIN_DIR/kl -> kludge"
+}
+
+# Mirrors crates/kludge-core/src/paths.rs.
+server_socket() {
+    if [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+        printf '%s/kludge/server.sock' "$XDG_RUNTIME_DIR"
+    else
+        printf '%s/.kludge/run/server.sock' "$HOME"
+    fi
+}
+
+# --- The safe upgrade (7.1; Pluck's baseline section 2) --------------------
+#
+# Every abort names its step and why, and leaves the old server running
+# unless the step says otherwise. Steps 7-10 of a plaintext (6.x) store's
+# first upgrade can be undone exactly: the plaintext is kept as
+# kludge.db.rollback-6x until the new server is proven.
+abort_at() {
+    warn "install stopped at step $1: $2"
+    exit 1
+}
+
+safe_upgrade() {
+    local stage new old_copy new_version plaintext=0 backup_line backup_path
+    mkdir -p "$BIN_DIR"
+    stage="$(mktemp -d "${TMPDIR:-/tmp}/kludge-stage.XXXXXX")"
+    chmod 700 "$stage"
+    new="$stage/kludge"
+    old_copy=""
+
+    # 1. Stage and sign the new binary. A byte copy keeps its cdhash, so
+    # the Keychain's "Always Allow" (step 3) carries to the installed copy.
+    install -m 755 "$SOURCE_BIN" "$new"
+    sign_binary "$new"
+    new_version="$("$new" --version 2>/dev/null | awk '{print $NF}')"
+    [[ -n "$new_version" ]] || abort_at "1 (stage)" "the new binary did not run ($new --version)"
+    ok "1. staged kludge $new_version at $new"
+    if [[ "$(head -c 15 "$STORE" 2>/dev/null)" == "SQLite format 3" ]]; then
+        plaintext=1
+    fi
+
+    # 2. A dry run: a copy migrated under a throwaway key; no Keychain.
+    info "2. dry run of the store's conversion (a copy; nothing changes)"
+    if ! "$new" db unlock --dry-run; then
+        abort_at "2 (dry run)" "the new build could not convert a copy of the store; nothing has changed and the old server is untouched"
+    fi
+
+    # 3. The key, in the foreground: the one Keychain prompt.
+    info "macOS will ask once whether kludge may read its store key: enter your login password and choose Always Allow"
+    if ! "$new" db unlock --no-migrate; then
+        abort_at "3 (store key)" "the new build cannot read the store key (denied or failed); the old server keeps running"
+    fi
+
+    # 4. A backup, encrypted under the store key.
+    if ! backup_line="$("$new" db backup --tag "$new_version" --keep 2)"; then
+        abort_at "4 (backup)" "kludge db backup failed; the old server keeps running"
+    fi
+    ok "4. $backup_line"
+    backup_path="$(printf '%s' "$backup_line" | sed -n 's/^backup: \(.*\) ([0-9]* tables, [0-9]* rows)$/\1/p')"
+
+    # 5. Running sessions end with the restart.
+    if [[ -S "$(server_socket)" ]]; then
+        local listed="" n_sessions=0
+        if [[ -x "$BIN_DIR/kludge" ]]; then
+            listed="$("$BIN_DIR/kludge" --list 2>/dev/null || true)"
+        fi
+        if [[ "$listed" != "no kludge sessions running" ]]; then
+            if [[ -n "$listed" ]]; then
+                n_sessions=$(( $(printf '%s\n' "$listed" | wc -l) - 1 ))
+                printf '%s\n' "$listed"
+            else
+                info "a kludge server is running; its sessions could not be listed"
+            fi
+            info "the restart ends every session (${n_sessions} listed, detached ones too):"
+            info "  kept: files on disk; each project's open-file list (opening a file there"
+            info "        reopens them); the HTTP tab's unsaved request edits; profiles, notes,"
+            info "        history and everything else in the store"
+            info "  lost: UNSAVED EDITOR BUFFERS (kludge cannot count them: save them first),"
+            info "        the chat transcript (unless !save'd), the inline terminal and its"
+            info "        programs, split layouts, and the sessions themselves"
+            if (( ASSUME_YES == 0 )); then
+                if [[ ! -t 0 ]]; then
+                    abort_at "5 (sessions)" "no terminal to ask 'restart now?' - rerun with --yes; the new binary is staged at $new and the old server keeps running"
+                fi
+                local answer=""
+                read -r -p "restart now? any unsaved buffer(s) will be lost [y/N] " answer || answer=""
+                case "$answer" in
+                    y|Y|yes|YES) ;;
+                    *) abort_at "5 (sessions)" "not restarted; the new binary is staged at $new and the old server keeps running" ;;
+                esac
+            fi
+        fi
+    fi
+
+    # Keep the installed binary, to put back on a failure.
+    if [[ -x "$BIN_DIR/kludge" ]]; then
+        old_copy="$stage/kludge.old"
+        cp -p "$BIN_DIR/kludge" "$old_copy"
+    fi
+
+    restore_plaintext() {
+        # 12. Undo steps 7-10 of a first (plaintext) upgrade.
+        warn "the upgrade failed at step $1: $2 - putting the old store and binary back"
+        "$new" server stop >/dev/null 2>&1 || true
+        local kept=""
+        if [[ -f "$STORE.rollback-6x" ]]; then
+            if [[ -f "$STORE" ]]; then
+                mv "$STORE" "$STORE.failed-$new_version"
+                for s in -wal -shm; do
+                    if [[ -e "$STORE$s" ]]; then
+                        mv "$STORE$s" "$STORE.failed-$new_version$s"
+                    fi
+                done
+                kept="$STORE.failed-$new_version (the encrypted attempt)"
+            fi
+            mv "$STORE.rollback-6x" "$STORE"
+            ok "the plaintext store is back at $STORE"
+        else
+            info "the store was not converted; it is as it was"
+        fi
+        if [[ -n "$old_copy" ]]; then
+            cp -p "$old_copy" "$BIN_DIR/kludge"
+            ok "the previous binary is back at $BIN_DIR/kludge"
+            "$BIN_DIR/kludge" server start >/dev/null 2>&1 \
+                && ok "the previous server is running" \
+                || warn "the previous server did not start: run kludge server start"
+        fi
+        warn "kept: ${kept:-nothing new}; the backup ${backup_path:-(none)}; the new binary $new"
+        exit 1
+    }
+
+    restore_encrypted() {
+        # A later (7.x -> 7.x) upgrade: the previous binary, and the backup
+        # when the previous binary cannot read the store any more.
+        warn "the upgrade failed at step $1: $2 - putting the previous binary back"
+        "$BIN_DIR/kludge" server stop >/dev/null 2>&1 || true
+        if [[ -n "$old_copy" ]]; then
+            cp -p "$old_copy" "$BIN_DIR/kludge"
+            if ! "$BIN_DIR/kludge" db list >/dev/null 2>&1 && [[ -n "$backup_path" && -f "$backup_path" ]]; then
+                mv "$STORE" "$STORE.failed-$new_version"
+                cp -p "$backup_path" "$STORE"
+                ok "the store is back from $backup_path (the failed one kept as $STORE.failed-$new_version)"
+            fi
+            "$BIN_DIR/kludge" server start >/dev/null 2>&1 \
+                && ok "the previous server is running" \
+                || warn "the previous server did not start: run kludge server start"
+        fi
+        warn "kept: the backup ${backup_path:-(none)}; the new binary $new"
+        exit 1
+    }
+
+    post_check() {
+        # 10. The new server answers and the store is encrypted.
+        if [[ "${KLUDGE_INSTALL_TEST_FAIL_POSTCHECK:-0}" == "1" ]]; then
+            return 1 # the dry harness's simulated failure
+        fi
+        "$BIN_DIR/kludge" db list 2>/dev/null | grep '^store: encrypted' >/dev/null || return 1
+        "$BIN_DIR/kludge" server status >/dev/null 2>&1 || return 1
+    }
+
+    if (( plaintext )); then
+        # 6. Stop the old server (it cannot read what step 7 writes).
+        if [[ -S "$(server_socket)" ]]; then
+            "$new" server stop >/dev/null 2>&1 || abort_at "6 (stop)" "the old server did not stop; nothing has changed"
+            ok "6. stopped the old server"
+        fi
+        # 7. The conversion, in the foreground, keeping the plaintext.
+        info "7. encrypting the store (the plaintext kept as $STORE.rollback-6x until the new server is proven)"
+        "$new" db unlock --keep-rollback || restore_plaintext 7 "the conversion failed"
+        # 8. Install.
+        install -m 755 "$new" "$BIN_DIR/kludge" || restore_plaintext 8 "the binary could not be installed"
+        ok "8. installed $BIN_DIR/kludge"
+        link_kl
+        # 9. Start (the key crosses on --key-fd from this foreground).
+        "$BIN_DIR/kludge" server start >/dev/null || restore_plaintext 9 "the new server did not start"
+        post_check || restore_plaintext 10 "the post-check failed (db list: store: encrypted, server status)"
+        ok "10. the new server answers and the store is encrypted"
+        # 11. Proven: drop the plaintext copy and the lance.bak-* dirs.
+        "$BIN_DIR/kludge" db unlock --drop-rollback || warn "kludge db unlock --drop-rollback failed; run it again later"
+    else
+        # 6. Install, then restart (the key crosses on --key-fd).
+        install -m 755 "$new" "$BIN_DIR/kludge"
+        ok "6. installed $BIN_DIR/kludge"
+        link_kl
+        if [[ -S "$(server_socket)" ]]; then
+            "$BIN_DIR/kludge" server restart >/dev/null || restore_encrypted 6 "the new server did not start"
+        else
+            "$BIN_DIR/kludge" server start >/dev/null || restore_encrypted 6 "the new server did not start"
+        fi
+        post_check || restore_encrypted 7 "the post-check failed (db list: store: encrypted, server status)"
+        ok "7. the new server answers and the store is encrypted"
+    fi
+    rm -rf "$stage"
+}
+
+# 2. Install binary.
+if (( SAFE_UPGRADE )); then
+    safe_upgrade
+else
+    mkdir -p "$BIN_DIR"
+    install -m 755 "$SOURCE_BIN" "$BIN_DIR/kludge"
+    ok "installed $BIN_DIR/kludge"
+    sign_binary "$BIN_DIR/kludge"
+    link_kl
 fi
-# The second name: `kl` = `kludge`, `kl e` / `kl http` = a new session on
-# that tab. A relative link, so it follows the binary it sits beside.
-ln -sfn kludge "$BIN_DIR/kl"
-ok "installed $BIN_DIR/kl -> kludge"
 
 # 2b. Record the checkout this install came from, for the server's daily
 # update check (`[ui] update_check`: `git ls-remote --tags` against this
@@ -193,7 +412,11 @@ stop_running_server() {
         warn "protocol-mismatch refusal from the old daemon"
     fi
 }
-stop_running_server
+# With a store, the safe upgrade above stopped / restarted the server and
+# ran the one Keychain prompt (`db unlock --no-migrate`, step 3): a
+# self-signed rebuild has a new cdhash, which the Keychain item's
+# partition list does not name, and the server never waits on a prompt.
+(( SAFE_UPGRADE )) || stop_running_server
 
 # 3a2. Retire the `image_protocol = "halfblocks"` workaround.
 #

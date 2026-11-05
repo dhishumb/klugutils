@@ -55,10 +55,13 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
         }
         Some(verb) if is_verb(verb) => {
             // A usage error answers before the store opens.
-            let cmd = match parse_verb(verb, &args[1..]) {
+            let mut cmd = match parse_verb(verb, &args[1..]) {
                 Ok(c) => c,
                 Err(u) => return crate::cli_out::exit(usage(verb, u).emit()),
             };
+            if let Err(out) = stdin_query(&mut cmd, &mut crate::stdin_query::RealStdin) {
+                return crate::cli_out::exit(out.emit());
+            }
             let env = NotesEnv::open(rt, &cmd)?;
             crate::cli_out::exit(exec(&env, cmd).emit())
         }
@@ -101,7 +104,7 @@ pub(crate) const VERBS: &[(&str, &str)] = &[
     ),
     (
         "search",
-        "kludge notes search <query> [--related] [-n 20] [--json]\n\
+        "kludge notes search <query|-> [--related] [-n 20] [--json]\n\
          Full text (titles, bodies, tags; every word, best first): title  snippet.\n\
          --related is the vector search (embeds the query here, with\n\
          [router.embeddings]): score  title.",
@@ -179,6 +182,18 @@ impl Cmd {
     }
 }
 
+/// `search -`'s query from `input` (7.1, `stdin_query`), before the
+/// store opens.
+fn stdin_query(
+    cmd: &mut Cmd,
+    input: &mut dyn crate::stdin_query::QueryInput,
+) -> Result<(), Out> {
+    match &mut cmd.verb {
+        Verb::Search { query, .. } => crate::stdin_query::resolve(query, input),
+        _ => Ok(()),
+    }
+}
+
 /// `kludge notes <verb> <args>` parsed (pure). A title or a query is
 /// every positional joined by a space (`kl notes show Meeting notes`).
 fn parse_verb(verb: &str, args: &[String]) -> Result<Cmd, Usage> {
@@ -201,7 +216,8 @@ fn parse_verb(verb: &str, args: &[String]) -> Result<Cmd, Usage> {
             let related = a.flag(&["--related"]);
             let n = a.number(&["-n", "--limit"], 20)?;
             Verb::Search {
-                query: words(a)?,
+                // 7.1: `-` alone reads the query from stdin.
+                query: crate::stdin_query::query_words(&a.positionals(1, usize::MAX)?)?,
                 related,
                 n,
             }
@@ -1081,6 +1097,35 @@ pub(crate) mod tests {
             .iter()
             .map(|r| r["title"].as_str().unwrap().to_string())
             .collect()
+    }
+
+    #[test]
+    fn search_takes_its_query_on_stdin() {
+        use crate::stdin_query::tests::Piped;
+        let p = |v: &[&str]| parse_verb(v[0], &args(&v[1..]));
+        let mut cmd = p(&["search", "-", "--json"]).unwrap();
+        stdin_query(&mut cmd, &mut Piped::new("rye flour\n")).unwrap();
+        assert_eq!(
+            cmd.verb,
+            Verb::Search {
+                query: "rye flour".into(),
+                related: false,
+                n: 20
+            }
+        );
+        assert!(cmd.json);
+        assert_eq!(
+            p(&["search", "rye", "-"]).unwrap_err().0,
+            crate::stdin_query::DASH_NOT_ALONE
+        );
+        let mut cmd = p(&["search", "-"]).unwrap();
+        let out = stdin_query(&mut cmd, &mut Piped::new("\n")).unwrap_err();
+        assert_eq!((out.code(), out.notes[0].as_str()), (2, crate::stdin_query::QUERY_EMPTY));
+        // Other verbs never read stdin.
+        let mut show = p(&["show", "-"]).unwrap();
+        let mut input = Piped::new("x");
+        stdin_query(&mut show, &mut input).unwrap();
+        assert_eq!(input.reads, 0);
     }
 
     #[test]

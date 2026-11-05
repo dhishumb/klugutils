@@ -579,7 +579,13 @@ fn area_words(n: &Names, area: &str, rest: &[String], cur: &str) -> Vec<String> 
                     _ => Vec::new(),
                 },
                 |i, _| match (verb.as_str(), i) {
-                    ("show" | "symbol" | "why", 0) => n.symbols(cur),
+                    ("show" | "symbol", 0) => {
+                        let mut v = vec![crate::stdin_query::STDIN.to_string()];
+                        v.extend(n.symbols(cur));
+                        v
+                    }
+                    ("why", 0) => n.symbols(cur),
+                    ("search", 0) => vec![crate::stdin_query::STDIN.to_string()],
                     _ => Vec::new(),
                 },
             ),
@@ -595,7 +601,10 @@ fn area_words(n: &Names, area: &str, rest: &[String], cur: &str) -> Vec<String> 
                 "--repo" => n.roots(),
                 _ => Vec::new(),
             },
-            |_, _| Vec::new(),
+            |i, _| match i {
+                0 => vec![crate::stdin_query::STDIN.to_string()],
+                _ => Vec::new(),
+            },
         ),
         #[cfg(feature = "tab-http")]
         "http" => http_words(n, rest, cur),
@@ -737,7 +746,16 @@ fn after_verb(
         return value_of(f);
     }
     if cur.starts_with('-') {
-        return flags.into_iter().map(|(f, _)| f).collect();
+        let mut v: Vec<String> = flags.into_iter().map(|(f, _)| f).collect();
+        // 7.1: `-` (the query on stdin) where the verb takes one.
+        if cur == crate::stdin_query::STDIN
+            && positional(pos.len(), &pos)
+                .iter()
+                .any(|c| c == crate::stdin_query::STDIN)
+        {
+            v.insert(0, crate::stdin_query::STDIN.into());
+        }
+        return v;
     }
     positional(pos.len(), &pos)
 }
@@ -788,7 +806,8 @@ fn http_words(n: &Names, rest: &[String], cur: &str) -> Vec<String> {
                 v
             }
             ("ls" | "run", 0) => n.folders(),
-            ("history" | "providers", 0) => vec!["show".into()],
+            ("history", 0) => vec!["show".into(), crate::stdin_query::STDIN.into()],
+            ("providers", 0) => vec!["show".into()],
             ("providers", 1) if pos[0] == "show" => n.providers(),
             _ => Vec::new(),
         },
@@ -812,6 +831,7 @@ fn notes_words(n: &Names, rest: &[String], cur: &str) -> Vec<String> {
         },
         |i, _| match (verb.as_str(), i) {
             ("show" | "links", 0) => n.notes().into_iter().map(|r| r.title).collect(),
+            ("search", 0) => vec![crate::stdin_query::STDIN.to_string()],
             _ => Vec::new(),
         },
     )
@@ -890,6 +910,27 @@ mod tests {
         }
     }
 
+    /// 7.1: a query that can come from stdin completes `-`.
+    #[test]
+    fn a_stdin_query_completes_the_dash() {
+        let n = none();
+        for line in ["kg search -", "kg symbol -", "kg show -", "ask -"] {
+            let got = candidates(&n, false, &w(line));
+            assert!(got.iter().any(|c| c == "-"), "{line}: {got:?}");
+        }
+        assert!(candidates(&n, false, &w("kg search -")).iter().any(|c| c == "--json"));
+        assert!(!candidates(&n, false, &w("kg roots -")).iter().any(|c| c == "-"));
+        #[cfg(feature = "tab-notes")]
+        assert!(candidates(&n, false, &w("notes search -")).iter().any(|c| c == "-"));
+        #[cfg(feature = "tab-http")]
+        assert!(candidates(&n, false, &w("http history -")).iter().any(|c| c == "-"));
+        assert!(crate::db_cmd::VERBS.iter().any(|(v, _)| *v == "seal"));
+        let db = candidates(&n, false, &w("db "));
+        for verb in ["seal", "recover", "unlock"] {
+            assert!(db.iter().any(|c| c == verb), "{verb} in {db:?}");
+        }
+    }
+
     #[test]
     fn the_first_word_and_the_verbs_come_from_the_tables() {
         let n = none();
@@ -912,7 +953,7 @@ mod tests {
         );
         assert_eq!(candidates(&n, false, &w("completions ")), SHELLS);
         assert_eq!(candidates(&n, false, &w("--tab fi")), ["files"]);
-        assert_eq!(candidates(&n, false, &w("db r")), ["rows"]);
+        assert_eq!(candidates(&n, false, &w("db r")), ["rows", "recover"]);
         assert_eq!(candidates(&n, false, &w("embe")), ["embeddings"]);
         assert_eq!(candidates(&n, false, &w("as")), ["ask"]);
         assert_eq!(

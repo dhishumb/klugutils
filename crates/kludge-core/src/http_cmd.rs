@@ -68,10 +68,16 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
         }
         Some(verb) if is_verb(verb) => {
             // A usage error answers before the store opens.
-            let cmd = match parse_verb(verb, &args[1..]) {
+            let mut cmd = match parse_verb(verb, &args[1..]) {
                 Ok(c) => c,
                 Err(u) => return crate::cli_out::exit(usage(verb, u).emit()),
             };
+            if let Verb::History { query, .. } = &mut cmd.verb
+                && let Err(out) =
+                    crate::stdin_query::resolve(query, &mut crate::stdin_query::RealStdin)
+            {
+                return crate::cli_out::exit(out.emit());
+            }
             let env = CliEnv::open(rt, cmd.needs_valkey())?;
             crate::cli_out::exit(exec(&env, cmd).emit())
         }
@@ -172,7 +178,7 @@ pub(crate) const VERBS: &[(&str, &str)] = &[
     ),
     (
         "history",
-        "kludge http history [-n 20] [query] [--reveal] [--json]\n\
+        "kludge http history [-n 20] [query|-] [--reveal] [--json]\n\
          kludge http history show <id> [--reveal] [--json]\n\
          Recent sends, newest first; a query matches the line or (full text) the\n\
          response body. `show` prints one entry: request, status, headers, body.\n\
@@ -405,7 +411,8 @@ fn parse_verb(verb: &str, args: &[String]) -> Result<Cmd, Usage> {
             } else {
                 Verb::History {
                     n,
-                    query: pos.join(" "),
+                    // 7.1: `-` alone reads the query from stdin.
+                    query: crate::stdin_query::query_words(&pos)?,
                     reveal,
                 }
             }
@@ -1656,6 +1663,30 @@ pub(crate) mod tests {
 
     fn verb(env: &CliEnv, line: &[&str]) -> Out {
         run_verb(env, &args(line))
+    }
+
+    #[test]
+    fn history_takes_its_query_on_stdin() {
+        let p = |v: &str, a: &[&str]| parse_verb(v, &args(a));
+        assert_eq!(
+            p("history", &["-", "-n", "3"]).unwrap().verb,
+            Verb::History {
+                n: 3,
+                query: "-".into(),
+                reveal: false,
+            }
+        );
+        let mut q = "-".to_string();
+        crate::stdin_query::resolve(
+            &mut q,
+            &mut crate::stdin_query::tests::Piped::new("Bearer abc123\n"),
+        )
+        .unwrap();
+        assert_eq!(q, "Bearer abc123");
+        assert_eq!(
+            p("history", &["zebra", "-"]).unwrap_err().0,
+            crate::stdin_query::DASH_NOT_ALONE
+        );
     }
 
     #[test]

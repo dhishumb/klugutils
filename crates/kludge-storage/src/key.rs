@@ -55,9 +55,103 @@ pub const KEY_MISSING: &str = "kludge: the store is encrypted but this Mac's Key
 /// An encrypted store the Keychain item's key does not open: exit 1.
 pub const KEY_WRONG: &str = "kludge: this Mac's Keychain key does not open the store (account <account>); restore it with: kludge db recover, or kludge db import <export>";
 
+/// 7.1: the Keychain item is there but this build may not read it without
+/// a prompt, and this process may not show one (the server, a headless
+/// CLI caller): exit 1. A self-signed binary has no team ID, so the item's
+/// partition list names the binary's cdhash and every rebuild is a new
+/// app to the Keychain.
+pub const KEY_NEEDS_PROMPT: &str = "kludge: this build cannot read the store key without a prompt (account <account>); run in a terminal: kludge db unlock";
+
+/// The [`KeyError`] reason of a read that would need a prompt
+/// (errSecAuthFailed / errSecInteractionNotAllowed with the UI off, or no
+/// answer within [`HEADLESS_BOUND`]).
+pub const NEEDS_PROMPT: &str = "the Keychain item needs a prompt";
+
+/// How long a read with the UI off may take before it counts as one that
+/// waits on a prompt.
+pub const HEADLESS_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// [`KEYCHAIN_UNAVAILABLE`] with its reason.
 pub fn keychain_unavailable_line(why: &str) -> String {
     KEYCHAIN_UNAVAILABLE.replace("<why>", why)
+}
+
+/// [`KEY_NEEDS_PROMPT`] naming the account.
+pub fn key_needs_prompt_line(account: &str) -> String {
+    KEY_NEEDS_PROMPT.replace("<account>", account)
+}
+
+/// The pinned line a provider's error becomes for `account`:
+/// [`KEY_NEEDS_PROMPT`] for [`NEEDS_PROMPT`], else
+/// [`KEYCHAIN_UNAVAILABLE`] with the reason.
+pub fn refusal_line(e: &KeyError, account: &str) -> String {
+    if e.0 == NEEDS_PROMPT {
+        key_needs_prompt_line(account)
+    } else {
+        keychain_unavailable_line(&e.0)
+    }
+}
+
+// -----------------------------------------------------------------
+// Prompts
+// -----------------------------------------------------------------
+
+static UI_ALLOWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether a Keychain read may show a prompt: never in the server, never
+/// for a caller with neither stdin nor stderr on a terminal (Pluck runs
+/// headless), else yes.
+pub fn interaction_policy(daemon: bool, stdin_tty: bool, stderr_tty: bool) -> bool {
+    !daemon && (stdin_tty || stderr_tty)
+}
+
+/// Set this process's prompt policy ([`interaction_policy`]; `kludge db
+/// unlock` allows it). Off until set.
+pub fn set_interaction(allowed: bool) {
+    UI_ALLOWED.store(allowed, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// This process's prompt policy.
+pub fn interaction_allowed() -> bool {
+    UI_ALLOWED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// A key handed over by the process that started this one (the daemon's
+/// `--key-fd`): answered for its account, everything else asked of
+/// `inner`.
+pub struct HandedKey {
+    account: String,
+    key: DbKey,
+    inner: Arc<dyn KeyProvider>,
+}
+
+impl HandedKey {
+    /// `key` for `account`, `inner` for the rest.
+    pub fn new(account: String, key: DbKey, inner: Arc<dyn KeyProvider>) -> Self {
+        Self {
+            account,
+            key,
+            inner,
+        }
+    }
+}
+
+impl KeyProvider for HandedKey {
+    fn get(&self, account: &str) -> Result<Option<DbKey>, KeyError> {
+        if account == self.account {
+            return Ok(Some(self.key.clone()));
+        }
+        self.inner.get(account)
+    }
+    fn set(&self, account: &str, key: &DbKey) -> Result<(), KeyError> {
+        self.inner.set(account, key)
+    }
+    fn describe(&self, account: &str) -> String {
+        self.inner.describe(account)
+    }
+    fn is_test_key(&self) -> bool {
+        self.inner.is_test_key()
+    }
 }
 
 /// [`OLDER_SERVER_RUNNING`] naming the running server's version.
@@ -133,6 +227,11 @@ impl DbKey {
     /// SQLCipher's raw-key literal `x'<64 hex>'`.
     pub fn raw_literal(&self) -> Secret {
         Secret(format!("x'{}'", self.hex().as_str()))
+    }
+
+    /// The raw bytes (what the recovery blob seals).
+    pub(crate) fn bytes(&self) -> &[u8; 32] {
+        &self.0
     }
 
     /// Equal keys, compared without an early exit.
@@ -220,8 +319,9 @@ pub struct KeyError(pub String);
 pub trait KeyProvider: Send + Sync {
     /// The key stored for `account`; `None` when there is no item.
     fn get(&self, account: &str) -> Result<Option<DbKey>, KeyError>;
-    /// Store a new item for `account`. Only [`mint`] calls it, and only
-    /// after [`get`](Self::get) found none.
+    /// Store the item for `account` (replacing one there). [`mint`] calls
+    /// it only after [`get`](Self::get) found none; `recovery::recover`
+    /// only when the item there does not open the store.
     fn set(&self, account: &str, key: &DbKey) -> Result<(), KeyError>;
     /// Where the key is, for `kludge db list`: `Keychain
     /// dev.dhishumb.kludge/<account>` / `test key`.
@@ -531,48 +631,102 @@ mod keychain {
             .ok_or_else(|| KeyError("the Keychain item is not a 32-byte key".into()))
     }
 
+    /// The item's bytes (`None`: no item) or the OSStatus.
+    fn read_item(account: &str) -> Result<Option<Vec<u8>>, i32> {
+        let mut dp = PasswordOptions::new_generic_password(KEYCHAIN_SERVICE, account);
+        dp.use_protected_keychain();
+        match generic_password(dp) {
+            Ok(b) => return Ok(Some(b)),
+            Err(e)
+                if e.code() == ERR_SEC_ITEM_NOT_FOUND
+                    || e.code() == ERR_SEC_MISSING_ENTITLEMENT => {}
+            Err(e) => return Err(e.code()),
+        }
+        let login = PasswordOptions::new_generic_password(KEYCHAIN_SERVICE, account);
+        match generic_password(login) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
+            Err(e) => Err(e.code()),
+        }
+    }
+
+    /// Write the item (data-protection keychain first, then login).
+    fn write_item(account: &str, key: &DbKey) -> Result<(), i32> {
+        let hex = key.hex();
+        let mut dp = PasswordOptions::new_generic_password(KEYCHAIN_SERVICE, account);
+        dp.use_protected_keychain();
+        dp.set_access_synchronized(Some(false));
+        dp.set_label(LABEL);
+        if let Ok(ac) = SecAccessControl::create_with_protection(
+            Some(ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly),
+            0,
+        ) {
+            dp.set_access_control(ac);
+        }
+        match set_generic_password_options(hex.as_str().as_bytes(), dp) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.code() == ERR_SEC_MISSING_ENTITLEMENT => {}
+            Err(e) => return Err(e.code()),
+        }
+        let mut login = PasswordOptions::new_generic_password(KEYCHAIN_SERVICE, account);
+        login.set_label(LABEL);
+        set_generic_password_options(hex.as_str().as_bytes(), login).map_err(|e| e.code())
+    }
+
+    /// The reason of an OSStatus: with the UI off, an item locked to
+    /// another build (errSecAuthFailed) or one that would need a prompt
+    /// (errSecInteractionNotAllowed) is [`super::NEEDS_PROMPT`].
+    pub(super) fn reason(code: i32, interactive: bool) -> KeyError {
+        if !interactive && (code == -25293 || code == -25308) {
+            return KeyError(super::NEEDS_PROMPT.into());
+        }
+        KeyError(why(code))
+    }
+
+    /// Run a Keychain call per this process's prompt policy: as it is
+    /// when prompts are allowed, else on a `kludge-keychain` thread with
+    /// the UI off, at most [`super::HEADLESS_BOUND`] (no answer:
+    /// [`super::NEEDS_PROMPT`] - the server never waits on a prompt).
+    fn call<T: Send + 'static>(
+        f: impl FnOnce() -> Result<T, i32> + Send + 'static,
+    ) -> Result<T, KeyError> {
+        if super::interaction_allowed() {
+            return f().map_err(|c| reason(c, true));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("kludge-keychain".into())
+            .spawn(move || {
+                // Process-wide, and never turned back on in a process
+                // whose policy is no prompts.
+                if let Ok(lock) =
+                    security_framework::os::macos::keychain::SecKeychain::disable_user_interaction()
+                {
+                    std::mem::forget(lock);
+                }
+                let _ = tx.send(f());
+            })
+            .map_err(|e| KeyError(format!("no Keychain thread: {e}")))?;
+        match rx.recv_timeout(super::HEADLESS_BOUND) {
+            Ok(r) => r.map_err(|c| reason(c, false)),
+            Err(_) => Err(KeyError(super::NEEDS_PROMPT.into())),
+        }
+    }
+
     impl KeyProvider for Keychain {
         fn get(&self, account: &str) -> Result<Option<DbKey>, KeyError> {
             guard()?;
-            let mut dp = PasswordOptions::new_generic_password(KEYCHAIN_SERVICE, account);
-            dp.use_protected_keychain();
-            match generic_password(dp) {
-                Ok(b) => return parse(b),
-                Err(e)
-                    if e.code() == ERR_SEC_ITEM_NOT_FOUND
-                        || e.code() == ERR_SEC_MISSING_ENTITLEMENT => {}
-                Err(e) => return Err(KeyError(why(e.code()))),
-            }
-            let login = PasswordOptions::new_generic_password(KEYCHAIN_SERVICE, account);
-            match generic_password(login) {
-                Ok(b) => parse(b),
-                Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
-                Err(e) => Err(KeyError(why(e.code()))),
+            let a = account.to_string();
+            match call(move || read_item(&a))? {
+                Some(b) => parse(b),
+                None => Ok(None),
             }
         }
 
         fn set(&self, account: &str, key: &DbKey) -> Result<(), KeyError> {
             guard()?;
-            let hex = key.hex();
-            let mut dp = PasswordOptions::new_generic_password(KEYCHAIN_SERVICE, account);
-            dp.use_protected_keychain();
-            dp.set_access_synchronized(Some(false));
-            dp.set_label(LABEL);
-            if let Ok(ac) = SecAccessControl::create_with_protection(
-                Some(ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly),
-                0,
-            ) {
-                dp.set_access_control(ac);
-            }
-            match set_generic_password_options(hex.as_str().as_bytes(), dp) {
-                Ok(()) => return Ok(()),
-                Err(e) if e.code() == ERR_SEC_MISSING_ENTITLEMENT => {}
-                Err(e) => return Err(KeyError(why(e.code()))),
-            }
-            let mut login = PasswordOptions::new_generic_password(KEYCHAIN_SERVICE, account);
-            login.set_label(LABEL);
-            set_generic_password_options(hex.as_str().as_bytes(), login)
-                .map_err(|e| KeyError(why(e.code())))
+            let (a, k) = (account.to_string(), key.clone());
+            call(move || write_item(&a, &k))
         }
 
         fn describe(&self, account: &str) -> String {
@@ -735,6 +889,80 @@ pub(crate) mod tests {
             key_wrong_line("db-key-0123456789ab"),
             "kludge: this Mac's Keychain key does not open the store (account db-key-0123456789ab); restore it with: kludge db recover, or kludge db import <export>"
         );
+    }
+
+    #[test]
+    fn a_locked_item_is_its_own_pinned_line() {
+        assert_eq!(
+            key_needs_prompt_line("db-key-0123456789ab"),
+            "kludge: this build cannot read the store key without a prompt (account db-key-0123456789ab); run in a terminal: kludge db unlock"
+        );
+        assert_eq!(
+            refusal_line(&KeyError(NEEDS_PROMPT.into()), "db-key"),
+            key_needs_prompt_line("db-key")
+        );
+        assert_eq!(
+            refusal_line(&KeyError("keychain locked".into()), "db-key"),
+            keychain_unavailable_line("keychain locked")
+        );
+    }
+
+    #[test]
+    fn prompts_only_for_a_caller_at_a_terminal() {
+        // The server never prompts, whatever its fds are.
+        assert!(!interaction_policy(true, true, true));
+        // Headless (Pluck): neither stdin nor stderr a terminal.
+        assert!(!interaction_policy(false, false, false));
+        assert!(interaction_policy(false, true, false));
+        assert!(interaction_policy(false, false, true));
+    }
+
+    #[test]
+    fn a_handed_key_answers_its_account_only() {
+        let inner = Arc::new(FakeKeys::default());
+        let handed = HandedKey::new("db-key-x".into(), DbKey::test_key(), inner.clone());
+        assert!(
+            handed
+                .get("db-key-x")
+                .unwrap()
+                .unwrap()
+                .same_as(&DbKey::test_key())
+        );
+        assert!(handed.get("db-key-y").unwrap().is_none());
+        handed.set("db-key-y", &DbKey::test_key()).unwrap();
+        assert_eq!(*inner.sets.lock().unwrap(), vec!["db-key-y".to_string()]);
+        assert_eq!(format!("{:?}", handed.get("db-key-x").unwrap()), "Some(DbKey(****))");
+    }
+
+    /// A store a headless process may not read the key of is refused with
+    /// the unlock line, and no key is ever minted for it.
+    #[test]
+    fn a_key_needing_a_prompt_never_mints() {
+        let dir = std::env::temp_dir().join(format!("kludge-key-prompt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("kludge.db");
+        let locked = FakeKeys {
+            fail_get: Some(NEEDS_PROMPT.into()),
+            ..Default::default()
+        };
+        let e = crate::encrypt_migration::prepare(&db, &locked, &|| None).unwrap_err();
+        assert_eq!(
+            e,
+            crate::encrypt_migration::OpenRefusal::Pinned(key_needs_prompt_line(&account_for(&db)))
+        );
+        assert!(locked.sets.lock().unwrap().is_empty(), "never minted");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn with_the_ui_off_a_locked_item_needs_a_prompt() {
+        assert_eq!(keychain::reason(-25293, false).0, NEEDS_PROMPT);
+        assert_eq!(keychain::reason(-25308, false).0, NEEDS_PROMPT);
+        assert_eq!(keychain::reason(-25293, true).0, "access denied");
+        assert_eq!(keychain::reason(-25308, true).0, "keychain locked");
+        assert_eq!(keychain::reason(-99, false).0, "OSStatus -99");
     }
 
     #[cfg(target_os = "macos")]

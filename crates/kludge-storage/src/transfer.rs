@@ -19,7 +19,7 @@ use crate::encrypt_migration::{
     FileState, OpenRefusal, apply_key, check_integrity, create_private, existing, file_state,
     remove_db_files, sibling, sync_file_and_dir, table_counts, totals,
 };
-use crate::key::{DbKey, KeyProvider, account_for, keychain_unavailable_line, mint, zero};
+use crate::key::{DbKey, KeyProvider, account_for, mint, zero};
 
 /// The shortest passphrase either verb takes (characters).
 pub const PASSPHRASE_MIN_CHARS: usize = 12;
@@ -382,7 +382,7 @@ pub fn import(
     // be replaced), else the path is clear and a key may be minted.
     let key = match key {
         Some(k) if !keep_aside => k,
-        _ => mint(provider, &account).map_err(|e| keychain_unavailable_line(&e.0))?,
+        _ => mint(provider, &account).map_err(|e| crate::key::refusal_line(&e, &account))?,
     };
 
     // 4. Re-encrypt into a temp file under this Mac's key; check; rename.
@@ -399,6 +399,9 @@ pub fn import(
     }
     std::fs::rename(&tmp, db).map_err(|e| format!("rename into {}: {e}", db.display()))?;
     let _ = sync_file_and_dir(db);
+    // The store's key may be another one now: the next opener reseals
+    // the recovery blob (7.1) to it.
+    crate::recovery::forget(db);
     let (tables, rows) = totals(&want);
     Ok(Transferred {
         tables,

@@ -582,9 +582,12 @@ pool). New spawns: use `spawn_cmd` / `spawn_std`, never
 ## The draft log
 
 `dlog` appends each step of the LLM draft pipeline to
-`~/.kludge/draft.log`; past 1 MB (`DLOG_MAX`) the file becomes
-`draft.log.1` (replacing the old one) first (`dlog_append`, test
-`dlog_tests::the_draft_log_rotates_past_a_megabyte`). It is off until
+`~/.kludge/draft.log` (7.1: each line stamped by `dlog_line` -
+`kludge_log::line`, `ERROR` for a failure - and appended `0600` under the
+log writers' lock by `kludge_log::append`; no rotation any more - the
+server's retention trim keeps the last hour, errors a day, and deletes
+an old `draft.log.1`; test
+`dlog_tests::the_draft_log_is_stamped_and_never_rotates`). It is off until
 `enable_draft_log()` (kludge-core's `server::startup_services`, the
 daemon's and standalone's start): a `#[cfg(test)]` gate covered only
 this crate's tests, and kludge-core's wrote the user's file.

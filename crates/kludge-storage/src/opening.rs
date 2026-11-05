@@ -66,8 +66,18 @@ fn wrap(s: SqliteStore, db: &Path) -> OpenedStore {
 /// (`encrypt_migration::prepare`; its count line goes to stderr - the
 /// server's log). A refusal with a pinned line ([`key::KEYCHAIN_UNAVAILABLE`]
 /// and friends) runs the installed fatal hook first (the binary prints
-/// it and exits 1), then is the error.
+/// it and exits 1), then is the error. Once the key is in hand the
+/// recovery blob is resealed when it is due (`recovery::auto_seal`: a
+/// configured recipient and a missing or stale blob; never an error).
 pub fn resolve_key(db: &Path) -> StorageResult<DbKey> {
+    let k = resolve_key_unsealed(db)?;
+    crate::recovery::auto_seal(db, &k);
+    Ok(k)
+}
+
+/// [`resolve_key`] without the reseal (`kludge db seal`, which seals
+/// itself).
+pub fn resolve_key_unsealed(db: &Path) -> StorageResult<DbKey> {
     let p = key::provider();
     match encrypt_migration::prepare(db, &*p, &key::older_server) {
         Ok((k, report)) => {

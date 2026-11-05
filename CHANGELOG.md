@@ -6,6 +6,100 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Upgrading: `git fetch --tags && git checkout v7.1.0 && ./scripts/install.sh --upgrade && kludge server restart`.
+
+- **One Keychain prompt per upgrade, at install time.** A rebuilt kludge
+  is a new app to the Keychain (a self-signed binary has no team ID, so
+  the item trusts the exact build). `install.sh` now runs `kludge db
+  unlock` right after signing: macOS asks once whether kludge may read
+  its store key - enter your login password and choose Always Allow. If
+  you skip it, the server refuses to open the store with one line that
+  says to run `kludge db unlock` in a terminal.
+- **Logs keep an hour.** The first start trims `server.log`, `dap.log`
+  and `draft.log` to their last hour (errors and panics to a day) and
+  deletes `draft.log.1`.
+- **The safe upgrade.** With a store, `install.sh --upgrade` stages and
+  signs the new binary, migrates a copy (`kludge db unlock --dry-run`),
+  asks the Keychain once (`--no-migrate`), writes
+  `~/.kludge/kludge.db.pre-<version>` (`kludge db backup`), and lists
+  running sessions before it restarts the server, asking `restart now?
+  [y/N]` (Enter is No; no terminal needs `--yes`). **Save your editor
+  buffers first: unsaved buffers are lost on the restart** (kludge
+  cannot count them), as are the chat transcript (unless `!save`d), the
+  inline terminal and its programs, split layouts and detached
+  sessions. Files on disk, each project's open-file list (opening a file
+  there reopens it), the HTTP tab's unsaved request edits and everything
+  in the store survive. A 6.x plaintext store is encrypted in the
+  foreground, keeping `kludge.db.rollback-6x` until the new server
+  answers; on a failure the plaintext store and the old binary are put
+  back, the old server started, and the kept files named.
+
+### Added
+
+- **Recovery key** (security baseline addendum B, Pluck section 2c).
+  With an age recipient in `~/.config/dhishumb/recovery.pub` (or
+  `$DHISHUMB_RECOVERY_PUB`), every opener seals the store's key to it as
+  `<data dir>/db-key.age` (+ `db-key.age.recipient`, both `0600`),
+  resealing when the blob is missing or the recipient changed (`recovery:
+  key sealed to <recipient>` in the log; a failure only warns). `kludge
+  db seal [--check] [--json]` seals now or reports `sealed` / `stale` /
+  `none` (also the last line of `kludge db list`); `kludge db recover
+  [--json]` (server stopped) takes the `AGE-SECRET-KEY-1...` secret from
+  the terminal with echo off or one stdin line, proves the sealed key
+  opens the store and puts it in this Mac's Keychain, replacing an item
+  only when that item does not open the store. Moving to a new Mac: copy
+  the data dir (`kludge.db` + `db-key.age`) and run `kludge db recover`.
+  `db export` never includes the blob. New dependency: `age` 0.11.5 (no
+  default features). `scripts/recovery-proof.sh` is the real-Keychain
+  proof (run by hand).
+- **`kludge db unlock [--json]`**: reads the store key in the
+  foreground with Keychain prompts allowed (migrating a plaintext store
+  like any opener); `unlocked: this build reads the store key (account
+  <account>)`. `scripts/upgrade-proof.sh` proves the prompt flow across
+  two builds with different cdhashes (run by hand).
+- **`kludge db backup --tag <t> [--keep 2] [--json]`**: the store as
+  `kludge.db.pre-<t>` (`0600`, encrypted under the store key - a
+  plaintext store's key is minted first), one read snapshot (a running
+  server is fine), checked (integrity, per-table rows); the newest
+  `--keep` stay. **`kludge db unlock --dry-run`** migrates a copy under a
+  throwaway key with no Keychain access and prints `will encrypt N
+  tables, M rows; will remove kludge.db-wal, kludge.db-shm and K
+  lance.bak-* dirs (<size>)` or `nothing to migrate`; **`--no-migrate`**
+  gets or mints the key and never migrates (an older server may keep
+  running); **`--keep-rollback`** migrates keeping the checkpointed
+  plaintext as `kludge.db.rollback-6x` (`0600`) and the `lance.bak-*`
+  dirs; **`--drop-rollback`** removes both (`rollback copy removed`). A
+  leftover rollback copy is named by `kludge db list` and the server's
+  log, never removed silently.
+- **Search text on stdin** (addendum D): `kludge notes search -`,
+  `kludge kg search -`, `kg symbol -`, `kg show -` and `kl http history
+  -` read the query from stdin (all of it, one newline dropped,
+  trimmed), so it is not in argv for `ps` to show. `-` must stand alone;
+  an empty query or a terminal stdin is exit 2 (`kludge: - reads the
+  query from stdin, which is a terminal`). Completions offer `-`.
+
+### Changed
+
+- **The server never waits on a Keychain prompt.** The daemon, and any
+  CLI opener whose stdin and stderr are both non-terminals (Pluck),
+  read the Keychain with the UI off, at most 5 s, and refuse with
+  `kludge: this build cannot read the store key without a prompt
+  (account <account>); run in a terminal: kludge db unlock` - never
+  minting a key. `kludge`, `kludge server start` and `restart` resolve
+  the key in the foreground (where a prompt can be answered) and hand it
+  to the daemon over a pipe (`--key-fd`; never argv or env).
+- **Log retention** (addendum C, matching Tatami 1.3.4). Every line of
+  `server.log` (the daemon's stdout and stderr, through a stamping
+  thread), `dap.log` (the DAP trace, the language servers' stderr) and
+  `draft.log` starts with a UTC timestamp and a level; on start and
+  every 5 minutes the server trims each in place (the same file, under
+  the writers' lock, so an open append handle keeps appending) to the
+  last hour, keeping `ERROR` and panic records a day. A panic is
+  written as a stamped `ERROR panic: <message> at <location>` record
+  first. `draft.log` no longer rotates. Logs are plain text: colour only
+  to a terminal (the DAP trace file loses the program's colours; the
+  editor's console keeps them). New crate: `kludge-log` (std only).
+
 ## [7.0.0] — 2026-11-05
 
 Upgrading: `git fetch --tags && git checkout v7.0.0 && ./scripts/install.sh --upgrade && kludge server restart`.

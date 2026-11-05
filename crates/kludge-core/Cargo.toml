@@ -43,6 +43,8 @@ agent-azure = ["dep:kludge-agent-azure-oauth"]
 
 [dependencies]
 # Workspace members
+# 7.1: log stamps, the writers' lock and the retention trim.
+kludge-log     = { path = "../kludge-log" }
 kludge-ipc     = { path = "../kludge-ipc" }
 kludge-tab-api = { path = "../kludge-tab-api" }
 kludge-storage = { path = "../kludge-storage" }
@@ -118,3 +120,11 @@ notify = { version = "6", default-features = false, features = ["macos_fsevent"]
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+# 7.1: `db_recovery_tests` make a scratch age pair (the recovery key);
+# the crate is kludge-storage's already (no new package).
+age = { version = "0.11.5", default-features = false }
+# 7.1: the upgrade verbs' tests write a plaintext (6.x-shaped) store;
+# kludge-storage's rusqlite already (features unify, no new package).
+rusqlite = "0.37"

@@ -663,7 +663,19 @@ pub const BACKGROUND_TICK: Duration = Duration::from_secs(2);
 /// `kludge-bg-tick` thread for as long as `services` lives: the server's
 /// background work must not wait for a session to attach. One `Weak`
 /// upgrade and two locks a tick when nothing is due.
+/// (Tests: the server itself goes through [`spawn_background_ticker_with`].)
+#[cfg(test)]
 pub fn spawn_background_ticker(services: &Arc<Services>, every: Duration) {
+    spawn_background_ticker_with(services, every, None);
+}
+
+/// [`spawn_background_ticker`] that also runs `extra` on each tick, on
+/// the same thread (the server's log retention: never a session's loop).
+pub fn spawn_background_ticker_with(
+    services: &Arc<Services>,
+    every: Duration,
+    mut extra: Option<Box<dyn FnMut(Instant) + Send>>,
+) {
     let weak = Arc::downgrade(services);
     let _ = std::thread::Builder::new()
         .name("kludge-bg-tick".into())
@@ -671,7 +683,12 @@ pub fn spawn_background_ticker(services: &Arc<Services>, every: Duration) {
             loop {
                 std::thread::sleep(every);
                 let Some(s) = weak.upgrade() else { return };
-                s.background_tick(Instant::now());
+                let now = Instant::now();
+                s.background_tick(now);
+                drop(s);
+                if let Some(f) = extra.as_mut() {
+                    f(now);
+                }
             }
         });
 }

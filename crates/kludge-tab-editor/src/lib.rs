@@ -5641,7 +5641,7 @@ fn dap_panel_columns(width: u16) -> DapColumns {
 /// `!! debug` each pop visually. Byte ranges over `raw`, for the viewer's
 /// `body_lines_with`.
 fn dap_trace_segs(raw: &str) -> Vec<(usize, usize, Style)> {
-    // Format: `[HH:MM:SS.mmm] <prefix> <body>`.
+    // Format: `[<UTC stamp>] <prefix> <body>`.
     let split = raw.find("] ").map_or(0, |i| i + 1);
     let rest = &raw[split..];
     let body = rest.strip_prefix(' ').unwrap_or(rest);

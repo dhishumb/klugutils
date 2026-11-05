@@ -1,0 +1,11 @@
+# 7.1: age 0.11.5 (the recovery blob) reaches proc-macro-error2 2.0.1
+# through its i18n proc macro (i18n-embed-fl 0.9.4, the newest 0.9).
+# Cargo then ends every build that compiles it with "warning: the
+# following packages contain code that will be rejected by a future
+# version of Rust: proc-macro-error2" - a note about a dependency's
+# build-time macro, not a warning in kludge's code, which the zero-warning
+# gate would count. `cargo report future-incompatibilities` still shows
+# it on demand. Drop this when age (0.12+ uses proc-macro-error3) can
+# be taken: see docs/security.md, Dependencies.
+[future-incompat-report]
+frequency = "never"

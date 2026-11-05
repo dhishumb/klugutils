@@ -13,8 +13,27 @@ use kludge_storage::key;
 
 /// Install the provider and the hooks. `fatal_exits` is false for the
 /// shell-completion helper (`__complete`), which must stay silent.
-pub fn install(fatal_exits: bool) {
-    key::install_provider(key::platform_provider());
+///
+/// 7.1: the prompt policy too (`key::interaction_policy`): the daemon
+/// (`daemon`) and a caller with neither stdin nor stderr on a terminal
+/// read the Keychain with the UI off, bounded, and refuse with
+/// `KEY_NEEDS_PROMPT` rather than wait; a terminal caller may prompt.
+/// `handed` is the key the daemon's parent passed over `--key-fd`
+/// (`key_handoff`), answered for its account ahead of the Keychain.
+pub fn install(fatal_exits: bool, daemon: bool, handed: Option<(String, kludge_storage::DbKey)>) {
+    use std::io::IsTerminal;
+    key::set_interaction(key::interaction_policy(
+        daemon,
+        std::io::stdin().is_terminal(),
+        std::io::stderr().is_terminal(),
+    ));
+    let platform = key::platform_provider();
+    match handed {
+        Some((account, k)) => key::install_provider(std::sync::Arc::new(key::HandedKey::new(
+            account, k, platform,
+        ))),
+        None => key::install_provider(platform),
+    }
     key::install_older_server_check(crate::server::older_server_version);
     if fatal_exits {
         key::install_fatal(refuse);

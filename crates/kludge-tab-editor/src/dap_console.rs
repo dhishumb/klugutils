@@ -208,14 +208,23 @@ pub(crate) fn console_row(kind: ConsoleKind, body: &str) -> (String, ConsoleRow)
 /// A trace line for the protocol view: its SGR (and any other escape)
 /// removed, so no cell carries one; borrowed when it has none.
 fn protocol_line(raw: &str) -> std::borrow::Cow<'_, str> {
-    if raw.bytes().any(|b| b == 0x1b) {
+    let plain = if raw.bytes().any(|b| b == 0x1b) {
         std::borrow::Cow::Owned(kludge_dap::sgr_segments(raw).0)
     } else {
         std::borrow::Cow::Borrowed(raw)
+    };
+    // 7.1: the trace's stamp carries the date (`[2026-11-05T15:00:00.123456Z]`,
+    // for the log's retention); the pane shows the time of day only, as
+    // before (`[15:00:00.123]`).
+    match plain.as_bytes() {
+        b if b.len() >= 29 && b[..29].is_ascii() && b[0] == b'[' && b[11] == b'T' && b[28] == b']' => {
+            std::borrow::Cow::Owned(format!("[{}]{}", &plain[12..24], &plain[29..]))
+        }
+        _ => plain,
     }
 }
 
-/// One trace line (`[HH:MM:SS.mmm] <prefix, 10 columns> <body>`) as the
+/// One trace line (`[<UTC stamp>] <prefix, 10 columns> <body>`) as the
 /// console shows it: its kind, the body and whether it replaces the
 /// console's previous row of that kind (a `\r` progress state: the
 /// prefix's tenth column is `<`; `+` marks an open line, shown as any
@@ -398,17 +407,11 @@ impl EditorTab {
             .then(|| self.dap_console_rows.last().map(|r| r.kind))
             .flatten();
         let (console, rows, drop_last) = console_batch(&tail.lines, prev);
-        let protocol: std::borrow::Cow<'_, [String]> =
-            if tail.lines.iter().any(|l| l.bytes().any(|b| b == 0x1b)) {
-                std::borrow::Cow::Owned(
-                    tail.lines
-                        .iter()
-                        .map(|l| protocol_line(l).into_owned())
-                        .collect(),
-                )
-            } else {
-                std::borrow::Cow::Borrowed(&tail.lines)
-            };
+        let protocol: Vec<String> = tail
+            .lines
+            .iter()
+            .map(|l| protocol_line(l).into_owned())
+            .collect();
         append_log(
             &mut self.dap_output,
             &mut self.dap_output_follow,
@@ -672,6 +675,20 @@ mod tests {
     /// The console mapping, line by line: the program's output as it
     /// was, kludge's notes led by `--`, errors by `!!`, the REPL plain /
     /// cyan; protocol lines and telemetry left out.
+    #[test]
+    fn the_protocol_view_shows_the_time_of_day() {
+        assert_eq!(
+            protocol_line("[2026-11-05T15:00:00.123456Z] !! debug   init"),
+            "[15:00:00.123] !! debug   init"
+        );
+        assert_eq!(
+            protocol_line("[2026-11-05T15:00:00.123456Z] .. stdout  \x1b[31mred\x1b[0m"),
+            "[15:00:00.123] .. stdout  red"
+        );
+        assert_eq!(protocol_line("[15:00:00.123] >> x"), "[15:00:00.123] >> x");
+        assert_eq!(protocol_line("short"), "short");
+    }
+
     #[test]
     fn console_line_maps_each_kind() {
         use ConsoleKind::*;

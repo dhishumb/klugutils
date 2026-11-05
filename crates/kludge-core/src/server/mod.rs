@@ -961,11 +961,35 @@ pub fn serve() -> color_eyre::Result<()> {
     restrict_socket(&sock_path)?;
 
     let services = startup_services()?;
+    // 7.1: a plaintext copy an unfinished upgrade kept is never removed
+    // silently; the log names it and the command that removes it.
+    if let Some(line) =
+        kludge_storage::upgrade::rollback_leftover_line(&kludge_storage::default_db_path())
+    {
+        eprintln!("kludge server: {line}");
+    }
     // The server's own background work - the index's upgrade pass and
     // git watch, the re-embed conversion - starts now and keeps ticking
     // with no session attached (sessions tick it too).
     services.background_tick(std::time::Instant::now());
-    crate::app::spawn_background_ticker(&services, crate::app::BACKGROUND_TICK);
+    // 7.1: every log trimmed to its last hour (errors a day), now and
+    // every 5 minutes, on the ticker's thread.
+    let mut retention =
+        crate::server_log::Retention::for_server(services.hub.debug().resolved_trace_path());
+    let mut trim = move |now: std::time::Instant| {
+        if cfg!(test) {
+            return;
+        }
+        for line in retention.tick(now, std::time::SystemTime::now()) {
+            eprintln!("kludge server: {line}");
+        }
+    };
+    trim(std::time::Instant::now());
+    crate::app::spawn_background_ticker_with(
+        &services,
+        crate::app::BACKGROUND_TICK,
+        Some(Box::new(trim)),
+    );
     let registry = Arc::new(Registry::new());
 
     std::fs::write(
@@ -1045,6 +1069,7 @@ pub fn serve() -> color_eyre::Result<()> {
     let _ = std::fs::remove_file(&sock_path);
     let _ = std::fs::remove_file(paths::server_meta_path()?);
     eprintln!("kludge server: stopped");
+    crate::server_log::flush();
     Ok(())
 }
 

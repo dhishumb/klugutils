@@ -3,7 +3,7 @@
 The cross-product baseline (Pluck's `docs/plans/security-baseline.md`)
 asks every product for one inventory: every way data leaves the
 process, what it carries, and whether the user asked for it. This is
-kludge's, written from the code (7.0). A change that adds a network
+kludge's, written from the code (7.0, 7.1). A change that adds a network
 call, a spawned process, a clipboard write, a listener or a file written
 outside `~/.kludge` adds its row here.
 
@@ -228,6 +228,27 @@ are created `0600` (and every file and directory is tightened on start: see Data
   prints it (the user's program).
 - **`draft.log`** (Git drafts): stages, agent names, prompt sizes,
   failure reasons; never a prompt or a diff. `0600` since 7.0.
+- **Retention (7.1, the owner's rule for every product, as Tatami
+  1.3.4).** Every line of every log starts with a UTC timestamp and a
+  level (`2026-11-05T15:00:00.123456Z  INFO ...`; the DAP trace keeps
+  its `[<stamp>] <prefix>` form). The daemon's stdout and stderr go
+  through a stamping thread, so any line any crate or inherited child
+  writes is dated; a panic leaves a stamped `ERROR panic: <message> at
+  <location>` record before the default hook prints. On start and every
+  5 minutes, on the server's background ticker, each log - `server.log`,
+  `dap.log` (and a configured trace path, and this user's
+  `/tmp/kludge-dap.log`), `draft.log` - is trimmed in place (read,
+  compute, truncate and write the same inode, all under the `flock`
+  every writer takes, so an open append handle keeps appending with no
+  gap and no stray file) to the last hour; a record (a stamped line and
+  the unstamped lines after it) whose level is `ERROR`, or that holds
+  `panicked at `, is kept 24 hours. An `INFO` line that only mentions
+  "ERROR" keeps the hour. `*.log.1` / `*.log.old` are deleted (`draft.log`
+  no longer rotates). Logs are plain text: ANSI is stripped before a
+  log is written (the DAP trace file no longer keeps the program's
+  colours; the editor's in-memory console does), and the daemon's
+  eyre reports are uncoloured. Code: `kludge-log`, kludge-core
+  `server_log.rs`.
 - **Redacting `Debug`s** (a log line, an error, a panic): `Creds`,
   `CloudEnv`, `StsCreds`, Vault `Token` / `SecretData`, `ValkeyConn`,
   `kludge_oauth::{PresetConfig, TokenRequest, Token}`, the HTTP tab's
@@ -279,6 +300,105 @@ are created `0600` (and every file and directory is tightened on start: see Data
     or with a key that does not open it, fails with a `kludge db
     recover` / `kludge db import` hint, and the item is never
     overwritten.
+- **A rebuild is a new app to the Keychain (7.1; Ply 3.0.x's finding,
+  relayed by Pluck).** A self-signed binary has no team ID, so macOS puts
+  the item's partition list on the binary's cdhash: every rebuild, even
+  under the same `kludge-codesign` identity, reads with the UI off as
+  errSecAuthFailed, and with the UI on asks once ("Always Allow" takes
+  the login password).
+  - **UI policy.** The server, and any CLI opener whose stdin and stderr
+    are both non-terminals (Pluck runs headless), read the Keychain with
+    the UI off (`SecKeychainSetUserInteractionAllowed(false)`) on a
+    worker thread, at most 5 s. errSecAuthFailed, errSecInteractionNotAllowed
+    or no answer keeps the store closed with `kludge: this build cannot
+    read the store key without a prompt (account <account>); run in a
+    terminal: kludge db unlock` (exit 1), and never mints a key: the item
+    exists, it is only locked to another build. A CLI opener on a
+    terminal may prompt.
+  - **Handoff.** `kludge`, `kludge server start` and `kludge server
+    restart` resolve the key in the foreground and start the daemon with
+    `--key-fd N`: a pipe whose read end is the one fd that crosses
+    (`CLOEXEC` on the rest, cleared in the child only), holding 64 hex
+    digits. The daemon reads it once into a buffer it zeroes, closes the
+    fd and proves the key opens the store. Never argv, never env. Without
+    `--key-fd` the daemon uses the read above.
+  - **Upgrade prompt.** `scripts/install.sh`, after signing and before
+    the server restarts, prints `macOS will ask once whether kludge may
+    read its store key: enter your login password and choose Always
+    Allow` and runs `kludge db unlock` in the foreground (a failure warns;
+    the install goes on). So there is one prompt per upgrade, at install
+    time. `scripts/upgrade-proof.sh` (two builds with different cdhashes
+    over a scratch item) is the proof, run by hand.
+- **The safe upgrade (7.1, Pluck's baseline section 2).** With a store,
+  `scripts/install.sh` (both modes) runs, and stops with one line naming
+  the step and why at any failure:
+  1. stage and sign the new binary (a byte copy keeps the cdhash, so the
+     Keychain grant carries to the installed copy);
+  2. `db unlock --dry-run` - a copy (SQLite's backup API) migrated under a
+     throwaway key with every check, no Keychain; the store and the old
+     server untouched;
+  3. the prompt line, then `db unlock --no-migrate` in the foreground (a
+     Deny: "the old server keeps running");
+  4. `db backup --tag <version> --keep 2` - `kludge.db.pre-<version>`,
+     `0600`, encrypted under the store key, checked;
+  5. the running sessions, listed with what the restart loses, and
+     `restart now? [y/N]` (Enter is No; no terminal: refused unless
+     `--yes`);
+  6. a plaintext (6.x) store: stop the old server; 7. `db unlock
+     --keep-rollback` in the foreground (the plaintext, checkpointed, kept
+     as `kludge.db.rollback-6x`, `0600`, with the `lance.bak-*` dirs);
+     8. install; 9. `server start` (the key on `--key-fd`); 10. the
+     post-check (`db list` says `store: encrypted`, `server status`
+     answers); 11. `db unlock --drop-rollback`. Any failure in 7-10:
+     the new server stopped, the encrypted store kept as
+     `kludge.db.failed-<version>`, the rollback copy moved back to
+     `kludge.db` (byte for byte the plaintext after its checkpoint), the
+     old binary restored and its server started, the kept files named;
+  6. an encrypted store (a later 7.x): install and `server restart`; on a
+     failed post-check the previous binary, and `kludge.db.pre-<version>`
+     when the previous binary cannot read the store any more.
+
+  A rollback copy found at a normal start (an install killed halfway) is
+  never removed silently: `kludge db list` and the server's log name it
+  and `kludge db unlock --drop-rollback`. Proven by a dry harness on
+  scratch paths (a scratch HOME, the debug test key, an isolated daemon):
+  a plaintext store upgraded and its copy dropped, a later upgrade over
+  the running server, and a simulated failed post-check restoring the
+  plaintext byte-identical.
+- **What a server restart keeps** (from the code; the installer's
+  prompt says the same). Kept: files on disk; each project's open-file
+  list (`editor/workspaces`, flushed by every session's checkpoint on the
+  way out - nothing reopens by itself, opening a file in the project
+  brings its buffers back from disk); the HTTP tab's unsaved request
+  edits (`http/tabs`, saved by its checkpoint); profiles, notes, history,
+  the code index and every other row of the store. Lost: **unsaved
+  editor buffers** (the shared document store is memory only; kludge
+  cannot count dirty buffers today - `kludge server status --json`'s
+  per-session `buffers` counts every open buffer, and a dirty count would
+  change the wire type, so the prompt says plainly that unsaved buffers
+  are lost); the chat transcript unless `!save`d (an in-flight `!agent`
+  run can be `!resume`d); the inline terminal and the programs in it;
+  a running `!sh` job's output (the child itself is not killed); split
+  layouts; every session, attached or detached.
+- **The recovery blob (7.1, Pluck section 2c).** With the user's age
+  recipient (`age1...`) in `~/.config/dhishumb/recovery.pub` (or the file
+  `$DHISHUMB_RECOVERY_PUB` names), every opener seals the store's 32-byte
+  key to it with age (X25519): `<data dir>/db-key.age`, beside
+  `db-key.age.recipient` (the recipient's string), both `0600`, written
+  as a temp file and renamed. It is resealed whenever the blob is
+  missing or the sidecar names another recipient (a rotation), and
+  dropped when the store gets a new key (a new store, a migration, an
+  import). **Only the holder of the age secret** (`AGE-SECRET-KEY-1...`,
+  kept offline, never stored by kludge) can open it: kludge holds only
+  the public half, so the blob is no key file a scanner should flag.
+  `kludge db recover` reads the secret from the terminal with echo off or
+  one stdin line (never argv or env, never printed or logged), proves the
+  sealed key opens the store, and writes it into this Mac's Keychain
+  under the account rule, replacing an item only when that item's key
+  does not open the store. `kludge db export` never includes the blob;
+  moving by copying the data dir (`kludge.db` + `db-key.age`) and running
+  `db recover` is the other route. An old secret still opens an old copy
+  of the blob (a backup). Proof script: `scripts/recovery-proof.sh`.
 - **Signing.** `scripts/install.sh` signs the installed binary with the
   stable self-signed identity `kludge-codesign`, created once by
   `scripts/codesign-lib.sh`. The identity's private key is importable by
@@ -307,7 +427,7 @@ are created `0600` (and every file and directory is tightened on start: see Data
   off, or as one stdin line; never argv or env.
 - **Modes.** Every start makes `~/.kludge` and its `run/`, `models/`,
   `slm/` and `imported/` `0700`, and the store, its WAL, `server.log`,
-  `server.json`, `dap.log` and `install.json` `0600`. With
+  `server.json`, `dap.log`, `install.json` and (7.1) `db-key.age` with its sidecar `0600`. With
   `KLUDGE_DB_PATH`, only that directory is tightened. There is no
   process umask, because every child (the inline shell, git, `!sh`,
   builds) would inherit it and write `0600` files into the user's repos.
@@ -349,7 +469,22 @@ gate. Its exit status is the gate.
 | RUSTSEC-2026-0192 | ttf-parser (unmaintained) | the same SVG preview path: system fonts and local SVGs |
 | RUSTSEC-2024-0320 | yaml-rust (unmaintained) | syntect's bundled syntaxes and user-chosen collection / OpenAPI imports; no network input |
 | RUSTSEC-2026-0253 | lru 0.16.4 (unsound) | via ratatui-widgets 0.3.0. ratatui stays at 0.30.0 because 0.30.2 deprecates `Cell::skip`, which kludge-ipc uses; moving to `CellDiffOption` lifts this ignore |
+| RUSTSEC-2026-0374 | basic-toml 0.1.10 (unmaintained) | 7.1, only inside age's i18n proc macro (i18n-embed-fl -> i18n-config), which parses age's bundled i18n.toml at compile time; not linked into kludge (Pluck ignores it alike) |
+| RUSTSEC-2026-0173 | proc-macro-error2 2.0.1 (unmaintained) | 7.1, also only in i18n-embed-fl, a proc macro the compiler runs; not in the binary |
 
+- **Added in 7.1.** `age` 0.11.5 (no default features; the version Pluck
+  uses) for the recovery blob, with its RustCrypto dependencies
+  (x25519-dalek, chacha20poly1305, hkdf, scrypt) and i18n-embed / fluent
+  for its messages: 59 new packages in Cargo.lock. The newest, `age`
+  0.12.1, was tried first and fails the audit gate: its post-quantum
+  recipient type pulls p256 0.13 -> crypto-bigint 0.5.5 (RUSTSEC-2026-0387,
+  timing variability, fixed only in 0.7.6, which p256 0.13 cannot take),
+  and it adds 17 more packages. The age file format is the same. Its
+  i18n proc macro brings proc-macro-error2, whose future-incompat note
+  Cargo would print after every build that compiles it;
+  `.cargo/config.toml` sets `[future-incompat-report] frequency =
+  "never"` so the zero-warning gate counts kludge's warnings only
+  (`cargo report future-incompatibilities` still shows it).
 - **Pinned crates.**
   - `ort-sys` stays at 2.0.0-rc.9: rc.15's build script needs a TLS
     feature for its binary download.
@@ -418,6 +553,11 @@ fixtures with fake values; no real secret.**
   `kl cloud ... --conn redis://user:pass@...`, `kl http ... --var K=V`
   and `kludge http import --curl '<cmd>'` put what the user typed in
   argv (the field forms, `--password-stdin` and `--curl -` read stdin).
+  Search text need not be in argv (7.1): `kludge notes search -`, `kludge
+  kg search | symbol | show -`, `kl http history -` and `kludge ask -`
+  read it from stdin (a terminal stdin is refused with `kludge: - reads
+  the query from stdin, which is a terminal`), since a query can be the
+  secret being looked for and argv is visible through `ps`.
   The Cloud login's `{password}` still lands in the login tool's own
   argv when the user's template passes it as an argument.
 - **Code from elsewhere runs**: imported collections' scripts run on

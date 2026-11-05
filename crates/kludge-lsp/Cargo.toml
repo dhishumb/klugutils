@@ -6,6 +6,8 @@ description = "Async-LSP wrapper + per-language adapter registry for kludge"
 license = "MIT"
 
 [dependencies]
+# 7.1: the stamp and lock of the language servers' stderr lines in dap.log.
+kludge-log = { path = "../kludge-log" }
 tokio = { version = "1.52.1", features = ["rt-multi-thread", "macros", "sync", "process", "io-util", "time"] }
 async-lsp = { version = "0.2.4", features = ["tokio"] }
 lsp-types = "0.95.1"

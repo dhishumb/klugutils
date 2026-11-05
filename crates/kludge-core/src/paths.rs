@@ -135,8 +135,9 @@ pub(crate) fn tighten(db: &std::path::Path, default_layout: bool) {
             continue;
         }
         let path = e.path();
-        if fname.starts_with(&name) && ft.is_file() {
-            // kludge.db, -wal, -shm, .lock, .enc-tmp, .before-import-*
+        if (fname.starts_with(&name) || fname.starts_with("db-key.age")) && ft.is_file() {
+            // kludge.db, -wal, -shm, .lock, .enc-tmp, .before-import-*;
+            // the recovery blob and its sidecar (7.1).
             set_mode(&path, 0o600);
         } else if default_layout {
             match fname.as_str() {

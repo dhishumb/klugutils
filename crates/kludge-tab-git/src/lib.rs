@@ -9151,15 +9151,27 @@ fn dlog(stage: &str, msg: impl AsRef<str>) {
     let Ok(home) = std::env::var("HOME") else {
         return;
     };
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let line = format!("{now}  [{stage:<22}] {}\n", msg.as_ref());
+    let line = dlog_line(std::time::SystemTime::now(), stage, msg.as_ref());
     dlog_append(
         &std::path::Path::new(&home).join(".kludge/draft.log"),
         &line,
     );
+}
+
+/// One draft-log line: stamped (`kludge_log::line`, the retention trim
+/// dates it), `ERROR` for a failure, plain text.
+fn dlog_line(now: std::time::SystemTime, stage: &str, msg: &str) -> String {
+    let lower = msg.to_ascii_lowercase();
+    let level = if lower.contains("failed") || lower.starts_with("error") {
+        kludge_log::Level::Error
+    } else {
+        kludge_log::Level::Info
+    };
+    kludge_log::line(
+        now,
+        level,
+        &kludge_log::strip_ansi(&format!("[{stage:<22}] {msg}")),
+    )
 }
 
 static DRAFT_LOG: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -9170,56 +9182,41 @@ pub fn enable_draft_log() {
     DRAFT_LOG.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// The log is kept to [`DLOG_MAX`] bytes: past it, it becomes
-/// `<name>.1` (replacing the previous one) before `line` goes in.
-const DLOG_MAX: u64 = 1024 * 1024;
-
-/// Append `line` to `path`, rotating it past [`DLOG_MAX`] first.
+/// Append `line` to `path` (`0600`, under the log writers' lock). 7.1:
+/// no rotation - the server's retention trim keeps the last hour.
 fn dlog_append(path: &std::path::Path, line: &str) {
-    use std::io::Write;
-    if std::fs::metadata(path).is_ok_and(|m| m.len() > DLOG_MAX) {
-        let mut old = path.as_os_str().to_owned();
-        old.push(".1");
-        let _ = std::fs::rename(path, old);
-    }
-    let mut o = std::fs::OpenOptions::new();
-    o.create(true).append(true);
-    // Owner-only, like every file under ~/.kludge (security baseline).
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
-    if let Ok(mut f) = o.open(path) {
-        let _ = f.write_all(line.as_bytes());
-    }
+    let _ = kludge_log::append(path, line);
 }
 
 #[cfg(test)]
 mod dlog_tests {
     use super::*;
 
-    /// Past 1 MB the log becomes `draft.log.1` (replacing the old one)
-    /// and the new line starts a fresh file.
+    /// Lines are stamped and appended owner-only; a failure is an error
+    /// record; nothing rotates.
     #[test]
-    fn the_draft_log_rotates_past_a_megabyte() {
+    fn the_draft_log_is_stamped_and_never_rotates() {
         let d = ops::scratch_path("dlog");
         std::fs::create_dir_all(&d).unwrap();
         let log = d.join("draft.log");
-        let old = d.join("draft.log.1");
-        dlog_append(&log, "one\n");
-        dlog_append(&log, "two\n");
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "one\ntwo\n");
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_793_890_800);
+        dlog_append(&log, &dlog_line(t, "run_body_draft", "trying copilot"));
+        dlog_append(&log, &dlog_line(t, "run_body_draft", "copilot failed: timeout"));
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            text,
+            "2026-11-05T15:00:00.000000Z  INFO [run_body_draft        ] trying copilot\n\
+             2026-11-05T15:00:00.000000Z ERROR [run_body_draft        ] copilot failed: timeout\n"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = std::fs::metadata(&log).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600, "the draft log is owner-only");
         }
-        assert!(!old.exists());
-        std::fs::write(&old, "older").unwrap();
-        let big = "x".repeat(DLOG_MAX as usize + 1);
-        std::fs::write(&log, &big).unwrap();
+        std::fs::write(&log, "x".repeat(2 * 1024 * 1024)).unwrap();
         dlog_append(&log, "three\n");
-        assert_eq!(std::fs::read_to_string(&log).unwrap(), "three\n");
-        assert_eq!(std::fs::read_to_string(&old).unwrap(), big, "replaced");
+        assert!(!d.join("draft.log.1").exists());
         let _ = std::fs::remove_dir_all(d);
     }
 }

@@ -28,15 +28,18 @@
 //! ```
 //!
 //! A `.. <category>` line keeps the program's colours (SGR sequences,
-//! `crate::ansi`) and stands alone: a style left open by the line (or
-//! the category's output) before is put back at its start. The trace
-//! stays append-only: a `<` line is a new line, the reader replaces.
+//! `crate::ansi`) in the in-memory ring and stands alone: a style left
+//! open by the line (or the category's output) before is put back at its
+//! start. The file is plain text (7.1: escapes stripped; colour is for
+//! terminals) and its stamp the full UTC date and time
+//! (`kludge_log::stamp`), so the server's retention trim keeps the last
+//! hour of it (`!! error` lines a day). The trace stays append-only: a
+//! `<` line is a new line, the reader replaces.
 
 use std::collections::VecDeque;
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::ansi::{AnsiStyle, carry_lines, clean_from};
 use crate::protocol::Message;
@@ -208,7 +211,9 @@ impl DapTrace {
     }
 
     fn log_raw(&self, prefix: &str, body: &str) {
-        let stamp = iso_now();
+        // 7.1: the full UTC date and time, so the server's retention trim
+        // (`kludge_log`) can date every line.
+        let stamp = kludge_log::stamp(SystemTime::now());
         // Iterate per-line so multi-line bodies (formatted JSON,
         // multi-line stderr) stay readable and grep-able.
         let mut staged: Vec<String> = Vec::new();
@@ -218,14 +223,18 @@ impl DapTrace {
         if body.is_empty() {
             staged.push(format!("[{stamp}] {prefix}"));
         }
-        // File side (best-effort, no error path).
-        if let Ok(mut guard) = self.inner.lock() {
-            if let Some(f) = guard.as_mut() {
-                for line in &staged {
-                    let _ = writeln!(f, "{line}");
-                }
-                let _ = f.flush();
+        // File side (best-effort, no error path): plain text - the
+        // program's colours stay in the ring - in one write under the
+        // log writers' lock (the trim takes it too).
+        if let Ok(guard) = self.inner.lock()
+            && let Some(f) = guard.as_ref()
+        {
+            let mut text = String::new();
+            for line in &staged {
+                text.push_str(&kludge_log::strip_ansi(line));
+                text.push('\n');
             }
+            let _ = kludge_log::write_locked(f, text.as_bytes());
         }
         // In-memory ring — always tracked, even when the file path
         // is None. Lets the editor surface trace lines without
@@ -426,27 +435,6 @@ fn output_prefix(category: &str, mark: char) -> String {
     s
 }
 
-/// Cheap ISO-8601-ish timestamp. We don't depend on `chrono`; epoch
-/// nanoseconds get formatted as `YYYY-MM-DDTHH:MM:SS.sssZ` via the
-/// time crate is overkill — we just record epoch ms which is enough
-/// to order events.
-fn iso_now() -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = now.as_secs();
-    let ms = now.subsec_millis();
-    let (h, m, s) = (
-        ((secs / 3600) % 24),
-        ((secs / 60) % 60),
-        (secs % 60),
-    );
-    // Caller filters by date externally if needed; keeping the format
-    // short avoids cluttering every line. Time-of-day + epoch ms is
-    // plenty for protocol-trace forensics.
-    format!("{h:02}:{m:02}:{s:02}.{ms:03}")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -488,6 +476,34 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 7.1: every file line carries the full UTC date and time the
+    /// retention trim reads, and the file is plain text while the ring
+    /// keeps the program's colours.
+    #[test]
+    fn the_file_is_stamped_and_plain() {
+        let dir = std::env::temp_dir().join(format!("kludge-dap-plain-{}", std::process::id()));
+        let path = dir.join("dap.log");
+        let _ = std::fs::remove_file(&path);
+        let t = DapTrace::open(Some(path.clone()));
+        t.log_note("launched app.py");
+        t.log_output("stdout", "\x1b[31mred\x1b[0m line\n");
+        t.log_error("evaluate x: NameError");
+        let file = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(file.lines().count(), 3, "{file}");
+        for l in file.lines() {
+            assert!(kludge_log::stamp_of(l.as_bytes()).is_some(), "{l}");
+            assert!(!l.contains('\x1b'), "{l:?}");
+        }
+        assert!(file.contains(".. stdout  red line"), "{file}");
+        assert!(t.recent_lines(3)[1].contains("\x1b[31mred"));
+        // An `!! error` line is a record the trim keeps a day.
+        let now = std::time::SystemTime::now() + Duration::from_secs(5 * 3600);
+        let kept = String::from_utf8(kludge_log::trim(file.as_bytes(), now)).unwrap();
+        assert_eq!(kept.lines().count(), 1, "{kept}");
+        assert!(kept.contains("!! error   evaluate x"), "{kept}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

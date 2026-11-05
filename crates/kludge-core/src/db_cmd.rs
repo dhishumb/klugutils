@@ -1,7 +1,7 @@
 //! `kludge db list | rows | get | delete | drop | compact | clear-history
-//! | clear-index | vacuum | export | import` - look after the store
-//! (`~/.kludge/kludge.db`, one SQLCipher file; `export` / `import` are
-//! `db_transfer.rs`).
+//! | clear-index | vacuum | export | import | seal | recover` - look after
+//! the store (`~/.kludge/kludge.db`, one SQLCipher file; `export` /
+//! `import` are `db_transfer.rs`, `seal` / `recover` `db_recovery.rs`).
 //!
 //! `rows` and `get` ([`parse_read`] -> [`exec_read`]) are read-only
 //! peeks for scripts (the Pluck app): they open the file read-only
@@ -110,6 +110,10 @@ pub(crate) const VERBS: &[(&str, &str)] = &[
     ),
     ("export", crate::db_transfer::EXPORT_USAGE),
     ("import", crate::db_transfer::IMPORT_USAGE),
+    ("seal", crate::db_recovery::SEAL_USAGE),
+    ("recover", crate::db_recovery::RECOVER_USAGE),
+    ("unlock", crate::db_recovery::UNLOCK_USAGE),
+    ("backup", crate::db_recovery::BACKUP_USAGE),
 ];
 
 /// The usage of `verb` ("" for an unknown one).
@@ -813,6 +817,9 @@ pub fn run(args: &[String]) -> color_eyre::Result<()> {
     if let Some(verb @ ("export" | "import")) = sub {
         return crate::cli_out::exit(crate::db_transfer::run(verb, &args[1..]));
     }
+    if let Some(verb @ ("seal" | "recover" | "unlock" | "backup")) = sub {
+        return crate::cli_out::exit(crate::db_recovery::run(verb, &args[1..]));
+    }
     let f = match flags(&args[1..]) {
         Ok(f) => f,
         Err(e) => {
@@ -858,6 +865,12 @@ pub fn run(args: &[String]) -> color_eyre::Result<()> {
         for l in file_lines(&opened.sqlite).map_err(|e| eyre!(e))? {
             println!("{l}");
         }
+        // 7.1: the recovery blob's state, as `db seal --check` prints it,
+        // and a plaintext copy an unfinished upgrade left.
+        println!("{}", crate::db_recovery::list_line(&opened.db));
+        if let Some(l) = kludge_storage::upgrade::rollback_leftover_line(&opened.db) {
+            println!("{l}");
+        }
         return Ok(());
     };
     let rows = match &op {
@@ -901,7 +914,11 @@ fn print_help() {
              kludge db clear-index                 Empty the coder index (`!index` rebuilds).\n  \
              kludge db vacuum                      Remove leftovers of tables that are gone.\n  \
              kludge db export <file> [--json]      The store re-encrypted under a passphrase,\n                                        for `db import` on a new Mac (the\n                                        Keychain key never leaves this one).\n  \
-             kludge db import <file> [--replace] [--json]\n                                        Re-encrypt an export under this Mac's key\n                                        (server stopped; --replace keeps the old\n                                        store as kludge.db.before-import-<stamp>).\n\
+             kludge db import <file> [--replace] [--json]\n                                        Re-encrypt an export under this Mac's key\n                                        (server stopped; --replace keeps the old\n                                        store as kludge.db.before-import-<stamp>).\n  \
+             kludge db seal [--check] [--json]     Seal the store's key to the recovery key\n                                        (~/.config/dhishumb/recovery.pub) as\n                                        db-key.age; --check only reports.\n  \
+             kludge db recover [--json]            Open db-key.age with the age secret key\n                                        (asked, or one stdin line) and put the\n                                        key in this Mac's Keychain (server\n                                        stopped).\n  \
+             kludge db unlock [--json]             Read the store key here, where macOS may\n                                        ask once after an upgrade (Always Allow);\n                                        the server never waits on that prompt.\n                                        --dry-run | --no-migrate | --keep-rollback\n                                        | --drop-rollback: the upgrade's steps.\n  \
+             kludge db backup --tag <t> [--keep 2] [--json]\n                                        kludge.db.pre-<t>, encrypted, checked.\n\
          \n\
          Destructive commands print what they will do, then need `y` typed (a\n\
          terminal) or --yes (a script). With a server running they run through\n\

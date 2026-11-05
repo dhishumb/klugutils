@@ -1,0 +1,9 @@
+[package]
+name = "kludge-log"
+version.workspace = true
+edition = "2024"
+description = "kludge's log lines: one timestamp format, append under a shared lock, and the one-hour retention trim"
+license = "MIT"
+
+# No dependencies: std only (`File::lock` is the writers' shared lock).
+[dependencies]

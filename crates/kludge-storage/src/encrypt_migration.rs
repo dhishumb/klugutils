@@ -36,7 +36,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::key::{
     self, DbKey, KeyProvider, Secret, account_for, data_dir_of, key_missing_line, key_wrong_line,
-    keychain_unavailable_line, mint, older_server_line,
+    mint, older_server_line,
 };
 
 /// The first 16 bytes of a plaintext SQLite file.
@@ -119,8 +119,8 @@ fn io_failed(what: &str) -> impl Fn(std::io::Error) -> OpenRefusal + '_ {
     move |e| OpenRefusal::Failed(format!("{what}: {e}"))
 }
 
-fn unavailable(e: key::KeyError) -> OpenRefusal {
-    OpenRefusal::Pinned(keychain_unavailable_line(&e.0))
+fn unavailable(account: &str) -> impl Fn(key::KeyError) -> OpenRefusal + '_ {
+    move |e| OpenRefusal::Pinned(key::refusal_line(&e, account))
 }
 
 /// The key to open `db` with, converting a plaintext file first (see the
@@ -136,7 +136,13 @@ pub fn prepare(
         return Err(r);
     }
     match file_state(db).map_err(io_failed("read the store's header"))? {
-        FileState::Missing => Ok((mint(provider, &account).map_err(unavailable)?, None)),
+        FileState::Missing => {
+            let k = mint(provider, &account).map_err(unavailable(&account))?;
+            // A blob left beside a store that is gone sealed that store's
+            // key: the next opener seals this one.
+            crate::recovery::forget(db);
+            Ok((k, None))
+        }
         FileState::Plaintext => match migrate(db, provider, older_server)? {
             Some((k, r)) => Ok((k, Some(r))),
             // Another process converted it while this one waited.
@@ -161,7 +167,7 @@ pub fn existing(
     provider: &dyn KeyProvider,
     account: &str,
 ) -> Result<DbKey, OpenRefusal> {
-    let Some(k) = provider.get(account).map_err(unavailable)? else {
+    let Some(k) = provider.get(account).map_err(unavailable(account))? else {
         return Err(OpenRefusal::Pinned(key_missing_line(account)));
     };
     if !key_opens(db, &k)? {
@@ -297,7 +303,34 @@ pub fn migrate(
     provider: &dyn KeyProvider,
     older_server: &dyn Fn() -> Option<String>,
 ) -> Result<Option<(DbKey, MigrationReport)>, OpenRefusal> {
-    migrate_inner(db, provider, older_server, false)
+    migrate_inner(db, provider, older_server, false, false)
+}
+
+/// The plaintext copy [`migrate_keeping_rollback`] leaves beside the
+/// store (`kludge.db.rollback-6x`).
+pub fn rollback_path(db: &Path) -> PathBuf {
+    sibling(db, ".rollback-6x")
+}
+
+/// [`migrate`], but the plaintext store is renamed aside as
+/// [`rollback_path`] (`0600`, complete: checkpointed, its `-wal` /
+/// `-shm` removed) instead of deleted, and the `lance.bak-*` dirs stay -
+/// so a failed first upgrade can put it back byte for byte (7.1,
+/// `kludge db unlock --keep-rollback`). Refused when a rollback copy is
+/// there already.
+pub fn migrate_keeping_rollback(
+    db: &Path,
+    provider: &dyn KeyProvider,
+    older_server: &dyn Fn() -> Option<String>,
+) -> Result<Option<(DbKey, MigrationReport)>, OpenRefusal> {
+    let rb = rollback_path(db);
+    if std::fs::symlink_metadata(&rb).is_ok() {
+        return Err(OpenRefusal::Failed(format!(
+            "a rollback copy is there already: {} (kludge db unlock --drop-rollback removes it)",
+            rb.display()
+        )));
+    }
+    migrate_inner(db, provider, older_server, false, true)
 }
 
 pub(crate) fn migrate_inner(
@@ -305,6 +338,7 @@ pub(crate) fn migrate_inner(
     provider: &dyn KeyProvider,
     older_server: &dyn Fn() -> Option<String>,
     stop_before_rename: bool,
+    keep_rollback: bool,
 ) -> Result<Option<(DbKey, MigrationReport)>, OpenRefusal> {
     // 1-2. Plaintext, under the lock, with no older server holding it.
     let _lock = take_lock(db)?;
@@ -339,7 +373,7 @@ pub(crate) fn migrate_inner(
 
     // 4. The key, written and read back, before anything is written.
     let account = account_for(db);
-    let key = mint(provider, &account).map_err(unavailable)?;
+    let key = mint(provider, &account).map_err(unavailable(&account))?;
 
     // 5. Export into the temp file.
     let result = export_and_verify(&plain, &tmp, &key, &before);
@@ -357,7 +391,24 @@ pub(crate) fn migrate_inner(
     for s in ["-wal", "-shm"] {
         let _ = std::fs::remove_file(sibling(db, s));
     }
-    std::fs::rename(&tmp, db).map_err(io_failed("rename the encrypted store"))?;
+    if keep_rollback {
+        // The plaintext, complete after its checkpoint, kept aside.
+        let rb = rollback_path(db);
+        std::fs::rename(db, &rb).map_err(io_failed("keep the plaintext store aside"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&rb, std::fs::Permissions::from_mode(0o600));
+        }
+        if let Err(e) = std::fs::rename(&tmp, db) {
+            let _ = std::fs::rename(&rb, db);
+            return Err(OpenRefusal::Failed(format!(
+                "rename the encrypted store: {e}"
+            )));
+        }
+    } else {
+        std::fs::rename(&tmp, db).map_err(io_failed("rename the encrypted store"))?;
+    }
     let _ = sync_file_and_dir(db);
 
     // 8. What the plaintext left behind.
@@ -365,7 +416,11 @@ pub(crate) fn migrate_inner(
         let _ = std::fs::remove_file(sibling(db, s));
         let _ = std::fs::remove_file(sibling(&tmp, s));
     }
-    remove_lance_backups(&data_dir_of(db));
+    if !keep_rollback {
+        remove_lance_backups(&data_dir_of(db));
+    }
+    // A recovery blob (7.1) never sealed this key: the next opener seals it.
+    crate::recovery::forget(db);
 
     // 9. Counts only.
     let (tables, rows) = totals(&before);
@@ -576,7 +631,7 @@ fn same_fts(plain: &Connection, enc: &Connection) -> Result<(), OpenRefusal> {
 
 /// Remove the 3.x LanceDB backups (`lance.bak-*`) a 4.0..=6.0.1 start
 /// left in the data dir: plaintext copies nothing reads since 6.1.
-fn remove_lance_backups(dir: &Path) {
+pub(crate) fn remove_lance_backups(dir: &Path) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };

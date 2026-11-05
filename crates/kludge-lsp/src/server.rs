@@ -507,14 +507,12 @@ pub fn spawn_server(rt: &Handle, spec: ServerSpec, root: PathBuf) -> ServerHandl
                     .map(|h| h.join(".kludge").join("dap.log"))
                     .unwrap_or_else(|| std::path::PathBuf::from("/tmp/kludge-dap.log"));
                 while let Ok(Some(line)) = reader.next_line().await {
-                    if let Ok(mut f) = std::fs::OpenOptions::new()
-                        .create(true)
-                        .append(true)
-                        .open(&log_path)
-                    {
-                        use std::io::Write;
-                        let _ = writeln!(f, "[lsp:{program}] {line}");
-                    }
+                    // 7.1: stamped like the DAP trace (the retention trim
+                    // dates every line), plain text, `0600`, under the log
+                    // writers' lock.
+                    let stamp = kludge_log::stamp(std::time::SystemTime::now());
+                    let text = kludge_log::strip_ansi(&line);
+                    let _ = kludge_log::append(&log_path, &format!("[{stamp}] [lsp:{program}] {text}\n"));
                 }
             });
         }
