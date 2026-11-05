@@ -6,7 +6,9 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-Upgrading: at work, download the new model with `gh release download models-v3 -R dhishumb/kludge -p 'llama3.2-3b-v3.tar.gz' && kludge fetch-models --llm --from llama3.2-3b-v3.tar.gz`; until then the installed v2 keeps running.
+## [6.14.0] — 2026-11-05
+
+Upgrading: `git fetch --tags && git checkout v6.14.0 && ./scripts/install.sh --upgrade && kludge server restart`; at work also download the new model with `gh release download models-v3 -R dhishumb/kludge -p 'llama3.2-3b-v3.tar.gz' && kludge fetch-models --llm --from llama3.2-3b-v3.tar.gz`; until then the installed v2 keeps running.
 
 ### Changed
 
