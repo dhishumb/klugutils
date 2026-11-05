@@ -36,7 +36,9 @@ static USER_UMASK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::
 /// they create outside Ermine's home directory is the user's business.
 pub fn set_umask() {
     let old = unsafe { libc::umask(0o077) };
-    USER_UMASK.store(u32::from(old), std::sync::atomic::Ordering::Relaxed);
+    // `mode_t` is u16 on macOS and u32 on Linux.
+    #[allow(clippy::unnecessary_cast)]
+    USER_UMASK.store(old as u32, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The umask Ermine was started with.
