@@ -95,6 +95,41 @@ store unreadable. So each product with a store gets:
   different scratch Keychain account, rows identical; wrong passphrase
   refused without touching the store.
 
+## 2c. The master (recovery) key
+
+One key the user keeps offline (written down, or in a password manager)
+that opens every product's store on any Mac, without the Keychain.
+
+- **A key pair, age format** (the `age` crate, X25519). The secret half,
+  `AGE-SECRET-KEY-1...`, is made once by `pluck recovery create`, shown
+  once (and copyable without entering clipboard history), and never
+  stored by anything. The public half (`age1...`) is written to
+  `$HOME/.config/dhishumb/recovery.pub` (`0600`; tests point
+  `DHISHUMB_RECOVERY_PUB` at a scratch file and never use the real one).
+- **Each product seals its own data key to it**: `<data dir>/db-key.age`
+  (`0600`), the 32-byte Keychain key age-encrypted to the public key.
+  Done on start when `recovery.pub` exists and the blob is missing or
+  sealed to another key, and on `<product> store seal`. Sealing needs
+  only the public half, so the products never hold the master key. The
+  blob is useless without the secret half; it is not a key file a
+  scanner would flag.
+- **The green light**: `<product> store recover` reads the secret key
+  (TTY with echo off, or one line on stdin; never argv or env), opens
+  `db-key.age`, proves the key opens the store, and writes it into this
+  Mac's Keychain (the account rule of section 2 applies). Works on a new
+  Mac with the data dir copied across (or after an import), when the
+  Keychain item was lost, or after a password reset. Exit 1 with one
+  stable line when the key does not match.
+- **Rotation**: `pluck recovery rotate` makes a new pair, shows the new
+  secret once and replaces `recovery.pub`; every product reseals on its
+  next start or `store seal`. Old secrets still open old copies
+  (backups), and the docs say so.
+- `pluck recovery status` lists each installed product: sealed to the
+  current key, sealed to an old one, or not sealed.
+- A hardware key (a YubiKey through `age-plugin-yubikey`) can later be
+  the holder: its recipient goes in `recovery.pub` and nothing else
+  changes.
+
 ## 3. Files, sockets, processes
 
 - `umask 077` (or explicit modes) from the first line of `main`: data
@@ -138,7 +173,9 @@ Anything surprising is fixed, not just listed.
 4. The egress table, and what was fixed.
 5. `store export` / `store import` proved on scratch (rows identical,
    wrong passphrase refused).
-6. Version released, and the one command the user runs to upgrade.
+6. `store seal` / `store recover` proved on scratch (a scratch recovery
+   pair; recover into a second scratch dir; a wrong key refused).
+7. Version released, and the one command the user runs to upgrade.
 
 The usual rules hold: scratch stores with fake values only; never read,
 print or log the user's real data or secrets; never send to real external
