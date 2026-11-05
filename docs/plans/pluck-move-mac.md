@@ -40,3 +40,40 @@ only, and piped to each product on stdin; never argv, env, log or file.
 ### Issei, Ply, Ermine, Pluck
 
 Pending: their reports.
+
+## Recovery key contracts
+
+Shared shape (every product, so Pluck reads one form): the sealed key at
+`<data dir>/db-key.age` (0600) with `<data dir>/db-key.age.recipient`
+(0600; X25519 age stanzas do not name their recipient); the recipient
+from `$DHISHUMB_RECOVERY_PUB`, else `$HOME/.config/dhishumb/recovery.pub`;
+a status `{"recovery": "sealed"|"stale"|"none", "recipient", "sealed_to",
+"blob"}`.
+
+### Kludge 7.1.0 (7.0.0 lays the ground)
+
+- 7.0.0, an encrypted store with no Keychain item (exit 1):
+  `kludge: the store is encrypted but this Mac's Keychain has no key for
+  it (account <account>); restore it with: kludge db recover, or kludge
+  db import <export>`; a Keychain key that does not open it (exit 1):
+  `kludge: this Mac's Keychain key does not open the store (account
+  <account>); restore it with: kludge db recover, or kludge db import
+  <export>`. The item is never overwritten in either case.
+- Reseals by itself on server start and on each store opener; one line
+  `recovery: key sealed to <recipient>`.
+- `kludge db seal [--check] [--json]`: text `recovery: sealed to <r>` |
+  `recovery: sealed to an old recipient (<old>); current is <new>` |
+  `recovery: not sealed (no recovery.pub)`; `--json` the shared shape.
+  Exit 0 (also "none" with `--check`); 1 on failure or `db seal` with no
+  recovery.pub: `kludge: db seal: no recovery key (put its public half in
+  ~/.config/dhishumb/recovery.pub)`. `db list` text shows the same line.
+- `kludge db recover [--json]`: needs the server stopped (`kludge: db
+  recover needs the server stopped; run: kludge server stop`, exit 1).
+  Secret from /dev/tty (echo off) or one stdin line. Prints `recovered:
+  the store key is in this Mac's Keychain (account <account>)` or
+  `recovered: nothing to do, this Mac's Keychain key already opens the
+  store`; `--json` `{"account","changed"}`. Errors (exit 1): `kludge: db
+  recover: no sealed key at <path>`, `kludge: db recover: that secret does
+  not open db-key.age`, `kludge: db recover: the sealed key does not open
+  this store`; exit 2: `kludge: db recover: not an age secret key
+  (AGE-SECRET-KEY-1...)`.
