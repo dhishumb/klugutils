@@ -74,12 +74,21 @@ network.
 
 `scripts/install.sh` runs on the user's machine and, once, makes the
 `tatami-codesign` signing identity: `openssl` writes a key into a
-`mktemp -d` directory it deletes, and `security import -A` puts it in the
-login keychain with user-domain code-signing trust. `-A` lets any app
-use that key without a prompt; it is the same as every product in this
-family does (Pluck's `codesign-lib.sh`), because `codesign` otherwise
-asks for the keychain password on every build. The PKCS#12 password in
-the script is a fixed local one for that transient file, not a secret.
+`mktemp -d` directory it deletes, and `security import -T
+/usr/bin/codesign` puts it in the login keychain, usable by codesign
+alone (it asks once, "Always Allow"), with user-domain code-signing
+trust. The PKCS#12 password in the script is a fixed local one for that
+transient file, not a secret.
+
+**An identity made before 1.3.3 was imported with `-A`**: any app may
+sign with its key without a prompt, and whatever it signs gets
+tatami's Accessibility grant. The installer leaves that key alone (the
+grant is tied to the certificate) and does not warn about it: the only
+way to read a key's access list from a script is `security
+dump-keychain -a`, which walks every item in the login keychain, prints
+an undocumented format, and is what a credential-dumping tool looks like
+to an endpoint scanner. Narrow the key once by hand instead:
+`docs/CODE_SIGNING.md`, "Narrowing an older key".
 
 ## Dependencies
 

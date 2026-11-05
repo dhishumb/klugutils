@@ -188,8 +188,11 @@ EOF
         warn "openssl pkcs12 failed — cert NOT created"; rm -rf "$tmpdir"; return 1
     fi
     local login_kc="$HOME/Library/Keychains/login.keychain-db"
-    if ! security import "$tmpdir/bundle.p12" -k "$login_kc" -P "$p12_pass" -A \
-            -T /usr/bin/codesign -T /usr/bin/security >/dev/null 2>&1; then
+    # codesign alone may use the key; it asks once ("Always Allow") on the
+    # first signing. Never -A: whatever this identity signs gets the
+    # Accessibility grant, so an app that can sign with it can take it.
+    if ! security import "$tmpdir/bundle.p12" -k "$login_kc" -P "$p12_pass" \
+            -T /usr/bin/codesign >/dev/null 2>&1; then
         warn "security import failed — cert NOT created"; rm -rf "$tmpdir"; return 1
     fi
     security add-trusted-cert -r trustRoot -p codeSign -k "$login_kc" "$tmpdir/cert.pem" >/dev/null 2>&1 \

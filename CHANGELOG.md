@@ -6,6 +6,18 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Security
+
+- **A new signing key is for codesign only.** `install.sh` imported the
+  `tatami-codesign` key with `-A`, which lets every app on the Mac sign
+  with it without asking; whatever that identity signs gets tatami's
+  Accessibility grant. A new identity is now usable by `codesign` alone,
+  which asks once on the first signing ("Always Allow"). An existing
+  identity is left as it is, so the grant still matches; narrow its key
+  once in Keychain Access (`docs/CODE_SIGNING.md`, "Narrowing an older
+  key"). The installer does not check for it, since reading a key's
+  access list means dumping the whole keychain.
+
 ## [1.3.2] - 2026-11-05
 
 ### Security
