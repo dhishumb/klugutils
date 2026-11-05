@@ -43,7 +43,8 @@ pub enum RunKind {
     /// `issei restore` (Issei 1.4–1.5): its one line.
     Restore,
     /// `issei restore --json [--run ID …]` (1.6.0): one object, drawn as a
-    /// line per run, the summary, each error, once it ends.
+    /// line per run, the summary, each error, once it ends (1.6.2: exit 1
+    /// when there are errors, the object still printed).
     RestoreJson,
 }
 
@@ -341,6 +342,9 @@ pub(super) fn run_thread(
     let mut o = lock(out);
     o.flush(kind);
     let stopped = o.stop_at.is_some();
+    // Issei 1.6.2 exits 1 when a restore had errors, its JSON still on
+    // stdout: a result (what it did, what it could not), not a failure.
+    let answered = kind == RunKind::RestoreJson && o.restore.is_some() && code == Some(1);
     let counts = if kind == RunKind::Launch {
         format!(
             " · {} up · {}",
@@ -355,6 +359,7 @@ pub(super) fn run_thread(
     };
     match (&res, code) {
         (Err(Failure::Spawn(e)), _) => say!("issei: {verb} did not start ({ms} ms): {e}"),
+        (Err(_), Some(c)) if answered => say!("issei: {verb} exit {c} in {ms} ms: with errors"),
         (Err(_), Some(c)) => say!(
             "issei: {verb} exit {c} in {ms} ms{counts}: {}",
             log_line(&o.stderr())
@@ -386,7 +391,7 @@ pub(super) fn run_thread(
     if closed {
         say!("issei: restore: the run(s) named had closed already");
     }
-    o.ok = res.is_ok() || closed;
+    o.ok = res.is_ok() || closed || answered;
     o.newer = !o.ok && needs_newer(&o.stderr());
     o.needs_force = kind == RunKind::Launch
         && !o.ok
@@ -397,6 +402,10 @@ pub(super) fn run_thread(
         (Err(Failure::Spawn(e)), _) => format!("did not start: {e}"),
         _ if o.needs_force => "pre-flight warnings · not started".into(),
         _ if closed => "closed meanwhile · nothing to do".into(),
+        (_, Some(c)) if answered => format!(
+            "{} · exit {c} · {took_}",
+            parse::count(o.restore.as_ref().map_or(0, |p| p.errors.len()), "error")
+        ),
         (_, Some(0)) if stopped => format!("stopped · {took_}"),
         (_, Some(c)) if kind == RunKind::Launch && (c != 0 || o.failed) => {
             format!("failed · exit {c} · {took_}")
@@ -442,9 +451,16 @@ pub(super) fn run_thread(
         }
     };
     o.end = Some(end);
+    // What a restore could not put back, for the Restore level's rows
+    // (its next dry run does not say).
+    let failed = match &o.restore {
+        Some(p) if kind == RunKind::RestoreJson && !p.dry_run => Some(p.not_put_back()),
+        _ => None,
+    };
     super::Payload::Ran {
         status,
         restore: kind.restore(),
+        failed,
     }
 }
 

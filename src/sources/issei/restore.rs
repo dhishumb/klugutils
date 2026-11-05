@@ -10,8 +10,15 @@
 //! With 1.6.0 (no `--run`) the restore runs only when every run it would
 //! act on is such a crashed one. Nothing is done while a launch of
 //! Pluck's runs. The log gets counts, never a path or a value.
+//!
+//! Issei 1.6.2 exits 1 when the restore has errors (a lost backup, a dir
+//! it cannot write) and still prints the JSON: a result, its errors
+//! counted in the log and kept here (`noted`) for the Restore level,
+//! which its next dry run does not explain. Exit 1 with no JSON is a
+//! failure (a store error), or `no open run` (closed meanwhile).
 
 use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use super::parse::{self, OWNER_AWARE, RESTORE_BY_RUN, RestorePlan};
@@ -36,19 +43,40 @@ pub enum Auto {
     Left {
         left: usize,
     },
+    /// `summary`: the counts (`RestorePlan::counts`); `errors`: how many
+    /// it had (1.6.2: what could not be put back stays open).
     Restored {
         runs: usize,
         summary: String,
+        errors: usize,
         left: usize,
     },
     Failed,
 }
 
+/// What the restore at start could not put back (paths: never logged),
+/// for the Restore level until a restore there says otherwise.
+static NOTED: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+
+/// What the restore at start could not put back.
+pub fn noted() -> Vec<(u64, String)> {
+    NOTED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 /// Start it on its own thread (the daemon's start goes on).
 pub fn at_start(bin: PathBuf) {
     std::thread::spawn(move || {
-        auto(&Bin(bin), &super::launch::live);
+        at_start_with(&Bin(bin), &super::launch::live);
     });
+}
+
+/// The restore at start through `r`, logged, and what it could not put
+/// back noted for the Restore level.
+pub fn at_start_with(r: &dyn Runner, live: &dyn Fn() -> usize) -> Auto {
+    let (got, failed) = auto_inner(r, live);
+    *NOTED.lock().unwrap_or_else(|e| e.into_inner()) = failed;
+    log(&got);
+    got
 }
 
 /// `restore --dry-run --json`.
@@ -65,9 +93,17 @@ pub fn closed_meanwhile(err: &str) -> bool {
 }
 
 /// The restore at start, through `r`; `live` counts Pluck's launches.
+/// What it could not put back is not noted (`at_start_with` notes it;
+/// tests run side by side).
+#[cfg(test)]
 pub fn auto(r: &dyn Runner, live: &dyn Fn() -> usize) -> Auto {
-    let got = auto_inner(r, live);
-    match &got {
+    let (got, _) = auto_inner(r, live);
+    log(&got);
+    got
+}
+
+fn log(got: &Auto) {
+    match got {
         Auto::Older => say!(
             "issei: at start: no restore (it needs Issei 1.6.0 or later, which knows a run's \
              owner); Run › Restore after a crash"
@@ -86,9 +122,15 @@ pub fn auto(r: &dyn Runner, live: &dyn Fn() -> usize) -> Auto {
         Auto::Restored {
             runs,
             summary,
+            errors,
             left,
         } => say!(
-            "issei: at start: {runs} run(s) whose issei was gone: {summary}{}",
+            "issei: at start: {runs} run(s) whose issei was gone: {summary}{}{}",
+            if *errors > 0 {
+                format!("; {errors} error(s); Run › Restore after a crash shows them")
+            } else {
+                String::new()
+            },
             if *left > 0 {
                 format!("; {left} with no owner left for Run › Restore after a crash")
             } else {
@@ -97,37 +139,38 @@ pub fn auto(r: &dyn Runner, live: &dyn Fn() -> usize) -> Auto {
         ),
         Auto::Failed => say!("issei: at start: the restore failed (its line is above)"),
     }
-    got
 }
 
-fn auto_inner(r: &dyn Runner, live: &dyn Fn() -> usize) -> Auto {
+/// The restore at start, and what it could not put back.
+fn auto_inner(r: &dyn Runner, live: &dyn Fn() -> usize) -> (Auto, Vec<(u64, String)>) {
+    let none = |a| (a, Vec::new());
     let version = cli::call(&TOOL, r, &s(&["--version"]), TIMEOUT, None)
         .ok()
         .and_then(|o| parse::version(&o.text));
     let Some(v) = version.filter(|v| *v >= OWNER_AWARE) else {
-        return Auto::Older;
+        return none(Auto::Older);
     };
     if live() > 0 {
-        return Auto::Busy;
+        return none(Auto::Busy);
     }
     let Ok(mut plan) = dry_run(r) else {
-        return Auto::Failed;
+        return none(Auto::Failed);
     };
     // One more dry run when a run named closed in between.
     for again in [false, true] {
         let ids = plan.crashed();
         let left = plan.ownerless();
         if ids.is_empty() {
-            return Auto::Nothing { left };
+            return none(Auto::Nothing { left });
         }
         let by_run = v >= RESTORE_BY_RUN;
         if !by_run && left > 0 {
-            return Auto::Left {
+            return none(Auto::Left {
                 left: plan.restorable().len(),
-            };
+            });
         }
         if live() > 0 {
-            return Auto::Busy;
+            return none(Auto::Busy);
         }
         let mut args = s(&["restore", "--json"]);
         if by_run {
@@ -136,24 +179,30 @@ fn auto_inner(r: &dyn Runner, live: &dyn Fn() -> usize) -> Auto {
                 args.push(id.to_string());
             }
         }
-        match cli::call(&TOOL, r, &args, TIMEOUT, None) {
-            Ok(o) => {
-                return match cli::read(&TOOL, &args, parse::restore_plan(&o.text)) {
-                    Ok(done) => Auto::Restored {
-                        runs: ids.len(),
-                        summary: done.summary(),
-                        left,
-                    },
-                    Err(_) => Auto::Failed,
+        // Its answer also on exit 1 (1.6.2: errors); `no open run` and a
+        // store error print none.
+        match super::call_stdout(r, &args, TIMEOUT) {
+            Ok(text) => {
+                return match cli::read(&TOOL, &args, parse::restore_plan(&text)) {
+                    Ok(done) => (
+                        Auto::Restored {
+                            runs: ids.len(),
+                            summary: done.counts(),
+                            errors: done.errors.len(),
+                            left,
+                        },
+                        done.not_put_back(),
+                    ),
+                    Err(_) => none(Auto::Failed),
                 };
             }
             Err(e) if closed_meanwhile(&e) && !again => match dry_run(r) {
                 Ok(p) => plan = p,
-                Err(_) => return Auto::Failed,
+                Err(_) => return none(Auto::Failed),
             },
-            Err(e) if closed_meanwhile(&e) => return Auto::Nothing { left },
-            Err(_) => return Auto::Failed,
+            Err(e) if closed_meanwhile(&e) => return none(Auto::Nothing { left }),
+            Err(_) => return none(Auto::Failed),
         }
     }
-    Auto::Failed
+    none(Auto::Failed)
 }

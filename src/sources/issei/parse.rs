@@ -1,6 +1,7 @@
 //! Issei's CLI output (1.4.0's program contract, measured with 1.5.0 on
 //! 2026-11-04; 1.6.x's `restore --dry-run --json`, `env set | unset
-//! --json` and `stopping` reasons measured with 1.6.1 on 2026-11-04)
+//! --json` and `stopping` reasons measured with 1.6.1 on 2026-11-04,
+//! 1.6.2's `restore` errors the same day)
 //! turned into rows, details and run lines. Every parser is
 //! pure; the fixtures under `../testdata/issei-*` are real output from a
 //! scratch store (`ISSEI_HOME`, `HOME` in a scratch dir) holding two fake
@@ -289,7 +290,8 @@ pub fn unset_said(json: &str) -> Option<String> {
 }
 
 /// `restore [--dry-run] [--run ID …] --json` (1.6.0): what it did or
-/// would do, run by run.
+/// would do, run by run. 1.6.2 exits 1 when `errors` is not empty, with
+/// this still on stdout; `restored` counts the files put back.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct RestorePlan {
     #[serde(default)]
@@ -355,9 +357,22 @@ pub fn restore_plan(json: &str) -> Result<RestorePlan, String> {
 }
 
 /// `n thing(s)` in words: `1 file`, `2 files`.
-fn count(n: usize, one: &str) -> String {
+pub fn count(n: usize, one: &str) -> String {
     format!("{n} {one}{}", if n == 1 { "" } else { "s" })
 }
+
+/// Whether a restore's error is about `target`: 1.6.2's `<target>:
+/// backup <path> is gone and …`, `<target>: Permission denied (os error
+/// 13)`.
+fn names(error: &str, target: &str) -> bool {
+    error
+        .strip_prefix(target)
+        .is_some_and(|r| r.starts_with(": "))
+}
+
+/// What a restore could not put back: `(run, error)` for each error that
+/// names one of that run's files (`RestorePlan::not_put_back`).
+pub type NotPutBack = [(u64, String)];
 
 impl OpenRun {
     /// It would be restored (its issei is gone, or none was recorded).
@@ -391,20 +406,40 @@ impl OpenRun {
     }
 
     /// The row's hint: `started 2026-11-05 02:27 · owner dead (pid 4569) ·
-    /// 1 file · 1 app (0 running)`.
-    pub fn hint(&self) -> String {
+    /// 1 file · 1 app (0 running)`; first `1 file could not be put back:
+    /// fix it by hand, then restore again` when the last restore said so
+    /// (`failed`: a dry run does not).
+    pub fn hint(&self, failed: &NotPutBack) -> String {
         let running = self.apps.iter().filter(|a| a.running).count();
-        format!(
+        let base = format!(
             "started {} · {} · {} · {} ({running} running)",
             started(&self.started_at),
             self.owner_words(),
             count(self.files.len(), "file"),
             count(self.apps.len(), "app"),
-        )
+        );
+        match self.failed(failed).len() {
+            0 => base,
+            n => format!(
+                "{} could not be put back: fix {} by hand, then restore again · {base}",
+                count(n, "file"),
+                if n == 1 { "it" } else { "them" }
+            ),
+        }
     }
 
-    /// Its detail: what `restore` would do with it, the files and apps.
-    pub fn text(&self, home: Option<&std::path::Path>) -> String {
+    /// The last restore's errors about this run.
+    fn failed<'a>(&self, failed: &'a NotPutBack) -> Vec<&'a str> {
+        failed
+            .iter()
+            .filter(|(r, _)| *r == self.run)
+            .map(|(_, e)| e.as_str())
+            .collect()
+    }
+
+    /// Its detail: what `restore` would do with it, the files and apps,
+    /// and what the last restore could not put back (`failed`).
+    pub fn text(&self, home: Option<&std::path::Path>, failed: &NotPutBack) -> String {
         let what = match (self.restorable(), &self.owner) {
             (false, _) => "skip: its issei is still running it (a launch in Issei's TUI, a \
                            terminal, or Pluck)"
@@ -457,7 +492,38 @@ impl OpenRun {
                 if a.running { "running" } else { "not running" }
             ));
         }
+        let errors = self.failed(failed);
+        for (i, e) in errors.iter().enumerate() {
+            t.push_str(&format!(
+                "{}{}\n",
+                if i == 0 {
+                    "\nerror       "
+                } else {
+                    "            "
+                },
+                tilde_all(&flat(e), home)
+            ));
+        }
+        if !errors.is_empty() {
+            t.push_str(
+                "            the last restore could not put it back: fix the file by hand, then \
+                 restore again (it closes the run then)\n",
+            );
+        }
         t
+    }
+}
+
+/// An error on one line, whole (it names two paths, then what is wrong).
+fn flat(e: &str) -> String {
+    e.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `text` with every `<home>/` in it as `~/` (an error names two paths).
+fn tilde_all(text: &str, home: Option<&std::path::Path>) -> String {
+    match home.map(|h| h.to_string_lossy().into_owned()) {
+        Some(h) if !h.is_empty() => text.replace(&format!("{h}/"), "~/"),
+        _ => text.to_string(),
     }
 }
 
@@ -496,23 +562,54 @@ impl RestorePlan {
             .collect()
     }
 
-    /// Issei's own summary line: `restored 1 file(s), stopped 0 app(s)`,
-    /// `, skipped 1 run(s) still running` when some were, `nothing to
-    /// restore` when no run was open. Errors are their own lines
-    /// (`lines`), and never go in the log.
-    pub fn summary(&self) -> String {
+    /// What the last restore could not put back: each error that names a
+    /// file of a run it acted on, with that run (1.6.2 keeps the run open
+    /// with just that file; its next dry run does not say why).
+    pub fn not_put_back(&self) -> Vec<(u64, String)> {
+        self.runs
+            .iter()
+            .flat_map(|r| {
+                self.errors
+                    .iter()
+                    .filter(|e| r.files.iter().any(|f| names(e, &f.target)))
+                    .map(|e| (r.run, e.clone()))
+            })
+            .collect()
+    }
+
+    /// Issei's own counts: `restored 1 file(s), stopped 0 app(s)`, `,
+    /// skipped 1 run(s) still running` when some were, `nothing to
+    /// restore` when no run was open; `no file put back, stopped 1
+    /// app(s)` when errors kept every file (1.6.2's `restored: 0`), so it
+    /// never reads as a restore. No errors: `summary` counts them.
+    pub fn counts(&self) -> String {
         if self.runs.is_empty() && self.errors.is_empty() {
             return "nothing to restore".into();
         }
-        let (did, files, apps) = if self.dry_run {
-            ("would restore", "file(s), stop", "app(s)")
+        let mut t = if self.dry_run {
+            format!(
+                "would restore {} file(s), stop {} app(s)",
+                self.restored, self.stopped
+            )
+        } else if self.restored == 0 && !self.errors.is_empty() {
+            format!("no file put back, stopped {} app(s)", self.stopped)
         } else {
-            ("restored", "file(s), stopped", "app(s)")
+            format!(
+                "restored {} file(s), stopped {} app(s)",
+                self.restored, self.stopped
+            )
         };
-        let mut t = format!("{did} {} {files} {} {apps}", self.restored, self.stopped);
         if self.skipped > 0 {
             t.push_str(&format!(", skipped {} run(s) still running", self.skipped));
         }
+        t
+    }
+
+    /// `counts`, then `, 1 error` when there were errors. The errors are
+    /// their own lines (`lines`), and never go in the log (they name
+    /// paths).
+    pub fn summary(&self) -> String {
+        let mut t = self.counts();
         if !self.errors.is_empty() {
             t.push_str(&format!(", {}", count(self.errors.len(), "error")));
         }
@@ -520,9 +617,11 @@ impl RestorePlan {
     }
 
     /// A run view: each run's line (`run 2 · demo-web  restored`, `run 3
-    /// · demo-shop  skipped: its issei (pid 5357) is still running`), the
+    /// · demo-shop  skipped: its issei (pid 5357) is still running`, `run
+    /// 1 · demo-web  1 file could not be put back: still open`), the
     /// summary, then each error on its own line.
     pub fn lines(&self) -> Vec<(String, bool)> {
+        let failed = self.not_put_back();
         let mut v: Vec<(String, bool)> = self
             .runs
             .iter()
@@ -537,18 +636,27 @@ impl RestorePlan {
                         count(r.files.len(), "file"),
                         count(r.apps.len(), "app")
                     ),
-                    (_, true, false) => format!(
-                        "restored: {}, {}",
-                        count(r.files.len(), "file"),
-                        count(r.apps.len(), "app")
-                    ),
+                    (_, true, false) => match r.failed(&failed).len() {
+                        0 => format!(
+                            "restored: {}, {}",
+                            count(r.files.len(), "file"),
+                            count(r.apps.len(), "app")
+                        ),
+                        n if n >= r.files.len() => {
+                            format!("{} could not be put back: still open", count(n, "file"))
+                        }
+                        n => format!(
+                            "{n} of {} could not be put back: still open",
+                            count(r.files.len(), "file")
+                        ),
+                    },
                 };
                 (format!("{}  {what}", r.title()), !r.restorable())
             })
             .collect();
         v.push((self.summary(), false));
         for e in &self.errors {
-            v.push((format!("error  {}", super::super::cli::one_line(e)), false));
+            v.push((format!("error  {}", flat(e)), false));
         }
         v
     }
@@ -1124,6 +1232,8 @@ mod tests {
     const RESTORE_DRY: &str = include_str!("../testdata/issei-restore-dry.json");
     const RESTORE_OWNERLESS: &str = include_str!("../testdata/issei-restore-dry-ownerless.json");
     const RESTORE_NONE: &str = include_str!("../testdata/issei-restore-none.json");
+    const RESTORE_LOST_STOPPED: &str = include_str!("../testdata/issei-restore-lost-stopped.json");
+    const RESTORE_DRY_LIVE: &str = include_str!("../testdata/issei-restore-dry-live.json");
     const ENV_SET: &str = include_str!("../testdata/issei-env-set.json");
     const ENV_UNSET: &str = include_str!("../testdata/issei-env-unset.json");
 
@@ -1265,41 +1375,86 @@ mod tests {
 
     #[test]
     fn a_restores_errors_are_their_own_lines_and_never_in_the_summary() {
-        // The shape of 1.6.0's answer; the errors' words are made up (none
-        // came on the scratch store, `Asked of Issei` in the plan).
-        let p = restore_plan(
-            r#"{"dry_run": false, "restored": 1, "stopped": 2, "skipped": 1,
-                "errors": ["put back /x/.env: permission denied", "stop pid 9: gone"],
-                "runs": [{"run": 4, "project": null, "started_at": "2026-11-05T02:28:13Z",
-                          "owner": null, "action": "restore",
-                          "files": [{"target": "/x/.env", "backup": null}],
-                          "apps": [{"app": "api", "pid": 9, "program": "npm",
-                                    "running": true}]}]}"#,
-        )
-        .unwrap();
+        // 1.6.2, measured: the orphaned npm app stopped, the backup gone
+        // (exit 1): no file put back, and it never reads as restored.
+        let p = restore_plan(RESTORE_LOST_STOPPED).unwrap();
         let s = p.summary();
-        assert_eq!(
-            s,
-            "restored 1 file(s), stopped 2 app(s), skipped 1 run(s) still running, 2 errors"
-        );
-        assert!(!s.contains("/x"), "the summary is what the log gets");
+        assert_eq!(s, "no file put back, stopped 1 app(s), 1 error");
+        assert_eq!(p.counts(), "no file put back, stopped 1 app(s)");
+        assert!(!s.contains("/Users"), "the summary is what the log gets");
         let lines: Vec<String> = p.lines().into_iter().map(|l| l.0).collect();
         assert_eq!(
             lines,
             [
-                "run 4 · (project removed)  restored: 1 file, 1 app",
+                "run 2 · demo-pay  1 file could not be put back: still open",
                 s.as_str(),
-                "error  put back /x/.env: permission denied",
-                "error  stop pid 9: gone",
+                "error  /Users/me/src/demo-pay/api/.env: backup \
+                 /Users/me/src/demo-pay/api/.env.issei.bak is gone and the file still holds \
+                 what issei wrote; the original is lost",
             ]
         );
-        let t = p.runs[0].text(None);
+        let failed = p.not_put_back();
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].0, 2);
+        let home = std::path::Path::new("/Users/me");
+        let t = p.runs[0].text(Some(home), &failed);
         assert!(
-            t.contains("files       /x/.env  ← (no backup: removed)"),
+            t.contains(
+                "error       ~/src/demo-pay/api/.env: backup ~/src/demo-pay/api/.env.issei.bak \
+                 is gone"
+            ),
             "{t}"
         );
-        assert!(t.contains("action      restore: no owner was recorded"));
-        assert!(p.runs[0].hint().ends_with("1 file · 1 app (1 running)"));
+        assert!(p.runs[0].hint(&failed).starts_with(
+            "1 file could not be put back: fix it by hand, then restore again · started "
+        ));
+        assert!(
+            !p.runs[0]
+                .hint(&[(9, failed[0].1.clone())])
+                .contains("could not"),
+            "another run's error"
+        );
+        // An error about no file of a run (shape made up) is a line of the
+        // view only; a run with one of two files kept says so.
+        let mut q = p.clone();
+        q.restored = 1;
+        q.runs[0].files.push(RunFile {
+            target: "/Users/me/src/demo-pay/web/.env".into(),
+            backup: None,
+        });
+        q.errors.push("stop pid 9: gone".into());
+        assert_eq!(q.not_put_back().len(), 1);
+        assert_eq!(
+            q.lines()[0].0,
+            "run 2 · demo-pay  1 of 2 files could not be put back: still open"
+        );
+        assert_eq!(
+            q.summary(),
+            "restored 1 file(s), stopped 1 app(s), 2 errors"
+        );
+        let t = q.runs[0].text(None, &[]);
+        assert!(
+            t.contains("            /Users/me/src/demo-pay/web/.env  ← (no backup: removed)"),
+            "{t}"
+        );
+        assert!(t.contains("action      restore: its issei is gone"));
+    }
+
+    #[test]
+    fn a_live_runs_apps_are_running_in_1_6_2() {
+        let p = restore_plan(RESTORE_DRY_LIVE).unwrap();
+        assert_eq!(
+            p.summary(),
+            "would restore 1 file(s), stop 1 app(s), skipped 1 run(s) still running"
+        );
+        assert!(p.runs.iter().all(|r| r.apps.iter().all(|a| a.running)));
+        assert!(p.runs[1].hint(&[]).ends_with("1 file · 1 app (1 running)"));
+        let t = p.runs[1].text(None, &[]);
+        assert!(
+            t.contains("apps        demo-shop-api  npm pid 90438  running"),
+            "{t}"
+        );
+        assert!(t.contains("action      skip: its issei is still running it"));
     }
 
     #[test]

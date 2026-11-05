@@ -1,0 +1,35 @@
+{
+  "dry_run": false,
+  "errors": [
+    "/Users/me/src/demo-pay/api/.env: backup /Users/me/src/demo-pay/api/.env.issei.bak is gone and the file still holds what issei wrote; the original is lost"
+  ],
+  "restored": 0,
+  "runs": [
+    {
+      "action": "restore",
+      "apps": [
+        {
+          "app": "demo-pay-api",
+          "pid": 90161,
+          "program": "npm",
+          "running": true
+        }
+      ],
+      "files": [
+        {
+          "backup": "/Users/me/src/demo-pay/api/.env.issei.bak",
+          "target": "/Users/me/src/demo-pay/api/.env"
+        }
+      ],
+      "owner": {
+        "alive": false,
+        "pid": 89830
+      },
+      "project": "demo-pay",
+      "run": 2,
+      "started_at": "2026-11-05T03:01:28Z"
+    }
+  ],
+  "skipped": 0,
+  "stopped": 1
+}

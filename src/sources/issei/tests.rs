@@ -28,6 +28,9 @@ const RESTORE_DRY_OWNERLESS: &str = include_str!("../testdata/issei-restore-dry-
 const RESTORE_NONE: &str = include_str!("../testdata/issei-restore-none.json");
 const RESTORE_RUN: &str = include_str!("../testdata/issei-restore-run.json");
 const RESTORE_NO_RUN: &str = include_str!("../testdata/issei-restore-no-run.txt");
+const RESTORE_LOST: &str = include_str!("../testdata/issei-restore-lost.json");
+const RESTORE_LOST_DRY: &str = include_str!("../testdata/issei-restore-lost-dry.json");
+const RESTORE_DRY_LIVE: &str = include_str!("../testdata/issei-restore-dry-live.json");
 const ENV_SET: &str = include_str!("../testdata/issei-env-set.json");
 const ENV_UNSET: &str = include_str!("../testdata/issei-env-unset.json");
 
@@ -50,6 +53,9 @@ pub struct Fake {
     /// The next `restore --json` answers 1.6.1's `no open run` (the run
     /// closed after the dry run).
     pub closed: AtomicBool,
+    /// What `restore --json` answers: JSON, exit 1 when its `errors` are
+    /// not empty (1.6.2); anything else is stderr, exit 1 (a store error).
+    pub restored: Mutex<&'static str>,
 }
 
 fn out(code: i32, text: &str) -> (Option<i32>, Result<Output, Failure>) {
@@ -174,10 +180,15 @@ impl Runner for Fake {
                 }
             }
             ["restore", ..] if a.contains(&"--json") => {
+                let r = *self.restored.lock().unwrap();
                 if self.closed.swap(false, Ordering::Relaxed) {
                     fail(1, RESTORE_NO_RUN)
+                } else if !r.starts_with('{') {
+                    fail(1, r)
+                } else if parse::restore_plan(r).is_ok_and(|p| !p.errors.is_empty()) {
+                    out(1, r)
                 } else {
-                    out(0, RESTORE_RUN)
+                    out(0, r)
                 }
             }
             _ => fail(2, UNKNOWN_VERB),
@@ -194,7 +205,12 @@ impl Runner for Fake {
     ) -> (Option<i32>, Result<(), Failure>) {
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         if a.first() != Some(&"launch") {
-            return self.stream(args, None, Duration::from_secs(5), Some(stop), sink);
+            // As the real one: a non-zero exit is `Failure::Exit`, its
+            // stdout handed over all the same.
+            return match self.stream(args, None, Duration::from_secs(5), Some(stop), sink) {
+                (Some(c), Ok(())) if c != 0 => (Some(c), Err(Failure::Exit(String::new()))),
+                other => other,
+            };
         }
         self.calls.lock().unwrap().push(args.to_vec());
         self.envs.lock().unwrap().push(env.to_vec());
@@ -251,6 +267,7 @@ pub fn fake_with(old: bool, version: &'static str) -> (IsseiSource, Arc<Fake>) {
         clean: AtomicBool::new(false),
         dry: Mutex::new(RESTORE_DRY),
         closed: AtomicBool::new(false),
+        restored: Mutex::new(RESTORE_RUN),
     });
     let mut k = IsseiSource::with_runner(f.clone(), PathBuf::from("/x/issei"));
     k.home = Some(PathBuf::from("/Users/me"));
@@ -1111,6 +1128,7 @@ fn at_start_only_runs_whose_issei_is_gone_are_restored_by_id() {
         restore::Auto::Restored {
             runs: 1,
             summary: "restored 1 file(s), stopped 0 app(s)".into(),
+            errors: 0,
             left: 0
         }
     );
@@ -1163,6 +1181,151 @@ fn at_start_nothing_runs_beside_a_launch_or_with_an_older_issei() {
     let (_, f) = fake();
     assert_eq!(restore::auto(&*f, &|| 0), restore::Auto::Older);
     assert_eq!(calls(&f), [vec!["--version".to_string()]]);
+}
+
+#[test]
+fn at_start_a_restore_with_errors_is_a_result_and_a_store_error_a_failure() {
+    // 1.6.2: a lost backup is an error, exit 1, the JSON still printed.
+    let (_, f) = fake_with(false, "issei 1.6.2\n");
+    *f.restored.lock().unwrap() = RESTORE_LOST;
+    assert_eq!(
+        restore::auto(&*f, &|| 0),
+        restore::Auto::Restored {
+            runs: 1,
+            summary: "no file put back, stopped 0 app(s)".into(),
+            errors: 1,
+            left: 0
+        }
+    );
+    // Exit 1 and no JSON: a store error.
+    let (_, f) = fake_with(false, "issei 1.6.2\n");
+    *f.restored.lock().unwrap() = "issei: database is locked\n";
+    assert_eq!(restore::auto(&*f, &|| 0), restore::Auto::Failed);
+}
+
+#[test]
+fn a_restore_with_errors_ends_as_a_result_and_its_level_says_what_to_fix() {
+    let (mut k, f) = fake_with(false, "issei 1.6.2\n");
+    level(&mut k, &[2]);
+    let rows = level(&mut k, &[2, 4]);
+    *f.restored.lock().unwrap() = RESTORE_LOST;
+    start(&mut k, &rows[2]);
+    k.take_status();
+    let id = start(&mut k, &rows[2]).unwrap();
+    // The next dry run lists only what is still wrong.
+    *f.dry.lock().unwrap() = RESTORE_LOST_DRY;
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("issei restore --run 1: no file put back, stopped 0 app(s), 1 error")
+    );
+    let v = view_text(&k, id);
+    assert_eq!(
+        v.lines().take(3).collect::<Vec<_>>(),
+        [
+            "run 1 · demo-web  1 file could not be put back: still open",
+            "no file put back, stopped 0 app(s), 1 error",
+            "error  /Users/me/src/demo-web/api/.env: backup \
+             /Users/me/src/demo-web/api/.env.issei.bak is gone and the file still holds what \
+             issei wrote; the original is lost",
+        ],
+        "{v}"
+    );
+    match k.detail(id).map(|d| d.body) {
+        Some(Body::Rich {
+            run: Some(RunState::Done(e)),
+            ..
+        }) => assert!(e.starts_with("1 error · exit 1 · "), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    let rows = level(&mut k, &[2, 4]);
+    assert_eq!(texts(&rows), ["run 1 · demo-web", "Restore 1 run"]);
+    assert_eq!(
+        hint_of(&rows[0]),
+        "1 file could not be put back: fix it by hand, then restore again · started \
+         2026-11-05 02:58 · owner dead (pid 83189) · 1 file · 0 apps (0 running)"
+    );
+    let Action::Detail(d) = k.activate(&rows[0]) else {
+        panic!("Enter shows the run")
+    };
+    let t = detail_text(&mut k, d);
+    assert!(
+        t.contains(
+            "error       ~/src/demo-web/api/.env: backup ~/src/demo-web/api/.env.issei.bak is \
+             gone"
+        ),
+        "{t}"
+    );
+    assert!(
+        t.contains("fix the file by hand, then restore again"),
+        "{t}"
+    );
+    // Fixed by hand, the next restore closes the run: the rows say
+    // nothing more.
+    *f.restored.lock().unwrap() = RESTORE_RUN;
+    start(&mut k, &rows[1]);
+    k.take_status();
+    start(&mut k, &rows[1]).unwrap();
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("issei restore --run 1: restored 1 file(s), stopped 0 app(s)")
+    );
+    let rows = level(&mut k, &[2, 4]);
+    assert!(
+        hint_of(&rows[0]).starts_with("started "),
+        "{}",
+        hint_of(&rows[0])
+    );
+}
+
+#[test]
+fn a_restore_that_exits_1_with_no_json_is_a_failure() {
+    let (mut k, f) = fake_with(false, "issei 1.6.2\n");
+    level(&mut k, &[2]);
+    let rows = level(&mut k, &[2, 4]);
+    *f.restored.lock().unwrap() = "issei: database is locked\n";
+    start(&mut k, &rows[2]);
+    k.take_status();
+    let id = start(&mut k, &rows[2]).unwrap();
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("issei restore --run 1: database is locked")
+    );
+    match k.detail(id).map(|d| d.body) {
+        Some(Body::Rich {
+            run: Some(RunState::Done(e)),
+            ..
+        }) => assert!(e.starts_with("exit 1 · "), "{e}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_live_runs_apps_read_as_running_and_it_is_skipped() {
+    // 1.6.2 reads `running` for a live run too, and an orphaned npm app.
+    let (mut k, f) = fake_with(false, "issei 1.6.2\n");
+    *f.dry.lock().unwrap() = RESTORE_DRY_LIVE;
+    level(&mut k, &[2]);
+    let rows = level(&mut k, &[2, 4]);
+    assert_eq!(
+        texts(&rows),
+        ["run 2 · demo-pay", "run 3 · demo-shop", "Restore 1 run"]
+    );
+    assert_eq!(
+        hint_of(&rows[0]),
+        "started 2026-11-05 03:01 · owner dead (pid 89830) · 1 file · 1 app (1 running)"
+    );
+    assert_eq!(
+        hint_of(&rows[1]),
+        "started 2026-11-05 03:02 · owner alive (pid 90428) · 1 file · 1 app (1 running)"
+    );
+    assert_eq!(
+        rows.iter().map(tag_of).collect::<Vec<_>>(),
+        ["restore", "skip", ""]
+    );
+    assert_eq!(
+        hint_of(&rows[2]),
+        "issei restore --run 2: stops their apps, puts their .env files back"
+    );
 }
 
 #[test]
@@ -1535,6 +1698,74 @@ fn issei_live_scratch_restore() {
     }
     let rows = live_level(&mut k, &[2, i]);
     eprintln!("after: {:?}", texts(&rows));
+}
+
+/// Issei 1.6.2 against a scratch store holding a run whose issei is gone,
+/// its npm app still running and its `.env.issei.bak` deleted
+/// (`demo-pay`), and a launch running in a terminal (`demo-shop`). The
+/// restore at start stops the app and cannot put the file back (exit 1,
+/// a result, noted); the level then lists that run with its file and
+/// says to fix it by hand, and the Restore row's restore fails the same
+/// way. Prints counts, names and the scratch paths, never a value.
+#[test]
+#[ignore]
+fn issei_live_scratch_restore_lost() {
+    let mut k = live();
+    let bin = detect().unwrap();
+    let t = Instant::now();
+    let got = restore::at_start_with(&cli::Bin(bin), &|| 0);
+    eprintln!("at start: {got:?} in {} ms", t.elapsed().as_millis());
+    assert!(
+        matches!(
+            got,
+            restore::Auto::Restored {
+                runs: 1,
+                errors: 1,
+                ..
+            }
+        ),
+        "{got:?}"
+    );
+    let run = live_level(&mut k, &[2]);
+    let i = texts(&run)
+        .iter()
+        .position(|t| t == "Restore after a crash")
+        .unwrap();
+    let show = |rows: &[Row]| {
+        for r in rows {
+            eprintln!(
+                "restore level: {} · {} [{}]",
+                texts(std::slice::from_ref(r))[0],
+                hint_of(r),
+                tag_of(r)
+            );
+        }
+    };
+    let rows = live_level(&mut k, &[2, i]);
+    show(&rows);
+    assert!(
+        hint_of(&rows[0]).starts_with("1 file could not be put back"),
+        "the restore at start's errors"
+    );
+    let now = rows.last().unwrap().clone();
+    start(&mut k, &now);
+    k.take_status();
+    let id = start(&mut k, &now).unwrap();
+    let status = status_soon_long(&mut k);
+    eprintln!("restore: {status:?}");
+    for l in view_text(&k, id).lines() {
+        eprintln!("view: {l}");
+    }
+    assert!(status.unwrap().ends_with(", 1 error"));
+    let rows = live_level(&mut k, &[2, i]);
+    show(&rows);
+    assert!(hint_of(&rows[0]).starts_with("1 file could not be put back"));
+    let Action::Detail(d) = k.activate(&rows[0]) else {
+        panic!("Enter shows the run")
+    };
+    for l in detail_text(&mut k, d).lines() {
+        eprintln!("detail: {l}");
+    }
 }
 
 fn status_soon_long(k: &mut IsseiSource) -> Option<String> {

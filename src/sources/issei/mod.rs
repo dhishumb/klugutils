@@ -378,9 +378,11 @@ enum Payload {
     },
     Status(String),
     /// A run ended: the footer line; a restore's level lists again.
+    /// `failed`: what a JSON restore could not put back (1.6.2).
     Ran {
         status: String,
         restore: bool,
+        failed: Option<Vec<(u64, String)>>,
     },
 }
 
@@ -409,6 +411,9 @@ pub struct IsseiSource {
     /// What the Restore level's dry run said (its rows' details, the runs
     /// Restore acts on).
     restore_plan: Option<RestorePlan>,
+    /// What the last restore here could not put back, by run (1.6.2);
+    /// None until one ran here, and the restore at start's is used.
+    restore_failed: Option<Vec<(u64, String)>>,
     version: Version,
     runs: HashMap<Item, Run>,
     /// `ply`, when found: Open Issei lists `ply ls`.
@@ -643,15 +648,16 @@ fn run_level(profiles: &[parse::Profile], list: &[Project], preview: bool) -> Ve
 /// The Restore level (Issei 1.6.0): a row per open run (`run 2 ·
 /// demo-web`, started, owner alive or dead or unknown, files and apps;
 /// tagged `restore` or `skip`), then the row that restores those it
-/// would (`by_run`, 1.6.1: exactly those, by id).
-fn restore_level(plan: &RestorePlan, by_run: bool) -> Vec<Built> {
+/// would (`by_run`, 1.6.1: exactly those, by id). A run whose file the
+/// last restore could not put back (`failed`, 1.6.2) says so first.
+fn restore_level(plan: &RestorePlan, by_run: bool, failed: &parse::NotPutBack) -> Vec<Built> {
     let mut v: Vec<Built> = plan
         .runs
         .iter()
         .map(|r| {
             Built::leaf(
                 &r.title(),
-                &r.hint(),
+                &r.hint(failed),
                 Item::OpenRun {
                     run: r.run,
                     restore: r.restorable(),
@@ -748,8 +754,13 @@ fn read<T>(args: &[String], r: Result<T, String>) -> Result<T, String> {
 }
 
 /// A call whose answer is on stdout also when it exits 1 (`lint --json`
-/// with errors): logged like `call`; Err for any other failure.
-fn call_stdout(r: &dyn Runner, args: &[String], timeout: Duration) -> Result<String, String> {
+/// with errors, 1.6.2's `restore --json` with errors): logged like
+/// `call`; Err for any other failure.
+pub(super) fn call_stdout(
+    r: &dyn Runner,
+    args: &[String],
+    timeout: Duration,
+) -> Result<String, String> {
     let (code, res) = cli::answer(&TOOL, r, args, timeout, None);
     let o = res.map_err(|f| cli::failure_text(&TOOL, args, timeout, code, f))?;
     match code {
@@ -788,6 +799,7 @@ impl IsseiSource {
             projects: Vec::new(),
             lint_tally: None,
             restore_plan: None,
+            restore_failed: None,
             version: Version::Unknown,
             runs: HashMap::new(),
             ply: None,
@@ -931,8 +943,19 @@ impl IsseiSource {
     fn receive(&mut self) {
         while let Ok(d) = self.rx.try_recv() {
             // A run's end is reported whatever happened since it started.
-            if let (Target::Run, Payload::Ran { status, restore }) = (&d.target, &d.payload) {
+            if let (
+                Target::Run,
+                Payload::Ran {
+                    status,
+                    restore,
+                    failed,
+                },
+            ) = (&d.target, &d.payload)
+            {
                 self.status.push(status.clone());
+                if failed.is_some() {
+                    self.restore_failed.clone_from(failed);
+                }
                 // What is open changed (or a run named had closed): the
                 // dry run is read again.
                 if *restore && let Some(n) = self.find(&Item::Restore) {
@@ -976,8 +999,9 @@ impl IsseiSource {
                 }
                 (Target::Kids(n), Payload::Plan(got)) => {
                     let by_run = self.at_least(RESTORE_BY_RUN);
+                    let failed = self.restore_failed();
                     let kids = got.map(|plan| {
-                        let kids = restore_level(&plan, by_run);
+                        let kids = restore_level(&plan, by_run, &failed);
                         self.restore_plan = Some(plan);
                         kids
                     });
@@ -1047,6 +1071,12 @@ impl IsseiSource {
             Version::Known(Err(e), _) => Some(Err(e.clone())),
             Version::Unknown | Version::Asking => None,
         }
+    }
+
+    /// What the last restore could not put back: one run here, else the
+    /// restore at start.
+    fn restore_failed(&self) -> Vec<(u64, String)> {
+        self.restore_failed.clone().unwrap_or_else(restore::noted)
     }
 
     /// Issei is `v` or newer, as far as `--version` said.
@@ -2137,7 +2167,7 @@ impl Source for IsseiSource {
                     .runs
                     .iter()
                     .find(|r| r.run == *run)?;
-                local(r.text(self.home.as_deref()))
+                local(r.text(self.home.as_deref(), &self.restore_failed()))
             }
             _ => match self.details.get(&id) {
                 None | Some(DetailState::Loading) => Body::Loading,
