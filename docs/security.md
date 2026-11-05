@@ -255,10 +255,38 @@ socket's peer-uid check, the signing identity, and the
 
 ## Dependencies
 
-_(W1 fills this in: `cargo audit` before / after, every advisory kept
-in `audit.toml` with its reason, the bundled C code - SQLite /
-SQLCipher, `vendor/sqlite-vec`, `vendor/aalpaca-lite`,
-`vendor/edtui` - and `scripts/audit.sh` as a release gate.)_
+`scripts/audit.sh` runs `cargo audit --deny warnings` and is a release
+gate. Its exit status is the gate.
+
+- **Audit results.** Before 6.15.1: 15 vulnerabilities and 11 warnings,
+  in rustls, rustls-webpki, webpki-roots, quinn-proto, h2,
+  crossbeam-epoch and quick-xml. After `cargo update` (6.15.1): 0
+  vulnerabilities.
+- **Accepted warnings.** The warnings kept are listed in
+  `.cargo/audit.toml`; cargo-audit reads only `.cargo/`, never a root
+  file. Each has a reason:
+
+| advisory | crate | why it stays |
+|---|---|---|
+| RUSTSEC-2025-0141 | bincode 1.3.3 (unmaintained) | the kludge-ipc wire codec and syntect's dumps; frozen 1.x, local socket frames only |
+| RUSTSEC-2025-0119 | number_prefix (unmaintained) | via indicatif via hf-hub: a download progress bar formatting byte counts |
+| RUSTSEC-2024-0436 | paste (unmaintained) | a proc-macro: runs at build time only |
+| RUSTSEC-2026-0206 | rustybuzz (unmaintained) | via resvg / usvg: the Files tab's SVG preview of local files |
+| RUSTSEC-2026-0192 | ttf-parser (unmaintained) | the same SVG preview path: system fonts and local SVGs |
+| RUSTSEC-2024-0320 | yaml-rust (unmaintained) | syntect's bundled syntaxes and user-chosen collection / OpenAPI imports; no network input |
+| RUSTSEC-2026-0253 | lru 0.16.4 (unsound) | via ratatui-widgets 0.3.0. ratatui stays at 0.30.0 because 0.30.2 deprecates `Cell::skip`, which kludge-ipc uses; moving to `CellDiffOption` lifts this ignore |
+
+- **Pinned crates.**
+  - `ort-sys` stays at 2.0.0-rc.9: rc.15's build script needs a TLS
+    feature for its binary download.
+  - ratatui is held at 0.30.0, as above.
+- **Bundled C code.** Each item is checked against its upstream
+  advisories; none is known:
+  - the SQLite / SQLCipher amalgamation (see "Data at rest");
+  - `vendor/sqlite-vec` 0.1.10-alpha.4, an alpha that RustSec does not
+    track;
+  - `vendor/aalpaca-lite`, the owner's own MIT engine;
+  - `vendor/edtui` 0.11.3 with KLUDGE-PATCH hunks, which is pure Rust.
 
 ## Secret scan of git history
 
