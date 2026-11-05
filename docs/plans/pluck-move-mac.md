@@ -184,3 +184,14 @@ a status `{"recovery": "sealed"|"stale"|"none", "recipient", "sealed_to",
   `-` + stdin for kludge >= 7.1.0 (argv below), proved live once 7.1.0 is
   installed. Closes the "typed search text in argv" line of
   docs/security.md.
+- **Kludge 7.1.0: the cdhash prompt.** `kludge db unlock [--json]`
+  (foreground, Keychain UI allowed, migrates a plaintext store, proves the
+  key): `unlocked: this build reads the store key (account <account>)`;
+  `--json` `{"account","changed"}`. Headless openers (stdin and stderr not
+  terminals: Pluck's calls) read with UI disabled, about 5 s; on failure
+  exit 1 with `kludge: this build cannot read the store key without a
+  prompt (account <account>); run in a terminal: kludge db unlock` (no key
+  ever minted). Pluck's hint: "Open a terminal and run `kludge db
+  unlock`". The server gets the key from its starter as `--key-fd N`, so
+  restarts never prompt; install.sh --upgrade runs `kludge db unlock` in
+  the foreground before `kludge server restart`.
