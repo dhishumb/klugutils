@@ -22,6 +22,7 @@ mod secret_input;
 mod secrets;
 mod settings;
 mod settings_app;
+mod settings_security;
 mod sources;
 mod store;
 mod storecli;

@@ -987,7 +987,8 @@ fn the_login_is_typed_user_then_password_and_saved_encrypted() {
 }
 
 /// The login reaches curl on stdin only: a wrapper records curl's argv
-/// for every call, which is `-K -` and nothing else.
+/// for every call, which is `-q -K -` and nothing else, and curl gets
+/// none of Pluck's environment beyond proxy, CA and locale settings.
 #[test]
 fn the_login_never_reaches_curls_command_line() {
     let Some(_) = curl() else {
@@ -998,7 +999,7 @@ fn the_login_never_reaches_curls_command_line() {
     let wrap = wrap_dir.join("curl");
     std::fs::write(
         &wrap,
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/argv.log\"\nexec /usr/bin/curl \"$@\"\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/argv.log\"\n/usr/bin/env >> \"$(dirname \"$0\")/env.log\"\nexec /usr/bin/curl \"$@\"\n",
     )
     .unwrap();
     #[cfg(unix)]
@@ -1015,7 +1016,14 @@ fn the_login_never_reaches_curls_command_line() {
     );
     let log = std::fs::read_to_string(wrap_dir.join("argv.log")).unwrap();
     assert!(!log.is_empty());
-    assert!(log.lines().all(|l| l == "-K -"), "{log}");
+    assert!(log.lines().all(|l| l == "-q -K -"), "{log}");
+    let env = std::fs::read_to_string(wrap_dir.join("env.log")).unwrap();
+    for var in ["HOME=", "USER=", "SSH_AUTH_SOCK=", "PLUCK_"] {
+        assert!(
+            !env.lines().any(|l| l.starts_with(var)),
+            "{var} reached curl"
+        );
+    }
     assert!(!log.contains("fake-pass") && !log.contains("user1"));
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(wrap_dir);

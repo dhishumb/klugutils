@@ -158,7 +158,10 @@ that opens every product's store on any Mac, without the Keychain.
   appends, so no gap). Error and panic lines are kept for 24 hours so an
   overnight failure still leaves a trace. Logs are plain text (colour only
   to a terminal). Rotated or old log files (`*.log.1`, `*.old`) are
-  deleted. Tatami 1.3.3 did it first; match its behaviour.
+  deleted. Tatami 1.3.4 is the reference: a record is a stamped line plus
+  the unstamped lines after it (backtraces), and a panic hook writes a
+  stamped `ERROR panic: …` line first, since Rust's panic message carries
+  no time to keep it by.
 
 ## 4. What leaves the product (egress inventory)
 

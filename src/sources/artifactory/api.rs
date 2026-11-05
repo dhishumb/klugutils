@@ -129,19 +129,61 @@ pub fn curl_config(base: &str, req: &Req, creds: Option<&Creds>) -> String {
     c
 }
 
+/// TLS only: `https://`, or `http://` to this Mac itself (loopback; the
+/// tests' fake server). No `user:password@` in the URL: the login goes in
+/// curl's stdin config only.
+pub fn check_base(base: &str) -> Result<(), String> {
+    let (scheme, rest) = base
+        .split_once("://")
+        .ok_or("artifactory_url must start with https://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.contains('@') {
+        return Err("artifactory_url must not hold a user or password; Update credentials keeps the login".into());
+    }
+    let host = authority
+        .rsplit_once(':')
+        .filter(|(h, port)| !h.ends_with(']') || port.chars().all(|c| c.is_ascii_digit()))
+        .map_or(authority, |(h, _)| h);
+    match scheme {
+        "https" => Ok(()),
+        "http" if matches!(host, "127.0.0.1" | "localhost" | "[::1]") => Ok(()),
+        _ => Err("artifactory_url must start with https:// (plain http only to localhost)".into()),
+    }
+}
+
+/// What curl's environment keeps: proxy and CA settings the user chose,
+/// the locale. Nothing else of Pluck's environment (tokens a terminal
+/// started daemon may have) reaches it.
+pub const CURL_ENV: &[&str] = &[
+    "http_proxy",
+    "https_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "all_proxy",
+    "ALL_PROXY",
+    "no_proxy",
+    "NO_PROXY",
+    "CURL_CA_BUNDLE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "LANG",
+    "LC_ALL",
+    "TMPDIR",
+];
+
 impl Http for Curl {
     fn send(&self, base: &str, req: &Req, creds: Option<&Creds>) -> Result<Resp, String> {
-        if !(base.starts_with("https://") || base.starts_with("http://")) {
-            return Err("artifactory_url must start with https:// (or http://)".into());
-        }
+        check_base(base)?;
         let config = curl_config(base, req, creds);
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let (code, r) = command::stream_input(
+        // `-q` first: no ~/.curlrc (it could turn off certificate checks or
+        // add a proxy); everything else is in the stdin config.
+        let (code, r) = command::stream_input_only_env(
             &self.0,
-            &["-K", "-"],
+            &["-q", "-K", "-"],
+            CURL_ENV,
             Some(config.as_bytes()),
             Duration::from_secs(CALL_SECS + 5),
-            None,
             &mut |pipe, b| {
                 let buf = if pipe == Pipe::Out {
                     &mut out
@@ -990,5 +1032,25 @@ mod tests {
         assert_eq!(files_words(&[Wheel]), "whl only (no tar.gz)");
         assert_eq!(files_words(&[Sdist]), "tar.gz only (no whl)");
         assert_eq!(size_words(12_595), "12.3 KB");
+    }
+}
+
+#[cfg(test)]
+mod base_tests {
+    use super::check_base;
+
+    #[test]
+    fn only_tls_or_loopback_and_never_a_login_in_the_url() {
+        assert!(check_base("https://art.example.com/artifactory").is_ok());
+        assert!(check_base("https://art.example.com:8443").is_ok());
+        assert!(check_base("http://127.0.0.1:8081/artifactory").is_ok());
+        assert!(check_base("http://localhost/artifactory").is_ok());
+        assert!(check_base("http://[::1]:8081/a").is_ok());
+        assert!(check_base("http://art.example.com/artifactory").is_err());
+        assert!(check_base("http://127.0.0.1.evil.example/").is_err());
+        assert!(check_base("ftp://art.example.com").is_err());
+        assert!(check_base("art.example.com").is_err());
+        assert!(check_base("https://u:p@art.example.com/").is_err());
+        assert!(check_base("http://u@127.0.0.1/").is_err());
     }
 }

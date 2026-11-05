@@ -93,7 +93,28 @@ fn spawn(
     input: Option<&[u8]>,
     env: &[(String, String)],
 ) -> Result<std::process::Child, Failure> {
-    let mut child = Command::new(bin)
+    spawn_env(bin, args, input, env, None)
+}
+
+/// `spawn`; with `keep_only`, the child's environment is only those of
+/// this process's variables (plus `env`).
+fn spawn_env(
+    bin: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    env: &[(String, String)],
+    keep_only: Option<&[&str]>,
+) -> Result<std::process::Child, Failure> {
+    let mut cmd = Command::new(bin);
+    if let Some(keep) = keep_only {
+        cmd.env_clear();
+        for k in keep {
+            if let Some(v) = std::env::var_os(k) {
+                cmd.env(k, v);
+            }
+        }
+    }
+    let mut child = cmd
         .args(args)
         .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(if input.is_some() {
@@ -235,6 +256,22 @@ pub fn stream_input(
 ) -> (Option<i32>, Result<(), Failure>) {
     match spawn(bin, args, input, &[]) {
         Ok(child) => pump(child, Some(Instant::now() + timeout), cancel, false, sink),
+        Err(f) => (None, Err(f)),
+    }
+}
+
+/// `stream_input` with no cancel and a child environment of only `keep`
+/// (of this process's variables): curl to Artifactory.
+pub fn stream_input_only_env(
+    bin: &Path,
+    args: &[&str],
+    keep: &[&str],
+    input: Option<&[u8]>,
+    timeout: Duration,
+    sink: &mut dyn FnMut(Pipe, &[u8]),
+) -> (Option<i32>, Result<(), Failure>) {
+    match spawn_env(bin, args, input, &[], Some(keep)) {
+        Ok(child) => pump(child, Some(Instant::now() + timeout), None, false, sink),
         Err(f) => (None, Err(f)),
     }
 }

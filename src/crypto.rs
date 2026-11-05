@@ -637,6 +637,173 @@ mod tests {
         assert!(decrypt_with(&K, b"[]").is_none());
     }
 
+    use crate::transfer::tests::FakeVault;
+
+    /// A vault whose every call fails (no Keychain, a locked one).
+    struct NoVault;
+    impl Vault for NoVault {
+        fn get(&self, _: &str, _: &str) -> Result<Option<String>, String> {
+            Err("keychain locked".into())
+        }
+        fn set(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+            Err("keychain locked".into())
+        }
+        fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+            Err("keychain locked".into())
+        }
+    }
+
+    /// Reads work, writes fail.
+    struct ReadOnlyVault(FakeVault);
+    impl Vault for ReadOnlyVault {
+        fn get(&self, s: &str, a: &str) -> Result<Option<String>, String> {
+            self.0.get(s, a)
+        }
+        fn set(&self, _: &str, _: &str, _: &str) -> Result<(), String> {
+            Err("write refused".into())
+        }
+        fn delete(&self, s: &str, a: &str) -> Result<(), String> {
+            self.0.delete(s, a)
+        }
+    }
+
+    const ACC: &str = "db-key-0123456789ab";
+
+    fn data_dir(name: &str, key: Option<&[u8; 32]>, key_file: Option<&[u8; 32]>) -> PathBuf {
+        let d = crate::paths::test_dir(name);
+        if let Some(k) = key {
+            std::fs::write(d.join("items.json"), encrypt_with(k, b"[]").unwrap()).unwrap();
+        }
+        if let Some(f) = key_file {
+            std::fs::write(d.join(KEY_FILE), key_file_text(f)).unwrap();
+        }
+        d
+    }
+
+    fn item(v: &FakeVault) -> Option<[u8; 32]> {
+        v.get(KEY_SERVICE, ACC).unwrap().and_then(|t| parse_key(&t))
+    }
+
+    #[test]
+    fn a_key_file_moves_into_the_keychain_once_proved_and_is_deleted() {
+        let d = data_dir("kc-migrate", Some(&K), Some(&K));
+        let v = FakeVault::default();
+        let st = resolve(&d, ACC, &v, Mode::Owner);
+        assert_eq!(st.source, Source::Keychain);
+        assert_eq!(st.key(), Some(K));
+        assert_eq!(item(&v), Some(K));
+        assert!(!d.join(KEY_FILE).exists(), ".key deleted");
+        assert!(st.note.contains("checked against items.json"), "{}", st.note);
+        assert!(!st.note.contains(&key_file_text(&K)), "no key material in the note");
+        // Next start: the item alone.
+        let st = resolve(&d, ACC, &v, Mode::Owner);
+        assert_eq!((st.source, st.key()), (Source::Keychain, Some(K)));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_client_never_moves_the_key_file() {
+        let d = data_dir("kc-client", Some(&K), Some(&K));
+        let v = FakeVault::default();
+        let st = resolve(&d, ACC, &v, Mode::ReadOnly);
+        assert_eq!((st.source, st.key()), (Source::KeyFile, Some(K)));
+        assert!(d.join(KEY_FILE).exists());
+        assert_eq!(item(&v), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn any_failure_keeps_the_key_file_and_uses_it() {
+        // The write fails.
+        let d = data_dir("kc-fail-write", Some(&K), Some(&K));
+        let v = ReadOnlyVault(FakeVault::default());
+        let st = resolve(&d, ACC, &v, Mode::Owner);
+        assert_eq!((st.source, st.key()), (Source::KeyFile, Some(K)));
+        assert!(d.join(KEY_FILE).exists());
+        assert!(st.note.starts_with("could not move .key into the Keychain"), "{}", st.note);
+        let _ = std::fs::remove_dir_all(&d);
+        // No Keychain at all.
+        let d = data_dir("kc-fail-none", Some(&K), Some(&K));
+        let st = resolve(&d, ACC, &NoVault, Mode::Owner);
+        assert_eq!((st.source, st.key()), (Source::KeyFile, Some(K)));
+        assert!(d.join(KEY_FILE).exists());
+        let _ = std::fs::remove_dir_all(&d);
+        // A .key that does not open the data is not moved.
+        let d = data_dir("kc-fail-wrong", Some(&K), Some(&[8u8; 32]));
+        let v = FakeVault::default();
+        let st = resolve(&d, ACC, &v, Mode::Owner);
+        assert_eq!(st.source, Source::KeyFile);
+        assert!(d.join(KEY_FILE).exists());
+        assert_eq!(item(&v), None, "the item is not left behind");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn no_keychain_and_no_key_file_keeps_the_store_closed() {
+        let d = data_dir("kc-closed", Some(&K), None);
+        let st = resolve(&d, ACC, &NoVault, Mode::Owner);
+        assert_eq!((st.source, st.key()), (Source::Closed, None));
+        assert!(st.note.contains("the store stays closed"), "{}", st.note);
+        // An empty dir does not get a key file either.
+        let e = data_dir("kc-closed-empty", None, None);
+        let st = resolve(&e, ACC, &NoVault, Mode::Owner);
+        assert_eq!(st.source, Source::Closed);
+        assert!(!e.join(KEY_FILE).exists());
+        let _ = std::fs::remove_dir_all(&d);
+        let _ = std::fs::remove_dir_all(&e);
+    }
+
+    #[test]
+    fn encrypted_data_never_gets_a_fresh_key_and_an_opening_item_is_never_overwritten() {
+        // Data, no item, no .key: closed, nothing written.
+        let d = data_dir("kc-noitem", Some(&K), None);
+        let v = FakeVault::default();
+        let st = resolve(&d, ACC, &v, Mode::Owner);
+        assert_eq!(st.source, Source::Closed);
+        assert_eq!(st.note, no_item_line(ACC));
+        assert!(st.note.contains("pluck store recover") && st.note.contains("pluck store import"));
+        assert_eq!(item(&v), None);
+        // An item that does not open the data: closed, item untouched.
+        v.set(KEY_SERVICE, ACC, &key_file_text(&[4u8; 32])).unwrap();
+        let st = resolve(&d, ACC, &v, Mode::Owner);
+        assert_eq!(st.source, Source::Closed);
+        assert_eq!(st.note, wrong_item_line(ACC));
+        assert_eq!(item(&v), Some([4u8; 32]));
+        // The right item: open.
+        v.set(KEY_SERVICE, ACC, &key_file_text(&K)).unwrap();
+        assert_eq!(resolve(&d, ACC, &v, Mode::Owner).key(), Some(K));
+        // An item that opens the data and a different stale .key: the item
+        // wins and neither is changed.
+        std::fs::write(d.join(KEY_FILE), key_file_text(&[6u8; 32])).unwrap();
+        let st = resolve(&d, ACC, &v, Mode::Owner);
+        assert_eq!((st.source, st.key()), (Source::Keychain, Some(K)));
+        assert_eq!(item(&v), Some(K));
+        assert!(d.join(KEY_FILE).exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_fresh_dir_gets_a_new_key_only_from_the_owner() {
+        let d = data_dir("kc-fresh", None, None);
+        let v = FakeVault::default();
+        let st = resolve(&d, ACC, &v, Mode::ReadOnly);
+        assert_eq!(st.source, Source::Closed);
+        assert_eq!(item(&v), None);
+        let st = resolve(&d, ACC, &v, Mode::Owner);
+        assert_eq!(st.source, Source::Keychain);
+        assert_eq!(item(&v), st.key());
+        assert!(!d.join(KEY_FILE).exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_debug_form_hides_the_key() {
+        let st = KeyState::with(K, Source::Test, ACC, "n".into());
+        let dbg = format!("{st:?}");
+        assert!(dbg.contains("(hidden)"));
+        assert!(!dbg.contains("7, 7"));
+    }
+
     #[test]
     fn hex_round_trip() {
         let bytes: Vec<u8> = (0..=255).collect();

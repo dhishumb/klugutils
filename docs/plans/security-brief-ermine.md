@@ -47,7 +47,9 @@ or drop it (`git stash drop`), as you see fit.
    and the config files are 0755/0644 today), tightened on start. Logs
    never carry URLs with query strings, page or form data, cookies, or
    auth. One-hour retention for `ermine.log` and the CEF log, with
-   errors kept 24 hours.
+   errors kept 24 hours (Tatami 1.3.4's rules: a
+   record keeps its continuation lines; a panic hook writes a stamped
+   ERROR line first).
 6. **Egress, in `docs/security.md`.** Chromium's background services
    (Safe Browsing, spellcheck downloads, the component updater, metrics,
    crash reporting, DNS prefetch, network prediction, domain

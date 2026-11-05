@@ -176,6 +176,7 @@ struct SettingsApp {
     busy: bool,
     message: Option<(bool, String)>,
     reload_due: Option<Instant>,
+    security: crate::settings_security::Security,
 }
 
 impl SettingsApp {
@@ -211,6 +212,7 @@ impl SettingsApp {
             busy: false,
             message: None,
             reload_due: None,
+            security: Default::default(),
         }
     }
 
@@ -414,6 +416,7 @@ impl eframe::App for SettingsApp {
                     self.form.kludge(ui, &mut self.cfg, &mut edits);
                     self.form.artifactory(ui, &mut self.cfg, &mut edits);
                     settings::appearance(ui, &mut self.cfg, &mut edits);
+                    self.security.ui(ui);
                     op = self.daemon_section(ui, &v);
                     about_section(ui);
                     ui.add_space(8.0);
