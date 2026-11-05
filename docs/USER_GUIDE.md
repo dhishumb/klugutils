@@ -98,7 +98,9 @@ launchd agent for daily use.
 
 The log is `~/.local/state/tatami/log/tatamid.log` under launchd
 (`RUST_LOG=debug` in the agent's environment for more; the plist is
-`~/Library/LaunchAgents/com.vgupta.tatami.plist`).
+`~/Library/LaunchAgents/com.vgupta.tatami.plist`). It keeps the last
+hour only: copy what you need soon after something goes wrong. It names
+apps by bundle id and never holds a window title.
 
 ## How tatami sees your desk
 

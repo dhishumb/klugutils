@@ -8,6 +8,7 @@
 
 mod handoff;
 mod ipc;
+mod logtrim;
 mod signals;
 mod watch;
 
@@ -75,6 +76,7 @@ struct Daemon {
     state_path: PathBuf,
     dirty_since: Option<Instant>,
     last_periodic: Instant,
+    last_log_trim: Instant,
     last_saved: Vec<u8>,
     tap_installed: bool,
     /// Set by outcomes; acted on by `step` after the borrow is released.
@@ -121,6 +123,7 @@ fn main() {
     let (tx, rx) = channel::<MainMsg>();
 
     tighten_modes();
+    trim_log();
     let sock = socket_path();
     let ipc = listen(sock.clone(), tx.clone(), wake.clone(), adopt.is_some());
     if let Err(e) = signals::start(tx.clone(), wake.clone()) {
@@ -270,6 +273,7 @@ fn main() {
         state_path,
         dirty_since: Some(now),
         last_periodic: now,
+        last_log_trim: now,
         last_saved: Vec::new(),
         tap_installed: false,
         want_reload: false,
@@ -363,8 +367,11 @@ fn tighten_modes() {
 fn init_logging() {
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // Colour only for a terminal: in the log file the codes are noise
+    // that breaks every grep.
     tracing_subscriber::fmt()
         .with_env_filter(filter)
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
         .with_target(false)
         .compact()
         .init();
@@ -1029,6 +1036,13 @@ impl Daemon {
         } else {
             due = Some(due.map_or(periodic, |d| d.min(periodic)));
         }
+        let trim = self.last_log_trim + logtrim::EVERY;
+        if trim <= now {
+            self.last_log_trim = now;
+            trim_log();
+        } else {
+            due = Some(due.map_or(trim, |d| d.min(trim)));
+        }
         self.main_loop.set_timer(due);
     }
 
@@ -1149,9 +1163,23 @@ fn timestamp_name() -> String {
     format!("auto-{secs}")
 }
 
-/// RFC 3339 in UTC without pulling in a time crate.
+/// Cut the log to its last hour (`logtrim`).
+fn trim_log() {
+    let cutoff = rfc3339_at(std::time::SystemTime::now() - logtrim::KEEP);
+    match logtrim::trim(&tatami_state::log_path(), &cutoff) {
+        Ok(0) => {}
+        Ok(n) => tracing::debug!(bytes = n, "log: dropped lines older than an hour"),
+        Err(e) => tracing::warn!("log not trimmed: {e}"),
+    }
+}
+
 fn rfc3339_now() -> String {
-    let secs = std::time::SystemTime::now()
+    rfc3339_at(std::time::SystemTime::now())
+}
+
+/// RFC 3339 in UTC without pulling in a time crate.
+fn rfc3339_at(t: std::time::SystemTime) -> String {
+    let secs = t
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0) as i64;

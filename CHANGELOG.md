@@ -8,6 +8,11 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ### Security
 
+- **The log keeps the last hour.** It grew for as long as tatami ran
+  (weeks, here), and even without titles a long log is a record of
+  which apps were in use when. The daemon now cuts lines older than an
+  hour, on start and every 5 minutes. The file is also plain text now:
+  colour codes are written only to a terminal, so `grep` works on it.
 - **A new signing key is for codesign only.** `install.sh` imported the
   `tatami-codesign` key with `-A`, which lets every app on the Mac sign
   with it without asking; whatever that identity signs gets tatami's

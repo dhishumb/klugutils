@@ -11,7 +11,7 @@ process, so a scanner's finding can be checked against it.
 | Path | What | Mode |
 |---|---|---|
 | `~/.local/state/tatami/` (`$TATAMI_STATE_DIR`, `$XDG_STATE_HOME/tatami`) | `state.json`, `desks/*.json`, `profiles/*.json`: the layout, with each window's bundle id and **title** (titles match windows back to their tiles after a restart) | dirs `0700`, files `0600` |
-| `~/.local/state/tatami/log/tatamid.log` | the daemon's log (launchd's stdout and stderr) | `0600` |
+| `~/.local/state/tatami/log/tatamid.log` | the daemon's log (launchd's stdout and stderr), the last hour only: the daemon cuts older lines on start and every 5 minutes | `0600` |
 | `~/.config/tatami/` (`$XDG_CONFIG_HOME/tatami`, `$TATAMI_CONFIG`) | `config.toml`, `keymaps/` | dirs `0700`, files `0600` |
 | `~/.tatami/run/` (`$XDG_RUNTIME_DIR/tatami`, `$TATAMI_SOCK`) | `sock` (the control socket), `swap-status`, the hot-swap manifest (a layout, for the one image it is handed to, then deleted) | dir `0700`, files `0600` |
 
@@ -26,6 +26,9 @@ Nothing is encrypted at rest: there is no secret to protect, only window
 titles, and the files are the user's alone. There is no database.
 
 ## What the log may say
+
+Only the last hour of it exists (`tatamid/src/logtrim.rs`): kept longer,
+even a log without titles is a diary of which apps were used when.
 
 Counts, ids, kinds, bundle ids, frames, workspace names and errors.
 Never a window title (it can be a document name, a URL or a mail
