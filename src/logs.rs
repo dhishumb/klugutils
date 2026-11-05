@@ -1,9 +1,12 @@
-//! Log retention: `logs/issei.log` keeps one hour of lines, a day of
-//! `ERROR` and panic lines, trimmed from the front in place on start
+//! Log retention: `logs/issei.log` keeps one hour of records, a day of
+//! `ERROR` and panic records, trimmed from the front in place on start
 //! and every five minutes; any other file left in `logs/` goes after a
-//! day. The one standard of the dhishumb tools (Tatami first). App
-//! output is never written here: it lives in the Run tab's ring and on
-//! a headless launch's stdout.
+//! day. A record is a stamped line with the unstamped lines after it
+//! (a backtrace). Rust's own panic message carries no stamp, so a panic
+//! hook writes a stamped `ERROR … panic: …` record first. The one
+//! standard of the dhishumb tools (Tatami first). App output is never
+//! written here: it lives in the Run tab's ring and on a headless
+//! launch's stdout.
 
 use std::{
     io::{Read, Seek, Write},
@@ -33,31 +36,81 @@ fn stamp(line: &str) -> Option<DateTime<Utc>> {
         .map(|t| t.with_timezone(&Utc))
 }
 
-fn is_error(line: &str) -> bool {
-    let head: String = line.chars().take(64).collect();
-    head.contains("ERROR") || line.contains("panicked")
+/// The level token of a stamped `tracing` line: `<stamp>  <LEVEL> …`.
+fn level(line: &str) -> Option<&str> {
+    line.split_whitespace().nth(1)
 }
 
-/// Which lines of `text` stay at `now`: each timestamped line with its
-/// continuation lines, by its own age and kind.
+/// A record (its stamped line and what follows it) that stays a day:
+/// `ERROR` level, or a panic anywhere in it. An `INFO` line that
+/// merely says "ERROR" is not one.
+fn long_lived(record: &str) -> bool {
+    level(record) == Some("ERROR") || record.contains("panicked at ")
+}
+
+/// Which records of `text` stay at `now`: each stamped line with the
+/// unstamped lines after it, by its own age and kind.
 pub fn keep(text: &str, now: DateTime<Utc>) -> (String, Trimmed) {
     let mut out = String::with_capacity(text.len());
     let mut t = Trimmed::default();
-    let mut keeping = false;
+    let mut record = String::new();
+    let mut at: Option<DateTime<Utc>> = None;
+    let flush =
+        |record: &mut String, at: Option<DateTime<Utc>>, out: &mut String, t: &mut Trimmed| {
+            if record.is_empty() {
+                return;
+            }
+            let lines = record.matches('\n').count().max(1);
+            let keep = match at {
+                Some(at) => {
+                    let age = (now - at).to_std().unwrap_or_default();
+                    age <= if long_lived(record) {
+                        KEEP_ERRORS
+                    } else {
+                        KEEP
+                    }
+                }
+                // Lines before the first stamp: nothing to date them by.
+                None => false,
+            };
+            if keep {
+                out.push_str(record);
+                t.kept += lines;
+            } else {
+                t.dropped += lines;
+            }
+            record.clear();
+        };
     for line in text.split_inclusive('\n') {
-        if let Some(at) = stamp(line) {
-            let age = (now - at).to_std().unwrap_or_default();
-            let limit = if is_error(line) { KEEP_ERRORS } else { KEEP };
-            keeping = age <= limit;
+        if let Some(s) = stamp(line) {
+            flush(&mut record, at, &mut out, &mut t);
+            at = Some(s);
         }
-        if keeping {
-            out.push_str(line);
-            t.kept += 1;
-        } else {
-            t.dropped += 1;
-        }
+        record.push_str(line);
     }
+    flush(&mut record, at, &mut out, &mut t);
     (out, t)
+}
+
+/// Log every panic as a stamped `ERROR` record (`panic: <message> at
+/// <file:line>`) before whatever hook was there runs, so the file has
+/// a dated line the trim keeps for a day; Rust's own message has no
+/// stamp and would count as old.
+pub fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "panic".to_string());
+        match info.location() {
+            Some(l) => tracing::error!("panic: {msg} at {}:{}", l.file(), l.line()),
+            None => tracing::error!("panic: {msg}"),
+        }
+        prev(info);
+    }));
 }
 
 /// Trim `path` in place (the file stays the same inode, so a writer
@@ -138,23 +191,41 @@ mod tests {
     fn an_hour_of_lines_a_day_of_errors_and_continuations_follow_their_line() {
         let now = Utc::now();
         let text = [
+            "undated line before any stamp\n".to_string(),
             at(now, 2 * 3600, "WARN", "old warn"),
             "    continuation of old warn\n".to_string(),
             at(now, 2 * 3600, "ERROR", "old error"),
             "    its continuation\n".to_string(),
             at(now, 25 * 3600, "ERROR", "ancient error"),
             at(now, 30 * 60, "WARN", "recent warn"),
-            at(now, 30 * 60, "INFO", "thread 'main' panicked at x"),
-            at(now, 2 * 3600, "INFO", "thread 'main' panicked at y"),
+            at(now, 2 * 3600, "INFO", "it said ERROR in passing"),
+            at(now, 2 * 3600, "ERROR", "panic: boom at src/x.rs:1"),
+            "thread 'main' panicked at src/x.rs:1:\n".to_string(),
+            "stack backtrace:\n".to_string(),
+            "   0: issei::x\n".to_string(),
+            at(now, 2 * 3600, "INFO", "old info"),
+            "thread 'other' panicked at y\n".to_string(),
         ]
         .concat();
         let (kept, t) = keep(&text, now);
-        assert_eq!((t.kept, t.dropped), (5, 3), "{kept}");
+        assert_eq!((t.kept, t.dropped), (9, 5), "{kept}");
+        assert!(!kept.contains("undated line"));
         assert!(!kept.contains("old warn"));
         assert!(kept.contains("old error") && kept.contains("its continuation"));
         assert!(!kept.contains("ancient error"));
         assert!(kept.contains("recent warn"));
-        assert!(kept.contains("panicked at x") && kept.contains("panicked at y"));
+        assert!(
+            !kept.contains("in passing"),
+            "INFO that mentions ERROR is not an error"
+        );
+        assert!(
+            kept.contains("panic: boom") && kept.contains("   0: issei::x"),
+            "the whole record"
+        );
+        assert!(
+            kept.contains("old info") && kept.contains("panicked at y"),
+            "a record with a panic in it"
+        );
         // Trim in place keeps the inode and the mode.
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let dir = tempfile::tempdir().unwrap();
@@ -173,7 +244,7 @@ mod tests {
         assert_eq!(
             trim(&p, now).unwrap(),
             Trimmed {
-                kept: 5,
+                kept: 9,
                 dropped: 0
             }
         );

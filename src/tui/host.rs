@@ -24,6 +24,10 @@ pub fn run_tui() -> anyhow::Result<()> {
         .with(TuiLogLayer::new(bus.sender()))
         .with(file_layer)
         .init();
+    // A panic reaches the file as a stamped ERROR record (the TUI's own
+    // hook, installed later, wraps this one and routes the panic to the
+    // Logs view as well).
+    crate::logs::install_panic_hook();
 
     let ws = Workspace::open()?.shared();
     let tx = bus.sender();

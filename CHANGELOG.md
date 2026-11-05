@@ -7,6 +7,26 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [2.0.1] — 2026-11-05
+
+**2.0.1** (patch): a panic reaches the log as a dated record, and the
+log trim keeps whole records.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.0.1 && ./scripts/install.sh
+--upgrade`. Nothing to run.
+
+### Fixed
+- **A panic's message was dropped by the next log trim**: Rust's own
+  panic line has no timestamp, so it counted as older than an hour. A
+  panic hook now writes a stamped `ERROR … panic: <message> at
+  <file:line>` record first.
+- **The trim works by record**: a stamped line with the unstamped lines
+  after it (a backtrace) stays or goes together. A record is kept a day
+  when its level is `ERROR` or it contains `panicked at `; an `INFO`
+  line that merely mentions ERROR is not.
+
 ## [2.0.0] — 2026-11-05
 
 **2.0.0** (major): the store is encrypted at rest (SQLCipher, key in the
