@@ -207,3 +207,12 @@ a status `{"recovery": "sealed"|"stale"|"none", "recipient", "sealed_to",
   (dev.dhishumb.issei / <account>): …`. `issei store unlock` is the
   human's step; Pluck never runs it. install.sh ends with a foreground
   `issei doctor --apply`, so the one prompt comes at install.
+- **Issei 2.0.3: safe upgrade.** `issei store check [--json]` (exit 1 when
+  something stands in the way; `--json` is non-interactive, so Pluck may
+  call it): `{"path","exists","encrypted","schema","schema_wanted",
+  "tables","rows","key_account","key_readable","key_error","holders":
+  [{"pid","what"}],"dry_run","would_encrypt","would_migrate_schema",
+  "backup","ok","reason"}`. New STORE_CLOSED prefix (a "retry later"
+  hint): `issei: the store is in use by`. Backups `issei.db.pre-<version>`
+  (newest two). The installer stages `issei.new`, proves the key with
+  `store check`, swaps by rename, and puts `issei.prev` back on failure.
