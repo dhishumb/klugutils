@@ -6,7 +6,7 @@ The one place to check (kept by Pluck's session). The standard is
 | Product | Version | State | Upgrade (in its repo) |
 |---|---|---|---|
 | Tatami | 1.3.4 | done | `cd ~/source/rust/aerospace && git pull && scripts/install.sh --upgrade` |
-| Issei | 2.0.1 | done | `git fetch --tags && git checkout v2.0.1 && ./scripts/install.sh --upgrade` |
+| Issei | 2.0.2 | done (not installed; the one Keychain prompt comes at install) | `git fetch --tags && git checkout v2.0.2 && ./scripts/install.sh --upgrade` |
 | Pluck | 3.17.0 | done (installed here) | `git pull && ./scripts/install.sh --upgrade` |
 | Kludge | 7.0.0 tagged (not installed); 7.1.0 building | in progress; the user installs 7.1.0, which encrypts the store on first start | `git fetch --tags && git checkout v7.1.0 && ./scripts/install.sh --upgrade && kludge server restart` |
 | Ply | 3.0.2 | done (installed here; the user runs `ply store unlock` once, Always Allow) | `PLY_SKIP_MACAPP=1 ./scripts/install.sh --upgrade`, then `ply store unlock` |

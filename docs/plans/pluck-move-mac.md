@@ -195,3 +195,15 @@ a status `{"recovery": "sealed"|"stale"|"none", "recipient", "sealed_to",
   unlock`". The server gets the key from its starter as `--key-fd N`, so
   restarts never prompt; install.sh --upgrade runs `kludge db unlock` in
   the foreground before `kludge server restart`.
+- **Issei 2.0.2: the cdhash prompt.** Any call with `--json` reads the
+  Keychain with interaction off. Exit 1, one stderr line, for Pluck's
+  STORE_CLOSED list:
+  `issei: this build of issei is not yet allowed to read the store key from
+  the Keychain (account <account>); run once in a terminal: issei store
+  unlock` (errSecAuthFailed, errSecUserCanceled) and `issei: the login
+  keychain is locked, so the store key cannot be read (account <account>);
+  unlock it and run issei again` (errSecInteractionNotAllowed). Other
+  OSStatus: `issei: the store's key could not be read from the Keychain
+  (dev.dhishumb.issei / <account>): …`. `issei store unlock` is the
+  human's step; Pluck never runs it. install.sh ends with a foreground
+  `issei doctor --apply`, so the one prompt comes at install.
