@@ -59,33 +59,73 @@ pub fn write_with_backup(target: &Path, text: &str) -> std::io::Result<Backup> {
     })
 }
 
-/// Put the original back: rename the backup over the target, or delete
-/// the target when there was no original. Idempotent: a backup that is
-/// gone while the target no longer holds what issei wrote was put back
-/// already. A backup that is gone while the target *is* still issei's
-/// file is an error (the original is lost), never a success.
-pub fn restore(b: &Backup) -> std::io::Result<()> {
+/// What a restore finds a journaled file in, and so what it will do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileState {
+    /// The backup is there: it goes back over the target.
+    Backup,
+    /// There was no original and issei's file is there: it is deleted.
+    Delete,
+    /// Nothing to do: the backup is gone and the target no longer holds
+    /// what issei wrote (put back by hand, or edited since), or there
+    /// was no original and the file is gone already.
+    Resolved,
+    /// The backup is gone and the target still holds what issei wrote:
+    /// the original is lost. A restore reports an error for it.
+    Lost,
+}
+
+impl FileState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FileState::Backup => "backup",
+            FileState::Delete => "delete",
+            FileState::Resolved => "resolved",
+            FileState::Lost => "lost",
+        }
+    }
+}
+
+/// Look, without touching anything.
+pub fn inspect(b: &Backup) -> FileState {
     match &b.backup {
-        Some(bak) if bak.exists() => std::fs::rename(bak, &b.target),
-        Some(bak) => {
+        Some(bak) if bak.exists() => FileState::Backup,
+        Some(_) => {
             let still_ours = match (&b.written, std::fs::read(&b.target)) {
                 (Some(w), Ok(bytes)) => &fingerprint(&bytes) == w,
                 _ => false,
             };
             if still_ours {
-                Err(std::io::Error::other(format!(
-                    "backup {} is gone and the file still holds what issei wrote; the original is lost",
-                    bak.display()
-                )))
+                FileState::Lost
             } else {
-                Ok(()) // already restored (or changed by hand since)
+                FileState::Resolved
             }
         }
-        None => match std::fs::remove_file(&b.target) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        None if b.target.exists() => FileState::Delete,
+        None => FileState::Resolved,
+    }
+}
+
+/// Put the original back: rename the backup over the target, or delete
+/// the target when there was no original. `Ok(true)` when something was
+/// done, `Ok(false)` when it was [`FileState::Resolved`] already.
+/// Idempotent. A [`FileState::Lost`] file is an error, never a success.
+pub fn restore(b: &Backup) -> std::io::Result<bool> {
+    match inspect(b) {
+        FileState::Backup => {
+            std::fs::rename(b.backup.as_ref().expect("backup"), &b.target)?;
+            Ok(true)
+        }
+        FileState::Delete => match std::fs::remove_file(&b.target) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
         },
+        FileState::Resolved => Ok(false),
+        FileState::Lost => Err(std::io::Error::other(format!(
+            "backup {} is gone and the file still holds what issei wrote; the original is lost",
+            b.backup.as_ref().expect("backup").display()
+        ))),
     }
 }
 
@@ -94,6 +134,12 @@ pub fn restore(b: &Backup) -> std::io::Result<()> {
 pub struct Restored {
     /// `.env` files put back.
     pub files: usize,
+    /// Journaled files found back already (put back by hand, or
+    /// changed since): nothing done, and not a failure.
+    pub resolved: usize,
+    /// Journaled files whose original is lost (`FileState::Lost`): an
+    /// error each in a real restore.
+    pub lost: usize,
     /// Process groups stopped (apps a crashed run left running).
     pub stopped: usize,
     /// Runs left alone because the issei that started them is still
@@ -112,6 +158,9 @@ impl Restored {
             "restored {} file(s), stopped {} app(s)",
             self.files, self.stopped
         );
+        if self.resolved > 0 {
+            s.push_str(&format!(", {} file(s) back already", self.resolved));
+        }
         if self.skipped > 0 {
             s.push_str(&format!(", skipped {} run(s) still running", self.skipped));
         }
@@ -133,6 +182,8 @@ pub struct RunPlan {
     /// program journaled for them (see [`child::looks_like`]); the
     /// ones a restore signals.
     pub live: Vec<u32>,
+    /// What each of `run.backups` is in, in the same order.
+    pub states: Vec<FileState>,
 }
 
 impl RunPlan {
@@ -159,10 +210,12 @@ pub fn restore_plan(db: &crate::db::Db) -> anyhow::Result<Vec<RunPlan>> {
                 .filter(|p| child::looks_like(p.pid, &p.program))
                 .map(|p| p.pid)
                 .collect();
+            let states = run.backups.iter().map(inspect).collect();
             RunPlan {
                 run,
                 owner_alive,
                 live,
+                states,
             }
         })
         .collect())
@@ -198,8 +251,16 @@ fn select(plans: Vec<RunPlan>, only: Option<&[i64]>) -> anyhow::Result<Vec<RunPl
 /// the would-be ones; nothing is touched.
 pub fn restore_dry_run(db: &crate::db::Db, only: Option<&[i64]>) -> anyhow::Result<Restored> {
     let runs = select(restore_plan(db)?, only)?;
+    let count = |want: &dyn Fn(FileState) -> bool| -> usize {
+        crashed(&runs)
+            .flat_map(|p| p.states.iter())
+            .filter(|s| want(**s))
+            .count()
+    };
     Ok(Restored {
-        files: crashed(&runs).map(|p| p.run.backups.len()).sum(),
+        files: count(&|s| matches!(s, FileState::Backup | FileState::Delete)),
+        resolved: count(&|s| s == FileState::Resolved),
+        lost: count(&|s| s == FileState::Lost),
         stopped: crashed(&runs).map(|p| p.live.len()).sum(),
         skipped: runs.iter().filter(|p| p.skip()).count(),
         errors: Vec::new(),
@@ -258,12 +319,17 @@ pub fn restore_runs(
         let mut failed = false;
         for b in &plan.run.backups {
             match restore(b) {
-                Ok(()) => {
-                    out.files += 1;
+                Ok(done) => {
+                    if done {
+                        out.files += 1;
+                    } else {
+                        out.resolved += 1;
+                    }
                     db.run_drop_backup(plan.run.run_id, &b.target)?;
                 }
                 Err(e) => {
                     failed = true;
+                    out.lost += 1;
                     out.errors.push(format!("{}: {e}", b.target.display()));
                 }
             }
@@ -301,10 +367,10 @@ mod tests {
             std::fs::read_to_string(b.backup.as_ref().unwrap()).unwrap(),
             "ORIGINAL=1\n"
         );
-        restore(&b).unwrap();
+        assert!(restore(&b).unwrap());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "ORIGINAL=1\n");
         assert!(!backup_path(&target).exists());
-        restore(&b).unwrap(); // idempotent
+        assert!(!restore(&b).unwrap(), "idempotent: nothing to do");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "ORIGINAL=1\n");
     }
 
@@ -416,7 +482,8 @@ mod tests {
             ..b.clone()
         };
         std::fs::write(&target, "NEW=2\n").unwrap();
-        restore(&old).unwrap();
+        assert_eq!(inspect(&old), FileState::Resolved);
+        assert!(!restore(&old).unwrap());
     }
 
     #[test]
@@ -445,8 +512,13 @@ mod tests {
         .unwrap();
         db.run_disown(run).unwrap();
         std::fs::remove_file(backup_path(&bad)).unwrap();
+        // The dry run already says which file is lost.
+        let dry = restore_dry_run(&db, None).unwrap();
+        assert_eq!((dry.files, dry.resolved, dry.lost), (1, 0, 1));
+        assert!(dry.errors.is_empty());
+        assert_eq!(dry.runs[0].states, vec![FileState::Lost, FileState::Backup]);
         let r = restore_open_runs(&db, std::time::Duration::from_millis(10)).unwrap();
-        assert_eq!((r.files, r.stopped), (1, 0));
+        assert_eq!((r.files, r.lost, r.stopped), (1, 1, 0));
         assert_eq!(r.errors.len(), 1, "{:?}", r.errors);
         assert!(
             r.errors[0].starts_with(&bad.display().to_string()),
@@ -459,10 +531,15 @@ mod tests {
         assert_eq!(open[0].backups.len(), 1, "only the file that is not back");
         assert_eq!(open[0].backups[0].target, bad);
         assert!(open[0].pids.is_empty(), "the groups are done with");
-        // Fixed by hand (the original put back): the next restore closes it.
+        // Fixed by hand (the original put back): the next restore closes
+        // it, counting the file as back already, not as put back.
         std::fs::write(&bad, "ORIGINAL=1\n").unwrap();
         let r = restore_open_runs(&db, std::time::Duration::from_millis(10)).unwrap();
-        assert_eq!((r.files, r.errors.len()), (1, 0));
+        assert_eq!((r.files, r.resolved, r.lost, r.errors.len()), (0, 1, 0, 0));
+        assert_eq!(
+            r.line(),
+            "restored 0 file(s), stopped 0 app(s), 1 file(s) back already"
+        );
         assert!(db.runs_open().unwrap().is_empty());
     }
 
@@ -473,8 +550,10 @@ mod tests {
         let b = write_with_backup(&target, "A=1\n").unwrap();
         assert!(b.backup.is_none());
         assert!(target.exists());
-        restore(&b).unwrap();
+        assert_eq!(inspect(&b), FileState::Delete);
+        assert!(restore(&b).unwrap());
         assert!(!target.exists());
-        restore(&b).unwrap();
+        assert_eq!(inspect(&b), FileState::Resolved);
+        assert!(!restore(&b).unwrap());
     }
 }

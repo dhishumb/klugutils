@@ -226,6 +226,8 @@ pub fn restore_json(r: &crate::launch::envwrite::Restored, dry_run: bool) -> Val
     json!({
         "dry_run": dry_run,
         "restored": r.files,
+        "resolved": r.resolved,
+        "lost": r.lost,
         "stopped": r.stopped,
         "skipped": r.skipped,
         "errors": r.errors,
@@ -241,9 +243,10 @@ fn run_plan_json(p: &crate::launch::envwrite::RunPlan) -> Value {
         "started_at": run.started_at,
         "owner": run.owner_pid.map(|pid| json!({"pid": pid, "alive": p.owner_alive})),
         "action": if p.skip() { "skip" } else { "restore" },
-        "files": run.backups.iter().map(|b| json!({
+        "files": run.backups.iter().zip(&p.states).map(|(b, st)| json!({
             "target": b.target,
             "backup": b.backup,
+            "state": st.as_str(),
         })).collect::<Vec<_>>(),
         "apps": run.pids.iter().map(|q| json!({
             "app": q.app_id,
@@ -267,9 +270,20 @@ pub fn run_plan_text(p: &crate::launch::envwrite::RunPlan) -> String {
             run.owner_pid.unwrap_or_default()
         )
     } else {
+        use crate::launch::envwrite::FileState;
+        let n = |want: FileState| p.states.iter().filter(|s| **s == want).count();
+        let mut files = format!(
+            "{} .env file(s) to put back",
+            n(FileState::Backup) + n(FileState::Delete)
+        );
+        if n(FileState::Resolved) > 0 {
+            files.push_str(&format!(", {} back already", n(FileState::Resolved)));
+        }
+        if n(FileState::Lost) > 0 {
+            files.push_str(&format!(", {} LOST (backup gone)", n(FileState::Lost)));
+        }
         format!(
-            "{who}: {} .env file(s) to put back, {} of {} app(s) still running; would restore",
-            run.backups.len(),
+            "{who}: {files}, {} of {} app(s) still running; would restore",
             p.live.len(),
             run.pids.len()
         )

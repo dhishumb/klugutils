@@ -666,7 +666,7 @@ async fn teardown(
     let mut errors = Vec::new();
     for b in &r.backups {
         match envwrite::restore(b) {
-            Ok(()) => restored += 1,
+            Ok(_) => restored += 1,
             Err(e) => errors.push(format!("{}: {e}", b.target.display())),
         }
     }

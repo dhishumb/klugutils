@@ -7,6 +7,29 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [1.6.3] — 2026-11-04
+
+**1.6.3** (patch): `restore` says per file what it will do, and tells a
+file put back by hand from one it put back.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.6.3 && ./scripts/install.sh
+--upgrade`. Nothing to run.
+
+### Added
+- **`restore --json`: `files[].state`** on every file, in the dry run
+  too: `backup` (the backup goes back over it), `delete` (no original;
+  issei's file is deleted), `resolved` (back already: put back by hand
+  or changed since, nothing to do) or `lost` (the backup is gone and
+  the file still holds what issei wrote: an error in a real restore).
+  Two new counts next to `restored`: **`resolved`** and **`lost`**.
+  `restored` is now only files actually put back or deleted; a file
+  found back already was counted in it before. A dry run never fills
+  `errors` and exits 0; `lost` is how it warns. The plain dry run says
+  `…, 1 LOST (backup gone)` and the restore line `…, 1 file(s) back
+  already` when either applies.
+
 ## [1.6.2] — 2026-11-04
 
 **1.6.2** (patch): `restore` sees an app behind its interpreter, reports

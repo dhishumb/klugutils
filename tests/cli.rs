@@ -1086,8 +1086,28 @@ fn restore_reports_a_file_it_could_not_put_back_and_exits_1() {
     db.run_add_backup(run, &b).unwrap();
     db.run_disown(run).unwrap();
     drop(db);
-    // The backup vanished while issei's file is still in place.
+    // The backup vanished while issei's file is still in place. The dry
+    // run says so already (exit 0: nothing failed yet).
     std::fs::remove_file(b.backup.as_ref().unwrap()).unwrap();
+    let v = json_of(
+        &assert_cmd::Command::cargo_bin("issei")
+            .unwrap()
+            .env("ISSEI_HOME", home.path())
+            .args(["restore", "--dry-run", "--json"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(
+        (
+            v["restored"].as_u64(),
+            v["lost"].as_u64(),
+            v["resolved"].as_u64()
+        ),
+        (Some(0), Some(1), Some(0)),
+        "{v}"
+    );
+    assert_eq!(v["errors"], serde_json::json!([]));
+    assert_eq!(v["runs"][0]["files"][0]["state"], "lost", "{v}");
     let out = assert_cmd::Command::cargo_bin("issei")
         .unwrap()
         .env("ISSEI_HOME", home.path())
@@ -1097,6 +1117,7 @@ fn restore_reports_a_file_it_could_not_put_back_and_exits_1() {
     assert_eq!(out.get_output().status.code(), Some(1));
     let v: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
     assert_eq!(v["restored"], 0, "{v}");
+    assert_eq!(v["lost"], 1, "{v}");
     let errs = v["errors"].as_array().unwrap();
     assert_eq!(errs.len(), 1, "{v}");
     assert!(
@@ -1119,6 +1140,29 @@ fn restore_reports_a_file_it_could_not_put_back_and_exits_1() {
         String::from_utf8_lossy(&out.get_output().stdout).contains("errors:"),
         "{out:?}"
     );
+    // Fixed by hand: the next restore closes the run, and the file is
+    // `resolved`, not `restored`.
+    std::fs::write(&target, "ORIGINAL=1\n").unwrap();
+    let v = json_of(
+        &assert_cmd::Command::cargo_bin("issei")
+            .unwrap()
+            .env("ISSEI_HOME", home.path())
+            .args(["restore", "--json"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(
+        (
+            v["restored"].as_u64(),
+            v["resolved"].as_u64(),
+            v["lost"].as_u64()
+        ),
+        (Some(0), Some(1), Some(0)),
+        "{v}"
+    );
+    assert_eq!(v["runs"][0]["files"][0]["state"], "resolved", "{v}");
+    let db = issei::db::Db::open(home.path()).unwrap();
+    assert!(db.runs_open().unwrap().is_empty());
 }
 
 #[test]
@@ -1209,6 +1253,7 @@ fn restore_dry_run_and_json_tell_a_crashed_run_from_a_live_one() {
     assert_eq!(runs[0]["action"], "restore");
     assert!(runs[0]["owner"].is_null(), "disowned: {v}");
     assert_eq!(runs[0]["files"][0]["target"], target.display().to_string());
+    assert_eq!(runs[0]["files"][0]["state"], "backup");
     assert_eq!(runs[0]["apps"][0]["app"], "ghost");
     assert_eq!(runs[0]["apps"][0]["running"], false, "a reused pid: {v}");
     assert_eq!(runs[1]["run"], live);
