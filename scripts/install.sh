@@ -133,6 +133,12 @@ fi
 # On a machine with no local server the agent setting is pinned to acp
 # so a start never waits on servers that are not there; an explicit
 # setting is never changed. Creates the store on a fresh machine.
+# This is also the one foreground open of the store by the new binary:
+# a rebuilt issei is a new binary to the Keychain (the item goes by
+# cdhash; the identity does not change that), so the one dialog it gets
+# ("Always Allow") comes here, at install time, and never in a program's
+# `--json` call (those read with interaction off and say to run
+# `issei store unlock` instead).
 echo
 "$BIN_DIR/issei" doctor --apply 2>&1 | sed 's/^/    /' || warn "doctor did not run (the TUI still works; try \`issei doctor\`)"
 

@@ -15,6 +15,17 @@
 //! (64 hex), which is what the tests do; the real store never does, and
 //! a release binary ignores the variable.
 //!
+//! **Every rebuild is a new binary to the Keychain** (Ply found it: with
+//! no team ID the item's ACL goes by cdhash, the `issei-codesign`
+//! identity notwithstanding). The first read by a new build gets one
+//! dialog ("Always Allow" asks for the login password); `install.sh`
+//! takes it by opening the store in the foreground, and `issei store
+//! unlock` does the same by hand. A call made with `--json` is a
+//! program's (Pluck's), so it reads with interaction off
+//! ([`set_interactive`]) and a refused read fails at once with
+//! [`Refused`], which says what to run, instead of a dialog nobody is
+//! there to answer.
+//!
 //! Without a reachable Keychain the store is not opened. There is no
 //! plaintext fallback and no key file.
 
@@ -28,6 +39,45 @@ pub const SERVICE: &str = "dev.dhishumb.issei";
 pub const REAL_ACCOUNT: &str = "db-key";
 /// The debug-only override for scratch stores.
 pub const TEST_KEY_VAR: &str = "ISSEI_TEST_KEY";
+
+/// The Keychain holds the key but did not hand it over. Each is one
+/// line naming the account and what to do; a program (Pluck) matches
+/// the start of the line, so the wording is part of the CLI contract.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Refused {
+    /// `errSecAuthFailed` (or the dialog cancelled): this binary is not
+    /// on the item's access list, a rebuild that nobody has allowed
+    /// yet.
+    #[error(
+        "this build of issei is not yet allowed to read the store key from the Keychain (account {account}); run once in a terminal: issei store unlock"
+    )]
+    NotAllowed { account: String },
+    /// `errSecInteractionNotAllowed`: the login keychain is locked (or
+    /// there is no session to ask in) and the call may not ask.
+    #[error(
+        "the login keychain is locked, so the store key cannot be read (account {account}); unlock it and run issei again"
+    )]
+    Locked { account: String },
+}
+
+/// Whether a call made with these arguments is a program's: `--json`
+/// anywhere before a `--`. Such a call never gets a Keychain dialog.
+pub fn non_interactive<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    args.into_iter()
+        .take_while(|a| a.as_ref() != "--")
+        .any(|a| a.as_ref() == "--json")
+}
+
+/// Whether the Keychain may put up a dialog for this process (a
+/// locked keychain's password, a new build's "Always Allow"). Off, a
+/// read the item's access list does not allow fails at once.
+pub fn set_interactive(allowed: bool) {
+    keychain::set_interactive(allowed);
+}
 
 /// A 32-byte raw key, as SQLCipher takes it: `x'<64 hex>'`.
 #[derive(Clone, PartialEq, Eq)]
@@ -190,7 +240,7 @@ mod keychain {
     use anyhow::Context;
     use keyring_core::Entry;
 
-    use super::{Key, SERVICE};
+    use super::{Key, SERVICE, refused};
 
     fn init_store() -> anyhow::Result<()> {
         static ONCE: Once = Once::new();
@@ -226,9 +276,33 @@ mod keychain {
                 Ok(Some(Key(arr)))
             }
             Err(keyring_core::Error::NoEntry) => Ok(None),
-            Err(e) => Err(anyhow::anyhow!(
-                "the store's key could not be read from the Keychain ({SERVICE} / {account}): {e}"
-            )),
+            Err(e) => match os_status(&e).and_then(|c| refused(c, account)) {
+                Some(r) => Err(r.into()),
+                None => Err(anyhow::anyhow!(
+                    "the store's key could not be read from the Keychain ({SERVICE} / {account}): {e}"
+                )),
+            },
+        }
+    }
+
+    /// The OSStatus behind a keyring error, when there is one.
+    fn os_status(e: &keyring_core::Error) -> Option<i32> {
+        match e {
+            keyring_core::Error::PlatformFailure(err)
+            | keyring_core::Error::NoStorageAccess(err) => err
+                .downcast_ref::<security_framework::base::Error>()
+                .map(|e| e.code()),
+            _ => None,
+        }
+    }
+
+    pub fn set_interactive(allowed: bool) {
+        // SAFETY: a plain per-process flag in the Security framework;
+        // no pointers cross.
+        unsafe {
+            security_framework_sys::keychain::SecKeychainSetUserInteractionAllowed(u8::from(
+                allowed,
+            ));
         }
     }
 
@@ -261,6 +335,19 @@ mod keychain {
     }
 }
 
+/// The [`Refused`] an OSStatus from a read means, if it is one:
+/// `errSecAuthFailed` (-25293) and `errSecUserCanceled` (-128) are a
+/// binary the item does not allow, `errSecInteractionNotAllowed`
+/// (-25308) a locked keychain that may not ask.
+fn refused(code: i32, account: &str) -> Option<Refused> {
+    let account = account.to_string();
+    match code {
+        -25293 | -128 => Some(Refused::NotAllowed { account }),
+        -25308 => Some(Refused::Locked { account }),
+        _ => None,
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 mod keychain {
     use super::Key;
@@ -268,6 +355,8 @@ mod keychain {
     fn none<T>() -> anyhow::Result<T> {
         anyhow::bail!("the store's key lives in the macOS Keychain; there is none here")
     }
+
+    pub fn set_interactive(_allowed: bool) {}
 
     pub fn load(_account: &str) -> anyhow::Result<Option<Key>> {
         none()
@@ -321,5 +410,38 @@ mod tests {
     fn the_real_account_never_takes_the_test_key() {
         assert!(test_key(REAL_ACCOUNT).unwrap().is_none());
         assert!(test_key("db-key-0123456789ab").unwrap().is_some());
+    }
+
+    #[test]
+    fn a_json_call_is_a_program_s_and_a_refused_read_says_what_to_run() {
+        assert!(non_interactive(["issei", "list", "--json"]));
+        assert!(non_interactive([
+            "issei", "launch", "demo", "--json", "--force"
+        ]));
+        assert!(!non_interactive(["issei", "list"]));
+        assert!(!non_interactive(["issei"]));
+        assert!(!non_interactive(["issei", "store", "unlock"]));
+        assert!(
+            !non_interactive(["issei", "env", "set", "demo", "api", "K", "--", "--json"]),
+            "after -- it is a value"
+        );
+        let a = "db-key-0123456789ab";
+        assert_eq!(
+            refused(-25293, a).unwrap().to_string(),
+            "this build of issei is not yet allowed to read the store key from the Keychain (account db-key-0123456789ab); run once in a terminal: issei store unlock"
+        );
+        assert_eq!(
+            refused(-128, a),
+            Some(Refused::NotAllowed { account: a.into() })
+        );
+        assert_eq!(
+            refused(-25308, a).unwrap().to_string(),
+            "the login keychain is locked, so the store key cannot be read (account db-key-0123456789ab); unlock it and run issei again"
+        );
+        assert_eq!(refused(-25300, a), None, "not found is not a refusal");
+        assert_eq!(refused(0, a), None);
+        // Through anyhow the line is the whole message (main prints `{e:#}`).
+        let e: anyhow::Error = Refused::Locked { account: a.into() }.into();
+        assert!(format!("{e:#}").starts_with("the login keychain is locked"));
     }
 }

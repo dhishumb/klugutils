@@ -8,16 +8,16 @@ the sqlite-vec extension are compiled in.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v2.0.1             # optional: pin to the latest tagged release
+git checkout v2.0.2             # optional: pin to the latest tagged release
 ./scripts/install.sh            # builds release + installs to ~/.local/bin/issei
 ```
 
 To upgrade to a newer release:
 
 ```sh
-git fetch --tags && git checkout v2.0.1
+git fetch --tags && git checkout v2.0.2
 ./scripts/install.sh --upgrade  # replaces only the binary
-issei --version                 # → issei 2.0.1
+issei --version                 # → issei 2.0.2
 ```
 
 Each release's CHANGELOG entry has an *Upgrading* line saying whether
@@ -29,10 +29,13 @@ once, `issei-codesign` (macOS asks for your password to trust it). The
 store is encrypted and its key is a password in your login keychain:
 the first `issei` makes it (one Keychain prompt, *Always Allow*), and a
 2.0 upgrade of an older store migrates it in place and deletes the
-plaintext file. The stable signature is what keeps every later build
-reading the key without a prompt (`ISSEI_SKIP_CODESIGN=1` skips it; the
-Keychain then asks or refuses after each rebuild). Over SSH, or with
-the keychain locked, issei does not open the store.
+plaintext file. Every build is a new binary to the Keychain (a
+self-signed identity has no team ID, so the item goes by the binary's
+hash), so each install or upgrade gets that one prompt; the installer
+takes it by opening the store once in the foreground at the end
+(`issei doctor --apply`), and `issei store unlock` does the same by
+hand. Over SSH, or with the keychain locked, issei does not open the
+store.
 
 `PREFIX=/usr/local ./scripts/install.sh` installs elsewhere;
 `SKIP_BUILD=1` reuses an existing `target/release/issei`.
@@ -124,9 +127,16 @@ across and run `issei store recover` with the recovery secret that
 - **"the store is encrypted but this Mac's Keychain has no key for it"**
   — the key is gone (a new Mac, a reset keychain): `issei store
   recover` with the recovery secret, or `issei store import` an export.
-- **The Keychain asks every time issei starts** — the binary is not
-  signed with the stable identity: run `./scripts/install.sh --upgrade`
-  (without `ISSEI_SKIP_CODESIGN`), and answer *Always Allow* once.
+- **"this build of issei is not yet allowed to read the store key from
+  the Keychain … run once in a terminal: issei store unlock"** — a
+  program (Pluck) called a rebuilt issei before anyone answered its
+  Keychain prompt (a `--json` call never raises the dialog). Run `issei
+  store unlock` in a terminal and answer *Always Allow* once.
+- **"the login keychain is locked, so the store key cannot be read"** —
+  unlock it (log in, or `security unlock-keychain`) and run issei again.
+- **The Keychain asks every time issei starts** — answer *Always Allow*
+  (not *Allow*) once per build; if it keeps asking for the same binary,
+  run `./scripts/install.sh --upgrade` (without `ISSEI_SKIP_CODESIGN`).
 
 - **`issei` not found** — add `~/.local/bin` to `PATH`.
 - **"another issei (pid N) has the store open"** — one TUI per store.

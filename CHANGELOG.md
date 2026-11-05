@@ -7,6 +7,37 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [2.0.2] — 2026-11-05
+
+**2.0.2** (patch): a `--json` call never waits on a Keychain dialog, and
+`store unlock` takes the one prompt a rebuilt issei gets.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.0.2 && ./scripts/install.sh
+--upgrade`. Nothing to run: the installer opens the store once in the
+foreground at the end, which is where the new build's one Keychain
+prompt comes (answer *Always Allow*).
+
+### Added
+- **`issei store unlock`**: opens the store once with the Keychain
+  allowed to ask. Every rebuild is a new binary to the Keychain (a
+  self-signed identity has no team ID, so the item goes by cdhash;
+  found by Ply), and this is the by-hand way to take its one prompt.
+  Prints `unlocked: this build of issei reads the store key (account
+  …)`; a refusal is the line below, exit 1.
+
+### Changed
+- **A call made with `--json` reads the key with interaction off**
+  (Pluck's calls, a headless `launch --json`). A build the Keychain
+  does not yet allow fails at once, exit 1, with one line on stderr:
+  `issei: this build of issei is not yet allowed to read the store key
+  from the Keychain (account <account>); run once in a terminal: issei
+  store unlock`. A locked keychain says `issei: the login keychain is
+  locked, so the store key cannot be read (account <account>); unlock
+  it and run issei again`. Before, such a call raised the Keychain's
+  dialog and waited for it.
+
 ## [2.0.1] — 2026-11-05
 
 **2.0.1** (patch): a panic reaches the log as a dated record, and the

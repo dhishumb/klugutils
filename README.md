@@ -102,11 +102,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v2.0.1             # optional: pin to the latest tagged release
+git checkout v2.0.2             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v2.0.1 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v2.0.2 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -176,6 +176,7 @@ issei restore --dry-run         # say what that would do; --json on either; --ru
 issei store export ~/issei.export   # the store for another Mac, under a passphrase (asked twice)
 issei store import ~/issei.export --rewrite /Users/old=/Users/new   # on the new Mac; --replace keeps the store here aside
 issei store seal --check        # is the store key sealed to the recovery key? (store recover puts it back)
+issei store unlock              # after a rebuild: take the Keychain's one "Always Allow" by hand (install.sh does it)
 issei story add PAY-12 --repos payments,web      # fetch from Jira (or --from-file story.txt)
 issei story prep PAY-12         # every repo onto its feature branch
 issei story plan PAY-12         # the plan file, with kludge's related code when it has an index
@@ -198,7 +199,13 @@ success, 1 the thing failed (not found, lint errors, an app that died),
 set` reads the value from stdin and refuses a terminal, so a secret is
 never in a command line or a shell history; `store export` / `import`
 take the passphrase and `store recover` the recovery secret the same
-way (one line on stdin when stdin is not a terminal). Secrets are masked in `env
+way (one line on stdin when stdin is not a terminal). A call made with
+`--json` never gets a Keychain dialog: a build the Keychain does not yet
+allow (every rebuild is a new binary to it) fails at once, exit 1, with
+`issei: this build of issei is not yet allowed to read the store key
+from the Keychain (account …); run once in a terminal: issei store
+unlock`, and a locked keychain with `issei: the login keychain is
+locked, …`. Secrets are masked in `env
 show` unless `--reveal`. A headless `launch` stops on SIGINT, SIGTERM or
 SIGHUP alike, and when the program that started it dies or stops
 reading its stdout: every app's process group is killed and every
@@ -217,9 +224,13 @@ and pre-flight see that PATH instead of the system's.
 `issei.db` is SQLCipher; its key is a password in your login keychain
 (`dev.dhishumb.issei`), made the first time issei runs, never written
 to disk. The installer signs issei with a stable self-signed identity
-(`issei-codesign`) so a rebuilt issei keeps reading it without a prompt.
-Over SSH, or with the keychain locked, issei says so and does not open
-the store. Keep a way back in: `pluck recovery create` once, and issei
+(`issei-codesign`); even so, a rebuilt issei is a new binary to the
+Keychain, which asks once ("Always Allow", your login password). The
+installer takes that prompt by opening the store once at the end;
+`issei store unlock` does the same by hand, and a program's `--json`
+call never waits on it (it fails with the line that names `store
+unlock`). Over SSH, or with the keychain locked, issei says so and does
+not open the store. Keep a way back in: `pluck recovery create` once, and issei
 seals its key to that recovery key (`store seal`); `store recover` puts
 it back into a new Mac's keychain, and `store export` / `store import`
 move the whole store under a passphrase. `docs/security.md` has the

@@ -1,6 +1,6 @@
 [package]
 name = "issei"
-version = "2.0.1"
+version = "2.0.2"
 edition = "2024"
 rust-version = "1.91"
 description = "issei (一斉) — one place for every project's local/dev/qa/prod env, and a launcher that brings a set of apps up together or not at all."
@@ -72,6 +72,10 @@ chrono = { version = "0.4", features = ["serde"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring-core = "1"
 apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
+# Already under apple-native-keyring-store: the OSStatus of a refused
+# read, and the per-process switch for Keychain dialogs.
+security-framework = "3"
+security-framework-sys = "2"
 
 [dev-dependencies]
 tempfile = "3"

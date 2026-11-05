@@ -275,6 +275,10 @@ pub enum StoryCmd {
 
 pub fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    // A program's call (`--json`) never waits on a Keychain dialog: a
+    // read the item does not allow fails at once with the line that
+    // names `issei store unlock` (`db::key::Refused`).
+    crate::db::key::set_interactive(!crate::db::key::non_interactive(std::env::args_os()));
     // A CLI call writes no log of its own, but keeps the retention
     // rule for the file the TUI writes (the TUI sweeps as it runs).
     if cli.command.is_some()
@@ -812,6 +816,11 @@ pub enum StoreCmd {
         #[arg(long)]
         json: bool,
     },
+    /// Let this build of issei read the store key: opens the store once
+    /// with the Keychain allowed to ask. A rebuilt issei is a new binary
+    /// to the Keychain and gets one dialog (answer "Always Allow");
+    /// install.sh takes it for you, this does the same by hand.
+    Unlock,
 }
 
 /// A passphrase or a secret, never from argv or env: one line from
@@ -930,6 +939,16 @@ fn store_cmd(cmd: StoreCmd) -> anyhow::Result<()> {
             } else {
                 println!("{}", st.line());
             }
+            Ok(())
+        }
+        StoreCmd::Unlock => {
+            // No `--json` here, so the Keychain may ask; a refusal is the
+            // `key::Refused` line, exit 1.
+            let db = Db::open(&root)?;
+            println!(
+                "unlocked: this build of issei reads the store key (account {})",
+                crate::db::key::account_for(db.root())
+            );
             Ok(())
         }
         StoreCmd::Recover { json } => {
