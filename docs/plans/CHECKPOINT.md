@@ -4,6 +4,12 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-11-05)
 
+- **1.18.2 published and installed** (2026-11-05, v1.18.2 = 5037fc0): spawned processes
+  reaped at exit (`start_detached` on a thread; `read_lines` polls a pidfd / kqueue
+  `NOTE_EXIT`; secret-tool error path). Linux clippy `-D warnings` now passes too (xtask
+  keys tables, entra stub). megabox 205/205 vk; gl 204 then 205 on rerun (`gI` in a
+  cross-site frame flaked once).
+
 - **1.18.1 published and installed** (2026-11-05, v1.18.1 = f35cb49): quits on a busy Mac
   hit Chromium 156's 10 s teardown watchdog (exit 2; starved background-QoS workers and
   network service). `qos.rs`: `quitting()` overrides browser threads to user-initiated and
