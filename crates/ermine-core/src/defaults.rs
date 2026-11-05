@@ -169,6 +169,8 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
             ("<Space>.", "pane-ratio +"),
             ("<Space>i", "pane-masters +"),
             ("<Space>d", "pane-masters -"),
+            // Ermine: the bookmark picker, a label per bookmark (`Sb` stays qutebrowser's list).
+            ("<Space>b", "bookmark-jump"),
             // The plyterm chords (`<Meta-...>` and `<Alt-...>`) are in `PANE_CHORDS`.
             ("ZQ", "quit"),
             ("ZZ", "quit --save"),
