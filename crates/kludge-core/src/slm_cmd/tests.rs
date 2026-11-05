@@ -936,3 +936,168 @@ fn utc_stamps_and_percentiles() {
     assert_eq!(super::percentile(&[1.0, 2.0, 3.0, 4.0], 95.0), 4.0);
     assert_eq!(super::percentile(&[], 50.0), 0.0);
 }
+
+/// help-accuracy test 1: `slm recall` over a fixture corpus - the exact
+/// recall, MRR@20 and empty counts, and the `--json` shape.
+#[test]
+fn recall_counts_hits_misses_and_empties() {
+    use super::recall::{RecallItem, measure, report_json};
+    use crate::help_corpus::{HelpIndex, RetrievalParams};
+    let params = RetrievalParams {
+        max_excerpts: 1,
+        ..RetrievalParams::default()
+    };
+    let ix = HelpIndex::with_params(crate::help_corpus::tests::fixture_chunks(), &[], params.clone());
+    let item = |id: &str, q: &str, src: &str, a: &str| RecallItem {
+        id: id.into(),
+        q: q.into(),
+        source: src.into(),
+        answer: a.into(),
+    };
+    let items = vec![
+        // Found first.
+        item("a", "how do I fold all hunks", "fx:guide.md#Folding", "Press `zM`."),
+        // Second behind Branches: ranked, not packed (one excerpt).
+        item(
+            "b",
+            "rename a branch then send the request",
+            "fx:guide.md#Sending",
+            "Use the `URL bar`.",
+        ),
+        // Nothing matches: no excerpt at all.
+        item("c", "zzqx", "fx:guide.md#Sending", "No keys."),
+    ];
+    let r = measure(&ix, &items, &|_| None, 700);
+    assert_eq!((r.hits, r.empty, r.results.len()), (1, 1, 3));
+    assert!((r.recall() - 1.0 / 3.0).abs() < 1e-9);
+    assert!((r.mrr - 0.5).abs() < 1e-9, "(1 + 1/2 + 0) / 3: {}", r.mrr);
+    assert!(!r.semantic, "no vectors");
+    let ranks: Vec<Option<usize>> = r.results.iter().map(|x| x.rank).collect();
+    assert_eq!(ranks, [Some(1), Some(2), None]);
+    // The answer's keys reached the model: a's `zM` yes, b's `URL bar` no
+    // (Branches was packed), c names none.
+    let keys: Vec<Option<bool>> = r.results.iter().map(|x| x.keys_found).collect();
+    assert_eq!(keys, [Some(true), Some(false), None]);
+    assert_eq!((r.keys_items, r.keys_hits), (2, 1));
+    // A key is matched whole, never inside a word.
+    use super::recall::has_key;
+    assert!(!has_key("stage the hunk", "s"));
+    assert!(has_key("`s/u` - stage / unstage", "s"));
+    assert!(has_key("fold with zM.", "zM"));
+    assert!(!has_key("zMx", "zM"));
+    assert!(has_key("press <leader> r d here", "<leader> r d"));
+    let v = report_json(&r, &params, 700, ix.chunks.len());
+    assert_eq!(v["items"], 3);
+    assert_eq!(v["hits"], 1);
+    assert_eq!(v["empty"], 1);
+    assert_eq!(v["budget"], 700);
+    assert_eq!(v["params"]["max_excerpts"], 1);
+    assert_eq!(v["hit_ids"], serde_json::json!(["a"]));
+    assert_eq!((v["keys_items"].as_u64(), v["keys_hits"].as_u64()), (Some(2), Some(1)));
+    let misses = v["misses"].as_array().unwrap();
+    assert_eq!(misses.len(), 2);
+    assert_eq!(misses[0]["id"], "b");
+    assert_eq!(misses[0]["rank"], 2);
+    assert_eq!(misses[0]["got"], serde_json::json!(["fx > Guide > Branches"]));
+    assert_eq!(misses[1]["id"], "c");
+    assert_eq!(misses[1]["empty"], true);
+    assert_eq!(misses[1]["rank"], serde_json::Value::Null);
+
+    // The verb over the shipped sets (the hash embedder): one row per
+    // set, the eval set without `--skip`'s items as its own row.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = temp("recall");
+    let env = env_over(&dir, rt.handle().clone(), "");
+    let mut inp = std::io::Cursor::new(Vec::<u8>::new());
+    let mut display = Vec::new();
+    let mut io = Io {
+        input: &mut inp,
+        display: &mut display,
+    };
+    let out = run_verb(&env, &s(&["recall", "--keys", "2", "--skip", "c03,c06", "--json"]), &mut io);
+    assert_eq!(out.code(), 0, "{:?}", out.notes);
+    let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    let sets: Vec<&str> = v["sets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["set"].as_str().unwrap())
+        .collect();
+    assert_eq!(sets, ["dev", "dev-guides", "eval", "eval-skip"]);
+    let n = |set: &str| {
+        v["sets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["set"] == set)
+            .unwrap()["items"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(n("eval") - n("eval-skip"), 2);
+    assert_eq!(v["embedder"], "ollama:nomic-embed-text", "the config's");
+    assert!(v["lexical_only"].is_null(), "hash vectors: {}", v["lexical_only"]);
+    assert!(v["question_index"]["questions"].as_u64().unwrap() >= 1000);
+    let runs = v["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 4);
+    for r in runs {
+        for k in ["set", "params", "budget", "recall", "mrr20", "empty", "misses", "hit_ids"] {
+            assert!(!r[k].is_null(), "{k}: {r}");
+        }
+        assert_eq!(r["semantic"], true);
+        assert_eq!(r["empty"], 0, "every help question gets excerpts");
+    }
+    // A sweep: one row per setting.
+    let out = run_verb(
+        &env,
+        &s(&["recall", "--set", "dev", "--keys", "0", "--vec-weight", "0.2,0.4", "--json"]),
+        &mut io,
+    );
+    let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["runs"].as_array().unwrap().len(), 4, "2 settings x (dev, dev-guides)");
+    // An unknown eval id is refused.
+    let out = run_verb(&env, &s(&["recall", "--skip", "c999"]), &mut io);
+    assert_eq!(out.code(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// help-accuracy test 4: the shipped question index parses, every source
+/// resolves, and no question near-duplicates an eval one - a seeded bad
+/// line is refused, naming both.
+#[test]
+fn the_queries_set_parses_and_never_near_duplicates_the_eval() {
+    use super::sets;
+    let eval = sets::parse_chat_eval(sets::CHAT_EVAL, "chat-eval.jsonl").unwrap();
+    let text = crate::help_corpus::HELP_QUERIES;
+    let lines = sets::parse_queries(text, "help-queries.jsonl", &eval).unwrap();
+    assert!(lines.len() >= 400, "{}", lines.len());
+    assert!(lines.iter().map(|l| l.q.len()).sum::<usize>() >= 1000);
+    let docs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/slm");
+    assert_eq!(
+        std::fs::read_to_string(docs.join("help-queries.jsonl")).unwrap(),
+        text,
+        "the binary's copy is the file"
+    );
+    let first = text.lines().next().unwrap();
+    let e0 = &eval[0];
+    let near = format!("{} please", e0.q);
+    assert!(sets::jaccard(&near, &e0.q) >= super::dataset_chat::NEAR_DUP);
+    let bad = format!(
+        "{first}\n{{\"source\": \"ref:Git tab > Git tab - Preview pane\", \"q\": [\"collapse the diff\", \"{near}\"]}}\n"
+    );
+    let e = sets::parse_queries(&bad, "q.jsonl", &eval).unwrap_err();
+    assert!(e.starts_with("q.jsonl:2: "), "{e}");
+    assert!(e.contains(&e0.id) && e.contains(&e0.q) && e.contains(&near), "{e}");
+    for (line, want) in [
+        (
+            r#"{"source": "docs/guides/git.md#No such heading", "q": ["x"]}"#,
+            "names no section",
+        ),
+        (r#"{"source": "ref:Global keys > Global", "q": []}"#, "`q` is empty"),
+        (r#"{"source": "ref:Global keys > Global", "q": "one"}"#, "not a list"),
+        (r#"{"q": ["x"]}"#, "`source` is missing"),
+    ] {
+        let e = sets::parse_queries(line, "q.jsonl", &eval).unwrap_err();
+        assert!(e.starts_with("q.jsonl:1: ") && e.contains(want), "{want}: {e}");
+    }
+}

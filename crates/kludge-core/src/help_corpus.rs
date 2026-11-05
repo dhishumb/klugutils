@@ -132,19 +132,33 @@ pub(crate) const GUIDES: &[(&str, &str)] = &[
 
 /// Bump when the chunking changes: the corpus hash (and so the cached
 /// vectors' key) moves with it.
-const CORPUS_VERSION: &str = "help-corpus-1";
+const CORPUS_VERSION: &str = "help-corpus-2";
 
-/// Most bindings in one key-table chunk.
-pub(crate) const MAX_BINDINGS: usize = 25;
-/// About how many words a guide chunk holds before it is split.
-pub(crate) const CHUNK_WORDS: usize = 180;
+/// The question index (docs/plans/help-accuracy.md, design 3): user-style
+/// questions per corpus section, `{"source", "q": [...]}` a line, attached
+/// to the section as extra retrieval text (never packed).
+pub(crate) const HELP_QUERIES: &str = include_str!("../../../docs/slm/help-queries.jsonl");
+
+/// The guide and not-in-kludge training items (`slm dataset --set chat`);
+/// their sourced questions join the question index too.
+pub(crate) const TRAIN_GUIDES: &str = include_str!("../../../docs/slm/chat-train-guides.jsonl");
+
+// The tunables below were chosen with `kludge slm recall` on the dev set
+// (docs/plans/help-accuracy.md, design 4), for nomic-embed-text and the
+// bundled BGE-small alike: the most answers whose keys all reach the
+// model (`keys`, 86-87% of dev) with the section found for 89-90% of dev
+// (`recall`). The recall-best setting (50 words, one part a section)
+// finds 2-3 points more sections but brings 9-10 points fewer answers'
+// keys: one small part of the right section often lacks them.
+
+/// Most bindings in one key-table chunk (6.3: 25).
+pub(crate) const MAX_BINDINGS: usize = 6;
+/// About how many words a guide chunk holds before it is split (6.3:
+/// 180).
+pub(crate) const CHUNK_WORDS: usize = 80;
 
 /// The KV table holding the corpus vectors.
 pub(crate) const VECTORS_TABLE: &str = "chat/help_vectors";
-
-/// The relevance floor: a turn's best lexical hit must reach this share
-/// of what its query could score at most, or no excerpt goes.
-pub(crate) const RELEVANCE_FLOOR: f32 = 0.3;
 
 /// How deep each ranked list goes into the fusion.
 const FUSE_DEPTH: usize = 40;
@@ -152,8 +166,77 @@ const FUSE_DEPTH: usize = 40;
 /// lexical side's): key questions name keys and words the reference
 /// uses, so BM25 leads and the vectors lift the paraphrases it misses.
 const VEC_WEIGHT: f32 = 0.3;
-/// The most chunks one turn's excerpts may hold.
-const MAX_EXCERPTS: usize = 8;
+/// The most chunks one turn's excerpts may hold (6.3: 8).
+const MAX_EXCERPTS: usize = 12;
+/// The most parts of one section in one turn's excerpts: its two best,
+/// so the budget holds more sections (6.3: no limit).
+const MAX_PER_SECTION: usize = 2;
+/// A question of the index goes to every part of its section.
+const QUESTIONS_ALL_PARTS: bool = true;
+/// The questions' lexical score's weight (the text's is 1): a quarter, so
+/// they lift a section the text alone misses without outvoting a text
+/// that matches (dev: 0.25 best of 0.15-1 on both embedders' keys).
+const QUESTION_WEIGHT: f32 = 0.25;
+/// How far a packed part grows into its section's neighbours: off. On dev
+/// it traded found sections for answers' keys about one for one, so it
+/// stays a tunable for `slm recall --section-tokens`.
+const SECTION_TOKENS: usize = 0;
+
+/// The retrieval's tunables in one place, so `slm recall` can sweep them
+/// (`--vec-weight`, `--chunk-words`, ...); the defaults are what the chat
+/// runs.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RetrievalParams {
+    /// The vector side's weight in the fusion.
+    pub vec_weight: f32,
+    /// About how many words a guide chunk holds.
+    pub chunk_words: usize,
+    /// Most bindings in one key-table chunk.
+    pub max_bindings: usize,
+    /// The most chunks one turn's excerpts may hold.
+    pub max_excerpts: usize,
+    /// The most parts of one section in a turn's excerpts (small chunks
+    /// would otherwise fill the budget with one long section).
+    pub max_per_section: usize,
+    /// A packed part brings its section's neighbouring parts (nearest
+    /// first) up to this many estimated tokens for the section: small
+    /// chunks to find a section, more of it to answer from (0: none).
+    pub section_tokens: usize,
+    /// Attach `help-queries.jsonl`'s questions.
+    pub queries: bool,
+    /// Attach `chat-train-guides.jsonl`'s sourced questions (`slm recall`
+    /// measures dev without them: those are dev's own questions).
+    pub guide_questions: bool,
+    /// A question goes to every part of its section (its own text then
+    /// picks the part), not only the part sharing most of its words.
+    pub questions_all_parts: bool,
+    /// The questions' BM25 score's weight against the text's.
+    pub question_weight: f32,
+    /// A relevance floor: the best lexical hit's share of what the query
+    /// could score at most, under which no excerpt goes. 0 (the chat's):
+    /// none - a turn is skipped only by [`Ranked::skip`]'s rule. 6.3 ran
+    /// 0.3, which judged "go to definition" generic; `slm recall --floor
+    /// 0.3` measures it.
+    pub floor: f32,
+}
+
+impl Default for RetrievalParams {
+    fn default() -> Self {
+        Self {
+            vec_weight: VEC_WEIGHT,
+            chunk_words: CHUNK_WORDS,
+            max_bindings: MAX_BINDINGS,
+            max_excerpts: MAX_EXCERPTS,
+            max_per_section: MAX_PER_SECTION,
+            section_tokens: SECTION_TOKENS,
+            queries: true,
+            guide_questions: true,
+            questions_all_parts: QUESTIONS_ALL_PARTS,
+            question_weight: QUESTION_WEIGHT,
+            floor: 0.0,
+        }
+    }
+}
 
 /// What a retrieved agent is told, first in its fixed system prompt.
 pub(crate) const LOCAL_HELP_PROMPT: &str = "You are the help assistant inside kludge, a terminal \
@@ -411,6 +494,9 @@ pub(crate) struct Chunk {
     /// For a `[[chat.help_docs]]` tool's chunk: the tool's name and the
     /// file's path under the tool's docs root (`docs/USER_GUIDE.md`).
     pub tool: Option<(String, String)>,
+    /// Users' questions this chunk answers (the question index): retrieval
+    /// text, never packed.
+    pub questions: Vec<String>,
 }
 
 impl Chunk {
@@ -448,6 +534,13 @@ impl Chunk {
     fn lexical_text(&self) -> String {
         format!("{h}\n{h}\n{}", self.text, h = self.heading)
     }
+
+    /// The questions it answers, as the second BM25 field reads them (its
+    /// own documents: a short part sharing its section's questions does
+    /// not outscore the part that holds the answer).
+    fn question_text(&self) -> String {
+        self.questions.join("\n")
+    }
 }
 
 /// The corpus this build answers from: the shipped reference (tabs not in
@@ -455,6 +548,12 @@ impl Chunk {
 /// `Services::tab_help` - replaced by its live sections), then the guides.
 pub(crate) fn corpus_chunks(live: &HashMap<String, String>) -> Vec<Chunk> {
     corpus_chunks_in(live, &this_build)
+}
+
+/// The shipped corpus this build answers from (no live tab help),
+/// chunked by `params` - what `slm recall` measures.
+pub(crate) fn shipped_chunks(params: &RetrievalParams) -> Vec<Chunk> {
+    corpus_chunks_with(&HashMap::new(), &this_build, params)
 }
 
 /// What this build has: a `[ui] tabs` key, or `db` (the Notes tab's DB
@@ -471,6 +570,15 @@ fn this_build(key: &str) -> bool {
 pub(crate) fn corpus_chunks_in(
     live: &HashMap<String, String>,
     in_build: &dyn Fn(&str) -> bool,
+) -> Vec<Chunk> {
+    corpus_chunks_with(live, in_build, &RetrievalParams::default())
+}
+
+/// [`corpus_chunks_in`] chunked by `params` (`slm recall`'s sweep).
+pub(crate) fn corpus_chunks_with(
+    live: &HashMap<String, String>,
+    in_build: &dyn Fn(&str) -> bool,
+    params: &RetrievalParams,
 ) -> Vec<Chunk> {
     let mut out = Vec::new();
     let mut done_live: Vec<String> = Vec::new();
@@ -491,10 +599,10 @@ pub(crate) fn corpus_chunks_in(
                     for s in &mut secs {
                         s.top = top.clone();
                     }
-                    ref_chunks(&secs, &mut out);
+                    ref_chunks(&secs, params.max_bindings, &mut out);
                     done_live.push(title.to_string());
                 }
-                None => ref_chunks(&sections[i..j], &mut out),
+                None => ref_chunks(&sections[i..j], params.max_bindings, &mut out),
             }
         }
         i = j;
@@ -512,24 +620,99 @@ pub(crate) fn corpus_chunks_in(
         for s in &mut secs {
             s.top = format!("{title} tab");
         }
-        ref_chunks(&secs, &mut out);
+        ref_chunks(&secs, params.max_bindings, &mut out);
     }
     let missing = tabs_not_in_build(in_build);
     for (path, text) in GUIDES {
         if guide_in_build(path, in_build) {
-            guide_chunks(path, text, &missing, &mut out);
+            guide_chunks(path, text, &missing, params.chunk_words, &mut out);
+        }
+    }
+    attach_questions(&mut out, params);
+    out
+}
+
+/// Every (source, question) of the question index's files: each line of
+/// `help-queries.jsonl` (`{"source", "q": [...]}`), and the train guides'
+/// sourced `guide` lines. A line that does not parse is skipped here
+/// (`sets::parse_queries` refuses it in the tests).
+pub(crate) fn question_lines(queries: bool, guides: bool) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let lines = |t: &'static str| {
+        t.lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+    };
+    if queries {
+        for v in lines(HELP_QUERIES) {
+            let Some(src) = v.get("source").and_then(|s| s.as_str()) else {
+                continue;
+            };
+            for q in v.get("q").and_then(|q| q.as_array()).into_iter().flatten() {
+                if let Some(q) = q.as_str().filter(|q| !q.trim().is_empty()) {
+                    out.push((src.to_string(), q.to_string()));
+                }
+            }
+        }
+    }
+    if guides {
+        for v in lines(TRAIN_GUIDES) {
+            let kind = v.get("kind").and_then(|k| k.as_str());
+            let src = v.get("source").and_then(|s| s.as_str());
+            let q = v.get("q").and_then(|q| q.as_str());
+            if let (Some("guide"), Some(src), Some(q)) = (kind, src, q) {
+                out.push((src.to_string(), q.to_string()));
+            }
         }
     }
     out
 }
 
-fn ref_chunks(sections: &[RefSection], out: &mut Vec<Chunk>) {
+/// Attach the question index to `chunks`: each question to every part
+/// of its section (`questions_all_parts`), or to the part that shares
+/// most of its words (the first on a tie); a source this build lacks (a
+/// tab not built in) is skipped.
+fn attach_questions(chunks: &mut [Chunk], params: &RetrievalParams) {
+    for (src, q) in question_lines(params.queries, params.guide_questions) {
+        let Ok(parts) = resolve_source(chunks, &src) else {
+            continue;
+        };
+        if params.questions_all_parts {
+            for i in parts {
+                if !chunks[i].questions.contains(&q) {
+                    chunks[i].questions.push(q.clone());
+                }
+            }
+            continue;
+        }
+        let best = if parts.len() == 1 {
+            parts[0]
+        } else {
+            let words: std::collections::HashSet<String> = tokens(&q).into_iter().collect();
+            let mut best = (parts[0], 0usize);
+            for &i in &parts {
+                let shared: std::collections::HashSet<String> = tokens(&chunks[i].text)
+                    .into_iter()
+                    .filter(|t| words.contains(t))
+                    .collect();
+                if shared.len() > best.1 {
+                    best = (i, shared.len());
+                }
+            }
+            best.0
+        };
+        if !chunks[best].questions.contains(&q) {
+            chunks[best].questions.push(q);
+        }
+    }
+}
+
+fn ref_chunks(sections: &[RefSection], max_bindings: usize, out: &mut Vec<Chunk>) {
     for s in sections {
         if s.lines.is_empty() {
             continue;
         }
         let heading = format!("{} > {}", s.top, s.title);
-        let parts: Vec<&[String]> = s.lines.chunks(MAX_BINDINGS).collect();
+        let parts: Vec<&[String]> = s.lines.chunks(max_bindings.max(1)).collect();
         let n = parts.len();
         for (k, lines) in parts.into_iter().enumerate() {
             out.push(Chunk {
@@ -542,6 +725,7 @@ fn ref_chunks(sections: &[RefSection], out: &mut Vec<Chunk>) {
                 text: lines.join("\n"),
                 in_system: s.top == GLOBAL_TOP && s.title == "Global",
                 tool: None,
+                questions: Vec::new(),
             });
         }
     }
@@ -604,7 +788,13 @@ fn markdown_sections(text: &str) -> Sections<'_> {
     (title, sections)
 }
 
-fn guide_chunks(path: &'static str, text: &str, missing: &[&str], out: &mut Vec<Chunk>) {
+fn guide_chunks(
+    path: &'static str,
+    text: &str,
+    missing: &[&str],
+    chunk_words: usize,
+    out: &mut Vec<Chunk>,
+) {
     let (mut title, sections) = markdown_sections(text);
     if title.is_empty() {
         // No `# title` (env.md): the file's name.
@@ -630,7 +820,7 @@ fn guide_chunks(path: &'static str, text: &str, missing: &[&str], out: &mut Vec<
         }
         let heading = hpath.join(" > ");
         let last = hpath.last().cloned().unwrap_or_default();
-        let parts = split_words(&lines, CHUNK_WORDS);
+        let parts = split_words(&lines, chunk_words);
         let n = parts.len();
         for (k, text) in parts.into_iter().enumerate() {
             out.push(Chunk {
@@ -643,6 +833,7 @@ fn guide_chunks(path: &'static str, text: &str, missing: &[&str], out: &mut Vec<
                 text,
                 in_system: false,
                 tool: None,
+                questions: Vec::new(),
             });
         }
     }
@@ -684,6 +875,7 @@ pub(crate) fn tool_doc_chunks(tool: &str, rel: &str, text: &str, out: &mut Vec<C
                 text,
                 in_system: false,
                 tool: Some((tool.to_string(), rel.to_string())),
+                questions: Vec::new(),
             });
         }
     }
@@ -1094,6 +1286,10 @@ pub(crate) fn corpus_sha(chunks: &[Chunk]) -> String {
         h.update(c.heading.as_bytes());
         h.update([0]);
         h.update(c.text.as_bytes());
+        for q in &c.questions {
+            h.update([2]);
+            h.update(q.as_bytes());
+        }
         h.update([1]);
     }
     format!("{:x}", h.finalize())
@@ -1466,6 +1662,14 @@ impl Bm25 {
 pub(crate) struct HelpIndex {
     pub chunks: Vec<Chunk>,
     pub sha: String,
+    /// The fusion weight, excerpt cap and floor it ranks and packs by.
+    pub params: RetrievalParams,
+    /// BM25 over each chunk's questions (the question index's lexical
+    /// half), added to the text's score.
+    qbm25: Bm25,
+    /// The chunks' questions, each text once, in [`Self::embed_texts`]
+    /// order (after the chunks), with the chunks that hold it.
+    questions: Vec<(String, Vec<usize>)>,
     bm25: Bm25,
     vectors: OnceLock<Vec<Vec<f32>>>,
     /// The excerpt attachment's first paragraph: [`EXCERPT_INTRO`], or
@@ -1482,6 +1686,12 @@ pub(crate) struct Ranked {
     pub relevance: f32,
     /// Vectors took part.
     pub semantic: bool,
+    /// No excerpt for this turn: it carries something to work on (a
+    /// selection, a file) and its words are all general programming
+    /// vocabulary (`GENERIC`: "write unit tests for this"), or it has no
+    /// word at all. A turn routed to a help agent is a help question
+    /// otherwise, and gets the best hits.
+    pub skip: bool,
 }
 
 /// What a set wants of the packed excerpts (`slm dataset`): a chunk that
@@ -1503,6 +1713,58 @@ pub(crate) struct Packed {
 /// The intro of the excerpt attachment.
 pub(crate) const EXCERPT_INTRO: &str = "Excerpts from kludge's key reference and user guides, best first. \
 Answer from these and the keys in your instructions; say so when they do not cover the question.\n\n";
+
+/// Most sections a sources line names.
+pub(crate) const MAX_SOURCES: usize = 3;
+
+/// The transcript line a retrieved help answer ends with: the packed
+/// excerpts' sections, best first, each once, at most [`MAX_SOURCES`] -
+/// `sources: Git tab > Review view (docs/guides/git.md), Git tab -
+/// Preview pane (key reference)`. ASCII only (a heading's other
+/// characters as `-`). `None` when nothing was packed.
+pub(crate) fn sources_line(chunks: &[Chunk], packed: &[usize]) -> Option<String> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut names: Vec<String> = Vec::new();
+    for &i in packed {
+        let Some(c) = chunks.get(i) else { continue };
+        if seen.contains(&c.source.as_str()) {
+            continue;
+        }
+        seen.push(&c.source);
+        let name = match (&c.tool, c.guide) {
+            (Some(_), _) | (None, Some(_)) => format!("{} ({})", c.heading, c.short_source()),
+            (None, None) => {
+                // `Git tab > Git tab - Preview pane`: the section's own
+                // title says it once.
+                let tab = c.path[0].strip_suffix(" tab").unwrap_or(&c.path[0]);
+                let title = match c.path.get(1) {
+                    Some(t) if t.starts_with(tab) => t.clone(),
+                    _ => c.heading.clone(),
+                };
+                format!("{title} (key reference)")
+            }
+        };
+        names.push(name);
+        if names.len() >= MAX_SOURCES {
+            break;
+        }
+    }
+    if names.is_empty() {
+        return None;
+    }
+    let line = format!("sources: {}", names.join(", "));
+    Some(
+        line.chars()
+            .map(|ch| {
+                if ch.is_ascii() && !ch.is_ascii_control() {
+                    ch
+                } else {
+                    '-'
+                }
+            })
+            .collect(),
+    )
+}
 
 /// The excerpt intro for a corpus with `tools`' docs in it (none:
 /// [`EXCERPT_INTRO`]).
@@ -1529,12 +1791,40 @@ impl HelpIndex {
     /// An index over `chunks`, which hold the docs of `tools` (names, in
     /// config order) after kludge's own.
     pub(crate) fn with_tools(chunks: Vec<Chunk>, tools: &[String]) -> Self {
+        Self::with_params(chunks, tools, RetrievalParams::default())
+    }
+
+    /// [`Self::with_tools`] ranking and packing by `params` (`slm recall`).
+    pub(crate) fn with_params(
+        chunks: Vec<Chunk>,
+        tools: &[String],
+        params: RetrievalParams,
+    ) -> Self {
         let docs: Vec<String> = chunks.iter().map(Chunk::lexical_text).collect();
         let bm25 = Bm25::new(&docs);
+        let qdocs: Vec<String> = chunks.iter().map(Chunk::question_text).collect();
+        let qbm25 = Bm25::new(&qdocs);
         let sha = corpus_sha(&chunks);
+        let mut questions: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut seen: HashMap<&str, usize> = HashMap::new();
+        for (i, c) in chunks.iter().enumerate() {
+            for q in &c.questions {
+                match seen.get(q.as_str()) {
+                    Some(&k) => questions[k].1.push(i),
+                    None => {
+                        seen.insert(q, questions.len());
+                        questions.push((q.clone(), vec![i]));
+                    }
+                }
+            }
+        }
+        drop(seen);
         Self {
             chunks,
             sha,
+            params,
+            qbm25,
+            questions,
             bm25,
             vectors: OnceLock::new(),
             intro: excerpt_intro(tools),
@@ -1546,67 +1836,118 @@ impl HelpIndex {
         self.vectors.get()
     }
 
-    /// Install the vectors (one per chunk); `false` when the count is off.
+    /// Install the vectors (one per [`Self::embed_texts`] text); `false`
+    /// when the count is off.
     pub(crate) fn set_vectors(&self, v: Vec<Vec<f32>>) -> bool {
-        v.len() == self.chunks.len() && self.vectors.set(v).is_ok()
+        v.len() == self.chunks.len() + self.questions.len() && self.vectors.set(v).is_ok()
     }
 
-    /// Embed every chunk with `embedder` on this thread and install the
-    /// vectors (the CLI's way: `slm eval`, `slm dataset`, `slm bench`).
+    /// What the embedder reads, in vector order: every chunk's heading and
+    /// text, then each question once.
+    pub(crate) fn embed_texts(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.chunks.iter().map(Chunk::indexed_text).collect();
+        out.extend(self.questions.iter().map(|(q, _)| q.clone()));
+        out
+    }
+
+    /// Embed every chunk and question with `embedder` on this thread and
+    /// install the vectors (the CLI's way: `slm eval`, `slm dataset`, `slm
+    /// bench`, `slm recall`).
     pub(crate) fn embed_now(&self, embedder: &dyn kludge_kg::Embedder) -> Result<(), String> {
         if let Some(why) = embedder.unavailable_reason() {
             return Err(why);
         }
-        let mut out = Vec::with_capacity(self.chunks.len());
-        for c in &self.chunks {
-            out.push(embedder.embed(&c.indexed_text())?);
+        let texts = self.embed_texts();
+        let mut out = Vec::with_capacity(texts.len());
+        for t in &texts {
+            out.push(embedder.embed(t)?);
         }
         self.set_vectors(out);
         Ok(())
     }
 
-    /// A question's excerpts: [`Self::rank`] then [`Self::pack`] - what a
-    /// live retrieved turn and the CLI's sets both call.
+    /// A question's excerpts: [`Self::rank_for`] then [`Self::pack`] -
+    /// what a live retrieved turn and the CLI's sets both call.
+    /// `with_context`: the turn carries a selection / file / tab context.
     pub(crate) fn excerpts(
         &self,
         query: &str,
         query_vec: Option<&[f32]>,
+        with_context: bool,
         budget: usize,
         adjust: &PackAdjust,
     ) -> Option<Packed> {
-        self.pack(&self.rank(query, query_vec), budget, adjust)
+        self.pack(
+            &self.rank_for(query, query_vec, with_context),
+            budget,
+            adjust,
+        )
+    }
+
+    /// [`Self::rank_for`] a turn with nothing attached.
+    pub(crate) fn rank(&self, query: &str, query_vec: Option<&[f32]>) -> Ranked {
+        self.rank_for(query, query_vec, false)
     }
 
     /// Rank the corpus for `query`: BM25, fused with the cosine ranking of
     /// `query_vec` (a weighted sum of the normalized scores) when there is
-    /// one and the vectors are in.
-    pub(crate) fn rank(&self, query: &str, query_vec: Option<&[f32]>) -> Ranked {
-        let (lex, best) = self.bm25.search(query);
+    /// one and the vectors are in. `with_context`: the turn carries a
+    /// selection / file, so a question of only general programming words
+    /// is about that, not kludge ([`Ranked::skip`]).
+    pub(crate) fn rank_for(
+        &self,
+        query: &str,
+        query_vec: Option<&[f32]>,
+        with_context: bool,
+    ) -> Ranked {
+        let (text_lex, best) = self.bm25.search(query);
+        // The questions' score adds to the text's: every part of a section
+        // gets its section's, so the text picks the part.
+        let (q_lex, _) = self.qbm25.search(query);
+        let mut sum: HashMap<usize, f32> = text_lex.into_iter().collect();
+        for (i, s) in q_lex {
+            *sum.entry(i).or_default() += self.params.question_weight * s;
+        }
+        let mut lex: Vec<(usize, f32)> = sum.into_iter().collect();
+        lex.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(a.0.cmp(&b.0))
+        });
         // A question made only of general programming words ("write unit
         // tests for this function") is not about kludge, however well a
         // guide happens to match it.
+        let about = is_about_kludge(query, &|t| self.bm25.postings.contains_key(t));
         let relevance = match lex.first() {
-            Some((_, s))
-                if best > 0.0
-                    && is_about_kludge(query, &|t| self.bm25.postings.contains_key(t)) =>
-            {
-                s / best
-            }
+            Some((_, s)) if best > 0.0 && about => s / best,
             _ => 0.0,
         };
+        let skip = tokens(query).is_empty() || (with_context && !about);
         let vecs = self.vectors.get().zip(query_vec);
         let Some((vectors, q)) = vecs else {
             return Ranked {
                 order: lex.into_iter().map(|(i, _)| i).collect(),
                 relevance,
                 semantic: false,
+                skip,
             };
         };
-        let mut cos: Vec<(usize, f32)> = vectors
+        // A chunk scores its text's cosine or its best question's,
+        // whichever is higher.
+        let n = self.chunks.len();
+        let mut best_cos: Vec<f32> = vectors[..n]
             .iter()
-            .enumerate()
-            .map(|(i, v)| (i, kludge_agents::embeddings::cosine(q, v)))
+            .map(|v| kludge_agents::embeddings::cosine(q, v))
             .collect();
+        for (k, (_, owners)) in self.questions.iter().enumerate() {
+            let c = kludge_agents::embeddings::cosine(q, &vectors[n + k]);
+            for &owner in owners {
+                if c > best_cos[owner] {
+                    best_cos[owner] = c;
+                }
+            }
+        }
+        let mut cos: Vec<(usize, f32)> = best_cos.into_iter().enumerate().collect();
         cos.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -1622,12 +1963,12 @@ impl HelpIndex {
         let mut fused: BTreeMap<usize, (f32, usize)> = BTreeMap::new();
         for (rank, (i, s)) in lex.iter().take(FUSE_DEPTH).enumerate() {
             let e = fused.entry(*i).or_insert((0.0, usize::MAX));
-            e.0 += (1.0 - VEC_WEIGHT) * s / lex_best;
+            e.0 += (1.0 - self.params.vec_weight) * s / lex_best;
             e.1 = rank;
         }
         for (i, c) in cos.iter().take(FUSE_DEPTH) {
             let e = fused.entry(*i).or_insert((0.0, usize::MAX));
-            e.0 += VEC_WEIGHT * (c - floor_cos) / span;
+            e.0 += self.params.vec_weight * (c - floor_cos) / span;
         }
         let mut order: Vec<(usize, f32, usize)> =
             fused.into_iter().map(|(i, (s, r))| (i, s, r)).collect();
@@ -1641,20 +1982,24 @@ impl HelpIndex {
             order: order.into_iter().map(|(i, _, _)| i).collect(),
             relevance,
             semantic: true,
+            skip,
         }
     }
 
     /// The excerpt attachment for a ranking: the best chunks whole, in
     /// order, until the next would take the body past `budget` estimated
     /// tokens (the intro counted); chunks already in the fixed prompt
-    /// skipped. `None` under the relevance floor or when nothing fits.
+    /// skipped. `None` for a skipped turn, under a relevance floor, or when
+    /// nothing fits.
     pub(crate) fn pack(
         &self,
         ranked: &Ranked,
         budget: usize,
         adjust: &PackAdjust,
     ) -> Option<Packed> {
-        if ranked.relevance < RELEVANCE_FLOOR && adjust.include.is_none() {
+        let floor = self.params.floor;
+        let wanted = !ranked.skip && ranked.relevance >= floor;
+        if !wanted && adjust.include.is_none() {
             return None;
         }
         let intro = kludge_kg::est_tokens(&self.intro);
@@ -1665,19 +2010,59 @@ impl HelpIndex {
         let cost = |i: usize| kludge_kg::est_tokens(&self.chunks[i].excerpt());
         let mut picked: Vec<usize> = Vec::new();
         let mut used = 0;
-        if ranked.relevance >= RELEVANCE_FLOOR {
+        if wanted {
             for &i in ranked.order.iter().take(FUSE_DEPTH) {
-                if picked.len() >= MAX_EXCERPTS {
+                if picked.len() >= self.params.max_excerpts {
                     break;
                 }
                 let c = &self.chunks[i];
                 if c.in_system || adjust.exclude.contains(&i) {
                     continue;
                 }
+                let same = picked
+                    .iter()
+                    .filter(|&&p| self.chunks[p].source == c.source)
+                    .count();
+                if same >= self.params.max_per_section {
+                    continue;
+                }
                 let t = cost(i);
-                if used + t <= room {
-                    picked.push(i);
-                    used += t;
+                if used + t > room {
+                    continue;
+                }
+                picked.push(i);
+                used += t;
+                // Its neighbours in the section, nearest first, while the
+                // section's share and the budget hold.
+                let same_section = |j: usize| {
+                    self.chunks
+                        .get(j)
+                        .is_some_and(|d| d.source == c.source && d.heading == c.heading)
+                };
+                let (mut lo, mut hi, mut section) = (i, i, t);
+                loop {
+                    let mut grew = false;
+                    for j in [hi + 1, lo.wrapping_sub(1)] {
+                        if !same_section(j) || picked.contains(&j) || adjust.exclude.contains(&j) {
+                            continue;
+                        }
+                        let tj = cost(j);
+                        if section + tj > self.params.section_tokens || used + tj > room {
+                            continue;
+                        }
+                        picked.push(j);
+                        used += tj;
+                        section += tj;
+                        if j > hi {
+                            hi = j;
+                        } else {
+                            lo = j;
+                        }
+                        grew = true;
+                    }
+                    if !grew {
+                        break;
+                    }
                 }
             }
         }
@@ -1690,7 +2075,7 @@ impl HelpIndex {
                 return None;
             }
             // It replaces the lowest hits until it fits.
-            while used + t > room || picked.len() >= MAX_EXCERPTS {
+            while used + t > room || picked.len() >= self.params.max_excerpts {
                 let Some(last) = picked.pop() else { break };
                 used -= cost(last);
             }
@@ -1699,6 +2084,24 @@ impl HelpIndex {
         if picked.is_empty() {
             return None;
         }
+        // A section's parts together, in their order; sections best first.
+        let mut ordered: Vec<usize> = Vec::with_capacity(picked.len());
+        for &i in &picked {
+            if ordered.contains(&i) {
+                continue;
+            }
+            let c = &self.chunks[i];
+            let mut group: Vec<usize> = picked
+                .iter()
+                .copied()
+                .filter(|&j| {
+                    self.chunks[j].source == c.source && self.chunks[j].heading == c.heading
+                })
+                .collect();
+            group.sort_unstable();
+            ordered.extend(group);
+        }
+        let picked = ordered;
         let mut body = self.intro.clone();
         for (k, &i) in picked.iter().enumerate() {
             if k > 0 {
@@ -2026,22 +2429,24 @@ impl HelpSlot {
     }
 
     fn embed_all(&self, ix: &HelpIndex, previous: Option<&HelpIndex>) {
-        // Chunks the previous corpus had, word for word, keep their vector.
-        let mut reuse: HashMap<(&str, &str), &Vec<f32>> = HashMap::new();
+        // Texts the previous corpus had, word for word (a chunk's heading
+        // and text, a question), keep their vector.
+        let mut reuse: HashMap<String, &Vec<f32>> = HashMap::new();
         if let Some(p) = previous
             && let Some(pv) = p.vectors()
         {
-            for (c, v) in p.chunks.iter().zip(pv) {
-                reuse.insert((c.heading.as_str(), c.text.as_str()), v);
+            for (t, v) in p.embed_texts().into_iter().zip(pv) {
+                reuse.insert(t, v);
             }
         }
-        let mut out = Vec::with_capacity(ix.chunks.len());
-        for c in &ix.chunks {
-            if let Some(v) = reuse.get(&(c.heading.as_str(), c.text.as_str())) {
+        let texts = ix.embed_texts();
+        let mut out = Vec::with_capacity(texts.len());
+        for t in &texts {
+            if let Some(v) = reuse.get(t) {
                 out.push((*v).clone());
                 continue;
             }
-            match self.embedder.embed(&c.indexed_text()) {
+            match self.embedder.embed(t) {
                 Ok(v) => {
                     out.push(v);
                 }
@@ -2070,24 +2475,33 @@ impl HelpSlot {
         ix.set_vectors(out);
     }
 
-    /// The excerpt attachment for `query` at `budget` estimated tokens
-    /// (`query_vec`: the turn's embedding when the router already made
-    /// one with the same model). Embeds the query when the vectors are
-    /// in: call on a worker, never under the chat lock.
+    /// The excerpts for `query` at `budget` estimated tokens (`query_vec`:
+    /// the turn's embedding when the router already made one with the same
+    /// model; `with_context`: the turn carries a selection / file / tab
+    /// context), with the index they came from (the sources line reads its
+    /// chunks). Embeds the query when the vectors are in: call on a worker,
+    /// never under the chat lock.
     pub(crate) fn excerpts(
         self: &Arc<Self>,
         query: &str,
         query_vec: Option<Vec<f32>>,
+        with_context: bool,
         budget: usize,
-    ) -> Option<Attachment> {
+    ) -> Option<(Packed, Arc<HelpIndex>)> {
         let ix = self.index();
         let qv = if ix.vectors().is_some() {
             query_vec.or_else(|| self.embedder.embed(query).ok())
         } else {
             None
         };
-        ix.excerpts(query, qv.as_deref(), budget, &PackAdjust::default())
-            .map(|p| p.attachment)
+        ix.excerpts(
+            query,
+            qv.as_deref(),
+            with_context,
+            budget,
+            &PackAdjust::default(),
+        )
+        .map(|p| (p, ix.clone()))
     }
 }
 

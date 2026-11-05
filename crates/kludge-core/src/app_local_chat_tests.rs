@@ -145,6 +145,67 @@ help = "retrieved"
     }
 }
 
+/// help-accuracy test 6: a retrieved help agent's answer ends with a
+/// `sources:` line naming the excerpts' sections (best first, at most
+/// three, ASCII); a full-help agent's answer gets none.
+#[test]
+fn a_local_help_answer_ends_with_its_sources() {
+    let services = test_services_with_help(
+        config(
+            r#"
+[[agents]]
+name = "helper"
+kind = "echo"
+env = { KLUDGE_ECHO_DELAY_MS = "0" }
+roles = ["help"]
+help = "retrieved"
+
+[[agents]]
+name = "full"
+kind = "echo"
+env = { KLUDGE_ECHO_DELAY_MS = "0" }
+roles = ["help"]
+help = "full"
+
+[routes]
+"contains:fold" = ["helper"]
+"contains:import" = ["full"]
+"#,
+        ),
+        Arc::new(Counting::default()),
+    );
+    let mut app = test_app(
+        services.clone(),
+        crate::search::test_dir("local-chat-sources"),
+    );
+    send(&mut app, "how do I fold all hunks");
+    assert!(pump(&mut app, |a| idle(a) && !lines(a, "sources: ").is_empty()));
+    let all = lines(&app, "");
+    let answer = all
+        .iter()
+        .position(|l| l.starts_with("helper> ") && l.contains("you said: how do I fold"))
+        .expect("the answer");
+    let src = &all[answer + 1];
+    assert!(src.starts_with("sources: "), "after the answer: {all:?}");
+    assert!(src.is_ascii(), "{src}");
+    let named = crate::help_corpus::tests::source_count(src);
+    assert!((1..=3).contains(&named), "{src}");
+    // The excerpts the answer carried name the same first section.
+    let first = src
+        .trim_start_matches("sources: ")
+        .split(" (")
+        .next()
+        .unwrap()
+        .to_string();
+    assert!(all[answer].contains(&first), "{first} in {}", all[answer]);
+
+    // A full-help agent: no sources line.
+    send(&mut app, "how do I import a postman collection");
+    assert!(pump(&mut app, |a| idle(a)
+        && !lines(a, "you said: how do I import").is_empty()));
+    assert_eq!(lines(&app, "sources: ").len(), 1, "{:?}", lines(&app, ""));
+}
+
 /// help-other-tools test 7: a `[[chat.help_docs]]` tool's docs reach a
 /// retrieved turn's excerpts, and its files are read on the prepare
 /// worker - never under the chat lock or on this (the session's) thread:

@@ -656,6 +656,10 @@ mod tests {
                 s(&["dataset", "--set", "chat", "--n", "20", "--json"]),
                 s(&["dataset", "--set", "chat", "--n", "many"]),
             ),
+            (
+                s(&["recall", "--set", "dev", "--keys", "2", "--json"]),
+                s(&["recall", "--set", "poems"]),
+            ),
         ];
         if cfg!(feature = "bundled-llm") {
             rows.push((

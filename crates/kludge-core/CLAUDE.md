@@ -2030,7 +2030,7 @@ symbols, indexed with the hash embedder).
   the_args_parse, a_404_names_the_private_release_route}` (local files in
   temp dirs: the config's `model_dir` set, never `~/.kludge`),
   `completions::tests::fetch_models_completes_its_flags`.
-- **`kludge slm`** (`slm_cmd.rs` + `slm_cmd/{dataset,eval,bench,tests}.rs`),
+- **`kludge slm`** (`slm_cmd.rs` + `slm_cmd/{dataset,eval,bench,recall,tests}.rs`),
   the `cli_out` contract (`VERBS`, `usage_of`, `parse_verb` pure, `SlmEnv
   { config, dir, rt, ctx, stamp }`, `exec(env, cmd, json, Io { input,
   display }) -> Out`; usage 2, failure 1). The slm dir is `$KLUDGE_SLM_DIR`
@@ -2100,7 +2100,37 @@ symbols, indexed with the hash embedder).
     forms in its module docs; every line checked (kinds, unique ids,
     sources resolving against the full shipped corpus, a guide answer's
     backticked keys present in its source section), errors naming the
-    line.
+    line. `parse_queries` checks the question index
+    (`docs/slm/help-queries.jsonl`, in the binary as
+    `help_corpus::HELP_QUERIES`): sources resolve, a non-empty `q` list,
+    no question near an eval one (token Jaccard >= 0.8, naming both).
+  - `recall [--set dev|eval] [--budget 700] [--seed 7]` (help-accuracy,
+    `recall.rs`): the help index as the server builds it (no live tab
+    help, no tools), its vectors from `SlmEnv::embedder`, and for every
+    sourced item: a hit when any part of its source section is packed at
+    the budget (a section in the fixed prompt counts), the best rank in
+    the fused order (MRR@20), no excerpt at all (`empty`), and `keys`:
+    every backticked key of its reference answer is in the packed text or
+    the fixed prompt as a whole key (`recall::has_key`: `s` is not in
+    "stage") - another section may carry it, one small part of the right
+    one may not; the misses with what came instead. `eval` = `chat-eval.jsonl`'s kludge items (held
+    out: reported, never tuned on); `dev` = the train guides' sourced
+    lines plus `--keys` (200) key items generated as `dataset --set chat`
+    does (seeded, near-eval ones skipped), with `dev-guides` (the guide
+    lines alone) as its own row; no `--set`: both. Hidden tuning flags,
+    comma lists (every combination a row; one `Memo` embedder, so a sweep
+    re-embeds only new chunk texts): `--vec-weight`, `--chunk-words`,
+    `--max-bindings`, `--max-excerpts`, `--max-per-section`,
+    `--section-tokens`, `--floor`,
+    `--questions all|queries|guides|none` (dev's guide items are their
+    own questions in `all`: tune dev on `queries`), `--attach all|best`,
+    `--budget 700,1000`, `--skip <id,...>` (an `eval-skip` row without
+    those items), `--lexical`. Validates the question index first
+    (`parse_queries`). Text: one row per set and setting, then the misses
+    when one setting ran; JSON: `{sets, skipped, embedder, lexical_only,
+    question_index, runs: [{set, params, budget, chunks, items, hits,
+    recall, mrr20, empty, semantic, keys_items, keys_hits, misses,
+    hit_ids}]}`.
   - `bench --model <gguf> [--commits <repo>] [--n 20] [--runs 3]
     [--compute both|auto|metal|cpu] [--budgets 800,400,200]` (feature
     `bundled-llm`; `aalpaca_lite::Model` directly): load first / reload,
@@ -2128,7 +2158,10 @@ symbols, indexed with the hash embedder).
     `help`: every turn is the overflow notice, labels blind),
     `the_chat_dataset_holds_out_the_eval`,
     `the_chat_dataset_files_are_private_and_split`, the ignored
-    `measure_local_chat` (`KLUDGE_SLM_MODEL`), `utc_stamps_and_percentiles`; the contract row
+    `measure_local_chat` (`KLUDGE_SLM_MODEL`), `utc_stamps_and_percentiles`,
+    `recall_counts_hits_misses_and_empties` (a fixture corpus: the exact
+    recall / MRR / empty counts, the JSON shape),
+    `the_queries_set_parses_and_never_near_duplicates_the_eval`; the contract row
     `cli_out::tests::every_slm_verb_prints_json_and_a_usage_error_exits_2`;
     `completions::tests::slm_completes_verbs_and_agent_names` (`--agent`
     from the stored config's `[[agents]]`, `Names::agent_names`).
@@ -2149,24 +2182,61 @@ reference (`full`, every other kind, byte-identical to 6.2 - golden
   must bless it). `HELP_REFERENCE` / `GUIDES` (`docs/guides/*.md`) are
   `include_str!`.
 - **Corpus** (`corpus_chunks(live)`): the reference's `### sections`
-  (25 bindings a chunk, headed `<tab> tab > <section>`, source `ref:...`;
+  (`MAX_BINDINGS` 6 bindings a chunk - 6.3: 25 -, headed `<tab> tab >
+  <section>`, source `ref:...`;
   `Global keys > Global` marked `in_system`: retrieved, never packed),
   a tab the live `Services::tab_help` has replaced by its live sections,
   tabs not in the build dropped (`tab_in_build`; the slim build has no
   HTTP / Cloud / Notes / Settings / DB chunk, guides included), then the
-  guides by heading (fences respected), split at ~180 words, headed
-  `<title> > <heading path>`, source `docs/guides/x.md#<last heading>`.
-  `resolve_source` maps a set's source to every part of its section.
+  guides by heading (fences respected), split at ~`CHUNK_WORDS` 80 words
+  (6.3: 180), headed `<title> > <heading path>`, source
+  `docs/guides/x.md#<last heading>`. `resolve_source` maps a set's
+  source to every part of its section. The tunables are the defaults of
+  one `RetrievalParams` (`vec_weight` 0.3, `chunk_words` 80,
+  `max_bindings` 6, `max_excerpts` 12, `max_per_section` 2,
+  `section_tokens` 0, `floor` 0, the question index on,
+  `questions_all_parts`, `question_weight` 0.25), chosen with `slm
+  recall` on dev
+  (docs/plans/help-accuracy.md design 4) by `keys` (the answers whose
+  keys all reach the model) with `recall` close to its best: the
+  recall-best setting (50 words, one part a section) found 2-3 points
+  more sections and 9-10 points fewer answers' keys. `corpus_chunks_with` /
+  `HelpIndex::with_params` take another for the sweep.
+- **The question index** (help-accuracy design 3): `HELP_QUERIES`
+  (`docs/slm/help-queries.jsonl`, `{"source", "q": [...]}`, users' words,
+  ~3 a section) and the sourced `guide` questions of `TRAIN_GUIDES`
+  (`chat-train-guides.jsonl`, now `include_str!`'d here; `sets` re-exports
+  it), `question_lines` -> `attach_questions`: each question onto every
+  part of its section (`Chunk::questions`; a source this build lacks is
+  skipped). Retrieval text only, never packed: a second BM25 over each
+  chunk's questions (`question_text`, `HelpIndex::qbm25`) adds
+  `question_weight` times its score to the text's (one field, as first
+  built, let a short part sharing its section's questions outscore the
+  part holding the answer), and each question is embedded once
+  (`HelpIndex::embed_texts` = the chunks, then each question text once;
+  the KHV1 blob holds both) - a chunk's cosine is its text's or its best
+  question's, whichever is higher. `corpus_sha` covers the questions
+  (`CORPUS_VERSION` `help-corpus-2`), so the cached vectors rebuild by
+  themselves. Never the eval's: `sets::parse_queries` refuses a question
+  near an eval one (token Jaccard >= 0.8), naming both.
 - **`HelpIndex`**: BM25 (`k1` 1.2, `b` 0.75; headings counted twice;
   backticked spans kept whole as tokens; light stemming; a small synonym
   table at half weight: switch -> picker, end -> quit ...), the vectors
-  (`OnceLock`), `rank` = a weighted score fusion (`VEC_WEIGHT` 0.3: BM25
-  over its best, cosine min-max over the corpus), `pack` = the best
-  chunks whole up to the budget (intro counted, `MAX_EXCERPTS` 8). The
-  relevance floor: the best BM25 hit over what the query could score at
-  most, 0 when every query word is general programming vocabulary
-  (`GENERIC`: write / test / function / code ...) - then no excerpt.
-  Label `kludge reference (N excerpts, ~T tokens[, lexical only])`.
+  (`OnceLock`), `rank_for(query, vec, with_context)` = a weighted score
+  fusion (`vec_weight` 0.3: BM25 over its best, cosine min-max over the
+  corpus), `pack` = the best chunks whole up to the budget (intro
+  counted, at most `max_excerpts` 12, two parts a section, a section's
+  parts together in their order; `section_tokens` > 0 grows a packed
+  part into its neighbours). **No floor**
+  (help-accuracy design 2; 6.3's relevance floor judged "go to
+  definition" generic and 8 of 34 eval questions got no excerpt): a turn
+  routed to a help agent is a help question, and `Ranked::skip` drops
+  the excerpts only when the turn carries a selection / file / tab
+  context (`with_context`) and every query word is general programming
+  vocabulary (`GENERIC`: write / test / function / code ...), or the
+  query has no word at all. `RetrievalParams::floor` keeps 6.3's rule as
+  a tunable (`slm recall --floor 0.3`). Label `kludge reference (N
+  excerpts, ~T tokens[, lexical only])`.
 - **`HelpSlot`** (one per server: `ChatPane::help` = `Services::help`):
   nothing at start; `index()` builds BM25 on the calling worker (a corpus
   whose sha is unchanged keeps the old index), loads the vectors from KV
@@ -2185,10 +2255,20 @@ reference (`full`, every other kind, byte-identical to 6.2 - golden
   prompt_vector`, same `model_id`) - and `local_rag` (code RAG at
   `[router.local] chat_rag_tokens`; `wants_rag` no longer covers local
   agents). Rules-routed turns go to the worker when a target retrieves.
+  `PrepareJob::with_context` = the turn's tab context has an attachment
+  or the view queued one.
   `dispatch_prompt` -> `agent_attachments` per agent; a local agent whose
   `local::user_message` estimate passes `max_prompt_tokens` goes to
   `send_to_fallback` with `local: N-token context > M - via <fallback>
-  (send just the function: ...)`. A `local` agent's `AgentEvent::Error`
+  (send just the function: ...)`. **The sources line** (help-accuracy
+  design 5): `HelpSlot::excerpts` returns the packed chunks with the
+  index; `help_corpus::sources_line` names their sections best first,
+  each once, at most `MAX_SOURCES` 3 (`sources: Git tab > Review view
+  (docs/guides/git.md), Git tab - Preview pane (key reference)`, ASCII:
+  any other character as `-`), carried as `PreparedTurn::help_sources` /
+  `InFlightTurn::help_sources` (a fallback keeps it) and pushed as one
+  `Entry::System` line after the agent's `Done` when that agent
+  `wants_help_excerpts` - a full-help agent (Copilot) gets none. A `local` agent's `AgentEvent::Error`
   goes through `timeout_fallback` once (`fallback_attempted`); other
   kinds unchanged. `InFlightTurn` keeps `help` / `local_rag` for the
   fallback.
@@ -2234,10 +2314,14 @@ reference (`full`, every other kind, byte-identical to 6.2 - golden
   `the_system_prompt_is_fixed_across_turns`,
   `help_index_builds_lazily_and_caches_vectors`,
   `a_turn_mid_build_is_lexical_only`, the chunking and live-section
-  tests; the `Counting` / gated embedder) and `app_local_chat_tests`
-  (a retrieved echo agent: built on first use, off the lock, one fixed
-  prompt; the oversize reason; a local error falling back once; the
-  dataset line = the live prompt). The echo agent takes
+  tests, and help-accuracy's `a_help_question_always_gets_excerpts`,
+  `questions_lift_their_section` (a `fixture_chunks` corpus),
+  `the_corpus_hash_moves_with_the_queries`,
+  `the_sources_line_names_sections_once`; the `Counting` / gated
+  embedder) and `app_local_chat_tests` (a retrieved echo agent: built on
+  first use, off the lock, one fixed prompt; the oversize reason; a local
+  error falling back once; the dataset line = the live prompt;
+  `a_local_help_answer_ends_with_its_sources`). The echo agent takes
   `env.KLUDGE_ECHO_DELAY_MS` (tests: 0).
 
 ## The Valkey reader (`valkey_reader.rs`, feature `tab-cloud`)

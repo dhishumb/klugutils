@@ -11,11 +11,15 @@ use super::*;
 
 /// The shipped corpus over the hash embedder, vectors in.
 fn hashed_index() -> HelpIndex {
-    let ix = HelpIndex::new(corpus_chunks(&HashMap::new()));
+    hashed(HelpIndex::new(corpus_chunks(&HashMap::new())))
+}
+
+/// `ix` with the hash embedder's vectors in (every chunk and question).
+fn hashed(ix: HelpIndex) -> HelpIndex {
     let v: Vec<Vec<f32>> = ix
-        .chunks
+        .embed_texts()
         .iter()
-        .map(|c| kludge_kg::HashEmbedder::vector(&c.indexed_text()))
+        .map(|t| kludge_kg::HashEmbedder::vector(t))
         .collect();
     assert!(ix.set_vectors(v));
     ix
@@ -33,47 +37,77 @@ fn top_chunks<'a>(ix: &'a HelpIndex, q: &str, n: usize) -> Vec<&'a Chunk> {
         .collect()
 }
 
-/// Plan test 5: each question has the section that answers it in its
-/// top 3 (`kludge_kg::HashEmbedder` vectors, no model).
+/// The first `n` sections of `q`'s excerpts at 700 tokens over `ix` (hash
+/// embedder vectors): heading, source and the whole section's text.
+fn top_sections(ix: &HelpIndex, q: &str, n: usize) -> Vec<(String, String, String)> {
+    let qv = kludge_kg::HashEmbedder::vector(q);
+    let p = ix
+        .excerpts(q, Some(&qv), false, 700, &PackAdjust::default())
+        .expect("excerpts");
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    for &i in &p.chunks {
+        let c = &ix.chunks[i];
+        if out.len() >= n
+            || out
+                .iter()
+                .any(|(h, s, _)| *h == c.heading && *s == c.source)
+        {
+            continue;
+        }
+        let parts = resolve_source(&ix.chunks, &c.source).unwrap();
+        let text: Vec<&str> = parts.iter().map(|&j| ix.chunks[j].text.as_str()).collect();
+        out.push((c.heading.clone(), c.source.clone(), text.join("\n")));
+    }
+    out
+}
+
+/// Plan test 5: each question has the section that answers it among the
+/// first five sections of its excerpts (`kludge_kg::HashEmbedder` vectors,
+/// no model). help-accuracy: sections, not chunks - a section is several
+/// small chunks now and the excerpts hold one part of each, twelve at
+/// most; 6.3 asked the top three chunks. The real embedders' numbers are
+/// `slm recall`'s.
 // Its HTTP question needs the HTTP guide in the build.
 #[cfg(feature = "tab-http")]
 #[test]
 fn retrieval_finds_the_key() {
     let ix = hashed_index();
-    type Want = fn(&Chunk) -> bool;
+    type Want = fn(&str, &str, &str) -> bool;
     let cases: [(&str, &str, Want); 5] = [
-        ("how do I fold all hunks", "the Git preview's `zM`", |c| {
-            c.heading.starts_with("Git tab") && c.text.contains("zM")
-        }),
+        (
+            "how do I fold all hunks",
+            "the Git preview's `zM`",
+            |h, _, t| h.starts_with("Git tab") && t.contains("zM"),
+        ),
         (
             "copy a PR url",
             "the Git PR create flow (its URL copied)",
-            |c| c.heading.starts_with("Git tab") && c.text.contains("PR") && c.text.contains("URL"),
+            |h, _, t| h.starts_with("Git tab") && t.contains("PR") && t.contains("URL"),
         ),
         (
             "import a postman collection",
             "docs/guides/http.md#Import",
-            |c| c.source == "docs/guides/http.md#Import",
+            |_, s, _| s == "docs/guides/http.md#Import",
         ),
-        ("switch profile", "`<leader> p`", |c| {
-            c.text.contains("`<leader> p`")
+        ("switch profile", "`<leader> p`", |_, _, t| {
+            t.contains("`<leader> p`")
         }),
-        ("end a session", "the quit confirm", |c| {
-            c.text.contains("ends this session") || c.text.contains("end this session?")
+        ("end a session", "the quit confirm", |_, _, t| {
+            t.contains("ends this session") || t.contains("end this session?")
         }),
     ];
     let mut report = String::new();
     let mut ok = true;
     for (q, what, want) in cases {
-        let got = top_chunks(&ix, q, 3);
-        let hit = got.iter().position(|c| want(c));
+        let got = top_sections(&ix, q, 5);
+        let hit = got.iter().position(|(h, s, t)| want(h, s, t));
         ok &= hit.is_some();
         report.push_str(&format!(
             "{q:?} -> {what}: {}\n",
             hit.map_or("MISSED".into(), |i| format!("#{}", i + 1))
         ));
-        for c in &got {
-            report.push_str(&format!("    {} ({})\n", c.heading, c.source));
+        for (h, s, _) in &got {
+            report.push_str(&format!("    {h} ({s})\n"));
         }
     }
     eprintln!("{report}");
@@ -81,7 +115,8 @@ fn retrieval_finds_the_key() {
 }
 
 /// Plan test 6: the excerpts never pass the budget by estimate, a chunk
-/// is never cut, and a question under the relevance floor gets none.
+/// is never cut, and a generic question about an attached selection gets
+/// none (help-accuracy design 2; 6.3's relevance floor is gone).
 #[test]
 fn packing_respects_the_budget() {
     let ix = hashed_index();
@@ -119,7 +154,8 @@ fn packing_respects_the_budget() {
             }
         }
     }
-    // Under the floor: nothing, whatever the budget.
+    // Generic words about an attached selection: nothing, whatever the
+    // budget; and a question with no word at all, attached or not.
     for q in [
         "write unit tests for this",
         "what does this function do",
@@ -127,10 +163,11 @@ fn packing_respects_the_budget() {
         "",
     ] {
         let qv = kludge_kg::HashEmbedder::vector(q);
-        let r = ix.rank(q, Some(&qv));
-        assert!(r.relevance < RELEVANCE_FLOOR, "{q}: {}", r.relevance);
+        let r = ix.rank_for(q, Some(&qv), true);
+        assert!(r.skip, "{q}");
         assert!(ix.pack(&r, 5000, &PackAdjust::default()).is_none(), "{q}");
     }
+    assert!(ix.rank_for("", None, false).skip);
     // A backticked key the corpus has is about kludge; a function name
     // is not.
     let known = |t: &str| ix.bm25.postings.contains_key(t);
@@ -254,6 +291,10 @@ fn chunks_carry_their_sources_and_split_at_the_limits() {
     for c in &chunks {
         if c.guide.is_none() {
             assert!(c.text.lines().count() <= MAX_BINDINGS, "{}", c.heading);
+            assert!(
+                c.questions.iter().all(|q| !c.text.contains(q.as_str())),
+                "questions are retrieval text, not the chunk's"
+            );
             assert_eq!(c.source, format!("ref:{}", c.heading));
         } else {
             assert!(c.source.starts_with("docs/guides/"), "{}", c.source);
@@ -299,12 +340,15 @@ fn chunks_carry_their_sources_and_split_at_the_limits() {
             .iter()
             .all(|&i| full[i].path.last().unwrap() == "Import")
     );
-    assert_eq!(
-        resolve_source(&chunks, "ref:Git tab > Git tab - Preview pane")
-            .unwrap()
-            .len(),
-        1
-    );
+    // The Git preview's bindings, in parts of `MAX_BINDINGS`.
+    let lines = reference_sections(HELP_REFERENCE)
+        .into_iter()
+        .find(|s| s.title == "Git tab - Preview pane")
+        .unwrap()
+        .lines
+        .len();
+    let preview = resolve_source(&chunks, "ref:Git tab > Git tab - Preview pane").unwrap();
+    assert_eq!(preview.len(), lines.div_ceil(MAX_BINDINGS));
     assert!(resolve_source(&chunks, "ref:Global keys > Global").is_ok());
     assert!(resolve_source(&chunks, "docs/guides/nope.md#X").is_err());
     assert!(resolve_source(&chunks, "nowhere").is_err());
@@ -505,18 +549,8 @@ fn retrieval_prefers_the_named_tool() {
     let mut chunks = corpus_chunks(&HashMap::new());
     let kludge_n = chunks.len();
     chunks.extend(tool_chunks(&read.tools));
-    let hashed = |chunks: Vec<Chunk>, tools: &[String]| {
-        let ix = HelpIndex::with_tools(chunks, tools);
-        let v: Vec<Vec<f32>> = ix
-            .chunks
-            .iter()
-            .map(|c| kludge_kg::HashEmbedder::vector(&c.indexed_text()))
-            .collect();
-        assert!(ix.set_vectors(v));
-        ix
-    };
-    let ix = hashed(chunks, &["ply".to_string()]);
-    let kludge_only = hashed(corpus_chunks(&HashMap::new()), &[]);
+    let ix = hashed(HelpIndex::with_tools(chunks, &["ply".to_string()]));
+    let kludge_only = hashed(HelpIndex::with_tools(corpus_chunks(&HashMap::new()), &[]));
 
     let named = top_chunks(&ix, "how do I split a pane in ply", 3);
     assert_eq!(
@@ -530,6 +564,7 @@ fn retrieval_prefers_the_named_tool() {
         .excerpts(
             "how do I split a pane in ply",
             None,
+            false,
             700,
             &PackAdjust::default(),
         )
@@ -595,10 +630,10 @@ fn an_edited_doc_is_in_the_next_turn() {
             .any(|c| c.text.contains("`ctrl+b |` (it moved in 2.0)"))
     );
     assert!(!ix2.chunks.iter().any(|c| c.text.contains("`ctrl+b %`")));
-    let att = slot
-        .excerpts("how do I split a pane in ply", None, 700)
+    let (p, _) = slot
+        .excerpts("how do I split a pane in ply", None, false, 700)
         .unwrap();
-    let Attachment::Text { body, .. } = &att else {
+    let Attachment::Text { body, .. } = &p.attachment else {
         panic!()
     };
     assert!(body.contains("it moved in 2.0"), "{body}");
@@ -800,7 +835,12 @@ fn help_index_builds_lazily_and_caches_vectors() {
         wait_for(|| ix.vectors().is_some()),
         "embedded on its thread"
     );
-    let n = ix.chunks.len() as u32;
+    // Every chunk and every question of the index, once.
+    let n = ix.embed_texts().len() as u32;
+    assert!(
+        n as usize > ix.chunks.len(),
+        "the question index is embedded too"
+    );
     assert_eq!(emb.calls.load(Ordering::Relaxed), n);
     assert!(
         emb.threads
@@ -862,10 +902,10 @@ fn help_index_builds_lazily_and_caches_vectors() {
 fn a_turn_mid_build_is_lexical_only() {
     let (emb, gate) = Counting::gated();
     let slot = HelpSlot::new(None, emb.clone(), "hash:gated".into());
-    let att = slot
-        .excerpts("how do I fold all hunks", None, 700)
+    let (p, _) = slot
+        .excerpts("how do I fold all hunks", None, false, 700)
         .expect("excerpts");
-    let Attachment::Text { label, body } = &att else {
+    let Attachment::Text { label, body } = &p.attachment else {
         panic!()
     };
     assert!(label.ends_with(", lexical only)"), "{label}");
@@ -874,10 +914,10 @@ fn a_turn_mid_build_is_lexical_only() {
     Counting::open(&gate);
     let ix = slot.index();
     assert!(wait_for(|| ix.vectors().is_some()));
-    let att = slot
-        .excerpts("how do I fold all hunks", None, 700)
+    let (p, _) = slot
+        .excerpts("how do I fold all hunks", None, false, 700)
         .expect("excerpts");
-    let Attachment::Text { label, .. } = &att else {
+    let Attachment::Text { label, .. } = &p.attachment else {
         panic!()
     };
     assert!(!label.contains("lexical only"), "{label}");
@@ -930,4 +970,192 @@ fn probe_help_corpus() {
             eprintln!("    {} [{}]", ix.chunks[i].heading, ix.chunks[i].part);
         }
     }
+}
+
+/// help-accuracy test 2: a turn routed to a help agent is a help question
+/// - "go to definition" and "make the database file smaller" (6.3's floor
+/// judged both generic) get excerpts, with or without an attachment;
+/// only general programming words about an attached selection get none.
+#[test]
+fn a_help_question_always_gets_excerpts() {
+    let ix = hashed_index();
+    for q in [
+        "whats the key for go to definition",
+        "how do i make the database file smaller",
+    ] {
+        let qv = kludge_kg::HashEmbedder::vector(q);
+        for with_context in [false, true] {
+            assert!(
+                ix.excerpts(q, Some(&qv), with_context, 700, &PackAdjust::default())
+                    .is_some(),
+                "{q} (attached: {with_context})"
+            );
+        }
+        // Lexical only too (the vectors not in yet).
+        assert!(
+            ix.excerpts(q, None, false, 700, &PackAdjust::default())
+                .is_some(),
+            "{q}, lexical"
+        );
+    }
+    let q = "write unit tests for this";
+    let qv = kludge_kg::HashEmbedder::vector(q);
+    assert!(
+        ix.excerpts(q, Some(&qv), true, 700, &PackAdjust::default())
+            .is_none(),
+        "a selection's tests: no excerpt"
+    );
+    // Nothing attached: the help agent was asked, so it answers from
+    // kludge's docs.
+    assert!(
+        ix.excerpts(q, Some(&qv), false, 700, &PackAdjust::default())
+            .is_some()
+    );
+    // 6.3's floor, kept as a tunable, still drops the generic ones.
+    let old = HelpIndex::with_params(
+        corpus_chunks(&HashMap::new()),
+        &[],
+        RetrievalParams {
+            floor: 0.3,
+            ..RetrievalParams::default()
+        },
+    );
+    assert!(
+        old.excerpts(q, None, false, 700, &PackAdjust::default())
+            .is_none()
+    );
+}
+
+/// A three-section fixture corpus (a tool's markdown, so the sources are
+/// `fx:guide.md#<heading>`).
+pub(crate) fn fixture_chunks() -> Vec<Chunk> {
+    let md = "# Guide\n\n## Sending\n\nPress `Enter` in the URL bar to send the request.\n\n\
+## Branches\n\nRename a branch with `r` in the branches pane; delete a branch with `d`.\n\n\
+## Folding\n\nFold all hunks with `zM`, open them with `zR`.\n";
+    let mut out = Vec::new();
+    tool_doc_chunks("fx", "guide.md", md, &mut out);
+    out
+}
+
+/// help-accuracy test 3: a query sharing no word with a section's text
+/// but matching one of its questions ranks that section first - lexical
+/// only, and with vectors.
+#[test]
+fn questions_lift_their_section() {
+    let mut chunks = fixture_chunks();
+    let q = "how do i fire off a call";
+    let sending = resolve_source(&chunks, "fx:guide.md#Sending").unwrap()[0];
+    // Without the question: nothing in common.
+    let bare = HelpIndex::new(chunks.clone());
+    assert!(bare.rank(q, None).order.first() != Some(&sending));
+    chunks[sending]
+        .questions
+        .push("fire off a call to the api".into());
+    let ix = HelpIndex::new(chunks);
+    assert_eq!(ix.rank(q, None).order.first(), Some(&sending), "lexical");
+    let ix = hashed(ix);
+    assert_eq!(ix.embed_texts().len(), ix.chunks.len() + 1);
+    let qv = kludge_kg::HashEmbedder::vector(q);
+    let r = ix.rank(q, Some(&qv));
+    assert!(r.semantic);
+    assert_eq!(r.order.first(), Some(&sending), "with vectors");
+    // The question is retrieval text: the excerpt is the section's own.
+    let p = ix.pack(&r, 700, &PackAdjust::default()).unwrap();
+    let Attachment::Text { body, .. } = &p.attachment else {
+        panic!()
+    };
+    assert!(body.contains("Press `Enter` in the URL bar"), "{body}");
+    assert!(!body.contains("fire off"), "{body}");
+    // The shipped corpus attaches the question index: a part of a long
+    // section holds the questions that share its words.
+    let full = corpus_chunks_in(&HashMap::new(), &|_| true);
+    let sections: std::collections::BTreeSet<&str> = full
+        .iter()
+        .filter(|c| !c.questions.is_empty())
+        .map(|c| c.source.as_str())
+        .collect();
+    let lines: std::collections::BTreeSet<String> = question_lines(true, false)
+        .into_iter()
+        .map(|(src, _)| src)
+        .collect();
+    assert!(
+        sections.len() >= lines.len(),
+        "every queries line has its section"
+    );
+    let attached: usize = full.iter().map(|c| c.questions.len()).sum();
+    assert!(
+        attached >= question_lines(true, true).len() * 9 / 10,
+        "{attached}"
+    );
+}
+
+/// help-accuracy test 5: the corpus hash covers the questions, so a
+/// changed question moves it (the cached vectors rebuild by themselves).
+#[test]
+fn the_corpus_hash_moves_with_the_queries() {
+    let shipped = corpus_chunks(&HashMap::new());
+    let sha = corpus_sha(&shipped);
+    let mut changed = shipped.clone();
+    let i = changed
+        .iter()
+        .position(|c| !c.questions.is_empty())
+        .expect("a chunk with questions");
+    changed[i].questions[0].push_str(" please");
+    assert_ne!(corpus_sha(&changed), sha);
+    // And without the question index at all.
+    let none = corpus_chunks_with(
+        &HashMap::new(),
+        &|_| true,
+        &RetrievalParams {
+            queries: false,
+            guide_questions: false,
+            ..RetrievalParams::default()
+        },
+    );
+    assert!(none.iter().all(|c| c.questions.is_empty()));
+    assert_ne!(
+        corpus_sha(&none),
+        corpus_sha(&corpus_chunks_in(&HashMap::new(), &|_| true))
+    );
+}
+
+/// The sources line: the packed sections best first, each once, at most
+/// three, ASCII.
+#[test]
+fn the_sources_line_names_sections_once() {
+    let ix = hashed_index();
+    let q = "how do I fold all hunks";
+    let qv = kludge_kg::HashEmbedder::vector(q);
+    let p = ix
+        .excerpts(q, Some(&qv), false, 700, &PackAdjust::default())
+        .unwrap();
+    let line = sources_line(&ix.chunks, &p.chunks).unwrap();
+    assert!(line.starts_with("sources: "), "{line}");
+    assert!(line.is_ascii(), "{line}");
+    let first = &ix.chunks[p.chunks[0]];
+    let named = line.trim_start_matches("sources: ");
+    assert!((1..=MAX_SOURCES).contains(&source_count(&line)), "{line}");
+    // A part twice is one name.
+    let twice = [p.chunks[0], p.chunks[0]];
+    assert_eq!(source_count(&sources_line(&ix.chunks, &twice).unwrap()), 1);
+    assert!(
+        named.contains(first.path.last().unwrap().as_str()) || named.contains(&first.heading),
+        "best first: {line}"
+    );
+    assert!(sources_line(&ix.chunks, &[]).is_none());
+    let reference = ix
+        .chunks
+        .iter()
+        .position(|c| c.heading == "Git tab > Git tab - Preview pane")
+        .unwrap();
+    assert_eq!(
+        sources_line(&ix.chunks, &[reference]).unwrap(),
+        "sources: Git tab - Preview pane (key reference)"
+    );
+}
+
+/// How many kludge sections a sources line names (each ends in where it
+/// is: `(key reference)` or `(docs/guides/...)`).
+pub(crate) fn source_count(line: &str) -> usize {
+    line.matches(" (key reference)").count() + line.matches(" (docs/guides/").count()
 }

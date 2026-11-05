@@ -612,6 +612,7 @@ fn area_words(n: &Names, area: &str, rest: &[String], cur: &str) -> Vec<String> 
                 cur,
                 |flag| match flag {
                     "--agent" => n.agent_names(),
+                    "--set" if verb == "recall" => ["dev", "eval"].map(String::from).to_vec(),
                     "--set" => ["commits", "chat", "tests"].map(String::from).to_vec(),
                     "--compute" => ["both", "auto", "metal", "cpu"].map(String::from).to_vec(),
                     _ => Vec::new(),
@@ -1178,7 +1179,11 @@ mod tests {
         let db = Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).unwrap());
         let n = Names::over(db.clone(), db);
         assert!(candidates(&n, false, &w("sl")).contains(&"slm".to_string()));
-        assert_eq!(candidates(&n, false, &w("slm ")), ["dataset", "eval", "bench"]);
+        assert_eq!(
+            candidates(&n, false, &w("slm ")),
+            ["dataset", "eval", "bench", "recall"]
+        );
+        assert_eq!(candidates(&n, false, &w("slm recall --set ")), ["dev", "eval"]);
         assert_eq!(
             candidates(&n, false, &w("slm eval --agent ")),
             ["local", "copilot", "copilot-cheap"]

@@ -129,6 +129,7 @@ pub(super) fn exec(env: &SlmEnv, a: &EvalArgs, json: bool, io: &mut Io) -> Out {
                 ix,
                 env.embedder.as_ref(),
                 &it.question,
+                !it.atts.is_empty(),
                 budget,
                 &Default::default(),
             )

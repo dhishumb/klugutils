@@ -6,6 +6,60 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+The local help chat's retrieval, measured and fixed first
+(docs/plans/help-accuracy.md, designs 1-5): the section holding the
+answer now reaches the local model for 74% (nomic-embed-text) / 79%
+(BGE-small) of the 34 eval questions, 41% / 41% before, and 78% / 87% of
+the 23 with no near paraphrase in the question index (52% / 48%); no
+question goes without excerpts (8 did).
+
+### Added
+
+- `kludge slm recall [--set dev|eval] [--budget 700] [--json]`: builds
+  the help index as the server does, with the configured
+  `[router.embeddings]`, and reports per set how often a part of each
+  question's source section is in the excerpts (`recall`), its rank
+  (`mrr@20`), the questions with no excerpt (`empty`) and those whose
+  reference answer's keys all reached the model (`keys`), then the misses
+  with what came instead. `dev` (the training guide questions plus 200
+  generated key questions) is for tuning, `eval` (`chat-eval.jsonl`) is
+  held out; no `--set` runs both. Hidden flags sweep the tunables
+  (`--vec-weight`, `--chunk-words`, `--max-bindings`, `--max-excerpts`,
+  `--max-per-section`, `--section-tokens`, `--floor`, `--questions`,
+  `--attach`, comma lists, one row per setting) and `--skip <id,...>`
+  adds the eval set without those items.
+- A question index: `docs/slm/help-queries.jsonl`, 1,253 questions over
+  421 sections in users' words ("fire off a request", "stage just one
+  hunk"), plus the training guide questions, attached to every part of
+  their sections as retrieval text - their own BM25 field adds a quarter
+  of its score to the text's, and a part's cosine is its text's or its
+  best question's. Never packed into the
+  prompt. A question near an eval one (token Jaccard 0.8) is refused by
+  the set check.
+- Every local help answer ends with one line naming its excerpts'
+  sections, best first, at most three: `sources: Git tab > Review view
+  (docs/guides/git.md), Git tab - Preview pane (key reference)`. Copilot
+  (full help) gets none.
+
+### Changed
+
+- The local agent's excerpts are no longer 6.3's (its system prompt still
+  is, byte for byte - the golden test).
+- No relevance floor: a question routed to a help agent always gets
+  excerpts ("whats the key for go to definition" and "make the database
+  file smaller" got none), except a question of only general programming
+  words ("write unit tests for this") with a selection or file attached.
+- Smaller chunks (80 words, 6 bindings; were 180 and 25), up to 12
+  excerpts with at most two parts of one section, chosen with `slm
+  recall` on dev for both embedders.
+
+### Upgrading
+
+Nothing to run: the corpus hash moves (the question index, the chunking),
+so the server embeds the help index again on the first retrieved
+question after the upgrade (about 1,250 more texts than before; that
+turn is lexical only meanwhile).
+
 ## [6.8.0] — 2026-11-04
 
 ### Added

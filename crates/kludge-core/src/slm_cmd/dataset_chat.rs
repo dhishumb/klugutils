@@ -208,7 +208,7 @@ pub(crate) fn messages(
     budget: usize,
     adjust: &PackAdjust,
 ) -> (String, String, Option<Vec<usize>>) {
-    let packed = sets::excerpts(ix, embedder, q, budget, adjust);
+    let packed = sets::excerpts(ix, embedder, q, false, budget, adjust);
     let atts: Vec<kludge_tab_api::Attachment> =
         packed.iter().map(|p| p.attachment.clone()).collect();
     let user = kludge_agents::local::user_message(&None, &atts, q);

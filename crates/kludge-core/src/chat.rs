@@ -329,6 +329,9 @@ struct InFlightTurn {
     /// agents' smaller code RAG, kept for a fallback the same way.
     help: Option<Attachment>,
     local_rag: Option<Attachment>,
+    /// The excerpts' sources line (`sources: ...`), shown after a
+    /// retrieved agent's answer.
+    help_sources: Option<String>,
     fallback_attempted: bool,
     /// Non-zero: a view waits for this turn's answer (`finished_turns`).
     turn: u64,
@@ -355,6 +358,8 @@ struct PreparedTurn {
     rag: Option<Attachment>,
     /// The key-reference excerpts for `help = "retrieved"` agents.
     help: Option<Attachment>,
+    /// Their sources line (`help_corpus::sources_line`).
+    help_sources: Option<String>,
     /// Code RAG at `[router.local] chat_rag_tokens`, for local agents.
     local_rag: Option<Attachment>,
     /// Lines for the transcript about this turn's RAG: why it was
@@ -377,6 +382,9 @@ struct PrepareJob {
     extensions: Vec<String>,
     broadcast: bool,
     rag: bool,
+    /// The turn carries a selection / file / tab context: a question of
+    /// only general programming words is about that, and gets no excerpt.
+    with_context: bool,
 }
 
 /// `!agent` waiting on its decomposer retrieval.
@@ -1292,7 +1300,15 @@ impl ChatPane {
                 AgentEvent::Done { usage } => {
                     self.finalize_assistant(&agent, usage);
                     self.muted.remove(&agent);
-                    if let Some(t) = self.in_flight.remove(&agent)
+                    let t = self.in_flight.remove(&agent);
+                    // A retrieved help answer names the sections it was
+                    // given, so a wrong key shows as one.
+                    if let Some(line) = t.as_ref().and_then(|t| t.help_sources.clone())
+                        && wants_help_excerpts(&self.config, &agent)
+                    {
+                        self.transcript.push(Entry::System(line));
+                    }
+                    if let Some(t) = t
                         && t.turn != 0
                     {
                         let answer = self.last_finalized_body(&agent);
@@ -1660,6 +1676,10 @@ impl ChatPane {
             Some(self.pick_targets(&input, view, broadcast))
         };
         let rag = !skip_rag && self.rag_possible(&text);
+        let with_context = attach_ctx
+            .as_ref()
+            .is_some_and(|c| !c.attachments.is_empty())
+            || !attachments.is_empty();
         // `retrieved` agents' excerpts search the help corpus (and may
         // embed the question): on the worker too.
         let needs_worker = match &rules_targets {
@@ -1710,6 +1730,7 @@ impl ChatPane {
                 extensions,
                 broadcast,
                 rag,
+                with_context,
             };
             // A std thread, not a tokio worker: `route` and
             // `Index::search` both `block_on` internally.
@@ -1798,6 +1819,7 @@ impl ChatPane {
             explanation,
             rag,
             help,
+            help_sources,
             local_rag,
             rag_notes,
         } = prepared;
@@ -1883,6 +1905,7 @@ impl ChatPane {
                 rag: rag.clone(),
                 help: help.clone(),
                 local_rag: local_rag.clone(),
+                help_sources: help_sources.clone(),
                 fallback_attempted: false,
                 turn: 0,
                 framing: None,
@@ -2083,6 +2106,7 @@ impl ChatPane {
                 rag: turn.rag,
                 help: turn.help,
                 local_rag: turn.local_rag,
+                help_sources: turn.help_sources,
                 fallback_attempted: true,
                 turn: turn.turn,
                 framing: turn.framing,
@@ -6537,7 +6561,7 @@ fn prepare_turn(mut job: PrepareJob) -> PreparedTurn {
     };
     // The excerpts, for the targets that retrieve (never for the
     // fallback alone: a turn that falls back takes what was sent).
-    let help = if targets.iter().any(|t| wants_help_excerpts(&job.config, t)) {
+    let (help, help_sources) = if targets.iter().any(|t| wants_help_excerpts(&job.config, t)) {
         // The router embedded this text already with the same model:
         // reuse its vector.
         let qv = job
@@ -6545,16 +6569,27 @@ fn prepare_turn(mut job: PrepareJob) -> PreparedTurn {
             .as_ref()
             .filter(|r| r.client().model_id() == job.help.model_id())
             .and_then(|r| r.prompt_vector(&job.text));
-        job.help
-            .excerpts(&job.text, qv, job.config.router.local.chat_budget_tokens)
+        match job.help.excerpts(
+            &job.text,
+            qv,
+            job.with_context,
+            job.config.router.local.chat_budget_tokens,
+        ) {
+            Some((packed, ix)) => (
+                Some(packed.attachment),
+                crate::help_corpus::sources_line(&ix.chunks, &packed.chunks),
+            ),
+            None => (None, None),
+        }
     } else {
-        None
+        (None, None)
     };
     PreparedTurn {
         targets,
         explanation,
         rag,
         help,
+        help_sources,
         local_rag,
         rag_notes,
     }
@@ -6584,6 +6619,7 @@ pub(crate) fn prepared_excerpts_for_test(
         extensions: Vec::new(),
         broadcast: false,
         rag: false,
+        with_context: false,
     })
     .help
 }

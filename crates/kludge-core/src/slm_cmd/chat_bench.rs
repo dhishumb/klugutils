@@ -173,6 +173,7 @@ pub(super) fn run(
             &ix,
             env.embedder.as_ref(),
             &t.q,
+            !t.fixed.is_empty(),
             budget,
             &Default::default(),
         );

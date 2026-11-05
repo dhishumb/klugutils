@@ -171,19 +171,27 @@ A local agent takes the help differently from Copilot (`help =
 - Its system prompt is short and the same on every turn: what kludge is,
   how to answer, the tabs with a line each, and the global keys (about
   1,000 tokens). The model reads it once per load and reuses it.
-- Each question brings a few excerpts of the key reference and of these
-  guides - the ones that match it best - at most `[router.local]
-  chat_budget_tokens` (700), sent as one context block labelled
-  `kludge reference (3 excerpts, ~640 tokens)`. The first such question
-  after a start builds the index (the corpus embedded once, then cached
-  in the database); until then the excerpts come from word matching
-  alone (`lexical only`).
+- Each question brings short excerpts of the key reference and of these
+  guides - the ones that match it best, at most two parts of a section,
+  up to `[router.local] chat_budget_tokens` (700) - sent as one context
+  block labelled `kludge reference (N excerpts, ~T tokens)`. The
+  sections are matched by their text and by questions users ask about
+  them (`docs/slm/help-queries.jsonl`, about three a section, in users'
+  words: "fire off a request", "stage just one hunk"). The first such
+  question after a start builds the index (the corpus and those
+  questions embedded once, then cached in the database); until then the
+  excerpts come from word matching alone (`lexical only`).
+- The answer ends with a `sources:` line: the sections its excerpts came
+  from, best first, at most three (`sources: Git tab > Review view
+  (docs/guides/git.md), Git tab - Preview pane (key reference)`). A wrong
+  key shows as one - check it against that guide or `?`.
 - The budget is a speed trade. Measured on an M1 Max (Metal, Llama 3.2
   3B, 40 questions), the first words come at 0.61 s p50 with 400
   tokens, 1.08 s with 700 and 1.55 s with 1,000; a Mac that reads
   prompts more slowly needs the margin, so 700 is the default.
-- A question that is not about kludge ("write unit tests for this")
-  brings no excerpts at all.
+- Every question brings excerpts, except "write unit tests for this" (or
+  any question of only general programming words) with a selection or a
+  file attached - that one is about the code you sent.
 - Copilot (`help = "full"`, every other kind's default) still gets the
   whole reference, byte for byte as before. A big remote model can opt
   into the short form with `help = "retrieved"`.
@@ -291,6 +299,38 @@ share of 2s and 3s):
 So the recommended local roles are `commit` and `pr_comment`. `help` is
 opt-in while the chat's retrieval is improved: add it to the local
 agent's roles only if your own `--set chat` rating says so.
+
+**How often the answer reaches the model: `kludge slm recall`.** Before
+a rating, measure the retrieval itself:
+
+```sh
+kludge slm recall                 # both sets
+kludge slm recall --set eval --json
+```
+
+For every question with a known source section it reports whether a
+part of that section was in the excerpts at 700 tokens (`recall`), how
+high the section ranked (`mrr@20`), how many questions got no excerpt
+(`empty`), and whether the reference answer's keys reached the model
+from any section (`keys`), then the misses with what came instead.
+`dev` (the training guide questions and 200 generated key questions) is
+what retrieval is tuned on; `eval` (`chat-eval.jsonl`) is held out. The
+index is built with the configured `[router.embeddings]`, so run it at
+work with the bundled embedder and at home with yours. Measured
+2026-11-04 on `eval` (34 questions; in brackets the 23 the question index
+holds no paraphrase of), at 700 tokens:
+
+| Embedder | | 6.3.1 | now |
+|---|---|---|---|
+| nomic-embed-text (aalpaca) | recall | 41% (52%) | 74% (78%) |
+| | no excerpt | 8 | 0 |
+| | keys | 47% (57%) | 56% (61%) |
+| BGE-small (bundled) | recall | 41% (48%) | 79% (87%) |
+| | no excerpt | 8 | 0 |
+| | keys | 50% (61%) | 62% (70%) |
+
+The recall bar is 85%: BGE-small reaches it on the 23, nomic does not
+yet. `help` stays opt-in until the chat's rating passes.
 
 **Chat and tests** (6.3) are rated the same way, through the chat's own
 turn (the local agent gets its excerpts, Copilot the whole reference):

@@ -14,6 +14,8 @@
 //!   headless, over `docs/slm/{chat,tests}-eval.jsonl` (`eval_chat.rs`).
 //! - `bench` (feature `bundled-llm`) measures a GGUF in this process on
 //!   the plan's runtime rows (`bench.rs`).
+//! - `recall` measures the help retrieval: how often the section holding
+//!   an item's answer reaches the packed excerpts (`recall.rs`).
 //!
 //! Every verb follows the `cli_out` contract: a pure `parse_verb`, an
 //! environment (`SlmEnv`: config, the slm directory, runtime, ctx), `exec`
@@ -26,6 +28,7 @@ mod dataset;
 pub(crate) mod dataset_chat;
 mod eval;
 mod eval_chat;
+pub(crate) mod recall;
 pub(crate) mod sets;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -55,6 +58,10 @@ pub(crate) const VERBS: &[(&str, &str)] = &[
         "bench",
         "kludge slm bench --model <gguf> [--set commits|chat|tests] [--commits <repo>] [--items <file>] [--n 20] [--runs 3] [--compute both|auto|metal|cpu] [--budgets 800,400,200] [--json]",
     ),
+    (
+        "recall",
+        "kludge slm recall [--set dev|eval] [--budget 700] [--seed 7] [--json]",
+    ),
 ];
 
 /// The usage line of `verb` (empty for an unknown one).
@@ -69,7 +76,7 @@ pub(crate) fn usage_of(verb: &str) -> &'static str {
 /// `kludge slm --help`.
 pub(crate) fn help_text() -> String {
     let mut s = String::from(
-        "kludge slm - the in-process local model's dataset, eval and bench\n\nusage:\n",
+        "kludge slm - the in-process local model's dataset, eval, bench and help recall\n\nusage:\n",
     );
     for (_, u) in VERBS {
         s.push_str("  ");
@@ -141,6 +148,7 @@ pub(crate) enum Cmd {
     Dataset(DatasetArgs),
     Eval(EvalArgs),
     Bench(bench::BenchArgs),
+    Recall(recall::RecallArgs),
 }
 
 /// `verb args...` -> the command and `--json`, or the usage error (with
@@ -155,6 +163,7 @@ pub(crate) fn parse_verb(args: &[String]) -> Result<(Cmd, bool), (String, Usage)
         "dataset" => dataset::parse(&mut a).map(Cmd::Dataset),
         "eval" => eval::parse(&mut a).map(Cmd::Eval),
         "bench" => bench::parse(&mut a).map(Cmd::Bench),
+        "recall" => recall::parse(&mut a).map(Cmd::Recall),
         other => Err(Usage(format!("unknown verb `{other}`"))),
     };
     let cmd = cmd.and_then(|c| a.positionals(0, 0).map(|_| c));
@@ -190,6 +199,7 @@ pub(crate) fn exec(env: &SlmEnv, cmd: Cmd, json: bool, io: &mut Io) -> Out {
         Cmd::Dataset(a) => dataset::exec(env, &a, json),
         Cmd::Eval(a) => eval::exec(env, &a, json, io),
         Cmd::Bench(a) => bench::exec(env, &a, json, io),
+        Cmd::Recall(a) => recall::exec(env, &a, json),
     }
 }
 

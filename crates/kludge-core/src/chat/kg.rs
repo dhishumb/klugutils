@@ -327,6 +327,7 @@ impl ChatPane {
                 rag: None,
                 help: None,
                 local_rag: None,
+                help_sources: None,
                 fallback_attempted: false,
                 turn,
                 framing: Some(framing),

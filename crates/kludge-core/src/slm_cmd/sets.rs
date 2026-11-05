@@ -37,7 +37,7 @@ pub(crate) const CHAT_EVAL: &str = include_str!("../../../../docs/slm/chat-eval.
 /// The shipped tests eval set.
 pub(crate) const TESTS_EVAL: &str = include_str!("../../../../docs/slm/tests-eval.jsonl");
 /// The guide and not-in-kludge training items.
-pub(crate) const TRAIN_GUIDES: &str = include_str!("../../../../docs/slm/chat-train-guides.jsonl");
+pub(crate) const TRAIN_GUIDES: &str = help_corpus::TRAIN_GUIDES;
 
 /// The question a tests item is sent with (the function is the
 /// selection).
@@ -292,6 +292,56 @@ pub(crate) fn parse_train_guides(text: &str, file: &str) -> Result<Vec<GuideItem
     Ok(out)
 }
 
+/// One line of the question index (`docs/slm/help-queries.jsonl`).
+#[derive(Debug, Clone)]
+pub(crate) struct QueryLine {
+    pub source: String,
+    pub q: Vec<String>,
+}
+
+/// `help-queries.jsonl`'s lines, checked: every source resolves against
+/// the full shipped corpus, every line has a question, and no question
+/// near-duplicates an `eval` one (token Jaccard >= 0.8: the eval set is
+/// held out), the error naming both.
+pub(crate) fn parse_queries(
+    text: &str,
+    file: &str,
+    eval: &[ChatItem],
+) -> Result<Vec<QueryLine>, String> {
+    let mut out = Vec::new();
+    for (n, v) in lines(text, file)? {
+        let src = field(&v, "source", file, n)?;
+        help_corpus::resolve_source(full_corpus(), &src).map_err(|e| format!("{file}:{n}: {e}"))?;
+        let qs: Vec<String> = match v.get("q").and_then(|q| q.as_array()) {
+            Some(a) => a
+                .iter()
+                .map(|q| match q.as_str() {
+                    Some(s) if !s.trim().is_empty() => Ok(s.to_string()),
+                    _ => Err(format!("{file}:{n}: a `q` entry is empty or not a string")),
+                })
+                .collect::<Result<_, _>>()?,
+            None => return Err(format!("{file}:{n}: `q` is not a list of questions")),
+        };
+        if qs.is_empty() {
+            return Err(format!("{file}:{n}: `q` is empty"));
+        }
+        for q in &qs {
+            let near = super::dataset_chat::NEAR_DUP;
+            if let Some(e) = eval.iter().find(|e| jaccard(q, &e.q) >= near) {
+                return Err(format!(
+                    "{file}:{n}: \"{q}\" near-duplicates chat-eval {} \"{}\" (token Jaccard {:.2} >= \
+                     {near}): the eval set is held out",
+                    e.id,
+                    e.q,
+                    jaccard(q, &e.q)
+                ));
+            }
+        }
+        out.push(QueryLine { source: src, q: qs });
+    }
+    Ok(out)
+}
+
 /// The backticked spans of `text` (`` `zM` `` -> `zM`).
 pub(crate) fn backticks(text: &str) -> Vec<String> {
     text.split('`')
@@ -304,7 +354,7 @@ pub(crate) fn backticks(text: &str) -> Vec<String> {
 /// Text as the key check compares it: runs of whitespace as one space
 /// (a table pads `auto_indent    = true`, a span wraps a line) and a
 /// table's escaped `\|` as `|`.
-fn loose(text: &str) -> String {
+pub(crate) fn loose(text: &str) -> String {
     text.replace("\\|", "|")
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -405,10 +455,12 @@ pub(crate) fn cli_index_with(
 
 /// A question's excerpts as a live retrieved turn builds them (the same
 /// rank and pack), with the query embedded when the vectors are in.
+/// `with_context`: the turn carries a selection (a tests item).
 pub(crate) fn excerpts(
     ix: &HelpIndex,
     embedder: Option<&Arc<dyn kludge_kg::Embedder>>,
     q: &str,
+    with_context: bool,
     budget: usize,
     adjust: &PackAdjust,
 ) -> Option<Packed> {
@@ -416,7 +468,7 @@ pub(crate) fn excerpts(
         (Some(_), Some(e)) => e.embed(q).ok(),
         _ => None,
     };
-    ix.excerpts(q, qv.as_deref(), budget, adjust)
+    ix.excerpts(q, qv.as_deref(), with_context, budget, adjust)
 }
 
 /// One agent's answer to one turn, through the chat's own agent path.

@@ -145,6 +145,10 @@ A `help`-role agent answers questions about kludge itself. A remote one
 prompt; the local model (`help = "retrieved"`) gets a short fixed prompt
 and, per question, the few excerpts of the key reference and these
 guides that match it best (see the [local model guide](local-model.md)).
+Its answer ends with a line naming where those excerpts came from -
+`sources: Git tab > Review view (docs/guides/git.md), Git tab - Preview
+pane (key reference)` - so a key it gives can be checked against the
+guide.
 
 The local model can also answer for other tools you use - a terminal, a
 browser, a window manager - from their own markdown docs on disk: add a
