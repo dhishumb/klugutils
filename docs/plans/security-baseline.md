@@ -32,9 +32,10 @@ key or PEM file in the home directory, files other users can read.
   statement, then `PRAGMA cipher_memory_security = ON` if the cost is
   fine. WAL stays on (WAL frames are encrypted). Extensions such as
   sqlite-vec are built against the SQLCipher `sqlite3.h`.
-  Non-SQLite stores (Ply's `state.redb`, Pluck's JSON) get the same
-  property another way: XChaCha20-Poly1305 per record or per file, the
-  way Pluck's `crypto.rs` does it.
+  Ply moves its `state.redb` to SQLCipher too (`~/.ply/state.db`,
+  migrated once from the redb), so every product with a database uses
+  the same engine. Pluck keeps its encrypted JSON files
+  (XChaCha20-Poly1305, `crypto.rs`), its key moving to the Keychain.
 - **Key.** 32 random bytes per product, made once, stored as a macOS
   Keychain generic password: service `dev.dhishumb.<product>`, account
   `db-key`, accessible `WhenUnlockedThisDeviceOnly` (never iCloud
