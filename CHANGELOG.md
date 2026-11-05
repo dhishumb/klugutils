@@ -1,5 +1,54 @@
 # Changelog
 
+## v3.11.1 — 2026-11-04
+
+Kludge's searches answer where you type. "teh vector stuff just does not
+work … none of the searches work. i should be able to ask questions
+about data, code, whatever it has in its vector db. nothing shows any
+results."
+
+- **Fixed: typing a question at Kludge's top (or in the root's search)
+  ran no search.** It only filtered the menu rows and the HTTP requests
+  and note titles already loaded, so a question listed nothing; the
+  searches sat two levels down (Notes › Related (vector)…, Code index ›
+  Search). Typing at Kludge's top now also asks Kludge (below the menu
+  rows it matches), and the root's search has an **Ask Kludge** row that
+  opens Ask Kludge… on the same text.
+- **Ask Kludge…** (a row at Kludge's top): `kludge kg search`, `notes
+  search --related` and `notes search` side by side on what you type,
+  one list grouped Code, then Notes, each row tagged with its kind and
+  score (`Code · function 0.76`, `Notes · related 0.79 · text` for a note
+  both found). `Enter` opens a hit as before.
+- **An empty or failed search says why,** never a blank: Kludge's stderr
+  line (`notes search: nothing matches …`, `vectors unavailable: …` above
+  the hits it fell back to, an embedder that does not answer, embeddings
+  of another dimension, a missing model) is a dim row; a code search
+  with nothing indexed says `nothing indexed yet`. An embedding search's
+  row offers `Enter: check embeddings` (`kludge embeddings check`, in a
+  run view; `needs a newer Kludge` until Kludge has it).
+- **Answer** (on top of Ask Kludge…'s hits once Kludge has `kludge ask`):
+  `Enter` streams the answer into a run view, and its sources become
+  rows under it to open. With a Kludge that has no `ask` (6.6.0 and
+  older) it is a dim `Answer: needs a newer Kludge` line at the bottom,
+  and the searches work as above.
+- The `kg` verbs run on `Enter` (Show, Why, Neighbourhood, Links) show
+  what Kludge said on stderr dim below their output (`nothing found -
+  index a root first`).
+- Each search level's empty line says what it searches (`type to search
+  code`, `type to search notes / code`).
+- **No silent empties.** A level whose call failed ends its row with the
+  exit code (`… (exit 1)`); an answer Pluck cannot read says `couldn't
+  read Kludge's answer (…)`; a `kludge` that cannot start says so. The
+  log has each call's verb, exit code and time, and on failure the first
+  stderr line (masked when it looks like a secret).
+- **Check Kludge** (the last row of Kludge's top) and **`pluck doctor
+  kludge`**: Kludge's calls as Pluck makes them, from the daemon and (the
+  command) from the terminal, with exit codes, times, stderr, sizes,
+  whether Pluck reads each answer, and PATH, HOME and `KLUDGE_*`; never
+  a note's or code's text. `Ctrl+c` copies the report to send.
+- Every parser checked against Kludge 6.6.0's real output (fake data);
+  they all read it.
+
 ## v3.11.0 — 2026-11-04
 
 Import curl is a form that says what it is asking for, and an imported

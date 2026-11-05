@@ -61,7 +61,17 @@ short-lived clients that talk to it over a private Unix socket
   the UI thread. An optional hotkey (off by default) opens it directly.
 - **Kludge** — with Kludge installed (`kludge`
   in `PATH` or `~/.local/bin`), the **Kludge** source puts its command
-  line in menus and submenus: **Profile** (the profile HTTP and Cloud
+  line in menus and submenus. **Ask Kludge…** (and typing at Kludge's
+  top, or **Ask Kludge** in the root's search) runs the code search, the
+  related (vector) note search and the text note search side by side on
+  what you type and lists the hits grouped Code, then Notes, each tagged
+  with its kind and score (`Code · function 0.76`, `Notes · related 0.79
+  · text`); `Enter` opens one. When a search finds nothing or fails, a
+  dim row says why (Kludge's own words: `nothing matches …`, `nothing
+  indexed yet`, an embedder that does not answer); an embedding search's
+  row runs `kludge embeddings check` on `Enter`. An **Answer** row runs
+  `kludge ask` once Kludge has it (until then it says `needs a newer
+  Kludge`). Then **Profile** (the profile HTTP and Cloud
   use, and each profile's keys to look at, reveal, edit, add and
   delete), **HTTP** (the collections tree; `Enter` shows the request as
   it would be sent, secrets masked; `Ctrl+Enter` sends it, or runs a
@@ -201,6 +211,7 @@ deletes nothing. Details in the
 | `pluck show` | Open the panel. A bare `pluck` in a terminal does the same. |
 | `pluck note` | Open the panel as the note editor on a new note. |
 | `pluck import-curl` | Open the panel on the Import curl form (Kludge), with the newest curl command you copied in it. |
+| `pluck doctor kludge` | Run Kludge's calls (`--version`, `kg roots`, `kg search`, `notes ls`, `http ls`) from the daemon and from the terminal: exit codes, times, stderr, sizes, whether Pluck reads each answer, and the environment. Never a note's or code's text. Kludge › **Check Kludge** shows the same in the panel. |
 | `… \| pluck menu [--prompt TEXT]` | Pick one of stdin's lines in the panel; prints it (exit 0), or nothing on `Esc` (exit 1); errors exit 2. From a terminal, opens the launcher. |
 | `pluck status` | Running? pid, uptime, counts, hotkeys, the LaunchAgent, restarts. |
 | `pluck settings` | The Settings window (also: Spotlight → Pluck). |
@@ -244,6 +255,8 @@ command line.
 | `Ctrl+i` | Clipboard, a curl command | The Import curl form, on it |
 | `Tab` `Shift+Tab` · `Up` `Down` · `Enter` · `Ctrl+Enter` · `Esc` | Import curl form | Next or previous field · a suggestion (`Tab` picks it) · newline in the command, next field elsewhere · import · cancel |
 | `Enter` · `Ctrl+c` · `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` | Kludge, a profile's key | Edit its value · copy the value · reveal or hide the values · new key · delete (press twice) |
+| `Enter` · `Ctrl+Enter` | Kludge, Ask Kludge… › Answer | Ask (`kludge ask`), the answer streaming in the panel; then its last answer · ask again |
+| `Enter` | Kludge, a search's dim `Enter: check embeddings` row | Run `kludge embeddings check` in the panel |
 | `Enter` · `Ctrl+Enter` · `Ctrl+c` | Kludge, code search hit | Its source (`kg show`) · open Kludge at the line in a Ply session · copy `path:line` |
 | `Ctrl+o` | Kludge row · Clipboard secret | The row's last run · view the secret (hidden) |
 | `Up` `Down` `PageUp` `PageDown` · `Ctrl+c` · `Left`/`Esc` | detail view | Scroll · copy the text (the real values) · back |

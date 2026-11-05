@@ -1,6 +1,6 @@
 [package]
 name = "pluck"
-version = "3.11.0"
+version = "3.11.1"
 edition = "2024"
 build = "build.rs"
 description = "Pluck: a clipboard manager with a centred panel and an xclip-style CLI for text, images and files (macOS; Windows compiles)"
