@@ -47,7 +47,7 @@ pub use traits::{
     CompactReport, KvHandle, KvStore, Replaced, SearchHit, StorageError, StorageResult, TableStats,
     TextHit, TextSearch, VectorHandle, VectorRow, VectorStore,
 };
-pub use vec_meta::{VEC_META_TABLE, VecIdentity};
+pub use vec_meta::{REEMBED_TABLE, VEC_META_TABLE, VecIdentity};
 
 #[cfg(test)]
 mod guard_tests {

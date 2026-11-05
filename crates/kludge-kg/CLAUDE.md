@@ -182,17 +182,41 @@ chunk too.
 `search_multihop` is `search` (kept for the `!agent` callers;
 `[coder] multihop_retrieval` is parsed and ignored).
 
-**A failed embed (6.7).** `search` / `search_where` stay strict (the
-embed's error is the `Err`: the DB view's `v` shows it).
-`search_where_or_text` (`kludge kg search`, `!search`) and
-`neighbourhood` (every caller) keep the full-text and exact-name halves
-(`text_only`): the hits come back with the reason
-(`Searched::vectors_unavailable`, `Neighbourhood::vectors_unavailable`;
-the notes from `fts_notes` alone), and callers show
-`vectors_unavailable_line` = `vectors unavailable: <reason>; text
-matches only`. Nothing from the text side either: the embed's error.
-Test: `hybrid::tests::a_failing_embedder_leaves_the_text_matches_and_says_so`;
+**A failed embed (6.7) or vector search (6.8.1).** `search` /
+`search_where` stay strict (the error is the `Err`: the DB view's `v`
+shows it). `search_where_or_text` (`kludge kg search`, `!search`) and
+`neighbourhood` (every caller: `kg neighbourhood`, chat RAG, `!agent`)
+keep the full-text and exact-name halves (`text_only`) when the embed
+fails **or the vector search over the chunks does** (another dimension:
+`sqlite search: `coder/index/chunks` holds 768-dim embeddings, the
+query has 384`; a table being re-embedded: `re-embedding for <model>:
+n/m`; any store error - `store_reason` drops the `vec search: ` prefix):
+the hits come back with the reason (`Searched::vectors_unavailable`,
+`Neighbourhood::vectors_unavailable`; the notes from `fts_notes` alone),
+and callers show `vectors_unavailable_line` = `vectors unavailable:
+<reason>; text matches only` - the CLI as `kludge: vectors unavailable:
+<reason>; text matches only` on stderr (its notes' `kludge: ` prefix),
+exit 0. Nothing from the text side either: the error. `text_terms` is
+public (the notes CLI's fallback ORs the same words).
+Tests: `hybrid::tests::{a_failing_embedder_leaves_the_text_matches_and_says_so,
+a_failing_vector_search_leaves_the_text_matches_and_says_so}`;
 `nearest::tests::nearest_spans_every_root_and_the_notes`.
+
+**A re-embed's record (6.8.1).** `reset_for_reembed` (the server's
+conversion to another model) writes `vec_meta::Reembed { total: the
+chunks there were, old: who wrote them, backend, model, roots }` into
+`vec/reembed` (after the drop, only with roots to re-run).
+`reembed_progress() -> Option<ReembedProgress { model, repos_done,
+repos_total, chunks_done, chunks_total }>` (store reads: roots whose
+version is current, `chunk_count()`, the record's total; `line()` =
+`index: re-embedding (1/1 repos, 75/302 chunks)`, the position one past
+the done roots) is what `kludge kg search` (`chat::index_note`) and
+`kludge server status` both print, so they agree;
+`reembed_pending_roots()` (the server's resume after a restart) and
+`settle_reembed()` - every root's run calls it after recording its
+version, so the record goes with the last root however it ran; `clear()`
+drops it too (the store forgets it on a clear / drop of the table).
+Test: `index::tests::a_reembed_record_keeps_the_total_until_the_last_root_is_current`.
 
 ## `uses` edges
 

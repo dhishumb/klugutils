@@ -454,7 +454,14 @@ pub(crate) fn list_lines(
         let mark = if is_protected(&t.name) {
             "  (config)".to_string()
         } else if let Some(v) = vectors.iter().find(|v| v.table == t.name) {
-            format!("  ({}-dim, {})", v.dim, v.model_label())
+            match v.reembed_progress() {
+                Some((done, total)) => format!(
+                    "  ({}-dim, {}, re-embedding {done}/{total})",
+                    v.dim,
+                    v.model_label()
+                ),
+                None => format!("  ({}-dim, {})", v.dim, v.model_label()),
+            }
         } else {
             String::new()
         };
@@ -466,6 +473,21 @@ pub(crate) fn list_lines(
                 .map(human_bytes)
                 .unwrap_or_else(|| "-".into())
         ));
+    }
+    // A vector table a re-embed dropped and has not recreated yet.
+    for v in vectors
+        .iter()
+        .filter(|v| !stats.iter().any(|t| t.name == v.table))
+    {
+        if let Some((done, total)) = v.reembed_progress() {
+            out.push(format!(
+                "{:<w$}  {:>9}  {:>10}  (dropped, {}, re-embedding {done}/{total})",
+                v.table,
+                v.rows,
+                "-",
+                v.model_label()
+            ));
+        }
     }
     out.push(format!(
         "{:<w$}  {:>9}  {:>10}",
@@ -1047,6 +1069,41 @@ mod tests {
         );
         assert!(
             line("coder/index/chunks").ends_with("  (384-dim, bge-small-en-v1.5)"),
+            "{lines:?}"
+        );
+        // A rebuild in progress: its rows of the recorded total; dropped
+        // and not recreated, still listed.
+        let rebuild = kludge_storage::vec_meta::Reembed {
+            total: 302,
+            old: None,
+            backend: "bundled".into(),
+            model: "bge-small-en-v1.5".into(),
+            roots: vec!["/r".into()],
+        };
+        kludge_storage::vec_meta::record_reembed(
+            db.as_ref(),
+            kludge_storage::CODER_CHUNKS_TABLE,
+            &rebuild,
+        )
+        .unwrap();
+        let lines = list_lines(db.as_ref(), Some(db.as_ref())).unwrap();
+        assert!(
+            lines.iter().any(|l| l.starts_with("coder/index/chunks")
+                && l.ends_with("  (384-dim, bge-small-en-v1.5, re-embedding 1/302)")),
+            "{lines:?}"
+        );
+        kludge_storage::KvStore::drop_table(db.as_ref(), kludge_storage::CODER_CHUNKS_TABLE)
+            .unwrap();
+        kludge_storage::vec_meta::record_reembed(
+            db.as_ref(),
+            kludge_storage::CODER_CHUNKS_TABLE,
+            &rebuild,
+        )
+        .unwrap();
+        let lines = list_lines(db.as_ref(), Some(db.as_ref())).unwrap();
+        assert!(
+            lines.iter().any(|l| l.starts_with("coder/index/chunks")
+                && l.ends_with("(dropped, bge-small-en-v1.5, re-embedding 0/302)")),
             "{lines:?}"
         );
         let _ = std::fs::remove_dir_all(dir);

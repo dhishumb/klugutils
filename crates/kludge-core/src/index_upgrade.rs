@@ -295,18 +295,21 @@ impl IndexUpgrade {
 
     /// Queue `roots` to run again after a re-embed reset for `model` (the
     /// worker starts on the next `maybe_start`). While the batch runs a
-    /// search over the chunks answers `re-embedding for <model>: n/m`.
+    /// search over the chunks answers `re-embedding for <model>: n/m`. A
+    /// root already queued (the stale check saw it first, after a
+    /// restart mid-rebuild) counts in and runs as the re-embed's.
     pub fn queue_reembed(&self, index: &Index, roots: Vec<PathBuf>, model: &str) {
         let mut st = self.lock();
         let mut added = 0;
         for root in roots {
-            if !st.queue.iter().any(|j| j.root == root) {
-                st.queue.push_back(Job {
+            match st.queue.iter_mut().find(|j| j.root == root) {
+                Some(j) => j.why = Why::Reembed,
+                None => st.queue.push_back(Job {
                     root,
                     why: Why::Reembed,
-                });
-                added += 1;
+                }),
             }
+            added += 1;
         }
         st.reembed_model = Some(model.to_string());
         st.batch = Some(Batch {
@@ -482,10 +485,40 @@ impl IndexUpgrade {
         self.lock().history.clone()
     }
 
-    /// Whether a re-embed batch is queued or running (tests).
-    #[cfg(test)]
+    /// Whether a re-embed batch is queued or running.
     pub fn reembedding(&self) -> bool {
         self.lock().reembed_model.is_some()
+    }
+
+    /// The phase as one word, for `kludge server status --json`:
+    /// `upgrading` / `indexing` / `reindexing` / `reembedding` while a
+    /// root runs, `done` while the done line shows, `waiting`; `None`
+    /// when idle.
+    pub fn phase_word(&self, now: Instant) -> Option<&'static str> {
+        let st = self.lock();
+        match &st.phase {
+            Phase::Idle => None,
+            Phase::Running { why, .. } => Some(match why {
+                Why::Upgrade => "upgrading",
+                Why::NewRoot => "indexing",
+                Why::Branch => "reindexing",
+                Why::Reembed => "reembedding",
+            }),
+            Phase::Done { at, .. } => {
+                (now.saturating_duration_since(*at) < DONE_SHOWN).then_some("done")
+            }
+            Phase::Waiting { .. } => Some("waiting"),
+        }
+    }
+
+    /// The batch's `(done, total)` roots, while one runs.
+    pub fn batch_progress(&self) -> Option<(usize, usize)> {
+        self.lock().batch.as_ref().map(|b| (b.done, b.total))
+    }
+
+    /// Whether the worker is running.
+    pub fn is_running(&self) -> bool {
+        self.lock().running
     }
 }
 

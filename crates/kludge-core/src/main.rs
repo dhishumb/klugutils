@@ -350,7 +350,8 @@ fn run_server_cmd(args: &[String]) -> color_eyre::Result<()> {
             client::server_status()
         }
         Some("stop") => client::stop_server(),
-        Some("status") | None => client::server_status(),
+        Some("status") => client::server_status_cmd(&args[1..]),
+        None => client::server_status(),
         Some("restart") => {
             // `stop_server` blocks until the old server is really gone,
             // so the new one can bind the socket cleanly.

@@ -265,6 +265,13 @@ fn fetch_status() -> color_eyre::Result<ServerStatus> {
     }
 }
 
+/// A running server's status as JSON (`ServerStatus::json`): what
+/// `kludge embeddings check` reads its re-embed from.
+pub(crate) fn fetch_status_json() -> color_eyre::Result<serde_json::Value> {
+    let st = fetch_status()?;
+    Ok(serde_json::from_str(&st.json)?)
+}
+
 /// Ask the server for its session list without attaching.
 pub fn list_sessions() -> color_eyre::Result<Vec<SessionInfo>> {
     if !crate::server::server_running() {
@@ -833,6 +840,74 @@ fn wait_for_server_stopped(timeout: Duration) -> bool {
     !crate::server::server_running()
 }
 
+/// `kludge server status [--json]` (the `cli_out` contract): an unknown
+/// flag or a word is a usage error (exit 2); `--json` prints
+/// [`status_json`]'s object, or `{"server": null}` and exit 1 when no
+/// server runs; plain, the text.
+pub fn server_status_cmd(args: &[String]) -> color_eyre::Result<()> {
+    let fetch = || -> color_eyre::Result<serde_json::Value> {
+        Ok(status_json(
+            &fetch_status()?,
+            crate::server::server_meta().as_ref(),
+        ))
+    };
+    match status_cmd(args, crate::server::server_running(), fetch)? {
+        None => server_status(),
+        Some(out) => crate::cli_out::exit(out.emit()),
+    }
+}
+
+/// [`server_status_cmd`] up to what it prints: `None` for the text
+/// (no `--json`), else the [`crate::cli_out::Out`] - a usage error, `{"server":
+/// null}` (exit 1) with `running` false, or what `fetch` answers.
+pub(crate) fn status_cmd(
+    args: &[String],
+    running: bool,
+    fetch: impl FnOnce() -> color_eyre::Result<serde_json::Value>,
+) -> color_eyre::Result<Option<crate::cli_out::Out>> {
+    use crate::cli_out::{Args, Out, Usage};
+    const USAGE: &str = "kludge server status [--json]";
+    let mut a = Args::new(args);
+    let json = a.flag(&["--json"]);
+    if let Err(Usage(why)) = a.positionals(0, 0) {
+        return Ok(Some(Out::usage_error(
+            USAGE,
+            format!("server status: {why}"),
+        )));
+    }
+    if !json {
+        return Ok(None);
+    }
+    if !running {
+        let mut out = Out::data(true, serde_json::json!({"server": null}), String::new());
+        out.failed = true;
+        return Ok(Some(out));
+    }
+    Ok(Some(Out::data(true, fetch()?, String::new())))
+}
+
+/// `kludge server status --json`: the server's own object
+/// (`ServerStatus::json`) with `server: {pid, version, protocol}` first
+/// (from `server.json`; `null` fields when it can't be read).
+pub(crate) fn status_json(
+    st: &ServerStatus,
+    meta: Option<&crate::server::ServerMeta>,
+) -> serde_json::Value {
+    let mut out = serde_json::Map::new();
+    out.insert(
+        "server".into(),
+        serde_json::json!({
+            "pid": meta.map(|m| m.pid),
+            "version": meta.map(|m| m.version.clone()),
+            "protocol": meta.map(|m| m.protocol),
+        }),
+    );
+    if let Ok(serde_json::Value::Object(rest)) = serde_json::from_str(&st.json) {
+        out.extend(rest);
+    }
+    serde_json::Value::Object(out)
+}
+
 /// Print whether a server is up, and what it's running.
 pub fn server_status() -> color_eyre::Result<()> {
     if !crate::server::server_running() {
@@ -1021,6 +1096,7 @@ mod tests {
             threads: 14,
             store: "/home/u/.kludge/kludge.db (65536 bytes)".into(),
             index: "index upgraded to 5.1 (5 repos, 2m 10s)".into(),
+            json: String::new(),
         };
         let built = built_tab_lines(&st.sessions);
         assert_eq!(built[0], "  session 1 tabs built: editor");

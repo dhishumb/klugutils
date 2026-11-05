@@ -34,7 +34,8 @@ fn is_stop(w: &str) -> bool {
 }
 
 /// The words of `query` worth a full-text match (stop words and single
-/// letters dropped), space-joined.
+/// letters dropped), space-joined: what a `search_any` (any word) over a
+/// full-text index takes.
 pub fn text_terms(query: &str) -> String {
     query
         .split(|c: char| !c.is_alphanumeric() && c != '_')
@@ -67,12 +68,14 @@ fn identifiers(query: &str) -> Vec<String> {
 /// A hit with its chunk id.
 type Cand = (String, Hit);
 
-/// A search's hits and, when the embed failed and only the full-text
-/// half answered, why ([`vectors_unavailable_line`] says it).
+/// A search's hits and, when the vector half failed (the embed, or the
+/// vector search itself) and only the full-text half answered, why
+/// ([`vectors_unavailable_line`] says it).
 #[derive(Clone, Debug, Default)]
 pub struct Searched {
     pub hits: Vec<Hit>,
-    /// The embed's error when the hits are full-text matches only.
+    /// The embed's or the vector search's error when the hits are
+    /// full-text matches only.
     pub vectors_unavailable: Option<String>,
 }
 
@@ -80,6 +83,14 @@ pub struct Searched {
 /// `vectors unavailable: <reason>; text matches only`.
 pub fn vectors_unavailable_line(reason: &str) -> String {
     format!("vectors unavailable: {reason}; text matches only")
+}
+
+/// A failed vector search's reason as the store gave it (the
+/// `vec search: ` this module puts in front dropped): `sqlite search:
+/// `coder/index/chunks` holds 768-dim embeddings, the query has 384`,
+/// `re-embedding for <model>: n/m`.
+pub(crate) fn store_reason(e: &str) -> String {
+    e.strip_prefix("vec search: ").unwrap_or(e).to_string()
 }
 
 impl Index {
@@ -116,10 +127,12 @@ impl Index {
         self.search_where_vec(query, &q, want, fetch, accept)
     }
 
-    /// [`Index::search_where`] that survives a failed embed: the
-    /// full-text and exact-name halves still answer, and
-    /// `vectors_unavailable` says why the vector half is missing. An
-    /// embed error with no text match either is the `Err`.
+    /// [`Index::search_where`] that survives a failed vector half - the
+    /// embed, or the vector search itself (another dimension, a table
+    /// being re-embedded, any store error): the full-text and exact-name
+    /// halves still answer, and `vectors_unavailable` says why the
+    /// vector half is missing. That error with no text match either is
+    /// the `Err`.
     pub fn search_where_or_text(
         &self,
         query: &str,
@@ -130,22 +143,26 @@ impl Index {
         if want == 0 {
             return Ok(Searched::default());
         }
-        match self.embedder.embed(query) {
-            Ok(q) => Ok(Searched {
-                hits: self.search_where_vec(query, &q, want, fetch, accept)?,
-                vectors_unavailable: None,
-            }),
-            Err(e) => {
-                let hits = self.text_only(query, want, fetch, accept);
-                if hits.is_empty() {
-                    return Err(e);
+        let failed = match self.embedder.embed(query) {
+            Ok(q) => match self.search_where_vec(query, &q, want, fetch, accept) {
+                Ok(hits) => {
+                    return Ok(Searched {
+                        hits,
+                        vectors_unavailable: None,
+                    });
                 }
-                Ok(Searched {
-                    hits,
-                    vectors_unavailable: Some(e),
-                })
-            }
+                Err(e) => store_reason(&e),
+            },
+            Err(e) => e,
+        };
+        let hits = self.text_only(query, want, fetch, accept);
+        if hits.is_empty() {
+            return Err(failed);
         }
+        Ok(Searched {
+            hits,
+            vectors_unavailable: Some(failed),
+        })
     }
 
     /// The full-text and exact-name halves of the search, no vector.
@@ -716,6 +733,90 @@ mod tests {
             .search_where_or_text("login token", 5, 20, &|_| true)
             .unwrap();
         assert_eq!(ok.vectors_unavailable, None);
+        let _ = std::fs::remove_dir_all(r);
+    }
+
+    /// An embedder that works, at another dimension than the index's.
+    struct OtherDim;
+    impl crate::Embedder for OtherDim {
+        fn embed(&self, _: &str) -> Result<Vec<f32>, String> {
+            Ok(vec![0.5; 3])
+        }
+        fn embed_if_resident(&self, t: &str) -> Result<Vec<f32>, String> {
+            self.embed(t)
+        }
+        fn is_resident(&self) -> bool {
+            true
+        }
+        fn unavailable_reason(&self) -> Option<String> {
+            None
+        }
+    }
+
+    /// The embed works but the vector search fails - the chunks are
+    /// another dimension, or the table is busy re-embedding: the
+    /// tolerant search and the neighbourhood keep the text matches with
+    /// the store's reason; the strict search stays loud; nothing on the
+    /// text side either is the store's error.
+    #[test]
+    fn a_failing_vector_search_leaves_the_text_matches_and_says_so() {
+        use kludge_storage::VectorStore;
+        let (ix, db) = index();
+        let r = repo(
+            "vecfail",
+            &[
+                (
+                    "auth.py",
+                    "def login(user):\n    return check_token(user)\n",
+                ),
+                ("other.py", "def unrelated():\n    return 1\n"),
+            ],
+        );
+        ix.index_repo(&r).unwrap();
+        let other = Index::new(
+            db.clone(),
+            db.clone(),
+            std::sync::Arc::new(OtherDim),
+            kludge_config::CoderIndexConfig::default(),
+        );
+        let strict = other.search("login token", 5).unwrap_err();
+        assert!(strict.contains("the query has 3"), "{strict}");
+        let s = other
+            .search_where_or_text("login token", 5, 20, &|_| true)
+            .unwrap();
+        let why = s.vectors_unavailable.clone().unwrap();
+        assert!(
+            why.starts_with("sqlite search: `coder/index/chunks` holds ")
+                && why.ends_with("the query has 3"),
+            "{why}"
+        );
+        assert_eq!(s.hits[0].path, "auth.py", "{:?}", s.hits);
+        let n = other
+            .neighbourhood("login token", &crate::NeighbourhoodOpts::default())
+            .unwrap();
+        assert_eq!(n.vectors_unavailable.as_deref(), Some(why.as_str()));
+        assert_eq!(n.hits[0].path, "auth.py");
+        let none = other.search_where_or_text("zebra quokka", 5, 20, &|_| true);
+        assert_eq!(none.map(|s| s.hits.len()), Err(why.clone()));
+        // A table being re-embedded: its busy reason.
+        db.set_busy(CHUNKS_TREE, Some("re-embedding for bge: 0/1".into()));
+        assert!(ix.search("login token", 5).is_err());
+        let s = ix
+            .search_where_or_text("login token", 5, 20, &|_| true)
+            .unwrap();
+        assert_eq!(
+            s.vectors_unavailable.as_deref(),
+            Some("re-embedding for bge: 0/1")
+        );
+        assert_eq!(s.hits[0].path, "auth.py");
+        let n = ix
+            .neighbourhood("login", &crate::NeighbourhoodOpts::default())
+            .unwrap();
+        assert_eq!(
+            n.vectors_unavailable.as_deref(),
+            Some("re-embedding for bge: 0/1")
+        );
+        db.set_busy(CHUNKS_TREE, None);
         let _ = std::fs::remove_dir_all(r);
     }
 }

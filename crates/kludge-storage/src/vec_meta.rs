@@ -13,6 +13,15 @@
 //! `kludge server status` / `kludge embeddings check` / `kludge db list`
 //! print it. Clearing or dropping a vector table forgets its record (in
 //! the same transaction, `SqliteStore`).
+//!
+//! A table rebuilt from scratch for a new model (the code index: its
+//! chunks dropped, every root run again) keeps a [`Reembed`] record in
+//! [`REEMBED_TABLE`] (`vec/reembed`) until the rebuild ends: the rows it
+//! held before (the progress' `total`, surviving a restart), who wrote
+//! them, the model it is rebuilt for and what the rebuild re-runs. While
+//! it is there the table's verdict is [`Verdict::Reembedding`] (never
+//! `Ok`), and a table dropped and not yet recreated is still listed (0
+//! rows). Clearing or dropping the table forgets it too.
 
 use serde::{Deserialize, Serialize};
 
@@ -20,6 +29,10 @@ use crate::traits::{KvStore, StorageResult, VectorStore};
 
 /// KV table: vector table name -> [`VecIdentity`] JSON.
 pub const VEC_META_TABLE: &str = "vec/meta";
+
+/// KV table: vector table name -> [`Reembed`] JSON, while the table is
+/// rebuilt from scratch for another model.
+pub const REEMBED_TABLE: &str = "vec/reembed";
 
 /// The embedder a vector table's vectors came from.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,29 +77,79 @@ pub fn record(kv: &dyn KvStore, table: &str, id: &VecIdentity) -> StorageResult<
     kv.put(VEC_META_TABLE, table.as_bytes(), &bytes)
 }
 
+/// A table being rebuilt from scratch for another model (the code
+/// index's re-embed): written before its rows are dropped, removed when
+/// the rebuild ends.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reembed {
+    /// Rows the table held before the rebuild (the progress' total).
+    pub total: usize,
+    /// Who wrote those rows (`None`: a legacy table).
+    pub old: Option<VecIdentity>,
+    /// The backend the table is rebuilt for.
+    pub backend: String,
+    /// The model the table is rebuilt for.
+    pub model: String,
+    /// What the rebuild re-runs (the code index: its roots).
+    #[serde(default)]
+    pub roots: Vec<String>,
+}
+
+/// The rebuild record of `table`, while there is one.
+pub fn reembed_of(kv: &dyn KvStore, table: &str) -> Option<Reembed> {
+    let bytes = kv.get(REEMBED_TABLE, table.as_bytes()).ok().flatten()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// Record that `table` is being rebuilt (see [`Reembed`]).
+pub fn record_reembed(kv: &dyn KvStore, table: &str, r: &Reembed) -> StorageResult<()> {
+    let bytes = serde_json::to_vec(r).map_err(|e| e.to_string())?;
+    kv.put(REEMBED_TABLE, table.as_bytes(), &bytes)
+}
+
+/// The rebuild of `table` ended: forget its record.
+pub fn clear_reembed(kv: &dyn KvStore, table: &str) -> StorageResult<()> {
+    if kv.get(REEMBED_TABLE, table.as_bytes())?.is_none() {
+        return Ok(());
+    }
+    kv.delete(REEMBED_TABLE, table.as_bytes())
+}
+
 /// One vector table, as the status lines show it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VecTableInfo {
     pub table: String,
     pub rows: usize,
-    /// The vec0 table's dimension.
+    /// The vec0 table's dimension (0: dropped for a rebuild, not
+    /// recreated yet).
     pub dim: usize,
     /// What [`record`] wrote; `None` for a legacy table.
     pub identity: Option<VecIdentity>,
+    /// The rebuild in progress, if any ([`reembed_of`]).
+    pub reembed: Option<Reembed>,
 }
 
 impl VecTableInfo {
-    /// The model column: the recorded model, or `unknown`.
+    /// The model column: the recorded model, else the one a rebuild is
+    /// for, else `unknown`.
     pub fn model_label(&self) -> &str {
         self.identity
             .as_ref()
             .map(|i| i.model.as_str())
+            .or(self.reembed.as_ref().map(|r| r.model.as_str()))
             .unwrap_or("unknown")
+    }
+
+    /// `(done, total)` while a rebuild runs: the rows written so far and
+    /// the rows the table held before.
+    pub fn reembed_progress(&self) -> Option<(usize, usize)> {
+        self.reembed.as_ref().map(|r| (self.rows, r.total))
     }
 }
 
 /// Every vector table the store holds, with its rows, dimension and
-/// recorded identity. Store reads only.
+/// recorded identity, then every table a rebuild dropped and has not
+/// recreated yet (0 rows, dim 0). Store reads only.
 pub fn vector_tables(kv: &dyn KvStore, vec: &dyn VectorStore) -> StorageResult<Vec<VecTableInfo>> {
     let mut out = Vec::new();
     for table in vec.vector_tables()? {
@@ -97,7 +160,24 @@ pub fn vector_tables(kv: &dyn KvStore, vec: &dyn VectorStore) -> StorageResult<V
             rows: vec.count(&table)?,
             dim,
             identity: recorded(kv, &table),
+            reembed: reembed_of(kv, &table),
             table,
+        });
+    }
+    for (key, bytes) in kv.iter_prefix(REEMBED_TABLE, b"").unwrap_or_default() {
+        let table = String::from_utf8_lossy(&key).into_owned();
+        if out.iter().any(|i| i.table == table) {
+            continue;
+        }
+        let Ok(r) = serde_json::from_slice::<Reembed>(&bytes) else {
+            continue;
+        };
+        out.push(VecTableInfo {
+            table,
+            rows: 0,
+            dim: 0,
+            identity: None,
+            reembed: Some(r),
         });
     }
     Ok(out)
@@ -144,6 +224,9 @@ pub enum Verdict {
     /// A legacy table, and the active embedder's dimension is not known
     /// yet (an HTTP backend before its first embed).
     Unknown,
+    /// Being rebuilt for the active model ([`Reembed`]): `done` rows
+    /// written of the `total` it held before.
+    Reembedding { done: usize, total: usize },
 }
 
 impl Verdict {
@@ -155,8 +238,19 @@ impl Verdict {
 
 /// Compare `info` with `active`. The model decides (two models of one
 /// dimension make incomparable vectors); a dimension that differs is a
-/// mismatch whatever the record says.
+/// mismatch whatever the record says. A rebuild for the active model is
+/// [`Verdict::Reembedding`] until it ends (one for another model is
+/// judged like any table).
 pub fn verdict(info: &VecTableInfo, active: &ActiveIdentity) -> Verdict {
+    if let Some(r) = &info.reembed
+        && r.backend == active.backend
+        && r.model == active.model
+    {
+        return Verdict::Reembedding {
+            done: info.rows,
+            total: r.total,
+        };
+    }
     if info.rows == 0 {
         return Verdict::Empty;
     }
@@ -185,14 +279,19 @@ pub fn verdict(info: &VecTableInfo, active: &ActiveIdentity) -> Verdict {
 
 /// The status line of one table: `notes/items  3 rows  768-dim
 /// nomic-embed-text  MISMATCH - re-embedding` (`tail` is what follows
-/// the model: `ok`, `MISMATCH - ...`, `empty`).
+/// the model: `ok`, `MISMATCH - ...`, `empty`); a dropped table's
+/// dimension is `-`.
 pub fn table_line(info: &VecTableInfo, tail: &str) -> String {
+    let dim = if info.dim == 0 {
+        "-".to_string()
+    } else {
+        format!("{}-dim", info.dim)
+    };
     format!(
-        "{}  {} row{}  {}-dim  {}  {tail}",
+        "{}  {} row{}  {dim}  {}  {tail}",
         info.table,
         info.rows,
         if info.rows == 1 { "" } else { "s" },
-        info.dim,
         info.model_label()
     )
 }
@@ -207,6 +306,7 @@ mod tests {
             rows,
             dim,
             identity: id,
+            reembed: None,
         }
     }
 

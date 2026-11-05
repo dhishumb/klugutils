@@ -186,7 +186,10 @@ a plain copy of the Notes tab's `NewNote`) to 15;
 (`kludge profile set` / `unset`) to 17; `ClientMsg::HttpCurlImport` /
 `CurlImport` / `ServerMsg::HttpCurlImported(CurlImported)` (`kludge http
 import --curl`; codec tests `control_messages_round_trip`,
-`welcome_carries_client_settings`, `the_protocol_is_18`) to 18.
+`welcome_carries_client_settings`) to 18; `ServerStatus::json` (the
+status as one JSON object: `kludge server status --json`, and `kludge
+embeddings check` reading the server's re-embed; codec tests
+`control_messages_round_trip`, `the_protocol_is_19`) to 19.
 
 ## Why the cell types are mirrored
 

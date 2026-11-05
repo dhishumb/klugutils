@@ -6,6 +6,64 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `kludge server status --json`: the status as one object, the text one
+  for one - `{server: {pid, version, protocol}, sessions: {attached,
+  detached, list}, embeddings: {backend, model, dim, state,
+  last_used_secs}, tables: [{table, rows, dim, model, backend, verdict,
+  detail, state, progress}], reembed: {running, table, model, done,
+  total, state} | null, index: {state, roots, detail, progress}, llm:
+  {state, model, bytes, compute, error, line}, help_docs, store: {path,
+  bytes}, threads}`. With no server it prints `{"server": null}` and
+  exits 1; an unknown flag on `server status` is a usage error (exit 2;
+  it was ignored). Protocol 19 (`ServerStatus::json`).
+
+### Fixed
+
+- `kludge notes search <q> --related` exited 1 whenever the vector side
+  failed (the embedder down, the bundled model missing, the notes
+  another dimension - `notes/items holds 768-dim embeddings, the query
+  has 2048` - or the table busy re-embedding). It now falls back to the
+  full-text hits (any word of the query, so a question still hits),
+  prints `kludge: vectors unavailable: <reason>; text matches only` on
+  stderr and exits 0; the JSON rows carry `"vectors": false`. Exit 1
+  only when the text side finds nothing either.
+- `kludge kg search` / `kg neighbourhood`, `!search` and chat RAG fell
+  back to the text matches only when the query's *embed* failed; a
+  failed *vector search* (another dimension, a table being re-embedded,
+  any store error) was an error - `kg search` exited 1 with an eyre
+  report on top. They now keep the text matches with the store's reason
+  (`kludge: vectors unavailable: sqlite search: ... holds 768-dim
+  embeddings, the query has 384; text matches only`), exit 0; `kg
+  search --json` rows carry `"vectors": false` then. A `kg` failure is
+  its one stderr line and exit 1, never an eyre report. The strict
+  search (the DB view's `v`) stays loud.
+- `kludge embeddings check` ignored a running server: during the
+  server's re-embed it said MISMATCH and "start or restart the server".
+  It now asks the server first: a table it converts is `reembedding`
+  with `progress: {done, total}`, the verdict `reembedding`
+  (`verdict: re-embedding by the server: n/m`), no fix, exit 0. With no
+  server: MISMATCH and the fix, as before.
+- During a code index re-embed `kludge kg search` said `(0 repos left)`
+  while `kludge server status` said `index: re-embedding (1/1)`. Both
+  now read the store: `index: re-embedding (1/1 repos, 75/302 chunks)`
+  (kg search adds `- results may be partial until it ends`).
+- The code index's re-embed progress was per repo only, and `embeddings
+  check` called `coder/index/chunks` ok with only the rebuilt rows (75
+  of 302) - or left it out right after a restart, the reset having
+  dropped it. The reset now records the rows there were, who wrote them
+  and the roots (`vec/reembed`); until the last root is current again
+  the table is `re-embedding 75/302` (never ok) in `embeddings check`,
+  `kludge server status` (text and JSON) and `kludge db list`, listed
+  with 0 rows while dropped; a restart mid-rebuild resumes the roots
+  left, and the record goes when it ends.
+
+### Upgrading
+
+`git fetch --tags && git checkout vX.Y.Z && ./scripts/install.sh --upgrade && kludge server restart`
+(protocol 19: the restart is needed).
+
 ## [6.10.0] — 2026-11-04
 
 Upgrading: `git fetch --tags && git checkout v6.10.0 && ./scripts/install.sh --upgrade && kludge server restart`.

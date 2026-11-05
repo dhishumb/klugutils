@@ -19,7 +19,7 @@ use crate::glyphs::GlyphWidths;
 /// most likely failure while developing this. The handshake rejects it
 /// with an actionable message rather than letting the two sides
 /// misinterpret each other's bytes.
-pub const PROTOCOL_VERSION: u32 = 18;
+pub const PROTOCOL_VERSION: u32 = 19;
 
 /// Stable identifier for a session, handed out at attach.
 pub type SessionId = u32;
@@ -123,6 +123,12 @@ pub struct ServerStatus {
     /// row shows, else `index: up to date (N roots)` (empty with no
     /// index). Protocol 15.
     pub index: String,
+    /// The same status as one JSON object (`kludge server status
+    /// --json` without its `server` part, which the client adds;
+    /// `kludge embeddings check` reads its `tables` / `reembed`): built
+    /// by the server from what the text lines are built from. Protocol
+    /// 19.
+    pub json: String,
 }
 
 /// Work the server needs the *client* to perform, because it needs a

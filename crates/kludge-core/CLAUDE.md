@@ -257,9 +257,17 @@ loads in the CLI process). `index` with a server running sends
 `kg_index` handler runs `kg_cmd::run_index` on the shared `Index` and
 pushes `kg: indexed N of M root(s) from the CLI`), else runs
 `run_index` here; `run_index` reads `all_roots()` before a reset empties
-the list. A stale (4.x) index adds `chat::STALE_INDEX_LINE` to the notes.
+the list. A stale (4.x) index adds `chat::STALE_INDEX_LINE` to the notes;
+a re-embed in progress adds `chat::index_note`'s `index: re-embedding
+(i/n repos, d/t chunks) - results may be partial until it ends` (the
+store's record, the line `kludge server status` shows; 6.8.1 - it said
+`(0 repos left)` before). `run` prints every note as `kludge: <note>`
+(`stderr_lines`) and exits with `Out::code` - a failure is its one line
+and exit 1, never an eyre report (6.8.1). A text-only search (a failed
+embed or vector search) marks each `--json` row `"vectors": false`.
 Tests: `kg_cmd::tests` (`the_subcommands_parse`,
-`search_and_symbol_over_a_fixture_store`, `index_all_and_the_stale_line`),
+`search_and_symbol_over_a_fixture_store`, `index_all_and_the_stale_line`,
+`a_dim_mismatch_prints_text_matches_and_one_line`),
 `server::tests::kg_index_runs_in_the_server_on_the_shared_index`,
 `db_cmd::tests::clear_index_empties_the_kg_tables` (`clear-index`
 covers `kg/*`: `INDEX_TABLES` and the `kg/` prefix).
@@ -283,7 +291,7 @@ rounded up); none fits -> no attachment. **Never silent:**
 `dispatch_prompt`): `rag: skipped - <reason>` when the neighbourhood
 failed (the embed's error when full text found nothing either), matched
 no indexed code, or fitted nothing (`nothing fits in N tokens`); `rag:
-vectors unavailable: <reason>; text matches only` when the embed failed
+vectors unavailable: <reason>; text matches only` when the embed (or, since 6.8.1, the vector search) failed
 and full text answered (`Neighbourhood::vectors_unavailable`). RAG off
 (`rag_top_k = 0`, an empty index) says nothing. `!search` goes through
 `Index::search_where_or_text` (the text-only line first when the embed
@@ -1232,11 +1240,49 @@ tests (`Reembed::default()` under `cfg(test)`; `live()` runs).
   index's line) and in `kludge server status`.
 - **Status**: `notice(now)` (`embeddings: re-embedding notes/items for
   <model>: n/m`, `embeddings: re-embedded for <model> - 5 notes (2s)` for
-  30 s); `table_lines` (`notes/items  3 rows  768-dim  nomic-embed-text
-  MISMATCH - queued` / `MISMATCH - re-embedding 2/3` only while a pass
-  converts that table / `MISMATCH - waiting: <reason>` / `... ok`), carried in
-  `ServerStatus::model.state` after its first line and printed under the
-  embeddings line (the wire type unchanged).
+  30 s); `table_reports(kv, vec, active, Some(&reembed))` ->
+  `TableReport { info, verdict, detail, state, progress }`, `line()`
+  (`notes/items  3 rows  768-dim  nomic-embed-text  MISMATCH - queued` /
+  `re-embedding 2/3` while a pass converts that table or the code index
+  rebuilds (its `vec/reembed` record: rows written of the rows there
+  were) / `MISMATCH - waiting: <reason>` / `... ok`) and `json()`
+  (`{table, rows, dim, model, backend, verdict, detail, state,
+  progress}`), carried in `ServerStatus::model.state` after its first
+  line and in `ServerStatus::json`'s `tables`; `Reembed::json()` is the
+  `reembed` part (`{running, table, model, done, total, state}` /
+  `null`).
+- **A restart mid-rebuild** (6.8.1): the chunks table's verdict is
+  `Reembedding` (the record), and `run` resumes it (`resume_index`: the
+  record's roots not current yet through `queue_reembed`, which also
+  takes over roots the stale check already queued); the last root's run
+  ends the record (`Index::settle_reembed`). Test:
+  `reembed::tests::a_rebuild_cut_short_by_a_restart_resumes_and_ends`.
+
+**`kludge server status --json`** (6.8.1, protocol 19:
+`ServerStatus::json`, built by `server::status_json` from the same
+`StatusParts` the lines are): `{server: {pid, version, protocol}`
+(the client adds it from `server.json`, `client::status_json`)`,
+sessions: {attached, detached, list: [{id, cwd, active_tab, attached,
+age_secs, buffers, built_tabs}]}, embeddings: {backend, model, dim,
+state, last_used_secs}, tables: [TableReport::json], reembed: {running,
+table, model, done, total, state} | null, index: {state:
+none|up_to_date|stale|upgrading|indexing|reindexing|reembedding|done|waiting,
+roots, detail: the index line, progress: {repos_done, repos_total,
+chunks_done, chunks_total} | null}, llm: {state:
+not_loaded|loading|resident|failed|absent, model, bytes, compute, error,
+line}, help_docs, store: {path, bytes}, threads}`. `client::status_cmd`
+(the `cli_out` contract): an unknown flag or a word is exit 2, `--json`
+with no server `{"server": null}` and exit 1. The index line during a
+re-embed is `Index::reembed_progress().line()` - `kludge kg search`'s
+note (`chat::index_note`) is the same line plus `- results may be
+partial until it ends`. `kludge embeddings check` asks a running server
+first (`client::fetch_status_json`, `CheckEnv::server`): its `tables`
+rows; a table it converts (or a mismatch it has queued) makes the
+verdict `reembedding` (`verdict: re-embedding by the server: n/m`, no
+fix, exit 0); a waiting pass or no server is `mismatch` with the fix,
+exit 1. Tests: `server::tests::{status_json_has_every_part_and_the_running_reembed,
+embeddings_check_reads_a_running_server,
+kg_search_and_status_agree_during_a_reembed}`.
 
 Tests: `reembed::tests::{a_server_with_no_session_converts_an_unloaded_bundled_store,
 a_768_notes_table_is_re_embedded_for_a_384_model,
@@ -1843,11 +1889,21 @@ is one, else 80. `show` renders `cli::document` (`# Title` + body) through
 `body_md` verbatim (a newline added when missing). An ambiguous title is
 exit 1 with `  <title>  (<id>)` lines on stderr and `value.candidates`.
 `--related` embeds the query with `[router.embeddings]` in this process
-(`unavailable_reason` first). Tests: `notes_cmd::tests` (`Fixture`: a
+(`unavailable_reason` first). When the vector half fails - no embedder,
+the model down or missing, the embed's error, the vector search's (the
+notes another dimension, the table busy re-embedding) - it falls back
+to the full-text hits (`related_text_fallback`: `fts_notes`
+`search_any` over `kludge_kg::text_terms(query)`, so any word of a
+question hits): the same `RelatedMatch` rows scored 0 with `"vectors":
+false` added in JSON, `text` in the score column, and one stderr line
+`kludge: vectors unavailable: <reason>; text matches only`, exit 0;
+nothing on the text side either is `notes search --related: <reason>;
+and nothing matches `<query>` in the text`, exit 1 (6.8.1). Tests: `notes_cmd::tests` (`Fixture`: a
 temp SQLite store, five notes on the fake model, the last through
 `add_note` so `notes/code_links` is the tab's build; `the_verbs_parse`,
 `ls_order_and_category`, `show_by_title_case_prefix_and_raw`,
-`search_full_text_and_related`, `links_backlinks_and_code_links`,
+`search_full_text_and_related`, `related_falls_back_to_the_text_hits`,
+`links_backlinks_and_code_links`,
 `daily_is_the_template_then_the_note`), the notes rows of
 `cli_out::tests::every_verb_prints_json_and_a_usage_error_exits_2`, and the
 PROBE's `kl notes ls` / `kl notes show` rows (500 notes, `fixture_notes`).

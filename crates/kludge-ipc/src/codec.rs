@@ -339,6 +339,7 @@ mod tests {
             threads: 14,
             store: "/tmp/k/kludge.db (4096 bytes)".into(),
             index: "index: upgrading to 5.1 - 2 of 5 repos (api)".into(),
+            json: "{\"threads\":14}".into(),
         });
         for msg in [status, ServerMsg::Ended { ids: vec![1, 4] }] {
             let mut buf = Vec::new();
@@ -498,9 +499,10 @@ mod tests {
         assert!(!shown.contains("h.test"), "{shown}");
     }
 
-    /// `HttpCurlImport` / `HttpCurlImported` changed the protocol's shape.
+    /// `ServerStatus::json` (`kludge server status --json`) changed the
+    /// protocol's shape.
     #[test]
-    fn the_protocol_is_18() {
-        assert_eq!(crate::proto::PROTOCOL_VERSION, 18);
+    fn the_protocol_is_19() {
+        assert_eq!(crate::proto::PROTOCOL_VERSION, 19);
     }
 }

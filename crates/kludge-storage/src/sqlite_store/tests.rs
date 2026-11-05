@@ -908,3 +908,72 @@ fn vector_tables_report_and_drop_forgets() {
     assert_eq!(vec_meta::recorded(&s, CODER_CHUNKS_TABLE), None);
     cleanup(&s);
 }
+
+/// A rebuild record: a dropped table is still listed (0 rows, dim 0,
+/// `Reembedding`), a recreated one reports its rows against the recorded
+/// total (never `Ok`), a model switch mid-rebuild is a mismatch again,
+/// and clearing the table forgets the record.
+#[test]
+fn a_rebuild_record_lists_the_table_until_it_ends() {
+    use crate::vec_meta::{self, ActiveIdentity, Reembed, VecIdentity, Verdict};
+    let s = store("vrebuild");
+    s.upsert(
+        CODER_CHUNKS_TABLE,
+        &[note_row("a", 8, "a"), note_row("bb", 8, "b")],
+    )
+    .unwrap();
+    let old = VecIdentity::new("ollama", "nomic", 8);
+    vec_meta::record(&s, CODER_CHUNKS_TABLE, &old).unwrap();
+    KvStore::drop_table(&s, CODER_CHUNKS_TABLE).unwrap();
+    let r = Reembed {
+        total: 2,
+        old: Some(old),
+        backend: "bundled".into(),
+        model: "bge".into(),
+        roots: vec!["/r".into()],
+    };
+    vec_meta::record_reembed(&s, CODER_CHUNKS_TABLE, &r).unwrap();
+    let bge = ActiveIdentity {
+        backend: "bundled".into(),
+        model: "bge".into(),
+        dim: Some(4),
+    };
+    let infos = vec_meta::vector_tables(&s, &s).unwrap();
+    assert_eq!(infos.len(), 1);
+    assert_eq!((infos[0].rows, infos[0].dim), (0, 0));
+    assert_eq!(infos[0].model_label(), "bge");
+    assert_eq!(
+        vec_meta::verdict(&infos[0], &bge),
+        Verdict::Reembedding { done: 0, total: 2 }
+    );
+    assert_eq!(
+        vec_meta::table_line(&infos[0], "re-embedding 0/2"),
+        "coder/index/chunks  0 rows  -  bge  re-embedding 0/2"
+    );
+    // The first rows of the rebuild: still re-embedding, never ok.
+    s.upsert(CODER_CHUNKS_TABLE, &[note_row("a", 4, "a")])
+        .unwrap();
+    vec_meta::record(
+        &s,
+        CODER_CHUNKS_TABLE,
+        &VecIdentity::new("bundled", "bge", 4),
+    )
+    .unwrap();
+    let infos = vec_meta::vector_tables(&s, &s).unwrap();
+    assert_eq!(infos.len(), 1);
+    assert_eq!(infos[0].reembed_progress(), Some((1, 2)));
+    assert_eq!(
+        vec_meta::verdict(&infos[0], &bge),
+        Verdict::Reembedding { done: 1, total: 2 }
+    );
+    // Another model now: judged like any table.
+    let mx = ActiveIdentity {
+        backend: "bundled".into(),
+        model: "mxbai".into(),
+        dim: Some(4),
+    };
+    assert!(vec_meta::verdict(&infos[0], &mx).is_mismatch());
+    VectorStore::clear(&s, CODER_CHUNKS_TABLE).unwrap();
+    assert_eq!(vec_meta::reembed_of(&s, CODER_CHUNKS_TABLE), None);
+    cleanup(&s);
+}

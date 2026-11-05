@@ -19,16 +19,15 @@ use kludge_ipc::KgIndexStats;
 use kludge_kg::Symbol;
 use serde_json::json;
 
-use crate::chat::stale_index_line;
 // The `--json` switch and the stdout / stderr split (the shared CLI
 // contract; `kg` keeps its own `kludge: ` prefix on the notes).
 use crate::cli_out::{Args, Out, Usage, json_text};
 
-/// The upgrade line while the index is an older build's.
+/// The line while the index is incomplete: a re-embed in progress (the
+/// store's record: the same numbers as `kludge server status`), else the
+/// upgrade line while it is an older build's.
 fn stale_note(index: &Index) -> Option<String> {
-    index
-        .needs_rebuild()
-        .then(|| stale_index_line(index.outdated_root_count()))
+    crate::chat::index_note(index)
 }
 
 /// Hits `search` prints when `--k` is not given.
@@ -169,14 +168,19 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
             }
         }
     };
-    for n in &out.notes {
-        eprintln!("kludge: {n}");
+    // A failure is its stderr line(s) and exit 1 - never an eyre report
+    // on top.
+    for n in stderr_lines(&out) {
+        eprintln!("{n}");
     }
     print!("{}", out.stdout);
-    if out.failed {
-        return Err(eyre!("kg: failed - see above"));
-    }
-    Ok(())
+    crate::cli_out::exit(out.code())
+}
+
+/// What `kg` prints on stderr for `out`: each note with the `kludge: `
+/// prefix (`kludge: vectors unavailable: <reason>; text matches only`).
+fn stderr_lines(out: &Out) -> Vec<String> {
+    out.notes.iter().map(|n| format!("kludge: {n}")).collect()
 }
 
 /// The index over the store this command opens, embedding through
@@ -439,7 +443,13 @@ fn hit_json(h: &Hit) -> serde_json::Value {
 }
 
 /// `kg search`: hybrid hits, best first (by the fused score).
-fn search_out(index: &Index, query: &str, repo: Option<&Path>, k: usize, json: bool) -> Out {
+pub(crate) fn search_out(
+    index: &Index,
+    query: &str,
+    repo: Option<&Path>,
+    k: usize,
+    json: bool,
+) -> Out {
     let mut out = Out::default();
     out.notes.extend(stale_note(index));
     // A failed embed still answers with the full-text matches, and
@@ -447,12 +457,12 @@ fn search_out(index: &Index, query: &str, repo: Option<&Path>, k: usize, json: b
     let res = index.search_where_or_text(query, k, k * 4, &|h: &Hit| {
         repo.is_none_or(|r| is_under(&h.abs_path(), r))
     });
-    let hits = match res {
+    let (hits, text_only) = match res {
         Ok(s) => {
             if let Some(e) = &s.vectors_unavailable {
                 out.notes.push(kludge_kg::vectors_unavailable_line(e));
             }
-            s.hits
+            (s.hits, s.vectors_unavailable.is_some())
         }
         Err(e) => {
             out.notes.push(format!("search failed: {e}"));
@@ -460,7 +470,18 @@ fn search_out(index: &Index, query: &str, repo: Option<&Path>, k: usize, json: b
             return out;
         }
     };
-    out.value = serde_json::Value::Array(hits.iter().map(hit_json).collect());
+    // A text-only answer marks every row `"vectors": false`.
+    out.value = serde_json::Value::Array(
+        hits.iter()
+            .map(|h| {
+                let mut v = hit_json(h);
+                if text_only {
+                    v["vectors"] = json!(false);
+                }
+                v
+            })
+            .collect(),
+    );
     if hits.is_empty() && !json {
         out.notes
             .push("no hits - index a root first (kludge kg index)".into());
@@ -1860,6 +1881,81 @@ pub(crate) mod tests {
         assert_eq!(none.notes, vec!["search failed: embedder down".to_string()]);
     }
 
+    /// An embedder that works, at another dimension than the chunks'.
+    struct OtherDim;
+    impl kludge_kg::Embedder for OtherDim {
+        fn embed(&self, _: &str) -> Result<Vec<f32>, String> {
+            Ok(vec![0.5; 3])
+        }
+        fn embed_if_resident(&self, t: &str) -> Result<Vec<f32>, String> {
+            self.embed(t)
+        }
+        fn is_resident(&self) -> bool {
+            true
+        }
+        fn unavailable_reason(&self) -> Option<String> {
+            None
+        }
+    }
+
+    /// `kg search` / `kg neighbourhood` over chunks another model wrote
+    /// at another dimension, no server to convert them: the text hits on
+    /// stdout, exactly one stderr line - `kludge: vectors unavailable:
+    /// <the store's reason>; text matches only` - and exit 0 (`run`
+    /// exits with `Out::code`, no eyre report); the JSON rows say
+    /// `"vectors": false`. Nothing on the text side: one `search failed`
+    /// line, exit 1.
+    #[test]
+    fn a_dim_mismatch_prints_text_matches_and_one_line() {
+        let r = repo("kg-dim");
+        let dir = tmp("kg-dim-store");
+        let ix = index_over(&dir, CoderIndexConfig::default());
+        run_index(&ix, std::slice::from_ref(&r), false).unwrap();
+        let db = Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).unwrap());
+        let other = Index::new(
+            db.clone(),
+            db,
+            Arc::new(OtherDim),
+            CoderIndexConfig::default(),
+        );
+        let reason = "sqlite search: `coder/index/chunks` holds 64-dim embeddings, the query has 3";
+        let line = format!("kludge: vectors unavailable: {reason}; text matches only");
+        let out = search_out(&other, "load_user", None, 5, false);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(stderr_lines(&out), vec![line.clone()]);
+        assert!(
+            out.stdout
+                .lines()
+                .next()
+                .unwrap()
+                .ends_with("function load_user"),
+            "{}",
+            out.stdout
+        );
+        let js = search_out(&other, "load_user", None, 5, true);
+        assert!(
+            js.value
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|h| h["vectors"] == false)
+        );
+        let n = neighbourhood_out(&other, "load_user", 0, None, None, false);
+        assert_eq!(n.code(), 0, "{:?}", n.notes);
+        assert_eq!(stderr_lines(&n), vec![line]);
+        assert!(n.stdout.contains("load_user"), "{}", n.stdout);
+        let none = search_out(&other, "zebra quokka", None, 5, false);
+        assert_eq!(none.code(), 1);
+        assert_eq!(
+            stderr_lines(&none),
+            vec![format!("kludge: search failed: {reason}")]
+        );
+        // A working model marks nothing.
+        let ok = search_out(&ix, "load_user", None, 5, true);
+        assert!(ok.notes.is_empty(), "{:?}", ok.notes);
+        assert!(ok.value[0].get("vectors").is_none());
+    }
+
     /// `index` on a temp root, `--all` with a configured root, `roots`,
     /// and the 4.x line while the index is stale.
     #[test]
@@ -1930,7 +2026,7 @@ pub(crate) mod tests {
         assert!(sx.needs_rebuild());
         assert_eq!(
             search_out(&sx, "load_user", None, 3, false).notes,
-            vec![stale_index_line(1)]
+            vec![crate::chat::stale_index_line(1)]
         );
         // `--reset` re-cuts it.
         run_index(&sx, &[], true).unwrap();

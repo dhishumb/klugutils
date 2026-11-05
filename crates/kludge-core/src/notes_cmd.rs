@@ -476,22 +476,27 @@ fn exec(env: &NotesEnv, cmd: Cmd) -> Out {
 }
 
 /// `search --related`: the query embedded here (the notes' model), then
-/// the nearest notes.
+/// the nearest notes. When the vector half fails - no embedder, the
+/// model missing or down, the notes another dimension, the table busy
+/// re-embedding - the full-text hits answer instead (`fts_notes`, any
+/// word of the query): the same rows, `"vectors": false` on each in
+/// JSON, `text` in the score column, and `kludge: vectors unavailable:
+/// <reason>; text matches only` on stderr, exit 0. Exit 1 only when the
+/// text side finds nothing either.
 fn related_out(env: &NotesEnv, query: &str, n: usize, json: bool) -> Out {
-    let fail = |e: String| Out::failure(format!("notes search --related: {e}"));
-    let Some(embedder) = env.embedder.clone() else {
-        return fail("no embedder".into());
-    };
-    if let Some(why) = embedder.unavailable_reason() {
-        return fail(format!("embeddings unavailable: {why}"));
-    }
-    let q = query.to_string();
-    let v = match env.rt.block_on(async move { embedder.embed(&q).await }) {
-        Ok(v) => v,
-        Err(e) => return fail(format!("embed: {e}")),
-    };
-    match kludge_tab_notes::cli::related(&*env.vec, &v, n) {
-        Err(e) => fail(e),
+    let hits = (|| {
+        let embedder = env.embedder.clone().ok_or("no embedder".to_string())?;
+        if let Some(why) = embedder.unavailable_reason() {
+            return Err(why);
+        }
+        let q = query.to_string();
+        let v = env
+            .rt
+            .block_on(async move { embedder.embed(&q).await })
+            .map_err(|e| format!("embed: {e}"))?;
+        kludge_tab_notes::cli::related(&*env.vec, &v, n)
+    })();
+    match hits {
         Ok(hits) => {
             let text = table(
                 &hits
@@ -501,7 +506,68 @@ fn related_out(env: &NotesEnv, query: &str, n: usize, json: bool) -> Out {
             );
             Out::data(json, json!(hits), text)
         }
+        Err(why) => {
+            let hits = related_text_fallback(env, query, n);
+            if hits.is_empty() {
+                return Out::failure(format!(
+                    "notes search --related: {why}; and nothing matches `{query}` in the text"
+                ));
+            }
+            let text = table(
+                &hits
+                    .iter()
+                    .map(|h| vec!["text".to_string(), h.title.clone()])
+                    .collect::<Vec<_>>(),
+            );
+            let rows: Vec<serde_json::Value> = hits
+                .iter()
+                .map(|h| {
+                    let mut v = json!(h);
+                    v["vectors"] = json!(false);
+                    v
+                })
+                .collect();
+            Out::data(json, serde_json::Value::Array(rows), text).note(format!(
+                "kludge: {}",
+                kludge_kg::vectors_unavailable_line(&why)
+            ))
+        }
     }
+}
+
+/// `--related`'s fallback: the notes matching any word of `query` worth
+/// matching (`fts_notes`, BM25 order), as related rows scored 0.
+fn related_text_fallback(
+    env: &NotesEnv,
+    query: &str,
+    n: usize,
+) -> Vec<kludge_tab_notes::cli::RelatedMatch> {
+    let Some(ts) = env.kv.text_search() else {
+        return Vec::new();
+    };
+    let terms = kludge_kg::text_terms(query);
+    if terms.is_empty() || n == 0 {
+        return Vec::new();
+    }
+    ts.search_any(kludge_storage::NOTES_TABLE, &terms, n)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|t| {
+            let v = env
+                .kv
+                .get(kludge_storage::NOTES_TABLE, t.id.as_bytes())
+                .ok()
+                .flatten()?;
+            let p: serde_json::Value = serde_json::from_slice(&v).ok()?;
+            let field = |k: &str| p.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+            Some(kludge_tab_notes::cli::RelatedMatch {
+                id: t.id,
+                title: field("title"),
+                category: field("category"),
+                score: 0.0,
+            })
+        })
+        .collect()
 }
 
 fn import(
@@ -1143,6 +1209,91 @@ pub(crate) mod tests {
         assert_eq!(rel.code(), 0, "{:?}", rel.notes);
         assert_eq!(titles(&rel)[0], "Sourdough");
         assert!(rel.value[0]["score"].as_f64().unwrap() > 0.99);
+    }
+
+    /// `--related` when the vector half fails - the notes another
+    /// dimension, the embedder down, the table busy re-embedding: the
+    /// full-text hits (any word), `"vectors": false` on each row, `text`
+    /// in the score column, one `kludge: vectors unavailable: ...` line,
+    /// exit 0; nothing on the text side either: exit 1.
+    #[test]
+    fn related_falls_back_to_the_text_hits() {
+        let mut f = Fixture::new();
+        let q = "how do I feed the rye starter";
+        // Another dimension: the store's reason.
+        f.env.embedder = Some(Arc::new(EmbeddingClient::with_fake_model_named(
+            "bge-small-en-v1.5",
+            3,
+        )));
+        let out = f.run(&["search", q, "--related", "--json"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(titles(&out)[0], "Sourdough");
+        assert!(
+            out.value
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|r| r["vectors"] == false)
+        );
+        assert_eq!(out.notes.len(), 1, "{:?}", out.notes);
+        assert!(
+            out.notes[0]
+                .starts_with("kludge: vectors unavailable: sqlite search: `notes/items` holds ")
+                && out.notes[0].ends_with("the query has 3; text matches only"),
+            "{:?}",
+            out.notes
+        );
+        let text = f.run(&["search", q, "--related"]);
+        assert!(
+            text.stdout.starts_with("text  Sourdough"),
+            "{}",
+            text.stdout
+        );
+        // The embedder down (disabled): its reason.
+        f.env.embedder = Some(Arc::new(EmbeddingClient::new(
+            kludge_config::EmbeddingsConfig {
+                backend: kludge_config::EmbeddingBackend::Disabled,
+                ..Default::default()
+            },
+        )));
+        let out = f.run(&["search", q, "--related", "--json"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(titles(&out)[0], "Sourdough");
+        assert!(
+            out.notes[0].starts_with("kludge: vectors unavailable: ")
+                && out.notes[0].ends_with("; text matches only"),
+            "{:?}",
+            out.notes
+        );
+        // The table busy re-embedding (the working model again).
+        f.env.embedder = Some(f.embed.clone());
+        f.env.vec.set_busy(
+            kludge_storage::NOTES_TABLE,
+            Some("re-embedding for bge-small-en-v1.5: 1/5".into()),
+        );
+        let out = f.run(&["search", q, "--related", "--json"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(titles(&out)[0], "Sourdough");
+        assert_eq!(
+            out.notes,
+            vec![
+                "kludge: vectors unavailable: re-embedding for bge-small-en-v1.5: 1/5; \
+                 text matches only"
+                    .to_string()
+            ]
+        );
+        // Nothing the text side knows either: the failure, exit 1.
+        let none = f.run(&["search", "zebra quokka", "--related"]);
+        assert_eq!(none.code(), 1);
+        assert_eq!(
+            none.notes,
+            vec![
+                "notes search --related: re-embedding for bge-small-en-v1.5: 1/5; and nothing \
+                 matches `zebra quokka` in the text"
+                    .to_string()
+            ]
+        );
+        f.env.vec.set_busy(kludge_storage::NOTES_TABLE, None);
     }
 
     /// Plan test (Notes): `notes links` lists a backlink with its line,

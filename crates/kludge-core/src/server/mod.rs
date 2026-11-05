@@ -407,52 +407,209 @@ fn http_curl_import(_: &Services, _: &kludge_ipc::CurlImport) -> ServerMsg {
 /// Snapshot for `kludge server status`.
 fn server_status(services: &Services, registry: &Registry) -> ServerStatus {
     let embed = &services.embed;
+    let now = std::time::Instant::now();
+    let reports = crate::reembed::table_reports(
+        services.kv.as_ref(),
+        services.vec.as_ref(),
+        &embed.identity(),
+        Some(&services.reembed),
+    );
+    let index = index_line(services, now);
+    let llm = kludge_agents::local::status_line();
+    let docs = services.help.docs_status();
+    let parts = StatusParts {
+        reports: &reports,
+        index: &index,
+        llm: &llm,
+        docs: docs.as_deref(),
+        now,
+    };
+    let json = status_json(services, registry, &parts);
     ServerStatus {
         sessions: registry.list(),
         // `backend` is the identity (`bundled bge-small-en-v1.5
         // (384-dim)`), `state` its state word then one line per vector
-        // table (the wire type unchanged: the client prints them under the
-        // embeddings line).
+        // table (the client prints them under the embeddings line).
         model: ModelStatus {
             backend: embed.identity().label(),
-            state: embeddings_state(services),
+            state: embeddings_state(services, &reports),
             // Never loaded means never used: report no age at all.
-            last_used_secs: embed
-                .last_used_age()
-                .filter(|_| embed.load_count() > 0)
-                .map(|d| d.as_secs()),
+            last_used_secs: embed_last_used(services),
         },
         threads: process_thread_count(),
-        store: services
-            .store_desc
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|d| d())
-            .unwrap_or_default(),
+        store: store_desc(services),
         index: status_tail(
-            &index_status(services, std::time::Instant::now()),
-            &help_status(
-                &kludge_agents::local::status_line(),
-                services.help.docs_status().as_deref(),
-            ),
+            &index_status(services, now, &index),
+            &help_status(&llm, docs.as_deref()),
         ),
+        json: json.to_string(),
     }
+}
+
+/// What both halves of the status (the lines and the JSON) are built
+/// from, read once.
+struct StatusParts<'a> {
+    reports: &'a [crate::reembed::TableReport],
+    index: &'a str,
+    llm: &'a str,
+    docs: Option<&'a str>,
+    now: std::time::Instant,
+}
+
+fn embed_last_used(services: &Services) -> Option<u64> {
+    let embed = &services.embed;
+    embed
+        .last_used_age()
+        .filter(|_| embed.load_count() > 0)
+        .map(|d| d.as_secs())
+}
+
+fn store_desc(services: &Services) -> String {
+    services
+        .store_desc
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|d| d())
+        .unwrap_or_default()
+}
+
+/// `kludge server status --json` (without `server`, the client's part):
+/// `{sessions: {attached, detached, list}, embeddings: {backend, model,
+/// dim, state, last_used_secs}, tables: [TableReport::json], reembed:
+/// {running, table, model, done, total, state} | null, index: {state,
+/// roots, detail, progress}, llm: {state, model, bytes, compute, error,
+/// line}, help_docs, store: {path, bytes}, threads}` - the same facts as
+/// the text lines, one for one.
+fn status_json(
+    services: &Services,
+    registry: &Registry,
+    parts: &StatusParts<'_>,
+) -> serde_json::Value {
+    use serde_json::{Value, json};
+    let sessions = registry.list();
+    let attached = sessions.iter().filter(|s| s.attached).count();
+    let list: Vec<Value> = sessions
+        .iter()
+        .map(|s| {
+            json!({
+                "id": s.id, "cwd": s.cwd, "active_tab": s.active_tab,
+                "attached": s.attached, "age_secs": s.age_secs,
+                "buffers": s.buffers, "built_tabs": s.built_tabs,
+            })
+        })
+        .collect();
+    let active = services.embed.identity();
+    let progress = services.index.reembed_progress();
+    let mut reembed = services.reembed.json();
+    let converting = reembed.get("state").and_then(Value::as_str) == Some("running");
+    if !converting && let Some(p) = &progress {
+        let running = services.index_upgrade.is_running();
+        reembed = json!({
+            "running": running,
+            "table": kludge_storage::CODER_CHUNKS_TABLE,
+            "model": p.model,
+            "done": p.chunks_done,
+            "total": p.chunks_total,
+            "state": if running { "running" } else { "queued" },
+        });
+    }
+    let roots = services.index.indexed_roots().len();
+    let (state, index_progress) = match &progress {
+        Some(p) => (
+            "reembedding",
+            json!({
+                "repos_done": p.repos_done, "repos_total": p.repos_total,
+                "chunks_done": p.chunks_done, "chunks_total": p.chunks_total,
+            }),
+        ),
+        None => match services.index_upgrade.phase_word(parts.now) {
+            Some(w) => (
+                w,
+                services
+                    .index_upgrade
+                    .batch_progress()
+                    .map(|(d, t)| {
+                        json!({
+                            "repos_done": d, "repos_total": t,
+                            "chunks_done": null, "chunks_total": null,
+                        })
+                    })
+                    .unwrap_or(Value::Null),
+            ),
+            None if parts.index.is_empty() => ("none", Value::Null),
+            None if parts.index.starts_with(crate::chat::STALE_INDEX_PREFIX) => {
+                ("stale", Value::Null)
+            }
+            None => ("up_to_date", Value::Null),
+        },
+    };
+    let store = store_desc(services);
+    let (path, bytes) = match store
+        .strip_suffix(" bytes)")
+        .and_then(|s| s.rsplit_once(" ("))
+    {
+        Some((p, b)) => (Some(p.to_string()), b.parse::<u64>().ok()),
+        None => ((!store.is_empty()).then(|| store.clone()), None),
+    };
+    let threads = process_thread_count();
+    json!({
+        "sessions": {"attached": attached, "detached": sessions.len() - attached, "list": list},
+        "embeddings": {
+            "backend": active.backend,
+            "model": active.model,
+            "dim": active.dim,
+            "state": services.embed.state_text(),
+            "last_used_secs": embed_last_used(services),
+        },
+        "tables": parts.reports.iter().map(crate::reembed::TableReport::json).collect::<Vec<_>>(),
+        "reembed": reembed,
+        "index": {
+            "state": state,
+            "roots": roots,
+            "detail": parts.index,
+            "progress": index_progress,
+        },
+        "llm": llm_json(parts.llm),
+        "help_docs": parts.docs,
+        "store": {"path": path, "bytes": bytes},
+        "threads": (threads > 0).then_some(threads),
+    })
+}
+
+/// The in-process LLM for `--json`: `{state, model, bytes, compute,
+/// error, line}` (`state` `not_loaded` / `loading` / `resident` /
+/// `failed` / `absent` - not in this build).
+fn llm_json(line: &str) -> serde_json::Value {
+    use kludge_agents::local::LlmState;
+    let state = if line == "llm: not in this build" {
+        None
+    } else {
+        Some(kludge_agents::local::global_llm().map_or(LlmState::NotLoaded, |l| l.state()))
+    };
+    let (word, model, bytes, compute, error) = match state {
+        None => ("absent", None, None, None, None),
+        Some(LlmState::NotLoaded) => ("not_loaded", None, None, None, None),
+        Some(LlmState::Loading) => ("loading", None, None, None, None),
+        Some(LlmState::Resident { model, bytes, path }) => {
+            ("resident", Some(model), Some(bytes), Some(path), None)
+        }
+        Some(LlmState::Failed(why)) => ("failed", None, None, None, Some(why)),
+    };
+    serde_json::json!({
+        "state": word, "model": model, "bytes": bytes, "compute": compute,
+        "error": error, "line": line,
+    })
 }
 
 /// `kludge server status`'s embeddings state: `resident` / `unloaded` /
 /// `failed: <why>` / `disabled: <why>` / `remote`, then a line per vector
 /// table - `notes/items  3 rows  768-dim  nomic-embed-text  MISMATCH -
-/// re-embedding` / `... ok` (store reads; a control thread, never a
-/// session's).
-fn embeddings_state(services: &Services) -> String {
+/// queued` / `... re-embedding 2/3` / `... ok` (store reads; a control
+/// thread, never a session's).
+fn embeddings_state(services: &Services, reports: &[crate::reembed::TableReport]) -> String {
     let mut lines = vec![services.embed.state_text()];
-    lines.extend(crate::reembed::table_lines(
-        services.kv.as_ref(),
-        services.vec.as_ref(),
-        &services.embed.identity(),
-        &services.reembed,
-    ));
+    lines.extend(reports.iter().map(crate::reembed::TableReport::line));
     lines.join("\n")
 }
 
@@ -478,19 +635,28 @@ fn status_tail(index: &str, llm: &str) -> String {
     }
 }
 
-/// `kludge server status`'s index line: the status row's notice, else
-/// whether every root is current (store reads: this runs on a control
-/// connection's thread, never a session's).
-fn index_status(services: &Services, now: std::time::Instant) -> String {
-    let index = index_line(services, now);
+/// `kludge server status`'s index lines: the re-embed's notice, then
+/// the index's own line ([`index_line`]).
+fn index_status(services: &Services, now: std::time::Instant, index: &str) -> String {
     match services.reembed.notice(now) {
-        Some(r) => status_tail(&r, &index),
-        None => index,
+        Some(r) => status_tail(&r, index),
+        None => index.to_string(),
     }
 }
 
-/// The index's own line (see [`index_status`]).
+/// The index's own line: a re-embed in progress from the store
+/// (`Index::reembed_progress`: `index: re-embedding (1/1 repos, 75/302
+/// chunks)`, the numbers `kludge kg search` shows), else the status
+/// row's notice, else whether every root is current (store reads: this
+/// runs on a control connection's thread, never a session's).
 fn index_line(services: &Services, now: std::time::Instant) -> String {
+    if let Some(p) = services.index.reembed_progress() {
+        let line = p.line();
+        return match services.index_upgrade.notice(now) {
+            Some(n) if n.starts_with("index: upgrade waiting") => format!("{line}\n{n}"),
+            _ => line,
+        };
+    }
     if let Some(n) = services.index_upgrade.notice(now) {
         return n;
     }
@@ -2400,6 +2566,292 @@ mod tests {
             panic!("expected Status");
         };
         assert_eq!(st.model.state, "disabled: embeddings disabled by config");
+    }
+
+    /// Services on a 384-dim bge model over 3 notes another model wrote
+    /// at 768 - the scratch store the Pluck report used.
+    fn mismatched_services() -> Arc<Services> {
+        let embed = Arc::new(
+            kludge_agents::embeddings::EmbeddingClient::with_fake_model_named(
+                "bge-small-en-v1.5",
+                384,
+            ),
+        );
+        let services = crate::app::test_support::test_services_with_embed(
+            kludge_config::Config::default(),
+            embed,
+        );
+        let row = |id: &str| kludge_storage::VectorRow {
+            id: id.into(),
+            embedding: vec![0.5; 768],
+            payload: serde_json::json!({"title": id, "body_md": "x"}),
+        };
+        services
+            .vec
+            .upsert(kludge_storage::NOTES_TABLE, &[row("a"), row("b"), row("c")])
+            .unwrap();
+        kludge_storage::vec_meta::record(
+            services.kv.as_ref(),
+            kludge_storage::NOTES_TABLE,
+            &kludge_storage::VecIdentity::new("ollama", "nomic-embed-text", 768),
+        )
+        .unwrap();
+        services
+    }
+
+    /// `kludge server status --json`: every part of the text, one for
+    /// one, with a conversion in flight (the table's verdict
+    /// `reembedding` with its progress, `reembed` saying so); the
+    /// `server` part from `server.json`. The verb's contract: an unknown
+    /// flag or a word is exit 2, no server is `{"server": null}` and
+    /// exit 1, no `--json` is the text.
+    #[test]
+    fn status_json_has_every_part_and_the_running_reembed() {
+        let services = mismatched_services();
+        services
+            .reembed
+            .set_running(kludge_storage::NOTES_TABLE, "bge-small-en-v1.5", 1, 3);
+        let registry = Arc::new(Registry::new());
+        let ServerMsg::Status(st) = handle_control(ClientMsg::Status, &services, &registry) else {
+            panic!("expected Status");
+        };
+        let lines: Vec<&str> = st.model.state.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "unloaded",
+                "notes/items  3 rows  768-dim  nomic-embed-text  re-embedding 1/3",
+            ]
+        );
+        let meta = ServerMeta {
+            pid: 42,
+            version: "6.8.1".into(),
+            protocol: kludge_ipc::PROTOCOL_VERSION,
+        };
+        let v = crate::client::status_json(&st, Some(&meta));
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        for k in [
+            "server",
+            "sessions",
+            "embeddings",
+            "tables",
+            "reembed",
+            "index",
+            "llm",
+            "help_docs",
+            "store",
+            "threads",
+        ] {
+            assert!(keys.contains(&k), "{k}: {keys:?}");
+        }
+        assert_eq!(
+            v["server"],
+            serde_json::json!({"pid": 42, "version": "6.8.1", "protocol": kludge_ipc::PROTOCOL_VERSION})
+        );
+        assert_eq!(v["sessions"]["attached"], 0);
+        assert_eq!(v["sessions"]["detached"], 0);
+        assert_eq!(
+            v["embeddings"],
+            serde_json::json!({
+                "backend": "bundled", "model": "bge-small-en-v1.5", "dim": 384,
+                "state": "unloaded", "last_used_secs": null,
+            })
+        );
+        assert_eq!(
+            v["tables"],
+            serde_json::json!([{
+                "table": "notes/items", "rows": 3, "dim": 768,
+                "model": "nomic-embed-text", "backend": "ollama",
+                "verdict": "reembedding",
+                "detail": "written by ollama nomic-embed-text at 768-dim, the active model makes 384",
+                "state": null, "progress": {"done": 1, "total": 3},
+            }])
+        );
+        assert_eq!(
+            v["reembed"],
+            serde_json::json!({
+                "running": true, "table": "notes/items", "model": "bge-small-en-v1.5",
+                "done": 1, "total": 3, "state": "running",
+            })
+        );
+        assert_eq!(
+            v["index"],
+            serde_json::json!({"state": "none", "roots": 0, "detail": "", "progress": null})
+        );
+        for k in ["state", "model", "bytes", "compute", "error", "line"] {
+            assert!(v["llm"].get(k).is_some(), "llm.{k}: {}", v["llm"]);
+        }
+        assert!(v["llm"]["line"].as_str().unwrap().starts_with("llm: "));
+        assert!(v["store"].get("path").is_some() && v["store"].get("bytes").is_some());
+        // The verb.
+        let a = |s: &[&str]| s.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let never = || -> color_eyre::Result<serde_json::Value> { panic!("not asked") };
+        let out = crate::client::status_cmd(&a(&["--nope"]), true, never)
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.code(), 2);
+        assert!(out.notes[0].contains("--nope"), "{:?}", out.notes);
+        let out = crate::client::status_cmd(&a(&["extra"]), true, never)
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.code(), 2);
+        let out = crate::client::status_cmd(&a(&["--json"]), false, never)
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.code(), 1);
+        let none: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(none, serde_json::json!({"server": null}));
+        assert!(
+            crate::client::status_cmd(&a(&[]), true, never)
+                .unwrap()
+                .is_none()
+        );
+        let out = crate::client::status_cmd(&a(&["--json"]), true, || Ok(v.clone()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.code(), 0);
+        let back: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(back, v);
+    }
+
+    /// `kludge embeddings check` against a server whose re-embed is
+    /// running: the server's rows (`reembedding`, its progress), verdict
+    /// `reembedding`, `re-embedding by the server: 1/3`, no fix, exit 0.
+    /// The same store with no server: MISMATCH, the fix, exit 1.
+    #[test]
+    fn embeddings_check_reads_a_running_server() {
+        let services = mismatched_services();
+        services
+            .reembed
+            .set_running(kludge_storage::NOTES_TABLE, "bge-small-en-v1.5", 1, 3);
+        let registry = Arc::new(Registry::new());
+        let ServerMsg::Status(st) = handle_control(ClientMsg::Status, &services, &registry) else {
+            panic!("expected Status");
+        };
+        let server: serde_json::Value = serde_json::from_str(&st.json).unwrap();
+        let env = |server: Option<serde_json::Value>| crate::embeddings_cmd::CheckEnv {
+            kv: services.kv.clone(),
+            vec: services.vec.clone(),
+            client: Arc::new(
+                kludge_agents::embeddings::EmbeddingClient::with_fake_model_named(
+                    "bge-small-en-v1.5",
+                    384,
+                ),
+            ),
+            rt: services.rt.clone(),
+            server,
+        };
+        let out = crate::embeddings_cmd::check(&env(Some(server.clone())), true);
+        assert_eq!(out.code(), 0, "{}", out.stdout);
+        let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(v["verdict"], "reembedding");
+        assert_eq!(v["fix"], serde_json::Value::Null);
+        assert_eq!(v["server"], true);
+        assert_eq!(v["tables"][0]["verdict"], "reembedding");
+        assert_eq!(
+            v["tables"][0]["progress"],
+            serde_json::json!({"done": 1, "total": 3})
+        );
+        let text = crate::embeddings_cmd::check(&env(Some(server)), false).stdout;
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(
+            lines.contains(&"notes/items  3 rows  768-dim  nomic-embed-text  re-embedding 1/3"),
+            "{lines:?}"
+        );
+        assert_eq!(
+            lines.last(),
+            Some(&"verdict: re-embedding by the server: 1/3")
+        );
+        // No server: the store alone - a mismatch to fix.
+        let out = crate::embeddings_cmd::check(&env(None), true);
+        assert_eq!(out.code(), 1);
+        let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+        assert_eq!(v["verdict"], "mismatch");
+        assert_eq!(v["tables"][0]["verdict"], "mismatch");
+        assert!(
+            v["fix"]
+                .as_str()
+                .unwrap()
+                .starts_with("start or restart the server"),
+            "{}",
+            v["fix"]
+        );
+    }
+
+    /// The Pluck report's disagreement: during a code index re-embed
+    /// `kludge kg search` said `(0 repos left)` while `kludge server
+    /// status` said `index: re-embedding (1/1)`. Both now read the
+    /// store's record: the same `index: re-embedding (i/n repos, d/t
+    /// chunks)`, mid-way and after a restart alike.
+    #[test]
+    fn kg_search_and_status_agree_during_a_reembed() {
+        let services = mismatched_services();
+        let repo = |tag: &str, file: &str, body: &str| {
+            let d = kludge_agents::index::canonical_root(&crate::search::test_dir(tag));
+            std::fs::write(d.join(file), body).unwrap();
+            d
+        };
+        let a = repo("agree-a", "a.py", "def load_user(uid):\n    return uid\n");
+        let b = repo("agree-b", "b.py", "def save_user(uid):\n    return uid\n");
+        services.index.index_repo(&a).unwrap();
+        services.index.index_repo(&b).unwrap();
+        let before = services.index.chunk_count();
+        let roots = services.index.reset_for_reembed().unwrap();
+        services.index.index_repo(&roots[0]).unwrap();
+        let registry = Arc::new(Registry::new());
+        let ServerMsg::Status(st) = handle_control(ClientMsg::Status, &services, &registry) else {
+            panic!("expected Status");
+        };
+        let status = st
+            .index
+            .lines()
+            .find(|l| l.starts_with("index: re-embedding ("))
+            .unwrap_or_else(|| panic!("{}", st.index))
+            .to_string();
+        let done = services.index.chunk_count();
+        assert_eq!(
+            status,
+            format!("index: re-embedding (2/2 repos, {done}/{before} chunks)")
+        );
+        let kg = crate::kg_cmd::search_out(&services.index, "load_user", None, 5, false);
+        assert_eq!(
+            kg.notes[0],
+            format!("{status} - results may be partial until it ends"),
+            "{:?}",
+            kg.notes
+        );
+        assert!(!kg.notes.iter().any(|n| n.contains("repos left")));
+        let v: serde_json::Value = serde_json::from_str(&st.json).unwrap();
+        assert_eq!(v["index"]["state"], "reembedding");
+        assert_eq!(v["index"]["detail"], status);
+        assert_eq!(
+            v["index"]["progress"],
+            serde_json::json!({
+                "repos_done": 1, "repos_total": 2,
+                "chunks_done": done, "chunks_total": before,
+            })
+        );
+        let chunks = v["tables"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["table"] == kludge_storage::CODER_CHUNKS_TABLE)
+            .unwrap();
+        assert_eq!(chunks["verdict"], "reembedding");
+        assert_eq!(
+            chunks["progress"],
+            serde_json::json!({"done": done, "total": before})
+        );
+        assert_eq!(v["reembed"]["table"], kludge_storage::CODER_CHUNKS_TABLE);
+        // The last root ends it: both say nothing about a re-embed.
+        services.index.index_repo(&roots[1]).unwrap();
+        let ServerMsg::Status(st) = handle_control(ClientMsg::Status, &services, &registry) else {
+            panic!("expected Status");
+        };
+        assert!(!st.index.contains("re-embedding"), "{}", st.index);
+        let kg = crate::kg_cmd::search_out(&services.index, "load_user", None, 5, false);
+        assert!(kg.notes.is_empty(), "{:?}", kg.notes);
+        let _ = (std::fs::remove_dir_all(a), std::fs::remove_dir_all(b));
     }
 
     /// `kludge server status` names the in-process LLM's state on its own

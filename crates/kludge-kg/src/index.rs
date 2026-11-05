@@ -130,6 +130,37 @@ pub fn root_covers(indexed: &Path, root: &Path) -> bool {
     is_under(root, indexed) || is_under(indexed, root)
 }
 
+/// A code index re-embed in progress ([`Index::reembed_progress`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReembedProgress {
+    /// The model the chunks are re-embedded for.
+    pub model: String,
+    /// Roots current again, of `repos_total`.
+    pub repos_done: usize,
+    pub repos_total: usize,
+    /// Chunks written so far, of the `chunks_total` there were before.
+    pub chunks_done: usize,
+    pub chunks_total: usize,
+}
+
+impl ReembedProgress {
+    /// The root being run: one past the done ones, at most the total.
+    pub fn repo_position(&self) -> usize {
+        (self.repos_done + 1).min(self.repos_total)
+    }
+
+    /// `index: re-embedding (1/1 repos, 75/302 chunks)`.
+    pub fn line(&self) -> String {
+        format!(
+            "index: re-embedding ({}/{} repos, {}/{} chunks)",
+            self.repo_position(),
+            self.repos_total,
+            self.chunks_done,
+            self.chunks_total
+        )
+    }
+}
+
 /// Progress of one `index_repo` run, reported after each file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IndexProgress {
@@ -825,6 +856,7 @@ impl Index {
         self.store_repo_meta(&repo_str, &repo_meta)?;
         self.record_root(&repo_str)?;
         self.record_version(&repo_str)?;
+        self.settle_reembed();
         let _ = self.kv.flush();
 
         let dir_map = DirMap {
@@ -979,7 +1011,11 @@ impl Index {
     /// configured ones) that exists, then the chunk vectors dropped - their table
     /// too, so the next run creates it at the new model's dimension -
     /// and every other index table emptied. The caller re-runs the roots
-    /// (the server's upgrade pass).
+    /// (the server's upgrade pass). With roots to re-run, a rebuild
+    /// record (`vec_meta::Reembed`: the chunks there were, who wrote
+    /// them, the model, the roots) is kept until the last of them is
+    /// current again ([`Index::reembed_progress`]), so the progress and
+    /// its total survive a restart.
     pub fn reset_for_reembed(&self) -> Result<Vec<PathBuf>, String> {
         // Only directories there now (an unmounted root is left out, as
         // `stale_roots` does).
@@ -988,14 +1024,80 @@ impl Index {
             .into_iter()
             .filter(|r| r.is_dir())
             .collect();
+        let total = self.chunk_count();
+        let old = kludge_storage::vec_meta::recorded(self.kv.as_ref(), CHUNKS_TREE);
         if self.vec.dim(CHUNKS_TREE)?.is_some() {
             self.kv.drop_table(CHUNKS_TREE)?;
         }
         for t in &INDEX_TABLES[1..] {
             self.kv.clear(t)?;
         }
+        if !roots.is_empty() {
+            let (backend, model) = self
+                .embedder
+                .name()
+                .unwrap_or_else(|| ("unknown".into(), "unknown".into()));
+            let record = kludge_storage::vec_meta::Reembed {
+                total,
+                old,
+                backend,
+                model,
+                roots: roots.iter().map(|r| r.display().to_string()).collect(),
+            };
+            kludge_storage::vec_meta::record_reembed(self.kv.as_ref(), CHUNKS_TREE, &record)?;
+        }
         self.kv.flush()?;
         Ok(roots)
+    }
+
+    /// The code index's re-embed in progress (its rebuild record is
+    /// there): the roots current again and the chunks written so far, of
+    /// the roots and chunks there were. Store reads only - the same
+    /// numbers for `kludge kg search` and `kludge server status`.
+    pub fn reembed_progress(&self) -> Option<ReembedProgress> {
+        let r = kludge_storage::vec_meta::reembed_of(self.kv.as_ref(), CHUNKS_TREE)?;
+        let repos_done = r
+            .roots
+            .iter()
+            .filter(|root| self.root_current(Path::new(root.as_str())))
+            .count();
+        Some(ReembedProgress {
+            model: r.model,
+            repos_done,
+            repos_total: r.roots.len(),
+            chunks_done: self.chunk_count(),
+            chunks_total: r.total,
+        })
+    }
+
+    /// The roots a re-embed still has to run (its record's roots that
+    /// exist and are not current); empty without a re-embed.
+    pub fn reembed_pending_roots(&self) -> Vec<PathBuf> {
+        let Some(r) = kludge_storage::vec_meta::reembed_of(self.kv.as_ref(), CHUNKS_TREE) else {
+            return Vec::new();
+        };
+        r.roots
+            .iter()
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir() && !self.root_current(p))
+            .collect()
+    }
+
+    /// End a re-embed whose roots are all current again (or gone): its
+    /// record removed. Returns whether one ended. Every root's run calls
+    /// it, so a rebuild finishes however its last root was run (the
+    /// server's pass, `kludge kg index`, `!index`).
+    pub fn settle_reembed(&self) -> bool {
+        let Some(r) = kludge_storage::vec_meta::reembed_of(self.kv.as_ref(), CHUNKS_TREE) else {
+            return false;
+        };
+        if r.roots.iter().any(|root| {
+            let p = Path::new(root.as_str());
+            p.is_dir() && !self.root_current(p)
+        }) {
+            return false;
+        }
+        kludge_storage::vec_meta::clear_reembed(self.kv.as_ref(), CHUNKS_TREE).is_ok()
     }
 
     /// Mark the chunk vectors busy (`Some(why)`: a search over them
@@ -1012,6 +1114,7 @@ impl Index {
         for t in &INDEX_TABLES[1..] {
             self.kv.clear(t)?;
         }
+        kludge_storage::vec_meta::clear_reembed(self.kv.as_ref(), CHUNKS_TREE)?;
         self.kv.flush()?;
         Ok(())
     }
@@ -1393,6 +1496,82 @@ mod root_tests {
         );
         ix.set_vectors_busy(None);
         let _ = std::fs::remove_dir_all(a);
+    }
+
+    /// The re-embed's record: written by the reset with the chunks there
+    /// were and the roots, read the same by a second `Index` over the
+    /// store (a restart), the dropped table still listed as re-embedding
+    /// with 0 rows; the progress counts the rows written and the roots
+    /// current; the last root's run ends it.
+    #[test]
+    fn a_reembed_record_keeps_the_total_until_the_last_root_is_current() {
+        use kludge_storage::vec_meta::{self, Verdict};
+        let (ix, db) = index();
+        let a = repo(
+            "rb-a",
+            &[("a.rs", "fn alpha() {}\n"), ("b.rs", "fn beta() {}\n")],
+        );
+        let b = repo("rb-b", &[("c.rs", "fn gamma() {}\n")]);
+        ix.index_repo(&a).unwrap();
+        ix.index_repo(&b).unwrap();
+        let before = ix.chunk_count();
+        assert!(before >= 3);
+        assert_eq!(ix.reembed_progress(), None);
+        let roots = ix.reset_for_reembed().unwrap();
+        assert_eq!(roots.len(), 2);
+        // A restart: another Index over the same store.
+        let again = Index::new(
+            db.clone(),
+            db.clone(),
+            Arc::new(crate::HashEmbedder),
+            CoderIndexConfig::default(),
+        );
+        let p = again.reembed_progress().unwrap();
+        assert_eq!(
+            (p.repos_done, p.repos_total, p.chunks_done, p.chunks_total),
+            (0, 2, 0, before)
+        );
+        assert_eq!(
+            p.line(),
+            format!("index: re-embedding (1/2 repos, 0/{before} chunks)")
+        );
+        assert_eq!(again.reembed_pending_roots(), roots);
+        let active = vec_meta::ActiveIdentity {
+            backend: "hash".into(),
+            model: "hash-64".into(),
+            dim: Some(crate::embedder::HASH_DIM),
+        };
+        let infos = vec_meta::vector_tables(db.as_ref(), db.as_ref()).unwrap();
+        let chunks = infos.iter().find(|i| i.table == CHUNKS_TREE).unwrap();
+        assert_eq!((chunks.rows, chunks.dim), (0, 0));
+        assert_eq!(
+            vec_meta::verdict(chunks, &active),
+            Verdict::Reembedding {
+                done: 0,
+                total: before
+            }
+        );
+        // The first root: still re-embedding (never ok), 2/2 now.
+        again.index_repo(&roots[0]).unwrap();
+        let p = again.reembed_progress().unwrap();
+        assert_eq!(p.repos_done, 1);
+        assert!(p.chunks_done > 0 && p.chunks_done < before, "{p:?}");
+        assert!(p.line().starts_with("index: re-embedding (2/2 repos, "));
+        let infos = vec_meta::vector_tables(db.as_ref(), db.as_ref()).unwrap();
+        let chunks = infos.iter().find(|i| i.table == CHUNKS_TREE).unwrap();
+        assert!(matches!(
+            vec_meta::verdict(chunks, &active),
+            Verdict::Reembedding { .. }
+        ));
+        // The last one ends it.
+        again.index_repo(&roots[1]).unwrap();
+        assert_eq!(again.reembed_progress(), None);
+        assert_eq!(vec_meta::reembed_of(db.as_ref(), CHUNKS_TREE), None);
+        assert_eq!(again.chunk_count(), before);
+        let infos = vec_meta::vector_tables(db.as_ref(), db.as_ref()).unwrap();
+        let chunks = infos.iter().find(|i| i.table == CHUNKS_TREE).unwrap();
+        assert_eq!(vec_meta::verdict(chunks, &active), Verdict::Ok);
+        let _ = (std::fs::remove_dir_all(a), std::fs::remove_dir_all(b));
     }
 
     /// The semantic-search root cause: one meta row shared by every root

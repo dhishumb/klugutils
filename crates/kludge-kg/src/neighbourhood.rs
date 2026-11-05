@@ -789,16 +789,24 @@ impl Index {
         query: &str,
         opts: &NeighbourhoodOpts,
     ) -> Result<Neighbourhood, String> {
-        // A failed embed leaves the full-text halves (code and notes);
-        // the error is the answer only when they find nothing either.
-        let (q, unavailable) = match self.embedder.embed(query) {
+        // A failed embed - or a failed vector search over the chunks
+        // (another dimension, a table being re-embedded) - leaves the
+        // full-text halves (code and notes); the error is the answer
+        // only when they find nothing either.
+        let (q, mut unavailable) = match self.embedder.embed(query) {
             Ok(q) => (Some(q), None),
             Err(e) => (None, Some(e)),
         };
         let root = opts.repo.clone();
         let accept = |h: &Hit| root.as_ref().is_none_or(|r| h.repo_root == *r);
         let hits = match &q {
-            Some(q) => self.search_where_vec(query, q, opts.top_k, opts.top_k * 4, &accept)?,
+            Some(q) => match self.search_where_vec(query, q, opts.top_k, opts.top_k * 4, &accept) {
+                Ok(h) => h,
+                Err(e) => {
+                    unavailable = Some(crate::hybrid::store_reason(&e));
+                    self.text_only(query, opts.top_k, opts.top_k * 4, &accept)
+                }
+            },
             None => self.text_only(query, opts.top_k, opts.top_k * 4, &accept),
         };
         let mut n = Neighbourhood {

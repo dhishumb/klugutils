@@ -236,8 +236,11 @@ To check by hand:
 ```sh
 kludge embeddings check          # the embedder, a probe, every table, a verdict
 kludge server status             # embeddings: bundled bge-small-en-v1.5 (384-dim), resident
-                                 #   notes/items  3 rows  768-dim  nomic-embed-text  MISMATCH - re-embedding 1/3
-kludge db list                   # each vector table's size and model
+                                 #   notes/items  3 rows  768-dim  nomic-embed-text  re-embedding 1/3
+                                 #   coder/index/chunks  75 rows  384-dim  bge-small-en-v1.5  re-embedding 75/302
+                                 # index: re-embedding (1/1 repos, 75/302 chunks)
+kludge server status --json      # the same as one JSON object
+kludge db list                   # each vector table's size and model (and a rebuild's progress)
 ```
 
 `kludge embeddings check` exits 1 on a failure or a mismatch and prints
@@ -245,7 +248,68 @@ the fix in one line: `kludge fetch-models` when the bundled model's
 files are missing (a running server finds them on its next search - it
 looks again every 30 s), a config edit when the backend is off, or the
 server's own re-embed. A model that failed to load is tried again on
-the next use a minute later.
+the next use a minute later. When a server is running it is asked
+first: while it re-embeds, the table reads `re-embedding n/m`, the
+verdict is `verdict: re-embedding by the server: n/m`, there is no fix
+and the exit is 0 - nothing for you to do. With no server the same
+store is a `MISMATCH` with the fix (start the server), exit 1.
+
+The code index is rebuilt rather than swapped: its chunks are dropped
+and every root runs again. The rows it held are recorded first, so the
+progress (`75/302`) survives a restart - a server restarted mid-way
+picks up the roots left - and until the last root is done the table is
+`re-embedding`, never `ok` (listed with 0 rows and `-` for the
+dimension while it is dropped).
+
+### The JSON shapes
+
+A table row, in `kludge embeddings check --json`'s `tables` and `kludge
+server status --json`'s:
+
+```json
+{"table": "coder/index/chunks", "rows": 75, "dim": 384,
+ "model": "bge-small-en-v1.5", "backend": "bundled",
+ "verdict": "reembedding", "detail": "rebuilt for bge-small-en-v1.5",
+ "state": null, "progress": {"done": 75, "total": 302}}
+```
+
+`verdict` is `ok`, `empty`, `unknown`, `mismatch` (`detail` says why,
+`state` is the server's `queued` / `waiting: <why>`, or `null` with no
+server) or `reembedding` (`progress` the rows written of the rows there
+were; `dim` is `null` while the table is dropped). `kludge embeddings
+check --json` is `{embedder: {backend, model, dim}, probe: {ok, dim, ms,
+error}, tables: [...], verdict: "ok" | "failed" | "mismatch" |
+"reembedding", fix: <one line> | null, server: <a running server was
+asked>}`.
+
+`kludge server status --json`:
+
+```json
+{"server": {"pid": 4242, "version": "6.8.1", "protocol": 19},
+ "sessions": {"attached": 1, "detached": 0, "list": [{"id": 1, "cwd": "/src/app", "active_tab": "Editor",
+              "attached": true, "age_secs": 90, "buffers": 2, "built_tabs": ["editor"]}]},
+ "embeddings": {"backend": "bundled", "model": "bge-small-en-v1.5", "dim": 384,
+                "state": "resident", "last_used_secs": 4},
+ "tables": [{"table": "coder/index/chunks", "verdict": "reembedding", "...": "..."}],
+ "reembed": {"running": true, "table": "coder/index/chunks", "model": "bge-small-en-v1.5",
+             "done": 75, "total": 302, "state": "running"},
+ "index": {"state": "reembedding", "roots": 0,
+           "detail": "index: re-embedding (1/1 repos, 75/302 chunks)",
+           "progress": {"repos_done": 0, "repos_total": 1, "chunks_done": 75, "chunks_total": 302}},
+ "llm": {"state": "not_loaded", "model": null, "bytes": null, "compute": null,
+         "error": null, "line": "llm: not loaded"},
+ "help_docs": null,
+ "store": {"path": "/home/u/.kludge/kludge.db", "bytes": 1048576},
+ "threads": 23}
+```
+
+`reembed` is `null` when nothing converts (`state` `running`, `queued` or
+`waiting: <why>` otherwise); `index.state` is `none`, `up_to_date`,
+`stale`, `upgrading`, `indexing`, `reindexing`, `reembedding`, `done` or
+`waiting`; `llm.state` is `not_loaded`, `loading`, `resident`, `failed`
+or `absent` (not in this build). With no server running, `kludge server
+status --json` prints `{"server": null}` and exits 1; an unknown flag
+is a usage error (exit 2).
 
 ## `[[agents]]`
 

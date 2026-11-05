@@ -127,7 +127,20 @@ dimension the vec0 table's). Clearing or dropping a vector table deletes
 its record in the same transaction (`table_clear`). `vector_tables(kv,
 vec) -> Vec<VecTableInfo { table, rows, dim, identity }>`;
 `verdict(info, &ActiveIdentity)` -> `Empty | Ok | AssumedMatch |
-Mismatch(why) | Unknown`; `table_line` is the status line.
+Mismatch(why) | Unknown | Reembedding { done, total }`; `table_line` is
+the status line (`-` for the dimension of a dropped table).
+
+A table rebuilt from scratch (the code index's re-embed) keeps a
+`Reembed { total, old, backend, model, roots }` record in the KV table
+`vec/reembed` (`REEMBED_TABLE`; `record_reembed` / `reembed_of` /
+`clear_reembed`) until its rebuild ends: `VecTableInfo.reembed`,
+`reembed_progress() -> (rows, total)`, and `verdict` answers
+`Reembedding` for the active model (never `Ok`; a rebuild for another
+model is judged like any table). `vector_tables` lists a table the
+rebuild dropped and has not recreated yet (0 rows, dim 0, the record's
+model). `table_clear` (a clear or drop of the vector table) deletes the
+record with the identity. Test:
+`sqlite_store::tests::a_rebuild_record_lists_the_table_until_it_ends`.
 
 `VectorStore` gained (defaults for fakes): `vector_tables()`,
 `dim(table)`, `replace_vectors(table, &VecIdentity, rows) -> Replaced`

@@ -43,7 +43,7 @@ use crate::traits::{
     CompactReport, KvStore, Replaced, SearchHit, StorageResult, TableStats, TextHit, TextSearch,
     VectorRow, VectorStore,
 };
-use crate::vec_meta::{VEC_META_TABLE, VecIdentity};
+use crate::vec_meta::{REEMBED_TABLE, VEC_META_TABLE, VecIdentity};
 
 /// `meta.schema_version` this build writes.
 pub const SCHEMA_VERSION: &str = "1";
@@ -618,8 +618,10 @@ fn table_clear(c: &Connection, table: &str) -> StorageResult<()> {
             .map_err(sql_err("vec0 clear"))?;
         c.execute("DELETE FROM vec_meta WHERE tbl = ?1", [table])
             .map_err(sql_err("vec_meta"))?;
-        // No vectors, no embedder: the next writer records its own.
+        // No vectors, no embedder: the next writer records its own (and
+        // no rebuild is in progress any more).
         kv_delete(c, VEC_META_TABLE, table.as_bytes())?;
+        kv_delete(c, REEMBED_TABLE, table.as_bytes())?;
     } else {
         c.execute("DELETE FROM kv WHERE tbl = ?1", [table])
             .map_err(sql_err("clear"))?;

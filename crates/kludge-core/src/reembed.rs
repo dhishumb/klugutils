@@ -19,6 +19,11 @@
 //!   `index: re-embedding (n/m)` line).
 //! - A legacy table (no record) at the active model's dimension is
 //!   assumed to be that model's: recorded, not re-embedded.
+//! - **A rebuild interrupted** (a restart mid-way: the chunks' rebuild
+//!   record, `vec_meta::Reembed`, still there): the roots not current
+//!   yet are queued again (`resume_index`); the record's total keeps the
+//!   progress honest (`index: re-embedding (1/1 repos, 75/302 chunks)`)
+//!   and the table's verdict stays `reembedding` until the last root is.
 //!
 //! While a table converts, a search over it answers `re-embedding for
 //! <model>: n/m` (`VectorStore::set_busy`). Nothing runs while the
@@ -180,8 +185,10 @@ impl Reembed {
             }
         }
         let mut mismatched: Vec<&VecTableInfo> = Vec::new();
+        let mut resume = false;
         for info in &infos {
             match vec_meta::verdict(info, &active) {
+                Verdict::Reembedding { .. } => resume |= info.table == CODER_CHUNKS_TABLE,
                 Verdict::AssumedMatch => {
                     if let Some(id) = active.known() {
                         log(&format!(
@@ -199,6 +206,9 @@ impl Reembed {
                 }
                 Verdict::Empty | Verdict::Ok | Verdict::Unknown => {}
             }
+        }
+        if resume && reason.is_none() {
+            self.resume_index(d, &active);
         }
         if mismatched.is_empty() {
             let mut st = self.lock();
@@ -338,6 +348,28 @@ impl Reembed {
         Ok(format!("the code index ({n} repo{} queued)", plural(n)))
     }
 
+    /// A code index rebuild a restart interrupted: its roots not current
+    /// yet through the upgrade pass again (nothing when the pass already
+    /// runs it; the record ended when none is left).
+    fn resume_index(&self, d: &Deps, active: &ActiveIdentity) {
+        if d.upgrade.reembedding() {
+            return;
+        }
+        let roots = d.index.reembed_pending_roots();
+        if roots.is_empty() {
+            d.index.settle_reembed();
+            return;
+        }
+        log(&format!(
+            "{CODER_CHUNKS_TABLE}: the re-embed for {} was cut short; {} root(s) again",
+            active.model,
+            roots.len()
+        ));
+        d.upgrade.queue_reembed(&d.index, roots, &active.model);
+        let watch_git = false;
+        d.upgrade.maybe_start(Instant::now(), &d.index, watch_git);
+    }
+
     fn progress(&self, table: &str, model: &str, done: usize, total: usize) {
         self.lock().phase = Phase::Running {
             table: table.to_string(),
@@ -382,6 +414,48 @@ impl Reembed {
         }
     }
 
+    /// `(done, total)` while a pass converts `table`.
+    fn running_progress(&self, table: &str) -> Option<(usize, usize)> {
+        match &self.lock().phase {
+            Phase::Running {
+                table: t,
+                done,
+                total,
+                ..
+            } if t == table => Some((*done, *total)),
+            _ => None,
+        }
+    }
+
+    /// The pass for `kludge server status --json`: `{running, table,
+    /// model, done, total, state}` while it converts a table (`state`
+    /// `running`) or waits (`waiting: <why>`); `null` otherwise.
+    pub fn json(&self) -> serde_json::Value {
+        match &self.lock().phase {
+            Phase::Running {
+                table,
+                model,
+                done,
+                total,
+            } => serde_json::json!({
+                "running": true, "table": table, "model": model,
+                "done": done, "total": total, "state": "running",
+            }),
+            Phase::Waiting { reason } => serde_json::json!({
+                "running": false, "table": null, "model": null,
+                "done": null, "total": null, "state": format!("waiting: {reason}"),
+            }),
+            _ => serde_json::Value::Null,
+        }
+    }
+
+    /// Show a conversion of `table` at `done` of `total` (tests: the
+    /// status of a pass in flight).
+    #[cfg(test)]
+    pub fn set_running(&self, table: &str, model: &str, done: usize, total: usize) {
+        self.progress(table, model, done, total);
+    }
+
     /// Whether a worker is running (tests).
     #[cfg(test)]
     pub fn running(&self) -> bool {
@@ -423,30 +497,136 @@ fn log(msg: &str) {
     }
 }
 
+/// One vector table measured against the active embedder - what the
+/// status line and the JSON row of `kludge server status` /
+/// `kludge embeddings check` say about it.
+#[derive(Clone, Debug)]
+pub struct TableReport {
+    pub info: VecTableInfo,
+    /// `ok` / `empty` / `unknown` / `mismatch` / `reembedding`.
+    pub verdict: &'static str,
+    /// Why: a mismatch's reason, an assumed match's note.
+    pub detail: String,
+    /// A mismatch's state on the server: `queued` / `waiting: <why>`
+    /// (`None` without a server's pass to ask).
+    pub state: Option<String>,
+    /// `(done, total)` while it re-embeds.
+    pub progress: Option<(usize, usize)>,
+}
+
+impl TableReport {
+    /// What the status line ends with: `ok`, `ok (no record; same
+    /// dimension, assumed)`, `empty`, `MISMATCH - queued`, `MISMATCH -
+    /// waiting: <why>`, `re-embedding 75/302`.
+    pub fn tail(&self) -> String {
+        match (self.verdict, self.progress) {
+            ("reembedding", Some((d, t))) => format!("re-embedding {d}/{t}"),
+            ("mismatch", _) => format!(
+                "MISMATCH - {}",
+                self.state.as_deref().unwrap_or(self.detail.as_str())
+            ),
+            (w, _) if self.detail.is_empty() => w.to_string(),
+            (w, _) => format!("{w} ({})", self.detail),
+        }
+    }
+
+    /// The status line (`vec_meta::table_line` with [`TableReport::tail`]).
+    pub fn line(&self) -> String {
+        vec_meta::table_line(&self.info, &self.tail())
+    }
+
+    /// `{table, rows, dim, model, backend, verdict, detail, state,
+    /// progress: {done, total} | null}` (`dim` null for a table dropped
+    /// for a rebuild).
+    pub fn json(&self) -> serde_json::Value {
+        let id = self.info.identity.as_ref();
+        let rebuild = self.info.reembed.as_ref();
+        serde_json::json!({
+            "table": self.info.table,
+            "rows": self.info.rows,
+            "dim": (self.info.dim > 0).then_some(self.info.dim),
+            "model": id.map(|i| i.model.clone()).or(rebuild.map(|r| r.model.clone())),
+            "backend": id.map(|i| i.backend.clone()).or(rebuild.map(|r| r.backend.clone())),
+            "verdict": self.verdict,
+            "detail": self.detail,
+            "state": self.state,
+            "progress": self.progress.map(|(d, t)| serde_json::json!({"done": d, "total": t})),
+        })
+    }
+}
+
+/// Every vector table's [`TableReport`] (the tables a rebuild dropped
+/// included). `reembed`: the server's pass - a table it converts is
+/// `reembedding` with its progress, a mismatch says `queued` /
+/// `waiting: <why>`; `None` (the CLI with no server) judges the store
+/// alone. Store reads only.
+pub fn table_reports(
+    kv: &dyn KvStore,
+    vec: &dyn VectorStore,
+    active: &ActiveIdentity,
+    reembed: Option<&Reembed>,
+) -> Vec<TableReport> {
+    let Ok(infos) = vec_meta::vector_tables(kv, vec) else {
+        return Vec::new();
+    };
+    infos
+        .into_iter()
+        .map(|info| {
+            let mut r = TableReport {
+                verdict: "ok",
+                detail: String::new(),
+                state: None,
+                progress: None,
+                info,
+            };
+            match vec_meta::verdict(&r.info, active) {
+                Verdict::Empty => r.verdict = "empty",
+                Verdict::Ok => {}
+                Verdict::AssumedMatch => {
+                    r.detail = "no record; same dimension, assumed".to_string();
+                }
+                Verdict::Unknown => {
+                    r.verdict = "unknown";
+                    r.detail = "the model's dimension is not known yet".to_string();
+                }
+                Verdict::Reembedding { done, total } => {
+                    r.verdict = "reembedding";
+                    r.detail = format!("rebuilt for {}", r.info.model_label());
+                    r.progress = Some((done, total));
+                }
+                Verdict::Mismatch(why) => {
+                    r.detail = why;
+                    match reembed.and_then(|p| p.running_progress(&r.info.table)) {
+                        Some(p) => {
+                            r.verdict = "reembedding";
+                            r.progress = Some(p);
+                        }
+                        None => {
+                            r.verdict = "mismatch";
+                            r.state = reembed.map(|p| p.table_state(&r.info.table));
+                        }
+                    }
+                }
+            }
+            r
+        })
+        .collect()
+}
+
 /// `kludge server status`'s embeddings lines after the first: one per
 /// vector table, `notes/items  3 rows  768-dim  nomic-embed-text
-/// MISMATCH - queued` / `... ok`. Store reads only.
+/// MISMATCH - queued` / `... re-embedding 2/3` / `... ok`. Store reads
+/// only (tests; the server builds them from one `table_reports`).
+#[cfg(test)]
 pub fn table_lines(
     kv: &dyn KvStore,
     vec: &dyn VectorStore,
     active: &ActiveIdentity,
     reembed: &Reembed,
 ) -> Vec<String> {
-    let Ok(infos) = vec_meta::vector_tables(kv, vec) else {
-        return Vec::new();
-    };
-    infos
+    table_reports(kv, vec, active, Some(reembed))
         .iter()
-        .map(|i| {
-            let tail = match vec_meta::verdict(i, active) {
-                Verdict::Empty => "empty".to_string(),
-                Verdict::Ok => "ok".to_string(),
-                Verdict::AssumedMatch => "ok (no record; same dimension, assumed)".to_string(),
-                Verdict::Unknown => "unknown (the model's dimension is not known yet)".to_string(),
-                Verdict::Mismatch(_) => format!("MISMATCH - {}", reembed.table_state(&i.table)),
-            };
-            vec_meta::table_line(i, &tail)
-        })
+        .map(TableReport::line)
         .collect()
 }
 
@@ -792,6 +972,65 @@ mod tests {
         );
         let hits = d.index.search("load_user", 3).unwrap();
         assert_eq!(hits[0].path, "a.py");
+        let _ = std::fs::remove_dir_all(repo);
+    }
+
+    /// A restart in the middle of a code index re-embed: the reset ran
+    /// (the chunks dropped, the record kept: their count, the roots),
+    /// then the server stopped. The new server lists the table with 0
+    /// rows as re-embedding against the recorded total (never ok), its
+    /// pass queues the roots not current yet, and the last root's run
+    /// clears the record: every chunk back, the table ok.
+    #[test]
+    fn a_rebuild_cut_short_by_a_restart_resumes_and_ends() {
+        let f = Fixture::new("reembed-restart");
+        let repo = dir("reembed-restart-repo");
+        std::fs::write(repo.join("a.py"), "def load_user(uid):\n    return uid\n").unwrap();
+        std::fs::write(repo.join("b.py"), "def save_user(uid):\n    return uid\n").unwrap();
+        let old = Arc::new(EmbeddingClient::with_fake_model_named(
+            "nomic-embed-text",
+            768,
+        ));
+        let (old_d, _) = f.deps(old);
+        old_d.index.index_repo(&repo).unwrap();
+        let chunks = old_d.index.chunk_count();
+        assert!(chunks >= 2);
+        // The first server: the reset, then it stops before any root ran.
+        let embed = Arc::new(EmbeddingClient::with_fake_model_named("bge-small", 384));
+        let (first, _) = f.deps(embed.clone());
+        assert_eq!(first.index.reset_for_reembed().unwrap(), vec![repo.clone()]);
+        // The restarted server.
+        let (d, upgrade) = f.deps(embed.clone());
+        let r = Reembed::live();
+        let active = embed.identity();
+        assert_eq!(
+            table_lines(f.store.as_ref(), f.store.as_ref(), &active, &r),
+            vec![format!(
+                "coder/index/chunks  0 rows  -  bge-small  re-embedding 0/{chunks}"
+            )]
+        );
+        let reports = table_reports(f.store.as_ref(), f.store.as_ref(), &active, Some(&r));
+        assert_eq!(reports[0].verdict, "reembedding");
+        assert_eq!(reports[0].json()["progress"]["total"], chunks);
+        assert_eq!(reports[0].json()["dim"], serde_json::Value::Null);
+        r.run(&d);
+        assert_eq!(upgrade.started(), 1, "the pass queued the roots again");
+        settle(&upgrade);
+        assert_eq!(d.index.reembed_progress(), None);
+        assert_eq!(
+            kludge_storage::vec_meta::reembed_of(f.store.as_ref(), CODER_CHUNKS_TABLE),
+            None
+        );
+        assert_eq!(d.index.chunk_count(), chunks);
+        assert_eq!(
+            table_lines(f.store.as_ref(), f.store.as_ref(), &active, &r),
+            vec![format!(
+                "coder/index/chunks  {chunks} rows  384-dim  bge-small  ok"
+            )]
+        );
+        // Nothing left: a second run queues nothing.
+        r.run(&d);
+        assert_eq!(upgrade.started(), 1);
         let _ = std::fs::remove_dir_all(repo);
     }
 

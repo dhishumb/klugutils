@@ -447,7 +447,8 @@ struct ManualIndexDone {
     reset: Option<Result<(), String>>,
     runs: Vec<(PathBuf, Result<kludge_agents::index::IndexStats, String>)>,
     total_chunks: usize,
-    stale: Option<usize>,
+    /// [`index_note`] after the run.
+    stale: Option<String>,
 }
 
 /// How [`stale_index_line`] starts.
@@ -461,6 +462,24 @@ pub(crate) fn stale_index_line(left: usize) -> String {
         "{STALE_INDEX_PREFIX} ({left} repo{} left) - results may be partial until it ends",
         if left == 1 { "" } else { "s" }
     )
+}
+
+/// The line over `!search` / `!index` / `kludge kg search` results while
+/// the index is incomplete: a re-embed in progress (its record in the
+/// store: `index: re-embedding (1/1 repos, 75/302 chunks) - results may
+/// be partial until it ends`, the numbers `kludge server status` shows),
+/// else an older build's index being upgraded ([`stale_index_line`]).
+/// Store reads only (no file system), so it may run under the chat lock.
+pub(crate) fn index_note(index: &Index) -> Option<String> {
+    if let Some(p) = index.reembed_progress() {
+        return Some(format!(
+            "{} - results may be partial until it ends",
+            p.line()
+        ));
+    }
+    index
+        .needs_rebuild()
+        .then(|| stale_index_line(index.outdated_root_count()))
 }
 
 struct ApplyState {
@@ -2922,10 +2941,9 @@ impl ChatPane {
             return;
         }
         let q = rest.join(" ");
-        if self.index.needs_rebuild() {
-            // Store reads only (no file system): fine under the lock.
-            let left = self.index.outdated_root_count();
-            self.transcript.push(Entry::System(stale_index_line(left)));
+        // Store reads only (no file system): fine under the lock.
+        if let Some(line) = index_note(&self.index) {
+            self.transcript.push(Entry::System(line));
         }
         let top_k = self.config.coder.top_k;
         // `Index::search` embeds the query through a blocking wrapper
@@ -6771,7 +6789,7 @@ fn run_manual_index(index: &Index, roots: &[PathBuf], reset: bool) -> ManualInde
         reset,
         runs,
         total_chunks: index.chunk_count(),
-        stale: index.needs_rebuild().then(|| index.outdated_root_count()),
+        stale: index_note(index),
     }
 }
 
@@ -6808,8 +6826,8 @@ fn manual_index_lines(d: &ManualIndexDone) -> Vec<Entry> {
         "{} chunk(s) in the index",
         d.total_chunks
     )));
-    if let Some(left) = d.stale {
-        out.push(Entry::System(stale_index_line(left)));
+    if let Some(line) = &d.stale {
+        out.push(Entry::System(line.clone()));
     }
     out
 }

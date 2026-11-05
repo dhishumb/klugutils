@@ -134,12 +134,31 @@ Everything that lists hits keeps that order: the chat's RAG attachment
 blends recency on top of the fused score, not the cosine, and the search
 modal's root filter sorts by fused.
 
-When the embed fails (the embedder down, a timeout), the full-text and
-exact-name halves still answer: `kludge kg search` prints the text
-matches with `vectors unavailable: <reason>; text matches only` on
-stderr (exit 0; exit 1 only when nothing matched either), and `!search`,
-`kludge kg neighbourhood`, `!agent`, `!design`, the chat's RAG and the
-search modal's RAG footer say the same line. A help turn whose RAG
+When the vector half fails - the embed (the embedder down, the bundled
+model missing, a timeout) or the vector search itself (the chunks
+another model wrote at another dimension, the table busy re-embedding,
+any store error) - the full-text and exact-name halves still answer:
+`kludge kg search` prints the text matches and exactly one line on
+stderr,
+
+```
+kludge: vectors unavailable: <reason>; text matches only
+```
+
+e.g. `kludge: vectors unavailable: sqlite search: `coder/index/chunks`
+holds 768-dim embeddings, the query has 384; text matches only` (exit
+0; with `--json` every row carries `"vectors": false`; exit 1, with one
+`kludge: search failed: <reason>` line and no error report, only when
+nothing matched either). `kludge kg neighbourhood` and `kludge notes
+search --related` (the full-text hits for any word of the query) print
+the same line, and `!search`, `!agent`, `!design`, the chat's RAG (`rag:
+vectors unavailable: ...`) and the search modal's RAG footer say it
+without the `kludge: ` prefix.
+
+While the server re-embeds the code index for a new model, `kludge kg
+search` leads with `kludge: index: re-embedding (1/1 repos, 75/302
+chunks) - results may be partial until it ends` - the line `kludge
+server status` shows (both read the store's record of the rebuild). A help turn whose RAG
 found nothing, failed, or fitted nothing gets one transcript line,
 `rag: skipped - <reason>`, and still goes out.
 

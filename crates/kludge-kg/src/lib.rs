@@ -34,8 +34,10 @@ pub use chunk::{Chunk, chunk_file, chunk_lines, embed_text};
 pub use edges::{DEP, DEPENDS, Edge, SymbolId, USES};
 pub use embedder::{Embedder, HashEmbedder};
 pub use hub::{Dep, REPOS_TABLE, RepoHub, watch_targets};
-pub use hybrid::{Searched, vectors_unavailable_line};
-pub use index::{Hit, INDEX_VERSION, Index, IndexProgress, IndexStats, symbols_named};
+pub use hybrid::{Searched, text_terms, vectors_unavailable_line};
+pub use index::{
+    Hit, INDEX_VERSION, Index, IndexProgress, IndexStats, ReembedProgress, symbols_named,
+};
 pub use nearest::{NearNote, Nearest};
 pub use neighbourhood::{
     Anchor, Neighbourhood, NeighbourhoodOpts, NoteHit, NoteRef, Packed, Section, SectionKind,
