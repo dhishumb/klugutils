@@ -418,6 +418,9 @@ fn crash_recovery_restores_from_the_journal() {
     let db = Db::open(store.path()).unwrap();
     let run = db.run_start(None, EnvName::Local, Mode::Run).unwrap();
     db.run_add_backup(run, &b).unwrap();
+    // The test owns the run and is alive; a restore would leave it
+    // alone. The issei that crashed is gone: say so.
+    db.run_disown(run).unwrap();
     // An app the crashed run left behind (its own group, like every
     // app issei spawns), and a pid row whose program is not what runs
     // there any more (the test itself, standing in for a reused pid).

@@ -22,6 +22,11 @@ pub struct Config {
     /// Where the project browser (`a`) opens; empty = where issei was
     /// started. Updated every time the browser closes.
     pub browse_dir: String,
+    /// The PATH apps are started with and pre-flight looks their
+    /// programs up on; `~` expands. Empty = issei's own PATH. For an
+    /// issei that a launcher's daemon runs outside a login shell, where
+    /// PATH is the system's and `npm` is not on it.
+    pub launch_path: String,
     /// The work half: Jira, git rules, the coding agent.
     pub work: WorkConfig,
 }
@@ -187,6 +192,7 @@ impl Default for Config {
             mask_secrets: true,
             rust_launch_fallback: false,
             browse_dir: String::new(),
+            launch_path: String::new(),
             work: WorkConfig::default(),
         }
     }
@@ -265,6 +271,31 @@ impl Config {
         Ok(())
     }
 
+    /// The PATH a launch uses: the *launch PATH* setting with `~`
+    /// expanded in each entry, or `None` when it is empty (issei's own
+    /// PATH then).
+    pub fn launch_path_value(&self) -> Option<String> {
+        let raw = self.launch_path.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let home = directories::BaseDirs::new().map(|b| b.home_dir().display().to_string());
+        let entries: Vec<String> = raw
+            .split(':')
+            .filter(|e| !e.trim().is_empty())
+            .map(|e| {
+                let e = e.trim();
+                match (&home, e.strip_prefix('~')) {
+                    (Some(h), Some(rest)) if rest.is_empty() || rest.starts_with('/') => {
+                        format!("{h}{rest}")
+                    }
+                    _ => e.to_string(),
+                }
+            })
+            .collect();
+        Some(entries.join(":"))
+    }
+
     /// The editor argv with placeholders expanded. `files` may be empty.
     pub fn editor_argv(&self, root: &std::path::Path, files: &[std::path::PathBuf]) -> Vec<String> {
         let mut argv = vec![self.editor.command.clone()];
@@ -323,6 +354,24 @@ mod tests {
         assert_eq!(again.timeouts.ready_secs, 5);
         assert_eq!(again.ports.node_debug_base, 9300);
         assert_eq!(again.ports.python_debug_base, 5678);
+    }
+
+    #[test]
+    fn launch_path_expands_home_and_is_none_when_empty() {
+        let mut cfg = Config::default();
+        assert_eq!(cfg.launch_path_value(), None);
+        cfg.launch_path = "  ".into();
+        assert_eq!(cfg.launch_path_value(), None);
+        cfg.launch_path = "~/.local/bin:/opt/homebrew/bin::~weird:/usr/bin".into();
+        let home = directories::BaseDirs::new()
+            .unwrap()
+            .home_dir()
+            .display()
+            .to_string();
+        assert_eq!(
+            cfg.launch_path_value().unwrap(),
+            format!("{home}/.local/bin:/opt/homebrew/bin:~weird:/usr/bin")
+        );
     }
 
     #[test]

@@ -285,8 +285,15 @@ fn build_app(
         env_pairs.push((k.to_string(), v.to_string()));
         argv.remove(0);
     }
+    // The *launch PATH* setting stands in for ours when set (an issei
+    // run by a daemon sees only the system PATH); a node app gets its
+    // `node_modules/.bin` dirs in front either way.
+    let launch_path = cfg.launch_path_value();
     if app.kind == AppKind::Node {
-        let path = std::env::var("PATH").unwrap_or_default();
+        let path = launch_path
+            .clone()
+            .or_else(|| std::env::var("PATH").ok())
+            .unwrap_or_default();
         let bins = format!(
             "{}:{}:{path}",
             app_dir.join("node_modules/.bin").display(),
@@ -294,6 +301,10 @@ fn build_app(
         );
         env_pairs.retain(|(k, _)| k != "PATH");
         env_pairs.push(("PATH".into(), bins));
+    } else if let Some(path) = launch_path
+        && !env_pairs.iter().any(|(k, _)| k == "PATH")
+    {
+        env_pairs.push(("PATH".into(), path));
     }
 
     let target_dir = crate::detect::rust::target_dir(&project.root, &app_dir);

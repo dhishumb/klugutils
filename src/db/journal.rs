@@ -36,8 +36,27 @@ pub struct OpenRun {
     pub run_id: i64,
     pub project_slug: Option<String>,
     pub started_at: String,
+    /// The issei that started it: its pid and the start stamp `ps`
+    /// printed for it (`None` on rows from before v6).
+    pub owner_pid: Option<u32>,
+    pub owner_start: Option<String>,
     pub backups: Vec<Backup>,
     pub pids: Vec<OpenPid>,
+}
+
+impl OpenRun {
+    /// Whether the issei that started this run is still running: the
+    /// owner's pid exists and has the start stamp recorded, so a pid the
+    /// system reused does not count. A row without an owner (written by
+    /// an older issei) is taken as crashed.
+    pub fn owner_alive(&self) -> bool {
+        match (self.owner_pid, &self.owner_start) {
+            (Some(pid), Some(stamp)) => {
+                crate::launch::child::start_stamp(pid).as_deref() == Some(stamp.as_str())
+            }
+            _ => false,
+        }
+    }
 }
 
 impl Db {
@@ -47,9 +66,18 @@ impl Db {
         env: EnvName,
         mode: Mode,
     ) -> anyhow::Result<i64> {
+        let pid = std::process::id();
         self.conn.execute(
-            "INSERT INTO runs (project_id, env, mode, started_at) VALUES (?1, ?2, ?3, ?4)",
-            params![project_id, env.as_str(), mode.to_string(), now()],
+            "INSERT INTO runs (project_id, env, mode, started_at, owner_pid, owner_start)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                project_id,
+                env.as_str(),
+                mode.to_string(),
+                now(),
+                pid,
+                crate::launch::child::start_stamp(pid)
+            ],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -89,19 +117,33 @@ impl Db {
         Ok(())
     }
 
+    /// Mark a run as owned by nobody (its issei is gone), as a test
+    /// stands in for a crash.
+    pub fn run_disown(&self, run_id: i64) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE runs SET owner_pid = NULL, owner_start = NULL WHERE id = ?1",
+            [run_id],
+        )?;
+        Ok(())
+    }
+
     /// Runs with no `ended_at` that still own backups or pids.
     pub fn runs_open(&self) -> anyhow::Result<Vec<OpenRun>> {
         let mut st = self.conn.prepare(
-            "SELECT r.id, p.slug, r.started_at FROM runs r LEFT JOIN projects p ON p.id = r.project_id
+            "SELECT r.id, p.slug, r.started_at, r.owner_pid, r.owner_start
+             FROM runs r LEFT JOIN projects p ON p.id = r.project_id
              WHERE r.ended_at IS NULL AND (EXISTS (SELECT 1 FROM run_backups b WHERE b.run_id = r.id)
                                            OR EXISTS (SELECT 1 FROM run_pids q WHERE q.run_id = r.id))
              ORDER BY r.id",
         )?;
-        let runs: Vec<(i64, Option<String>, String)> = st
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        type Row = (i64, Option<String>, String, Option<i64>, Option<String>);
+        let runs: Vec<Row> = st
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
             .collect::<Result<_, _>>()?;
         let mut out = Vec::new();
-        for (run_id, project_slug, started_at) in runs {
+        for (run_id, project_slug, started_at, owner_pid, owner_start) in runs {
             let mut bs = self.conn.prepare(
                 "SELECT target, backup FROM run_backups WHERE run_id = ?1 ORDER BY target",
             )?;
@@ -129,6 +171,8 @@ impl Db {
                 run_id,
                 project_slug,
                 started_at,
+                owner_pid: owner_pid.map(|p| p as u32),
+                owner_start,
                 backups,
                 pids,
             });
@@ -171,6 +215,14 @@ mod tests {
         assert_eq!(open[0].backups, vec![b.clone(), c.clone()]);
         assert_eq!(open[0].pids, vec![web.clone()]);
         assert!(open[1].pids.is_empty());
+        // The run is ours: owned by this process, which is alive.
+        assert_eq!(open[0].owner_pid, Some(std::process::id()));
+        assert!(open[0].owner_start.is_some());
+        assert!(open[0].owner_alive());
+        db.run_disown(r2).unwrap();
+        let open = db.runs_open().unwrap();
+        assert_eq!(open[1].owner_pid, None);
+        assert!(!open[1].owner_alive(), "no owner recorded = crashed");
         db.run_end(r1, "stopped").unwrap();
         let open = db.runs_open().unwrap();
         assert_eq!(open.len(), 1);

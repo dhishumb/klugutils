@@ -1,6 +1,6 @@
 [package]
 name = "issei"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2024"
 rust-version = "1.91"
 description = "issei (一斉) — one place for every project's local/dev/qa/prod env, and a launcher that brings a set of apps up together or not at all."
@@ -25,7 +25,7 @@ unicode-width = "0.2"
 
 # Async + processes
 tokio = { version = "1", features = ["rt-multi-thread", "process", "sync", "io-util", "time", "net", "macros", "signal"] }
-nix = { version = "0.31", features = ["signal", "process", "hostname"] }
+nix = { version = "0.31", features = ["signal", "process", "hostname", "poll"] }
 
 # Store
 rusqlite = { version = "0.37", features = ["bundled"] }

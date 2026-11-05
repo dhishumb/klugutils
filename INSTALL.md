@@ -8,16 +8,16 @@ the sqlite-vec extension are compiled in.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v1.5.0             # optional: pin to the latest tagged release
+git checkout v1.6.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # builds release + installs to ~/.local/bin/issei
 ```
 
 To upgrade to a newer release:
 
 ```sh
-git fetch --tags && git checkout v1.5.0
+git fetch --tags && git checkout v1.6.0
 ./scripts/install.sh --upgrade  # replaces only the binary
-issei --version                 # → issei 1.5.0
+issei --version                 # → issei 1.6.0
 ```
 
 Each release's CHANGELOG entry has an *Upgrading* line saying whether

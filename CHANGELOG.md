@@ -7,6 +7,55 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [1.6.0] — 2026-11-04
+
+**1.6.0** (minor): `issei restore` is safe to run unattended, a
+headless launch tears down when whoever started it goes away, a
+*launch PATH* setting, and `--json` on `env set` / `env unset`. What
+Pluck's Issei tab asked for after driving 1.5.0.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.6.0 && ./scripts/install.sh
+--upgrade`. **Nothing to run**: the store migrates itself (v6 adds the
+owner columns to `runs`).
+
+### Added
+- **A run knows its issei.** The supervisor records the pid of the issei
+  that started a run and that process's start stamp (what `ps -o
+  lstart` prints) in `runs`. **`issei restore`** and the TUI's prompt at
+  start now act only on runs whose issei is gone: a launch still going
+  in a TUI or another terminal is skipped, stays open, and is reported
+  (`…, skipped 1 run(s) still running` on the line, which is otherwise
+  as before). A run from before this version has no owner and counts as
+  crashed, as it did.
+- **`issei restore --dry-run`** says what would be done, run by run,
+  and changes nothing. **`issei restore --json`** (with or without
+  `--dry-run`) prints one object: `dry_run`, `restored`, `stopped`,
+  `skipped`, `errors`, and `runs`, each with `run`, `project`,
+  `started_at`, `owner` (`{pid, alive}` or null), `action` (`restore`
+  or `skip`), `files` (`target`, `backup`) and `apps` (`app`, `pid`,
+  `program`, `running`). Exit 0 either way; nothing open is an empty
+  `runs` (plain: `nothing to restore`, as before).
+- **A headless `launch` notices its launcher dying.** Twice a second it
+  checks that its parent is the one that started it and, when stdout is
+  a pipe, that someone still reads it; a change tears the run down like
+  SIGHUP (every group stopped, every `.env` restored) with a `stopping`
+  event whose `signal` is `parent exited` or `stdout closed`. A write to
+  a closed stdout is handled the same way instead of panicking past the
+  restore, which is what left `.env` replaced when an orphaned launch
+  was sent SIGINT.
+- **A *launch PATH* setting** (Settings tab, *launch* group; `~`
+  expands): the PATH apps are started with and pre-flight looks their
+  programs up on. Empty, issei's own PATH is used as before. For an
+  issei that a daemon runs outside a login shell, where PATH is the
+  system's and `npm` is not on it. A node app still gets its
+  `node_modules/.bin` dirs in front.
+- **`env set --json`** prints `{project, app, env, key, action
+  (created|set), secret}` and **`env unset --json`** `{project, app,
+  env, removed: [keys]}`.
+
+
 ## [1.5.0] — 2026-11-04
 
 **1.5.0** (minor): `issei restore` stops the apps a killed issei left

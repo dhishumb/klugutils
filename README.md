@@ -102,11 +102,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v1.5.0             # optional: pin to the latest tagged release
+git checkout v1.6.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v1.5.0 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v1.6.0 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -169,7 +169,8 @@ issei launch payments billing web --mode debug   # several projects as one set
 issei profile save checkout payments billing web --env qa --mode debug
 issei launch --profile checkout                  # the saved set; issei profile list | rm checkout
 issei alias payments-service-backend pay         # the name it goes by from now on
-issei restore                   # undo a run that never ended: stop its apps, put back its .env files
+issei restore                   # undo a run whose issei died: stop its apps, put back its .env files
+issei restore --dry-run         # say what that would do; --json on either
 issei story add PAY-12 --repos payments,web      # fetch from Jira (or --from-file story.txt)
 issei story prep PAY-12         # every repo onto its feature branch
 issei story plan PAY-12         # the plan file, with kludge's related code when it has an index
@@ -181,18 +182,24 @@ issei env unset payments api qa OLD_KEY OTHER  # all or nothing
 
 **Driving issei from a program** (Pluck's launcher does, the way it
 drives kludge): `list`, `env show`, `profile list`, `story list`,
-`story show`, `lint` and `doctor` take `--json` and print one JSON
-value with stable field names; `launch --json` prints one event per
-line (`type`: `preflight`, `planned`, `env`, `spawned`, `output`, `up`,
-`fail`, `all_up`, `stopping`, `down`). Data goes to stdout, messages to
-stderr; exit 0 is success, 1 the thing failed (not found, lint errors,
-an app that died), 2 a usage error (an unknown verb or flag says
-`unrecognized`). `env set` reads the value from stdin and refuses a
-terminal, so a secret is never in a command line or a shell history.
-Secrets are masked in `env show` unless `--reveal`. A headless `launch`
-stops on SIGINT, SIGTERM or SIGHUP alike: every app's process group is
-killed and every `.env` put back before it exits. Without a terminal
-its text output is plain ASCII.
+`story show`, `lint`, `doctor`, `restore`, `env set` and `env unset`
+take `--json` and print one JSON value with stable field names;
+`launch --json` prints one event per line (`type`: `preflight`,
+`planned`, `env`, `spawned`, `output`, `up`, `fail`, `all_up`,
+`stopping`, `down`). Data goes to stdout, messages to stderr; exit 0 is
+success, 1 the thing failed (not found, lint errors, an app that died),
+2 a usage error (an unknown verb or flag says `unrecognized`). `env
+set` reads the value from stdin and refuses a terminal, so a secret is
+never in a command line or a shell history. Secrets are masked in `env
+show` unless `--reveal`. A headless `launch` stops on SIGINT, SIGTERM or
+SIGHUP alike, and when the program that started it dies or stops
+reading its stdout: every app's process group is killed and every
+`.env` put back before it exits. Without a terminal its text output is
+plain ASCII. `restore` only touches runs whose issei is gone (each run
+records its issei's pid and start time), so a daemon can run it at
+start; `--dry-run` shows what it would do. A program that runs issei
+outside a login shell sets the *launch PATH* setting once, and apps
+and pre-flight see that PATH instead of the system's.
 
 ## How a launch works
 

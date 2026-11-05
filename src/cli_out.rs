@@ -27,7 +27,13 @@ pub use crate::db::browse::MASK;
 
 /// Print `v` pretty, with a trailing newline.
 pub fn print_json(v: &Value) {
-    println!("{}", serde_json::to_string_pretty(v).unwrap_or_default());
+    use std::io::Write;
+    // A reader that went away (EPIPE) is not worth a panic.
+    let _ = writeln!(
+        std::io::stdout().lock(),
+        "{}",
+        serde_json::to_string_pretty(v).unwrap_or_default()
+    );
 }
 
 /// A usage error clap cannot see (a value that must come on a pipe):
@@ -212,6 +218,62 @@ pub fn doctor_json(r: &Report, v: &Verdict, applied: bool) -> Value {
         "agent": r.agent,
         "verdict": verdict,
     })
+}
+
+/// `issei restore [--dry-run] --json`: what was done (or would be),
+/// then every open run with its owner, files and apps.
+pub fn restore_json(r: &crate::launch::envwrite::Restored, dry_run: bool) -> Value {
+    json!({
+        "dry_run": dry_run,
+        "restored": r.files,
+        "stopped": r.stopped,
+        "skipped": r.skipped,
+        "errors": r.errors,
+        "runs": r.runs.iter().map(run_plan_json).collect::<Vec<_>>(),
+    })
+}
+
+fn run_plan_json(p: &crate::launch::envwrite::RunPlan) -> Value {
+    let run = &p.run;
+    json!({
+        "run": run.run_id,
+        "project": run.project_slug,
+        "started_at": run.started_at,
+        "owner": run.owner_pid.map(|pid| json!({"pid": pid, "alive": p.owner_alive})),
+        "action": if p.skip() { "skip" } else { "restore" },
+        "files": run.backups.iter().map(|b| json!({
+            "target": b.target,
+            "backup": b.backup,
+        })).collect::<Vec<_>>(),
+        "apps": run.pids.iter().map(|q| json!({
+            "app": q.app_id,
+            "pid": q.pid,
+            "program": q.program,
+            "running": p.live.contains(&q.pid),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// One open run as a line of `issei restore --dry-run`.
+pub fn run_plan_text(p: &crate::launch::envwrite::RunPlan) -> String {
+    let run = &p.run;
+    let who = match run.project_slug.as_deref() {
+        Some(slug) => format!("run {} ({slug}, started {})", run.run_id, run.started_at),
+        None => format!("run {} (started {})", run.run_id, run.started_at),
+    };
+    if p.owner_alive {
+        format!(
+            "{who}: issei {} is still running it; skipped",
+            run.owner_pid.unwrap_or_default()
+        )
+    } else {
+        format!(
+            "{who}: {} .env file(s) to put back, {} of {} app(s) still running; would restore",
+            run.backups.len(),
+            p.live.len(),
+            run.pids.len()
+        )
+    }
 }
 
 /// A pre-flight finding as one line of the `launch --json` stream.

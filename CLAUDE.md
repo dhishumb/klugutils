@@ -112,9 +112,14 @@ never add a bare name that could match a module or a fixture.
 - The supervisor owns every child: `setsid` per app, `killpg` on
   teardown (SIGTERM, grace, SIGKILL), backups journaled *before* a file
   is touched and every spawned group's pid journaled at spawn
-  (`run_pids`), restore on every exit path including `q` and crashes;
-  `issei restore` (and the TUI's prompt at start) stops a journaled
-  group only while it still leads a group running the same program
+  (`run_pids`), restore on every exit path including `q` and crashes,
+  and in a headless launch also when the parent dies (ppid changes) or
+  stdout's reader goes away (`poll`, or EPIPE on a write: never
+  `println!` in the event loop). A run records its issei's pid and
+  start stamp (`child::start_stamp`, `ps -o lstart`); `issei restore`
+  (and the TUI's prompt at start) acts only on runs whose issei is
+  gone (`envwrite::restore_plan`), and stops a journaled group only
+  while it still leads a group running the same program
   (`child::looks_like`), so a reused pid is never signalled.
 - Secrets: env files 0600; masked in the grid; never logged; never in
   `launch.json` unless `rust_launch_fallback` is on. A setting that
@@ -161,7 +166,7 @@ never add a bare name that could match a module or a fixture.
 - Schema changes: append a migration to `db::MIGRATIONS`, bump
   `SCHEMA_VERSION`, never edit an applied script (v2 added the story
   tables, v3 the story notes and the profiles, v4 the tokens, v5 the
-  run pids).
+  run pids, v6 the run owner).
 - Tests: fixtures under `tests/fixtures/`; views are tested headlessly
   with `TestBackend` (`tests/views.rs`); the orchestrator against
   `issei fake` (`tests/orchestrator.rs`). A test that writes into a

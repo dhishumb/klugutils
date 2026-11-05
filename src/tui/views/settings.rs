@@ -63,6 +63,7 @@ pub(crate) const GROUPS: &[(&str, &str)] = &[
     ("node debug port base", "debug ports"),
     ("ready timeout (s)", "timeouts"),
     ("sample file names", "env store"),
+    ("launch PATH", "launch  (apps issei starts)"),
     ("work: jira url", "jira"),
     (
         "work: story api url",
@@ -253,6 +254,16 @@ pub(crate) const FIELDS: &[Field] = &[
         get: |c| c.browse_dir.clone(),
         set: |c, v| {
             c.browse_dir = v.trim().to_string();
+            Ok(())
+        },
+    },
+    Field {
+        label: "launch PATH",
+        kind: Kind::Text,
+        help: "the PATH apps start with (pre-flight looks programs up on it); ~ expands; empty = issei's own. For an issei a daemon runs outside a login shell",
+        get: |c| c.launch_path.clone(),
+        set: |c, v| {
+            c.launch_path = v.trim().to_string();
             Ok(())
         },
     },

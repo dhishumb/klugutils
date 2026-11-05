@@ -28,7 +28,7 @@ pub use tokens::{CachedToken, EARLY_SECS, NO_EXPIRY_REUSE_SECS, now_secs};
 
 /// Schema version this binary writes. Bump with every entry added to
 /// [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i32 = 5;
+pub const SCHEMA_VERSION: i32 = 6;
 
 /// One SQL script per schema version, applied in order on open.
 const MIGRATIONS: &[&str] = &[
@@ -168,6 +168,14 @@ CREATE TABLE run_pids (
     program TEXT NOT NULL,
     PRIMARY KEY(run_id, pid)
 );
+"#,
+    // v6: which issei owns a run (its pid and the start stamp `ps`
+    // prints for it), so a restore can tell a run that is still going
+    // in another issei from one whose issei died, and leave the first
+    // alone.
+    r#"
+ALTER TABLE runs ADD COLUMN owner_pid INTEGER;
+ALTER TABLE runs ADD COLUMN owner_start TEXT;
 "#,
 ];
 

@@ -115,8 +115,15 @@ pub enum Command {
         env: crate::model::EnvName,
     },
     /// Undo a run that never ended (issei was killed): stop the apps it
-    /// left running and put back their `.env` files.
-    Restore,
+    /// left running and put back their `.env` files. A run whose issei
+    /// is still running is left alone.
+    Restore {
+        /// Say what would be done; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        json: bool,
+    },
     /// Stories (the work half): add from Jira or a file, list, show,
     /// put their repos on feature branches.
     Story {
@@ -159,6 +166,8 @@ pub enum EnvCmd {
         /// Mark the key not secret in every env of the app.
         #[arg(long)]
         plain: bool,
+        #[arg(long)]
+        json: bool,
     },
     /// Remove keys from one env of an app, all or nothing.
     Unset {
@@ -167,6 +176,8 @@ pub enum EnvCmd {
         env: crate::model::EnvName,
         #[arg(required = true)]
         keys: Vec<String>,
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -268,7 +279,7 @@ pub fn main() -> anyhow::Result<()> {
             file,
             env,
         }) => import(&slug, &app, &file, env),
-        Some(Command::Restore) => restore(),
+        Some(Command::Restore { dry_run, json }) => restore(dry_run, json),
         Some(Command::Fake(f)) => crate::fake::run(f),
         Some(Command::Remove { slug }) => {
             let db = Db::open_default()?;
@@ -470,6 +481,7 @@ fn env_cmd(cmd: EnvCmd) -> anyhow::Result<()> {
             key,
             secret,
             plain,
+            json,
         } => {
             if !crate::envfile::is_valid_key(&key) {
                 anyhow::bail!(
@@ -487,6 +499,17 @@ fn env_cmd(cmd: EnvCmd) -> anyhow::Result<()> {
                 .env_get(id, env, &key)?
                 .map(|v| v.secret)
                 .unwrap_or(false);
+            if json {
+                print_json(&serde_json::json!({
+                    "project": slug,
+                    "app": app,
+                    "env": env.as_str(),
+                    "key": key,
+                    "action": if existed { "set" } else { "created" },
+                    "secret": flag,
+                }));
+                return Ok(());
+            }
             println!(
                 "{slug}/{app} {env} {key}: {}{}",
                 if existed { "set" } else { "created" },
@@ -499,10 +522,20 @@ fn env_cmd(cmd: EnvCmd) -> anyhow::Result<()> {
             app,
             env,
             keys,
+            json,
         } => {
             let id = app_row(&db, &slug, &app)?;
             match db.env_remove_many(id, env, &keys)? {
                 Ok(()) => {
+                    if json {
+                        print_json(&serde_json::json!({
+                            "project": slug,
+                            "app": app,
+                            "env": env.as_str(),
+                            "removed": keys,
+                        }));
+                        return Ok(());
+                    }
                     println!("{slug}/{app} {env}: removed {}", keys.join(" "));
                     Ok(())
                 }
@@ -617,21 +650,47 @@ fn kludge(apply: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn restore() -> anyhow::Result<()> {
+fn restore(dry_run: bool, json: bool) -> anyhow::Result<()> {
+    use crate::launch::envwrite::{self, Restored};
     let db = Db::open_default()?;
-    if db.runs_open()?.is_empty() {
+    let cfg = Config::load(&db)?;
+    let r = if dry_run {
+        let runs = envwrite::restore_plan(&db)?;
+        Restored {
+            files: envwrite::crashed(&runs).map(|p| p.run.backups.len()).sum(),
+            stopped: envwrite::crashed(&runs).map(|p| p.live.len()).sum(),
+            skipped: runs.iter().filter(|p| p.skip()).count(),
+            errors: Vec::new(),
+            runs,
+        }
+    } else {
+        envwrite::restore_open_runs(
+            &db,
+            std::time::Duration::from_secs(cfg.timeouts.term_grace_secs.max(1)),
+        )?
+    };
+    if json {
+        print_json(&cli_out::restore_json(&r, dry_run));
+        return Ok(());
+    }
+    if r.runs.is_empty() {
         println!("nothing to restore");
         return Ok(());
     }
-    let cfg = Config::load(&db)?;
-    let r = crate::launch::envwrite::restore_open_runs(
-        &db,
-        std::time::Duration::from_secs(cfg.timeouts.term_grace_secs.max(1)),
-    )?;
     for e in &r.errors {
         eprintln!("{e}");
     }
-    println!("restored {} file(s), stopped {} app(s)", r.files, r.stopped);
+    if dry_run {
+        for p in &r.runs {
+            println!("{}", cli_out::run_plan_text(p));
+        }
+        println!(
+            "would restore {} file(s), stop {} app(s), skip {} run(s)",
+            r.files, r.stopped, r.skipped
+        );
+    } else {
+        println!("{}", r.line());
+    }
     Ok(())
 }
 
@@ -737,11 +796,15 @@ fn launch(
         anyhow::bail!("pre-flight has warnings; pass --force to start anyway");
     }
     let tty = std::io::stdout().is_terminal();
-    let say = move |ev: &RunEvent| {
+    // Written, not printed: a reader that went away (EPIPE) must tear
+    // the run down, not panic past the restore.
+    let say = move |ev: &RunEvent| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
         if json {
-            println!("{}", cli_out::run_event_json(ev));
+            writeln!(out, "{}", cli_out::run_event_json(ev))
         } else {
-            println!("{}", cli_out::run_event_text(ev, tty));
+            writeln!(out, "{}", cli_out::run_event_text(ev, tty))
         }
     };
     let root = db.root().to_path_buf();
@@ -755,18 +818,41 @@ fn launch(
         // every child group is killed and every .env put back.
         let mut term = signal(SignalKind::terminate())?;
         let mut hup = signal(SignalKind::hangup())?;
+        // The program that started us going away is a hang-up too: its
+        // death re-parents us (ppid changes), or the pipe it read our
+        // events from closes. Either way: tear down and restore.
+        let parent = nix::unistd::getppid();
+        let mut watch = tokio::time::interval(std::time::Duration::from_millis(500));
+        watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         sup.launch(plan, cfg);
         let mut failed = false;
         let mut stopping = false;
         let stop_line = |sig: &str| {
-            if json {
-                println!("{}", serde_json::json!({"type": "stopping", "signal": sig}));
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            let _ = if json {
+                writeln!(
+                    out,
+                    "{}",
+                    serde_json::json!({"type": "stopping", "signal": sig})
+                )
             } else {
-                println!("issei: {sig}: stopping…");
-            }
+                writeln!(out, "issei: {sig}: stopping…")
+            };
         };
         loop {
             tokio::select! {
+                _ = watch.tick(), if !stopping => {
+                    if nix::unistd::getppid() != parent {
+                        stop_line("parent exited");
+                        stopping = true;
+                        sup.stop();
+                    } else if !tty && stdout_closed() {
+                        stop_line("stdout closed");
+                        stopping = true;
+                        sup.stop();
+                    }
+                }
                 _ = tokio::signal::ctrl_c(), if !stopping => {
                     stop_line("SIGINT");
                     stopping = true;
@@ -784,7 +870,11 @@ fn launch(
                 }
                 ev = rx.recv() => {
                     let Some(ev) = ev else { break };
-                    say(&ev);
+                    if say(&ev).is_err() && !stopping {
+                        stop_line("stdout closed");
+                        stopping = true;
+                        sup.stop();
+                    }
                     match &ev {
                         RunEvent::Failed { .. } => failed = true,
                         RunEvent::AllReady => {
@@ -805,6 +895,24 @@ fn launch(
         }
         Ok(())
     })
+}
+
+/// Whether nobody reads our stdout any more: the pipe's other end is
+/// closed, which `poll` reports as a hang-up (macOS) or an error
+/// (Linux) when asked whether the pipe is writable; asked for nothing,
+/// macOS says nothing. A terminal or a file never says so.
+fn stdout_closed() -> bool {
+    use std::os::fd::AsFd;
+
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    let out = std::io::stdout();
+    let mut fds = [PollFd::new(out.as_fd(), PollFlags::POLLOUT)];
+    match poll(&mut fds, PollTimeout::ZERO) {
+        Ok(n) if n > 0 => fds[0].revents().is_some_and(|r| {
+            r.intersects(PollFlags::POLLERR | PollFlags::POLLHUP | PollFlags::POLLNVAL)
+        }),
+        _ => false,
+    }
 }
 
 fn tui_main() -> anyhow::Result<()> {

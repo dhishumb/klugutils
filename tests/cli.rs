@@ -1,6 +1,9 @@
 //! The binary end to end, against a temporary store.
 
-use std::path::Path;
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
 
 use assert_cmd::Command;
 
@@ -667,21 +670,71 @@ fn env_show_set_and_unset() {
         .success();
     let db = issei::db::Db::open(home.path()).unwrap();
     assert!(db.env_get(id, Dev, "NEW_KEY").unwrap().is_none());
+    drop(db);
+
+    // `--json` on set and unset: one object, the same facts as the line.
+    let v = json_of(
+        &issei()
+            .args(["env", "set", "node-single", "web", "qa", "TOKEN", "--json"])
+            .write_stdin("t1")
+            .assert()
+            .success(),
+    );
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "project": "node-single", "app": "web", "env": "qa",
+            "key": "TOKEN", "action": "created", "secret": true
+        })
+    );
+    let v = json_of(
+        &issei()
+            .args([
+                "env",
+                "set",
+                "node-single",
+                "web",
+                "qa",
+                "TOKEN",
+                "--plain",
+                "--json",
+            ])
+            .write_stdin("t2")
+            .assert()
+            .success(),
+    );
+    assert_eq!(v["action"], "set");
+    assert_eq!(v["secret"], false);
+    let v = json_of(
+        &issei()
+            .args([
+                "env",
+                "unset",
+                "node-single",
+                "web",
+                "qa",
+                "TOKEN",
+                "--json",
+            ])
+            .assert()
+            .success(),
+    );
+    assert_eq!(
+        v,
+        serde_json::json!({
+            "project": "node-single", "app": "web", "env": "qa", "removed": ["TOKEN"]
+        })
+    );
 }
 
 /// `issei launch` without a terminal, stopped with SIGTERM the way a
 /// launcher stops it: JSON events, the app's `.env` put back.
-#[test]
-fn headless_launch_streams_json_and_sigterm_restores_env() {
-    use std::{
-        io::{BufRead, BufReader},
-        net::{Ipv4Addr, TcpListener},
-        process::Stdio,
-        time::{Duration, Instant},
-    };
+/// A store with one project whose one service is `issei fake listen`
+/// on a free port, its repo holding `ORIGINAL=1` in `.env`.
+fn launch_fixture() -> (tempfile::TempDir, tempfile::TempDir, u16) {
+    use std::net::{Ipv4Addr, TcpListener};
 
     use issei::model::{App, AppKind, AppRole, Project};
-
     let home = tempfile::tempdir().unwrap();
     let repo = tempfile::tempdir().unwrap();
     std::fs::write(repo.path().join(".env"), "ORIGINAL=1\n").unwrap();
@@ -712,22 +765,103 @@ fn headless_launch_streams_json_and_sigterm_restores_env() {
         .unwrap()
         .insert_project(&mut p)
         .unwrap();
+    (home, repo, port)
+}
 
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_issei"))
-        .env("ISSEI_HOME", home.path())
-        .args(["launch", "p", "--force", "--json"])
+/// `issei launch p --force --json` on `home`, its stdout read by a
+/// thread into `rx`, its stderr drained into `errs`. Setting `stop`
+/// makes the thread drop the pipe (the reader going away, as a dead
+/// launcher's would).
+/// Like [`spawn_launch`], but issei is a child of a `sh` the test
+/// can kill: what a launcher that dies leaves behind.
+#[allow(clippy::type_complexity)]
+fn spawn_launch_under_sh(
+    home: &Path,
+) -> (
+    std::process::Child,
+    std::sync::mpsc::Receiver<String>,
+    std::sync::Arc<std::sync::Mutex<String>>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c").arg(format!(
+        "'{}' launch p --force --json & wait",
+        env!("CARGO_BIN_EXE_issei")
+    ));
+    spawn_launch_with(home, cmd)
+}
+
+#[allow(clippy::type_complexity)]
+fn spawn_launch(
+    home: &Path,
+) -> (
+    std::process::Child,
+    std::sync::mpsc::Receiver<String>,
+    std::sync::Arc<std::sync::Mutex<String>>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_issei"));
+    cmd.args(["launch", "p", "--force", "--json"]);
+    spawn_launch_with(home, cmd)
+}
+
+#[allow(clippy::type_complexity)]
+fn spawn_launch_with(
+    home: &Path,
+    mut cmd: std::process::Command,
+) -> (
+    std::process::Child,
+    std::sync::mpsc::Receiver<String>,
+    std::sync::Arc<std::sync::Mutex<String>>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+) {
+    use std::{
+        io::{BufRead, BufReader, Read},
+        os::fd::AsFd,
+        process::Stdio,
+        sync::atomic::{AtomicBool, Ordering},
+    };
+
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    let mut child = cmd
+        .env("ISSEI_HOME", home)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let stdout = child.stdout.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel::<String>();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if tx.send(line).is_err() {
-                break;
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let stop2 = stop.clone();
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            if stop2.load(Ordering::SeqCst) {
+                break; // drops stdout: the pipe's read end closes
+            }
+            let mut fds = [PollFd::new(stdout.as_fd(), PollFlags::POLLIN)];
+            match poll(&mut fds, PollTimeout::from(100u8)) {
+                Ok(0) => continue,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+            let n = match stdout.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => n,
+            };
+            buf.extend_from_slice(&chunk[..n]);
+            while let Some(i) = buf.iter().position(|&b| b == b'\n') {
+                let line = String::from_utf8_lossy(&buf[..i]).to_string();
+                buf.drain(..=i);
+                if tx.send(line).is_err() {
+                    return;
+                }
             }
         }
     });
@@ -741,8 +875,16 @@ fn headless_launch_streams_json_and_sigterm_restores_env() {
             errs2.lock().unwrap().push('\n');
         }
     });
+    (child, rx, errs, stop, reader)
+}
+
+/// Read events until `all_up`, within `deadline`.
+fn wait_all_up(
+    rx: &std::sync::mpsc::Receiver<String>,
+    errs: &std::sync::Mutex<String>,
+    deadline: Instant,
+) -> Vec<serde_json::Value> {
     let mut seen: Vec<serde_json::Value> = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(60);
     while !seen.iter().any(|e| e["type"] == "all_up") {
         let left = deadline.saturating_duration_since(Instant::now());
         let line = rx.recv_timeout(left).unwrap_or_else(|e| {
@@ -753,6 +895,29 @@ fn headless_launch_streams_json_and_sigterm_restores_env() {
         });
         seen.push(serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}")));
     }
+    seen
+}
+
+fn wait_exit(
+    child: &mut std::process::Child,
+    deadline: Instant,
+    why: &str,
+) -> std::process::ExitStatus {
+    loop {
+        if let Some(s) = child.try_wait().unwrap() {
+            break s;
+        }
+        assert!(Instant::now() < deadline, "issei did not exit after {why}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn headless_launch_streams_json_and_sigterm_restores_env() {
+    let (home, repo, port) = launch_fixture();
+    let (mut child, rx, errs, _stop, _reader) = spawn_launch(home.path());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut seen = wait_all_up(&rx, &errs, deadline);
     let types: Vec<&str> = seen.iter().filter_map(|e| e["type"].as_str()).collect();
     assert!(types.contains(&"planned"), "{types:?}");
     assert!(types.contains(&"env"), "{types:?}");
@@ -760,22 +925,44 @@ fn headless_launch_streams_json_and_sigterm_restores_env() {
     assert!(types.contains(&"up"), "{types:?}");
     let written = std::fs::read_to_string(repo.path().join(".env")).unwrap();
     assert!(written.contains(&format!("PORT={port}")), "{written}");
+    // While it runs, the run is owned by a live issei: `restore` leaves
+    // it alone, and says so.
+    let dry = assert_cmd::Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .args(["restore", "--dry-run", "--json"])
+        .assert()
+        .success();
+    let v = json_of(&dry);
+    assert_eq!(v["dry_run"], true, "{v}");
+    assert_eq!(v["skipped"], 1, "{v}");
+    assert_eq!(v["runs"][0]["action"], "skip", "{v}");
+    assert_eq!(v["runs"][0]["owner"]["pid"], child.id(), "{v}");
+    assert_eq!(v["runs"][0]["owner"]["alive"], true, "{v}");
+    let real = assert_cmd::Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .arg("restore")
+        .assert()
+        .success();
+    let text = String::from_utf8_lossy(&real.get_output().stdout).to_string();
+    assert_eq!(
+        text.trim(),
+        "restored 0 file(s), stopped 0 app(s), skipped 1 run(s) still running"
+    );
+    assert!(
+        std::fs::read_to_string(repo.path().join(".env"))
+            .unwrap()
+            .contains("PORT="),
+        "the live run's .env stays"
+    );
 
     nix::sys::signal::kill(
         nix::unistd::Pid::from_raw(child.id() as i32),
         nix::sys::signal::Signal::SIGTERM,
     )
     .unwrap();
-    let status = loop {
-        if let Some(s) = child.try_wait().unwrap() {
-            break s;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "issei did not exit after SIGTERM"
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    let status = wait_exit(&mut child, deadline, "SIGTERM");
     while let Ok(line) = rx.recv_timeout(Duration::from_millis(500)) {
         seen.push(serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}")));
     }
@@ -801,4 +988,197 @@ fn headless_launch_streams_json_and_sigterm_restores_env() {
     // Nothing is left behind for `issei restore`.
     let db = issei::db::Db::open(home.path()).unwrap();
     assert!(db.runs_open().unwrap().is_empty());
+}
+
+#[test]
+fn headless_launch_tears_down_when_its_reader_goes_away() {
+    let (home, repo, _port) = launch_fixture();
+    let (mut child, rx, errs, stop, reader) = spawn_launch(home.path());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    wait_all_up(&rx, &errs, deadline);
+    // The program that started issei stops reading and closes the pipe
+    // (it died, say): issei must notice without a signal, stop the apps
+    // and put the .env back.
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    reader.join().unwrap();
+    drop(rx);
+    let status = wait_exit(&mut child, deadline, "its stdout closed");
+    assert!(
+        status.success(),
+        "{status:?}; stderr: {}",
+        errs.lock().unwrap()
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join(".env")).unwrap(),
+        "ORIGINAL=1\n"
+    );
+    let db = issei::db::Db::open(home.path()).unwrap();
+    assert!(db.runs_open().unwrap().is_empty());
+}
+
+#[test]
+fn headless_launch_tears_down_when_its_parent_dies() {
+    let (home, repo, _port) = launch_fixture();
+    let (mut sh, rx, errs, _stop, _reader) = spawn_launch_under_sh(home.path());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut seen = wait_all_up(&rx, &errs, deadline);
+    // The launcher is SIGKILLed: no signal reaches issei, its pipe stays
+    // open (we still read it), only its parent changes. It must stop.
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(sh.id() as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    )
+    .unwrap();
+    let _ = sh.wait();
+    while !seen.iter().any(|e| e["type"] == "down") {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let line = rx.recv_timeout(left).unwrap_or_else(|e| {
+            panic!(
+                "no down ({e}); got {seen:?}; stderr: {}",
+                errs.lock().unwrap()
+            )
+        });
+        seen.push(serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}")));
+    }
+    assert!(
+        seen.iter()
+            .any(|e| e["type"] == "stopping" && e["signal"] == "parent exited"),
+        "{seen:?}"
+    );
+    // The pipe closing (EOF) is issei exiting.
+    while rx.recv_timeout(Duration::from_secs(10)).is_ok() {}
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join(".env")).unwrap(),
+        "ORIGINAL=1\n"
+    );
+    let db = issei::db::Db::open(home.path()).unwrap();
+    assert!(db.runs_open().unwrap().is_empty());
+}
+
+#[test]
+fn restore_dry_run_and_json_tell_a_crashed_run_from_a_live_one() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let target = work.path().join(".env");
+    std::fs::write(&target, "ORIGINAL=1\n").unwrap();
+    let b = issei::launch::envwrite::write_with_backup(&target, "RUN=1\n").unwrap();
+    let db = issei::db::Db::open(home.path()).unwrap();
+    let crashed = db
+        .run_start(None, issei::model::EnvName::Local, issei::model::Mode::Run)
+        .unwrap();
+    db.run_add_backup(crashed, &b).unwrap();
+    db.run_add_pid(
+        crashed,
+        &issei::db::OpenPid {
+            app_id: "ghost".into(),
+            pid: std::process::id(),
+            program: "/usr/bin/node".into(),
+        },
+    )
+    .unwrap();
+    db.run_disown(crashed).unwrap();
+    let live = db
+        .run_start(None, issei::model::EnvName::Qa, issei::model::Mode::Test)
+        .unwrap();
+    db.run_add_backup(
+        live,
+        &issei::db::Backup {
+            target: work.path().join("other/.env"),
+            backup: None,
+        },
+    )
+    .unwrap();
+    drop(db);
+
+    let out = assert_cmd::Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .args(["restore", "--dry-run"])
+        .assert()
+        .success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(text.contains(&format!("run {crashed} (started ")), "{text}");
+    assert!(
+        text.contains("1 .env file(s) to put back, 0 of 1 app(s) still running; would restore"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "issei {} is still running it; skipped",
+            std::process::id()
+        )),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("would restore 1 file(s), stop 0 app(s), skip 1 run(s)\n"),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "RUN=1\n",
+        "dry run changed nothing"
+    );
+
+    let out = assert_cmd::Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .args(["restore", "--dry-run", "--json"])
+        .assert()
+        .success();
+    let v = json_of(&out);
+    assert_eq!(v["dry_run"], true, "{v}");
+    assert_eq!(
+        (
+            v["restored"].as_u64(),
+            v["stopped"].as_u64(),
+            v["skipped"].as_u64()
+        ),
+        (Some(1), Some(0), Some(1)),
+        "{v}"
+    );
+    let runs = v["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 2);
+    assert_eq!(runs[0]["run"], crashed);
+    assert_eq!(runs[0]["action"], "restore");
+    assert!(runs[0]["owner"].is_null(), "disowned: {v}");
+    assert_eq!(runs[0]["files"][0]["target"], target.display().to_string());
+    assert_eq!(runs[0]["apps"][0]["app"], "ghost");
+    assert_eq!(runs[0]["apps"][0]["running"], false, "a reused pid: {v}");
+    assert_eq!(runs[1]["run"], live);
+    assert_eq!(runs[1]["action"], "skip");
+    assert_eq!(runs[1]["owner"]["alive"], true);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "RUN=1\n");
+
+    let out = assert_cmd::Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .args(["restore", "--json"])
+        .assert()
+        .success();
+    let v = json_of(&out);
+    assert_eq!(v["dry_run"], false, "{v}");
+    assert_eq!(
+        (
+            v["restored"].as_u64(),
+            v["stopped"].as_u64(),
+            v["skipped"].as_u64()
+        ),
+        (Some(1), Some(0), Some(1)),
+        "{v}"
+    );
+    assert_eq!(v["errors"], serde_json::json!([]));
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "ORIGINAL=1\n");
+    let db = issei::db::Db::open(home.path()).unwrap();
+    let open = db.runs_open().unwrap();
+    assert_eq!(open.len(), 1, "the live run stays open");
+    assert_eq!(open[0].run_id, live);
+    drop(db);
+    // Nothing of ours is left: an empty report, exit 0.
+    assert_cmd::Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", tempfile::tempdir().unwrap().path())
+        .args(["restore", "--json"])
+        .assert()
+        .success()
+        .stdout(predicates::str::contains("\"runs\": []"));
 }

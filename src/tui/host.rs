@@ -90,11 +90,14 @@ pub fn run_tui() -> anyhow::Result<()> {
         )));
     }
     // A crashed run left `.env` files replaced: offer to put them back.
-    if let Ok(open) = ws.borrow().db.runs_open()
-        && !open.is_empty()
+    // A run whose issei is still going (a headless launch in another
+    // terminal, say) is not a crash and is left alone.
+    if let Ok(plans) = crate::launch::envwrite::restore_plan(&ws.borrow().db)
+        && crate::launch::envwrite::crashed(&plans).next().is_some()
     {
-        let n: usize = open.iter().map(|r| r.backups.len()).sum();
-        let apps: usize = open.iter().map(|r| r.pids.len()).sum();
+        let open: Vec<_> = crate::launch::envwrite::crashed(&plans).collect();
+        let n: usize = open.iter().map(|p| p.run.backups.len()).sum();
+        let apps: usize = open.iter().map(|p| p.live.len()).sum();
         let tx2 = tx.clone();
         app.push_overlay(Box::new(crate::tui::widgets::Confirm::new(
             "restore",

@@ -84,6 +84,21 @@ pub fn looks_like(pid: u32, program: &str) -> bool {
             .is_some_and(|first| base(first) == want)
 }
 
+/// When `pid` started, as `ps` prints it (`lstart`, to the second);
+/// `None` when there is no such process. Recorded with a run and
+/// compared later: the same pid with another stamp is another process.
+pub fn start_stamp(pid: u32) -> Option<String> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "lstart=", "-p"])
+        .arg(pid.to_string())
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !s.is_empty()).then_some(s)
+}
+
 /// Whether any process in the group still exists.
 pub fn group_alive(pid: u32) -> bool {
     match killpg(Pid::from_raw(pid as i32), None) {
@@ -117,6 +132,17 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_stamp_names_a_live_process_only() {
+        let me = start_stamp(std::process::id()).expect("we are running");
+        assert!(!me.is_empty());
+        assert_eq!(
+            start_stamp(std::process::id()).as_deref(),
+            Some(me.as_str())
+        );
+        assert_eq!(start_stamp(u32::MAX - 1), None);
+    }
 
     #[tokio::test]
     async fn looks_like_checks_the_group_and_the_program() {
