@@ -28,7 +28,7 @@ pub use tokens::{CachedToken, EARLY_SECS, NO_EXPIRY_REUSE_SECS, now_secs};
 
 /// Schema version this binary writes. Bump with every entry added to
 /// [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i32 = 7;
+pub const SCHEMA_VERSION: i32 = 8;
 
 /// One SQL script per schema version, applied in order on open.
 const MIGRATIONS: &[&str] = &[
@@ -183,6 +183,11 @@ ALTER TABLE runs ADD COLUMN owner_start TEXT;
     // still there) instead of calling both success.
     r#"
 ALTER TABLE run_backups ADD COLUMN written TEXT;
+"#,
+    // v8: why the last restore could not put a file back (a permission
+    // error, a lost original), so the next dry run can still say it.
+    r#"
+ALTER TABLE run_backups ADD COLUMN last_error TEXT;
 "#,
 ];
 

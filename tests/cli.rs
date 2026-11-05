@@ -1107,7 +1107,15 @@ fn restore_reports_a_file_it_could_not_put_back_and_exits_1() {
         "{v}"
     );
     assert_eq!(v["errors"], serde_json::json!([]));
-    assert_eq!(v["runs"][0]["files"][0]["state"], "lost", "{v}");
+    let f = &v["runs"][0]["files"][0];
+    assert_eq!(f["state"], "lost", "{v}");
+    // Nothing has been tried yet: no outcome, no last error.
+    assert_eq!(
+        (f["outcome"].as_str(), f["error"].as_str()),
+        (None, None),
+        "{v}"
+    );
+    assert!(f["last_error"].is_null(), "{v}");
     let out = assert_cmd::Command::cargo_bin("issei")
         .unwrap()
         .env("ISSEI_HOME", home.path())
@@ -1123,6 +1131,49 @@ fn restore_reports_a_file_it_could_not_put_back_and_exits_1() {
     assert!(
         errs[0].as_str().unwrap().contains("the original is lost"),
         "{v}"
+    );
+    let f = &v["runs"][0]["files"][0];
+    assert_eq!(f["outcome"], "lost", "{v}");
+    assert!(
+        f["error"]
+            .as_str()
+            .is_some_and(|e| e.contains("the original is lost")),
+        "{v}"
+    );
+    // The next dry run remembers why, in JSON and in the plain lines.
+    let v = json_of(
+        &assert_cmd::Command::cargo_bin("issei")
+            .unwrap()
+            .env("ISSEI_HOME", home.path())
+            .args(["restore", "--dry-run", "--json"])
+            .assert()
+            .success(),
+    );
+    let f = &v["runs"][0]["files"][0];
+    assert!(
+        f["last_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("the original is lost")),
+        "{v}"
+    );
+    assert!(f["outcome"].is_null(), "{v}");
+    let out = assert_cmd::Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .args(["restore", "--dry-run"])
+        .assert()
+        .success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(
+        text.contains("1 LOST (backup gone), 0 of 0 app(s) still running; would restore\n  "),
+        "{text}"
+    );
+    assert!(text.contains(": last restore failed: backup "), "{text}");
+    assert!(
+        text.ends_with(
+            "would restore 0 file(s), stop 0 app(s), skip 0 run(s), 1 LOST (backup gone)\n"
+        ),
+        "{text}"
     );
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "RUN=1\n");
     let db = issei::db::Db::open(home.path()).unwrap();
@@ -1161,6 +1212,8 @@ fn restore_reports_a_file_it_could_not_put_back_and_exits_1() {
         "{v}"
     );
     assert_eq!(v["runs"][0]["files"][0]["state"], "resolved", "{v}");
+    assert_eq!(v["runs"][0]["files"][0]["outcome"], "resolved", "{v}");
+    assert!(v["runs"][0]["files"][0]["error"].is_null(), "{v}");
     let db = issei::db::Db::open(home.path()).unwrap();
     assert!(db.runs_open().unwrap().is_empty());
 }
@@ -1196,6 +1249,7 @@ fn restore_dry_run_and_json_tell_a_crashed_run_from_a_live_one() {
             target: work.path().join("other/.env"),
             backup: None,
             written: None,
+            last_error: None,
         },
     )
     .unwrap();

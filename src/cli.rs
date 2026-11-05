@@ -684,10 +684,7 @@ fn restore(dry_run: bool, json: bool, only: &[i64]) -> anyhow::Result<()> {
             for p in &r.runs {
                 println!("{}", cli_out::run_plan_text(p));
             }
-            println!(
-                "would restore {} file(s), stop {} app(s), skip {} run(s)",
-                r.files, r.stopped, r.skipped
-            );
+            println!("{}", r.dry_line());
         } else {
             println!("{}", r.line());
         }

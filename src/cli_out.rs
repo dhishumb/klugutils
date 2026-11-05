@@ -243,11 +243,17 @@ fn run_plan_json(p: &crate::launch::envwrite::RunPlan) -> Value {
         "started_at": run.started_at,
         "owner": run.owner_pid.map(|pid| json!({"pid": pid, "alive": p.owner_alive})),
         "action": if p.skip() { "skip" } else { "restore" },
-        "files": run.backups.iter().zip(&p.states).map(|(b, st)| json!({
-            "target": b.target,
-            "backup": b.backup,
-            "state": st.as_str(),
-        })).collect::<Vec<_>>(),
+        "files": run.backups.iter().zip(&p.states).enumerate().map(|(i, (b, st))| {
+            let done = p.outcomes.get(i);
+            json!({
+                "target": b.target,
+                "backup": b.backup,
+                "state": st.as_str(),
+                "outcome": done.map(|o| o.as_str()),
+                "error": done.and_then(|o| o.error(b)),
+                "last_error": b.last_error,
+            })
+        }).collect::<Vec<_>>(),
         "apps": run.pids.iter().map(|q| json!({
             "app": q.app_id,
             "pid": q.pid,
@@ -257,8 +263,22 @@ fn run_plan_json(p: &crate::launch::envwrite::RunPlan) -> Value {
     })
 }
 
-/// One open run as a line of `issei restore --dry-run`.
+/// One open run as a line of `issei restore --dry-run`, then one
+/// indented line per file whose last restore failed, with why.
 pub fn run_plan_text(p: &crate::launch::envwrite::RunPlan) -> String {
+    let mut s = run_line_text(p);
+    for b in &p.run.backups {
+        if let Some(e) = &b.last_error {
+            s.push_str(&format!(
+                "\n  {}: last restore failed: {e}",
+                b.target.display()
+            ));
+        }
+    }
+    s
+}
+
+fn run_line_text(p: &crate::launch::envwrite::RunPlan) -> String {
     let run = &p.run;
     let who = match run.project_slug.as_deref() {
         Some(slug) => format!("run {} ({slug}, started {})", run.run_id, run.started_at),

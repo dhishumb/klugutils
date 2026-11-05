@@ -7,6 +7,39 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [1.7.0] — 2026-11-04
+
+**1.7.0** (minor): `restore` says per file what it did and remembers why
+a file could not go back; the dry run's summary counts every file.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.7.0 && ./scripts/install.sh
+--upgrade`. **Nothing to run**: the store migrates itself (v8 adds a
+`last_error` column to `run_backups`).
+
+### Added
+- **`restore --json`: `files[].outcome`** in a real restore: `put_back`,
+  `deleted`, `resolved`, `lost` or `error`, with **`files[].error`**
+  holding the message for the last two (`null` otherwise, and in a dry
+  run or for a skipped run, where nothing was tried). A program no
+  longer has to match `errors[]` text to paths.
+- **`files[].last_error`**: why the last restore could not put that
+  file back (a permission error, a lost original), kept in the store
+  (v8) so a later `--dry-run` can still say it, in JSON and as an
+  indented `…/.env: last restore failed: …` line under the run's line.
+  Cleared when the file goes back.
+- **The plain dry run's last line** (`would restore N file(s), stop M
+  app(s), skip K run(s)`) now ends with `, N file(s) back already` and
+  `, N LOST (backup gone)` like the run lines above it; the restore
+  line gains the `LOST` count too.
+
+### Fixed
+- **A real restore's `lost` counted every file error**, a permission
+  error included. It counts only files whose original is lost
+  (`state: lost`) now; other failures are in `errors` and `outcome:
+  error` alone.
+
 ## [1.6.3] — 2026-11-04
 
 **1.6.3** (patch): `restore` says per file what it will do, and tells a

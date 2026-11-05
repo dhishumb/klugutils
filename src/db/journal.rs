@@ -21,6 +21,10 @@ pub struct Backup {
     /// ([`crate::launch::envwrite::fingerprint`]); `None` on rows from
     /// before v7.
     pub written: Option<String>,
+    /// Why the last restore could not put this file back (`None` when
+    /// none has failed, or on rows from before v8). Kept so a later
+    /// dry run can explain a file that is still waiting.
+    pub last_error: Option<String>,
 }
 
 /// One process group a run started: the app, the group's pid (its
@@ -103,6 +107,21 @@ impl Db {
         Ok(())
     }
 
+    /// Remember why a restore could not put one file back (`None`
+    /// clears it); the row stays for the next restore.
+    pub fn run_set_backup_error(
+        &self,
+        run_id: i64,
+        target: &std::path::Path,
+        error: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.conn.execute(
+            "UPDATE run_backups SET last_error = ?3 WHERE run_id = ?1 AND target = ?2",
+            params![run_id, target.display().to_string(), error],
+        )?;
+        Ok(())
+    }
+
     /// Forget one backup of a run (its file is back), leaving the run
     /// open for the ones that are not.
     pub fn run_drop_backup(&self, run_id: i64, target: &std::path::Path) -> anyhow::Result<()> {
@@ -171,7 +190,7 @@ impl Db {
         let mut out = Vec::new();
         for (run_id, project_slug, started_at, owner_pid, owner_start) in runs {
             let mut bs = self.conn.prepare(
-                "SELECT target, backup, written FROM run_backups WHERE run_id = ?1 ORDER BY target",
+                "SELECT target, backup, written, last_error FROM run_backups WHERE run_id = ?1 ORDER BY target",
             )?;
             let backups = bs
                 .query_map([run_id], |r| {
@@ -179,6 +198,7 @@ impl Db {
                         target: PathBuf::from(r.get::<_, String>(0)?),
                         backup: r.get::<_, Option<String>>(1)?.map(PathBuf::from),
                         written: r.get(2)?,
+                        last_error: r.get(3)?,
                     })
                 })?
                 .collect::<Result<_, _>>()?;
@@ -223,11 +243,13 @@ mod tests {
             target: PathBuf::from("/x/.env"),
             backup: Some(PathBuf::from("/x/.env.issei.bak")),
             written: Some("fnv1a:0123".into()),
+            last_error: None,
         };
         let c = Backup {
             target: PathBuf::from("/y/.env"),
             backup: None,
             written: None,
+            last_error: None,
         };
         db.run_add_backup(r1, &b).unwrap();
         db.run_add_backup(r1, &c).unwrap();
@@ -252,6 +274,18 @@ mod tests {
         let open = db.runs_open().unwrap();
         assert_eq!(open[1].owner_pid, None);
         assert!(!open[1].owner_alive(), "no owner recorded = crashed");
+        // A restore that could not put a file back says why, until it
+        // can.
+        db.run_set_backup_error(r1, &b.target, Some("Permission denied (os error 13)"))
+            .unwrap();
+        let open = db.runs_open().unwrap();
+        assert_eq!(
+            open[0].backups[0].last_error.as_deref(),
+            Some("Permission denied (os error 13)")
+        );
+        assert_eq!(open[0].backups[1].last_error, None);
+        db.run_set_backup_error(r1, &b.target, None).unwrap();
+        assert_eq!(db.runs_open().unwrap()[0].backups[0].last_error, None);
         // One file back, the groups stopped: the run stays open with the
         // rest.
         db.run_drop_backup(r1, &c.target).unwrap();

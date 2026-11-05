@@ -56,6 +56,7 @@ pub fn write_with_backup(target: &Path, text: &str) -> std::io::Result<Backup> {
         target: target.to_path_buf(),
         backup,
         written: Some(fingerprint(text.as_bytes())),
+        last_error: None,
     })
 }
 
@@ -84,6 +85,49 @@ impl FileState {
             FileState::Lost => "lost",
         }
     }
+}
+
+/// What a real restore did with one journaled file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The backup went back over the target.
+    PutBack,
+    /// There was no original: issei's file was deleted.
+    Deleted,
+    /// Nothing to do: it was back already.
+    Resolved,
+    /// The original is lost ([`FileState::Lost`]): an error.
+    Lost,
+    /// Putting it back failed (a permission error, a directory gone).
+    Failed(String),
+}
+
+impl Outcome {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Outcome::PutBack => "put_back",
+            Outcome::Deleted => "deleted",
+            Outcome::Resolved => "resolved",
+            Outcome::Lost => "lost",
+            Outcome::Failed(_) => "error",
+        }
+    }
+
+    /// The error message, for the two outcomes that are one.
+    pub fn error(&self, b: &Backup) -> Option<String> {
+        match self {
+            Outcome::Lost => Some(lost_message(b)),
+            Outcome::Failed(e) => Some(e.clone()),
+            _ => None,
+        }
+    }
+}
+
+fn lost_message(b: &Backup) -> String {
+    format!(
+        "backup {} is gone and the file still holds what issei wrote; the original is lost",
+        b.backup.as_ref().expect("backup").display()
+    )
 }
 
 /// Look, without touching anything.
@@ -122,10 +166,20 @@ pub fn restore(b: &Backup) -> std::io::Result<bool> {
             Err(e) => Err(e),
         },
         FileState::Resolved => Ok(false),
-        FileState::Lost => Err(std::io::Error::other(format!(
-            "backup {} is gone and the file still holds what issei wrote; the original is lost",
-            b.backup.as_ref().expect("backup").display()
-        ))),
+        FileState::Lost => Err(std::io::Error::other(lost_message(b))),
+    }
+}
+
+/// [`restore`], saying what was done as an [`Outcome`]; never `Err`.
+pub fn restore_file(b: &Backup) -> Outcome {
+    match inspect(b) {
+        FileState::Lost => Outcome::Lost,
+        state => match restore(b) {
+            Ok(true) if state == FileState::Backup => Outcome::PutBack,
+            Ok(true) => Outcome::Deleted,
+            Ok(false) => Outcome::Resolved,
+            Err(e) => Outcome::Failed(e.to_string()),
+        },
     }
 }
 
@@ -158,15 +212,37 @@ impl Restored {
             "restored {} file(s), stopped {} app(s)",
             self.files, self.stopped
         );
-        if self.resolved > 0 {
-            s.push_str(&format!(", {} file(s) back already", self.resolved));
-        }
+        s.push_str(&self.tail());
         if self.skipped > 0 {
             s.push_str(&format!(", skipped {} run(s) still running", self.skipped));
         }
         if !self.errors.is_empty() {
             s.push_str("; errors: ");
             s.push_str(&self.errors.join(", "));
+        }
+        s
+    }
+
+    /// The dry run's last line: `would restore 2 file(s), stop 1
+    /// app(s), skip 0 run(s)`, with the same `, N file(s) back
+    /// already` and `, N LOST (backup gone)` as the run lines.
+    pub fn dry_line(&self) -> String {
+        format!(
+            "would restore {} file(s), stop {} app(s), skip {} run(s){}",
+            self.files,
+            self.stopped,
+            self.skipped,
+            self.tail()
+        )
+    }
+
+    fn tail(&self) -> String {
+        let mut s = String::new();
+        if self.resolved > 0 {
+            s.push_str(&format!(", {} file(s) back already", self.resolved));
+        }
+        if self.lost > 0 {
+            s.push_str(&format!(", {} LOST (backup gone)", self.lost));
         }
         s
     }
@@ -184,6 +260,9 @@ pub struct RunPlan {
     pub live: Vec<u32>,
     /// What each of `run.backups` is in, in the same order.
     pub states: Vec<FileState>,
+    /// What a real restore did with each of `run.backups`, in the same
+    /// order; empty in a dry run and for a skipped run.
+    pub outcomes: Vec<Outcome>,
 }
 
 impl RunPlan {
@@ -216,6 +295,7 @@ pub fn restore_plan(db: &crate::db::Db) -> anyhow::Result<Vec<RunPlan>> {
                 owner_alive,
                 live,
                 states,
+                outcomes: Vec::new(),
             }
         })
         .collect())
@@ -291,9 +371,9 @@ pub fn restore_runs(
     use nix::sys::signal::Signal;
 
     use super::child;
-    let plans = select(restore_plan(db)?, only)?;
+    let mut plans = select(restore_plan(db)?, only)?;
     let mut out = Restored::default();
-    for plan in &plans {
+    for plan in &mut plans {
         if plan.skip() {
             out.skipped += 1;
             continue;
@@ -318,21 +398,23 @@ pub fn restore_runs(
         }
         let mut failed = false;
         for b in &plan.run.backups {
-            match restore(b) {
-                Ok(done) => {
-                    if done {
-                        out.files += 1;
-                    } else {
-                        out.resolved += 1;
-                    }
-                    db.run_drop_backup(plan.run.run_id, &b.target)?;
-                }
-                Err(e) => {
+            let outcome = restore_file(b);
+            match &outcome {
+                Outcome::PutBack | Outcome::Deleted => out.files += 1,
+                Outcome::Resolved => out.resolved += 1,
+                Outcome::Lost => out.lost += 1,
+                Outcome::Failed(_) => {}
+            }
+            match outcome.error(b) {
+                None => db.run_drop_backup(plan.run.run_id, &b.target)?,
+                Some(e) => {
                     failed = true;
-                    out.lost += 1;
                     out.errors.push(format!("{}: {e}", b.target.display()));
+                    // So the next dry run can still say why.
+                    db.run_set_backup_error(plan.run.run_id, &b.target, Some(&e))?;
                 }
             }
+            plan.outcomes.push(outcome);
         }
         if failed {
             // The groups are stopped; the run stays open for the files
@@ -495,7 +577,8 @@ mod tests {
         let run = db.run_start(None, EnvName::Local, Mode::Run).unwrap();
         let good = d.path().join("good/.env");
         let bad = d.path().join("bad/.env");
-        for t in [&good, &bad] {
+        let denied = d.path().join("denied/.env");
+        for t in [&good, &bad, &denied] {
             std::fs::create_dir_all(t.parent().unwrap()).unwrap();
             std::fs::write(t, "ORIGINAL=1\n").unwrap();
             db.run_add_backup(run, &write_with_backup(t, "RUN=1\n").unwrap())
@@ -512,34 +595,87 @@ mod tests {
         .unwrap();
         db.run_disown(run).unwrap();
         std::fs::remove_file(backup_path(&bad)).unwrap();
-        // The dry run already says which file is lost.
+        // The rename over `denied/.env` is refused: an error, but not a
+        // lost original.
+        use std::os::unix::fs::PermissionsExt;
+        let denied_dir = denied.parent().unwrap();
+        let chmod = |mode| {
+            std::fs::set_permissions(denied_dir, std::fs::Permissions::from_mode(mode)).unwrap()
+        };
+        chmod(0o555);
+        // The dry run already says which file is lost (the denied one
+        // only shows once a restore has tried it).
         let dry = restore_dry_run(&db, None).unwrap();
-        assert_eq!((dry.files, dry.resolved, dry.lost), (1, 0, 1));
+        assert_eq!((dry.files, dry.resolved, dry.lost), (2, 0, 1));
         assert!(dry.errors.is_empty());
-        assert_eq!(dry.runs[0].states, vec![FileState::Lost, FileState::Backup]);
+        assert_eq!(
+            dry.runs[0].states,
+            vec![FileState::Lost, FileState::Backup, FileState::Backup]
+        );
+        assert!(dry.runs[0].outcomes.is_empty(), "a dry run does nothing");
+        assert_eq!(
+            dry.dry_line(),
+            "would restore 2 file(s), stop 0 app(s), skip 0 run(s), 1 LOST (backup gone)"
+        );
         let r = restore_open_runs(&db, std::time::Duration::from_millis(10)).unwrap();
+        chmod(0o755);
         assert_eq!((r.files, r.lost, r.stopped), (1, 1, 0));
-        assert_eq!(r.errors.len(), 1, "{:?}", r.errors);
+        assert_eq!(r.errors.len(), 2, "{:?}", r.errors);
         assert!(
             r.errors[0].starts_with(&bad.display().to_string()),
             "{:?}",
             r.errors
         );
+        assert!(
+            r.errors[1].starts_with(&denied.display().to_string()),
+            "{:?}",
+            r.errors
+        );
+        assert_eq!(r.runs[0].outcomes.len(), 3);
+        assert_eq!(r.runs[0].outcomes[0], Outcome::Lost);
+        assert!(
+            matches!(&r.runs[0].outcomes[1], Outcome::Failed(e) if e.contains("denied")),
+            "{:?}",
+            r.runs[0].outcomes
+        );
+        assert_eq!(r.runs[0].outcomes[2], Outcome::PutBack);
         assert_eq!(std::fs::read_to_string(&good).unwrap(), "ORIGINAL=1\n");
         let open = db.runs_open().unwrap();
         assert_eq!(open.len(), 1, "still open");
-        assert_eq!(open[0].backups.len(), 1, "only the file that is not back");
+        assert_eq!(open[0].backups.len(), 2, "only the files that are not back");
         assert_eq!(open[0].backups[0].target, bad);
+        assert!(
+            open[0].backups[0]
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("the original is lost")),
+            "{:?}",
+            open[0].backups
+        );
+        assert!(
+            open[0].backups[1]
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("denied")),
+            "{:?}",
+            open[0].backups
+        );
         assert!(open[0].pids.is_empty(), "the groups are done with");
         // Fixed by hand (the original put back): the next restore closes
-        // it, counting the file as back already, not as put back.
+        // it, counting the file as back already, not as put back; the
+        // denied one goes back now the directory allows it.
         std::fs::write(&bad, "ORIGINAL=1\n").unwrap();
         let r = restore_open_runs(&db, std::time::Duration::from_millis(10)).unwrap();
-        assert_eq!((r.files, r.resolved, r.lost, r.errors.len()), (0, 1, 0, 0));
+        assert_eq!((r.files, r.resolved, r.lost, r.errors.len()), (1, 1, 0, 0));
+        assert_eq!(
+            r.runs[0].outcomes,
+            vec![Outcome::Resolved, Outcome::PutBack]
+        );
         assert_eq!(
             r.line(),
-            "restored 0 file(s), stopped 0 app(s), 1 file(s) back already"
+            "restored 1 file(s), stopped 0 app(s), 1 file(s) back already"
         );
+        assert_eq!(std::fs::read_to_string(&denied).unwrap(), "ORIGINAL=1\n");
         assert!(db.runs_open().unwrap().is_empty());
     }
 
