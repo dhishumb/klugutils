@@ -1,6 +1,7 @@
 //! `kludge db list | rows | get | delete | drop | compact | clear-history
-//! | clear-index | vacuum` - look after the store (`~/.kludge/kludge.db`,
-//! one SQLite file).
+//! | clear-index | vacuum | export | import` - look after the store
+//! (`~/.kludge/kludge.db`, one SQLCipher file; `export` / `import` are
+//! `db_transfer.rs`).
 //!
 //! `rows` and `get` ([`parse_read`] -> [`exec_read`]) are read-only
 //! peeks for scripts (the Pluck app): they open the file read-only
@@ -107,6 +108,8 @@ pub(crate) const VERBS: &[(&str, &str)] = &[
         "kludge db vacuum [--yes]\n\
          Remove leftovers of tables that are gone.",
     ),
+    ("export", crate::db_transfer::EXPORT_USAGE),
+    ("import", crate::db_transfer::IMPORT_USAGE),
 ];
 
 /// The usage of `verb` ("" for an unknown one).
@@ -522,6 +525,9 @@ pub(crate) fn file_lines(db: &kludge_storage::SqliteStore) -> Result<Vec<String>
             p.display(),
             human_bytes(db.size_on_disk())
         ));
+        // 7.0: `store: encrypted (SQLCipher <ver>, key: Keychain
+        // dev.dhishumb.kludge/<account>)`; no --json change.
+        out.push(db.encryption_line());
     }
     Ok(out)
 }
@@ -804,6 +810,9 @@ pub fn run(args: &[String]) -> color_eyre::Result<()> {
     if let Some(verb @ ("rows" | "get")) = sub {
         return crate::cli_out::exit(run_read(verb, &args[1..]));
     }
+    if let Some(verb @ ("export" | "import")) = sub {
+        return crate::cli_out::exit(crate::db_transfer::run(verb, &args[1..]));
+    }
     let f = match flags(&args[1..]) {
         Ok(f) => f,
         Err(e) => {
@@ -890,7 +899,9 @@ fn print_help() {
              kludge db compact [table]             Give the space deleted rows held back to\n                                        the file system (no table: VACUUM).\n  \
              kludge db clear-history [config|profiles|http] [--keep N]\n                                        Keep the newest N (5) history rows per\n                                        document / profile / of the HTTP log.\n  \
              kludge db clear-index                 Empty the coder index (`!index` rebuilds).\n  \
-             kludge db vacuum                      Remove leftovers of tables that are gone.\n\
+             kludge db vacuum                      Remove leftovers of tables that are gone.\n  \
+             kludge db export <file> [--json]      The store re-encrypted under a passphrase,\n                                        for `db import` on a new Mac (the\n                                        Keychain key never leaves this one).\n  \
+             kludge db import <file> [--replace] [--json]\n                                        Re-encrypt an export under this Mac's key\n                                        (server stopped; --replace keeps the old\n                                        store as kludge.db.before-import-<stamp>).\n\
          \n\
          Destructive commands print what they will do, then need `y` typed (a\n\
          terminal) or --yes (a script). With a server running they run through\n\

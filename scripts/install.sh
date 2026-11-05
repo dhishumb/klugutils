@@ -123,6 +123,19 @@ fi
 mkdir -p "$BIN_DIR"
 install -m 755 "$SOURCE_BIN" "$BIN_DIR/kludge"
 ok "installed $BIN_DIR/kludge"
+# 2a. Sign it with the stable kludge-codesign identity (7.0): the store
+# key's Keychain item trusts this signature, so a rebuilt binary opens
+# the store without a Keychain prompt. `kl` is a symlink to it, so it is
+# covered. KLUDGE_SKIP_CODESIGN=1 / KLUDGE_CODESIGN_CERT=<name>: see
+# scripts/codesign-lib.sh.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    # shellcheck source=scripts/codesign-lib.sh
+    source "$REPO_ROOT/scripts/codesign-lib.sh"
+    if ! sign_for_keychain "$BIN_DIR/kludge"; then
+        warn "kludge is NOT signed with a stable identity: the Keychain will ask"
+        warn "before it hands kludge its store key, again after every rebuild"
+    fi
+fi
 # The second name: `kl` = `kludge`, `kl e` / `kl http` = a new session on
 # that tab. A relative link, so it follows the binary it sits beside.
 ln -sfn kludge "$BIN_DIR/kl"
@@ -297,18 +310,19 @@ launched from, so a closed or crashed terminal reattaches with
 \`kludge --attach\`.
 
 Layout under $KLUDGE_DIR (created on first run):
-  kludge.db            the database: config documents (config, keymaps,
-                       debug, rules, profile:<name>) with history, HTTP
-                       collections, transcripts, workspaces, the index
+  kludge.db            the database (SQLCipher, keyed from the Keychain item
+                       dev.dhishumb.kludge / db-key): config documents
+                       (config, keymaps, debug, rules, profile:<name>) with
+                       history, HTTP collections, transcripts, workspaces,
+                       the index. \`kludge db export\` moves it to a new Mac
   models/              bundled embedding model (\`kludge fetch-models\`)
   run/                 server socket + pid (0700; \$XDG_RUNTIME_DIR/kludge
                        instead when your platform sets it)
   server.log           daemon stdout/stderr — first place to look if
                        \`kludge\` can't reach a server it just started
   imported/            pre-v3.8 *.toml files, moved here after import
-  lance.bak-<time>/    after a 3.x upgrade: the old store, kept by the
-                       migration (4.0..6.0.1); nothing reads it - delete it
-                       once you are happy
+                       (7.0: everything here is 0700 / 0600; the encryption
+                       on first start removes any lance.bak-<time>/ copy)
 
 Uninstall: kludge server stop && rm $BIN_DIR/kludge $BIN_DIR/kl
            (and $KLUDGE_DIR if you want a clean slate)

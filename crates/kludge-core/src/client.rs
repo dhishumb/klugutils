@@ -645,6 +645,11 @@ pub fn ensure_server_running() -> color_eyre::Result<()> {
     // A store this build cannot read: say so here, not after the
     // detached daemon refused it (its error goes to the log).
     crate::legacy_store::refuse_legacy_store()?;
+    // 7.0: the store's key here, where the terminal is - a refusal is
+    // its one line and exit 1 (the fatal hook), not a daemon dying in the
+    // log - and a plaintext store is encrypted before the daemon opens it.
+    kludge_storage::resolve_key(&kludge_storage::default_db_path())
+        .map_err(|e| color_eyre::eyre::eyre!("open the store: {e}"))?;
     spawn_daemon()?;
 
     // Wait for the socket to answer. Startup opens the store and may load

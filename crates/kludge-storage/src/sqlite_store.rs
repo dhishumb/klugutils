@@ -25,6 +25,11 @@
 //! Another process (a CLI command while the server runs) opens the same
 //! file and the busy timeout orders the two.
 //!
+//! Since 7.0 the file is SQLCipher 4: every connection's first statement
+//! is `PRAGMA key = "x'<64 hex>'"` (the key from `crate::key`; a
+//! plaintext 6.x file is converted first, `encrypt_migration`). WAL
+//! frames are encrypted too. `open_in_memory` takes no key.
+//!
 //! Vectors are stored as given (little-endian `f32`); vec0's cosine
 //! metric normalizes for the search, so [`SearchHit::distance`] is the
 //! cosine distance (`1 - cos`), as the callers expect, and a stored row
@@ -38,7 +43,9 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
+use crate::encrypt_migration::apply_key;
 use crate::fts;
+use crate::key::DbKey;
 use crate::traits::{
     CompactReport, KvStore, Replaced, SearchHit, StorageResult, TableStats, TextHit, TextSearch,
     VectorRow, VectorStore,
@@ -69,8 +76,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `PRAGMA cipher_memory_security` (SQLCipher zeroes and locks the
+/// memory it frees). Decided by `measure_encryption_cost`; see the
+/// CHANGELOG's 7.0.0 numbers. In SQLCipher 4.6 it is process-wide and
+/// can only be switched on, so OFF means the pragma is never sent.
+pub(crate) const CIPHER_MEMORY_SECURITY: bool = false;
+
 /// Make vec0 available to every connection this process opens.
-fn register_vec() {
+pub(crate) fn register_vec() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         // SAFETY: `sqlite3_vec_init` is the extension's entry point with
@@ -118,11 +131,22 @@ fn restrict_file(path: &Path) {
 #[cfg(not(unix))]
 fn restrict_file(_path: &Path) {}
 
+/// Each connection's page cache, KiB (`PRAGMA cache_size = -N`). SQLite's
+/// default is 2 MiB; under SQLCipher a page read from outside the cache
+/// is decrypted and HMAC-checked again, and a vec0 KNN reads the whole
+/// vector table (10,000 384-dim rows: ~15 MB), so a cache smaller than
+/// the working set re-decrypts it on every query (measured in
+/// `measure_encryption_cost`: KNN ~8x slower than plaintext at 2 MiB).
+/// The cache holds only pages read, so a small store costs little.
+pub(crate) static CACHE_KIB: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(65_536);
+
 fn configure(conn: &Connection) -> rusqlite::Result<()> {
     conn.busy_timeout(Duration::from_secs(5))?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "OFF")?;
     conn.pragma_update(None, "secure_delete", "ON")?;
+    conn.pragma_update(None, "cache_size", -CACHE_KIB.load(Ordering::Relaxed))?;
     Ok(())
 }
 
@@ -161,21 +185,65 @@ pub struct SqliteStore {
     busy: Mutex<HashMap<String, String>>,
 }
 
-impl SqliteStore {
-    /// Open (or create) the database file at `path`, its directory
-    /// included.
-    pub fn open(path: impl Into<PathBuf>) -> StorageResult<Self> {
-        register_vec();
-        let path = path.into();
-        if let Some(dir) = path.parent()
-            && !dir.as_os_str().is_empty()
-        {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| format!("sqlite: create {}: {e}", dir.display()))?;
+/// A connection to `path`, keyed first when `key` is given.
+fn connect(
+    path: &Path,
+    flags: Option<rusqlite::OpenFlags>,
+    key: Option<&DbKey>,
+    memory_security: bool,
+) -> StorageResult<Connection> {
+    let c = match flags {
+        Some(f) => Connection::open_with_flags(path, f),
+        None => Connection::open(path),
+    }
+    .map_err(|e| format!("sqlite: open {}: {e}", path.display()))?;
+    if let Some(k) = key {
+        apply_key(&c, k).map_err(sql_err("key"))?;
+        if memory_security {
+            c.execute_batch("PRAGMA cipher_memory_security = ON;")
+                .map_err(sql_err("cipher_memory_security"))?;
         }
+    }
+    Ok(c)
+}
+
+fn create_parent(path: &Path) -> StorageResult<()> {
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("sqlite: create {}: {e}", dir.display()))?;
+    }
+    Ok(())
+}
+
+impl SqliteStore {
+    /// Open (or create) the store at `path`, its directory included: the
+    /// key from this process's provider (`crate::key::provider`), a
+    /// plaintext file encrypted first (`encrypt_migration::prepare`).
+    pub fn open(path: impl Into<PathBuf>) -> StorageResult<Self> {
+        let path = path.into();
+        create_parent(&path)?;
+        let key = crate::opening::resolve_key(&path)?;
+        Self::open_keyed(path, &key)
+    }
+
+    /// Open (or create) the encrypted store at `path` with `key`.
+    pub fn open_keyed(path: impl Into<PathBuf>, key: &DbKey) -> StorageResult<Self> {
+        Self::open_with(path.into(), Some(key), CIPHER_MEMORY_SECURITY)
+    }
+
+    /// The opener under both: `key: None` is a plaintext SQLite file
+    /// (tests' 6.x fixtures, the bench's baseline).
+    pub(crate) fn open_with(
+        path: PathBuf,
+        key: Option<&DbKey>,
+        memory_security: bool,
+    ) -> StorageResult<Self> {
+        register_vec();
+        create_parent(&path)?;
         restrict_file(&path);
-        let writer =
-            Connection::open(&path).map_err(|e| format!("sqlite: open {}: {e}", path.display()))?;
+        let writer = connect(&path, None, key, memory_security)?;
         // Only takes effect on a database with no tables yet.
         writer
             .pragma_update(None, "auto_vacuum", "INCREMENTAL")
@@ -187,7 +255,7 @@ impl SqliteStore {
         init_schema(&writer)?;
         let mut readers = Vec::with_capacity(READERS);
         for _ in 0..READERS {
-            let c = Connection::open(&path).map_err(sql_err("open reader"))?;
+            let c = connect(&path, None, key, memory_security)?;
             configure(&c).map_err(sql_err("configure reader"))?;
             c.pragma_update(None, "query_only", "ON")
                 .map_err(sql_err("query_only"))?;
@@ -206,15 +274,30 @@ impl SqliteStore {
     /// connection, no schema work, nothing created (a missing file is an
     /// error, not a new store). Every write fails. Shell completion
     /// (`kludge __complete`) reads through it.
+    ///
+    /// The key comes as for [`open`](Self::open), and a plaintext file is
+    /// encrypted first: a one-time conversion, not a write to the data.
     pub fn open_read_only(path: impl Into<PathBuf>) -> StorageResult<Self> {
+        let path = path.into();
+        if !path.is_file() {
+            return Err(format!(
+                "sqlite: open {}: unable to open database file",
+                path.display()
+            ));
+        }
+        let key = crate::opening::resolve_key(&path)?;
+        Self::open_read_only_keyed(path, &key)
+    }
+
+    /// [`open_read_only`](Self::open_read_only) with `key`.
+    pub fn open_read_only_keyed(path: impl Into<PathBuf>, key: &DbKey) -> StorageResult<Self> {
         use rusqlite::OpenFlags;
         register_vec();
         let path = path.into();
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
             | OpenFlags::SQLITE_OPEN_NO_MUTEX
             | OpenFlags::SQLITE_OPEN_URI;
-        let conn = Connection::open_with_flags(&path, flags)
-            .map_err(|e| format!("sqlite: open {}: {e}", path.display()))?;
+        let conn = connect(&path, Some(flags), Some(key), CIPHER_MEMORY_SECURITY)?;
         conn.busy_timeout(Duration::from_secs(5))
             .map_err(sql_err("busy_timeout"))?;
         conn.pragma_update(None, "query_only", "ON")
@@ -253,6 +336,30 @@ impl SqliteStore {
     /// The database file (`None` in memory).
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// `PRAGMA cipher_version` (`4.6.1 community`); `None` for a
+    /// connection SQLCipher does not answer.
+    pub fn cipher_version(&self) -> Option<String> {
+        self.read(|c| {
+            c.query_row("PRAGMA cipher_version", [], |r| r.get::<_, String>(0))
+                .optional()
+                .map_err(sql_err("cipher_version"))
+        })
+        .ok()
+        .flatten()
+    }
+
+    /// `kludge db list`'s line: `store: encrypted (SQLCipher <ver>, key:
+    /// Keychain dev.dhishumb.kludge/<account>)` (`key: test key` under a
+    /// debug test key).
+    pub fn encryption_line(&self) -> String {
+        let ver = self.cipher_version().unwrap_or_else(|| "?".into());
+        let key = match &self.path {
+            Some(p) => crate::key::provider().describe(&crate::key::account_for(p)),
+            None => "none (in memory)".into(),
+        };
+        format!("store: encrypted (SQLCipher {ver}, key: {key})")
     }
 
     /// Bytes of the database file and its write-ahead log.

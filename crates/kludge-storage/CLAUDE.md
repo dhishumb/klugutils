@@ -25,11 +25,13 @@ All persistence flows through three traits:
 
 The backend is **`SqliteStore`** (`sqlite_store.rs`): one file,
 `~/.kludge/kludge.db` (`$KLUDGE_DB_PATH` overrides; tests use a temp
-file), `rusqlite` with the bundled SQLite, `sqlite-vec` (vendored under
+file), `rusqlite` with the bundled **SQLCipher 4** amalgamation (7.0;
+see "Encryption" below), `sqlite-vec` (vendored under
 `vendor/sqlite-vec`: the crates.io 0.1.10-alpha.4 package misses two of
-its C files; built with DiskANN / rescore off) and FTS5. Created `0600`
-(an older looser file is tightened on open): it holds profile secrets
-and stored cloud credentials. Nothing else is a backend: the 3.x
+its C files; built with DiskANN / rescore off, against libsqlite3-sys's
+SQLCipher `sqlite3.h` - `DEP_SQLITE3_INCLUDE` - not a copy of its own)
+and FTS5. Created `0600` (an older looser file is tightened on open):
+it holds profile secrets and stored cloud credentials. Nothing else is a backend: the 3.x
 LanceDB migrator and the pre-v2 `SledStore` went after 6.0.1, and
 `lib.rs`'s `guard_tests::no_legacy_store_crates` fails when a `lance*` /
 `arrow*` package or `sled` reappears in `Cargo.lock`.
@@ -49,10 +51,141 @@ that converts both).
 
 The one exception is `SqliteStore::open_read_only(path)`: an
 existing file only (a missing one is an error, never created), one
-`query_only` connection, no schema work, no migration - every write
-fails. Shell completion (`kludge __complete`, kludge-core
-`completions.rs`) reads through it. Test:
-`sqlite_store::tests::a_read_only_open_reads_and_refuses_writes`.
+`query_only` connection, no schema work, no schema migration - every
+write fails. Shell completion (`kludge __complete`, kludge-core
+`completions.rs`) reads through it. It still runs the one-time
+encryption of a plaintext file (below): a conversion, not a write to the
+data. Test: `sqlite_store::tests::a_read_only_open_reads_and_refuses_writes`.
+
+## Encryption (7.0): `key.rs`, `encrypt_migration.rs`, `transfer.rs`
+
+**The engine.** rusqlite `bundled-sqlcipher` on macOS, built against
+CommonCrypto (`-DSQLCIPHER_CRYPTO_CC`, the Security framework; `otool
+-L` shows no libcrypto - never set `OPENSSL_DIR` when building, or
+libsqlite3-sys links that instead); `bundled-sqlcipher-vendored-openssl`
+on other targets (the ubuntu CI; `openssl-src` in Cargo.lock). Every
+connection's first statement is `PRAGMA key = "x'<64 hex>'"` (a raw key,
+no KDF; `encrypt_migration::apply_key`): the writer, the readers,
+`open_read_only`, every check. `open_in_memory` takes none. SQLCipher 4
+defaults (AES-256-CBC, HMAC-SHA512 per 4 KiB page); WAL frames are
+encrypted too. `cipher_memory_security` stays OFF
+(`CIPHER_MEMORY_SECURITY`: measured +94% on KNN, +127% on open; in
+SQLCipher 4.6 it is process-wide and can only be switched on).
+`SqliteStore::cipher_version()` / `encryption_line()` (`kludge db
+list`'s `store: encrypted (SQLCipher 4.6.1 community, key: Keychain
+dev.dhishumb.kludge/<account>)`).
+
+**The key** (`key.rs`): `DbKey` (32 bytes; `Debug` `DbKey(****)`,
+zeroed on drop; `hex()` / `raw_literal()` hand out a zeroed-on-drop
+`Secret`). A `KeyProvider` (`get(account)`, `set(account, key)`,
+`describe`, `is_test_key`) holds one key per Keychain account:
+`keychain_account(data_dir, default_dir)` is `db-key` for the real
+home's `~/.kludge` only (`real_home()`: `getpwuid_r`, never `$HOME`, so
+a scratch `HOME=/tmp/x` is not the default), else `db-key-<first 12 hex
+of sha256(canonical data dir)>`; `account_for(db)` applies it to the
+db's directory. `mint(provider, account)`: the item if there is one,
+else 32 random bytes (`SecRandomCopyBytes`; `/dev/urandom` elsewhere)
+`set`, read back and compared. Providers: `Keychain` (macOS, service
+`dev.dhishumb.kludge`, the item 64 hex digits; first the
+data-protection keychain as `WhenUnlockedThisDeviceOnly`, not synced -
+which needs the `keychain-access-groups` entitlement a self-signed
+binary cannot carry, so on `errSecMissingEntitlement` (-34018) the login
+keychain, never iCloud-synced, its ACL trusting the creating binary's
+`kludge-codesign` signature; reads look in the same two places; inside
+a cargo test binary - an exe under `target/*/deps/` - every call is
+refused before any Security call), `FixedKey` (the test key,
+`TEST_DB_KEY_HEX`, or `KLUDGE_TEST_DB_KEY`'s), `Unavailable(why)`. The
+process's provider (`key::provider()`): what `install_provider`
+installed - kludge-core's `main` installs `platform_provider()` (debug:
+`KLUDGE_TEST_DB_KEY` first; macOS: the Keychain; else `Unavailable("no
+Keychain on this platform")`) - else, in a process that installed none
+(every test binary), the fixed test key in debug builds and a refusal
+in release builds. `install_older_server_check` / `install_fatal` are
+the binary's hooks (the older server's version; print a pinned line and
+exit 1).
+
+**Pinned lines** (pub consts, tested verbatim; Pluck matches them):
+`KEYCHAIN_UNAVAILABLE` (`kludge: the store key is in the macOS
+Keychain, which is unavailable here (<why>); the store stays closed`,
+`<why>` = `no Keychain on this platform` / `keychain locked` / `access
+denied` / `OSStatus <n>`), `OLDER_SERVER_RUNNING` (`kludge: the store
+needs a one-time encryption, but kludge server <old version> is still
+running; run: kludge server restart`), `KEY_MISSING` (an encrypted store,
+no item for its account) and `KEY_WRONG` (an item that does not open
+it) - both end `restore it with: kludge db recover, or kludge db import
+<export>` (`db recover` is 7.1) and the item is never written.
+`TEST_KEY_REAL_STORE`: the test key never opens a store of the
+`db-key` account (`encrypt_migration::test_key_refusal`; tests, and a
+debug run with `KLUDGE_TEST_DB_KEY` but no `KLUDGE_DB_PATH`).
+
+**Opening** (`opening::resolve_key(db)`, under `SqliteStore::open` /
+`open_read_only` / `open_at`; `open_keyed` / `open_read_only_keyed` /
+`open_at_with_key` take a `DbKey`): `encrypt_migration::prepare(db,
+provider, older_server)` by `file_state` (the 16-byte header): a
+missing / empty file mints; an encrypted one is `existing` (the item,
+proved to open it with `key_opens` - never minted, never written); a
+plaintext one is `migrate`d: an exclusive `flock` on `kludge.db.lock`
+(header re-read under it), refused while an older server answers
+(`OLDER_SERVER_RUNNING`), `wal_checkpoint(TRUNCATE)` (busy: refused),
+per-table row counts (`table_counts`: every `rootpage > 0` table,
+FTS5 / vec0 shadow tables included, `sqlite_*` left out), the key minted
+(a failed write or read-back: the plaintext untouched), a leftover
+`kludge.db.enc-tmp` removed, `ATTACH ?1 AS enc KEY ?2` (bound),
+`auto_vacuum` and `user_version` copied, `sqlcipher_export('enc')`; the
+temp file reopened with the read-back key: `integrity_check` = ok,
+`cipher_integrity_check` empty, the counts equal, a KNN over the first
+vec0 table with rows and FTS5 queries built from one row's words
+answering as on the plaintext; fsync, `-wal` / `-shm` removed, rename,
+every `lance.bak-*` dir in the store's directory removed; `store
+encrypted: N tables, M rows` on stderr (the server's log). The lock, the
+sweep and the account all follow the store's own directory
+(`KLUDGE_DB_PATH`'s parent when set). A crash at any step leaves the
+plaintext; the next open retries. Tests (`encrypt_migration_tests.rs`,
+`FakeKeys` recording every `set`; never the Keychain):
+`a_store_opened_with_one_key_does_not_open_with_another_or_none`,
+`the_file_never_starts_with_the_plaintext_header_nor_holds_the_text`,
+`vacuum_and_compact_keep_the_file_encrypted`,
+`a_plaintext_store_migrates_with_equal_counts_and_working_search`,
+`an_interrupted_migration_leaves_the_plaintext_and_retries`,
+`a_failing_key_provider_leaves_the_plaintext_untouched`,
+`an_older_server_holding_the_store_refuses_the_migration`,
+`an_encrypted_store_without_its_key_is_refused_and_no_key_is_written`,
+`a_missing_store_mints_one_key`, `the_path_openers_migrate_a_plaintext_store`,
+`the_lock_sweep_and_account_follow_the_stores_own_dir`,
+`the_test_key_never_opens_the_real_store`; `key::tests` (the account
+rule, mint, the pinned lines, `a_test_binary_never_reaches_the_keychain`).
+Measurement `measure_encryption_cost` (`#[ignore]`, release; numbers in
+the CHANGELOG's 7.0.0). `write_plaintext_fixture` (`#[ignore]`,
+`KLUDGE_FIXTURE_DB=<path>`) writes a fake 6.15-shaped plaintext store for
+the end-to-end proofs (`scripts/keychain-proof.sh`).
+
+**Moving to a new Mac** (`transfer.rs`, kludge-core `db_transfer.rs`):
+`export(db, key, dest, &Passphrase)` - `dest` refused when it exists
+(`EXPORT_EXISTS`), `ATTACH ?1 AS exp KEY ?2` with the passphrase bound
+(SQLCipher passphrase mode, its default PBKDF2-HMAC-SHA512 KDF), one
+`BEGIN` snapshot for the counts and `sqlcipher_export('exp')`, the temp
+file (`.<name>.tmp-<pid>`, `0600`) reattached with the passphrase alone
+and checked, fsynced, hard-linked into place (never replaces).
+`import(file, &Passphrase, db, provider, replace, stamp)`: the export
+attached in memory (wrong: `IMPORT_WRONG_PASSPHRASE`, nothing touched),
+`integrity_check`, its counts; the store here - plaintext converted
+first; encrypted and this Mac can open it: `has_user_data` (rows of
+`http/collections`, `http/history`, `config/docs`, `cloud/valkey`,
+`kg/repos`, `notes/items`, and profiles that are not the seeded five or
+hold a value / cookie - never what a start writes) needs `replace`
+(`IMPORT_STORE_HAS_DATA`); encrypted and unreadable here (no item, a
+wrong one): kept aside whatever `replace` says - put aside as
+`backup_path(db, stamp)` (`kludge.db.before-import-<stamp>`, `-wal` /
+`-shm` too, `0600`, under its old key); then the key (the existing
+item's, or minted once the path is clear), `sqlcipher_export('main',
+'imp')` into `kludge.db.import-tmp`, counts equal the export's, rename.
+`Passphrase` (zeroed on drop, `Debug` redacted, `long_enough`: 12
+characters). Every message a pub const (`PASSPHRASE_TOO_SHORT`,
+`PASSPHRASE_MISMATCH`, `IMPORT_NEEDS_SERVER_STOPPED`, ...). Tests:
+`transfer_tests.rs` (export / import across two fake Macs, a wrong
+passphrase byte-identical, `--replace` and its backup under the old
+key, an unreadable store kept aside, seeded rows not user data, the
+passphrase never shown).
 
 ## Schema (version 1, `meta.schema_version`)
 
@@ -176,8 +309,9 @@ an array there); in `env/profiles` every non-empty `cookies[*].value`
 (`CREDENTIAL_HEADERS`: `Authorization`, `Proxy-Authorization`, `Cookie`,
 `Set-Cookie`, any case) are masked as flagged vars; `is_secret_header(name,
 value)` is that rule for one header (the HTTP tab's `show` / `history
-show` and `kludge ask` call it). `masked` = something was replaced. No encryption at rest
-exists, so there is no encrypted marker. `SqliteStore::rows_page(table,
+show` and `kludge ask` call it). `masked` = something was replaced. The
+file is encrypted at rest (7.0, above), which does not change what is
+shown: masking is about the screen, not the disk. `SqliteStore::rows_page(table,
 prefix, after, limit)` is `kludge db rows`' page: key order (memcmp) on
 the `(tbl, key)` index, a vector table's `(id, payload)` in id order, the
 embedding never read; `fts::is_text_index(name)` tells a full-text index
@@ -215,7 +349,12 @@ the commit / PR drafts use it. Tests: `mask::tests` (incl.
 
 WAL journal, `synchronous=NORMAL`, `busy_timeout` 5 s, `foreign_keys`
 off, `secure_delete` on (a deleted secret is overwritten, not left in a
-free page) and `auto_vacuum=INCREMENTAL`. Writes go through one writer
+free page), `auto_vacuum=INCREMENTAL` and (7.0) a 64 MiB page cache per
+connection (`CACHE_KIB`; SQLite's 2 MiB default made every KNN re-decrypt
+the vector table: +681% over plaintext; at 64 MiB within noise of it. A
+write still resets every WAL reader's cache, so a KNN right after one
+reads the table afresh: ~23 ms for 10,000 384-dim rows vs 3.6 ms
+plaintext). Writes go through one writer
 connection, each an `IMMEDIATE` transaction (`SqliteStore::write`);
 reads take one of three `query_only` reader connections (try-lock round
 robin). WAL readers never block the writer or each other. A second
@@ -235,6 +374,10 @@ hands the free pages back (`PRAGMA incremental_vacuum`, stepped to the
 end - it frees one page per step - then a `TRUNCATE` checkpoint); the
 report is the whole file's, `versions_removed` = pages released.
 `compact_all()` is `VACUUM` + checkpoint (one report, `(database)`).
+Under SQLCipher `VACUUM` rewrites the file encrypted with the same key
+(nothing here uses `VACUUM INTO` or the backup API; `kludge db export`
+is the only copy, and it is encrypted under a passphrase) - test
+`vacuum_and_compact_keep_the_file_encrypted`.
 `orphans()` / `vacuum_orphans()`: vec0 tables no `vec_dims` row owns
 and `vec_meta` rows of a vector table that is gone. Callers guard the
 protected tables (`config/docs`, `env/profiles`); the store doesn't.
@@ -355,8 +498,8 @@ parts under markers; revealed / masked keys are `(Section, key)`): a
 value still exactly `MASK` (`********`) on a masked key keeps the stored
 value. `lookup(key)` (http, then env), `vars_map()` (env overridden by
 http) and `child_env()` (the env part, in order) are what the HTTP tab
-and the sessions' child env read. Secrets are plain rows — no
-encryption at rest.
+and the sessions' child env read. Secrets are plain rows inside the
+store, which is encrypted at rest as a whole (SQLCipher, 7.0).
 
 ## Persistence-table namespacing
 

@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::io;
 use std::io::Write;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use kludge_ipc::{
@@ -869,7 +869,7 @@ pub fn startup_services_on(
     let vec = opened.vec.clone();
     let hub = ConfigHub::open(
         kv.clone(),
-        dirs::home_dir().as_deref(),
+        paths::store_home().as_deref(),
         Overrides::from_env(),
     );
     // (Here, not in `Services::new`, so the log lines print before any
@@ -956,6 +956,7 @@ pub fn serve() -> color_eyre::Result<()> {
         }
     }
 
+    SERVING.store(true, Ordering::Relaxed);
     let listener = UnixListener::bind(&sock_path)?;
     restrict_socket(&sock_path)?;
 
@@ -999,6 +1000,17 @@ pub fn serve() -> color_eyre::Result<()> {
                 continue;
             }
         };
+        // Only this user: the socket is 0600 in a 0700 dir already; the
+        // peer's uid is checked as well (7.0). Logged with the uid only.
+        let peer = peer_uid(&stream);
+        // SAFETY: geteuid has no preconditions.
+        if !peer_allowed(peer, unsafe { libc::geteuid() }) {
+            eprintln!(
+                "kludge server: refused a connection from uid {}",
+                peer.map_or_else(|| "unknown".to_string(), |u| u.to_string())
+            );
+            continue;
+        }
         let services = services.clone();
         let registry = registry.clone();
         let shutdown = shutdown.clone();
@@ -1171,17 +1183,89 @@ fn refuse(writer: &mut UnixStream, reason: &str) -> io::Result<()> {
     writer.flush()
 }
 
+/// Set by [`serve`] before it binds: the socket answering then is this
+/// process, not an older server holding the store.
+static SERVING: AtomicBool = AtomicBool::new(false);
+
+/// The version of another server that answers the socket and is not
+/// this build, if one runs - a plaintext store is not encrypted under it
+/// (`kludge_storage::key::OLDER_SERVER_RUNNING`). This process's own
+/// server, and a server of this version, never count.
+pub fn older_server_version() -> Option<String> {
+    if SERVING.load(Ordering::Relaxed) || !server_running() {
+        return None;
+    }
+    match server_meta() {
+        Some(m) if m.pid == std::process::id() => None,
+        Some(m) if m.version == env!("CARGO_PKG_VERSION") => None,
+        Some(m) => Some(m.version),
+        None => Some("(unknown version)".into()),
+    }
+}
+
+/// Whether a connection from `peer` (its effective uid, `None` when it
+/// could not be read) may talk to a server running as `me`: the same
+/// user only.
+pub fn peer_allowed(peer: Option<u32>, me: u32) -> bool {
+    peer == Some(me)
+}
+
+/// The effective uid of the process at the other end of `stream`.
+#[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
+pub fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    // SAFETY: a connected socket fd and two valid out-pointers.
+    let rc = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) };
+    (rc == 0).then_some(uid)
+}
+
+/// The effective uid of the process at the other end of `stream`.
+#[cfg(target_os = "linux")]
+pub fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    use std::os::fd::AsRawFd;
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: a connected socket fd; `cred` / `len` sized for SO_PEERCRED.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    (rc == 0).then_some(cred.uid)
+}
+
+/// The effective uid of the process at the other end of `stream`.
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "linux"
+)))]
+pub fn peer_uid(_stream: &UnixStream) -> Option<u32> {
+    None
+}
+
 /// True when a server is listening right now.
 pub fn server_running() -> bool {
-    match paths::socket_path() {
-        Ok(p) => p.exists() && UnixStream::connect(&p).is_ok(),
+    // The path only: a probe creates no directory.
+    match paths::runtime_dir_path() {
+        Ok(d) => {
+            let p = d.join("server.sock");
+            p.exists() && UnixStream::connect(&p).is_ok()
+        }
         Err(_) => false,
     }
 }
 
 /// Read the running server's metadata, if any.
 pub fn server_meta() -> Option<ServerMeta> {
-    let path = paths::server_meta_path().ok()?;
+    let path = paths::runtime_dir_path().ok()?.join("server.json");
     let bytes = std::fs::read(path).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
@@ -1204,6 +1288,20 @@ mod tests {
 
     use super::*;
     use crate::app::test_support::test_services;
+
+    /// 7.0: only this user's processes may talk to the server.
+    #[test]
+    fn a_peer_of_another_uid_is_refused() {
+        assert!(peer_allowed(Some(501), 501));
+        assert!(!peer_allowed(Some(0), 501), "not even root");
+        assert!(!peer_allowed(Some(502), 501));
+        assert!(!peer_allowed(None, 501), "an unreadable peer is refused");
+        let (a, _b) = UnixStream::pair().unwrap();
+        // SAFETY: geteuid has no preconditions.
+        let me = unsafe { libc::geteuid() };
+        assert_eq!(peer_uid(&a), Some(me));
+        assert!(peer_allowed(peer_uid(&a), me));
+    }
 
     fn caps() -> TermCaps {
         TermCaps {

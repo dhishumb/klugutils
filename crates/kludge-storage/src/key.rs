@@ -1,0 +1,771 @@
+//! The store's key (7.0): 32 random bytes per data dir, kept in the macOS
+//! Keychain as a generic password (service [`KEYCHAIN_SERVICE`], account
+//! [`keychain_account`]), handed to SQLCipher as a raw key
+//! (`PRAGMA key = "x'<64 hex>'"`, no passphrase KDF).
+//!
+//! Who supplies it is a [`KeyProvider`]:
+//!
+//! - **release builds**: the Keychain only ([`platform_provider`], which
+//!   `main` installs). `KLUDGE_TEST_DB_KEY` is ignored.
+//! - **debug builds**: `KLUDGE_TEST_DB_KEY=<64 hex>` when set (no
+//!   Keychain call at all), else the Keychain - except from a test binary
+//!   (an executable under `target/*/deps/`), which never reaches it.
+//! - **a process that installed nothing** (every test binary - only
+//!   kludge-core's `main` installs one): debug builds use
+//!   `KLUDGE_TEST_DB_KEY` or the fixed [`TEST_DB_KEY_HEX`]; a release
+//!   build refuses. So no test ever reaches the Keychain, and a release
+//!   binary never opens a store without the real key.
+//!
+//! No Keychain (another platform, an SSH session, a locked keychain, a
+//! denied prompt) is one line ([`KEYCHAIN_UNAVAILABLE`]) and a closed
+//! store: never a plaintext fallback, never a key file.
+//!
+//! A key is minted only for a missing store or a plaintext one about to
+//! be encrypted ([`mint`]); an encrypted store whose key is missing or
+//! does not open it is refused ([`KEY_MISSING`] / [`KEY_WRONG`]) and the
+//! item is never overwritten.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+/// The Keychain service every kludge key lives under.
+pub const KEYCHAIN_SERVICE: &str = "dev.dhishumb.kludge";
+
+/// The account of the default data dir (`~/.kludge` of the real home).
+pub const DEFAULT_ACCOUNT: &str = "db-key";
+
+/// The debug-only override: 64 hex digits, used instead of the Keychain.
+pub const TEST_KEY_ENV: &str = "KLUDGE_TEST_DB_KEY";
+
+/// The fixed key of test processes (and what tests that spawn the
+/// binary put in `KLUDGE_TEST_DB_KEY`). Not a secret: it never opens a
+/// real store - a release build never uses it.
+pub const TEST_DB_KEY_HEX: &str =
+    "6b6c756467652074657374206b6579202d206e6f742061207365637265742121";
+
+/// No Keychain here: printed as is (`<why>` filled in), exit 1.
+pub const KEYCHAIN_UNAVAILABLE: &str = "kludge: the store key is in the macOS Keychain, which is unavailable here (<why>); the store stays closed";
+
+/// A plaintext store while an older server holds it: exit 1.
+pub const OLDER_SERVER_RUNNING: &str = "kludge: the store needs a one-time encryption, but kludge server <old version> is still running; run: kludge server restart";
+
+/// An encrypted store and no Keychain item for its account: exit 1.
+pub const KEY_MISSING: &str = "kludge: the store is encrypted but this Mac's Keychain has no key for it (account <account>); restore it with: kludge db recover, or kludge db import <export>";
+
+/// An encrypted store the Keychain item's key does not open: exit 1.
+pub const KEY_WRONG: &str = "kludge: this Mac's Keychain key does not open the store (account <account>); restore it with: kludge db recover, or kludge db import <export>";
+
+/// [`KEYCHAIN_UNAVAILABLE`] with its reason.
+pub fn keychain_unavailable_line(why: &str) -> String {
+    KEYCHAIN_UNAVAILABLE.replace("<why>", why)
+}
+
+/// [`OLDER_SERVER_RUNNING`] naming the running server's version.
+pub fn older_server_line(version: &str) -> String {
+    OLDER_SERVER_RUNNING.replace("<old version>", version)
+}
+
+/// [`KEY_MISSING`] naming the account.
+pub fn key_missing_line(account: &str) -> String {
+    KEY_MISSING.replace("<account>", account)
+}
+
+/// [`KEY_WRONG`] naming the account.
+pub fn key_wrong_line(account: &str) -> String {
+    KEY_WRONG.replace("<account>", account)
+}
+
+// -----------------------------------------------------------------
+// The key
+// -----------------------------------------------------------------
+
+/// A store key: 32 bytes. `Debug` prints `DbKey(****)`; zeroed on drop.
+#[derive(Clone)]
+pub struct DbKey([u8; 32]);
+
+impl DbKey {
+    /// A key from its bytes.
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    /// A key from 64 hex digits (either case); `None` otherwise.
+    pub fn from_hex(hex: &str) -> Option<Self> {
+        let hex = hex.trim().as_bytes();
+        if hex.len() != 64 {
+            return None;
+        }
+        let mut out = [0u8; 32];
+        for (i, pair) in hex.chunks(2).enumerate() {
+            let hi = (pair[0] as char).to_digit(16)?;
+            let lo = (pair[1] as char).to_digit(16)?;
+            out[i] = (hi * 16 + lo) as u8;
+        }
+        Some(Self(out))
+    }
+
+    /// The fixed test key ([`TEST_DB_KEY_HEX`]).
+    pub fn test_key() -> Self {
+        Self::from_hex(TEST_DB_KEY_HEX).expect("the test key is 64 hex digits")
+    }
+
+    /// 32 fresh random bytes (`SecRandomCopyBytes` on macOS,
+    /// `/dev/urandom` elsewhere).
+    pub fn generate() -> Result<Self, KeyError> {
+        let mut b = [0u8; 32];
+        fill_random(&mut b).map_err(|e| KeyError(format!("no random bytes: {e}")))?;
+        let k = Self(b);
+        zero(&mut b);
+        Ok(k)
+    }
+
+    /// The bytes as 64 lowercase hex digits (zeroed when dropped).
+    pub fn hex(&self) -> Secret {
+        const D: &[u8; 16] = b"0123456789abcdef";
+        let mut s = String::with_capacity(64);
+        for b in self.0 {
+            s.push(D[(b >> 4) as usize] as char);
+            s.push(D[(b & 15) as usize] as char);
+        }
+        Secret(s)
+    }
+
+    /// SQLCipher's raw-key literal `x'<64 hex>'`.
+    pub fn raw_literal(&self) -> Secret {
+        Secret(format!("x'{}'", self.hex().as_str()))
+    }
+
+    /// Equal keys, compared without an early exit.
+    pub fn same_as(&self, other: &DbKey) -> bool {
+        self.0
+            .iter()
+            .zip(other.0.iter())
+            .fold(0u8, |acc, (a, b)| acc | (a ^ b))
+            == 0
+    }
+}
+
+impl std::fmt::Debug for DbKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DbKey(****)")
+    }
+}
+
+impl Drop for DbKey {
+    fn drop(&mut self) {
+        zero(&mut self.0);
+    }
+}
+
+/// Text derived from a key (its hex, the `PRAGMA key` statement): zeroed
+/// on drop, `Debug` redacted.
+pub struct Secret(String);
+
+impl Secret {
+    /// Wrap text that holds key material.
+    pub(crate) fn new(s: String) -> Self {
+        Self(s)
+    }
+
+    /// The text.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret(****)")
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        // SAFETY: zero bytes are valid UTF-8, and the String is dropped next.
+        zero(unsafe { self.0.as_bytes_mut() });
+    }
+}
+
+/// Overwrite `b` with zeros in a way the optimizer keeps.
+pub(crate) fn zero(b: &mut [u8]) {
+    for x in b.iter_mut() {
+        // SAFETY: `x` is a valid, aligned `&mut u8`.
+        unsafe { std::ptr::write_volatile(x, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+#[cfg(target_os = "macos")]
+fn fill_random(b: &mut [u8]) -> std::io::Result<()> {
+    security_framework::random::SecRandom::default().copy_bytes(b)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn fill_random(b: &mut [u8]) -> std::io::Result<()> {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")?.read_exact(b)
+}
+
+// -----------------------------------------------------------------
+// Providers
+// -----------------------------------------------------------------
+
+/// Why a provider could not answer: the `<why>` of
+/// [`KEYCHAIN_UNAVAILABLE`] (`no Keychain on this platform`, `keychain
+/// locked`, `access denied`, `OSStatus <n>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyError(pub String);
+
+/// Where store keys live, one per Keychain account.
+pub trait KeyProvider: Send + Sync {
+    /// The key stored for `account`; `None` when there is no item.
+    fn get(&self, account: &str) -> Result<Option<DbKey>, KeyError>;
+    /// Store a new item for `account`. Only [`mint`] calls it, and only
+    /// after [`get`](Self::get) found none.
+    fn set(&self, account: &str, key: &DbKey) -> Result<(), KeyError>;
+    /// Where the key is, for `kludge db list`: `Keychain
+    /// dev.dhishumb.kludge/<account>` / `test key`.
+    fn describe(&self, account: &str) -> String;
+    /// A fixed, public key (tests, `KLUDGE_TEST_DB_KEY`): never used for
+    /// the real store ([`DEFAULT_ACCOUNT`]) - `encrypt_migration::prepare`
+    /// refuses.
+    fn is_test_key(&self) -> bool {
+        false
+    }
+}
+
+/// Why a test key does not open the default data dir's store.
+pub const TEST_KEY_REAL_STORE: &str = "kludge: the test key never opens the real store (~/.kludge); point KLUDGE_DB_PATH at a scratch store";
+
+/// One key for every account: the test key, or `KLUDGE_TEST_DB_KEY`'s.
+pub struct FixedKey(DbKey);
+
+impl FixedKey {
+    /// A provider that answers `key` for every account.
+    pub fn new(key: DbKey) -> Self {
+        Self(key)
+    }
+}
+
+impl KeyProvider for FixedKey {
+    fn get(&self, _account: &str) -> Result<Option<DbKey>, KeyError> {
+        Ok(Some(self.0.clone()))
+    }
+    fn set(&self, _account: &str, _key: &DbKey) -> Result<(), KeyError> {
+        Err(KeyError("a fixed test key is never replaced".into()))
+    }
+    fn describe(&self, _account: &str) -> String {
+        "test key".into()
+    }
+    fn is_test_key(&self) -> bool {
+        true
+    }
+}
+
+/// No key anywhere: every call is the reason.
+pub struct Unavailable(pub String);
+
+impl KeyProvider for Unavailable {
+    fn get(&self, _account: &str) -> Result<Option<DbKey>, KeyError> {
+        Err(KeyError(self.0.clone()))
+    }
+    fn set(&self, _account: &str, _key: &DbKey) -> Result<(), KeyError> {
+        Err(KeyError(self.0.clone()))
+    }
+    fn describe(&self, account: &str) -> String {
+        format!(
+            "Keychain {KEYCHAIN_SERVICE}/{account}, unavailable: {}",
+            self.0
+        )
+    }
+}
+
+/// The key for `account`, minting one when there is no item: 32 random
+/// bytes written, then read back and compared. Call it only for a
+/// missing store or a plaintext one about to be encrypted - never for an
+/// encrypted store (the item would then not open it).
+pub fn mint(provider: &dyn KeyProvider, account: &str) -> Result<DbKey, KeyError> {
+    if let Some(k) = provider.get(account)? {
+        return Ok(k);
+    }
+    let fresh = DbKey::generate()?;
+    provider.set(account, &fresh)?;
+    match provider.get(account)? {
+        Some(back) if back.same_as(&fresh) => Ok(back),
+        Some(_) => Err(KeyError(
+            "the key read back differs from the one written".into(),
+        )),
+        None => Err(KeyError("the key written could not be read back".into())),
+    }
+}
+
+// -----------------------------------------------------------------
+// The account rule
+// -----------------------------------------------------------------
+
+/// The Keychain account of a data dir: [`DEFAULT_ACCOUNT`] for the
+/// default one only, else `db-key-<first 12 hex of sha256(data dir)>` -
+/// so a scratch HOME, `KLUDGE_DB_PATH` or an isolated daemon can never
+/// read, overwrite or delete the real item. Both paths canonical.
+pub fn keychain_account(data_dir: &Path, default_dir: Option<&Path>) -> String {
+    if default_dir == Some(data_dir) {
+        return DEFAULT_ACCOUNT.to_string();
+    }
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(data_dir.as_os_str().as_encoded_bytes());
+    let hex: String = digest.iter().take(6).map(|b| format!("{b:02x}")).collect();
+    format!("{DEFAULT_ACCOUNT}-{hex}")
+}
+
+/// The account for the store at `db`: its directory against `~/.kludge`
+/// of the real home directory (the password database's, never `$HOME`:
+/// a scratch `HOME=/tmp/x` is not the default data dir).
+pub fn account_for(db: &Path) -> String {
+    let dir = data_dir_of(db);
+    let default = real_home().map(|h| canonical(&h.join(".kludge")));
+    keychain_account(&canonical(&dir), default.as_deref())
+}
+
+/// The directory holding `db`.
+pub fn data_dir_of(db: &Path) -> PathBuf {
+    match db.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+fn canonical(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+/// This user's home directory from the password database.
+#[cfg(unix)]
+pub fn real_home() -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut out: *mut libc::passwd = std::ptr::null_mut();
+    let mut buf = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: every pointer is valid for the call; `buf` outlives the
+    // reads of `pw`'s strings below.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            libc::geteuid(),
+            &mut pw,
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut out,
+        )
+    };
+    if rc != 0 || out.is_null() || pw.pw_dir.is_null() {
+        return None;
+    }
+    // SAFETY: `pw_dir` is a NUL-terminated string inside `buf`.
+    let dir = unsafe { CStr::from_ptr(pw.pw_dir) };
+    Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())))
+}
+
+#[cfg(not(unix))]
+pub fn real_home() -> Option<PathBuf> {
+    None
+}
+
+// -----------------------------------------------------------------
+// The process's provider and hooks
+// -----------------------------------------------------------------
+
+static PROVIDER: OnceLock<Arc<dyn KeyProvider>> = OnceLock::new();
+static OLDER_SERVER: OnceLock<fn() -> Option<String>> = OnceLock::new();
+static FATAL: OnceLock<fn(&str)> = OnceLock::new();
+
+/// Install the process's key provider (kludge-core's `main`: the
+/// [`platform_provider`]). The first install wins.
+pub fn install_provider(p: Arc<dyn KeyProvider>) {
+    let _ = PROVIDER.set(p);
+}
+
+/// Install the check a plaintext store's migration asks first: the
+/// version of an older server that still holds the store, if one runs.
+pub fn install_older_server_check(f: fn() -> Option<String>) {
+    let _ = OLDER_SERVER.set(f);
+}
+
+/// Install what a refusal line ([`KEYCHAIN_UNAVAILABLE`],
+/// [`OLDER_SERVER_RUNNING`], [`KEY_MISSING`], [`KEY_WRONG`]) does before
+/// the open returns it as an error: the binary prints it and exits 1.
+pub fn install_fatal(f: fn(&str)) {
+    let _ = FATAL.set(f);
+}
+
+pub(crate) fn older_server() -> Option<String> {
+    OLDER_SERVER.get().and_then(|f| f())
+}
+
+pub(crate) fn fatal(line: &str) {
+    if let Some(f) = FATAL.get() {
+        f(line);
+    }
+}
+
+/// The provider this process uses: the installed one, else the default
+/// (debug: `KLUDGE_TEST_DB_KEY`, else the fixed test key; release: none).
+pub fn provider() -> Arc<dyn KeyProvider> {
+    if let Some(p) = PROVIDER.get() {
+        return p.clone();
+    }
+    default_provider()
+}
+
+#[cfg(debug_assertions)]
+fn default_provider() -> Arc<dyn KeyProvider> {
+    env_override().unwrap_or_else(|| Arc::new(FixedKey::new(DbKey::test_key())))
+}
+
+#[cfg(not(debug_assertions))]
+fn default_provider() -> Arc<dyn KeyProvider> {
+    Arc::new(Unavailable("no key provider in this process".into()))
+}
+
+/// `KLUDGE_TEST_DB_KEY`, honoured by debug builds only.
+#[cfg(debug_assertions)]
+fn env_override() -> Option<Arc<dyn KeyProvider>> {
+    let hex = std::env::var(TEST_KEY_ENV).ok().filter(|v| !v.is_empty())?;
+    Some(match DbKey::from_hex(&hex) {
+        Some(k) => Arc::new(FixedKey::new(k)),
+        None => Arc::new(Unavailable(format!("{TEST_KEY_ENV} is not 64 hex digits"))),
+    })
+}
+
+/// What the binary installs: debug builds take `KLUDGE_TEST_DB_KEY`
+/// first; then the macOS Keychain; elsewhere nothing (every open is
+/// [`KEYCHAIN_UNAVAILABLE`]).
+pub fn platform_provider() -> Arc<dyn KeyProvider> {
+    #[cfg(debug_assertions)]
+    if let Some(p) = env_override() {
+        return p;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Arc::new(keychain::Keychain)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Arc::new(Unavailable("no Keychain on this platform".into()))
+    }
+}
+
+/// True in a cargo test binary (`target/<profile>/deps/<name>-<hash>`):
+/// the debug-build guard that keeps every test off the Keychain even if
+/// one installs the platform provider.
+#[cfg(debug_assertions)]
+pub(crate) fn in_test_binary() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().and_then(|d| d.file_name()).map(|n| n == "deps"))
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+mod keychain {
+    //! The macOS Keychain provider.
+    //!
+    //! The item is written as 64 hex digits. The access class
+    //! `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` (never synced,
+    //! readable only while the Mac is unlocked) is honoured on macOS only
+    //! by the data-protection keychain (`kSecUseDataProtectionKeychain`),
+    //! which needs the `keychain-access-groups` entitlement - a
+    //! provisioning-profile entitlement a self-signed binary cannot carry,
+    //! so SecItemAdd answers `errSecMissingEntitlement` (-34018). That
+    //! attempt comes first; on -34018 the item goes in the login keychain
+    //! (file-based: never iCloud-synced; its ACL trusts the binary that
+    //! created it, i.e. the stable `kludge-codesign` signature, and any
+    //! other process gets a prompt). Reads look in the same two places.
+    use super::{DbKey, KEYCHAIN_SERVICE, KeyError, KeyProvider};
+    use security_framework::access_control::{ProtectionMode, SecAccessControl};
+    use security_framework::passwords::{
+        PasswordOptions, generic_password, set_generic_password_options,
+    };
+
+    const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+    const ERR_SEC_MISSING_ENTITLEMENT: i32 = -34018;
+    const LABEL: &str = "kludge store key";
+
+    pub struct Keychain;
+
+    /// The `<why>` of an OSStatus.
+    pub(super) fn why(code: i32) -> String {
+        match code {
+            // errSecInteractionNotAllowed: no UI (SSH, a daemon), locked
+            -25308 => "keychain locked".into(),
+            // errSecAuthFailed, errSecUserCanceled: a denied prompt
+            -25293 | -128 => "access denied".into(),
+            // errSecNoSuchKeychain, errSecNoDefaultKeychain
+            -25294 | -25307 => "no Keychain on this platform".into(),
+            n => format!("OSStatus {n}"),
+        }
+    }
+
+    fn guard() -> Result<(), KeyError> {
+        #[cfg(debug_assertions)]
+        if super::in_test_binary() {
+            return Err(KeyError("a test binary never reaches the Keychain".into()));
+        }
+        Ok(())
+    }
+
+    fn parse(bytes: Vec<u8>) -> Result<Option<DbKey>, KeyError> {
+        let mut bytes = bytes;
+        let out = match bytes.len() {
+            64 => std::str::from_utf8(&bytes).ok().and_then(DbKey::from_hex),
+            32 => {
+                let mut a = [0u8; 32];
+                a.copy_from_slice(&bytes);
+                let k = DbKey::from_bytes(a);
+                super::zero(&mut a);
+                Some(k)
+            }
+            _ => None,
+        };
+        super::zero(&mut bytes);
+        out.map(Some)
+            .ok_or_else(|| KeyError("the Keychain item is not a 32-byte key".into()))
+    }
+
+    impl KeyProvider for Keychain {
+        fn get(&self, account: &str) -> Result<Option<DbKey>, KeyError> {
+            guard()?;
+            let mut dp = PasswordOptions::new_generic_password(KEYCHAIN_SERVICE, account);
+            dp.use_protected_keychain();
+            match generic_password(dp) {
+                Ok(b) => return parse(b),
+                Err(e)
+                    if e.code() == ERR_SEC_ITEM_NOT_FOUND
+                        || e.code() == ERR_SEC_MISSING_ENTITLEMENT => {}
+                Err(e) => return Err(KeyError(why(e.code()))),
+            }
+            let login = PasswordOptions::new_generic_password(KEYCHAIN_SERVICE, account);
+            match generic_password(login) {
+                Ok(b) => parse(b),
+                Err(e) if e.code() == ERR_SEC_ITEM_NOT_FOUND => Ok(None),
+                Err(e) => Err(KeyError(why(e.code()))),
+            }
+        }
+
+        fn set(&self, account: &str, key: &DbKey) -> Result<(), KeyError> {
+            guard()?;
+            let hex = key.hex();
+            let mut dp = PasswordOptions::new_generic_password(KEYCHAIN_SERVICE, account);
+            dp.use_protected_keychain();
+            dp.set_access_synchronized(Some(false));
+            dp.set_label(LABEL);
+            if let Ok(ac) = SecAccessControl::create_with_protection(
+                Some(ProtectionMode::AccessibleWhenUnlockedThisDeviceOnly),
+                0,
+            ) {
+                dp.set_access_control(ac);
+            }
+            match set_generic_password_options(hex.as_str().as_bytes(), dp) {
+                Ok(()) => return Ok(()),
+                Err(e) if e.code() == ERR_SEC_MISSING_ENTITLEMENT => {}
+                Err(e) => return Err(KeyError(why(e.code()))),
+            }
+            let mut login = PasswordOptions::new_generic_password(KEYCHAIN_SERVICE, account);
+            login.set_label(LABEL);
+            set_generic_password_options(hex.as_str().as_bytes(), login)
+                .map_err(|e| KeyError(why(e.code())))
+        }
+
+        fn describe(&self, account: &str) -> String {
+            format!("Keychain {KEYCHAIN_SERVICE}/{account}")
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// A provider over a map, recording every `set`; optionally failing.
+    #[derive(Default)]
+    pub(crate) struct FakeKeys {
+        pub items: Mutex<std::collections::HashMap<String, DbKey>>,
+        pub sets: Mutex<Vec<String>>,
+        pub fail_get: Option<String>,
+        pub fail_set: Option<String>,
+        /// `get` answers nothing after a `set` (a write that did not stick).
+        pub forget: bool,
+    }
+
+    impl KeyProvider for FakeKeys {
+        fn get(&self, account: &str) -> Result<Option<DbKey>, KeyError> {
+            if let Some(w) = &self.fail_get {
+                return Err(KeyError(w.clone()));
+            }
+            if self.forget {
+                return Ok(None);
+            }
+            Ok(self.items.lock().unwrap().get(account).cloned())
+        }
+        fn set(&self, account: &str, key: &DbKey) -> Result<(), KeyError> {
+            self.sets.lock().unwrap().push(account.to_string());
+            if let Some(w) = &self.fail_set {
+                return Err(KeyError(w.clone()));
+            }
+            self.items
+                .lock()
+                .unwrap()
+                .insert(account.to_string(), key.clone());
+            Ok(())
+        }
+        fn describe(&self, account: &str) -> String {
+            format!("fake {account}")
+        }
+    }
+
+    #[test]
+    fn debug_never_shows_the_bytes() {
+        let k = DbKey::test_key();
+        let shown = format!("{k:?} {:?} {:?}", k.hex(), k.raw_literal());
+        assert_eq!(shown, "DbKey(****) Secret(****) Secret(****)");
+        assert!(!shown.contains(&TEST_DB_KEY_HEX[..8]));
+    }
+
+    #[test]
+    fn hex_round_trips_and_bad_hex_is_refused() {
+        let k = DbKey::test_key();
+        assert_eq!(k.hex().as_str(), TEST_DB_KEY_HEX);
+        assert!(
+            DbKey::from_hex(&TEST_DB_KEY_HEX.to_uppercase())
+                .unwrap()
+                .same_as(&k)
+        );
+        assert!(DbKey::from_hex("abc").is_none());
+        assert!(DbKey::from_hex(&"zz".repeat(32)).is_none());
+        assert_eq!(k.raw_literal().as_str(), format!("x'{TEST_DB_KEY_HEX}'"));
+        let a = DbKey::generate().unwrap();
+        let b = DbKey::generate().unwrap();
+        assert!(!a.same_as(&b));
+    }
+
+    #[test]
+    fn the_account_is_db_key_for_the_default_dir_only() {
+        let home = Path::new("/Users/someone/.kludge");
+        assert_eq!(keychain_account(home, Some(home)), "db-key");
+        let other = keychain_account(Path::new("/tmp/scratch/.kludge"), Some(home));
+        assert!(other.starts_with("db-key-"), "{other}");
+        assert_eq!(other.len(), "db-key-".len() + 12);
+        assert!(
+            other["db-key-".len()..]
+                .chars()
+                .all(|c| c.is_ascii_hexdigit())
+        );
+        // Stable, and different per dir.
+        assert_eq!(
+            other,
+            keychain_account(Path::new("/tmp/scratch/.kludge"), Some(home))
+        );
+        assert_ne!(
+            other,
+            keychain_account(Path::new("/tmp/scratch2/.kludge"), Some(home))
+        );
+        // No known home: never the default account.
+        assert_ne!(keychain_account(home, None), "db-key");
+        // sha256("/tmp/scratch/.kludge")[..6], computed independently.
+        assert_eq!(other, "db-key-ca6e41c63238");
+    }
+
+    #[test]
+    fn a_scratch_home_is_not_the_default_data_dir() {
+        let dir = std::env::temp_dir().join(format!("kludge-key-acct-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_ne!(account_for(&dir.join("kludge.db")), DEFAULT_ACCOUNT);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mint_writes_then_reads_back_and_reuses_an_item() {
+        let p = FakeKeys::default();
+        let k = mint(&p, "db-key-x").unwrap();
+        assert_eq!(*p.sets.lock().unwrap(), vec!["db-key-x".to_string()]);
+        let again = mint(&p, "db-key-x").unwrap();
+        assert!(again.same_as(&k));
+        assert_eq!(
+            p.sets.lock().unwrap().len(),
+            1,
+            "an item is reused, never rewritten"
+        );
+    }
+
+    #[test]
+    fn mint_fails_when_the_write_or_the_read_back_fails() {
+        let p = FakeKeys {
+            fail_set: Some("access denied".into()),
+            ..Default::default()
+        };
+        assert_eq!(mint(&p, "a").unwrap_err().0, "access denied");
+        let p = FakeKeys {
+            forget: true,
+            ..Default::default()
+        };
+        assert!(mint(&p, "a").unwrap_err().0.contains("read back"));
+        let p = FakeKeys {
+            fail_get: Some("keychain locked".into()),
+            ..Default::default()
+        };
+        assert_eq!(mint(&p, "a").unwrap_err().0, "keychain locked");
+        assert!(p.sets.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_pinned_lines_are_verbatim() {
+        assert_eq!(
+            keychain_unavailable_line("keychain locked"),
+            "kludge: the store key is in the macOS Keychain, which is unavailable here (keychain locked); the store stays closed"
+        );
+        assert_eq!(
+            older_server_line("6.15.0"),
+            "kludge: the store needs a one-time encryption, but kludge server 6.15.0 is still running; run: kludge server restart"
+        );
+        assert_eq!(
+            key_missing_line("db-key"),
+            "kludge: the store is encrypted but this Mac's Keychain has no key for it (account db-key); restore it with: kludge db recover, or kludge db import <export>"
+        );
+        assert_eq!(
+            key_wrong_line("db-key-0123456789ab"),
+            "kludge: this Mac's Keychain key does not open the store (account db-key-0123456789ab); restore it with: kludge db recover, or kludge db import <export>"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn keychain_reasons_name_the_status() {
+        assert_eq!(keychain::why(-25308), "keychain locked");
+        assert_eq!(keychain::why(-25293), "access denied");
+        assert_eq!(keychain::why(-128), "access denied");
+        assert_eq!(keychain::why(-99), "OSStatus -99");
+    }
+
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    #[test]
+    fn a_test_binary_never_reaches_the_keychain() {
+        assert!(in_test_binary());
+        // The guard answers before any Security call is made.
+        let e = keychain::Keychain.get("db-key-guard-test").unwrap_err();
+        assert!(e.0.contains("test binary"), "{e:?}");
+        let e = keychain::Keychain
+            .set("db-key-guard-test", &DbKey::test_key())
+            .unwrap_err();
+        assert!(e.0.contains("test binary"), "{e:?}");
+    }
+
+    #[test]
+    fn an_uninstalled_process_uses_the_test_key_in_debug() {
+        // Test binaries install nothing.
+        if cfg!(debug_assertions) && std::env::var(TEST_KEY_ENV).is_err() {
+            let k = provider().get("anything").unwrap().unwrap();
+            assert!(k.same_as(&DbKey::test_key()));
+            assert_eq!(provider().describe("x"), "test key");
+        }
+    }
+}

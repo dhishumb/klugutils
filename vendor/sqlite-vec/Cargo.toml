@@ -7,6 +7,11 @@
 # (`SQLITE_VEC_ENABLE_DISKANN=0`, `SQLITE_VEC_ENABLE_RESCORE=0`) - kludge
 # uses vec0's flat (exact) KNN only. The upstream dev-dependency and its
 # smoke test are dropped (kludge-storage's tests cover the extension).
+# kludge 7.0: the package's copies of `sqlite3.h` / `sqlite3ext.h` are
+# gone; `build.rs` compiles against libsqlite3-sys's (the SQLCipher
+# amalgamation the store links), which is why that crate is a dependency
+# here - its build-script metadata, `DEP_SQLITE3_INCLUDE`, reaches only
+# direct dependents.
 # Drop this directory for the crates.io package once a release builds.
 [package]
 name = "sqlite-vec"
@@ -23,6 +28,9 @@ name = "sqlite_vec"
 path = "src/lib.rs"
 
 [dependencies]
+# Only for `DEP_SQLITE3_INCLUDE` (build.rs). No features: kludge-storage
+# picks them (bundled SQLCipher) and Cargo unifies.
+libsqlite3-sys = "0.35"
 
 [build-dependencies]
 cc = "1.0"

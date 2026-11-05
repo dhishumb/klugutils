@@ -96,7 +96,7 @@ one consistent interface:
 | TUI framework        | `ratatui` 0.30              |                                         |
 | Terminal backend     | `crossterm` 0.29            |                                         |
 | Error reporting      | `color-eyre` 0.6            |                                         |
-| Storage (KV + vec + text) | `rusqlite` 0.37 (`bundled`) | All persistence: one file, `~/.kludge/kludge.db` (WAL). KV tables are `tbl` values of one `kv(tbl, key, value)` table; see `crates/kludge-storage/CLAUDE.md` |
+| Storage (KV + vec + text) | `rusqlite` 0.37 (`bundled-sqlcipher`: SQLCipher 4.6.1 over CommonCrypto on macOS, `bundled-sqlcipher-vendored-openssl` elsewhere) + `security-framework` 3.7 | All persistence: one encrypted file, `~/.kludge/kludge.db` (WAL; 7.0), keyed by a raw 32-byte key in the macOS Keychain (service `dev.dhishumb.kludge`, account `db-key`; any other data dir `db-key-<12 hex>`); a plaintext 6.x file is converted on the first open. KV tables are `tbl` values of one `kv(tbl, key, value)` table; see `crates/kludge-storage/CLAUDE.md` |
 | Vector search        | `sqlite-vec` 0.1.10-alpha.4, **vendored** in `vendor/sqlite-vec` | One `vec0` table per vector table (`distance_metric=cosine`, exact KNN). Vendored because the crates.io package misses two of its C files; built with DiskANN / rescore off |
 | Full-text search     | SQLite FTS5 (in the bundled SQLite) | `fts_notes` (Notes `/`, the DB view's `/` on `notes/items`), `fts_http_history` (HTTP history `/`, bodies included), `fts_kg_symbols` (the code index's symbols); kept in step by the store itself. `fts_kg_chunks` (the code chunks' text, the full-text half of the hybrid search) is fed by the index run, dropped with its vector by the store |
 | HTTP                 | `reqwest` 0.12 (rustls)     | HTTP client tab + ollama / openai-compat / azure-oauth chat + embeddings |
@@ -291,7 +291,8 @@ to the server, spawning a detached one first if nothing is listening.
 | `kl http ls [collection[/folder]]` / `show <path> [--reveal]` / `send <path> [-i] [--fail] [--provider <name>]` / `token <path>` / `token --preset <PREFIX>` / `presets` / `curl <path>` / `code <path> --lang py\|js\|go\|rust\|httpie` / `history [-n 20] [query] [--reveal]` / `history show <id> [--reveal]` / `providers [filter]` / `providers show <name>` | Quick access (`kl http` alone is still the tab; `docs/plans/cli-quick-access.md`): the tree as `METHOD  collection/folder/name  url` (`--json` rows add `collection`, `folder`, `name`: a name may hold `/`, never split `path`); a request as it goes on the wire (`{{KEY}}` resolved, secrets masked unless `--reveal`); a send through the tab's own pipeline (status to stderr, body to stdout - pretty on a terminal, as received when piped; exit 1 on a failed check, or a non-2xx with `--fail`; recorded in the history); the bearer token its preset / OAuth / Bearer auth gives (cached like a send; `--preset` a preset's token with no request, the same cache); the profile's presets (`PREFIX  grant  host  expiry`, never fetches); the tab's `yc` / `yC`; the history (a query reaches response bodies through `fts_http_history`), masked as `show` masks unless `--reveal` - credential and secret-named request / response headers (`Authorization: Bearer ********`, `Cookie`, `Set-Cookie`, `is_secret_key`: `kludge_storage::is_secret_header`), secret query values, a JSON body's secret fields by `mask_value`'s rule (in place, layout kept), other bodies and the list's snippet by `mask_text` - with `"masked": true\|false` in the JSON and a stderr note; the `[http.providers]` names from Valkey and the body the tab would fill (`(needs the Cloud addon)` without it). Every verb: `--profile` / `--env` (default `[profiles] active`), `--var K=V` (in memory), `--json`, exit 0 / 1 / 2 (`kludge-core/src/cli_out.rs`, the shared contract). Store read directly, no server needed; writes only the token cache and the send's history row (feature `tab-http`) |
 | `kl http hurl <path\|collection[/folder]> [-o file] [--run [-- hurl args]]` | The request(s) as a [hurl](https://hurl.dev) file: `{{KEY}}` kept, auth over variables (`Authorization: Bearer {{kludge_token}}`, `[BasicAuth]`, a literal credential as `{{kludge_password}}` / `{{kludge_api_key}}` / `{{kludge_secret}}`), checks as `[Asserts]`, `vars:post-response` as `[Captures]`; scripts, Digest / NTLM / SigV4 and checks hurl cannot say become `#` comments with one stderr warning each; the file holds no profile value. `--run` runs `hurl --test` on it with the profile's values and a fresh token in a 0600 variables file (removed afterwards, never argv) and the profile's `[env]` part; exit 1 when hurl fails or is missing (`hurl not on PATH (brew install hurl)`) (feature `tab-http`) |
 | `kludge embeddings check [--json]` | Is the embedder working, and does every vector table hold its vectors? Builds the embedder from `[router.embeddings]` in this process (as `kg search`: the bundled model loads here), embeds one probe, prints the identity (`bundled bge-small-en-v1.5 (384-dim)`), the probe's time, one line per vector table (`notes/items  3 rows  768-dim  nomic-embed-text  MISMATCH - ...` / `... ok`; a table with no record of its model reads `unknown`) and a `verdict:` line; exit 1 on a failed probe or a mismatch with a `fix:` line (`kludge fetch-models`, a config edit, or the server's own re-embed). A running server is asked first (its `ServerStatus::json`): a table it converts reads `re-embedding n/m` (JSON `verdict: "reembedding"`, `progress: {done, total}`), and the verdict is `reembedding` - `verdict: re-embedding by the server: n/m`, `fix: null`, exit 0; with no server the same store is `mismatch` with the fix, exit 1. JSON `{embedder, probe, tables: [{table, rows, dim, model, backend, verdict, detail, state, progress}], verdict, fix, server}`. `cli_out` contract; read-only (`embeddings_cmd.rs`) |
-| `kludge db list\|delete\|drop\|compact\|clear-history\|clear-index\|vacuum` | Clean the store (`compact` = free pages back, no table = `VACUUM`; `list` adds the full-text indexes, the file size and each vector table's dimension and model); destructive ones print the plan and need `y` / `--yes` (a `drop` with rows: the name typed; `config/docs` / `env/profiles`: `--force`); writes go through the server (`ClientMsg::DbOp`) when one runs |
+| `kludge db list\|delete\|drop\|compact\|clear-history\|clear-index\|vacuum` | Clean the store (`compact` = free pages back, no table = `VACUUM`; `list` adds the full-text indexes, the file size, each vector table's dimension and model, and `store: encrypted (SQLCipher <ver>, key: Keychain dev.dhishumb.kludge/<account>)`); destructive ones print the plan and need `y` / `--yes` (a `drop` with rows: the name typed; `config/docs` / `env/profiles`: `--force`); writes go through the server (`ClientMsg::DbOp`) when one runs |
+| `kludge db export <file> [--json]` / `import <file> [--replace] [--json]` | Move the store to a new Mac (7.0; Pluck's "Move to a new Mac"); the Keychain key never leaves this one. `export`: the store re-encrypted under a passphrase (SQLCipher passphrase mode, default KDF, the passphrase a bound parameter), `0600`, a temp file linked into place (an existing `<file>`: exit 1), reopened and checked (`integrity_check`, row counts); fine while a server runs; `exported: <file> (<N> tables, <M> rows)`, JSON `{file, tables, rows}`. `import`: refused while a server runs (`kludge: db import needs the server stopped; run: kludge server stop`); a wrong passphrase changes nothing (`kludge: db import: wrong passphrase or not a kludge export`); a store holding user data (notes, HTTP collections / history, filled or added profiles, saved config docs, Valkey connections, kg roots - not what a start writes) needs `--replace`, which keeps it as `kludge.db.before-import-<UTC stamp>` (`0600`, still under its key); re-encrypted under this Mac's key (minted, written, read back when there is none), counts checked, renamed in; `imported: <file> (<N> tables, <M> rows)`, JSON `{file, tables, rows, backup}`. The passphrase: `/dev/tty` with echo off when stdin is a terminal (twice for export), else one stdin line; 12+ characters (exit 2); never argv / env / output. Every line a pub const in `kludge_storage::transfer`; `cli_out` contract (`db_transfer.rs`) |
 | `kludge db rows <table> [--prefix <key>] [-n 200] [--after <key>] [--json]` / `get <table> <key> [--reveal] [--json]` | Read-only peeks for scripts (Pluck): rows in key order as `key  bytes  preview` (one line, 120 chars, `...`), `next: <key>` while more follow (`--after` pages; JSON `{table, rows: [{key, bytes, preview, masked}], next}`); one value pretty (JSON, else text, else `(binary, N bytes)`; JSON `{table, key, value, masked, bytes}`). A non-text key reads / is typed `hex:<hex>`; a vector table's key is the id, its value the payload (no embedding); a full-text index is refused (`fts_notes is a full-text index, not a table`). Secrets masked by `kludge_storage::mask_value` - the DB view's rule too (`MASKED_TABLES` strings; any `{key, value}` object - profile vars, HTTP headers / params - by `kludge_profiles::is_masked_var`; any `is_secret_key` field; `env/profiles` cookie values) - unless `get --reveal`. `SqliteStore::open_read_only`, never the server; `cli_out` contract (exit 0 / 1 / 2) |
 
 Socket lives at `$XDG_RUNTIME_DIR/kludge/server.sock`, falling back to
@@ -318,9 +319,10 @@ single-controller, so two clients launching one would collide.
 
 ### Config lives in the database
 
-`~/.kludge/` holds no config file (v3.8+): `kludge.db` (4.0+; a
-`lance.bak-<time>/` beside it is a 4.0..=6.0.1 start's migration of the
-3.x store, kept as a backup - this build reads neither it nor a live
+`~/.kludge/` holds no config file (v3.8+): `kludge.db` (4.0+, SQLCipher
+since 7.0; a `lance.bak-<time>/` beside it was a 4.0..=6.0.1 start's
+migration of the 3.x store, kept as a backup until 7.0's encryption
+removes it - this build reads neither it nor a live
 `lance/` or pre-v2 sled `db/`, and refuses to start over one with no
 `kludge.db`: `kludge-core` `legacy_store.rs`), `models/`, `run/`, `server.log`, `imported/`. The documents `config`, `keymaps`, `debug`,
 `rules` and `profile:<name>` are rows of `config/docs` (TOML text,
@@ -361,7 +363,10 @@ on the view.
   covered / excluded sites is in `docs/guides/profiles.md`.
 - **A secret value is never in argv, never printed without `--reveal`,
   never logged.** A CLI verb that takes one reads it from stdin (`kludge
-  profile set`; a terminal stdin is refused, never prompted); one that
+  profile set`; a terminal stdin is refused, never prompted - the one
+  exception is a passphrase: `kludge db export` / `import` prompt for it
+  on `/dev/tty` with echo off; passphrases are prompted, values never);
+  one that
   shows values masks secrets as `MASK` (`********`) by the `http show`
   rule - flagged or `is_secret_key`, an empty value hiding nothing -
   unless `--reveal`; output, server log lines and `Debug`s name keys
@@ -377,6 +382,21 @@ on the view.
   test. A new network call, process, clipboard write, listener or file
   outside `~/.kludge` adds its row to `docs/security.md`;
   `scripts/secret-scan.sh` checks the history.
+- **The store is SQLCipher; tests use the test key, never the
+  Keychain.** Every connection's first statement is `PRAGMA key`
+  (`kludge_storage::key`, `encrypt_migration`); a release binary keys
+  from the Keychain only. Only `main` installs the Keychain provider
+  (`store_key.rs`), so a test binary keeps the fixed debug test key; a
+  test that runs a kludge binary passes `KLUDGE_TEST_DB_KEY`
+  (`key::TEST_KEY_ENV` / `TEST_DB_KEY_HEX`; debug builds only) and an
+  isolated `KLUDGE_DB_PATH` / `XDG_RUNTIME_DIR`. The test key never
+  opens a store in the real `~/.kludge`, the Keychain code refuses
+  inside a test binary, and `store_key::tests` fails on a provider
+  installed anywhere else. A key is minted only for a missing or a
+  plaintext store, never over an encrypted one. Anything that copies
+  the database (`VACUUM`, an export) produces an encrypted file.
+  Creating, importing or trusting a certificate, and any real-Keychain
+  run (`scripts/keychain-proof.sh`), need the owner's OK.
 - **Split shared state from view state.** `ChatPane` holds the
   conversation; `ChatView` holds the half-typed input, the scroll
   position and the context queued for the turn this session is about to

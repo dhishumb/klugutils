@@ -3,9 +3,10 @@
 //! Three trait surfaces — [`KvStore`] for byte-level namespaced KV
 //! tables, [`VectorStore`] for embedding-indexed tables and
 //! [`TextSearch`] for the full-text indexes beside some of them. All are
-//! satisfied by [`SqliteStore`]: one SQLite file (`~/.kludge/kludge.db`)
-//! with sqlite-vec for the vectors and FTS5 for the text. [`open`] is
-//! how the server and the CLI get it.
+//! satisfied by [`SqliteStore`]: one SQLCipher file (`~/.kludge/kludge.db`,
+//! keyed from the macOS Keychain - [`key`]) with sqlite-vec for the
+//! vectors and FTS5 for the text. [`open`] is how the server and the CLI
+//! get it.
 //!
 //! The trait API is **sync**: a row-at-a-time SQLite call takes
 //! microseconds, so the render loop's neighbours (key handlers,
@@ -13,12 +14,15 @@
 
 mod cloud_creds;
 mod config_store;
+pub mod encrypt_migration;
 mod env_store;
 pub mod fts;
+pub mod key;
 mod mask;
 mod opening;
 mod sqlite_store;
 mod traits;
+pub mod transfer;
 pub mod vec_meta;
 
 pub use cloud_creds::{
@@ -40,11 +44,12 @@ pub use env_store::{
     to_sectioned_dotenv,
 };
 pub use fts::{CODER_CHUNKS_TABLE, KG_CHUNKS_TEXT, KG_SYMBOLS_TABLE};
+pub use key::DbKey;
 pub use mask::{
     Masked, SECRET_FILE_WITHHELD, Shown, is_secret_header, is_secret_path, mask_query, mask_text,
     mask_value, shown_value,
 };
-pub use opening::{OpenedStore, open, open_at};
+pub use opening::{OpenedStore, open, open_at, open_at_with_key, resolve_key};
 pub use sqlite_store::{SCHEMA_VERSION, SqliteStore, default_db_path};
 pub use traits::{
     CompactReport, KvHandle, KvStore, Replaced, SearchHit, StorageError, StorageResult, TableStats,

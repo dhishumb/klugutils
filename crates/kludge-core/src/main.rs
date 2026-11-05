@@ -11,6 +11,7 @@ mod completions;
 mod config_cmd;
 mod config_hub;
 mod db_cmd;
+mod db_transfer;
 mod debug_cmd;
 mod edit_args;
 mod embeddings_cmd;
@@ -45,6 +46,7 @@ mod search;
 mod server;
 mod session_switch;
 mod slm_cmd;
+mod store_key;
 mod sysmon;
 mod term;
 mod update_check;
@@ -59,12 +61,19 @@ use ratatui_image::picker::{Picker, ProtocolType};
 use runtime::Runtime;
 
 fn main() -> color_eyre::Result<()> {
+    // 7.0: kludge's own files are owner-only by explicit modes and the
+    // start's `tighten_data_dir`, not by a process umask: a umask would be
+    // inherited by every child (the inline shell, git, `!sh`, builds) and
+    // make the files they create in the user's repos 0600.
     color_eyre::install()?;
     install_tty_signal_ignores();
 
     // One-shot subcommands run before the TUI starts.
     let kl = invoked_as_kl(&std::env::args().next().unwrap_or_default());
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // The store's key (the Keychain) and the data dir's modes.
+    store_key::install(args.first().map(String::as_str) != Some("__complete"));
+    paths::tighten_data_dir();
     // `kl <tab>`: one argument that names a tab wins over a subcommand
     // (`kl notes` is the Notes tab; `kludge notes` the subcommand), but a
     // file of that name here is edited. `kludge <file>[:line[:col]] ...`

@@ -6,6 +6,104 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+7.0.0 material (the store's format changes: older builds cannot read it).
+
+Upgrading: `git checkout v7.0.0 && ./scripts/install.sh --upgrade && kludge server restart`. The first start encrypts the store by itself (one line, `store encrypted: N tables, M rows`). Older builds cannot read the new store, so there is no way back except `kludge db export` from 7.0 and an older build's empty store. `install.sh` signs the binary with a `kludge-codesign` identity it creates once (one Keychain / password prompt), so later rebuilds open the store without a prompt.
+
+### Changed
+
+- **The store is SQLCipher 4** (security baseline W2,
+  `docs/plans/security-baseline.md`). `~/.kludge/kludge.db` is encrypted
+  (AES-256, HMAC-SHA512 per page; the WAL too) with a raw 32-byte key
+  kept in the macOS Keychain as a generic password, service
+  `dev.dhishumb.kludge`, account `db-key` (any other data dir -
+  `KLUDGE_DB_PATH`, a scratch HOME, an isolated daemon - gets
+  `db-key-<12 hex of sha256(dir)>`, so it can never read or overwrite
+  the real item). rusqlite builds `bundled-sqlcipher` on macOS against
+  CommonCrypto (no OpenSSL linked), `bundled-sqlcipher-vendored-openssl`
+  elsewhere (CI); vendor/sqlite-vec compiles against libsqlite3-sys's
+  SQLCipher `sqlite3.h` (its own copies are gone). The key is minted
+  only for a missing store or a plaintext one being converted - written,
+  then read back - and an encrypted store whose item is missing, or
+  whose item does not open it, is refused with a `kludge db recover` /
+  `kludge db import` hint, the item never overwritten. No Keychain (Linux,
+  SSH, a locked keychain, a denied prompt): one line, exit 1, the store
+  stays closed - never plaintext, never a key file. The item is tried
+  first in the data-protection keychain as
+  `WhenUnlockedThisDeviceOnly`; a self-signed binary cannot carry the
+  entitlement that needs, so it lands in the login keychain (never
+  iCloud-synced; its ACL trusts the `kludge-codesign` signature).
+- **The migration** (`kludge-storage` `encrypt_migration.rs`) runs in
+  every opener - the server, the CLI, the read-only peeks Pluck calls -
+  under a `flock` on `kludge.db.lock`; refused while an older server
+  holds the store (`... kludge server <version> is still running; run:
+  kludge server restart`); `sqlcipher_export` into `kludge.db.enc-tmp`,
+  checked with the read-back key (`integrity_check`,
+  `cipher_integrity_check`, every table's row count including FTS5 /
+  vec0 shadow tables, a KNN and full-text queries answering as on the
+  plaintext), fsynced, renamed in; the plaintext's `-wal` / `-shm` and
+  every `lance.bak-*` 3.x backup removed. A crash leaves the plaintext
+  and the next start retries; a failed key write keeps the plaintext.
+- **Owner-only files**: kludge's own files are created `0600` (no
+  process umask, which children such as the inline shell and git would
+  inherit); every start makes `~/.kludge` and `run/`, `models/`, `slm/`, `imported/`
+  `0700` and the store, its WAL, `server.log`, `server.json` `0600`
+  (with `KLUDGE_DB_PATH` set: the store's own directory only, nothing in
+  `~/.kludge`). The server closes any connection whose peer uid
+  (`getpeereid` / `SO_PEERCRED`) is not its own, logging the uid only.
+  A server probe no longer creates `~/.kludge/run`.
+- `kludge db list` ends with `store: encrypted (SQLCipher 4.6.1
+  community, key: Keychain dev.dhishumb.kludge/db-key)`. No `--json`
+  and no protocol change.
+- The page cache is 64 MiB per connection (was SQLite's 2 MiB): under
+  SQLCipher a page read from outside the cache is decrypted and
+  HMAC-checked again, and a KNN reads the whole vector table.
+
+### Added
+
+- **`kludge db export <file> [--json]`** / **`kludge db import <file>
+  [--replace] [--json]`**: move the store to a new Mac. The Keychain key
+  never leaves this one: an export is the store re-encrypted under a
+  passphrase (SQLCipher passphrase mode, its default KDF; the
+  passphrase only ever a bound parameter), written `0600` as a temp file
+  and linked in (an existing `<file>` is refused), checked by reopening
+  it with the passphrase; it works while a server runs. Import refuses
+  while a server runs, leaves the store byte-identical on a wrong
+  passphrase, refuses a store holding user data without `--replace`
+  (which keeps it as `kludge.db.before-import-<stamp>`, still encrypted
+  under its key; a fresh store a server start made counts as empty) and
+  re-encrypts under this Mac's key. The passphrase: prompted on
+  `/dev/tty` with echo off (twice for export) when stdin is a terminal,
+  else one line of stdin; 12 characters at least (exit 2); never argv,
+  env, a log line or a `Debug`.
+- `scripts/codesign-lib.sh` (from Pluck): a stable self-signed
+  `kludge-codesign` identity, its key usable by `/usr/bin/codesign` only
+  (`KLUDGE_SKIP_CODESIGN=1`, `KLUDGE_CODESIGN_CERT=<name>`); `install.sh`
+  signs the installed binary and warns when it cannot.
+  `scripts/keychain-proof.sh <scratch>`: the real-Keychain scratch proof
+  (scratch accounts only, deleted on exit).
+- Tests use a fixed test key and never the Keychain: test binaries
+  install no key provider (a debug-only `KLUDGE_TEST_DB_KEY=<64 hex>`
+  covers a spawned debug binary; release builds ignore it), the Keychain
+  code refuses inside a test binary, the test key never opens a store in
+  the real `~/.kludge`, and `store_key::tests` fails on a provider
+  installed outside `main` or a spawned kludge without the test key.
+
+### Measured
+
+`measure_encryption_cost` (kludge-storage, `#[ignore]`, release, median
+of 3, plaintext and encrypted runs interleaved, an idle M-series Mac;
+10,000 384-dim vectors, a 24 MB file). With the 64 MiB cache,
+plaintext -> encrypted: open 3.5 -> 4.0 ms (+13%), 5,000 KV writes 73 ->
+145 ms (+99%; each its own transaction, ~29 us a write), 10,000 vector
+inserts 294 -> 392 ms (+33%), 100 KNN 305 -> 182 ms (within noise of
+the plaintext; the bar was +25%), 100 FTS 124 -> 127 ms (+2%); a KNN
+right after a write (every WAL reader's cache is reset) 3.6 -> 23 ms.
+`cipher_memory_security` ON: KNN +94%, FTS +76%, open +127% over
+plaintext, so it stays off. With SQLite's default 2 MiB cache encrypted
+KNN was +681% and FTS +720% (2.25 s / 2.06 s per 100), hence the
+cache.
+
 ### Security (W3 of `docs/plans/security-baseline.md`: egress, logs, history)
 
 - `docs/security.md`: the egress inventory - every network call, spawned

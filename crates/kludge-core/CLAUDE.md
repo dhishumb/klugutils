@@ -2587,3 +2587,47 @@ not); the test `the_sweep_cannot_reach_the_real_os_opener` proves the
 sandbox holds. Spawns that still read the process `PATH` on purpose:
 LSP / ACP servers (shared), `rg` in the search, `git` in the update
 check, kludge-dap's `which` / `xcrun` / `npm`.
+
+## The store's key, file modes, the socket's peer (7.0)
+
+`main` starts with `store_key::install` (no process umask: every child - the inline shell, git, `!sh` - would inherit it and write 0600 files into the user's repos; kludge's own files get explicit modes) (the
+storage crate's `platform_provider` - the Keychain, a debug build's
+`KLUDGE_TEST_DB_KEY` first -, `server::older_server_version` as the
+migration's older-server check, and a fatal hook that prints a pinned
+refusal line and exits 1; `__complete` gets no fatal hook, it stays
+silent) and `paths::tighten_data_dir` (the store's directory `0700` and
+its files `0600`; for the default `~/.kludge` also `server.log`,
+`server.json`, `dap.log`, `install.json` and `run/` `models/` `slm/`
+`imported/` throughout; with `KLUDGE_DB_PATH` set only that directory -
+`paths::tighten`, tests `paths::tests`). `paths::store_home()` is `None`
+under `KLUDGE_DB_PATH` (and in tests), so the legacy config import never
+reads the real `~/.kludge` then; `server_running()` / `server_meta()`
+read `paths::runtime_dir_path()` and create nothing. Test binaries never
+call `store_key::install`, so they keep the fixed test key; the guard
+`store_key::tests::only_main_installs_the_keychain_and_spawned_binaries_get_the_test_key`
+fails on a provider installed elsewhere or a file that runs a kludge
+binary without `TEST_KEY_ENV`. `client::ensure_server_running` resolves
+the key (and encrypts a plaintext store) before it spawns a daemon, so
+a refusal is a line in the terminal, not a dead daemon in the log.
+`serve` sets `SERVING` before it binds (its own socket is never "an
+older server") and closes every connection whose `peer_uid`
+(`getpeereid` / `SO_PEERCRED`) is not its euid (`peer_allowed`, pure;
+test `server::tests::a_peer_of_another_uid_is_refused`), logging the uid
+only. `kludge db list` ends with `SqliteStore::encryption_line`.
+
+`db_transfer.rs` is `kludge db export <file> [--json]` / `kludge db
+import <file> [--replace] [--json]` (routed from `db_cmd::run`; usage in
+`db_cmd::VERBS`, so completions list them): `parse` (pure) -> `Env { db,
+provider, server_running, stamp, older_server }` -> `exec(env, cmd,
+&mut dyn PassInput) -> Out` over `kludge_storage::transfer`. The
+passphrase (`read_passphrase`): a terminal stdin is prompted on
+`/dev/tty` with echo off (`tty::prompt`: termios restored on every path,
+SIGINT / SIGTERM / SIGHUP / SIGQUIT included), twice for export; a piped
+stdin is one line read byte by byte from fd 0 (no std buffer keeps a
+copy), one newline dropped; under 12 characters is exit 2. `import`
+refuses while a server answers before it reads anything. Tests:
+`db_transfer_tests.rs` (scripted input, a fake provider per "Mac":
+export -> import across two, a mismatch / short passphrase, a wrong one
+byte-identical, data without `--replace`, `--replace`'s backup under the
+old key, a running server, `a_fresh_store_after_a_server_start_counts_as_empty`
+over `server::startup_services_on`, the passphrase in no output).

@@ -731,10 +731,19 @@ mod tests {
     #[test]
     #[ignore]
     fn probe_cli_latency() {
-        let bin = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/release/kludge")
-            .canonicalize()
-            .expect("build the release binary first: cargo build --release -p kludge-core");
+        // 7.0: a release binary keys the store from the Keychain only (it
+        // ignores KLUDGE_TEST_DB_KEY), and a test never reaches the
+        // Keychain - so the probe runs a debug binary on the test key
+        // unless KLUDGE_PROBE_BIN names one (a release one then needs the
+        // owner's Keychain item for this scratch account: run by hand).
+        let Some(bin) = std::env::var_os("KLUDGE_PROBE_BIN").map(std::path::PathBuf::from) else {
+            println!(
+                "skipped: set KLUDGE_PROBE_BIN=target/debug/kludge (the test key); a release \
+                 binary needs a Keychain item for the scratch account"
+            );
+            return;
+        };
+        let bin = bin.canonicalize().expect("KLUDGE_PROBE_BIN exists");
         let dir = std::env::temp_dir().join(format!("kludge-probe-cli-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("run")).unwrap();
@@ -923,6 +932,10 @@ mod tests {
             .env("KLUDGE_DB_PATH", db)
             .env("XDG_RUNTIME_DIR", dir.join("run"))
             .env("HOME", dir)
+            .env(
+                kludge_storage::key::TEST_KEY_ENV,
+                kludge_storage::key::TEST_DB_KEY_HEX,
+            )
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
