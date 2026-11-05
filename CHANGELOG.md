@@ -6,6 +6,10 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [6.6.1] — 2026-11-04
+
+Upgrading: `git fetch --tags && git checkout v6.6.1 && ./scripts/install.sh --upgrade && kludge server restart`.
+
 ### Fixed
 
 - HTTP tab: OAuth 2.0 tokens follow the profile's user. With one client
