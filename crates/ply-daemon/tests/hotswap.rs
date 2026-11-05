@@ -13,8 +13,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use ply_protocol::{
-    ClientMsg, Hello, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg, SplitDir, read_frame,
-    write_frame,
+    ClientMsg, Hello, LayoutSnapshot, PROTOCOL_VERSION, PaneId, ServerMsg, SplitDir, StoreOp,
+    StoreReply, read_frame, write_frame,
 };
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -422,6 +422,49 @@ async fn sigusr1_swap_keeps_the_shell() {
         d.signal(libc::SIGUSR1);
         assert!(d.wait_status().await.starts_with("ok "), "{}", d.log());
         assert_survived(&mut d, pane, shell, "PLYAFTER").await;
+    })
+    .await;
+    res.unwrap_or_else(|_| panic!("timed out; log:\n{}", d.log()));
+}
+
+async fn store_status(c: &mut Client) -> ply_protocol::StoreStatus {
+    c.send(&ClientMsg::Store(StoreOp::Status)).await;
+    loop {
+        match c.next().await {
+            Some(ServerMsg::Store(StoreReply::Status(st))) => return st,
+            Some(_) => {}
+            None => panic!("hung up"),
+        }
+    }
+}
+
+/// The state stays open across a swap even when the keychain won't give
+/// the new image the key (a rebuild is a new binary to it): the old image
+/// hands the key over in a pipe, named by `--key-fd`.
+#[tokio::test]
+async fn a_swap_hands_the_state_key_over() {
+    let mut d = Daemon::spawn("k", None).await;
+    let res = timeout(Duration::from_secs(60), async {
+        let mut c = Client::connect(&d.sock()).await;
+        let (pane, shell) = shell_with_history(&mut c).await;
+        assert_eq!(store_status(&mut c).await.state, "open");
+        // The keystore loses the key: only the handoff can open it now.
+        let keys = d.dir.join(".test-keystore");
+        for e in std::fs::read_dir(&keys).unwrap().flatten() {
+            std::fs::remove_file(e.path()).unwrap();
+        }
+        d.signal(libc::SIGUSR1);
+        c.until_eof().await;
+        assert!(d.wait_status().await.starts_with("ok "), "{}", d.log());
+        assert!(d.argv().contains("--key-fd"), "{}", d.argv());
+        let mut c = assert_survived(&mut d, pane, shell, "PLYBEFORE").await;
+        let st = store_status(&mut c).await;
+        assert_eq!(st.state, "open", "{st:?}\n{}", d.log());
+        assert!(
+            d.log().contains("open with the previous image's key"),
+            "{}",
+            d.log()
+        );
     })
     .await;
     res.unwrap_or_else(|_| panic!("timed out; log:\n{}", d.log()));

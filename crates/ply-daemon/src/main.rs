@@ -88,6 +88,20 @@ fn sweep_ai_scratch_in(dir: &std::path::Path, max_age: std::time::Duration) {
     }
 }
 
+/// The 32 bytes the previous image wrote into the pipe at `fd`, which is
+/// then closed: nothing this image spawns may inherit it.
+fn read_key_fd(fd: i32) -> Option<keystore::Key> {
+    use std::io::Read;
+    // SAFETY: the previous image cleared FD_CLOEXEC on exactly this pipe's
+    // read end for us and named it on our command line; nothing else here
+    // owns it, and the File closes it.
+    let mut f = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut buf = [0u8; 32];
+    let ok = f.read_exact(&mut buf).is_ok();
+    let key = keystore::Key(buf);
+    ok.then_some(key)
+}
+
 const AI_SCRATCH_RETENTION: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -96,6 +110,7 @@ async fn main() -> Result<()> {
     // smoke-test cleanly without spinning up the listener (and so
     // packaging scripts can sanity-check the binary).
     let mut adopt: Option<std::path::PathBuf> = None;
+    let mut handed_key: Option<keystore::Key> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -106,6 +121,9 @@ async fn main() -> Result<()> {
                 // without the line predates hot-swap, and exec'ing one
                 // would end every shell.
                 println!("handoff {}", handoff::HANDOFF_FORMAT);
+                // Takes the state key over a pipe across the exec
+                // (`--key-fd`), so a swap never asks the keychain.
+                println!("keyfd 1");
                 return Ok(());
             }
             "--help" | "-h" => {
@@ -117,6 +135,14 @@ async fn main() -> Result<()> {
             }
             // Internal: the running plyd exec'd us to take over its panes.
             "--adopt" => adopt = args.next().map(std::path::PathBuf::from),
+            // Internal: the state key from the image we replaced, in a
+            // pipe. Read and closed before anything is spawned.
+            "--key-fd" => {
+                handed_key = args
+                    .next()
+                    .and_then(|n| n.parse().ok())
+                    .and_then(read_key_fd)
+            }
             _ => {}
         }
     }
@@ -201,7 +227,7 @@ async fn main() -> Result<()> {
     // for this run (and on a hot-swap, every adopted shell still alive).
     let state_dir = storage::default_dir();
     tracing::info!(?state_dir, "state at");
-    let storage = Arc::new(Storage::open_dir(&state_dir));
+    let storage = Arc::new(Storage::open_dir(&state_dir, handed_key));
     let image = SelfImage::capture(Some(listener.as_raw_fd()));
     let mux = Arc::new(Mutex::new(Mux::new(storage, image)));
     if let Some(m) = manifest {

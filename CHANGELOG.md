@@ -6,6 +6,24 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **An upgrade no longer locks the state.** A self-signed build is a new
+  binary to the keychain every time (its partition is its cdhash), so
+  after 3.0.1's install the swapped-in daemon couldn't read the key
+  without a prompt, ran with persistence off, and adopted every pane
+  into a tab of its own, having no layout to read. The old image now
+  hands the key to the new one across the exec, in a pipe named by
+  `--key-fd`, so a hot-swap never asks the keychain. A cold start after
+  an install still does: `ply store unlock` once, Always Allow.
+- **A locked hot-swap gives the layout back.** Sessions adopted while
+  the state was locked no longer save their one-tab-per-pane stopgap
+  over the real layout, and when the state opens (`ply store unlock`,
+  `recover`) the saved tabs and splits are put back on the live panes.
+- **`ply store unlock` on an open state** still asks the keychain once,
+  so the build that was handed the key can read it at the next cold
+  start.
+
 ## [3.0.1] — 2026-11-05
 
 ### Security

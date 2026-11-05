@@ -75,13 +75,25 @@ secrets included, so the state is encrypted:
   the installer's identity. On Linux the key goes to the Secret Service
   (GNOME Keyring, KWallet), or, where there is none, a `0600` file
   `db-key` beside the state; `ply store status` says which.
+- **A hot-swap hands the key over.** A self-signed build has no team ID,
+  so to the keychain every rebuild is a new binary (its partition is the
+  cdhash) and reading the item would need a prompt. The old image instead
+  passes the key to the new one in a pipe whose read end alone crosses
+  the exec, named by `--key-fd` (only the fd number is on the command
+  line); the new image reads it and closes it before it spawns anything.
+  It is sent only to a build whose `--version` says `keyfd 1`. After an
+  install, the first *cold* start (a reboot, `restart now`) finds the
+  state locked until `ply store unlock`, which lets macOS ask once for
+  that build.
 - **plyd never waits on the keychain.** It reads the key with user
-  interaction turned off and a 5 s bound, at start and on every
-  hot-swap. If that fails, it runs with persistence off: sessions work,
+  interaction turned off and a 5 s bound, at start and on a hot-swap
+  that wasn't handed the key. If that fails, it runs with persistence off: sessions work,
   nothing is written, `ply ls` prints `state: locked (run: ply store
   unlock)`, and `ply store unlock` reads the key again letting macOS ask.
   It never falls back to plaintext, and never makes a new key over a
-  state it can't open.
+  state it can't open. Sessions a locked hot-swap adopted keep their
+  saved layout untouched (the adopted panes each get a tab meanwhile),
+  and it is put back on the live panes when the state opens.
 - **Migration.** The first start of 3.0 copies `state.redb` into
   `state.db` in one transaction, checks `integrity_check` and the row
   counts, closes it, opens it again with the key read back from the

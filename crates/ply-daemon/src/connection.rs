@@ -536,7 +536,15 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 let reply = tokio::task::spawn_blocking(move || store_op(&storage, op))
                     .await
                     .unwrap_or_else(|e| Err(anyhow::anyhow!("store: {e}")));
+                // Sessions a locked hot-swap adopted without their layout
+                // get it back the moment the state can be read.
+                let restored = crate::mux::relayout_pending(&mux).await;
                 let reply = match reply {
+                    Ok(ply_protocol::StoreReply::Done(line)) if restored > 0 => {
+                        ServerMsg::Store(ply_protocol::StoreReply::Done(format!(
+                            "{line}; put the saved layout back on {restored} session(s)"
+                        )))
+                    }
                     Ok(r) => ServerMsg::Store(r),
                     Err(e) => ServerMsg::Error(format!("{e:#}")),
                 };
@@ -639,11 +647,16 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                         } else {
                             sess.pane_names.insert(pane, trimmed.to_string());
                         }
-                        (sess.snapshot(), sess.name.clone())
+                        (
+                            (!sess.layout_pending).then(|| sess.snapshot()),
+                            sess.name.clone(),
+                        )
                     };
                     // Persist immediately so a daemon kill within the
                     // periodic-flush window doesn't drop the user's label.
-                    if let Err(e) = storage.save_layout(&sess_name, &snap) {
+                    if let Some(snap) = snap
+                        && let Err(e) = storage.save_layout(&sess_name, &snap)
+                    {
                         tracing::warn!(error = ?e, "save pane rename");
                     }
                     let _ = s.lock().await.events_tx.send(SessionEvent::Layout);

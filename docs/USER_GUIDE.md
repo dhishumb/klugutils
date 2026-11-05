@@ -376,9 +376,13 @@ ply store seal               # seal the key to your recovery recipient now
 ```
 
 - **Locked.** When the key can't be read without asking (a locked
-  keychain, an ssh session), plyd runs with persistence off: everything
-  works but nothing is saved, and `ply ls` says `state: locked (run: ply
-  store unlock)`. It never falls back to an unencrypted file.
+  keychain, an ssh session, or the first cold start after an install:
+  each build is a new binary to the keychain), plyd runs with
+  persistence off: everything works but nothing is saved, and `ply ls`
+  says `state: locked (run: ply store unlock)`. `ply store unlock`
+  brings up the macOS prompt; choose Always Allow. It never falls back
+  to an unencrypted file. An upgrade's hot-swap doesn't need the
+  keychain: the old daemon hands the key to the new one.
 - **A new Mac.** `ply store export move.plystate` asks for a passphrase
   (12 characters or more) twice; copy the file over and run `ply store
   import move.plystate` there. Import refuses a state that already has

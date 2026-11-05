@@ -967,6 +967,11 @@ pub struct Session {
     /// Unix seconds of the last attach or keystroke (`ply ls --json`);
     /// 0 until there is one. Not persisted.
     pub last_used: u64,
+    /// Adopted across a hot-swap while the state was locked, so with no
+    /// saved layout to rebuild from: every pane got a tab of its own. The
+    /// real layout is still on disk; nothing writes over it until
+    /// `relayout_pending` puts it back once the state opens.
+    pub layout_pending: bool,
 }
 
 impl Session {
@@ -1535,6 +1540,7 @@ impl Mux {
             client_sizes: HashMap::new(),
             client_focus: HashMap::new(),
             last_used: 0,
+            layout_pending: false,
         })
     }
 
@@ -1604,6 +1610,7 @@ impl Mux {
             client_sizes: HashMap::new(),
             client_focus: HashMap::new(),
             last_used: 0,
+            layout_pending: false,
         })
     }
 
@@ -1826,6 +1833,7 @@ impl Mux {
                 client_sizes: HashMap::new(),
                 client_focus: HashMap::new(),
                 last_used: 0,
+                layout_pending: saved.is_none() && !self.storage.is_open(),
             };
             self.install_session(session, sup_rx);
             sessions += 1;
@@ -1892,7 +1900,9 @@ impl Mux {
         // surviving a kill window.
         if let Some(arc) = in_mem_arc.as_ref() {
             let s = arc.lock().await;
-            if let Err(e) = self.storage.save_layout(new, &s.snapshot()) {
+            if !s.layout_pending
+                && let Err(e) = self.storage.save_layout(new, &s.snapshot())
+            {
                 tracing::warn!(error = ?e, "save session rename");
             }
         }
@@ -2029,7 +2039,7 @@ fn proc_cwd(_pid: libc::pid_t) -> Option<std::path::PathBuf> {
 }
 
 fn persist(storage: &Storage, session: &Session) {
-    if session.deleted {
+    if session.deleted || session.layout_pending {
         return;
     }
     if let Err(e) = storage.save_layout(&session.name, &session.snapshot()) {
@@ -2043,7 +2053,7 @@ fn persist(storage: &Storage, session: &Session) {
 /// `periodic_flush`. Layout-only `persist` stays on the hot paths.
 fn persist_with_replay(storage: &Storage, session: &Session) {
     persist(storage, session);
-    if session.deleted {
+    if session.deleted || session.layout_pending {
         return;
     }
     if let Err(e) = storage.save_replay(&session.name, &session.replay_snapshot()) {
@@ -2095,6 +2105,9 @@ async fn periodic_flush(session: Arc<Mutex<Session>>, storage: Arc<Storage>) {
                     if s.deleted {
                         return;
                     }
+                    if s.layout_pending {
+                        continue;
+                    }
                     (s.name.clone(), s.snapshot())
                 };
                 let Ok(bytes) = postcard::to_allocvec(&snap) else {
@@ -2114,6 +2127,9 @@ async fn periodic_flush(session: Arc<Mutex<Session>>, storage: Arc<Storage>) {
                     let s = session.lock().await;
                     if s.deleted {
                         return;
+                    }
+                    if s.layout_pending {
+                        continue;
                     }
                     let revs = s.pane_revisions();
                     if revs == last_revs {
@@ -2209,7 +2225,7 @@ async fn hot_swap_inner(
 ) -> Result<std::convert::Infallible> {
     tracing::info!(?path, "hot-swap: checking the new build");
     let p = path.to_path_buf();
-    tokio::task::spawn_blocking(move || preflight(&p))
+    let takes_key = tokio::task::spawn_blocking(move || preflight(&p))
         .await
         .context("preflight task")??;
 
@@ -2249,12 +2265,16 @@ async fn hot_swap_inner(
     // Holding the `Arc<Pane>`s keeps every master fd open until the exec,
     // whatever closes in the meantime: a number in the manifest must not
     // be reused by something else.
+    // Only to a build that says it reads `--key-fd`: one that doesn't
+    // would leave the key in a pipe every shell it starts inherits.
+    let key = if takes_key { storage.key() } else { None };
     Err(freeze_and_exec(
         path,
         &manifest_path,
         listen_fd,
         next_pane_id,
         &gathered,
+        key,
     ))
 }
 
@@ -2284,8 +2304,9 @@ struct Handed {
 /// manifest format. A truncated file, a foreign one, or a plyd from
 /// before hot-swap (which would ignore `--adopt`, find the socket in use
 /// and exit — taking every shell with it) is refused here, while nothing
-/// has been touched yet.
-fn preflight(path: &std::path::Path) -> Result<()> {
+/// has been touched yet. Returns whether it takes the state key across
+/// the exec (`keyfd 1`).
+fn preflight(path: &std::path::Path) -> Result<bool> {
     use std::io::Read;
     let mut child = std::process::Command::new(path)
         .arg("--version")
@@ -2323,7 +2344,7 @@ fn preflight(path: &std::path::Path) -> Result<()> {
             out.lines().next().unwrap_or("").trim()
         );
     }
-    Ok(())
+    Ok(out.lines().any(|l| l.trim() == "keyfd 1"))
 }
 
 /// The point of no return, synchronous on purpose. Every pane's term is
@@ -2338,6 +2359,7 @@ fn freeze_and_exec(
     listen_fd: std::os::fd::RawFd,
     next_pane_id: u64,
     gathered: &[(String, Vec<Handed>)],
+    key: Option<crate::keystore::Key>,
 ) -> anyhow::Error {
     use std::os::unix::ffi::OsStrExt;
 
@@ -2388,32 +2410,41 @@ fn freeze_and_exec(
         }
         let _ = std::fs::remove_file(manifest_path);
     };
-    // Only the PTY masters and the listener: every other fd (redb, client
-    // sockets, the runtime's kqueue) closes at the exec, as it must.
+    // Only the PTY masters and the listener (and the key pipe, below):
+    // every other fd (the state db, client sockets, the runtime's kqueue)
+    // closes at the exec, as it must.
     for (i, fd) in fds.iter().enumerate() {
         if let Err(e) = crate::pty_adopt::clear_cloexec(*fd) {
             undo(&fds[..i]);
             return anyhow::Error::from(e).context(format!("clear FD_CLOEXEC on fd {fd}"));
         }
     }
+    // The state key, for the new image to open the state without the
+    // keychain: 32 bytes in a pipe whose read end alone crosses the exec.
+    // Never a file, never argv (only the fd number is there). Losing it is
+    // not a failure: the new image then asks the keychain as at any start.
+    let key_fd = key.and_then(|k| key_pipe(&k).ok());
     let cstr = |b: &[u8]| std::ffi::CString::new(b).map_err(anyhow::Error::from);
-    let argv = match (
+    let mut argv = match (
         cstr(path.as_os_str().as_bytes()),
         cstr(b"--adopt"),
         cstr(manifest_path.as_os_str().as_bytes()),
     ) {
-        (Ok(a), Ok(b), Ok(c)) => [a, b, c],
+        (Ok(a), Ok(b), Ok(c)) => vec![a, b, c],
         _ => {
             undo(&fds);
+            if let Some(fd) = key_fd {
+                unsafe { libc::close(fd) };
+            }
             return anyhow::anyhow!("exec path contains a NUL byte");
         }
     };
-    let argv_ptrs: [*const libc::c_char; 4] = [
-        argv[0].as_ptr(),
-        argv[1].as_ptr(),
-        argv[2].as_ptr(),
-        std::ptr::null(),
-    ];
+    if let Some(fd) = key_fd {
+        argv.push(std::ffi::CString::new("--key-fd").expect("no NUL"));
+        argv.push(std::ffi::CString::new(fd.to_string()).expect("no NUL"));
+    }
+    let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|a| a.as_ptr()).collect();
+    argv_ptrs.push(std::ptr::null());
     // Block the signals plyd handles across the exec. Their handlers do not
     // survive it, and until the new image installs its own a SIGTERM (or
     // the installer's next SIGUSR1) would take the default action — kill
@@ -2426,8 +2457,33 @@ fn freeze_and_exec(
     let e = std::io::Error::last_os_error();
     restore_signal_mask(&old_mask);
     undo(&fds);
+    if let Some(fd) = key_fd {
+        unsafe { libc::close(fd) };
+    }
     drop(guards);
     anyhow::Error::from(e).context(format!("execv {path:?}"))
+}
+
+/// A pipe holding `key`, its write end closed and its read end left open
+/// across exec. The 32 bytes fit the pipe buffer, so the write never
+/// blocks.
+fn key_pipe(key: &crate::keystore::Key) -> std::io::Result<i32> {
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let [r, w] = fds;
+    let wrote = unsafe { libc::write(w, key.0.as_ptr() as *const libc::c_void, key.0.len()) };
+    unsafe { libc::close(w) };
+    if wrote != key.0.len() as isize {
+        unsafe { libc::close(r) };
+        return Err(std::io::Error::other("short write to the key pipe"));
+    }
+    if let Err(e) = crate::pty_adopt::clear_cloexec(r) {
+        unsafe { libc::close(r) };
+        return Err(e);
+    }
+    Ok(r)
 }
 
 /// The signals plyd installs handlers for: SIGTERM, SIGINT, SIGUSR1.
@@ -2923,6 +2979,97 @@ pub async fn live_panes(mux: &Arc<Mutex<Mux>>) -> Vec<(String, usize)> {
         }
     }
     out
+}
+
+/// Put back the saved layout of every session adopted while the state was
+/// locked (`layout_pending`), now that it can be read: the state just
+/// opened (`ply store unlock` or `recover`). Every live pane keeps its
+/// process; a saved pane that has gone since is left out, and a live one
+/// the layout doesn't know gets a tab of its own. Returns how many
+/// sessions got their layout back.
+pub async fn relayout_pending(mux: &Arc<Mutex<Mux>>) -> usize {
+    let (handles, storage) = {
+        let m = mux.lock().await;
+        (m.snapshot_handles(), m.storage())
+    };
+    if !storage.is_open() {
+        return 0;
+    }
+    let defaults = ply_config::load(&ply_config::default_path()).layout;
+    let mut restored = 0;
+    for (name, sess) in handles {
+        let mut s = sess.lock().await;
+        if !s.layout_pending {
+            continue;
+        }
+        s.layout_pending = false;
+        if let Ok(Some(saved)) = storage.load_layout(&name)
+            && let Some((windows, active)) = relaid(&saved, &s, &defaults)
+        {
+            s.windows = windows;
+            s.active = active;
+            for (id, label) in saved.pane_names {
+                if s.panes.contains_key(&id) {
+                    s.pane_names.entry(id).or_insert(label);
+                }
+            }
+            restored += 1;
+            tracing::info!(%name, "state: put the saved layout back on the adopted panes");
+        }
+        layout_changed(&mut s, &storage).await;
+    }
+    restored
+}
+
+/// `saved`'s windows over the panes `s` has now, plus a tab for each live
+/// pane it doesn't place. `None` when it places none of them.
+fn relaid(
+    saved: &LayoutSnapshot,
+    s: &Session,
+    defaults: &ply_config::Layout,
+) -> Option<(Vec<Window>, usize)> {
+    let live = |id: &PaneId| s.panes.contains_key(id);
+    let mut kept = saved.clone();
+    kept.windows.clear();
+    let mut trees = Vec::new();
+    let mut placed = std::collections::HashSet::new();
+    for w in &saved.windows {
+        let mut tree = ply_mux::from_wire(&w.tree);
+        for id in leaves(&tree) {
+            if !live(&id) {
+                tree.close(id);
+            }
+        }
+        // `close` leaves the last leaf; a window down to a dead one goes.
+        let ls = leaves(&tree);
+        if !ls.iter().all(live) {
+            continue;
+        }
+        placed.extend(ls);
+        placed.extend(w.floating.iter().map(|f| f.pane).filter(live));
+        let mut w = w.clone();
+        w.tree = to_wire(&tree);
+        kept.windows.push(w);
+        trees.push(tree);
+    }
+    if kept.windows.is_empty() {
+        return None;
+    }
+    let identity: HashMap<PaneId, PaneId> = s.panes.keys().map(|id| (*id, *id)).collect();
+    let mut windows = Mux::rebuild_windows(&kept, &trees, &identity, defaults);
+    let active = saved.active.min(windows.len() - 1);
+    let mut orphans: Vec<PaneId> = s
+        .panes
+        .keys()
+        .copied()
+        .filter(|id| !placed.contains(id))
+        .collect();
+    orphans.sort();
+    for id in orphans {
+        let n = windows.len() + 1;
+        windows.push(Window::new(n.to_string(), id));
+    }
+    Some((windows, active))
 }
 
 /// Move a live pane into `window` of `to_name` — another tab of the same
@@ -3591,6 +3738,115 @@ mod tests {
         assert!(!fresh.master);
         let fresh = Window::with_defaults("3".into(), PaneId(3), &dwm);
         assert!(fresh.master && fresh.masters == 2);
+    }
+
+    /// A hot-swap whose new image can't read the state key: the panes are
+    /// adopted, each in a tab of its own, and nothing writes over the
+    /// saved layout. Once the state opens, the layout is put back.
+    #[tokio::test]
+    async fn a_locked_swap_keeps_the_layout_for_when_the_state_opens() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (PaneId(1), PaneId(2));
+        let mut tree = PaneTree::single(a);
+        assert!(tree.split(a, b, SplitDir::Vertical));
+        let window = ply_protocol::WindowSnapshot {
+            name: "1".into(),
+            tree: to_wire(&tree),
+            focused: b,
+            zoomed: None,
+            sync: false,
+            floating: Vec::new(),
+            floating_visible: false,
+            master: false,
+            masters: 1,
+        };
+        let layout = LayoutSnapshot {
+            tree: to_wire(&tree),
+            focused: b,
+            cols: 80,
+            rows: 24,
+            pane_names: [(b, "logs".to_string())].into(),
+            cwds: HashMap::new(),
+            windows: vec![window],
+            active: 0,
+            protocol: PROTOCOL_VERSION,
+        };
+        let account = crate::keystore::account_for(dir.path());
+        {
+            let open = crate::storage::scratch(dir.path());
+            open.save_layout("s", &layout).unwrap();
+        }
+        // The new image's keystore can't give it the key (yet).
+        let later = dir.path().join("later");
+        std::fs::create_dir_all(&later).unwrap();
+        let storage = Arc::new(crate::storage::Storage::open_with(
+            dir.path(),
+            crate::keystore::Keystore::Dir(later.clone()),
+            None,
+        ));
+        assert!(!storage.is_open());
+
+        let ((ma, mut ca), (mb, mut cb)) = (live_pty(), live_pty());
+        let pane = |id: PaneId, fd, pid| {
+            Framed(HandoffPane {
+                id: id.0,
+                master_fd: fd,
+                child_pid: pid,
+                rows: 24,
+                cols: 40,
+                screen: Vec::new(),
+                seq: 1,
+            })
+        };
+        let manifest = Manifest {
+            version: "test".into(),
+            listen_fd: -1,
+            next_pane_id: 3,
+            sessions: vec![Framed(HandoffSession {
+                name: "s".into(),
+                panes: vec![pane(a, ma, ca.id() as i32), pane(b, mb, cb.id() as i32)],
+            })],
+        };
+        let image = SelfImage {
+            path: "/nonexistent/plyd".into(),
+            hash: None,
+            listen_fd: None,
+            adopted_from: None,
+        };
+        let mut m = Mux::new(storage.clone(), image);
+        assert_eq!(m.adopt_from_manifest(manifest), (2, 1));
+        let mux = Arc::new(Mutex::new(m));
+        let sess = mux.lock().await.snapshot_handles().pop().unwrap().1;
+        {
+            let s = sess.lock().await;
+            assert_eq!(s.windows.len(), 2, "one tab per pane while locked");
+            assert!(s.layout_pending);
+        }
+        // Still locked: nothing to put back yet.
+        assert_eq!(relayout_pending(&mux).await, 0);
+
+        // The user lets the keychain hand the key over.
+        std::fs::copy(dir.path().join("keys").join(&account), later.join(&account)).unwrap();
+        storage.unlock().unwrap();
+        // A flush lands before the relayout does: it must not save the
+        // flattened tabs over the real layout.
+        persist_with_replay(&storage, &*sess.lock().await);
+        assert_eq!(storage.load_layout("s").unwrap().unwrap().windows.len(), 1);
+        assert_eq!(relayout_pending(&mux).await, 1);
+        {
+            let s = sess.lock().await;
+            assert!(!s.layout_pending);
+            assert_eq!(s.windows.len(), 1, "{:?}", s.windows.len());
+            assert_eq!(leaves(&s.windows[0].tree), [a, b]);
+            assert_eq!(s.pane_names.get(&b).map(String::as_str), Some("logs"));
+        }
+        // And what is saved now is that layout, not the flattened one.
+        let saved = storage.load_layout("s").unwrap().unwrap();
+        assert_eq!(saved.windows.len(), 1);
+        for c in [&mut ca, &mut cb] {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 
     /// A real PTY with `sleep` on the slave: a pane the previous image

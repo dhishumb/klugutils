@@ -60,8 +60,9 @@ reuses `target/release` from a build you already did (say, for tests).
 - **Hot-swap.** Never `execv` without the `--version` preflight (`plyd …`
   plus a `handoff 1` line — a pre-hot-swap plyd ignores `--adopt`, sees
   the inherited socket alive, bails, and every shell dies with it) and a
-  written manifest. Never clear `FD_CLOEXEC` on anything but PTY masters
-  and the listening socket. Manifest fields are `Framed`: append at the
+  written manifest. Never clear `FD_CLOEXEC` on anything but PTY masters,
+  the listening socket and the state-key pipe (`--key-fd`, only to a
+  build whose `--version` says `keyfd 1`, read and closed first thing). Manifest fields are `Framed`: append at the
   end of a struct, never insert. A new long-lived signal handler goes in
   `lifecycle_sigset`, or the exec loses it and the default action kills
   the daemon.

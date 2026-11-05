@@ -354,17 +354,29 @@ impl Storage {
     /// The state in `dir`, opened, migrated or created as it needs to be.
     /// Never fails: what can't be opened leaves the daemon running with
     /// persistence off, and `status` says why.
-    pub fn open_dir(dir: &Path) -> Storage {
+    /// `handed`: the key the image this one replaced passed across the
+    /// exec, tried before the keychain is asked anything.
+    pub fn open_dir(dir: &Path, handed: Option<Key>) -> Storage {
         // `DHISHUMB_RECOVERY_PUB` in every build: it's a public key.
         let recovery_pub = std::env::var("DHISHUMB_RECOVERY_PUB").ok().or_else(|| {
             let home = std::env::var_os("HOME")?;
             let p = Path::new(&home).join(".config/dhishumb/recovery.pub");
             Some(p.to_string_lossy().into_owned())
         });
-        Self::open_with(dir, Keystore::from_env(dir), recovery_pub)
+        Self::open_handed(dir, Keystore::from_env(dir), recovery_pub, handed)
     }
 
+    #[cfg(test)]
     pub fn open_with(dir: &Path, keystore: Keystore, recovery_pub: Option<String>) -> Storage {
+        Self::open_handed(dir, keystore, recovery_pub, None)
+    }
+
+    fn open_handed(
+        dir: &Path,
+        keystore: Keystore,
+        recovery_pub: Option<String>,
+        handed: Option<Key>,
+    ) -> Storage {
         // Before the account name: it hashes the canonical path, which
         // only exists once the directory does.
         if let Err(e) = ply_config::private::create_dir(dir) {
@@ -377,11 +389,20 @@ impl Storage {
             recovery_pub,
             inner: Mutex::new(Inner::default()),
         };
-        match s.resolve(false) {
+        match s.resolve(false, handed) {
             Ok(line) => tracing::info!("state: {line}"),
             Err(e) => tracing::warn!("state: locked: {e:#}"),
         }
         s
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.inner.lock().unwrap().conn.is_some()
+    }
+
+    /// The key the state is open with, for handing to the next image.
+    pub fn key(&self) -> Option<Key> {
+        self.inner.lock().unwrap().key.clone()
     }
 
     fn db_path(&self) -> PathBuf {
@@ -391,8 +412,8 @@ impl Storage {
     /// Find the key and open (or migrate to, or create) `state.db` with
     /// it. The slow parts (the keychain, a migration) run without the
     /// lock, so saves from session tasks never wait on a dialog.
-    fn resolve(&self, interactive: bool) -> Result<String> {
-        match self.prepare(interactive) {
+    fn resolve(&self, interactive: bool, handed: Option<Key>) -> Result<String> {
+        match self.prepare(interactive, handed) {
             Ok((conn, key, line)) => {
                 let mut inner = self.inner.lock().unwrap();
                 *inner = Inner {
@@ -422,11 +443,25 @@ impl Storage {
         }
     }
 
-    fn prepare(&self, interactive: bool) -> Result<(Connection, Key, String)> {
+    fn prepare(&self, interactive: bool, handed: Option<Key>) -> Result<(Connection, Key, String)> {
         if cfg!(debug_assertions) && self.account == "db-key" {
             bail!("a debug build never opens the real ~/.ply state");
         }
         let (db, legacy) = (self.db_path(), self.dir.join(LEGACY_FILE));
+        // A hot-swap: the image before this one had the state open. A new
+        // build is a new binary to the keychain (its partition is the
+        // cdhash), which would have to ask; this needs nothing from it.
+        if let Some(key) = handed
+            && db.exists()
+            && let Ok(conn) = open_db(&db, &key)
+        {
+            let n = count(&conn, "layouts")?;
+            return Ok((
+                conn,
+                key,
+                format!("open with the previous image's key, {n} sessions"),
+            ));
+        }
         let found = self.keystore.read(&self.account, interactive);
         if db.exists() {
             let key = match found {
@@ -711,11 +746,31 @@ impl Storage {
     }
 
     /// `ply store unlock`: read the key again, letting the keychain ask.
+    /// When the state is already open (a hot-swap handed the key over),
+    /// it still asks once, so this build can read the key on its own at
+    /// the next cold start.
     pub fn unlock(&self) -> Result<String> {
-        if self.inner.lock().unwrap().conn.is_some() {
-            return Ok("the state is already open".into());
+        let Some(key) = self.key() else {
+            return self.resolve(true, None);
+        };
+        match self.keystore.read(&self.account, true) {
+            Found::Key(k) if k == key => Ok(format!(
+                "the state is open, and this build can read its key from the {}",
+                self.keystore.noun()
+            )),
+            Found::Key(_) => bail!(
+                "the {} holds a different key from the one the state is open with; left as it is",
+                self.keystore.noun()
+            ),
+            Found::Missing => {
+                self.keystore.write(&self.account, &key)?;
+                Ok(format!(
+                    "the state is open; its key is back in the {}",
+                    self.keystore.noun()
+                ))
+            }
+            Found::Unavailable(why) => bail!("the state is open, but {why}"),
         }
-        self.resolve(true)
     }
 
     /// `ply store seal`.
