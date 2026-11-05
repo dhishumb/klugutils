@@ -106,8 +106,12 @@ Not covered:
 - **Detection.** A script can tell the functions were replaced: a function of this page
   read through another frame's `Function.prototype.toString` shows no name, and the
   noise can be found by drawing a known picture. It learns that the browser disguises
-  itself, not who you are. Ermine's own page scripts leave `__ermine_*` names on
-  `window`, so a page can tell it runs in Ermine.
+  itself, not who you are. Ermine's own page code (hints, caret mode, scrolling, the
+  insert-mode, sign-in and password scripts) runs in an isolated world since 1.17.0: a
+  page sees none of its globals or the tags on frame elements, and cannot call or
+  replace it. What a page can still see: the hint labels while hints are shown (they are
+  in the page's DOM), a user stylesheet's `<style>` element, and the clipboard guard,
+  whose replaced functions look like the browser's own but behave as the guard does.
 - **Sites.** The site a key belongs to is worked out without the public-suffix list (too
   big to put in every document): the last two labels of the host, three under a
   country's second-level names (`example.co.uk`) and under common hosting domains
@@ -152,11 +156,13 @@ for a site on the never list. A username that is saved with another password ask
 update it.
 
 **The origin rule.** The page script that notices a sign-in sends the browser one fixed
-message (`__ermine:pw:submitted`) and nothing else. Ermine then asks each document of the
-tab, through DevTools, for what was submitted, and takes the document's origin from the
-browser process (CEF's address of the main frame, or `Target.getTargetInfo` for a frame
-of another site), never from the page. A page that sends the message itself gets at most
-a prompt to save its own form under its own origin. Filling looks for the focused login
+message (`__ermine:KEY:pw:submitted`) and nothing else; it runs in Ermine's isolated
+world, so the page cannot read what it holds, and KEY is a secret of the run, so the page
+cannot send the message itself. Ermine then asks each document of the tab, through
+DevTools, for what was submitted, and takes the document's origin from the browser
+process (CEF's address of the main frame, or `Target.getTargetInfo` for a frame of
+another site), never from the page. Were the message faked anyway, it would get at most a
+prompt to save the page's own form under its own origin. Filling looks for the focused login
 field (else the page's form, else a frame's), takes that frame's origin from the browser
 the same way, offers only logins saved for exactly that origin (`https://example.com`
 does not fill `https://login.example.com`, nor `http://example.com`, nor a frame of

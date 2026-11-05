@@ -74,7 +74,7 @@ pane unless they are given a `pane`.
 | `tab.open` | `url`, `background?`, `related?`, `window?: "new"`, `private?` | `tab` (`null` for a new window) |
 | `tab.close` | tab, `force?` | `{closed}`; every pane of the tab closes |
 | `tab.focus` | tab | `tab` (and raises its window) |
-| `js.eval` | `code`, tab, `pane?` | the value of the expression in `pane`, else in the tab's focused pane (DevTools `Runtime.evaluate`, by value); a thrown error is `-32603`, a discarded pane `-32602` |
+| `js.eval` | `code`, tab, `pane?` | the value of the expression in `pane`, else in the tab's focused pane (DevTools `Runtime.evaluate`, by value, in the page's own JavaScript world: its globals, not Ermine's, which live in an isolated world); a thrown error is `-32603`, a discarded pane `-32602` |
 | `page.text` / `page.html` / `page.selection` | tab, `pane?` | string, from `pane` or the tab's focused pane |
 | `pane.list` | `tab?` (or `index?`) | `[pane]` of that tab (default the current one), in layout order: masters, then the stack |
 | `pane.open` | `url?` (default `url.default_page`), `tab?` (or `index?`), `position?` (`stack` or `master`; default `panes.new_position`) | `pane`; it becomes its tab's focused pane, and the current tab stays current |
