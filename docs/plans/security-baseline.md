@@ -317,3 +317,38 @@ sent to Pluck:
 - **Tests and proof.** A scratch age pair, sealing, recovery into a
   second scratch dir, a wrong secret refused. Fake key providers come
   first; the real Keychain only with the owner's OK.
+
+## Addendum C - log retention (7.1.0)
+
+The owner's rule for every product (pluck baseline ebb26a7; Tatami 1.3.3
+shipped it first, so match it):
+
+- **Which logs.** Every log kludge writes:
+  - `~/.kludge/server.log`
+  - `dap.log` (kludge-lsp `server.rs`, with its `/tmp/kludge-dap.log`
+    fallback)
+  - `draft.log`, plus its rotated `draft.log.1`
+  - any other log a grep for `.log` finds (per-job logs, a launchd
+    stdout / stderr file if one exists)
+- **Retention.**
+  - Lines older than one hour are dropped.
+  - Error and panic lines are kept for 24 hours.
+  - The trim runs from the front, in place: rewrite to a temp file,
+    then copy back over the same inode or truncate-and-write. That way a
+    process holding an append handle, launchd included, leaves no gap and
+    no stray file.
+  - It runs on start and every 5 minutes, on the server's background
+    ticker, never on the render loop.
+- **Timestamps.** Every line needs a leading timestamp the trimmer can
+  parse. Lines with no timestamp belong to the stamped line before them,
+  so a continuation such as a panic backtrace goes with its line.
+- **Format.**
+  - Plain text, with ANSI color only when writing to a terminal.
+  - Rotated or old log files (`*.log.1`, `*.log.old`) are deleted, and
+    `draft.log`'s rotation is replaced by the trim.
+- **Tests.**
+  - The trimmer is a pure function over (text, now), tested for the
+    1-hour cutoff, the 24-hour cutoff for errors, continuation lines,
+    and an empty or garbled file.
+  - An in-place trim test checks that an open append handle still
+    appends after the trim.
