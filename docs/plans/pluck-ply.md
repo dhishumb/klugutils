@@ -251,8 +251,95 @@ poll. Kludge's picker opened `/bin/echo <file>:1` in a new tab of
   stdout (it lands before `ls --json`'s JSON); say what plain `ls`'s
   `*` means now (every live session has it); a `close-pane` that names
   the session and title it expects (`close-pane <id> --session S
-  --title T`) would close the gap between `ls` and `close-pane`.
+  --title T`) would close the gap between `ls` and `close-pane`. All
+  three answered in Ply 2.8.0 (3.16.1, below).
 - **Issei (projectrunner-8b):** none needed; `launch`'s plain `kept`
   line reads oddly for `issei-wins` when Issei holds every key (`0 of
   its keys kept`), though it is right.
 - **Kludge:** none.
+
+## 3.16.1: Ply 2.8.0
+
+Ply 2.8.0 (protocol 18, the plyterm-2f session) answered the asks
+above. Measured 2026-11-05 on scratch daemons (`XDG_RUNTIME_DIR`,
+`PLY_STATE_DIR`, `HOME` and `ZDOTDIR` under `$TMPDIR`, `PLY_NO_RC=1`,
+`--no-window`):
+
+- `ply ls --json` that spawned its daemon: stdout only the JSON; the
+  `spawning daemon` line on stderr. `sessions` keeps its skip for 2.7.0.
+- `ply close-pane 1 --session nope --title "demo · local · run"`: exit
+  1, `Error: pane 1 is in session demo, not nope`; `--title other`:
+  exit 1, `Error: pane 1 is named "demo · local · run", not "other"`;
+  nothing closed either time. `--title` matches `ls --json`'s `name`.
+- Plain `ls`: `* demo` (live, no window). The `  (1 window)` / `  (N
+  windows)` suffix is from Ply's source (`run_ls`); no window was
+  opened to see it.
+- `ply daemon stop`: with a live pane, exit 1, `Error: running shells
+  would end: demo (1 pane); --force to stop anyway`; `--force`, exit 0
+  in 64 ms, the socket gone; again, `plyd isn't running (<path>)`,
+  exit 0.
+
+### Decisions
+
+1. **A checked close.** `ply::CHECKS` (2.8.0). `close` keeps its `ls`
+   check, then sends `close_args(session, pane, title, checked)`:
+   `--session` and `--title` from 2.8.0. `checked` is the probe's
+   version (`Probe::version`), asked first when the probe has aged
+   out. A refusal (`mismatch`: `pane N is in session …, not …` or `is
+   named "…", not "…"`) says `<title>: that tab is no longer Pluck's
+   launch; nothing closed`; below 2.8.0 the bare id, as in 3.16.0.
+2. **The label is `name`.** Checked: `pane_state` compares `Pane::name`
+   (what `ply run --title` set); `Pane` does not read `title`. A test
+   swaps the two in the fixture and finds the pane gone.
+3. **Plain `ls`'s suffix.** `parse_ply_sessions` cuts `  (N windows)`
+   from the name (`windows_suffix`), which `type_into` and
+   `open_plyterm`'s polling also need, and reads it as "a window shows
+   it" once any line has one; without one anywhere, `*` (older Ply).
+   `reap` still reads `windows_open` first; its plain fallback deletes
+   nothing it is not sure of.
+4. **Scratch daemons are stopped.** `ply::tests::ScratchPly`, made
+   before a live test's first `ply` call, runs `ply daemon stop
+   --force` on drop (pass or fail) under exactly the scratch
+   `XDG_RUNTIME_DIR`, `PLY_STATE_DIR` and `HOME`, after checking that
+   they and the socket are under the scratch dir (`PLUCK_LIVE_SCRATCH`,
+   under `$TMPDIR`); otherwise it refuses and runs nothing. Never a
+   signal.
+
+### Files
+
+- `src/ply.rs`: `CHECKS`, `close_args`, `mismatch`, `close`'s
+  `checked`, `Probe::version`; tests: `FakePly::close_err`,
+  `ScratchPly` and its test, the checked close, the `name` check.
+- `src/sources/issei/mod.rs`: `stop_ply` passes `checked`.
+- `src/sources/issei/tests.rs`: `with_fake_ply`, the 2.8.0 `Ctrl+k`
+  test, `LivePly` (records calls, `twist`s a flag), the live test's
+  guard and mismatches.
+- `src/terminal.rs`: `windows_suffix`, `parse_ply_sessions`; tests.
+
+### Measurement (2026-11-05, Ply 2.8.0, Issei 1.8.0)
+
+The live test on a scratch daemon and store: `ply run demo (a new
+session) in 28 ms: pane 1 tab 2`; then, past Pluck's `ls`, a
+`close-pane` naming session `not-this-one` (exit 1 in 7 ms) and one
+naming title `someone else's` (14 ms): each said `demo · local · run:
+that tab is no longer Pluck's launch; nothing closed`, and the pane
+still ran with its `.env` merged; each `Ctrl+k` sent `close-pane <id>
+--session demo --title "demo · local · run"` (7–23 ms over two runs),
+the `.env` back byte for byte 57–116 ms later; three policies as with 2.7.0;
+Kludge's picker opened `/bin/echo` in a new tab (30 ms). The guard
+said `stopped`; `ps` listed no plyd beyond those there before. A failing
+run (a scratch daemon left with a live `sleep` pane, then the test made
+to fail at its first check) printed the panic, then `scratch plyd
+(…/run/ply/sock): stopped`: the socket and the pane were gone.
+
+### Not verified
+
+- The `(N windows)` suffix from a real Ply: read from Ply's source and
+  tested with a fake `ply`; no window was opened.
+- A real mismatch (a pane that changed hands between `ls` and
+  `close-pane`): stood in for by changing the flag Pluck sends.
+
+### Asks
+
+- **Ply:** none needed. (`ply daemon stop --help` is a usage error,
+  exit 1, rather than help; harmless.)

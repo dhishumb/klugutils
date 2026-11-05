@@ -165,8 +165,8 @@ at most 103 bytes, gotcha 13), and usually `PLUCK_ISOLATED=1`:
 | `notes.rs`       | Notes (3.5.0): `Note`, the pure `Notes` model (`create` refuses a blank note, `update` reports `Changed`/`Unchanged`/`Missing` and moves `updated` only on a change, `delete`), `read_file`/`write_file` with the cipher passed in (tests use a fixed key), and the daemon's copy behind a `Mutex` + generation counter; each change is written on a worker thread under a save lock (`crypto::encrypt` → `atomic_write`). An unreadable file goes to `notes.json.corrupt` |
 | `sources/`       | The launcher's sources (see "The launcher" below). `mod.rs`: `Source` trait (`id`, `name`, `sections`, `rows`, `activate`, `hint`; for trees `is_tree`, `rows_at`, `crumbs`, `detail`, `on_open`, `visit`, `visit_root`, `reload`, `open_detail`, `take_status`; 3.8.0: `close_detail`, `can_reveal`, `reveal`, `copy_detail`, `detail_keys`; 3.9.0: `on_hide`; 3.16.0: `take_preselect`, a picker's remembered row), `Action`, `SourceId`, `Detail`/`Body` (`Body::Rich`: `Span`s, dim or secret, and a run's `RunState`; `mask`), `Waker`, `Registry` (Clipboard, Notes, Processes, Tatami when found, Containers when Podman or Docker was found, Kludge when found, Issei when found, Artifactory when `/usr/bin/curl` is (3.15.0), then Menu while one is pending; `get_mut`; 3.12.0: `editor`/`editor_mut`/`editors_mut`, the `env::KeyEditor` of Kludge or Issei, and of Artifactory's login in 3.15.0, whose `secret_fixed` turns `Ctrl+s` off). `artifactory/` (3.15.0): `mod.rs` the source (a fixed two-level tree, not an arena: the top's packages and its action rows, a package's versions; `group` into `Package`/`Version` by `Key` (normalised name, normalised version, repo), `Load`, `Login`, `order` (child index by package name, only ever added to) and `keys`/`ids` (a version's stable row id), `ensure`, `receive` with an epoch, `restore` with `Armed`, `restored`, the outcomes kept by `Key`, `held` (a version detail's version while the listing is read again), the Test report, the `KeyEditor` of the user ID then the password, `Op`); `api.rs` the REST calls through `Curl` (`curl_config`, its `quote`; `-K -` on stdin, `--fail-with-body`, `-w` status), `Http` (curl or a test double), `call` logging verb, status and time, `aql_query`, `parse_aql`/`parse_storage_list`/`parse_properties`, `TrashFile`, `list_trash` with the storage fallback, `restore` with its existence check and `Outcome`, `test`, `parse_time`/`utc`/`ago`, `files_words`, `encode`; `names.rs` PEP 503 names (`normalize_name`, `aliases`, `matches_alias`, `aql_pattern`), PEP 440 versions (`Version::parse`, `normalized`, `Ord`), `parse_file` (sdist and wheel, `Dist`, `Kind`); `creds.rs` the login file (`Creds` with a `Debug` that prints neither, `Store::pluck`/`at`, `load`, `save`). `cli.rs` (3.12.0, out of `kludge/`): the `Runner` trait (now with `stream_term`) and `Bin`, `find_binary(name, …)`, a `Tool` (log prefix, name, newer-version line) for `call`/`call_in`/`call_cap`/`reported`/`read`/`with_code` (3.12.1: `answer`, a call whose exit 1 still carries its answer, stdout kept whatever the code; `failure_text`, a failure in words; Issei's `call_stdout` is built on them), `log_line`/`looks_secret`/`secret_span`, `needs_newer` (Kludge's words and clap's `unrecognized subcommand` / `unexpected argument`), `error_text`/`strip_ansi`/`one_line`, `ply_sessions` (an Open … level), `Armed` (press twice), `took` (a run's time), `CAP`, `CONFIRM`. `env.rs` (3.12.0, out of Kludge's profile env): `EnvEntry` (part, key, value, secret, masked, hide), `Envs` (values by scope, the revealed scope: `hint`, `real_value`, `put` keeping hidden ones hidden, `start_reveal`/`put_revealed`/`unreveal`), `find_value`, `valid_key`, `KeyEdit<T>` and `take_value`, and the `KeyEditor` trait the panel's `Mode::KeyName` / `Mode::KeyValue` drive. `issei/` (3.12.0): `mod.rs` the tree (an arena like Kludge's: `Item`, `Built`, lazy levels, `ensure`, `receive`, `count`, `keys`, `ctrl_enter`/`ctrl_o`, `start_run` with the prod and restore `Armed`, `stop`, `run_detail`, `copy`, the env scope and `KeyEditor` impl, the version gate `version_ok`, `call_stdout` for `lint`'s exit 1 and, 3.13.1, `restore`'s; 3.16.0: `set_picker`/`picker_rows`/`run_in`/`run_at` (where a launch runs), `ply_rows`/`poll_ply`/`stop_ply`, `cycle_policy`/`set_policy`/`launch_hint`, `app_row`); `inply.rs` (3.16.0: `PlyRun`, a launch in a Ply tab, its `hint`/`tag`/`text`/`update`, `trim`); `parse.rs` (`version`, `projects`/`App::text`/`hint`, `env_entries` with part `<env>/<app>`, `said`, `profiles`, `stories`/`Story::text`, `lint`/`Finding::line`, `doctor_text`, `event`/`event_line` for `launch --json`; 3.13.0: `RestorePlan`/`OpenRun` for `restore --json` with `crashed`, `restorable`, `ownerless`, `summary`, `lines`, `OpenRun::hint`/`text`, `set_said`/`unset_said` for `env set | unset --json`, `stopping_words`, `OWNER_AWARE`/`RESTORE_BY_RUN`; 3.13.1: `counts`, `not_put_back` and `NotPutBack`, `OpenRun::hint`/`text` given the last restore's errors; 3.14.1: `FileState` and `RunFile::state`/`text`, `resolved`/`lost`/`lost_files`, `OpenRun::lost`/`would`/`errors_about`; 3.14.2: `Outcome` and `RunFile::outcome`/`error`/`last_error`/`last_failed`, `OUTCOMES`, `RestorePlan::outcomes`/`outcome_counts`/`counted_errors`, `OpenRun::done`, `short_error`; 3.16.0: `POLICY`, `App::policy_words`, `Project::policy`, `app_policy`, the `env` event's `policy`/`kept`); `launch.rs` (`RunOut`: events and plain lines, the last 1 MiB of app output, the counts; `run_thread`; `run_tag`; the `LIVE` pid table, `stop_all`, `install_term_handler`/`on_sigterm`; `launch_path`/`nvm_bin`; 3.13.0: `RunKind::RestoreJson`, drawn from the plan at its end, `no open run` taken as closed meanwhile; 3.13.1: an exit 1 whose plan was read is a result, `Payload::Ran`'s `failed`); `restore.rs` (3.13.0) the restore at daemon start (`at_start`, `auto` → `Auto`, `closed_meanwhile`; 3.13.1: `at_start_with` notes what it could not put back, `noted`, `Auto::Restored`'s `errors`; 3.14.1: its `lost`; 3.14.2: its `told`, nothing noted with 1.7.0); in `mod.rs` 3.13.0: the Restore level (`restore_level`, `Item::OpenRun`/`RestoreNow`, `Payload::Plan`, `restore_plan`), `at_least` on the version, a restore's end idling the level so the dry run is read again. `kludge/` (3.7.0): `mod.rs` the tree (an arena of `Node`s with `Kids` static, lazy or a query level), the `Runner` (real binary or a test fake), jobs on threads (`spawn`, `receive`, an epoch drops stale work), query levels (`drive_query`: debounce, cancel), `Op`s for the panel (a run, the last run, a profile, Fetch all, the Ply session level, typing into a session), `keys`/`ctrl_enter`/`ctrl_o`/`copy`, `start_run`/`stop`/`run_detail`, the Ply session level (`Item::Sessions`, child `PICK` for a code hit); 3.9.0: `launch` (every run, the REAL AWS `confirm`), `Import file…` (`drive_import`, `start_scan`, `import_rows`), a profile's keys (`env`, `env_reveal`, `toggle_env_reveal`, `begin_edit`/`begin_new`/`name_edit`/`save_edit`, `delete_key`); 3.10.0: a DB table's level (`DbRows`, `drive_db`, `db_page`, `more_rows`, `table_rows`) and a row's value (`get_value` through `Runner::run_cap`, `value_body`, `copy_value`, `db_value_here`); 3.11.0: `reload_http` and `stale` (a listing begun before an import is dropped), `jump_to`/`take_jump`/`http_index` (the panel opens at a request by its path); `form.rs` (3.11.0) the Import curl form (`ImportForm`, `Field`, `Support`, `Preview`, `filter`, `clean_folder`, `import_args`; the source's `open_form`, `drive_form` with the debounced dry run, `collections`, `folders`, `suggestions`, `is_new`, `submit_form`, `take_imported`, `close_form`, `form_done`); `files.rs` (3.9.0) the import candidates (`scan`, `kind_of` with an 8 KiB sniff, `expand`, `shorten`); `run.rs` (3.8.0) a run's output (`RunOut`: lines per pipe, `\r` and ANSI cleaned, the cap, a JSON verb's stdout aside, the token while its view is open) and its thread (`run_thread`); `parse.rs` the CLI output (`http_tree`, `notes_tree`, `kg_hits`, `db_tables`, `profiles`, `s3_page`, `presets`, `token`, `login`, `needs_newer`, `secret_span`, `error_text`; 3.9.0: `curl_command`, `curl_target`, `imported_line`, `run_line`, `env_entries`, `set_answer`, `unset_answer`, `valid_key`; 3.10.0: `db_page`, `db_value`, `db_rows_args`, `db_get_args`, …; 3.11.0: `http_tree` on `collection`/`folder`/`name`, `path_parts`, `request_text`, `curl_preview`, `imported`, `added_request`, `old_import`, `import_flags`, `refusal_about`; 3.11.1: `note_scored`/`kg_scored`/`kg_symbols_scored` (`Scored`), `stderr_note`, `embed_trouble`, `ask_event`, `ask_source`; 3.14.3: `AskPlan`/`ask_plan`, `history_masked`, `AskSource::root`; 3.12.1: `EmbedCheck` (`embed_check`, `lines`, `summary`, `mismatched`), `check_text_summary`, `ServerStatus` (`server_status`, `reembedding`, `reembed_line`, `summary`), `CODE_TABLE`/`NOTES_TABLE`, `db_tables` keeping a vector table's `(dim, model)`); 3.11.1 in `mod.rs`: Ask Kludge… (`QueryKind::Ask`, `AskPart`, `Hits`/`Found`, `search_call`, `ask_rows`, `hits_rows`, `why_row`, `answer_sources`), `read` (a parse error says so), `with_code`, `log_line`/`looks_secret`; `doctor.rs` (3.11.1) Check Kludge and `pluck doctor kludge` (`report`, `report_with`, `daemon_report`; 3.12.1: `embeddings`, `server`, `not_run`); 3.12.1 in `mod.rs`: `vector_why` (a vector search's re-embed line from `server status`, or the table's `embeddings check` finding), `Hits::why`, `QueryKind::table`, the `reembedding` flag and the `checked` cache, `server_status`, `embed_check`; in `run.rs` the check's `--json` read into rows, its text asked for again without `--json`. `clipboard.rs` also holds a secret's detail view (3.8.0). `notes.rs`: rows from a notes snapshot, ages. `tatami.rs`: `find_binary`/`detect`, `parse` of `list-windows --all --json` + `list-monitors --json`, `run` with a timeout, `act` (focus, then `close` / `move-node-to-workspace`). `clipboard.rs`: `Tab` and the four sections, rows from the store snapshot. `processes.rs`: `ps` parsing (`parse_ps`, `display_name`), refresh, signals via `/bin/kill`, the refusal for our own pid. `menu.rs`: the pending `pluck menu` (`submit`, `answer`, `current`, sequence numbers) and `MenuSource`. `containers.rs` (3.6.0): `find_engine`/`detect`, `parse_podman` / `parse_docker` / `parse_machines`, `merge` (dedupe by full id, order), `short_image`, `list` (the three CLIs side by side), `act` (stop/start), the `Worker` thread and its `Update`s, `ContainersSource` (`apply` keeps the last rows on a failed listing), `ContainerOp` and its terminal argv |
 | `command.rs`     | `run(bin, args, timeout)`: an external command with stdin closed, both pipes drained on threads, killed at the deadline; `run_with` adds a cancel flag, a stdout cap and returns the exit code (`Output` keeps stderr); `stream_input` (3.8.0 as `stream`) hands each stdout / stderr chunk to a sink as it arrives (`Pipe`); 3.9.0: `run_input` and `stream_input` write an input to the child's stdin on a thread, then close it (a value for `profile set`, a curl command); `Failure` (`Spawn`, `TimedOut`, `Exit(stderr)`, `Cancelled`); `is_executable` |
-| `terminal.rs`    | Open a command in a terminal window (3.6.0): `Kind`, `Installed::detect`, `choose`/`resolve` (config `terminal`, `auto` order), `shell_quote`/`shell_line`, `session_name`, `open` and the Plyterm recipe (`open_plyterm`, `plyterm_script`, `typed_line`); 3.8.0: `parse_ply_sessions` (attached marks), `is_pluck_session`, `reap` / `reap_in_background` (delete `pluck-` sessions without a window), `type_into` (`ply send` into a user's session, then Plyterm forward; never creates one). 3.7.0's `hold` is gone |
-| `ply.rs`         | Ply 2.7.0 (3.16.0): `version`, `sessions` (`ply ls --json`, read past a daemon's start-up line on stdout), `started` (`run --json`), `choices` (the picker's rows, in order: sessions in the realpath'd root, other live ones by `last_used`, on disk, a new unique one, Here), `typed_choice`, `preselect` (config `run_places`), `Job` / `run_args` / `start` (`ply run … --tab [--new] --cwd --title [--keep] [--no-window] --json -- argv`, PATH through `Runner::run_env`), `pane_state` (a live session, the pane id and the title Pluck gave it), `close` (`close-pane` only after `ls` shows that pane), `Probe` (`ply --version`, per open) |
+| `terminal.rs`    | Open a command in a terminal window (3.6.0): `Kind`, `Installed::detect`, `choose`/`resolve` (config `terminal`, `auto` order), `shell_quote`/`shell_line`, `session_name`, `open` and the Plyterm recipe (`open_plyterm`, `plyterm_script`, `typed_line`); 3.8.0: `parse_ply_sessions` (attached marks; 3.16.1: Ply 2.8.0's `  (N windows)` suffix, `windows_suffix`, read as the window count and cut from the name), `is_pluck_session`, `reap` / `reap_in_background` (delete `pluck-` sessions without a window), `type_into` (`ply send` into a user's session, then Plyterm forward; never creates one). 3.7.0's `hold` is gone |
+| `ply.rs`         | Ply 2.7.0 (3.16.0): `version`, `sessions` (`ply ls --json`, read past a daemon's start-up line on stdout), `started` (`run --json`), `choices` (the picker's rows, in order: sessions in the realpath'd root, other live ones by `last_used`, on disk, a new unique one, Here), `typed_choice`, `preselect` (config `run_places`), `Job` / `run_args` / `start` (`ply run … --tab [--new] --cwd --title [--keep] [--no-window] --json -- argv`, PATH through `Runner::run_env`), `pane_state` (a live session, the pane id and the title Pluck gave it, read from `ls --json`'s `name`), `close` (`close-pane` only after `ls` shows that pane; 3.16.1, Ply 2.8.0 `CHECKS`: `close_args` adds `--session` and `--title`, and Ply's refusal reads `that tab is no longer Pluck's launch; nothing closed`), `Probe` (`ply --version`, per open; `version`); tests: `FakePly`, and `ScratchPly`, the drop guard that stops a live test's scratch plyd with `ply daemon stop --force` |
 | `settings.rs`    | The Settings sections General / Capture / Hotkeys / Containers / Kludge / Artifactory (3.15.0: URL and alias, drafts saved when the field is left) / Appearance (egui widgets; every change goes through `config::update` and is reported in `Edits`; hotkey fields are drafts committed when the field is left) |
 | `settings_app.rs`| `pluck settings`: the `Pluck Settings` window (own eframe process, 520×620, decorated, resizable, Regular activation policy, one at a time via `settings.lock`); draws `settings.rs`'s sections plus Daemon (polled `Status` + agent state + restart count; Start / Restart / Quit / Open log on a worker thread) and About; sends `Reload` after each change (300 ms debounce, at once for hotkeys) |
 | `platform.rs`    | `center_panel_origin` / `panel_height` / `visible_rows` (pure placement); macOS: accessory activation policy, all-Spaces + tiler-proof window (decision 16), cursor monitor, native present, Apple Symbols fallback font. Windows: cursor monitor, native present |
@@ -1404,6 +1404,43 @@ each:
       `PageUp`, `Home` move off it, and `End` or reaching the bottom
       follow again; the state line is drawn above the `ScrollArea`.
 
+37. **Ply 2.8.0 (3.16.1).** Ply answered 3.16.0's asks (protocol 18).
+    Measured 2026-11-05 on a scratch daemon (`XDG_RUNTIME_DIR`,
+    `PLY_STATE_DIR` and `HOME` under `$TMPDIR`, `--no-window`):
+    - **Logs on stderr.** A `ply ls --json` that spawned its daemon
+      printed only the JSON on stdout, the `spawning daemon` line on
+      stderr. `ply::sessions` still skips to the first JSON line, for
+      2.7.0.
+    - **A checked `close-pane`.** `ply close-pane <id> --session S
+      --title T`: `--title` is the label `ply run --title` set (`ls
+      --json`'s `name`; a pane's `title` is the terminal's own). A
+      mismatch exits 1 and closes nothing: `Error: pane 1 is in session
+      demo, not not-this-one`, `Error: pane 1 is named "demo · local ·
+      run", not "someone else's"`. `ply::close` keeps its `ls` check
+      first (an on-disk session's ids are remapped, and every id
+      restarts when the daemon starts cold), then sends `close_args(…,
+      checked)`; `checked` is `Probe::version() >= CHECKS`, asked
+      first when the probe has aged out. `mismatch` turns the refusal
+      into `<title>: that tab is no longer Pluck's launch; nothing
+      closed`; any other failure is said as Ply said it.
+    - **Plain `ls`.** `*` still means live in the daemon; a session a
+      window shows ends `  (1 window)` / `  (N windows)` (two spaces).
+      `parse_ply_sessions` cuts that from the name (before, `type_into`
+      and `open_plyterm`'s polling compared `demo  (1 window)` with
+      `demo`) and, once any line has one, reads it alone as "a window
+      shows it"; with none anywhere `*` does, which on 2.7.0 or 2.8.0
+      counts every live session as shown, so `reap`'s plain fallback
+      deletes nothing it is not sure of. `reap` reads `windows_open`
+      first, as in 3.16.0.
+    - **`ply daemon stop [--force]`** stops the daemon on the env's
+      socket (`$XDG_RUNTIME_DIR/ply/sock`, else `$HOME/.ply/run/sock`),
+      saving as SIGTERM does, and returns once the socket is gone (64
+      ms). Without `--force` it refuses while panes live (`Error:
+      running shells would end: demo (1 pane); --force to stop
+      anyway`, exit 1); with no daemon it says `plyd isn't running
+      (<path>)`, exit 0. It never starts one. The live tests stop
+      their scratch daemon with it (Testing).
+
 ## Gotchas, in the order we hit them
 
 1. **macOS Dock icon flash**. Setting `NSApplication.activationPolicy =
@@ -1568,7 +1605,8 @@ each:
     runtime dir with no daemon printed `… INFO ply::client: spawning
     daemon cmd_path="…/plyd"` (ANSI-coloured) on stdout, then the JSON.
     `ply::sessions` and `ply::started` start at the first line that
-    opens a JSON value; `ply-ls-spawning.txt` is that capture.
+    opens a JSON value; `ply-ls-spawning.txt` is that capture. Ply 2.8.0
+    prints it on stderr; the skip stays for 2.7.0.
 
 ## Adding a feature
 
@@ -1992,15 +2030,51 @@ keychain is manual:
   gone): …`, the detail's `last restore failed: Permission denied (os
   error 13); fix it, then restore again`. A scratch daemon on the same
   store logged the same `at start` line and no path
+- **A scratch plyd is always stopped (3.16.1).** A live test that
+  starts a scratch Ply daemon (its first `ply` call spawns one on the
+  env's socket) makes a `ply::tests::ScratchPly` before that call. The
+  test runs with `XDG_RUNTIME_DIR`, `PLY_STATE_DIR` **and `HOME`** under
+  one scratch dir (`PLUCK_LIVE_SCRATCH`, under `$TMPDIR`), so neither
+  `$XDG_RUNTIME_DIR/ply/sock` nor Ply's fallback `$HOME/.ply/run/sock`
+  can be the user's daemon's. When the guard drops (the test passed, or
+  failed and unwound) it checks that the socket, both env dirs and
+  `HOME` are under that scratch dir, refusing (and running nothing)
+  otherwise, then runs `ply daemon stop --force` with exactly those
+  three set; it prints `scratch plyd (<socket>): stopped` or `plyd
+  isn't running (…)`. Never stop a daemon by pid or signal, and never
+  run `ply daemon stop` without the scratch env: with the user's env it
+  would stop their daemon. `ply::tests::the_scratch_guard_stops_only_a_
+  daemon_under_its_scratch_dir` checks the refusals with a fake `ply`.
+  Set `ZDOTDIR` to the scratch `HOME` too (and `PLY_NO_RC=1`): a
+  session's first tab is a shell, and a `ZDOTDIR` of your own would read
+  your rc files. Afterwards `ps -axo pid,command | grep '[p]lyd'` should
+  list nothing new. (The `plyterm_live_*` tests in `terminal.rs` are
+  different: they open real Plyterm windows, which attach to your own
+  daemon, and make throwaway sessions there; they start no scratch
+  daemon.)
 - `ply_live_scratch_launch_in_a_tab_each_policy_and_close_pane` (3.16.0,
-  `issei/tests.rs`): a scratch plyd started with the scratch store's
-  `HOME` and `ISSEI_HOME` (a pane gets the daemon's environment) and
-  the test run with the same, plus `XDG_RUNTIME_DIR`, `PLY_STATE_DIR`,
-  `PLUCK_PLY_NO_WINDOW=1`, `PLUCK_LIVE_ENV` (the fake project's `.env`)
-  and `PLUCK_LIVE_ORIGINAL` (a copy); it refuses non-scratch paths.
-  Measured 2026-11-05 (Ply 2.7.0, Issei 1.8.0): `ply run demo (a new
-  session) in 30 ms: pane 5 tab 2`, then two launches into a new tab of
-  it; while running, `replace` held only Issei's keys, `issei-wins`
+  `issei/tests.rs`): run with the scratch store's `HOME` and
+  `ISSEI_HOME` (the scratch plyd it starts passes them to its panes),
+  `XDG_RUNTIME_DIR`, `PLY_STATE_DIR`, `PLUCK_LIVE_SCRATCH` (all four
+  under it), `PLUCK_PLY_NO_WINDOW=1`, `PLUCK_LIVE_ENV` (the fake
+  project's `.env`) and `PLUCK_LIVE_ORIGINAL` (a copy); it refuses
+  non-scratch paths, and its `ScratchPly` stops the daemon at the end.
+  On Ply 2.8.0 (3.16.1) it also sends, past Pluck's `ls` check, a
+  `close-pane` naming another session and one naming another title
+  (`LivePly`'s `twist`) and checks that each says `that tab is no
+  longer Pluck's launch; nothing closed` and the pane still runs; and
+  that each `Ctrl+k` sent `close-pane <id> --session demo --title "demo
+  · local · run"`. Measured 2026-11-05 (Ply 2.8.0, Issei 1.8.0): `ply
+  run demo (a new session) in 28 ms: pane 1 tab 2`; the mismatches exit
+  1 in 7–14 ms; each checked close 7–23 ms (two runs), the `.env` back
+  byte for byte 57–116 ms later; Kludge's picker opened `/bin/echo` in a new
+  tab (30 ms); `scratch plyd (…/run/ply/sock): stopped`, no new plyd;
+  made to fail at its first check with a scratch daemon holding a live
+  pane, it panicked and then said the same, the socket and pane gone.
+  Each policy's merged `.env` as with 2.7.0. Earlier, with Ply 2.7.0
+  (3.16.0, measured the same day): `ply run demo (a new session) in 30
+  ms: pane 5 tab 2`, then two launches into a new tab of it; while
+  running, `replace` held only Issei's keys, `issei-wins`
   kept `PROJECT_ONLY` with Issei's `FAKE_MODE`, `project-wins` kept the
   project's `FAKE_MODE` and filled its blank `FAKE_TOKEN`; the restore
   at start beside the first said `Nothing { left: 0 }`; `ply

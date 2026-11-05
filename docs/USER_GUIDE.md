@@ -673,7 +673,12 @@ stops it: Pluck asks Ply to close that pane (`ply close-pane`), Ply
 sends it SIGHUP, and Issei stops the apps and puts each `.env` back, as
 on `Ctrl+c`; on an ended one whose tab is held, `Ctrl+k` closes the
 tab. Pluck only ever closes a pane it started, and only once `ply ls`
-shows that pane with the title Pluck gave it. A launch in Ply belongs to
+shows that pane with the title Pluck gave it. With Ply 2.8.0 or later,
+Pluck also tells Ply which session and title the pane must have
+(`ply close-pane 7 --session demo --title "demo-shop · local · run"`),
+so Ply itself closes nothing if the pane has changed hands in between;
+the footer then says `that tab is no longer Pluck's launch; nothing
+closed`. A launch in Ply belongs to
 Ply, not to Pluck: quitting Pluck leaves it running, and the restore at
 daemon start leaves it alone (its issei, in the pane, is alive).
 

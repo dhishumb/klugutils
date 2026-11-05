@@ -1,5 +1,43 @@
 # Changelog
 
+## v3.16.1 — 2026-11-05
+
+Pluck adopts Ply 2.8.0 (protocol 18), which answered 3.16.0's asks. With
+Ply 2.7.0 everything works as in 3.16.0.
+
+- **A checked close.** With Ply 2.8.0, `Ctrl+k` on a **Running in Ply**
+  row runs `ply close-pane <id> --session <s> --title <the tab's
+  title>`, after the same `ply ls` check as before. If the pane has
+  changed hands in between (another session, another title), Ply closes
+  nothing and the footer says `demo-shop · local · run: that tab is no
+  longer Pluck's launch; nothing closed`. Pluck reads the title from
+  `ls --json`'s `name` (what `ply run --title` set), never the
+  terminal's own `title`.
+- Fixed: Ply 2.8.0's plain `ply ls` writes `* demo  (1 window)` for a
+  session a window shows. Pluck read that whole line as the session's
+  name, so a Containers terminal in Plyterm could miss the session it
+  had just opened once a window showed it (`Plyterm did not open
+  session …`) or miss an earlier one it should have deleted first. The suffix is now read
+  as the window count and is not part of the name. The leftover
+  cleanup (`reap`) still reads `ls --json`'s `windows_open`; its plain
+  fallback reads the suffix and, without one, deletes nothing it is
+  not sure of.
+- Ply 2.8.0 logs its daemon start-up on stderr, so `ls --json`'s
+  stdout is only the JSON; Pluck still skips that line for 2.7.0.
+- Under the hood:
+  - Code: `ply::CHECKS`, `close_args`, `close(…, checked)`,
+    `Probe::version`; `terminal::parse_ply_sessions` and
+    `windows_suffix`.
+  - Tests: every live test that starts a scratch plyd now stops it on
+    the way out, pass or fail, with `ply daemon stop --force` under
+    exactly the scratch env (`ply::tests::ScratchPly`, a drop guard).
+    The guard first checks that the socket, `XDG_RUNTIME_DIR`,
+    `PLY_STATE_DIR` and `HOME` are all under the scratch dir, and runs
+    nothing otherwise. The Ply live test also sends two deliberately
+    mismatched closes (another session, another title) to a real 2.8.0
+    daemon and checks that nothing closed.
+  - Plan: `docs/plans/pluck-ply.md`, "3.16.1".
+
 ## v3.16.0 — 2026-11-05
 
 Pluck, Ply, Issei and Kludge, tied together. "when i do a run or debug
