@@ -188,8 +188,8 @@ client-side copy.
 - `$XDG_RUNTIME_DIR/kludge/server.sock`, else `~/.kludge/run/server.sock`:
   the directory `0700`, the socket `0600`. Anyone who connects gets a
   full session (the file system, profiles, the vault viewer), so only the
-  same uid (and root) can. The peer-uid check on accept is W2's
-  (`getpeereid` / `SO_PEERCRED`): see Data at rest.
+  same uid (and root) can. The server closes any connection whose peer uid
+  (`getpeereid` / `SO_PEERCRED`) is not its own, logging the uid only.
 - No TCP listener in kludge: no OAuth redirect listener (the auth-code
   grant copies the URL and takes the code pasted back), no debug port.
   DAP adapters bind their own loopback ports.
@@ -211,8 +211,7 @@ client-side copy.
 | Test-free fallback trace | `/tmp/kludge-dap.log` when there is no home | (see Data at rest) |
 
 Inside `~/.kludge`, owner-only since 7.0: `dap.log` and `draft.log`
-are created `0600` (and every file and directory is tightened on start
-by W2's mode pass).
+are created `0600` (and every file and directory is tightened on start: see Data at rest).
 
 ## Logs and `Debug`
 
@@ -247,11 +246,86 @@ by W2's mode pass).
 
 ## Data at rest
 
-_(W2 fills this in: the SQLCipher 4 store - `~/.kludge/kludge.db`
-keyed from the macOS Keychain item `dev.dhishumb.kludge` /
-`db-key[-<hash>]`, the migration, the file and directory modes, the
-socket's peer-uid check, the signing identity, and the
-`imported/*.toml` legacy configs.)_
+- **The store.** `~/.kludge/kludge.db`, with its WAL and `-shm`, is
+  SQLCipher 4 (4.6.1 community, rusqlite `bundled-sqlcipher`).
+  - Crypto: CommonCrypto on macOS, with no libcrypto linked
+    (`otool -L` shows the Security framework only). Other targets
+    vendor OpenSSL.
+  - Every connection's first statement is `PRAGMA key` with a raw
+    32-byte key (no passphrase KDF). The WAL frames are encrypted too.
+  - `cipher_memory_security` is off: it costs +94% on vector search and
+    +127% on open.
+  - Each connection gets a 64 MiB page cache, which keeps encrypted KNN
+    and FTS within 25% of plaintext.
+  - sqlite-vec is compiled against the SQLCipher header.
+- **The key.** 32 random bytes in a Keychain generic password: service
+  `dev.dhishumb.kludge`, account `db-key` for `~/.kludge`.
+  - Any other data dir (`KLUDGE_DB_PATH`, an isolated daemon, a scratch
+    run) uses `db-key-<first 12 hex of sha256(canonical dir)>`, so a
+    scratch run can never touch the real item.
+  - The item lives in the **login keychain**. It is never iCloud-synced,
+    and its ACL trusts the creating binary's signature (`kludge-codesign`).
+    `WhenUnlockedThisDeviceOnly` needs the data-protection keychain and a
+    `keychain-access-groups` entitlement, which a self-signed binary
+    cannot hold. kludge tries it first, then falls back to the login
+    keychain on `errSecMissingEntitlement`. This deviation from the
+    baseline was accepted by Pluck as the standard.
+  - There is no key file on disk, and no plaintext fallback. With no
+    Keychain (another OS, SSH, a locked keychain, a denied prompt) every
+    opener prints `kludge: the store key is in the macOS Keychain, which
+    is unavailable here (<why>); the store stays closed` and exits 1.
+  - A key is minted only for a missing or a plaintext store. It is
+    written, then read back, before use. An encrypted store with no key,
+    or with a key that does not open it, fails with a `kludge db
+    recover` / `kludge db import` hint, and the item is never
+    overwritten.
+- **Signing.** `scripts/install.sh` signs the installed binary with the
+  stable self-signed identity `kludge-codesign`, created once by
+  `scripts/codesign-lib.sh`. The identity's private key is importable by
+  `/usr/bin/codesign` only: no `-A`, no `-T /usr/bin/security`. Otherwise
+  any app could sign itself as kludge and read the store key without a
+  prompt. An unsigned build, such as `cargo run`, gets a Keychain
+  prompt.
+- **Migration.** The first opener of a plaintext store (the server or
+  any CLI verb) migrates it under a `flock`:
+  1. Refuse if an older server still runs (`... run: kludge server
+     restart`).
+  2. Checkpoint the WAL, mint and read back the key.
+  3. `sqlcipher_export` into a temp file.
+  4. Check `integrity_check`, `cipher_integrity_check`, per-table row
+     counts with shadow tables, one KNN and one FTS query.
+  5. fsync, then rename into place.
+  6. Remove the plaintext `-wal` / `-shm` and every `lance.bak-*`
+     backup.
+
+  It logs counts only. A crash at any step leaves the plaintext and
+  retries next time.
+- **Moving to another Mac.** `kludge db export <file>` writes a
+  passphrase-encrypted copy (SQLCipher's default KDF; 0600; the raw key
+  is never exported). `kludge db import <file> [--replace]` re-keys it
+  under the new Mac's key. The passphrase comes from the tty with echo
+  off, or as one stdin line; never argv or env.
+- **Modes.** Every start makes `~/.kludge` and its `run/`, `models/`,
+  `slm/` and `imported/` `0700`, and the store, its WAL, `server.log`,
+  `server.json`, `dap.log` and `install.json` `0600`. With
+  `KLUDGE_DB_PATH`, only that directory is tightened. There is no
+  process umask, because every child (the inline shell, git, `!sh`,
+  builds) would inherit it and write `0600` files into the user's repos.
+  kludge's own files get explicit modes instead.
+- **Legacy configs.** `~/.kludge/imported/*.toml` holds the pre-3.8
+  config files, which were imported into the store long ago. They are
+  plaintext and may hold an API key. kludge leaves them in place, with
+  `0600` / `0700` modes; delete them by hand once you no longer need
+  them.
+- **Proof.** `scripts/keychain-proof.sh`, run 2026-11-05 on a scratch
+  data dir with the signed release build and the real login keychain:
+  - 30 tables and 395 rows migrated;
+  - the header was no longer `SQLite format 3`;
+  - `db rows` and `notes ls` answered;
+  - an export / import into a second data dir gave identical counts;
+  - a wrong passphrase was refused;
+  - the two scratch items `db-key-<hash>` were created and removed;
+  - `db-key` was never touched.
 
 ## Dependencies
 

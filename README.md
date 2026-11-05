@@ -337,7 +337,7 @@ overwrite (the previous text stays in the document's history).
 ```sh
 git clone https://github.com/dhishumb/kludge
 cd kludge
-git checkout v6.15.1        # optional — pin to the latest tagged release
+git checkout v7.0.0        # optional — pin to the latest tagged release
 ./scripts/install.sh          # builds release + installs to ~/.local/bin (kludge, and kl -> kludge)
 ```
 

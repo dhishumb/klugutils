@@ -6,9 +6,21 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-7.0.0 material (the store's format changes: older builds cannot read it).
+## [7.0.0] — 2026-11-05
 
-Upgrading: `git checkout v7.0.0 && ./scripts/install.sh --upgrade && kludge server restart`. The first start encrypts the store by itself (one line, `store encrypted: N tables, M rows`). Older builds cannot read the new store, so there is no way back except `kludge db export` from 7.0 and an older build's empty store. `install.sh` signs the binary with a `kludge-codesign` identity it creates once (one Keychain / password prompt), so later rebuilds open the store without a prompt.
+Upgrading: `git fetch --tags && git checkout v7.0.0 && ./scripts/install.sh --upgrade && kludge server restart`.
+
+- **Encryption.** The first start encrypts the store by itself; it
+  prints one line, `store encrypted: N tables, M rows`.
+- **Signing.** `install.sh` signs the binary with a `kludge-codesign`
+  identity. On a Mac without one, it creates it once, asking once for
+  your password to trust it. macOS then asks once whether `codesign` may
+  use that key: choose Always Allow.
+- **Re-indexing.** The server re-indexes every code root and rebuilds
+  the HTTP history's full-text index once, in the background, because of
+  the new secret-file and masking rules.
+- **No way back to 6.x.** An older build cannot read the encrypted store
+  or a `kludge db export`.
 
 ### Changed
 
