@@ -36,9 +36,11 @@
 //! `session_name` makes); it runs at daemon start, before each Plyterm
 //! open and when the Containers source opens. Ply 2.7.0's plain `ls`
 //! marks every live session `*`, window or not (measured 2026-11-05), so
-//! `reap` reads `ls --json`'s `windows_open` when it answers (3.16.0). (3.7.0's `hold`, a window
-//! waiting for Enter, went with Kludge's terminals: Kludge runs in the
-//! panel now.)
+//! `reap` reads `ls --json`'s `windows_open` when it answers (3.16.0).
+//! Ply 2.8.0's plain `ls` adds `  (N windows)` after a session a window
+//! shows; the plain fallback reads that suffix, and strips it from the
+//! name (3.16.1). (3.7.0's `hold`, a window waiting for Enter, went with
+//! Kludge's terminals: Kludge runs in the panel now.)
 //!
 //! `type_into` (3.8.0, Kludge's Open Kludge) types a line into one of the
 //! user's own sessions with `ply send` and brings Plyterm forward; it
@@ -208,7 +210,7 @@ pub fn session_name(title: &str) -> String {
     format!("pluck-{}", if slug.is_empty() { "run" } else { slug })
 }
 
-/// The session names `ply ls` prints (`* name` marks attached ones).
+/// The session names `ply ls` prints (`* name`, `* name  (2 windows)`).
 pub fn parse_ply_ls(out: &str) -> Vec<String> {
     parse_ply_sessions(out)
         .into_iter()
@@ -216,14 +218,39 @@ pub fn parse_ply_ls(out: &str) -> Vec<String> {
         .collect()
 }
 
-/// `ply ls`: each session and whether it is attached (a window shows it).
+/// `name  (1 window)` / `name  (3 windows)` (Ply 2.8.0): the name and the
+/// count; None without that suffix.
+fn windows_suffix(l: &str) -> Option<(&str, u32)> {
+    let (name, rest) = l.rsplit_once(" (")?;
+    let rest = rest.strip_suffix(')')?;
+    let n = rest
+        .strip_suffix(" windows")
+        .or_else(|| rest.strip_suffix(" window"))?;
+    Some((name.trim_end(), n.parse().ok()?))
+}
+
+/// `ply ls`: each session and whether a window shows it. Before 2.7.0 a
+/// `*` said so; from 2.7.0 `*` marks every live session, and 2.8.0 says
+/// `(N windows)` after a session a window shows. So once any line has
+/// that suffix, it alone says so; without one anywhere, `*` does (an
+/// older Ply; on 2.7.0 or 2.8.0 that counts every live session as shown,
+/// which `reap` reads as "keep": it deletes only what it is sure of).
 pub fn parse_ply_sessions(out: &str) -> Vec<(String, bool)> {
-    out.lines()
+    let lines: Vec<(bool, &str)> = out
+        .lines()
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .map(|l| match l.strip_prefix('*') {
-            Some(rest) => (rest.trim().to_string(), true),
-            None => (l.to_string(), false),
+            Some(rest) => (true, rest.trim()),
+            None => (false, l),
+        })
+        .collect();
+    let worded = lines.iter().any(|(_, l)| windows_suffix(l).is_some());
+    lines
+        .into_iter()
+        .map(|(star, l)| match windows_suffix(l) {
+            Some((name, n)) => (name.to_string(), n > 0),
+            None => (l.to_string(), star && !worded),
         })
         .filter(|(n, _)| !n.is_empty())
         .collect()
@@ -645,6 +672,29 @@ mod tests {
                 ("editor".to_string(), false)
             ]
         );
+        // Ply 2.8.0: `*` is every live session; `(N windows)` says a
+        // window shows it, and is not part of the name.
+        let plain_28 = "* claude-dev  (1 window)\n* pluck-logs\n  old\n* pluck-ui  (3 windows)\n";
+        assert_eq!(
+            parse_ply_sessions(plain_28),
+            [
+                ("claude-dev".to_string(), true),
+                ("pluck-logs".to_string(), false),
+                ("old".to_string(), false),
+                ("pluck-ui".to_string(), true)
+            ]
+        );
+        assert_eq!(
+            parse_ply_ls(plain_28),
+            ["claude-dev", "pluck-logs", "old", "pluck-ui"]
+        );
+        // Live but no window anywhere (2.7.0 or 2.8.0): kept, never guessed.
+        assert_eq!(
+            parse_ply_sessions("* pluck-logs\n"),
+            [("pluck-logs".to_string(), true)]
+        );
+        assert_eq!(windows_suffix("a (b)"), None);
+        assert_eq!(windows_suffix("x  (0 windows)"), Some(("x", 0)));
         assert!(is_pluck_session(&session_name("searxng logs")));
         assert!(!is_pluck_session("claude-dev"));
         assert!(!is_pluck_session("my-pluck-notes"));
@@ -719,6 +769,26 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&log).unwrap(),
             "delete pluck-logs\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ply 2.8.0's plain `ls`, when `--json` does not answer: the
+    /// `(N windows)` suffix, not `*`, says a window shows a session.
+    #[cfg(unix)]
+    #[test]
+    fn reap_falls_back_to_ply_2_8s_plain_window_counts() {
+        let dir = std::env::temp_dir().join(format!("pluck-test-reap28-{}", std::process::id()));
+        // The fake prints this for `ls --json` too: not JSON, so the
+        // fallback is what reads it.
+        let (ply, log) = fake_ply(
+            &dir,
+            "* claude-dev  (1 window)\\n* pluck-searxng  (2 windows)\\n* pluck-logs\\n  pluck-old\\n",
+        );
+        assert_eq!(reap(&ply), ["pluck-logs", "pluck-old"]);
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "delete pluck-logs\ndelete pluck-old\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

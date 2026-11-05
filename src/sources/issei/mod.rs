@@ -2503,7 +2503,10 @@ impl IsseiSource {
     }
 
     /// `Ctrl+k` on a "Running in Ply" row: `ply close-pane` for its pane
-    /// (SIGHUP), once `ls` shows it is still ours. The footer line.
+    /// (SIGHUP), once `ls` shows it is still ours; on Ply 2.8.0 or later
+    /// with `--session` and `--title`, so Ply checks it too. The version
+    /// is the probe's, or asked first when the probe has aged out. The
+    /// footer line.
     fn stop_ply(&mut self, id: u64, wake: &Waker) -> Option<String> {
         let i = (id & !PLY_ID) as usize;
         let ply = self.ply.clone()?;
@@ -2519,9 +2522,12 @@ impl IsseiSource {
         }
         r.stop_at = Some(Instant::now());
         let (session, pane, title) = (r.session.clone(), r.pane, r.title.clone());
+        let known = self.ply_probe.version();
         self.ply_poll = None;
         self.spawn_with(ply, Target::Status, wake, move |rn| {
-            Payload::Status(ply::close(rn, TOOL.log, &session, pane, &title))
+            let v = known.unwrap_or_else(|| ply::ask_version(rn, TOOL.log));
+            let checked = v.is_some_and(|v| v >= ply::CHECKS);
+            Payload::Status(ply::close(rn, TOOL.log, &session, pane, &title, checked))
         });
         Some("stopping…".into())
     }

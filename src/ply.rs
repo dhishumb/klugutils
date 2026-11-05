@@ -13,14 +13,19 @@
 //! or the name typed), and, for an Issei launch, Pluck's own run view.
 //! Pluck's own `pluck-*` sessions (`terminal::open`) are left out.
 //!
-//! `ply ls --json` is read with its quirk: a `ply` that starts its daemon
-//! first prints that on stdout (`… INFO ply::client: spawning daemon …`),
-//! so the JSON is taken from the first line that starts one. On-disk
-//! sessions (`live: false`) have their pane ids remapped when Ply brings
-//! them back, so a pane is only ever matched in a live session, by id and
-//! by the title Pluck gave it (`pane_state`). `ply close-pane <id>` sends
-//! the pane SIGHUP (SIGKILL 5 s later); Pluck sends it only to a pane it
-//! started (Issei's "Running in Ply" rows).
+//! `ply ls --json` is read with 2.7.0's quirk: a `ply` that starts its
+//! daemon first prints that on stdout (`… INFO ply::client: spawning
+//! daemon …`), so the JSON is taken from the first line that starts one
+//! (2.8.0 logs to stderr; the skip stays for 2.7.0). On-disk sessions
+//! (`live: false`) have their pane ids remapped when Ply brings them back
+//! (and every id restarts when the daemon starts cold), so a pane is only
+//! ever matched in a live session, by id and by the title Pluck gave it,
+//! which `ls --json` calls `name` (`pane_state`; a pane's `title` is the
+//! terminal's own). `ply close-pane <id>` sends the pane SIGHUP (SIGKILL
+//! 5 s later); Pluck sends it only to a pane it started (Issei's "Running
+//! in Ply" rows), and from 2.8.0 (`CHECKS`, 3.16.1) names the session and
+//! title it expects (`--session S --title T`), so Ply itself refuses a
+//! pane that changed hands between the `ls` and the close.
 //!
 //! Below 2.7.0 (or without `ply`) nothing here runs: Issei launches in
 //! the panel and the Open … levels type into a session as before, with
@@ -38,6 +43,9 @@ use crate::sources::cli::{Runner, log_line};
 
 /// The first Ply with `run`, `ls --json` and `close-pane`.
 pub const RUNS: (u32, u32, u32) = (2, 7, 0);
+/// The first Ply whose `close-pane` takes `--session` and `--title` and
+/// closes nothing when the pane is not that.
+pub const CHECKS: (u32, u32, u32) = (2, 8, 0);
 /// What an older Ply (or none) gets said.
 pub const OLDER: &str = "Ply 2.7.0 or later runs this in a Ply tab";
 /// `ply --version`, `ls`, `run`, `close-pane`: all answer at once.
@@ -99,7 +107,8 @@ pub struct Pane {
 }
 
 /// `ply ls --json` (or `run --json`): the JSON from the first line that
-/// starts it, past a daemon's start-up line.
+/// starts it, past a daemon's start-up line (Ply 2.7.0 printed it on
+/// stdout; 2.8.0 prints only the JSON there).
 fn json_part(out: &str) -> &str {
     let mut at = 0;
     for line in out.split_inclusive('\n') {
@@ -508,10 +517,41 @@ pub fn list(ply: &dyn Runner, log: &str) -> Result<Vec<Session>, String> {
     }
 }
 
+/// `close-pane`'s arguments: with `checked` (Ply 2.8.0, `CHECKS`) the
+/// session and title it must have, else the bare id (2.7.0).
+pub fn close_args(session: &str, pane: u64, title: &str, checked: bool) -> Vec<String> {
+    let mut a = vec!["close-pane".to_string(), pane.to_string()];
+    if checked {
+        a.extend([
+            "--session".into(),
+            session.into(),
+            "--title".into(),
+            title.into(),
+        ]);
+    }
+    a
+}
+
+/// Ply 2.8.0's refusal of a checked `close-pane` (without `Error: `):
+/// `pane 7 is in session X, not S`, `pane 7 is named "X", not "T"`.
+fn mismatch(said: &str) -> bool {
+    said.starts_with("pane ")
+        && said.contains(", not ")
+        && (said.contains(" is in session ") || said.contains(" is named "))
+}
+
 /// `ply close-pane <pane>`, only after `ls` shows that pane, titled
 /// `title`, in live session `session` (a pane Pluck started; never any
-/// other). The footer line.
-pub fn close(ply: &dyn Runner, log: &str, session: &str, pane: u64, title: &str) -> String {
+/// other); with `checked` (Ply 2.8.0) Ply checks the session and title
+/// again as it closes. The footer line.
+pub fn close(
+    ply: &dyn Runner,
+    log: &str,
+    session: &str,
+    pane: u64,
+    title: &str,
+    checked: bool,
+) -> String {
     let state = match list(ply, log) {
         Ok(s) => pane_state(&s, session, pane, title),
         Err(e) => return e,
@@ -520,11 +560,12 @@ pub fn close(ply: &dyn Runner, log: &str, session: &str, pane: u64, title: &str)
         return format!("{title}: it has ended (its tab is gone)");
     }
     let t = Instant::now();
-    let (code, r) = ply.run(&["close-pane".into(), pane.to_string()], TIMEOUT, None);
+    let how = if checked { ", checked" } else { "" };
+    let (code, r) = ply.run(&close_args(session, pane, title, checked), TIMEOUT, None);
     let ms = t.elapsed().as_millis();
     match r {
         Ok(_) => {
-            say!("{log}: ply close-pane {pane} ({session}) in {ms} ms: SIGHUP sent");
+            say!("{log}: ply close-pane {pane} ({session}{how}) in {ms} ms: SIGHUP sent");
             match state {
                 PaneState::Held { .. } => format!("{title}: its tab closed"),
                 _ => format!("{title}: stopping… (SIGHUP sent through Ply)"),
@@ -536,11 +577,15 @@ pub fn close(ply: &dyn Runner, log: &str, session: &str, pane: u64, title: &str)
                 f => f.to_string(),
             };
             say!(
-                "{log}: ply close-pane {pane} exit {} in {ms} ms: {}",
+                "{log}: ply close-pane {pane} ({session}{how}) exit {} in {ms} ms: {}",
                 code.map_or("-".into(), |c| c.to_string()),
                 log_line(&e)
             );
-            format!("{title}: {e}")
+            if checked && mismatch(&e) {
+                format!("{title}: that tab is no longer Pluck's launch; nothing closed")
+            } else {
+                format!("{title}: {e}")
+            }
         }
     }
 }
@@ -602,6 +647,15 @@ impl Probe {
         }
     }
 
+    /// The version `ply --version` said: None while not known yet,
+    /// Some(None) for no `ply` or no version line.
+    pub fn version(&self) -> Option<Option<(u32, u32, u32)>> {
+        match &*self.lock() {
+            ProbeState::Known(v, _) => Some(*v),
+            _ => None,
+        }
+    }
+
     /// Forget an answer older than `older` (asked again next time).
     pub fn age(&self, older: Duration) {
         let mut st = self.lock();
@@ -637,13 +691,15 @@ pub(crate) mod tests {
 
     /// A fake `ply`: `--version` says `version`, `ls --json` prints `ls`,
     /// `run` answers `RUN` (or exits 1 with `run_err`), `close-pane`
-    /// succeeds; every call and its environment are recorded. `ls` (the
-    /// plain listing, Ply before 2.7.0) prints `plain`.
+    /// succeeds (or exits 1 with `close_err`); every call and its
+    /// environment are recorded. `ls` (the plain listing, Ply before
+    /// 2.7.0) prints `plain`.
     pub struct FakePly {
         pub version: &'static str,
         pub ls: String,
         pub plain: String,
         pub run_err: Option<&'static str>,
+        pub close_err: Option<&'static str>,
         pub calls: Mutex<Vec<Vec<String>>>,
         pub envs: Mutex<Vec<Vec<(String, String)>>>,
     }
@@ -655,6 +711,7 @@ pub(crate) mod tests {
                 ls: ls.into(),
                 plain: String::new(),
                 run_err: None,
+                close_err: None,
                 calls: Mutex::new(Vec::new()),
                 envs: Mutex::new(Vec::new()),
             }
@@ -692,7 +749,10 @@ pub(crate) mod tests {
                     Some(e) => (Some(1), Err(Failure::Exit(e.into()))),
                     None => ok(RUN),
                 },
-                Some("close-pane") => ok(""),
+                Some("close-pane") => match self.close_err {
+                    Some(e) => (Some(1), Err(Failure::Exit(e.into()))),
+                    None => ok(""),
+                },
                 _ => (Some(1), Err(Failure::Exit("Error: unknown command".into()))),
             }
         }
@@ -710,6 +770,221 @@ pub(crate) mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// A scratch plyd's environment, for a live test: `XDG_RUNTIME_DIR`,
+    /// `PLY_STATE_DIR` and `HOME` all under `root`, itself under the temp
+    /// dir, so neither the socket (`$XDG_RUNTIME_DIR/ply/sock`) nor Ply's
+    /// fallback (`$HOME/.ply/run/sock`) can be the user's daemon's. Made
+    /// before the test's first `ply` call (which may start the daemon);
+    /// dropped, even when the test fails, it runs `ply daemon stop
+    /// --force` under exactly that environment, once it has checked the
+    /// socket is under `root` (it refuses, and runs nothing, otherwise).
+    /// Never a signal: `daemon stop` saves as SIGTERM does and returns
+    /// once the socket is gone, and says `plyd isn't running` (exit 0)
+    /// when there is none.
+    pub struct ScratchPly {
+        pub ply: PathBuf,
+        pub root: PathBuf,
+        pub runtime: PathBuf,
+        pub state: PathBuf,
+        pub home: PathBuf,
+    }
+
+    impl ScratchPly {
+        /// From this process's environment (the test runs under the
+        /// scratch env, as the panes inherit the daemon's): refused
+        /// (panics, before any `ply` runs) unless all three are under
+        /// `root` and `root` is a scratch dir.
+        pub fn from_env(ply: PathBuf, root: &Path) -> ScratchPly {
+            let var = |k: &str| PathBuf::from(std::env::var_os(k).unwrap_or_default());
+            let g = ScratchPly {
+                ply,
+                root: root.to_path_buf(),
+                runtime: var("XDG_RUNTIME_DIR"),
+                state: var("PLY_STATE_DIR"),
+                home: var("HOME"),
+            };
+            if let Err(e) = g.check() {
+                panic!("{e}");
+            }
+            g
+        }
+
+        /// The socket `ply daemon stop` will stop under this env.
+        pub fn socket(&self) -> PathBuf {
+            self.runtime.join("ply").join("sock")
+        }
+
+        /// Ply's fallback socket, were `XDG_RUNTIME_DIR` ever not set.
+        fn fallback(&self) -> PathBuf {
+            self.home.join(".ply").join("run").join("sock")
+        }
+
+        /// `root` is under the temp dir (and is not it); each var and both
+        /// sockets are under `root`. Paths are compared realpath'd (the
+        /// temp dir is `/var/…`, which is `/private/var/…`).
+        pub fn check(&self) -> Result<(), String> {
+            // A path's nearest existing ancestor, realpath'd, then the rest.
+            fn resolved(p: &Path) -> PathBuf {
+                let mut head = p.to_path_buf();
+                let mut tail = Vec::new();
+                while !head.exists() {
+                    match (head.file_name().map(|n| n.to_os_string()), head.parent()) {
+                        (Some(n), Some(up)) => {
+                            tail.push(n);
+                            head = up.to_path_buf();
+                        }
+                        _ => break,
+                    }
+                }
+                let mut out = real(&head);
+                out.extend(tail.iter().rev());
+                out
+            }
+            let under = |p: &Path, dir: &Path| {
+                p.is_absolute()
+                    && !p.components().any(|c| c == std::path::Component::ParentDir)
+                    && resolved(p).starts_with(resolved(dir))
+                    && resolved(p) != resolved(dir)
+            };
+            if !under(&self.root, &std::env::temp_dir()) {
+                return Err(format!(
+                    "refused: {} is not a scratch dir under the temp dir",
+                    self.root.display()
+                ));
+            }
+            for (what, p) in [
+                ("XDG_RUNTIME_DIR", &self.runtime),
+                ("PLY_STATE_DIR", &self.state),
+                ("HOME", &self.home),
+                ("the socket", &self.socket()),
+                ("the fallback socket", &self.fallback()),
+            ] {
+                if !under(p, &self.root) {
+                    return Err(format!(
+                        "refused: {what} ({}) is not under {}",
+                        p.display(),
+                        self.root.display()
+                    ));
+                }
+            }
+            Ok(())
+        }
+
+        /// `ply daemon stop --force` under exactly this env; what it said.
+        pub fn stop(&self) -> Result<String, String> {
+            self.check()?;
+            let out = std::process::Command::new(&self.ply)
+                .args(["daemon", "stop", "--force"])
+                .env("XDG_RUNTIME_DIR", &self.runtime)
+                .env("PLY_STATE_DIR", &self.state)
+                .env("HOME", &self.home)
+                .stdin(std::process::Stdio::null())
+                .output()
+                .map_err(|e| format!("ply daemon stop: {e}"))?;
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .trim()
+            .to_string();
+            if out.status.success() {
+                Ok(said)
+            } else {
+                Err(format!(
+                    "ply daemon stop --force: {:?}: {said}",
+                    out.status.code()
+                ))
+            }
+        }
+    }
+
+    impl Drop for ScratchPly {
+        fn drop(&mut self) {
+            // Never a second panic while one unwinds: say it instead.
+            match self.stop() {
+                Ok(said) => eprintln!(
+                    "scratch plyd ({}): {}",
+                    self.socket().display(),
+                    if said.is_empty() { "stopped" } else { &said }
+                ),
+                Err(e) => eprintln!("scratch plyd NOT stopped: {e}"),
+            }
+        }
+    }
+
+    /// The guard refuses anything outside its scratch dir, and stops
+    /// with `daemon stop --force` under exactly the scratch env (a fake
+    /// `ply` records what it got; no daemon is involved).
+    #[cfg(unix)]
+    #[test]
+    fn the_scratch_guard_stops_only_a_daemon_under_its_scratch_dir() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("pluck-test-guard-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        let log = root.join("log");
+        let ply = root.join("ply");
+        std::fs::write(
+            &ply,
+            format!(
+                "#!/bin/sh\necho \"$* | $XDG_RUNTIME_DIR | $PLY_STATE_DIR | $HOME\" >> '{}'\n\
+                 echo \"plyd isn't running ($XDG_RUNTIME_DIR/ply/sock)\"\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ply, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let guard = |runtime: PathBuf, home: PathBuf, root: &Path| ScratchPly {
+            ply: ply.clone(),
+            root: root.to_path_buf(),
+            runtime,
+            state: root.join("state"),
+            home,
+        };
+        let g = guard(root.join("run"), root.join("home"), &root);
+        assert_eq!(g.socket(), root.join("run/ply/sock"));
+        assert!(g.stop().unwrap().starts_with("plyd isn't running"));
+        drop(g);
+        let r = root.display();
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!(
+                "daemon stop --force | {r}/run | {r}/state | {r}/home\n\
+                 daemon stop --force | {r}/run | {r}/state | {r}/home\n"
+            ),
+            "once by hand, once on drop, under exactly the scratch env"
+        );
+        // Refused, and nothing run: a runtime dir or a HOME outside the
+        // scratch dir, a scratch dir that is the temp dir itself or is
+        // not under it, or one climbed out of with `..`.
+        let real_home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        for (g, why) in [
+            (
+                guard("/tmp/elsewhere".into(), root.join("home"), &root),
+                "XDG_RUNTIME_DIR",
+            ),
+            (guard(root.join("run"), real_home.clone(), &root), "HOME"),
+            (
+                guard(root.join("run"), root.join("home"), &std::env::temp_dir()),
+                "scratch",
+            ),
+            (
+                guard(real_home.join("r"), real_home.join("h"), &real_home),
+                "scratch",
+            ),
+            (
+                guard(root.join("../../x"), root.join("home"), &root),
+                "XDG_RUNTIME_DIR",
+            ),
+        ] {
+            let e = g.stop().unwrap_err();
+            assert!(e.starts_with("refused") && e.contains(why), "{e}");
+            drop(g); // refused again on drop: nothing runs
+        }
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -863,6 +1138,17 @@ pub(crate) mod tests {
         );
         // On disk: its ids are remapped, never matched.
         assert_eq!(pane_state(&all, "old", 0, ""), PaneState::Gone);
+        // The label is `name` (what `ply run --title` set), never the
+        // terminal's own `title`.
+        let titled = LS.replace(
+            r#""name":"demo · local · run","process":"bash","title":"""#,
+            r#""name":"","process":"bash","title":"demo · local · run""#,
+        );
+        assert_ne!(titled, LS);
+        assert_eq!(
+            pane_state(&sessions(&titled).unwrap(), "demo", 1, "demo · local · run"),
+            PaneState::Gone
+        );
     }
 
     #[test]
@@ -883,15 +1169,15 @@ pub(crate) mod tests {
             ply.envs.lock().unwrap()[0],
             [("PATH".to_string(), "/a/bin:/usr/bin".to_string())]
         );
-        let msg = close(&ply, "test", "demo", 1, "demo · local · run");
+        let msg = close(&ply, "test", "demo", 1, "demo · local · run", false);
         assert!(msg.contains("SIGHUP"), "{msg}");
         assert_eq!(ply.calls().last().unwrap(), &s(&["close-pane", "1"]));
         // Not ours (another title), or gone: nothing is closed.
         let n = ply.calls().len();
-        let msg = close(&ply, "test", "demo", 1, "someone else's");
+        let msg = close(&ply, "test", "demo", 1, "someone else's", true);
         assert!(msg.contains("ended"), "{msg}");
         assert_eq!(
-            close(&ply, "test", "demo", 77, "x"),
+            close(&ply, "test", "demo", 77, "x", true),
             "x: it has ended (its tab is gone)"
         );
         assert!(ply.calls()[n..].iter().all(|c| c[0] == "ls"), "only listed");
@@ -900,5 +1186,52 @@ pub(crate) mod tests {
         job.path = None;
         let e = start(&bad, "test", &job).unwrap_err();
         assert_eq!(e, "run: no such session: demo");
+    }
+
+    /// Ply 2.8.0: `close-pane` names the session and the title (`ls
+    /// --json`'s `name`), and its refusal reads as nothing closed.
+    #[test]
+    fn a_checked_close_names_the_session_and_title_and_says_a_mismatch_plainly() {
+        assert_eq!(
+            close_args("demo", 7, "demo · local · run", true),
+            s(&[
+                "close-pane",
+                "7",
+                "--session",
+                "demo",
+                "--title",
+                "demo · local · run"
+            ])
+        );
+        assert_eq!(close_args("demo", 7, "t", false), s(&["close-pane", "7"]));
+        assert!(version("ply 2.8.0\n").is_some_and(|v| v >= CHECKS));
+        assert!(version("ply 2.7.0\n").is_some_and(|v| v < CHECKS && v >= RUNS));
+        let ply = FakePly::new("ply 2.8.0\n", LS);
+        let msg = close(&ply, "test", "demo", 1, "demo · local · run", true);
+        assert!(msg.contains("SIGHUP"), "{msg}");
+        assert_eq!(
+            ply.calls().last().unwrap(),
+            &close_args("demo", 1, "demo · local · run", true)
+        );
+        // As measured on 2.8.0 (exit 1, nothing closed).
+        for refusal in [
+            "Error: pane 1 is in session demo-2, not demo",
+            "Error: pane 1 is named \"demo · local · debug\", not \"demo · local · run\"",
+        ] {
+            let mut moved = FakePly::new("ply 2.8.0\n", LS);
+            moved.close_err = Some(refusal);
+            assert_eq!(
+                close(&moved, "test", "demo", 1, "demo · local · run", true),
+                "demo · local · run: that tab is no longer Pluck's launch; nothing closed"
+            );
+        }
+        // Any other failure is said as Ply said it.
+        let mut gone = FakePly::new("ply 2.8.0\n", LS);
+        gone.close_err = Some("Error: no such pane: 1");
+        assert_eq!(
+            close(&gone, "test", "demo", 1, "demo · local · run", true),
+            "demo · local · run: no such pane: 1"
+        );
+        assert!(!mismatch("no such pane: 1"));
     }
 }

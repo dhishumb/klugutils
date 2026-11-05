@@ -1780,8 +1780,15 @@ fn with_ply(
     ply_version: &'static str,
     ls: &str,
 ) -> (IsseiSource, Arc<Fake>, Arc<crate::ply::tests::FakePly>) {
+    with_fake_ply(version, crate::ply::tests::FakePly::new(ply_version, ls))
+}
+
+fn with_fake_ply(
+    version: &'static str,
+    ply: crate::ply::tests::FakePly,
+) -> (IsseiSource, Arc<Fake>, Arc<crate::ply::tests::FakePly>) {
     let (mut k, f) = fake_with(false, version);
-    let ply = Arc::new(crate::ply::tests::FakePly::new(ply_version, ls));
+    let ply = Arc::new(ply);
     k.ply = Some(ply.clone());
     // The version known, as the first visit asks it.
     k.visit(&[], "", &waker());
@@ -1905,6 +1912,55 @@ fn with_ply_2_7_a_launch_asks_where_and_runs_in_a_new_tab_of_the_projects_sessio
     let before = closes();
     k.stop(id_of(&launches[0]), &waker());
     assert_eq!(closes(), before);
+}
+
+/// Ply 2.8.0 (3.16.1): `Ctrl+k` names the session and the title it gave
+/// the tab, and Ply's refusal (the pane changed hands since the `ls`)
+/// reads as nothing closed.
+#[test]
+fn with_ply_2_8_ctrl_k_closes_the_pane_checked_and_says_a_mismatch_plainly() {
+    for (refusal, want) in [
+        (
+            None,
+            "demo-shop · local · run: stopping… (SIGHUP sent through Ply)",
+        ),
+        (
+            Some("Error: pane 1 is named \"something else\", not \"demo-shop · local · run\""),
+            "demo-shop · local · run: that tab is no longer Pluck's launch; nothing closed",
+        ),
+    ] {
+        let mut fake = crate::ply::tests::FakePly::new("ply 2.8.0\n", PLY_LS);
+        fake.close_err = refusal;
+        let (mut k, _f, ply) = with_fake_ply("issei 1.5.0\n", fake);
+        let launches = level(&mut k, &[2, 2]);
+        k.set_picker(node_of_row(&launches[0]));
+        let rows = level(&mut k, &[2, 2, PICK]);
+        let Action::Issei(Op::RunIn(place)) = k.activate(&rows[0]) else {
+            panic!("a place")
+        };
+        assert_eq!(k.run_in(place, &waker()), RunIn::Started);
+        status_with(&mut k, "running in Ply");
+        let top = level(&mut k, &[2]);
+        assert_eq!(
+            k.stop(id_of(&top[0]), &waker()).as_deref(),
+            Some("stopping…")
+        );
+        assert_eq!(status_with(&mut k, "demo-shop · local · run: "), want);
+        let closes: Vec<Vec<String>> = ply
+            .calls()
+            .into_iter()
+            .filter(|c| c[0] == "close-pane")
+            .collect();
+        assert_eq!(
+            closes,
+            [crate::ply::close_args(
+                "demo",
+                1,
+                "demo-shop · local · run",
+                true
+            )]
+        );
+    }
 }
 
 #[test]
@@ -2696,18 +2752,78 @@ fn env_map(p: &Path) -> HashMap<String, String> {
         .collect()
 }
 
+/// The real `ply`, every call recorded; `twist` swaps the value of one
+/// of `close-pane`'s flags (a deliberate mismatch, for the live test).
+struct LivePly {
+    bin: Bin,
+    calls: Mutex<Vec<Vec<String>>>,
+    twist: Mutex<Option<(&'static str, String)>>,
+}
+
+impl LivePly {
+    fn args(&self, args: &[String]) -> Vec<String> {
+        let mut a = args.to_vec();
+        if a.first().is_some_and(|c| c == "close-pane")
+            && let Some((flag, v)) = self.twist.lock().unwrap().clone()
+            && let Some(i) = a.iter().position(|x| x == flag)
+            && i + 1 < a.len()
+        {
+            a[i + 1] = v;
+        }
+        self.calls.lock().unwrap().push(a.clone());
+        a
+    }
+
+    /// The `close-pane` calls so far, as sent.
+    fn closes(&self) -> Vec<Vec<String>> {
+        let calls = self.calls.lock().unwrap();
+        calls
+            .iter()
+            .filter(|c| c[0] == "close-pane")
+            .cloned()
+            .collect()
+    }
+}
+
+impl Runner for LivePly {
+    fn run(
+        &self,
+        args: &[String],
+        timeout: Duration,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> (Option<i32>, Result<Output, Failure>) {
+        let a = self.args(args);
+        self.bin.run(&a, timeout, cancel)
+    }
+
+    fn run_env(
+        &self,
+        args: &[String],
+        env: &[(String, String)],
+        timeout: Duration,
+    ) -> (Option<i32>, Result<Output, Failure>) {
+        let a = self.args(args);
+        self.bin.run_env(&a, env, timeout)
+    }
+}
+
 /// 3.16.0, live: the project `demo` launched in a new tab of a scratch Ply
 /// (`ply run`, the first time a new session, then a tab of it), once per
 /// env policy (`Ctrl+p`): its `.env` merged as the policy says while it
 /// runs; the restore at start leaving it alone (its owner, the issei in
-/// the pane, is alive); `Ctrl+k`'s `ply close-pane` (SIGHUP) putting the
-/// `.env` back byte for byte; the held tab closed. Then Kludge's picker
+/// the pane, is alive); on Ply 2.8.0 (3.16.1) a `close-pane` naming
+/// another session, then another title, closing nothing and said as
+/// such; `Ctrl+k`'s `ply close-pane --session --title` (SIGHUP) putting
+/// the `.env` back byte for byte; the held tab closed. Then Kludge's picker
 /// opens `/bin/echo` (standing in for `kludge`) at a file in a new tab.
 ///
 /// Refused unless HOME, ISSEI_HOME, XDG_RUNTIME_DIR and PLY_STATE_DIR are
-/// scratch paths and PLUCK_PLY_NO_WINDOW=1. The scratch plyd must have
-/// been started with the same HOME and ISSEI_HOME: a pane gets the
-/// daemon's environment and the caller's PATH. `PLUCK_LIVE_ENV`: the
+/// all under `PLUCK_LIVE_SCRATCH` (a dir under the temp dir) and
+/// PLUCK_PLY_NO_WINDOW=1. The test's first `ply` starts the scratch plyd
+/// under that env (a pane gets the daemon's environment and the caller's
+/// PATH), and `ScratchPly` stops it with `ply daemon stop --force` under
+/// exactly that env when the test ends, passed or failed (3.16.1).
+/// `PLUCK_LIVE_ENV`: the
 /// project's `.env` (fake values: `PORT`, `FAKE_MODE=project-own`,
 /// `PROJECT_ONLY=keepme`, a blank `FAKE_TOKEN`; Issei holds `FAKE_MODE=
 /// from-issei` and `FAKE_TOKEN=fake-tok-1`); `PLUCK_LIVE_ORIGINAL`: a
@@ -2715,14 +2831,30 @@ fn env_map(p: &Path) -> HashMap<String, String> {
 #[test]
 #[ignore]
 fn ply_live_scratch_launch_in_a_tab_each_policy_and_close_pane() {
+    let scratch_root = PathBuf::from(std::env::var("PLUCK_LIVE_SCRATCH").unwrap_or_default());
+    assert!(
+        scratch(&scratch_root.to_string_lossy()),
+        "PLUCK_LIVE_SCRATCH must be a scratch dir"
+    );
     for v in ["HOME", "ISSEI_HOME", "XDG_RUNTIME_DIR", "PLY_STATE_DIR"] {
         let got = std::env::var(v).unwrap_or_default();
-        assert!(scratch(&got), "{v} must be a scratch path");
+        assert!(
+            scratch(&got) && Path::new(&got).starts_with(&scratch_root),
+            "{v} must be under PLUCK_LIVE_SCRATCH"
+        );
     }
     assert_eq!(
         std::env::var("PLUCK_PLY_NO_WINDOW").as_deref(),
         Ok("1"),
         "no window: one would attach to the user's own Ply"
+    );
+    let ply_bin = crate::terminal::Installed::detect().ply.expect("ply");
+    // Before any `ply` call: whatever happens next, the scratch plyd is
+    // stopped on the way out, and only it.
+    let daemon = crate::ply::tests::ScratchPly::from_env(ply_bin.clone(), &scratch_root);
+    eprintln!(
+        "scratch plyd socket under PLUCK_LIVE_SCRATCH: {}",
+        daemon.socket().starts_with(&scratch_root)
     );
     let env_file = PathBuf::from(std::env::var("PLUCK_LIVE_ENV").unwrap());
     let original = std::fs::read(std::env::var("PLUCK_LIVE_ORIGINAL").unwrap()).unwrap();
@@ -2733,8 +2865,12 @@ fn ply_live_scratch_launch_in_a_tab_each_policy_and_close_pane() {
         "starts as it was"
     );
     let mut k = live();
-    let ply_bin = crate::terminal::Installed::detect().ply.expect("ply");
-    k.ply = Some(Arc::new(Bin(ply_bin.clone())));
+    let lply = Arc::new(LivePly {
+        bin: Bin(ply_bin.clone()),
+        calls: Mutex::new(Vec::new()),
+        twist: Mutex::new(None),
+    });
+    k.ply = Some(lply.clone());
     let w = waker();
     let wait =
         |what: &str, secs: u64, k: &mut IsseiSource, ok: &dyn Fn(&mut IsseiSource) -> bool| {
@@ -2750,6 +2886,15 @@ fn ply_live_scratch_launch_in_a_tab_each_policy_and_close_pane() {
     wait("ply's version", 5, &mut k, &|k| {
         k.ply_probe.runs() == Some(true)
     });
+    let checks = k
+        .ply_probe
+        .version()
+        .flatten()
+        .is_some_and(|v| v >= crate::ply::CHECKS);
+    eprintln!(
+        "ply {:?}: checked close-pane {checks}",
+        k.ply_probe.version().flatten()
+    );
     print_rows("demo", &launches[..1]);
     let n = id_of(&launches[0]) as usize;
     let item = k.nodes[n].item.clone();
@@ -2812,8 +2957,49 @@ fn ply_live_scratch_launch_in_a_tab_each_policy_and_close_pane() {
         let top = live_level(&mut k, &[2]);
         print_rows("run", &top[..1]);
         assert!(tag_of(&top[0]).starts_with("running "));
+        let run = k.ply_runs.last().unwrap().clone();
+        if i == 0 && checks {
+            // Ply 2.8.0 checks the pane itself: past Pluck's `ls`, a
+            // `close-pane` naming another session or title (what a pane
+            // that changed hands looks like) closes nothing.
+            for (flag, wrong) in [("--session", "not-this-one"), ("--title", "someone else's")] {
+                *lply.twist.lock().unwrap() = Some((flag, wrong.into()));
+                let t = Instant::now();
+                let said =
+                    crate::ply::close(&*lply, "live", &run.session, run.pane, &run.title, true);
+                *lply.twist.lock().unwrap() = None;
+                eprintln!("mismatched {flag}: {said} ({} ms)", t.elapsed().as_millis());
+                assert_eq!(
+                    said,
+                    format!(
+                        "{}: that tab is no longer Pluck's launch; nothing closed",
+                        run.title
+                    )
+                );
+                std::thread::sleep(Duration::from_millis(300));
+                let still = crate::ply::list(&*lply, "live").unwrap();
+                assert!(
+                    matches!(
+                        crate::ply::pane_state(&still, &run.session, run.pane, &run.title),
+                        crate::ply::PaneState::Running { .. }
+                    ),
+                    "nothing closed"
+                );
+                assert_ne!(std::fs::read(&env_file).unwrap(), original, "still running");
+            }
+        }
         assert_eq!(k.stop(id, &w).as_deref(), Some("stopping…"));
         eprintln!("{policy}: {}", status_with(&mut k, "SIGHUP"));
+        let closed = lply.closes().pop().expect("a close-pane");
+        assert_eq!(
+            closed,
+            crate::ply::close_args(&run.session, run.pane, &run.title, checks),
+            "checked from 2.8.0"
+        );
+        eprintln!(
+            "{policy}: close-pane {} --session {} --title {:?}",
+            run.pane, run.session, run.title
+        );
         let t = Instant::now();
         while std::fs::read(&env_file).unwrap_or_default() != original {
             assert!(
@@ -2843,7 +3029,7 @@ fn ply_live_scratch_launch_in_a_tab_each_policy_and_close_pane() {
     assert_eq!(std::fs::read(&env_file).unwrap(), original);
     // Kludge's picker: `/bin/echo` stands in for `kludge`, at a file.
     let (mut kl, _) = crate::sources::kludge::tests::fake();
-    kl.ply = Some(Arc::new(Bin(ply_bin.clone())));
+    kl.ply = Some(lply.clone());
     let root = env_file.parent().unwrap().to_string_lossy().into_owned();
     kl.set_picker(
         vec!["/bin/echo".into(), format!("{root}/server.js:1")],
