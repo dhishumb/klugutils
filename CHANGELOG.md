@@ -6,6 +6,41 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **Vector** mode in the workspace search modal (`<leader> f`, then
+  `Tab` twice; the order is Files, Text, Vector, RAG, Ask): the query
+  by meaning against every indexed root's code chunks - not only the
+  current root - and every note, nearest first, one list. Rows read
+  `0.62  code  repo:path:start-end  kind symbol` and `0.58  note
+  <title>`; the preview is the file at the chunk's line or the note's
+  body; `Enter` opens the code in the Editor at that line, or the note
+  in the Notes tab. When it cannot answer it says why where the results
+  would be: the embedder's reason, the store's error (a dimension
+  mismatch names both dimensions), or `nothing indexed yet - i indexes
+  this root, kludge notes import adds notes`.
+
+### Fixed
+
+- Notes `s` (vector search) read `search auth (0 hits)` from the first
+  key typed - before `Enter` had run anything - and a search that failed
+  (the embedder down or timing out, notes embedded at another dimension)
+  showed the same `0 hits`. The title now says `(Enter searches)` until
+  the query has run, then `(N hits)` or `(failed: <reason>)`, with the
+  reason in the status line too. `j` / `k` can be typed into the query
+  (`Up` / `Down` move through the hits).
+- A note save whose embed failed closed the editor and dropped the
+  edit. The editor stays open with the text, still unsaved, and says
+  `not saved: embed failed - <reason>; text kept`.
+- A chat turn whose RAG found nothing, failed or fitted nothing went out
+  without context and said nothing; the transcript now gets one line,
+  `rag: skipped - <reason>`.
+- When the embedder fails, `kludge kg search`, `kludge kg
+  neighbourhood`, `!search`, `!agent`, `!design`, the chat's RAG and the
+  search modal's RAG keep the full-text matches instead of failing
+  outright, and say `vectors unavailable: <reason>; text matches only`
+  (the CLI on stderr, exit 0; exit 1 only when nothing matched either).
+
 ## [6.6.2] — 2026-11-04
 
 Upgrading: `git fetch --tags && git checkout v6.6.2 && ./scripts/install.sh --upgrade && kludge server restart`.

@@ -442,11 +442,18 @@ fn hit_json(h: &Hit) -> serde_json::Value {
 fn search_out(index: &Index, query: &str, repo: Option<&Path>, k: usize, json: bool) -> Out {
     let mut out = Out::default();
     out.notes.extend(stale_note(index));
-    let res = index.search_where(query, k, k * 4, &|h: &Hit| {
+    // A failed embed still answers with the full-text matches, and
+    // says so on stderr (exit 0).
+    let res = index.search_where_or_text(query, k, k * 4, &|h: &Hit| {
         repo.is_none_or(|r| is_under(&h.abs_path(), r))
     });
     let hits = match res {
-        Ok(h) => h,
+        Ok(s) => {
+            if let Some(e) = &s.vectors_unavailable {
+                out.notes.push(kludge_kg::vectors_unavailable_line(e));
+            }
+            s.hits
+        }
         Err(e) => {
             out.notes.push(format!("search failed: {e}"));
             out.failed = true;
@@ -517,6 +524,9 @@ fn neighbourhood_out(
             return out;
         }
     };
+    if let Some(e) = &n.vectors_unavailable {
+        out.notes.push(kludge_kg::vectors_unavailable_line(e));
+    }
     let packed = n.pack(budget);
     let mut v = n.to_json();
     v["packed"] = serde_json::to_value(&packed).unwrap_or_default();
@@ -1800,6 +1810,54 @@ pub(crate) mod tests {
                 .stdout
                 .is_empty()
         );
+    }
+
+    /// An embedder that is down.
+    struct Down;
+    impl kludge_kg::Embedder for Down {
+        fn embed(&self, _: &str) -> Result<Vec<f32>, String> {
+            Err("embedder down".into())
+        }
+        fn embed_if_resident(&self, t: &str) -> Result<Vec<f32>, String> {
+            self.embed(t)
+        }
+        fn is_resident(&self) -> bool {
+            false
+        }
+        fn unavailable_reason(&self) -> Option<String> {
+            Some("embedder down".into())
+        }
+    }
+
+    /// `kg search` with the embedder down: the text matches on stdout,
+    /// the `vectors unavailable` line on stderr, exit 0; nothing to
+    /// match at all is the error, exit 1.
+    #[test]
+    fn search_with_the_embedder_down_prints_text_matches_and_says_so() {
+        let r = repo("kg-down");
+        let dir = tmp("kg-down-store");
+        let ix = index_over(&dir, CoderIndexConfig::default());
+        run_index(&ix, std::slice::from_ref(&r), false).unwrap();
+        let db = Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).unwrap());
+        let down = Index::new(db.clone(), db, Arc::new(Down), CoderIndexConfig::default());
+        let out = search_out(&down, "load_user", None, 5, false);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(
+            out.notes,
+            vec!["vectors unavailable: embedder down; text matches only".to_string()]
+        );
+        assert!(
+            out.stdout
+                .lines()
+                .next()
+                .unwrap()
+                .ends_with("function load_user"),
+            "{}",
+            out.stdout
+        );
+        let none = search_out(&down, "zebra quokka", None, 5, false);
+        assert_eq!(none.code(), 1);
+        assert_eq!(none.notes, vec!["search failed: embedder down".to_string()]);
     }
 
     /// `index` on a temp root, `--all` with a configured root, `roots`,

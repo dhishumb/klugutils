@@ -740,23 +740,37 @@ See [settings.md](settings.md); `?` opens on **Here:
 ## Workspace search modal
 
 `F3` / `<leader> f` (Files) and `<leader> /` (Text) open one modal that
-searches the workspace four ways — **Files** (fuzzy path), **Text**
-(grep: `rg` if installed, else in-process), **RAG** (the code graph's
-neighbourhood of the query, packed to a token budget: what the chat's
-RAG would send) and **Ask** (a one-shot answer over the same pack,
-sources cited); `Tab` / `S-Tab` switch mode and keep the query.
+searches the workspace five ways — **Files** (fuzzy path), **Text**
+(grep: `rg` if installed, else in-process), **Vector** (plain nearest
+neighbours: every indexed root's code chunks and every note, by
+cosine, best first), **RAG** (the code graph's neighbourhood of the
+query, packed to a token budget: what the chat's RAG would send) and
+**Ask** (a one-shot answer over the same pack, sources cited); `Tab` /
+`S-Tab` switch mode and keep the query.
 
 | Key | Action |
 | --- | --- |
 | type / `Backspace` | Edit the query |
-| `Tab` / `S-Tab` | Cycle Files / Text / RAG / Ask |
+| `Tab` / `S-Tab` | Cycle Files / Text / Vector / RAG / Ask |
 | `Up` / `Down`, `PgUp` / `PgDn` | Move the selection; `S-Up` / `S-Down` scroll the preview. In RAG the first one hands the rows the keys (below) |
-| `Enter` | Open in the Editor at the line (Ask: send the question first). RAG / Ask: a chunk or the definitions at the line, a repo hub's manifest; a note stays (`notes open in the Notes tab`) |
+| `Enter` | Open in the Editor at the line (Ask: send the question first). RAG / Ask: a chunk or the definitions at the line, a repo hub's manifest; a note stays (`notes open in the Notes tab`). Vector: a code row at the chunk's line, a note row in the Notes tab |
 | `F6` | Search another folder: a path, `~/...`, or relative to the current root (`..` works); `Up` / `Down` recall this session's last 8 roots |
 | `F7` | Filter form: types, include globs, exclude globs, path prefix — kept for the session |
-| `i` | When RAG / Ask says `no index for <root> (press i to index it)`: index it, with `indexing N/M files` in the footer, then re-run |
+| `i` | When RAG / Ask says `no index for <root> (press i to index it)`, or Vector `nothing indexed yet`: index it, with `indexing N/M files` in the footer, then re-run |
 | `F2` | (Ask) send the finished answer to chat as context. (RAG) send the packed sections as context, labelled `RAG (<summary>)`. (Text) project replace: type the replacement (`$1` groups), `Enter` reviews the `old -> new` preview, `t` excludes / includes a hit, `Enter` applies in the Editor (open buffers one undo each, other files written; `N files, M replacements`), `Esc` steps back |
 | `Esc` | Close (RAG rows: back to the query first) |
+
+**Vector mode** is the vectors alone: the query is embedded once (as
+you pause, 3+ characters) and compared by cosine with every chunk of
+every indexed root - not just the modal's root - and every note, the
+50 nearest chunks and 25 nearest notes merged, highest first. Rows
+read `0.62  code  repo:path:start-end  kind symbol` and `0.58  note
+<title>`; the preview is the file at the chunk's line or the note's
+body. When it cannot answer it says why where the rows would be:
+`embeddings unavailable: <reason>`, `vector search failed: <the
+store's error>` (a table embedded at another dimension names both
+dimensions), or `nothing indexed yet - i indexes this root, kludge notes
+import adds notes`. `F7` filters narrow the code rows.
 
 **RAG mode** shows what the chat would retrieve for the question - the
 same `Index::neighbourhood` and packer the chat's RAG, `!agent` and

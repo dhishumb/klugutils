@@ -437,7 +437,7 @@ pub const RAG_HERE: &[HereKey] = &[
     (
         "Tab",
         "mode",
-        "Cycle Files | Text | RAG | Ask, keeping the query",
+        "Cycle Files | Text | Vector | RAG | Ask, keeping the query",
     ),
     (
         "Esc",

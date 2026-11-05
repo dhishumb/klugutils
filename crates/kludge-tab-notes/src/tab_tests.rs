@@ -49,6 +49,11 @@ fn fake_embedder() -> Arc<EmbeddingClient> {
 /// A tab over `notes` (`(id, payload)`), seeded with a separate embedder
 /// so the tab's own starts unloaded.
 fn fx(notes: &[(&str, NotePayload)]) -> Fx {
+    fx_with(notes, fake_embedder())
+}
+
+/// [`fx`] with the tab's own embedder (the seed still uses a fake one).
+fn fx_with(notes: &[(&str, NotePayload)], embedder: Arc<EmbeddingClient>) -> Fx {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -65,7 +70,6 @@ fn fx(notes: &[(&str, NotePayload)]) -> Fx {
     for (id, p) in notes {
         seed.upsert(id, p).unwrap();
     }
-    let embedder = fake_embedder();
     let store = NoteStore::new(
         kv.clone(),
         vec.clone(),
@@ -1039,4 +1043,143 @@ fn autocomplete_lists_a_files_symbols_after_the_hash() {
         "{}",
         editor_text(&f.tab)
     );
+}
+
+/// An embedder whose every embed fails (the backend switched off).
+fn failing_embedder() -> Arc<EmbeddingClient> {
+    Arc::new(EmbeddingClient::new(kludge_config::EmbeddingsConfig {
+        backend: kludge_config::EmbeddingBackend::Disabled,
+        ..Default::default()
+    }))
+}
+
+fn list_title(tab: &mut NotesTab) -> String {
+    screen(tab, 140, 30)
+        .lines()
+        .find(|l| l.contains("Notes"))
+        .unwrap_or("")
+        .to_string()
+}
+
+fn search_done(tab: &NotesTab) -> bool {
+    matches!(&tab.mode, Mode::Search(s) if !s.in_flight)
+}
+
+/// The root cause of "Notes `s` finds nothing": the title read `search
+/// auth (0 hits)` from the first key typed - before any search ran - and
+/// a failed search looked the same. Now an unrun query says Enter
+/// searches, `j` / `k` are query text, and the hits arrive on Enter.
+#[test]
+fn a_typed_query_says_enter_searches_never_zero_hits() {
+    let mut f = fx(&three());
+    press(&mut f.tab, KeyCode::Char('s'));
+    keys(&mut f.tab, "jk auth");
+    // A chord is not text (a raw `\n` arrives as Ctrl+J).
+    f.tab.handle_event(&Event::Key(KeyEvent::new(
+        KeyCode::Char('j'),
+        KeyModifiers::CONTROL,
+    )));
+    let title = list_title(&mut f.tab);
+    assert!(title.contains("search jk auth (Enter searches)"), "{title}");
+    assert!(!title.contains("0 hits"), "{title}");
+    press(&mut f.tab, KeyCode::Enter);
+    poll_until(&mut f.tab, "the search ran", search_done);
+    let title = list_title(&mut f.tab);
+    assert!(title.contains("search jk auth (3 hits)"), "{title}");
+    // Editing the query again: not run yet.
+    press(&mut f.tab, KeyCode::Backspace);
+    let title = list_title(&mut f.tab);
+    assert!(title.contains("(Enter searches)"), "{title}");
+}
+
+/// A failing embedder: the reason in the title and the status, not `(0
+/// hits)`.
+#[test]
+fn s_with_a_failing_embedder_shows_the_reason() {
+    let mut f = fx_with(&three(), failing_embedder());
+    press(&mut f.tab, KeyCode::Char('s'));
+    keys(&mut f.tab, "auth\n");
+    poll_until(&mut f.tab, "the search failed", search_done);
+    let title = list_title(&mut f.tab);
+    assert!(
+        title.contains("search auth (failed: embed failed - "),
+        "{title}"
+    );
+    assert!(!title.contains("hits"), "{title}");
+    assert_eq!(
+        f.tab.last_status.as_deref(),
+        Some("vector search failed: embed failed - embeddings disabled by config")
+    );
+}
+
+/// A store whose notes were embedded at another dimension: the store's
+/// error, both dimensions named, untruncated.
+#[test]
+fn s_over_a_store_at_another_dimension_names_both() {
+    use kludge_storage::VectorStore;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let store = Arc::new(kludge_storage::SqliteStore::open_in_memory().unwrap());
+    store
+        .upsert(
+            crate::NOTES_TABLE,
+            &[kludge_storage::VectorRow {
+                id: "a".into(),
+                embedding: vec![0.1, 0.2, 0.3],
+                payload: serde_json::to_value(note("Alpha", "auth body", None)).unwrap(),
+            }],
+        )
+        .unwrap();
+    let embedder = fake_embedder();
+    let dims = rt.block_on(embedder.embed("x")).unwrap().len();
+    assert_ne!(dims, 3);
+    let mut tab = NotesTab::new(
+        store.clone(),
+        store,
+        embedder,
+        rt.handle().clone(),
+        ratatui_image::picker::Picker::halfblocks(),
+    );
+    press(&mut tab, KeyCode::Char('s'));
+    keys(&mut tab, "auth\n");
+    poll_until(&mut tab, "the search failed", search_done);
+    let status = tab.last_status.clone().unwrap_or_default();
+    assert!(
+        status.contains(&format!("holds 3-dim embeddings, the query has {dims}")),
+        "{status}"
+    );
+    let title = list_title(&mut tab);
+    assert!(title.contains("(failed: "), "{title}");
+}
+
+/// A save whose embed fails keeps the editor open with the text, dirty,
+/// and says so; nothing reaches the store.
+#[test]
+fn a_save_with_a_failing_embedder_keeps_the_editor_and_the_text() {
+    let mut f = fx_with(&three(), failing_embedder());
+    select(&mut f.tab, "Beta");
+    keys(&mut f.tab, "eGoadded line\x1b");
+    keys(&mut f.tab, ":wq\n");
+    let Mode::Editing(e) = &f.tab.mode else {
+        panic!("the editor closed: {:?}", f.tab.last_status);
+    };
+    assert!(
+        e.buffer.text().contains("added line"),
+        "{}",
+        e.buffer.text()
+    );
+    assert_ne!(e.buffer.text(), e.buffer.original_text, "still dirty");
+    assert_eq!(
+        f.tab.last_status.as_deref(),
+        Some("not saved: embed failed - embeddings disabled by config; text kept")
+    );
+    let stored = f.store.list();
+    let (_, beta) = stored.iter().find(|(id, _)| id == "b").unwrap();
+    assert!(!beta.body_md.contains("added line"));
+    // `Esc` on the dirty buffer keeps it open too.
+    press(&mut f.tab, KeyCode::Esc);
+    assert!(matches!(f.tab.mode, Mode::Editing(_)));
 }

@@ -272,7 +272,18 @@ normalised to the best one, recency blended on top (never the cosine:
 a full-text-only hit has cosine 0), then `rag_body` adds chunks under
 `--- repo/path:start-end  kind qualname ---` headers until the next
 would pass `[chat] rag_budget_tokens` (`est_tokens` = chars / 3.5,
-rounded up); none fits -> no attachment. The search modal's RAG / Ask
+rounded up); none fits -> no attachment. **Never silent:**
+`rag_attachment` returns the attachment and a transcript line
+(`PreparedTurn::rag_notes`, pushed after the `router >` line by
+`dispatch_prompt`): `rag: skipped - <reason>` when the neighbourhood
+failed (the embed's error when full text found nothing either), matched
+no indexed code, or fitted nothing (`nothing fits in N tokens`); `rag:
+vectors unavailable: <reason>; text matches only` when the embed failed
+and full text answered (`Neighbourhood::vectors_unavailable`). RAG off
+(`rag_top_k = 0`, an empty index) says nothing. `!search` goes through
+`Index::search_where_or_text` (the text-only line first when the embed
+failed), `!agent`'s `context |` line and `!design` say the same.
+Test: `kg_chat_tests::a_failed_rag_says_so_in_the_transcript`. The search modal's RAG / Ask
 modes pack the same neighbourhood (`search::rag::filter_to_root` keeps
 the neighbourhood's order); the `!agent` retrieval lines use
 `Hit::row_label`. Tests:
@@ -1227,8 +1238,8 @@ the_update_notice_shows_until_dismissed`, glyph screen
 ## Workspace search (`<leader> f` · `<leader> /` · `F3`)
 
 `crates/kludge-core/src/search/`. One shell overlay, reachable from
-every tab, that searches the workspace four ways (Files, Text, RAG,
-Ask). It's `App::search:
+every tab, that searches the workspace five ways (Files, Text,
+Vector, RAG, Ask). It's `App::search:
 Option<SearchModal>` beside `palette` / `help` — **per session**, never
 on `ChatPane` / `Services`: every result answers "for whom?". Its RAG
 mode is the one in-app view of the code graph as the chat sees it:
@@ -1297,12 +1308,13 @@ also narrows rg's search path); RAG / Ask filter the neighbourhood
 | Files | `ignore` walk (gitignore-aware, files only, `.git` skipped, cap 200k), streamed in batches from a std thread at open; `nucleo-matcher` ranks top 200 with match indices | every keystroke, in-process |
 | Text | `search/grep.rs` (moved from the editor): `rg` if on `$PATH`, else `ignore` + `regex`. A query that isn't a valid regex is a literal (`rg -F` / `regex::escape`). Cap 500 hits | debounced 150 ms |
 | RAG | `rag::run_query` on a std thread (`kludge-search-rag`): `Index::neighbourhood(q, { top_k: rag::TOP_K (10), repo })` - one embed for the code and the notes - with `repo` = the canonical root when it is an indexed root (exact), else every repo and `FETCH_FACTOR` (4x) the hits; then `rag::filter_to_root` = `Neighbourhood::retain_hits(is_under root && include filters && exclusions, TOP_K)`. The outcome (`RagOutcome::Found(Box<Neighbourhood>)` / `NoIndex` / `Error`) is cached by `run_key()` for the modal's lifetime; the UI side packs it (`SearchModal::show_rag` / `repack`: `n.pack(rag_budget)`, microseconds) whenever the shown query or the budget changes | debounced 400 ms, ≥ 3 chars |
+| Vector | `vector::run_query` on a std thread (`kludge-search-vector`): `Index::nearest(q, CODE_K 50, NOTE_K 25)` (kludge-kg `nearest.rs`) - one embed, then plain cosine KNN over **all** of `coder/index/chunks` (every indexed root, not the modal's root) and `notes/items`; `vector::merge` puts both in one list by similarity (highest first), the include filters narrowing the code rows by repo-relative path. `VectorOutcome::{Found(Vec<VecRow>), Empty, Error}` cached by `run_key()`; the fire calls `EmbeddingClient::begin_load` first when the model is not resident | debounced 400 ms, >= 3 chars |
 | Ask | the same `rag::run_query` (`ASK_HITS` 8 as `top_k`), packed to the modal's budget → `build_ask_prompt(question, &Packed)` (each section a source: `[n] <rag::title>` then its body, ≤ 60 lines) → a one-shot `Session` from the shared `Services::agents_registry` (`[search] ask_agent`, else the default agent). `[coder] multihop_retrieval` is no longer read here (it was ignored by the index since 5.0) | Enter only |
 
 | Key | Action |
 | --- | --- |
 | printable keys, `Backspace` | Edit the query (`j`/`k`/`q`/digits/Space included - in RAG until the rows have the keys) |
-| `Tab` / `S-Tab` | Cycle Files \| Text \| RAG \| Ask, keeping the query (`cycle_mode`; the RAG slot is the old Semantic one) |
+| `Tab` / `S-Tab` | Cycle Files \| Text \| Vector \| RAG \| Ask, keeping the query (`cycle_mode`; the RAG slot is the old Semantic one) |
 | `Up` / `Down` \| `PgUp` / `PgDn` | Move the selection. In RAG the first one from the query only hands the rows the keys (`SearchModal::rag_rows`) |
 | `S-Up` / `S-Down` | Scroll the preview |
 | `Enter` | Open in the Editor at the line (`TabAction::OpenAt` semantics). In Ask: submit when the question changed (`should_submit`), else open the selected source. RAG / Ask (`open_section`): a chunk or the definitions at the anchor's line, a hub's manifest in its root (`rag::hub_manifest`: `Cargo.toml` / `pyproject.toml` / `package.json` / `go.mod` / `requirements.txt`, a few `stat`s on the key press) else the anchor (its first dep manifest / entry point), else nothing; a note is `Consumed` with the footer note `notes open in the Notes tab` (`SearchModal::hint`, cleared by the next key) |
@@ -1311,13 +1323,39 @@ also narrows rg's search path); RAG / Ask filter the neighbourhood
 | `F2` (Text) | Project replace (`SearchModal::replace: Option<ReplaceState>`): a `=> replacement` after the query; typing edits it (`$1` groups; regex-crate syntax), `Enter` reviews - the results become `+`/`-` `old -> new` rows, `t` excludes / includes the selected hit (was `Space`: no binding takes the leader key), `Enter` returns `SearchKeyOutcome::Replace(ReplaceSpec)` and the shell calls the Editor's `Tab::apply_replace` and brings it forward; `Esc` steps back (review -> typing -> closed). `R` was the plan's key, but every printable key is query text in this modal. Test: `text_mode_replace_previews_excludes_and_builds_the_spec`; glyph screen `search:replace` |
 | `F6` | Root form: search another folder (see **The root**) |
 | `F7` | Filter form: types / include globs / exclude globs / path prefix |
-| `i` (RAG / Ask) | Only while the results say `no index for <root> (press i to index it)`: index the root on a worker (`search/index_job.rs`, `Index::index_repo_with_progress`), footer `indexing N/M files`, then re-run the query / re-ask. Anywhere else `i` is query text |
+| `i` (Vector / RAG / Ask) | Only while the results say `no index for <root> (press i to index it)` (Vector: `nothing indexed yet ...`): index the root on a worker (`search/index_job.rs`, `Index::index_repo_with_progress`), footer `indexing N/M files`, then re-run the query / re-ask. Anywhere else `i` is query text |
 | `Esc` | Close (RAG rows: back to the query first) |
 
 The modal owns **every** key while open (checked in
 `handle_event_inner` right after the palette), so `q`, digits, the
 leader, F-keys and modified keys don't leak to the shell or the tab.
 There are no Ctrl or Alt bindings.
+
+**Vector mode (`search/vector.rs`) - the vectors alone.** Rows
+(`vector::row_text`, ASCII): `0.62  code  repo:path:start-end  kind
+qualname` (the repo is the root's last component; no symbol, no tail)
+and `0.58  note  <title>`. The preview is the file at the chunk's first
+line (the usual highlighted window through `selection()` /
+`vector::target`) or, for a note, its title and body
+(`render::render_note_text`). Previews are not masked - RAG's are not
+either (files and notes as they are). `Enter`: a code row ->
+`SearchKeyOutcome::Open` at the chunk's start line; a note row ->
+`SearchKeyOutcome::OpenNote(id)`, which the shell turns into
+`open_tab_at("notes", note_target(id, 1))` (the Notes tab forward, the
+note selected; a build without Notes does nothing). Degraded lines
+(`SearchModal::vector_message`): `indexing N/M files...`; `type 3+
+characters ...`; `embeddings: loading model...`; `embeddings
+unavailable: <reason>` (`unavailable_reason`); `vector search failed:
+<the store's error, whole>` (a table at another dimension names both);
+`nothing indexed yet - i indexes this root, kludge notes import adds
+notes` (`vector::NOTHING_INDEXED`, both tables empty; `i` indexes the
+modal's root); `nothing near that` / `no code or notes pass this
+filter`. Footer: `N rows (C code, M notes) | vectors | <ms>` and
+`vector::footer_keys()`, from `vector::VECTOR_HERE` - also the `?`
+modal's "Workspace search - Vector" section. Tests:
+`search::tests::{vector_ranks_both_roots_and_the_notes_by_similarity,
+vector_says_why_it_is_empty}`, `search::vector::tests`, the shell's
+`search_tests::vector_enter_opens_code_in_the_editor_and_notes_in_notes`.
 
 **RAG mode (`search/rag.rs`) - what the chat would send.** Rows are
 the packed sections in pack order (`rag::rows`): a header row `[tag]
@@ -1401,7 +1439,7 @@ modes, still streaming, failed) `F2` is swallowed, so the user's own
   which only knows the built-in kinds.
 
 **Degraded states** are one-line messages in the results pane that say
-*why* it is empty — `SearchModal::rag_message` for RAG, in this
+*why* it is empty — `SearchModal::vector_message` for Vector (above), `SearchModal::rag_message` for RAG, in this
 order: `indexing N/M files...`; `embeddings unavailable: <reason>`
 (`EmbeddingClient::unavailable_reason`: a disabled backend's message —
 missing bundled model files name `kludge fetch-models` — or the lazy
@@ -1432,7 +1470,7 @@ the panel is under 100 columns; footer: count | backend (`nucleo` /
 (`indexed N file(s), M chunk(s) added` / `index failed: ...`) or a
 `--root:` note. The `F6` / `F7` forms draw centred over the panel.
 Glyph-guard screens: `search`, `search:chips`, `search:root-form`,
-`search:filter-form`, `search:rag-empty`, `search:indexing`, `search:rag` (a packed neighbourhood - a linked decision note and two chunks, `rag::sample_neighbourhood` - with the rows focused), `search:ask` (an answer over that pack).
+`search:filter-form`, `search:rag-empty`, `search:indexing`, `search:rag` (a packed neighbourhood - a linked decision note and two chunks, `rag::sample_neighbourhood` - with the rows focused), `search:vector` (`vector::sample_rows`: two code rows and a note, the note selected with its body in the preview), `search:ask` (an answer over that pack).
 
 Tests: the pure helpers (`Ranker::rank`, `text_pattern`, `due` /
 `should_fire`, `is_current`, `filter_to_root`, `rag::rows` / `footer` / `raise_budget` / `lower_budget` / `target` / `why_command` / `design_command` / `chat_context` / `RAG_HERE` + `footer_keys`, `parse_query`,

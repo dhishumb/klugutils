@@ -96,6 +96,9 @@ pub struct Neighbourhood {
     pub notes: Vec<NoteHit>,
     /// One per repo touched by `hits`.
     pub hubs: Vec<RepoHub>,
+    /// The embed failed: `hits` and `notes` are full-text matches only,
+    /// and this is why (`hybrid::vectors_unavailable_line` says it).
+    pub vectors_unavailable: Option<String>,
 }
 
 /// What kind of section a packed piece is (the pack order).
@@ -786,18 +789,21 @@ impl Index {
         query: &str,
         opts: &NeighbourhoodOpts,
     ) -> Result<Neighbourhood, String> {
-        let q = self.embedder.embed(query)?;
-        let hits = match &opts.repo {
-            Some(root) => {
-                let root = root.clone();
-                self.search_where_vec(query, &q, opts.top_k, opts.top_k * 4, &|h: &Hit| {
-                    h.repo_root == root
-                })?
-            }
-            None => self.search_where_vec(query, &q, opts.top_k, opts.top_k * 4, &|_| true)?,
+        // A failed embed leaves the full-text halves (code and notes);
+        // the error is the answer only when they find nothing either.
+        let (q, unavailable) = match self.embedder.embed(query) {
+            Ok(q) => (Some(q), None),
+            Err(e) => (None, Some(e)),
+        };
+        let root = opts.repo.clone();
+        let accept = |h: &Hit| root.as_ref().is_none_or(|r| h.repo_root == *r);
+        let hits = match &q {
+            Some(q) => self.search_where_vec(query, q, opts.top_k, opts.top_k * 4, &accept)?,
+            None => self.text_only(query, opts.top_k, opts.top_k * 4, &accept),
         };
         let mut n = Neighbourhood {
             query: query.to_string(),
+            vectors_unavailable: unavailable.clone(),
             ..Default::default()
         };
         // The definitions each chunk holds whole, or names; per hit, its
@@ -881,7 +887,7 @@ impl Index {
                 }
             }
         }
-        n.notes = self.notes_near(query, &q, opts.note_k, &n.linked);
+        n.notes = self.notes_near(query, q.as_deref(), opts.note_k, &n.linked);
         // One hub per repo touched.
         let mut roots: Vec<&str> = Vec::new();
         for h in &hits {
@@ -895,6 +901,12 @@ impl Index {
             }
         }
         n.hits = hits;
+        if let Some(e) = unavailable
+            && n.hits.is_empty()
+            && n.notes.is_empty()
+        {
+            return Err(e);
+        }
         Ok(n)
     }
 
@@ -907,16 +919,15 @@ impl Index {
     fn notes_near(
         &self,
         query: &str,
-        q: &[f32],
+        q: Option<&[f32]>,
         note_k: usize,
         linked: &[NoteRef],
     ) -> Vec<NoteHit> {
         let mut found: Vec<NoteHit> = Vec::new();
         if note_k > 0 {
             let pool = (note_k * 4).max(16);
-            let vec: Vec<(String, NoteRow)> = self
-                .vec
-                .search(NOTES_TABLE, q, pool)
+            let vec: Vec<(String, NoteRow)> = q
+                .and_then(|q| self.vec.search(NOTES_TABLE, q, pool).ok())
                 .unwrap_or_default()
                 .into_iter()
                 .filter_map(|h| Some((h.id, serde_json::from_value::<NoteRow>(h.payload).ok()?)))

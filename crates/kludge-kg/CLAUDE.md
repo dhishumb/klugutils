@@ -28,7 +28,8 @@ server's `ClientMsg::KgIndex`, its upgrade pass and git watch
 | `symbols.rs` (+ `symbols/tests.rs`) | `Lang`, `lang_of`, `Symbol`, `SymbolKind`, `scan` |
 | `chunk.rs` | `chunk_file` (item-shaped), `chunk_lines` (the old windows), `embed_text` |
 | `index.rs` | `Index`: walk, run, store, `symbol` / `symbols_in`, roots, version, `Hit`; `symbols_named(kv, repo, name)` (5.13): every symbol whose qualname or name is exactly `name`, over a bare `KvStore` (no embedder / vector store) - the Editor's `gd` fallback |
-| `hybrid.rs` | `Index::search` / `search_where` / `search_multihop` (an alias) |
+| `hybrid.rs` | `Index::search` / `search_where` / `search_multihop` (an alias); `search_where_or_text` -> `Searched { hits, vectors_unavailable }` (the full-text + exact-name halves when the embed fails; `vectors_unavailable_line`) |
+| `nearest.rs` | `Index::nearest(query, code_k, note_k) -> Nearest { code, notes: Vec<NearNote> }`: plain cosine KNN over every indexed root's chunks and every note, one embed, store errors whole (the search modal's Vector mode) |
 | `edges.rs` | `uses` edges: `SymbolId`, `Edge`, `edges_out` / `edges_in` / `clear_edges_for_file`; the new-name pass; the hub's `dep` / `depends` edges (`write_repo_edges`, `depends_edges`) |
 | `hub.rs` | `RepoHub` / `Dep` / `REPOS_TABLE`, `Index::hub` / `hubs`, the writer `write_hub`, `FileHub` (a file's hub facts), `entry_points`, `lang_label`, `layout`, `watch_targets` |
 | `manifests.rs` | `parse(rel, text) -> Manifest { path, package, deps, entries }` for `Cargo.toml` / `pyproject.toml` / `requirements*.txt` / `package.json` / `go.mod`; `pep508`, `normalize` |
@@ -180,6 +181,18 @@ chunk too.
 
 `search_multihop` is `search` (kept for the `!agent` callers;
 `[coder] multihop_retrieval` is parsed and ignored).
+
+**A failed embed (6.7).** `search` / `search_where` stay strict (the
+embed's error is the `Err`: the DB view's `v` shows it).
+`search_where_or_text` (`kludge kg search`, `!search`) and
+`neighbourhood` (every caller) keep the full-text and exact-name halves
+(`text_only`): the hits come back with the reason
+(`Searched::vectors_unavailable`, `Neighbourhood::vectors_unavailable`;
+the notes from `fts_notes` alone), and callers show
+`vectors_unavailable_line` = `vectors unavailable: <reason>; text
+matches only`. Nothing from the text side either: the embed's error.
+Test: `hybrid::tests::a_failing_embedder_leaves_the_text_matches_and_says_so`;
+`nearest::tests::nearest_spans_every_root_and_the_notes`.
 
 ## `uses` edges
 

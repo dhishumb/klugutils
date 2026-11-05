@@ -357,6 +357,9 @@ struct PreparedTurn {
     help: Option<Attachment>,
     /// Code RAG at `[router.local] chat_rag_tokens`, for local agents.
     local_rag: Option<Attachment>,
+    /// Lines for the transcript about this turn's RAG: why it was
+    /// skipped (`rag: skipped - <reason>`) or ran on text matches only.
+    rag_notes: Vec<String>,
 }
 
 /// Inputs for [`prepare_turn`], owned so it can run on a worker.
@@ -416,7 +419,7 @@ struct CtxResult {
 /// round-trip.
 struct SearchJob {
     query: String,
-    rx: std::sync::mpsc::Receiver<Result<Vec<kludge_agents::index::Hit>, String>>,
+    rx: std::sync::mpsc::Receiver<Result<kludge_kg::Searched, String>>,
 }
 
 struct IndexJob {
@@ -1796,6 +1799,7 @@ impl ChatPane {
             rag,
             help,
             local_rag,
+            rag_notes,
         } = prepared;
         if targets.is_empty() {
             self.transcript.push(Entry::Error(
@@ -1808,6 +1812,11 @@ impl ChatPane {
             targets.join(", "),
             explanation,
         )));
+        // Why this turn goes out without code context (or with text
+        // matches only): never silent.
+        for n in rag_notes {
+            self.transcript.push(Entry::System(n));
+        }
 
         // For broadcasts, start a turn record and pre-create empty lanes
         // so tokens land in deterministic positions.
@@ -2905,7 +2914,8 @@ impl ChatPane {
         let index = self.index.clone();
         let q_owned = q.clone();
         self.agents.rt().spawn_blocking(move || {
-            let _ = tx.send(index.search(&q_owned, top_k));
+            // A failed embed still gives the full-text matches.
+            let _ = tx.send(index.search_where_or_text(&q_owned, top_k, top_k * 4, &|_| true));
         });
         let loading = if self.embed.is_resident() {
             String::new()
@@ -2921,7 +2931,7 @@ impl ChatPane {
         if view.search_jobs.is_empty() {
             return;
         }
-        let mut done: Vec<(String, Result<Vec<kludge_agents::index::Hit>, String>)> = Vec::new();
+        let mut done: Vec<(String, Result<kludge_kg::Searched, String>)> = Vec::new();
         view.search_jobs.retain(|job| match job.rx.try_recv() {
             Ok(res) => {
                 done.push((job.query.clone(), res));
@@ -2934,7 +2944,15 @@ impl ChatPane {
             }
         });
         for (q, res) in done {
-            match res {
+            if let Ok(kludge_kg::Searched {
+                vectors_unavailable: Some(e),
+                ..
+            }) = &res
+            {
+                self.transcript
+                    .push(Entry::System(kludge_kg::vectors_unavailable_line(e)));
+            }
+            match res.map(|s| s.hits) {
                 Ok(hits) if hits.is_empty() => {
                     self.transcript
                         .push(Entry::System("no hits - run !index first?".into()));
@@ -6357,10 +6375,15 @@ fn spawn_retrieval(
             };
             let res = index.neighbourhood(&query, &opts).map(|n| {
                 let packed = n.pack(budget);
+                let mut summary = packed.summary();
+                // Text matches only: the `context |` line says so.
+                if let Some(e) = &n.vectors_unavailable {
+                    summary = format!("{summary} | {}", kludge_kg::vectors_unavailable_line(e));
+                }
                 Retrieved {
                     hits: n.hits,
                     context: packed.text(),
-                    summary: packed.summary(),
+                    summary,
                 }
             });
             let _ = tx.send(res);
@@ -6484,13 +6507,31 @@ fn prepare_turn(mut job: PrepareJob) -> PreparedTurn {
     let any = |f: &dyn Fn(&Config, &str) -> bool| {
         targets.iter().any(|t| f(&job.config, t)) || (!fb.is_empty() && f(&job.config, fb))
     };
+    let mut rag_notes: Vec<String> = Vec::new();
+    let mut note = |n: Option<String>| {
+        if let Some(n) = n
+            && !rag_notes.contains(&n)
+        {
+            rag_notes.push(n);
+        }
+    };
     let rag = if job.rag && any(&wants_rag) {
-        rag_attachment(&job.index, &job.config, &job.text, job.config.chat.rag_budget_tokens)
+        let (a, n) =
+            rag_attachment(&job.index, &job.config, &job.text, job.config.chat.rag_budget_tokens);
+        note(n);
+        a
     } else {
         None
     };
     let local_rag = if job.rag && any(&wants_local_rag) {
-        rag_attachment(&job.index, &job.config, &job.text, job.config.router.local.chat_rag_tokens)
+        let (a, n) = rag_attachment(
+            &job.index,
+            &job.config,
+            &job.text,
+            job.config.router.local.chat_rag_tokens,
+        );
+        note(n);
+        a
     } else {
         None
     };
@@ -6515,6 +6556,7 @@ fn prepare_turn(mut job: PrepareJob) -> PreparedTurn {
         rag,
         help,
         local_rag,
+        rag_notes,
     }
 }
 
@@ -6550,22 +6592,35 @@ pub(crate) fn prepared_excerpts_for_test(
 /// (`Index::neighbourhood`, `[chat] rag_top_k` hits, recency-blended on
 /// top of the fused rank), packed cheapest-first to `[chat]
 /// rag_budget_tokens` (decision notes, definitions, repo layouts, then
-/// chunks), as one attachment. `None` when nothing matched, the search
-/// failed or not even the first section fits the budget. Blocks on the
-/// embed - workers only.
-fn rag_attachment(index: &Index, config: &Config, text: &str, budget: usize) -> Option<Attachment> {
+/// chunks), as one attachment, and the transcript line about it: `rag:
+/// skipped - <reason>` when nothing matched, the search failed or not
+/// even the first section fits the budget; the text-only line when the
+/// embed failed and full text answered. RAG switched off (`rag_top_k =
+/// 0`) says nothing. Blocks on the embed - workers only.
+fn rag_attachment(
+    index: &Index,
+    config: &Config,
+    text: &str,
+    budget: usize,
+) -> (Option<Attachment>, Option<String>) {
     let top_k = config.chat.rag_top_k;
     if top_k == 0 || text.trim().is_empty() {
-        return None;
+        return (None, None);
     }
+    let skipped = |why: String| (None, Some(format!("rag: skipped - {why}")));
     let opts = kludge_kg::NeighbourhoodOpts {
         top_k,
         ..Default::default()
     };
     let n = match index.neighbourhood(text, &opts) {
         Ok(n) if !n.hits.is_empty() => n,
-        _ => return None,
+        Ok(_) => return skipped("no indexed code matched".into()),
+        Err(e) => return skipped(e),
     };
+    let degraded = n
+        .vectors_unavailable
+        .as_deref()
+        .map(|e| format!("rag: {}", kludge_kg::vectors_unavailable_line(e)));
     let weight = config.chat.rag_recency_weight.clamp(0.0, 1.0);
     let half_life = config.chat.rag_recency_half_life_days;
     let ranked = rank_for_rag(n.hits.clone(), weight, &|h| {
@@ -6575,7 +6630,10 @@ fn rag_attachment(index: &Index, config: &Config, text: &str, budget: usize) -> 
             0.0
         }
     });
-    rag_body(text, &n.with_hits(ranked), budget)
+    match rag_body(text, &n.with_hits(ranked), budget) {
+        Some(a) => (Some(a), degraded),
+        None => skipped(format!("nothing fits in {budget} tokens")),
+    }
 }
 
 /// `hits` (in the index's hybrid order) re-ranked with the recency
@@ -7187,6 +7245,58 @@ mod kg_chat_tests {
             .unwrap();
     }
 
+    /// An embedder that is down.
+    struct Down;
+    impl kludge_kg::Embedder for Down {
+        fn embed(&self, _: &str) -> Result<Vec<f32>, String> {
+            Err("embedder down".into())
+        }
+        fn embed_if_resident(&self, t: &str) -> Result<Vec<f32>, String> {
+            self.embed(t)
+        }
+        fn is_resident(&self) -> bool {
+            false
+        }
+        fn unavailable_reason(&self) -> Option<String> {
+            None
+        }
+    }
+
+    /// A help turn whose RAG fails says so in the transcript (`rag:
+    /// skipped - <reason>`) and still goes out; one the full text can
+    /// answer goes with text matches and says that.
+    #[test]
+    fn a_failed_rag_says_so_in_the_transcript() {
+        let mut cfg = Config::default();
+        cfg.agents[0].roles.push("help".into());
+        let s = services(cfg.clone());
+        let a = repo("chat-rag-down");
+        s.index.index_repo(&a).unwrap();
+        let down = Arc::new(Index::new(
+            s.kv.clone(),
+            s.vec.clone(),
+            Arc::new(Down),
+            cfg.coder.index.clone(),
+        ));
+        let mut view = ChatView::new(SessionCtx::new(a.clone(), "sh".into()), None);
+        {
+            let mut chat = s.chat.lock().unwrap_or_else(|e| e.into_inner());
+            chat.index = down;
+            chat.submit_for_test("zebra quokka", &mut view);
+        }
+        wait_for(&s, &mut view, "rag: skipped - embedder down");
+        s.chat
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .submit_for_test("where is load_user", &mut view);
+        wait_for(
+            &s,
+            &mut view,
+            "rag: vectors unavailable: embedder down; text matches only",
+        );
+        let _ = std::fs::remove_dir_all(a);
+    }
+
     /// `rag_attachment` over a real index: a decision note linking the
     /// named definition leads, then its signature, then its chunk first
     /// among the chunks (under its symbol header).
@@ -7212,7 +7322,7 @@ mod kg_chat_tests {
             &["decision"],
         );
         let att =
-            rag_attachment(&s.index, &Config::default(), "where is load_user defined", 2000).unwrap();
+            rag_attachment(&s.index, &Config::default(), "where is load_user defined", 2000).0.unwrap();
         let (label, body) = body_of(&att);
         let headers: Vec<&str> = body.lines().filter(|l| l.starts_with("--- ")).collect();
         assert!(

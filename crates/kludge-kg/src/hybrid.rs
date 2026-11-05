@@ -67,6 +67,21 @@ fn identifiers(query: &str) -> Vec<String> {
 /// A hit with its chunk id.
 type Cand = (String, Hit);
 
+/// A search's hits and, when the embed failed and only the full-text
+/// half answered, why ([`vectors_unavailable_line`] says it).
+#[derive(Clone, Debug, Default)]
+pub struct Searched {
+    pub hits: Vec<Hit>,
+    /// The embed's error when the hits are full-text matches only.
+    pub vectors_unavailable: Option<String>,
+}
+
+/// The line every caller shows over text-only results:
+/// `vectors unavailable: <reason>; text matches only`.
+pub fn vectors_unavailable_line(reason: &str) -> String {
+    format!("vectors unavailable: {reason}; text matches only")
+}
+
 impl Index {
     /// The `top_k` best chunks for `query`: vector and full-text lists
     /// fused (see the module doc). Blocks on the embed: workers only.
@@ -99,6 +114,55 @@ impl Index {
         }
         let q = self.embedder.embed(query)?;
         self.search_where_vec(query, &q, want, fetch, accept)
+    }
+
+    /// [`Index::search_where`] that survives a failed embed: the
+    /// full-text and exact-name halves still answer, and
+    /// `vectors_unavailable` says why the vector half is missing. An
+    /// embed error with no text match either is the `Err`.
+    pub fn search_where_or_text(
+        &self,
+        query: &str,
+        want: usize,
+        fetch: usize,
+        accept: &dyn Fn(&Hit) -> bool,
+    ) -> Result<Searched, String> {
+        if want == 0 {
+            return Ok(Searched::default());
+        }
+        match self.embedder.embed(query) {
+            Ok(q) => Ok(Searched {
+                hits: self.search_where_vec(query, &q, want, fetch, accept)?,
+                vectors_unavailable: None,
+            }),
+            Err(e) => {
+                let hits = self.text_only(query, want, fetch, accept);
+                if hits.is_empty() {
+                    return Err(e);
+                }
+                Ok(Searched {
+                    hits,
+                    vectors_unavailable: Some(e),
+                })
+            }
+        }
+    }
+
+    /// The full-text and exact-name halves of the search, no vector.
+    pub(crate) fn text_only(
+        &self,
+        query: &str,
+        want: usize,
+        fetch: usize,
+        accept: &dyn Fn(&Hit) -> bool,
+    ) -> Vec<Hit> {
+        if want == 0 {
+            return Vec::new();
+        }
+        let pool = (want * 4).max(fetch).max(1);
+        let text = self.text_candidates(query, pool, accept);
+        let named = self.named_chunks(query, &[], &text, accept);
+        fuse(Vec::new(), text, named, want)
     }
 
     /// [`Index::search_where`] over a query vector already embedded (the
@@ -561,5 +625,97 @@ mod tests {
         let both = ix.search("load_user kafkaesque", 5).unwrap();
         assert_eq!(both.len(), 2);
         let _ = (std::fs::remove_dir_all(a), std::fs::remove_dir_all(b));
+    }
+
+    /// An embedder that is down.
+    struct Down;
+    impl crate::Embedder for Down {
+        fn embed(&self, _: &str) -> Result<Vec<f32>, String> {
+            Err("embedder down".into())
+        }
+        fn embed_if_resident(&self, t: &str) -> Result<Vec<f32>, String> {
+            self.embed(t)
+        }
+        fn is_resident(&self) -> bool {
+            false
+        }
+        fn unavailable_reason(&self) -> Option<String> {
+            Some("embedder down".into())
+        }
+    }
+
+    /// A failed embed keeps the full-text half: the text hits come back
+    /// with the reason, the neighbourhood's notes too; with no text match
+    /// either, the embed's error is the answer.
+    #[test]
+    fn a_failing_embedder_leaves_the_text_matches_and_says_so() {
+        use kludge_storage::VectorStore;
+        let (ix, db) = index();
+        let r = repo(
+            "down",
+            &[
+                (
+                    "auth.py",
+                    "def login(user):\n    return check_token(user)\n",
+                ),
+                ("other.py", "def unrelated():\n    return 1\n"),
+            ],
+        );
+        ix.index_repo(&r).unwrap();
+        db.upsert(
+            kludge_storage::NOTES_TABLE,
+            &[kludge_storage::VectorRow {
+                id: "n1".into(),
+                embedding: crate::HashEmbedder::vector("token rotation"),
+                payload: serde_json::json!({
+                    "title": "Token rotation",
+                    "body_md": "rotate the token weekly",
+                    "tags": [],
+                }),
+            }],
+        )
+        .unwrap();
+        let down = Index::new(
+            db.clone(),
+            db.clone(),
+            std::sync::Arc::new(Down),
+            kludge_config::CoderIndexConfig::default(),
+        );
+        assert_eq!(
+            down.search("login token", 5).err().as_deref(),
+            Some("embedder down")
+        );
+        let s = down
+            .search_where_or_text("login token", 5, 20, &|_| true)
+            .unwrap();
+        assert_eq!(s.vectors_unavailable.as_deref(), Some("embedder down"));
+        assert_eq!(s.hits[0].path, "auth.py", "{:?}", s.hits);
+        assert!(s.hits.iter().all(|h| h.score == 0.0));
+        assert_eq!(
+            vectors_unavailable_line("embedder down"),
+            "vectors unavailable: embedder down; text matches only"
+        );
+        let n = down
+            .neighbourhood("login token", &crate::NeighbourhoodOpts::default())
+            .unwrap();
+        assert_eq!(n.vectors_unavailable.as_deref(), Some("embedder down"));
+        assert_eq!(n.hits[0].path, "auth.py");
+        assert_eq!(n.notes[0].title, "Token rotation", "{:?}", n.notes);
+        // Nothing the text side knows: the error.
+        assert_eq!(
+            down.search_where_or_text("zebra quokka", 5, 20, &|_| true)
+                .map(|s| s.hits.len()),
+            Err("embedder down".into())
+        );
+        assert!(
+            down.neighbourhood("zebra quokka", &crate::NeighbourhoodOpts::default())
+                .is_err()
+        );
+        // A working embedder says nothing.
+        let ok = ix
+            .search_where_or_text("login token", 5, 20, &|_| true)
+            .unwrap();
+        assert_eq!(ok.vectors_unavailable, None);
+        let _ = std::fs::remove_dir_all(r);
     }
 }

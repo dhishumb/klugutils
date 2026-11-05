@@ -134,6 +134,15 @@ Everything that lists hits keeps that order: the chat's RAG attachment
 blends recency on top of the fused score, not the cosine, and the search
 modal's root filter sorts by fused.
 
+When the embed fails (the embedder down, a timeout), the full-text and
+exact-name halves still answer: `kludge kg search` prints the text
+matches with `vectors unavailable: <reason>; text matches only` on
+stderr (exit 0; exit 1 only when nothing matched either), and `!search`,
+`kludge kg neighbourhood`, `!agent`, `!design`, the chat's RAG and the
+search modal's RAG footer say the same line. A help turn whose RAG
+found nothing, failed, or fitted nothing gets one transcript line,
+`rag: skipped - <reason>`, and still goes out.
+
 `[coder] multihop_retrieval` is still read and ignored: the hybrid
 search covers what the old symbol-mining second hop did, and
 `search_multihop` is an alias of `search`.
@@ -279,6 +288,8 @@ about 24 ms a chunk against 96 ms for the old windows, 5.5x the chunks
   search (`top_k`, `step_top_k`).
 - Notes' Related section shows the code chunks nearest a note, named by
   their symbol.
+- The search modal's Vector view (`<leader> f`, `Tab`): plain cosine
+  over every indexed root's chunks and every note, nearest first.
 - The search modal's RAG and Ask views (`<leader> f`, `Tab`): the graph
   neighbourhood the chat would send, packed to a budget.
 - `kludge kg` for scripts and other tools.

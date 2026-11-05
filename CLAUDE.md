@@ -494,7 +494,7 @@ input or inline terminal, and a zellij user deletes them.
 | `<leader> <leader> e` / `g` / `h` / `c` / `n` / `s` / `f` | Bring Editor / Git / HTTP / Cloud / Notes / Settings / Files forward (built on first visit) — every tab, an editor buffer included; the second leader shows the letters (`TAB_LEADER_TREE`). Keymap actions `tab.<name>`; the default `keymaps` document binds `ctrl+e g h l n t y` to them as *user* bindings |
 | `<leader> <leader> <leader>` | Session switcher: the server's sessions; `Enter` moves this terminal to a detached one (`ClientMsg::Switch`; the one left keeps running detached), `n` a new session here, `d` ends a detached one. Also F4 > "Switch session...", keymap `session.switch`. Not inside an editor buffer yet (its leader keeps the tab group) |
 | `F4`           | Open the cross-app command palette (works from anywhere) |
-| `<leader> f` / `F3` | Workspace search modal, Files mode (`F3` works from anywhere); `Tab` cycles Files / Text / RAG / Ask - RAG is the code graph's neighbourhood of the query as the chat would send it (`w` `!why`, `d` `!design`, `=` / `-` budget) |
+| `<leader> f` / `F3` | Workspace search modal, Files mode (`F3` works from anywhere); `Tab` cycles Files / Text / Vector / RAG / Ask - Vector is plain cosine over every indexed root's chunks and every note; RAG is the code graph's neighbourhood of the query as the chat would send it (`w` `!why`, `d` `!design`, `=` / `-` budget) |
 | `<leader> /`   | Workspace search modal, Text (grep) mode |
 | `i`            | Focus chat input                        |
 | `<leader> i`   | Focus chat input - every tab, an editor buffer included |

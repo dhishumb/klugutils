@@ -342,11 +342,22 @@ now; a future GC sweep can clean orphans.
 | `/`   | Substring on title (cheap, local)                     |
 | `t`   | Tag substring                                         |
 | `C`   | Category substring                                    |
-| `s`   | Vector search — embeds the query via the configured embedder and ranks by cosine similarity against `notes/items` |
+| `s`   | Vector search — type the query, `Enter` embeds it via the configured embedder and ranks by cosine similarity against `notes/items` (`Up` / `Down` move through the hits; `j` / `k` are query text) |
 
-Vector search needs the embedder to be configured (`[router.embeddings]`).
-If it's `disabled`, `s` shows an "embedder off" status hint and falls
-back to substring on title + body.
+Vector search needs the embedder (`[router.embeddings]`). Until `Enter`
+has run the query the title reads `search <q> (Enter searches)`; after
+it, `(N hits)` - or `(failed: <reason>)` with the same reason in the
+status line when the embed or the store failed (a disabled embedder, a
+timeout, notes embedded at another dimension: both dimensions named).
+A failure is never shown as `0 hits`.
+
+A save whose embed fails keeps the editor open with your text, still
+unsaved: the status says `not saved: embed failed - <reason>; text
+kept`; fix the embedder and `:wq` again, or `:q!` to discard.
+
+For code and notes together, the workspace search modal's **Vector**
+mode (`<leader> f`, `Tab` twice) searches every indexed root's chunks
+and every note by meaning.
 
 ## Persistence
 

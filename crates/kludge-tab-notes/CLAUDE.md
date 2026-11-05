@@ -169,6 +169,26 @@ resident -> `Idle` (re-armed while `is_loading`); else `Loading` and
 panics inside an async task; the vector search `s` was moved there too).
 `L` = `begin_load`. `after_write` re-schedules.
 
+**`s` never shows a failure as `0 hits` (6.7).** `submit_search` runs
+`run_vector_search` on the blocking pool: `Msg::SearchResults { hits:
+Result<Vec<NoteSummary>, String> }` - an embed error is `embed failed -
+<reason>`, a store error is the store's text whole (a dimension
+mismatch names both). `SearchState { ran, error }`: until a search has
+answered the current query the title reads `Notes | search <q> (Enter
+searches)` (the reported "`search auth (0 hits)`" was this state: the
+title said `0 hits` from the first key typed, before anything ran, and a
+failed run looked the same); then `(N hits)` or `(failed: <reason>)`,
+the status `vector search failed: <reason>`. Tests:
+`tab_tests::{a_typed_query_says_enter_searches_never_zero_hits,
+s_with_a_failing_embedder_shows_the_reason,
+s_over_a_store_at_another_dimension_names_both}`.
+
+**A failed save keeps the text.** `finalize_edit`'s embed / serialize /
+upsert errors go through `keep_editing`: the editor goes back up with
+the buffer as it was (dirty), the buffer's and the tab's status `not
+saved: embed failed - <reason>; text kept`. Test:
+`tab_tests::a_save_with_a_failing_embedder_keeps_the_editor_and_the_text`.
+
 Autocomplete (`features::update_autocomplete` after every key the
 editor took, `autocomplete_key` before it): only in edtui insert mode,
 `open_link_prefix` on the cursor line, `links::complete` (titles then
@@ -247,7 +267,7 @@ glyph guard's `notes:graph` / `notes:trash` / `notes:links`. Timing
 | `/` | Full-text search: titles, bodies, tags, best match first, a `~ snippet` on each row (a title substring filter over a store without a text index) |
 | `t` | Filter by tag substring                       |
 | `C` | Filter by category substring                  |
-| `s` | Vector search prompt ("**s**earch")           |
+| `s` | Vector search prompt ("**s**earch"): type, `Enter` runs it; `Up` / `Down` move through the hits (`j` / `k` are query text) |
 | `R` | Reload from store (and sync the vault)        |
 | `1` / `2`, `]` / `[` | The Notes / DB view (with `tab-db`) |
 | `[[` (editor, insert) | Autocomplete titles / files: `Tab` / `Down`, `S-Tab` / `Up`, `Enter`, `Esc` |

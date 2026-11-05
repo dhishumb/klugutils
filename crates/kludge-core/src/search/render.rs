@@ -121,6 +121,7 @@ fn chips_line(m: &SearchModal, width: u16) -> Line<'static> {
     for (i, (mode, label)) in [
         (SearchMode::Files, "Files"),
         (SearchMode::Text, "Text"),
+        (SearchMode::Vector, "Vector"),
         (SearchMode::Rag, "RAG"),
         (SearchMode::Ask, "Ask"),
     ]
@@ -237,12 +238,39 @@ fn footer_line(m: &SearchModal, width: u16) -> Line<'static> {
                 Some(p) => super::rag::footer(p, m.rag_budget),
                 None => format!("0 sections | budget {}", m.rag_budget),
             };
+            let degraded = match &m.rag.shown {
+                Some(super::rag::RagOutcome::Found(n)) => n.vectors_unavailable.as_deref(),
+                _ => None,
+            };
             let timing = if m.rag.rx.is_some() && m.deps.embed.is_loading() {
                 format!("{} {}", spin(), kludge_agents::embeddings::LOADING_STATUS)
             } else if m.rag.rx.is_some() {
                 format!("{} embedding", spin())
+            } else if let Some(e) = degraded {
+                // The embed failed: these are full-text matches only.
+                kludge_kg::vectors_unavailable_line(e)
             } else {
                 m.rag.elapsed.map(ms).unwrap_or_default()
+            };
+            (count, timing)
+        }
+        SearchMode::Vector => {
+            let rows = m.vector_rows();
+            let notes = rows
+                .iter()
+                .filter(|r| matches!(r.kind, super::vector::VecKind::Note { .. }))
+                .count();
+            let count = format!(
+                "{} rows ({} code, {notes} notes)",
+                rows.len(),
+                rows.len() - notes
+            );
+            let timing = if m.vector.rx.is_some() && m.deps.embed.is_loading() {
+                format!("{} {}", spin(), kludge_agents::embeddings::LOADING_STATUS)
+            } else if m.vector.rx.is_some() {
+                format!("{} embedding", spin())
+            } else {
+                m.vector.elapsed.map(ms).unwrap_or_default()
             };
             (count, timing)
         }
@@ -281,6 +309,8 @@ fn footer_line(m: &SearchModal, width: u16) -> Line<'static> {
         }
     } else if m.mode == SearchMode::Rag {
         super::rag::footer_keys(m.rag_rows)
+    } else if m.mode == SearchMode::Vector {
+        super::vector::footer_keys()
     } else if m.mode == SearchMode::Text && !m.text.hits.is_empty() {
         "F2 replace | Tab mode | Up/Down select | S-Up/Down scroll | Enter open | Esc close ".into()
     } else if m.can_send_to_chat() {
@@ -489,6 +519,12 @@ fn render_results(m: &SearchModal, frame: &mut Frame, area: Rect) {
                 None => message(frame, area, "embedding..."),
             };
         }
+        SearchMode::Vector => {
+            if let Some(msg) = m.vector_message() {
+                return message(frame, area, &msg);
+            }
+            m.vector_rows().iter().map(|r| vector_row(r, w)).collect()
+        }
         SearchMode::Ask => {
             if let Some(job) = &m.indexing {
                 return message(frame, area, &format!("{}...", job.status()));
@@ -542,6 +578,26 @@ fn render_results(m: &SearchModal, frame: &mut Frame, area: Rect) {
         })
         .collect();
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// A Vector row: the score, `code` / `note`, then the location and
+/// symbol or the note's title.
+fn vector_row(r: &super::vector::VecRow, w: usize) -> Line<'static> {
+    let text = super::vector::row_text(r);
+    let (score, rest) = text.split_once("  ").unwrap_or(("", text.as_str()));
+    let (tag, what) = rest.split_once("  ").unwrap_or((rest, ""));
+    let tag_fg = match r.kind {
+        super::vector::VecKind::Code { .. } => Color::LightBlue,
+        super::vector::VecKind::Note { .. } => Color::Yellow,
+    };
+    let room = w.saturating_sub(score.chars().count() + tag.chars().count() + 4);
+    Line::from(vec![
+        Span::styled(score.to_string(), Style::default().fg(Color::Gray)),
+        Span::raw("  "),
+        Span::styled(tag.to_string(), Style::default().fg(tag_fg).bold()),
+        Span::raw("  "),
+        Span::styled(fit(what, room), Style::default().fg(ACCENT)),
+    ])
 }
 
 /// A section tag's colour: notes warm, code cool.
@@ -618,6 +674,14 @@ fn render_preview(m: &SearchModal, frame: &mut Frame, area: Rect) {
         if let Some(s) = m.selected_section() {
             render_section_text(s, m.preview_scroll, frame, area);
         }
+        // A Vector note: its title and body.
+        if let Some(super::vector::VecRow {
+            kind: super::vector::VecKind::Note { title, body, .. },
+            ..
+        }) = m.selected_vector_row()
+        {
+            render_note_text(title, body, m.preview_scroll, frame, area);
+        }
         return;
     };
     let Some((pv, line)) = m.current_preview() else {
@@ -669,6 +733,26 @@ fn render_section_text(s: &kludge_kg::Section, scroll: u16, frame: &mut Frame, a
         Style::default().fg(tag_color(s.kind)).bold(),
     ))];
     lines.extend(s.body.lines().map(|l| {
+        Line::from(Span::styled(
+            l.to_string(),
+            Style::default().fg(Color::Gray),
+        ))
+    }));
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        area,
+    );
+}
+
+/// A note as text: its title, then its markdown body, wrapped.
+fn render_note_text(title: &str, body: &str, scroll: u16, frame: &mut Frame, area: Rect) {
+    let mut lines = vec![Line::from(Span::styled(
+        title.to_string(),
+        Style::default().fg(Color::Yellow).bold(),
+    ))];
+    lines.extend(body.lines().map(|l| {
         Line::from(Span::styled(
             l.to_string(),
             Style::default().fg(Color::Gray),

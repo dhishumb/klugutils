@@ -37,7 +37,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
@@ -201,6 +201,12 @@ struct SearchState {
     /// Cursor into `hits`.
     cursor: usize,
     in_flight: bool,
+    /// The query the shown hits (or `error`) answer; until it equals
+    /// `query` the title says Enter searches, never "0 hits".
+    ran: Option<String>,
+    /// Why the last search found nothing to show: the embed or the
+    /// store failed (`None` = it ran).
+    error: Option<String>,
 }
 
 pub struct NotesTab {
@@ -338,7 +344,8 @@ pub enum NotesView {
 enum Msg {
     SearchResults {
         query: String,
-        hits: Vec<NoteSummary>,
+        /// The hits, or why there are none to show.
+        hits: Result<Vec<NoteSummary>, String>,
     },
     /// Sent by future async paths (image upload, big-body save) when
     /// the store has been mutated and the list pane needs to refresh.
@@ -584,11 +591,22 @@ impl NotesTab {
             changed = true;
             match msg {
                 Msg::SearchResults { query, hits } => {
-                    if let Mode::Search(s) = &mut self.mode {
-                        if s.query == query {
-                            s.hits = hits;
-                            s.cursor = 0;
-                            s.in_flight = false;
+                    if let Mode::Search(s) = &mut self.mode
+                        && s.query == query
+                    {
+                        s.cursor = 0;
+                        s.in_flight = false;
+                        s.ran = Some(query);
+                        match hits {
+                            Ok(h) => {
+                                s.hits = h;
+                                s.error = None;
+                            }
+                            Err(e) => {
+                                s.hits = Vec::new();
+                                self.last_status = Some(format!("vector search failed: {e}"));
+                                s.error = Some(e);
+                            }
                         }
                     }
                 }
@@ -732,17 +750,11 @@ impl NotesTab {
             .block_on(async { self.embedder.embed(&embed_input).await })
         {
             Ok(v) => v,
-            Err(e) => {
-                self.last_status = Some(format!("embed failed: {e}"));
-                return;
-            }
+            Err(e) => return self.keep_editing(state, format!("embed failed - {e}")),
         };
         let payload_json = match serde_json::to_value(&payload) {
             Ok(v) => v,
-            Err(e) => {
-                self.last_status = Some(format!("serialize: {e}"));
-                return;
-            }
+            Err(e) => return self.keep_editing(state, format!("serialize - {e}")),
         };
         let row = VectorRow {
             id: id.clone(),
@@ -750,8 +762,7 @@ impl NotesTab {
             payload: payload_json,
         };
         if let Err(e) = self.vec.upsert(NOTES_TABLE, &[row]) {
-            self.last_status = Some(format!("save failed: {e}"));
-            return;
+            return self.keep_editing(state, format!("store - {e}"));
         }
         self.last_status = Some(format!("note saved: {title}"));
         let decision = payload
@@ -771,12 +782,23 @@ impl NotesTab {
         self.after_write();
     }
 
+    /// A save that failed: the editor goes back up with the buffer as it
+    /// was (still dirty), and the status says why - the text is never lost.
+    fn keep_editing(&mut self, mut state: EditState, why: String) {
+        let msg = format!("not saved: {why}; text kept");
+        state.buffer.set_status_info(&msg);
+        self.last_status = Some(msg);
+        self.mode = Mode::Editing(state);
+    }
+
     fn start_search(&mut self) {
         self.mode = Mode::Search(SearchState {
             query: String::new(),
             hits: Vec::new(),
             cursor: 0,
             in_flight: false,
+            ran: None,
+            error: None,
         });
         self.focus = Pane::List;
     }
@@ -797,37 +819,8 @@ impl NotesTab {
         // which panics from inside an async task.
         let handle = self.rt.clone();
         self.rt.spawn_blocking(move || {
-            let q = match handle.block_on(embedder.embed(&query)) {
-                Ok(v) => v,
-                Err(_) => {
-                    let _ = tx.send(Msg::SearchResults {
-                        query,
-                        hits: Vec::new(),
-                    });
-                    return;
-                }
-            };
-            let hits = vec.search(NOTES_TABLE, &q, 25).unwrap_or_default();
-            let summaries: Vec<NoteSummary> = hits
-                .into_iter()
-                .filter_map(|h| {
-                    let p: NotePayload = serde_json::from_value(h.payload).ok()?;
-                    Some(NoteSummary {
-                        id: h.id,
-                        title: p.title,
-                        updated_at: p.updated_at,
-                        snippet: first_nonempty_line(&p.body_md),
-                        tags: p.tags,
-                        pinned: p.pinned,
-                        category: p.category.unwrap_or_default(),
-                        conflict: p.conflict,
-                    })
-                })
-                .collect();
-            let _ = tx.send(Msg::SearchResults {
-                query,
-                hits: summaries,
-            });
+            let hits = run_vector_search(&handle, &embedder, vec.as_ref(), &query);
+            let _ = tx.send(Msg::SearchResults { query, hits });
         });
     }
 
@@ -1510,22 +1503,31 @@ impl NotesTab {
         self.refresh_fts();
     }
 
-    fn handle_search_key(&mut self, code: KeyCode) {
+    fn handle_search_key(&mut self, k: &KeyEvent) {
         let Mode::Search(s) = &mut self.mode else {
             return;
         };
-        match code {
+        // A Ctrl / Alt chord is not query text (zellij / AeroSpace own
+        // them; a raw `\n` arrives as Ctrl+J).
+        if matches!(k.code, KeyCode::Char(_))
+            && k.modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return;
+        }
+        match k.code {
             KeyCode::Esc => self.mode = Mode::Browse,
             KeyCode::Enter => self.submit_search(),
             KeyCode::Backspace => {
                 s.query.pop();
             }
-            KeyCode::Char('j') | KeyCode::Down => {
+            // Arrows only: `j` / `k` are query text (`jwt`, `kafka`).
+            KeyCode::Down => {
                 if !s.hits.is_empty() {
                     s.cursor = (s.cursor + 1).min(s.hits.len() - 1);
                 }
             }
-            KeyCode::Char('k') | KeyCode::Up => {
+            KeyCode::Up => {
                 s.cursor = s.cursor.saturating_sub(1);
             }
             KeyCode::Char(c) => s.query.push(c),
@@ -1602,6 +1604,10 @@ impl NotesTab {
             Mode::Search(s) => {
                 if s.in_flight {
                     format!("Notes | search {} (...)", s.query)
+                } else if s.ran.as_deref() != Some(s.query.as_str()) {
+                    format!("Notes | search {} (Enter searches)", s.query)
+                } else if let Some(e) = &s.error {
+                    format!("Notes | search {} (failed: {e})", s.query)
                 } else {
                     format!("Notes | search {} ({} hits)", s.query, s.hits.len())
                 }
@@ -2207,7 +2213,7 @@ impl NotesTab {
         match &self.mode {
             Mode::Browse => self.handle_browse_key(k.code),
             Mode::Filter(_) => self.handle_filter_key(k.code),
-            Mode::Search(_) => self.handle_search_key(k.code),
+            Mode::Search(_) => self.handle_search_key(k),
             Mode::ImportPrompt(_) => self.handle_import_prompt_key(k.code),
             Mode::Trash(_) => self.handle_trash_key(k.code),
             Mode::PurgeConfirm(_) => self.handle_purge_key(k.code),
@@ -2716,7 +2722,12 @@ const NOTES_SEARCH_HERE: &[kludge_tab_api::HereKey] = &[
         "query",
         "What to search for (by meaning, not substring)",
     ),
-    ("Enter", "search", "Run the vector search"),
+    (
+        "Enter",
+        "search",
+        "Run the vector search (the title says Enter searches until it has run; a failure shows its reason there)",
+    ),
+    ("Up / Down", "move", "Through the hits"),
     ("Esc", "cancel", "Back to the list"),
 ];
 
@@ -3555,6 +3566,38 @@ fn slugify_title(title: &str) -> String {
         out.pop();
     }
     out
+}
+
+/// The `s` vector search: `query` embedded, the 25 nearest notes. Blocks
+/// (the embed, the store): run it on the blocking pool. An embed or a
+/// store error is the `Err` - the caller shows it, never "0 hits".
+fn run_vector_search(
+    rt: &Handle,
+    embedder: &EmbeddingClient,
+    vec: &dyn VectorStore,
+    query: &str,
+) -> Result<Vec<NoteSummary>, String> {
+    let q = rt
+        .block_on(embedder.embed(query))
+        .map_err(|e| format!("embed failed - {e}"))?;
+    let hits = vec.search(NOTES_TABLE, &q, 25)?;
+    // A payload that is not a note is skipped, as `reload` skips it.
+    Ok(hits
+        .into_iter()
+        .filter_map(|h| {
+            let p: NotePayload = serde_json::from_value(h.payload).ok()?;
+            Some(NoteSummary {
+                id: h.id,
+                snippet: first_nonempty_line(&p.body_md),
+                title: p.title,
+                updated_at: p.updated_at,
+                tags: p.tags,
+                pinned: p.pinned,
+                category: p.category.unwrap_or_default(),
+                conflict: p.conflict,
+            })
+        })
+        .collect())
 }
 
 fn first_nonempty_line(s: &str) -> String {

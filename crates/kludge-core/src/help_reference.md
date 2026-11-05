@@ -33,7 +33,7 @@ You are an assistant embedded in `kludge`, a Ratatui-based terminal app with mul
 - `<leader> p` - Profile picker: @ marks this session's app profile; Enter sets it (also F4 > Set app profile...)
 ### Workspace search
 - `type` - Edit the query (every printable key, j/k included, until RAG's rows have the keys)
-- `Tab / S-Tab` - Cycle Files | Text | RAG | Ask, keeping the query
+- `Tab / S-Tab` - Cycle Files | Text | Vector | RAG | Ask, keeping the query
 - `Up / Down | PgUp / PgDn` - Move the selection
 - `S-Up / S-Down` - Scroll the preview
 - `Enter` - Open the selection in the Editor at its line
@@ -41,8 +41,17 @@ You are an assistant embedded in `kludge`, a Ratatui-based terminal app with mul
 - `F2 (Ask)` - Send the finished answer + sources to chat as context for your next turn
 - `F6` - Search another folder: path, ~/x, or relative to the root (..); Up/Down recent roots
 - `F7` - Filter form: types, include globs, exclude globs, path prefix (kept for the session)
-- `i (RAG / Ask)` - When it says 'no index for <root>': index the root, then re-run
+- `i (Vector / RAG / Ask)` - When it says 'no index for <root>' (Vector: nothing indexed yet): index the root, then re-run
 - `t:py g:a/** !g:*_test.py in:src/` - Filter tokens in the query (override the F7 form)
+- `Esc` - Close the modal
+### Workspace search - Vector
+- `type` - What to look for, by meaning: every indexed root's chunks and every note, nearest first (3+ characters; it runs as you pause)
+- `Up / Down` - Move through the rows
+- `Enter` - A code row: the file at the chunk's line in the Editor; a note row: that note in the Notes tab
+- `S-Up / S-Down` - Scroll the preview
+- `i` - When it says nothing is indexed yet: index the root, then re-run
+- `F7` - Filter form: types, include globs, exclude globs, path prefix (narrows the code rows)
+- `Tab` - Cycle Files | Text | Vector | RAG | Ask, keeping the query
 - `Esc` - Close the modal
 ### Workspace search - RAG
 - `Down / Up` - Move from the query into the rows (until then every printable key is query text); j / k move by section there
@@ -54,7 +63,7 @@ You are an assistant embedded in `kludge`, a Ratatui-based terminal app with mul
 - `i` - When it says 'no index for <root>': index the root, then re-run
 - `F6` - Search another folder
 - `F7` - Filter form: types, include globs, exclude globs, path prefix (narrows the chunks)
-- `Tab` - Cycle Files | Text | RAG | Ask, keeping the query
+- `Tab` - Cycle Files | Text | Vector | RAG | Ask, keeping the query
 - `Esc` - From the rows back to the query; from the query close the modal
 ### Session switcher
 - `j / k | Up / Down` - Select a session (id, tab in front, cwd, attached / detached, age)

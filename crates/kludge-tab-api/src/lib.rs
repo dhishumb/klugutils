@@ -250,6 +250,9 @@ pub enum SearchMode {
     Files,
     /// Grep: `rg` when on `$PATH`, the in-process walker otherwise.
     Text,
+    /// Plain nearest neighbours: the query's vector against every
+    /// indexed chunk (every root) and every note, merged by similarity.
+    Vector,
     /// The code graph's neighbourhood of the query (decision notes,
     /// definitions, hubs, chunks), packed to a token budget - what the
     /// chat's RAG would send.

@@ -1231,6 +1231,12 @@ impl App {
                 self.search = None;
                 self.run_chat_command(&cmd);
             }
+            SearchKeyOutcome::OpenNote(id) => {
+                // A Vector note row: the Notes tab, that note shown (a
+                // build without the tab does nothing).
+                self.search = None;
+                self.open_tab_at("notes", &kludge_kg::code_links::note_target(&id, 1));
+            }
         }
     }
 
@@ -3477,7 +3483,7 @@ fn global_help_sections() -> Vec<HelpSection> {
                 ),
                 (
                     "Tab / S-Tab",
-                    "Cycle Files | Text | RAG | Ask, keeping the query",
+                    "Cycle Files | Text | Vector | RAG | Ask, keeping the query",
                 ),
                 ("Up / Down | PgUp / PgDn", "Move the selection"),
                 ("S-Up / S-Down", "Scroll the preview"),
@@ -3499,8 +3505,8 @@ fn global_help_sections() -> Vec<HelpSection> {
                     "Filter form: types, include globs, exclude globs, path prefix (kept for the session)",
                 ),
                 (
-                    "i (RAG / Ask)",
-                    "When it says 'no index for <root>': index the root, then re-run",
+                    "i (Vector / RAG / Ask)",
+                    "When it says 'no index for <root>' (Vector: nothing indexed yet): index the root, then re-run",
                 ),
                 (
                     "t:py g:a/** !g:*_test.py in:src/",
@@ -3510,6 +3516,11 @@ fn global_help_sections() -> Vec<HelpSection> {
             ],
         },
         // RAG mode: what the chat would send, and acting on it.
+        // Vector mode: every root's chunks and every note, by cosine.
+        kludge_tab_api::here_section(
+            "Workspace search - Vector",
+            crate::search::vector::VECTOR_HERE,
+        ),
         kludge_tab_api::here_section("Workspace search - RAG", crate::search::rag::RAG_HERE),
         HelpSection {
             title: "Session switcher",
@@ -4436,10 +4447,10 @@ mod search_tests {
         for c in "hel".chars() {
             press(&mut a, KeyCode::Char(c), NONE);
         }
-        // Ask in A.
-        press(&mut a, KeyCode::Tab, NONE);
-        press(&mut a, KeyCode::Tab, NONE);
-        press(&mut a, KeyCode::Tab, NONE);
+        // Ask in A (Files -> Text -> Vector -> RAG -> Ask).
+        for _ in 0..4 {
+            press(&mut a, KeyCode::Tab, NONE);
+        }
         assert_eq!(a.search.as_ref().unwrap().mode, SearchMode::Ask);
         press(&mut a, KeyCode::Enter, NONE);
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -4588,6 +4599,95 @@ mod search_tests {
             b.chat_view.pending_attachments().is_empty(),
             "B sees nothing queued"
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Vector's `Enter`: a code row opens the Editor at the chunk's line;
+    /// a note row brings Notes forward on that note.
+    #[test]
+    fn vector_enter_opens_code_in_the_editor_and_notes_in_notes() {
+        use crate::search::vector::{VecKind, VecRow, VectorOutcome};
+        let dir = crate::search::test_dir("vec-app");
+        let file = dir.join("auth.py");
+        let body: String = (1..=20).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&file, body).unwrap();
+        let s = test_services();
+        s.vec
+            .upsert(
+                kludge_storage::NOTES_TABLE,
+                &[kludge_storage::VectorRow {
+                    id: "n-auth".into(),
+                    embedding: vec![0.25; 16],
+                    payload: serde_json::json!({
+                        "title": "Token rotation",
+                        "body_md": "rotate weekly",
+                        "tags": [],
+                        "created_at": 1,
+                        "updated_at": 1,
+                    }),
+                }],
+            )
+            .unwrap();
+        let mut app = test_app(s, dir.clone());
+        let rows = vec![
+            VecRow {
+                score: 0.7,
+                kind: VecKind::Code {
+                    repo_root: dir.display().to_string(),
+                    path: "auth.py".into(),
+                    start: 7,
+                    end: 12,
+                    symbol: None,
+                },
+            },
+            VecRow {
+                score: 0.6,
+                kind: VecKind::Note {
+                    id: "n-auth".into(),
+                    title: "Token rotation".into(),
+                    body: "rotate weekly".into(),
+                },
+            },
+        ];
+        let open = |app: &mut App, selected: usize| {
+            press(app, KeyCode::F(3), NONE);
+            // Files -> Text -> Vector, through the shell's key path.
+            press(app, KeyCode::Tab, NONE);
+            press(app, KeyCode::Tab, NONE);
+            let m = app.search.as_mut().expect("modal");
+            assert_eq!(m.mode, SearchMode::Vector);
+            m.show_vector(m.run_key(), VectorOutcome::Found(rows.clone()));
+            m.selected = selected;
+        };
+        open(&mut app, 0);
+        press(&mut app, KeyCode::Enter, NONE);
+        assert!(app.search.is_none(), "Enter closes the modal");
+        let ed = *app.roles.get(&TabRole::Editor).expect("editor tab");
+        assert_eq!(app.active, ed, "the Editor comes forward");
+        let editor = app
+            .tab_mut(ed)
+            .as_any_mut()
+            .and_then(|a| a.downcast_mut::<EditorTab>())
+            .unwrap();
+        assert_eq!(editor.cursor(), Some((6, 0)), "at the chunk's first line");
+
+        open(&mut app, 1);
+        press(&mut app, KeyCode::Enter, NONE);
+        assert!(app.search.is_none());
+        #[cfg(feature = "tab-notes")]
+        {
+            assert_eq!(app.active_tab_name(), "Notes");
+            let idx = app.active;
+            let ctx = app.tab_mut(idx).chat_context().expect("a context");
+            assert!(
+                ctx.attachments.iter().any(|a| matches!(
+                    a,
+                    Attachment::Text { label, .. } if label == "note: Token rotation"
+                )),
+                "{:?}",
+                ctx.summary
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -7277,6 +7377,31 @@ mod glyph_guard_tests {
             assert!(text.contains("= / - budget"), "{text}");
             out.push(("search:rag".into(), buf));
         }
+        // Vector: code rows of two files and a note, the note selected
+        // (its body in the preview).
+        let rag_query = app.search.as_mut().map(|m| {
+            let q = m.query.clone();
+            m.mode = SearchMode::Vector;
+            m.rag_rows = false;
+            let rows = crate::search::vector::sample_rows(&m.root);
+            m.show_vector(m.run_key(), crate::search::vector::VectorOutcome::Found(rows));
+            m.selected = 1;
+            q
+        });
+        {
+            let buf = snapshot(&mut app, W, H);
+            let text = screen_text(&buf);
+            assert!(
+                text.contains("0.71  code  ") && text.contains("0.64  note  Token rotation"),
+                "{text}"
+            );
+            assert!(text.contains("Rotate the signing key weekly."), "{text}");
+            out.push(("search:vector".into(), buf));
+        }
+        if let (Some(m), Some(q)) = (app.search.as_mut(), rag_query) {
+            m.mode = SearchMode::Rag;
+            m.query = q;
+        }
         if let Some(m) = app.search.as_mut() {
             let p = m.rag_packed().cloned().unwrap_or_default();
             m.mode = SearchMode::Ask;
@@ -7486,6 +7611,7 @@ mod glyph_guard_tests {
             "search:rag-empty",
             "search:indexing",
             "search:rag",
+            "search:vector",
             "search:ask",
             "search:replace",
             "editor:picker",

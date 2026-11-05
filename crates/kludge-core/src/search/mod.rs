@@ -1,8 +1,10 @@
 //! Workspace search modal — one shell overlay, reachable from every
-//! tab, that searches the workspace four ways: **Files** (fuzzy path),
-//! **Text** (grep), **RAG** (the code graph's neighbourhood of the
-//! query, packed to a token budget: what the chat's RAG sends) and
-//! **Ask** (a one-shot answer over the same pack, sources cited).
+//! tab, that searches the workspace five ways: **Files** (fuzzy path),
+//! **Text** (grep), **Vector** (plain nearest neighbours: every indexed
+//! root's chunks and every note by cosine, merged), **RAG** (the code
+//! graph's neighbourhood of the query, packed to a token budget: what
+//! the chat's RAG sends) and **Ask** (a one-shot answer over the same
+//! pack, sources cited).
 //!
 //! Per session: it lives on `App`, never on `ChatPane` / `Services`,
 //! because every result answers "for whom?". Every backend runs on a
@@ -19,6 +21,7 @@ pub mod index_job;
 pub mod rag;
 pub mod render;
 pub mod root;
+pub mod vector;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -43,6 +46,7 @@ use kludge_tab_api::form::{Form, FormOutcome};
 use rag::{RagFilters, RagOutcome};
 pub use root::SearchSession;
 use root::{RootForm, RootOutcome};
+use vector::{VecKind, VecRow, VectorOutcome};
 
 /// Debounce between the last keystroke and a Text search.
 pub const TEXT_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -73,6 +77,9 @@ pub enum SearchKeyOutcome {
     /// (`TabAction::RunChatCommand`): RAG's `w` (`!why <target>`) and
     /// `d` (`!design <query>`).
     RunChat(String),
+    /// Close the modal and show this note (its id) in the Notes tab:
+    /// `Enter` on a Vector note row.
+    OpenNote(String),
 }
 
 /// The footer note `Enter` on a note section leaves.
@@ -117,7 +124,7 @@ pub fn is_current(tag: u64, current: u64) -> bool {
 /// The mode after `m` in `Tab` order (`back` for `S-Tab`).
 pub fn cycle_mode(m: SearchMode, back: bool) -> SearchMode {
     use SearchMode::*;
-    let order = [Files, Text, Rag, Ask];
+    let order = [Files, Text, Vector, Rag, Ask];
     let i = order.iter().position(|x| *x == m).unwrap_or(0);
     let n = order.len();
     order[if back { (i + n - 1) % n } else { (i + 1) % n }]
@@ -191,6 +198,20 @@ pub struct RagState {
     pub elapsed: Option<Duration>,
 }
 
+/// Vector mode's state.
+#[derive(Default)]
+pub struct VectorState {
+    /// Every answered query, for the modal's lifetime.
+    pub cache: HashMap<String, VectorOutcome>,
+    pub rx: Option<Receiver<(u64, String, VectorOutcome)>>,
+    pub fired_for: Option<String>,
+    /// What's on screen, and the run key it answers.
+    pub shown: Option<VectorOutcome>,
+    pub shown_for: Option<String>,
+    pub started: Option<Instant>,
+    pub elapsed: Option<Duration>,
+}
+
 /// Where a preview window starts, per file.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct PreviewKey {
@@ -224,6 +245,7 @@ pub struct SearchModal {
     pub files: FilesState,
     pub text: TextState,
     pub rag: RagState,
+    pub vector: VectorState,
     pub ask: AskState,
     /// Agent Ask would use, resolved at open for the footer.
     pub ask_agent: Option<String>,
@@ -303,6 +325,7 @@ impl SearchModal {
             files,
             text: TextState::default(),
             rag: RagState::default(),
+            vector: VectorState::default(),
             ask: AskState::default(),
             ask_agent,
             previews: HashMap::new(),
@@ -417,6 +440,63 @@ impl SearchModal {
         }
     }
 
+    /// Vector's rows on screen (empty for degraded states).
+    pub fn vector_rows(&self) -> &[VecRow] {
+        match &self.vector.shown {
+            Some(VectorOutcome::Found(rows)) => rows,
+            _ => &[],
+        }
+    }
+
+    /// The Vector row under the selection.
+    pub fn selected_vector_row(&self) -> Option<&VecRow> {
+        if self.mode != SearchMode::Vector {
+            return None;
+        }
+        self.vector_rows().get(self.selected)
+    }
+
+    /// Put `outcome` (for the run key `key`) on screen in Vector mode.
+    pub fn show_vector(&mut self, key: String, outcome: VectorOutcome) {
+        self.vector.shown = Some(outcome);
+        self.vector.shown_for = Some(key);
+        if self.mode == SearchMode::Vector {
+            self.clamp_selection();
+        }
+    }
+
+    /// The line Vector shows instead of rows, or `None` when there are
+    /// rows to draw: indexing, too short, the model loading, the embed
+    /// or the store's error (whole: a dimension mismatch names both),
+    /// nothing indexed, nothing passing the filter.
+    pub fn vector_message(&self) -> Option<String> {
+        if let Some(job) = &self.indexing {
+            return Some(format!("{}...", job.status()));
+        }
+        if self.parsed.text.trim().chars().count() < rag::MIN_CHARS {
+            return Some(
+                "type 3+ characters to search every indexed root and note by meaning".into(),
+            );
+        }
+        if !self.vector_rows().is_empty() {
+            return None;
+        }
+        let loading = self.deps.embed.is_loading();
+        if self.vector.rx.is_some() && loading {
+            return Some(kludge_agents::embeddings::LOADING_STATUS.into());
+        }
+        match &self.vector.shown {
+            Some(VectorOutcome::Error(e)) => Some(e.clone()),
+            Some(VectorOutcome::Empty) => Some(vector::NOTHING_INDEXED.into()),
+            Some(VectorOutcome::Found(_)) if self.effective.is_empty() => {
+                Some("nothing near that".into())
+            }
+            Some(VectorOutcome::Found(_)) => Some("no code or notes pass this filter".into()),
+            None if loading => Some(kludge_agents::embeddings::LOADING_STATUS.into()),
+            None => Some("embedding...".into()),
+        }
+    }
+
     /// Make a fresh query fire at once instead of after a debounce.
     fn fire_now(&mut self, now: Instant) {
         self.last_edit = Some(now.checked_sub(Duration::from_secs(5)).unwrap_or(now));
@@ -475,6 +555,7 @@ impl SearchModal {
     pub fn offers_index(&self) -> bool {
         match self.mode {
             SearchMode::Rag => matches!(self.rag.shown, Some(RagOutcome::NoIndex(_))),
+            SearchMode::Vector => matches!(self.vector.shown, Some(VectorOutcome::Empty)),
             SearchMode::Ask => self.ask.no_index,
             _ => false,
         }
@@ -507,6 +588,7 @@ impl SearchModal {
                 if done_root == self.root {
                     // Re-run: the cached "no index" answers are stale.
                     self.rag = RagState::default();
+                    self.vector = VectorState::default();
                     self.rag_rows = false;
                     self.fire_now(now);
                     if self.ask.no_index
@@ -535,6 +617,7 @@ impl SearchModal {
                 None => "grep".into(),
             },
             SearchMode::Rag => "index".into(),
+            SearchMode::Vector => "vectors".into(),
             SearchMode::Ask => self
                 .ask
                 .agent
@@ -550,6 +633,7 @@ impl SearchModal {
             SearchMode::Files => self.files.ranked.len(),
             SearchMode::Text => self.text.hits.len(),
             SearchMode::Rag => self.rag_packed().map_or(0, |p| p.sections.len()),
+            SearchMode::Vector => self.vector_rows().len(),
             SearchMode::Ask => self.ask.sources.len(),
         }
     }
@@ -629,6 +713,7 @@ impl SearchModal {
                 })
             }
             SearchMode::Rag | SearchMode::Ask => rag::target(self.selected_section()?),
+            SearchMode::Vector => vector::target(self.selected_vector_row()?),
         }
     }
 
@@ -691,6 +776,7 @@ impl SearchModal {
         self.files.walk_rx.is_some()
             || self.text.rx.is_some()
             || self.rag.rx.is_some()
+            || self.vector.rx.is_some()
             || self.ask.spinning()
             || self.indexing.is_some()
             || !self.preview_pending.is_empty()
@@ -704,6 +790,7 @@ impl SearchModal {
         let mut changed = self.poll_walk(now);
         changed |= self.poll_text();
         changed |= self.poll_rag();
+        changed |= self.poll_vector();
         changed |= self.ask.poll();
         changed |= self.poll_previews();
         changed |= self.poll_index(now);
@@ -846,6 +933,28 @@ impl SearchModal {
         }
     }
 
+    fn poll_vector(&mut self) -> bool {
+        let Some(rx) = self.vector.rx.as_ref() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((g, q, outcome)) => {
+                self.vector.rx = None;
+                self.vector.elapsed = self.vector.started.map(|s| s.elapsed());
+                self.vector.cache.insert(q.clone(), outcome.clone());
+                if is_current(g, self.generation) || q == self.run_key() {
+                    self.show_vector(q, outcome);
+                }
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.vector.rx = None;
+                true
+            }
+        }
+    }
+
     fn poll_previews(&mut self) -> bool {
         let mut changed = false;
         while let Ok((k, p)) = self.preview_rx.try_recv() {
@@ -916,6 +1025,40 @@ impl SearchModal {
                 ));
                 self.rag.started = Some(now);
                 self.rag.elapsed = None;
+                true
+            }
+            SearchMode::Vector => {
+                let key = self.run_key();
+                let q = self.parsed.text.clone();
+                if !rag::should_fire(
+                    &q,
+                    self.last_edit,
+                    now,
+                    self.vector.fired_for.as_deref(),
+                    &key,
+                ) {
+                    return false;
+                }
+                self.vector.fired_for = Some(key.clone());
+                if let Some(hit) = self.vector.cache.get(&key).cloned() {
+                    self.selected = 0;
+                    self.show_vector(key, hit);
+                    return true;
+                }
+                // A lazy model starts loading now (never blocks); the
+                // worker's embed waits for it.
+                if !self.deps.embed.is_resident() {
+                    self.deps.embed.begin_load();
+                }
+                self.vector.rx = Some(vector::spawn_query(
+                    self.deps.index.clone(),
+                    q,
+                    key,
+                    self.effective.clone(),
+                    self.generation,
+                ));
+                self.vector.started = Some(now);
+                self.vector.elapsed = None;
                 true
             }
             SearchMode::Files | SearchMode::Ask => false,
@@ -992,7 +1135,12 @@ impl SearchModal {
         if mode == SearchMode::Rag
             && let Some(o) = self.rag.cache.get(&key).cloned()
         {
-            self.show_rag(key, o);
+            self.show_rag(key.clone(), o);
+        }
+        if mode == SearchMode::Vector
+            && let Some(o) = self.vector.cache.get(&key).cloned()
+        {
+            self.show_vector(key, o);
         }
     }
 
@@ -1079,6 +1227,13 @@ impl SearchModal {
                 }
                 if matches!(self.mode, SearchMode::Rag | SearchMode::Ask) {
                     return self.open_section();
+                }
+                if let Some(VecRow {
+                    kind: VecKind::Note { id, .. },
+                    ..
+                }) = self.selected_vector_row()
+                {
+                    return SearchKeyOutcome::OpenNote(id.clone());
                 }
                 return match self.selection() {
                     Some(t) => SearchKeyOutcome::Open(t),
@@ -1653,9 +1808,12 @@ mod tests {
     fn modes_cycle_both_ways() {
         use SearchMode::*;
         assert_eq!(cycle_mode(Files, false), Text);
+        assert_eq!(cycle_mode(Text, false), Vector);
+        assert_eq!(cycle_mode(Vector, false), Rag);
         assert_eq!(cycle_mode(Ask, false), Files);
         assert_eq!(cycle_mode(Files, true), Ask);
-        assert_eq!(cycle_mode(Rag, true), Text);
+        assert_eq!(cycle_mode(Rag, true), Vector);
+        assert_eq!(cycle_mode(Vector, true), Text);
     }
 
     /// Plan test 4: after the query changes, results tagged with the
@@ -2647,6 +2805,173 @@ mod tests {
         }
         // The shared index follows `[search] exclude` too.
         assert_eq!(s.index.search_exclude(), vec!["target/", "*.lock"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // ---- Vector mode ----
+
+    /// A note row in `notes/items` embedded from `text` with the
+    /// services' (fake) model.
+    fn put_note_embedded(s: &crate::app::Services, id: &str, title: &str, text: &str) {
+        let emb = s.rt.block_on(s.embed.embed(text)).unwrap();
+        s.vec
+            .upsert(
+                kludge_storage::NOTES_TABLE,
+                &[kludge_storage::VectorRow {
+                    id: id.into(),
+                    embedding: emb,
+                    payload: serde_json::json!({
+                        "title": title,
+                        "body_md": format!("{title} body"),
+                        "tags": [],
+                        "created_at": 1,
+                        "updated_at": 1,
+                    }),
+                }],
+            )
+            .unwrap();
+    }
+
+    /// Vector over two indexed roots and two notes: the chunks of both
+    /// roots (the modal's root is only one of them) and both notes, by
+    /// cosine, highest first - the note embedded from the query itself
+    /// leads at 1.00. `Enter` on a note row shows it in Notes; on a code
+    /// row it opens the file at the chunk's line.
+    #[test]
+    fn vector_ranks_both_roots_and_the_notes_by_similarity() {
+        let s =
+            crate::app::test_support::test_services_with_embed(Default::default(), fake_embed());
+        let a = test_dir("vec-a");
+        write_tree(&a, &[("auth.py", "def login(token):\n    return token\n")]);
+        let b = test_dir("vec-b");
+        write_tree(&b, &[("pay.py", "def charge(card):\n    return card\n")]);
+        s.index.index_repo(&a).unwrap();
+        s.index.index_repo(&b).unwrap();
+        let q = "login token";
+        put_note_embedded(&s, "n1", "Exact", q);
+        put_note_embedded(&s, "n2", "Other", "charge the card please");
+        let mut m = modal_over(&s, a.clone(), SearchMode::Vector);
+        assert_eq!(m.backend(), "vectors");
+        typed(&mut m, q);
+        settle(&mut m, |m| m.vector.shown.is_some());
+        assert_eq!(m.vector_message(), None);
+        let rows = m.vector_rows().to_vec();
+        assert!(
+            rows.windows(2).all(|w| w[0].score >= w[1].score),
+            "{rows:?}"
+        );
+        assert_eq!(vector::row_text(&rows[0]), "1.00  note  Exact");
+        let roots: HashSet<String> = rows
+            .iter()
+            .filter_map(|r| match &r.kind {
+                VecKind::Code { repo_root, .. } => Some(repo_root.clone()),
+                VecKind::Note { .. } => None,
+            })
+            .collect();
+        let want: HashSet<String> = [&a, &b]
+            .iter()
+            .map(|r| {
+                kludge_agents::index::canonical_root(r)
+                    .display()
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(roots, want);
+        let notes = rows
+            .iter()
+            .filter(|r| matches!(r.kind, VecKind::Note { .. }))
+            .count();
+        assert_eq!(notes, 2);
+        assert_eq!(
+            m.handle_key(key(KeyCode::Enter)),
+            SearchKeyOutcome::OpenNote("n1".into())
+        );
+        let i = rows
+            .iter()
+            .position(|r| matches!(r.kind, VecKind::Code { .. }))
+            .unwrap();
+        m.selected = i;
+        let VecKind::Code {
+            repo_root,
+            path,
+            start,
+            ..
+        } = &rows[i].kind
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            m.handle_key(key(KeyCode::Enter)),
+            SearchKeyOutcome::Open(OpenTarget {
+                path: PathBuf::from(repo_root).join(path),
+                line: Some(*start),
+                col: None,
+            })
+        );
+        let _ = std::fs::remove_dir_all(a);
+        let _ = std::fs::remove_dir_all(b);
+    }
+
+    /// Vector says why it is empty: nothing indexed (`i` indexes the
+    /// root), no embedder, a table at another dimension (both named).
+    #[test]
+    fn vector_says_why_it_is_empty() {
+        let s =
+            crate::app::test_support::test_services_with_embed(Default::default(), fake_embed());
+        let dir = test_dir("vec-empty");
+        write_tree(&dir, &[("a.py", "def a():\n    return 1\n")]);
+        let mut m = modal_over(&s, dir.clone(), SearchMode::Vector);
+        assert_eq!(
+            m.vector_message().as_deref(),
+            Some("type 3+ characters to search every indexed root and note by meaning")
+        );
+        typed(&mut m, "where");
+        settle(&mut m, |m| m.vector.shown.is_some());
+        assert_eq!(m.vector_message().as_deref(), Some(vector::NOTHING_INDEXED));
+        assert!(m.offers_index());
+        m.handle_key(key(KeyCode::Char('i')));
+        settle(&mut m, |m| m.indexing.is_none() && m.vector.shown.is_some());
+        assert!(!m.vector_rows().is_empty(), "{:?}", m.vector_message());
+
+        // No embedder.
+        let cfg = kludge_config::EmbeddingsConfig {
+            backend: kludge_config::EmbeddingBackend::Disabled,
+            ..Default::default()
+        };
+        let s2 = crate::app::test_support::test_services_with_embed(
+            Default::default(),
+            Arc::new(EmbeddingClient::new(cfg)),
+        );
+        let mut m2 = modal_over(&s2, dir.clone(), SearchMode::Vector);
+        typed(&mut m2, "where");
+        settle(&mut m2, |m| m.vector.shown.is_some());
+        assert_eq!(
+            m2.vector_message().as_deref(),
+            Some("embeddings unavailable: embeddings disabled by config")
+        );
+
+        // Notes embedded at another dimension: the store's error, whole.
+        let s3 =
+            crate::app::test_support::test_services_with_embed(Default::default(), fake_embed());
+        s3.vec
+            .upsert(
+                kludge_storage::NOTES_TABLE,
+                &[kludge_storage::VectorRow {
+                    id: "old".into(),
+                    embedding: vec![0.5; 3],
+                    payload: serde_json::json!({"title": "Old"}),
+                }],
+            )
+            .unwrap();
+        let mut m3 = modal_over(&s3, dir.clone(), SearchMode::Vector);
+        typed(&mut m3, "where");
+        settle(&mut m3, |m| m.vector.shown.is_some());
+        let msg = m3.vector_message().unwrap();
+        assert!(
+            msg.starts_with("vector search failed: ")
+                && msg.contains("`notes/items` holds 3-dim embeddings, the query has 16"),
+            "{msg}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

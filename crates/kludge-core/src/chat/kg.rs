@@ -70,6 +70,8 @@ impl ViewKg {
 struct DesignBuilt {
     packed: Packed,
     links: Vec<String>,
+    /// The embed failed: text matches only, and why.
+    vectors_unavailable: Option<String>,
 }
 
 struct DesignJob {
@@ -176,6 +178,7 @@ impl ChatPane {
                     .map(|n| DesignBuilt {
                         packed: n.pack(budget),
                         links: n.links(),
+                        vectors_unavailable: n.vectors_unavailable.clone(),
                     });
                 let _ = tx.send(res);
             });
@@ -403,6 +406,16 @@ impl ChatPane {
             if let Some(res) = res
                 && let Some(job) = view.kg.design_job.take()
             {
+                if let Ok(DesignBuilt {
+                    vectors_unavailable: Some(e),
+                    ..
+                }) = &res
+                {
+                    self.transcript.push(Entry::System(format!(
+                        "design: {}",
+                        kludge_kg::vectors_unavailable_line(e)
+                    )));
+                }
                 match res {
                     Ok(b) if b.packed.sections.is_empty() => self.transcript.push(Entry::System(
                         "design: nothing in the index near that".into(),
