@@ -123,6 +123,7 @@ pub fn attempts() -> Vec<Attempt> {
     ATTEMPTS.lock().unwrap().iter().cloned().collect()
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // the Linux stub records nothing
 fn record(host: &str, outcome: String, headers: Vec<String>) {
     tracing::info!(
         "entra: {host}: {outcome}{}",
