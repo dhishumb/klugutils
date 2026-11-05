@@ -249,6 +249,26 @@ fn mask_nonempty_string(v: &mut Value) -> bool {
     }
 }
 
+/// `url` with the value of every query parameter whose name
+/// [`is_secret_key`] calls secret replaced by [`MASK`] (an empty value
+/// hides nothing): the HTTP tab's `show` / `history` / the history
+/// overlay, and what `fts_http_history` indexes of a history row's URL.
+pub fn mask_query(url: &str) -> String {
+    let Some((base, query)) = url.split_once('?') else {
+        return url.to_string();
+    };
+    let parts: Vec<String> = query
+        .split('&')
+        .map(|p| match p.split_once('=') {
+            Some((k, v)) if is_secret_key(k) && !v.is_empty() && v != MASK => {
+                format!("{k}={MASK}")
+            }
+            _ => p.to_string(),
+        })
+        .collect();
+    format!("{base}?{}", parts.join("&"))
+}
+
 /// `text` with its secrets replaced by [`MASK`], and whether any was: the
 /// value of `key = value`, `key: value`, `"key": "value"` and `KEY=value`
 /// when the key [`is_secret_key`] (quotes kept around a quoted value; an
@@ -481,6 +501,22 @@ mod tests {
         assert!(!m.masked);
         assert_eq!(mask_value("t", b"text").shown, Shown::Text("text".into()));
         assert_eq!(mask_value("t", &[0xff, 0, 1]).shown, Shown::Binary(3));
+    }
+
+    /// A URL's secret-named query values masked, the rest (and an empty
+    /// value, an already masked one) kept.
+    #[test]
+    fn mask_query_hides_secret_query_values() {
+        assert_eq!(
+            mask_query("https://h/x?api_key=xyz&page=2&token="),
+            "https://h/x?api_key=********&page=2&token="
+        );
+        assert_eq!(mask_query("https://h/x?page=2"), "https://h/x?page=2");
+        assert_eq!(mask_query("https://h/x"), "https://h/x");
+        assert_eq!(
+            mask_query("https://h/x?password=********&q"),
+            "https://h/x?password=********&q"
+        );
     }
 
     /// Free text: each secret shape masked, the rest as it was; a key

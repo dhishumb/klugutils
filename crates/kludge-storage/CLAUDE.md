@@ -92,8 +92,10 @@ fts_kg_chunks USING fts5(id UNINDEXED, path, symbol, content, tokenize='porter u
   itself, inside the same transaction as the write: a `notes/items`
   upsert indexes the payload's `title`, `body_md`, `tags` (joined) and
   `category`, a delete / clear / drop unindexes; a `http/history` put
-  indexes `method` / `url` / `status` from the entry's JSON and a
-  `http/history_body` put its `body` (the id is the 8-byte key as hex:
+  indexes `method` / `url` / `status` from the entry's JSON (the URL
+  through `mask_query`, so a secret query value is never indexed;
+  6.12.1) and a `http/history_body` put its `body` (the id is the 8-byte
+  key as hex:
   `fts::key_id` / `id_key`). So every writer - the tab, the CLI, the
   vault sync, the DB browser - stays indexed. `fts_rows`
   maps `(fts, id)` to the FTS rowid, so a write touches one row by key.
@@ -101,8 +103,10 @@ fts_kg_chunks USING fts5(id UNINDEXED, path, symbol, content, tokenize='porter u
   never syntax; nothing searchable left = no results). BM25 weights:
   notes title 10, tags 4, category 2, body 1; history URL 4, method /
   status 2, body 1. A store whose `meta.fts_version` differs from
-  `FTS_VERSION` (`2` since 5.0) rebuilds the *derived* indexes from
-  their tables on open.
+  `FTS_VERSION` (`3` since 6.12.1) rebuilds the *derived* indexes from
+  their tables on open (`fts::upgrade`); from `2` only `fts_http_history`
+  is re-derived (then `optimize`d), since only the masked URL changed.
+  Test: `sqlite_store::tests::http_history_urls_are_indexed_masked`.
 - **The code index's two (5.0).** `fts_kg_symbols` is derived like the
   others: a `kg/symbols` put indexes the symbol JSON's `name`,
   `qualname`, `signature`, `kind`, `repo` (weights 10 / 6 / 2 / 1 / 1;
@@ -177,7 +181,9 @@ exists, so there is no encrypted marker. `SqliteStore::rows_page(table,
 prefix, after, limit)` is `kludge db rows`' page: key order (memcmp) on
 the `(tbl, key)` index, a vector table's `(id, payload)` in id order, the
 embedding never read; `fts::is_text_index(name)` tells a full-text index
-from a table. `mask_text(text) -> (String, bool)` is the free-text
+from a table. `mask_query(url)` masks a URL's secret-named query
+values (the HTTP tab's `show` / `history` and the history index's
+URL). `mask_text(text) -> (String, bool)` is the free-text
 half (`kludge ask` runs every code chunk, note and non-JSON HTTP body
 through it before a model sees it): the value of `key = value`, `key:
 value`, `"key": "value"`, `KEY=value` whose key `is_secret_key` (quotes

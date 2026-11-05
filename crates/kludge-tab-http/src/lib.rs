@@ -9938,6 +9938,7 @@ async fn execute(job: SendJob, stream: Option<&mpsc::Sender<SendMsg>>) -> SendMs
     match send_outcome {
         Ok(resp) => {
             let DoneResponseRaw {
+                url,
                 elapsed_ms,
                 status,
                 status_text,
@@ -10003,7 +10004,7 @@ async fn execute(job: SendJob, stream: Option<&mpsc::Sender<SendMsg>>) -> SendMs
 
             let final_resp = DoneResponse {
                 method: state.method.clone(),
-                url: apply_vars(&state.url, &env_vars),
+                url,
                 status,
                 status_text,
                 headers,
@@ -10056,6 +10057,10 @@ struct WorkingState {
 }
 
 struct DoneResponseRaw {
+    /// The request's URL exactly as it went on the wire: `{{VARS}}`
+    /// resolved, the Params rows (and a query API key) in its query - what
+    /// history records (masked only when shown).
+    url: String,
     /// From the request going out to the last byte.
     elapsed_ms: u128,
     status: u16,
@@ -10153,6 +10158,7 @@ async fn perform_send(
         )?;
     }
     let method = req.method().as_str().to_string();
+    let sent_url = req.url().to_string();
     let uri = match req.url().query() {
         Some(q) => format!("{}?{q}", req.url().path()),
         None => req.url().path().to_string(),
@@ -10181,7 +10187,7 @@ async fn perform_send(
         let req2 = build_request(&client, state, env_vars, cookies_to_send, Some(header)).await?;
         resp = execute_by(&client, req2, deadline, conn.timeout_ms).await?;
     }
-    read_response(resp, started, deadline, timed_out, stream).await
+    read_response(resp, sent_url, started, deadline, timed_out, stream).await
 }
 
 /// The request `state` describes with `env_vars` applied: the method,
@@ -10407,6 +10413,7 @@ async fn build_request(
 /// stream or still arriving unsized), laid out for the view.
 async fn read_response(
     mut resp: reqwest::Response,
+    url: String,
     started: Instant,
     deadline: Option<tokio::time::Instant>,
     timed_out: impl Fn() -> String,
@@ -10474,6 +10481,7 @@ async fn read_response(
     // Laid out here, on the worker: pretty JSON, line index, folds.
     let doc = Arc::new(response::RespDoc::build(&body, &headers));
     Ok(DoneResponseRaw {
+        url,
         elapsed_ms: started.elapsed().as_millis(),
         status: status.as_u16(),
         status_text: status.canonical_reason().unwrap_or("").to_string(),

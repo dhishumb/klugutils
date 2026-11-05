@@ -2282,6 +2282,270 @@ pub(crate) mod tests {
         id
     }
 
+    /// The last request path the fixture's server saw.
+    fn last_path(fx: &Fixture) -> String {
+        fx.seen.requests.lock().unwrap().last().unwrap().0.clone()
+    }
+
+    /// Every history row keeps the URL as it went on the wire - the Params
+    /// rows in its query, `{{VARS}}` resolved - for a request made in the
+    /// tree, one from `import --curl` and one from a Postman `url.raw`;
+    /// `history` / `history show` (and `send --json`) mask its secret query
+    /// value unless `--reveal`, and the full-text index never holds it.
+    #[test]
+    fn history_keeps_the_query_as_sent_and_masks_it_unless_revealed() {
+        let fx = Fixture::new();
+        let env = fx.env();
+        let base = EnvStore::new(fx.kv.clone())
+            .load("dev")
+            .unwrap()
+            .unwrap()
+            .lookup("BASE")
+            .unwrap()
+            .value
+            .clone();
+        // A request whose query is its Params table.
+        let mut login = kludge_tab_http::SavedRequest {
+            name: "login".into(),
+            method: "GET".into(),
+            url: "{{BASE}}/login".into(),
+            timeout_ms: 10_000,
+            ..kludge_tab_http::SavedRequest::default()
+        };
+        for (k, v, on) in [
+            ("api_key", "{{API_KEY}}", true),
+            ("page", "2", true),
+            ("off", "x", false),
+        ] {
+            login.params.push(kludge_tab_http::KvPair {
+                key: k.into(),
+                value: v.into(),
+                enabled: on,
+                secret: false,
+            });
+        }
+        let mut auth = kludge_tab_http::Collection {
+            name: "auth".into(),
+            requests: vec![login],
+            ..kludge_tab_http::Collection::default()
+        };
+        auth.normalize();
+        fx.kv
+            .put(
+                "http/collections",
+                b"auth",
+                &serde_json::to_vec(&auth).unwrap(),
+            )
+            .unwrap();
+        let sent = format!("{base}/login?api_key=k-very-secret-1&page=2");
+        let shown = format!("{base}/login?api_key=********&page=2");
+
+        let out = verb(&env, &["send", "auth/login", "--json"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(last_path(&fx), "/login?api_key=k-very-secret-1&page=2");
+        assert_eq!(out.value["url"], json!(shown), "send --json masks it");
+        assert!(!out.stdout.contains("k-very-secret-1"), "{}", out.stdout);
+        let id = out.value["history_id"].as_i64().unwrap();
+
+        // `history show`: masked, plain and --json; --reveal shows it.
+        let out = verb(&env, &["history", "show", &id.to_string()]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert!(
+            out.stdout.starts_with(&format!("GET {shown}  (")),
+            "{}",
+            out.stdout
+        );
+        assert!(!out.stdout.contains("k-very-secret-1"), "{}", out.stdout);
+        assert!(
+            out.notes.iter().any(|n| n.contains("--reveal")),
+            "{:?}",
+            out.notes
+        );
+        let out = verb(&env, &["history", "show", &id.to_string(), "--json"]);
+        assert_eq!(out.value["url"], json!(shown));
+        assert_eq!(out.value["masked"], json!(true));
+        let out = verb(&env, &["history", "show", &id.to_string(), "--reveal"]);
+        assert!(
+            out.stdout.starts_with(&format!("GET {sent}  (")),
+            "{}",
+            out.stdout
+        );
+        let out = verb(
+            &env,
+            &["history", "show", &id.to_string(), "--reveal", "--json"],
+        );
+        assert_eq!(out.value["url"], json!(sent));
+        assert_eq!(out.value["masked"], json!(false));
+
+        // The same through `import --curl` (the query becomes Params).
+        let curl = format!("curl '{base}/login?api_key=abc-curl-9&page=2'");
+        let out = verb(
+            &env,
+            &[
+                "import",
+                "--curl",
+                &curl,
+                "--collection",
+                "pluck",
+                "--name",
+                "curl-login",
+            ],
+        );
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        let out = verb(&env, &["send", "pluck/curl-login"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(last_path(&fx), "/login?api_key=abc-curl-9&page=2");
+
+        // And through a Postman collection's `url.raw`.
+        let pm = fx.dir.join("pm.postman_collection.json");
+        std::fs::write(
+            &pm,
+            json!({
+                "info": {
+                    "name": "pm",
+                    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+                },
+                "item": [{
+                    "name": "pm-login",
+                    "request": {
+                        "method": "GET",
+                        "url": {"raw": "{{BASE}}/login?api_key={{API_KEY}}&page=2"}
+                    }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        kludge_tab_http::import::import_into_store(&fx.kv, &pm, false).unwrap();
+        let out = verb(&env, &["send", "pm/pm-login"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert_eq!(last_path(&fx), "/login?api_key=k-very-secret-1&page=2");
+
+        // The rows as stored (newest first): every URL as sent.
+        let stored = kludge_tab_http::history_headless(&*fx.kv, 10, "", true);
+        let urls: Vec<&str> = stored.iter().map(|r| r.url.as_str()).collect();
+        let curl_sent = format!("{base}/login?api_key=abc-curl-9&page=2");
+        assert_eq!(urls, [sent.as_str(), curl_sent.as_str(), sent.as_str()]);
+        // The list masks each one; --reveal shows them.
+        let out = verb(&env, &["history", "--json"]);
+        for r in out.value.as_array().unwrap() {
+            let u = r["url"].as_str().unwrap();
+            assert!(u.ends_with("/login?api_key=********&page=2"), "{u}");
+            assert_eq!(r["masked"], json!(true));
+        }
+        let out = verb(&env, &["history"]);
+        assert!(
+            !out.stdout.contains("k-very-secret-1") && !out.stdout.contains("abc-curl-9"),
+            "{}",
+            out.stdout
+        );
+        let out = verb(&env, &["history", "--reveal"]);
+        assert!(out.stdout.contains(&curl_sent), "{}", out.stdout);
+
+        // Full text still finds the rows - never by the secret.
+        let ts = fx.kv.text_search().unwrap();
+        let n = |q: &str| ts.search("http/history", q, 10).unwrap().len();
+        assert_eq!(n("login page"), 3);
+        assert_eq!(n("api_key"), 3);
+        assert_eq!(n("very secret"), 0, "the secret is not indexed");
+        assert_eq!(n("abc curl"), 0);
+        assert_eq!(
+            verb(&env, &["history", "login"])
+                .value
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+        let out = verb(&env, &["history", "abc-curl-9", "--json"]);
+        assert!(out.value.as_array().unwrap().is_empty(), "{:?}", out.value);
+    }
+
+    /// `show` masks a JSON body's secret fields in place (and a form
+    /// body's), plain and `--json` (`masked: true`); `--reveal` shows them.
+    #[test]
+    fn show_masks_the_body_unless_revealed() {
+        let fx = Fixture::new();
+        let env = fx.env();
+        let mut create = kludge_tab_http::SavedRequest {
+            name: "create".into(),
+            method: "POST".into(),
+            url: "{{BASE}}/users".into(),
+            body_kind: kludge_tab_http::BodyKind::Json,
+            body: "{\n  \"user\": \"me\",\n  \"password\": \"pw-plain-77\"\n}".into(),
+            ..kludge_tab_http::SavedRequest::default()
+        };
+        create.timeout_ms = 10_000;
+        let mut form = create.clone();
+        form.name = "form".into();
+        form.body_kind = kludge_tab_http::BodyKind::Form;
+        form.body = String::new();
+        for (k, v) in [("user", "me"), ("client_secret", "cs-form-5")] {
+            form.body_form.push(kludge_tab_http::KvPair {
+                key: k.into(),
+                value: v.into(),
+                enabled: true,
+                secret: false,
+            });
+        }
+        let mut c = kludge_tab_http::Collection {
+            name: "bodies".into(),
+            requests: vec![create, form],
+            ..kludge_tab_http::Collection::default()
+        };
+        c.normalize();
+        fx.kv
+            .put(
+                "http/collections",
+                b"bodies",
+                &serde_json::to_vec(&c).unwrap(),
+            )
+            .unwrap();
+
+        let out = verb(&env, &["show", "bodies/create"]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        assert!(
+            out.stdout
+                .ends_with("\n{\n  \"user\": \"me\",\n  \"password\": \"********\"\n}\n"),
+            "the layout kept: {}",
+            out.stdout
+        );
+        assert!(!out.stdout.contains("pw-plain-77"));
+        assert!(
+            out.notes.iter().any(|n| n.contains("--reveal")),
+            "{:?}",
+            out.notes
+        );
+        let out = verb(&env, &["show", "bodies/create", "--json"]);
+        assert_eq!(
+            out.value["body"],
+            json!("{\n  \"user\": \"me\",\n  \"password\": \"********\"\n}")
+        );
+        assert_eq!(out.value["masked"], json!(true));
+        let out = verb(&env, &["show", "bodies/create", "--reveal"]);
+        assert!(
+            out.stdout.contains("\"password\": \"pw-plain-77\""),
+            "{}",
+            out.stdout
+        );
+        let out = verb(&env, &["show", "bodies/create", "--reveal", "--json"]);
+        assert!(out.value["body"].as_str().unwrap().contains("pw-plain-77"));
+        assert_eq!(out.value["masked"], json!(false));
+
+        let out = verb(&env, &["show", "bodies/form"]);
+        assert!(
+            out.stdout.ends_with("\nuser=me&client_secret=********\n"),
+            "{}",
+            out.stdout
+        );
+        let out = verb(&env, &["show", "bodies/form", "--reveal"]);
+        assert!(
+            out.stdout.contains("client_secret=cs-form-5"),
+            "{}",
+            out.stdout
+        );
+    }
+
     /// `history show` masks as `show` does - the query, the credential and
     /// secret-named headers (an `Authorization` keeping its scheme), the
     /// JSON bodies' secret fields in place - plain and `--json` (with

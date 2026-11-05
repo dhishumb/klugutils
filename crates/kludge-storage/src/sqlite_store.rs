@@ -406,7 +406,8 @@ fn init_schema(c: &Connection) -> StorageResult<()> {
     if fts_v.as_deref() != Some(fts::FTS_VERSION) {
         c.execute_batch("BEGIN IMMEDIATE;")
             .map_err(sql_err("begin"))?;
-        let r = fts::rebuild(c).and_then(|_| meta_put(c, "fts_version", fts::FTS_VERSION));
+        let r = fts::upgrade(c, fts_v.as_deref())
+            .and_then(|_| meta_put(c, "fts_version", fts::FTS_VERSION));
         match r {
             Ok(()) => c.execute_batch("COMMIT;").map_err(sql_err("commit"))?,
             Err(e) => {

@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use kludge_config::ProvidersConfig;
-use kludge_storage::{EnvVar, KvStore, SHARED_PROFILE, is_secret_key};
+use kludge_storage::{EnvVar, KvStore, SHARED_PROFILE, is_secret_key, mask_query};
 use kludge_tab_api::{SessionCtx, ValkeyReader};
 use serde::Serialize;
 use tokio::runtime::Handle;
@@ -246,8 +246,10 @@ const SHOW_MASK: &str = kludge_storage::MASK;
 
 /// Request `path` as a send would put it on the wire (`codegen::resolve`
 /// over the tab's `live_job`), secrets masked unless `reveal`: the values
-/// of secret vars wherever they appear, `Authorization` credentials, and
-/// any header or query value whose name looks secret.
+/// of secret vars wherever they appear, `Authorization` credentials, any
+/// header or query value whose name looks secret, and the body's secrets
+/// by `history show`'s rule ([`masked_body`]: a JSON body's secret-named
+/// fields in place, any other body through `mask_text`).
 pub fn show_headless(
     kv: Arc<dyn KvStore>,
     rt: Handle,
@@ -276,7 +278,7 @@ pub fn show_headless(
         let secrets = tab.secret_values(col);
         let m = |s: &str| mask_values(s, &secrets);
         shown.url = mask_query(&m(&shown.url));
-        shown.body = m(&shown.body);
+        shown.body = masked_body(&m(&shown.body)).0;
         for (k, v) in &mut shown.headers {
             *v = masked_header(k, v).unwrap_or_else(|| m(v));
         }
@@ -430,24 +432,6 @@ fn mask_values(s: &str, secrets: &[String]) -> String {
     out
 }
 
-/// `url` with the value of every query parameter whose name looks secret
-/// masked (an empty value hides nothing).
-fn mask_query(url: &str) -> String {
-    let Some((base, query)) = url.split_once('?') else {
-        return url.to_string();
-    };
-    let parts: Vec<String> = query
-        .split('&')
-        .map(|p| match p.split_once('=') {
-            Some((k, v)) if is_secret_key(k) && !v.is_empty() && v != SHOW_MASK => {
-                format!("{k}={SHOW_MASK}")
-            }
-            _ => p.to_string(),
-        })
-        .collect();
-    format!("{base}?{}", parts.join("&"))
-}
-
 /// One check (an `Assert` line or a script `test`) of a send.
 #[derive(Clone, Debug, Serialize)]
 pub struct CheckRow {
@@ -539,7 +523,8 @@ pub fn send_headless(
             let pretty = crate::json::pretty(&response.body).map(|p| p.text);
             Ok(SendOutcome {
                 method: response.method,
-                url: response.url,
+                // As sent (the history row keeps it whole); shown masked.
+                url: mask_query(&response.url),
                 status: response.status,
                 status_text: response.status_text,
                 elapsed_ms: response.elapsed_ms,

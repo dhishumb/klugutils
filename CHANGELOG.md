@@ -6,6 +6,28 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- HTTP history drops the query string: a send recorded the request's
+  URL without its Params rows (a request whose query came from a curl
+  import or a Postman `url.raw` was recorded as `/login` while the
+  server got `/login?api_key=...&page=2`). Every history entry - a send
+  from the tab or `kl http send` - now keeps the URL exactly as it went
+  on the wire (`{{KEY}}` resolved, the Params rows and a query API key
+  in it). It is masked when shown: the history overlay's list and
+  `loaded ...` line, `kl http history`, `kl http history show` and `kl
+  http send --json`'s `url` show `?api_key=********` (`--reveal` on the
+  history verbs shows it). The full-text index (`fts_http_history`)
+  holds the masked URL only, so a secret query value is never indexed;
+  a store's history index is re-derived once on the first start (only
+  that index, at most 1024 rows). Older entries keep the URL they had.
+- `kl http show <path>` showed a JSON request body's secret fields in
+  clear (`"password": "..."`) while `history show` masked them: the body
+  now gets `history show`'s rule (secret-named JSON fields in place, a
+  form or text body by the free-text rule); `--reveal` shows it. `kl
+  http curl` / `kl http code` still print the request with its secrets,
+  as `yc` / `yC` copy it.
+
 ## [6.13.0] — 2026-11-05
 
 Upgrading: `git fetch --tags && git checkout v6.13.0 && ./scripts/install.sh --upgrade && kludge server restart`.

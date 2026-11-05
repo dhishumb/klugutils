@@ -91,12 +91,13 @@ pub(crate) struct HistState {
     pub confirm_clear: bool,
 }
 
-/// The search text of `e`: method, URL, status, date, request, collection.
+/// The search text of `e`: method, URL (masked, as shown and as the
+/// full-text index holds it), status, date, request, collection.
 pub(crate) fn hay_of(e: &HistoryEntry) -> String {
     format!(
         "{} {} {} {} {} {}",
         e.method,
-        e.url,
+        kludge_storage::mask_query(&e.url),
         e.status,
         crate::cookies::date_time(e.ts / 1_000_000),
         e.request_name.as_deref().unwrap_or(""),
@@ -441,7 +442,11 @@ impl HttpTab {
             }
         }
         self.dirty = true;
-        let mut what = format!("loaded {} {} from history", entry.method, entry.url);
+        let mut what = format!(
+            "loaded {} {} from history",
+            entry.method,
+            kludge_storage::mask_query(&entry.url)
+        );
         if let Some(resp) = &entry.response {
             let body = body_of(&*self.kv, entry.ts);
             let doc = std::sync::Arc::new(crate::response::RespDoc::build(&body, &resp.headers));
@@ -603,7 +608,10 @@ impl HttpTab {
                     Span::styled(format!("{:>5}ms ", e.elapsed_ms), dim),
                     Span::styled(format!("{:>6} ", format_size(e.size_bytes)), dim),
                     Span::styled(format!("{:<8} ", friendly_age(now, e.ts)), dim),
-                    Span::styled(e.url.clone(), Style::default().fg(Color::LightYellow)),
+                    Span::styled(
+                        kludge_storage::mask_query(&e.url),
+                        Style::default().fg(Color::LightYellow),
+                    ),
                 ];
                 if let Some(name) = &e.request_name {
                     spans.push(Span::styled(format!("  [{name}]"), dim.italic()));

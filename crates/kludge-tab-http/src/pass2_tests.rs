@@ -688,6 +688,69 @@ fn ab_server() -> String {
 }
 
 /// Plan test 3: history search / filter and the stored response's reload.
+/// A send from the tab records the URL as it went on the wire (the Params
+/// rows in its query, `{{VARS}}` resolved); the history overlay's list,
+/// its search and the "loaded" line show it with the secret query value
+/// masked (the `show` rule, `kludge_storage::mask_query`).
+#[test]
+fn history_records_the_url_as_sent_and_the_overlay_masks_it() {
+    let rt = net_rt();
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let s2 = seen.clone();
+    let base = serve(move |r: Req, s| {
+        s2.lock().unwrap().push(r.path.clone());
+        respond(s, 200, "text/plain", "ok")
+    });
+    let mut s = setup(&rt, &base, &[("API_KEY", "k-tui-secret-3")], |c| {
+        let mut r = get("login", "{{base}}/login");
+        r.params = vec![
+            crate::import::kv("api_key", "{{API_KEY}}", true),
+            crate::import::kv("page", "2", true),
+            crate::import::kv("off", "x", false),
+        ];
+        c.requests.push(r);
+    });
+    let t = &mut s.t;
+    open(t, "login");
+    send(t);
+    assert_eq!(
+        seen.lock().unwrap().last().map(String::as_str),
+        Some("/login?api_key=k-tui-secret-3&page=2")
+    );
+    let rows = crate::history::load(&*s.kv);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].url,
+        format!("{base}/login?api_key=k-tui-secret-3&page=2")
+    );
+    // The saved request keeps its Params table, not a query in the URL.
+    assert_eq!(rows[0].request.as_ref().unwrap().url, "{{base}}/login");
+
+    let t = &mut s.t;
+    t.focused = Pane::Request;
+    keys(t, "'");
+    let shown = screen(t, 160, 40);
+    assert!(shown.contains("/login?api_key=********&page=2"), "{shown}");
+    assert!(!shown.contains("k-tui-secret-3"), "{shown}");
+    // The search sees what the list shows: the page, never the secret.
+    keys(t, "/");
+    typed(t, "tui-secret");
+    assert_eq!(t.hist.shown.len(), 0);
+    keys(t, "\x1b");
+    keys(t, "/");
+    typed(t, "page=2");
+    assert_eq!(t.hist.shown.len(), 1);
+    keys(t, "\n");
+    keys(t, "\n");
+    assert!(!t.history_open);
+    let st = status(t);
+    assert!(st.contains("/login?api_key=********&page=2"), "{st}");
+    assert!(!st.contains("k-tui-secret-3"), "{st}");
+    // Loading it back gives the request its Params rows, as saved.
+    assert_eq!(t.url, "{{base}}/login");
+    assert_eq!(t.params.len(), 3);
+}
+
 #[test]
 fn history_search_filter_and_reload() {
     let rt = net_rt();

@@ -441,6 +441,59 @@ fn http_history_is_searchable_by_line_and_body() {
     cleanup(&s);
 }
 
+/// A history row's URL is indexed masked: its secret query value finds
+/// nothing, the rest of the URL still does; a store whose index is from
+/// `fts_version` 2 (unmasked) re-derives only the history index on open.
+#[test]
+fn http_history_urls_are_indexed_masked() {
+    let s = store("fts-http-mask");
+    let key = 7i64.to_be_bytes();
+    let url = "http://127.0.0.1:9/login?api_key=sk-zebra-42&page=2";
+    let row = serde_json::to_vec(&serde_json::json!({
+        "ts": 7, "method": "GET", "url": url, "status": 200
+    }))
+    .unwrap();
+    s.put(HTTP_HISTORY_TABLE, &key, &row).unwrap();
+    let hits = |s: &SqliteStore, q: &str| {
+        s.text_search()
+            .unwrap()
+            .search(HTTP_HISTORY_TABLE, q, 10)
+            .unwrap()
+            .len()
+    };
+    assert_eq!(hits(&s, "zebra"), 0, "the secret is not indexed");
+    assert_eq!(hits(&s, "sk"), 0);
+    assert_eq!(hits(&s, "login page"), 1, "the rest of the URL is");
+    assert_eq!(hits(&s, "api_key"), 1, "the parameter's name is");
+    // An index an older build wrote (the URL as stored), version 2.
+    s.write(|c| {
+        c.execute("UPDATE fts_http_history SET url = ?1", [url])
+            .map_err(|e| e.to_string())?;
+        c.execute("UPDATE meta SET value = '2' WHERE key = 'fts_version'", [])
+            .map_err(|e| e.to_string())
+            .map(|_| ())
+    })
+    .unwrap();
+    assert_eq!(hits(&s, "zebra"), 1, "the old index held it");
+    let p = s.path().unwrap().to_path_buf();
+    drop(s);
+    let s = SqliteStore::open(&p).unwrap();
+    assert_eq!(hits(&s, "zebra"), 0, "re-derived masked on open");
+    assert_eq!(hits(&s, "login"), 1);
+    let v: String = s
+        .write(|c| {
+            c.query_row(
+                "SELECT value FROM meta WHERE key = 'fts_version'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())
+        })
+        .unwrap();
+    assert_eq!(v, crate::fts::FTS_VERSION);
+    cleanup(&s);
+}
+
 /// The indexes are re-derived from the tables when they predate this
 /// build (and by hand).
 #[test]

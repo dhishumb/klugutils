@@ -5,8 +5,9 @@
 //!   `body_md`, `tags` joined by spaces, `category`);
 //! - `fts_http_history(id UNINDEXED, method, url, status, body)` over the
 //!   HTTP tab's `http/history` (method / URL / status from the entry's
-//!   JSON) and `http/history_body` (the kept response body), both keyed
-//!   by the same 8-byte key, here as hex;
+//!   JSON - the URL through [`crate::mask_query`], so a secret query
+//!   value is never indexed) and `http/history_body` (the kept response
+//!   body), both keyed by the same 8-byte key, here as hex;
 //! - `fts_kg_symbols(id UNINDEXED, name, qualname, signature, kind, repo)`
 //!   over the code index's `kg/symbols` KV table (the row's JSON; the id
 //!   is the key as hex);
@@ -85,8 +86,9 @@ pub(crate) const SPECS: &[Spec] = &[
 ];
 
 /// Bumped when what the indexes hold changes; a store opened with an
-/// older value rebuilds them from their tables.
-pub(crate) const FTS_VERSION: &str = "2";
+/// older value rebuilds them from their tables ([`upgrade`]). `3`
+/// (6.12.1): a history row's URL is indexed masked.
+pub(crate) const FTS_VERSION: &str = "3";
 
 /// The schema: the FTS5 tables and the id map.
 pub(crate) fn schema_sql() -> String {
@@ -419,7 +421,7 @@ pub(crate) fn on_kv_put(
             Some(serde_json::Value::Number(n)) => n.to_string(),
             _ => String::new(),
         };
-        let (method, url, status) = (s("method"), s("url"), s("status"));
+        let (method, url, status) = (s("method"), crate::mask_query(&s("url")), s("status"));
         index(
             conn,
             spec,
@@ -453,6 +455,45 @@ pub(crate) fn on_kv_delete(conn: &Connection, table: &str, key: &[u8]) -> Storag
     }
 }
 
+/// Bring a store's indexes written at `from` (its `fts_version`) up to
+/// [`FTS_VERSION`]: from `2` only `fts_http_history` changed (the masked
+/// URL), so only it is re-derived and then merged (`optimize`, so no
+/// segment keeps an unmasked term); anything else rebuilds every derived
+/// index.
+pub(crate) fn upgrade(conn: &Connection, from: Option<&str>) -> StorageResult<()> {
+    if from != Some("2") {
+        return rebuild(conn);
+    }
+    let spec = spec_of(HTTP_HISTORY_TABLE).expect("http spec");
+    clear(conn, spec)?;
+    rederive_kv(conn, &[HTTP_HISTORY_TABLE, HTTP_HISTORY_BODY_TABLE])?;
+    conn.execute(
+        &format!("INSERT INTO {0}({0}) VALUES ('optimize')", spec.fts),
+        [],
+    )
+    .map_err(|e| format!("fts {}: {e}", spec.fts))?;
+    Ok(())
+}
+
+/// Index every row of the KV `tables` again ([`on_kv_put`]).
+fn rederive_kv(conn: &Connection, tables: &[&str]) -> StorageResult<()> {
+    let err = |e: rusqlite::Error| format!("fts rebuild: {e}");
+    for t in tables {
+        let mut stmt = conn
+            .prepare("SELECT key, value FROM kv WHERE tbl = ?1 ORDER BY key")
+            .map_err(err)?;
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = stmt
+            .query_map([t], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(err)?
+            .collect::<Result<_, _>>()
+            .map_err(err)?;
+        for (k, v) in rows {
+            on_kv_put(conn, t, &k, &v)?;
+        }
+    }
+    Ok(())
+}
+
 /// Re-derive every derived index from its table (a store whose indexes
 /// predate [`FTS_VERSION`]). A fed one (`fts_kg_chunks`) is kept.
 pub(crate) fn rebuild(conn: &Connection) -> StorageResult<()> {
@@ -473,24 +514,14 @@ pub(crate) fn rebuild(conn: &Connection) -> StorageResult<()> {
             on_vec_upsert(conn, NOTES_TABLE, &id, &payload)?;
         }
     }
-    for t in [
-        HTTP_HISTORY_TABLE,
-        HTTP_HISTORY_BODY_TABLE,
-        KG_SYMBOLS_TABLE,
-    ] {
-        let mut stmt = conn
-            .prepare("SELECT key, value FROM kv WHERE tbl = ?1 ORDER BY key")
-            .map_err(err)?;
-        let rows: Vec<(Vec<u8>, Vec<u8>)> = stmt
-            .query_map([t], |r| Ok((r.get(0)?, r.get(1)?)))
-            .map_err(err)?
-            .collect::<Result<_, _>>()
-            .map_err(err)?;
-        for (k, v) in rows {
-            on_kv_put(conn, t, &k, &v)?;
-        }
-    }
-    Ok(())
+    rederive_kv(
+        conn,
+        &[
+            HTTP_HISTORY_TABLE,
+            HTTP_HISTORY_BODY_TABLE,
+            KG_SYMBOLS_TABLE,
+        ],
+    )
 }
 
 #[cfg(test)]

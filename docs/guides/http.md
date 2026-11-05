@@ -1608,6 +1608,17 @@ key, cut at `[http] history_body_kb` (256 KB; 0 keeps none). The table
 caps at 1024 entries; the oldest (and their bodies) are trimmed on
 insert.
 
+The entry's URL is the one that went on the wire: `{{KEY}}` resolved
+and the Params rows (and an API key sent in the query) in its query -
+`/login?api_key=...&page=2`, not the request's `/login` - whether the
+send came from the tab or `kl http send`. Entries written before 6.12.1
+keep the URL they had (without the query: the Params rows were not in
+it). Wherever the history shows that URL - the overlay's list and its
+`loaded ...` line, `kl http history`, `kl http history show` - a secret
+query value is masked (`?api_key=********&page=2`), and the full-text
+index keeps the masked URL only, so a search finds the row by its URL
+but never by the secret. `--reveal` on the CLI shows the URL as stored.
+
 Press `'` from any pane to open the history overlay:
 
 | Key            | Action                                              |
@@ -1624,7 +1635,8 @@ Press `'` from any pane to open the history overlay:
 
 The title counts what shows (`(3 of 120)`). An entry from before this
 version has only its method and URL, which is what `Enter` loads; a
-body cut at the cap says so in the status line.
+body cut at the cap says so in the status line. The search runs over
+the URL as the list shows it (secret query values masked).
 
 From the shell, `kl http history [-n 20] [query]` lists the sends and
 `kl http history show <id>` prints one (request headers and body, the
@@ -1637,6 +1649,16 @@ place - the body keeps its layout and key order); another body (a form)
 and a search match's snippet get the free-text rule (`password=********`).
 `--reveal` shows everything. `--json` adds `"masked": true` when
 something was hidden, and a stderr line says so.
+
+`kl http show <path>` (the request as a send would put it on the wire)
+masks the same way: the values of secret profile / collection vars
+wherever they appear, the credential and secret-named headers, secret
+query values, and the body by `history show`'s rule - a JSON body's
+secret-named fields in place (`"password": "********"`, layout kept), a
+form or other text body by the free-text rule (`client_secret=********`).
+`--reveal` shows it all; the `--json` object carries `"masked"`. `kl
+http curl` and `kl http code` are not masked: like `yc` / `yC` they
+print a command that sends the request, secrets included.
 
 ## Saving / persistence
 

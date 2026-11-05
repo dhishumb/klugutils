@@ -1074,7 +1074,21 @@ Writes go through `edit_jar` -> `save_env_cookies` (no history, like a
 
 **History** (`history.rs`): `append_history(&DoneResponse) ->
 Option<ts>` (the response's `history_ts`, so `D` leaves the shown one
-out) writes the entry and the capped body, trims both tables.
+out) writes the entry and the capped body, trims both tables. The
+entry's `url` is `DoneResponse::url` = `DoneResponseRaw::url`, which
+`perform_send` takes from the built `reqwest::Request` (`req.url()`, before
+it goes out: `{{VARS}}` resolved, the Params rows and a query API key in
+it - 6.12.0 and older stored `apply_vars(state.url)`, the URL without
+its Params); it is stored whole and masked wherever it is shown
+(`kludge_storage::mask_query`: the overlay's list, the `loaded ...`
+status, `hay_of` - so `/` never matches a secret - `history_headless`,
+`history_entry_headless`, `SendOutcome::url`), and `fts_http_history`
+indexes the masked URL (kludge-storage). Old rows keep what they had.
+Test: `pass2_tests::history_records_the_url_as_sent_and_the_overlay_masks_it`;
+kludge-core `http_cmd::tests::history_keeps_the_query_as_sent_and_masks_it_unless_revealed`
+(a Params request, `import --curl` and a Postman `url.raw` import, the
+server's path, `history` / `show` plain / `--json` / `--reveal`, the
+full-text index on SQLite).
 `open_history` loads every entry (small rows) and builds `HistState {
 query, filter, coll, shown, hay, confirm_clear }`; `hay_of` is the
 lowercased search text, `filter_indices` the search (every word, the
@@ -1132,7 +1146,9 @@ hold `/`),
 `show_headless` (`codegen::resolve` over `live_job`; masked unless
 `reveal`: every value of a secret var - flagged or `is_secret_key` - of
 the active profile, `shared` and the collection, `Authorization`
-credentials, a header / query value whose name looks secret),
+credentials, a header / query value whose name looks secret, and the
+body through `masked_body` - `history show`'s rule; `ShownRequest::masked`
+is `!reveal`; test kludge-core `http_cmd::tests::show_masks_the_body_unless_revealed`),
 `send_headless` (`--provider`: `provider_body_blocking` - the entry, else
 the schema via `read_schema_blocking` - then `apply_provider_body_to(..,
 persist: false)`; `live_job` -> `execute` -> `append_history`; `Err` for a
@@ -1157,7 +1173,8 @@ masked unless `reveal` through `show`'s path: `masked_header` (one rule
 for both verbs - `kludge_storage::is_secret_header`, the credential
 headers incl. `Cookie` / `Set-Cookie` and `is_secret_key` names; an
 `Authorization` keeps its scheme; an empty value hides nothing),
-`mask_query` (via `masked_url`), `masked_body` (JSON: `json_secrets` -
+`kludge_storage::mask_query` (via `masked_url`; moved there so the
+full-text index uses the same rule), `masked_body` (JSON: `json_secrets` -
 the strings `mask_value(HTTP_HISTORY_BODY_TABLE, ..)` hides - replaced
 in place as JSON string values, never a key, by `replace_json_values`;
 re-printed pretty from the masked value only when a string's encoding
