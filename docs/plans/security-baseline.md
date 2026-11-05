@@ -1,0 +1,113 @@
+# Security baseline (all products)
+
+One standard for Pluck, Kludge, Ply, Tatami, Issei and Ermine, coordinated
+from Pluck (2026-11-05). Each product's own session does its own repo and
+reports back against the checklist at the end. Goal: a work machine's
+scanners (EDR, DLP, dependency scanners) find nothing to flag, and nothing
+leaves a product that the user did not mean to send.
+
+## 1. Dependencies
+
+- `cargo update` (within semver), then the newest compatible majors where
+  the change is small. Rust toolchain current stable.
+- `cargo audit` (RustSec, installed at `~/.cargo/bin/cargo-audit`) ends
+  with **0 vulnerabilities**. Each remaining warning (unmaintained, yanked,
+  unsound) is replaced, or kept with a one-line reason in
+  `audit.toml` (`[advisories] ignore = [...]`) and in `docs/security.md`.
+- Bundled C code counts: the SQLite / SQLCipher amalgamation version, and
+  everything under `vendor/` (sqlite-vec etc.): name each version and
+  check it against its upstream advisories.
+- Add `scripts/audit.sh` (runs `cargo audit --deny warnings` unless
+  ignored) and make it one of the release gates.
+
+## 2. Data at rest: encrypted, key in the Keychain
+
+What a scanner flags: a plaintext `SQLite format 3` file holding tokens, a
+key or PEM file in the home directory, files other users can read.
+
+- **Database.** SQLite becomes SQLCipher 4 (rusqlite feature
+  `bundled-sqlcipher`; on macOS it should build with CommonCrypto, no
+  OpenSSL: verify, and do not vendor OpenSSL unless it must). Opened with
+  `PRAGMA key = "x'<64 hex>'"` (a raw key, no passphrase KDF) as the first
+  statement, then `PRAGMA cipher_memory_security = ON` if the cost is
+  fine. WAL stays on (WAL frames are encrypted). Extensions such as
+  sqlite-vec are built against the SQLCipher `sqlite3.h`.
+  Non-SQLite stores (Ply's `state.redb`, Pluck's JSON) get the same
+  property another way: XChaCha20-Poly1305 per record or per file, the
+  way Pluck's `crypto.rs` does it.
+- **Key.** 32 random bytes per product, made once, stored as a macOS
+  Keychain generic password: service `dev.dhishumb.<product>`, account
+  `db-key`, accessible `WhenUnlockedThisDeviceOnly` (never iCloud
+  synced). No key file on disk. The Keychain item's ACL trusts the
+  product's binaries, so each product signs with its own **stable**
+  self-signed identity (`<product>-codesign`, made once by the existing
+  `scripts/codesign-lib.sh` pattern; Pluck, Ply and Tatami already do),
+  never ad hoc: an ad hoc signature changes every build and the Keychain
+  would prompt or refuse after each rebuild. Every binary that opens the
+  store (CLI, daemon, app) is signed with that identity.
+- **Why not a public/private key pair.** The same process reads and
+  writes the store, so an asymmetric pair adds nothing over a symmetric
+  key: its private half would still have to live somewhere, which is the
+  Keychain's job. (A Secure Enclave key would need an Apple Developer
+  team ID for its entitlement; out of reach for self-signed builds.)
+- **No Keychain** (an SSH session, a locked login keychain): the product
+  says so and does not open the store. It never falls back to plaintext
+  or to a key file. Tests use a test-only override (`<PRODUCT>_TEST_KEY`
+  honoured only in `cfg(test)` / debug builds, or a scratch Keychain).
+- **Migration** on first start of the new version: open the plaintext
+  file, `ATTACH ... KEY`, `SELECT sqlcipher_export(...)`, `PRAGMA
+  integrity_check` and row counts on the new file, atomic rename, then
+  delete the plaintext file with its `-wal`, `-shm` and any `*.bak`
+  copies the product made. Logged as counts only. Idempotent; a crash
+  halfway leaves the plaintext file in place and retries.
+- **A real store is never touched by a test or a build.** Migration is
+  proved on scratch copies of fake data. The user's own store migrates
+  when the user runs the installed new version.
+
+## 3. Files, sockets, processes
+
+- `umask 077` (or explicit modes) from the first line of `main`: data
+  dirs `0700`, files `0600`, sockets `0600` in a `0700` dir; existing
+  files and dirs tightened on start. Sockets check the peer uid.
+- Logs carry counts, ids and kinds, never a secret, a value, a token, a
+  note or clipboard text, or a full command line that may hold one.
+  Types holding secrets get a redacting `Debug`; panics never print them.
+- Child processes: no secret in argv (stdin, a `0600` file or an env var
+  set only for that child); the child's env is what it needs, not the
+  whole parent env when that env holds tokens.
+- Config backups (`*.bak*`) inherit the original's mode.
+
+## 4. What leaves the product (egress inventory)
+
+Add `docs/security.md` to each repo with one table: every way data
+leaves the process. Columns: what, where to (host / path / process),
+when, what it carries, and whether the user asked for it.
+
+- Network: every host, scheme (TLS only, certificate checks on), proxy
+  behaviour. No telemetry, crash upload or update check unless listed
+  and opt in.
+- Processes spawned, and what goes to them (argv, env, stdin).
+- Files written outside the product's own directory.
+- Clipboard, pasteboard, notifications, AppleScript and Accessibility
+  events.
+- Local sockets and who can connect.
+- LLM / embedding calls: which endpoint, what text is sent (Kludge).
+- Git: `git log -p` scanned for secrets (gitleaks or an equivalent
+  pattern scan of the whole history); `dist/`, `target/`, databases and
+  `.env` files ignored and never committed.
+
+Anything surprising is fixed, not just listed.
+
+## Report back to Pluck (pluck-a3)
+
+1. `cargo audit` before and after (counts), and what stays ignored and why.
+2. Store encrypted: which files, SQLCipher / AEAD, Keychain service name,
+   signing identity, migration proved on scratch (how).
+3. Modes after the change (`ls -la` of the data dir, from a scratch HOME).
+4. The egress table, and what was fixed.
+5. Version released, and the one command the user runs to upgrade.
+
+The usual rules hold: scratch stores with fake values only; never read,
+print or log the user's real data or secrets; never send to real external
+services; Ply scratch daemons isolated (`XDG_RUNTIME_DIR`, `PLY_STATE_DIR`,
+`HOME`) and stopped with `ply daemon stop --force`.
