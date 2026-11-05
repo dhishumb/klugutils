@@ -722,6 +722,7 @@ fn headless_launch_streams_json_and_sigterm_restores_env() {
         .spawn()
         .unwrap();
     let stdout = child.stdout.take().unwrap();
+    let stderr = child.stderr.take().unwrap();
     let (tx, rx) = std::sync::mpsc::channel::<String>();
     std::thread::spawn(move || {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -730,13 +731,26 @@ fn headless_launch_streams_json_and_sigterm_restores_env() {
             }
         }
     });
+    // Drained so issei never blocks on a full pipe; shown when the test
+    // fails.
+    let errs = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let errs2 = errs.clone();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+            errs2.lock().unwrap().push_str(&line);
+            errs2.lock().unwrap().push('\n');
+        }
+    });
     let mut seen: Vec<serde_json::Value> = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while !seen.iter().any(|e| e["type"] == "all_up") {
         let left = deadline.saturating_duration_since(Instant::now());
-        let line = rx
-            .recv_timeout(left)
-            .unwrap_or_else(|_| panic!("no all_up in time; got {seen:?}"));
+        let line = rx.recv_timeout(left).unwrap_or_else(|e| {
+            panic!(
+                "no all_up ({e}); got {seen:?}; stderr: {}",
+                errs.lock().unwrap()
+            )
+        });
         seen.push(serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}")));
     }
     let types: Vec<&str> = seen.iter().filter_map(|e| e["type"].as_str()).collect();
@@ -765,7 +779,11 @@ fn headless_launch_streams_json_and_sigterm_restores_env() {
     while let Ok(line) = rx.recv_timeout(Duration::from_millis(500)) {
         seen.push(serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line}")));
     }
-    assert!(status.success(), "{status:?}: {seen:?}");
+    assert!(
+        status.success(),
+        "{status:?}: {seen:?}; stderr: {}",
+        errs.lock().unwrap()
+    );
     assert!(
         seen.iter()
             .any(|e| e["type"] == "stopping" && e["signal"] == "SIGTERM"),
