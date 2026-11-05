@@ -442,3 +442,28 @@ session.
        report instead of rolling back.
 - **Documentation.** What survives a server restart is written down in
   `docs/security.md` and in the installer's prompt.
+- **The first upgrade can roll back** (Pluck's point: this is the
+  upgrade most likely to fail).
+  - **Install order.** When the store is plaintext, the install runs:
+    1. stage and sign the new build;
+    2. dry run;
+    3. unlock;
+    4. backup;
+    5. the sessions prompt;
+    6. stop the old server;
+    7. `db unlock --keep-rollback`, which keeps the checkpointed
+       plaintext as `kludge.db.rollback-6x` (0600) and leaves the
+       `lance.bak-*` dirs;
+    8. install the new binary;
+    9. start the server, with the `--key-fd` handoff;
+    10. post-check;
+    11. `db unlock --drop-rollback`.
+  - **On a failure in steps 7-10:**
+    - the encrypted store becomes `kludge.db.failed-<version>`;
+    - the rollback copy goes back to `kludge.db`;
+    - the old binary is restored and the old server started;
+    - the reason is printed.
+  - **A leftover rollback copy is never deleted silently.** `db list`
+    and the log name it.
+  - **The sessions prompt defaults to No.** It names the unsaved buffers
+    that would be lost.
