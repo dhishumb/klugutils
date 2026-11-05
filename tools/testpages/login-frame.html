@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>login-frame</title>
+<body style="font: 15px sans-serif; margin: 20px">
+<h1>A login in a cross-site frame</h1>
+<p>Served from <code>127.0.0.1</code>, this page frames <code>login.html</code> from the
+other host of this server (<code>localhost</code>, another site, so an out-of-process
+iframe). A fill must use a login saved for the frame's origin, never one of this page's.
+<code>window.results.frame</code> is what the frame reports.</p>
+<iframe id="login" width="600" height="380"></iframe>
+<script>
+const other = location.hostname === "localhost" ? "127.0.0.1" : "localhost";
+window.results = {};
+addEventListener("message", (e) => {
+  if (e.data && e.data.login) {
+    window.results.frame = e.data;
+  }
+});
+document.getElementById("login").src = `http://${other}:${location.port}/login.html`;
+</script>
+</body>

@@ -40,6 +40,7 @@ mod marks;
 mod nav;
 pub mod pages;
 mod panes;
+mod passwords;
 mod permissions;
 mod retention;
 mod rpc;
@@ -873,6 +874,8 @@ pub struct Shell {
     retention: retention::Retention,
     /// Phishing and malware warnings (`safety.rs`); the shell's, not a window's.
     safety: safety::Safety,
+    /// Saved logins (`passwords.rs`); the shell's, not a window's.
+    passwords: passwords::Passwords,
 }
 
 impl Shell {
@@ -966,6 +969,7 @@ impl Shell {
             chromium_check: Default::default(),
             retention: Default::default(),
             safety: Default::default(),
+            passwords: Default::default(),
         }
     }
 
@@ -3587,6 +3591,10 @@ impl Shell {
             | "tab-merge" | "pane-rename" | "tab-rename" => self.cmd_pane(&inv),
             "tab-discard" => self.cmd_tab_discard(&inv),
             "retention-forget" => self.cmd_retention_forget(args.pos(0)),
+            "password-fill" => self.cmd_password_fill(args.flag("username-only")),
+            "password-save" => self.cmd_password_save(),
+            "password-delete" => self.cmd_password_delete(args.pos(0), args.pos(1)),
+            "password-never" => self.cmd_password_never(args.pos(0), args.flag("remove")),
             "insert-text" => {
                 let text = args.pos(0).unwrap_or("").to_string();
                 self.cmd_insert_text(&text);
@@ -4270,6 +4278,7 @@ impl Shell {
             bookmarks: self.urlmarks.bookmarks.as_slice(),
             folders: self.urlmarks.bookmarks.folders(),
             bindings: &cache.bindings,
+            logins: &self.passwords.logins,
         };
         let completion = Completion::for_text(&text, &sources);
         tracing::debug!(
@@ -5792,6 +5801,7 @@ wrap_resource_request_handler! {
             let url = userfree(&req.url());
             let kind = req.resource_type();
             let navigation = kind == ResourceType::MAIN_FRAME || kind == ResourceType::SUB_FRAME;
+            let bid = browser.as_ref().map_or(0, |b| b.identifier());
             if kind == ResourceType::MAIN_FRAME && url.starts_with("http://") {
                 crate::upgrade::http_request(browser_id(browser), &url);
             } else if kind == ResourceType::MAIN_FRAME
@@ -5889,6 +5899,16 @@ wrap_resource_request_handler! {
             }
             if kind == ResourceType::MAIN_FRAME {
                 tracing::debug!("navigation {} {url}", userfree(&req.method()));
+            }
+            // A login was just submitted in this browser: the form's request waits until the
+            // shell has read the values from the document that is still there
+            // (`passwords::hold`, a few milliseconds).
+            if navigation
+                && let Some(cb) = callback
+                && crate::passwords::park(bid, ThreadSafe(cb.clone()))
+            {
+                tracing::debug!("passwords: a navigation waits for the login to be read");
+                return ReturnValue::CONTINUE_ASYNC;
             }
             ReturnValue::CONTINUE
         }

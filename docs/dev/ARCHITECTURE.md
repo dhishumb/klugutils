@@ -63,7 +63,7 @@ The browser process and everything with side effects. `main.rs` is the entry poi
 the rest are subsystems with their own threads or global state: `rpc.rs`, `history.rs`,
 `scheme.rs`, `blocking.rs`, `entra.rs`, `auth.rs`, `early.rs`, `cookies.rs`, `process.rs`,
 `session.rs`, `greasemonkey.rs`, `fetch.rs`, `tracking.rs`, `upgrade.rs`, `safety.rs`,
-`keymap.rs`, `ui.rs`, `logbuf.rs`, `mac.rs`.
+`passwords.rs`, `keymap.rs`, `ui.rs`, `logbuf.rs`, `mac.rs`.
 Page-side JavaScript lives in `src/js/` and is compiled in with `include_str!`.
 
 ### ermine-rpc, ermine-cli, SDKs
@@ -463,7 +463,8 @@ Two kinds, by how they reach the page:
   nothing on another document and go without the prefix, as
   `window.__ermine_hints && __ermine_hints.method(..)`.
 - **Installed into every document**: `farble.js` (`content.fingerprinting`, first, so
-  it runs before any other script), `insert.js` (`INSERT_JS` in `shell/marks.rs`), the
+  it runs before any other script), `insert.js` (`INSERT_JS` in `shell/marks.rs`) with
+  `passwords.js` after it in the same source (`shell/passwords.rs`), the
   greasemonkey bundle (`greasemonkey.rs` + `js/greasemonkey.js`) and
   `content.user_stylesheets`. `install_page_scripts` (`shell/scripts.rs`) sends
   `Page.enable` and then `Page.addScriptToEvaluateOnNewDocument` (with `runImmediately`,
@@ -515,7 +516,8 @@ Two kinds, by how they reach the page:
 The page talks back through `console.log` lines that start with `__ermine:`.
 `ErmineDisplayHandler::on_console_message` catches them (returning 1, so they do not reach
 the log) and hands the rest to `page_signal` (`shell/marks.rs`). `insert.js` sends
-`focus:click`, `focus:auto`, `focus:load` and `blur`; `page_signal` maps them onto
+`focus:click`, `focus:auto`, `focus:load` and `blur`, `passwords.js` `pw:submitted`
+(a login was submitted; no values: the shell takes them through DevTools); `page_signal` maps the focus signals onto
 `input.insert_mode.auto_enter`, `auto_load` and `auto_leave`, only for the current pane.
 Console messages of every frame reach `on_console_message`, cross-site frames included.
 Each document reports only while it holds the focus: focus moving into a child frame or
@@ -759,6 +761,26 @@ answered `204`, the shell navigating the tab itself. The lists' cache
 (`safety-lists.dat`) is read on the adblock cache thread at startup; a cache over a day
 old is downloaded again after the first page loads, and `:adblock-update` downloads it
 with the ad block lists (`fetch.rs`, parsed on a short-lived `safety-build` thread).
+
+**Saved logins** (`passwords.rs`, `shell/passwords.rs`, `ermine_core::passwords`,
+`js/passwords.js`): the store is the OS's, behind `passwords::Store` (Security.framework's
+SecItem calls as raw FFI on macOS, `secret-tool` with the secret on stdin on Linux, a
+plain-text file under `ERMINE_TEST_PASSWORD_STORE` for tests; `ERMINE_TEST_KEYCHAIN`
+points the macOS store at a throwaway keychain and turns its dialogs off). Each store
+call runs on a short-lived `ermine-passwords` thread and answers through `call_on_main`;
+the listing (origins and usernames) is read on first use and kept in `Passwords::logins`
+for completion and `ermine://passwords`. `passwords.js` sends `__ermine:pw:submitted`
+after a form submit, or after a click or Enter in a form-less login once a request
+(resource timing) or `beforeunload` follows; the shell evaluates `__ermine_pw.take()` in
+the pane's session and each cross-site frame's (the evaluate goes out while Chromium
+handles the console message, before the form's navigation can commit), takes each
+answering document's origin from the browser (CEF's main frame URL, `Target.getTargetInfo`
+on a frame's session) and asks with a yes/no prompt (`N`, `prompt-accept --save no`,
+adds the never list). `:password-fill` probes every document (`probe()`), picks the one
+with the focused login field, else the page's form, else a frame's, checks its origin the
+same way and sends `fill(origin, user, pass)`, which compares `location.origin` before it
+sets a value. A username-only form is kept per pane and origin for five minutes
+(`first_steps`) for the password page that follows.
 
 **Processes** (`process.rs`, `shell/spawn.rs`): `:spawn`, userscripts (qutebrowser's
 `QUTE_*` environment and FIFO protocol) and the external editor run on their own threads;

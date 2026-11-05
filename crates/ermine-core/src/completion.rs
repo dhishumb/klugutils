@@ -54,6 +54,8 @@ pub struct Sources<'a> {
     pub folders: &'a [String],
     /// `(mode, key, command)` for every binding, for `:keys`.
     pub bindings: &'a [(String, String, String)],
+    /// Saved logins (origin and username, no passwords), for `:password-delete`.
+    pub logins: &'a [crate::passwords::Login],
 }
 
 #[derive(Debug, Clone, Default)]
@@ -304,6 +306,7 @@ fn build(text: &str, s: &Sources) -> (String, String, Vec<Category>) {
         ("bookmark-import", 0) => vec![import_formats()],
         ("mode-enter", 0) => vec![modes()],
         ("session-load" | "session-delete" | "session-save", 0) => vec![sessions(s)],
+        ("password-delete", 0) => vec![logins(s)],
         _ => Vec::new(),
     };
     (prefix, partial, cats)
@@ -535,6 +538,26 @@ fn bookmarks(s: &Sources) -> Category {
     }
 }
 
+/// Saved logins as `ORIGIN USERNAME` (the two arguments of `:password-delete`).
+fn logins(s: &Sources) -> Category {
+    Category {
+        name: "Saved logins".into(),
+        items: s
+            .logins
+            .iter()
+            .map(|l| Item {
+                text: format!(
+                    "{} {}",
+                    crate::passwords::quote_arg(&l.origin),
+                    crate::passwords::quote_arg(&l.user)
+                ),
+                desc: l.user.clone(),
+                extra: l.origin.clone(),
+            })
+            .collect(),
+    }
+}
+
 /// Bookmark folders with their bookmark counts (subfolders included).
 fn folders(s: &Sources) -> Category {
     let count = |f: &str| {
@@ -742,7 +765,40 @@ mod tests {
             bookmarks: &[],
             folders: &[],
             bindings: &[],
+            logins: &[],
         }
+    }
+
+    #[test]
+    fn saved_logins() {
+        use crate::passwords::Login;
+        let reg = builtin_commands();
+        let cfg = Config::new();
+        let logins = [
+            Login::new("https://a.example", "bob"),
+            Login::new("https://b.example", "amy smith"),
+        ];
+        let s = Sources {
+            logins: &logins,
+            ..sources(&reg, &cfg, &[])
+        };
+        let texts = |line: &str| -> Vec<String> {
+            Completion::for_text(line, &s)
+                .categories
+                .iter()
+                .flat_map(|c| c.items.iter().map(|i| i.text.clone()))
+                .collect()
+        };
+        assert_eq!(
+            texts("password-delete "),
+            ["https://a.example bob", "https://b.example \"amy smith\""]
+        );
+        // A username finds its login too.
+        assert_eq!(
+            texts("password-delete amy"),
+            ["https://b.example \"amy smith\""]
+        );
+        assert!(texts("password-fill ").is_empty());
     }
 
     #[test]

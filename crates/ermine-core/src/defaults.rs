@@ -169,6 +169,8 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
             ("<Space>.", "pane-ratio +"),
             ("<Space>i", "pane-masters +"),
             ("<Space>d", "pane-masters -"),
+            // Ermine: fill a saved login (Bitwarden's key), here and in a field.
+            ("<Ctrl-Shift-L>", "password-fill"),
             // The plyterm chords (`<Meta-...>` and `<Alt-...>`) are in `PANE_CHORDS`.
             ("ZQ", "quit"),
             ("ZZ", "quit --save"),
@@ -274,6 +276,7 @@ pub const DEFAULT_BINDINGS: &[(&str, &[(&str, &str)])] = &[
         "insert",
         &[
             ("<Ctrl-E>", "edit-text"),
+            ("<Ctrl-Shift-L>", "password-fill"),
             ("<Shift-Ins>", "insert-text -- {primary}"),
             ("<Escape>", "mode-leave"),
             ("<Shift-Escape>", "fake-key <Escape>"),
