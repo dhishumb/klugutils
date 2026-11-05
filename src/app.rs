@@ -1164,6 +1164,20 @@ impl PluckApp {
             }
             Op::FetchAll => k.fetch_all(&wake),
             Op::ImportForm => self.open_import_form(ctx, None),
+            Op::Ask => {
+                // The root's row: Ask Kludge… on what was typed there.
+                let Some(child) = k.ask_child() else {
+                    return;
+                };
+                let typed = self.query.trim().to_string();
+                self.enter_view(View::open(SourceId::Kludge, 0, true));
+                if let View::In { trail, .. } = &mut self.view {
+                    trail.descend(child, child, String::new());
+                }
+                self.query = typed;
+                self.search_from = None;
+                self.selected = 0;
+            }
             Op::More(n) => k.more_rows(n, &wake),
             Op::Pick(argv) => {
                 k.set_picker(argv);
@@ -3885,11 +3899,20 @@ impl eframe::App for PluckApp {
     }
 
     fn ui(&mut self, root: &mut Ui, frame: &mut eframe::Frame) {
-        let ctx = root.ctx().clone();
         if !self.window_configured {
             platform::configure_window(&*frame);
             self.window_configured = true;
         }
+        self.frame_ui(root);
+    }
+}
+
+impl PluckApp {
+    /// One frame: events, keys, loads, then the panel drawn. Apart from
+    /// `eframe::App::ui` (which configures the window first), the tests
+    /// drive it with `Context::run_ui`, typed text and all.
+    fn frame_ui(&mut self, root: &mut Ui) {
+        let ctx = root.ctx().clone();
         self.sync_config(&ctx);
         self.sync_snapshot();
         self.sync_notes();
@@ -4655,6 +4678,314 @@ mod tests {
         key(&mut app, &ctx, Key::Escape);
         assert_eq!(path(&app), [3, 0]);
         assert_eq!(app.query, "main", "the search is back");
+    }
+
+    /// One whole frame as the panel runs it (`frame_ui`), with `events`:
+    /// typed text reaches the search field the way egui hands it over.
+    fn frame(app: &mut PluckApp, ctx: &egui::Context, events: Vec<egui::Event>) {
+        // The process-wide stores stay out of the test's sources.
+        app.cfg_gen = config::generation();
+        app.snap_gen = store::generation();
+        app.notes_gen = notes::generation();
+        ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| app.frame_ui(ui),
+        )
+        .textures_delta
+        .clear();
+    }
+
+    // ───────── 3.11.1: the searches, typed ─────────
+
+    /// The test panel with Kludge on a fake CLI, and the fake.
+    fn kludge_app() -> (PluckApp, Arc<crate::sources::kludge::tests::Fake>) {
+        let mut reg = registry();
+        let (k, f) = fake();
+        reg.kludge = Some(k);
+        (PluckApp::for_test(reg), f)
+    }
+
+    /// Whole frames until `done` (3 s at most).
+    fn frames_until(app: &mut PluckApp, ctx: &egui::Context, done: impl Fn(&PluckApp) -> bool) {
+        let t = Instant::now();
+        while !done(app) && t.elapsed() < Duration::from_secs(3) {
+            frame(app, ctx, vec![]);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn settled(app: &PluckApp) -> bool {
+        !texts(app)
+            .iter()
+            .any(|t| t.contains("loading…") || t.contains("searching"))
+    }
+
+    /// From Kludge's top, as the keys go: for each of `path`, Down to
+    /// that row and Enter, each level loaded first.
+    fn open_level(app: &mut PluckApp, ctx: &egui::Context, to: &[usize]) {
+        app.enter_view(View::open(SourceId::Kludge, 0, true));
+        frame(app, ctx, vec![]);
+        for &i in to {
+            frames_until(app, ctx, settled);
+            for _ in 0..i {
+                frame(app, ctx, vec![key_event(Key::ArrowDown, Modifiers::NONE)]);
+            }
+            frame(app, ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        }
+        frames_until(app, ctx, settled);
+        assert_eq!(path(app), to);
+    }
+
+    /// Type `t` into the search field (egui's text event), then frames
+    /// until the level has answered.
+    fn type_in(app: &mut PluckApp, ctx: &egui::Context, t: &str) {
+        frame(app, ctx, vec![egui::Event::Text(t.into())]);
+        assert_eq!(app.query, t, "the field has it");
+        frames_until(app, ctx, |a| settled(a) && !texts(a).is_empty());
+    }
+
+    fn ran(f: &crate::sources::kludge::tests::Fake, verb: &[&str], q: &str) -> bool {
+        f.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|c| c.len() > 2 && c[..verb.len()] == *verb && c[verb.len()] == q)
+    }
+
+    #[test]
+    fn typing_into_each_search_level_runs_its_verb_and_lists_the_hits() {
+        let ctx = egui::Context::default();
+        for (path, verb, q, want, prompt) in [
+            (
+                vec![2, 0],
+                &["notes", "search"][..],
+                "codelldb",
+                "# Rust — codelldb",
+                "(type to search notes (their text))",
+            ),
+            (
+                vec![2, 1],
+                &["notes", "search"][..],
+                "debugger",
+                "repo: python",
+                "(type to search notes (by meaning))",
+            ),
+            (
+                vec![3, 0],
+                &["kg", "search"][..],
+                "fibonacci",
+                "main",
+                "(type to search code)",
+            ),
+            (
+                vec![3, 1],
+                &["kg", "symbol"][..],
+                "mai",
+                "main",
+                "(type to search code (a symbol name))",
+            ),
+            (
+                vec![8],
+                &["kg", "search"][..],
+                "fibonacci",
+                "main",
+                "(type to search notes / code)",
+            ),
+        ] {
+            let (mut app, f) = kludge_app();
+            open_level(&mut app, &ctx, &path);
+            assert_eq!(texts(&app), [prompt], "{path:?} with nothing typed");
+            type_in(&mut app, &ctx, q);
+            assert!(ran(&f, verb, q), "{path:?}: {verb:?} {q}");
+            assert!(
+                texts(&app).contains(&want.to_string()),
+                "{path:?}: {:?}",
+                texts(&app)
+            );
+        }
+    }
+
+    #[test]
+    fn the_kg_verbs_run_on_enter_with_the_typed_text_and_show_their_output() {
+        let ctx = egui::Context::default();
+        for (i, verb) in ["show", "why", "neighbourhood", "links"].iter().enumerate() {
+            let (mut app, f) = kludge_app();
+            open_level(&mut app, &ctx, &[3, 2 + i]);
+            type_in(&mut app, &ctx, "python:main.py#main");
+            assert_eq!(
+                texts(&app),
+                [format!("kludge kg {verb} python:main.py#main")]
+            );
+            assert!(!ran(&f, &["kg", verb], "python:main.py#main"), "not yet");
+            frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+            frames_until(&mut app, &ctx, |a| {
+                a.detail_content()
+                    .is_some_and(|d| d.body != sources::Body::Loading)
+            });
+            assert!(ran(&f, &["kg", verb], "python:main.py#main"));
+            let (text, _) = app.detail_content().unwrap().body.copy_text().unwrap();
+            assert_eq!(
+                text,
+                format!("fake kg {verb} of python:main.py#main\n\npython/main.py:20-28\n"),
+                "its stdout, then its stderr"
+            );
+        }
+    }
+
+    #[test]
+    fn typing_at_kludges_top_or_the_root_asks_kludge() {
+        let ctx = egui::Context::default();
+        // The top: the menu rows it matches, then what Ask finds.
+        let (mut app, f) = kludge_app();
+        open_level(&mut app, &ctx, &[]);
+        type_in(&mut app, &ctx, "fibonacci");
+        assert!(ran(&f, &["kg", "search"], "fibonacci"));
+        assert!(ran(&f, &["notes", "search"], "fibonacci"));
+        let t = texts(&app);
+        assert!(t.contains(&"main".to_string()), "{t:?}");
+        assert!(t.contains(&"repo: python".to_string()), "{t:?}");
+        // The root: a row that opens Ask Kludge… on the same text.
+        let (mut app, f) = kludge_app();
+        app.enter_view(View::Root);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Text("fibonacci".into())]);
+        let at = texts(&app)
+            .iter()
+            .position(|t| t == "Ask Kludge")
+            .expect("the Ask Kludge row");
+        assert!(
+            !ran(&f, &["kg", "search"], "fibonacci"),
+            "nothing runs at the root"
+        );
+        app.selected = at;
+        app.search_from = None;
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(app.open_source(), Some(SourceId::Kludge));
+        assert_eq!(path(&app), [8]);
+        assert_eq!(app.query, "fibonacci");
+        frames_until(&mut app, &ctx, |a| settled(a) && texts(a).len() > 1);
+        assert!(ran(&f, &["kg", "search"], "fibonacci"));
+        let t = texts(&app);
+        assert_eq!(t[0], "main", "{t:?}");
+        assert_eq!(
+            t.last().map(String::as_str),
+            Some("(Answer: needs a newer Kludge (update Kludge))")
+        );
+        // Esc: Kludge's top, Ask Kludge… highlighted.
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
+        );
+        assert_eq!((path(&app), app.selected), (vec![], 8));
+    }
+
+    /// The searches against the installed Kludge on a scratch store, typed
+    /// into the panel frame by frame (no window): each level, the top's
+    /// search, the root's row. A scratch `HOME` and `KLUDGE_DB_PATH` only
+    /// (fake notes, a scratch repo indexed there; DEVELOPER.md). Prints
+    /// row texts and tags of that fake data and the time to the first
+    /// answer.
+    #[test]
+    #[ignore]
+    fn kludge_live_scratch_searches() {
+        let db = std::env::var("KLUDGE_DB_PATH").expect("KLUDGE_DB_PATH: a scratch store");
+        let home = std::env::var("HOME").unwrap();
+        assert!(
+            db.starts_with(&home)
+                && std::path::Path::new(&home).parent() != Some(std::path::Path::new("/Users")),
+            "a scratch HOME and store only"
+        );
+        let q = std::env::var("PLUCK_LIVE_QUERY").unwrap_or_else(|_| "fibonacci".into());
+        let bin = crate::sources::kludge::detect().expect("kludge installed");
+        let ctx = egui::Context::default();
+        let app_on = || {
+            let mut reg = registry();
+            reg.kludge = Some(sources::KludgeSource::new(bin.clone()));
+            PluckApp::for_test(reg)
+        };
+        let show = |what: &str, app: &PluckApp, t: Instant| {
+            let rows = app.rows();
+            eprintln!("{what} ({} ms):", t.elapsed().as_millis());
+            for r in rows.iter().take(12) {
+                if let Row::Node {
+                    text,
+                    hint,
+                    tag,
+                    dim,
+                    ..
+                } = r
+                {
+                    if *dim {
+                        eprintln!("    ({hint})");
+                    } else {
+                        eprintln!("    {text}   [{tag}]");
+                    }
+                }
+            }
+        };
+        for (path, typed) in [
+            (vec![2, 0], q.as_str()),
+            (vec![2, 1], q.as_str()),
+            (vec![3, 0], q.as_str()),
+            (vec![3, 1], "fib"),
+            (vec![8], q.as_str()),
+            (vec![2, 1], "zzzz"),
+        ] {
+            let mut app = app_on();
+            open_level(&mut app, &ctx, &path);
+            let t = Instant::now();
+            type_in(&mut app, &ctx, typed);
+            let crumbs = app.registry.kludge.as_ref().unwrap().crumbs(&path);
+            show(
+                &format!("{} for {typed:?}", crumbs[1..].join(" › ")),
+                &app,
+                t,
+            );
+        }
+        // The kg verbs, on Enter.
+        for i in 2..6 {
+            let mut app = app_on();
+            open_level(&mut app, &ctx, &[3, i]);
+            type_in(&mut app, &ctx, "fibonacci");
+            let t = Instant::now();
+            frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+            frames_until(&mut app, &ctx, |a| {
+                a.detail_content()
+                    .is_some_and(|d| d.body != sources::Body::Loading)
+            });
+            let d = app.detail_content().unwrap();
+            let (text, _) = d.body.copy_text().unwrap_or_default();
+            eprintln!(
+                "{} ({} ms): {} lines, first {:?}",
+                d.title,
+                t.elapsed().as_millis(),
+                text.lines().count(),
+                text.lines().next().unwrap_or("")
+            );
+        }
+        // Typed at the top, and the root's row.
+        let mut app = app_on();
+        open_level(&mut app, &ctx, &[]);
+        let t = Instant::now();
+        type_in(&mut app, &ctx, &q);
+        show("the top", &app, t);
+        let mut app = app_on();
+        app.enter_view(View::Root);
+        frame(&mut app, &ctx, vec![]);
+        frame(&mut app, &ctx, vec![egui::Event::Text(q.clone())]);
+        app.selected = texts(&app)
+            .iter()
+            .position(|t| t == "Ask Kludge")
+            .expect("the root's row");
+        app.search_from = None;
+        let t = Instant::now();
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        frames_until(&mut app, &ctx, |a| settled(a) && texts(a).len() > 1);
+        show(&format!("the root's row, then {:?}", path(&app)), &app, t);
     }
 
     // ───────── 3.9.0 ─────────

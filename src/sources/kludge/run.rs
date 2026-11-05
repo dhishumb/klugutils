@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{CAP, NEEDS_NEWER, Payload, Runner, now_secs, parse, verb_of};
+use super::{CAP, NEEDS_NEWER, Payload, Runner, log_line, now_secs, parse, verb_of};
 use crate::command::{Failure, Pipe};
 
 /// What a run is.
@@ -25,6 +25,10 @@ pub(super) enum RunKind {
     Import,
     /// `http run <collection[/folder]>` (3.9.0).
     Collection,
+    /// `kludge embeddings check` (3.11.1).
+    Check,
+    /// `kludge ask <q> --json` (3.11.1): JSONL, drawn as it comes.
+    Ask,
 }
 
 impl RunKind {
@@ -157,6 +161,11 @@ pub(super) fn run_thread(
     match (&res, code) {
         (Err(Failure::Cancelled), _) => say!("kludge: {verb} stopped after {ms} ms"),
         (Err(Failure::TimedOut), _) => say!("kludge: {verb} timed out after {ms} ms"),
+        (Err(Failure::Spawn(e)), _) => say!("kludge: {verb} did not start ({ms} ms): {e}"),
+        (Err(_), Some(c)) => say!(
+            "kludge: {verb} exit {c} in {ms} ms: {}",
+            log_line(&lock(out).stderr())
+        ),
         (_, Some(c)) => say!("kludge: {verb} exit {c} in {ms} ms"),
         (_, None) => say!("kludge: {verb} did not run ({ms} ms)"),
     }
@@ -204,7 +213,12 @@ pub(super) fn run_thread(
                 }
             },
             RunKind::Logout => o.summary = vec!["logged out (stored credentials removed)".into()],
-            RunKind::Send | RunKind::Index | RunKind::Import | RunKind::Collection => {}
+            RunKind::Send
+            | RunKind::Index
+            | RunKind::Import
+            | RunKind::Collection
+            | RunKind::Check
+            | RunKind::Ask => {}
         }
     }
     // An import says what it imported; a collection run how its steps went

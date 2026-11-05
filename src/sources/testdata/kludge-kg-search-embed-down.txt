@@ -1,0 +1,9 @@
+kludge: search failed: error sending request for url (http://localhost:11434/api/embeddings)
+Error: 
+   0: [91mkg: failed - see above[0m
+
+Location:
+   [35mcrates/kludge-core/src/kg_cmd.rs[0m:[35m177[0m
+
+Backtrace omitted. Run with RUST_BACKTRACE=1 environment variable to display it.
+Run with RUST_BACKTRACE=full to include source snippets.

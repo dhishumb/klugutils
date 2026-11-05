@@ -1,0 +1,19 @@
+TABLE                    ROWS        SIZE
+coder/index/chunks          3     9.9 KiB
+coder/index/meta            3     1.6 KiB
+config/docs                 1       129 B  (config)
+config/meta                 1        19 B
+env/meta                   13       367 B
+env/profiles                5     2.4 KiB  (config)
+kg/edges                    2       557 B
+kg/meta                     2        99 B
+kg/names                    8       886 B
+kg/repos                    1       314 B
+kg/symbols                  4     1.3 KiB
+notes/items                 3     9.7 KiB
+total (12 tables)          46    27.2 KiB
+fts_notes: 3 row(s), 286 B of text (full-text index)
+fts_http_history: 0 row(s), 0 B of text (full-text index)
+fts_kg_symbols: 4 row(s), 441 B of text (full-text index)
+fts_kg_chunks: 3 row(s), 329 B of text (full-text index)
+/tmp/pluck-scratch/home/.kludge/kludge.db: 6.2 MiB on disk (with its write-ahead log)

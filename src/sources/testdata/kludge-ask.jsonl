@@ -1,0 +1,6 @@
+{"type":"text","text":"fibonacci(n) in main.py "}
+{"type":"text","text":"adds the two numbers before it.\n"}
+{"type":"source","kind":"code","ref":"python:main.py#fibonacci","score":0.82}
+{"type":"source","kind":"note","ref":"656a9cb0929f87d7","score":0.61}
+{"type":"source","kind":"http","ref":"cfaas-local (no AWS)/agentcore-addition/ping","score":0.2}
+{"type":"done","agent":"fake-agent"}

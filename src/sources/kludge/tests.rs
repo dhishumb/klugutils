@@ -49,6 +49,27 @@ const IMPORT_TAKEN: &str = include_str!("../testdata/kludge-import-taken.txt");
 const IMPORT_NOT_CURL: &str = include_str!("../testdata/kludge-import-not-curl.txt");
 const IMPORT_SLASH: &str = include_str!("../testdata/kludge-import-slash-collection.txt");
 const IMPORT_EMPTY_FOLDER: &str = include_str!("../testdata/kludge-import-empty-folder.txt");
+// 3.11.1: the searches. Measured with 6.6.0 on a scratch store (fake
+// notes, a scratch repo): `nothing matches`, an embedder that does not
+// answer, `kg neighbourhood` with nothing indexed, `ask` and `embeddings`
+// unknown. From kludge-99's announcement, fake values: a dimension
+// mismatch, a missing model, `vectors unavailable`, `ask --json`.
+const NOTES_SEARCH: &str = include_str!("../testdata/kludge-notes-search.json");
+const NOTES_RELATED: &str = include_str!("../testdata/kludge-notes-related.json");
+const KG_SYMBOL: &str = include_str!("../testdata/kludge-kg-symbol.json");
+const KG_SEARCH_DOWN: &str = include_str!("../testdata/kludge-kg-search-embed-down.txt");
+const RELATED_DOWN: &str = include_str!("../testdata/kludge-notes-related-embed-down.txt");
+const EMBED_DIMS: &str = include_str!("../testdata/kludge-embed-dims.txt");
+const EMBED_NO_MODEL: &str = include_str!("../testdata/kludge-embed-no-model.txt");
+const VECTORS_UNAVAILABLE: &str = include_str!("../testdata/kludge-vectors-unavailable.txt");
+const NEIGHBOURHOOD_EMPTY: &str = include_str!("../testdata/kludge-kg-neighbourhood-empty.txt");
+const NEIGHBOURHOOD_EMPTY_STDERR: &str =
+    include_str!("../testdata/kludge-kg-neighbourhood-empty-stderr.txt");
+const NOTHING_MATCHES: &str = include_str!("../testdata/kludge-notes-search-nothing.txt");
+const OLD_ASK: &str = include_str!("../testdata/kludge-old-ask.txt");
+const OLD_EMBEDDINGS: &str = include_str!("../testdata/kludge-old-embeddings-check.txt");
+const ASK_JSONL: &str = include_str!("../testdata/kludge-ask.jsonl");
+const EMBEDDINGS_CHECK: &str = include_str!("../testdata/kludge-embeddings-check.txt");
 
 /// `db rows <table> --prefix <p>`: the table's fixture rows whose key
 /// starts with `p`, one page.
@@ -90,6 +111,10 @@ pub struct Fake {
     pub old_import: AtomicBool,
     /// What was imported, as `http ls` rows (listed after the fixture's).
     pub imported: Mutex<Vec<serde_json::Value>>,
+    /// Kludge has `ask` and `embeddings check` (kludge-99, not out yet).
+    pub ask: AtomicBool,
+    /// No root is indexed (`kg roots`).
+    pub unindexed: AtomicBool,
 }
 
 impl Fake {
@@ -250,6 +275,18 @@ impl Runner for Fake {
                 }),
             )
         };
+        // A good call with a note on stderr.
+        let noted = |t: &str, note: &str| {
+            (
+                Some(0),
+                Ok(Output {
+                    text: t.to_string(),
+                    truncated: false,
+                    stderr: note.to_string(),
+                }),
+            )
+        };
+        let ask = self.ask.load(Ordering::Relaxed);
         let wait_for_cancel = || {
             let t = Instant::now();
             while t.elapsed() < Duration::from_secs(2) {
@@ -326,6 +363,9 @@ impl Runner for Fake {
             ["http", "send", ..] => ok(SEND_I),
             ["cloud", "login", ..] => ok(LOGIN),
             ["cloud", "logout", ..] => ok(""),
+            ["kg", "roots", ..] if self.unindexed.load(Ordering::Relaxed) => {
+                ok(r#"[{"indexed": false, "root": "/tmp/fake-repo"}]"#)
+            }
             ["kg", "roots", ..] => ok(KG_ROOTS),
             ["kg", "index", "--all"] => {
                 if wait_for_cancel() {
@@ -344,7 +384,57 @@ impl Runner for Fake {
                     ok("[]")
                 }
             }
+            // The query word picks the trouble: `down` (no embedder),
+            // `nomodel`, `mismatch` (768 vs 384), `fallback` (text hits and
+            // `vectors unavailable`), `zzzz` (nothing).
+            ["kg", "search", "down", ..] => usage(1, KG_SEARCH_DOWN),
+            ["kg", "search", "nomodel", ..] => usage(1, EMBED_NO_MODEL),
+            ["kg", "search", "zzzz", ..] => ok("[]"),
             ["kg", "search", ..] => ok(KG_SEARCH),
+            ["kg", "symbol", "zzzz", ..] => ok("[]"),
+            ["kg", "symbol", ..] => ok(KG_SYMBOL),
+            ["notes", "search", q, "--related", ..] => match *q {
+                "slow" => {
+                    if wait_for_cancel() {
+                        (None, Err(Failure::Cancelled))
+                    } else {
+                        ok("[]")
+                    }
+                }
+                "down" => usage(1, RELATED_DOWN),
+                "mismatch" => usage(1, EMBED_DIMS),
+                "fallback" => noted(NOTES_SEARCH, VECTORS_UNAVAILABLE),
+                "zzzz" => ok("[]"),
+                _ => ok(NOTES_RELATED),
+            },
+            ["notes", "search", "zzzz", ..] => noted("[]", NOTHING_MATCHES),
+            ["notes", "search", q @ ("down" | "mismatch" | "nomodel"), ..] => {
+                noted("[]", &format!("notes search: nothing matches `{q}`\n"))
+            }
+            ["notes", "search", ..] => ok(NOTES_SEARCH),
+            ["kg", "neighbourhood", "nothing", ..] => {
+                noted(NEIGHBOURHOOD_EMPTY, NEIGHBOURHOOD_EMPTY_STDERR)
+            }
+            [
+                "kg",
+                verb @ ("show" | "why" | "neighbourhood" | "links"),
+                arg,
+                ..,
+            ] => noted(
+                &format!("fake kg {verb} of {arg}\n"),
+                "python/main.py:20-28\n",
+            ),
+            ["ask" | "embeddings", ..] if !ask => usage(
+                1,
+                if a[0] == "ask" {
+                    OLD_ASK
+                } else {
+                    OLD_EMBEDDINGS
+                },
+            ),
+            ["ask", "--help"] => said("kludge ask - answer a question from the store"),
+            ["ask", ..] => ok(ASK_JSONL),
+            ["embeddings", "check", ..] => ok(EMBEDDINGS_CHECK),
             ["http", "show", path, "--reveal", ..] => ok(&format!("GET {path} with secrets")),
             ["http", "show", path, ..] => ok(&format!("GET {path}")),
             // Kludge prints its help on stderr.
@@ -373,6 +463,8 @@ pub fn fake_kludge(old: bool) -> (KludgeSource, Arc<Fake>) {
         old,
         old_import: AtomicBool::new(false),
         imported: Mutex::new(Vec::new()),
+        ask: AtomicBool::new(false),
+        unindexed: AtomicBool::new(false),
     });
     let mut k = KludgeSource::with_runner(f.clone(), PathBuf::from("/x/kludge"));
     k.debounce_scale = 0.1;
@@ -431,7 +523,9 @@ fn the_top_level_names_the_profile_and_lists_the_groups() {
             "Cloud",
             "DB",
             "Help",
-            "Open Kludge"
+            "Open Kludge",
+            "Ask Kludge…",
+            "Check Kludge"
         ]
     );
     assert_eq!(k.crumbs(&[]), ["Kludge (local)"]);
@@ -569,7 +663,11 @@ fn notes_have_the_search_rows_then_categories_then_notes() {
     );
     // Root search sees HTTP requests and note titles once loaded.
     let hits = texts(&k.rows(0, "codelldb"));
-    assert_eq!(hits, ["# Rust — codelldb"]);
+    assert_eq!(
+        hits,
+        ["Ask Kludge", "# Rust — codelldb"],
+        "the Ask row first"
+    );
 }
 
 #[test]
@@ -577,10 +675,7 @@ fn a_query_level_debounces_and_drops_the_call_it_replaces() {
     let (mut k, f) = fake();
     let search = [3, 0]; // Code index › Search
     let w = waker();
-    assert_eq!(
-        texts(&k.rows_at(&search, 0, "")),
-        ["(type to search the code index)"]
-    );
+    assert_eq!(texts(&k.rows_at(&search, 0, "")), ["(type to search code)"]);
     k.visit(&search, "slow", &w);
     let searches = |f: &Fake| {
         f.calls
@@ -2430,7 +2525,7 @@ fn a_big_db_value_is_cut_in_the_view_but_whole_for_ctrl_c_and_a_missing_key_says
     k.open_detail(nope, &waker());
     assert_eq!(
         loaded(&mut k, nope).body,
-        Body::Failed("no row `nope` in `env/profiles`".into())
+        Body::Failed("no row `nope` in `env/profiles` (exit 1)".into())
     );
 }
 
@@ -2726,4 +2821,463 @@ fn kludge_live_scratch_import_form() {
     k.form_mut().unwrap().collection = "a/b".into();
     eprintln!("a/b: {:?}", k.submit_form(&waker()));
     k.close_form();
+}
+
+// ───────── 3.11.1: the searches, Ask Kludge… ─────────
+
+/// The calls whose first two words are `verb`.
+fn calls_of(f: &Fake, verb: [&str; 2]) -> Vec<Vec<String>> {
+    f.calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.len() >= 2 && c[..2] == verb)
+        .cloned()
+        .collect()
+}
+
+/// The rows of `path` for `q` once nothing in them is searching.
+fn searched(k: &mut KludgeSource, path: &[usize], q: &str) -> Vec<Row> {
+    settle(k, path, q, |k| {
+        !texts(&k.rows_at(path, 0, q))
+            .iter()
+            .any(|t| t.contains("searching"))
+    });
+    k.rows_at(path, 0, q)
+}
+
+/// Each row's tag (`Code · function 0.62`).
+fn tags(rows: &[Row]) -> Vec<String> {
+    rows.iter()
+        .map(|r| match r {
+            Row::Node { tag, .. } => tag.clone(),
+            _ => unreachable!(),
+        })
+        .collect()
+}
+
+/// What a detail view shows, its dim pieces in brackets.
+fn body_text(b: &Body) -> String {
+    match b {
+        Body::Text { text, .. } | Body::Failed(text) => text.clone(),
+        Body::Rich { spans, .. } => spans
+            .iter()
+            .map(|s| {
+                if s.dim {
+                    format!("[{}]", s.text)
+                } else {
+                    s.text.clone()
+                }
+            })
+            .collect(),
+        Body::Loading => "(loading)".into(),
+    }
+}
+
+#[test]
+fn every_search_level_runs_its_verb_on_the_typed_text_and_lists_the_hits() {
+    let (mut k, f) = fake();
+    settle(&mut k, &[2], "", |k| !loading(k, &[2]));
+    for (path, verb, q, want, prompt) in [
+        (
+            [2, 0],
+            ["notes", "search"],
+            "codelldb",
+            "# Rust — codelldb",
+            "type to search notes (their text)",
+        ),
+        (
+            [2, 1],
+            ["notes", "search"],
+            "debugger",
+            "repo: python",
+            "type to search notes (by meaning)",
+        ),
+        (
+            [3, 0],
+            ["kg", "search"],
+            "fibonacci",
+            "main",
+            "type to search code",
+        ),
+        (
+            [3, 1],
+            ["kg", "symbol"],
+            "mai",
+            "main",
+            "type to search code (a symbol name)",
+        ),
+    ] {
+        assert_eq!(
+            texts(&k.rows_at(&path, 0, "")),
+            [format!("({prompt})")],
+            "{path:?} with nothing typed"
+        );
+        let rows = searched(&mut k, &path, q);
+        let ran = calls_of(&f, verb);
+        assert!(
+            ran.iter().any(|c| c[2] == q),
+            "{path:?}: {verb:?} ran on {q:?}: {ran:?}"
+        );
+        assert!(
+            texts(&rows).contains(&want.to_string()),
+            "{path:?}: {:?}",
+            texts(&rows)
+        );
+        assert!(
+            rows.iter()
+                .all(|r| matches!(r, Row::Node { dim: false, .. })),
+            "hits only: {:?}",
+            texts(&rows)
+        );
+    }
+    // The related search is the vector one.
+    assert!(
+        calls_of(&f, ["notes", "search"])
+            .iter()
+            .any(|c| c[2] == "debugger" && c.contains(&"--related".to_string()))
+    );
+}
+
+#[test]
+fn an_empty_or_failed_search_says_why_and_offers_the_embeddings_check() {
+    let (mut k, f) = fake();
+    settle(&mut k, &[2], "", |k| !loading(k, &[2]));
+    let check = "   Enter: check embeddings";
+    for (path, q, want) in [
+        // Kludge's own note, as it said it.
+        (
+            [2, 0],
+            "zzzz",
+            "(notes search: nothing matches `zzzz`)".to_string(),
+        ),
+        // The embedder does not answer, or answers at another dimension.
+        (
+            [2, 1],
+            "down",
+            format!(
+                "(notes search --related: embed: error sending request for url \
+                 (http://localhost:11434/api/embeddings) (exit 1){check})"
+            ),
+        ),
+        (
+            [2, 1],
+            "mismatch",
+            format!(
+                "(notes search --related: 'notes/items' holds 768-dim embeddings, the query \
+                 has 384 (exit 1){check})"
+            ),
+        ),
+        (
+            [3, 0],
+            "nomodel",
+            format!(
+                "(kludge: search failed: bundled embedder init: missing \
+                 /home/fake/.kludge/models/bge-small-en-v1.5/model.onnx; run kludge \
+                 fetch-models (exit 1){check})"
+            ),
+        ),
+        ([3, 0], "zzzz", format!("(no hits{check})")),
+        ([3, 1], "zzzz", "(no hits)".to_string()),
+    ] {
+        let rows = searched(&mut k, &path, q);
+        assert_eq!(texts(&rows), [want], "{path:?} {q}");
+    }
+    // An embedding search's row runs `kludge embeddings check`.
+    let rows = searched(&mut k, &[2, 1], "down");
+    let Action::Kludge(Op::Run(n)) = k.activate(&rows[0]) else {
+        panic!("Enter on the row runs the check")
+    };
+    assert_eq!(k.keys(&rows[0]), ["Enter check embeddings"]);
+    let id = k.start_run(n, &waker()).unwrap();
+    let d = finished(&mut k, id);
+    assert_eq!(d.title, "kludge embeddings check");
+    assert!(
+        body_text(&d.body).starts_with(NEEDS_NEWER),
+        "6.6.0 has no check"
+    );
+    f.ask.store(true, Ordering::Relaxed);
+    let id = k.start_run(n, &waker()).unwrap();
+    let d = finished(&mut k, id);
+    assert!(body_text(&d.body).starts_with("notes/items   3 rows  384-dim"));
+    assert_eq!(calls_of(&f, ["embeddings", "check"]).len(), 2);
+    // Nothing indexed: the code search says so (`kg roots`).
+    f.unindexed.store(true, Ordering::Relaxed);
+    k.reload(&[3, 0]);
+    assert_eq!(
+        texts(&searched(&mut k, &[3, 0], "zzzz")),
+        ["(nothing indexed yet: Code index (kg) › Index)"]
+    );
+    // Vectors unavailable, the text hits instead: the note on top.
+    let rows = searched(&mut k, &[2, 1], "fallback");
+    let t = texts(&rows);
+    assert_eq!(
+        t[0],
+        format!(
+            "(vectors unavailable: 'notes/items' holds 768-dim embeddings, the query has \
+             384{check})"
+        )
+    );
+    assert!(
+        t.len() > 1 && !t[1].starts_with('('),
+        "then the hits: {t:?}"
+    );
+}
+
+#[test]
+fn a_kg_verb_run_on_enter_shows_its_stderr_dim() {
+    let (mut k, f) = fake();
+    let level = [3, 4]; // Neighbourhood
+    let rows = searched(&mut k, &level, "nothing");
+    assert_eq!(texts(&rows), ["kludge kg neighbourhood nothing"]);
+    assert!(
+        calls_of(&f, ["kg", "neighbourhood"]).is_empty(),
+        "only on Enter"
+    );
+    let Action::Detail(id) = k.activate(&rows[0]) else {
+        panic!()
+    };
+    k.open_detail(id, &waker());
+    let t = Instant::now();
+    while k.detail(id).unwrap().body == Body::Loading && t.elapsed() < Duration::from_secs(2) {
+        k.visit(&level, "nothing", &waker());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(
+        body_text(&k.detail(id).unwrap().body),
+        "-- 0 left out, per repo: none  (~0 tokens of 2000)\n\
+         [\nkludge: nothing found - index a root first (kludge kg index)\n]"
+    );
+    assert_eq!(calls_of(&f, ["kg", "neighbourhood"])[0][2], "nothing");
+}
+
+#[test]
+fn ask_kludge_runs_code_and_note_searches_side_by_side_and_merges_them() {
+    let (mut k, f) = fake();
+    let ask = [k.ask_child().unwrap()];
+    assert_eq!(ask, [8]);
+    assert_eq!(k.crumbs(&ask), ["Kludge", "Ask Kludge…"]);
+    assert_eq!(
+        texts(&k.rows_at(&ask, 0, "")),
+        ["(type to search notes / code)"]
+    );
+    let rows = searched(&mut k, &ask, "main");
+    // One call each, on the typed text.
+    assert_eq!(calls_of(&f, ["kg", "search"])[0][2], "main");
+    let notes = calls_of(&f, ["notes", "search"]);
+    assert_eq!(notes.len(), 2);
+    assert!(notes.iter().all(|c| c[2] == "main"));
+    assert_eq!(
+        texts(&rows),
+        [
+            "main",
+            "main.py",
+            "repo: python",
+            "# Rust — codelldb",
+            "Test",
+            "(Answer: needs a newer Kludge (update Kludge))"
+        ]
+    );
+    let t = tags(&rows);
+    assert_eq!(t[0], "Code · function 0.62");
+    assert!(t[1].starts_with("Code · chunk "), "{t:?}");
+    // Found by both searches: once, tagged so.
+    assert_eq!(t[2], "Notes · related 0.62 · text");
+    assert_eq!(t[3], "Notes · related 0.58 · text");
+    assert_eq!(t[4], "Notes · related 0.41");
+    // Enter shows a hit as anywhere else.
+    assert!(matches!(k.activate(&rows[0]), Action::Detail(_)));
+    assert!(matches!(k.activate(&rows[2]), Action::Detail(_)));
+    // Each part says why it is empty, under its group's name.
+    let rows = searched(&mut k, &ask, "down");
+    let t = texts(&rows);
+    assert!(t[0].starts_with("(Code: kludge: search failed: error sending request"));
+    assert!(t[0].ends_with("Enter: check embeddings)"));
+    assert!(t[1].starts_with("(Notes: notes search --related: embed: error"));
+}
+
+#[test]
+fn the_answer_row_runs_kludge_ask_and_its_sources_become_rows() {
+    let (mut k, f) = fake();
+    f.ask.store(true, Ordering::Relaxed);
+    let ask = [k.ask_child().unwrap()];
+    let rows = searched(&mut k, &ask, "how is fib done");
+    assert_eq!(texts(&rows)[0], "Answer", "on top when Kludge has ask");
+    assert_eq!(k.keys(&rows[0]), ["Enter ask"]);
+    assert!(
+        calls_of(&f, ["ask", "how is fib done"]).is_empty(),
+        "only on Enter"
+    );
+    let Action::Kludge(Op::Run(n)) = k.activate(&rows[0]) else {
+        panic!("Enter asks")
+    };
+    let id = k.start_run(n, &waker()).unwrap();
+    let d = finished(&mut k, id);
+    assert_eq!(d.title, "kludge ask how is fib done");
+    assert_eq!(
+        body_text(&d.body),
+        "fibonacci(n) in main.py adds the two numbers before it.\n\
+         [\nsource  code  python:main.py#fibonacci  0.82]\
+         [\nsource  note  656a9cb0929f87d7  0.61]\
+         [\nsource  http  cfaas-local (no AWS)/agentcore-addition/ping  0.20]\n"
+    );
+    assert_eq!(
+        calls_of(&f, ["ask", "how is fib done"])[0],
+        ["ask", "how is fib done", "--json"]
+    );
+    // The sources, under the Answer, to open.
+    let rows = k.rows_at(&ask, 0, "how is fib done");
+    assert_eq!(
+        texts(&rows)[..4],
+        [
+            "Answer",
+            "python:main.py#fibonacci",
+            "656a9cb0929f87d7",
+            "cfaas-local (no AWS)/agentcore-addition/ping"
+        ]
+    );
+    assert_eq!(tags(&rows)[1], "source · code 0.82");
+    assert!(matches!(k.activate(&rows[2]), Action::Detail(_)));
+    // Enter again shows the answer; Ctrl+Enter asks again.
+    assert_eq!(k.activate(&rows[0]), Action::Kludge(Op::LastRun(n)));
+    let Row::Node { id: a, .. } = &rows[0] else {
+        unreachable!()
+    };
+    assert_eq!(k.ctrl_enter(*a), Some(Op::Run(n)));
+}
+
+#[test]
+fn the_top_level_search_asks_kludge_below_the_menu_rows_it_matches() {
+    let (mut k, f) = fake();
+    settle(&mut k, &[], "", |k| k.active.is_some());
+    let rows = searched(&mut k, &[], "help");
+    let t = texts(&rows);
+    assert_eq!(t[0], "Help", "the menu row first");
+    assert!(t.contains(&"main".to_string()), "then the code hits: {t:?}");
+    assert_eq!(calls_of(&f, ["kg", "search"])[0][2], "help");
+    // Nothing typed: no search.
+    let before = f.calls.lock().unwrap().len();
+    settle(&mut k, &[], "", |_| false);
+    assert!(
+        !f.calls.lock().unwrap()[before..]
+            .iter()
+            .any(|c| c[..2] == ["kg", "search"])
+    );
+    // The root's row opens Ask Kludge… (the panel moves there).
+    let root = k.rows(0, "anything");
+    assert_eq!(texts(&root)[0], "Ask Kludge");
+    assert_eq!(k.activate(&root[0]), Action::Kludge(Op::Ask));
+}
+
+// ───────── 3.11.1: no silent empties, Check Kludge ─────────
+
+/// A `kludge` that answers every call with `text` (exit 0).
+struct Says(String);
+
+impl Runner for Says {
+    fn run(
+        &self,
+        _args: &[String],
+        _timeout: Duration,
+        _cancel: Option<&AtomicBool>,
+    ) -> (Option<i32>, Result<Output, Failure>) {
+        (
+            Some(0),
+            Ok(Output {
+                text: self.0.clone(),
+                truncated: false,
+                stderr: String::new(),
+            }),
+        )
+    }
+}
+
+#[test]
+fn an_answer_pluck_cannot_read_says_so_and_a_failure_its_exit_code() {
+    // Another Kludge's shape: the level says it could not read it.
+    let mut k = KludgeSource::with_runner(
+        Arc::new(Says(r#"{"items": []}"#.into())),
+        PathBuf::from("/x/kludge"),
+    );
+    k.debounce_scale = 0.1;
+    for path in [vec![1], vec![2], vec![3, 6], vec![5]] {
+        settle(&mut k, &path, "", |k| !loading(k, &path));
+        let t = texts(&k.rows_at(&path, 0, ""));
+        assert_eq!(t.len(), 1, "{path:?}: {t:?}");
+        assert!(
+            t[0].starts_with("(couldn't read Kludge's answer ("),
+            "{path:?}: {t:?}"
+        );
+    }
+    let t = texts(&searched(&mut k, &[3, 0], "x"));
+    assert!(
+        t[0].starts_with("(couldn't read Kludge's answer (kg search: "),
+        "{t:?}"
+    );
+    // A call that failed: its first line and its exit code.
+    let (mut k, _) = fake();
+    settle(&mut k, &[4, 2], "", |k| !loading(k, &[4, 2]));
+    let t = texts(&k.rows_at(&[4, 2], 0, ""));
+    assert!(t[0].ends_with("(exit 1))"), "{t:?}");
+}
+
+#[test]
+fn a_kludge_that_cannot_start_says_so_in_every_search() {
+    let mut k = KludgeSource::with_runner(
+        Arc::new(Bin(PathBuf::from("/nonexistent/kludge"))),
+        PathBuf::from("/nonexistent/kludge"),
+    );
+    k.debounce_scale = 0.1;
+    for path in [[3, 0], [3, 1]] {
+        let t = texts(&searched(&mut k, &path, "fib"));
+        assert!(t[0].starts_with("(kludge: "), "{path:?}: {t:?}");
+    }
+    let t = texts(&searched(&mut k, &[8], "fib"));
+    assert!(t[0].starts_with("(Code: kludge: "), "{t:?}");
+    assert!(t[1].starts_with("(Notes: kludge: "), "{t:?}");
+}
+
+#[test]
+fn check_kludge_reports_each_call_through_the_panels_runner() {
+    let (mut k, f) = fake();
+    let rows = k.rows_at(&[], 0, "");
+    let Action::Detail(id) = k.activate(&rows[9]) else {
+        panic!("Enter shows the report")
+    };
+    k.open_detail(id, &waker());
+    let t = Instant::now();
+    while k.detail(id).unwrap().body == Body::Loading && t.elapsed() < Duration::from_secs(2) {
+        k.receive();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let Body::Text { text, .. } = k.detail(id).unwrap().body else {
+        panic!()
+    };
+    for argv in [
+        "$ kludge --version",
+        "$ kludge kg roots --json",
+        "$ kludge kg search test --k 20 --json",
+        "$ kludge notes ls -n 0 --json",
+        "$ kludge http ls --json",
+    ] {
+        assert!(
+            text.contains(&format!("{argv}\n  exit 0 in ")),
+            "{argv}: {text}"
+        );
+    }
+    assert!(text.contains("  kludge: /x/kludge\n"));
+    assert!(
+        text.contains("Pluck reads it: yes (1 rows at the top)"),
+        "kg roots"
+    );
+    // A code search's and the notes' text never; their size only.
+    assert!(
+        !text.contains("fibonacci") && !text.contains("codelldb"),
+        "{text}"
+    );
+    assert!(text.contains("(URL queries cut)"));
+    assert!(calls(&f).iter().any(|c| c[..] == ["--version"]));
+    // Closing it drops it: Enter runs it again.
+    k.close_detail(id);
+    assert!(k.detail(id).unwrap().body == Body::Loading);
 }

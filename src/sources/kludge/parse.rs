@@ -11,6 +11,12 @@
 //! store holding only fake values; `kludge-old-db-*.txt` what 6.0.1 says.
 //! 3.11.0: `http ls` and `http import`'s form flags measured with 6.3.1
 //! and 6.4.0 on a scratch store, fake values only.
+//! 3.11.1: the search verbs' stderr notes (`nothing matches`, an embedder
+//! that does not answer) and what 6.6.0 says to `ask` and `embeddings
+//! check` measured on a scratch store with fake notes and a scratch repo;
+//! a dimension mismatch, a missing model, `vectors unavailable` and
+//! `kludge ask --json` written from the shapes kludge-99 announced, with
+//! fake values.
 
 use std::collections::BTreeMap;
 
@@ -266,6 +272,8 @@ pub fn needs_newer(stderr: &str) -> bool {
         "unknown subcommand",
         "unknown or malformed subcommand",
         "unknown flag",
+        // 6.6.0, a verb it does not know at the top (`ask`, `embeddings`).
+        "unknown argument \"",
     ]
     .iter()
     .any(|m| t.contains(m))
@@ -433,9 +441,24 @@ pub fn notes_tree(json: &str) -> Result<Vec<Built>, String> {
     Ok(build(root))
 }
 
+/// A search hit and what Ask Kludge… tags it with (3.11.1): its kind
+/// (`function`, `class`, `chunk`; empty for a note) and its score.
+#[derive(Clone, Debug)]
+pub struct Scored {
+    pub row: Built,
+    pub kind: String,
+    pub score: Option<f64>,
+}
+
 /// `notes search <q> [--related] --json`: note rows, best first, with the
 /// snippet (text search) or the score (related) as the hint.
+#[cfg(test)]
 pub fn note_hits(json: &str) -> Result<Vec<Built>, String> {
+    Ok(note_scored(json)?.into_iter().map(|s| s.row).collect())
+}
+
+/// `note_hits` with each hit's score.
+pub fn note_scored(json: &str) -> Result<Vec<Scored>, String> {
     #[derive(Deserialize)]
     struct Hit {
         id: String,
@@ -467,7 +490,11 @@ pub fn note_hits(json: &str) -> Result<Vec<Built>, String> {
                 updated: String::new(),
                 updated_at: 0,
             };
-            note_row(&n, hint)
+            Scored {
+                row: note_row(&n, hint),
+                kind: String::new(),
+                score: h.score,
+            }
         })
         .collect())
 }
@@ -483,7 +510,13 @@ pub fn repo_name(root: &str) -> &str {
 
 /// `kg search <q> --json`: one row per hit, the symbol (or the path for a
 /// chunk without one), hint `kind  repo/path:start-end  score`.
+#[cfg(test)]
 pub fn kg_hits(json: &str) -> Result<Vec<Built>, String> {
+    Ok(kg_scored(json)?.into_iter().map(|s| s.row).collect())
+}
+
+/// `kg_hits` with each hit's kind and score.
+pub fn kg_scored(json: &str) -> Result<Vec<Scored>, String> {
     #[derive(Deserialize)]
     struct Hit {
         repo: String,
@@ -507,7 +540,7 @@ pub fn kg_hits(json: &str) -> Result<Vec<Built>, String> {
             let at = format!("{name}/{}:{}-{}", h.path, h.start, h.end);
             let kind = h.kind.clone().unwrap_or_else(|| "chunk".into());
             let text = h.symbol.clone().unwrap_or_else(|| h.path.clone());
-            Built::leaf(
+            let row = Built::leaf(
                 &text,
                 &format!("{kind}  {at}  {:.2}", h.score),
                 Item::Hit {
@@ -516,13 +549,27 @@ pub fn kg_hits(json: &str) -> Result<Vec<Built>, String> {
                     show: h.symbol.map(|s| format!("{name}:{}#{s}", h.path)),
                     snippet: h.snippet,
                 },
-            )
+            );
+            Scored {
+                row,
+                kind,
+                score: Some(h.score),
+            }
         })
         .collect())
 }
 
 /// `kg symbol <name> --json`: where it is declared.
+#[cfg(test)]
 pub fn kg_symbols(json: &str) -> Result<Vec<Built>, String> {
+    Ok(kg_symbols_scored(json)?
+        .into_iter()
+        .map(|s| s.row)
+        .collect())
+}
+
+/// `kg_symbols` with each one's kind (a declaration has no score).
+pub fn kg_symbols_scored(json: &str) -> Result<Vec<Scored>, String> {
     #[derive(Deserialize)]
     struct Sym {
         repo: String,
@@ -540,7 +587,7 @@ pub fn kg_symbols(json: &str) -> Result<Vec<Built>, String> {
         .into_iter()
         .map(|s| {
             let name = repo_name(&s.repo).to_string();
-            Built::leaf(
+            let row = Built::leaf(
                 &s.qualname,
                 &format!("{}  {name}/{}:{}-{}", s.kind, s.path, s.start, s.end),
                 Item::Hit {
@@ -549,9 +596,91 @@ pub fn kg_symbols(json: &str) -> Result<Vec<Built>, String> {
                     show: Some(format!("{name}:{}#{}", s.path, s.qualname)),
                     snippet: s.signature,
                 },
-            )
+            );
+            Scored {
+                row,
+                kind: s.kind,
+                score: None,
+            }
         })
         .collect())
+}
+
+/// What a search verb said on stderr beside its answer, as one line (the
+/// first): why it is empty (`notes search: nothing matches …`), or that
+/// it fell back (`vectors unavailable: …`). None when it said nothing.
+pub fn stderr_note(stderr: &str) -> Option<String> {
+    if strip_ansi(stderr).trim().is_empty() {
+        return None;
+    }
+    error_text(stderr).lines().next().map(str::to_string)
+}
+
+/// Whether a search's failure is the embedder's (a model missing, the
+/// vectors at another dimension, an embedding endpoint that does not
+/// answer): its row offers `kludge embeddings check`.
+pub fn embed_trouble(e: &str) -> bool {
+    let t = e.to_lowercase();
+    ["embed", "-dim", "model", "vectors unavailable"]
+        .iter()
+        .any(|m| t.contains(m))
+}
+
+/// One line of `kludge ask --json` (JSONL, announced by kludge-99): a
+/// piece of the answer, a source it used, or the end.
+#[derive(Clone, Debug, PartialEq)]
+pub enum AskEvent {
+    Text(String),
+    Source {
+        kind: String,
+        reference: String,
+        score: Option<f64>,
+    },
+    Done,
+}
+
+/// One JSONL line of `kludge ask --json`; None for anything else (a line
+/// of plain text, a type it does not know).
+pub fn ask_event(line: &str) -> Option<AskEvent> {
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    match v.get("type")?.as_str()? {
+        "text" => Some(AskEvent::Text(s("text")?)),
+        "source" => Some(AskEvent::Source {
+            kind: s("kind").unwrap_or_default(),
+            reference: s("ref")?,
+            score: v.get("score").and_then(Value::as_f64),
+        }),
+        "done" => Some(AskEvent::Done),
+        _ => None,
+    }
+}
+
+/// A source of an answer as a row to open: a note (`notes show`), code
+/// (`kg show <ref>`), an HTTP request (`http show`); tagged `kind score`.
+pub fn ask_source(kind: &str, reference: &str, score: Option<f64>) -> Scored {
+    let item = match kind {
+        "note" => Item::Note {
+            id: reference.to_string(),
+        },
+        "http" => Item::Request {
+            path: reference.to_string(),
+        },
+        _ => Item::Run {
+            verb: RunVerb::Show,
+            arg: reference.to_string(),
+        },
+    };
+    let hint = match kind {
+        "note" => "note",
+        "http" => "HTTP request",
+        _ => "code",
+    };
+    Scored {
+        row: Built::leaf(reference, hint, item),
+        kind: kind.to_string(),
+        score,
+    }
 }
 
 /// `kg hub --all --json`: one row per indexed repo.
@@ -2035,5 +2164,135 @@ mod tests {
         for bad in ["", "2A", "A-B", "A B", "é"] {
             assert!(!valid_key(bad), "{bad}");
         }
+    }
+
+    // ── 3.11.1: each parser against Kludge 6.6.0's real output (a
+    // scratch store: fake notes, a scratch repo, one fake request) ──
+
+    const R_HTTP_LS: &str = include_str!("../testdata/kludge-6.6-http-ls.json");
+    const R_NOTES_LS: &str = include_str!("../testdata/kludge-6.6-notes-ls.json");
+    const R_NOTES_SEARCH: &str = include_str!("../testdata/kludge-6.6-notes-search.json");
+    const R_NOTES_RELATED: &str = include_str!("../testdata/kludge-6.6-notes-related.json");
+    const R_KG_SEARCH: &str = include_str!("../testdata/kludge-6.6-kg-search.json");
+    const R_KG_SYMBOL: &str = include_str!("../testdata/kludge-6.6-kg-symbol.json");
+    const R_KG_ROOTS: &str = include_str!("../testdata/kludge-6.6-kg-roots.json");
+    const R_KG_HUB: &str = include_str!("../testdata/kludge-6.6-kg-hub.json");
+    const R_KG_DEPS: &str = include_str!("../testdata/kludge-6.6-kg-deps.json");
+    const R_DB_LIST: &str = include_str!("../testdata/kludge-6.6-db-list.txt");
+    const R_DB_ROWS: &str = include_str!("../testdata/kludge-6.6-db-rows.json");
+    const R_DB_GET: &str = include_str!("../testdata/kludge-6.6-db-get.json");
+    const R_PROFILES: &str = include_str!("../testdata/kludge-6.6-profile-list.txt");
+
+    fn leaves(v: &[Built]) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for b in v {
+            match &b.kids {
+                BuiltKids::Static(k) => out.extend(leaves(k)),
+                _ => out.push((b.text.clone(), b.hint.clone())),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn http_ls_6_6_parses() {
+        let t = http_tree(R_HTTP_LS).unwrap();
+        assert_eq!(t[0].text, "Fake API");
+        assert_eq!(
+            leaves(&t),
+            [(
+                "GET ping".to_string(),
+                "http://127.0.0.1:9/fake/ping".to_string()
+            )]
+        );
+        let BuiltKids::Static(k) = &t[0].kids else {
+            panic!()
+        };
+        assert_eq!(k[0].text, "health");
+    }
+
+    #[test]
+    fn notes_ls_6_6_parses() {
+        let t = notes_tree(R_NOTES_LS).unwrap();
+        let l = leaves(&t);
+        assert_eq!(l.len(), 4, "{l:?}");
+        assert!(
+            l.iter()
+                .any(|(n, h)| n == "Fake note about fibonacci" && h.contains("scratch"))
+        );
+    }
+
+    #[test]
+    fn notes_search_6_6_parses() {
+        let t = note_scored(R_NOTES_SEARCH).unwrap();
+        assert_eq!(t[0].row.text, "Fake note about fibonacci");
+        assert!(t[0].row.hint.contains("[fibonacci]"), "the snippet");
+        assert_eq!(t[0].score, None);
+    }
+
+    #[test]
+    fn notes_search_related_6_6_parses() {
+        let t = note_scored(R_NOTES_RELATED).unwrap();
+        assert_eq!(t.len(), 3);
+        assert_eq!(t[0].row.text, "Fake note about fibonacci");
+        assert!(t[0].score.is_some_and(|s| s > 0.7));
+    }
+
+    #[test]
+    fn kg_search_6_6_parses() {
+        let t = kg_scored(R_KG_SEARCH).unwrap();
+        assert_eq!(t[0].row.text, "fibonacci");
+        assert_eq!(t[0].kind, "function");
+        assert!(
+            t[0].row
+                .hint
+                .starts_with("function  repo/src/fib.py:1-6  0.7")
+        );
+        assert!(
+            matches!(&t[0].row.item, Item::Hit { show: Some(s), line: 1, .. }
+            if s == "repo:src/fib.py#fibonacci")
+        );
+    }
+
+    #[test]
+    fn kg_symbol_6_6_parses() {
+        let t = kg_symbols_scored(R_KG_SYMBOL).unwrap();
+        assert_eq!(t[0].row.text, "fibonacci");
+        assert_eq!(t[0].row.hint, "function  repo/src/fib.py:1-6");
+    }
+
+    #[test]
+    fn kg_roots_hub_and_deps_6_6_parse() {
+        let roots = kg_roots(R_KG_ROOTS).unwrap();
+        assert_eq!(roots.len(), 2);
+        assert!(
+            roots
+                .iter()
+                .all(|(r, indexed)| r.starts_with("/tmp/pluck-scratch/") && *indexed)
+        );
+        let hubs = kg_hubs(R_KG_HUB).unwrap();
+        assert_eq!(hubs.len(), 2);
+        assert!(hubs.iter().any(|h| h.text == "repo"), "{:?}", leaves(&hubs));
+        assert!(kg_deps(R_KG_DEPS).unwrap().is_empty());
+    }
+
+    #[test]
+    fn db_list_rows_and_get_6_6_parse() {
+        let tables = db_tables(R_DB_LIST);
+        assert_eq!(tables.len(), 12);
+        assert!(tables.iter().any(|t| t.text == "notes/items"));
+        let (rows, next) = db_page(R_DB_ROWS, "notes/items").unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(next.is_none());
+        let v = db_value(R_DB_GET).unwrap();
+        assert!(!v.masked);
+        assert!(v.value.contains("Fibonacci is computed"));
+    }
+
+    #[test]
+    fn profile_list_6_6_parses() {
+        let (list, active) = profiles(R_PROFILES);
+        assert_eq!(list.len(), 5);
+        assert_eq!(active.as_deref(), Some("local"));
     }
 }

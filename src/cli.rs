@@ -75,6 +75,11 @@ const USAGE_ROWS: &[(&str, &str)] = &[
         "move Secret values still under the {legacy} keychain",
     ),
     ("", "service to {app}'s now (the installer runs this)"),
+    (
+        "doctor kludge",
+        "run Kludge's calls from the daemon and from here; prints",
+    ),
+    ("", "exit codes, times and stderr, never notes or code"),
     ("--version | --help", ""),
 ];
 
@@ -236,6 +241,9 @@ pub enum Command {
     Status,
     /// `store::migrate_secrets` in the daemon.
     Migrate,
+    /// `pluck doctor kludge` (3.11.1): Kludge's calls from the daemon and
+    /// from this terminal, side by side, to send.
+    DoctorKludge,
     Version,
     Help,
 }
@@ -318,6 +326,10 @@ pub fn parse(args: &[String], launch: &Launch) -> Result<Command, UsageError> {
         "import-curl" => no_args(Command::ImportCurl),
         "status" => no_args(Command::Status),
         "migrate" => no_args(Command::Migrate),
+        "doctor" => match rest {
+            [w] if *w == "kludge" => Ok(Command::DoctorKludge),
+            _ => err("doctor: say what to check (`pluck doctor kludge`)"),
+        },
         "menu" => {
             let mut prompt = None;
             let mut it = rest.iter();
@@ -475,6 +487,10 @@ pub fn run(cmd: Command) -> i32 {
         Command::ImportCurl => expect_ok(Request::ImportCurl),
         Command::Menu { prompt } => return menu(prompt),
         Command::Status => status(),
+        Command::DoctorKludge => {
+            doctor_kludge();
+            Ok(())
+        }
         Command::Migrate => match migrate() {
             Ok(Response::Secrets { moved, remaining }) => {
                 println!("moved {moved}");
@@ -897,6 +913,23 @@ fn agent(a: AgentCmd) -> Result<(), String> {
     Ok(())
 }
 
+/// `pluck doctor kludge`: the report from the daemon (launchd's
+/// environment, what the panel sees), then from this terminal's.
+fn doctor_kludge() {
+    match ipc::request_timeout(&Request::DoctorKludge, Some(ipc::DOCTOR_TIMEOUT)) {
+        Ok(Response::Text(t)) => println!("{t}"),
+        Ok(other) => println!("the daemon: {}\n", failure(Ok(other))),
+        Err(e) => println!("the daemon: {e}\n"),
+    }
+    println!(
+        "{}",
+        crate::sources::kludge::doctor::report(
+            crate::sources::kludge::detect().as_deref(),
+            "in this terminal"
+        )
+    );
+}
+
 fn status() -> Result<(), String> {
     let r = ipc::request(&Request::Status);
     if matches!(&r, Err(e) if e == ipc::DAEMON_NOT_RUNNING) {
@@ -1104,6 +1137,8 @@ mod tests {
         assert_eq!(p(&["pin", "0"]), Ok(Command::Pin { index: 0 }));
         assert_eq!(p(&["clear"]), Ok(Command::Clear));
         assert_eq!(p(&["show"]), Ok(Command::Show));
+        assert_eq!(p(&["doctor", "kludge"]), Ok(Command::DoctorKludge));
+        assert!(p(&["doctor"]).is_err());
         assert_eq!(p(&["note"]), Ok(Command::Note));
         assert!(p(&["note", "extra"]).is_err(), "no arguments");
         assert_eq!(p(&["import-curl"]), Ok(Command::ImportCurl));

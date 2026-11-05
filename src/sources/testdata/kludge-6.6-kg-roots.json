@@ -1,0 +1,10 @@
+[
+  {
+    "indexed": true,
+    "root": "/tmp/pluck-scratch/repo"
+  },
+  {
+    "indexed": true,
+    "root": "/tmp/pluck-scratch/repo2"
+  }
+]

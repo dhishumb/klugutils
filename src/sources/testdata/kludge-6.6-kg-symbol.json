@@ -1,0 +1,26 @@
+[
+  {
+    "depth": 1,
+    "doc": "Return the nth Fibonacci number.",
+    "end": 6,
+    "kind": "function",
+    "name": "fibonacci",
+    "path": "src/fib.py",
+    "qualname": "fibonacci",
+    "repo": "/tmp/pluck-scratch/repo",
+    "signature": "def fibonacci(n)",
+    "start": 1
+  },
+  {
+    "depth": 1,
+    "doc": "",
+    "end": 10,
+    "kind": "function",
+    "name": "fib_table",
+    "path": "src/fib.py",
+    "qualname": "fib_table",
+    "repo": "/tmp/pluck-scratch/repo",
+    "signature": "def fib_table(k)",
+    "start": 9
+  }
+]

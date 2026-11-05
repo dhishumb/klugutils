@@ -1,0 +1,7 @@
+{
+  "bytes": 245,
+  "key": "6b4fa056e0e0458d",
+  "masked": false,
+  "table": "notes/items",
+  "value": "{\n  \"attachments\": [],\n  \"body_md\": \"Fibonacci is computed iteratively in fib.py; the table helper builds a list.\\n\",\n  \"category\": \"scratch\",\n  \"created_at\": 1793836096,\n  \"pinned\": false,\n  \"tags\": [\n    \"fake\"\n  ],\n  \"title\": \"Fake note about fibonacci\",\n  \"updated_at\": 1793836096\n}"
+}

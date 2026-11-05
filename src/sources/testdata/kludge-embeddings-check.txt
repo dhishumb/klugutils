@@ -1,0 +1,2 @@
+notes/items   3 rows  384-dim  bge-small-en-v1.5   ok
+kg/chunks     3 rows  384-dim  bge-small-en-v1.5   ok

@@ -62,6 +62,9 @@ pub enum Request {
     /// Move every Secret value still under the pre-3.0 keychain service
     /// (`store::migrate_secrets`); may raise a Keychain prompt per value.
     MigrateSecrets,
+    /// `pluck doctor kludge` (3.11.1): Kludge's calls run from the daemon,
+    /// with its environment; answered `Text`.
+    DoctorKludge,
     Quit,
 }
 
@@ -89,6 +92,8 @@ pub enum Response {
         hotkeys_ok: bool,
         version: String,
     },
+    /// A report to print (`DoctorKludge`).
+    Text(String),
     Error(String),
 }
 
@@ -312,6 +317,7 @@ fn handle(req: Request) -> Response {
             let (moved, remaining) = store::migrate_secrets();
             Response::Secrets { moved, remaining }
         }
+        Request::DoctorKludge => Response::Text(crate::sources::kludge::doctor::daemon_report()),
         // Answered (and flushed) by the connection handler before exiting.
         Request::Quit => Response::Ok,
     }
@@ -358,6 +364,8 @@ pub fn request_cap(cfg: &crate::config::Config) -> u64 {
 }
 
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+/// `DoctorKludge`: five calls, one of which may load a model (30 s).
+pub const DOCTOR_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Temporary name the daemon binds before renaming to `SOCKET_FILE`.
 #[cfg_attr(not(unix), allow(dead_code))]
@@ -469,6 +477,10 @@ mod imp {
             Ok(_) => match serde_json::from_slice::<Request>(&line) {
                 Ok(req) => {
                     let quit = req == Request::Quit;
+                    if matches!(req, Request::DoctorKludge) {
+                        // Its calls take up to a minute (a model loading).
+                        let _ = stream.set_write_timeout(Some(DOCTOR_TIMEOUT));
+                    }
                     if matches!(req, Request::Menu { .. }) {
                         // Answered when a person picks: minutes, maybe.
                         let _ = stream.set_read_timeout(None);
@@ -600,6 +612,7 @@ fn request_name(req: &Request) -> &'static str {
         Request::Status => "status",
         Request::Reload => "reload",
         Request::MigrateSecrets => "migrate secrets",
+        Request::DoctorKludge => "doctor kludge",
         Request::Quit => "quit",
     }
 }
@@ -670,6 +683,7 @@ mod tests {
             Request::Status,
             Request::Reload,
             Request::MigrateSecrets,
+            Request::DoctorKludge,
             Request::Quit,
         ] {
             round_trip(&req);
@@ -700,6 +714,7 @@ mod tests {
                 version: "2.7.0".into(),
             },
             Response::Pick("beta".into()),
+            Response::Text("a\nreport".into()),
             Response::Cancelled,
             Response::Error("nope".into()),
         ] {

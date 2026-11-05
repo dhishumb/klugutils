@@ -1,0 +1,46 @@
+[
+  {
+    "category": "",
+    "created_at": 1793837939,
+    "id": "43b19b6831335f10",
+    "pinned": false,
+    "tags": [],
+    "title": "Fake decision",
+    "updated": "2026-11-04 19:18",
+    "updated_at": 1793837939
+  },
+  {
+    "category": "scratch",
+    "created_at": 1793836096,
+    "id": "54acfce858fdbce5",
+    "pinned": false,
+    "tags": [],
+    "title": "Fake coffee note",
+    "updated": "2026-11-04 18:48",
+    "updated_at": 1793836096
+  },
+  {
+    "category": "scratch",
+    "created_at": 1793836096,
+    "id": "eaa663780ad70b12",
+    "pinned": false,
+    "tags": [
+      "fake"
+    ],
+    "title": "Fake greeter test note",
+    "updated": "2026-11-04 18:48",
+    "updated_at": 1793836096
+  },
+  {
+    "category": "scratch",
+    "created_at": 1793836096,
+    "id": "6b4fa056e0e0458d",
+    "pinned": false,
+    "tags": [
+      "fake"
+    ],
+    "title": "Fake note about fibonacci",
+    "updated": "2026-11-04 18:48",
+    "updated_at": 1793836096
+  }
+]

@@ -1,0 +1,1 @@
+notes search --related: 'notes/items' holds 768-dim embeddings, the query has 384

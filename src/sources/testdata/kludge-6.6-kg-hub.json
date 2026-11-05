@@ -1,0 +1,42 @@
+[
+  {
+    "chunks": 3,
+    "deps": [],
+    "entry_points": [],
+    "indexed_at": 1793836096,
+    "languages": [
+      [
+        "python",
+        2,
+        13
+      ]
+    ],
+    "layout": [
+      "src/  (2 files)"
+    ],
+    "name": "repo",
+    "package": null,
+    "root": "/tmp/pluck-scratch/repo",
+    "symbols": 4
+  },
+  {
+    "chunks": 1,
+    "deps": [],
+    "entry_points": [],
+    "indexed_at": 1793837939,
+    "languages": [
+      [
+        "python",
+        1,
+        2
+      ]
+    ],
+    "layout": [
+      "src/  (1 file)"
+    ],
+    "name": "repo2",
+    "package": null,
+    "root": "/tmp/pluck-scratch/repo2",
+    "symbols": 1
+  }
+]

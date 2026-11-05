@@ -53,9 +53,23 @@
 //! from `http ls`'s `collection` / `folder` / `name` when Kludge gives
 //! them: a request name can hold `/`, so `path` is not split.
 //!
+//! 3.11.1: "i should be able to ask questions about data, code, whatever
+//! it has in its vector db. nothing shows any results." Typed text at
+//! the top filtered the menu's rows and no search ran; the searches sat
+//! two levels down. `Ask Kludge…` runs `kg search`, `notes search
+//! --related` and `notes search` side by side on the typed text and lists
+//! them grouped Code, then Notes, each row tagged with its kind and
+//! score; the top level's search shows the same below the menu rows it
+//! matches, and the root offers a row that opens it. Above them an
+//! `Answer` row runs `kludge ask` (when Kludge has it) in a run view, its
+//! sources rows to open. Kludge's stderr note (`nothing matches …`,
+//! `vectors unavailable: …`) is a dim row, never a blank; an embedder's
+//! failure offers `kludge embeddings check` in a run view.
+//!
 //! The tree is an arena of nodes; a row's `id` is its node's index, so a
 //! detail view, a copy or a key can find what the row stands for.
 
+pub mod doctor;
 mod files;
 pub mod form;
 mod parse;
@@ -79,7 +93,7 @@ use run::{Run, RunKind, RunOut, lock, run_tag, run_thread};
 /// The root entry, the breadcrumb's first crumb, the root-search prefix.
 pub const NAME: &str = "Kludge";
 /// Rows of the top level (`top()`), for sizing the panel before it shows.
-pub const TOP_ROWS: usize = 8;
+pub const TOP_ROWS: usize = 10;
 /// Listings and shows.
 const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 /// A verb that embeds the query loads the bundled model on its first
@@ -106,6 +120,10 @@ pub const INFO_ID: u64 = u64::MAX;
 pub const RUN_ID: u64 = 1 << 62;
 /// Where a revealed `http show` is kept (`details`): this bit plus the node.
 const REVEAL_ID: u64 = 1 << 61;
+/// The root's `Ask Kludge` row (it opens Ask Kludge… with the root's text).
+pub const ASK_ID: u64 = 1 << 60;
+/// A searching part of Ask Kludge… (no node of its own).
+const ASK_ROW: &str = "Ask Kludge…";
 /// The child index of the Ply session level a code hit opens (`Op::Pick`).
 pub const PICK: usize = usize::MAX;
 /// The Ply session level with nothing to pick.
@@ -121,6 +139,10 @@ const INDEX_TIMEOUT: Duration = Duration::from_secs(600);
 /// a collection run (every request in it, in turn).
 const IMPORT_TIMEOUT: Duration = Duration::from_secs(120);
 const COLLECTION_TIMEOUT: Duration = Duration::from_secs(600);
+/// `kludge ask`: retrieval, then a model writing the answer.
+const ASK_TIMEOUT: Duration = Duration::from_secs(180);
+/// `kludge embeddings check` reads each vector table.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
 /// A second press within this long confirms (a REAL AWS run, a delete).
 pub const CONFIRM: Duration = Duration::from_secs(3);
 pub const COSTS_MONEY: &str = "costs money: Ctrl+Enter again within 3 s to run";
@@ -311,15 +333,51 @@ pub enum QueryKind {
     /// `Import file…` (3.9.0): a typed path, then what `files::scan`
     /// found; nothing runs until Enter.
     ImportFile,
+    /// `Ask Kludge…` (3.11.1): the `AskPart`s on the typed text, side by
+    /// side, and the Answer row.
+    Ask,
+}
+
+/// What Ask Kludge… runs on the typed text, in parallel, in the order its
+/// rows are listed: Code (`kg search`), then Notes (`notes search
+/// --related`, then the text search's notes the related one missed). The
+/// Answer (`kludge ask`) is not a part: it runs on Enter, in a run view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AskPart {
+    Code,
+    Related,
+    Text,
+}
+
+impl AskPart {
+    const ALL: [AskPart; 3] = [AskPart::Code, AskPart::Related, AskPart::Text];
+
+    /// The query level that runs the same call.
+    fn kind(self) -> QueryKind {
+        match self {
+            AskPart::Code => QueryKind::KgSearch,
+            AskPart::Related => QueryKind::NotesRelated,
+            AskPart::Text => QueryKind::NotesText,
+        }
+    }
+
+    /// The group its rows are listed under.
+    fn group(self) -> &'static str {
+        match self {
+            AskPart::Code => "Code",
+            AskPart::Related | AskPart::Text => "Notes",
+        }
+    }
 }
 
 impl QueryKind {
     fn prompt(self) -> &'static str {
         match self {
-            QueryKind::NotesText => "type to search the notes' text",
-            QueryKind::NotesRelated => "type to search the notes by meaning",
-            QueryKind::KgSearch => "type to search the code index",
-            QueryKind::KgSymbol => "type a symbol name",
+            QueryKind::NotesText => "type to search notes (their text)",
+            QueryKind::NotesRelated => "type to search notes (by meaning)",
+            QueryKind::KgSearch => "type to search code",
+            QueryKind::KgSymbol => "type to search code (a symbol name)",
+            QueryKind::Ask => "type to search notes / code",
             QueryKind::Run(RunVerb::Show) => "type a symbol or repo:path#symbol, then Enter",
             QueryKind::Run(RunVerb::Why) => "type a symbol or repo:path#symbol, then Enter",
             QueryKind::Run(RunVerb::Neighbourhood) => "type a question, then Enter",
@@ -347,7 +405,24 @@ impl QueryKind {
             QueryKind::KgSymbol => v(&["kg", "symbol", q, "--json"]),
             QueryKind::Run(verb) => parse::run_args(verb, q),
             QueryKind::ImportFile => v(&["http", "import", q]),
+            // Its parts' calls, each its own.
+            QueryKind::Ask => Vec::new(),
         }
+    }
+
+    /// Its answer's rows, from the call's stdout.
+    fn parse(self) -> fn(&str) -> Result<Vec<parse::Scored>, String> {
+        match self {
+            QueryKind::NotesText | QueryKind::NotesRelated => parse::note_scored,
+            QueryKind::KgSearch => parse::kg_scored,
+            _ => parse::kg_symbols_scored,
+        }
+    }
+
+    /// It searches the code index (an empty answer may mean nothing is
+    /// indexed: `kg roots` says).
+    fn code(self) -> bool {
+        matches!(self, QueryKind::KgSearch | QueryKind::KgSymbol)
     }
 
     /// It embeds the query (the first call loads the model).
@@ -491,6 +566,16 @@ pub enum Item {
     },
     Help {
         group: Option<&'static str>,
+    },
+    /// Check Kludge (3.11.1): `doctor::report` in a detail view.
+    Doctor,
+    /// `kludge embeddings check` (3.11.1), offered by a search the
+    /// embedder failed or left empty; one node, outside the tree.
+    EmbedCheck,
+    /// Ask Kludge…'s Answer row for question `q`: `kludge ask` in a run
+    /// view (a run per question).
+    Answer {
+        q: String,
     },
     /// The Ply sessions to type `argv` into (Open Kludge, a code hit).
     Sessions {
@@ -636,16 +721,37 @@ struct QueryState {
     /// What was typed, and when it last changed (the debounce).
     typed: String,
     changed: Instant,
-    /// The query of the call running or done; its cancel flag.
+    /// The query of the call running or done; its cancel flag (one for
+    /// all of Ask Kludge…'s parts).
     ran: Option<String>,
     cancel: Option<Arc<AtomicBool>>,
-    /// The latest answer: its query and its rows (or the error).
-    results: Option<(String, Result<Vec<usize>, String>)>,
+    /// The latest answer (a Run level: its one row).
+    results: Option<Hits>,
+    /// Ask Kludge…'s answers, by part, and its Answer row for `ran`.
+    parts: HashMap<AskPart, Hits>,
+    answer: Option<usize>,
+}
+
+/// One search's answer: its query, its rows (or the error) and the note
+/// Kludge wrote on stderr (`nothing matches …`, `vectors unavailable`).
+struct Hits {
+    q: String,
+    rows: Result<Vec<Found>, String>,
+    note: Option<String>,
+}
+
+/// A row of a search's answer: its node, its kind and score.
+struct Found {
+    node: usize,
+    kind: String,
+    score: Option<f64>,
 }
 
 enum DetailState {
     Loading,
     Ready(String, bool),
+    /// Text in pieces (a `kg` verb's stderr dim below its stdout).
+    Spans(Vec<Span>, bool),
     Failed(String),
     /// A `db get` answer (the whole value; the view shows `CAP` of it).
     Value(parse::DbValue),
@@ -687,6 +793,8 @@ pub enum Op {
     More(usize),
     /// Open the Import curl form (3.11.0).
     ImportForm,
+    /// Open Ask Kludge… on the panel's typed text (the root's row).
+    Ask,
     FetchAll,
     /// Open the Ply session level for typing `argv` (a code hit).
     Pick(Vec<String>),
@@ -701,10 +809,14 @@ pub enum Op {
 enum Target {
     Kids(usize),
     Detail(u64),
+    /// A query level's call (`part`: one of Ask Kludge…'s).
     Query {
         node: usize,
         q: String,
+        part: Option<AskPart>,
     },
+    /// Whether this Kludge has `ask` (asked once per run).
+    AskVerb,
     Status,
     Run(Item),
     /// `Import file…`'s candidates.
@@ -732,6 +844,11 @@ enum Payload {
     Profiles(Result<ProfileList, String>),
     Presets(Result<Vec<parse::Preset>, String>),
     Text(Result<(String, bool), String>),
+    /// A detail in pieces (a `kg` verb's stdout, then its stderr dim).
+    Spans(Result<(Vec<Span>, bool), String>),
+    /// A search's hits and its stderr note.
+    Hits(Result<(Vec<parse::Scored>, Option<String>), String>),
+    AskVerb(bool),
     Status(String),
     /// Tokens fetched (by preset prefix); `copied`: one, for `Ctrl+c`.
     Tokens {
@@ -865,6 +982,14 @@ pub struct KludgeSource {
     rx: Receiver<Done>,
     /// A verb that embeds has run once (later calls get the short timeout).
     warm: Arc<AtomicBool>,
+    /// The `kludge embeddings check` node (`Item::EmbedCheck`).
+    check: usize,
+    /// Whether this Kludge has `ask` (None: not known yet), and whether
+    /// it was asked.
+    ask_verb: Option<bool>,
+    ask_asked: bool,
+    /// An answer's sources (by question), once its run ended.
+    answers: HashMap<String, Vec<Found>>,
     pub debounce_scale: f32,
 }
 
@@ -918,6 +1043,15 @@ fn top(bin: &str) -> Built {
                     argv: vec![bin.to_string()],
                 },
             ),
+            Built {
+                hint: "notes and code, by meaning and text".into(),
+                ..Built::query(ASK_ROW, QueryKind::Ask)
+            },
+            Built::leaf(
+                "Check Kludge",
+                "Kludge's calls as Pluck makes them: exit codes, times (Ctrl+c copies)",
+                Item::Doctor,
+            ),
         ],
     )
 }
@@ -945,6 +1079,47 @@ fn call(
     reported(args, timeout, t, code, r)
 }
 
+/// A parser's answer for the call `args`: its error says Kludge's answer
+/// could not be read (another Kludge's shape), and the log names the
+/// verb and the error (serde's words, never the output).
+fn read<T>(args: &[String], r: Result<T, String>) -> Result<T, String> {
+    r.map_err(|e| {
+        say!("kludge: {}: couldn't read its answer: {e}", verb_of(args));
+        format!("couldn't read Kludge's answer ({e})")
+    })
+}
+
+/// Whether a line of Kludge's output looks like it holds a secret (a
+/// header or JSON field `secret_span` knows, or a word like `token`).
+fn looks_secret(line: &str) -> bool {
+    let low = line.to_lowercase();
+    parse::secret_span(line).is_some()
+        || [
+            "token",
+            "secret",
+            "password",
+            "bearer",
+            "api_key",
+            "apikey",
+            "authorization",
+            "cookie",
+        ]
+        .iter()
+        .any(|w| low.contains(w))
+}
+
+/// A failed call's first stderr line for the log, masked
+/// (`super::mask`) when it looks like it holds a secret.
+fn log_line(stderr: &str) -> String {
+    let first = parse::error_text(stderr);
+    let first = first.lines().next().unwrap_or("").trim();
+    if looks_secret(first) {
+        super::mask(first)
+    } else {
+        first.chars().take(200).collect()
+    }
+}
+
 /// `call` keeping up to `cap` bytes of stdout (`db get`).
 fn call_cap(
     runner: &dyn Runner,
@@ -970,16 +1145,33 @@ fn reported(
     match (&r, code) {
         (Err(Failure::Cancelled), _) => say!("kludge: {verb} cancelled after {ms} ms"),
         (Err(Failure::TimedOut), _) => say!("kludge: {verb} timed out after {ms} ms"),
+        (Err(Failure::Spawn(e)), _) => say!("kludge: {verb} did not start ({ms} ms): {e}"),
+        (Err(Failure::Exit(err)), Some(c)) => {
+            say!("kludge: {verb} exit {c} in {ms} ms: {}", log_line(err))
+        }
         (_, Some(c)) => say!("kludge: {verb} exit {c} in {ms} ms"),
         (_, None) => say!("kludge: {verb} did not run ({ms} ms)"),
     }
     r.map_err(|f| match f {
         Failure::Exit(err) if parse::needs_newer(&err) => NEEDS_NEWER.into(),
-        Failure::Exit(err) => parse::error_text(&err),
+        // The exit code after the first line: a level that failed says
+        // how, never only that it is empty.
+        Failure::Exit(err) => with_code(parse::error_text(&err), code),
         Failure::TimedOut => format!("kludge {verb} did not answer in {} s", timeout.as_secs()),
         Failure::Cancelled => "cancelled".into(),
         Failure::Spawn(e) => format!("kludge: {e}"),
     })
+}
+
+/// `text` with ` (exit N)` after its first line.
+fn with_code(text: String, code: Option<i32>) -> String {
+    let Some(c) = code else {
+        return text;
+    };
+    match text.split_once('\n') {
+        Some((first, rest)) => format!("{first} (exit {c})\n{rest}"),
+        None => format!("{text} (exit {c})"),
+    }
 }
 
 /// `db get <table> <key> [--reveal] --json`: the value, whole (a cut
@@ -995,7 +1187,7 @@ fn get_value(
     if o.truncated {
         return Err("over 16 MiB: `kludge db get` in a terminal shows it".into());
     }
-    parse::db_value(&o.text)
+    read(&args, parse::db_value(&o.text))
 }
 
 /// The real value of a `db get --reveal` answer; never Kludge's mask.
@@ -1046,9 +1238,13 @@ fn call_in(
     let (code, r) = runner.run_in(args, input, timeout, None);
     let ms = t.elapsed().as_millis();
     let verb = verb_of(args);
-    match code {
-        Some(c) => say!("kludge: {verb} exit {c} in {ms} ms"),
-        None => say!("kludge: {verb} did not finish ({ms} ms)"),
+    match (&r, code) {
+        (Err(Failure::Exit(err)), Some(c)) => {
+            say!("kludge: {verb} exit {c} in {ms} ms: {}", log_line(err))
+        }
+        (Err(Failure::Spawn(e)), _) => say!("kludge: {verb} did not start ({ms} ms): {e}"),
+        (_, Some(c)) => say!("kludge: {verb} exit {c} in {ms} ms"),
+        (_, None) => say!("kludge: {verb} did not finish ({ms} ms)"),
     }
     r.map_err(|f| match f {
         Failure::Exit(err) if parse::needs_newer(&err) => NEEDS_NEWER.into(),
@@ -1057,6 +1253,25 @@ fn call_in(
         Failure::Cancelled => "cancelled".into(),
         Failure::Spawn(e) => format!("kludge: {e}"),
     })
+}
+
+/// A `kg` verb's detail: its stdout, then what it said on stderr, dim
+/// (stderr alone when stdout is empty).
+fn run_spans(o: Output) -> (Vec<Span>, bool) {
+    let out = parse::strip_ansi(&o.text);
+    let err = parse::strip_ansi(&o.stderr);
+    let err = err.trim_end();
+    let mut spans = Vec::new();
+    if out.trim().is_empty() {
+        spans.push(Span::plain(format!("{err}\n")));
+    } else {
+        let nl = if out.ends_with('\n') { "" } else { "\n" };
+        spans.push(Span::plain(format!("{out}{nl}")));
+        if !err.is_empty() {
+            spans.push(Span::dim(format!("\n{err}\n")));
+        }
+    }
+    (spans, o.truncated)
 }
 
 /// A detail's text: stdout, or stderr when stdout is empty (Kludge prints
@@ -1116,10 +1331,19 @@ impl KludgeSource {
             tx,
             rx,
             warm: Arc::new(AtomicBool::new(false)),
+            check: 0,
+            ask_verb: None,
+            ask_asked: false,
+            answers: HashMap::new(),
             debounce_scale: 1.0,
         };
         let top = top(&k.bin.to_string_lossy());
         k.insert(top);
+        k.check = k.insert(Built::leaf(
+            "kludge embeddings check",
+            "each vector table against the embedder",
+            Item::EmbedCheck,
+        ));
         k
     }
 
@@ -1205,6 +1429,13 @@ impl KludgeSource {
         }
     }
 
+    /// Ask Kludge…'s child index in the top level.
+    pub fn ask_child(&self) -> Option<usize> {
+        self.kids_of(0)?
+            .iter()
+            .position(|&c| self.nodes[c].item == Item::Query(QueryKind::Ask))
+    }
+
     /// A code hit's `Ctrl+Enter`: the Ply session level for typing `argv`,
     /// reached as child `PICK` of the level the panel shows.
     pub fn set_picker(&mut self, argv: Vec<String>) {
@@ -1265,6 +1496,7 @@ impl KludgeSource {
             self.armed = None;
             // Everything loads again; answers on their way are dropped.
             self.stale.clear();
+            self.answers.clear();
         }
         self.details.clear();
         for q in self.queries.values() {
@@ -1418,7 +1650,7 @@ impl KludgeSource {
                     };
                     self.details.insert(id, st);
                 }
-                (Target::Query { node, q }, Payload::Kids(r)) => {
+                (Target::Query { node, q, part }, Payload::Hits(r)) => {
                     let current = self
                         .queries
                         .get(&node)
@@ -1426,11 +1658,43 @@ impl KludgeSource {
                     if !current {
                         continue; // a newer query replaced it
                     }
-                    let r = r.map(|v| self.insert_all(v));
+                    let (rows, note) = match r {
+                        Ok((v, note)) => {
+                            let found = v
+                                .into_iter()
+                                .map(|h| Found {
+                                    node: self.insert(h.row),
+                                    kind: h.kind,
+                                    score: h.score,
+                                })
+                                .collect();
+                            (Ok(found), note)
+                        }
+                        Err(e) => (Err(e), None),
+                    };
+                    let hits = Hits { q, rows, note };
                     if let Some(s) = self.queries.get_mut(&node) {
-                        s.results = Some((q, r));
-                        s.cancel = None;
+                        match part {
+                            Some(p) => {
+                                s.parts.insert(p, hits);
+                                if s.parts.len() == AskPart::ALL.len() {
+                                    s.cancel = None;
+                                }
+                            }
+                            None => {
+                                s.results = Some(hits);
+                                s.cancel = None;
+                            }
+                        }
                     }
+                }
+                (Target::AskVerb, Payload::AskVerb(known)) => self.ask_verb = Some(known),
+                (Target::Detail(id), Payload::Spans(r)) => {
+                    let st = match r {
+                        Ok((spans, trunc)) => DetailState::Spans(spans, trunc),
+                        Err(e) => DetailState::Failed(e),
+                    };
+                    self.details.insert(id, st);
                 }
                 (
                     Target::Kids(n),
@@ -1580,6 +1844,43 @@ impl KludgeSource {
         if let (Item::Preset { prefix }, Some(info)) = (item, token) {
             self.tokens.insert(prefix.clone(), info);
         }
+        // An answer's sources become rows under its Answer row.
+        if let Item::Answer { q } = item {
+            let found = self.answer_sources(item);
+            self.answers.insert(q.clone(), found);
+        }
+    }
+
+    /// The sources `kludge ask --json` named in the run of `item`, as
+    /// nodes (a source named twice once).
+    fn answer_sources(&mut self, item: &Item) -> Vec<Found> {
+        let Some(run) = self.runs.get(item) else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        let sources: Vec<parse::Scored> = lock(&run.out)
+            .lines
+            .iter()
+            .filter(|(err, _)| !*err)
+            .filter_map(|(_, l)| match parse::ask_event(l)? {
+                parse::AskEvent::Source {
+                    kind,
+                    reference,
+                    score,
+                } => seen
+                    .insert((kind.clone(), reference.clone()))
+                    .then(|| parse::ask_source(&kind, &reference, score)),
+                _ => None,
+            })
+            .collect();
+        sources
+            .into_iter()
+            .map(|h| Found {
+                node: self.insert(h.row),
+                kind: h.kind,
+                score: h.score,
+            })
+            .collect()
     }
 
     fn loaded(&mut self, n: usize, r: Result<Vec<Built>, String>) {
@@ -1642,7 +1943,9 @@ impl KludgeSource {
         };
         let list = |args: Vec<String>, f: fn(&str) -> Result<Vec<Built>, String>| {
             move |r: &dyn Runner| {
-                Payload::Kids(call(r, &args, LIST_TIMEOUT, None).and_then(|o| f(&o.text)))
+                Payload::Kids(
+                    call(r, &args, LIST_TIMEOUT, None).and_then(|o| read(&args, f(&o.text))),
+                )
             }
         };
         let target = Target::Kids(n);
@@ -1651,9 +1954,13 @@ impl KludgeSource {
             Item::ProfileMenu => {
                 let args = a(&["profile", "list"]);
                 self.spawn(target, wake, move |r| {
-                    Payload::Profiles(
-                        call(r, &args, LIST_TIMEOUT, None).map(|o| parse::profiles(&o.text)),
-                    )
+                    Payload::Profiles(call(r, &args, LIST_TIMEOUT, None).and_then(|o| {
+                        let got = parse::profiles(&o.text);
+                        if got.0.is_empty() && !o.text.trim().is_empty() {
+                            return read(&args, Err("no profile lines in `profile list`".into()));
+                        }
+                        Ok(got)
+                    }))
                 });
             }
             Item::Http => self.spawn(
@@ -1666,7 +1973,7 @@ impl KludgeSource {
                 let args = env_show_args(&name, None, revealed);
                 self.spawn(target, wake, move |r| Payload::Env {
                     entries: call(r, &args, LIST_TIMEOUT, None)
-                        .and_then(|o| parse::env_entries(&o.text)),
+                        .and_then(|o| read(&args, parse::env_entries(&o.text))),
                     profile: name,
                     revealed,
                 })
@@ -1690,8 +1997,8 @@ impl KludgeSource {
                 let index = item == Item::IndexMenu;
                 let args = a(&["kg", "roots", "--json"]);
                 self.spawn(target, wake, move |r| {
-                    let roots =
-                        call(r, &args, LIST_TIMEOUT, None).and_then(|o| parse::kg_roots(&o.text));
+                    let roots = call(r, &args, LIST_TIMEOUT, None)
+                        .and_then(|o| read(&args, parse::kg_roots(&o.text)));
                     Payload::Kids(roots.map(|roots| {
                         let mut v = Vec::new();
                         if index {
@@ -1722,7 +2029,8 @@ impl KludgeSource {
                 let args = with_p(a(&["http", "presets", "--json"]));
                 self.spawn(target, wake, move |r| {
                     Payload::Presets(
-                        call(r, &args, LIST_TIMEOUT, None).and_then(|o| parse::presets(&o.text)),
+                        call(r, &args, LIST_TIMEOUT, None)
+                            .and_then(|o| read(&args, parse::presets(&o.text))),
                     )
                 });
             }
@@ -1774,7 +2082,7 @@ impl KludgeSource {
                 self.spawn(target, wake, move |r| {
                     Payload::Kids(
                         call(r, &args, LIST_TIMEOUT, None)
-                            .and_then(|o| parse::s3_page(&o.text, &name, "")),
+                            .and_then(|o| read(&args, parse::s3_page(&o.text, &name, ""))),
                     )
                 });
             }
@@ -1789,7 +2097,7 @@ impl KludgeSource {
                 self.spawn(target, wake, move |r| {
                     Payload::Kids(
                         call(r, &args, LIST_TIMEOUT, None)
-                            .and_then(|o| parse::s3_page(&o.text, &bucket, &prefix)),
+                            .and_then(|o| read(&args, parse::s3_page(&o.text, &bucket, &prefix))),
                     )
                 });
             }
@@ -1797,7 +2105,7 @@ impl KludgeSource {
                 let args = with_p(a(&["cloud", "ddb", "ls", "--json"]));
                 self.spawn(target, wake, move |r| {
                     Payload::Kids(call(r, &args, LIST_TIMEOUT, None).and_then(|o| {
-                        Ok(parse::strings(&o.text, "ddb ls")?
+                        Ok(read(&args, parse::strings(&o.text, "ddb ls"))?
                             .into_iter()
                             .map(|t| Built::lazy(&t, "", Item::Table { name: t.clone() }))
                             .collect())
@@ -1816,7 +2124,7 @@ impl KludgeSource {
                 let args = with_p(a(&["cloud", "valkey", "keys", "--json"]));
                 self.spawn(target, wake, move |r| {
                     Payload::Kids(call(r, &args, LIST_TIMEOUT, None).and_then(|o| {
-                        Ok(parse::strings(&o.text, "valkey keys")?
+                        Ok(read(&args, parse::strings(&o.text, "valkey keys"))?
                             .into_iter()
                             .map(|k| Built::leaf(&k, "", Item::ValkeyKey { key: k.clone() }))
                             .collect())
@@ -1832,7 +2140,7 @@ impl KludgeSource {
                 let args = with_p(args);
                 self.spawn(target, wake, move |r| {
                     Payload::Kids(call(r, &args, LIST_TIMEOUT, None).and_then(|o| {
-                        Ok(parse::strings(&o.text, "vault ls")?
+                        Ok(read(&args, parse::strings(&o.text, "vault ls"))?
                             .into_iter()
                             .map(|p| {
                                 let short =
@@ -1851,9 +2159,14 @@ impl KludgeSource {
             Item::Db => {
                 let args = a(&["db", "list"]);
                 self.spawn(target, wake, move |r| {
-                    Payload::Kids(
-                        call(r, &args, LIST_TIMEOUT, None).map(|o| parse::db_tables(&o.text)),
-                    )
+                    Payload::Kids(call(r, &args, LIST_TIMEOUT, None).and_then(|o| {
+                        let tables = parse::db_tables(&o.text);
+                        // Text it has no table line in is not "no tables".
+                        if tables.is_empty() && !o.text.trim().is_empty() {
+                            return read(&args, Err("no table lines in `db list`".into()));
+                        }
+                        Ok(tables)
+                    }))
                 });
             }
             _ => {
@@ -1872,11 +2185,14 @@ impl KludgeSource {
             ran: None,
             cancel: None,
             results: None,
+            parts: HashMap::new(),
+            answer: None,
         })
     }
 
-    /// A query level: debounce what is typed, then run the verb on it,
-    /// killing the call it replaces.
+    /// A query level: debounce what is typed, then run the verb on it
+    /// (Ask Kludge…: its parts side by side), killing the calls it
+    /// replaces.
     fn drive_query(&mut self, node: usize, kind: QueryKind, q: &str, wake: &Waker) {
         if kind == QueryKind::ImportFile {
             self.drive_import(node, q);
@@ -1887,7 +2203,7 @@ impl KludgeSource {
                 .queries
                 .get(&node)
                 .and_then(|s| s.results.as_ref())
-                .is_some_and(|(rq, _)| rq == q);
+                .is_some_and(|h| h.q == q);
             if !q.is_empty() && !have {
                 let id = self.insert(Built::leaf(
                     &format!("kludge kg {} {q}", verb.word()),
@@ -1897,9 +2213,20 @@ impl KludgeSource {
                         arg: q.to_string(),
                     },
                 ));
-                self.query_state(node).results = Some((q.to_string(), Ok(vec![id])));
+                self.query_state(node).results = Some(Hits {
+                    q: q.to_string(),
+                    rows: Ok(vec![Found {
+                        node: id,
+                        kind: String::new(),
+                        score: None,
+                    }]),
+                    note: None,
+                });
             }
             return;
+        }
+        if kind == QueryKind::Ask && !q.is_empty() {
+            self.ask_verb_known(wake);
         }
         let debounce = kind.debounce().mul_f32(self.debounce_scale);
         let st = self.query_state(node);
@@ -1931,16 +2258,46 @@ impl KludgeSource {
         let flag = Arc::new(AtomicBool::new(false));
         st.cancel = Some(flag.clone());
         st.ran = Some(q.to_string());
+        st.parts.clear();
+        st.answer = None;
+        if kind != QueryKind::Ask {
+            self.search_call(node, kind, None, q, &flag, wake);
+            return;
+        }
+        for part in AskPart::ALL {
+            self.search_call(node, part.kind(), Some(part), q, &flag, wake);
+        }
+        let answer = self.insert(Built::leaf(
+            "Answer",
+            "Enter asks Kludge: a model answers from your notes and code",
+            Item::Answer { q: q.to_string() },
+        ));
+        self.query_state(node).answer = Some(answer);
+    }
+
+    /// One search on a thread: `kind`'s verb on `q` (for `part` of Ask
+    /// Kludge…), its hits and stderr note. A code search that found
+    /// nothing says so when nothing is indexed (`kg roots`).
+    fn search_call(
+        &self,
+        node: usize,
+        kind: QueryKind,
+        part: Option<AskPart>,
+        q: &str,
+        flag: &Arc<AtomicBool>,
+        wake: &Waker,
+    ) {
         let args = kind.args(q);
         let warm = self.warm.clone();
         let embeds = kind.embeds();
-        let q = q.to_string();
-        let parse: fn(&str) -> Result<Vec<Built>, String> = match kind {
-            QueryKind::NotesText | QueryKind::NotesRelated => parse::note_hits,
-            QueryKind::KgSearch => parse::kg_hits,
-            _ => parse::kg_symbols,
+        let parse = kind.parse();
+        let flag = flag.clone();
+        let target = Target::Query {
+            node,
+            q: q.to_string(),
+            part,
         };
-        self.spawn(Target::Query { node, q }, wake, move |r| {
+        self.spawn(target, wake, move |r| {
             let timeout = if embeds && !warm.load(Ordering::Relaxed) {
                 EMBED_FIRST
             } else if embeds {
@@ -1952,7 +2309,42 @@ impl KludgeSource {
             if embeds && out.is_ok() {
                 warm.store(true, Ordering::Relaxed);
             }
-            Payload::Kids(out.and_then(|o| parse(&o.text)))
+            Payload::Hits(out.and_then(|o| {
+                let hits = read(&args, parse(&o.text))?;
+                let mut note = parse::stderr_note(&o.stderr);
+                if hits.is_empty() && note.is_none() && kind.code() {
+                    note = nothing_indexed(r);
+                }
+                Ok((hits, note))
+            }))
+        });
+    }
+
+    /// Ask once per run whether this Kludge has `ask` (`ask --help`: an
+    /// older one says `unknown argument "ask"`).
+    fn ask_verb_known(&mut self, wake: &Waker) {
+        if self.ask_asked {
+            return;
+        }
+        self.ask_asked = true;
+        let args = vec!["ask".to_string(), "--help".to_string()];
+        self.spawn(Target::AskVerb, wake, move |r| {
+            let t = Instant::now();
+            let (code, out) = r.run(&args, LIST_TIMEOUT, None);
+            say!(
+                "kludge: ask --help exit {} in {} ms",
+                code.map_or("none".into(), |c| c.to_string()),
+                t.elapsed().as_millis()
+            );
+            let said = match out {
+                Ok(o) => format!("{}{}", o.text, o.stderr),
+                Err(Failure::Exit(e)) => e,
+                Err(_) => return Payload::AskVerb(false),
+            };
+            let t = parse::strip_ansi(&said).to_lowercase();
+            Payload::AskVerb(
+                !(t.contains("unknown argument \"ask\"") || t.contains("unknown subcommand")),
+            )
         });
     }
 
@@ -2034,7 +2426,7 @@ impl KludgeSource {
         self.spawn(Target::DbPage { node: n, seq }, wake, move |r| {
             Payload::DbPage(
                 call(r, &args, LIST_TIMEOUT, Some(&flag))
-                    .and_then(|o| parse::db_page(&o.text, &name)),
+                    .and_then(|o| read(&args, parse::db_page(&o.text, &name))),
             )
         });
     }
@@ -2230,21 +2622,159 @@ impl KludgeSource {
         if q.is_empty() {
             return vec![Self::info(kind.prompt(), INFO_ID)];
         }
-        match self.queries.get(&n).and_then(|s| s.results.as_ref()) {
-            Some((rq, Ok(ids))) if rq == q => {
-                if ids.is_empty() {
-                    vec![Self::info("no hits", INFO_ID)]
-                } else {
-                    ids.iter()
-                        .map(|&i| self.row(i, None, String::new()))
-                        .collect()
+        if kind == QueryKind::Ask {
+            return self.ask_rows(n, q);
+        }
+        let hits = self
+            .queries
+            .get(&n)
+            .and_then(|s| s.results.as_ref())
+            .filter(|h| h.q == q);
+        match hits {
+            Some(h) => {
+                let mut out = Vec::new();
+                self.hits_rows(h, kind.embeds(), None, &mut out, |_| String::new());
+                out
+            }
+            None => vec![Self::info("searching…", INFO_ID)],
+        }
+    }
+
+    /// A dim row saying why a search shows nothing (or what it fell back
+    /// from); one of an embedding search offers `kludge embeddings
+    /// check` (Enter runs it).
+    fn why_row(&self, text: &str, check: bool) -> Row {
+        if !check {
+            return Self::info(text, INFO_ID);
+        }
+        Row::Node {
+            source: SourceId::Kludge,
+            text: String::new(),
+            hint: format!("{text}   Enter: check embeddings"),
+            tag: String::new(),
+            id: self.check as u64,
+            child: None,
+            dim: true,
+        }
+    }
+
+    /// A search's rows into `out`: Kludge's note first (dim), then the
+    /// hits tagged by `tag`; an error, or nothing, says so. `group`
+    /// names the rows' group in those lines (Ask Kludge…).
+    fn hits_rows(
+        &self,
+        h: &Hits,
+        embeds: bool,
+        group: Option<&str>,
+        out: &mut Vec<Row>,
+        tag: impl Fn(&Found) -> String,
+    ) {
+        let label = |t: &str| match group {
+            Some(g) => format!("{g}: {t}"),
+            None => t.to_string(),
+        };
+        match &h.rows {
+            Err(e) => {
+                let first = e.lines().next().unwrap_or("failed");
+                let check = embeds && e != NEEDS_NEWER && e != "cancelled";
+                out.push(self.why_row(&label(first), check));
+            }
+            Ok(rows) => {
+                if let Some(note) = &h.note {
+                    let check = embeds && parse::embed_trouble(note);
+                    out.push(self.why_row(&label(note), check));
+                } else if rows.is_empty() {
+                    out.push(self.why_row(&label("no hits"), embeds));
+                }
+                out.extend(rows.iter().map(|f| self.row(f.node, None, tag(f))));
+            }
+        }
+    }
+
+    /// Ask Kludge…'s rows for `q`: Code (`kg search`), then Notes (the
+    /// related search's, then the text search's it missed, a note both
+    /// found once), each tagged `Group · kind score`. The Answer row
+    /// (`kludge ask`) sits on top, its sources under it once it ran; with
+    /// a Kludge that has no `ask` it is a dim line at the bottom, so the
+    /// first hit stays the first row.
+    fn ask_rows(&self, n: usize, q: &str) -> Vec<Row> {
+        let Some(st) = self.queries.get(&n).filter(|s| s.ran.as_deref() == Some(q)) else {
+            return vec![Self::info("searching notes and code…", INFO_ID)];
+        };
+        let score = |f: &Found| f.score.map_or(String::new(), |s| format!(" {s:.2}"));
+        let mut out = Vec::new();
+        if self.ask_verb != Some(false)
+            && let Some(a) = st.answer
+        {
+            out.push(self.row(a, None, String::new()));
+            for f in self.answers.get(q).into_iter().flatten() {
+                let tag = format!("source · {}{}", f.kind, score(f));
+                out.push(self.row(f.node, None, tag));
+            }
+        }
+        let part = |p: AskPart| st.parts.get(&p).filter(|h| h.q == q);
+        let (code, notes) = (AskPart::Code.group(), AskPart::Related.group());
+        // Code.
+        match part(AskPart::Code) {
+            Some(h) => self.hits_rows(h, true, Some(code), &mut out, |f| {
+                format!("{code} · {}{}", f.kind, score(f))
+            }),
+            None => out.push(Self::info(&format!("{code}: searching…"), INFO_ID)),
+        }
+        // Notes: related first, then what only the text search found.
+        let note_id = |f: &Found| match &self.nodes[f.node].item {
+            Item::Note { id } => Some(id.clone()),
+            _ => None,
+        };
+        let (related, text) = (part(AskPart::Related), part(AskPart::Text));
+        let text_ids: HashSet<String> = text
+            .and_then(|h| h.rows.as_ref().ok())
+            .into_iter()
+            .flatten()
+            .filter_map(note_id)
+            .collect();
+        let mut listed = HashSet::new();
+        match related {
+            // Nothing related and nothing to say, but the text search
+            // found some: those alone.
+            Some(Hits {
+                rows: Ok(rows),
+                note: None,
+                ..
+            }) if rows.is_empty() && !text_ids.is_empty() => {}
+            Some(h) => {
+                self.hits_rows(h, true, Some(notes), &mut out, |f| {
+                    let both = note_id(f).is_some_and(|id| text_ids.contains(&id));
+                    let also = if both { " · text" } else { "" };
+                    format!("{notes} · related{}{also}", score(f))
+                });
+                for f in h.rows.iter().flatten() {
+                    listed.extend(note_id(f));
                 }
             }
-            Some((rq, Err(e))) if rq == q => {
-                vec![Self::info(e.lines().next().unwrap_or("failed"), INFO_ID)]
-            }
-            _ => vec![Self::info("searching…", INFO_ID)],
+            None => out.push(Self::info(&format!("{notes}: searching…"), INFO_ID)),
         }
+        match text {
+            Some(Hits { rows: Ok(rows), .. }) => {
+                let only: Vec<&Found> = rows
+                    .iter()
+                    .filter(|f| note_id(f).is_none_or(|id| !listed.contains(&id)))
+                    .collect();
+                out.extend(
+                    only.iter()
+                        .map(|f| self.row(f.node, None, format!("{notes} · text"))),
+                );
+            }
+            Some(h) => self.hits_rows(h, false, Some(notes), &mut out, |_| String::new()),
+            None if related.is_some() => {
+                out.push(Self::info(&format!("{notes}: searching…"), INFO_ID))
+            }
+            None => {}
+        }
+        if self.ask_verb == Some(false) {
+            out.push(Self::info(&format!("Answer: {NEEDS_NEWER}"), INFO_ID));
+        }
+        out
     }
 
     /// The node a row (or its run view) stands for (None for dim notes
@@ -2294,6 +2824,12 @@ impl KludgeSource {
             v.push(format!("{m}r reload"));
             return v;
         }
+        if *id == ASK_ID {
+            return vec!["Enter ask Kludge".into()];
+        }
+        if *dim && *id == self.check as u64 {
+            return vec!["Enter check embeddings".into()];
+        }
         if *dim {
             return if id & ERROR_ID != 0 && *id != INFO_ID {
                 vec!["Enter details".into(), format!("{m}r retry")]
@@ -2339,6 +2875,11 @@ impl KludgeSource {
             Item::Profile(_) | Item::ProfileFollow => vec!["Enter use it".into()],
             Item::Session { .. } => vec!["Enter type it there".into()],
             Item::Run { .. } => vec!["Enter run".into()],
+            Item::Answer { .. } if self.runs.contains_key(&node.item) => {
+                vec!["Enter last answer".into(), format!("{m}Enter ask again")]
+            }
+            Item::Answer { .. } => vec!["Enter ask".into()],
+            Item::EmbedCheck => vec!["Enter check embeddings".into()],
             Item::ImportCurl => vec!["Enter fill in and import".into()],
             Item::ImportPath { bruno: true, .. } => vec![
                 "Enter import".into(),
@@ -2381,6 +2922,8 @@ impl KludgeSource {
             | Item::Logout
             | Item::Preset { .. }
             | Item::Folder { .. }
+            | Item::Answer { .. }
+            | Item::EmbedCheck
             | Item::ImportPath { bruno: false, .. } => Some(Op::Run(n)),
             Item::ImportCurl => Some(Op::ImportForm),
             Item::ImportPath { bruno: true, .. } => Some(Op::Link(n)),
@@ -2410,9 +2953,12 @@ impl KludgeSource {
             Item::EnvKey { .. } => Action::Kludge(Op::EditKey(n)),
             Item::FetchAll => Action::Kludge(Op::FetchAll),
             Item::DbMore { table } => Action::Kludge(Op::More(*table)),
-            Item::IndexAll | Item::IndexRoot { .. } if self.runs.contains_key(item) => {
+            Item::IndexAll | Item::IndexRoot { .. } | Item::Answer { .. }
+                if self.runs.contains_key(item) =>
+            {
                 Action::Kludge(Op::LastRun(n))
             }
+            Item::Answer { .. } | Item::EmbedCheck => Action::Kludge(Op::Run(n)),
             Item::Session {
                 name,
                 attached,
@@ -2628,10 +3174,26 @@ impl KludgeSource {
                     IMPORT_TIMEOUT,
                 )
             }
+            Item::EmbedCheck => (
+                RunKind::Check,
+                "kludge embeddings check".into(),
+                s(&["embeddings", "check"]),
+                CHECK_TIMEOUT,
+            ),
+            Item::Answer { q } => (
+                RunKind::Ask,
+                format!("kludge ask {q}"),
+                s(&["ask", q, "--json"]),
+                ASK_TIMEOUT,
+            ),
             _ => return None,
         };
-        if matches!(kind, RunKind::Send | RunKind::Token) {
+        if matches!(kind, RunKind::Send | RunKind::Token | RunKind::Ask) {
             args.extend(p);
+        }
+        // Asked again: the sources come from the new answer.
+        if let Item::Answer { q } = &item {
+            self.answers.remove(q);
         }
         // A REAL AWS collection: the first press only arms it.
         let money = match &item {
@@ -2726,6 +3288,26 @@ impl KludgeSource {
                 }
             }
             for (err, line) in &o.lines {
+                // `kludge ask --json`: the answer's text as it comes, its
+                // sources dim below it (and as rows in Ask Kludge…).
+                if run.kind == RunKind::Ask
+                    && !*err
+                    && let Some(ev) = parse::ask_event(line)
+                {
+                    match ev {
+                        parse::AskEvent::Text(t) => spans.push(Span::plain(t)),
+                        parse::AskEvent::Source {
+                            kind,
+                            reference,
+                            score,
+                        } => {
+                            let score = score.map_or(String::new(), |s| format!("  {s:.2}"));
+                            spans.push(Span::dim(format!("\nsource  {kind}  {reference}{score}")));
+                        }
+                        parse::AskEvent::Done => spans.push(Span::plain("\n")),
+                    }
+                    continue;
+                }
                 let secret = if run.kind == RunKind::Send {
                     parse::secret_span(line)
                 } else {
@@ -2848,7 +3430,7 @@ impl KludgeSource {
                 let (part, key) = (part.clone(), key.clone());
                 self.spawn(Target::Status, wake, move |r| {
                     let got = call(r, &args, LIST_TIMEOUT, None)
-                        .and_then(|o| parse::env_entries(&o.text))
+                        .and_then(|o| read(&args, parse::env_entries(&o.text)))
                         .and_then(|list| find_value(list, &part, &key));
                     Payload::Status(match got.and_then(|v| crate::paste::copy_text(&v, false)) {
                         Ok(()) => format!("copied {key}"),
@@ -2869,7 +3451,7 @@ impl KludgeSource {
             .queries
             .get(&node)
             .and_then(|s| s.results.as_ref())
-            .is_some_and(|(rq, _)| rq == q);
+            .is_some_and(|h| h.q == q);
         if have {
             return;
         }
@@ -2891,7 +3473,19 @@ impl KludgeSource {
         } else {
             Vec::new()
         };
-        self.query_state(node).results = Some((q.to_string(), Ok(ids)));
+        let rows = ids
+            .into_iter()
+            .map(|node| Found {
+                node,
+                kind: String::new(),
+                score: None,
+            })
+            .collect();
+        self.query_state(node).results = Some(Hits {
+            q: q.to_string(),
+            rows: Ok(rows),
+            note: None,
+        });
     }
 
     /// Look in `~/Downloads` and `~/Desktop` on a thread (each time the
@@ -2920,9 +3514,13 @@ impl KludgeSource {
 
     fn import_rows(&self, n: usize, q: &str) -> Vec<Row> {
         let mut out: Vec<Row> = match self.queries.get(&n).and_then(|s| s.results.as_ref()) {
-            Some((rq, Ok(ids))) if rq == q => ids
+            Some(Hits {
+                q: rq,
+                rows: Ok(rows),
+                ..
+            }) if rq == q => rows
                 .iter()
-                .map(|&i| self.row(i, None, String::new()))
+                .map(|f| self.row(f.node, None, String::new()))
                 .collect(),
             _ => Vec::new(),
         };
@@ -3020,7 +3618,8 @@ impl KludgeSource {
         self.env_reveal = Some(profile.clone());
         let args = env_show_args(&profile, None, true);
         self.spawn(Target::EnvValues, wake, move |r| Payload::Env {
-            entries: call(r, &args, LIST_TIMEOUT, None).and_then(|o| parse::env_entries(&o.text)),
+            entries: call(r, &args, LIST_TIMEOUT, None)
+                .and_then(|o| read(&args, parse::env_entries(&o.text))),
             profile,
             revealed: true,
         });
@@ -3080,7 +3679,7 @@ impl KludgeSource {
         self.spawn(Target::Edit(seq), wake, move |r| {
             Payload::EditValue(
                 call(r, &args, LIST_TIMEOUT, None)
-                    .and_then(|o| parse::env_entries(&o.text))
+                    .and_then(|o| read(&args, parse::env_entries(&o.text)))
                     .and_then(|list| find_value(list, &p2, &k2)),
             )
         });
@@ -3317,13 +3916,22 @@ impl Source for KludgeSource {
         &[]
     }
 
-    /// Root search: the HTTP requests and the note titles loaded so far.
+    /// Root search: a row that asks Kludge (Ask Kludge… on the typed
+    /// text), then the HTTP requests and the note titles loaded so far.
     fn rows(&self, _section: usize, query: &str) -> Vec<Row> {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
             return Vec::new();
         }
-        let mut out = Vec::new();
+        let mut out = vec![Row::Node {
+            source: SourceId::Kludge,
+            text: "Ask Kludge".into(),
+            hint: "search notes and code for this".into(),
+            tag: String::new(),
+            id: ASK_ID,
+            child: None,
+            dim: false,
+        }];
         for item in [Item::Http, Item::Notes] {
             if let Some(n) = self.find(&item) {
                 let mut path = vec![self.nodes[n].text.clone()];
@@ -3345,6 +3953,11 @@ impl Source for KludgeSource {
                 id,
                 ..
             } if *id == INFO_ID => Action::Nothing,
+            Row::Node {
+                source: SourceId::Kludge,
+                id,
+                ..
+            } if *id == ASK_ID => Action::Kludge(Op::Ask),
             Row::Node {
                 source: SourceId::Kludge,
                 id,
@@ -3384,6 +3997,13 @@ impl Source for KludgeSource {
         }
         let mut out = Vec::new();
         self.search(n, &q.to_lowercase(), &mut Vec::new(), &mut out);
+        // At the top the typed text is a question too: below the menu
+        // rows it matches, what Ask Kludge… finds for it.
+        if n == 0
+            && let Some(a) = self.find(&Item::Query(QueryKind::Ask))
+        {
+            out.extend(self.ask_rows(a, q));
+        }
         out
     }
 
@@ -3460,6 +4080,11 @@ impl Source for KludgeSource {
                     text: t.clone(),
                     truncated: *trunc,
                 },
+                Some(DetailState::Spans(spans, trunc)) => Body::Rich {
+                    spans: spans.clone(),
+                    truncated: *trunc,
+                    run: None,
+                },
                 Some(DetailState::Failed(e)) => Body::Failed(e.clone()),
                 Some(DetailState::Value(v)) => value_body(v, self.revealed == Some(id)),
             },
@@ -3519,6 +4144,12 @@ impl Source for KludgeSource {
         } else {
             self.ensure(n, wake);
         }
+        // The top's search asks Kludge too (`rows_at`).
+        if n == 0
+            && let Some(a) = self.find(&Item::Query(QueryKind::Ask))
+        {
+            self.drive_query(a, QueryKind::Ask, query.trim(), wake);
+        }
     }
 
     fn visit_root(&mut self, _query: &str, wake: &Waker) {
@@ -3544,6 +4175,8 @@ impl Source for KludgeSource {
                 if let Some(s) = self.queries.get_mut(&n) {
                     s.ran = None;
                     s.results = None;
+                    s.parts.clear();
+                    s.answer = None;
                 }
             }
             _ => self.idle_below(n),
@@ -3574,10 +4207,21 @@ impl Source for KludgeSource {
             });
             return;
         }
+        // Check Kludge: the report, through the panel's runner.
+        if node.item == Item::Doctor {
+            let bin = self.bin.clone();
+            self.details.insert(id, DetailState::Loading);
+            self.spawn(Target::Detail(id), wake, move |r| {
+                let t = doctor::report_with(Some(r), Some(&bin), "in the panel");
+                Payload::Text(Ok((t, false)))
+            });
+            return;
+        }
         let p = self.pflag();
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         let mut timeout = LIST_TIMEOUT;
         let mut s3 = false;
+        let kg_verb = matches!(node.item, Item::Run { .. });
         let args = match &node.item {
             Item::Request { path } => {
                 let mut a = s(&["http", "show", path]);
@@ -3619,6 +4263,11 @@ impl Source for KludgeSource {
             if timeout == EMBED_FIRST && out.is_ok() {
                 warm.store(true, Ordering::Relaxed);
             }
+            // A `kg` verb's stderr says why it shows little (`nothing
+            // found - index a root first`): dim below its output.
+            if kg_verb {
+                return Payload::Spans(out.map(run_spans));
+            }
             Payload::Text(out.and_then(|o| {
                 if s3 {
                     if o.truncated {
@@ -3644,7 +4293,8 @@ impl Source for KludgeSource {
     }
 
     /// A token view drops its token; a revealed `http show` or DB value
-    /// goes, and a DB value at all (it can be big; Enter fetches it again).
+    /// goes, and a DB value or a Check Kludge report at all (Enter fetches
+    /// it again).
     fn close_detail(&mut self, id: u64) {
         if self.revealed == Some(id) {
             self.revealed = None;
@@ -3652,7 +4302,7 @@ impl Source for KludgeSource {
         self.details.remove(&(REVEAL_ID | id));
         if self
             .node_of(id)
-            .is_some_and(|n| matches!(n.item, Item::DbRow { .. }))
+            .is_some_and(|n| matches!(n.item, Item::DbRow { .. } | Item::Doctor))
             && id & (ERROR_ID | RUN_ID) == 0
         {
             self.details.remove(&id);
@@ -3939,6 +4589,17 @@ fn find_value(list: Vec<parse::EnvEntry>, part: &str, key: &str) -> Result<Strin
         return Err(format!("{key}: Kludge gave its mask, not its value"));
     }
     Ok(e.value)
+}
+
+/// Why a code search found nothing when Kludge said nothing: no root is
+/// indexed (`kg roots`). None when one is, or the listing failed.
+fn nothing_indexed(r: &dyn Runner) -> Option<String> {
+    let args = vec!["kg".to_string(), "roots".to_string(), "--json".to_string()];
+    let roots = call(r, &args, LIST_TIMEOUT, None)
+        .and_then(|o| read(&args, parse::kg_roots(&o.text)))
+        .ok()?;
+    (!roots.iter().any(|(_, indexed)| *indexed))
+        .then(|| "nothing indexed yet: Code index (kg) › Index".to_string())
 }
 
 fn at_elapsed(k: &Kids) -> Duration {

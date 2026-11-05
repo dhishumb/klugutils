@@ -1,0 +1,10 @@
+[
+  {
+    "collection": "Fake API",
+    "folder": "health",
+    "method": "GET",
+    "name": "GET ping",
+    "path": "Fake API/health/GET ping",
+    "url": "http://127.0.0.1:9/fake/ping"
+  }
+]
