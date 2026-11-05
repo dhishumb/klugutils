@@ -8,16 +8,16 @@ the sqlite-vec extension are compiled in.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v2.0.4             # optional: pin to the latest tagged release
+git checkout v2.0.5             # optional: pin to the latest tagged release
 ./scripts/install.sh            # builds release + installs to ~/.local/bin/issei
 ```
 
 To upgrade to a newer release:
 
 ```sh
-git fetch --tags && git checkout v2.0.4
+git fetch --tags && git checkout v2.0.5
 ./scripts/install.sh --upgrade  # replaces only the binary
-issei --version                 # → issei 2.0.4
+issei --version                 # → issei 2.0.5
 ```
 
 Each release's CHANGELOG entry has an *Upgrading* line saying whether
@@ -35,8 +35,10 @@ then is the binary swapped, by rename, so a running issei keeps its own
 file; the previous one stays as `issei.prev`. The first open keeps the
 store as it was at `issei.db.pre-<version>` (encrypted under the same
 key; the last two stay) before it migrates, and the 2.0 migration keeps
-the plaintext itself as `issei.db.rollback-1x` until `issei doctor` has
-passed (the installer's last step; it deletes the copy with one line).
+the plaintext itself as `issei.db.rollback-1x` until `issei doctor
+--apply` has passed (the installer's last step; it deletes the copy with
+one line; so does `issei doctor` typed at a terminal, while `doctor
+--json` only reports it).
 If that check fails, the previous binary is put back and so is the
 plaintext, the encrypted store the new issei made stays as
 `issei.db.failed-<version>` for a look, and the installer says why: you
@@ -126,7 +128,7 @@ All optional; issei says in place what is missing.
 |---|---|
 | `issei.db` | the store (SQLCipher; the key is in the login keychain): settings, projects, apps, env values, run history, stories, branches, agent transcripts |
 | `issei.db.pre-<version>` | the store as it was before that release first changed it, encrypted under the same key; the last two are kept |
-| `issei.db.rollback-1x` | the plaintext store from before the 2.0 migration, kept until `issei doctor` has seen the new issei open the encrypted one (then deleted); `store check` and `doctor` name it while it is there |
+| `issei.db.rollback-1x` | the plaintext store from before the 2.0 migration, kept until `issei doctor --apply` (or `doctor` at a terminal) has seen the new issei open the encrypted one (then deleted); `store check` and `doctor --json` only name it |
 | `issei.db.failed-<version>` | an encrypted store the installer set aside when its check failed after the migration; the plaintext went back in its place |
 | `db-key.age`, `db-key.age.recipient` | the store key sealed to your recovery key (`~/.config/dhishumb/recovery.pub`, from `pluck recovery create`), for `issei store recover` on another Mac |
 | `launch/<project>.json` | last generated debug attach config |
@@ -164,9 +166,10 @@ across and run `issei store recover` with the recovery secret that
   above it); fix that and run the install again.
 - **`store check` or `doctor` names a rollback copy** (`rollback copy:
   …/issei.db.rollback-1x`) — an install was interrupted between the
-  migration and its last check. Run `issei doctor`: it deletes the
-  plaintext copy once this issei has opened the store. Nothing deletes
-  it silently.
+  migration and its last check. Run `issei doctor --apply` (or `issei
+  doctor` at a terminal): it deletes the plaintext copy once this issei
+  has opened the store. `doctor --json` and `store check` only report
+  it; nothing deletes it silently.
 - **"the previous one is back … The store is back to the plaintext it
   was"** — the new issei migrated the store but failed its check right
   after; everything is as before the install, and

@@ -1797,3 +1797,58 @@ fn store_check_is_a_dry_run_that_changes_nothing() {
     assert!(v["tables"].as_u64().unwrap() > 0);
     assert_eq!(v["schema"], v["schema_wanted"]);
 }
+
+#[test]
+fn a_plain_doctor_json_never_deletes_the_rollback_copy_but_apply_does() {
+    let home = tempfile::tempdir().unwrap();
+    let issei = || {
+        let mut c = Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path());
+        c
+    };
+    issei()
+        .arg("add")
+        .arg(fixture("node-single"))
+        .assert()
+        .success();
+    // A copy left by an interrupted install (its content is not read).
+    let rollback = home.path().join("issei.db.rollback-1x");
+    std::fs::write(&rollback, b"SQLite format 3\0stand-in").unwrap();
+    // A status query (stdout is a pipe here) reports it and keeps it.
+    let v = json_of(&issei().args(["doctor", "--json"]).assert().success());
+    assert_eq!(v["store"]["rollback"], serde_json::json!(rollback), "{v}");
+    assert!(v["store"]["rollback_deleted"].is_null());
+    assert!(rollback.exists(), "doctor --json deleted the rollback copy");
+    let v = json_of(
+        &issei()
+            .args(["store", "check", "--json"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(v["rollback"], serde_json::json!(rollback));
+    assert!(rollback.exists(), "store check deleted the rollback copy");
+    // The post-check (--apply) deletes it and says so.
+    let v = json_of(
+        &issei()
+            .args(["doctor", "--apply", "--json"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(
+        v["store"]["rollback_deleted"],
+        serde_json::json!(rollback),
+        "{v}"
+    );
+    assert!(v["store"]["rollback"].is_null());
+    assert!(!rollback.exists());
+    let v = json_of(
+        &issei()
+            .args(["doctor", "--apply", "--json"])
+            .assert()
+            .success(),
+    );
+    assert!(
+        v["store"]["rollback_deleted"].is_null(),
+        "nothing left to delete"
+    );
+}

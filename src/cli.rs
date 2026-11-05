@@ -642,6 +642,8 @@ fn lint(json: bool) -> anyhow::Result<()> {
 }
 
 fn doctor(apply: bool, json: bool) -> anyhow::Result<()> {
+    use std::io::IsTerminal;
+
     use crate::work::doctor::{self, Verdict};
     let db = Db::open_default()?;
     let mut cfg = Config::load(&db)?;
@@ -655,8 +657,16 @@ fn doctor(apply: bool, json: bool) -> anyhow::Result<()> {
         applied = true;
     }
     // This issei opened the store and did its work: the post-check of
-    // an upgrade. The plaintext kept for a rollback can go now.
-    let cleared = crate::db::upgrade::clear_rollback(db.root())?;
+    // an upgrade, and the plaintext kept for a rollback can go. Only
+    // when asked (`--apply`, what install.sh runs) or by a person at a
+    // terminal: a program's `doctor --json` is a status query (Pluck's
+    // recovery status, in the background) and deletes nothing, it
+    // reports `store.rollback` instead.
+    let cleared = if apply || (!json && std::io::stdout().is_terminal()) {
+        crate::db::upgrade::clear_rollback(db.root())?
+    } else {
+        None
+    };
     if json {
         let mut v = cli_out::doctor_json(&report, &verdict, applied);
         v["store"] = cli_out::store_json(db.root());

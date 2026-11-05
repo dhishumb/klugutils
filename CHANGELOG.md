@@ -7,6 +7,25 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [2.0.5] — 2026-11-05
+
+**2.0.5** (patch): `doctor --json` is a status query and never deletes
+the rollback copy.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.0.5 && ./scripts/install.sh
+--upgrade`. Nothing to run.
+
+### Changed
+- **The rollback copy is deleted only by `doctor --apply`** (what
+  `install.sh` runs as its post-check) **or by `doctor` at a
+  terminal.** A plain `issei doctor --json` (Pluck's recovery status, in
+  the background) deletes nothing and reports `store.rollback: <path>`
+  while the copy is there, so an interrupted install's plaintext is
+  still in place when the user wants it back. 2.0.4 had every doctor
+  run delete it.
+
 ## [2.0.4] — 2026-11-05
 
 **2.0.4** (patch): the 2.0 migration keeps the plaintext as
