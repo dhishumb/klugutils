@@ -37,7 +37,11 @@ One binary, three roles, picked by subcommand (`cli::parse`):
    drives launchctl)               Status and drives launchctl)
 ```
 
-Data, all under `~/.pluck/` (`$PLUCK_HOME`):
+Data, all under `~/.pluck/` (`$PLUCK_HOME`), dir 0700, files 0600
+(`umask 077` from the first line of `main`, `paths::tighten` at daemon
+start). The data key is not a file: it is the login-keychain item
+`dev.dhishumb.pluck` / `db-key` (`db-key-<12 hex>` for any other data
+dir; `crypto::resolve`). `docs/security.md` has the egress inventory.
 
 ```
 ~/.pluck/
@@ -48,10 +52,11 @@ Data, all under `~/.pluck/` (`$PLUCK_HOME`):
 │                  Keychain, service "Pluck"; a migrated ref names its old service)
 ├─ notes.json      XChaCha20-Poly1305: the notes (3.5.0); never touched by the
 │                  history cap, persist-off or `pluck clear`
-├─ .key            32-byte AEAD key, mode 0600
+├─ db-key.age      the data key sealed to the recovery recipient (3.17.0; age)
+├─ db-key.age.recipient  the recipient it was sealed to
 ├─ pluck.sock      the CLI socket, mode 0600
 ├─ pluck.lock      single-instance lock;  settings.lock: one Settings window
-├─ pluck.log(.1)   the daemon's stderr: appended, timestamped, rotated at 1 MiB
+├─ pluck.log       the daemon's stderr: appended, timestamped, kept 1 h (errors 24 h)
 └─ launchd.log     launchd's stderr for the job (output before log::install)
 ```
 
@@ -86,12 +91,14 @@ top. `grep -rni hoarder src/ build.rs tests/` should hit only
 
 ### Migration from Hoarder (`migrate.rs`)
 
-`migrate::run` runs in the daemon right after `log::install` and before
-`config::init`, the key and the store. It acts only when
+`migrate::run` runs in the daemon right after `log::install` and the
+store key (`crypto::init(Owner)`, 3.17.0), before `config::init` and the
+store. It writes everything under that key (it gets it as an argument;
+without one, no Keychain, it does nothing). It acts only when
 `~/.pluck/items.json` is missing, `~/.hoarder` exists and has no
-`MIGRATED-TO-PLUCK` marker, and never with `$PLUCK_HOME` set. It copies
-`.key` (or, if `~/.pluck` already has a different key, re-encrypts every
-file with it), converts `permanent.json` + `history.json` (or takes a
+`MIGRATED-TO-PLUCK` marker, and never with `$PLUCK_HOME` set. It
+re-encrypts every file with the new dir's key (tests without a given
+key still copy `.key`), converts `permanent.json` + `history.json` (or takes a
 2.7+ `items.json`) into `items.json`, copies `blobs/`, copies
 `secrets.json` with each ref's `service` set to `Hoarder`, and passes
 `config.json` through `config::parse` (dropped keys removed). The old
@@ -177,9 +184,14 @@ at most 103 bytes, gotcha 13), and usually `PLUCK_ISOLATED=1`:
 | `paste.rs`       | Blocking paste pipeline (worker thread): clipboard write (`set_text` / `set_image` / `set_files`) + synthesized `Cmd/Ctrl+v` via `enigo` when `paste_on_select` is on and Accessibility is trusted (else copy + focus hand-back); `put_on_clipboard` writes an item with capture suppressed |
 | `focus.rs`       | Remember the frontmost app before the panel takes focus; re-activate it before pasting (macOS + Windows) |
 | `launchagent.rs` | The LaunchAgent: `plist_xml` (pure), `label` (scratch label under `$PLUCK_HOME`), `install` (records `autostart` in config.json, then writes and loads the plist; the registered path is the canonical binary, never the `~/.local/bin` symlink) / `uninstall` / `is_installed` / `is_loaded` / `status` (`launchctl print`, parsed by `parse_print`) / `start` (bootstrap or kickstart) / `stop` (bootout) / `restart` (kickstart -k); `sync_on_startup` (reconcile with `config.autostart`), `before_quit`, `legacy_agent_loaded`; the `control_start/stop/restart` used by `pluck daemon …` and Settings; `spawn_detached`. macOS only, "unsupported" elsewhere |
-| `log.rs`         | `install()`: stderr → pipe → writer thread → `~/.pluck/pluck.log`, appended, rotated to `.1` past 1 MiB, every line timestamped to the ms; `flush()` before `_exit`/abort; `starts()` counts daemon starts for `status` |
-| `crypto.rs`      | XChaCha20-Poly1305 AEAD for the data files; key in `~/.pluck/.key` (0600); `parse_key` / `key_file_text` / `random_key` for `migrate` |
-| `paths.rs`       | All persistence paths under `~/.pluck/` (`$PLUCK_HOME` overrides), `blobs/`, the socket name; `atomic_write` (tmp → fsync → rename) |
+| `log.rs`         | `install()`: stderr → pipe → writer thread → `~/.pluck/pluck.log`, appended (0600), every line timestamped to the ms; retention (a thread: at start, then every 5 min) trims `pluck.log` and `launchd.log` in place to the last hour, ERROR and panic records to 24 h, and deletes `*.log.N`; `flush()` before `_exit`/abort; `starts()` counts daemon starts for `status` |
+| `crypto.rs`      | XChaCha20-Poly1305 AEAD for the data files. 3.17.0: the key in the login keychain (`KEY_SERVICE` `dev.dhishumb.pluck`, account from `paths::key_account`): the `Vault` trait (`Keychain`, test fakes), `resolve` (every case: the item, the one-time move of `.key` proved against `probes` before deleting it, a fresh key only for an empty dir and only in `Mode::Owner`, closed with `no_item_line` / `wrong_item_line`, never a new key over data), `init`/`state`/`available`, `KeyState` (a `Debug` that hides the key), `PLUCK_TEST_KEY` (debug builds with `$PLUCK_HOME` only), `cfg(test)` fixed key; `parse_key` / `key_file_text` / `random_key` |
+| `recovery.rs`    | 3.17.0: the master recovery key (age X25519): `recipient_path` (`$DHISHUMB_RECOVERY_PUB`, else `~/.config/dhishumb/recovery.pub`; a temp path under `cargo test`), `create_at` (create / rotate), `Status` (the shared `sealed`/`stale`/`none` shape, `line`), `seal_into`/`reseal`/`seal_on_start`, `unseal` (`UnsealError`) |
+| `transfer.rs`    | 3.17.0: `pluck store export` / `import`: the `PLUCK-EXPORT1` file (Argon2id `KDF` in the header, XChaCha20-Poly1305 with the header as AAD), `export`, `import` (staging dir, Secret values into the Keychain with undo, `--replace` keeps `before-import-<stamp>/` with `secret-values.json`), `Counts`, `SecretPlace` (`Here`), `FakeVault` for tests |
+| `storecli.rs`    | 3.17.0: `pluck doctor`, `pluck store export|import|seal|recover|forget-keychain`, `pluck recovery create|rotate|status` (the instance lock for import/recover, Kludge/Issei seal status by version, `status_lines` shared with Settings), `daemon_doctor` |
+| `secret_input.rs`| 3.17.0: a passphrase or recovery secret from `/dev/tty` with echo off, else one stdin line; `MIN_PASSPHRASE` |
+| `settings_security.rs` | 3.17.0: Settings › Security: create / rotate (press twice) / status; the secret's masked view (`Ctrl+e`, `Ctrl+c` without history, cleared on close) |
+| `paths.rs`       | All persistence paths under `~/.pluck/` (`$PLUCK_HOME` overrides; a temp dir under `cargo test`), `blobs/`, the socket name; `atomic_write` (tmp, 0600 even over a stale tmp → fsync → rename); 3.17.0: `create_private_dir` (0700), `tighten` (dirs 0700, files 0600), `default_dir`, `dir_tag` / `key_account` (the account rule) |
 
 ## Key dependencies
 
@@ -217,8 +229,8 @@ PLUCK_HOME=/tmp/pk cargo run -- status
 cargo build --release
 ```
 
-A first start creates the data dir (with `.key`) and `config.json` with
-defaults — or, for the real `~/.pluck` with a `~/.hoarder` next to it,
+A first start creates the data dir (0700), the Keychain item for its
+key and `config.json` with defaults — or, for the real `~/.pluck` with a `~/.hoarder` next to it,
 migrates that first.
 
 ```bash
@@ -226,6 +238,28 @@ cargo test                  # unit tests: store insert/dedupe/cap, ipc, cli pars
 cargo test -- --ignored     # macOS: real daemon in a scratch PLUCK_HOME, driven by the CLI
 pluck --version             # prints the version and exits; used by the installer's smoke test
 ```
+
+Release gates, all five before a version is tagged:
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo check --target x86_64-pc-windows-gnu
+./scripts/audit.sh          # cargo audit --deny warnings; ignores only what .cargo/audit.toml lists, with a reason
+```
+
+`cargo test --test keychain_scratch -- --ignored` (3.17.0, macOS GUI
+session) runs the store verbs against the real login keychain under
+scratch accounts only (`db-key-<hex>`), with a scratch
+`DHISHUMB_RECOVERY_PUB`: a daemon makes A's key, `recovery create`,
+`store seal`, `store export` (a short passphrase exits 2), `store import`
+into B (a wrong passphrase first, refused, nothing written; then the
+same items as A), and `store recover` into C, which has A's files and
+sealed key but no item (a wrong secret exits 1, a non-secret 2, the
+right one writes C's item, a second run is "nothing to do"). Its drop
+guard runs `pluck store forget-keychain` for each dir and checks with
+`security find-generic-password` that every item is gone.
 
 ### Install scripts (`scripts/`)
 
@@ -385,7 +419,7 @@ cdhash and change every build. See gotcha #7.
   `crypto::encrypt(&bytes)` → `paths::atomic_write`. They fire on every
   mutation that touches the corresponding `State` slice. With
   `persist_history` off, `save_items` writes the pinned items only. Every file Pluck writes (`config.json`
-  and `.key` too) goes through `atomic_write`: `<file>.tmp` (0600),
+  and the recovery recipient too) goes through `atomic_write`: `<file>.tmp` (0600),
   fsync, rename over the old file, fsync the directory. A crash mid-save
   leaves the previous file, which still decrypts, never a truncated one.
 
@@ -1452,12 +1486,12 @@ each:
 2. **Keychain entries are bound to the binary identity**. `cargo run
    --release` produces a fresh binary on every code change; macOS
    Keychain Services refuses to hand previously-stored entries back to
-   the new binary. So we keep the **AEAD key for files** in a 0600 file at
-   `~/.pluck/.key`, not in the keychain — that survives rebuilds. The
-   individual user-defined Secrets *do* live in the keychain. For
-   installed builds, `scripts/install.sh` signs with a stable local cert
-   so the identity (and therefore the ACL match) is the same across
-   upgrades; for `cargo run` dev builds the annoyance remains.
+   the new binary. Up to 3.16 the AEAD key for files therefore lived in
+   `~/.pluck/.key`. Installed builds are signed with the stable
+   `pluck-codesign` identity, whose designated requirement survives
+   rebuilds, so since 3.17.0 the key is a Keychain item (moved there
+   from `.key` once). Dev builds run against a scratch `$PLUCK_HOME`,
+   whose item is its own (`db-key-<hex>`), or with `PLUCK_TEST_KEY`.
 
 3. **Focus restoration through unbundled launches**. When you `cargo
    run` from a terminal and the panel hides, macOS sometimes bounces
@@ -1788,7 +1822,7 @@ through base64, CLI parsing and `ls` formatting, the stability of
 clipboard-rs's PNG re-encode that image suppression relies on, the `crypto` AEAD round-trip / tamper / legacy-plaintext
 detection, `paths::atomic_write` (no `.tmp` left; a simulated kill
 between tmp write and rename leaves the old file decryptable), the log
-sink (append, rotation at 1 MiB + 1 byte, timestamp on every line), the
+sink (append, timestamp on every line) and its retention (records, ERROR/panic kept 24 h, in-place trim keeping the inode and a line appended mid-trim), the
 LaunchAgent plist (keys, escaping, `plutil -lint`, the real agent's
 plist byte for byte, the scratch label and its
 `EnvironmentVariables`), the `launchctl print` parser on captured
@@ -2146,8 +2180,8 @@ reach the log. It waits for the first frame (`window subrole` in the
 log) before the first `Menu`: the socket answers before the event loop
 is up, and a request then gets "the panel is not ready yet". A third
 (`note_opens_the_editor_and_history_operations_leave_notes_alone`)
-writes its own `.key` and an encrypted `notes.json` before starting the
-daemon, then checks `notes: 1 loaded`, that `pluck note` logs `panel
+writes an encrypted `notes.json` under the known `PLUCK_TEST_KEY`
+before starting the daemon, then checks `notes: 1 loaded`, that `pluck note` logs `panel
 shown (note, 8 rows)` within 2 s, that leaving a blank note creates
 nothing, that `copy` + `clear` leave `notes.json` byte for byte, that
 the note decrypts after a `kill -9` and restart, and that its text is

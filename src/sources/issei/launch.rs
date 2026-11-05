@@ -421,10 +421,19 @@ pub(super) fn run_thread(
         .lines()
         .map(|l| l.trim().trim_start_matches("issei:").trim().to_string())
         .find(|l| !l.is_empty());
+    // A store this Mac cannot open (2.0.0): its line, verbatim (it names
+    // `issei store recover` / `import`).
+    let store = if o.ok {
+        None
+    } else {
+        parse::store_closed(&o.stderr())
+    };
     let status = if o.newer && kind == RunKind::RestoreJson {
         parse::RESTORE_NEWER.to_string()
     } else if o.newer {
         NEEDS_NEWER.to_string()
+    } else if let Some(line) = store {
+        line
     } else if closed {
         format!("{title}: those runs had closed already; the list is read again")
     } else if let (true, Some(p)) = (o.ok, &o.restore) {

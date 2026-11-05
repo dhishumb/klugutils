@@ -50,6 +50,7 @@ pub const KEY_SERVICE: &str = crate::brand::DATA_KEY_SERVICE;
 /// Debug builds only, and only with `$PLUCK_HOME` set: 64 hex digits used
 /// as the key instead of the Keychain (the end-to-end tests). A release
 /// build ignores it.
+#[cfg_attr(test, allow(dead_code))]
 pub const TEST_KEY_ENV: &str = "PLUCK_TEST_KEY";
 
 /// The data files whose header proves a key: the first that exists and
@@ -220,10 +221,12 @@ pub fn probes(dir: &Path) -> Vec<(String, Vec<u8>)> {
     if let Ok(rd) = std::fs::read_dir(&blobs) {
         let mut names: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
         names.sort();
-        if let Some((p, b)) = names
-            .into_iter()
-            .find_map(|p| std::fs::read(&p).ok().filter(|b| has_magic(b)).map(|b| (p, b)))
-        {
+        if let Some((p, b)) = names.into_iter().find_map(|p| {
+            std::fs::read(&p)
+                .ok()
+                .filter(|b| has_magic(b))
+                .map(|b| (p, b))
+        }) {
             let name = p
                 .file_name()
                 .map(|n| format!("{}/{}", crate::paths::BLOBS_DIR, n.to_string_lossy()))
@@ -280,7 +283,9 @@ pub fn resolve(dir: &Path, account: &str, vault: &dyn Vault, mode: Mode) -> KeyS
                         f,
                         Source::KeyFile,
                         account,
-                        format!("the Keychain item (account {account}) is not a key; still using .key"),
+                        format!(
+                            "the Keychain item (account {account}) is not a key; still using .key"
+                        ),
                     ),
                     None => KeyState::closed(account, wrong_item_line(account)),
                 };
@@ -293,17 +298,26 @@ pub fn resolve(dir: &Path, account: &str, vault: &dyn Vault, mode: Mode) -> KeyS
                                 k,
                                 Source::Keychain,
                                 account,
-                                format!("Keychain (account {account}); deleted .key, which held the same key"),
+                                format!(
+                                    "Keychain (account {account}); deleted .key, which held the same key"
+                                ),
                             ),
                             Err(e) => KeyState::with(
                                 k,
                                 Source::Keychain,
                                 account,
-                                format!("Keychain (account {account}); could not delete .key ({e})"),
+                                format!(
+                                    "Keychain (account {account}); could not delete .key ({e})"
+                                ),
                             ),
                         }
                     } else {
-                        KeyState::with(k, Source::Keychain, account, format!("Keychain (account {account})"))
+                        KeyState::with(
+                            k,
+                            Source::Keychain,
+                            account,
+                            format!("Keychain (account {account})"),
+                        )
                     }
                 }
                 Some(f) => {
@@ -330,14 +344,19 @@ pub fn resolve(dir: &Path, account: &str, vault: &dyn Vault, mode: Mode) -> KeyS
                         KeyState::closed(account, wrong_item_line(account))
                     }
                 }
-                None if opens(&k, &probes) => {
-                    KeyState::with(k, Source::Keychain, account, format!("Keychain (account {account})"))
-                }
+                None if opens(&k, &probes) => KeyState::with(
+                    k,
+                    Source::Keychain,
+                    account,
+                    format!("Keychain (account {account})"),
+                ),
                 None => KeyState::closed(account, wrong_item_line(account)),
             }
         }
         Ok(None) => match file_key {
-            Some(f) if mode == Mode::Owner => move_into_keychain(f, &key_path, account, vault, &probes),
+            Some(f) if mode == Mode::Owner => {
+                move_into_keychain(f, &key_path, account, vault, &probes)
+            }
             Some(f) => KeyState::with(
                 f,
                 Source::KeyFile,
@@ -356,7 +375,9 @@ pub fn resolve(dir: &Path, account: &str, vault: &dyn Vault, mode: Mode) -> KeyS
                     ),
                     Err(e) => KeyState::closed(
                         account,
-                        format!("could not keep a new store key in the Keychain ({e}); the store stays closed"),
+                        format!(
+                            "could not keep a new store key in the Keychain ({e}); the store stays closed"
+                        ),
                     ),
                 }
             }
@@ -412,7 +433,9 @@ fn move_into_keychain(
             f,
             Source::Keychain,
             account,
-            format!("moved the key into the Keychain (account {account}), but could not delete .key ({e})"),
+            format!(
+                "moved the key into the Keychain (account {account}), but could not delete .key ({e})"
+            ),
         );
     }
     KeyState::with(
@@ -476,7 +499,12 @@ fn load(mode: Mode) -> KeyState {
     };
     let account = crate::paths::key_account(&dir);
     if let Some(k) = test_override() {
-        return KeyState::with(k, Source::Test, &account, format!("{TEST_KEY_ENV} (debug build)"));
+        return KeyState::with(
+            k,
+            Source::Test,
+            &account,
+            format!("{TEST_KEY_ENV} (debug build)"),
+        );
     }
     resolve(&dir, &account, &Keychain, mode)
 }
@@ -693,8 +721,15 @@ mod tests {
         assert_eq!(st.key(), Some(K));
         assert_eq!(item(&v), Some(K));
         assert!(!d.join(KEY_FILE).exists(), ".key deleted");
-        assert!(st.note.contains("checked against items.json"), "{}", st.note);
-        assert!(!st.note.contains(&key_file_text(&K)), "no key material in the note");
+        assert!(
+            st.note.contains("checked against items.json"),
+            "{}",
+            st.note
+        );
+        assert!(
+            !st.note.contains(&key_file_text(&K)),
+            "no key material in the note"
+        );
         // Next start: the item alone.
         let st = resolve(&d, ACC, &v, Mode::Owner);
         assert_eq!((st.source, st.key()), (Source::Keychain, Some(K)));
@@ -720,7 +755,11 @@ mod tests {
         let st = resolve(&d, ACC, &v, Mode::Owner);
         assert_eq!((st.source, st.key()), (Source::KeyFile, Some(K)));
         assert!(d.join(KEY_FILE).exists());
-        assert!(st.note.starts_with("could not move .key into the Keychain"), "{}", st.note);
+        assert!(
+            st.note.starts_with("could not move .key into the Keychain"),
+            "{}",
+            st.note
+        );
         let _ = std::fs::remove_dir_all(&d);
         // No Keychain at all.
         let d = data_dir("kc-fail-none", Some(&K), Some(&K));

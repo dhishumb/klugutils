@@ -100,6 +100,24 @@ pub enum Response {
     Error(String),
 }
 
+impl Response {
+    /// The variant's name: what a log or an error may say about an
+    /// unexpected answer (never its contents: an item's text, a pick).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Response::Ok => "Ok",
+            Response::Secrets { .. } => "Secrets",
+            Response::Item(_) => "Item",
+            Response::Items(_) => "Items",
+            Response::Pick(_) => "Pick",
+            Response::Cancelled => "Cancelled",
+            Response::Status { .. } => "Status",
+            Response::Text(_) => "Text",
+            Response::Error(_) => "Error",
+        }
+    }
+}
+
 /// An item as it crosses the socket.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WireItem {

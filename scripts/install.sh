@@ -386,7 +386,8 @@ Data under $DATA_DIR:
   blobs/           image items                 (encrypted)
   secrets.json     labels of keychain Secrets  (encrypted; values are in the macOS Keychain)
   notes.json       your notes                  (encrypted)
-  .key             the encryption key, mode 0600
+  db-key.age       the data key sealed to your recovery key (pluck recovery create)
+  (the data key itself is in the macOS Keychain: dev.dhishumb.pluck / db-key)
   pluck.log        the daemon's log;  pluck.sock  the CLI socket
 
 Upgrade:   git pull && ./scripts/install.sh --upgrade

@@ -504,8 +504,11 @@ fn open_plyterm(
     ));
     let go = script.with_extension("go");
     let _ = std::fs::remove_file(&go);
-    std::fs::write(&script, plyterm_script(ply, &session, &script, &go, argv))
-        .map_err(|e| format!("write {}: {e}", script.display()))?;
+    write_private(
+        &script,
+        plyterm_script(ply, &session, &script, &go, argv).as_bytes(),
+    )
+    .map_err(|e| format!("write {}: {e}", script.display()))?;
     let line = typed_line(&script);
     let begun = Instant::now();
     let mut typed = 0;
@@ -539,7 +542,7 @@ fn open_plyterm(
     }
     // Every `ply send` has returned, so nothing more reaches the terminal:
     // the script may flush it and run the command.
-    std::fs::write(&go, b"").map_err(|e| format!("write {}: {e}", go.display()))?;
+    write_private(&go, b"").map_err(|e| format!("write {}: {e}", go.display()))?;
     say!(
         "terminal: {session} started after {} ms ({typed} typed)",
         begun.elapsed().as_millis()
@@ -565,6 +568,20 @@ fn spawn_detached(bin: &Path, args: &[&str]) -> std::io::Result<()> {
     // Reap it whenever it exits, so it never lingers as a zombie.
     std::thread::spawn(move || child.wait());
     Ok(())
+}
+
+/// A new owner-only (0600) file: refused if the name exists (no
+/// following a planted link in the temp dir).
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o.open(path)?.write_all(bytes)
 }
 
 #[cfg(test)]

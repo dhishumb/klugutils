@@ -113,7 +113,7 @@ fn main() {
                 std::process::exit(1);
             }
             Ok(other) => {
-                say!("unexpected response from the daemon: {other:?}");
+                say!("unexpected response from the daemon: {}", other.kind());
                 std::process::exit(1);
             }
         },
@@ -170,7 +170,10 @@ fn run_daemon() {
     if let Some(dir) = paths::dir() {
         let n = paths::tighten(&dir);
         if n > 0 {
-            say!("modes: tightened {n} entries under {} to 0700/0600", dir.display());
+            say!(
+                "modes: tightened {n} entries under {} to 0700/0600",
+                dir.display()
+            );
         }
     }
     // The store key, before anything reads the store: the Keychain item,
@@ -411,13 +414,17 @@ fn install_panic_hook() {
             .map(|s| s.to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "(non-string payload)".into());
+        // A panic message can quote a value (a slicing panic quotes the
+        // string): quoted parts are left out of the log.
+        let msg = sources::cli::redact_quoted(&msg);
         let at = info
             .location()
             .map(|l| l.to_string())
             .unwrap_or_else(|| "unknown location".into());
         let thread = std::thread::current();
+        // `ERROR` first: the log keeps error records 24 hours (`log`).
         say!(
-            "panic: {msg} at {at} (thread {})",
+            "ERROR panic: {msg} at {at} (thread {})",
             thread.name().unwrap_or("unnamed")
         );
         eprintln!("{}", std::backtrace::Backtrace::force_capture());

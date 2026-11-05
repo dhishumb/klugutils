@@ -836,7 +836,7 @@ pub fn save_as_secret(id: u64, label: String) -> bool {
             Err(e) => say!("could not clear clipboard: {e:?}"),
         }
     }
-    say!("saved secret #{id} {label:?}");
+    say!("saved secret #{id}");
     true
 }
 

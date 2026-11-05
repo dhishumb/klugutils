@@ -480,7 +480,10 @@ mod tests {
             .expect("migrated");
         assert_eq!(r.items, 4);
         assert!(!r.key_copied);
-        assert!(!new.join(crypto::KEY_FILE).exists(), "no .key in the new dir");
+        assert!(
+            !new.join(crypto::KEY_FILE).exists(),
+            "no .key in the new dir"
+        );
         let items: Vec<Item> = serde_json::from_slice(&dec(&kc, &new.join(ITEMS_FILE))).unwrap();
         assert_eq!(items.len(), 4);
         let _ = fs::remove_dir_all(&root);
@@ -611,7 +614,9 @@ mod tests {
         // The old pair is ignored when items.json exists.
         fs::write(old.join(LEGACY_HISTORY), b"[]").unwrap();
 
-        let r = migrate_dir(&old, &new, "now", None).unwrap().expect("migrated");
+        let r = migrate_dir(&old, &new, "now", None)
+            .unwrap()
+            .expect("migrated");
         assert_eq!((r.items, r.pinned, r.blobs, r.secrets), (2, 1, 1, 0));
         assert!(!r.key_copied, "the existing key is kept");
         assert_eq!(read_key(&new.join(crypto::KEY_FILE)), Some(new_key));
@@ -644,7 +649,9 @@ mod tests {
             br#"[{"id":4,"text":"plain","captured_at":{"secs_since_epoch":1,"nanos_since_epoch":0}}]"#,
         )
         .unwrap();
-        let r = migrate_dir(&old, &new, "now", None).unwrap().expect("migrated");
+        let r = migrate_dir(&old, &new, "now", None)
+            .unwrap()
+            .expect("migrated");
         assert_eq!((r.items, r.pinned), (1, 1));
         assert_eq!(r.skipped.len(), 1);
         assert!(r.skipped[0].starts_with(LEGACY_HISTORY), "{:?}", r.skipped);

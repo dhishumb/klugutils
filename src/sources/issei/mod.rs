@@ -938,9 +938,48 @@ fn listed(
     }
 }
 
-/// `call` through Issei's `Tool`.
+/// `call` through Issei's `Tool`. A store this Mac cannot open (2.0.0's
+/// Keychain lines, `parse::store_closed`) fails with that line alone,
+/// verbatim (also when stdout came back empty), never a generic failure
+/// or an empty list.
 fn call(r: &dyn Runner, args: &[String], timeout: Duration) -> Result<String, String> {
-    cli::call(&TOOL, r, args, timeout, None).map(|o| o.text)
+    let t = Instant::now();
+    let (code, res) = r.run(args, timeout, None);
+    let closed = closed_line(&res);
+    match cli::reported(&TOOL, args, timeout, t, code, res) {
+        Ok(o) if o.text.trim().is_empty() => match parse::store_closed(&o.stderr) {
+            Some(line) => Err(line),
+            None => Ok(o.text),
+        },
+        Ok(o) => Ok(o.text),
+        Err(e) => Err(closed.unwrap_or(e)),
+    }
+}
+
+/// The store-closed line of a failed call (`parse::store_closed`).
+fn closed_line<T>(res: &Result<T, command::Failure>) -> Option<String> {
+    match res {
+        Err(command::Failure::Exit(err)) => parse::store_closed(err),
+        _ => None,
+    }
+}
+
+/// `cli::call_in` (a value on stdin), a store-closed line as `call` has it.
+fn call_in(
+    r: &dyn Runner,
+    args: &[String],
+    input: &[u8],
+    timeout: Duration,
+) -> Result<String, String> {
+    cli::call_in(&TOOL, r, args, Some(input), timeout)
+        .map(|o| o.text)
+        .map_err(|e| parse::store_closed(&e).unwrap_or(e))
+}
+
+/// A failed edit's footer: `KEY: its first line`, or a store-closed line
+/// alone (it names the fix itself).
+fn key_failed(key: &str, e: &str) -> String {
+    parse::store_closed(e).unwrap_or_else(|| format!("{key}: {}", e.lines().next().unwrap_or("")))
 }
 
 fn read<T>(args: &[String], r: Result<T, String>) -> Result<T, String> {
@@ -949,7 +988,8 @@ fn read<T>(args: &[String], r: Result<T, String>) -> Result<T, String> {
 
 /// A call whose answer is on stdout also when it exits 1 (`lint --json`
 /// with errors, 1.6.2's `restore --json` with errors): logged like
-/// `call`; Err for any other failure.
+/// `call`; Err for any other failure (a store-closed line as `call` has
+/// it).
 pub(super) fn call_stdout(
     r: &dyn Runner,
     args: &[String],
@@ -957,9 +997,11 @@ pub(super) fn call_stdout(
 ) -> Result<String, String> {
     let (code, res) = cli::answer(&TOOL, r, args, timeout, None);
     let o = res.map_err(|f| cli::failure_text(&TOOL, args, timeout, code, f))?;
-    match code {
-        Some(0) => Ok(o.text),
-        Some(1) if !o.text.trim().is_empty() => Ok(o.text),
+    let answered = !o.text.trim().is_empty();
+    match (code, parse::store_closed(&o.stderr)) {
+        (Some(0 | 1), _) if answered => Ok(o.text),
+        (_, Some(line)) => Err(line),
+        (Some(0), None) => Ok(o.text),
         _ => Err(cli::failure_text(
             &TOOL,
             args,
@@ -2706,16 +2748,16 @@ impl KeyEditor for IsseiSource {
         let input = value.as_bytes().to_vec();
         let key = e.key.clone();
         self.spawn(Target::Status, wake, move |r| {
-            let got = cli::call_in(&TOOL, r, &args, Some(&input), LIST_TIMEOUT);
+            let got = call_in(r, &args, &input, LIST_TIMEOUT);
             Payload::Saved {
                 slug,
                 status: match got {
-                    Ok(o) => json
-                        .then(|| parse::set_said(&o.text))
+                    Ok(t) => json
+                        .then(|| parse::set_said(&t))
                         .flatten()
-                        .or_else(|| parse::said(&o.text))
+                        .or_else(|| parse::said(&t))
                         .unwrap_or_else(|| format!("saved {key}")),
-                    Err(e) => format!("{key}: {}", e.lines().next().unwrap_or("")),
+                    Err(e) => key_failed(&key, &e),
                 },
             }
         });
@@ -2798,7 +2840,7 @@ impl KeyEditor for IsseiSource {
                         .flatten()
                         .or_else(|| parse::said(&t))
                         .unwrap_or_else(|| format!("deleted {key}")),
-                    Err(e) => format!("{key}: {}", e.lines().next().unwrap_or("")),
+                    Err(e) => key_failed(&key, &e),
                 },
             }
         });

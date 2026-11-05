@@ -61,7 +61,40 @@ only, and piped to each product on stdin; never argv, env, log or file.
 - On the new Mac, `--rewrite OLD=NEW` moves project roots; Pluck asks for
   the old and new home or source root and lists `missing_roots`.
 
-### Ply, Ermine, Pluck
+### Pluck 3.17.0: `pluck store …`, `pluck recovery …`
+
+- Passphrase / recovery secret: never argv/env. TTY: /dev/tty, echo
+  off (export asks twice, import once). Not a TTY: one line from stdin,
+  one trailing newline (or CRLF) dropped. Under 12 characters (export):
+  exit 2, `pluck: the passphrase needs at least 12 characters`.
+- `pluck store export <file> [--json]`: one file, 0600, temp + rename:
+  `PLUCK-EXPORT1\n`, a JSON header line (`argon2id`, `m_kib` 65536, `t`
+  3, `p` 1, salt, nonce), then XChaCha20-Poly1305 of every data file
+  (decrypted) and the Secret values; the Keychain data key is never in
+  it. Works with the daemon running. An existing `<file>`: exit 1,
+  `pluck: store export: <file> already exists`. Prints `exported: <file>
+  (<N> items (<P> pinned), <M> notes, <S> secrets, <I> images,
+  Artifactory login yes|no)`; `--json` `{"file","items","pinned",
+  "notes","secrets","images","login","secret_values_missing"}`.
+- `pluck store import <file> [--replace] [--json]`:
+  - daemon running: exit 1, `pluck: store import needs the daemon
+    stopped; run: pluck daemon stop`
+  - wrong passphrase / not an export: exit 1, `pluck: store import:
+    wrong passphrase or not a pluck export` (store untouched)
+  - data here, no `--replace`: exit 1, `pluck: store import: the store
+    already has data; use --replace (the current store is kept as
+    <path>)`
+  - `--replace`: the current files kept in
+    `<data dir>/before-import-<UTC stamp>/` (encrypted, with their Secret
+    values in `secret-values.json`, encrypted)
+  - prints `imported: <file> (<counts as above>)`; `--json`
+    `{"file", <counts>, "backup": <path|null>}`
+- Exit codes: 0 ok, 1 failure, 2 usage (and a short passphrase).
+- Order on the new Mac: `pluck daemon stop` before `store import` (a
+  started daemon makes an empty store, so an import without `--replace`
+  only works first); `pluck daemon start` after.
+
+### Ply, Ermine
 
 Pending: their reports.
 
@@ -101,3 +134,36 @@ a status `{"recovery": "sealed"|"stale"|"none", "recipient", "sealed_to",
   not open db-key.age`, `kludge: db recover: the sealed key does not open
   this store`; exit 2: `kludge: db recover: not an age secret key
   (AGE-SECRET-KEY-1...)`.
+
+### Pluck 3.17.0
+
+- Seals at daemon start when `recovery.pub` exists and the blob is
+  missing or sealed to another recipient; one log line `recovery: key
+  sealed to <recipient>`. `pluck store import` reseals too.
+- `pluck store seal [--check] [--json]`: text `recovery: sealed to <r>` |
+  `recovery: sealed to an old recipient (<old>); current is <new>` |
+  `recovery: not sealed yet; current is <r>` | `recovery: not sealed (no
+  recovery.pub)`; `--json` the shared shape. `store seal` with no
+  recovery.pub: exit 1, `pluck: store seal: no recovery key (put its
+  public half in ~/.config/dhishumb/recovery.pub)`.
+- `pluck store recover [--json]`: needs the daemon stopped (`pluck:
+  store recover needs the daemon stopped; run: pluck daemon stop`, exit
+  1). Prints `recovered: the store key is in this Mac's Keychain (account
+  <account>)` or `recovered: nothing to do, this Mac's Keychain key
+  already opens the store`; `--json` `{"account","changed"}`. Errors
+  (exit 1): `pluck: store recover: no sealed key at <path>`, `pluck:
+  store recover: that secret does not open db-key.age`, `pluck: store
+  recover: the sealed key does not open this store`; exit 2: `pluck:
+  store recover: not an age secret key (AGE-SECRET-KEY-1...)`. An item
+  whose key already opens the data is never overwritten.
+- A closed store says (log, `pluck doctor`): `the store is encrypted but
+  this Mac's Keychain has no key for it (account <account>); restore it
+  with: pluck store recover, or pluck store import <export>` and `this
+  Mac's Keychain key does not open the store (account <account>);
+  restore it with: pluck store recover, or pluck store import <export>`.
+- `pluck recovery create | rotate | status [--json]`; Settings ›
+  Security has the same three. `status` lists Pluck (its own blob), Kludge
+  (7.1.0+: `kludge db seal --check --json`, else `needs Kludge 7.1.0`),
+  Issei (2.0.0+: `issei doctor --json`'s `store.recovery`, else `needs
+  Issei 2.0.0`), Ply and Ermine (`pending their release`), each that is
+  installed.

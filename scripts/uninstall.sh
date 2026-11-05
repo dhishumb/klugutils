@@ -43,6 +43,8 @@ APP_NAME="Pluck"
 CLI="pluck"
 AGENT_LABEL="com.dhishumb.pluck"
 KEYCHAIN_SERVICE="Pluck"
+# The data files' key (3.17.0+; account db-key, db-key-<hex> for scratch dirs).
+DATA_KEY_SERVICE="dev.dhishumb.pluck"
 DATA_DIR="$HOME/.pluck"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -129,6 +131,7 @@ for d in "$DATA_DIR" "$OLD_DATA_DIR" "$OLD_APP_SUPPORT"; do
     [[ -e "$d" ]] && echo "    $d"
 done
 echo "    the Keychain items of services \"$KEYCHAIN_SERVICE\" and \"$OLD_KEYCHAIN_SERVICE\" (Secret values)"
+echo "    the Keychain items of service \"$DATA_KEY_SERVICE\" (the data key; without it no export opens here)"
 echo "    the \"$OLD_CERT\" certificate, if there is one"
 if [[ "$YES" != "1" ]]; then
     read -r -p "Delete all of that (history, pinned items, secrets, encryption keys)? [y/N] " yn
@@ -141,6 +144,7 @@ fi
 remove_paths "$DATA_DIR"
 hoarder_remove_data
 purge_keychain "$KEYCHAIN_SERVICE"
+purge_keychain "$DATA_KEY_SERVICE"
 hoarder_purge_keychain
 hoarder_remove_cert
 

@@ -60,6 +60,54 @@ pub fn version(text: &str) -> Option<(u32, u32, u32)> {
     Some((parts.next()??, parts.next()??, parts.next()??))
 }
 
+/// The first Issei whose store is sealed to the recovery key and whose
+/// `doctor --json` says so (`store.recovery`), with `issei store …`.
+pub const STORE: (u32, u32, u32) = (2, 0, 0);
+/// What `pluck recovery status` says of an Issei below `STORE`.
+pub const STORE_NEWER: &str = "needs Issei 2.0.0";
+/// How Issei 2.0.0 begins the line of a store this Mac cannot open (no
+/// Keychain key, or one that does not open it). The line names `issei
+/// store recover` and `issei store import` itself; Pluck runs neither.
+pub const STORE_CLOSED: [&str; 2] = [
+    "issei: the store is encrypted but this Mac's Keychain has no key for it",
+    "issei: this Mac's Keychain key does not open the store",
+];
+
+/// The line of a failed call's stderr saying this Mac cannot open the
+/// store (`STORE_CLOSED`), ANSI codes gone, any line of it: what a row,
+/// a detail or the footer shows verbatim in place of the failure.
+pub fn store_closed(stderr: &str) -> Option<String> {
+    super::super::cli::strip_ansi(stderr)
+        .lines()
+        .map(str::trim)
+        .find(|l| STORE_CLOSED.iter().any(|p| l.starts_with(p)))
+        .map(str::to_string)
+}
+
+/// `pluck recovery status`'s words for Issei, from `version` (`issei
+/// --version`) and, with 2.0.0 or later only, `doctor_json` (`issei
+/// doctor --json`'s stdout; None: the call failed): its
+/// `store.recovery`.
+pub fn seal_word(version: &str, doctor_json: impl FnOnce() -> Option<String>) -> String {
+    if self::version(version).is_none_or(|v| v < STORE) {
+        return STORE_NEWER.into();
+    }
+    let Some(json) = doctor_json() else {
+        return "unknown (issei doctor --json failed)".into();
+    };
+    let doctor = serde_json::from_str::<Value>(&json).ok();
+    let recovery = doctor
+        .as_ref()
+        .and_then(|v| v.get("store")?.get("recovery")?.as_str());
+    match recovery {
+        Some("sealed") => "sealed to the current key",
+        Some("stale") => "sealed to an old key (or not yet); it reseals at its next start",
+        Some("none") => "unknown (no recovery key)",
+        _ => "unknown",
+    }
+    .into()
+}
+
 /// One project of `list --json`.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 pub struct Project {
@@ -1719,6 +1767,13 @@ mod tests {
     const OUTCOME_SKIP: &str = include_str!("../testdata/issei-restore-outcomes-skip.json");
     const ENV_SET: &str = include_str!("../testdata/issei-env-set.json");
     const ENV_UNSET: &str = include_str!("../testdata/issei-env-unset.json");
+    /// 2.0.0's `doctor --json` with its `store` (written from the
+    /// contract in docs/plans/pluck-move-mac.md, not measured: 2.0.0 is
+    /// not out; fake recipient and paths).
+    const DOCTOR_20: &str = include_str!("../testdata/issei-2.0-doctor.json");
+    /// 2.0.0's two lines for a store this Mac cannot open (the contract's).
+    const NO_KEY: &str = include_str!("../testdata/issei-store-no-key.txt");
+    const WRONG_KEY: &str = include_str!("../testdata/issei-store-wrong-key.txt");
 
     #[test]
     fn the_version_is_read_from_its_line() {
@@ -1809,6 +1864,123 @@ mod tests {
         assert!(d.contains("acp command   copilot --acp   /opt/homebrew/bin/copilot"));
         assert!(d.contains("kludge store  none"));
         assert!(d.contains("→ keep: a local server answers"));
+    }
+
+    #[test]
+    fn issei_2_0s_doctor_with_its_store_reads_as_before() {
+        let d = doctor_text(DOCTOR_20).unwrap();
+        assert!(
+            d.contains("aalpaca    http://127.0.0.1:11435       8 model(s)"),
+            "{d}"
+        );
+        assert!(d.contains("ollama     http://127.0.0.1:11434       down: connection refused"));
+        assert!(d.contains("acp command   copilot --acp   /opt/homebrew/bin/copilot"));
+        assert!(d.contains("kludge store  none"));
+        assert!(d.contains("work: agent   auto"));
+        assert!(d.contains("→ keep: a local server answers"));
+        // Only `store` is new.
+        let mut v: Value = serde_json::from_str(DOCTOR_20).unwrap();
+        let store = v.as_object_mut().unwrap().remove("store").unwrap();
+        assert_eq!(store["key"]["service"], "dev.dhishumb.issei");
+        assert_eq!(doctor_text(&v.to_string()).unwrap(), d);
+    }
+
+    /// `seal_word` with a doctor answer, and whether it was asked.
+    fn seal(version: &str, doctor: Option<&str>) -> (String, bool) {
+        let asked = std::cell::Cell::new(false);
+        let w = seal_word(version, || {
+            asked.set(true);
+            doctor.map(str::to_string)
+        });
+        (w, asked.get())
+    }
+
+    /// The 2.0.0 doctor fixture with `store.recovery` set to `r`.
+    fn doctor_with(r: Value) -> String {
+        let mut v: Value = serde_json::from_str(DOCTOR_20).unwrap();
+        v["store"]["recovery"] = r;
+        v.to_string()
+    }
+
+    #[test]
+    fn the_seal_word_reads_store_recovery_from_issei_2_0s_doctor() {
+        let v = "issei 2.0.0\n";
+        assert_eq!(
+            seal(v, Some(DOCTOR_20)),
+            ("sealed to the current key".into(), true)
+        );
+        assert_eq!(
+            seal("issei 2.1.3", Some(&doctor_with("stale".into()))).0,
+            "sealed to an old key (or not yet); it reseals at its next start"
+        );
+        assert_eq!(
+            seal(v, Some(&doctor_with("none".into()))).0,
+            "unknown (no recovery key)"
+        );
+        assert_eq!(
+            seal(v, None),
+            ("unknown (issei doctor --json failed)".into(), true)
+        );
+        // Unreadable, no `store`, no `recovery`, not a string, a new word.
+        let mut no_store: Value = serde_json::from_str(DOCTOR_20).unwrap();
+        no_store.as_object_mut().unwrap().remove("store");
+        let mut no_recovery: Value = serde_json::from_str(DOCTOR_20).unwrap();
+        no_recovery["store"]
+            .as_object_mut()
+            .unwrap()
+            .remove("recovery");
+        for bad in [
+            "not json".to_string(),
+            String::new(),
+            "[]".into(),
+            no_store.to_string(),
+            no_recovery.to_string(),
+            doctor_with(Value::Null),
+            doctor_with(3.into()),
+            doctor_with("resealing".into()),
+        ] {
+            assert_eq!(seal(v, Some(&bad)), ("unknown".into(), true), "{bad}");
+        }
+    }
+
+    #[test]
+    fn below_issei_2_0_the_seal_word_needs_it_and_doctor_is_not_asked() {
+        for v in ["issei 1.8.0\n", "issei 1.99.99", "issei", "", "not issei"] {
+            assert_eq!(
+                seal(v, Some(DOCTOR_20)),
+                ("needs Issei 2.0.0".into(), false),
+                "{v:?}"
+            );
+        }
+        // A 2.0.0 pre-release is 2.0.0 (as `version` reads it).
+        assert!(seal("issei 2.0.0-rc.1", Some(DOCTOR_20)).1);
+    }
+
+    #[test]
+    fn a_closed_store_is_its_line_verbatim_and_anything_else_none() {
+        let no_key = NO_KEY.trim_end();
+        let wrong = WRONG_KEY.trim_end();
+        assert_eq!(
+            store_closed(NO_KEY).as_deref(),
+            Some(
+                "issei: the store is encrypted but this Mac's Keychain has no key for it \
+                 (account db-key); restore it with: issei store recover, or issei store \
+                 import <export>"
+            )
+        );
+        assert_eq!(store_closed(WRONG_KEY).as_deref(), Some(wrong));
+        // Any line of it, coloured or indented.
+        let noisy = format!("recovery: key sealed to age1x\n\u{1b}[31m  {no_key}\u{1b}[0m\nmore\n");
+        assert_eq!(store_closed(&noisy).as_deref(), Some(no_key));
+        for other in [
+            "",
+            "issei: no project `nope`\n",
+            "error: unrecognized subcommand 'store'\n",
+            "issei: store import: that passphrase does not open x.issei\n",
+            "the store is encrypted but this Mac's Keychain has no key for it\n",
+        ] {
+            assert_eq!(store_closed(other), None, "{other:?}");
+        }
     }
 
     #[test]

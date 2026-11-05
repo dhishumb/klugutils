@@ -1,0 +1,1 @@
+kludge: the store key is in the macOS Keychain, which is unavailable here (access denied); the store stays closed

@@ -393,13 +393,34 @@ tests and scratch daemons):
 | `secrets.json` | Secret labels (values are in the Keychain, service `Pluck`) | yes |
 | `notes.json` | Notes (label, body, times); never touched by history operations | yes |
 | `artifactory.json` | The Artifactory user ID and password (or API key), mode 0600 | yes |
-| `.key` | The XChaCha20-Poly1305 key, mode 0600 | — |
+| `db-key.age`, `db-key.age.recipient` | The data key sealed to your recovery key (only after `pluck recovery create`) | age |
+| `before-import-<stamp>/` | What `pluck store import --replace` set aside | yes |
 | `pluck.sock` | The CLI's socket, mode 0600 | — |
-| `pluck.log` | The daemon's log: appended, timestamped, rotated at 1 MiB | — |
-| `launchd.log` | launchd's own output for the job (normally empty) | — |
+| `pluck.log` | The daemon's log: appended, timestamped, the last hour kept (errors a day) | — |
+| `launchd.log` | launchd's own output for the job (normally empty; kept like `pluck.log`) | — |
 | `pluck.lock`, `settings.lock` | Single-instance locks | — |
 
 The LaunchAgent is `~/Library/LaunchAgents/com.dhishumb.pluck.plist`.
+The data key (32 random bytes, XChaCha20-Poly1305) is in the login
+keychain, service `dev.dhishumb.pluck`, account `db-key`; there is no
+key file (3.17.0 moved the old `.key` there on its first start). The
+data dir is 0700 and every file in it 0600. What leaves Pluck, and how
+it is protected: `docs/security.md`.
+
+### A new Mac, a lost Keychain
+
+```bash
+pluck recovery create            # once: prints a recovery key to keep offline
+pluck store export ~/pluck.export   # asks a passphrase twice (12+ characters)
+# on the new Mac, after installing Pluck:
+pluck daemon stop
+pluck store import ~/pluck.export   # the passphrase; then: pluck daemon start
+# the Keychain item lost, ~/.pluck still there:
+pluck daemon stop && pluck store recover   # the recovery key, typed (hidden)
+```
+
+`pluck doctor` says where the key is, whether the files are owner-only,
+the recovery seal and the daemon's counts, never any data.
 
 ## Windows
 

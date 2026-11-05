@@ -1,5 +1,154 @@
 # Changelog
 
+## v3.17.0 — 2026-11-05
+
+The security pass shared by every product (`docs/plans/security-baseline.md`).
+Pluck's data key moves into the Keychain, every file under `~/.pluck` is
+owner-only, the store can move to a new Mac, and a recovery key opens it
+without the Keychain. What leaves Pluck is listed in the new
+`docs/security.md`.
+
+- **The data key is in the Keychain.** Login keychain, service
+  `dev.dhishumb.pluck`, account `db-key`. There is no key file any more.
+  At the first start of 3.17.0 the daemon writes the old `~/.pluck/.key`
+  into the item, reads it back, checks that the read-back key decrypts
+  `items.json` (or another encrypted file), and only then deletes
+  `.key`. If any step fails it keeps `.key`, keeps using it, and logs
+  one line. The log line never contains key material.
+  - A data dir other than `~/.pluck` (a scratch `$PLUCK_HOME`) uses
+    account `db-key-<first 12 hex of sha256(the dir)>`, and its Secret
+    values use `<id>-<same hex>`. Tests and scratch daemons can never
+    read, overwrite or delete your items.
+  - Accessibility: the item is in the login keychain, which is never
+    iCloud synced. `WhenUnlockedThisDeviceOnly` would need the
+    data-protection keychain and an entitlement that a self-signed
+    binary cannot have.
+  - With no Keychain (an SSH session, a locked keychain), the log and
+    `pluck doctor` say so and the encrypted files stay closed. Nothing is
+    read, moved aside, swept or written, and Pluck never falls back to
+    plaintext.
+  - If the data is encrypted and there is no item, or the item does not
+    open it, Pluck makes no new key. It stays closed and says to run
+    `pluck store recover` or `pluck store import`.
+- **`pluck doctor`** shows:
+  - where the key is (Keychain, `.key` not moved yet, or CLOSED) and its
+    account;
+  - whether every file is owner-only;
+  - the recovery seal;
+  - the daemon's counts.
+  It never shows data or key material. `pluck doctor kludge` is
+  unchanged.
+- **Owner-only files.** `main` sets `umask 077` first. On every start the
+  daemon tightens `~/.pluck` and its subdirectories to 0700 and every file
+  to 0600: blobs, logs, `config.json`, `pluck.lock`, and `launchd.log`
+  (which launchd creates). `atomic_write` sets 0600 even over a stale
+  tmp file. The socket stays 0600, and every connection's peer uid is
+  checked (`getpeereid`).
+- **A new Mac.**
+  - `pluck store export FILE`: every data file plus the Secret values in
+    one file (0600). It is encrypted with XChaCha20-Poly1305 under an
+    Argon2id key from a passphrase (64 MiB, 3 passes, stored in the
+    header). The passphrase is asked twice, must be 12 characters or
+    more, and comes from the terminal with echo off or from stdin, never
+    argv or env. The Keychain key is never exported.
+  - `pluck store import FILE [--replace]` runs with the daemon stopped,
+    holding its lock. It checks the passphrase, re-encrypts under this
+    Mac's key, puts the Secret values into this Mac's Keychain, then
+    swaps the files in. It refuses when there is data already, unless
+    `--replace`, which keeps the current files in
+    `before-import-<stamp>/`, still encrypted, with their Secret values.
+    A wrong passphrase touches nothing.
+  - The messages follow Kludge 7.0's (`docs/plans/pluck-move-mac.md`).
+- **The recovery key.**
+  - `pluck recovery create` makes an age X25519 pair and prints the
+    secret `AGE-SECRET-KEY-1…` once. The secret is never stored, logged
+    or added to history. The recipient goes to
+    `~/.config/dhishumb/recovery.pub` (0600, dir 0700;
+    `$DHISHUMB_RECOVERY_PUB` overrides it). `create` refuses if a
+    recipient already exists.
+  - `rotate` replaces the pair. Old copies still open with the old key.
+  - `status` lists each installed product as sealed to the current key,
+    sealed to an old one, or unknown:
+    - Pluck, from its own `db-key.age`;
+    - Kludge 7.1.0+ through `kludge db seal --check --json`, otherwise
+      "needs Kludge 7.1.0";
+    - Issei 2.0.0+ through `issei doctor --json`'s `store.recovery`,
+      otherwise "needs Issei 2.0.0";
+    - Ply and Ermine: "pending their release".
+  - The daemon seals its data key to the recipient at every start
+    (`~/.pluck/db-key.age` and `.recipient`, 0600); `pluck store seal
+    [--check]` does it by hand.
+  - `pluck store recover` reads the secret from the terminal with echo
+    off, or as one stdin line. It opens the blob, proves the key opens the
+    files, and writes the key into the Keychain. It never replaces an item
+    that already opens the files.
+  - **Settings › Security** has the same three actions. A new secret is
+    masked: Ctrl+e reveals it, Ctrl+c copies it without it entering
+    clipboard history, and closing the view clears it. Rotate needs a
+    second press.
+- **Kludge 7.0 and Issei 2.0 say why a store is closed.** When either
+  tool cannot open its store, Pluck's views show the tool's own stderr
+  line as the row's hint instead of an empty list or "failed". That
+  covers no Keychain (for `keychain locked`, a sentence about unlocking
+  it is added), no key, and a key that does not open the store. When
+  Kludge refuses a one-time encryption, the hint is `Kludge needs a
+  restart to encrypt its store: kludge server restart`. Pluck never runs
+  `server restart`, `db recover` or `store import` itself. `pluck doctor
+  kludge` shows the same hints.
+- **Logs keep an hour.** `pluck.log` and `launchd.log` drop records
+  older than an hour, trimmed in place at start and every 5 minutes.
+  ERROR and panic records are kept for a day. The 1 MiB rotation and
+  `pluck.log.1` are gone; a 4 MiB cap remains as a safety net. The panic
+  hook now writes `ERROR panic: …`.
+- **Nothing sensitive in logs or other apps' clipboards.**
+  - A Secret's label is no longer logged.
+  - An unexpected daemon answer is logged by its kind, never its
+    contents.
+  - serde errors and panic messages are logged without their quoted
+    values.
+  - Copies kept out of history (tokens, revealed values, the recovery
+    key) are marked `org.nspasteboard.ConcealedType`, so other clipboard
+    managers skip them. They also carry Pluck's own type, which every
+    Pluck daemon skips, so a copy from the Settings window never enters
+    history either.
+  - An isolated daemon never writes the clipboard.
+- **Artifactory through curl.**
+  - `-q`: `~/.curlrc` is not read.
+  - TLS only; plain `http://` only to localhost.
+  - No login in the URL.
+  - curl's environment is only proxy, CA and locale settings.
+- Other fixes:
+  - The Plyterm temp script is 0600 and created new.
+  - `open` is run by absolute path.
+  - The installer imports the signing key for `codesign` only (no `-A`).
+    To narrow an existing `pluck-codesign` key, edit its Access Control
+    in Keychain Access.
+  - `uninstall.sh --purge` also deletes the data key's items.
+- **Dependencies.**
+  - `cargo update`; base64 0.23, global-hotkey 0.9.
+  - New: age 0.11 (0.12 adds a vulnerable crypto-bigint), argon2 0.6,
+    sha2 0.11, zeroize.
+  - `cargo audit`: 0 vulnerabilities. The memmap2, tokio and yanked
+    clipboard-win warnings are cleared by the update. Two "unmaintained"
+    build-time proc macros of age are ignored, with reasons, in
+    `.cargo/audit.toml`.
+  - `scripts/audit.sh` is the fifth release gate.
+- Under the hood:
+  - Code: `crypto::{Vault, Keychain, resolve, init, KeyState}`,
+    `paths::{key_account, dir_tag, tighten, create_private_dir}`,
+    `recovery.rs`, `transfer.rs`, `storecli.rs`, `secret_input.rs`,
+    `settings_security.rs`.
+  - `ipc::Request::Doctor` and `Response::kind`.
+  - `migrate::run` writes under the Keychain key.
+  - Unit tests use a fixed key and a temp data dir under `cargo test`.
+    They never reach the Keychain, `~/.pluck` or
+    `~/.config/dhishumb`.
+  - The end-to-end tests use `PLUCK_TEST_KEY` (debug builds with
+    `$PLUCK_HOME` only).
+  - `tests/keychain_scratch.rs` proves export, import, seal and recover
+    on the real Keychain under scratch accounts only. A drop guard
+    removes every item it made.
+
 ## v3.16.1 — 2026-11-05
 
 Pluck adopts Ply 2.8.0 (protocol 18), which answered 3.16.0's asks. With

@@ -1,0 +1,1 @@
+kludge: the store key is in the macOS Keychain, which is unavailable here (OSStatus -25308); the store stays closed

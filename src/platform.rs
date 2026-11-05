@@ -354,7 +354,7 @@ mod imp {
 
     /// Open System Settings on Privacy & Security → Accessibility.
     pub fn open_accessibility_settings() {
-        let _ = std::process::Command::new("open")
+        let _ = std::process::Command::new("/usr/bin/open")
             .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
             .spawn();
     }

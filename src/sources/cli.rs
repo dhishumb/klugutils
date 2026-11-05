@@ -423,10 +423,13 @@ pub fn call_in(
 /// the verb and the error (serde's words, never the output).
 pub fn read<T>(tool: &Tool, args: &[String], r: Result<T, String>) -> Result<T, String> {
     r.map_err(|e| {
+        // serde quotes the value it could not read (an env value, a DB
+        // row): the log keeps the shape of the error only.
         say!(
-            "{}: {}: couldn't read its answer: {e}",
+            "{}: {}: couldn't read its answer: {}",
             tool.log,
-            verb_of(args)
+            verb_of(args),
+            redact_quoted(&e)
         );
         format!("couldn't read {}'s answer ({e})", tool.name)
     })
@@ -628,6 +631,33 @@ pub fn ply_sessions(
             (name, attached, hint)
         })
         .collect()
+}
+
+/// `text` with every `"…"` and `` `…` `` span emptied (an error or a panic
+/// message quoting a value, for the log).
+pub fn redact_quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut open: Option<char> = None;
+    for c in text.chars() {
+        match open {
+            Some(q) if c == q => {
+                out.push('…');
+                out.push(c);
+                open = None;
+            }
+            Some(_) => {}
+            None => {
+                out.push(c);
+                if c == '"' || c == '`' {
+                    open = Some(c);
+                }
+            }
+        }
+    }
+    if open.is_some() {
+        out.push('…');
+    }
+    out
 }
 
 /// A first press waiting for its second (`CONFIRM`), and what it was for.

@@ -6,8 +6,8 @@
 use std::thread;
 use std::time::Duration;
 
-use clipboard_rs::common::RustImage;
 use clipboard_rs::ClipboardContent;
+use clipboard_rs::common::RustImage;
 use clipboard_rs::{Clipboard, ClipboardContext, RustImageData};
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 
@@ -114,6 +114,10 @@ const SECRET_LINGER: Duration = Duration::from_secs(30);
 /// Pluck is still the active app when the keystroke fires and the paste
 /// goes nowhere.
 pub fn paste_text(text: String, restore_focus: bool) {
+    if store::isolated() {
+        say!("isolated; not writing the system clipboard");
+        return;
+    }
     let text = store::tidy(text);
     let synth = should_synthesize();
     hand_back_focus(restore_focus);
@@ -153,6 +157,10 @@ pub fn paste_text(text: String, restore_focus: bool) {
 /// Without the synthesized keystroke the secret waits on the clipboard
 /// for the user's own ⌘v — until the clipboard changes or 30 s pass.
 pub fn paste_secret(value: String, restore_focus: bool) {
+    if store::isolated() {
+        say!("isolated; not writing the system clipboard");
+        return;
+    }
     let synth = should_synthesize();
     hand_back_focus(restore_focus);
 

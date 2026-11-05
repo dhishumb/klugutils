@@ -70,6 +70,9 @@ pub struct Fake {
     pub restored: Mutex<&'static str>,
     /// 1.8.0: `demo-api`'s own env policy, as `app set` left it.
     pub policy: Mutex<Option<String>>,
+    /// Every verb but `--version` and `--help` fails with this on stderr,
+    /// exit 1 (2.0.0's store this Mac cannot open, or another error).
+    pub broken: Mutex<Option<&'static str>>,
 }
 
 /// 1.8.0's `list --json` with `demo-api`'s policy `own` (None: inherit).
@@ -141,6 +144,9 @@ impl Runner for Fake {
         }
         if self.old {
             return fail(2, UNKNOWN_VERB);
+        }
+        if let Some(e) = *self.broken.lock().unwrap() {
+            return fail(1, e);
         }
         let policy = parse::version(self.version) >= Some(POLICY);
         match a.as_slice() {
@@ -270,6 +276,10 @@ impl Runner for Fake {
             sink(Pipe::Err, UNKNOWN_VERB.as_bytes());
             return (Some(2), Err(Failure::Exit(String::new())));
         }
+        if let Some(e) = *self.broken.lock().unwrap() {
+            sink(Pipe::Err, e.as_bytes());
+            return (Some(1), Err(Failure::Exit(String::new())));
+        }
         // No real pid: 0 is never put in the live table.
         on_pid(0);
         let lines = |t: &str, sink: &mut dyn FnMut(Pipe, &[u8])| {
@@ -321,6 +331,7 @@ pub fn fake_with(old: bool, version: &'static str) -> (IsseiSource, Arc<Fake>) {
         closed: AtomicBool::new(false),
         restored: Mutex::new(RESTORE_RUN),
         policy: Mutex::new(None),
+        broken: Mutex::new(None),
     });
     let mut k = IsseiSource::with_runner(f.clone(), PathBuf::from("/x/issei"));
     k.home = Some(PathBuf::from("/Users/me"));
@@ -2205,6 +2216,122 @@ fn before_issei_1_8_there_is_no_env_policy() {
     assert_eq!(
         k.cycle_policy(id_of(&launches[0])).as_deref(),
         Some(parse::POLICY_NEWER)
+    );
+}
+
+const STORE_NO_KEY: &str = include_str!("../testdata/issei-store-no-key.txt");
+const STORE_WRONG_KEY: &str = include_str!("../testdata/issei-store-wrong-key.txt");
+
+/// A row's error detail.
+fn failed_detail(k: &IsseiSource, row: &Row) -> String {
+    match k.detail(id_of(row)).map(|d| d.body) {
+        Some(Body::Failed(e)) => e,
+        _ => panic!("an error row"),
+    }
+}
+
+#[test]
+fn a_store_this_mac_cannot_open_says_its_line_in_each_level() {
+    let (mut k, f) = fake_with(false, "issei 2.0.0\n");
+    *f.broken.lock().unwrap() = Some(STORE_NO_KEY);
+    let line = STORE_NO_KEY.trim_end();
+    assert!(line.starts_with("issei: the store is encrypted but this Mac's Keychain"));
+    // Projects, Env, Run, Stories (`call`) and Lint (`call_stdout`): the
+    // line alone, no exit code, never an empty list or `failed`.
+    for p in [[0], [1], [2], [3], [4]] {
+        let rows = level(&mut k, &p);
+        assert_eq!(texts(&rows), [format!("({line})")], "{p:?}");
+        assert_eq!(failed_detail(&k, &rows[0]), line, "{p:?}");
+    }
+    assert!(called(&f, &["lint", "--json"]));
+    // Run › Restore after a crash.
+    *f.broken.lock().unwrap() = None;
+    k.reload(&[2]);
+    let run = level(&mut k, &[2]);
+    let restore = run
+        .iter()
+        .position(|r| texts(std::slice::from_ref(r))[0].starts_with("Restore"))
+        .expect("a Restore row");
+    *f.broken.lock().unwrap() = Some(STORE_WRONG_KEY);
+    let wrong = STORE_WRONG_KEY.trim_end();
+    assert_eq!(texts(&level(&mut k, &[2, restore])), [format!("({wrong})")]);
+    // Doctor: its detail.
+    let top = k.rows_at(&[], 0, "");
+    let Action::Detail(doc) = k.activate(&top[5]) else {
+        panic!()
+    };
+    assert_eq!(detail_text(&mut k, doc), format!("failed: {wrong}"));
+}
+
+#[test]
+fn a_store_closed_meanwhile_says_its_line_in_the_footer() {
+    let (mut k, f) = fake();
+    let p = env_keys(&mut k, 1);
+    let keys = k.rows_at(&p, 0, "");
+    let launches = level(&mut k, &[2, 2]);
+    let line = STORE_NO_KEY.trim_end();
+    *f.broken.lock().unwrap() = Some(STORE_NO_KEY);
+    // Ctrl+e: revealing the project's values.
+    assert_eq!(
+        k.toggle_env_reveal(&p, &waker()).as_deref(),
+        Some("revealing…")
+    );
+    assert_eq!(status_soon(&mut k).as_deref(), Some(line));
+    // Ctrl+n: a new key's save.
+    assert!(k.begin_new(&p, None));
+    k.name_edit("NEW_KEY").unwrap();
+    k.save_edit("fake-new-value", &waker());
+    assert_eq!(status_soon(&mut k).as_deref(), Some(line));
+    // Enter on a key: its value for the edit field (the error ends it).
+    let Action::Issei(Op::EditKey(n)) = k.activate(&keys[1]) else {
+        panic!("Enter edits")
+    };
+    k.begin_edit(n, &waker());
+    let t = Instant::now();
+    let got = loop {
+        if let Some(v) = k.take_edit_value() {
+            break v;
+        }
+        assert!(t.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(got, Err(line.to_string()));
+    // Ctrl+Backspace twice.
+    k.delete_key(id_of(&keys[1]), &waker());
+    k.delete_key(id_of(&keys[1]), &waker());
+    assert_eq!(status_soon(&mut k).as_deref(), Some(line));
+    // A launch: its view has the line, the footer the line alone.
+    let id = start(&mut k, &launches[0]).expect("a run view");
+    assert_eq!(status_soon(&mut k).as_deref(), Some(line));
+    assert!(view_text(&k, id).contains(line), "{}", view_text(&k, id));
+    assert_eq!(tag_of(&k.rows_at(&[2, 2], 0, "")[0]), "failed");
+}
+
+#[test]
+fn another_failure_reads_as_before() {
+    let (mut k, f) = fake();
+    let p = env_keys(&mut k, 1);
+    let keys = k.rows_at(&p, 0, "");
+    let launches = level(&mut k, &[2, 2]);
+    *f.broken.lock().unwrap() = Some("issei: database is locked\n");
+    k.delete_key(id_of(&keys[1]), &waker());
+    k.delete_key(id_of(&keys[1]), &waker());
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("GREETING: issei: database is locked (exit 1)")
+    );
+    start(&mut k, &launches[0]).expect("a run view");
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("issei launch demo-shop --env local --mode run: database is locked")
+    );
+    k.reload(&[]);
+    k.take_status();
+    let rows = level(&mut k, &[0]);
+    assert_eq!(texts(&rows), ["(issei: database is locked (exit 1))"]);
+    assert_eq!(
+        failed_detail(&k, &rows[0]),
+        "issei: database is locked (exit 1)"
     );
 }
 

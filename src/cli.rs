@@ -489,7 +489,10 @@ fn parse_store(rest: &[&String]) -> Result<crate::storecli::StoreCmd, UsageError
             other => return err(format!("store {verb}: unexpected argument {other:?}")),
         }
     }
-    let need_file = || file.clone().ok_or_else(|| UsageError(format!("store {verb} needs a FILE")));
+    let need_file = || {
+        file.clone()
+            .ok_or_else(|| UsageError(format!("store {verb} needs a FILE")))
+    };
     Ok(match verb.as_str() {
         "export" => StoreCmd::Export {
             file: need_file()?,
@@ -699,7 +702,7 @@ fn failure(r: Result<Response, String>) -> String {
     match r {
         Err(e) => e,
         Ok(Response::Error(e)) => e,
-        Ok(other) => format!("unexpected response from the daemon: {other:?}"),
+        Ok(other) => format!("unexpected response from the daemon: {}", other.kind()),
     }
 }
 
@@ -1257,9 +1260,15 @@ mod tests {
             }))
         );
         assert!(p(&["store", "export"]).is_err(), "needs a file");
-        assert!(p(&["store", "export", "/a", "/b"]).is_err(), "no passphrase argument");
+        assert!(
+            p(&["store", "export", "/a", "/b"]).is_err(),
+            "no passphrase argument"
+        );
         assert!(p(&["store", "export", "/a", "--replace"]).is_err());
-        assert!(p(&["store", "recover", "AGE-SECRET-KEY-1X"]).is_err(), "never in argv");
+        assert!(
+            p(&["store", "recover", "AGE-SECRET-KEY-1X"]).is_err(),
+            "never in argv"
+        );
         assert_eq!(
             p(&["store", "seal", "--check", "--json"]),
             Ok(Command::Store(StoreCmd::Seal {
@@ -1267,8 +1276,14 @@ mod tests {
                 json: true
             }))
         );
-        assert_eq!(p(&["recovery", "create"]), Ok(Command::Recovery(RecoveryCmd::Create)));
-        assert_eq!(p(&["recovery", "rotate"]), Ok(Command::Recovery(RecoveryCmd::Rotate)));
+        assert_eq!(
+            p(&["recovery", "create"]),
+            Ok(Command::Recovery(RecoveryCmd::Create))
+        );
+        assert_eq!(
+            p(&["recovery", "rotate"]),
+            Ok(Command::Recovery(RecoveryCmd::Rotate))
+        );
         assert_eq!(
             p(&["recovery", "status", "--json"]),
             Ok(Command::Recovery(RecoveryCmd::Status { json: true }))

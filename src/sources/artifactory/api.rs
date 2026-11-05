@@ -138,7 +138,10 @@ pub fn check_base(base: &str) -> Result<(), String> {
         .ok_or("artifactory_url must start with https://")?;
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     if authority.contains('@') {
-        return Err("artifactory_url must not hold a user or password; Update credentials keeps the login".into());
+        return Err(
+            "artifactory_url must not hold a user or password; Update credentials keeps the login"
+                .into(),
+        );
     }
     let host = authority
         .rsplit_once(':')

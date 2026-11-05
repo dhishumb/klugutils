@@ -1026,7 +1026,7 @@ store files itself. If the daemon is not running every command says
 | `pluck import-curl` | Open the panel on the Import curl form, with the newest curl command you copied in it. See [The Import curl form](#the-import-curl-form). |
 | `… \| pluck menu [--prompt TEXT]` | Show stdin's lines in the panel; print the picked one (exit 0), nothing on `Esc` (exit 1); errors exit 2. See [`pluck menu`](#pluck-menu). |
 | `pluck menu` | In a terminal (nothing piped in): open the launcher's root. |
-| `pluck status` | `running`, pid, uptime, item / pinned / secret counts, hotkeys, version, then `agent: installed, loaded, pid …` (the LaunchAgent) and `restarts since <first log line>: N` (daemon starts in the current `pluck.log`). Without a daemon it prints `not running` and the agent lines, and exits 1. |
+| `pluck status` | `running`, pid, uptime, item / pinned / secret counts, hotkeys, version, then `agent: installed, loaded, pid …` (the LaunchAgent) and `restarts since <time>: N` (daemon starts in the current `pluck.log`, which keeps the last hour). Without a daemon it prints `not running` and the agent lines, and exits 1. |
 | `pluck settings` | Open the Settings window (what opening Pluck.app does). |
 | `pluck daemon` | Run the daemon in this terminal (what the LaunchAgent runs). |
 | `pluck daemon install` | Write `~/Library/LaunchAgents/com.dhishumb.pluck.plist` and load it: the daemon starts now, at every login, and within 5 s of any exit. Same as Settings → Launch at login. |
@@ -1264,8 +1264,11 @@ LaunchAgent's label and plist path.
 ## Privacy & security
 
 - **History on disk is encrypted.** XChaCha20-Poly1305 with a fresh
-  24-byte random nonce per file write. Key is 32 random bytes in
-  `~/.pluck/.key` (mode `0600`).
+  24-byte random nonce per file write. The key is 32 random bytes in
+  your login keychain (service `dev.dhishumb.pluck`, account `db-key`);
+  no key file is kept (3.17.0 moves an old `~/.pluck/.key` there on its
+  first start, checks it, then deletes the file). `~/.pluck` is `0700`
+  and every file in it `0600`.
 - **Notes are encrypted the same way** (`~/.pluck/notes.json`), and
   their text is never written to the log.
 - **Your Artifactory login is encrypted the same way**
@@ -1293,9 +1296,40 @@ LaunchAgent's label and plist path.
   clipboard. Either pause capture before copying them, or use `Ctrl+s` to
   immediately move the item from history into the keychain.
 
-If you delete `~/.pluck/.key`, the encrypted files become unreadable.
-The app handles this gracefully by treating them as empty and starting
-fresh.
+Without the Keychain (an SSH session, a locked login keychain) Pluck
+says so in its log and in `pluck doctor` and leaves the encrypted files
+closed: it reads, moves and writes nothing until the Keychain is back.
+If the Keychain item is lost, or does not open the files, Pluck never
+makes a new key over them; it says to run `pluck store recover` or
+`pluck store import`.
+
+### Recovery key, moving to a new Mac
+
+- **Recovery key.** `pluck recovery create` (or Settings › Security ›
+  Create recovery key) makes a key pair and shows the secret half,
+  `AGE-SECRET-KEY-1…`, once. Write it down or keep it in a password
+  manager, offline; Pluck keeps it nowhere. In Settings it is masked:
+  `Ctrl+e` reveals it, `Ctrl+c` copies it without it entering your
+  clipboard history, closing the view clears it. The public half goes to
+  `~/.config/dhishumb/recovery.pub`, and Pluck seals its data key to it
+  (`~/.pluck/db-key.age`) at every start. `pluck recovery rotate` (press
+  Rotate twice in Settings) makes a new pair; copies sealed before still
+  open with the old secret. `pluck recovery status` lists each installed
+  product: sealed to the current key, to an old one, or unknown.
+- **The Keychain item is gone** (a password reset, a new Mac with
+  `~/.pluck` copied over): `pluck daemon stop`, then `pluck store
+  recover` and type the recovery key (it is not echoed; or pipe it as
+  one line). Pluck checks that the key opens your files before it puts
+  it into the Keychain, and never replaces an item that already does.
+- **A new Mac.** `pluck store export ~/pluck.export` writes your
+  history, images, notes, Secrets (with their values) and Artifactory
+  login into one file, encrypted with a passphrase you type twice (12
+  characters or more; never on the command line). On the new Mac:
+  `pluck daemon stop`, `pluck store import ~/pluck.export`, the
+  passphrase, `pluck daemon start`. An import refuses a Pluck that
+  already has data unless you add `--replace`, which keeps the current
+  files in `~/.pluck/before-import-<time>/`, still encrypted. A wrong
+  passphrase changes nothing.
 
 ## Troubleshooting
 
@@ -1332,8 +1366,8 @@ tccutil reset Accessibility com.dhishumb.pluck
 
 then enable it again when the dialog appears. `~/.pluck/pluck.log`
 (written by the daemon whenever its stderr is not a terminal; each
-line timestamped, kept across launches, rotated to `pluck.log.1` past
-1 MiB) says `accessibility: trusted` or `NOT trusted` at startup, and
+line timestamped, kept across launches for one hour, ERROR and panic
+lines for a day) says `accessibility: trusted` or `NOT trusted` at startup, and
 records each paste attempt.
 
 **`pluck` exits immediately with "another instance is already running".**

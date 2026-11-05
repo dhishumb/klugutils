@@ -1,0 +1,55 @@
+{
+  "acp": {
+    "command": [
+      "copilot",
+      "--acp"
+    ],
+    "path": "/opt/homebrew/bin/copilot"
+  },
+  "agent": "auto",
+  "kludge": null,
+  "servers": [
+    {
+      "error": null,
+      "models": [
+        "qwen3-32b",
+        "llama3.2-1b",
+        "llama3.1-8b",
+        "gemma4-31b",
+        "nomic-embed-text",
+        "qwen3-30b-a3b",
+        "llama3.1-8b-long",
+        "whisper-large-v3-turbo"
+      ],
+      "name": "aalpaca",
+      "ok": true,
+      "url": "http://127.0.0.1:11435"
+    },
+    {
+      "error": "connection refused",
+      "models": [],
+      "name": "ollama",
+      "ok": false,
+      "url": "http://127.0.0.1:11434"
+    }
+  ],
+  "store": {
+    "blob": "/Users/me/.issei/db-key.age",
+    "encrypted": true,
+    "key": {
+      "account": "db-key",
+      "present": true,
+      "service": "dev.dhishumb.issei"
+    },
+    "path": "/Users/me/.issei/issei.db",
+    "recipient": "age1fakerecipientnotreal0000000000000000000000000000000000000000",
+    "recovery": "sealed",
+    "sealed_to": "age1fakerecipientnotreal0000000000000000000000000000000000000000"
+  },
+  "verdict": {
+    "action": "keep",
+    "applied": false,
+    "to": null,
+    "why": "a local server answers and the ACP command is there: auto tries the server first"
+  }
+}

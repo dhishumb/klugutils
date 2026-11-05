@@ -89,13 +89,7 @@ fn tag_unless_default(canon: &Path, default: Option<&Path>) -> Option<String> {
     }
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(canon.as_os_str().as_encoded_bytes());
-    Some(
-        digest
-            .iter()
-            .take(6)
-            .map(|b| format!("{b:02x}"))
-            .collect(),
-    )
+    Some(digest.iter().take(6).map(|b| format!("{b:02x}")).collect())
 }
 
 /// Tighten the data dir on start: the dir and every subdirectory 0700,
@@ -127,9 +121,7 @@ fn tighten_unix(path: &Path, depth: usize) -> usize {
     let mode = meta.permissions().mode() & 0o777;
     let want = if ft.is_dir() { 0o700 } else { mode & 0o600 };
     let mut changed = 0;
-    if mode & 0o077 != 0
-        && fs::set_permissions(path, fs::Permissions::from_mode(want)).is_ok()
-    {
+    if mode & 0o077 != 0 && fs::set_permissions(path, fs::Permissions::from_mode(want)).is_ok() {
         changed += 1;
     }
     // Deep enough for blobs/ and an aside dir's blobs/; never follows

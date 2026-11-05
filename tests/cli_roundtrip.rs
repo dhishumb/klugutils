@@ -18,6 +18,11 @@ use std::time::{Duration, Instant};
 
 const BIN: &str = env!("CARGO_BIN_EXE_pluck");
 
+/// The store key every scratch daemon and client here uses
+/// (`PLUCK_TEST_KEY`, honoured by debug builds with `PLUCK_HOME` set), so
+/// these tests never touch the Keychain.
+const TEST_KEY_HEX: &str = "abababababababababababababababababababababababababababababababab";
+
 struct Daemon {
     child: Child,
 }
@@ -28,6 +33,7 @@ impl Daemon {
             .arg("daemon")
             .env("PLUCK_HOME", home)
             .env("PLUCK_ISOLATED", "1")
+            .env("PLUCK_TEST_KEY", TEST_KEY_HEX)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -73,6 +79,7 @@ fn pluck(home: &Path, args: &[&str], stdin: Option<&[u8]>) -> Output {
         .args(args)
         .env("PLUCK_HOME", home)
         .env("PLUCK_ISOLATED", "1")
+        .env("PLUCK_TEST_KEY", TEST_KEY_HEX)
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -133,15 +140,11 @@ fn tiny_png() -> Vec<u8> {
     png
 }
 
-/// Decrypt `items.json` with the scratch `.key`, as `crypto::decrypt` does.
+/// Decrypt `items.json` with the test key, as `crypto::decrypt` does.
 fn decrypt_items(home: &Path) -> serde_json::Value {
     use chacha20poly1305::aead::{Aead, KeyInit};
     use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-    let hex = std::fs::read_to_string(home.join(".key")).unwrap();
-    let key: Vec<u8> = (0..64)
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&hex.trim()[i..i + 2], 16).unwrap())
-        .collect();
+    let key = scratch_key(home);
     let blob = std::fs::read(home.join("items.json")).unwrap();
     assert_eq!(&blob[..6], b"HRDR1\0", "items.json is not encrypted");
     let cipher = XChaCha20Poly1305::new_from_slice(&key).unwrap();
@@ -446,9 +449,10 @@ fn menu_requests_show_wait_and_cancel() {
     let _ = std::fs::remove_dir_all(&home);
 }
 
-/// The scratch `.key` as bytes.
+/// The test key as bytes (no key file: 3.17.0 keeps none).
 fn scratch_key(home: &Path) -> Vec<u8> {
-    let hex = std::fs::read_to_string(home.join(".key")).unwrap();
+    assert!(!home.join(".key").exists(), "no key file on disk");
+    let hex = TEST_KEY_HEX;
     (0..64)
         .step_by(2)
         .map(|i| u8::from_str_radix(&hex.trim()[i..i + 2], 16).unwrap())
@@ -483,8 +487,7 @@ fn decrypt_notes(home: &Path) -> serde_json::Value {
 #[ignore = "starts a real daemon; needs a macOS GUI session"]
 fn note_opens_the_editor_and_history_operations_leave_notes_alone() {
     let home = scratch_home("n");
-    // A key of our own, so the notes file can be written before start.
-    std::fs::write(home.join(".key"), "ab".repeat(32)).unwrap();
+    // The test key is known, so the notes file can be written before start.
     let notes = br#"[{"id":3,"label":"walrus-note-label","text":"walrus body\nline two","created":1,"updated":2}]"#;
     std::fs::write(home.join("notes.json"), encrypt_for(&home, notes)).unwrap();
 
