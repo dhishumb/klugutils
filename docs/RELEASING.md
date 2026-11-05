@@ -26,6 +26,17 @@ keep the CHANGELOG entry honest.
 
 ## Steps (~15 min end-to-end)
 
+### 0. Gate: dependency audit
+
+```sh
+./scripts/audit.sh         # cargo audit --deny warnings; must exit 0
+```
+
+No RustSec advisory against `Cargo.lock`, warnings included, except the
+ones `.cargo/audit.toml` lists with a reason (see `docs/security.md`).
+A new one is fixed (`cargo update`, a bump) or, if it can't be, added
+there with its reason before the release goes out.
+
 ### 1. Bump versions
 
 Single source of truth: `[workspace.package].version` in

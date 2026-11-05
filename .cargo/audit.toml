@@ -1,0 +1,21 @@
+# Advisories `cargo audit` may report without failing scripts/audit.sh.
+# Every one is a warning (unmaintained / unsound), never a vulnerability,
+# and every one comes in through the GPU text stack (glyphon 0.6, wgpu 22,
+# cosmic-text 0.12, winit). Clearing them means moving that stack to new
+# majors, a renderer rewrite of its own. docs/security.md says the same.
+[advisories]
+ignore = [
+    # paste (unmaintained): a proc-macro, build time only, via metal <- wgpu-hal 22.
+    "RUSTSEC-2024-0436",
+    # rustybuzz (unmaintained): cosmic-text 0.12's shaper. Parses only fonts
+    # installed on this machine.
+    "RUSTSEC-2026-0206",
+    # ttf-parser (unmaintained): fontdb, ab_glyph (winit's Wayland
+    # decorations) and our own glyph-coverage probe in render.rs. Same
+    # input: local font files.
+    "RUSTSEC-2026-0192",
+    # lru (unsound in LruCache::pop with a panicking key, and IterMut):
+    # glyphon 0.6 calls only peek_lru / pop_lru on its glyph cache.
+    "RUSTSEC-2026-0253",
+    "RUSTSEC-2026-0002",
+]

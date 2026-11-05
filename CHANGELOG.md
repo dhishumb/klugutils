@@ -6,6 +6,17 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Security
+
+- **Dependencies have no known vulnerability.** `cargo audit` found 10
+  in the AI sidecar's TLS stack (quinn-proto, rustls, rustls-webpki,
+  webpki-roots) and unsound or yanked warnings for tokio and
+  clipboard-win; `cargo update` clears all of them, and postcard no
+  longer pulls the unmaintained atomic-polyfill. `scripts/audit.sh`
+  (`cargo audit --deny warnings`) is now a release gate. The warnings
+  left, all in the GPU text stack, are listed with reasons in
+  `.cargo/audit.toml` and `docs/security.md`.
+
 ## [2.8.0] — 2026-11-05
 
 ### Added
