@@ -158,6 +158,27 @@ pub enum PlatformEvent {
     Command(Vec<String>),
 }
 
+impl PlatformEvent {
+    /// The variant alone, for a log line: the payload can carry a title.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            PlatformEvent::AppLaunched(_) => "app-launched",
+            PlatformEvent::AppTerminated(_) => "app-terminated",
+            PlatformEvent::AppActivated(_) => "app-activated",
+            PlatformEvent::WindowCreated(_) => "window-created",
+            PlatformEvent::WindowDestroyed(_) => "window-destroyed",
+            PlatformEvent::WindowFocused(_) => "window-focused",
+            PlatformEvent::WindowMoved(..) => "window-moved",
+            PlatformEvent::WindowResized(..) => "window-resized",
+            PlatformEvent::WindowMinimized(..) => "window-minimized",
+            PlatformEvent::TitleChanged(..) => "title-changed",
+            PlatformEvent::ScreensChanged => "screens-changed",
+            PlatformEvent::TrustChanged(_) => "trust-changed",
+            PlatformEvent::Command(_) => "command",
+        }
+    }
+}
+
 /// One row of the status item's menu. `command` is empty for a disabled
 /// header row; `separator` rows have no title.
 #[derive(Debug, Clone, PartialEq, Default)]

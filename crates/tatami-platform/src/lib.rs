@@ -153,7 +153,7 @@ impl Shared {
                     f(ev);
                 }
             }
-            Err(_) => tracing::warn!(?ev, "event sink busy; dropped"),
+            Err(_) => tracing::warn!(event = ev.kind(), "event sink busy; dropped"),
         }
     }
 

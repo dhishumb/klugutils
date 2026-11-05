@@ -47,7 +47,7 @@ impl IpcServer {
     /// Bind and start accepting. Fails if another daemon holds the socket.
     pub fn start(path: PathBuf, tx: Sender<crate::MainMsg>, wake: Waker) -> io::Result<IpcServer> {
         if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
+            tatami_protocol::private::create_dir(dir)?;
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         }
         if path.exists() {

@@ -1,7 +1,7 @@
 //! The vocabulary shared by every tatami crate: geometry, the `Action`
 //! command set (what a keybinding runs and what the CLI sends), the IPC
 //! request/response/event types, the length-prefixed JSON frame codec, and
-//! the socket path.
+//! the socket path, and owner-only file modes.
 //!
 //! Nothing here touches macOS. Actions are parsed once, when a config or a
 //! CLI request arrives; the key path only ever clones an already-parsed
@@ -11,6 +11,7 @@ pub mod action;
 pub mod frame;
 pub mod geom;
 pub mod ipc;
+pub mod private;
 pub mod sock;
 
 pub use action::{

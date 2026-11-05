@@ -3862,3 +3862,55 @@ fn a_hidden_window_leaves_the_layout_and_rejoins_when_shown() {
     assert_eq!(t.order().len(), 2);
     assert_eq!(t.frame(h[1]).w, 500.0);
 }
+
+#[test]
+fn the_log_names_apps_by_bundle_and_never_carries_titles_or_typing() {
+    // A title is a document name, a URL, a mail subject; a key passed
+    // through is the user's typing. Neither belongs in a log file.
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buf = Buf::default();
+    let sink = buf.clone();
+    let sub = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_ansi(false)
+        .with_writer(move || sink.clone())
+        .finish();
+    tracing::subscriber::with_default(sub, || {
+        let (mut t, h) = setup(
+            vec![mon_bar("m1", 0.0)],
+            &[
+                win("com.outlook", "Re: offer letter", 0.0),
+                win("com.teams", "Standup with the board", 400.0),
+            ],
+        );
+        t.fake().set_hidden(h[1], true);
+        t.elapse(super::APP_SCAN_EVERY);
+        t.elapse(super::APP_SCAN_EVERY);
+        t.fake().set_hidden(h[1], false);
+        t.elapse(super::APP_SCAN_EVERY);
+        t.key(down(K_X, Mods::default()));
+        t.key(down(K_H, alt()));
+        t.drain();
+    });
+    let log = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("com.teams"), "{log}");
+    for secret in ["offer letter", "Standup", "keycode: 7"] {
+        assert!(!log.contains(secret), "{secret} in:\n{log}");
+    }
+    assert!(
+        log.contains("keycode: 4"),
+        "our own chord is still traced:\n{log}"
+    );
+}

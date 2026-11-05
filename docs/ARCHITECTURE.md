@@ -103,7 +103,9 @@ tatamid (all of the above)    tatami (protocol, config)
 
 - **protocol**: geometry, `Action` (the one command vocabulary, in
   AeroSpace's names), `Request`/`Response`/`IpcEvent`, the frame codec,
-  the socket path. Add a command here first. Never touches macOS.
+  the socket path, and `private` (dirs 0700, files 0600, `tighten` on
+  daemon start; `docs/security.md`). Add a command here first. Never
+  touches macOS.
 - **keymap**: chords, the keycode table, `Keymap<A>`, `KeyState`, the
   `WhichKey` clock. Generic over the action type and dependency-free,
   so every rule is tested with string actions and a fake clock.

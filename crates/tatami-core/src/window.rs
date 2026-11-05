@@ -68,6 +68,12 @@ impl Window {
     pub fn away(&self) -> bool {
         self.minimized || self.hidden
     }
+
+    /// How a log line names the window's app: its bundle id. Never the
+    /// title, which can be a document name, a URL or a mail subject.
+    pub fn app_label(&self) -> &str {
+        self.bundle_id.as_deref().unwrap_or(&self.app_name)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

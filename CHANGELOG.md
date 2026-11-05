@@ -6,6 +6,25 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Security
+
+- **Window titles are out of the log.** Lines about a window named it
+  by its title, and a title is a document name, a URL or a mail
+  subject, so the log had become a record of what was open all day. A
+  window is now named by its app's bundle id and its window number. A
+  trace log no longer records keys passed through to apps (only chords
+  tatami swallowed), and a failed `exec` no longer logs its command
+  line.
+- **tatami's files are the user's alone.** Its state, config, log and
+  socket directories were `0755` and its files (the log, `config.toml`,
+  `swap-status`) `0644`, readable by any other account on the Mac.
+  Directories are now made `0700` and files `0600`, and the daemon
+  tightens what an older install left on every start.
+  `docs/security.md` lists what tatami keeps, what it reads through
+  Accessibility, and every way data leaves it (no network, ever).
+- Dependencies updated (toml 1, nix 0.31, dirs 7, signal-hook 0.4);
+  `scripts/audit.sh` (RustSec) is a release gate and passes clean.
+
 ### Fixed
 
 - **Keys work again while an app is in macOS fullscreen, and its window

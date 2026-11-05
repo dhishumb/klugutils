@@ -790,7 +790,11 @@ impl<P: Platform> Reactor<P> {
         let d = self
             .keys
             .on_input(&self.keymap, input, now, tatami_config::mode_action);
-        tracing::trace!(?raw, swallow = d.swallow, actions = ?d.actions, mode = ?self.keys.mode(), "key");
+        // Only our own chords: a key passed through is the user's typing,
+        // and a trace log is no place for their passwords.
+        if d.swallow {
+            tracing::trace!(?raw, actions = ?d.actions, mode = ?self.keys.mode(), "key");
+        }
         self.key_queue
             .extend(d.actions.into_iter().filter(|a| !a.is_mode_change()));
         self.set_overlay(d.overlay);
@@ -1017,7 +1021,7 @@ impl<P: Platform> Reactor<P> {
         // call whose `NoWindow` means what it says.
         while let Some(id) = self.gone.pop() {
             if let Some(m) = self.wins.get(id) {
-                tracing::info!(app = %m.w.app_name, title = %m.w.title, "window no longer exists; forgetting it");
+                tracing::info!(app = %m.w.app_label(), window = ?m.w.handle, "window no longer exists; forgetting it");
                 self.forget_window(id);
             }
         }
@@ -2589,7 +2593,12 @@ impl<P: Platform> Reactor<P> {
                 let name = self
                     .apps
                     .get(&pid)
-                    .map(|a| a.info.name.clone())
+                    .map(|a| {
+                        a.info
+                            .bundle_id
+                            .clone()
+                            .unwrap_or_else(|| a.info.name.clone())
+                    })
                     .unwrap_or_default();
                 tracing::info!(pid, app = %name, "app is gone without a terminate notification; forgetting its windows");
                 self.on_app_terminated(pid);
@@ -2618,7 +2627,7 @@ impl<P: Platform> Reactor<P> {
         for (id, h) in ours {
             if !listed(h) {
                 let m = &self.wins[id].w;
-                tracing::info!(app = %m.app_name, title = %m.title, "the window server no longer has the window; forgetting it");
+                tracing::info!(app = %m.app_label(), window = ?m.handle, "the window server no longer has the window; forgetting it");
                 self.forget_window(id);
             }
         }
@@ -2661,7 +2670,7 @@ impl<P: Platform> Reactor<P> {
             if on(m.w.handle) {
                 m.off_screen = 0;
                 if m.w.hidden {
-                    tracing::info!(app = %m.w.app_name, title = %m.w.title, "a hidden window is back on screen; tiling it again");
+                    tracing::info!(app = %m.w.app_label(), window = ?m.w.handle, "a hidden window is back on screen; tiling it again");
                     self.set_away(id, |w| w.hidden = false);
                 }
                 continue;
@@ -2671,7 +2680,7 @@ impl<P: Platform> Reactor<P> {
             }
             m.off_screen = m.off_screen.saturating_add(1);
             if m.off_screen >= HIDDEN_AFTER {
-                tracing::info!(app = %m.w.app_name, title = %m.w.title, "window is on no screen (its app hid it); taking it out of the layout");
+                tracing::info!(app = %m.w.app_label(), window = ?m.w.handle, "window is on no screen (its app hid it); taking it out of the layout");
                 self.set_away(id, |w| w.hidden = true);
             }
         }
@@ -2724,7 +2733,7 @@ impl<P: Platform> Reactor<P> {
             if self.p.window_shape(h).is_some_and(|s| !s.dialog_like()) {
                 let m = &mut self.wins[id];
                 m.shape_until = None;
-                tracing::info!(app = %m.w.app_name, title = %m.w.title, "window no longer calls itself a dialog; tiling it");
+                tracing::info!(app = %m.w.app_label(), window = ?m.w.handle, "window no longer calls itself a dialog; tiling it");
                 if self.apply_layout_arg(id, tatami_protocol::LayoutArg::Tiling) {
                     let ws = self.wins[id].ws;
                     self.relayout(ws);
@@ -3273,7 +3282,7 @@ impl<P: Platform> Reactor<P> {
                 && self.now.duration_since(at) < RAISE_ECHO_FOR
                 && let Some(w) = self.wins.get(intended)
             {
-                tracing::debug!(app = %w.w.app_name, "ignoring a parked window's focus echo after our raise");
+                tracing::debug!(app = %w.w.app_label(), "ignoring a parked window's focus echo after our raise");
                 let h = w.w.handle;
                 if self.raise_h(h) {
                     self.raise_echo.push(h);
@@ -3285,8 +3294,8 @@ impl<P: Platform> Reactor<P> {
             // browser, a call starting). Either way the user is now
             // looking for it.
             tracing::info!(
-                app = %self.wins[id].w.app_name,
-                title = %self.wins[id].w.title,
+                app = %self.wins[id].w.app_label(),
+                window = ?self.wins[id].w.handle,
                 workspace = %self.ws_name(ws),
                 "focus reached a hidden window; showing its workspace"
             );
@@ -3483,7 +3492,7 @@ impl<P: Platform> Reactor<P> {
                 // says nothing about whether the window exists; a window
                 // taken for gone on one stayed on screen, unmanaged, and
                 // the keys were dead to it.
-                tracing::debug!(app = %m.w.app_name, title = %m.w.title, "frame write failed ({e}); retrying");
+                tracing::debug!(app = %m.w.app_label(), window = ?m.w.handle, "frame write failed ({e}); retrying");
                 true
             }
         };
@@ -3623,8 +3632,8 @@ impl<P: Platform> Reactor<P> {
                     i += 1;
                 } else {
                     tracing::warn!(
-                        app = %m.w.app_name,
-                        title = %m.w.title,
+                        app = %m.w.app_label(),
+                        window = ?m.w.handle,
                         "app errors on every frame write; leaving the window until the next layout"
                     );
                     m.w.frame = actual;
@@ -3652,8 +3661,8 @@ impl<P: Platform> Reactor<P> {
                 // is learned from a parking write; the next layout of its
                 // workspace, or its next move, asks again.
                 tracing::warn!(
-                    app = %m.w.app_name,
-                    title = %m.w.title,
+                    app = %m.w.app_label(),
+                    window = ?m.w.handle,
                     got = ?actual,
                     "window will not hide"
                 );
@@ -3675,11 +3684,11 @@ impl<P: Platform> Reactor<P> {
                     h: refused(actual.h, tx.target.h),
                 };
                 if m.last_refused == Some(min) {
-                    tracing::debug!(app = %m.w.app_name, title = %m.w.title, "still refuses its frame");
+                    tracing::debug!(app = %m.w.app_label(), window = ?m.w.handle, "still refuses its frame");
                 } else {
                     tracing::warn!(
-                        app = %m.w.app_name,
-                        title = %m.w.title,
+                        app = %m.w.app_label(),
+                        window = ?m.w.handle,
                         wanted = ?tx.target,
                         got = ?actual,
                         "window refuses its frame; keeping its size"
@@ -3772,7 +3781,7 @@ impl<P: Platform> Reactor<P> {
         let ws = self.wins[id].ws;
         let was = self.wins[id].w.kind == WindowKind::NativeFullscreen;
         if full && !was {
-            tracing::info!(app = %self.wins[id].w.app_name, title = %self.wins[id].w.title, "window went native fullscreen; leaving it to macOS");
+            tracing::info!(app = %self.wins[id].w.app_label(), window = ?self.wins[id].w.handle, "window went native fullscreen; leaving it to macOS");
             self.detach(id);
             let m = &mut self.wins[id];
             m.w.kind = WindowKind::NativeFullscreen;

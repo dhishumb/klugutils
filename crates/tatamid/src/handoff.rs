@@ -58,7 +58,7 @@ pub fn status_path() -> PathBuf {
 pub fn write_status(line: &str) {
     let p = status_path();
     let tmp = p.with_extension("tmp");
-    if std::fs::write(&tmp, format!("{line}\n")).is_ok() {
+    if tatami_protocol::private::write(&tmp, format!("{line}\n").as_bytes()).is_ok() {
         let _ = std::fs::rename(&tmp, &p);
     }
 }

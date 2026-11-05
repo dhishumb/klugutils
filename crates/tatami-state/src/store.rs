@@ -29,7 +29,7 @@ pub fn save(path: &Path, state: &SavedState) -> Result<(), StoreError> {
     let dir = path
         .parent()
         .ok_or_else(|| io_err(io::Error::other("state path has no parent")))?;
-    fs::create_dir_all(dir).map_err(io_err)?;
+    tatami_protocol::private::create_dir(dir).map_err(io_err)?;
     let body = serde_json::to_vec_pretty(state).map_err(|source| StoreError::Json {
         path: path.to_path_buf(),
         source,

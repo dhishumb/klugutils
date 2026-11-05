@@ -80,7 +80,7 @@ fn write_plist(plist: &Path) -> Result<PathBuf, String> {
     let daemon = daemon_path()
         .ok_or("no `tatamid` next to this binary; install both to the same directory")?;
     let logs = log_dir();
-    let _ = fs::create_dir_all(&logs);
+    let _ = tatami_protocol::private::create_dir(&logs);
     let body = format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

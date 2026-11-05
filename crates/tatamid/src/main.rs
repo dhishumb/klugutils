@@ -120,6 +120,7 @@ fn main() {
     let wake = main_loop.waker();
     let (tx, rx) = channel::<MainMsg>();
 
+    tighten_modes();
     let sock = socket_path();
     let ipc = listen(sock.clone(), tx.clone(), wake.clone(), adopt.is_some());
     if let Err(e) = signals::start(tx.clone(), wake.clone()) {
@@ -336,6 +337,26 @@ fn listen(sock: PathBuf, tx: Sender<MainMsg>, wake: ipc::Waker, adopting: bool) 
             tracing::error!("cannot listen on {}: {e}", sock.display());
             std::process::exit(2);
         }
+    }
+}
+
+/// Our directories to 0700 and files to 0600, for installs from before
+/// tatami made them so and for the log launchd creates 0644. A path named
+/// by `TATAMI_CONFIG` or `TATAMI_SOCK` can sit in a directory of the
+/// user's, so only the file itself is touched then.
+fn tighten_modes() {
+    use tatami_protocol::private::tighten;
+    tighten(&tatami_state::paths::state_dir());
+    let config = tatami_config::config_path();
+    match config.parent() {
+        Some(dir) if std::env::var_os("TATAMI_CONFIG").is_none() => tighten(dir),
+        _ => tighten(&config),
+    }
+    if std::env::var_os("TATAMI_SOCK").is_none() {
+        tighten(&tatami_protocol::socket_dir());
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        tighten(&PathBuf::from(home).join(".tatami"));
     }
 }
 
@@ -874,7 +895,7 @@ impl Daemon {
                         .arg(&cmd)
                         .spawn()
                     {
-                        tracing::warn!("exec `{cmd}`: {e}");
+                        tracing::warn!("exec: cannot start /bin/sh: {e}");
                     }
                 }
                 // These need the Rc, so `step` acts on them after the borrow ends.
@@ -957,9 +978,9 @@ impl Daemon {
         let path = &self.config_path;
         if !path.exists() {
             if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
+                let _ = tatami_protocol::private::create_dir(dir);
             }
-            match std::fs::write(path, tatami_config::CONFIG_TEMPLATE) {
+            match tatami_protocol::private::write(path, tatami_config::CONFIG_TEMPLATE.as_bytes()) {
                 Ok(()) => tracing::info!("wrote the config template to {}", path.display()),
                 Err(e) => {
                     tracing::warn!("edit-config: cannot write {}: {e}", path.display());
@@ -973,7 +994,7 @@ impl Daemon {
             format!("{editor} '{}'", path.display())
         };
         if let Err(e) = Command::new("/bin/sh").arg("-c").arg(&cmd).spawn() {
-            tracing::warn!("edit-config: `{cmd}`: {e}");
+            tracing::warn!("edit-config: cannot start /bin/sh: {e}");
         }
     }
 
