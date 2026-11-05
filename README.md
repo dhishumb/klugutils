@@ -102,11 +102,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v1.6.1             # optional: pin to the latest tagged release
+git checkout v1.6.2             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v1.6.1 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v1.6.2 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -197,7 +197,8 @@ reading its stdout: every app's process group is killed and every
 `.env` put back before it exits. Without a terminal its text output is
 plain ASCII. `restore` only touches runs whose issei is gone (each run
 records its issei's pid and start time), so a daemon can run it at
-start; `--dry-run` shows what it would do. A program that runs issei
+start; `--dry-run` shows what it would do, and it exits 1 when a file could
+not be put back (that run stays open until it is fixed by hand). A program that runs issei
 outside a login shell sets the *launch PATH* setting once, and apps
 and pre-flight see that PATH instead of the system's.
 

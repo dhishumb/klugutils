@@ -76,12 +76,28 @@ pub fn looks_like(pid: u32, program: &str) -> bool {
             .map(|f| f.to_string_lossy().into_owned())
             .unwrap_or_default()
     };
-    let want = base(program);
+    // `argv[0]` as spawned may be a script: the kernel runs its
+    // interpreter, so `ps` shows `node /opt/homebrew/bin/npm run start`
+    // for an app spawned as `npm run start`, or `/bin/sh ./run.sh`.
+    // So the program may be any of the first tokens, by file name,
+    // with a script extension ignored (`yarn.js` is `yarn`).
+    let stem = |s: &str| -> String {
+        let b = base(s);
+        match b.rsplit_once('.') {
+            Some((head, ext))
+                if !head.is_empty() && matches!(ext, "js" | "cjs" | "mjs" | "sh" | "py" | "rb") =>
+            {
+                head.to_string()
+            }
+            _ => b,
+        }
+    };
+    let want = stem(program);
     !want.is_empty()
         && command
             .split_whitespace()
-            .next()
-            .is_some_and(|first| base(first) == want)
+            .take(4)
+            .any(|tok| stem(tok) == want)
 }
 
 /// When `pid` started, as `ps` prints it (`lstart`, to the second);
@@ -151,6 +167,42 @@ mod tests {
             Some(me.as_str())
         );
         assert_eq!(start_stamp(u32::MAX - 1), None);
+    }
+
+    #[tokio::test]
+    async fn looks_like_sees_through_a_script_s_interpreter() {
+        let d = tempfile::tempdir().unwrap();
+        let script = d.path().join("myapp");
+        std::fs::write(&script, "#!/bin/sh\nexec sleep 30\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Spawned as `./myapp`; ps shows `/bin/sh ./myapp` (then `sleep
+        // 30` once the exec happened: the leader keeps its pid).
+        let argv: Vec<String> = vec!["./myapp".into()];
+        let mut child = spawn(&argv, d.path(), &[]).unwrap();
+        let pid = child.id().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let ps = std::process::Command::new("ps")
+            .args(["-o", "command=", "-p", &pid.to_string()])
+            .output()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+        // After `exec sleep 30` the command is sleep's; before, the
+        // shell's. Either way the journaled program must be found when
+        // it is there, and `node` must not.
+        if shown.contains("myapp") {
+            assert!(looks_like(pid, "./myapp"), "{shown}");
+            assert!(looks_like(pid, "myapp.sh"), "extension ignored: {shown}");
+        }
+        assert!(
+            looks_like(pid, "sleep") || shown.contains("myapp"),
+            "{shown}"
+        );
+        assert!(!looks_like(pid, "node"), "{shown}");
+        signal_group(pid, Signal::SIGKILL);
+        let _ = child.wait().await;
     }
 
     #[tokio::test]

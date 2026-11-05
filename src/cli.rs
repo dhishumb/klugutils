@@ -674,25 +674,28 @@ fn restore(dry_run: bool, json: bool, only: &[i64]) -> anyhow::Result<()> {
     };
     if json {
         print_json(&cli_out::restore_json(&r, dry_run));
-        return Ok(());
-    }
-    if r.runs.is_empty() {
+    } else if r.runs.is_empty() {
         println!("nothing to restore");
-        return Ok(());
-    }
-    for e in &r.errors {
-        eprintln!("{e}");
-    }
-    if dry_run {
-        for p in &r.runs {
-            println!("{}", cli_out::run_plan_text(p));
-        }
-        println!(
-            "would restore {} file(s), stop {} app(s), skip {} run(s)",
-            r.files, r.stopped, r.skipped
-        );
     } else {
-        println!("{}", r.line());
+        for e in &r.errors {
+            eprintln!("{e}");
+        }
+        if dry_run {
+            for p in &r.runs {
+                println!("{}", cli_out::run_plan_text(p));
+            }
+            println!(
+                "would restore {} file(s), stop {} app(s), skip {} run(s)",
+                r.files, r.stopped, r.skipped
+            );
+        } else {
+            println!("{}", r.line());
+        }
+    }
+    // A file that could not be put back is a failure (its run stays
+    // open), whatever else went right.
+    if !r.errors.is_empty() {
+        std::process::exit(1);
     }
     Ok(())
 }

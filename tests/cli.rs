@@ -955,6 +955,7 @@ fn headless_launch_streams_json_and_sigterm_restores_env() {
     assert_eq!(v["runs"][0]["action"], "skip", "{v}");
     assert_eq!(v["runs"][0]["owner"]["pid"], child.id(), "{v}");
     assert_eq!(v["runs"][0]["owner"]["alive"], true, "{v}");
+    assert_eq!(v["runs"][0]["apps"][0]["running"], true, "{v}");
     let real = assert_cmd::Command::cargo_bin("issei")
         .unwrap()
         .env("ISSEI_HOME", home.path())
@@ -1072,6 +1073,55 @@ fn headless_launch_tears_down_when_its_parent_dies() {
 }
 
 #[test]
+fn restore_reports_a_file_it_could_not_put_back_and_exits_1() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let target = work.path().join(".env");
+    std::fs::write(&target, "ORIGINAL=1\n").unwrap();
+    let b = issei::launch::envwrite::write_with_backup(&target, "RUN=1\n").unwrap();
+    let db = issei::db::Db::open(home.path()).unwrap();
+    let run = db
+        .run_start(None, issei::model::EnvName::Local, issei::model::Mode::Run)
+        .unwrap();
+    db.run_add_backup(run, &b).unwrap();
+    db.run_disown(run).unwrap();
+    drop(db);
+    // The backup vanished while issei's file is still in place.
+    std::fs::remove_file(b.backup.as_ref().unwrap()).unwrap();
+    let out = assert_cmd::Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .args(["restore", "--json"])
+        .assert()
+        .failure();
+    assert_eq!(out.get_output().status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["restored"], 0, "{v}");
+    let errs = v["errors"].as_array().unwrap();
+    assert_eq!(errs.len(), 1, "{v}");
+    assert!(
+        errs[0].as_str().unwrap().contains("the original is lost"),
+        "{v}"
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "RUN=1\n");
+    let db = issei::db::Db::open(home.path()).unwrap();
+    assert_eq!(db.runs_open().unwrap().len(), 1, "the run stays open");
+    drop(db);
+    // Plain: the error on stderr, the line on stdout, exit 1.
+    let out = assert_cmd::Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .arg("restore")
+        .assert()
+        .failure();
+    assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("the original is lost"));
+    assert!(
+        String::from_utf8_lossy(&out.get_output().stdout).contains("errors:"),
+        "{out:?}"
+    );
+}
+
+#[test]
 fn restore_dry_run_and_json_tell_a_crashed_run_from_a_live_one() {
     let home = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();
@@ -1101,6 +1151,7 @@ fn restore_dry_run_and_json_tell_a_crashed_run_from_a_live_one() {
         &issei::db::Backup {
             target: work.path().join("other/.env"),
             backup: None,
+            written: None,
         },
     )
     .unwrap();

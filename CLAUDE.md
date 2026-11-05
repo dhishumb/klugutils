@@ -166,7 +166,7 @@ never add a bare name that could match a module or a fixture.
 - Schema changes: append a migration to `db::MIGRATIONS`, bump
   `SCHEMA_VERSION`, never edit an applied script (v2 added the story
   tables, v3 the story notes and the profiles, v4 the tokens, v5 the
-  run pids, v6 the run owner).
+  run pids, v6 the run owner, v7 the backup fingerprint).
 - Tests: fixtures under `tests/fixtures/`; views are tested headlessly
   with `TestBackend` (`tests/views.rs`); the orchestrator against
   `issei fake` (`tests/orchestrator.rs`). A test that writes into a

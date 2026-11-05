@@ -7,6 +7,42 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [1.6.2] — 2026-11-04
+
+**1.6.2** (patch): `restore` sees an app behind its interpreter, reports
+what is running in a live run too, and no longer calls a lost original
+a success.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.6.2 && ./scripts/install.sh
+--upgrade`. **Nothing to run**: the store migrates itself (v7 adds a
+fingerprint column to `run_backups`).
+
+### Fixed
+- **A journaled app spawned as a script was never "running"**: `ps`
+  shows the interpreter first (`node /opt/homebrew/bin/npm run start`
+  for `npm run start`, `/bin/sh ./run.sh`), and the check compared only
+  that first token with the journaled program. It now matches the
+  program against the first few tokens, by file name, with a script
+  extension ignored, so `restore` stops an orphaned npm app and
+  `--dry-run --json` says `running: true` for it.
+- **`restore --dry-run --json` said `running: false` for every app of a
+  run whose issei is alive**, because the liveness check was skipped
+  with the run. It is reported for every run now; a skipped run is
+  still left alone.
+- **A restore whose backup was gone counted the file as put back.**
+  Each backup row now carries a fingerprint of the `.env` issei wrote
+  (v7), and a missing backup is "already restored" only when the target
+  no longer holds that text; otherwise it is an error: *backup … is
+  gone and the file still holds what issei wrote; the original is
+  lost*. A run with such a file **stays open with just that file** (its
+  stopped groups and the files that did go back are dropped), so the
+  next `restore` and the TUI's prompt show it again until it is fixed by
+  hand. **`issei restore` exits 1 when `errors` is not empty**, plain or
+  `--json`; it exited 0 before.
+
+
 ## [1.6.1] — 2026-11-04
 
 **1.6.1** (patch): `issei restore --run <id>` restores one run.

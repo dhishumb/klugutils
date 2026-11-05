@@ -17,6 +17,10 @@ use crate::model::{EnvName, Mode};
 pub struct Backup {
     pub target: PathBuf,
     pub backup: Option<PathBuf>,
+    /// A fingerprint of what issei wrote to `target`
+    /// ([`crate::launch::envwrite::fingerprint`]); `None` on rows from
+    /// before v7.
+    pub written: Option<String>,
 }
 
 /// One process group a run started: the app, the group's pid (its
@@ -88,13 +92,31 @@ impl Db {
 
     pub fn run_add_backup(&self, run_id: i64, b: &Backup) -> anyhow::Result<()> {
         self.conn.execute(
-            "INSERT OR REPLACE INTO run_backups (run_id, target, backup) VALUES (?1, ?2, ?3)",
+            "INSERT OR REPLACE INTO run_backups (run_id, target, backup, written) VALUES (?1, ?2, ?3, ?4)",
             params![
                 run_id,
                 b.target.display().to_string(),
-                b.backup.as_ref().map(|p| p.display().to_string())
+                b.backup.as_ref().map(|p| p.display().to_string()),
+                b.written
             ],
         )?;
+        Ok(())
+    }
+
+    /// Forget one backup of a run (its file is back), leaving the run
+    /// open for the ones that are not.
+    pub fn run_drop_backup(&self, run_id: i64, target: &std::path::Path) -> anyhow::Result<()> {
+        self.conn.execute(
+            "DELETE FROM run_backups WHERE run_id = ?1 AND target = ?2",
+            params![run_id, target.display().to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Forget the process groups of a run (they were stopped).
+    pub fn run_drop_pids(&self, run_id: i64) -> anyhow::Result<()> {
+        self.conn
+            .execute("DELETE FROM run_pids WHERE run_id = ?1", [run_id])?;
         Ok(())
     }
 
@@ -149,13 +171,14 @@ impl Db {
         let mut out = Vec::new();
         for (run_id, project_slug, started_at, owner_pid, owner_start) in runs {
             let mut bs = self.conn.prepare(
-                "SELECT target, backup FROM run_backups WHERE run_id = ?1 ORDER BY target",
+                "SELECT target, backup, written FROM run_backups WHERE run_id = ?1 ORDER BY target",
             )?;
             let backups = bs
                 .query_map([run_id], |r| {
                     Ok(Backup {
                         target: PathBuf::from(r.get::<_, String>(0)?),
                         backup: r.get::<_, Option<String>>(1)?.map(PathBuf::from),
+                        written: r.get(2)?,
                     })
                 })?
                 .collect::<Result<_, _>>()?;
@@ -199,10 +222,12 @@ mod tests {
         let b = Backup {
             target: PathBuf::from("/x/.env"),
             backup: Some(PathBuf::from("/x/.env.issei.bak")),
+            written: Some("fnv1a:0123".into()),
         };
         let c = Backup {
             target: PathBuf::from("/y/.env"),
             backup: None,
+            written: None,
         };
         db.run_add_backup(r1, &b).unwrap();
         db.run_add_backup(r1, &c).unwrap();
@@ -227,6 +252,13 @@ mod tests {
         let open = db.runs_open().unwrap();
         assert_eq!(open[1].owner_pid, None);
         assert!(!open[1].owner_alive(), "no owner recorded = crashed");
+        // One file back, the groups stopped: the run stays open with the
+        // rest.
+        db.run_drop_backup(r1, &c.target).unwrap();
+        db.run_drop_pids(r1).unwrap();
+        let open = db.runs_open().unwrap();
+        assert_eq!(open[0].backups, vec![b.clone()]);
+        assert!(open[0].pids.is_empty());
         db.run_end(r1, "stopped").unwrap();
         let open = db.runs_open().unwrap();
         assert_eq!(open.len(), 1);

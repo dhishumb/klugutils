@@ -360,6 +360,7 @@ async fn start(
                 .env_target
                 .exists()
                 .then(|| envwrite::backup_path(&a.env_target)),
+            written: Some(envwrite::fingerprint(a.env_text.as_bytes())),
         };
         if let (Some(db), Some(id)) = (&db, run_id) {
             let _ = db.run_add_backup(id, &planned);

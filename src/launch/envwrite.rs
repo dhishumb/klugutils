@@ -18,6 +18,18 @@ pub fn backup_path(target: &Path) -> PathBuf {
     target.with_file_name(format!("{name}.issei.bak"))
 }
 
+/// A fingerprint of a file's text (FNV-1a, 64 bits, hex; no crate and
+/// stable forever), kept with a backup so a later restore can tell
+/// whether `target` still holds what issei wrote.
+pub fn fingerprint(text: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in text {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("fnv1a:{h:016x}")
+}
+
 /// Move an existing `target` aside (overwriting a stale backup) and
 /// write `text` in its place with mode 0600.
 pub fn write_with_backup(target: &Path, text: &str) -> std::io::Result<Backup> {
@@ -43,15 +55,32 @@ pub fn write_with_backup(target: &Path, text: &str) -> std::io::Result<Backup> {
     Ok(Backup {
         target: target.to_path_buf(),
         backup,
+        written: Some(fingerprint(text.as_bytes())),
     })
 }
 
 /// Put the original back: rename the backup over the target, or delete
-/// the target when there was no original. Idempotent.
+/// the target when there was no original. Idempotent: a backup that is
+/// gone while the target no longer holds what issei wrote was put back
+/// already. A backup that is gone while the target *is* still issei's
+/// file is an error (the original is lost), never a success.
 pub fn restore(b: &Backup) -> std::io::Result<()> {
     match &b.backup {
         Some(bak) if bak.exists() => std::fs::rename(bak, &b.target),
-        Some(_) => Ok(()), // already restored
+        Some(bak) => {
+            let still_ours = match (&b.written, std::fs::read(&b.target)) {
+                (Some(w), Ok(bytes)) => &fingerprint(&bytes) == w,
+                _ => false,
+            };
+            if still_ours {
+                Err(std::io::Error::other(format!(
+                    "backup {} is gone and the file still holds what issei wrote; the original is lost",
+                    bak.display()
+                )))
+            } else {
+                Ok(()) // already restored (or changed by hand since)
+            }
+        }
         None => match std::fs::remove_file(&b.target) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -122,15 +151,14 @@ pub fn restore_plan(db: &crate::db::Db) -> anyhow::Result<Vec<RunPlan>> {
         .into_iter()
         .map(|run| {
             let owner_alive = run.owner_alive();
-            let live = if owner_alive {
-                Vec::new()
-            } else {
-                run.pids
-                    .iter()
-                    .filter(|p| child::looks_like(p.pid, &p.program))
-                    .map(|p| p.pid)
-                    .collect()
-            };
+            // Which groups are there, whoever owns the run: a report
+            // of a live run says what is running too.
+            let live = run
+                .pids
+                .iter()
+                .filter(|p| child::looks_like(p.pid, &p.program))
+                .map(|p| p.pid)
+                .collect();
             RunPlan {
                 run,
                 owner_alive,
@@ -227,13 +255,27 @@ pub fn restore_runs(
             }
             out.stopped += live.len();
         }
+        let mut failed = false;
         for b in &plan.run.backups {
             match restore(b) {
-                Ok(()) => out.files += 1,
-                Err(e) => out.errors.push(format!("{}: {e}", b.target.display())),
+                Ok(()) => {
+                    out.files += 1;
+                    db.run_drop_backup(plan.run.run_id, &b.target)?;
+                }
+                Err(e) => {
+                    failed = true;
+                    out.errors.push(format!("{}: {e}", b.target.display()));
+                }
             }
         }
-        db.run_end(plan.run.run_id, "restored after crash")?;
+        if failed {
+            // The groups are stopped; the run stays open for the files
+            // that are not back, so the next restore (and the TUI's
+            // prompt) shows them again.
+            db.run_drop_pids(plan.run.run_id)?;
+        } else {
+            db.run_end(plan.run.run_id, "restored after crash")?;
+        }
     }
     out.runs = plans;
     Ok(out)
@@ -347,6 +389,81 @@ mod tests {
             .map(|r| r.run_id)
             .collect();
         assert_eq!(open, vec![ids[0], ids[2]]);
+    }
+
+    #[test]
+    fn a_lost_backup_is_an_error_unless_the_file_was_put_back_already() {
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join(".env");
+        std::fs::write(&target, "ORIGINAL=1\n").unwrap();
+        let b = write_with_backup(&target, "NEW=2\n").unwrap();
+        assert_eq!(b.written.as_deref(), Some(fingerprint(b"NEW=2\n").as_str()));
+        std::fs::remove_file(b.backup.as_ref().unwrap()).unwrap();
+        let err = restore(&b).unwrap_err().to_string();
+        assert!(err.contains("the original is lost"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "NEW=2\n",
+            "left as is"
+        );
+        // Someone put the original back (or edited the file): fine.
+        std::fs::write(&target, "ORIGINAL=1\n").unwrap();
+        restore(&b).unwrap();
+        // A row from before v7 has no fingerprint: as before, assumed
+        // restored.
+        let old = Backup {
+            written: None,
+            ..b.clone()
+        };
+        std::fs::write(&target, "NEW=2\n").unwrap();
+        restore(&old).unwrap();
+    }
+
+    #[test]
+    fn a_run_with_a_file_that_cannot_go_back_stays_open_with_just_that_file() {
+        use crate::model::{EnvName, Mode};
+        let store = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(store.path()).unwrap();
+        let run = db.run_start(None, EnvName::Local, Mode::Run).unwrap();
+        let good = d.path().join("good/.env");
+        let bad = d.path().join("bad/.env");
+        for t in [&good, &bad] {
+            std::fs::create_dir_all(t.parent().unwrap()).unwrap();
+            std::fs::write(t, "ORIGINAL=1\n").unwrap();
+            db.run_add_backup(run, &write_with_backup(t, "RUN=1\n").unwrap())
+                .unwrap();
+        }
+        db.run_add_pid(
+            run,
+            &crate::db::OpenPid {
+                app_id: "svc".into(),
+                pid: u32::MAX - 1,
+                program: "node".into(),
+            },
+        )
+        .unwrap();
+        db.run_disown(run).unwrap();
+        std::fs::remove_file(backup_path(&bad)).unwrap();
+        let r = restore_open_runs(&db, std::time::Duration::from_millis(10)).unwrap();
+        assert_eq!((r.files, r.stopped), (1, 0));
+        assert_eq!(r.errors.len(), 1, "{:?}", r.errors);
+        assert!(
+            r.errors[0].starts_with(&bad.display().to_string()),
+            "{:?}",
+            r.errors
+        );
+        assert_eq!(std::fs::read_to_string(&good).unwrap(), "ORIGINAL=1\n");
+        let open = db.runs_open().unwrap();
+        assert_eq!(open.len(), 1, "still open");
+        assert_eq!(open[0].backups.len(), 1, "only the file that is not back");
+        assert_eq!(open[0].backups[0].target, bad);
+        assert!(open[0].pids.is_empty(), "the groups are done with");
+        // Fixed by hand (the original put back): the next restore closes it.
+        std::fs::write(&bad, "ORIGINAL=1\n").unwrap();
+        let r = restore_open_runs(&db, std::time::Duration::from_millis(10)).unwrap();
+        assert_eq!((r.files, r.errors.len()), (1, 0));
+        assert!(db.runs_open().unwrap().is_empty());
     }
 
     #[test]

@@ -28,7 +28,7 @@ pub use tokens::{CachedToken, EARLY_SECS, NO_EXPIRY_REUSE_SECS, now_secs};
 
 /// Schema version this binary writes. Bump with every entry added to
 /// [`MIGRATIONS`].
-pub const SCHEMA_VERSION: i32 = 6;
+pub const SCHEMA_VERSION: i32 = 7;
 
 /// One SQL script per schema version, applied in order on open.
 const MIGRATIONS: &[&str] = &[
@@ -176,6 +176,13 @@ CREATE TABLE run_pids (
     r#"
 ALTER TABLE runs ADD COLUMN owner_pid INTEGER;
 ALTER TABLE runs ADD COLUMN owner_start TEXT;
+"#,
+    // v7: a fingerprint of the .env issei wrote over the original, so a
+    // restore whose backup is gone can tell "already put back" (the
+    // target changed) from "the original is lost" (issei's file is
+    // still there) instead of calling both success.
+    r#"
+ALTER TABLE run_backups ADD COLUMN written TEXT;
 "#,
 ];
 
