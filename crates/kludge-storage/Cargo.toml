@@ -17,6 +17,8 @@ sqlite-vec = { path = "../../vendor/sqlite-vec" }
 
 # The pure profile model (EnvProfile, .env text), re-exported.
 kludge-profiles = { path = "../kludge-profiles" }
+# The free-text masker (`mask_text`); already in the tree (kludge-profiles).
+regex = "1"
 # Misc
 dirs = "5.0.1"
 serde = { version = "1.0.219", features = ["derive"] }

@@ -293,6 +293,9 @@ about 24 ms a chunk against 96 ms for the old windows, 5.5x the chunks
 - The search modal's RAG and Ask views (`<leader> f`, `Tab`): the graph
   neighbourhood the chat would send, packed to a budget.
 - `kludge kg` for scripts and other tools.
+- `kludge ask "<question>"`: Ask from the shell - an answer over the
+  same neighbourhood plus the HTTP history, secrets masked (see
+  [keybindings](keybindings.md#ask-from-the-shell)).
 
 See [`docs/CODER.md`](../CODER.md) for the coder plan and
 `docs/plans/knowledge-graph-notes-and-code-rag.md` for where the graph

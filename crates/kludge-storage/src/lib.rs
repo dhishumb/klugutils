@@ -40,7 +40,7 @@ pub use env_store::{
     to_sectioned_dotenv,
 };
 pub use fts::{CODER_CHUNKS_TABLE, KG_CHUNKS_TEXT, KG_SYMBOLS_TABLE};
-pub use mask::{Masked, Shown, mask_value, shown_value};
+pub use mask::{Masked, Shown, mask_text, mask_value, shown_value};
 pub use opening::{OpenedStore, open, open_at};
 pub use sqlite_store::{SCHEMA_VERSION, SqliteStore, default_db_path};
 pub use traits::{

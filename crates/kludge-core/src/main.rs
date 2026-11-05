@@ -1,5 +1,6 @@
 mod agent_oneshot;
 mod app;
+mod ask_cmd;
 mod bundle;
 mod chat;
 mod cli_out;
@@ -97,6 +98,10 @@ fn main() -> color_eyre::Result<()> {
         Some("kg") => {
             let runtime = Runtime::spawn();
             return kg_cmd::run(runtime.handle().clone(), &args[1..]);
+        }
+        Some("ask") => {
+            let runtime = Runtime::spawn();
+            return ask_cmd::run(runtime.handle().clone(), &args[1..]);
         }
         Some("slm") => {
             let runtime = Runtime::spawn();
@@ -398,6 +403,8 @@ fn help_text() -> String {
              kludge kg deps [--json]       Every `depends` edge between indexed repos.\n  \
              kludge kg links <repo:path#sym> [--json]  The notes linking to a symbol or file.\n  \
              kludge kg show <name|repo:path#sym> [--notes] [--json]  A symbol's source (its indexed lines), the linking notes.\n  \
+             kludge ask <question|-> [--agent <name>] [--profile <p>] [--repo <root>] [--k n] [--budget <tokens>] [--json]\n  \
+             \x20                             A one-shot answer from the store (code, notes, HTTP history; secrets masked).\n  \
              kludge http import <path> [--link]  Import a Bruno folder / Postman v2.1 / OpenAPI 3 into the HTTP tab.\n  \
              kludge http import --curl <cmd|->   Add a curl command as a request (the `curl` collection).\n  \
              kludge http run <collection[/folder]> [opts]  Run requests headless, as the tab's runner does.\n  \
@@ -428,6 +435,13 @@ fn help_text() -> String {
 
 #[cfg(test)]
 mod help_tests {
+    /// `kludge ask` is in the help.
+    #[test]
+    fn help_lists_ask() {
+        let h = super::help_text();
+        assert!(h.contains("  kludge ask <question|-> [--agent <name>]"), "{h}");
+    }
+
     /// K3: the help names the two new `kg` commands.
     #[test]
     fn help_lists_the_new_kg_commands() {

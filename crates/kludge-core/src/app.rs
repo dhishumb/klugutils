@@ -414,7 +414,7 @@ pub struct Services {
 /// features. New addons follow the `agent-azure` pattern — register a
 /// single factory; everything else (config schema, dispatch) flows
 /// through it.
-fn build_agent_registry() -> kludge_agents::AgentRegistry {
+pub(crate) fn build_agent_registry() -> kludge_agents::AgentRegistry {
     #[allow(unused_mut)]
     let mut registry = kludge_agents::AgentRegistry::with_builtins();
     #[cfg(feature = "agent-azure")]

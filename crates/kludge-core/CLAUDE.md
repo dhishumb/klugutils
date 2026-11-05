@@ -1983,6 +1983,92 @@ in `cli_out::probe_cli_latency`: `kl kg symbol`, `kl kg show`,
 `__complete kg show` (the fixture adds `fixture_repo`: 100 files, 2,000
 symbols, indexed with the hash embedder).
 
+## `kludge ask` (`ask_cmd.rs`, core)
+
+The search modal's Ask from the shell (Pluck calls it): `kludge ask
+<question|-> [--agent <name>] [--profile <p>] [--repo <root>] [--k n]
+[--budget <tokens>] [--json]`. `parse` (pure, `cli_out::Args`; the
+words joined, `-` alone = stdin - a terminal stdin or an empty one is a
+usage error, never a prompt; `--k 0` / a non-number is exit 2) ->
+`AskEnv::open` (`SqliteStore::open_read_only` at `default_db_path`, the
+config through `config_hub::load_snapshot` over it, an `Index` over a
+`KgEmbedder` of `[router.embeddings]` in this process,
+`app::build_agent_registry` - the addon kinds as the server has them -
+and `slm_cmd::configure_local` for a `local` agent) -> `exec(env, cmd,
+question, out, err) -> exit code`, writing to the two writers it is
+handed (tests pass buffers).
+
+- **Agent** first (cheap to fail): `--agent` (`Config::agent`), else
+  `Config::search_ask_agent`; none is exit 1 (`ask: no agent
+  configured: ...`). **Profile**: `--profile` (normalized) else
+  `[profiles] active`; its `child_env` becomes the agent session's
+  (`SessionCtx::set_child_env`); a named profile that does not exist is
+  exit 1, the default one missing is an empty env.
+- **Code and notes**: `Index::neighbourhood` (`top_k` = `--k` or
+  `ASK_HITS` 8, times `SLACK` 2 - room for the dropped files - or
+  `FETCH_FACTOR` 4 when `--repo` is not an indexed root itself; `note_k`
+  = `--k` or 6; `repo` = `--repo` when it is an indexed root exactly),
+  then `retain_hits(under --repo && !secret_file(path), k)`. The
+  neighbourhood's own text fallback: `vectors_unavailable` prints
+  `vectors unavailable: <reason>; text matches only` (bare, the shared
+  line); an `Err` (nothing from either side) is `ask: code and notes
+  unavailable: <e>` and an empty neighbourhood - the ask goes on.
+- **`scrub`** (before packing, so the budget counts the masked text):
+  notes and links titled like a secret file dropped (`secret_file`: the
+  last path component, any case, holding `password` / `secret` /
+  `credential`, starting `.env`, ending `.pem` / `.key`); a hub's layout
+  lines and entry points naming one left out; `mask_text` over every
+  hit snippet, note snippet, symbol signature and doc.
+- **HTTP** (feature `tab-http`; none without it): `history_headless(kv,
+  k, question)` (`kl http history <q>`'s search: every word, or the
+  full-text AND), topped up to `k` (default `HTTP_K` 3) by
+  `search_any(http/history, kludge_kg::hybrid::text_terms(question))`
+  (stop words dropped: a question rarely has every word in a row); each
+  row through `history_entry_headless` and masked: the URL by
+  `mask_text` (a secret-named query value, a userinfo password), each
+  request header by `mask_value` over a `{key, value}` row
+  (`is_masked_var`, the credential headers), the request (200 chars) and
+  response (400) bodies by `masked_body` (JSON: `mask_value` then
+  `one_line` then `mask_text`; else `mask_text`). Title `http: GET <url>
+  -> 200 (#<id>)`, body `request headers: ...` / `request body: ...` /
+  `response: 200 OK` / `response body: ...`. `fit_http` keeps rows while
+  they stay within half the budget; the neighbourhood packs to the rest
+  (`pack(budget - http)`, 0 = no cap).
+- **Prompt**: `search::ask::build_ask_prompt_with(question, &packed,
+  &http)` - the modal's `build_ask_prompt` with the HTTP rows numbered
+  after the sections; no source at all is the no-context prompt
+  (`Nothing in the store (code, notes, HTTP history) matched it`), with
+  `ask: nothing in the store matched; answering without context` on
+  stderr.
+- **Answer**: `search::ask::spawn_answer` (the modal's `stream_answer`
+  on a thread: `ASK_TIMEOUT` 180 s, the oneshot's); `Token`s go to
+  stdout as they come (flushed), `Error` / a dropped worker is exit 1.
+  Plain: the answer, a blank line, `sources:` (`packed_sources`: each
+  note section `  note  <title>`, each chunk - the first hits, in order
+  - `  code  <repo>:<path>:<a>-<b>  <qualname>`, then `  http  <METHOD>
+  <url>  #<id>`; the definitions and hubs are context, not sources;
+  none: `sources: none`). `--json`: one object per line, flushed -
+  `{"type":"text","text"}` per token, `{"type":"source","kind","ref",
+  "score"}` (`ref` = the plain line without the kind; `score` the cosine,
+  0 for a text-only hit and for http), `{"type":"done","agent"}`, or
+  `{"type":"error","message"}` last on a failure.
+
+Tests: `ask_cmd::tests` (`Fixture`: two roots - `api` with `auth.py`
+holding `API_SECRET = "sk-live-..."` and `Passwords.md`, `web` with
+`login.js` - indexed with the fake model, three notes incl. one titled
+`Passwords`, one history row with `Authorization: Bearer abc123`,
+`?api_key=xyz` and a `session_token` in its body; the store reopened
+read-only; the `echo` agent with no word delay, so its reply is the
+prompt): `the_arguments_parse`, `secret_files_are_named_by_their_last_component`,
+`the_prompt_holds_code_notes_and_http_masked_and_the_sources_follow`
+(the raw neighbourhood does reach `Passwords.md` and the note: dropped,
+not missed), `json_is_text_then_sources_then_done`,
+`a_failed_embed_keeps_the_text_matches_and_says_so`,
+`no_agent_is_exit_1_with_the_reason`, `nothing_matched_still_asks_the_agent`,
+`repo_and_k_narrow_the_code`; `kludge_storage` `mask::tests::mask_text_hides_secret_values_in_free_text`;
+`completions::tests::the_first_word_and_the_verbs_come_from_the_tables`
+(`ask`'s flags), `help_tests::help_lists_ask`.
+
 ## The local model (`slm_cmd.rs`, `fetch-models --llm`, 6.0)
 
 `docs/plans/local-model.md` phase A; the user's walkthrough is

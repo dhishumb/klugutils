@@ -14,7 +14,8 @@
 //!   areas this build lacks left out) and, under `kl`, the tabs;
 //! - an area's verb: its `VERBS` table (`http_cmd`, `notes_cmd`,
 //!   `cloud_cmd::quick`, `kg_cmd`, `db_cmd`) plus the area's older
-//!   subcommands;
+//!   subcommands; `ask` has no verbs, only the flags of
+//!   `ask_cmd::USAGE`;
 //! - a verb's flags (`-...`): read from that verb's usage line in the same
 //!   table, which also says which flags take a value;
 //! - live names, read from the store opened read-only
@@ -583,6 +584,19 @@ fn area_words(n: &Names, area: &str, rest: &[String], cur: &str) -> Vec<String> 
                 },
             ),
         },
+        // No verbs: its flags, from its usage line.
+        "ask" => after_verb(
+            crate::ask_cmd::USAGE,
+            rest,
+            cur,
+            |flag| match flag {
+                "--agent" => n.agent_names(),
+                "--profile" | "--env" => n.profiles(),
+                "--repo" => n.roots(),
+                _ => Vec::new(),
+            },
+            |_, _| Vec::new(),
+        ),
         #[cfg(feature = "tab-http")]
         "http" => http_words(n, rest, cur),
         #[cfg(feature = "tab-notes")]
@@ -900,6 +914,19 @@ mod tests {
         assert_eq!(candidates(&n, false, &w("--tab fi")), ["files"]);
         assert_eq!(candidates(&n, false, &w("db r")), ["rows"]);
         assert_eq!(candidates(&n, false, &w("embe")), ["embeddings"]);
+        assert_eq!(candidates(&n, false, &w("as")), ["ask"]);
+        assert_eq!(
+            candidates(&n, false, &w("ask how -")),
+            [
+                "--agent",
+                "--profile",
+                "--repo",
+                "--k",
+                "--budget",
+                "--json"
+            ]
+        );
+        assert!(candidates(&n, false, &w("ask how --budget ")).is_empty());
         assert_eq!(candidates(&n, false, &w("embeddings ")), ["check"]);
         assert_eq!(candidates(&n, false, &w("embeddings check -")), ["--json"]);
         assert_eq!(

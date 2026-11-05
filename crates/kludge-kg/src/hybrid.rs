@@ -35,7 +35,7 @@ fn is_stop(w: &str) -> bool {
 
 /// The words of `query` worth a full-text match (stop words and single
 /// letters dropped), space-joined.
-pub(crate) fn text_terms(query: &str) -> String {
+pub fn text_terms(query: &str) -> String {
     query
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|w| w.chars().count() >= 2 && !is_stop(w))

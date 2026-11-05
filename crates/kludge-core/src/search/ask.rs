@@ -50,16 +50,44 @@ pub fn should_submit(query: &str, last_asked: Option<&str>) -> bool {
 /// X`) and the body, at most [`SNIPPET_LINES`] lines - then the
 /// instruction to answer concisely and cite `[n]`.
 pub fn build_ask_prompt(question: &str, packed: &Packed) -> String {
+    build_ask_prompt_with(question, packed, &[])
+}
+
+/// [`build_ask_prompt`] with `extra` sources numbered after the packed
+/// sections, each `(title, body)` in the same shape (`kludge ask`'s HTTP
+/// history rows: `http: GET <url> -> 200 (#id)`). No source at all: the
+/// prompt says nothing in the store matched, and asks for an answer that
+/// says so.
+pub fn build_ask_prompt_with(
+    question: &str,
+    packed: &Packed,
+    extra: &[(String, String)],
+) -> String {
     let mut out = String::new();
+    if packed.sections.is_empty() && extra.is_empty() {
+        out.push_str(
+            "Answer a question. Nothing in the store (code, notes, HTTP history) matched it, \
+             so there are no sources.\n\n",
+        );
+        out.push_str("Question: ");
+        out.push_str(question.trim());
+        out.push_str(
+            "\n\nAnswer concisely from what you know, and say that nothing in the store \
+             matched.\n",
+        );
+        return out;
+    }
     out.push_str(
         "Answer a question about this codebase using only the numbered sources below.\n\n",
     );
     out.push_str("Question: ");
     out.push_str(question.trim());
     out.push_str("\n\nSources:\n");
-    for (i, s) in packed.sections.iter().enumerate() {
-        out.push_str(&format!("\n[{}] {}\n", i + 1, title(s)));
-        for l in s.body.lines().take(SNIPPET_LINES) {
+    let sections = packed.sections.iter().map(|s| (title(s), s.body.as_str()));
+    let extra = extra.iter().map(|(t, b)| (t.clone(), b.as_str()));
+    for (i, (t, body)) in sections.chain(extra).enumerate() {
+        out.push_str(&format!("\n[{}] {}\n", i + 1, t));
+        for l in body.lines().take(SNIPPET_LINES) {
             out.push_str(l);
             out.push('\n');
         }
@@ -194,9 +222,8 @@ fn retrieve(
 }
 
 /// Stream just the answer for a ready-made `prompt` (no retrieval) on a
-/// std thread — the test seam for `stream_answer`, which Ask runs after
-/// retrieving.
-#[cfg(test)]
+/// std thread: `kludge ask` (which retrieves itself) and the test seam
+/// for `stream_answer`, which the modal's Ask runs after retrieving.
 pub fn spawn_answer(
     registry: Arc<AgentRegistry>,
     agent: AgentConfig,

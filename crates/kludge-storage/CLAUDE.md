@@ -162,7 +162,17 @@ exists, so there is no encrypted marker. `SqliteStore::rows_page(table,
 prefix, after, limit)` is `kludge db rows`' page: key order (memcmp) on
 the `(tbl, key)` index, a vector table's `(id, payload)` in id order, the
 embedding never read; `fts::is_text_index(name)` tells a full-text index
-from a table. Tests: `mask::tests`,
+from a table. `mask_text(text) -> (String, bool)` is the free-text
+half (`kludge ask` runs every code chunk, note and non-JSON HTTP body
+through it before a model sees it): the value of `key = value`, `key:
+value`, `"key": "value"`, `KEY=value` whose key `is_secret_key` (quotes
+kept; an unquoted value ends at whitespace `, ; & = ?`, a quote or a
+bracket, so a URL's query is read pair by pair), everything after a
+credential header (`Authorization: Bearer ********`, the scheme kept),
+a `Bearer <token>` with a digit or 20+ characters (`bearer header.` is
+prose), a URL's `user:password@`; regexes compiled once (`regex`, a
+direct dependency for it - already in the tree through
+kludge-profiles). Tests: `mask::tests`,
 `sqlite_store::tests::rows_page_orders_by_key_with_prefix_and_after`.
 
 ## Connections and durability

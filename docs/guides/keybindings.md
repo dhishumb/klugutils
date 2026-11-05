@@ -804,3 +804,48 @@ modal says why: no index for the root, the model loading, or
 `kludge fetch-models`). `:grep --root <dir> <pattern>` opens Text mode
 over another folder from the editor.
 
+### Ask from the shell
+
+`kludge ask "<question>"` is Ask without the modal - for scripts and
+other tools (Pluck calls it):
+
+```
+kludge ask "how does auth work"
+kludge ask "why is the retry capped" --repo ~/src/api --agent claude
+echo "what does the users endpoint return" | kludge ask - --json
+```
+
+It retrieves in its own process, from the store as it is: the code and
+notes around the question (the same neighbourhood as RAG / Ask, over
+every indexed root or `--repo`) and the best few rows of the HTTP
+history. Files that look like they hold secrets (`*password*`,
+`*secret*`, `*credential*`, `.env*`, `*.pem`, `*.key`) are left out, and
+every value that looks secret - `password = ...`, `API_TOKEN=...`,
+`Authorization: ...`, a bearer token, `?api_key=...`, an HTTP header or
+body field named like a secret - is masked before anything is packed or
+sent. When the embedder is down it answers from the text matches and
+says `vectors unavailable: <reason>; text matches only`; when nothing in
+the store matches it still asks, without context, and says so.
+
+The answer streams to stdout, then a blank line and the sources:
+
+```
+sources:
+  note  Decision: auth uses bearer tokens
+  code  api:auth.py:4-7  check_token
+  http  GET https://api.example/auth/me?api_key=********  #1730000000000000
+```
+
+| Flag | |
+| --- | --- |
+| `--agent <name>` | Who answers; default `[search] ask_agent`, else the chat's default agent |
+| `--profile <p>` | Whose `[env]` part the agent gets (default `[profiles] active`) |
+| `--repo <root>` | Only that root's code (notes and HTTP history still searched) |
+| `--k <n>` | Hits per source (default: 8 code, 6 notes, 3 HTTP rows) |
+| `--budget <tokens>` | What the context is packed to (default `[search] rag_budget_tokens`) |
+| `--json` | JSON lines: `{"type":"text",...}` per chunk, `{"type":"source","kind":"note\|code\|http","ref":...,"score":...}`, `{"type":"done","agent":...}`; `{"type":"error","message":...}` last on a failure |
+
+Exit 0 on an answer, 1 when there is no agent, it fails or times out
+(3 minutes), 2 for a usage error. It opens the store read-only and
+writes nothing; no terminal is needed and it never prompts.
+

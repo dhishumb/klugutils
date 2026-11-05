@@ -28,7 +28,7 @@ server's `ClientMsg::KgIndex`, its upgrade pass and git watch
 | `symbols.rs` (+ `symbols/tests.rs`) | `Lang`, `lang_of`, `Symbol`, `SymbolKind`, `scan` |
 | `chunk.rs` | `chunk_file` (item-shaped), `chunk_lines` (the old windows), `embed_text` |
 | `index.rs` | `Index`: walk, run, store, `symbol` / `symbols_in`, roots, version, `Hit`; `symbols_named(kv, repo, name)` (5.13): every symbol whose qualname or name is exactly `name`, over a bare `KvStore` (no embedder / vector store) - the Editor's `gd` fallback |
-| `hybrid.rs` | `Index::search` / `search_where` / `search_multihop` (an alias); `search_where_or_text` -> `Searched { hits, vectors_unavailable }` (the full-text + exact-name halves when the embed fails; `vectors_unavailable_line`) |
+| `hybrid.rs` | `Index::search` / `search_where` / `search_multihop` (an alias); `search_where_or_text` -> `Searched { hits, vectors_unavailable }` (the full-text + exact-name halves when the embed fails; `vectors_unavailable_line`); `text_terms` (public: `kludge ask`'s HTTP history search drops the same stop words) |
 | `nearest.rs` | `Index::nearest(query, code_k, note_k) -> Nearest { code, notes: Vec<NearNote> }`: plain cosine KNN over every indexed root's chunks and every note, one embed, store errors whole (the search modal's Vector mode) |
 | `edges.rs` | `uses` edges: `SymbolId`, `Edge`, `edges_out` / `edges_in` / `clear_edges_for_file`; the new-name pass; the hub's `dep` / `depends` edges (`write_repo_edges`, `depends_edges`) |
 | `hub.rs` | `RepoHub` / `Dep` / `REPOS_TABLE`, `Index::hub` / `hubs`, the writer `write_hub`, `FileHub` (a file's hub facts), `entry_points`, `lang_label`, `layout`, `watch_targets` |

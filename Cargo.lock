@@ -2365,6 +2365,7 @@ version = "6.9.0"
 dependencies = [
  "dirs 5.0.1",
  "kludge-profiles",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

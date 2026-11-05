@@ -22,10 +22,19 @@
 //!   (`cookies[*].value`: a session cookie is a credential); its name,
 //!   domain and path show.
 //!
-//! [`Masked::masked`] says whether anything was replaced. There is no
+//! [`Masked::masked`] says whether anything was replaced.
+//!
+//! [`mask_text`] is the free-text half (a code chunk, a note body, an HTTP
+//! body that is not JSON, sent to a model by `kludge ask`): the value of
+//! every `key = value`, `key: value`, `"key": "value"` and `KEY=value`
+//! whose key [`is_secret_key`], a credential header's value, a `Bearer`
+//! token and a URL's password. There is no
 //! encryption at rest in kludge (the Vault token lives in memory only), so
 //! there is no encrypted form to tell apart.
 
+use std::sync::OnceLock;
+
+use regex::{Captures, Regex};
 use serde_json::Value;
 
 use kludge_profiles::is_masked_var;
@@ -227,6 +236,82 @@ fn mask_nonempty_string(v: &mut Value) -> bool {
     }
 }
 
+/// `text` with its secrets replaced by [`MASK`], and whether any was: the
+/// value of `key = value`, `key: value`, `"key": "value"` and `KEY=value`
+/// when the key [`is_secret_key`] (quotes kept around a quoted value; an
+/// unquoted value ends at whitespace, `,` `;` `&` `=` `?`, a quote or a
+/// bracket, so a URL's query is read pair by pair); everything after a
+/// credential header (`Authorization: Bearer ...`, its scheme kept); a
+/// `Bearer <token>` (one with a digit, or 20 characters or more); a
+/// URL's `user:password@`. An empty value hides nothing.
+pub fn mask_text(text: &str) -> (String, bool) {
+    static HEADER: OnceLock<Regex> = OnceLock::new();
+    static BEARER: OnceLock<Regex> = OnceLock::new();
+    static USERINFO: OnceLock<Regex> = OnceLock::new();
+    static PAIR: OnceLock<Regex> = OnceLock::new();
+    let header = HEADER.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\b(proxy-authorization|authorization|set-cookie|cookie)(["']?[ \t]*[:=][ \t]*["']?)((?:bearer|basic|digest|token|negotiate)[ \t]+)?([^"'\r\n]+)"#,
+        )
+        .expect("header regex")
+    });
+    let bearer = BEARER.get_or_init(|| {
+        Regex::new(r"(?i)\b(bearer[ \t]+)([A-Za-z0-9._~+/=-]{6,})").expect("bearer regex")
+    });
+    let userinfo = USERINFO.get_or_init(|| {
+        Regex::new(r"([A-Za-z][A-Za-z0-9+.-]*://[^\s/:@]+:)([^\s/@]+)@").expect("userinfo regex")
+    });
+    let pair = PAIR.get_or_init(|| {
+        Regex::new(
+            r#"(["']?)([A-Za-z_][A-Za-z0-9_.-]*)(["']?[ \t]*[:=][ \t]*)("[^"\r\n]*"|'[^'\r\n]*'|[^\s,;&"'()\[\]{}<>=:#?][^\s,;&"'()\[\]{}<>=?]*)"#,
+        )
+        .expect("pair regex")
+    });
+    let mut masked = false;
+    let mut out = header
+        .replace_all(text, |c: &Captures| {
+            if c[4].trim() == MASK {
+                return c[0].to_string();
+            }
+            masked = true;
+            let scheme = c.get(3).map_or("", |m| m.as_str());
+            format!("{}{}{scheme}{MASK}", &c[1], &c[2])
+        })
+        .into_owned();
+    out = bearer
+        .replace_all(&out, |c: &Captures| {
+            // A credential has a digit or is long: `bearer header.` is prose.
+            let token = &c[2];
+            if !token.chars().any(|ch| ch.is_ascii_digit()) && token.len() < 20 {
+                return c[0].to_string();
+            }
+            masked = true;
+            format!("{}{MASK}", &c[1])
+        })
+        .into_owned();
+    out = userinfo
+        .replace_all(&out, |c: &Captures| {
+            masked = true;
+            format!("{}{MASK}@", &c[1])
+        })
+        .into_owned();
+    out = pair
+        .replace_all(&out, |c: &Captures| {
+            let value = &c[4];
+            let (quote, inner) = match value.chars().next() {
+                Some(q @ ('"' | '\'')) => (q.to_string(), &value[1..value.len() - 1]),
+                _ => (String::new(), value),
+            };
+            if !is_secret_key(&c[2]) || inner.is_empty() || inner == MASK {
+                return c[0].to_string();
+            }
+            masked = true;
+            format!("{}{}{}{quote}{MASK}{quote}", &c[1], &c[2], &c[3])
+        })
+        .into_owned();
+    (out, masked)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -368,6 +453,76 @@ mod tests {
         assert!(!m.masked);
         assert_eq!(mask_value("t", b"text").shown, Shown::Text("text".into()));
         assert_eq!(mask_value("t", &[0xff, 0, 1]).shown, Shown::Binary(3));
+    }
+
+    /// Free text: each secret shape masked, the rest as it was; a key
+    /// that only names a token's location, an empty value and a
+    /// comparison left alone.
+    #[test]
+    fn mask_text_hides_secret_values_in_free_text() {
+        let cases: &[(&str, &str)] = &[
+            ("password = hunter2", "password = ********"),
+            ("db_password: s3cret!", "db_password: ********"),
+            (
+                r#"{"api_key": "k-123", "user": "me"}"#,
+                r#"{"api_key": "********", "user": "me"}"#,
+            ),
+            ("API_TOKEN=abc123 make", "API_TOKEN=******** make"),
+            (
+                "export CLIENT_SECRET='x y z'",
+                "export CLIENT_SECRET='********'",
+            ),
+            (
+                "token = \"t\" # the token",
+                "token = \"********\" # the token",
+            ),
+            (
+                "curl -H 'Authorization: Bearer abc123def'",
+                "curl -H 'Authorization: Bearer ********'",
+            ),
+            (
+                "Authorization: Basic dXNlcjpwYXNz",
+                "Authorization: Basic ********",
+            ),
+            ("Cookie: sid=42; theme=dark", "Cookie: ********"),
+            (
+                "send bearer eyJhbGciOiJIUzI1NiJ9.e30.x now",
+                "send bearer ******** now",
+            ),
+            (
+                "url: https://api.example/me?api_key=xyz",
+                "url: https://api.example/me?api_key=********",
+            ),
+            ("https://me:pw-SECRET@host/x", "https://me:********@host/x"),
+            (
+                "GET /x?api_key=xyz&page=2",
+                "GET /x?api_key=********&page=2",
+            ),
+            (
+                "def login(password: str):",
+                "def login(password: ********):",
+            ),
+        ];
+        for (input, want) in cases {
+            let (got, masked) = mask_text(input);
+            assert_eq!(&got, want, "{input}");
+            assert!(masked, "{input}");
+        }
+        for plain in [
+            "TOKEN_URL = https://auth/token",
+            "password = ",
+            "if password == other:",
+            "token::Kind::Word",
+            "user = me, host: h",
+            "password = ********",
+            "Authorization: ********",
+            "sends the login token as a bearer header.",
+            "https://api.example/auth/me?page=2",
+        ] {
+            let (got, masked) = mask_text(plain);
+            assert_eq!(got, plain);
+            assert!(!masked, "{plain}");
+        }
     }
 
     #[test]

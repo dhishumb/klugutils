@@ -6,6 +6,22 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `kludge ask "<question>" [--agent <name>] [--profile <p>] [--repo
+  <root>] [--k n] [--budget <tokens>] [--json]`: a one-shot answer from
+  what the store holds - the search modal's Ask from the shell. It
+  retrieves in its own process (the code and notes around the question,
+  every root or `--repo`, text matches only when the embed fails; the
+  HTTP history's best rows), drops files named like secrets
+  (`*password*`, `*secret*`, `*credential*`, `.env*`, `*.pem`, `*.key`),
+  masks every secret-looking value (headers, query values, `key =
+  value`, bearer tokens) before packing, and streams the agent's answer
+  to stdout followed by its sources; `--json` gives JSON lines (`text`,
+  `source`, `done` / `error`). `-` reads the question from stdin.
+  Read-only; in the completions and `kludge --help`.
+- `kludge_storage::mask_text`: the free-text masker behind it.
+
 ## [6.9.0] — 2026-11-04
 
 Upgrading: `git fetch --tags && git checkout v6.9.0 && ./scripts/install.sh --upgrade && kludge server restart`.
