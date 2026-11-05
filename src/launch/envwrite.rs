@@ -273,13 +273,14 @@ impl RunPlan {
 
 /// What `restore` would do, without doing it: every run that never
 /// ended, whether its issei is still alive, and which of its apps are
-/// still running.
+/// still running. No file is touched; the one thing written is the
+/// store, where a file's `last_error` is cleared once the file is
+/// found back already (the reason is stale: it was fixed by hand).
 pub fn restore_plan(db: &crate::db::Db) -> anyhow::Result<Vec<RunPlan>> {
     use super::child;
-    Ok(db
-        .runs_open()?
+    db.runs_open()?
         .into_iter()
-        .map(|run| {
+        .map(|mut run| {
             let owner_alive = run.owner_alive();
             // Which groups are there, whoever owns the run: a report
             // of a live run says what is running too.
@@ -289,16 +290,22 @@ pub fn restore_plan(db: &crate::db::Db) -> anyhow::Result<Vec<RunPlan>> {
                 .filter(|p| child::looks_like(p.pid, &p.program))
                 .map(|p| p.pid)
                 .collect();
-            let states = run.backups.iter().map(inspect).collect();
-            RunPlan {
+            let states: Vec<FileState> = run.backups.iter().map(inspect).collect();
+            for (b, st) in run.backups.iter_mut().zip(&states) {
+                if *st == FileState::Resolved && b.last_error.is_some() {
+                    db.run_set_backup_error(run.run_id, &b.target, None)?;
+                    b.last_error = None;
+                }
+            }
+            Ok(RunPlan {
                 run,
                 owner_alive,
                 live,
                 states,
                 outcomes: Vec::new(),
-            }
+            })
         })
-        .collect())
+        .collect()
 }
 
 /// The runs a restore would act on: those whose issei is gone.
@@ -661,10 +668,21 @@ mod tests {
             open[0].backups
         );
         assert!(open[0].pids.is_empty(), "the groups are done with");
-        // Fixed by hand (the original put back): the next restore closes
-        // it, counting the file as back already, not as put back; the
-        // denied one goes back now the directory allows it.
+        // Fixed by hand (the original put back): the dry run sees the
+        // file back already and forgets the stale reason; the denied
+        // one keeps its reason until it goes back.
         std::fs::write(&bad, "ORIGINAL=1\n").unwrap();
+        let dry = restore_dry_run(&db, None).unwrap();
+        assert_eq!(
+            dry.runs[0].states,
+            vec![FileState::Resolved, FileState::Backup]
+        );
+        assert_eq!(dry.runs[0].run.backups[0].last_error, None);
+        assert!(dry.runs[0].run.backups[1].last_error.is_some());
+        assert_eq!(db.runs_open().unwrap()[0].backups[0].last_error, None);
+        // The next restore closes the run, counting the file as back
+        // already, not as put back; the denied one goes back now the
+        // directory allows it.
         let r = restore_open_runs(&db, std::time::Duration::from_millis(10)).unwrap();
         assert_eq!((r.files, r.resolved, r.lost, r.errors.len()), (1, 1, 0, 0));
         assert_eq!(

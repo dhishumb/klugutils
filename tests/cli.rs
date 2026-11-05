@@ -1191,9 +1191,29 @@ fn restore_reports_a_file_it_could_not_put_back_and_exits_1() {
         String::from_utf8_lossy(&out.get_output().stdout).contains("errors:"),
         "{out:?}"
     );
-    // Fixed by hand: the next restore closes the run, and the file is
+    // Fixed by hand: a dry run finds the file back already and drops the
+    // stale reason; then the restore closes the run, and the file is
     // `resolved`, not `restored`.
     std::fs::write(&target, "ORIGINAL=1\n").unwrap();
+    let out = assert_cmd::Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .args(["restore", "--dry-run", "--json"])
+        .assert()
+        .success();
+    let v: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
+    assert_eq!(v["runs"][0]["files"][0]["state"], "resolved", "{v}");
+    assert!(v["runs"][0]["files"][0]["last_error"].is_null(), "{v}");
+    let out = assert_cmd::Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .args(["restore", "--dry-run"])
+        .assert()
+        .success();
+    assert!(
+        !String::from_utf8_lossy(&out.get_output().stdout).contains("last restore failed"),
+        "{out:?}"
+    );
     let v = json_of(
         &assert_cmd::Command::cargo_bin("issei")
             .unwrap()

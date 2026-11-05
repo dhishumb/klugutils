@@ -7,6 +7,24 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [1.7.1] — 2026-11-04
+
+**1.7.1** (patch): a file put back by hand no longer keeps the reason
+its restore once failed.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.7.1 && ./scripts/install.sh
+--upgrade`. Nothing to run.
+
+### Fixed
+- **`last_error` outlived the fix.** A lost file the user rewrote by
+  hand was `state: resolved` in the next dry run but still carried its
+  `last_error`, and the plain dry run still printed `last restore
+  failed: …` under the run. Planning a restore (the dry run, the TUI's
+  prompt at start, a real restore) now clears the stored reason of a
+  file it finds back already; a file still waiting keeps its reason.
+
 ## [1.7.0] — 2026-11-04
 
 **1.7.0** (minor): `restore` says per file what it did and remembers why
