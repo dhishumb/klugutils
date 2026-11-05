@@ -5,7 +5,8 @@
 //!
 //! The flow, and why it is safe against a page that lies:
 //!
-//! - `js/passwords.js` sends only `__ermine:pw:submitted`. The shell then asks every
+//! - `js/passwords.js` runs in Ermine's world (`world.rs`: the page sees neither it nor
+//!   what it holds) and sends only `__ermine:KEY:pw:submitted`. The shell then asks every
 //!   document of the pane (its own DevTools session and each cross-site frame's,
 //!   `frames.rs`) for what was submitted (`__ermine_pw.take()`), and takes the origin of
 //!   the document that answered from the browser process: CEF's main frame URL, or
@@ -41,9 +42,12 @@ pub(super) fn page_js() -> &'static str {
     })
 }
 
-/// `passwords.js` followed by `call` (a fresh document gets the script first).
+/// `passwords.js` followed by `call` (a fresh document gets the script first, its signal
+/// keyed as the installed one's, `world::keyed`).
 fn call_js(call: &str) -> String {
-    format!("{}\n__ermine_pw.{call}", page_js())
+    static JS: OnceLock<String> = OnceLock::new();
+    let js = JS.get_or_init(|| world::keyed(page_js(), world::Source::World));
+    format!("{js}\n__ermine_pw.{call}")
 }
 
 /// The commands `ermine://passwords` links may run.
@@ -98,14 +102,18 @@ fn on_store<T: Send + 'static>(
 }
 
 /// A document of a pane: its own session (None) or a cross-site frame's.
-type Doc = Option<String>;
+type PwDoc = Option<String>;
 
 /// What `login_document` hands its caller: the pane, the document and its origin.
-type DocThen = Box<dyn FnOnce(&mut Shell, Result<(i32, Doc, String), String>)>;
+type DocThen = Box<dyn FnOnce(&mut Shell, Result<(i32, PwDoc, String), String>)>;
 
 /// `login_document`'s probes: still to answer, the answers (index, document, value), the
 /// caller.
-type Probes = (usize, Vec<(usize, Doc, serde_json::Value)>, Option<DocThen>);
+type Probes = (
+    usize,
+    Vec<(usize, PwDoc, serde_json::Value)>,
+    Option<DocThen>,
+);
 
 /// Run once the saved logins are listed.
 type Waiter = Box<dyn FnOnce(&mut Shell)>;
@@ -203,8 +211,26 @@ impl Shell {
         });
     }
 
+    /// Evaluate `expression` in Ermine's world (`world.rs`) of the document of session
+    /// `session` of pane `id`, in whichever window it is.
+    fn pane_eval(
+        &mut self,
+        id: i32,
+        session: Option<&str>,
+        expression: &str,
+        callback: impl FnOnce(&mut Shell, Result<serde_json::Value, String>) + 'static,
+    ) {
+        let doc = world::Doc {
+            session: session.map(str::to_string),
+            frame: None,
+        };
+        self.with_browser_window(Some(id), |s| {
+            s.world_eval(id, &doc, expression, Eval::VALUE, callback)
+        });
+    }
+
     /// The sessions of pane `id`'s documents: its own, then its cross-site frames'.
-    fn pane_sessions(&self, id: i32) -> Vec<Doc> {
+    fn pane_sessions(&self, id: i32) -> Vec<PwDoc> {
         std::iter::once(None)
             .chain(self.frame_sessions(id).into_iter().map(Some))
             .collect()
@@ -215,7 +241,7 @@ impl Shell {
     fn document_origin(
         &mut self,
         id: i32,
-        session: Doc,
+        session: PwDoc,
         then: impl FnOnce(&mut Shell, Option<String>) + 'static,
     ) {
         let Some(session) = session else {
@@ -271,8 +297,7 @@ impl Shell {
         }
         let left = Rc::new(std::cell::Cell::new(sessions.len()));
         for session in sessions {
-            let params =
-                serde_json::json!({"expression": call_js("take()"), "returnByValue": true});
+            let code = call_js("take()");
             let at = session.clone();
             let left = left.clone();
             let answered = move || {
@@ -281,29 +306,23 @@ impl Shell {
                     crate::passwords::release(browser);
                 }
             };
-            self.pane_call(
-                browser,
-                session.as_deref(),
-                "Runtime.evaluate",
-                params,
-                move |s, r| {
-                    let Some(c) = r.ok().as_ref().and_then(Captured::from_json) else {
-                        return answered();
-                    };
-                    s.document_origin(browser, at, move |s, origin| {
-                        answered();
-                        match origin {
-                            Some(o) if o == c.origin => s.offer_save(browser, o, c, false),
-                            o => tracing::info!(
-                                browser,
-                                frame = ?o,
-                                page = c.origin,
-                                "passwords: a login whose document is not the frame's origin"
-                            ),
-                        }
-                    });
-                },
-            );
+            self.pane_eval(browser, session.as_deref(), &code, move |s, r| {
+                let Some(c) = r.ok().as_ref().and_then(Captured::from_json) else {
+                    return answered();
+                };
+                s.document_origin(browser, at, move |s, origin| {
+                    answered();
+                    match origin {
+                        Some(o) if o == c.origin => s.offer_save(browser, o, c, false),
+                        o => tracing::info!(
+                            browser,
+                            frame = ?o,
+                            page = c.origin,
+                            "passwords: a login whose document is not the frame's origin"
+                        ),
+                    }
+                });
+            });
         }
     }
 
@@ -466,7 +485,7 @@ impl Shell {
     /// one. `then` gets its session and its origin (from the browser), or an error.
     fn login_document(
         &mut self,
-        then: impl FnOnce(&mut Shell, Result<(i32, Doc, String), String>) + 'static,
+        then: impl FnOnce(&mut Shell, Result<(i32, PwDoc, String), String>) + 'static,
     ) {
         let Some(pane) = self.current_id() else {
             return then(self, Err("No page".into()));
@@ -480,43 +499,36 @@ impl Shell {
         )));
         for (i, session) in sessions.into_iter().enumerate() {
             let state = state.clone();
-            let params =
-                serde_json::json!({"expression": call_js("probe()"), "returnByValue": true});
+            let code = call_js("probe()");
             let at = session.clone();
-            self.pane_call(
-                pane,
-                session.as_deref(),
-                "Runtime.evaluate",
-                params,
-                move |s, r| {
-                    let done = {
-                        let mut st = state.borrow_mut();
-                        st.0 -= 1;
-                        if let Ok(v) = r {
-                            st.1.push((i, at, v));
-                        }
-                        (st.0 == 0).then(|| (st.2.take(), std::mem::take(&mut st.1)))
-                    };
-                    let Some((Some(then), mut answers)) = done else {
-                        return;
-                    };
-                    answers.sort_by_key(|(i, _, _)| *i);
-                    let flag = |v: &serde_json::Value, k: &str| v[k].as_bool() == Some(true);
-                    let pick = answers
-                        .iter()
-                        .find(|(_, _, v)| flag(v, "focus"))
-                        .or_else(|| answers.iter().find(|(_, _, v)| flag(v, "form")));
-                    let Some((_, session, v)) = pick.cloned() else {
-                        return then(s, Err("No login form on this page".into()));
-                    };
-                    let claimed = v["origin"].as_str().unwrap_or_default().to_string();
-                    s.document_origin(pane, session.clone(), move |s, origin| match origin {
-                        Some(o) if o == claimed => then(s, Ok((pane, session, o))),
-                        Some(o) => then(s, Err(format!("The login form's frame is no longer {o}"))),
-                        None => then(s, Err("The login form is not on an http(s) page".into())),
-                    });
-                },
-            );
+            self.pane_eval(pane, session.as_deref(), &code, move |s, r| {
+                let done = {
+                    let mut st = state.borrow_mut();
+                    st.0 -= 1;
+                    if let Ok(v) = r {
+                        st.1.push((i, at, v));
+                    }
+                    (st.0 == 0).then(|| (st.2.take(), std::mem::take(&mut st.1)))
+                };
+                let Some((Some(then), mut answers)) = done else {
+                    return;
+                };
+                answers.sort_by_key(|(i, _, _)| *i);
+                let flag = |v: &serde_json::Value, k: &str| v[k].as_bool() == Some(true);
+                let pick = answers
+                    .iter()
+                    .find(|(_, _, v)| flag(v, "focus"))
+                    .or_else(|| answers.iter().find(|(_, _, v)| flag(v, "form")));
+                let Some((_, session, v)) = pick.cloned() else {
+                    return then(s, Err("No login form on this page".into()));
+                };
+                let claimed = v["origin"].as_str().unwrap_or_default().to_string();
+                s.document_origin(pane, session.clone(), move |s, origin| match origin {
+                    Some(o) if o == claimed => then(s, Ok((pane, session, o))),
+                    Some(o) => then(s, Err(format!("The login form's frame is no longer {o}"))),
+                    None => then(s, Err("The login form is not on an http(s) page".into())),
+                });
+            });
         }
     }
 
@@ -558,7 +570,7 @@ impl Shell {
         });
     }
 
-    fn fill_login(&mut self, pane: i32, session: Doc, login: Login, user_only: bool) {
+    fn fill_login(&mut self, pane: i32, session: PwDoc, login: Login, user_only: bool) {
         if user_only {
             return self.send_fill(pane, session, login, Secret::new(String::new()), true);
         }
@@ -579,7 +591,14 @@ impl Shell {
         );
     }
 
-    fn send_fill(&mut self, pane: i32, session: Doc, login: Login, pass: Secret, user_only: bool) {
+    fn send_fill(
+        &mut self,
+        pane: i32,
+        session: PwDoc,
+        login: Login,
+        pass: Secret,
+        user_only: bool,
+    ) {
         let q = |t: &str| serde_json::to_string(t).unwrap_or_default();
         let expression = Secret::new(call_js(&format!(
             "fill({}, {}, {}, {user_only})",
@@ -588,13 +607,10 @@ impl Shell {
             q(pass.expose())
         )));
         drop(pass);
-        let params = serde_json::json!({"expression": expression.expose(), "returnByValue": true});
-        drop(expression);
-        self.pane_call(
+        self.pane_eval(
             pane,
             session.as_deref(),
-            "Runtime.evaluate",
-            params,
+            expression.expose(),
             move |s, r| match r.as_ref().map(|v| v.as_str().unwrap_or_default()) {
                 Ok("origin") => s.error(format!(
                     "Not filled: the frame left {}",
@@ -614,19 +630,14 @@ impl Shell {
                 Ok(t) => t,
                 Err(e) => return s.error(e),
             };
-            let params =
-                serde_json::json!({"expression": call_js("read()"), "returnByValue": true});
-            s.pane_call(
-                pane,
-                session.as_deref(),
-                "Runtime.evaluate",
-                params,
-                move |s, r| match r.ok().as_ref().and_then(Captured::from_json) {
+            let code = call_js("read()");
+            s.pane_eval(pane, session.as_deref(), &code, move |s, r| {
+                match r.ok().as_ref().and_then(Captured::from_json) {
                     Some(c) if c.origin == origin => s.offer_save(pane, origin, c, true),
                     Some(_) => s.error("The login form's frame changed".into()),
                     None => s.error("No filled login form on this page".into()),
-                },
-            );
+                }
+            });
         });
     }
 

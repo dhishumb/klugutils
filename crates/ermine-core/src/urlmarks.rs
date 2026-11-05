@@ -387,7 +387,7 @@ impl Bookmarks {
                 };
                 out.push_str(&format!("added = {added}\n"));
             }
-            // Only when set: a file without keys is what 1.16 and earlier wrote.
+            // Only when set: a file without keys is what 1.17 and earlier wrote.
             if !b.key.is_empty() {
                 out.push_str(&format!("key = {}\n", quote(&b.key)));
             }
@@ -1420,7 +1420,7 @@ mod tests {
         let mut b = Bookmarks::default();
         b.add("http://a/", "A", "", NOW, false).unwrap();
         b.add("http://b/", "B", "Work", NOW, false).unwrap();
-        // Without keys the file is what 1.16 wrote: no `key` line at all.
+        // Without keys the file is what 1.17 wrote: no `key` line at all.
         assert!(!b.to_toml().contains("key"), "{}", b.to_toml());
         b.set_key("http://a/", "j").unwrap();
         let text = b.to_toml();

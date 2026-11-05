@@ -32,6 +32,8 @@
 <script>
 const other = location.hostname === "localhost" ? "127.0.0.1" : "localhost";
 const there = `http://${other}:${location.port}`;
+// The page's globals before it adds its own (Ermine's page code must add none, smoke).
+window.names0 = Object.getOwnPropertyNames(window);
 window.results = {};
 addEventListener("message", (e) => {
   if (e.data && e.data.frameNav) {

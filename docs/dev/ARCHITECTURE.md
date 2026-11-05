@@ -445,36 +445,84 @@ CEF's browser process has no "evaluate and return the value". `Shell::eval_js_re
 arrives on the main thread as `BrowserEvent::JsResult`; `js_result` matches it to the
 callback in `pending_js` by message id. For methods without a `result` key the callback
 gets the method's own dictionary (`Page.captureScreenshot` gives `{data}`).
-Fire-and-forget calls use `Frame::execute_java_script` (`eval_js`, `eval_js_in`).
+Fire-and-forget calls (`eval_js`, `eval_js_in`, `world_js`) go the same way; nothing of
+Ermine's uses `Frame::execute_java_script` on a web page any more (it runs in the page's
+world), only `push_page_theme` on Ermine's own `ermine://` pages.
+
+### Ermine's world (`shell/world.rs`)
+
+Ermine's page code runs in an isolated world named `ermine` next to the page's own
+JavaScript world in every document: it shares the DOM but not globals, prototypes or
+expandos, so a page neither sees Ermine's helpers (`__ermine_hints`, the frame tags) nor
+replaces them, and the DOM functions they call are the browser's whatever the page
+patched. A document Ermine calls into is a `world::Doc`: a DevTools session (None: the
+tab's) and a frame in its renderer (None: the session's own document; Some: a frame of
+another origin of the same site, which has no session of its own). `world_eval(pane, doc,
+expression, Eval, callback)` sends `Runtime.evaluate` with that world's `contextId`;
+`world_call` does the same for any method taking a context (`DOM.resolveNode`'s
+`executionContextId`).
+
+The context of a document is asked for once (`Page.createIsolatedWorld {frameId,
+worldName}`, which answers the world the page scripts were installed in; the tab's main
+frame id comes from `Page.getFrameTree` once, a cross-site frame's is its target id) and
+kept per frame in `Pane::worlds` (`world::Worlds`) until `Page.frameNavigated` or
+`Page.frameDetached` for that frame (`frames::route` takes both; the Page domain the
+scripts need sends them anyway); calls made while it is asked for wait for the same
+answer (`Shell::world_waiting`). A call to a context that is gone (`Cannot find context
+with specified id`, a navigation not seen yet; a document in the back-forward cache
+answers the same until it is restored) asks again once. `Runtime.enable` is never sent:
+it would stream every console message and exception of the page, and pages detect it
+(DevTools previews console arguments and runs their getters). `Runtime.addBinding`
+without it reaches only the contexts that exist when it is sent, not new documents
+(verified on CEF 156), so signals stay console messages (below).
+
+`Worlds` also keeps the frames each session's renderer reported (`frameNavigated`: parent,
+origin): a frame of another origin than its parent there is a `Doc` of its own
+(`foreign_frames`), and `has_foreign_frames` decides whether a call needs the frame
+machinery (`eval_focused`, `frame_gather`) or the one-call fast path.
+
+What stays in the page's world, and why: `farble.js` and `clip.js` change what the page's
+own calls do (an isolated world has its own copies of `HTMLCanvasElement.prototype`,
+`Clipboard.prototype` and the rest, so wrapping them there would change nothing the page
+calls); both keep no global, run in new documents only, keep the functions they rely on
+from before the page's scripts and replace functions with proxies whose
+`Function.prototype.toString` is the original's. The greasemonkey bundle (userscripts
+expect the page's globals), RPC `js.eval` (a script reads the page's globals) and the
+viewer probe on every load (`document.contentType`, one round trip less per load than
+Ermine's world would cost) also run there.
 
 ### The scripts in `src/js`
 
 Two kinds, by how they reach the page:
 
 - **Prepended to every call**: `hints.js` (`__ermine_hints`), `scroll.js`
-  (`__ermine_scroll`), `caret.js` (`__ermine_caret`), `editor.js` (`__ermine_editor`),
-  `viewer.js` (`__ermine_viewer`, the JSON and Markdown viewers). The Rust side holds the
-  file as a constant (`HINTS_JS`, `SCROLL_JS`, `CARET_JS`, `EDITOR_JS`, `VIEWER_JS`)
-  and sends `"{JS}\n__ermine_x.method(..)"`. Each file starts with a guard
+  (`__ermine_scroll`), `caret.js` (`__ermine_caret`), `frames.js` (`__ermine_frames`),
+  `editor.js` (`__ermine_editor`), `viewer.js` (`__ermine_viewer`, the JSON and Markdown
+  viewers), all in Ermine's world. The Rust side holds the file as a constant
+  (`HINTS_JS`, `SCROLL_JS`, `CARET_JS`, `FRAMES_JS`, `EDITOR_JS`, `VIEWER_JS`) and sends
+  `"{JS}\n__ermine_x.method(..)"`. Each file starts with a guard
   (`if (window.__ermine_x) return;`), so the first call on a fresh document installs it and
   later calls only run the method. No install step can be missed after a navigation.
   The exception is a hint session's own calls after `find` (`draw`, `update`, `stop`,
   `fire`, the click fallbacks; `hint_js`): they use `find`'s element table, so they mean
   nothing on another document and go without the prefix, as
-  `window.__ermine_hints && __ermine_hints.method(..)`.
+  `window.__ermine_hints && __ermine_hints.method(..)`. The world is shared by the frames
+  of one renderer: a script that walks into a same-origin frame sees that frame's
+  Ermine globals.
 - **Installed into every document**: `farble.js` (`content.fingerprinting`, first, so
-  it runs before any other script), `insert.js` (`INSERT_JS` in `shell/marks.rs`) with
-  `passwords.js` after it in the same source (`shell/passwords.rs`), the
-  greasemonkey bundle (`greasemonkey.rs` + `js/greasemonkey.js`) and
-  `content.user_stylesheets`. `install_page_scripts` (`shell/scripts.rs`) sends
-  `Page.enable` and then `Page.addScriptToEvaluateOnNewDocument` (with `runImmediately`,
-  except `farble.js`: run twice in one document its noise would cancel) per source;
-  `Page.enable` is required, without it the scripts are injected only into the
-  current document and not into future ones. The identifiers go into `Pane::page_scripts`
-  so `reinstall_page_scripts` can remove and replace them. One source serves every site
-  a tab visits, so `farble.js` carries the run's key and the per-site levels
-  (`ermine_core::fingerprint::Plan`) and works out the page's level and site itself, from
-  `location` or, in a frame, `location.ancestorOrigins`.
+  it runs before any other script) and `clip.js` in the page's world; `insert.js`
+  (`INSERT_JS` in `shell/marks.rs`) with `passwords.js` (`shell/passwords.rs`) and
+  `signin.js` after it in one source, and `content.user_stylesheets`, in Ermine's world
+  (`worldName`); the greasemonkey bundle (`greasemonkey.rs` + `js/greasemonkey.js`) in the
+  page's. `install_page_scripts` (`shell/scripts.rs`, `PageScript`) sends `Page.enable`
+  and then `Page.addScriptToEvaluateOnNewDocument` (with `runImmediately`, except
+  `farble.js` and `clip.js`: run twice in one document noise would cancel, a guard would
+  wrap twice) per source; `Page.enable` is required, without it the scripts are injected
+  only into the current document and not into future ones. The identifiers go into
+  `Pane::page_scripts` so `reinstall_page_scripts` can remove and replace them. One source
+  serves every site a tab visits, so `farble.js` carries the run's key and the per-site
+  levels (`ermine_core::fingerprint::Plan`) and works out the page's level and site
+  itself, from `location` or, in a frame, `location.ancestorOrigins`.
 
   That session covers the main frame and the frames in its renderer. A cross-site frame
   (out of process under site isolation) is reached through DevTools auto-attach
@@ -487,12 +535,20 @@ Two kinds, by how they reach the page:
   stays blank. Flattened sessions share the tab's connection; a message to a frame carries
   `sessionId`, and the frame's answers and events come back with `sessionId` as their last
   key, which CEF's parser behind `on_dev_tools_method_result` does not read. So
-  `ErmineDevToolsObserver::on_dev_tools_message` takes the two target events and the
-  frames' answers (`frames::route`: prefix checks, a parse only for those) and passes
-  everything else on; the answers become `BrowserEvent::JsResult` with the message id they
-  were sent with. `Pane::frames` keeps each frame's session and script identifiers for
-  `reinstall_page_scripts`; `Target.detachedFromTarget` drops one. Hints and scrolling
-  still reach only the tab's own renderer.
+  `ErmineDevToolsObserver::on_dev_tools_message` takes the two target events, the two
+  frame events of `world.rs` and the frames' answers (`frames::route`: prefix checks, a
+  parse only for those) and passes everything else on; the answers become
+  `BrowserEvent::JsResult` with the message id they were sent with. `Pane::frames` keeps
+  each frame's session and script identifiers for `reinstall_page_scripts`;
+  `Target.detachedFromTarget` drops one.
+
+  Frames of other origins (`shell/framemap.rs`): each such document lists the frames it
+  sees (`frames.js` `list`), naming one it cannot enter by a tag on its `<iframe>` element
+  (an expando in Ermine's world). The document behind a tag is learnt once per element,
+  in the document that listed it: the element by reference (`__ermine_frames.owner(tag)`)
+  and `DOM.describeNode`'s `frameId`, which is a cross-site frame's target id (its
+  session) or a frame of the same renderer (`Doc { frame }`). `frame_gather` asks the
+  known documents at once and the ones a list reveals as their tags are learnt.
 
   Caret mode (`shell/caret.rs`, `js/caret.js`) works in the document the focus is in:
   the page's `caret.js` follows `activeElement` down through same-origin frames and runs
@@ -500,32 +556,39 @@ Two kinds, by how they reach the page:
   answers `{remote: true, focused: true}`; the shell asks for that element by reference
   (`remoteFrame()`, `Runtime.evaluate` without `returnByValue`, which `js_result` hands
   back as the remote object for a node), turns it into its frame id with
-  `DOM.describeNode` (`node.frameId`, the frame's target id, kept in `FrameSession::frame`)
-  and from then on runs every caret call in that frame's session (`CaretTarget::Frame`).
+  `DOM.describeNode` (`node.frameId`) and that into its document (`doc_of_frame`), and
+  from then on runs every caret call there (`CaretTarget::Frame`).
   Calls made before `enable` has answered, here or in the frame, wait for it
-  (`CaretTarget::Finding`). In the page a key goes through `execute_java_script` with only
-  its call once `enable` answered there (the 34 kB script with a call appended cost V8 a
-  0.2 ms parse per key); a frame's calls carry the whole script. A search match in a
-  cross-site frame the focus did not follow is found by asking every frame session
-  (`PROBE_JS`). Text in open shadow roots needs no session: an end of the selection there
-  may read as a position next to its host, so `caret.js` reads the ends from
-  `getComposedRanges` with the hosts' shadow roots (`ends`).
+  (`CaretTarget::Finding`). In the page a key sends only its call once `enable` answered
+  there (the 34 kB script with a call appended cost V8 a 0.2 ms parse per key); a page
+  that lost the script (a new document) answers `lost` and the call goes again with it;
+  a frame's calls carry the whole script. A search match in a frame the focus did not
+  follow is found by asking every frame of another origin (`PROBE_JS`). Text in open
+  shadow roots needs nothing more: an end of the selection there may read as a position
+  next to its host, so `caret.js` reads the ends from `getComposedRanges` with the hosts'
+  shadow roots (`ends`).
 
 ### Signals from the page: console messages
 
-The page talks back through `console.log` lines that start with `__ermine:`.
-`ErmineDisplayHandler::on_console_message` catches them (returning 1, so they do not reach
-the log) and hands the rest to `page_signal` (`shell/marks.rs`). `insert.js` sends
-`focus:click`, `focus:auto`, `focus:load` and `blur`, `passwords.js` `pw:submitted`
-(a login was submitted; no values: the shell takes them through DevTools); `page_signal` maps the focus signals onto
-`input.insert_mode.auto_enter`, `auto_load` and `auto_leave`, only for the current pane.
-Console messages of every frame reach `on_console_message`, cross-site frames included.
-Each document reports only while it holds the focus: focus moving into a child frame or
-into another document sends nothing from the one it left (`document.hasFocus`), and a
-document that gets it back on something not editable sends `blur`, so a page's and a
-cross-site frame's messages (two renderers) cannot race. A caret key that finds no
-`caret.js` in the page (a new document under caret mode) sends `caret-lost`, and the
-next key brings the script along again (`Shell::caret_installed`).
+The page scripts talk back through `console.log` lines `__ermine:KEY:signal`, which reach
+`ErmineDisplayHandler::on_console_message` from either world and every frame, cross-site
+frames included. KEY is a secret of the run (`world::keyed` puts it into the sources,
+`world::signal` checks it): one for the scripts in Ermine's world, one for `clip.js` in
+the page's. A page can write any console message but read neither key, so it cannot fake
+a signal; a message without a key of this run is the page's own and stays in its
+console. A recognised one is taken (returning 1, so it does not reach the log) and handed
+to `page_signal` (`shell/marks.rs`) with its source: `insert.js` sends `focus:click`,
+`focus:auto`, `focus:load` and `blur`, `passwords.js` `pw:submitted` (a login was
+submitted; no values: the shell takes them through DevTools), `signin.js` `signin:`, all
+counted only with Ermine's world's key; `clip.js`'s `clip:` reports only with its own.
+`page_signal` maps the focus signals onto `input.insert_mode.auto_enter`, `auto_load`
+and `auto_leave`, only for the current pane. Each document reports only while it holds
+the focus: focus moving into a child frame or into another document sends nothing from
+the one it left (`document.hasFocus`), and a document that gets it back on something not
+editable sends `blur`, so a page's and a cross-site frame's messages (two renderers)
+cannot race. Answers that used to be signals are now the call's own value: a PDF's
+scroll asks for a mouse wheel (`{wheel: [x, y, dx, dy]}`, `Shell::scrolled`), a caret
+key that found no `caret.js` answers `lost`.
 This protocol is internal (`docs/INTERFACES.md`, "Not promised").
 
 ## Hints
@@ -747,10 +810,11 @@ computed when they change, in a main-thread `thread_local`) warns unless the dom
 the history. A warning cancels the navigation and `shell_call`s `safety_navigation`,
 which loads `ermine://warning?id=N` in that browser. Subresources from listed hosts are
 cancelled in `on_before_resource_load`; the request handler is then handed out for every
-request while lists are loaded. The two page scripts are one DevTools source per tab: the
-sign-in check reports Microsoft's sign-in signs (`__ermine:signin:`), the clipboard guard
-refuses writes without user activation and reports the text of the others
-(`__ermine:clip:write:HREF TEXT`, HREF the reporting document's, a frame's own); a
+request while lists are loaded. The sign-in check runs in Ermine's world with `insert.js`
+and reports Microsoft's sign-in signs (`__ermine:KEY:signin:`); the clipboard guard runs
+in the page's world (it wraps the page's clipboard functions), refuses writes without
+user activation and reports the text of the others (`__ermine:KEY:clip:write:HREF TEXT`,
+its own key, HREF the reporting document's, a frame's own); a
 reported address counts only when one of the pane's frames (CEF's frame list) shows its
 host, else the page's is used, so a page cannot name another host. The shell decides with `signin::fake_signin` and
 `clickfix::trap`, takes a command back off the clipboard (looking again for 2 s, since the

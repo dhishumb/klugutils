@@ -893,14 +893,21 @@ impl Shell {
                     _ => "window.getSelection ? String(window.getSelection()) : ''".to_string(),
                 };
                 let r = responder.take();
-                self.eval_js_result_in(id, &code, move |_, result| {
+                let answer = move |_: &mut Shell, result: Result<Json, String>| {
                     if let Some(r) = r {
                         match result {
                             Ok(v) => r.ok(v),
                             Err(e) => r.err(RpcError::new(ERR_INTERNAL, e)),
                         }
                     }
-                });
+                };
+                // `js.eval` runs in the page's world (a script reads the page's globals);
+                // the reads of `page.*` in Ermine's, where the page cannot change them.
+                if req.method == "js.eval" {
+                    self.eval_page_result_in(id, &code, answer);
+                } else {
+                    self.eval_js_result_in(id, &code, answer);
+                }
                 Ok(Json::Null)
             }
             "pane.list" => {

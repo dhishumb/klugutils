@@ -168,25 +168,18 @@ impl Shell {
         if let Some(url) = &elem.url {
             env.push(("QUTE_URL".into(), url.clone()));
         }
-        // The element's own document: the page's, or its frame's of another site.
-        let (session, id) = match frame {
-            Some((session, local)) => (Some(session.clone()), *local),
-            None => (None, elem.id),
+        // The element's own document: the page's, or its frame's of another origin.
+        let (doc, id) = match frame {
+            Some((doc, local)) => (doc.clone(), *local),
+            None => (Doc::default(), elem.id),
         };
         let code = format!("{}\n__ermine_hints.html({id})", super::hints::HINTS_JS);
-        let params = serde_json::json!({"expression": code, "returnByValue": true});
-        self.devtools_call(
-            tab,
-            session.as_deref(),
-            "Runtime.evaluate",
-            params,
-            move |s, result| {
-                if let Ok(serde_json::Value::String(html)) = result {
-                    env.push(("QUTE_SELECTED_HTML".into(), html));
-                }
-                s.run_userscript(&cmd, rest, env, Report::default());
-            },
-        );
+        self.world_eval(tab, &doc, &code, Eval::VALUE, move |s, result| {
+            if let Ok(serde_json::Value::String(html)) = result {
+                env.push(("QUTE_SELECTED_HTML".into(), html));
+            }
+            s.run_userscript(&cmd, rest, env, Report::default());
+        });
     }
 
     /// The editor argv for `what` (`config-edit`, `edit-text`, ...): `editor.command`, or,

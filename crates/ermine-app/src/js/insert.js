@@ -1,7 +1,9 @@
-// Ermine insert-mode signals, page side. Installed in every document; tells the browser
-// process (through console messages it intercepts) when an editable element gains focus
-// after a click, after load, or by script, and when it loses focus. The shell maps these
-// onto input.insert_mode.auto_enter / auto_load / auto_leave, as qutebrowser does.
+// Ermine insert-mode signals, page side. Installed in every document, in Ermine's world
+// (`shell/world.rs`: the page sees none of it); tells the browser process (through console
+// messages it intercepts, `__ermine:KEY:...` with this run's key, which the page cannot
+// read) when an editable element gains focus after a click, after load, or by script, and
+// when it loses focus. The shell maps these onto input.insert_mode.auto_enter /
+// auto_load / auto_leave, as qutebrowser does.
 // Focus events are retargeted to the shadow host when they leave a shadow root, so the
 // field is read from the event's composed path and the active element is followed into
 // open shadow roots.

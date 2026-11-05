@@ -32,7 +32,7 @@ Every change to this list is called out in `CHANGELOG.md`. `tools/check-interfac
 like `"Work/Jira"` (segments separated by `/`); every folder is listed, in display order,
 so empty folders are kept. `[[bookmark]]` has `url`, `title`, `folder` (a path, `""` for
 the top level; a folder named only here exists too), `added` (an RFC 3339 date-time;
-a string is accepted when reading) and, since 1.17, `key` (the bookmark's own
+a string is accepted when reading) and, since 1.18, `key` (the bookmark's own
 `:bookmark-jump` key, written only when it has one; a key that is not lowercase, clashes
 with an earlier one in its folder or is no key at all is dropped with a warning when
 reading). Unknown keys are ignored. Ermine writes the file
@@ -119,7 +119,7 @@ variables (`{url}`, ...) and the default aliases. Ermine's own commands: `keys`,
 bookmark folders `bookmark-move` (asks for the folder when none is given),
 `bookmark-folder-new`, `bookmark-folder-rename`, `bookmark-folder-del`,
 `bookmark-import` (`chrome`, `firefox-html`, `qutebrowser`), the bookmark picker
-`bookmark-jump` (since 1.17; `<Space>b`; `-t`, `-b`, `-w` as for `bookmark-load`) and `bookmark-key [-u/--url URL] [KEY]`
+`bookmark-jump` (since 1.18; `<Space>b`; `-t`, `-b`, `-w` as for `bookmark-load`) and `bookmark-key [-u/--url URL] [KEY]`
 plus
 `bookmark-add`'s `-f/--folder` and `-F/--ask-folder` (bound to `gM`), and the pane
 commands. A tab has one or more panes (one web view each); commands that act on the

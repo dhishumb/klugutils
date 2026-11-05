@@ -12,7 +12,9 @@ use ermine_core::viewer;
 const VIEWER_JS: &str = include_str!("../js/viewer.js");
 
 /// What every load asks the page: a value, no global left behind (`viewer.js` is
-/// installed only in documents a viewer takes).
+/// installed only in documents a viewer takes, in Ermine's world). Asked in the page's own
+/// world: Ermine's would cost a round trip more on every load (`world.rs`), and a page that
+/// lies about its type only gets its own text shown.
 const PROBE_JS: &str = "({type: document.contentType, url: location.href})";
 
 impl Shell {
@@ -38,7 +40,7 @@ impl Shell {
         if !on(self, viewer::Kind::Json, &url) && !on(self, viewer::Kind::Markdown, &url) {
             return;
         }
-        self.eval_js_result_in(id, PROBE_JS, move |s, result| {
+        self.eval_page_result_in(id, PROBE_JS, move |s, result| {
             let Ok(v) = result else {
                 return;
             };

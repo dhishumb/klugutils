@@ -1,8 +1,9 @@
 // Ermine's fake sign-in check, page side (`content.safety.signin`). In a document with a
 // sign-in field, after load and when such a field gets focus, it notes the signs of
 // Microsoft's sign-in page and reports two or more to the browser process as
-// `__ermine:signin:NAMES URL`; the shell decides (ermine_core::safety::signin) from those
-// and the host. Nothing runs in a document without a sign-in field.
+// `__ermine:KEY:signin:NAMES URL`; the shell decides (ermine_core::safety::signin) from
+// those and the host. Nothing runs in a document without a sign-in field. In Ermine's
+// world (`shell/world.rs`), with `insert.js`: the page can neither see it nor report.
 (function () {
     if (window.__ermine_signin) {
         return;

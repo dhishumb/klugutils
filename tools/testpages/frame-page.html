@@ -3,8 +3,8 @@
 <title>frame page</title>
 <!-- Framed by frame-nav.html (?name=NAME): three links at the top (each loads this page
      again with &landed=N), a field, and enough text to scroll. ?nest=1 puts a frame of
-     the other site (#inner, name `nested`) under the field; ?bare=1 has neither links
-     nor field. Reports {name, scrollY, active, value, landed, href} to the top page as
+     the other site (#inner, name `nested`) under the field (?nest=URL: that one); ?bare=1 has neither links
+     nor field. Reports {name, scrollY, active, value, landed, href, sel} to the top page as
      results[name] on load, scroll, focus and input, and every 300 ms. -->
 <style>
   body { font: 15px sans-serif; margin: 8px; }
@@ -37,7 +37,10 @@ if (q.get("nest")) {
   f.id = "inner";
   f.width = 360;
   f.height = 90;
-  f.src = `http://${other}:${location.port}/frame-page.html?name=nested`;
+  // ?nest=URL: that page instead (frame-site.html, served on port 80 by name).
+  f.src = q.get("nest") === "1"
+    ? `http://${other}:${location.port}/frame-page.html?name=nested`
+    : q.get("nest");
   field.after(f);
 }
 function report() {
@@ -49,6 +52,7 @@ function report() {
     value: q.get("bare") ? "" : field.value,
     landed: q.get("landed") || "",
     href: location.href,
+    sel: String(getSelection()),
   }, "*");
 }
 for (const ev of ["scroll", "focusin", "input"]) {
@@ -56,8 +60,12 @@ for (const ev of ["scroll", "focusin", "input"]) {
 }
 addEventListener("load", report);
 setInterval(report, 300);
-// {hang: MS} from the top page: keep this renderer busy for MS ms (a hung frame).
+// {hang: MS} from the top page: keep this renderer busy for MS ms (a hung frame);
+// {blur: true}: the field lets the focus go (the frame keeps it).
 addEventListener("message", (e) => {
+  if (e.data && e.data.blur && document.activeElement) {
+    document.activeElement.blur();
+  }
   if (e.data && e.data.hang) {
     setTimeout(() => {
       const end = Date.now() + e.data.hang;

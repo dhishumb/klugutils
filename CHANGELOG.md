@@ -35,6 +35,40 @@ their `Upgrading` part here names each one.
   file with keys (they ignore keys they do not know) but drop the keys when they write
   it. RPC's `bookmark` object has a `key` (`null` without one).
 
+## [1.17.0] — 2026-11-04
+
+### Added
+
+- Hints, `frame-focus` (`]f`/`[f`), scrolling, `gi`/`gI`, `:insert-text`, caret mode and
+  `yank selection` reach frames of the page's site but another origin
+  (`www.example.com` framing `app.example.com`). Such a frame runs in the page's renderer,
+  so it has no DevTools session of its own, and the page's JavaScript cannot enter it:
+  `frame-focus` skipped it, `j` scrolled the page around it, hints left its links out and
+  `gI` never found its field. Ermine now calls into the frame's own document by its frame
+  id, the way it calls into a cross-site frame through its session, and a cross-site
+  frame nested in such a frame is reached too.
+
+### Changed
+
+- Ermine's page code runs in a JavaScript world of its own. Its helpers lived on the
+  page's `window` (`__ermine_insert`, `__ermine_hints`, `__ermine_scroll`, `__ermine_pw`,
+  a tag on every `<iframe>` after a hint), so any page could tell it runs in Ermine,
+  undoing part of the fingerprinting protection, and could replace them: a page that
+  defined `__ermine_hints` first had its own code answer Ermine's hints, and one that
+  logged `__ermine:focus:click` switched Ermine into insert mode. Now hints, caret mode,
+  scrolling, the frame map, the editor, the insert-mode, sign-in and password scripts and
+  the user stylesheet run in an isolated world: the page shares their DOM but sees none
+  of their globals, cannot call or replace them, and the DOM functions they use are the
+  browser's whatever the page changed. Their reports carry a secret of the run that a
+  page cannot read, so a page's look-alike console messages do nothing. Two scripts stay
+  in the page's world because they change what the page's own calls do: the
+  fingerprinting protection and the clipboard guard, which now also leave no global and
+  whose wrapped functions read as the browser's own. RPC `js.eval` still runs in the
+  page's world (scripts read the page's globals there). No `Runtime.enable` (pages detect
+  it); the first call into a document costs one DevTools round trip more, later ones as
+  many as before. A change of `content.safety.clipboard` now applies to pages loaded
+  after it, as `content.fingerprinting` does.
+
 ## [1.16.0] — 2026-11-04
 
 ### Added

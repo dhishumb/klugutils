@@ -2,7 +2,7 @@
 <meta charset="utf-8">
 <title>xframe field</title>
 <!-- Framed by xframe.html: one text field filling the frame (so a click on the frame's
-     centre lands in it). Reports {loaded, ermine, css, value, focused} to the parent as
+     centre lands in it). Reports {loaded, host, value, focused} to the parent as
      results[name]. -->
 <style>
   html, body { margin: 0; height: 100%; }
@@ -20,8 +20,6 @@ function report() {
     xframe: key,
     loaded: document.readyState === "complete",
     host: location.host,
-    ermine: !!window.__ermine_insert,
-    css: !!document.getElementById("ermine-user-css"),
     value: f.value,
     focused: document.activeElement === f && document.hasFocus(),
   }, "*");
