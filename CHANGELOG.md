@@ -6,6 +6,10 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [6.13.1] — 2026-11-05
+
+Upgrading: `git fetch --tags && git checkout v6.13.1 && ./scripts/install.sh --upgrade && kludge server restart` (the HTTP history's full-text index is rebuilt once, by itself, on the first start).
+
 ### Fixed
 
 - HTTP history drops the query string: a send recorded the request's
