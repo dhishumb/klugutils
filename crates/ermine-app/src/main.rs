@@ -538,10 +538,9 @@ fn main() {
     process::read_login_env();
     // The encrypted store (history, sessions): its key from the keyring, a plain history
     // or session files moved in. Closed (and said so in the statusbar) when that fails.
-    let store_started = std::time::Instant::now();
-    if store::init().is_ok() {
-        tracing::info!(elapsed = ?store_started.elapsed(), "store: open");
-    }
+    // On a thread, overlapping CEF's start; the history worker and the session restore
+    // wait for it (`store::key`).
+    store::init_in_background();
     let forgot =
         store::forget_chromium_history(&ermine_dir().join("cache").join("cef").join("default"));
     tracing::debug!(

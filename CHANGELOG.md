@@ -24,7 +24,8 @@ their `Upgrading` part here names each one.
   too. Without a readable key the store stays closed for the run (history and sessions
   off, the statusbar says why and how to restore it); Ermine never falls back to plain
   text and never makes a new key over an existing store. Reading and writing cost little:
-  loading 5000 visits takes 6 ms instead of 3 ms, on the history thread.
+  loading 5000 visits takes 6 ms instead of 3 ms, on the history thread, and the store
+  opens on a thread of its own while Chromium starts, so the first page is not later.
 - Chromium kept a history of its own in the profile (`cache/cef/default/History`, plain
   SQLite with every URL and title, plus `Top Sites`, `Favicons` and the predictor's
   table), which Ermine never used. It is turned off (`history.saving_disabled`), and those

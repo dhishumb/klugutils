@@ -477,6 +477,15 @@ pub fn load_key(dir: &Path) -> Result<Option<Key>, String> {
         {
             return needs_unlock(&account);
         }
+        #[cfg(target_os = "macos")]
+        if crate::passwords::keychain::needs_prompt(&e) {
+            // A new build reads the item only after a dialog; refused or not shown.
+            return format!(
+                "the store's key could not be read from {} ({e}); run in a terminal: ermine \
+                 store unlock",
+                keyring_name()
+            );
+        }
         format!(
             "the store's key could not be read from {} ({e})",
             keyring_name()
@@ -865,11 +874,35 @@ pub fn describe() -> String {
 }
 
 /// This run's key, or why the store is closed.
+/// `main` opens the store on a thread of its own while CEF initializes (`init_in_background`),
+/// so the first caller may wait for it here.
 pub fn key() -> Result<&'static Key, String> {
+    if STARTED.load(std::sync::atomic::Ordering::Acquire) {
+        return STATE.wait().as_ref().map_err(Clone::clone);
+    }
     match STATE.get() {
         Some(Ok(k)) => Ok(k),
         Some(Err(e)) => Err(e.clone()),
         None => Err("the store is not open yet".into()),
+    }
+}
+
+/// Whether [`init_in_background`] runs (or ran): [`key`] then waits for its answer.
+static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// [`init`] on a thread of its own: the keyring call (which may wait for a dialog) and a
+/// migration overlap CEF's start instead of delaying it. [`key`] waits for the answer.
+pub fn init_in_background() {
+    STARTED.store(true, std::sync::atomic::Ordering::Release);
+    let spawned = std::thread::Builder::new().name("store".into()).spawn(|| {
+        let started = std::time::Instant::now();
+        if init().is_ok() {
+            tracing::info!(elapsed = ?started.elapsed(), "store: open");
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("store: no thread ({e}); opening it here");
+        let _ = init();
     }
 }
 

@@ -723,8 +723,10 @@ sequenceDiagram
 
 **The store** (`store.rs`): `store.db`, SQLCipher 4 under a raw 32-byte key from the
 keychain (`load_key`/`create_key`, account rule `account_for`, test overrides refused for
-the real account in `choose_keyring`). `store::init` runs once in `main` after
-`execute_process`, before CEF: `prepare` unlocks (never a new key over a store), migrates a
+the real account in `choose_keyring`). `store::init_in_background` runs `init` once on a
+thread of its own, started in `main` after `execute_process` and overlapping CEF's start
+(`store::key` waits for it; the history worker and the session restore are its first
+callers): `prepare` unlocks (never a new key over a store), migrates a
 plain `history.sqlite` (`migrate_history`: `sqlcipher_export` into an empty store, else a
 merge in one transaction; `Step` marks the points a crash may fall between) and session
 files, and reseals the key to the recovery recipient. `store::connect` gives each thread
