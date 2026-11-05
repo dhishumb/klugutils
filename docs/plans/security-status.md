@@ -9,7 +9,7 @@ The one place to check (kept by Pluck's session). The standard is
 | Issei | 2.0.2 | done (not installed; the one Keychain prompt comes at install) | `git fetch --tags && git checkout v2.0.2 && ./scripts/install.sh --upgrade` |
 | Pluck | 3.17.0 | done (installed here) | `git pull && ./scripts/install.sh --upgrade` |
 | Kludge | 7.0.0 tagged (not installed); 7.1.0 building | in progress; the user installs 7.1.0, which encrypts the store on first start | `git fetch --tags && git checkout v7.1.0 && ./scripts/install.sh --upgrade && kludge server restart` |
-| Ply | 3.0.2 | done (installed here; the user runs `ply store unlock` once, Always Allow) | `PLY_SKIP_MACAPP=1 ./scripts/install.sh --upgrade`, then `ply store unlock` |
+| Ply | 3.0.2 (3.0.3 coming: safe upgrade) | locked after the 3.0.1 swap, tab names and panes lost until `ply store unlock` | `PLY_SKIP_MACAPP=1 ./scripts/install.sh --upgrade`, then `ply store unlock` |
 | Ermine | 1.18.2 | brief handed to its session by the user (`security-brief-ermine.md`) | (when out) |
 
 ## After every product is out
@@ -19,7 +19,9 @@ The one place to check (kept by Pluck's session). The standard is
    rebuild-per-cdhash Keychain rule (install.sh opens the store in the
    foreground once so the one prompt comes at install; the daemon reads
    without interaction and shows "locked: run pluck store unlock"
-   instead of hanging; a `pluck store unlock` verb); checked live.
+   instead of hanging; a `pluck store unlock` verb); install.sh meets
+   the safe-upgrade rule (backup, prove the key, check, roll back);
+   checked live.
 2. The user, on each Mac: narrow the old signing keys (`pluck-codesign`,
    `pyre-codesign` (Ply's), `tatami-codesign`; also `ply-` and `sono-`) to
    codesign only in Keychain Access; then `pluck recovery create` (in
