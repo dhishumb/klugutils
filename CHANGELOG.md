@@ -6,6 +6,8 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [6.11.0] — 2026-11-04
+
 ### Added
 
 - `kludge server status --json`: the status as one object, the text one
@@ -61,7 +63,7 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ### Upgrading
 
-`git fetch --tags && git checkout vX.Y.Z && ./scripts/install.sh --upgrade && kludge server restart`
+`git fetch --tags && git checkout v6.11.0 && ./scripts/install.sh --upgrade && kludge server restart`
 (protocol 19: the restart is needed).
 
 ## [6.10.0] — 2026-11-04
