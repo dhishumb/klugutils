@@ -1,5 +1,58 @@
 # Changelog
 
+## v3.13.0 — 2026-11-04
+
+Issei 1.6.x, as Issei 1.6.1 really prints it. Issei now records which
+issei owns each run, and `restore` leaves alone a run whose issei is
+still alive, so Pluck can put right what a killed launch left behind
+by itself. Every shape below was measured on a scratch Issei store
+(fake Node projects, fake values).
+
+- **Restore at start.** When the daemon starts (Issei 1.6.1 or later),
+  it asks `issei restore --dry-run --json` in the background and
+  restores only the runs whose issei is known to be gone, by id
+  (`issei restore --run <id>…`). A run with no owner recorded (one
+  written before Issei 1.6.0) could be a launch running right now, so
+  it is never restored unasked: it waits on **Run › Restore after a
+  crash**. Nothing is done while a launch of Pluck's own runs. With
+  Issei 1.6.0, which has no `--run`, the restore runs only when every
+  run it would touch has a dead owner. The log gets counts only
+  (`issei: at start: 1 run(s) whose issei was gone: restored 1 file(s),
+  stopped 0 app(s); 1 with no owner left for Run › Restore after a
+  crash`), never a path or a value. A scratch, isolated daemon restores
+  only a store `ISSEI_HOME` names.
+- **Restore after a crash shows what it would do first.** With Issei
+  1.6.0 or later, opening it lists one row per open run: `run 2 ·
+  demo-web`, when it started, whether its issei is alive, dead or
+  unknown, its file and app counts, tagged `restore` or `skip`. `Enter`
+  on a run shows its files and apps. **Restore N runs**, pressed twice,
+  restores exactly the runs listed (by id with 1.6.1); a run with no
+  owner is called out in its hint. The run view has a line per run,
+  Issei's summary (`restored 1 file(s), stopped 0 app(s), skipped 1
+  run(s) still running`) and each error on its own line. If a run closed
+  between the list and the restore, that is not a failure: the list is
+  read again. It is still refused while one of Pluck's launches runs.
+  Before Issei 1.6.0 the row works as in 3.12.0.
+- **Why a launch stopped**, in words: `stopping: the process that
+  started it exited`, `stopping: nothing reads its output any more`,
+  `stopping (SIGHUP: its terminal went away)`, `stopping (SIGINT,
+  Ctrl+C)`, `stopping (SIGTERM)`. Issei 1.6.0 tears a headless launch
+  down when its parent exits or its stdout closes, so a killed Pluck no
+  longer leaves one running (measured: the apps stopped, the `.env`
+  back).
+- **Env edits read Issei's JSON.** With Issei 1.6.0 or later, `env set`
+  and `env unset` run with `--json`; the footer line is unchanged
+  (`demo-shop/demo-api qa K: set (secret)`, `…: removed K1 K2`). Issei
+  1.4 and 1.5 keep the text answer.
+- **Issei's own `launch_path`.** Issei 1.6.0's Settings tab has a
+  `launch_path`: when it is set, Issei starts apps (and runs pre-flight)
+  with it, whatever PATH Pluck passes. It is the alternative to Pluck's
+  `issei_path`, which matters only while Issei's is empty.
+- Under the hood: `issei/restore.rs` (the restore at start), the
+  `restore --json` run kind in `launch.rs`, `RestorePlan` / `OpenRun`,
+  `set_said` / `unset_said` and `stopping_words` in `parse.rs`, and
+  fixtures from Issei 1.6.1.
+
 ## v3.12.1 — 2026-11-04
 
 Kludge 6.8.0's embeddings, as Kludge really prints them. Kludge 6.7.0

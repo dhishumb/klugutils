@@ -1,4 +1,4 @@
-# Pluck: Issei source (3.12.0)
+# Pluck: Issei source (3.12.0; Issei 1.6.x in 3.13.0)
 
 ## Goal
 
@@ -52,13 +52,59 @@ project `demo-shop` with one Node app (`api/server.js` listening on
   pre-flight with `` `npm` not found ``. The daemon's job also has
   `exit timeout = 5` s (launchd SIGKILLs 5 s after its SIGTERM).
 - **`issei restore` with nothing open**: `nothing to restore`, exit 0, 30 ms.
-  But it is **not safe to run unasked**: `restore_open_runs` treats every
-  run with no `ended_at` as crashed, and the `runs` table records no
-  owner. A launch running right now in Issei's TUI or in a terminal is
-  such a run, so a restore at daemon start would stop its apps and put
-  its `.env` files back under it. So there is no restore at start, only
-  a **Restore after a crash** row (decision 9), and the change is asked
-  of Issei (below).
+  But (Issei 1.5.0) it is **not safe to run unasked**: `restore_open_runs`
+  treats every run with no `ended_at` as crashed, and the `runs` table
+  records no owner. A launch running right now in Issei's TUI or in a
+  terminal is such a run, so a restore at daemon start would stop its
+  apps and put its `.env` files back under it. So 3.12.0 had no restore
+  at start, only a **Restore after a crash** row (decision 9), and the
+  change was asked of Issei (below). Issei 1.6.0 made it (3.13.0).
+
+## Facts measured with Issei 1.6.1 (2026-11-04, 3.13.0)
+
+Scratch store again (`ISSEI_HOME`, `HOME` under `$TMPDIR`), three fake
+Node projects (`demo-shop` 4517, `demo-web` 4518, `demo-pay` 4519), fake
+values. A real-store `restore --dry-run --json` read (allowed, changes
+nothing): no open run.
+
+- `issei --version`: `issei 1.6.1`. `runs` has `owner_pid` and
+  `owner_start` (`Wed Nov  4 21:26:02 2026`).
+- `restore --dry-run --json` (fixtures `issei-restore-dry*.json`):
+  `{"dry_run", "errors": [], "restored", "runs": [{"action": "restore" |
+  "skip", "apps": [{"app", "pid", "program": "npm", "running"}], "files":
+  [{"backup", "target"}], "owner": {"alive", "pid"} | null, "project",
+  "run", "started_at": "2026-11-05T02:27:42Z"}], "skipped", "stopped"}`;
+  with nothing open `runs: []`, all 0. Plain: `run 1 (demo-web, started
+  …): 1 .env file(s) to put back, 0 of 1 app(s) still running; would
+  restore`, `run 3 (demo-shop, …): issei 5357 is still running it;
+  skipped`, `would restore 1 file(s), stop 0 app(s), skip 1 run(s)`.
+- `restore` plain with a dead-owner run and a live one: `restored 1
+  file(s), stopped 0 app(s), skipped 1 run(s) still running`, exit 0, the
+  original `.env` back, the live launch untouched. `--json` without
+  `--dry-run`: the same object with `"dry_run": false`.
+- `restore --run 2 --json`: only run 2 in `runs`, counts for it alone.
+  `--run 999`: `issei: no open run 999 (issei restore --dry-run lists
+  them)`, exit 1, no JSON even with `--json`; `--run 7 --run 9`: `no open
+  run 7, 9`. All 22–58 ms.
+- A crashed run cannot be made by killing the launch's parent: 1.6.1
+  tears down with `{"signal":"parent exited","type":"stopping"}`, then
+  `teardown`, `exited`, `down {restored: 1}`, and the `.env` is back.
+  A reader that closes stdout after `all_up` also leaves nothing running
+  and the `.env` back (the `stopping` line itself cannot be read then).
+  So the scratch crash is a snapshot: the store (`sqlite3 .backup`), the
+  `.env` and `.env.issei.bak` while up, the launch stopped with SIGTERM,
+  the snapshot put back; an ownerless run is that with `owner_pid` and
+  `owner_start` set to NULL.
+- `env set --json`: `{"action": "created" | "set", "app", "env", "key",
+  "project", "secret"}` (`secret` is the key's flag after the set; the
+  text says `set (secret)` then too). `env unset --json`: `{"app",
+  "env", "project", "removed": ["K1", "K2"]}`; the text is `…: removed
+  K1 K2` (spaces). Errors are text on stderr, exit 1, no JSON: `issei:
+  demo-shop/demo-api qa has no NOT_THERE; nothing removed`, `` issei:
+  `bad key` is not an env key … ``, ``issei: no project `nope` ``.
+- **`launch_path`** (Settings › launch PATH, stored JSON-encoded in
+  `settings`): with it set, a launch under launchd's PATH passes
+  pre-flight and comes up; without it, `` `npm` not found ``.
 
 ## Design
 
@@ -171,12 +217,22 @@ Issei
    `waitpid(WNOHANG)` and the table, then the default action. It is
    installed only when Issei was found. A SIGKILLed daemon still leaves
    them: decision 9.
-9. **Restore after a crash** (a Run row, never automatic): `issei restore`
-   in a run view, on a second Enter within 3 s, refused while one of
-   Pluck's launches runs. Its hint says what it does and that a launch
-   running in Issei's TUI or a terminal would be stopped too. The log
-   gets its one line (`restored N file(s), stopped M app(s)` / `nothing
-   to restore`).
+9. **Restore after a crash** (a Run row): `issei restore` in a run view,
+   on a second Enter within 3 s, refused while one of Pluck's launches
+   runs. Its hint says what it does and that a launch running in Issei's
+   TUI or a terminal would be stopped too. The log gets its one line
+   (`restored N file(s), stopped M app(s)` / `nothing to restore`).
+   **3.13.0 (Issei 1.6.0):** the row is a level: `restore --dry-run
+   --json` as one row per open run (`run 2 · demo-web`, hint `started
+   2026-11-05 02:27 · owner dead (pid 4569) · 1 file · 1 app (0
+   running)`, tag `restore` / `skip`; Enter: its files and apps), then
+   `Restore N runs` (press twice): `restore --run <id>… --json` (1.6.1;
+   1.6.0 plain `restore --json`) of the runs listed as restorable, its
+   view a line per run, the summary and each error. An ownerless run's
+   hint warns it could be a running launch. `no open run` (a run closed
+   after the list) is not a failure; the level reads the dry run again
+   after any restore. Still refused while a launch of Pluck's runs.
+   1.4–1.5 keep the single row.
 10. **Stories** (`story list --json`): `KEY  summary`, hint `state ·
     status`. Enter: `story show --json` as a readable detail (summary,
     state, source, status, type, URL, repos and branches, description,
@@ -202,22 +258,51 @@ Issei
     line masked when it looks secret; a launch logs its start (pid), the
     SIGTERM, its end (exit, time, how many apps came up, files restored).
     Never a value, never output.
+15. **Restore at daemon start (3.13.0, Issei 1.6.0 or later).** On its
+    own thread after the SIGTERM handler: `--version`; nothing while a
+    launch of Pluck's runs; `restore --dry-run --json`; pick the runs with
+    `action == "restore"` and an owner with `alive == false`; restore
+    exactly those with `restore --json --run <id>…`. Never an ownerless
+    run (a pre-1.6.0 row could be a launch running now): those stay on the
+    row. With 1.6.0 (no `--run`) only when nothing restorable is
+    ownerless. `no open run`: read the dry run once more. The log gets
+    counts only. A scratch, isolated daemon does it only with
+    `ISSEI_HOME` set. **This resolves 3.12.0's reason for no restore at
+    start** (the facts above).
 
 ### Asked of Issei (projectrunner-8b owns it; not changed here)
 
-- **An owner for a run**: record issei's pid (and its start time) in
-  `runs`, and have `restore` skip a run whose owner is alive; and a
-  `restore --dry-run --json` that lists what it would do. Then Pluck can
-  restore at daemon start as the brief wanted.
-- **PATH for launches**: a setting (`launch: path`) or the login shell's
-  PATH resolved by Issei, so a parent with launchd's PATH (Pluck) does
-  not fail pre-flight with `` `npm` not found ``.
-- **A parent that goes away**: a launch whose stdout breaks (EPIPE) or
-  whose parent dies could tear down as on SIGHUP, so a SIGKILLed Pluck
-  leaves nothing running.
-- `env set --json` / `env unset --json` answers (the text line works).
+Done in Issei 1.6.0–1.6.1 and adopted in 3.13.0:
+
+- **An owner for a run** (`owner_pid`, `owner_start`; `restore` skips a
+  live one) and **`restore --dry-run --json`**, then **`--run <ID>`**.
+- **PATH for launches**: the `launch_path` setting.
+- **A parent that goes away**: teardown on parent exit or a closed
+  stdout (`stopping: parent exited | stdout closed`).
+- **`env set --json` / `env unset --json`**.
+
+Asked after 3.13.0's measurements:
+
+- **`apps[].running` is false for a running app.** In a dry run while
+  `demo-shop` was up, its app `{"pid": 4663, "program": "npm",
+  "running": false}` was running (`ps`: `4663 npm run start`, its child
+  `node server.js`). npm's process name is `node`, so a check of the
+  process name against `program` likely fails; then a restore would not
+  stop an orphaned npm app either. Pluck shows the field as given.
+- **A restore with nothing to put back says it restored.** A run whose
+  `.env.issei.bak` was gone, in a directory made unwritable, answered
+  `"restored": 1, "errors": []` and the run was closed. An error per
+  file not put back would let Pluck show it.
 
 ## Files
+
+3.13.0: `src/sources/issei/restore.rs` (new), `issei/{mod,parse,launch,
+tests}.rs`, `src/main.rs` (the restore at start), fixtures
+`issei-restore-{dry,dry-ownerless,none,run}.json`,
+`issei-restore-no-run.txt`, `issei-env-{set,unset}.json`; docs,
+CHANGELOG 3.13.0, Cargo.toml.
+
+3.12.0:
 
 - `src/sources/cli.rs` (new), `src/sources/env.rs` (new),
   `src/sources/issei/{mod,parse,launch,tests}.rs` (new),

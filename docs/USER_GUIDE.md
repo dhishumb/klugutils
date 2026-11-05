@@ -534,7 +534,7 @@ or later)`.
 | **Projects** | `issei list`: each project with its app count and root (`1 app · ~/src/demo-shop`); `Ctrl+c` copies the root. Inside, each app as `id  kind · role · port` (the local port). `Enter` on an app shows its dir, `.env` target, sample, the port in each env, its run, test and debug commands and its required keys. |
 | **Env** | Each project › **local**, **dev**, **qa**, **prod** › each app › its keys (`issei env show`), each row `KEY  value`. Exactly like a [Kludge profile's keys](#kludge): a secret shows as `••••••••` until `Ctrl+e`, which fetches the project's values with the secrets and hides them again on a second press, when you leave the project's levels or when the panel closes. `Ctrl+c` copies a key's real value (never the dots), kept out of Pluck's history. `Enter` edits a value in the search field (dots for a secret until `Ctrl+e`), filled with the real value; `Ctrl+s` turns secret on or off; `Enter` saves it (`issei env set`, the value on stdin, never on a command line); Issei's own line says what happened (`demo-shop/demo-api local API_TOKEN: set (secret)`). Secret on or off is passed only when you changed it, because Issei applies it to the key in every env of the app; a new key is otherwise marked secret by its name, as Issei does. `Ctrl+n` in an app's keys (or on an app in an env) adds a key: its name, `Enter`, then its value. `Ctrl+Backspace` pressed twice within 3 s deletes a key (`issei env unset`). |
 | **Run** | Your saved run profiles (`issei profile list`, `local · run · 3 apps`), then each project with twelve launches, `local · run` first, then debug and test, then dev, qa, prod. `Enter` starts it (`issei launch <project> --env <env> --mode <mode>`, or `--profile <name>`) in a run view: `starting api:8000 web:3000`, each app's output as `web  \| <line>` (its stderr dim, `!`), `api  up`, `all up`, a failure as `fail api: …`, and at the end `torn down · 2 files restored`. A launch keeps going when you leave the view (`Esc`) or close the panel: it belongs to Pluck's daemon. Its row says `running 3 m · 3 up`, then `stopped` or `failed`; `Enter` on a running one shows it, `Ctrl+o` shows the last one. `Ctrl+k` in the view stops it with one SIGTERM, never a kill: Issei stops every app and puts each `.env` back, and the view says `stopping…`, then `still stopping…` after 20 s (Pluck still sends nothing more; Issei's own grace kills what does not stop). A **prod** launch (a prod row or profile) starts only on a second `Enter` within 3 s. When pre-flight warnings refuse a launch (a `.env.local` next to the `.env`, say), the view lists them and `Ctrl+Enter` launches it with `--force`; pre-flight errors (a port in use, a blank required value) cannot be forced. Of the apps' output the last 1 MiB is kept (the oldest lines go first); Issei's own lines are always kept. |
-| **Run › Restore after a crash** | `issei restore`, on a second `Enter` within 3 s: stops what a launch that was killed left running and puts its `.env` files back, then says `restored 1 file(s), stopped 1 app(s)` (or `nothing to restore`), which the log keeps too. It treats every launch that is not over as crashed, so it would also stop one running in Issei's own TUI or in a terminal: use it when none is. It is refused while one of Pluck's own launches runs. Pluck never runs it by itself. |
+| **Run › Restore after a crash** | With Issei 1.6.0 or later, opening it lists what `issei restore --dry-run` finds open, one row per run: `run 2 · demo-web`, then when it started, its owner (`owner dead (pid 4569)`: the issei that ran it is gone; `owner alive`: a launch running now, in Issei's TUI, a terminal or Pluck; `owner unknown`: a run from before Issei 1.6.0), how many files and apps, and `restore` or `skip`. `Enter` on a run shows its `.env` files and their backups and its apps. The last row, **Restore 2 runs**, pressed twice within 3 s, restores exactly the runs listed as `restore` (`issei restore --run 1 --run 4` with Issei 1.6.1): it stops the apps they left and puts their `.env` files back. A running launch is always skipped. A run with `owner unknown` is restored too, and its hint says so: if it is in fact a launch running now, it is stopped. The view has a line per run, then Issei's summary (`restored 1 file(s), stopped 0 app(s), skipped 1 run(s) still running`) and each error on its own line; the log keeps the counts. If a run closed between the list and the restore, the list is simply read again. It is refused while one of Pluck's own launches runs. With Issei 1.4 or 1.5 it is one row: `issei restore` on a second `Enter`, which treats every launch that is not over as crashed (use it when none is running). |
 | **Stories** | `issei story list`: `KEY  summary`, its state and status in grey. `Enter` shows the story (`issei story show`): state, status, type, source, URL, its repos and their branches, the text, the notes. `Ctrl+Enter` puts every repo of the story on its feature branch (`issei story prep`) in a run view. `Ctrl+c` copies the story's URL. |
 | **Lint** | Opening it runs `issei lint`: errors first (`error  demo-shop/demo-api/qa PORT: duplicate port (…)`), then warnings; its row says how many (`6 errors · 9 warnings`, `clean`); `no findings` when there are none. `Enter` shows a finding in full and where to edit it. `Ctrl+r` runs it again. |
 | **Doctor** | `issei doctor`: the local model servers and their model counts, the ACP command, Kludge's store, the agent setting and the verdict. |
@@ -551,13 +551,26 @@ nvm's default node (`~/.nvm/alias/default`, else the newest installed),
 another, set `issei_path` in `config.json` (`"issei_path":
 "/Users/me/.local/bin:/opt/homebrew/bin:/usr/bin:/bin"`); Pluck never
 asks your login shell, which would run your shell's startup files.
+Issei 1.6.0 has its own setting for this, **launch PATH** on its
+Settings tab (`launch_path`): when it is set, Issei starts every app
+with it and pre-flight looks programs up on it, whoever started the
+launch, so `issei_path` then does nothing.
 
 **When Pluck stops.** Quitting Pluck (Settings → Daemon → Quit, `pluck
 daemon stop`) or launchd stopping it (logging out, `pluck daemon
 restart`, an upgrade) first sends each running launch its SIGTERM and
-waits up to 4 s for it to tear down. If Pluck itself is killed, the
-apps can be left running with their `.env` replaced: **Run › Restore
-after a crash** puts that right.
+waits up to 4 s for it to tear down. With Issei 1.6.0 a launch also
+tears down by itself when Pluck goes away (its parent exited, or nothing
+reads its output), and its view says why (`stopping: the process that
+started it exited`). If a launch's issei is killed anyway, its apps can
+be left running with their `.env` replaced: with Issei 1.6.1, the next
+time Pluck's daemon starts it restores the runs whose issei is gone,
+by id, in the background (never one with no owner recorded, never while
+a launch of Pluck's runs), and the log says what it did in counts
+(`issei: at start: 1 run(s) whose issei was gone: restored 1 file(s),
+stopped 0 app(s)`). With Issei 1.6.0 it does so only when every open
+run it would touch has a dead owner. Anything else waits for **Run ›
+Restore after a crash**.
 
 Every call runs `issei` directly (no shell) in the background with a
 time limit (none for a launch); the log notes the verb, exit code and

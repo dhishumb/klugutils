@@ -116,14 +116,19 @@ short-lived clients that talk to it over a private Unix socket
   3 m · 3 up`, `stopped` or `failed`; `Ctrl+k` stops it with one SIGTERM,
   so Issei stops the apps and puts the `.env` files back; prod asks for a
   second `Enter`; pre-flight warnings offer `Ctrl+Enter` to launch with
-  `--force`; **Restore after a crash** runs `issei restore`), **Stories**
+  `--force`; **Restore after a crash** lists the runs a killed launch
+  left open, alive or dead, then restores them on a second `Enter`),
+  **Stories**
   (`Enter` shows one, `Ctrl+Enter` puts its repos on their feature
   branches, `Ctrl+c` copies its URL), **Lint** (errors first),
   **Doctor**, **Help**, and **Open Issei** (types `issei` into one of
   your Ply sessions). A launch gets a PATH with your tool directories
   (`~/.local/bin`, `~/.cargo/bin`, nvm's node, Homebrew), since the
-  daemon's own is launchd's; `issei_path` in `config.json` sets it.
-  Quitting Pluck, or launchd stopping it, stops a running launch first.
+  daemon's own is launchd's; `issei_path` in `config.json` sets it (or
+  Issei 1.6.0's own `launch_path` setting).
+  Quitting Pluck, or launchd stopping it, stops a running launch first;
+  with Issei 1.6.1 the daemon restores at start what a launch whose
+  issei died left behind (only those runs, by id).
   An older Issei's levels say `needs a newer Issei (1.4.0 or later)`.
 - **Hidden until you reveal** — tokens, auth headers and cookies in a
   response, a request's secrets and your clipboard Secrets show as
