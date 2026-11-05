@@ -104,43 +104,91 @@ if [[ ! -x "$SOURCE_BIN" ]]; then
     exit 1
 fi
 
-# 2. Install binary.
+# 2. Stage the new binary beside the old one. Nothing the user has is
+# touched until the new build has proved itself (2a); an issei running
+# from the old file keeps it either way (2b swaps by rename).
 mkdir -p "$BIN_DIR"
-install -m 755 "$SOURCE_BIN" "$BIN_DIR/issei"
-ok "installed $BIN_DIR/issei"
+NEW_BIN="$BIN_DIR/issei.new"
+OLD_BIN="$BIN_DIR/issei"
+PREV_BIN="$BIN_DIR/issei.prev"
+install -m 755 "$SOURCE_BIN" "$NEW_BIN"
 
 # Sign with the stable issei-codesign identity (made on the first
-# install; one password prompt to trust it): the store's key is a
-# Keychain item whose ACL names this identity, so a rebuilt binary keeps
-# reading it without a prompt. See scripts/codesign-lib.sh.
+# install; one password prompt to trust it). The store's key is a
+# Keychain item; even so, every build is a new binary to the Keychain
+# (no team ID, so the item goes by cdhash), which asks once per build.
+# See scripts/codesign-lib.sh.
 # shellcheck source=codesign-lib.sh
 source "$REPO_ROOT/scripts/codesign-lib.sh"
-if ! sign_for_tcc "$BIN_DIR/issei"; then
+if ! sign_for_tcc "$NEW_BIN"; then
     warn "issei is not signed with a stable identity: the Keychain will ask"
     warn "(or refuse) each time a rebuilt issei opens the store."
 fi
 
-# 3. Smoke-test the freshly-installed binary. `--version` is a pure
-# print — no store, no TUI — so a clean exit confirms it spawns.
-if version_out="$("$BIN_DIR/issei" --version 2>&1)"; then
+# 3. Smoke-test the staged binary. `--version` is a pure print — no
+# store, no TUI — so a clean exit confirms it spawns.
+if version_out="$("$NEW_BIN" --version 2>&1)"; then
     ok "smoke test: $version_out"
 else
-    warn "smoke test failed — \`$BIN_DIR/issei --version\` did not run cleanly"
+    warn "smoke test failed — \`$NEW_BIN --version\` did not run cleanly; nothing installed"
+    rm -f "$NEW_BIN"
+    exit 1
 fi
+
+# 2a. The new build proves itself before anything changes: it reads the
+# store key (or makes a new store's) in the foreground, so a rebuilt
+# binary's one Keychain prompt ("Always Allow") comes here; it dry-runs
+# the store migration on a scratch copy and prints what the first open
+# will do (encrypt, migrate the schema, keep issei.db.pre-<version>
+# first); and it refuses while an issei of the old build has the store
+# open (the TUI, a launch), so that one is never disturbed. On any of
+# those the issei you have stays as it is and nothing is installed.
+echo
+info "the new build checks the store (a Keychain prompt may come now: Always Allow)…"
+if ! "$NEW_BIN" store check 2>&1 | sed 's/^/    /'; then
+    rm -f "$NEW_BIN"
+    echo
+    warn "nothing was installed: the issei you have is untouched and keeps running."
+    warn "Fix what the check says (quit the TUI or let the launch finish, unlock"
+    warn "the keychain, answer its prompt), then run the install again."
+    exit 1
+fi
+
+# 2b. Swap by rename: the old file keeps its inode, so an issei running
+# from it is untouched. It stays as issei.prev for the rollback below
+# (and for you).
+if [[ -e "$OLD_BIN" ]]; then
+    mv -f "$OLD_BIN" "$PREV_BIN"
+fi
+mv -f "$NEW_BIN" "$OLD_BIN"
+ok "installed $OLD_BIN"
 
 # 3a. What the machine has for the work half: the local model servers
 # (aalpaca, Ollama) asked, the ACP command (copilot --acp) looked up.
 # On a machine with no local server the agent setting is pinned to acp
 # so a start never waits on servers that are not there; an explicit
-# setting is never changed. Creates the store on a fresh machine.
-# This is also the one foreground open of the store by the new binary:
-# a rebuilt issei is a new binary to the Keychain (the item goes by
-# cdhash; the identity does not change that), so the one dialog it gets
-# ("Always Allow") comes here, at install time, and never in a program's
-# `--json` call (those read with interaction off and say to run
-# `issei store unlock` instead).
+# setting is never changed. This is also the first open of the store by
+# the new build: it keeps issei.db.pre-<version> (the last two stay)
+# and migrates (a plaintext store is encrypted, the schema brought up).
+# If that open fails, the previous binary goes back.
 echo
-"$BIN_DIR/issei" doctor --apply 2>&1 | sed 's/^/    /' || warn "doctor did not run (the TUI still works; try \`issei doctor\`)"
+if ! "$OLD_BIN" doctor --apply 2>&1 | sed 's/^/    /'; then
+    echo
+    if [[ -e "$PREV_BIN" ]]; then
+        mv -f "$OLD_BIN" "$NEW_BIN"
+        mv -f "$PREV_BIN" "$OLD_BIN"
+        warn "the new issei could not open the store (see above): the previous one"
+        warn "is back at $OLD_BIN; the new one is kept at $NEW_BIN."
+        if [[ -f "$ISSEI_DIR/issei.db" ]] && ! head -c 15 "$ISSEI_DIR/issei.db" | grep -q "SQLite format 3"; then
+            warn "The store was already encrypted by the new build, which the previous"
+            warn "issei cannot read: run \`$NEW_BIN store check\` to see what is wrong,"
+            warn "then the install again. The copy from before is $ISSEI_DIR/issei.db.pre-*."
+        fi
+    else
+        warn "issei could not open the store (see above); try \`issei store check\`."
+    fi
+    exit 1
+fi
 
 # 3b. The one we installed has to be the one `issei` runs.
 if resolved="$(command -v issei 2>/dev/null)" && [[ -n "$resolved" ]] \
@@ -168,7 +216,8 @@ if [[ "$MODE" == "upgrade" ]]; then
     path_hint
     echo
     bold "issei upgraded."
-    echo "A running issei keeps its old binary until you quit and start it again."
+    echo "A running issei keeps its old binary until you quit and start it again"
+    echo "(the previous binary stays at $PREV_BIN)."
     exit 0
 fi
 
@@ -197,7 +246,8 @@ if any of them fails to come up, none stay running.
 
 Layout under $ISSEI_DIR (created on first run):
   issei.db             the store: settings, projects, apps, env values,
-                       run history (0600; prod secrets live here in plaintext)
+                       run history (SQLCipher, 0600; the key is in your login keychain)
+  issei.db.pre-<ver>   the store as it was before a release first changed it (the last two)
   launch/<project>.json  last generated debug attach config
   logs/issei.log       the tool's own log (keys and counts only, never values)
 

@@ -40,7 +40,7 @@ never add a bare name that could match a module or a fixture.
 | Module | Role |
 |---|---|
 | `envfile` | `.env` text: line-preserving `EnvDoc`, value grammar, secret-key rule. Import/export only. |
-| `db/` | the SQLite store: `user_version` migrations, projects/apps/env_vars/runs, settings, lock, stories, `profiles` (run profiles); `browse` reads any table for the store tab with secrets masked. **SQLCipher** since 2.0: `key` (the 32-byte key in the login keychain, service `dev.dhishumb.issei`, account `db-key` for the real dir only, `db-key-<hash>` for any other; `ISSEI_TEST_KEY` for scratch dirs in debug builds, set by `.cargo/config.toml` for cargo; every rebuild is a new binary to the Keychain, so a `--json` call reads with interaction off and a refused read is the `Refused` line naming `store unlock`, which takes the one prompt by hand as `install.sh`'s foreground `doctor --apply` does), the one-time plaintext migration in `mod.rs`, `recovery` (the key sealed with age to `~/.config/dhishumb/recovery.pub`, `store seal` / `store recover`), `transfer` (`store export` / `store import` under a passphrase) |
+| `db/` | the SQLite store: `user_version` migrations, projects/apps/env_vars/runs, settings, lock, stories, `profiles` (run profiles); `browse` reads any table for the store tab with secrets masked. **SQLCipher** since 2.0: `key` (the 32-byte key in the login keychain, service `dev.dhishumb.issei`, account `db-key` for the real dir only, `db-key-<hash>` for any other; `ISSEI_TEST_KEY` for scratch dirs in debug builds, set by `.cargo/config.toml` for cargo; every rebuild is a new binary to the Keychain, so a `--json` call reads with interaction off and a refused read is the `Refused` line naming `store unlock`, which takes the one prompt by hand as `install.sh`'s foreground `doctor --apply` does), the one-time plaintext migration in `mod.rs`, `recovery` (the key sealed with age to `~/.config/dhishumb/recovery.pub`, `store seal` / `store recover`), `transfer` (`store export` / `store import` under a passphrase), `upgrade` (`holders`: the TUI's lock and live run owners, no migration under them; `issei.db.pre-<version>` kept before a form or schema migration, the last two; `check` = `store check`, the installer's dry run) |
 | `detect/` | repo path → `Draft` (apps, commands, port key, sample); `browse` lists directories and repos for the TUI's picker. Pure filesystem. |
 | `envops`, `onboard`, `lint` | skeletons, re-sync, editor import/export; storing a draft; hygiene checks |
 | `launch/` | `plan` (`build_many`: one plan may span projects, app ids then `slug/app`, each `AppLaunch` carries its project and root) → `preflight` → `orchestrator` (tokio supervisor) with `envwrite`, `child`, `ports`; `state` is the UI mirror |
@@ -49,7 +49,7 @@ never add a bare name that could match a module or a fixture.
 | `tui/` | the shell (vendored), `engine` (tokio runtime + supervisor + the work jobs: fetch, clone, prepare, brief, agent), `workspace` (shared state), `msg`, `views/`: `sidebar` wraps the three project tabs (`project_detail`, `env_grid`, `run` = `launch` + `dashboard`, with run profiles) around the projects tree; `stories` wraps the two work tabs (`story`, `agent`) around the stories list; `pickup` is the flow between them (intake in the chat → repos stored / cloned → branches → brief → agent), shared by `s`, `i` and a fetch that just landed; `lint`, `settings`, `store` (the SQLite tables, read-only, secrets masked via `db::browse`) and the log view are shared by both halves |
 | `cli`, `cli_out`, `fake` | subcommands; what they print for a program (kludge's contract: data on stdout, `--json` one value with stable fields, `launch --json` one event per line, exit 1 failed / 2 usage, secrets masked unless `--reveal`; Pluck's launcher drives issei through it); stand-in apps for tests |
 | `vendor/sqlite-vec` | the `vec0` extension, copied from kludge's vendored copy (the crates.io package does not compile); built with `cc`, registered once via `sqlite3_auto_extension` in `work::knowledge` |
-| `scripts/` | `install.sh` (signs with `issei-codesign` via `codesign-lib.sh`, pluck's pattern), `release.sh`, `check.sh` (the gate), `audit.sh` (`cargo audit --deny warnings`), `hooks/pre-push` |
+| `scripts/` | `install.sh` (stages `issei.new`, signs with `issei-codesign` via `codesign-lib.sh`, pluck's pattern, has the new build run `store check` in the foreground, swaps by rename keeping `issei.prev`, opens via `doctor --apply` and rolls the binary back if that fails), `release.sh`, `check.sh` (the gate), `audit.sh` (`cargo audit --deny warnings`), `hooks/pre-push` |
 
 ## Architecture rules
 
@@ -112,7 +112,10 @@ never add a bare name that could match a module or a fixture.
   touches the real Keychain item (the account rule in `db::key`). A
   secret never goes on a command line issei builds (stdin, env or a
   0600 file). `docs/security.md` is the inventory of everything that
-  leaves the process; a new destination goes in that table.
+  leaves the process; a new destination goes in that table. A migration
+  of the store (its form or its schema) keeps `issei.db.pre-<version>`
+  first and never runs while another issei holds it (`db::upgrade`);
+  `store check` must stay a dry run that changes nothing but the key.
 - The store is the only persistent state. `.env` text is produced only
   at launch and for the editor round trip; blank values are never
   exported (blank = unset, lint flags them). At launch the app's own

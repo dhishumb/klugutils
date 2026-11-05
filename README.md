@@ -102,11 +102,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v2.0.2             # optional: pin to the latest tagged release
+git checkout v2.0.3             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v2.0.2 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v2.0.3 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -177,6 +177,7 @@ issei store export ~/issei.export   # the store for another Mac, under a passphr
 issei store import ~/issei.export --rewrite /Users/old=/Users/new   # on the new Mac; --replace keeps the store here aside
 issei store seal --check        # is the store key sealed to the recovery key? (store recover puts it back)
 issei store unlock              # after a rebuild: take the Keychain's one "Always Allow" by hand (install.sh does it)
+issei store check               # the dry run of the next open: what it would change, who has the store open (install.sh runs it first)
 issei story add PAY-12 --repos payments,web      # fetch from Jira (or --from-file story.txt)
 issei story prep PAY-12         # every repo onto its feature branch
 issei story plan PAY-12         # the plan file, with kludge's related code when it has an index
@@ -189,8 +190,8 @@ issei env unset payments api qa OLD_KEY OTHER  # all or nothing
 **Driving issei from a program** (Pluck's launcher does, the way it
 drives kludge): `list`, `env show`, `profile list`, `story list`,
 `story show`, `lint`, `doctor`, `restore`, `env set`, `env unset`,
-`app set`, `store export`, `store import`, `store seal` and `store
-recover` take `--json` and print one JSON value with stable field names;
+`app set`, `store export`, `store import`, `store seal`, `store
+recover` and `store check` take `--json` and print one JSON value with stable field names;
 `launch --json` prints one event per line (`type`: `preflight`,
 `planned`, `env`, `spawned`, `output`, `up`, `fail`, `all_up`,
 `stopping`, `down`). Data goes to stdout, messages to stderr; exit 0 is
@@ -205,7 +206,11 @@ allow (every rebuild is a new binary to it) fails at once, exit 1, with
 `issei: this build of issei is not yet allowed to read the store key
 from the Keychain (account …); run once in a terminal: issei store
 unlock`, and a locked keychain with `issei: the login keychain is
-locked, …`. Secrets are masked in `env
+locked, …`. A store migration (encrypting a pre-2.0 store, a schema
+bump) never runs while another issei has the store open: the call
+fails with `issei: the store is in use by the issei TUI (pid N) and a
+launch of <project> (pid M); …`, exit 1, and the store is left as it
+was. Secrets are masked in `env
 show` unless `--reveal`. A headless `launch` stops on SIGINT, SIGTERM or
 SIGHUP alike, and when the program that started it dies or stops
 reading its stdout: every app's process group is killed and every
@@ -229,7 +234,11 @@ Keychain, which asks once ("Always Allow", your login password). The
 installer takes that prompt by opening the store once at the end;
 `issei store unlock` does the same by hand, and a program's `--json`
 call never waits on it (it fails with the line that names `store
-unlock`). Over SSH, or with the keychain locked, issei says so and does
+unlock`). Before a release first changes the store (encrypting it,
+bumping its schema) issei keeps it as it was beside it, encrypted under
+the same key, as `issei.db.pre-<version>` (the last two stay), and it
+never does so under a running issei; `issei store check` is the dry run
+of all that, which the installer prints before it swaps anything. Over SSH, or with the keychain locked, issei says so and does
 not open the store. Keep a way back in: `pluck recovery create` once, and issei
 seals its key to that recovery key (`store seal`); `store recover` puts
 it back into a new Mac's keychain, and `store export` / `store import`

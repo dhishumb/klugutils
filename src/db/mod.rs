@@ -18,6 +18,7 @@ mod settings;
 mod stories;
 mod tokens;
 pub mod transfer;
+pub mod upgrade;
 
 use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -255,6 +256,15 @@ pub fn set_quiet() {
     QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// A line for the person at the terminal (stderr), unless the TUI is
+/// about to own the screen; the log gets it either way.
+fn announce(line: &str) {
+    tracing::info!("{line}");
+    if !QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("{line}");
+    }
+}
+
 /// `issei.db` as SQLite's own file header reads: a store from before
 /// 2.0, or one some other tool wrote. An empty file is not one.
 pub fn is_plaintext(path: &Path) -> anyhow::Result<bool> {
@@ -378,6 +388,17 @@ fn migrate_plaintext(root: &Path, path: &Path, k: &key::Key) -> anyhow::Result<(
     remove_with_sidecars(&tmp);
     let plain = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
     plain.busy_timeout(std::time::Duration::from_secs(5))?;
+    // Never under a running issei: the TUI or a launch of the old
+    // build would keep writing its journal into a file about to go.
+    let plain = Db {
+        conn: plain,
+        root: root.to_path_buf(),
+    };
+    let held = plain.holders()?;
+    if !held.is_empty() {
+        return Err(upgrade::in_use(&held));
+    }
+    let plain = plain.conn;
     // Fold the WAL in so the file is whole before it is copied.
     let _ = plain.pragma_update(None, "wal_checkpoint", "TRUNCATE");
     let counts = table_counts(&plain)?;
@@ -393,6 +414,17 @@ fn migrate_plaintext(root: &Path, path: &Path, k: &key::Key) -> anyhow::Result<(
     let check = open_encrypted(&tmp, &back)?;
     anyhow::ensure!(table_counts(&check)? == counts, "the copy does not match");
     drop(check);
+    // The store as it was, encrypted: the checked copy is exactly that.
+    let kept = upgrade::backup_path(root);
+    if !kept.exists() {
+        std::fs::copy(&tmp, &kept)?;
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o600))?;
+        upgrade::keep_last(root);
+        announce(&format!(
+            "store: a copy from before the migration is kept at {}",
+            kept.display()
+        ));
+    }
     let aside = plaintext_aside(path);
     std::fs::rename(path, &aside)?;
     std::fs::rename(&tmp, path)?;
@@ -478,6 +510,18 @@ impl Db {
             conn,
             root: root.to_path_buf(),
         };
+        // A schema change is a migration too: the store as it was
+        // first, encrypted under the same key, the last two kept.
+        let have = db.schema_version()?;
+        if have > 0
+            && have < SCHEMA_VERSION
+            && let Some(kept) = upgrade::keep_copy(root, &db.conn, &k)?
+        {
+            announce(&format!(
+                "store: a copy from before the schema migration (v{have} → v{SCHEMA_VERSION}) is kept at {}",
+                kept.display()
+            ));
+        }
         db.migrate()?;
         Ok(db)
     }
@@ -677,11 +721,57 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::rename(&plain, &path).unwrap();
         std::fs::write(format!("{}-wal", path.display()), b"").unwrap();
+        // Held by another issei (a live pid that is not this one: the
+        // parent), nothing moves and the line says who.
+        let parent = nix::unistd::getppid().as_raw() as i64;
+        let raw = Connection::open(&path).unwrap();
+        raw.execute(
+            "INSERT INTO lock (id, pid, host, since) VALUES (1, ?1, ?2, 'now')",
+            rusqlite::params![parent, hostname()],
+        )
+        .unwrap();
+        drop(raw);
+        let err = format!("{:#}", Db::open(&root).unwrap_err());
+        assert_eq!(
+            err,
+            format!(
+                "the store is in use by the issei TUI (pid {parent}); it is left as it is until they are gone (quit the TUI, let the launch finish), then run issei again"
+            )
+        );
+        assert!(is_plaintext(&path).unwrap(), "still plaintext");
+        assert!(!upgrade::backup_path(&root).exists(), "no copy either");
+        let c = upgrade::check(&root).unwrap();
+        assert!(!c.ok && c.would_encrypt && c.dry_run == Some(true), "{c:?}");
+        assert_eq!(c.holders.len(), 1);
+        assert!(is_plaintext(&path).unwrap(), "the dry run changed nothing");
+        let raw = Connection::open(&path).unwrap();
+        raw.execute("DELETE FROM lock", []).unwrap();
+        drop(raw);
+        let c = upgrade::check(&root).unwrap();
+        assert!(c.ok && c.would_encrypt && !c.would_migrate_schema, "{c:?}");
+        assert_eq!(c.backup, Some(upgrade::backup_path(&root)));
+        assert!(
+            c.lines()[2].starts_with("would: encrypt the store ("),
+            "{:?}",
+            c.lines()
+        );
+        assert!(is_plaintext(&path).unwrap(), "the dry run changed nothing");
         // The next open migrates: same rows, same schema version, no
-        // plaintext left in any name.
+        // plaintext left in any name, and a copy from before it kept.
         let db = Db::open(&root).unwrap();
         assert_eq!(table_counts(db.conn()).unwrap(), want);
         assert_eq!(db.schema_version().unwrap(), version);
+        let kept = upgrade::backup_path(&root);
+        assert!(kept.exists());
+        assert_eq!(
+            std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!is_plaintext(&kept).unwrap(), "the copy is encrypted");
+        let (k, _) = key::load_or_create(&root).unwrap();
+        let copy = open_encrypted(&kept, &k).unwrap();
+        assert_eq!(table_counts(&copy).unwrap(), want);
+        drop(copy);
         let v: String = db
             .conn()
             .query_row("SELECT value FROM settings WHERE key = 'probe'", [], |r| {
@@ -694,7 +784,7 @@ mod tests {
         let left: Vec<String> = std::fs::read_dir(&root)
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
-            .filter(|n| n.contains("plain") || n.contains("tmp") || n.ends_with("db-wal"))
+            .filter(|n| n.contains("plain") || n.contains("tmp") || n == "issei.db-wal")
             .collect();
         assert!(left.is_empty(), "{left:?}");
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -710,6 +800,55 @@ mod tests {
         let other = key::Key::from_hex(&"ff".repeat(32)).unwrap();
         let err = open_encrypted(&path, &other).unwrap_err().to_string();
         assert!(err.contains("another key"), "{err}");
+    }
+
+    #[test]
+    fn a_schema_migration_keeps_a_copy_from_before_it_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("issei");
+        let db = Db::open(&root).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('probe', 'kept')",
+                [],
+            )
+            .unwrap();
+        // Back to v8: the v9 column gone, the version lowered.
+        db.conn()
+            .execute_batch("ALTER TABLE apps DROP COLUMN env_policy; PRAGMA user_version = 8;")
+            .unwrap();
+        let want = table_counts(db.conn()).unwrap();
+        drop(db);
+        let c = upgrade::check(&root).unwrap();
+        assert!(c.ok && c.would_migrate_schema && !c.would_encrypt, "{c:?}");
+        assert_eq!((c.schema, c.schema_wanted), (8, SCHEMA_VERSION));
+        assert_eq!(c.backup, Some(upgrade::backup_path(&root)));
+        let db = Db::open(&root).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+        drop(db);
+        let kept = upgrade::backup_path(&root);
+        let (k, _) = key::load_or_create(&root).unwrap();
+        let copy = open_encrypted(&kept, &k).unwrap();
+        assert_eq!(table_counts(&copy).unwrap(), want);
+        let v: i32 = copy
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 8, "the copy is the store as it was");
+        drop(copy);
+        // Opened again by the same version, nothing is kept twice and
+        // the store is as it was left.
+        let before = std::fs::metadata(&kept).unwrap().modified().unwrap();
+        let db = Db::open(&root).unwrap();
+        drop(db);
+        assert_eq!(
+            std::fs::metadata(&kept).unwrap().modified().unwrap(),
+            before
+        );
+        let c = upgrade::check(&root).unwrap();
+        assert!(
+            c.ok && !c.would_migrate_schema && c.backup.is_none(),
+            "{c:?}"
+        );
     }
 
     #[test]

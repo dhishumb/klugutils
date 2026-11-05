@@ -816,6 +816,17 @@ pub enum StoreCmd {
         #[arg(long)]
         json: bool,
     },
+    /// The dry run of the next open, for the installer: the store as it
+    /// is, whether this build reads its key (read or made here, in the
+    /// foreground), who has it open, and what the next open would do
+    /// (encrypt, migrate the schema, keep a copy first). The plaintext
+    /// migration is tried on a scratch copy and thrown away; nothing
+    /// else changes. Exit 1 when something stands in the way.
+    Check {
+        /// `{"path","exists","encrypted","schema","schema_wanted","tables","rows","key_account","key_readable","key_error","holders":[{"pid","what"}],"dry_run","would_encrypt","would_migrate_schema","backup","ok","reason"}`.
+        #[arg(long)]
+        json: bool,
+    },
     /// Let this build of issei read the store key: opens the store once
     /// with the Keychain allowed to ask. A rebuilt issei is a new binary
     /// to the Keychain and gets one dialog (answer "Always Allow");
@@ -938,6 +949,20 @@ fn store_cmd(cmd: StoreCmd) -> anyhow::Result<()> {
                 print_json(&cli_out::recovery_json(&st));
             } else {
                 println!("{}", st.line());
+            }
+            Ok(())
+        }
+        StoreCmd::Check { json } => {
+            let c = crate::db::upgrade::check(&root)?;
+            if json {
+                print_json(&serde_json::to_value(&c)?);
+            } else {
+                for l in c.lines() {
+                    println!("{l}");
+                }
+            }
+            if !c.ok {
+                std::process::exit(1);
             }
             Ok(())
         }

@@ -8,21 +8,34 @@ the sqlite-vec extension are compiled in.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v2.0.2             # optional: pin to the latest tagged release
+git checkout v2.0.3             # optional: pin to the latest tagged release
 ./scripts/install.sh            # builds release + installs to ~/.local/bin/issei
 ```
 
 To upgrade to a newer release:
 
 ```sh
-git fetch --tags && git checkout v2.0.2
+git fetch --tags && git checkout v2.0.3
 ./scripts/install.sh --upgrade  # replaces only the binary
-issei --version                 # → issei 2.0.2
+issei --version                 # → issei 2.0.3
 ```
 
 Each release's CHANGELOG entry has an *Upgrading* line saying whether
 anything has to be run afterwards; the store upgrades itself when it is
 opened.
+
+An upgrade never leaves the issei you have worse off. The installer
+stages the new binary as `issei.new`, signs it, and has *it* check the
+store before anything changes (`issei store check`): it reads the store
+key in the foreground (the one Keychain prompt, *Always Allow*),
+dry-runs the migration on a scratch copy, prints what the first open
+will do, and refuses while a TUI or a launch of the old build has the
+store open (quit it or let it finish, then run the install again). Only
+then is the binary swapped, by rename, so a running issei keeps its own
+file; the previous one stays as `issei.prev`. The first open keeps the
+store as it was at `issei.db.pre-<version>` (encrypted under the same
+key; the last two stay) before it migrates; if that open fails, the
+previous binary is put back and the installer says why.
 
 The installer signs the binary with a self-signed identity it creates
 once, `issei-codesign` (macOS asks for your password to trust it). The
@@ -107,6 +120,7 @@ All optional; issei says in place what is missing.
 | Path | What |
 |---|---|
 | `issei.db` | the store (SQLCipher; the key is in the login keychain): settings, projects, apps, env values, run history, stories, branches, agent transcripts |
+| `issei.db.pre-<version>` | the store as it was before that release first changed it, encrypted under the same key; the last two are kept |
 | `db-key.age`, `db-key.age.recipient` | the store key sealed to your recovery key (`~/.config/dhishumb/recovery.pub`, from `pluck recovery create`), for `issei store recover` on another Mac |
 | `launch/<project>.json` | last generated debug attach config |
 | `logs/issei.log` | the tool's own log |
@@ -134,6 +148,13 @@ across and run `issei store recover` with the recovery secret that
   store unlock` in a terminal and answer *Always Allow* once.
 - **"the login keychain is locked, so the store key cannot be read"** —
   unlock it (log in, or `security unlock-keychain`) and run issei again.
+- **"the store is in use by the issei TUI (pid N) …"** (or a launch) —
+  a store migration never runs under a running issei. Quit that TUI or
+  let the launch finish, then run issei (or the install) again; nothing
+  was changed.
+- **"nothing was installed: the issei you have is untouched"** — the
+  new build's `store check` said what stands in the way (the lines
+  above it); fix that and run the install again.
 - **The Keychain asks every time issei starts** — answer *Always Allow*
   (not *Allow*) once per build; if it keeps asking for the same binary,
   run `./scripts/install.sh --upgrade` (without `ISSEI_SKIP_CODESIGN`).

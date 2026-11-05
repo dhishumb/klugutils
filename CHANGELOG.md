@@ -7,6 +7,54 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [2.0.3] — 2026-11-05
+
+**2.0.3** (patch): an upgrade never leaves the issei you have worse off:
+a copy of the store before a migration, no migration under a running
+issei, `store check` as the installer's dry run, and an installer that
+proves the new build before it swaps and rolls back if the first open
+fails.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.0.3 && ./scripts/install.sh
+--upgrade`. Nothing to run. Quit a running issei TUI (or let a launch
+finish) first, or the installer stops before changing anything and
+says so.
+
+### Added
+- **`issei.db.pre-<version>`**: before a release first changes the
+  store (encrypting a pre-2.0 one, bumping the schema) the store as it
+  was is kept beside it, encrypted under the same key, `0600`,
+  integrity and counts checked; the newest two stay. Announced on
+  stderr (`store: a copy from before the migration is kept at …`).
+- **`issei store check [--json]`**: the dry run of the next open. The
+  store as it is (form, schema, tables, rows), whether this build reads
+  its key (read or made here, in the foreground, so a rebuilt binary's
+  Keychain prompt comes now), who has the store open, and what the open
+  would do (encrypt: tried on a scratch copy and deleted; migrate the
+  schema; keep the copy first). Changes nothing else. Exit 1 with
+  `not ok: <reason>` when something stands in the way. JSON fields:
+  `path`, `exists`, `encrypted`, `schema`, `schema_wanted`, `tables`,
+  `rows`, `key_account`, `key_readable`, `key_error`, `holders`
+  (`[{pid, what}]`), `dry_run`, `would_encrypt`, `would_migrate_schema`,
+  `backup`, `ok`, `reason`.
+
+### Changed
+- **No store migration under a running issei.** While the TUI holds the
+  lock or an open run's issei is alive, an open that would encrypt the
+  store fails with `issei: the store is in use by the issei TUI (pid N)
+  and a launch of <project> (pid M); it is left as it is until they are
+  gone (quit the TUI, let the launch finish), then run issei again`,
+  exit 1, and nothing is touched: their journal keeps going into the
+  file they have open.
+- **The installer** stages the binary as `issei.new`, signs it, runs
+  `issei.new store check` in the foreground and stops (nothing
+  installed) if it is not ok; swaps by rename (a running issei keeps its
+  own file) keeping the previous binary as `issei.prev`; opens the store
+  once with `doctor --apply`, and if that fails puts the previous binary
+  back and says why.
+
 ## [2.0.2] — 2026-11-05
 
 **2.0.2** (patch): a `--json` call never waits on a Keychain dialog, and

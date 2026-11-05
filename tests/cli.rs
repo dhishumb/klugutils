@@ -1741,3 +1741,59 @@ fn restore_dry_run_and_json_tell_a_crashed_run_from_a_live_one() {
         "restored 1 file(s), stopped 0 app(s)"
     );
 }
+
+#[test]
+fn store_check_is_a_dry_run_that_changes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let issei = || {
+        let mut c = Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path());
+        c
+    };
+    // No store yet: the key is made (the test key here), nothing else.
+    let v = json_of(
+        &issei()
+            .args(["store", "check", "--json"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(v["exists"], false, "{v}");
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["key_readable"], true);
+    assert_eq!(v["would_encrypt"], false);
+    assert!(
+        !home.path().join("issei.db").exists(),
+        "the check made no store"
+    );
+    issei()
+        .arg("add")
+        .arg(fixture("node-single"))
+        .assert()
+        .success();
+    let out = issei().args(["store", "check"]).assert().success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(text.contains("encrypted (SQLCipher), schema v"), "{text}");
+    assert!(
+        text.contains("key: readable by this build (dev.dhishumb.issei / db-key-"),
+        "{text}"
+    );
+    assert!(
+        text.contains("would: change nothing")
+            && text.contains("in use by: nobody")
+            && text.contains("ok: nothing stands in the way"),
+        "{text}"
+    );
+    let v = json_of(
+        &issei()
+            .args(["store", "check", "--json"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(v["encrypted"], true, "{v}");
+    assert_eq!(v["would_encrypt"], false);
+    assert_eq!(v["would_migrate_schema"], false);
+    assert_eq!(v["holders"], serde_json::json!([]));
+    assert!(v["backup"].is_null() && v["reason"].is_null() && v["dry_run"].is_null());
+    assert!(v["tables"].as_u64().unwrap() > 0);
+    assert_eq!(v["schema"], v["schema_wanted"]);
+}
