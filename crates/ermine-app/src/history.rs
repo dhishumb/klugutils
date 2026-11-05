@@ -1,12 +1,12 @@
-//! Browsing history in SQLite with qutebrowser's schema (`History`, `CompletionHistory`), so
-//! an existing `history.sqlite` can be copied over. All database work runs on one worker
+//! Browsing history with qutebrowser's schema (`History`, `CompletionHistory`), in the
+//! encrypted store (`store.rs`; a qutebrowser `history.sqlite` copied into the data
+//! directory is moved in on the next start). All database work runs on one worker
 //! thread; the main thread only pushes operations and keeps the in-memory completion list.
 //! The worker exits after `IDLE_EXIT` without work and the next operation starts a new one,
 //! so an idle browser keeps no thread (or open database) for history.
 
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -18,6 +18,10 @@ const IDLE_EXIT: Duration = Duration::from_secs(20);
 /// at its queue before it exits, and `send` holds it while it sends, so an operation never
 /// lands in a channel nobody reads.
 type Slot = Arc<Mutex<Option<mpsc::Sender<Op>>>>;
+
+/// How a worker opens the database: the store's [`crate::store::connect`], or a scratch
+/// store in tests.
+pub type Opener = Arc<dyn Fn() -> Result<Connection, String> + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub struct Entry {
@@ -58,7 +62,7 @@ type ForgetDone = Box<dyn FnOnce(Vec<(String, usize)>) + Send>;
 pub type UrlFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 pub struct History {
-    path: PathBuf,
+    open: Opener,
     worker: Slot,
     /// `IDLE_EXIT` (shorter in tests).
     idle: Duration,
@@ -75,15 +79,15 @@ pub fn now() -> i64 {
 }
 
 impl History {
-    /// Open (or create) `path` on a worker thread. The initial completion list arrives later
-    /// as a `UserEvent::HistoryLoaded`.
-    pub fn open(path: PathBuf) -> Self {
-        Self::open_with_idle(path, IDLE_EXIT)
+    /// The history in the store, read on a worker thread. The initial completion list
+    /// arrives later as a `UserEvent::HistoryLoaded` (empty while the store is closed).
+    pub fn open() -> Self {
+        Self::open_with_idle(Arc::new(crate::store::connect), IDLE_EXIT)
     }
 
-    fn open_with_idle(path: PathBuf, idle: Duration) -> Self {
+    fn open_with_idle(open: Opener, idle: Duration) -> Self {
         let history = Self {
-            path,
+            open,
             worker: Arc::new(Mutex::new(None)),
             idle,
             entries: HashMap::new(),
@@ -102,10 +106,10 @@ impl History {
         if let Some(op) = first {
             let _ = tx.send(op);
         }
-        let (path, slot, idle) = (self.path.clone(), self.worker.clone(), self.idle);
+        let (open, slot, idle) = (self.open.clone(), self.worker.clone(), self.idle);
         std::thread::Builder::new()
             .name("history".into())
-            .spawn(move || worker(path, rx, slot, idle, load))
+            .spawn(move || worker(open, rx, slot, idle, load))
             .expect("history thread");
         tx
     }
@@ -252,11 +256,11 @@ fn is_recordable(url: &str) -> bool {
 /// The worker: open the database (the first one also loads the completion list), apply
 /// operations until none came for `IDLE_EXIT`, then clear `slot` and exit. A database that
 /// does not open drops the operations (logged once per worker).
-fn worker(path: PathBuf, rx: mpsc::Receiver<Op>, slot: Slot, idle: Duration, load_entries: bool) {
-    let conn = match open_db(&path) {
+fn worker(open: Opener, rx: mpsc::Receiver<Op>, slot: Slot, idle: Duration, load_entries: bool) {
+    let conn = match open() {
         Ok(c) => Some(c),
         Err(e) => {
-            tracing::error!("history: cannot open {}: {e}", path.display());
+            tracing::error!("history: the store is closed: {e}");
             None
         }
     };
@@ -268,11 +272,7 @@ fn worker(path: PathBuf, rx: mpsc::Receiver<Op>, slot: Slot, idle: Duration, loa
             }),
             None => Vec::new(),
         };
-        tracing::info!(
-            entries = entries.len(),
-            "history loaded from {}",
-            path.display()
-        );
+        tracing::info!(entries = entries.len(), "history loaded from the store");
         crate::send(crate::UserEvent::HistoryLoaded(entries));
     }
     loop {
@@ -374,24 +374,6 @@ fn forget(
     Ok(counts)
 }
 
-fn open_db(path: &PathBuf) -> rusqlite::Result<Connection> {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let conn = Connection::open(path)?;
-    conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         CREATE TABLE IF NOT EXISTS History (url TEXT NOT NULL, title TEXT NOT NULL, atime INTEGER NOT NULL, redirect BOOLEAN NOT NULL);
-         CREATE INDEX IF NOT EXISTS HistoryIndex ON History (url ASC);
-         CREATE INDEX IF NOT EXISTS HistoryAtimeIndex ON History (atime ASC);
-         CREATE TABLE IF NOT EXISTS CompletionHistory (url TEXT PRIMARY KEY, title TEXT NOT NULL, last_atime INTEGER NOT NULL);
-         CREATE INDEX IF NOT EXISTS CompletionHistoryAtimeIndex ON CompletionHistory (last_atime ASC);
-         CREATE TABLE IF NOT EXISTS CompletionMetaInfo (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
-    )?;
-    Ok(conn)
-}
-
 fn load(conn: &Connection) -> rusqlite::Result<Vec<Entry>> {
     let mut stmt = conn.prepare(
         "SELECT c.url, c.title, c.last_atime, COUNT(h.url) FROM CompletionHistory c \
@@ -412,11 +394,21 @@ fn load(conn: &Connection) -> rusqlite::Result<Vec<Entry>> {
 mod tests {
     use super::*;
 
-    fn rows(path: &PathBuf) -> i64 {
-        Connection::open(path)
-            .unwrap()
-            .query_row("SELECT COUNT(*) FROM History", [], |r| r.get(0))
-            .unwrap()
+    /// A scratch store in `dir` under a key of its own: the opener and a row counter.
+    fn scratch(dir: &std::path::Path) -> (Opener, impl Fn() -> i64) {
+        let _ = std::fs::remove_dir_all(dir);
+        std::fs::create_dir_all(dir).unwrap();
+        let path = crate::store::store_path(dir);
+        let key = crate::store::Key::generate().unwrap();
+        let (p, k) = (path.clone(), key.clone());
+        let open: Opener = Arc::new(move || crate::store::open_store(&p, &k));
+        let rows = move || {
+            crate::store::open_store(&path, &key)
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM History", [], |r| r.get(0))
+                .unwrap()
+        };
+        (open, rows)
     }
 
     fn wait_for(what: impl Fn() -> bool) -> bool {
@@ -434,19 +426,18 @@ mod tests {
     #[test]
     fn worker_exits_when_idle_and_restarts() {
         let dir = std::env::temp_dir().join(format!("ermine-history-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("history.sqlite");
-        let mut h = History::open_with_idle(path.clone(), Duration::from_millis(50));
+        let (open, rows) = scratch(&dir);
+        let mut h = History::open_with_idle(open, Duration::from_millis(50));
         h.visit("https://a.example/", "a");
         assert!(
             wait_for(|| h.worker.lock().unwrap().is_none()),
             "worker kept running"
         );
-        assert_eq!(rows(&path), 1);
+        assert_eq!(rows(), 1);
         h.visit("https://b.example/", "b");
         h.visit("https://c.example/", "c");
         assert!(wait_for(|| h.worker.lock().unwrap().is_none()));
-        assert_eq!(rows(&path), 3);
+        assert_eq!(rows(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -455,9 +446,8 @@ mod tests {
     fn forget_matching_urls() {
         let dir =
             std::env::temp_dir().join(format!("ermine-history-forget-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("history.sqlite");
-        let mut h = History::open_with_idle(path.clone(), Duration::from_millis(50));
+        let (open, rows) = scratch(&dir);
+        let mut h = History::open_with_idle(open, Duration::from_millis(50));
         h.visit("https://a.example/1", "a");
         h.visit("https://a.example/1", "a");
         h.visit("https://www.a.example/2", "a2");
@@ -478,7 +468,7 @@ mod tests {
         );
         assert_eq!(h.recent(0).len(), 1);
         assert!(wait_for(|| h.worker.lock().unwrap().is_none()));
-        assert_eq!(rows(&path), 1);
+        assert_eq!(rows(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

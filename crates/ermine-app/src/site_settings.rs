@@ -185,6 +185,10 @@ fn prefs(config: &Config) -> Vec<(&'static str, Pref)> {
             "profile.cookie_controls_mode",
             Pref::Int(blocks_third_party(&config.get("content.cookies.accept")) as i32),
         ),
+        // Chromium keeps a history of its own (`cache/cef/default/History`, plain SQLite)
+        // that Ermine never reads: its own is in the encrypted store. Off, so visits are
+        // recorded there only (`store::forget_chromium_history` removes what 1.x left).
+        ("history.saving_disabled", Pref::Bool(true)),
     ];
     for (setting, pref) in FONT_FAMILIES {
         out.push((

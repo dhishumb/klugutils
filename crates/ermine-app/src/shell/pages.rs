@@ -645,6 +645,12 @@ impl Shell {
              <a href=\"ermine://history?limit=10000\">Show more</a></p>",
             entries.len()
         );
+        if let Err(e) = crate::store::key() {
+            body.push_str(&format!(
+                "<p class=\"desc\">History is off: {}</p>",
+                esc(&e)
+            ));
+        }
         body.push_str(&rows(
             entries
                 .iter()
@@ -684,6 +690,7 @@ impl Shell {
              <tr><td class=\"k\">home</td><td class=\"m\">{}</td></tr>\
              <tr><td class=\"k\">config</td><td class=\"m\">{}</td></tr>\
              <tr><td class=\"k\">profile</td><td class=\"m\">{}</td></tr>\
+             <tr><td class=\"k\">store</td><td class=\"m\">{}</td></tr>\
              <tr><td class=\"k\">user agent</td><td class=\"m\">{}</td></tr>\
              </table><h2>Counters</h2><p class=\"desc\">Sizes of the browser's long-lived \
              state, for finding leaks: after opening and closing tabs they return to where \
@@ -699,6 +706,7 @@ impl Shell {
             esc(&dir.to_string_lossy()),
             esc(&dir.join("config.toml").to_string_lossy()),
             esc(&dir.join("cache").join("cef").to_string_lossy()),
+            esc(&crate::store::describe()),
             esc(&self.user_agent()),
             self.debug_counts()
                 .into_iter()

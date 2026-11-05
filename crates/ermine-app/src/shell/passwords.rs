@@ -80,9 +80,8 @@ pub(super) struct Passwords {
     told_missing: bool,
 }
 
-fn never_path() -> std::path::PathBuf {
-    crate::ermine_dir().join("passwords-never")
-}
+/// The never list's name in the store.
+const NEVER_KEY: &str = "passwords-never";
 
 /// Run `work` with the store on a thread of its own; `then` gets its answer on the main
 /// thread. A Keychain or Secret Service call may wait for an unlock dialog.
@@ -119,21 +118,19 @@ type Probes = (
 type Waiter = Box<dyn FnOnce(&mut Shell)>;
 
 impl Shell {
+    /// The never list, kept in the encrypted store (`passwords-never` there; a file of that
+    /// name before 2.0, moved in at start).
     fn never(&mut self) -> &mut Never {
         self.passwords.never.get_or_insert_with(|| {
-            Never::parse(&std::fs::read_to_string(never_path()).unwrap_or_default())
+            Never::parse(&crate::store::meta_text(NEVER_KEY).unwrap_or_default())
         })
     }
 
     fn save_never(&mut self) {
         let text = self.never().to_text();
-        std::thread::spawn(move || {
-            let path = never_path();
-            let tmp = path.with_extension("tmp");
-            if let Err(e) = std::fs::write(&tmp, text).and_then(|_| std::fs::rename(&tmp, &path)) {
-                tracing::error!("writing {}: {e}", path.display());
-            }
-        });
+        if let Err(e) = crate::store::set_meta_text(NEVER_KEY, &text) {
+            tracing::error!("passwords: the never list was not saved: {e}");
+        }
     }
 
     /// Run `then` once the saved logins are listed (at once when they are).
