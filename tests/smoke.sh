@@ -1010,6 +1010,141 @@ else
 fi
 kill "$esc_modes_pid" 2>/dev/null
 
+# --- the bookmark picker (:bookmark-jump, <Space>b): a label opens its bookmark at once
+# (Shift or -t in a new tab), a folder's label shows the folder and Backspace goes back
+# up, a word filters and a number opens a match, :bookmark-key persists and shows on
+# ermine://bookmarks, Escape closes without going anywhere. Real keys, through xdotool.
+# Labels: hints.chars in list order, folders first, the bookmark's own key kept: Work a,
+# Alpha j (its key), Beta s; in Work, Jira a and Wiki s.
+cat >"$ERMINE_DIR/bookmarks.toml" <<TOML
+[[folder]]
+path = "Work"
+
+[[bookmark]]
+url = "$pages/land/alpha"
+title = "Alpha"
+folder = ""
+key = "j"
+
+[[bookmark]]
+url = "$pages/land/beta"
+title = "Beta"
+folder = ""
+
+[[bookmark]]
+url = "$pages/land/jira"
+title = "Jira"
+folder = "Work"
+
+[[bookmark]]
+url = "$pages/land/wiki"
+title = "Wiki page"
+folder = "Work"
+TOML
+bj_modes=$work/bj-modes.txt
+: >"$bj_modes"
+timeout 300 "$bundle/ermine-cli" events mode.entered mode.left >>"$bj_modes" 2>&1 &
+bj_modes_pid=$!
+bj_lines() { wc -l <"$bj_modes"; }
+bj_after() { tail -n +$(($1 + 1)) "$bj_modes" | grep -q "$2"; }
+path_is() { eval_is 'location.pathname' "$1"; }
+bj_keys_js="Array.from(document.querySelectorAll('kbd.jk')).map(k => k.textContent.trim()).join(',')"
+# bj_pick ARGS KEYS...: open the picker (`:bookmark-jump ARGS`), wait for the prompt mode,
+# press KEYS (xdotool key names).
+bj_pick() {
+    local n
+    n=$(bj_lines)
+    cli ":bookmark-jump $1" >/dev/null
+    shift
+    retry 5 bj_after "$n" '"mode":"prompt"' || return 1
+    sleep 0.3
+    xdotool key --delay 80 "$@"
+}
+if command -v xdotool >/dev/null; then
+    cli :bookmarks-reload >/dev/null
+    open_page land/start
+    if cli :open ermine://bookmarks >/dev/null && retry 10 eval_is "$bj_keys_js" 'j,s,a,aa,as'; then
+        pass "ermine://bookmarks shows the picker's keys: $(cli eval "$bj_keys_js")"
+    else
+        fail "ermine://bookmarks keys: $(cli eval "$bj_keys_js")"
+    fi
+    open_page land/start
+    tabs0=$(tab_count)
+    n=$(bj_lines)
+    if bj_pick "" j && retry 10 path_is /land/alpha && retry 5 bj_after "$n" '"mode":"prompt","new_mode":"normal"' &&
+        [[ $(tab_count) == "$tabs0" ]] &&
+        sed 's/\x1b\[[0-9;]*m//g' "$log" | grep -q 'bookmark-jump: top level rows=3 labels=\["a", "j", "s"\]'; then
+        pass "bookmark-jump: labels a j s listed, j (a chosen key) opened Alpha in this tab"
+    else
+        fail "bookmark-jump j: now on $(cli eval location.href), tabs $(tab_count) (was $tabs0); modes $(tail -n +$((n + 1)) "$bj_modes" | tr '\n' ' '); $(grep -a 'bookmark-jump' "$log" | tail -n 2)"
+    fi
+    open_page land/start
+    if bj_pick "" shift+s && retry 10 has_tabs $((tabs0 + 1)) && retry 10 path_is /land/beta; then
+        pass "bookmark-jump: Shift+s opened Beta in a new tab"
+    else
+        fail "bookmark-jump Shift+s: tabs $(tab_count) (was $tabs0), now on $(cli eval location.href)"
+    fi
+    cli :tab-close >/dev/null
+    retry 10 tab_count_is "$tabs0"
+    open_page land/start
+    if bj_pick -t s && retry 10 has_tabs $((tabs0 + 1)) && retry 10 path_is /land/beta; then
+        pass "bookmark-jump -t: s opened Beta in a new tab"
+    else
+        fail "bookmark-jump -t s: tabs $(tab_count) (was $tabs0), now on $(cli eval location.href)"
+    fi
+    cli :tab-close >/dev/null
+    retry 10 tab_count_is "$tabs0"
+    open_page land/start
+    if bj_pick "" a s && retry 10 path_is /land/wiki; then
+        pass "bookmark-jump: a shows the Work folder, s in it opens Wiki"
+    else
+        fail "bookmark-jump a s: now on $(cli eval location.href)"
+    fi
+    open_page land/start
+    if bj_pick "" a BackSpace s && retry 10 path_is /land/beta; then
+        pass "bookmark-jump: Backspace goes back up (a, Backspace, s opens Beta)"
+    else
+        fail "bookmark-jump a Backspace s: now on $(cli eval location.href)"
+    fi
+    open_page land/start
+    if bj_pick "" w i k i 1 && retry 10 path_is /land/wiki; then
+        pass "bookmark-jump: typing wiki filters (into Work), 1 opens the match"
+    else
+        fail "bookmark-jump wiki 1: now on $(cli eval location.href)"
+    fi
+    out=$(cli ":bookmark-key k" 2>&1)
+    if [[ $out == *'<Space>b a k opens "Wiki page"'* ]] &&
+        retry 5 grep -qF 'key = "k"' "$ERMINE_DIR/bookmarks.toml" &&
+        cli :open ermine://bookmarks >/dev/null && retry 10 eval_is "$bj_keys_js" 'j,s,a,aa,ak'; then
+        pass "bookmark-key k: written to bookmarks.toml, ermine://bookmarks shows a k ($out)"
+    else
+        fail "bookmark-key k: said '$out'; bookmarks.toml: $(grep -c 'key =' "$ERMINE_DIR/bookmarks.toml") keys; page: $(cli eval "$bj_keys_js")"
+    fi
+    out=$(cli ":bookmark-key -u $pages/land/jira k" 2>&1)
+    if [[ $out == *"clashes with key 'k' of \"Wiki page\""* ]]; then
+        pass "bookmark-key: a key taken in the folder is refused"
+    else
+        fail "bookmark-key clash: said '$out'"
+    fi
+    open_page land/start
+    if bj_pick "" a k && retry 10 path_is /land/wiki; then
+        pass "bookmark-jump: a k (the key just set) opens Wiki"
+    else
+        fail "bookmark-jump a k: now on $(cli eval location.href)"
+    fi
+    open_page land/start
+    n=$(bj_lines)
+    if bj_pick "" Escape && retry 5 bj_after "$n" '"mode":"prompt","new_mode":"normal"' && sleep 1 &&
+        path_is /land/start && [[ $(tab_count) == "$tabs0" ]]; then
+        pass "bookmark-jump: Escape closes the picker, nothing opened"
+    else
+        fail "bookmark-jump Escape: now on $(cli eval location.href), tabs $(tab_count); modes $(tail -n +$((n + 1)) "$bj_modes" | tr '\n' ' ')"
+    fi
+else
+    fail "bookmark-jump: no xdotool to type with"
+fi
+kill "$bj_modes_pid" 2>/dev/null
+
 # --- tab discarding (tabs.discard.after, :tab-discard): a discarded background tab gives
 # its renderer back and keeps its tab and pane ids; showing it loads the same URL again;
 # js.eval refuses it; a session opens its background tabs discarded. The tab is on localhost,

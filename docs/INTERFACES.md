@@ -31,8 +31,11 @@ Every change to this list is called out in `CHANGELOG.md`. `tools/check-interfac
 `bookmarks.toml` is TOML with two arrays of tables. `[[folder]]` has `path`, a folder path
 like `"Work/Jira"` (segments separated by `/`); every folder is listed, in display order,
 so empty folders are kept. `[[bookmark]]` has `url`, `title`, `folder` (a path, `""` for
-the top level; a folder named only here exists too) and `added` (an RFC 3339 date-time;
-a string is accepted when reading). Unknown keys are ignored. Ermine writes the file
+the top level; a folder named only here exists too), `added` (an RFC 3339 date-time;
+a string is accepted when reading) and, since 1.16, `key` (the bookmark's own
+`:bookmark-jump` key, written only when it has one; a key that is not lowercase, clashes
+with an earlier one in its folder or is no key at all is dropped with a warning when
+reading). Unknown keys are ignored. Ermine writes the file
 through a temporary file and a rename, and never writes it when it could not read it.
 
 Ermine 1.x reads the files that any earlier 1.x wrote. The contents of `cache/`, and the
@@ -111,7 +114,9 @@ variables (`{url}`, ...) and the default aliases. Ermine's own commands: `keys`,
 `focus-input`, `frame-focus [next|prev|main]` (since 1.15.0; `]f`, `[f`, `gF`), for
 bookmark folders `bookmark-move` (asks for the folder when none is given),
 `bookmark-folder-new`, `bookmark-folder-rename`, `bookmark-folder-del`,
-`bookmark-import` (`chrome`, `firefox-html`, `qutebrowser`) plus
+`bookmark-import` (`chrome`, `firefox-html`, `qutebrowser`), the bookmark picker
+`bookmark-jump` (since 1.16; `<Space>b`; `-t`, `-b`, `-w` as for `bookmark-load`) and `bookmark-key [-u/--url URL] [KEY]`
+plus
 `bookmark-add`'s `-f/--folder` and `-F/--ask-folder` (bound to `gM`), and the pane
 commands. A tab has one or more panes (one web view each); commands that act on the
 page act on the focused pane of the current tab, `tab-*` commands on whole tabs:
