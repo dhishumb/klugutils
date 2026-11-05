@@ -415,7 +415,9 @@ impl KludgeSource {
                 Err(crate::command::Failure::Exit(e)) if parse::old_import(&e) => {
                     Err(NEEDS_NEWER.into())
                 }
-                Err(crate::command::Failure::Exit(e)) => Err(parse::error_text(&e)),
+                Err(crate::command::Failure::Exit(e)) => {
+                    Err(parse::store_closed(&e).unwrap_or_else(|| parse::error_text(&e)))
+                }
                 Err(crate::command::Failure::Cancelled) => Err("cancelled".into()),
                 Err(crate::command::Failure::TimedOut) => Err(format!(
                     "kludge http import --dry-run did not answer in {} s",

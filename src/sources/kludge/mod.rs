@@ -1129,7 +1129,76 @@ fn call(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<Output, String> {
-    cli::call(&TOOL, runner, args, timeout, cancel)
+    closed_hint(runner, |w| cli::call(&TOOL, w, args, timeout, cancel))
+}
+
+/// The runner a call goes through, noting whether a failed call's stderr
+/// says the store did not open (Kludge 7.0.0; `parse::store_closed`).
+struct Watched<'a> {
+    inner: &'a dyn Runner,
+    closed: Mutex<Option<String>>,
+}
+
+impl Watched<'_> {
+    fn note(
+        &self,
+        r: (Option<i32>, Result<Output, Failure>),
+    ) -> (Option<i32>, Result<Output, Failure>) {
+        if let Err(Failure::Exit(e)) = &r.1
+            && let Some(hint) = parse::store_closed(e)
+        {
+            *self.closed.lock().unwrap_or_else(|e| e.into_inner()) = Some(hint);
+        }
+        r
+    }
+}
+
+impl Runner for Watched<'_> {
+    fn run(
+        &self,
+        args: &[String],
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> (Option<i32>, Result<Output, Failure>) {
+        self.note(self.inner.run(args, timeout, cancel))
+    }
+
+    fn run_in(
+        &self,
+        args: &[String],
+        input: Option<&[u8]>,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> (Option<i32>, Result<Output, Failure>) {
+        self.note(self.inner.run_in(args, input, timeout, cancel))
+    }
+
+    fn run_cap(
+        &self,
+        args: &[String],
+        timeout: Duration,
+        cap: usize,
+    ) -> (Option<i32>, Result<Output, Failure>) {
+        self.note(self.inner.run_cap(args, timeout, cap))
+    }
+}
+
+/// `f`'s call through `runner`, logged as `cli` logs it; its failure is
+/// the hint when the store did not open (no exit code after it), else
+/// as `cli` words it.
+fn closed_hint(
+    runner: &dyn Runner,
+    f: impl FnOnce(&dyn Runner) -> Result<Output, String>,
+) -> Result<Output, String> {
+    let w = Watched {
+        inner: runner,
+        closed: Mutex::new(None),
+    };
+    let res = f(&w);
+    match w.closed.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        Some(hint) => res.map_err(|_| hint),
+        None => res,
+    }
 }
 
 /// A parser's answer for the call `args`: its error says Kludge's answer
@@ -1145,7 +1214,7 @@ fn call_cap(
     timeout: Duration,
     cap: usize,
 ) -> Result<Output, String> {
-    cli::call_cap(&TOOL, runner, args, timeout, cap)
+    closed_hint(runner, |w| cli::call_cap(&TOOL, w, args, timeout, cap))
 }
 
 /// `db get <table> <key> [--reveal] --json`: the value, whole (a cut
@@ -1208,7 +1277,7 @@ fn call_in(
     input: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<Output, String> {
-    cli::call_in(&TOOL, runner, args, input, timeout)
+    closed_hint(runner, |w| cli::call_in(&TOOL, w, args, input, timeout))
 }
 
 /// A `kg` verb's detail: its stdout, then what it said on stderr, dim
@@ -1817,6 +1886,7 @@ impl KludgeSource {
                 (_, Payload::Status(msg)) => self.status.push(msg),
                 (_, Payload::Tokens { list, copied }) => {
                     let (mut ok, mut bad, mut newer) = (0, 0, false);
+                    let mut closed = None;
                     for (prefix, r) in list {
                         match r {
                             Ok(info) => {
@@ -1825,12 +1895,17 @@ impl KludgeSource {
                             }
                             Err(e) => {
                                 newer |= e == NEEDS_NEWER;
+                                if parse::store_is_closed(&e) {
+                                    closed = Some(e);
+                                }
                                 bad += 1;
                             }
                         }
                     }
                     self.status.push(if newer {
                         NEEDS_NEWER.to_string()
+                    } else if let Some(hint) = closed {
+                        hint
                     } else if copied {
                         "copied the token".to_string()
                     } else {
@@ -2359,6 +2434,15 @@ impl KludgeSource {
         self.spawn(Target::AskVerb, wake, move |r| {
             // Exit 1 with no agent: its `error` line is the answer.
             let (_, out) = cli::answer(&TOOL, r, &dry, LIST_TIMEOUT, None);
+            // A store that did not open (7.0.0): an ask would fail the
+            // same way, so the row says why.
+            if let Some(hint) = out
+                .as_ref()
+                .ok()
+                .and_then(|o| parse::store_closed(&o.stderr))
+            {
+                return Payload::AskVerb(true, Some(Err(hint)));
+            }
             if let Some(plan) = out.ok().and_then(|o| parse::ask_plan(&o.text)) {
                 return Payload::AskVerb(true, Some(plan));
             }
@@ -2745,7 +2829,9 @@ impl KludgeSource {
         match &h.rows {
             Err(e) => {
                 let first = e.lines().next().unwrap_or("failed");
-                let check = embeds && e != NEEDS_NEWER && e != "cancelled";
+                // A store that did not open is no embedder's trouble.
+                let check =
+                    embeds && e != NEEDS_NEWER && e != "cancelled" && !parse::store_is_closed(e);
                 out.push(self.why_row(&label(first), check));
                 if let Some(w) = &h.why {
                     out.push(self.why_row(&label(w), true));
@@ -4938,6 +5024,11 @@ fn vector_why(
     reembedding: &AtomicBool,
     checked: &Checked,
 ) -> Option<String> {
+    // A store that did not open: the server and the check would say so
+    // again.
+    if matches!(res, Err(e) if parse::store_is_closed(e)) {
+        return None;
+    }
     let empty = match res {
         Err(e) => e != NEEDS_NEWER && e != "cancelled",
         Ok((hits, _)) => hits.is_empty(),

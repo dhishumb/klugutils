@@ -243,6 +243,11 @@ fn with<R>(f: impl FnOnce(&mut Notes) -> R) -> R {
 }
 
 /// Every note (oldest first).
+/// How many notes are loaded.
+pub fn count() -> usize {
+    lock(&STATE).as_ref().map_or(0, |n| n.list().len())
+}
+
 pub fn snapshot() -> Vec<Note> {
     with(|n| n.list().to_vec())
 }

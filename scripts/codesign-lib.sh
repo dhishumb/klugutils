@@ -92,10 +92,13 @@ EOF
     fi
 
     local login_kc="$HOME/Library/Keychains/login.keychain-db"
-    # -A: any app may use the key without per-use prompts (codesign needs this).
+    # Only codesign may use the private key (-T /usr/bin/codesign; no -A,
+    # no -T /usr/bin/security): the Keychain item holding Pluck's data key
+    # trusts binaries signed by this identity, so no other app may sign
+    # with it. codesign may ask once per build; "Always Allow" covers it.
     if ! security import "$tmpdir/bundle.p12" \
-            -k "$login_kc" -P "$p12_pass" -A \
-            -T /usr/bin/codesign -T /usr/bin/security >/dev/null 2>&1; then
+            -k "$login_kc" -P "$p12_pass" \
+            -T /usr/bin/codesign >/dev/null 2>&1; then
         _cs_warn "security import failed — cert NOT created"
         rm -rf "$tmpdir"; return 1
     fi

@@ -65,6 +65,9 @@ pub enum Request {
     /// `pluck doctor kludge` (3.11.1): Kludge's calls run from the daemon,
     /// with its environment; answered `Text`.
     DoctorKludge,
+    /// `pluck doctor` (3.17.0): the daemon's store key and counts, as
+    /// `Text`; never key material or data.
+    Doctor,
     Quit,
 }
 
@@ -318,6 +321,7 @@ fn handle(req: Request) -> Response {
             Response::Secrets { moved, remaining }
         }
         Request::DoctorKludge => Response::Text(crate::sources::kludge::doctor::daemon_report()),
+        Request::Doctor => Response::Text(crate::storecli::daemon_doctor()),
         // Answered (and flushed) by the connection handler before exiting.
         Request::Quit => Response::Ok,
     }
@@ -636,6 +640,7 @@ fn request_name(req: &Request) -> &'static str {
         Request::Reload => "reload",
         Request::MigrateSecrets => "migrate secrets",
         Request::DoctorKludge => "doctor kludge",
+        Request::Doctor => "doctor",
         Request::Quit => "quit",
     }
 }
@@ -707,6 +712,7 @@ mod tests {
             Request::Reload,
             Request::MigrateSecrets,
             Request::DoctorKludge,
+            Request::Doctor,
             Request::Quit,
         ] {
             round_trip(&req);

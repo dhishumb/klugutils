@@ -151,6 +151,14 @@ that opens every product's store on any Mac, without the Keychain.
   set only for that child); the child's env is what it needs, not the
   whole parent env when that env holds tokens.
 - Config backups (`*.bak*`) inherit the original's mode.
+- **Log retention: one hour** (the user's decision, 2026-11-05). Every log
+  a product writes (its own log file, a launchd stdout/stderr file it
+  names, logs it keeps of what it ran) drops lines older than an hour,
+  trimmed from the front on start and every 5 minutes, in place (launchd
+  appends, so no gap). Error and panic lines are kept for 24 hours so an
+  overnight failure still leaves a trace. Logs are plain text (colour only
+  to a terminal). Rotated or old log files (`*.log.1`, `*.old`) are
+  deleted. Tatami 1.3.3 did it first; match its behaviour.
 
 ## 4. What leaves the product (egress inventory)
 

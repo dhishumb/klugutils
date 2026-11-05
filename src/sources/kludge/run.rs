@@ -425,12 +425,15 @@ pub(super) fn run_thread(
         o.lines.retain(|(e, _)| !*e);
         o.lines.extend(msg.lines().map(|l| (true, l.to_string())));
     }
-    let first_err = o
-        .stderr()
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .map(str::to_string);
+    // A store that did not open (Kludge 7.0.0): the footer says why in
+    // `store_closed`'s words.
+    let first_err = parse::store_closed(&o.stderr()).or_else(|| {
+        o.stderr()
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(str::to_string)
+    });
     // An ask's footer: who answered and from what, or Kludge's error;
     // never the question.
     let asked = o.ask.as_ref().map(|a| match &a.error {

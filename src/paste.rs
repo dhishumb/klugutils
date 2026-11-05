@@ -7,6 +7,7 @@ use std::thread;
 use std::time::Duration;
 
 use clipboard_rs::common::RustImage;
+use clipboard_rs::ClipboardContent;
 use clipboard_rs::{Clipboard, ClipboardContext, RustImageData};
 use enigo::{Direction, Enigo, Key, Keyboard, Settings};
 
@@ -86,11 +87,20 @@ pub fn copy_text(text: &str, history: bool) -> Result<(), String> {
         return Ok(());
     }
     let ctx = ClipboardContext::new().map_err(|e| format!("clipboard: {e:?}"))?;
-    if !history {
-        store::suppress_capture_of(Fingerprint::Text(text.to_string()));
+    if history {
+        return ctx
+            .set_text(text.to_string())
+            .map_err(|e| format!("clipboard write: {e:?}"));
     }
-    ctx.set_text(text.to_string())
-        .map_err(|e| format!("clipboard write: {e:?}"))
+    store::suppress_capture_of(Fingerprint::Text(text.to_string()));
+    // Marked concealed (nspasteboard.org: other clipboard managers skip
+    // it) and with Pluck's own type, which every Pluck daemon skips.
+    ctx.set(vec![
+        ClipboardContent::Text(text.to_string()),
+        ClipboardContent::Other("org.nspasteboard.ConcealedType".into(), Vec::new()),
+        ClipboardContent::Other(store::NO_HISTORY_TYPE.into(), Vec::new()),
+    ])
+    .map_err(|e| format!("clipboard write: {e:?}"))
 }
 
 /// How long a secret stays on the clipboard waiting for the user's own

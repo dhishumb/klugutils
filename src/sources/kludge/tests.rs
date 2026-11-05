@@ -203,6 +203,20 @@ pub struct Fake {
     /// its code sources carry `root`. None: 6.10.0, which refuses the
     /// flag.
     pub v612: Mutex<Option<(&'static str, &'static str)>>,
+    /// Kludge 7.0.0 with its store closed: every call but `--version`
+    /// and a `--help` prints this one line on stderr and exits 1.
+    pub closed: Mutex<Option<&'static str>>,
+}
+
+impl Fake {
+    /// The store did not open (`closed`): exit 1 with its line.
+    fn store_closed(&self, args: &[String]) -> Option<(Option<i32>, Result<Output, Failure>)> {
+        let line = (*self.closed.lock().unwrap())?;
+        if args.iter().any(|a| a == "--version" || a == "--help") {
+            return None;
+        }
+        Some((Some(1), Err(Failure::Exit(line.to_string()))))
+    }
 }
 
 impl Fake {
@@ -355,6 +369,10 @@ impl Runner for Fake {
                 .push((args.to_vec(), String::from_utf8_lossy(i).into_owned()));
         }
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        if let Some(closed) = self.store_closed(args) {
+            self.calls.lock().unwrap().push(args.to_vec());
+            return closed;
+        }
         if a.starts_with(&["http", "import", "--curl", "-"]) {
             self.calls.lock().unwrap().push(args.to_vec());
             let cmd = input.map(String::from_utf8_lossy).unwrap_or_default();
@@ -376,6 +394,9 @@ impl Runner for Fake {
         cancel: Option<&AtomicBool>,
     ) -> (Option<i32>, Result<Output, Failure>) {
         self.calls.lock().unwrap().push(args.to_vec());
+        if let Some(closed) = self.store_closed(args) {
+            return closed;
+        }
         let ok = |t: &str| {
             (
                 Some(0),
@@ -700,6 +721,7 @@ pub fn fake_kludge(old: bool) -> (KludgeSource, Arc<Fake>) {
         check: Mutex::new(CheckMode::None),
         status: Mutex::new(STATUS_NOT_RUNNING),
         v612: Mutex::new(None),
+        closed: Mutex::new(None),
     });
     let mut k = KludgeSource::with_runner(f.clone(), PathBuf::from("/x/kludge"));
     k.debounce_scale = 0.1;
@@ -4792,4 +4814,117 @@ fn kludge_live_scratch_ask() {
     {
         eprintln!("doctor | {l}");
     }
+}
+
+// Kludge 7.0.0 with its store closed (written from the announced lines;
+// each one line on stderr, exit 1).
+const KEYCHAIN_LOCKED: &str = include_str!("../testdata/kludge-7.0-keychain-locked-stderr.txt");
+const KEYCHAIN_OSSTATUS: &str = include_str!("../testdata/kludge-7.0-keychain-osstatus-stderr.txt");
+const ENCRYPT_REFUSED: &str = include_str!("../testdata/kludge-7.0-encrypt-refused-stderr.txt");
+const NO_KEY: &str = include_str!("../testdata/kludge-7.0-no-key-stderr.txt");
+const RESTART_HINT: &str = "Kludge needs a restart to encrypt its store: kludge server restart";
+
+/// Every row at `path` for `q` once nothing loads, as `texts`.
+fn shown_at(k: &mut KludgeSource, path: &[usize], q: &str) -> Vec<String> {
+    texts(&rows_of(k, path, q))
+}
+
+/// Pluck never restarts the server, recovers or imports the store itself.
+fn never_fixed_by_pluck(f: &Fake) {
+    for c in calls(f) {
+        for verb in [["server", "restart"], ["db", "recover"], ["db", "import"]] {
+            assert!(!c.starts_with(&args(&verb)), "{c:?}");
+        }
+    }
+}
+
+#[test]
+fn a_store_that_did_not_open_7_0_is_each_views_hint_never_an_empty_list() {
+    let locked = format!("{}. {}", KEYCHAIN_LOCKED.trim(), parse::UNLOCK);
+    for (said, hint) in [
+        (KEYCHAIN_LOCKED, locked.clone()),
+        (KEYCHAIN_OSSTATUS, KEYCHAIN_OSSTATUS.trim().to_string()),
+        (ENCRYPT_REFUSED, RESTART_HINT.to_string()),
+        (NO_KEY, NO_KEY.trim().to_string()),
+    ] {
+        let (mut k, f) = fake();
+        // The DB tables found while it opened, then it closed.
+        let p = db_table(&mut k, "env/profiles");
+        *f.closed.lock().unwrap() = Some(said);
+        let want = vec![format!("({hint})")];
+        // HTTP, a table's rows, DB's tables (asked again): the hint
+        // alone, with no exit code.
+        assert_eq!(shown_at(&mut k, &[1], ""), want, "http ls");
+        assert_eq!(shown_at(&mut k, &p, ""), want, "db rows");
+        k.reload(&[5]);
+        assert_eq!(shown_at(&mut k, &[5], ""), want, "db list");
+        // Notes: the hint where the categories would be.
+        let notes = shown_at(&mut k, &[2], "");
+        assert!(notes.contains(&want[0]), "notes ls: {notes:?}");
+        // A code search: the hint, no embeddings check offered, and the
+        // server and the check never asked about it.
+        assert_eq!(texts(&searched(&mut k, &[3, 0], "fib")), want, "kg search");
+        assert!(calls_of(&f, ["embeddings", "check"]).is_empty());
+        assert!(calls_of(&f, ["server", "status"]).is_empty());
+        // A value: its detail says why.
+        let id = k.insert(Built::leaf(
+            "dev",
+            "",
+            Item::DbRow {
+                table: "env/profiles".into(),
+                key: "dev".into(),
+                masked: true,
+            },
+        )) as u64;
+        k.open_detail(id, &waker());
+        assert_eq!(
+            loaded(&mut k, id).body,
+            Body::Failed(hint.clone()),
+            "db get"
+        );
+        // The Ask row's hint, then an ask's footer.
+        let ask = [k.ask_child().unwrap()];
+        searched(&mut k, &ask, "fib");
+        let t = Instant::now();
+        while k.ask_verb.is_none() && t.elapsed() < Duration::from_secs(2) {
+            k.receive();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            hint_of(&k.rows_at(&ask, 0, "fib")[0]),
+            hint,
+            "ask --dry-run"
+        );
+        while k.take_status().is_some() {}
+        asked(&mut k, "fib");
+        assert_eq!(status_soon(&mut k), Some(format!("Ask: {hint}")), "ask");
+        never_fixed_by_pluck(&f);
+    }
+}
+
+#[test]
+fn any_other_stderr_line_is_shown_as_before_with_its_exit_code() {
+    let (mut k, f) = fake();
+    *f.closed.lock().unwrap() = Some("kludge: db list: the disk is full\n");
+    assert_eq!(
+        shown_at(&mut k, &[5], ""),
+        ["(kludge: db list: the disk is full (exit 1))"]
+    );
+}
+
+#[test]
+fn the_doctor_shows_each_calls_hint_when_the_store_did_not_open() {
+    let (_, f) = fake();
+    *f.closed.lock().unwrap() = Some(ENCRYPT_REFUSED);
+    let r = doctor::report_with(
+        Some(&*f),
+        Some(std::path::Path::new("/x/kludge")),
+        "in a test",
+    );
+    let hint = format!("  hint: {RESTART_HINT}\n");
+    // kg roots, kg search, notes ls, http ls, embeddings check, ask.
+    assert_eq!(r.matches(&hint).count(), 6, "{r}");
+    assert!(r.contains(&format!("  stderr: {}\n{hint}", ENCRYPT_REFUSED.trim())));
+    assert!(!r.contains("$ kludge --version\n  exit 1"), "{r}");
+    never_fixed_by_pluck(&f);
 }

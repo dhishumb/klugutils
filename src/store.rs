@@ -500,16 +500,27 @@ fn pick_payload(
     image().filter(|png| !png.is_empty()).map(Payload::Image)
 }
 
+/// The pasteboard type `paste::copy_text(_, false)` adds next to the
+/// text: the capture never records such a payload, whatever
+/// `skip_sensitive_clipboard` says (a Settings process cannot reach the
+/// daemon's in-memory suppression).
+pub const NO_HISTORY_TYPE: &str = "dev.dhishumb.pluck.no-history";
+
 /// Returns true if the current clipboard advertises a UTI signalling that the
 /// payload is sensitive (password managers / keychain tooling set these). Best
 /// described at <https://nspasteboard.org>.
 fn is_sensitive_payload(ctx: &ClipboardContext) -> bool {
-    if !config::get().skip_sensitive_clipboard {
-        return false;
-    }
     let Ok(formats) = ctx.available_formats() else {
         return false;
     };
+    // Pluck's own "keep out of history" marker (`paste::copy_text` with
+    // `history = false`, from any Pluck process): always skipped.
+    if formats.iter().any(|f| f == NO_HISTORY_TYPE) {
+        return true;
+    }
+    if !config::get().skip_sensitive_clipboard {
+        return false;
+    }
     formats.iter().any(|f| {
         matches!(
             f.as_str(),

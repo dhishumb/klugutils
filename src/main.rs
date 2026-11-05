@@ -18,12 +18,15 @@ mod paths;
 mod platform;
 mod ply;
 mod recovery;
+mod secret_input;
 mod secrets;
 mod settings;
 mod settings_app;
 mod sources;
 mod store;
+mod storecli;
 mod terminal;
+mod transfer;
 
 use std::cell::RefCell;
 use std::str::FromStr;

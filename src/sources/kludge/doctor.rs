@@ -151,6 +151,13 @@ pub(super) fn ask(r: &dyn Runner, config_path: Option<&std::ffi::OsStr>) -> Stri
                     out.push_str(&format!("  ask: {}\n", parse::ask_failure(&m)));
                     return out;
                 }
+                // A store that did not open (7.0.0): an ask would fail
+                // the same way.
+                None if parse::store_closed(&o.stderr).is_some() => {
+                    out.push_str(&format!("  stderr: {}\n", stderr_text(&o.stderr)));
+                    out.push_str(&closed_line(&o.stderr));
+                    return out;
+                }
                 // An older Kludge: what it has, below.
                 None => {}
             }
@@ -257,6 +264,7 @@ fn embeddings(r: &dyn Runner) -> String {
             out.push_str(&format!("  embeddings: {NEEDS_NEWER}\n"));
         } else if !err.is_empty() {
             out.push_str(&format!("  stderr: {err}\n"));
+            out.push_str(&closed_line(&o.stderr));
         }
         out.push_str(&format!(
             "  Pluck reads it: NO ({} bytes on stdout)\n",
@@ -293,7 +301,7 @@ fn not_run(f: &Failure, timeout: Duration) -> String {
         ),
         Failure::Cancelled => "  cancelled\n".into(),
         Failure::Spawn(e) => format!("  did not start: {e}\n"),
-        Failure::Exit(e) => format!("  failed: {}\n", stderr_text(e)),
+        Failure::Exit(e) => format!("  failed: {}\n{}", stderr_text(e), closed_line(e)),
     }
 }
 
@@ -376,6 +384,7 @@ fn check(
     if !err.is_empty() {
         out.push_str(&format!("  stderr: {err}\n"));
     }
+    out.push_str(&closed_line(stderr));
     if let Some(text) = stdout {
         out.push_str(&format!("  stdout: {} bytes\n", text.len()));
         match show {
@@ -392,6 +401,12 @@ fn check(
         }
     }
     out
+}
+
+/// `  hint: <why>` when stderr says the store did not open (Kludge
+/// 7.0.0; `parse::store_closed`), else nothing.
+fn closed_line(stderr: &str) -> String {
+    parse::store_closed(stderr).map_or(String::new(), |h| format!("  hint: {h}\n"))
 }
 
 /// stderr for the report: ANSI gone, each line that looks secret masked,

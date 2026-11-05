@@ -76,6 +76,38 @@ const USAGE_ROWS: &[(&str, &str)] = &[
     ),
     ("", "service to {app}'s now (the installer runs this)"),
     (
+        "doctor",
+        "the store key (Keychain), modes, recovery seal, daemon",
+    ),
+    ("", "counts; never data or key material"),
+    (
+        "store export FILE [--json]",
+        "write every data file and Secret value into FILE,",
+    ),
+    ("", "encrypted with a passphrase (asked twice; 12+ chars)"),
+    (
+        "store import FILE [--replace]",
+        "bring an export in (daemon stopped); --replace keeps",
+    ),
+    ("", "the current store aside, encrypted"),
+    (
+        "store seal [--check]",
+        "seal the store key to the recovery key (db-key.age)",
+    ),
+    (
+        "store recover",
+        "put the sealed key back into this Mac's Keychain with",
+    ),
+    ("", "the recovery key (daemon stopped)"),
+    (
+        "recovery create|rotate",
+        "make the recovery key pair; prints the secret once",
+    ),
+    (
+        "recovery status [--json]",
+        "is each installed product sealed to the current key?",
+    ),
+    (
         "doctor kludge",
         "run Kludge's calls from the daemon and from here; prints",
     ),
@@ -244,6 +276,12 @@ pub enum Command {
     /// `pluck doctor kludge` (3.11.1): Kludge's calls from the daemon and
     /// from this terminal, side by side, to send.
     DoctorKludge,
+    /// `pluck doctor` (3.17.0).
+    Doctor,
+    /// `pluck store …` (3.17.0).
+    Store(crate::storecli::StoreCmd),
+    /// `pluck recovery …` (3.17.0).
+    Recovery(crate::storecli::RecoveryCmd),
     Version,
     Help,
 }
@@ -327,9 +365,29 @@ pub fn parse(args: &[String], launch: &Launch) -> Result<Command, UsageError> {
         "status" => no_args(Command::Status),
         "migrate" => no_args(Command::Migrate),
         "doctor" => match rest {
+            [] => Ok(Command::Doctor),
             [w] if *w == "kludge" => Ok(Command::DoctorKludge),
-            _ => err("doctor: say what to check (`pluck doctor kludge`)"),
+            _ => err("doctor: `pluck doctor` or `pluck doctor kludge`"),
         },
+        "store" => parse_store(rest).map(Command::Store),
+        "recovery" => {
+            use crate::storecli::RecoveryCmd;
+            let json = rest.iter().skip(1).any(|a| *a == "--json");
+            let extra = rest
+                .iter()
+                .skip(1)
+                .find(|a| a.as_str() != "--json" || rest.first().is_none_or(|v| *v != "status"));
+            if let Some(a) = extra {
+                return err(format!("recovery: unexpected argument {a:?}"));
+            }
+            Ok(Command::Recovery(match rest.first().map(|s| s.as_str()) {
+                Some("create") => RecoveryCmd::Create,
+                Some("rotate") => RecoveryCmd::Rotate,
+                Some("status") => RecoveryCmd::Status { json },
+                Some(other) => return err(format!("recovery: unknown action {other:?}")),
+                None => return err("recovery: create, rotate or status"),
+            }))
+        }
         "menu" => {
             let mut prompt = None;
             let mut it = rest.iter();
@@ -408,6 +466,45 @@ pub fn parse(args: &[String], launch: &Launch) -> Result<Command, UsageError> {
         other if other.starts_with('-') => err(format!("unknown option {other:?}")),
         other => err(format!("unknown command {other:?}")),
     }
+}
+
+/// `pluck store <verb> …`. A passphrase or a recovery key is never an
+/// argument: they are read from the terminal or stdin.
+fn parse_store(rest: &[&String]) -> Result<crate::storecli::StoreCmd, UsageError> {
+    use crate::storecli::StoreCmd;
+    let Some((verb, args)) = rest.split_first() else {
+        return err("store: export, import, seal or recover");
+    };
+    let mut file: Option<PathBuf> = None;
+    let (mut json, mut replace, mut check) = (false, false, false);
+    for a in args {
+        match a.as_str() {
+            "--json" => json = true,
+            "--replace" if verb.as_str() == "import" => replace = true,
+            "--check" if verb.as_str() == "seal" => check = true,
+            f if f.starts_with('-') => return err(format!("store {verb}: unknown option {f:?}")),
+            f if file.is_none() && matches!(verb.as_str(), "export" | "import") => {
+                file = Some(PathBuf::from(f))
+            }
+            other => return err(format!("store {verb}: unexpected argument {other:?}")),
+        }
+    }
+    let need_file = || file.clone().ok_or_else(|| UsageError(format!("store {verb} needs a FILE")));
+    Ok(match verb.as_str() {
+        "export" => StoreCmd::Export {
+            file: need_file()?,
+            json,
+        },
+        "import" => StoreCmd::Import {
+            file: need_file()?,
+            replace,
+            json,
+        },
+        "seal" => StoreCmd::Seal { check, json },
+        "recover" => StoreCmd::Recover { json },
+        "forget-keychain" if !json => StoreCmd::ForgetKeychain,
+        other => return err(format!("store: unknown action {other:?}")),
+    })
 }
 
 /// True when stdin is a pipe or a regular file (not a terminal, not
@@ -491,6 +588,9 @@ pub fn run(cmd: Command) -> i32 {
             doctor_kludge();
             Ok(())
         }
+        Command::Doctor => return crate::storecli::doctor(),
+        Command::Store(c) => return crate::storecli::run_store(c),
+        Command::Recovery(c) => return crate::storecli::run_recovery(c),
         Command::Migrate => match migrate() {
             Ok(Response::Secrets { moved, remaining }) => {
                 println!("moved {moved}");
@@ -1138,7 +1238,43 @@ mod tests {
         assert_eq!(p(&["clear"]), Ok(Command::Clear));
         assert_eq!(p(&["show"]), Ok(Command::Show));
         assert_eq!(p(&["doctor", "kludge"]), Ok(Command::DoctorKludge));
-        assert!(p(&["doctor"]).is_err());
+        assert_eq!(p(&["doctor"]), Ok(Command::Doctor));
+        assert!(p(&["doctor", "x"]).is_err());
+        use crate::storecli::{RecoveryCmd, StoreCmd};
+        assert_eq!(
+            p(&["store", "export", "/tmp/x"]),
+            Ok(Command::Store(StoreCmd::Export {
+                file: "/tmp/x".into(),
+                json: false
+            }))
+        );
+        assert_eq!(
+            p(&["store", "import", "/tmp/x", "--replace", "--json"]),
+            Ok(Command::Store(StoreCmd::Import {
+                file: "/tmp/x".into(),
+                replace: true,
+                json: true
+            }))
+        );
+        assert!(p(&["store", "export"]).is_err(), "needs a file");
+        assert!(p(&["store", "export", "/a", "/b"]).is_err(), "no passphrase argument");
+        assert!(p(&["store", "export", "/a", "--replace"]).is_err());
+        assert!(p(&["store", "recover", "AGE-SECRET-KEY-1X"]).is_err(), "never in argv");
+        assert_eq!(
+            p(&["store", "seal", "--check", "--json"]),
+            Ok(Command::Store(StoreCmd::Seal {
+                check: true,
+                json: true
+            }))
+        );
+        assert_eq!(p(&["recovery", "create"]), Ok(Command::Recovery(RecoveryCmd::Create)));
+        assert_eq!(p(&["recovery", "rotate"]), Ok(Command::Recovery(RecoveryCmd::Rotate)));
+        assert_eq!(
+            p(&["recovery", "status", "--json"]),
+            Ok(Command::Recovery(RecoveryCmd::Status { json: true }))
+        );
+        assert!(p(&["recovery", "create", "--json"]).is_err());
+        assert!(p(&["recovery"]).is_err());
         assert_eq!(p(&["note"]), Ok(Command::Note));
         assert!(p(&["note", "extra"]).is_err(), "no arguments");
         assert_eq!(p(&["import-curl"]), Ok(Command::ImportCurl));

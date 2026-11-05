@@ -578,6 +578,52 @@ pub fn stderr_note(stderr: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Kludge 7.0.0's line when its store did not open (each one line, exit
+/// 1, from any verb that opens the store): the Keychain unavailable (why
+/// in brackets: `no Keychain on this platform`, `keychain locked`,
+/// `access denied`, `OSStatus <n>`), the store encrypted with no key in
+/// this Mac's Keychain, a key that does not open it, or the one-time
+/// encryption refused while an older server runs. The row's hint is the
+/// line as Kludge printed it (as `error_text` shows any other), a locked
+/// keychain's with what unlocks it; the refused encryption's is
+/// `RESTART`. Pluck never runs `kludge server restart`, `kludge db
+/// recover` or `kludge db import` itself. None for any other stderr.
+pub fn store_closed(stderr: &str) -> Option<String> {
+    for line in strip_ansi(stderr).lines() {
+        let l = line.trim();
+        let t = l.strip_prefix("kludge: ").unwrap_or(l);
+        if t.starts_with("the store key is in the macOS Keychain") {
+            if t.contains("(keychain locked)") {
+                let sep = if l.ends_with('.') { " " } else { ". " };
+                return Some(format!("{l}{sep}{UNLOCK}"));
+            }
+            return Some(l.to_string());
+        }
+        if t.starts_with("the store needs a one-time encryption") {
+            return Some(RESTART.to_string());
+        }
+        if t.starts_with("the store is encrypted but this Mac's Keychain has no key for it")
+            || t.starts_with("this Mac's Keychain key does not open the store")
+        {
+            return Some(l.to_string());
+        }
+    }
+    None
+}
+
+/// What fixes a locked login keychain, after Kludge's line.
+pub const UNLOCK: &str = "Unlock the login keychain (or log in) and try again.";
+/// The hint for a store whose one-time encryption waits on an older
+/// server.
+pub const RESTART: &str = "Kludge needs a restart to encrypt its store: kludge server restart";
+
+/// Whether a failure (as `store_closed` or Kludge worded it) is a store
+/// that did not open: no embeddings check is offered for it, nothing
+/// more is asked of Kludge about it.
+pub fn store_is_closed(e: &str) -> bool {
+    e == RESTART || store_closed(e).is_some()
+}
+
 /// `[kludge: ]embeddings: loaded bundled model … (N ms)`: news, not
 /// trouble.
 fn model_loaded(line: &str) -> bool {
@@ -3483,6 +3529,76 @@ mod tests {
             secret_span("X-Session-Token: "),
             None,
             "Pluck never masked it"
+        );
+    }
+
+    // Kludge 7.0.0's lines for a store that did not open, written from
+    // the announced shapes (each one line, exit 1).
+    const KEYCHAIN_NONE: &str = include_str!("../testdata/kludge-7.0-keychain-none-stderr.txt");
+    const KEYCHAIN_LOCKED: &str = include_str!("../testdata/kludge-7.0-keychain-locked-stderr.txt");
+    const KEYCHAIN_DENIED: &str = include_str!("../testdata/kludge-7.0-keychain-denied-stderr.txt");
+    const KEYCHAIN_OSSTATUS: &str =
+        include_str!("../testdata/kludge-7.0-keychain-osstatus-stderr.txt");
+    const ENCRYPT_REFUSED: &str = include_str!("../testdata/kludge-7.0-encrypt-refused-stderr.txt");
+    const NO_KEY: &str = include_str!("../testdata/kludge-7.0-no-key-stderr.txt");
+    const WRONG_KEY: &str = include_str!("../testdata/kludge-7.0-wrong-key-stderr.txt");
+
+    #[test]
+    fn a_store_that_did_not_open_7_0_is_said_in_kludges_words_or_the_restart_hint() {
+        // The Keychain unavailable: the line as Kludge printed it.
+        for (said, why) in [
+            (KEYCHAIN_NONE, "no Keychain on this platform"),
+            (KEYCHAIN_DENIED, "access denied"),
+            (KEYCHAIN_OSSTATUS, "OSStatus -25308"),
+        ] {
+            let line = format!(
+                "kludge: the store key is in the macOS Keychain, which is unavailable \
+                 here ({why}); the store stays closed"
+            );
+            assert_eq!(said.trim(), line);
+            assert_eq!(store_closed(said), Some(line.clone()), "{why}");
+            assert!(store_is_closed(&line));
+        }
+        // Locked: what unlocks it after the line.
+        assert_eq!(
+            store_closed(KEYCHAIN_LOCKED).as_deref(),
+            Some(
+                "kludge: the store key is in the macOS Keychain, which is unavailable here \
+                 (keychain locked); the store stays closed. Unlock the login keychain (or \
+                 log in) and try again."
+            )
+        );
+        // Coloured, or after another line, it is still told.
+        assert_eq!(
+            store_closed(&format!("note\n\x1b[31m{}\x1b[0m", KEYCHAIN_NONE.trim())),
+            store_closed(KEYCHAIN_NONE)
+        );
+        // The one-time encryption refused: the restart, which Pluck never
+        // runs itself.
+        assert_eq!(
+            store_closed(ENCRYPT_REFUSED).as_deref(),
+            Some("Kludge needs a restart to encrypt its store: kludge server restart")
+        );
+        assert!(store_is_closed(RESTART));
+        // No key in this Mac's Keychain, a key that does not open it: the
+        // line itself (it names `db recover` and `db import`).
+        for said in [NO_KEY, WRONG_KEY] {
+            assert_eq!(store_closed(said).as_deref(), Some(said.trim()));
+            assert!(said.contains("kludge db recover") && said.contains("kludge db import"));
+        }
+        // Any other line: not this, and shown as before.
+        for other in [
+            "kludge: notes search: nothing matches `zzzz`",
+            "db rows: no table `x/y`",
+            "the store key is somewhere else",
+            "",
+        ] {
+            assert_eq!(store_closed(other), None, "{other}");
+            assert!(!store_is_closed(other));
+        }
+        assert_eq!(
+            error_text("kludge: db rows: no table `x/y`\n"),
+            "kludge: db rows: no table `x/y`"
         );
     }
 }
