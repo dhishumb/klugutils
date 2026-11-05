@@ -382,3 +382,34 @@ Pluck asked for this because argv is visible to any process through
 - **Shared code.** One shared parser for every verb, in `cli_out` or
   beside it, with tests: stdin read, `-` not alone, terminal refused,
   and empty input.
+
+## Addendum E - the Keychain partition by cdhash (7.1.0)
+
+The finding comes from Ply 3.0.x, relayed by Pluck. A self-signed binary
+has no team ID, so macOS keys its item's partition list by cdhash. That
+makes every rebuild a new app to the Keychain:
+
+- a read with UI disabled gets `errSecAuthFailed`;
+- a read with UI allowed prompts once, and "Always Allow" then asks for
+  the login password.
+
+The fix has five parts:
+
+- **`kludge db unlock [--json]`.** A foreground open with the UI allowed.
+  It migrates a plaintext store, then proves the key works.
+- **No prompts in the background.** The server, and any CLI opener whose
+  stdin and stderr are both non-terminals, read with the UI disabled and
+  a bound of about 5 s. When that fails, the store stays closed and the
+  opener exits 1 with: `kludge: this build cannot read the store key
+  without a prompt (account <account>); run in a terminal: kludge db
+  unlock`. No key is minted.
+- **Key handoff.** `kludge`, `kludge server start` and `kludge server
+  restart` resolve the key in the foreground, then hand it to the daemon
+  over `--key-fd N`: a pipe whose read end alone crosses to the child,
+  never argv or env.
+- **install.sh.** After signing and before the server restart, it prints
+  one line about the prompt, then runs `kludge db unlock` in the
+  foreground.
+- **`scripts/upgrade-proof.sh`.** Build A creates a scratch item. Build
+  B, with a different cdhash, fails headless. `B db unlock` prompts once
+  (the owner answers it), and after that B headless succeeds.
