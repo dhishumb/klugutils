@@ -16,6 +16,7 @@ mod notes;
 mod paste;
 mod paths;
 mod platform;
+mod ply;
 mod secrets;
 mod settings;
 mod settings_app;

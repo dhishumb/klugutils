@@ -32,12 +32,29 @@
 //! (`restore.rs`), and `env set | unset` answer `--json`. 1.6.3 (3.14.1)
 //! gives each file of a run its state, so the Restore level flags a LOST
 //! file (its backup gone) from the dry run itself.
+//!
+//! 3.16.0 (plan `docs/plans/pluck-ply.md`): "where should this run?" With
+//! Ply 2.7.0, Enter on a launch (or a profile) opens a picker level
+//! (`Item::Places`, reached as child `PICK`): the Ply sessions in the
+//! project's root, the other live ones, those on disk, a new session
+//! named after the project (or the name typed), and Here in Pluck (the
+//! run view, as before). The place picked last for the project is
+//! highlighted (config `run_places`), so Enter twice launches. A Ply
+//! launch is `ply run … --tab --keep -- issei launch …` (human output,
+//! never `--json`), with the launch PATH; Pluck tracks its pane under Run
+//! ("Running in Ply", `inply.rs`) and `Ctrl+k` closes it through Ply
+//! (SIGHUP: Issei puts the `.env` files back). Open Issei uses the same
+//! picker. Issei 1.8.0's env policy: an app's own (Projects › app › Env
+//! policy, `app set --env-policy`), the one a launch will use in its
+//! row's hint, `Ctrl+p` for a one-off `--env-policy`, and the `env`
+//! event's policy and kept keys in the run view.
 
+pub mod inply;
 pub mod launch;
 pub mod parse;
 pub mod restore;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -50,9 +67,14 @@ use super::{Action, Body, Detail, RunState, Source, SourceId, Span, Waker};
 use crate::app::Row;
 use crate::command;
 use crate::platform::MOD_LABEL;
+use crate::ply;
+use inply::PlyRun;
 use launch::{Run, RunKind, RunOut, lock, run_tag, run_thread};
 pub use parse::NEEDS_NEWER;
-use parse::{ENVS, ISSEI_MASK, MODES, OUTCOMES, OWNER_AWARE, Project, RESTORE_BY_RUN, RestorePlan};
+use parse::{
+    ENVS, ISSEI_MASK, MODES, OUTCOMES, OWNER_AWARE, POLICIES, POLICY, POLICY_NEWER, Project,
+    RESTORE_BY_RUN, RestorePlan,
+};
 
 /// The root entry, the breadcrumb's first crumb.
 pub const NAME: &str = "Issei";
@@ -70,6 +92,13 @@ const ERROR_ID: u64 = 1 << 63;
 pub const INFO_ID: u64 = u64::MAX;
 /// A run view's detail id: this bit plus the row's node.
 pub const RUN_ID: u64 = 1 << 62;
+/// A "Running in Ply" row: this bit plus its index in `ply_runs`.
+pub const PLY_ID: u64 = 1 << 61;
+/// The picker's row for a typed session name: this bit plus the level's
+/// node.
+const TYPED_ID: u64 = 1 << 60;
+/// The child index of the picker level a launch opens (`Op::Pick`).
+pub const PICK: usize = usize::MAX;
 
 /// Issei's calls in the log and in what a failure says.
 pub const TOOL: Tool = Tool {
@@ -144,10 +173,12 @@ pub enum Item {
         secret: bool,
     },
     Run,
-    /// A saved run profile (`launch --profile`).
+    /// A saved run profile (`launch --profile`); `project`: its first
+    /// app's (where its Ply tab opens).
     Profile {
         name: String,
         env: String,
+        project: String,
     },
     /// A project's Launch rows.
     RunProject {
@@ -183,7 +214,8 @@ pub enum Item {
     Help {
         verb: Option<&'static str>,
     },
-    /// The Ply sessions to type `argv` into (Open Issei).
+    /// The Ply sessions to type `argv` into (Open Issei); with Ply 2.7.0
+    /// the places to run it in.
     Sessions {
         argv: Vec<String>,
     },
@@ -191,6 +223,33 @@ pub enum Item {
         name: String,
         attached: bool,
         argv: Vec<String>,
+    },
+    /// An app's details, under the app with Issei 1.8.0 (its env policy
+    /// beside them).
+    AppDetails {
+        slug: String,
+        id: String,
+    },
+    /// An app's env policy: the level of the four choices.
+    AppPolicy {
+        slug: String,
+        id: String,
+    },
+    /// One of them (`replace`, `issei-wins`, `project-wins`, `inherit`).
+    PolicyPick {
+        slug: String,
+        id: String,
+        policy: String,
+    },
+    /// "Where should this run?" for node `of` (a launch, a profile).
+    Places {
+        of: usize,
+    },
+    /// One place: Enter runs node `of` (a launch, a profile, or the Open
+    /// Issei level itself) there.
+    Place {
+        of: usize,
+        place: ply::Place,
     },
 }
 
@@ -213,14 +272,22 @@ impl Item {
 
     /// A subtree the count and the search skip.
     fn aside(&self) -> bool {
-        matches!(self, Item::Sessions { .. } | Item::Lint)
+        matches!(
+            self,
+            Item::Sessions { .. } | Item::Lint | Item::Places { .. } | Item::AppPolicy { .. }
+        )
     }
 
     /// A level that needs the 1.4.0 verbs.
     fn gated(&self) -> bool {
         !matches!(
             self,
-            Item::Top | Item::Help { .. } | Item::Sessions { .. } | Item::Session { .. }
+            Item::Top
+                | Item::Help { .. }
+                | Item::Sessions { .. }
+                | Item::Session { .. }
+                | Item::Places { .. }
+                | Item::Place { .. }
         )
     }
 
@@ -329,12 +396,33 @@ pub enum Op {
     LastRun(usize),
     /// Edit node `n`'s value: fetched, then the field.
     EditKey(usize),
-    /// Type `argv` into Ply session `session`, then bring Plyterm forward.
+    /// Type `argv` into Ply session `session`, then bring Plyterm forward
+    /// (a Ply before 2.7.0).
     TypeInto {
         session: String,
         attached: bool,
         argv: Vec<String>,
     },
+    /// "Where should this run?" for node `n` (a launch, a profile): the
+    /// picker level, reached as child `PICK`.
+    Pick(usize),
+    /// Run what place row `n` is for, there.
+    RunIn(usize),
+    /// The same, in a session typed at the picker of node `of`.
+    RunTyped { of: usize, place: ply::Place },
+    /// Set an app's env policy (a `PolicyPick` row).
+    SetPolicy(usize),
+}
+
+/// What Enter on a place did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RunIn {
+    /// Here in Pluck: the panel starts node `n`'s run and shows it.
+    Here(usize),
+    /// `ply run` is on its way: the panel leaves the picker.
+    Started,
+    /// Nothing yet (a prod launch's first press, an error said).
+    Wait,
 }
 
 enum Target {
@@ -386,6 +474,19 @@ enum Payload {
         restore: bool,
         failed: Option<Vec<(u64, String)>>,
     },
+    /// A picker level: what `ply ls --json` lists, or None for a Ply
+    /// before 2.7.0 (or none).
+    Places(Result<Option<Vec<ply::Session>>, String>),
+    /// `ply run` answered; `track`: a launch (a "Running in Ply" row).
+    PlyStarted {
+        title: String,
+        track: bool,
+        got: Result<ply::Started, String>,
+    },
+    /// `ply ls --json` for the "Running in Ply" rows.
+    PlyPoll(Result<Vec<ply::Session>, String>),
+    /// `app set … --env-policy … --json` answered.
+    PolicySet(Result<parse::AppPolicy, String>),
 }
 
 struct Done {
@@ -434,6 +535,27 @@ pub struct IsseiSource {
     status: Vec<String>,
     /// Config `issei_path` (empty: `launch::launch_path` builds one).
     path_setting: String,
+    /// What `ply --version` said (Enter on a launch opens the picker with
+    /// 2.7.0, or before it is known).
+    ply_probe: ply::Probe,
+    /// The picker level a launch opened (child `PICK`).
+    picker: Option<usize>,
+    /// A picker's row to highlight once it loaded: (its node, the row).
+    preselect: Option<(usize, usize)>,
+    /// Each picker level's sessions and where a new one would open (the
+    /// typed name's row).
+    picked: HashMap<usize, (Vec<ply::Session>, String)>,
+    /// The row for the name typed at a picker: (its node, the row).
+    typed: Option<(usize, ply::Choice)>,
+    /// Config `run_places`: the place picked last, by project.
+    places: BTreeMap<String, String>,
+    /// Launches in Ply tabs, oldest first.
+    ply_runs: Vec<PlyRun>,
+    /// When `ply ls` was last asked for them, and whether it is out.
+    ply_poll: Option<Instant>,
+    polling: bool,
+    /// A one-off `--env-policy` for a launch row's next launch (`Ctrl+p`).
+    policy_once: HashMap<Item, String>,
     /// Bumped when the tree resets: work started before is dropped.
     epoch: u64,
     tx: Sender<Done>,
@@ -473,25 +595,71 @@ fn apps_words(n: usize) -> String {
     format!("{n} app{}", if n == 1 { "" } else { "s" })
 }
 
+/// What each env policy does, for its row.
+fn policy_hint(p: &str) -> &'static str {
+    match p {
+        "replace" => "the .env holds Issei's values only",
+        "issei-wins" => "the project's file kept line for line, Issei's keys written over it",
+        "project-wins" => "the project's non-blank keys kept, Issei fills in the rest",
+        _ => "Issei's env policy setting",
+    }
+}
+
+/// An app of Projects: its details, or with Issei 1.8.0 (`policy`) a
+/// group of its details and its env policy.
+fn app_row(slug: &str, a: &parse::App, policy: bool) -> Built {
+    let item = Item::App {
+        slug: slug.to_string(),
+        id: a.id.clone(),
+    };
+    if !policy {
+        return Built::leaf(&a.id, &a.hint(), item);
+    }
+    let (slug, id) = (slug.to_string(), a.id.clone());
+    let picks = POLICIES
+        .iter()
+        .chain(["inherit"].iter())
+        .map(|p| {
+            Built::leaf(
+                p,
+                policy_hint(p),
+                Item::PolicyPick {
+                    slug: slug.clone(),
+                    id: id.clone(),
+                    policy: p.to_string(),
+                },
+            )
+        })
+        .collect();
+    Built::group(
+        &a.id,
+        &a.hint(),
+        item,
+        vec![
+            Built::leaf(
+                "Details",
+                "kind, dirs, ports, commands",
+                Item::AppDetails {
+                    slug: slug.clone(),
+                    id: id.clone(),
+                },
+            ),
+            Built::group(
+                "Env policy",
+                "what a launch does with the app's own .env",
+                Item::AppPolicy { slug, id },
+                picks,
+            ),
+        ],
+    )
+}
+
 /// Projects: each project with its apps, then Help.
-fn projects_level(list: &[Project], home: Option<&Path>) -> Vec<Built> {
+fn projects_level(list: &[Project], home: Option<&Path>, policy: bool) -> Vec<Built> {
     let mut v: Vec<Built> = list
         .iter()
         .map(|p| {
-            let apps = p
-                .apps
-                .iter()
-                .map(|a| {
-                    Built::leaf(
-                        &a.id,
-                        &a.hint(),
-                        Item::App {
-                            slug: p.slug.clone(),
-                            id: a.id.clone(),
-                        },
-                    )
-                })
-                .collect();
+            let apps = p.apps.iter().map(|a| app_row(&p.slug, a, policy)).collect();
             let hint = format!(
                 "{} · {}",
                 apps_words(p.apps.len()),
@@ -601,6 +769,12 @@ fn run_level(profiles: &[parse::Profile], list: &[Project], preview: bool) -> Ve
                 Item::Profile {
                     name: p.name.clone(),
                     env: p.env.clone(),
+                    project: p
+                        .apps
+                        .first()
+                        .and_then(|a| a["project"].as_str())
+                        .unwrap_or("")
+                        .to_string(),
                 },
             )
         })
@@ -744,7 +918,7 @@ fn lint_level(l: &parse::Lint) -> Vec<Built> {
 
 /// A level built from `list --json` by `f`, the projects kept.
 fn listed(
-    f: fn(&[Project], Option<&Path>) -> Vec<Built>,
+    f: impl FnOnce(&[Project], Option<&Path>) -> Vec<Built> + Send + 'static,
     home: Option<PathBuf>,
 ) -> impl FnOnce(&dyn Runner) -> Payload + Send + 'static {
     move |r: &dyn Runner| {
@@ -831,6 +1005,16 @@ impl IsseiSource {
             edit_seq: 0,
             status: Vec::new(),
             path_setting: String::new(),
+            ply_probe: ply::Probe::default(),
+            picker: None,
+            preselect: None,
+            picked: HashMap::new(),
+            typed: None,
+            places: BTreeMap::new(),
+            ply_runs: Vec::new(),
+            ply_poll: None,
+            polling: false,
+            policy_once: HashMap::new(),
             epoch: 0,
             tx,
             rx,
@@ -843,6 +1027,31 @@ impl IsseiSource {
     /// Config `issei_path` (the PATH a launch gets; empty: built).
     pub fn set_path(&mut self, p: &str) {
         self.path_setting = p.to_string();
+    }
+
+    /// Config `run_places` (the place picked last, by project).
+    pub fn set_places(&mut self, p: &BTreeMap<String, String>) {
+        self.places.clone_from(p);
+    }
+
+    /// The PATH a launch gets (`launch::launch_path`).
+    fn launch_path(&self) -> String {
+        launch::launch_path(
+            &self.path_setting,
+            self.home.as_deref(),
+            &std::env::var("PATH").unwrap_or_default(),
+        )
+    }
+
+    /// Enter on a launch or a profile: the picker level for node `of`,
+    /// reached as child `PICK` of the level the panel shows.
+    pub fn set_picker(&mut self, of: usize) {
+        let n = self.insert(Built::lazy(
+            "Where should this run?",
+            "",
+            Item::Places { of },
+        ));
+        self.picker = Some(n);
     }
 
     fn insert(&mut self, b: Built) -> usize {
@@ -871,7 +1080,11 @@ impl IsseiSource {
     }
 
     fn child(&self, at: usize, i: usize) -> Option<usize> {
-        self.kids_of(at)?.get(i).copied()
+        if i == PICK {
+            self.picker
+        } else {
+            self.kids_of(at)?.get(i).copied()
+        }
     }
 
     fn kids_of(&self, n: usize) -> Option<&Vec<usize>> {
@@ -983,6 +1196,25 @@ impl IsseiSource {
                 }
                 continue;
             }
+            // A Ply launch is tracked whatever happened since it started.
+            if let Payload::PlyStarted { title, track, got } = d.payload {
+                match got {
+                    Ok(st) => {
+                        self.status.push(format!(
+                            "{title}: running in Ply {} · tab {}",
+                            st.session,
+                            st.tab + 1
+                        ));
+                        if track {
+                            self.ply_runs.push(PlyRun::new(title, &st));
+                            inply::trim(&mut self.ply_runs);
+                            self.ply_poll = Some(Instant::now());
+                        }
+                    }
+                    Err(e) => self.status.push(format!("Ply: {e}")),
+                }
+                continue;
+            }
             if d.epoch != self.epoch {
                 continue;
             }
@@ -1027,6 +1259,41 @@ impl IsseiSource {
                     });
                     self.loaded(n, kids);
                 }
+                (Target::Kids(n), Payload::Places(got)) => {
+                    let kids = got.map(|sessions| self.picker_rows(n, sessions));
+                    self.loaded(n, kids);
+                }
+                (_, Payload::PlyPoll(got)) => {
+                    self.polling = false;
+                    if let Ok(sessions) = got {
+                        for r in &mut self.ply_runs {
+                            if r.update(&sessions) {
+                                say!("issei: {}: ended in Ply (pane {})", r.title, r.pane);
+                                self.status.push(format!("{}: ended in Ply", r.title));
+                            }
+                        }
+                    }
+                }
+                (_, Payload::PolicySet(got)) => match got {
+                    Ok(p) => {
+                        let words = match &p.env_policy {
+                            Some(_) => format!("{} (set)", p.env_policy_effective),
+                            None => format!("{} (inherited)", p.env_policy_effective),
+                        };
+                        say!("issei: {}/{}: env policy {words}", p.project, p.app);
+                        self.status.push(format!("{}: env policy {words}", p.app));
+                        if let Some(a) = self
+                            .projects
+                            .iter_mut()
+                            .find(|x| x.slug == p.project)
+                            .and_then(|x| x.apps.iter_mut().find(|a| a.id == p.app))
+                        {
+                            a.env_policy = p.env_policy;
+                            a.env_policy_effective = Some(p.env_policy_effective);
+                        }
+                    }
+                    Err(e) => self.status.push(e.lines().next().unwrap_or("").to_string()),
+                },
                 (Target::EnvValues, Payload::Values { slug, entries }) => match entries {
                     Ok(list) => {
                         self.env.put_revealed(slug, list);
@@ -1144,7 +1411,14 @@ impl IsseiSource {
         let home = self.home.clone();
         self.nodes[n].kids = Kids::Lazy(Load::Loading);
         match item {
-            Item::Projects => self.spawn(target, wake, listed(projects_level, home)),
+            Item::Projects => {
+                let policy = self.at_least(POLICY);
+                self.spawn(
+                    target,
+                    wake,
+                    listed(move |p, h| projects_level(p, h, policy), home),
+                )
+            }
             Item::Env => self.spawn(target, wake, listed(|p, _| env_level(p), home)),
             Item::Run => {
                 let preview = self.at_least(OWNER_AWARE);
@@ -1229,6 +1503,19 @@ impl IsseiSource {
                     },
                 }
             }),
+            Item::Places { .. } => {
+                let Some(ply) = self.ply.clone() else {
+                    let kids = self.picker_rows(n, None);
+                    self.loaded(n, Ok(kids));
+                    return;
+                };
+                self.spawn_with(ply, target, wake, |r| {
+                    Payload::Places(match ply::ask_version(r, TOOL.log) {
+                        Some(v) if v >= ply::RUNS => ply::list(r, TOOL.log).map(Some),
+                        _ => Ok(None),
+                    })
+                });
+            }
             Item::Sessions { argv } => {
                 let Some(ply) = self.ply.clone() else {
                     self.nodes[n].kids = Kids::Lazy(Load::Ready {
@@ -1238,6 +1525,10 @@ impl IsseiSource {
                     return;
                 };
                 self.spawn_with(ply, target, wake, move |r| {
+                    // Ply 2.7.0: the places to run it in, never typed.
+                    if ply::ask_version(r, TOOL.log).is_some_and(|v| v >= ply::RUNS) {
+                        return Payload::Places(ply::list(r, TOOL.log).map(Some));
+                    }
                     let found = cli::ply_sessions(r, &argv, TOOL.log, LIST_TIMEOUT);
                     Payload::Kids {
                         kids: Ok(found
@@ -1273,7 +1564,7 @@ impl IsseiSource {
     }
 
     fn node_index(&self, id: u64) -> Option<usize> {
-        if id & ERROR_ID != 0 {
+        if id & (ERROR_ID | PLY_ID | TYPED_ID) != 0 {
             return None;
         }
         let n = (id & !RUN_ID) as usize;
@@ -1325,10 +1616,41 @@ impl IsseiSource {
                 key,
                 ..
             } => self.env.hint(slug, &parse::part(env, app), key),
+            item @ (Item::Launch { .. } | Item::Profile { .. }) => {
+                self.launch_hint(item, &node.hint)
+            }
             _ => node.hint.clone(),
         };
-        let tag = match (&node.item, self.runs.get(&node.item)) {
+        let text = match &node.item {
+            Item::AppPolicy { slug, id } => match self.app(slug, id).and_then(|a| a.policy_words())
+            {
+                Some(w) => format!("Env policy: {w}"),
+                None => node.text.clone(),
+            },
+            _ => node.text.clone(),
+        };
+        // A launch running in a Ply tab of Pluck's.
+        let in_ply = Self::ply_title(&node.item).and_then(|t| {
+            self.ply_runs
+                .iter()
+                .rev()
+                .find(|r| r.title == t && r.running())
+        });
+        let here = self.runs.get(&node.item);
+        let in_ply = in_ply.filter(|_| !here.is_some_and(Run::running));
+        let tag = match (&node.item, here) {
+            _ if in_ply.is_some() => {
+                format!("in Ply · {}", in_ply.map_or_else(String::new, PlyRun::tag))
+            }
             (_, Some(r)) => run_tag(r),
+            (Item::PolicyPick { slug, id, policy }, None) => {
+                let own = self.app(slug, id).map(|a| a.env_policy.clone());
+                match own {
+                    Some(Some(p)) if &p == policy => "current".into(),
+                    Some(None) if policy == "inherit" => "current".into(),
+                    _ => String::new(),
+                }
+            }
             (Item::Lint, None) => self.lint_tally.clone().unwrap_or(tag),
             (Item::OpenRun { restore, .. }, None) => {
                 if *restore { "restore" } else { "skip" }.into()
@@ -1345,7 +1667,7 @@ impl IsseiSource {
         };
         Row::Node {
             source: SourceId::Issei,
-            text: node.text.clone(),
+            text,
             hint,
             tag,
             id: n as u64,
@@ -1380,21 +1702,34 @@ impl IsseiSource {
             }
             Kids::Static(k) | Kids::Lazy(Load::Ready { kids: k, .. }) => k,
         };
+        // Run: the launches in Ply tabs first.
+        let mut rows = if self.nodes[n].item == Item::Run {
+            self.ply_rows()
+        } else {
+            Vec::new()
+        };
         if kids.is_empty() {
-            return vec![Self::info(empty_line(&self.nodes[n].item), INFO_ID)];
+            rows.push(Self::info(empty_line(&self.nodes[n].item), INFO_ID));
+            return rows;
         }
-        kids.iter()
-            .enumerate()
-            .map(|(i, &c)| {
-                let group = !matches!(self.nodes[c].kids, Kids::Leaf);
-                let tag = if group && !self.nodes[c].item.aside() {
-                    self.count(c).map_or(String::new(), |n| n.to_string())
-                } else {
-                    String::new()
-                };
-                self.row(c, group.then_some(i), tag)
-            })
-            .collect()
+        rows.extend(kids.iter().enumerate().map(|(i, &c)| {
+            let group = !matches!(self.nodes[c].kids, Kids::Leaf);
+            let tag = if group && !self.nodes[c].item.aside() {
+                self.count(c).map_or(String::new(), |n| n.to_string())
+            } else {
+                String::new()
+            };
+            self.row(c, group.then_some(i), tag)
+        }));
+        // The sessions a Ply before 2.7.0 lists: typed into, as before.
+        if matches!(self.nodes[n].item, Item::Sessions { .. })
+            && kids
+                .iter()
+                .any(|&c| matches!(self.nodes[c].item, Item::Session { .. }))
+        {
+            rows.push(Self::info(ply::OLDER, INFO_ID));
+        }
+        rows
     }
 
     /// The loaded leaves under `n` matching `q`, each tagged with the
@@ -1409,7 +1744,15 @@ impl IsseiSource {
                 continue;
             }
             let hit = super::matches(&node.text, q) || super::matches(&node.hint, q);
+            // An app is a hit itself (with 1.8.0 it is a group of its
+            // details and its env policy).
+            let app = matches!(node.item, Item::App { .. });
             match node.kids {
+                _ if app => {
+                    if hit {
+                        out.push(self.row(c, None, path.join(" › ")));
+                    }
+                }
                 Kids::Leaf => {
                     if hit {
                         out.push(self.row(c, None, path.join(" › ")));
@@ -1430,6 +1773,20 @@ impl IsseiSource {
         let Row::Node { id, child, dim, .. } = row else {
             return Vec::new();
         };
+        if let Some(r) = self.ply_run(*id) {
+            return match r.state {
+                ply::PaneState::Running { .. } => {
+                    vec!["Enter details".into(), format!("{m}k stop (SIGHUP)")]
+                }
+                ply::PaneState::Held { .. } => {
+                    vec!["Enter details".into(), format!("{m}k close its tab")]
+                }
+                ply::PaneState::Gone => vec!["Enter details".into()],
+            };
+        }
+        if *id != INFO_ID && id & TYPED_ID != 0 {
+            return vec!["Enter run it there".into()];
+        }
         if *dim {
             return if id & ERROR_ID != 0 && *id != INFO_ID {
                 vec!["Enter details".into(), format!("{m}r retry")]
@@ -1473,16 +1830,30 @@ impl IsseiSource {
                 vec!["Enter show it".into()]
             }
             item @ (Item::Launch { .. } | Item::Profile { .. }) => {
-                let mut v = vec![if item.prod() {
-                    "Enter launch (twice: prod)".to_string()
-                } else {
-                    "Enter launch".to_string()
+                let pick = self.ply.is_some() && self.ply_probe.runs() != Some(false);
+                let mut v = vec![match (pick, item.prod()) {
+                    (true, _) => "Enter where to run it".to_string(),
+                    (false, true) => "Enter launch (twice: prod)".to_string(),
+                    (false, false) => "Enter launch".to_string(),
                 }];
                 if force {
                     v.push(format!("{m}Enter launch with --force"));
                 }
+                if self.at_least(POLICY) {
+                    v.push(format!("{m}p env policy"));
+                }
                 v
             }
+            Item::Place { of, .. } => {
+                let prod = self.nodes.get(*of).is_some_and(|n| n.item.prod());
+                vec![if prod {
+                    "Enter run it there (twice: prod)".into()
+                } else {
+                    "Enter run it there".into()
+                }]
+            }
+            Item::PolicyPick { .. } => vec!["Enter set it".into()],
+            Item::AppDetails { .. } => vec!["Enter details".into()],
             Item::Restore | Item::RestoreNow => vec!["Enter restore (twice)".into()],
             Item::Story { .. } => vec![
                 "Enter details".into(),
@@ -1522,7 +1893,17 @@ impl IsseiSource {
     }
 
     fn activate_node(&self, n: usize) -> Action {
-        match &self.nodes[n].item {
+        let item = &self.nodes[n].item;
+        let running = self.runs.get(item).is_some_and(Run::running);
+        match item {
+            // Ply 2.7.0 (or not known yet): where should it run?
+            Item::Launch { .. } | Item::Profile { .. }
+                if !running && self.ply.is_some() && self.ply_probe.runs() != Some(false) =>
+            {
+                Action::Issei(Op::Pick(n))
+            }
+            Item::Place { .. } => Action::Issei(Op::RunIn(n)),
+            Item::PolicyPick { .. } => Action::Issei(Op::SetPolicy(n)),
             Item::EnvKey { .. } => Action::Issei(Op::EditKey(n)),
             Item::Launch { .. } | Item::Profile { .. } | Item::Restore | Item::RestoreNow => {
                 Action::Issei(Op::Run(n))
@@ -1562,16 +1943,10 @@ impl IsseiSource {
             return None;
         }
         let (kind, title, mut args) = match &item {
-            Item::Launch { slug, env, mode } => (
-                RunKind::Launch,
-                format!("issei launch {slug} --env {env} --mode {mode}"),
-                s(&["launch", slug, "--env", env, "--mode", mode]),
-            ),
-            Item::Profile { name, .. } => (
-                RunKind::Launch,
-                format!("issei launch --profile {name}"),
-                s(&["launch", "--profile", name]),
-            ),
+            Item::Launch { .. } | Item::Profile { .. } => {
+                let a = self.launch_args(&item)?;
+                (RunKind::Launch, format!("issei {}", a.join(" ")), a)
+            }
             Item::Story { key, .. } => (
                 RunKind::Prep,
                 format!("issei story prep {key}"),
@@ -1641,18 +2016,21 @@ impl IsseiSource {
         } else {
             title
         };
-        let path = launch::launch_path(
-            &self.path_setting,
-            self.home.as_deref(),
-            &std::env::var("PATH").unwrap_or_default(),
-        );
-        let env = vec![("PATH".to_string(), path)];
+        let env = vec![("PATH".to_string(), self.launch_path())];
+        if kind == RunKind::Launch {
+            self.policy_once.remove(&item);
+        }
+        // Below Ply 2.7.0 (or without it) a launch runs here; its view
+        // says what 2.7.0 would do.
+        let note =
+            (kind == RunKind::Launch && self.ply_probe.runs() == Some(false)).then_some(ply::OLDER);
         let out = Arc::new(Mutex::new(RunOut::default()));
         let stop = Arc::new(AtomicBool::new(false));
         self.runs.insert(
             item.clone(),
             Run {
                 title: title.clone(),
+                note,
                 kind,
                 since: Instant::now(),
                 stop: stop.clone(),
@@ -1677,7 +2055,10 @@ impl IsseiSource {
 
     /// `Ctrl+k` in a run view: one SIGTERM (`launch.rs`). False when
     /// nothing runs; the footer line otherwise.
-    pub fn stop(&mut self, id: u64) -> Option<String> {
+    pub fn stop(&mut self, id: u64, wake: &Waker) -> Option<String> {
+        if self.ply_run(id).is_some() {
+            return self.stop_ply(id, wake);
+        }
         if id & RUN_ID == 0 {
             return None;
         }
@@ -1720,6 +2101,9 @@ impl IsseiSource {
         let run = self.runs.get(&node.item)?;
         let o = lock(&run.out);
         let mut spans = Vec::new();
+        if let Some(n) = run.note {
+            spans.push(Span::dim(format!("{n}\n")));
+        }
         if o.dropped {
             spans.push(Span::dim(
                 "… older output dropped (the last 1 MiB is kept)\n",
@@ -1875,6 +2259,352 @@ impl IsseiSource {
     }
 }
 
+// ───────── where a run goes (`crate::ply`) ─────────
+
+impl IsseiSource {
+    /// What picker node `n` runs: node `of` (a launch, a profile, or the
+    /// Open Issei level itself).
+    fn picker_of(&self, n: usize) -> usize {
+        match &self.nodes[n].item {
+            Item::Places { of } => *of,
+            _ => n,
+        }
+    }
+
+    /// For node `of`: the project's root (where its tab opens), the new
+    /// session's name, and the key config `run_places` keeps it under.
+    fn picker_target(&self, of: usize) -> (Option<PathBuf>, String, String) {
+        let root = |slug: &str| {
+            self.projects
+                .iter()
+                .find(|p| p.slug == slug)
+                .map(|p| PathBuf::from(&p.root))
+                .filter(|r| !r.as_os_str().is_empty())
+        };
+        match self.nodes.get(of).map(|n| &n.item) {
+            Some(Item::Launch { slug, .. }) => (root(slug), slug.clone(), format!("issei:{slug}")),
+            Some(Item::Profile { name, project, .. }) => {
+                (root(project), name.clone(), format!("issei-profile:{name}"))
+            }
+            _ => (None, "issei".into(), "issei:open".into()),
+        }
+    }
+
+    /// A picker level's rows (`sessions` None: a Ply before 2.7.0, so
+    /// only Here in Pluck), the remembered place highlighted.
+    fn picker_rows(&mut self, n: usize, sessions: Option<Vec<ply::Session>>) -> Vec<Built> {
+        let of = self.picker_of(n);
+        let here = matches!(
+            self.nodes[of].item,
+            Item::Launch { .. } | Item::Profile { .. }
+        );
+        let (root, base, key) = self.picker_target(of);
+        let Some(sessions) = sessions else {
+            self.picked.remove(&n);
+            return vec![Built::leaf(
+                "Here in Pluck",
+                ply::OLDER,
+                Item::Place {
+                    of,
+                    place: ply::Place::Here,
+                },
+            )];
+        };
+        let home = self.home.clone();
+        let choices = ply::choices(
+            &sessions,
+            root.as_deref(),
+            &base,
+            here,
+            home.as_deref(),
+            ply::now(),
+        );
+        let at = root.as_ref().map_or_else(
+            || "~".to_string(),
+            |r| parse::tilde(&r.to_string_lossy(), home.as_deref()),
+        );
+        self.preselect = Some((
+            n,
+            ply::preselect(&choices, self.places.get(&key).map(String::as_str)),
+        ));
+        self.picked.insert(n, (sessions, at));
+        choices
+            .into_iter()
+            .map(|c| Built::leaf(&c.text, &c.hint, Item::Place { of, place: c.place }))
+            .collect()
+    }
+
+    /// The tab's title for a launch or a profile (`demo · local · run`).
+    fn ply_title(item: &Item) -> Option<String> {
+        match item {
+            Item::Launch { slug, env, mode } => Some(format!("{slug} · {env} · {mode}")),
+            Item::Profile { name, env, .. } => Some(format!("{name} · {env} · profile")),
+            _ => None,
+        }
+    }
+
+    /// A launch's `issei` arguments (after the binary): its one-off env
+    /// policy added (1.8.0).
+    fn launch_args(&self, item: &Item) -> Option<Vec<String>> {
+        let mut a = match item {
+            Item::Launch { slug, env, mode } => s(&["launch", slug, "--env", env, "--mode", mode]),
+            Item::Profile { name, .. } => s(&["launch", "--profile", name]),
+            _ => return None,
+        };
+        if let Some(p) = self.policy_once.get(item)
+            && self.at_least(POLICY)
+        {
+            a.extend(["--env-policy".to_string(), p.clone()]);
+        }
+        Some(a)
+    }
+
+    /// The `ply run` for node `of` in `place`, and whether it is a launch
+    /// to track.
+    fn job_for(&self, of: usize, place: &ply::Place) -> Option<(ply::Job, bool)> {
+        let item = &self.nodes.get(of)?.item;
+        let (root, _, _) = self.picker_target(of);
+        // `ply run --cwd` must exist.
+        let cwd = root
+            .filter(|r| r.is_dir())
+            .or_else(|| self.home.clone())
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let bin = self.bin.to_string_lossy().into_owned();
+        let (title, argv, keep, track) = match item {
+            Item::Sessions { argv } => ("issei".to_string(), argv.clone(), false, false),
+            _ => {
+                let mut argv = vec![bin];
+                argv.extend(self.launch_args(item)?);
+                (Self::ply_title(item)?, argv, true, true)
+            }
+        };
+        Some((
+            ply::Job {
+                place: place.clone(),
+                cwd,
+                title,
+                keep,
+                argv,
+                path: Some(self.launch_path()),
+            },
+            track,
+        ))
+    }
+
+    /// Enter on place row `n`.
+    pub fn run_in(&mut self, n: usize, wake: &Waker) -> RunIn {
+        match self.nodes.get(n).map(|x| x.item.clone()) {
+            Some(Item::Place { of, place }) => self.run_at(of, place, wake),
+            _ => RunIn::Wait,
+        }
+    }
+
+    /// Run node `of` in `place`: Here hands it back to the panel (its own
+    /// press-twice for prod); a Ply place asks twice for prod, then `ply
+    /// run` on a thread. The place is remembered for the project.
+    pub fn run_at(&mut self, of: usize, place: ply::Place, wake: &Waker) -> RunIn {
+        let Some(item) = self.nodes.get(of).map(|n| n.item.clone()) else {
+            return RunIn::Wait;
+        };
+        let (_, _, key) = self.picker_target(of);
+        if place == ply::Place::Here {
+            self.remember(key, &place);
+            return RunIn::Here(of);
+        }
+        if item.gated()
+            && let Some(Err(e)) = self.version_ok()
+        {
+            self.status.push(e);
+            return RunIn::Wait;
+        }
+        let Some(ply) = self.ply.clone() else {
+            self.status.push("Plyterm is not installed".into());
+            return RunIn::Wait;
+        };
+        let Some((job, track)) = self.job_for(of, &place) else {
+            return RunIn::Wait;
+        };
+        if item.prod() {
+            if !self
+                .armed
+                .confirm(format!("ply {} {}", job.title, place.key()))
+            {
+                self.status
+                    .push("prod: Enter again within 3 s to launch in Ply".into());
+                return RunIn::Wait;
+            }
+        } else {
+            self.armed.clear();
+        }
+        self.remember(key, &place);
+        self.policy_once.remove(&item);
+        let title = job.title.clone();
+        self.status.push(format!("{title}: starting in Ply…"));
+        self.spawn_with(ply, Target::Status, wake, move |r| Payload::PlyStarted {
+            got: ply::start(r, TOOL.log, &job),
+            title,
+            track,
+        });
+        RunIn::Started
+    }
+
+    /// Keep `place` as the one picked last for `key` (config `run_places`).
+    fn remember(&mut self, key: String, place: &ply::Place) {
+        let v = place.key();
+        if self.places.get(&key) == Some(&v) {
+            return;
+        }
+        self.places.insert(key.clone(), v.clone());
+        crate::config::try_update(|c| {
+            c.run_places.insert(key, v);
+        });
+    }
+
+    /// The "Running in Ply" rows, newest first.
+    fn ply_rows(&self) -> Vec<Row> {
+        self.ply_runs
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, r)| Row::Node {
+                source: SourceId::Issei,
+                text: r.title.clone(),
+                hint: r.hint(),
+                tag: r.tag(),
+                id: PLY_ID | i as u64,
+                child: None,
+                dim: false,
+            })
+            .collect()
+    }
+
+    fn ply_run(&self, id: u64) -> Option<&PlyRun> {
+        (id & PLY_ID != 0 && id != INFO_ID)
+            .then(|| self.ply_runs.get((id & !PLY_ID) as usize))
+            .flatten()
+    }
+
+    /// Re-read `ply ls --json` every `inply::POLL` while one runs.
+    fn poll_ply(&mut self, wake: &Waker) {
+        if self.polling
+            || !self.ply_runs.iter().any(PlyRun::running)
+            || self.ply_poll.is_some_and(|t| t.elapsed() < inply::POLL)
+        {
+            return;
+        }
+        let Some(ply) = self.ply.clone() else {
+            return;
+        };
+        self.polling = true;
+        self.ply_poll = Some(Instant::now());
+        self.spawn_with(ply, Target::Status, wake, |r| {
+            Payload::PlyPoll(ply::list(r, TOOL.log))
+        });
+    }
+
+    /// `Ctrl+k` on a "Running in Ply" row: `ply close-pane` for its pane
+    /// (SIGHUP), once `ls` shows it is still ours. The footer line.
+    fn stop_ply(&mut self, id: u64, wake: &Waker) -> Option<String> {
+        let i = (id & !PLY_ID) as usize;
+        let ply = self.ply.clone()?;
+        let r = self.ply_runs.get_mut(i)?;
+        if r.state == ply::PaneState::Gone {
+            return Some(format!("{}: it has ended", r.title));
+        }
+        if r.running() && r.stop_at.is_some() {
+            return Some(format!(
+                "{}: stopping… (SIGHUP sent; Pluck sends nothing more)",
+                r.title
+            ));
+        }
+        r.stop_at = Some(Instant::now());
+        let (session, pane, title) = (r.session.clone(), r.pane, r.title.clone());
+        self.ply_poll = None;
+        self.spawn_with(ply, Target::Status, wake, move |rn| {
+            Payload::Status(ply::close(rn, TOOL.log, &session, pane, &title))
+        });
+        Some("stopping…".into())
+    }
+
+    /// `Ctrl+p` on a launch or a profile: its next launch's one-off env
+    /// policy, round the three and back to the apps' own. The footer line.
+    pub fn cycle_policy(&mut self, id: u64) -> Option<String> {
+        let n = self.node_index(id)?;
+        let item = self.nodes[n].item.clone();
+        if !matches!(item, Item::Launch { .. } | Item::Profile { .. }) {
+            return None;
+        }
+        if !self.at_least(POLICY) {
+            return Some(POLICY_NEWER.into());
+        }
+        let next = match self.policy_once.get(&item).map(String::as_str) {
+            None => Some(POLICIES[0]),
+            Some(p) => POLICIES
+                .iter()
+                .position(|x| *x == p)
+                .and_then(|i| POLICIES.get(i + 1))
+                .copied(),
+        };
+        Some(match next {
+            Some(p) => {
+                self.policy_once.insert(item, p.to_string());
+                format!("next launch: --env-policy {p} (Ctrl+p again for the next one)")
+            }
+            None => {
+                self.policy_once.remove(&item);
+                "next launch: each app's own env policy".into()
+            }
+        })
+    }
+
+    /// Enter on an env policy choice: `app set … --env-policy p --json`.
+    /// The footer line.
+    pub fn set_policy(&mut self, n: usize, wake: &Waker) -> Option<String> {
+        let Item::PolicyPick { slug, id, policy } = self.nodes.get(n)?.item.clone() else {
+            return None;
+        };
+        if !self.at_least(POLICY) {
+            return Some(POLICY_NEWER.into());
+        }
+        let args = s(&["app", "set", &slug, &id, "--env-policy", &policy, "--json"]);
+        self.spawn(Target::Status, wake, move |r| {
+            Payload::PolicySet(
+                call(r, &args, LIST_TIMEOUT).and_then(|t| read(&args, parse::app_policy(&t))),
+            )
+        });
+        Some(format!("setting {id}'s env policy to {policy}…"))
+    }
+
+    /// The app of `slug`, `id` as `list` said last.
+    fn app(&self, slug: &str, id: &str) -> Option<&parse::App> {
+        self.projects
+            .iter()
+            .find(|p| p.slug == slug)?
+            .apps
+            .iter()
+            .find(|a| a.id == id)
+    }
+
+    /// A launch row's hint: what it runs, then the env policy it will use
+    /// (its one-off one, or the project's apps'; 1.8.0).
+    fn launch_hint(&self, item: &Item, base: &str) -> String {
+        if !self.at_least(POLICY) {
+            return base.to_string();
+        }
+        if let Some(p) = self.policy_once.get(item) {
+            return format!("{base} · env policy {p} (one-off)");
+        }
+        let project = match item {
+            Item::Launch { slug, .. } => self.projects.iter().find(|p| &p.slug == slug),
+            _ => None,
+        };
+        match project.and_then(Project::policy) {
+            Some(p) => format!("{base} · env policy {p}"),
+            None => base.to_string(),
+        }
+    }
+}
+
 /// What a detail view runs on a thread: its text, or why not.
 type DetailJob = Box<dyn FnOnce(&dyn Runner) -> Result<String, String> + Send>;
 
@@ -1907,6 +2637,7 @@ fn empty_line(item: &Item) -> &'static str {
         Item::Stories => "no stories",
         Item::Lint => "no findings",
         Item::Sessions { .. } => super::kludge::NO_SESSION,
+        Item::Places { .. } => "nowhere to run it",
         _ => "nothing here",
     }
 }
@@ -2119,6 +2850,22 @@ impl Source for IsseiSource {
                 source: SourceId::Issei,
                 id,
                 ..
+            } if self.ply_run(*id).is_some() => Action::Detail(*id),
+            Row::Node {
+                source: SourceId::Issei,
+                id,
+                ..
+            } if id & TYPED_ID != 0 => match &self.typed {
+                Some((n, c)) if *n as u64 == id & !TYPED_ID => Action::Issei(Op::RunTyped {
+                    of: self.picker_of(*n),
+                    place: c.place.clone(),
+                }),
+                _ => Action::Nothing,
+            },
+            Row::Node {
+                source: SourceId::Issei,
+                id,
+                ..
             } if (*id as usize) < self.nodes.len() => self.activate_node(*id as usize),
             _ => Action::Nothing,
         }
@@ -2138,6 +2885,21 @@ impl Source for IsseiSource {
         }
         let mut out = Vec::new();
         self.search(n, &q.to_lowercase(), &mut Vec::new(), &mut out);
+        // A picker: the session named as typed (a new one when no session
+        // has that name).
+        if let Some((at, c)) = &self.typed
+            && *at == n
+        {
+            out.push(Row::Node {
+                source: SourceId::Issei,
+                text: c.text.clone(),
+                hint: c.hint.clone(),
+                tag: String::new(),
+                id: TYPED_ID | n as u64,
+                child: None,
+                dim: false,
+            });
+        }
         out
     }
 
@@ -2158,6 +2920,15 @@ impl Source for IsseiSource {
         if id == INFO_ID {
             return None;
         }
+        if let Some(r) = self.ply_run(id) {
+            return Some(Detail {
+                title: format!("{} (in Ply)", r.title),
+                body: Body::Text {
+                    text: r.text(),
+                    truncated: false,
+                },
+            });
+        }
         if id & ERROR_ID == 0 && id & RUN_ID != 0 {
             return self.run_detail(self.node_index(id)?);
         }
@@ -2177,7 +2948,7 @@ impl Source for IsseiSource {
             truncated: false,
         };
         let body = match &node.item {
-            Item::App { slug, id: app } => {
+            Item::App { slug, id: app } | Item::AppDetails { slug, id: app } => {
                 let p = self.projects.iter().find(|p| &p.slug == slug)?;
                 let a = p.apps.iter().find(|a| &a.id == app)?;
                 local(a.text(p, self.home.as_deref()))
@@ -2203,6 +2974,7 @@ impl Source for IsseiSource {
             Item::Help { verb: Some(v) } => format!("issei {v} --help"),
             Item::Help { verb: None } => "issei --help".into(),
             Item::Story { key, .. } => format!("issei story show {key}"),
+            Item::AppDetails { slug, id } => format!("{slug} · {id}"),
             _ => node.text.clone(),
         };
         Some(Detail { title, body })
@@ -2211,11 +2983,14 @@ impl Source for IsseiSource {
     fn on_open(&mut self) {
         self.receive();
         self.reset(FRESH);
+        self.ply_probe.age(FRESH);
     }
 
-    fn visit(&mut self, path: &[usize], _query: &str, wake: &Waker) {
+    fn visit(&mut self, path: &[usize], query: &str, wake: &Waker) {
         self.receive();
         self.ask_version(wake);
+        self.ply_probe.ask(self.ply.clone(), TOOL.log, wake);
+        self.poll_ply(wake);
         let mut n = 0;
         for &i in path {
             self.ensure(n, wake);
@@ -2233,12 +3008,22 @@ impl Source for IsseiSource {
         // The Ply sessions are listed afresh each time the level is entered.
         if self.last_level != Some(n) {
             self.last_level = Some(n);
-            if matches!(self.nodes[n].item, Item::Sessions { .. })
-                && !matches!(self.nodes[n].kids, Kids::Lazy(Load::Loading))
+            if matches!(
+                self.nodes[n].item,
+                Item::Sessions { .. } | Item::Places { .. }
+            ) && !matches!(self.nodes[n].kids, Kids::Lazy(Load::Loading))
             {
                 self.nodes[n].kids = Kids::Lazy(Load::Idle);
             }
         }
+        // A name typed at a picker: its row.
+        let q = query.trim();
+        self.typed = match self.picked.get(&n) {
+            Some((sessions, at)) if !q.is_empty() => {
+                ply::typed_choice(q, sessions, at).map(|c| (n, c))
+            }
+            _ => None,
+        };
         self.ensure(n, wake);
     }
 
@@ -2265,7 +3050,7 @@ impl Source for IsseiSource {
     }
 
     fn open_detail(&mut self, id: u64, wake: &Waker) {
-        if id & (ERROR_ID | RUN_ID) != 0 || self.details.contains_key(&id) {
+        if id & (ERROR_ID | RUN_ID | PLY_ID) != 0 || self.details.contains_key(&id) {
             return;
         }
         let Some(node) = self.nodes.get(id as usize) else {
@@ -2307,6 +3092,17 @@ impl Source for IsseiSource {
         self.status.pop()
     }
 
+    fn take_preselect(&mut self, path: &[usize]) -> Option<usize> {
+        let n = self.resolve(path)?;
+        match self.preselect {
+            Some((at, row)) if at == n => {
+                self.preselect = None;
+                Some(row)
+            }
+            _ => None,
+        }
+    }
+
     /// Revealed values and an edit do not outlive the panel.
     fn on_hide(&mut self) {
         self.unreveal();
@@ -2326,6 +3122,13 @@ impl Source for IsseiSource {
 
     fn detail_keys(&self, id: u64) -> Vec<String> {
         let m = MOD_LABEL;
+        if let Some(r) = self.ply_run(id) {
+            return match r.state {
+                ply::PaneState::Running { .. } => vec![format!("{m}k stop (SIGHUP)")],
+                ply::PaneState::Held { .. } => vec![format!("{m}k close its tab")],
+                ply::PaneState::Gone => Vec::new(),
+            };
+        }
         let Some(n) = self.node_index(id) else {
             return Vec::new();
         };

@@ -498,6 +498,7 @@ pub fn kg_scored(json: &str) -> Result<Vec<Scored>, String> {
                 &format!("{kind}  {at}  {score}"),
                 Item::Hit {
                     file: format!("{}/{}", h.repo.trim_end_matches('/'), h.path),
+                    root: h.repo.trim_end_matches('/').to_string(),
                     line: h.start,
                     show: h.symbol.map(|s| format!("{name}:{}#{s}", h.path)),
                     snippet: h.snippet,
@@ -546,6 +547,7 @@ pub fn kg_symbols_scored(json: &str) -> Result<Vec<Scored>, String> {
                 &format!("{}  {name}/{}:{}-{}", s.kind, s.path, s.start, s.end),
                 Item::Hit {
                     file: format!("{}/{}", s.repo.trim_end_matches('/'), s.path),
+                    root: s.repo.trim_end_matches('/').to_string(),
                     line: s.start,
                     show: Some(format!("{name}:{}#{}", s.path, s.qualname)),
                     snippet: s.signature,
@@ -1187,6 +1189,7 @@ pub fn ask_source(src: &AskSource, roots: &[String]) -> Scored {
                 match (root, symbol) {
                     (Some(root), _) => Item::Hit {
                         file: format!("{root}/{path}"),
+                        root: root.to_string(),
                         line,
                         show: symbol.map(|s| format!("{name}:{path}#{s}")),
                         snippet: format!("{name}:{path}:{line}\n\nCtrl+Enter opens it in Kludge."),

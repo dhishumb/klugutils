@@ -446,6 +446,11 @@ const NOTE_AUTOSAVE: Duration = Duration::from_secs(1);
 /// The Import curl form's height in rows, whatever `panel_rows` says
 /// (the command, the preview, three fields and their suggestions).
 pub const FORM_ROWS: usize = 14;
+/// The fewest rows a run view keeps (at most `panel_rows`).
+const RUN_MIN_ROWS: usize = 5;
+/// A run view's output size: smaller than a detail's 12 pt (93 columns
+/// at the default width; 13 pt lines).
+const RUN_MONO: f32 = 11.0;
 const HEADER_HEIGHT: f32 = platform::PANEL_HEADER as f32;
 const ROW_HEIGHT: f32 = platform::PANEL_ROW as f32;
 const FOOTER_HEIGHT: f32 = platform::PANEL_FOOTER as f32;
@@ -518,6 +523,16 @@ pub struct PluckApp {
     /// The detail's scroll offset last frame, and one asked for by a key.
     detail_offset: f32,
     detail_scroll: Option<f32>,
+    /// The detail's furthest scroll last frame (its content's height past
+    /// the view).
+    detail_max: f32,
+    /// The open detail is a run view (3.16.0): compact, following its tail.
+    detail_run: bool,
+    /// A run view sticks to its last line until scrolled up (End, or
+    /// scrolling back to the bottom, sticks it again).
+    detail_follow: bool,
+    /// The panel's rows when the detail opened: a run view keeps them.
+    detail_rows: Option<usize>,
     /// In a tree source, the highlighted row when typing started: put back
     /// when the search is cleared.
     search_from: Option<usize>,
@@ -614,6 +629,10 @@ impl PluckApp {
             value_shown: false,
             detail_offset: 0.0,
             detail_scroll: None,
+            detail_max: 0.0,
+            detail_run: false,
+            detail_follow: false,
+            detail_rows: None,
             search_from: None,
             waker: None,
             note: NoteEdit::new(String::new(), String::new()),
@@ -660,6 +679,10 @@ impl PluckApp {
             value_shown: false,
             detail_offset: 0.0,
             detail_scroll: None,
+            detail_max: 0.0,
+            detail_run: false,
+            detail_follow: false,
+            detail_rows: None,
             search_from: None,
             waker: None,
             note: NoteEdit::new(String::new(), String::new()),
@@ -688,9 +711,11 @@ impl PluckApp {
             }
             if let Some(k) = self.registry.kludge.as_mut() {
                 k.set_profile(&self.cfg.kludge_profile);
+                k.set_places(&self.cfg.run_places);
             }
             if let Some(i) = self.registry.issei.as_mut() {
                 i.set_path(&self.cfg.issei_path);
+                i.set_places(&self.cfg.run_places);
             }
             if let Some(a) = self.registry.artifactory.as_mut() {
                 a.set_config(&self.cfg.artifactory_url, &self.cfg.artifactory_alias);
@@ -1057,6 +1082,13 @@ impl PluckApp {
                 s.visit_root(&query, &wake);
             } else {
                 s.visit(&path, &query, &wake);
+                // A picker that loaded: its remembered place highlighted.
+                if query.is_empty()
+                    && let Some(row) = s.take_preselect(&path)
+                {
+                    self.selected = row;
+                    self.scroll_to_selected = true;
+                }
             }
             if let Some(msg) = s.take_status() {
                 self.status = Some((msg, Instant::now()));
@@ -1114,7 +1146,14 @@ impl PluckApp {
         }
         self.detail = Some(OpenDetail { source, id });
         self.detail_offset = 0.0;
-        self.detail_scroll = Some(0.0);
+        self.detail_max = 0.0;
+        self.detail_rows = self.applied.map(|(_, rows)| rows);
+        // A run view opens at its last line and follows it.
+        self.detail_run = self
+            .detail_content()
+            .is_some_and(|d| matches!(d.body, sources::Body::Rich { run: Some(_), .. }));
+        self.detail_follow = self.detail_run;
+        self.detail_scroll = (!self.detail_run).then_some(0.0);
     }
 
     fn close_detail(&mut self) {
@@ -1184,10 +1223,20 @@ impl PluckApp {
                 self.selected = 0;
             }
             Op::More(n) => k.more_rows(n, &wake),
-            Op::Pick(argv) => {
-                k.set_picker(argv);
+            Op::Pick { argv, root } => {
+                k.set_picker(argv, root);
                 self.drop_detail();
                 self.descend(sources::kludge::PICK);
+            }
+            Op::RunIn(n) => {
+                if k.run_in(n, &wake) {
+                    self.ascend();
+                }
+            }
+            Op::RunTyped { of, place } => {
+                if k.run_at(of, place, &wake) {
+                    self.ascend();
+                }
             }
             Op::TypeInto {
                 session,
@@ -1265,6 +1314,50 @@ impl PluckApp {
                 attached,
                 argv,
             } => self.type_into(ctx, session, attached, argv, "issei"),
+            Op::Pick(n) => {
+                i.set_picker(n);
+                self.drop_detail();
+                self.descend(sources::issei::PICK);
+            }
+            Op::RunIn(n) => {
+                let r = i.run_in(n, &wake);
+                self.ran_in(ctx, r);
+            }
+            Op::RunTyped { of, place } => {
+                let r = i.run_at(of, place, &wake);
+                self.ran_in(ctx, r);
+            }
+            Op::SetPolicy(n) => {
+                if let Some(msg) = i.set_policy(n, &wake) {
+                    self.status = Some((msg, Instant::now()));
+                }
+            }
+        }
+    }
+
+    /// What Enter on an Issei place did: out of the picker, and Here in
+    /// Pluck's run starts and shows.
+    fn ran_in(&mut self, ctx: &egui::Context, r: sources::issei::RunIn) {
+        use sources::issei::RunIn;
+        match r {
+            RunIn::Wait => {}
+            RunIn::Started => {
+                self.ascend();
+            }
+            RunIn::Here(of) => {
+                // A prod launch's first press stays in the picker (its
+                // second `Enter` on Here starts it).
+                let wake = self.waker(ctx);
+                if let Some(id) = self
+                    .registry
+                    .issei
+                    .as_mut()
+                    .and_then(|i| i.start_run(of, false, &wake))
+                {
+                    self.ascend();
+                    self.open_detail(ctx, SourceId::Issei, id);
+                }
+            }
         }
     }
 
@@ -1541,6 +1634,15 @@ impl PluckApp {
     fn wanted_rows(&self, items: usize) -> usize {
         if self.in_form() {
             return FORM_ROWS.max(self.cfg.panel_rows);
+        }
+        // A run view keeps the height the panel had (3.16.0: it used to
+        // take all of `panel_rows`), with room for a few lines.
+        if self.detail.is_some() && self.detail_run {
+            let most = self.cfg.panel_rows.max(1);
+            return self
+                .detail_rows
+                .unwrap_or(most)
+                .clamp(RUN_MIN_ROWS.min(most), most);
         }
         platform::visible_rows(items, self.cfg.panel_rows)
     }
@@ -2023,11 +2125,40 @@ impl PluckApp {
         let content = self.detail_content();
         let rect = ui.max_rect().shrink2(egui::vec2(PAD, 6.0));
         ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+            // A run's state stays above its output (which scrolls).
+            if let Some(sources::Body::Rich { run: Some(st), .. }) =
+                content.as_ref().map(|c| &c.body)
+            {
+                match st {
+                    sources::RunState::Running { since } => {
+                        ui.horizontal(|ui| {
+                            ui.add(egui::Spinner::new().size(12.0).color(pal.dim));
+                            ui.label(
+                                RichText::new(format!(
+                                    "running · {}",
+                                    sources::cli::took(since.elapsed())
+                                ))
+                                .color(pal.dim),
+                            );
+                        });
+                    }
+                    sources::RunState::Done(end) => {
+                        ui.label(RichText::new(end).color(pal.dim));
+                    }
+                }
+            }
             let mut area = egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .id_salt(("pluck-detail", d.source, d.id));
+            let run_view = self.detail_run;
+            // Following a run's tail: last frame's bottom (new lines are
+            // caught up with on the next frame).
+            let mut followed = None;
             if let Some(off) = self.detail_scroll.take() {
                 area = area.vertical_scroll_offset(off);
+            } else if run_view && self.detail_follow {
+                area = area.vertical_scroll_offset(self.detail_max);
+                followed = Some(self.detail_max);
             }
             let out = area.show(ui, |ui| {
                 ui.set_width(rect.width());
@@ -2057,26 +2188,10 @@ impl PluckApp {
                         truncated,
                         run,
                     }) => {
-                        match &run {
-                            Some(sources::RunState::Running { since }) => {
-                                ui.horizontal(|ui| {
-                                    ui.add(egui::Spinner::new().size(12.0).color(pal.dim));
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "running · {}",
-                                            sources::cli::took(since.elapsed())
-                                        ))
-                                        .color(pal.dim),
-                                    );
-                                });
-                            }
-                            Some(sources::RunState::Done(end)) => {
-                                ui.label(RichText::new(end).color(pal.dim));
-                            }
-                            None => {}
-                        }
                         if !spans.is_empty() {
-                            ui.add(egui::Label::new(rich_job(&spans, self.revealed, pal)).wrap());
+                            let size = if run.is_some() { RUN_MONO } else { 12.0 };
+                            let job = rich_job(&spans, self.revealed, pal, size);
+                            ui.add(egui::Label::new(job).wrap());
                         } else if run.is_none() {
                             ui.label(RichText::new("(no output)").color(pal.dim));
                         }
@@ -2087,6 +2202,18 @@ impl PluckApp {
                 }
             });
             self.detail_offset = out.state.offset.y;
+            let max = (out.content_size.y - out.inner_rect.height()).max(0.0);
+            self.detail_max = max;
+            if run_view {
+                let off = out.state.offset.y;
+                match followed {
+                    // Scrolled up (the wheel) while it followed.
+                    Some(at) if off + 1.0 < at.min(max) => self.detail_follow = false,
+                    Some(_) => {}
+                    // Back at the bottom: follow again.
+                    None => self.detail_follow |= off + 2.0 >= max,
+                }
+            }
         });
     }
 
@@ -2682,6 +2809,22 @@ impl PluckApp {
         for k in [Key::ArrowDown, Key::ArrowUp, Key::PageDown, Key::PageUp] {
             if consume(Modifiers::NONE, k) {
                 self.detail_scroll = Some((self.detail_offset + step(k)).max(0.0));
+                // Up leaves a run's tail; down to the bottom follows it again.
+                if matches!(k, Key::ArrowUp | Key::PageUp) {
+                    self.detail_follow = false;
+                }
+            }
+        }
+        // Home: the first line; End: the last (a run view follows it).
+        if consume(Modifiers::NONE, Key::Home) {
+            self.detail_scroll = Some(0.0);
+            self.detail_follow = false;
+        }
+        if consume(Modifiers::NONE, Key::End) {
+            if self.detail_run {
+                self.detail_follow = true;
+            } else {
+                self.detail_scroll = Some(self.detail_max);
             }
         }
         if chord(Key::Comma) {
@@ -2748,7 +2891,7 @@ impl PluckApp {
         // a story's branches.
         if source == SourceId::Issei
             && chord(Key::K)
-            && let Some(msg) = self.registry.issei.as_mut().and_then(|i| i.stop(id))
+            && let Some(msg) = self.registry.issei.as_mut().and_then(|i| i.stop(id, &wake))
         {
             self.status = Some((msg, Instant::now()));
         }
@@ -2938,6 +3081,26 @@ impl PluckApp {
         if chord(Key::C) {
             let wake = self.waker(ctx);
             if let Some(msg) = self.registry.issei.as_mut().and_then(|i| i.copy(id, &wake)) {
+                self.status = Some((msg, Instant::now()));
+            }
+            return true;
+        }
+        // Ctrl+k on a "Running in Ply" row: close its pane through Ply.
+        if chord(Key::K) {
+            let wake = self.waker(ctx);
+            if let Some(msg) = self.registry.issei.as_mut().and_then(|i| i.stop(id, &wake)) {
+                self.status = Some((msg, Instant::now()));
+            }
+            return true;
+        }
+        // Ctrl+p on a launch row: its next launch's one-off env policy.
+        if chord(Key::P) {
+            if let Some(msg) = self
+                .registry
+                .issei
+                .as_mut()
+                .and_then(|i| i.cycle_policy(id))
+            {
                 self.status = Some((msg, Instant::now()));
             }
             return true;
@@ -3467,7 +3630,12 @@ impl PluckApp {
             _ => return "Enter save   Esc cancel".to_string(),
         }
         if let Some(d) = &self.detail {
-            let mut hints = vec!["Up Down scroll".to_string(), format!("{m}c copy")];
+            let scroll = if self.detail_run {
+                "Up Down Home End scroll"
+            } else {
+                "Up Down scroll"
+            };
+            let mut hints = vec![scroll.to_string(), format!("{m}c copy")];
             let src = self.registry.get(d.source);
             let secret = self.detail_content().is_some_and(|c| c.body.has_secret());
             if secret || src.is_some_and(|s| s.can_reveal(d.id)) {
@@ -3862,9 +4030,9 @@ impl PluckApp {
 /// list has no leaf with a hint.
 /// A rich detail's text: dim spans in the dim colour, secret spans
 /// masked unless `revealed`, all monospace.
-fn rich_job(spans: &[sources::Span], revealed: bool, pal: &Palette) -> LayoutJob {
+fn rich_job(spans: &[sources::Span], revealed: bool, pal: &Palette, size: f32) -> LayoutJob {
     let mut job = LayoutJob::default();
-    let font = FontId::monospace(12.0);
+    let font = FontId::monospace(size);
     for s in spans {
         let color = if s.dim || (s.secret && !revealed) {
             pal.dim
@@ -4902,7 +5070,10 @@ mod tests {
         app.query = "main".into();
         app.kludge_op(
             &ctx,
-            sources::kludge::Op::Pick(vec!["/x/kludge".into(), "/a.py:1".into()]),
+            sources::kludge::Op::Pick {
+                argv: vec!["/x/kludge".into(), "/a.py:1".into()],
+                root: None,
+            },
         );
         assert_eq!(path(&app), [3, 0, sources::kludge::PICK]);
         assert!(app.query.is_empty());
@@ -5579,6 +5750,60 @@ mod tests {
         assert_eq!(args[..5], ["profile", "set", "local", "NEW_KEY", "--env"]);
     }
 
+    /// 3.16.0: with Ply 2.7.0, Enter on a launch opens "where should this
+    /// run?" with the place picked last highlighted, and Enter there runs
+    /// it in a new Ply tab and leaves the picker.
+    #[test]
+    fn an_issei_launch_asks_where_and_enter_twice_runs_it_in_ply() {
+        let ctx = egui::Context::default();
+        let mut reg = registry();
+        let (mut i, f) = crate::sources::issei::tests::fake();
+        let ply = Arc::new(crate::ply::tests::FakePly::new(
+            "ply 2.7.0\n",
+            crate::ply::tests::LS,
+        ));
+        i.ply = Some(ply.clone());
+        i.set_places(&std::collections::BTreeMap::from([(
+            "issei:demo-shop".to_string(),
+            "ply:notes".to_string(),
+        )]));
+        reg.issei = Some(i);
+        let mut app = PluckApp::for_test(reg);
+        app.enter_view(View::open(SourceId::Issei, 0, true));
+        if let View::In { trail, .. } = &mut app.view {
+            trail.path = vec![2, 2];
+        }
+        settle_app(&mut app, &ctx, |a| {
+            texts(a).len() == 12 && a.footer_text().starts_with("Enter where to run it")
+        });
+        app.selected = 0;
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(path(&app), [2, 2, crate::sources::issei::PICK]);
+        settle_app(&mut app, &ctx, |a| a.selected == 1);
+        assert_eq!(
+            texts(&app),
+            [
+                "work",
+                "notes",
+                "demo",
+                "old",
+                "New Ply session demo-shop in ~/src/demo-shop",
+                "Here in Pluck"
+            ]
+        );
+        assert_eq!(app.selected, 1, "the place picked last");
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(path(&app), [2, 2], "out of the picker");
+        assert!(app.detail.is_none());
+        settle_app(&mut app, &ctx, |a| {
+            a.status
+                .as_ref()
+                .is_some_and(|s| s.0.contains("running in Ply"))
+        });
+        assert!(ply.calls().iter().any(|c| c[0] == "run" && c[1] == "notes"));
+        assert!(!f.calls.lock().unwrap().iter().any(|c| c[0] == "launch"));
+    }
+
     /// Issei on a fake CLI: a key edited through the panel's key modes
     /// (3.12.0, the ones Kludge's profile keys use), and a launch shown,
     /// stopped with Ctrl+k and reported in the footer.
@@ -5655,6 +5880,20 @@ mod tests {
         assert!(app.footer_text().starts_with("Enter launch"));
         key(&mut app, &ctx, Key::Enter);
         assert!(app.detail.is_some(), "the run view");
+        // 3.16.0: a run view keeps the panel's height (at least
+        // RUN_MIN_ROWS, at most panel_rows), follows its tail, and Home
+        // and End go to either end.
+        assert!(app.detail_run && app.detail_follow);
+        let most = app.cfg.panel_rows;
+        for (had, wants) in [(3, RUN_MIN_ROWS), (6, 6), (40, most)] {
+            app.detail_rows = Some(had);
+            assert_eq!(app.wanted_rows(usize::MAX), wants);
+        }
+        assert!(app.footer_text().starts_with("Up Down Home End scroll"));
+        key(&mut app, &ctx, Key::Home);
+        assert!(!app.detail_follow);
+        key(&mut app, &ctx, Key::End);
+        assert!(app.detail_follow);
         let shows = |a: &PluckApp, what: &str| {
             a.detail_content()
                 .is_some_and(|d| d.body.copy_text().is_some_and(|(t, _)| t.contains(what)))

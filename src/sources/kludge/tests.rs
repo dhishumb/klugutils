@@ -943,10 +943,13 @@ fn a_query_level_debounces_and_drops_the_call_it_replaces() {
     };
     assert_eq!(
         k.ctrl_enter(id),
-        Some(Op::Pick(vec![
-            "/x/kludge".into(),
-            "/Users/vgupta/source/python/main.py:20".into()
-        ]))
+        Some(Op::Pick {
+            argv: vec![
+                "/x/kludge".into(),
+                "/Users/vgupta/source/python/main.py:20".into()
+            ],
+            root: Some("/Users/vgupta/source/python".into())
+        })
     );
 }
 
@@ -1275,10 +1278,13 @@ fn open_kludge_lists_ply_sessions_or_says_there_are_none() {
     k.ply = Some(ply.clone());
     k.visit(&[], "", &waker());
     settle(&mut k, &[7], "", |k| {
-        texts(&k.rows_at(&[7], 0, "")).len() == 2
+        texts(&k.rows_at(&[7], 0, "")).len() == 3
     });
     let rows = k.rows_at(&[7], 0, "");
-    assert_eq!(texts(&rows), ["scratch", "other"]);
+    assert_eq!(
+        texts(&rows),
+        ["scratch", "other", &format!("({})", crate::ply::OLDER)]
+    );
     assert!(matches!(&rows[0], Row::Node { hint, .. }
         if hint.contains("focused pane") && hint.ends_with("window open")));
     assert_eq!(
@@ -1290,10 +1296,10 @@ fn open_kludge_lists_ply_sessions_or_says_there_are_none() {
         })
     );
     // A code hit's Ctrl+Enter: the same level, for its file and line.
-    k.set_picker(vec!["/x/kludge".into(), "/src/a.py:3".into()]);
+    k.set_picker(vec!["/x/kludge".into(), "/src/a.py:3".into()], None);
     let pick = [3, 0, PICK];
     settle(&mut k, &pick, "", |k| {
-        texts(&k.rows_at(&pick, 0, "")).len() == 2
+        texts(&k.rows_at(&pick, 0, "")).len() == 3
     });
     let rows = k.rows_at(&pick, 0, "");
     assert!(
@@ -1305,9 +1311,116 @@ fn open_kludge_lists_ply_sessions_or_says_there_are_none() {
         Some("Open in Kludge")
     );
     assert!(
-        ply.calls.lock().unwrap().iter().all(|c| c == &["ls"]),
-        "only listed"
+        ply.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|c| c == &["ls"] || c == &["--version"]),
+        "only asked and listed"
     );
+}
+
+/// 3.16.0, Ply 2.7.0: Open Kludge and a code hit ask where to open
+/// Kludge (a new tab, never typed), the place picked last for the root
+/// highlighted.
+#[test]
+fn with_ply_2_7_open_kludge_and_a_hit_ask_where_and_open_a_new_tab() {
+    let (mut k, _) = fake();
+    k.home = Some(PathBuf::from("/Users/me"));
+    let ply = Arc::new(crate::ply::tests::FakePly::new(
+        "ply 2.7.0\n",
+        crate::ply::tests::LS,
+    ));
+    k.ply = Some(ply.clone());
+    settle(&mut k, &[7], "", |k| !loading(k, &[7]));
+    let rows = k.rows_at(&[7], 0, "");
+    assert_eq!(
+        texts(&rows),
+        [
+            "work",
+            "notes",
+            "demo",
+            "old",
+            "New Ply session kludge in ~"
+        ]
+    );
+    assert_eq!(k.keys(&rows[0]), ["Enter open it there"]);
+    let Action::Kludge(Op::RunIn(n)) = k.activate(&rows[0]) else {
+        panic!("{:?}", k.activate(&rows[0]))
+    };
+    assert!(k.run_in(n, &waker()));
+    let t = Instant::now();
+    while !ply.calls().iter().any(|c| c[0] == "run") && t.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let run = ply.calls().into_iter().find(|c| c[0] == "run").unwrap();
+    assert_eq!(&run[..3], ["run", "work", "--tab"]);
+    assert!(!run.contains(&"--keep".to_string()) && !run.contains(&"--new".to_string()));
+    let cwd = run.iter().position(|a| a == "--cwd").unwrap();
+    assert_eq!(run[cwd + 1], "/Users/me", "Open Kludge: from home");
+    assert_eq!(run.last().map(String::as_str), Some("/x/kludge"));
+    assert!(!ply.calls().iter().any(|c| c[0] == "send"), "never typed");
+    assert_eq!(
+        k.places.get("kludge:").map(String::as_str),
+        Some("ply:work")
+    );
+    // A code hit under /Users/me/src/demo: that root's session first.
+    k.set_picker(
+        vec!["/x/kludge".into(), "/Users/me/src/demo/a.py:3".into()],
+        Some("/Users/me/src/demo".into()),
+    );
+    let pick = [3, 0, PICK];
+    settle(&mut k, &pick, "", |k| !loading(k, &pick));
+    let rows = k.rows_at(&pick, 0, "");
+    assert_eq!(texts(&rows)[0], "demo · tab 1 · ~/src/demo · idle");
+    assert_eq!(
+        texts(&rows).last().map(String::as_str),
+        Some("New Ply session demo-2 in ~/src/demo")
+    );
+    assert!(
+        texts(&rows).iter().all(|t| t != "Here in Pluck"),
+        "no in-Pluck edit"
+    );
+    assert_eq!(k.take_preselect(&pick), Some(0));
+    // A name typed: a new session of it, opened from the root.
+    k.visit(&pick, "edit", &waker());
+    let typed = k.rows_at(&pick, 0, "edit");
+    let last = typed.last().unwrap();
+    assert_eq!(hint_of(last), "the name typed");
+    let Action::Kludge(Op::RunTyped { of, place }) = k.activate(last) else {
+        panic!()
+    };
+    assert_eq!(place, crate::ply::Place::New("edit".into()));
+    // `/Users/me/src/demo` is not on this machine: its tab opens from home.
+    assert!(k.run_at(of, place, &waker()));
+    let t = Instant::now();
+    while ply.calls().iter().filter(|c| c[0] == "run").count() < 2
+        && t.elapsed() < Duration::from_secs(2)
+    {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let run = ply.calls().into_iter().rfind(|c| c[0] == "run").unwrap();
+    assert_eq!(&run[..4], ["run", "edit", "--tab", "--new"]);
+    let title = run.iter().position(|a| a == "--title").unwrap();
+    assert_eq!(run[title + 1], "kludge · a.py:3");
+    assert_eq!(
+        run[run.len() - 2..],
+        ["/x/kludge", "/Users/me/src/demo/a.py:3"]
+    );
+    assert_eq!(
+        k.places
+            .get("kludge:/Users/me/src/demo")
+            .map(String::as_str),
+        Some("ply:edit")
+    );
+    // Next time, that session is highlighted (it is gone here: the new
+    // session row).
+    k.set_picker(
+        vec!["/x/kludge".into(), "/Users/me/src/demo/a.py:3".into()],
+        Some("/Users/me/src/demo".into()),
+    );
+    settle(&mut k, &pick, "", |k| !loading(k, &pick));
+    assert_eq!(k.take_preselect(&pick), Some(4));
 }
 
 #[test]
@@ -3668,10 +3781,13 @@ fn the_ask_row_runs_kludge_ask_on_stdin_and_its_sources_become_rows() {
     assert_eq!(called(&f, ["kg", "show"])[2], "fakeproj:main.py#ping");
     assert_eq!(
         k.ctrl_enter(node(&rows[3])),
-        Some(Op::Pick(vec![
-            k.bin.to_string_lossy().into_owned(),
-            "/tmp/pluck-scratch/code/fakeproj/main.py:8".into()
-        ]))
+        Some(Op::Pick {
+            argv: vec![
+                k.bin.to_string_lossy().into_owned(),
+                "/tmp/pluck-scratch/code/fakeproj/main.py:8".into()
+            ],
+            root: Some("/tmp/pluck-scratch/code/fakeproj".into())
+        })
     );
     // No symbol: its place, and Ctrl+Enter opens it.
     let d = k.detail(node(&rows[4])).unwrap();
@@ -3960,10 +4076,13 @@ fn a_6_12_code_source_opens_by_its_own_root_with_no_kg_roots_call() {
     let code = row_named(&rows, "fakeproj:main.py:1-5  fibonacci");
     assert_eq!(
         k.ctrl_enter(id_of(code)),
-        Some(Op::Pick(vec![
-            k.bin.to_string_lossy().into_owned(),
-            "/tmp/pluck-scratch/code/fakeproj/main.py:1".into()
-        ]))
+        Some(Op::Pick {
+            argv: vec![
+                k.bin.to_string_lossy().into_owned(),
+                "/tmp/pluck-scratch/code/fakeproj/main.py:1".into()
+            ],
+            root: Some("/tmp/pluck-scratch/code/fakeproj".into())
+        })
     );
     // 6.10.0's sources (no root): `kg roots` as before.
     let (mut k, f) = fake();

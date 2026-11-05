@@ -57,6 +57,9 @@ impl RunKind {
 /// A command running (or done) for a row.
 pub struct Run {
     pub title: String,
+    /// A dim line above its output (3.16.0: a launch run here because
+    /// Ply is older than 2.7.0, or missing).
+    pub note: Option<&'static str>,
     pub kind: RunKind,
     pub since: Instant,
     pub stop: Arc<AtomicBool>,

@@ -34,7 +34,9 @@
 //! its command still ran stays on Ply's daemon. `reap` deletes the ones
 //! `ply ls` shows without a window (only `pluck-` names, which only
 //! `session_name` makes); it runs at daemon start, before each Plyterm
-//! open and when the Containers source opens. (3.7.0's `hold`, a window
+//! open and when the Containers source opens. Ply 2.7.0's plain `ls`
+//! marks every live session `*`, window or not (measured 2026-11-05), so
+//! `reap` reads `ls --json`'s `windows_open` when it answers (3.16.0). (3.7.0's `hold`, a window
 //! waiting for Enter, went with Kludge's terminals: Kludge runs in the
 //! panel now.)
 //!
@@ -236,11 +238,22 @@ pub fn is_pluck_session(name: &str) -> bool {
 /// window was closed while the command ran (or waited). Never any other
 /// session. Returns the names deleted.
 pub fn reap(ply: &Path) -> Vec<String> {
-    let Ok(out) = command::run(ply, &["ls"], QUICK) else {
-        return Vec::new();
+    // Ply 2.7.0: whether a window shows each session, from `ls --json`.
+    let listed = match command::run(ply, &["ls", "--json"], QUICK)
+        .ok()
+        .and_then(|o| crate::ply::sessions(&o).ok())
+    {
+        Some(all) => all
+            .into_iter()
+            .map(|s| (s.name, s.windows_open > 0))
+            .collect(),
+        None => match command::run(ply, &["ls"], QUICK) {
+            Ok(out) => parse_ply_sessions(&out),
+            Err(_) => return Vec::new(),
+        },
     };
     let mut gone = Vec::new();
-    for (name, attached) in parse_ply_sessions(&out) {
+    for (name, attached) in listed {
         if attached || !is_pluck_session(&name) {
             continue;
         }
@@ -668,6 +681,44 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&log).unwrap(),
             "delete pluck-kludge-http-send\ndelete pluck-searxng-logs\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Ply 2.7.0: `ls --json`'s `windows_open`, not plain `ls`'s `*`
+    /// (which marks every live session).
+    #[cfg(unix)]
+    #[test]
+    fn reap_reads_ply_2_7s_windows_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pluck-test-reap27-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("log");
+        let json = dir.join("ls.json");
+        std::fs::write(
+            &json,
+            r#"[{"name":"pluck-searxng","live":true,"windows_open":1,"last_used":0,"tabs":[]},
+                {"name":"pluck-logs","live":true,"windows_open":0,"last_used":0,"tabs":[]},
+                {"name":"claude-dev","live":true,"windows_open":0,"last_used":0,"tabs":[]}]"#,
+        )
+        .unwrap();
+        let ply = dir.join("ply");
+        std::fs::write(
+            &ply,
+            format!(
+                "#!/bin/sh\nif [ \"$1 $2\" = 'ls --json' ]; then cat {}; exit 0; fi\n\
+                 if [ \"$1\" = ls ]; then printf '* pluck-searxng\\n* pluck-logs\\n* claude-dev\\n'; exit 0; fi\n\
+                 echo \"$@\" >> {}\n",
+                shell_quote(&json.to_string_lossy()),
+                shell_quote(&log.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ply, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(reap(&ply), ["pluck-logs"]);
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            "delete pluck-logs\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -66,6 +66,19 @@ pub trait Runner: Send + Sync {
         self.run(args, timeout, None)
     }
 
+    /// `run` with `env` added to the child's environment and no cancel
+    /// (3.16.0: `ply run`, which hands its PATH on). The default ignores
+    /// `env` (a fake records it).
+    fn run_env(
+        &self,
+        args: &[String],
+        env: &[(String, String)],
+        timeout: Duration,
+    ) -> (Option<i32>, Result<Output, Failure>) {
+        let _ = env;
+        self.run(args, timeout, None)
+    }
+
     /// `run_in`, handing the output to `sink` as it comes (a run view).
     /// The default hands it over at the end, stdout then stderr (the
     /// fakes).
@@ -143,6 +156,16 @@ impl Runner for Bin {
     ) -> (Option<i32>, Result<Output, Failure>) {
         let a: Vec<&str> = args.iter().map(String::as_str).collect();
         command::run_input(&self.0, &a, input, timeout, cancel, CAP)
+    }
+
+    fn run_env(
+        &self,
+        args: &[String],
+        env: &[(String, String)],
+        timeout: Duration,
+    ) -> (Option<i32>, Result<Output, Failure>) {
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        command::run_env(&self.0, &a, env, timeout)
     }
 
     fn stream(

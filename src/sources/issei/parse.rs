@@ -35,6 +35,14 @@ pub const RESTORE_BY_RUN: (u32, u32, u32) = (1, 6, 1);
 /// The first whose restore gives each file its `outcome` and whose dry
 /// run keeps each file's `last_error` (so Pluck notes none itself).
 pub const OUTCOMES: (u32, u32, u32) = (1, 7, 0);
+/// The first with env policies (`launch --env-policy`, `app set`, each
+/// app's `env_policy` in `list --json`; 3.16.0).
+pub const POLICY: (u32, u32, u32) = (1, 8, 0);
+/// What an older Issei is told when asked for an env policy.
+pub const POLICY_NEWER: &str = "env policies need Issei 1.8.0 or later";
+/// The env policies, in the order the panel offers them; `inherit` (the
+/// *env policy* setting) is the fourth choice of an app's own.
+pub const POLICIES: [&str; 3] = ["replace", "issei-wins", "project-wins"];
 /// What an Issei without `restore --dry-run` turns into on the Restore row.
 pub const RESTORE_NEWER: &str =
     "needs a newer Issei (1.6.0 or later) to list what it would restore";
@@ -99,6 +107,12 @@ pub struct App {
     pub debug_program: Option<String>,
     #[serde(default)]
     pub required_keys: Vec<String>,
+    /// Its own env policy (1.8.0); None: it inherits the setting.
+    #[serde(default)]
+    pub env_policy: Option<String>,
+    /// The policy a launch uses for it (1.8.0); None before.
+    #[serde(default)]
+    pub env_policy_effective: Option<String>,
 }
 
 fn yes() -> bool {
@@ -117,6 +131,15 @@ impl App {
             Some(Value::String(s)) if !s.is_empty() => s.clone(),
             _ => "-".into(),
         }
+    }
+
+    /// `replace (inherited)`, `project-wins (set)`; None before 1.8.0.
+    pub fn policy_words(&self) -> Option<String> {
+        let eff = self.env_policy_effective.as_deref()?;
+        Some(match &self.env_policy {
+            Some(_) => format!("{eff} (set)"),
+            None => format!("{eff} (inherited)"),
+        })
     }
 
     /// The row's hint: `node · service · 4517` (the local port).
@@ -194,8 +217,43 @@ impl App {
                 self.required_keys.join(", ")
             }
         ));
+        if let Some(p) = self.policy_words() {
+            t.push_str(&format!("env policy  {p}\n"));
+        }
         t
     }
+}
+
+impl Project {
+    /// The env policy its launch uses: its enabled apps' (`mixed` when
+    /// they differ); None before Issei 1.8.0.
+    pub fn policy(&self) -> Option<String> {
+        let seen: Vec<&str> = self
+            .apps
+            .iter()
+            .filter(|a| a.enabled)
+            .filter_map(|a| a.env_policy_effective.as_deref())
+            .collect();
+        let first = *seen.first()?;
+        Some(if seen.iter().all(|p| *p == first) {
+            first.to_string()
+        } else {
+            "mixed".into()
+        })
+    }
+}
+
+/// `app set <slug> <app> [--env-policy p] --json` (1.8.0).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct AppPolicy {
+    pub project: String,
+    pub app: String,
+    pub env_policy: Option<String>,
+    pub env_policy_effective: String,
+}
+
+pub fn app_policy(json: &str) -> Result<AppPolicy, String> {
+    serde_json::from_str(json).map_err(|e| format!("app set: {e}"))
 }
 
 /// `path` with the home directory as `~`.
@@ -1362,6 +1420,10 @@ pub enum Event {
     Env {
         app: String,
         backed_up: bool,
+        /// 1.8.0: the policy used, and how many of the project file's own
+        /// keys it kept.
+        policy: Option<String>,
+        kept: Option<u64>,
     },
     Pre {
         app: String,
@@ -1450,6 +1512,8 @@ pub fn event(line: &str) -> Option<Event> {
         "env" => Event::Env {
             app: s("app"),
             backed_up: v["backed_up"].as_bool().unwrap_or(false),
+            policy: o("policy"),
+            kept: v["kept"].as_u64(),
         },
         "pre" => Event::Pre {
             app: s("app"),
@@ -1514,6 +1578,18 @@ pub fn stopping_words(signal: &str) -> String {
     }
 }
 
+/// 1.8.0's `policy` and `kept` of an `env` event: `, project-wins, 1 key
+/// kept`; `, replace` (it keeps none); nothing before 1.8.0.
+fn policy_said(policy: Option<&str>, kept: Option<u64>) -> String {
+    match (policy, kept) {
+        (None, _) => String::new(),
+        (Some(p), Some(n)) if p != "replace" => {
+            format!(", {p}, {n} key{} kept", if n == 1 { "" } else { "s" })
+        }
+        (Some(p), _) => format!(", {p}"),
+    }
+}
+
 /// What a run line of `event` reads as: its text and whether it is dim
 /// (`w`: the app column's width).
 pub fn event_line(ev: &Event, w: usize) -> (String, bool) {
@@ -1536,15 +1612,21 @@ pub fn event_line(ev: &Event, w: usize) -> (String, bool) {
             ),
             false,
         ),
-        Event::Env { app, backed_up } => (
+        Event::Env {
+            app,
+            backed_up,
+            policy,
+            kept,
+        } => (
             format!(
-                "{}  .env written{}",
+                "{}  .env written{}{}",
                 col(app),
                 if *backed_up {
                     " (the original kept aside)"
                 } else {
                     ""
-                }
+                },
+                policy_said(policy.as_deref(), *kept)
             ),
             true,
         ),
@@ -2166,5 +2248,53 @@ mod tests {
             line("stdout closed"),
             "stopping: nothing reads its output any more"
         );
+    }
+
+    /// Issei 1.8.0's `env` event (measured on a scratch store): the policy
+    /// and the project's own keys kept; and `app set --json`.
+    #[test]
+    fn issei_1_8_env_policies_are_read() {
+        let evs: Vec<Event> = include_str!("../testdata/issei-launch-policy.jsonl")
+            .lines()
+            .filter_map(event)
+            .collect();
+        let env = evs.iter().find(|e| matches!(e, Event::Env { .. })).unwrap();
+        assert_eq!(
+            event_line(env, 8).0,
+            "demo-api  .env written (the original kept aside), project-wins, 3 keys kept"
+        );
+        let replace = event(
+            r#"{"app":"demo-api","backed_up":true,"kept":0,"policy":"replace","type":"env"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            event_line(&replace, 8).0,
+            "demo-api  .env written (the original kept aside), replace"
+        );
+        let one =
+            event(r#"{"app":"svc","backed_up":false,"kept":1,"policy":"issei-wins","type":"env"}"#)
+                .unwrap();
+        assert_eq!(
+            event_line(&one, 3).0,
+            "svc  .env written, issei-wins, 1 key kept"
+        );
+        let p = app_policy(include_str!("../testdata/issei-app-set.json")).unwrap();
+        assert_eq!(
+            (p.env_policy.as_deref(), p.env_policy_effective.as_str()),
+            (Some("project-wins"), "project-wins")
+        );
+        let p = app_policy(include_str!("../testdata/issei-app-set-inherit.json")).unwrap();
+        assert_eq!(
+            (p.env_policy, p.env_policy_effective.as_str()),
+            (None, "replace")
+        );
+        let list = projects(include_str!("../testdata/issei-list-1.8.json")).unwrap();
+        let a = &list[0].apps[0];
+        assert_eq!(a.policy_words().as_deref(), Some("replace (inherited)"));
+        assert_eq!(list[0].policy().as_deref(), Some("replace"));
+        // Before 1.8.0: none.
+        let old = projects(include_str!("../testdata/issei-list.json")).unwrap();
+        assert_eq!(old[0].apps[0].policy_words(), None);
+        assert_eq!(old[0].policy(), None);
     }
 }

@@ -92,6 +92,16 @@
 //! none. A code source's own `root` opens it, with `kg roots` the
 //! fallback.
 //!
+//! 3.16.0 (plan `docs/plans/pluck-ply.md`): with Ply 2.7.0, Open Kludge
+//! and a code hit's `Ctrl+Enter` (a search's, an answer's source) ask
+//! where to open Kludge instead of typing into a session: the Ply
+//! sessions in the hit's root, the other live ones, those on disk, or a
+//! new session (named after the root, or as typed); the one picked last
+//! for the root is highlighted (config `run_places`). It opens in a new
+//! tab (`ply run … --tab -- kludge <file:line>`, `crate::ply`); there is
+//! no in-Pluck choice for an edit. An older Ply types into a session as
+//! before, and the level says what 2.7.0 would do.
+//!
 //! The tree is an arena of nodes; a row's `id` is its node's index, so a
 //! detail view, a copy or a key can find what the row stands for.
 
@@ -116,6 +126,7 @@ use super::{Action, Body, Detail, RunState, Source, SourceId, Span, Waker};
 use crate::app::Row;
 use crate::command::{self, Failure, Output};
 use crate::platform::MOD_LABEL;
+use crate::ply;
 pub use parse::{About, CurlPreview, Imported, NEEDS_NEWER, Pair, curl_command};
 use run::{AskOut, Run, RunKind, RunOut, lock, run_tag, run_thread};
 
@@ -157,6 +168,9 @@ const ASK_ROW: &str = "Ask Kludge…";
 pub const PICK: usize = usize::MAX;
 /// The Ply session level with nothing to pick.
 pub const NO_SESSION: &str = "no Ply session open: start one in Plyterm first";
+/// The picker's row for a typed session name: this bit plus the level's
+/// node.
+const TYPED_ID: u64 = 1 << 59;
 /// Run limits: an HTTP send and a token fetch (OAuth can be slow), a
 /// login (its login command gives up at 60 s), a logout (a file), an index.
 const SEND_TIMEOUT: Duration = Duration::from_secs(120);
@@ -441,6 +455,8 @@ pub enum Item {
     },
     Hit {
         file: String,
+        /// The root it is under (`kg search`'s `repo`, an answer's root).
+        root: String,
         line: u32,
         show: Option<String>,
         snippet: String,
@@ -519,14 +535,22 @@ pub enum Item {
     AskSource {
         text: String,
     },
-    /// The Ply sessions to type `argv` into (Open Kludge, a code hit).
+    /// The Ply sessions to type `argv` into (Open Kludge, a code hit);
+    /// with Ply 2.7.0 the places to open it in. `root`: a hit's root.
     Sessions {
         argv: Vec<String>,
+        root: Option<String>,
     },
     Session {
         name: String,
         attached: bool,
         argv: Vec<String>,
+    },
+    /// One place (Ply 2.7.0): Enter opens the `Sessions` level `of`'s
+    /// command there.
+    Place {
+        of: usize,
+        place: ply::Place,
     },
 }
 
@@ -745,8 +769,18 @@ pub enum Op {
     /// Open Ask Kludge… on the panel's typed text (the root's row).
     Ask,
     FetchAll,
-    /// Open the Ply session level for typing `argv` (a code hit).
-    Pick(Vec<String>),
+    /// Open the Ply session level for `argv` (a code hit under `root`).
+    Pick {
+        argv: Vec<String>,
+        root: Option<String>,
+    },
+    /// Open place row `n`'s command there (Ply 2.7.0).
+    RunIn(usize),
+    /// The same, in a session typed at the picker of node `of`.
+    RunTyped {
+        of: usize,
+        place: ply::Place,
+    },
     /// Type `argv` into Ply session `session`, then bring Plyterm forward.
     TypeInto {
         session: String,
@@ -790,6 +824,8 @@ type ProfileList = (Vec<(String, String)>, Option<String>);
 
 enum Payload {
     Kids(Result<Vec<Built>, String>),
+    /// A Ply 2.7.0 session level: what `ply ls --json` lists.
+    Places(Result<Vec<ply::Session>, String>),
     Profiles(Result<ProfileList, String>),
     Presets(Result<Vec<parse::Preset>, String>),
     Text(Result<(String, bool), String>),
@@ -889,6 +925,14 @@ pub struct KludgeSource {
     pub(crate) ply: Option<Arc<dyn Runner>>,
     /// The Ply session level a code hit opened (child `PICK`).
     picker: Option<usize>,
+    /// A picker's row to highlight once it loaded: (its node, the row).
+    preselect: Option<(usize, usize)>,
+    /// Each picker level's sessions and where a new one would open.
+    picked: HashMap<usize, (Vec<ply::Session>, String)>,
+    /// The row for the name typed at a picker: (its node, the row).
+    typed: Option<(usize, ply::Choice)>,
+    /// Config `run_places`: the place picked last, by root.
+    places: std::collections::BTreeMap<String, String>,
     /// The `http show` detail shown revealed.
     revealed: Option<u64>,
     /// The level `visit` saw last (a Ply session level lists again when
@@ -1002,6 +1046,7 @@ fn top(bin: &str) -> Built {
                 "in one of your Ply sessions",
                 Item::Sessions {
                     argv: vec![bin.to_string()],
+                    root: None,
                 },
             ),
             Built {
@@ -1265,6 +1310,10 @@ impl KludgeSource {
             runs: HashMap::new(),
             ply: None,
             picker: None,
+            preselect: None,
+            picked: HashMap::new(),
+            typed: None,
+            places: std::collections::BTreeMap::new(),
             revealed: None,
             last_level: None,
             clip_curl: None,
@@ -1397,8 +1446,12 @@ impl KludgeSource {
 
     /// A code hit's `Ctrl+Enter`: the Ply session level for typing `argv`,
     /// reached as child `PICK` of the level the panel shows.
-    pub fn set_picker(&mut self, argv: Vec<String>) {
-        let n = self.insert(Built::lazy("Open in Kludge", "", Item::Sessions { argv }));
+    pub fn set_picker(&mut self, argv: Vec<String>, root: Option<String>) {
+        let n = self.insert(Built::lazy(
+            "Open in Kludge",
+            "",
+            Item::Sessions { argv, root },
+        ));
         self.picker = Some(n);
     }
 
@@ -1550,6 +1603,10 @@ impl KludgeSource {
             }
             match (d.target, d.payload) {
                 (Target::Kids(n), Payload::Kids(r)) => self.loaded(n, r),
+                (Target::Kids(n), Payload::Places(r)) => {
+                    let kids = r.map(|sessions| self.picker_rows(n, sessions));
+                    self.loaded(n, kids);
+                }
                 (Target::Kids(n), Payload::Profiles(r)) => {
                     let r = r.map(|(list, active)| {
                         self.active = active.clone();
@@ -1987,7 +2044,7 @@ impl KludgeSource {
                     )
                 });
             }
-            Item::Sessions { argv } => {
+            Item::Sessions { argv, .. } => {
                 let Some(ply) = self.ply.clone() else {
                     self.nodes[n].kids = Kids::Lazy(Load::Ready {
                         kids: Vec::new(),
@@ -1996,6 +2053,10 @@ impl KludgeSource {
                     return;
                 };
                 self.spawn_with(ply, target, wake, move |r| {
+                    // Ply 2.7.0: the places to open it in, never typed.
+                    if ply::ask_version(r, TOOL.log).is_some_and(|v| v >= ply::RUNS) {
+                        return Payload::Places(ply::list(r, TOOL.log));
+                    }
                     let found = cli::ply_sessions(r, &argv, TOOL.log, LIST_TIMEOUT);
                     Payload::Kids(Ok(found
                         .into_iter()
@@ -2555,7 +2616,8 @@ impl KludgeSource {
         if kids.is_empty() {
             return vec![Self::info(empty_line(&self.nodes[n].item), INFO_ID)];
         }
-        kids.iter()
+        let mut rows: Vec<Row> = kids
+            .iter()
             .enumerate()
             .map(|(i, &c)| {
                 let group = !matches!(self.nodes[c].kids, Kids::Leaf);
@@ -2566,7 +2628,15 @@ impl KludgeSource {
                 };
                 self.row(c, group.then_some(i), tag)
             })
-            .collect()
+            .collect();
+        // The sessions a Ply before 2.7.0 lists: typed into, as before.
+        if kids
+            .iter()
+            .any(|&c| matches!(self.nodes[c].item, Item::Session { .. }))
+        {
+            rows.push(Self::info(ply::OLDER, INFO_ID));
+        }
+        rows
     }
 
     /// The loaded leaves under `n` matching `q`, each tagged with the
@@ -2892,6 +2962,7 @@ impl KludgeSource {
             Item::Logout => vec!["Enter log out".into()],
             Item::Profile(_) | Item::ProfileFollow => vec!["Enter use it".into()],
             Item::Session { .. } => vec!["Enter type it there".into()],
+            Item::Place { .. } => vec!["Enter open it there".into()],
             Item::Run { .. } => vec!["Enter run".into()],
             Item::Answer { .. } if self.runs.contains_key(&node.item) => vec![
                 "Enter the answer".into(),
@@ -2948,10 +3019,15 @@ impl KludgeSource {
             | Item::ImportPath { bruno: false, .. } => Some(Op::Run(n)),
             Item::ImportCurl => Some(Op::ImportForm),
             Item::ImportPath { bruno: true, .. } => Some(Op::Link(n)),
-            Item::Hit { file, line, .. } => Some(Op::Pick(vec![
-                self.bin.to_string_lossy().into_owned(),
-                format!("{file}:{line}"),
-            ])),
+            Item::Hit {
+                file, line, root, ..
+            } => Some(Op::Pick {
+                argv: vec![
+                    self.bin.to_string_lossy().into_owned(),
+                    format!("{file}:{line}"),
+                ],
+                root: Some(root.clone()),
+            }),
             _ => None,
         }
     }
@@ -2989,6 +3065,7 @@ impl KludgeSource {
                 attached: *attached,
                 argv: argv.clone(),
             }),
+            Item::Place { .. } => Action::Kludge(Op::RunIn(n)),
             _ => Action::Detail(n as u64),
         }
     }
@@ -3876,6 +3953,137 @@ fn empty_line(item: &Item) -> &'static str {
     }
 }
 
+// ───────── where Kludge opens (`crate::ply`) ─────────
+
+impl KludgeSource {
+    /// Config `run_places` (the place picked last, by root).
+    pub fn set_places(&mut self, p: &std::collections::BTreeMap<String, String>) {
+        self.places.clone_from(p);
+    }
+
+    /// The `Sessions` level `n`'s command and root.
+    fn sessions_of(&self, n: usize) -> Option<(Vec<String>, Option<PathBuf>)> {
+        match &self.nodes.get(n)?.item {
+            Item::Sessions { argv, root } => Some((argv.clone(), root.as_ref().map(PathBuf::from))),
+            _ => None,
+        }
+    }
+
+    /// The key config `run_places` keeps a root's place under.
+    fn place_key(root: Option<&Path>) -> String {
+        format!(
+            "kludge:{}",
+            root.map_or(String::new(), |r| r.to_string_lossy().into_owned())
+        )
+    }
+
+    /// A Ply 2.7.0 session level's rows: the places to open it in, the
+    /// one picked last for the root highlighted.
+    fn picker_rows(&mut self, n: usize, sessions: Vec<ply::Session>) -> Vec<Built> {
+        let Some((_, root)) = self.sessions_of(n) else {
+            return Vec::new();
+        };
+        let base = root.as_deref().map_or("kludge".to_string(), |r| {
+            parse::repo_name(&r.to_string_lossy()).to_string()
+        });
+        let home = self.home.clone();
+        let choices = ply::choices(
+            &sessions,
+            root.as_deref(),
+            &base,
+            false,
+            home.as_deref(),
+            ply::now(),
+        );
+        let key = Self::place_key(root.as_deref());
+        self.preselect = Some((
+            n,
+            ply::preselect(&choices, self.places.get(&key).map(String::as_str)),
+        ));
+        let at = root.as_ref().map_or_else(
+            || "~".to_string(),
+            |r| tilde_path(&r.to_string_lossy(), home.as_deref()),
+        );
+        self.picked.insert(n, (sessions, at));
+        choices
+            .into_iter()
+            .map(|c| {
+                Built::leaf(
+                    &c.text,
+                    &c.hint,
+                    Item::Place {
+                        of: n,
+                        place: c.place,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Enter on place row `n`: true when `ply run` is on its way.
+    pub fn run_in(&mut self, n: usize, wake: &Waker) -> bool {
+        match self.nodes.get(n).map(|x| x.item.clone()) {
+            Some(Item::Place { of, place }) => self.run_at(of, place, wake),
+            _ => false,
+        }
+    }
+
+    /// Open the `Sessions` level `of`'s command in `place`, in a new tab
+    /// from the root (home for Open Kludge), and remember the place for
+    /// the root. True when `ply run` is on its way.
+    pub fn run_at(&mut self, of: usize, place: ply::Place, wake: &Waker) -> bool {
+        let (Some((argv, root)), Some(ply)) = (self.sessions_of(of), self.ply.clone()) else {
+            return false;
+        };
+        if place == ply::Place::Here {
+            return false;
+        }
+        let key = Self::place_key(root.as_deref());
+        let v = place.key();
+        if self.places.get(&key) != Some(&v) {
+            self.places.insert(key.clone(), v.clone());
+            crate::config::try_update(|c| {
+                c.run_places.insert(key, v);
+            });
+        }
+        // `kludge · main.py:20`, or `kludge`.
+        let title = match argv.get(1) {
+            Some(at) => format!("kludge · {}", at.rsplit('/').next().unwrap_or(at.as_str())),
+            None => "kludge".to_string(),
+        };
+        let job = ply::Job {
+            place,
+            // `ply run --cwd` must exist.
+            cwd: root
+                .filter(|r| r.is_dir())
+                .or_else(|| self.home.clone())
+                .unwrap_or_else(|| PathBuf::from("/")),
+            title: title.clone(),
+            keep: false,
+            argv,
+            path: None,
+        };
+        self.status.push(format!("{title}: opening in Ply…"));
+        self.spawn_with(ply, Target::Status, wake, move |r| {
+            Payload::Status(match ply::start(r, TOOL.log, &job) {
+                Ok(st) => format!("{title}: open in Ply {} · tab {}", st.session, st.tab + 1),
+                Err(e) => format!("Ply: {e}"),
+            })
+        });
+        true
+    }
+}
+
+/// `path` with `home` as `~`.
+fn tilde_path(path: &str, home: Option<&Path>) -> String {
+    match home.map(|h| h.to_string_lossy().into_owned()) {
+        Some(h) if !h.is_empty() && (path == h || path.starts_with(&format!("{h}/"))) => {
+            format!("~{}", &path[h.len()..])
+        }
+        _ => path.to_string(),
+    }
+}
+
 impl Source for KludgeSource {
     fn id(&self) -> SourceId {
         SourceId::Kludge
@@ -3935,6 +4143,19 @@ impl Source for KludgeSource {
                 source: SourceId::Kludge,
                 id,
                 ..
+            } if id & TYPED_ID != 0 && id & (ERROR_ID | RUN_ID | REVEAL_ID | ASK_ID) == 0 => {
+                match &self.typed {
+                    Some((n, c)) if *n as u64 == id & !TYPED_ID => Action::Kludge(Op::RunTyped {
+                        of: *n,
+                        place: c.place.clone(),
+                    }),
+                    _ => Action::Nothing,
+                }
+            }
+            Row::Node {
+                source: SourceId::Kludge,
+                id,
+                ..
             } if id & ERROR_ID != 0 => Action::Detail(*id),
             Row::Node {
                 source: SourceId::Kludge,
@@ -3970,6 +4191,21 @@ impl Source for KludgeSource {
         }
         let mut out = Vec::new();
         self.search(n, &q.to_lowercase(), &mut Vec::new(), &mut out);
+        // A picker: the session named as typed (a new one when no session
+        // has that name).
+        if let Some((at, c)) = &self.typed
+            && *at == n
+        {
+            out.push(Row::Node {
+                source: SourceId::Kludge,
+                text: c.text.clone(),
+                hint: c.hint.clone(),
+                tag: String::new(),
+                id: TYPED_ID | n as u64,
+                child: None,
+                dim: false,
+            });
+        }
         // At the top the typed text is a question too: below the menu
         // rows it matches, what Ask Kludge… finds for it.
         if n == 0
@@ -4112,6 +4348,14 @@ impl Source for KludgeSource {
                 self.start_scan(wake);
             }
         }
+        // A name typed at a picker: its row.
+        let q = query.trim();
+        self.typed = match self.picked.get(&n) {
+            Some((sessions, at)) if !q.is_empty() => {
+                ply::typed_choice(q, sessions, at).map(|c| (n, c))
+            }
+            _ => None,
+        };
         if let Item::Query(kind) = self.nodes[n].item {
             self.drive_query(n, kind, query.trim(), wake);
         } else if matches!(self.nodes[n].item, Item::DbTable { .. }) {
@@ -4264,6 +4508,17 @@ impl Source for KludgeSource {
     fn take_status(&mut self) -> Option<String> {
         self.receive();
         self.status.pop()
+    }
+
+    fn take_preselect(&mut self, path: &[usize]) -> Option<usize> {
+        let n = self.resolve(path)?;
+        match self.preselect {
+            Some((at, row)) if at == n => {
+                self.preselect = None;
+                Some(row)
+            }
+            _ => None,
+        }
     }
 
     /// Revealed profile values and an edit do not outlive the panel.

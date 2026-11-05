@@ -298,6 +298,11 @@ pub trait Source {
     fn take_status(&mut self) -> Option<String> {
         None
     }
+    /// The row to highlight in the level at `path` once it loaded (a
+    /// picker's remembered place), taken once.
+    fn take_preselect(&mut self, _path: &[usize]) -> Option<usize> {
+        None
+    }
 }
 
 /// The sources in root order: Clipboard, Notes, Processes, Tatami (when its

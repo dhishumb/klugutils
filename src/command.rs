@@ -124,7 +124,30 @@ pub fn run_input(
     cancel: Option<&AtomicBool>,
     cap: usize,
 ) -> (Option<i32>, Result<Output, Failure>) {
-    let mut child = match spawn(bin, args, input, &[]) {
+    run_full(bin, args, input, &[], timeout, cancel, cap)
+}
+
+/// `run_with`, `env` added to the child's environment (3.16.0: the PATH
+/// `ply run` hands on to an Issei launch).
+pub fn run_env(
+    bin: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    timeout: Duration,
+) -> (Option<i32>, Result<Output, Failure>) {
+    run_full(bin, args, None, env, timeout, None, usize::MAX)
+}
+
+fn run_full(
+    bin: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    env: &[(String, String)],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+    cap: usize,
+) -> (Option<i32>, Result<Output, Failure>) {
+    let mut child = match spawn(bin, args, input, env) {
         Ok(c) => c,
         Err(f) => return (None, Err(f)),
     };
@@ -474,6 +497,14 @@ mod tests {
         assert!(pid > 0);
         assert_eq!(got, "up fake-1\ngot-term\ndone\n");
         assert!(started.elapsed() >= Duration::from_millis(600));
+    }
+
+    #[test]
+    fn run_env_adds_to_the_childs_environment() {
+        let sh = Path::new("/bin/sh");
+        let env = [("PLUCK_T".to_string(), "fake-2".to_string())];
+        let (code, o) = run_env(sh, &["-c", "echo $PLUCK_T"], &env, Duration::from_secs(5));
+        assert_eq!((code, o.unwrap().text.as_str()), (Some(0), "fake-2\n"));
     }
 
     #[test]

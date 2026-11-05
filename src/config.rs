@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{OnceLock, RwLock};
@@ -71,6 +72,11 @@ pub struct Config {
     /// Opens the panel straight into the Artifactory source. Empty (the
     /// default) means off, and a blank value stays blank.
     pub artifactory_hotkey: String,
+    /// Where a run went last (3.16.0), by what it was for: `issei:<slug>`,
+    /// `issei-profile:<name>`, `issei:open`, `kludge:<root>` (`kludge:`
+    /// for Open Kludge) → `ply:<session>` or `here`. The picker highlights
+    /// it, so Enter twice runs it there again. Written by the panel.
+    pub run_places: BTreeMap<String, String>,
     /// The collection the Import curl form (3.11.0) last imported into:
     /// what it offers next time. Empty: none yet (the form asks).
     pub kludge_import_collection: String,
@@ -136,6 +142,7 @@ impl Default for Config {
             kludge_hotkey: String::new(),
             kludge_profile: String::new(),
             kludge_import_collection: String::new(),
+            run_places: BTreeMap::new(),
             issei_hotkey: String::new(),
             issei_path: String::new(),
             artifactory_url: String::new(),

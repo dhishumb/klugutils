@@ -41,6 +41,9 @@ const OUTCOME_AFTER: &str = include_str!("../testdata/issei-restore-outcomes-aft
 const STATES_UNWRITABLE_AFTER: &str =
     include_str!("../testdata/issei-restore-states-unwritable-after.json");
 const ENV_SET: &str = include_str!("../testdata/issei-env-set.json");
+const LIST_18: &str = include_str!("../testdata/issei-list-1.8.json");
+const APP_SET: &str = include_str!("../testdata/issei-app-set.json");
+const APP_SET_INHERIT: &str = include_str!("../testdata/issei-app-set-inherit.json");
 const ENV_UNSET: &str = include_str!("../testdata/issei-env-unset.json");
 
 /// Answers by the call's first words; records every call, what went to
@@ -65,6 +68,17 @@ pub struct Fake {
     /// What `restore --json` answers: JSON, exit 1 when its `errors` are
     /// not empty (1.6.2); anything else is stderr, exit 1 (a store error).
     pub restored: Mutex<&'static str>,
+    /// 1.8.0: `demo-api`'s own env policy, as `app set` left it.
+    pub policy: Mutex<Option<String>>,
+}
+
+/// 1.8.0's `list --json` with `demo-api`'s policy `own` (None: inherit).
+fn list_18(own: Option<&str>) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(LIST_18).unwrap();
+    let app = &mut v[0]["apps"][0];
+    app["env_policy"] = own.map_or(serde_json::Value::Null, |p| p.into());
+    app["env_policy_effective"] = own.unwrap_or("replace").into();
+    v.to_string()
 }
 
 fn out(code: i32, text: &str) -> (Option<i32>, Result<Output, Failure>) {
@@ -128,8 +142,37 @@ impl Runner for Fake {
         if self.old {
             return fail(2, UNKNOWN_VERB);
         }
+        let policy = parse::version(self.version) >= Some(POLICY);
         match a.as_slice() {
+            // 1.8.0: one project (`demo`) whose app has an env policy.
+            ["list", "--json"] if policy => {
+                out(0, &list_18(self.policy.lock().unwrap().as_deref()))
+            }
             ["list", "--json"] => out(0, LIST),
+            [
+                "app",
+                "set",
+                "demo",
+                "demo-api",
+                "--env-policy",
+                p,
+                "--json",
+            ] => {
+                *self.policy.lock().unwrap() = (*p != "inherit").then(|| p.to_string());
+                match *p {
+                    "project-wins" => out(0, APP_SET),
+                    "inherit" => out(0, APP_SET_INHERIT),
+                    _ => out(
+                        0,
+                        &serde_json::json!({"project": "demo", "app": "demo-api",
+                            "env_policy": p, "env_policy_effective": p})
+                        .to_string(),
+                    ),
+                }
+            }
+            ["app", "set", slug, app, ..] => {
+                fail(1, &format!("issei: no app `{app}` in `{slug}`\n"))
+            }
             ["profile", "list", "--json"] => out(0, PROFILES),
             ["story", "list", "--json"] => out(0, STORIES),
             ["story", "show", "DEMO-1", "--json"] => out(0, STORY),
@@ -277,6 +320,7 @@ pub fn fake_with(old: bool, version: &'static str) -> (IsseiSource, Arc<Fake>) {
         dry: Mutex::new(RESTORE_DRY),
         closed: AtomicBool::new(false),
         restored: Mutex::new(RESTORE_RUN),
+        policy: Mutex::new(None),
     });
     let mut k = IsseiSource::with_runner(f.clone(), PathBuf::from("/x/issei"));
     k.home = Some(PathBuf::from("/Users/me"));
@@ -724,7 +768,11 @@ fn a_launch_streams_into_its_view_and_ctrl_k_stops_it_with_sigterm() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let v = view_text(&k, id);
-    assert!(v.starts_with("starting  demo-api:4517\n"), "{v}");
+    // No Ply here: the view says what Ply 2.7.0 would do, then the run.
+    assert!(
+        v.starts_with(&format!("{}\nstarting  demo-api:4517\n", crate::ply::OLDER)),
+        "{v}"
+    );
     assert!(v.contains("demo-api | demo api listening on 127.0.0.1:4517\n"));
     assert!(v.contains("demo-api  up\n"));
     let row = |k: &mut IsseiSource| level(k, &[2, 2]).remove(0);
@@ -735,10 +783,15 @@ fn a_launch_streams_into_its_view_and_ctrl_k_stops_it_with_sigterm() {
     // Enter again shows the same run.
     let r = row(&mut k);
     assert_eq!(start(&mut k, &r), Some(id));
-    assert_eq!(k.stop(id).as_deref(), Some("stopping… (SIGTERM sent)"));
+    assert_eq!(
+        k.stop(id, &waker()).as_deref(),
+        Some("stopping… (SIGTERM sent)")
+    );
     assert!(view_text(&k, id).contains("stopping… SIGTERM sent"));
     assert!(
-        k.stop(id).unwrap().contains("Pluck sends nothing more"),
+        k.stop(id, &waker())
+            .unwrap()
+            .contains("Pluck sends nothing more"),
         "a second Ctrl+k sends nothing"
     );
     let status = status_soon(&mut k);
@@ -822,7 +875,7 @@ fn pre_flight_warnings_offer_ctrl_enter_with_force() {
         k.detail(id).unwrap().title,
         "issei launch demo-web --env local --mode run --force"
     );
-    k.stop(id);
+    k.stop(id, &waker());
     status_soon(&mut k);
 }
 
@@ -859,7 +912,7 @@ fn a_dying_app_fails_the_launch_and_a_prod_launch_asks_twice() {
         ]
     ));
     let id = start(&mut k, prod).expect("the second press launches");
-    k.stop(id);
+    k.stop(id, &waker());
     status_soon(&mut k);
     assert!(called(
         &f,
@@ -884,7 +937,7 @@ fn a_profile_launches_with_its_name() {
         k.detail(id).unwrap().title,
         "issei launch --profile shop-local"
     );
-    k.stop(id);
+    k.stop(id, &waker());
     status_soon(&mut k);
     assert!(called(&f, &["launch", "--profile", "shop-local", "--json"]));
 }
@@ -917,7 +970,7 @@ fn restore_runs_on_a_second_press_and_never_beside_a_launch_of_ours() {
         k.take_status().as_deref(),
         Some("a launch runs here: stop it first (Ctrl+k in its view)")
     );
-    k.stop(lid);
+    k.stop(lid, &waker());
     status_soon(&mut k);
 }
 
@@ -1041,7 +1094,7 @@ fn restore_lists_nothing_open_and_stays_refused_beside_a_launch_of_ours() {
         k.take_status().as_deref(),
         Some("a launch runs here: stop it first (Ctrl+k in its view)")
     );
-    k.stop(lid);
+    k.stop(lid, &waker());
     status_soon(&mut k);
 }
 
@@ -1700,7 +1753,10 @@ fn open_issei_lists_the_ply_sessions_and_types_issei() {
         calls: Mutex::new(Vec::new()),
     }));
     let rows = level(&mut k, &[7]);
-    assert_eq!(texts(&rows), ["work", "side"]);
+    assert_eq!(
+        texts(&rows),
+        ["work", "side", &format!("({})", crate::ply::OLDER)]
+    );
     assert_eq!(
         k.activate(&rows[0]),
         Action::Issei(Op::TypeInto {
@@ -1708,6 +1764,391 @@ fn open_issei_lists_the_ply_sessions_and_types_issei() {
             attached: true,
             argv: vec!["/x/issei".into()],
         })
+    );
+}
+
+// ───────── 3.16.0: where a launch runs (Ply 2.7.0), env policies ─────────
+
+/// What `ply ls --json` lists for these tests (the measured shape): the
+/// project's session `demo` (an idle shell in `demo-shop/api`, and the
+/// tab `ply run` answers with, `RUN`'s pane 1) and another live one.
+const PLY_LS: &str = r#"[{"last_used":0,"live":true,"name":"demo","tabs":[{"active":false,"index":0,"name":"1","panes":[{"cwd":"/Users/me/src/demo-shop/api","focused":false,"id":0,"idle":true,"index":1,"name":"","process":"zsh","title":""}]},{"active":true,"index":1,"name":"2","panes":[{"cwd":"/Users/me/src/demo-shop","focused":true,"id":1,"idle":false,"index":1,"name":"demo-shop · local · run","process":"bash","title":""}]}],"windows_open":1},{"last_used":1762362000,"live":true,"name":"notes","tabs":[{"active":true,"index":0,"name":"1","panes":[{"cwd":"/Users/me/notes","focused":true,"id":3,"idle":true,"index":1,"name":"","process":"zsh","title":""}]}],"windows_open":0}]"#;
+
+/// The fake Issei (`version`) with a fake Ply 2.7.0 listing `ls`.
+fn with_ply(
+    version: &'static str,
+    ply_version: &'static str,
+    ls: &str,
+) -> (IsseiSource, Arc<Fake>, Arc<crate::ply::tests::FakePly>) {
+    let (mut k, f) = fake_with(false, version);
+    let ply = Arc::new(crate::ply::tests::FakePly::new(ply_version, ls));
+    k.ply = Some(ply.clone());
+    // The version known, as the first visit asks it.
+    k.visit(&[], "", &waker());
+    let t = Instant::now();
+    while k.ply_probe.runs().is_none() && t.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    (k, f, ply)
+}
+
+fn node_of_row(r: &Row) -> usize {
+    id_of(r) as usize
+}
+
+/// The footer lines until one holds `want` (2 s at most).
+fn status_with(k: &mut IsseiSource, want: &str) -> String {
+    let t = Instant::now();
+    loop {
+        k.receive();
+        if let Some(s) = k.take_status()
+            && s.contains(want)
+        {
+            return s;
+        }
+        if t.elapsed() > Duration::from_secs(2) {
+            return format!("no status with {want:?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn with_ply_2_7_a_launch_asks_where_and_runs_in_a_new_tab_of_the_projects_session() {
+    let (mut k, f, ply) = with_ply("issei 1.5.0\n", "ply 2.7.0\n", PLY_LS);
+    let launches = level(&mut k, &[2, 2]);
+    assert_eq!(k.keys(&launches[0])[0], "Enter where to run it");
+    let n = node_of_row(&launches[0]);
+    assert_eq!(k.activate(&launches[0]), Action::Issei(Op::Pick(n)));
+    k.set_picker(n);
+    let pick = [2, 2, PICK];
+    let rows = level(&mut k, &pick);
+    assert_eq!(
+        texts(&rows),
+        [
+            "demo · tab 1 · ~/src/demo-shop/api · idle",
+            "notes",
+            "New Ply session demo-shop in ~/src/demo-shop",
+            "Here in Pluck",
+        ]
+    );
+    assert_eq!(
+        k.crumbs(&pick).last().map(String::as_str),
+        Some("Where should this run?")
+    );
+    assert_eq!(k.take_preselect(&pick), Some(0), "nothing kept: the first");
+    assert_eq!(k.take_preselect(&pick), None, "taken once");
+    let Action::Issei(Op::RunIn(place)) = k.activate(&rows[0]) else {
+        panic!("a place")
+    };
+    assert_eq!(k.run_in(place, &waker()), RunIn::Started);
+    assert_eq!(
+        status_with(&mut k, "running in Ply"),
+        "demo-shop · local · run: running in Ply demo · tab 2"
+    );
+    // A new tab, the launch PATH handed on, the launch's human output.
+    let run = ply.calls().into_iter().find(|c| c[0] == "run").unwrap();
+    assert_eq!(&run[..3], ["run", "demo", "--tab"]);
+    assert!(!run.contains(&"--new".to_string()));
+    let title = run.iter().position(|a| a == "--title").unwrap();
+    assert_eq!(run[title + 1], "demo-shop · local · run");
+    assert!(run.contains(&"--keep".to_string()));
+    let tail = run.iter().position(|a| a == "--").unwrap();
+    assert_eq!(
+        run[tail + 1..],
+        [
+            "/x/issei",
+            "launch",
+            "demo-shop",
+            "--env",
+            "local",
+            "--mode",
+            "run"
+        ]
+    );
+    let envs = ply.envs.lock().unwrap().clone();
+    assert_eq!(envs[0][0].0, "PATH");
+    assert!(
+        !calls(&f).iter().any(|c| c[0] == "launch"),
+        "nothing launched here"
+    );
+    assert_eq!(
+        k.places.get("issei:demo-shop").map(String::as_str),
+        Some("ply:demo")
+    );
+    // Run lists it first ("Running in Ply"), and its launch row says so.
+    let top = level(&mut k, &[2]);
+    assert_eq!(texts(&top)[0], "demo-shop · local · run");
+    assert_eq!(hint_of(&top[0]), "in Ply demo · tab 2 · pane 1");
+    assert!(
+        tag_of(&top[0]).starts_with("running "),
+        "{}",
+        tag_of(&top[0])
+    );
+    assert_eq!(k.keys(&top[0]), ["Enter details", "Ctrl+k stop (SIGHUP)"]);
+    assert_eq!(k.activate(&top[0]), Action::Detail(id_of(&top[0])));
+    assert!(detail_text(&mut k, id_of(&top[0])).contains("SIGHUP"));
+    let launches = level(&mut k, &[2, 2]);
+    assert!(tag_of(&launches[0]).starts_with("in Ply · running "));
+    // Ctrl+k: close-pane for that pane, once ls shows it is ours.
+    assert_eq!(
+        k.stop(id_of(&top[0]), &waker()).as_deref(),
+        Some("stopping…")
+    );
+    assert_eq!(
+        status_with(&mut k, "SIGHUP"),
+        "demo-shop · local · run: stopping… (SIGHUP sent through Ply)"
+    );
+    assert!(ply.calls().iter().any(|c| c == &["close-pane", "1"]));
+    // A row that is not a Ply run's is never closed.
+    let closes = || ply.calls().iter().filter(|c| c[0] == "close-pane").count();
+    let before = closes();
+    k.stop(id_of(&launches[0]), &waker());
+    assert_eq!(closes(), before);
+}
+
+#[test]
+fn the_place_picked_last_is_highlighted_and_here_runs_in_the_panel() {
+    let (mut k, f, _ply) = with_ply("issei 1.5.0\n", "ply 2.7.0\n", PLY_LS);
+    let launches = level(&mut k, &[2, 2]);
+    let n = node_of_row(&launches[0]);
+    k.set_picker(n);
+    let pick = [2, 2, PICK];
+    let rows = level(&mut k, &pick);
+    let Action::Issei(Op::RunIn(here)) = k.activate(&rows[3]) else {
+        panic!()
+    };
+    assert_eq!(k.run_in(here, &waker()), RunIn::Here(n));
+    assert_eq!(
+        k.places.get("issei:demo-shop").map(String::as_str),
+        Some("here")
+    );
+    // The panel starts it here (as before 3.16.0).
+    let id = k.start_run(n, false, &waker()).unwrap();
+    k.stop(id, &waker());
+    status_soon(&mut k);
+    assert!(calls(&f).iter().any(|c| c[0] == "launch"));
+    assert!(
+        !view_text(&k, id).contains(crate::ply::OLDER),
+        "Ply 2.7.0 is there: no note"
+    );
+    // Next time: Here in Pluck is highlighted.
+    k.set_picker(n);
+    level(&mut k, &pick);
+    assert_eq!(k.take_preselect(&pick), Some(3));
+}
+
+#[test]
+fn a_prod_launch_in_ply_asks_twice_and_a_typed_name_is_a_new_session() {
+    let (mut k, _f, ply) = with_ply("issei 1.5.0\n", "ply 2.7.0\n", PLY_LS);
+    let launches = level(&mut k, &[2, 2]);
+    let prod = launches
+        .iter()
+        .find(|r| matches!(r, Row::Node { text, .. } if text == "prod · run"))
+        .unwrap();
+    let n = node_of_row(prod);
+    k.set_picker(n);
+    let pick = [2, 2, PICK];
+    let rows = level(&mut k, &pick);
+    assert_eq!(k.keys(&rows[0]), ["Enter run it there (twice: prod)"]);
+    let Action::Issei(Op::RunIn(p)) = k.activate(&rows[1]) else {
+        panic!()
+    };
+    assert_eq!(k.run_in(p, &waker()), RunIn::Wait);
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("prod: Enter again within 3 s to launch in Ply")
+    );
+    assert!(!ply.calls().iter().any(|c| c[0] == "run"));
+    assert_eq!(k.run_in(p, &waker()), RunIn::Started);
+    status_with(&mut k, "running in Ply");
+    assert!(ply.calls().iter().any(|c| c[0] == "run" && c[1] == "notes"));
+    // A name typed at the picker: a new session of that name.
+    let launches = level(&mut k, &[2, 2]);
+    k.set_picker(node_of_row(&launches[0]));
+    level(&mut k, &pick);
+    k.visit(&pick, "my proj", &waker());
+    let rows = k.rows_at(&pick, 0, "my proj");
+    let last = rows.last().unwrap();
+    assert_eq!(
+        texts(std::slice::from_ref(last)),
+        ["New Ply session my-proj in ~/src/demo-shop"]
+    );
+    assert_eq!(k.keys(last), ["Enter run it there"]);
+    let Action::Issei(Op::RunTyped { of, place }) = k.activate(last) else {
+        panic!("{:?}", k.activate(last))
+    };
+    assert_eq!(place, crate::ply::Place::New("my-proj".into()));
+    assert_eq!(k.run_at(of, place, &waker()), RunIn::Started);
+    status_with(&mut k, "running in Ply");
+    let run = ply.calls().into_iter().rfind(|c| c[0] == "run").unwrap();
+    assert_eq!(&run[..4], ["run", "my-proj", "--tab", "--new"]);
+}
+
+#[test]
+fn below_ply_2_7_a_launch_runs_here_and_its_view_says_so() {
+    let (mut k, f, ply) = with_ply("issei 1.5.0\n", "ply 2.6.1\n", "");
+    let launches = level(&mut k, &[2, 2]);
+    let n = node_of_row(&launches[0]);
+    assert_eq!(k.activate(&launches[0]), Action::Issei(Op::Run(n)));
+    assert_eq!(k.keys(&launches[0])[0], "Enter launch");
+    let id = k.start_run(n, false, &waker()).unwrap();
+    let t = Instant::now();
+    while !view_text(&k, id).contains("all up") && t.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(view_text(&k, id).starts_with(crate::ply::OLDER));
+    k.stop(id, &waker());
+    status_soon(&mut k);
+    assert!(calls(&f).iter().any(|c| c[0] == "launch"));
+    assert!(!ply.calls().iter().any(|c| c[0] == "run"));
+    // A picker opened before the version was known: Here in Pluck only.
+    k.set_picker(n);
+    let rows = level(&mut k, &[2, 2, PICK]);
+    assert_eq!(texts(&rows), ["Here in Pluck"]);
+    assert_eq!(hint_of(&rows[0]), crate::ply::OLDER);
+}
+
+#[test]
+fn open_issei_with_ply_2_7_runs_issei_in_a_new_tab() {
+    let (mut k, _f, ply) = with_ply("issei 1.5.0\n", "ply 2.7.0\n", PLY_LS);
+    let rows = level(&mut k, &[7]);
+    assert_eq!(
+        texts(&rows),
+        ["notes", "demo", "New Ply session issei in ~"]
+    );
+    let Action::Issei(Op::RunIn(p)) = k.activate(&rows[0]) else {
+        panic!()
+    };
+    assert_eq!(k.run_in(p, &waker()), RunIn::Started);
+    status_with(&mut k, "running in Ply");
+    let run = ply.calls().into_iter().find(|c| c[0] == "run").unwrap();
+    assert_eq!(&run[..3], ["run", "notes", "--tab"]);
+    assert!(!run.contains(&"--keep".to_string()));
+    assert_eq!(run.last().map(String::as_str), Some("/x/issei"));
+    assert!(!ply.calls().iter().any(|c| c[0] == "send"), "never typed");
+    assert!(k.ply_runs.is_empty(), "not a launch to track");
+}
+
+#[test]
+fn issei_1_8_an_apps_env_policy_is_set_and_a_one_off_one_reaches_the_launch() {
+    let (mut k, f) = fake_with(false, "issei 1.8.0\n");
+    let apps = level(&mut k, &[0, 0]);
+    assert_eq!(texts(&apps), ["demo-api"]);
+    let app = level(&mut k, &[0, 0, 0]);
+    assert_eq!(texts(&app), ["Details", "Env policy: replace (inherited)"]);
+    assert_eq!(
+        k.activate(&app[0]),
+        Action::Detail(id_of(&app[0])),
+        "its details"
+    );
+    assert!(detail_text(&mut k, id_of(&app[0])).contains("env policy  replace (inherited)"));
+    let picks = level(&mut k, &[0, 0, 0, 1]);
+    assert_eq!(
+        texts(&picks),
+        ["replace", "issei-wins", "project-wins", "inherit"]
+    );
+    assert_eq!(tag_of(&picks[3]), "current");
+    let Action::Issei(Op::SetPolicy(p)) = k.activate(&picks[2]) else {
+        panic!()
+    };
+    assert_eq!(
+        k.set_policy(p, &waker()).as_deref(),
+        Some("setting demo-api's env policy to project-wins…")
+    );
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("demo-api: env policy project-wins (set)")
+    );
+    assert!(called(
+        &f,
+        &[
+            "app",
+            "set",
+            "demo",
+            "demo-api",
+            "--env-policy",
+            "project-wins",
+            "--json"
+        ]
+    ));
+    let picks = level(&mut k, &[0, 0, 0, 1]);
+    assert_eq!(tag_of(&picks[2]), "current");
+    assert_eq!(tag_of(&picks[3]), "");
+    assert_eq!(
+        texts(&level(&mut k, &[0, 0, 0]))[1],
+        "Env policy: project-wins (set)"
+    );
+    // The root's search still finds the app (a group now).
+    k.visit_root("", &waker());
+    let hits = k.rows(0, "demo-api");
+    assert!(
+        texts(&hits).contains(&"demo-api".to_string()),
+        "{:?}",
+        texts(&hits)
+    );
+    // The launch row (Run › demo, after the two profiles): the policy it
+    // will use; Ctrl+p a one-off one.
+    let launches = level(&mut k, &[2, 2]);
+    assert!(
+        hint_of(&launches[0]).ends_with(" · env policy project-wins"),
+        "{}",
+        hint_of(&launches[0])
+    );
+    assert!(
+        k.keys(&launches[0])
+            .contains(&"Ctrl+p env policy".to_string())
+    );
+    let id = id_of(&launches[0]);
+    assert_eq!(
+        k.cycle_policy(id).as_deref(),
+        Some("next launch: --env-policy replace (Ctrl+p again for the next one)")
+    );
+    k.cycle_policy(id);
+    let launches = level(&mut k, &[2, 2]);
+    assert!(hint_of(&launches[0]).ends_with(" · env policy issei-wins (one-off)"));
+    let run = k.start_run(id as usize, false, &waker()).unwrap();
+    k.stop(run, &waker());
+    status_soon(&mut k);
+    assert!(called(
+        &f,
+        &[
+            "launch",
+            "demo",
+            "--env",
+            "local",
+            "--mode",
+            "run",
+            "--env-policy",
+            "issei-wins",
+            "--json"
+        ]
+    ));
+    let launches = level(&mut k, &[2, 2]);
+    assert!(!hint_of(&launches[0]).contains("one-off"), "used up");
+    // Round the three and back to the apps' own.
+    for _ in 0..3 {
+        k.cycle_policy(id);
+    }
+    assert_eq!(
+        k.cycle_policy(id).as_deref(),
+        Some("next launch: each app's own env policy")
+    );
+}
+
+#[test]
+fn before_issei_1_8_there_is_no_env_policy() {
+    let (mut k, _f) = fake();
+    let apps = level(&mut k, &[0, 0]);
+    assert!(
+        matches!(&apps[0], Row::Node { child: None, .. }),
+        "a leaf, as before"
+    );
+    let launches = level(&mut k, &[2, 2]);
+    assert!(!hint_of(&launches[0]).contains("env policy"));
+    assert_eq!(
+        k.cycle_policy(id_of(&launches[0])).as_deref(),
+        Some(parse::POLICY_NEWER)
     );
 }
 
@@ -1851,7 +2292,7 @@ fn issei_live_scratch_levels_edits_and_a_launch() {
     let probe = std::net::TcpStream::connect("127.0.0.1:4517").is_ok();
     eprintln!("port 4517 answers while up: {probe}");
     let stopped = Instant::now();
-    eprintln!("{:?}", k.stop(id));
+    eprintln!("{:?}", k.stop(id, &waker()));
     let status = status_soon_long(&mut k);
     eprintln!("down in {} ms: {status:?}", stopped.elapsed().as_millis());
     let v = view_text(&k, id);
@@ -2237,4 +2678,207 @@ fn issei_live_scratch_sigterm() {
     let free = std::net::TcpStream::connect("127.0.0.1:4517").is_err();
     eprintln!(".env restored: {back}; .env.issei.bak left: {bak}; port free: {free}");
     assert!(back && !bak && free);
+}
+
+/// Whether `v` is a scratch path (under the temp dir).
+fn scratch(v: &str) -> bool {
+    let tmp = std::env::temp_dir().to_string_lossy().into_owned();
+    v.starts_with(&tmp) || v.starts_with("/tmp/") || v.starts_with("/private/var/folders/")
+}
+
+/// A `.env` as key → value (never printed).
+fn env_map(p: &Path) -> HashMap<String, String> {
+    std::fs::read_to_string(p)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .collect()
+}
+
+/// 3.16.0, live: the project `demo` launched in a new tab of a scratch Ply
+/// (`ply run`, the first time a new session, then a tab of it), once per
+/// env policy (`Ctrl+p`): its `.env` merged as the policy says while it
+/// runs; the restore at start leaving it alone (its owner, the issei in
+/// the pane, is alive); `Ctrl+k`'s `ply close-pane` (SIGHUP) putting the
+/// `.env` back byte for byte; the held tab closed. Then Kludge's picker
+/// opens `/bin/echo` (standing in for `kludge`) at a file in a new tab.
+///
+/// Refused unless HOME, ISSEI_HOME, XDG_RUNTIME_DIR and PLY_STATE_DIR are
+/// scratch paths and PLUCK_PLY_NO_WINDOW=1. The scratch plyd must have
+/// been started with the same HOME and ISSEI_HOME: a pane gets the
+/// daemon's environment and the caller's PATH. `PLUCK_LIVE_ENV`: the
+/// project's `.env` (fake values: `PORT`, `FAKE_MODE=project-own`,
+/// `PROJECT_ONLY=keepme`, a blank `FAKE_TOKEN`; Issei holds `FAKE_MODE=
+/// from-issei` and `FAKE_TOKEN=fake-tok-1`); `PLUCK_LIVE_ORIGINAL`: a
+/// copy of it.
+#[test]
+#[ignore]
+fn ply_live_scratch_launch_in_a_tab_each_policy_and_close_pane() {
+    for v in ["HOME", "ISSEI_HOME", "XDG_RUNTIME_DIR", "PLY_STATE_DIR"] {
+        let got = std::env::var(v).unwrap_or_default();
+        assert!(scratch(&got), "{v} must be a scratch path");
+    }
+    assert_eq!(
+        std::env::var("PLUCK_PLY_NO_WINDOW").as_deref(),
+        Ok("1"),
+        "no window: one would attach to the user's own Ply"
+    );
+    let env_file = PathBuf::from(std::env::var("PLUCK_LIVE_ENV").unwrap());
+    let original = std::fs::read(std::env::var("PLUCK_LIVE_ORIGINAL").unwrap()).unwrap();
+    assert!(scratch(&env_file.to_string_lossy()));
+    assert_eq!(
+        std::fs::read(&env_file).unwrap(),
+        original,
+        "starts as it was"
+    );
+    let mut k = live();
+    let ply_bin = crate::terminal::Installed::detect().ply.expect("ply");
+    k.ply = Some(Arc::new(Bin(ply_bin.clone())));
+    let w = waker();
+    let wait =
+        |what: &str, secs: u64, k: &mut IsseiSource, ok: &dyn Fn(&mut IsseiSource) -> bool| {
+            let t = Instant::now();
+            while !ok(k) {
+                assert!(t.elapsed() < Duration::from_secs(secs), "{what}");
+                k.visit(&[2], "", &waker());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            eprintln!("{what}: {} ms", t.elapsed().as_millis());
+        };
+    let launches = live_level(&mut k, &[2, 0]);
+    wait("ply's version", 5, &mut k, &|k| {
+        k.ply_probe.runs() == Some(true)
+    });
+    print_rows("demo", &launches[..1]);
+    let n = id_of(&launches[0]) as usize;
+    let item = k.nodes[n].item.clone();
+    assert_eq!(k.activate(&launches[0]), Action::Issei(Op::Pick(n)));
+    let pick = [2, 0, PICK];
+    for (i, policy) in ["replace", "issei-wins", "project-wins"].iter().enumerate() {
+        while k.policy_once.get(&item).map(String::as_str) != Some(*policy) {
+            k.cycle_policy(n as u64);
+        }
+        k.set_picker(n);
+        let rows = live_level(&mut k, &pick);
+        print_rows("where", &rows);
+        let row = if i == 0 {
+            rows.iter()
+                .find(|r| texts(std::slice::from_ref(r))[0].starts_with("New Ply session"))
+        } else {
+            rows.iter()
+                .find(|r| texts(std::slice::from_ref(r))[0].contains(" · idle"))
+        }
+        .expect("the place");
+        let Action::Issei(Op::RunIn(p)) = k.activate(row) else {
+            panic!()
+        };
+        assert_eq!(k.run_in(p, &w), RunIn::Started);
+        let said = status_with(&mut k, "running in Ply");
+        eprintln!("{policy}: {said}");
+        let t = Instant::now();
+        while std::fs::read(&env_file).unwrap_or_default() == original {
+            assert!(t.elapsed() < Duration::from_secs(20), "the .env is written");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Issei writes the file before it starts the app: give it a moment.
+        std::thread::sleep(Duration::from_millis(500));
+        let m = env_map(&env_file);
+        let has = |key: &str, v: &str| m.get(key).map(String::as_str) == Some(v);
+        let ok = match *policy {
+            "replace" => !m.contains_key("PROJECT_ONLY") && has("FAKE_MODE", "from-issei"),
+            "issei-wins" => has("PROJECT_ONLY", "keepme") && has("FAKE_MODE", "from-issei"),
+            _ => {
+                has("PROJECT_ONLY", "keepme")
+                    && has("FAKE_MODE", "project-own")
+                    && has("FAKE_TOKEN", "fake-tok-1")
+            }
+        };
+        let mut keys: Vec<&String> = m.keys().collect();
+        keys.sort();
+        eprintln!("{policy}: running, .env keys {keys:?}, values as the policy says: {ok}");
+        assert!(ok, "{policy}: the merged .env");
+        if i == 0 {
+            let got = restore::at_start_with(&Bin(detect().unwrap()), &|| 0);
+            eprintln!("restore at start beside it: {got:?}");
+            assert!(matches!(got, restore::Auto::Nothing { .. }), "{got:?}");
+            assert_ne!(
+                std::fs::read(&env_file).unwrap(),
+                original,
+                "the restore left the running launch's .env alone"
+            );
+        }
+        let id = PLY_ID | (k.ply_runs.len() - 1) as u64;
+        let top = live_level(&mut k, &[2]);
+        print_rows("run", &top[..1]);
+        assert!(tag_of(&top[0]).starts_with("running "));
+        assert_eq!(k.stop(id, &w).as_deref(), Some("stopping…"));
+        eprintln!("{policy}: {}", status_with(&mut k, "SIGHUP"));
+        let t = Instant::now();
+        while std::fs::read(&env_file).unwrap_or_default() != original {
+            assert!(
+                t.elapsed() < Duration::from_secs(20),
+                "the .env is put back"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        eprintln!(
+            "{policy}: .env back byte for byte {} ms after close-pane",
+            t.elapsed().as_millis()
+        );
+        wait("the row ends", 15, &mut k, &|k| {
+            !k.ply_runs.last().unwrap().running()
+        });
+        let top = live_level(&mut k, &[2]);
+        print_rows("run", &top[..1]);
+        // Held by `--keep` (issei exited), or gone: either way, ended.
+        if matches!(
+            k.ply_runs.last().unwrap().state,
+            crate::ply::PaneState::Held { .. }
+        ) {
+            k.stop(id, &w);
+            eprintln!("{policy}: {}", status_with(&mut k, "tab closed"));
+        }
+    }
+    assert_eq!(std::fs::read(&env_file).unwrap(), original);
+    // Kludge's picker: `/bin/echo` stands in for `kludge`, at a file.
+    let (mut kl, _) = crate::sources::kludge::tests::fake();
+    kl.ply = Some(Arc::new(Bin(ply_bin.clone())));
+    let root = env_file.parent().unwrap().to_string_lossy().into_owned();
+    kl.set_picker(
+        vec!["/bin/echo".into(), format!("{root}/server.js:1")],
+        Some(root.clone()),
+    );
+    let kpick = [3, 0, crate::sources::kludge::PICK];
+    let t = Instant::now();
+    let rows = loop {
+        kl.visit(&kpick, "", &waker());
+        let rows = kl.rows_at(&kpick, 0, "");
+        if rows
+            .iter()
+            .any(|r| matches!(r, Row::Node { dim: false, .. }))
+        {
+            break rows;
+        }
+        assert!(t.elapsed() < Duration::from_secs(5), "Kludge's picker");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    print_rows("kludge where", &rows);
+    let Action::Kludge(crate::sources::kludge::Op::RunIn(p)) = kl.activate(&rows[0]) else {
+        panic!()
+    };
+    assert!(kl.run_in(p, &waker()));
+    let t = Instant::now();
+    let said = loop {
+        if let Some(s) = kl.take_status()
+            && s.contains("in Ply")
+            && !s.contains("opening")
+        {
+            break s;
+        }
+        assert!(t.elapsed() < Duration::from_secs(5), "Kludge's run");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    eprintln!("kludge: {said}");
+    assert!(said.contains("open in Ply"), "{said}");
 }
