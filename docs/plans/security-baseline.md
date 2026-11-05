@@ -352,3 +352,12 @@ shipped it first, so match it):
     and an empty or garbled file.
   - An in-place trim test checks that an open append handle still
     appends after the trim.
+- **Panic hook** (Tatami 1.3.4). Rust's default panic message carries no
+  timestamp, so the trim would drop it as too old. Before the default
+  hook runs, the server installs a hook that writes a stamped
+  `ERROR panic: <message> at <location>` line. Its `catch_unwind` around
+  sessions stays as it is. Trimming works by record: one stamped line
+  plus the unstamped lines after it. A record is kept for 24 hours only
+  when its level field is ERROR or its text contains `panicked at `. An
+  INFO line that merely mentions "ERROR" in its message is kept for one
+  hour, and a test pins that.
