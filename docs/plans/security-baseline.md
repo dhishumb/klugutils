@@ -257,3 +257,63 @@ Report back:
 - numbers for every measurement;
 - every dependency added;
 - every deviation from this plan, and why.
+
+## Addendum A - move to a new Mac (7.0.0, folded into W2)
+
+Pluck's spec is section 2b of its baseline. The contract is recorded in
+pluck `docs/plans/pluck-move-mac.md` (8d59255).
+
+- **`kludge db export <file> [--json]`**
+  - Writes SQLCipher in passphrase mode with the default KDF. The ATTACH
+    key is a bound parameter.
+  - The file is 0600, written as a temp file and renamed into place.
+  - Before success it is verified: reopened with the passphrase, then
+    integrity_check and counts.
+  - An existing `<file>` is refused.
+  - Works while a server runs.
+- **`kludge db import <file> [--replace] [--json]`**
+  - Refused while a server runs.
+  - A wrong passphrase leaves the store untouched.
+  - A store that holds user data is refused unless `--replace`, which
+    keeps the current store as `kludge.db.before-import-<stamp>`, still
+    encrypted.
+  - The import is re-encrypted under this Mac's key.
+  - A fresh store counts as empty.
+- **Passphrase.** Prompted on /dev/tty with echo off (twice for export)
+  when stdin is a terminal; otherwise one line from stdin. At least 12
+  characters, or exit 2. Never argv or env.
+- **Exit codes.** 0 ok, 1 failure, 2 usage. The error strings are pub
+  consts with verbatim tests.
+- **Key invariant.** A new key is minted only for a missing or plaintext
+  store. An encrypted store with no key, or with a key that does not open
+  it, fails with a `kludge db recover` / `db import` hint and never
+  overwrites the item.
+
+## Addendum B - recovery key (7.1.0)
+
+Pluck's spec is section 2c of its baseline (9a440cd). The contract as
+sent to Pluck:
+
+- **Sealing.** Kludge seals the 32-byte key with the `age` crate (a new
+  dependency, flagged) to the recipient in `$DHISHUMB_RECOVERY_PUB`, or
+  else in `~/.config/dhishumb/recovery.pub`.
+  - Output: `<data dir>/db-key.age` and `db-key.age.recipient`, both
+    0600.
+  - Resealed on every store open when the blob is missing or was sealed
+    to another recipient. Log line: `recovery: key sealed to <recipient>`.
+- **`kludge db seal [--check] [--json]`** - `{"recovery":
+  "sealed"|"stale"|"none", "recipient", "sealed_to", "blob"}`. The same
+  line appears in `db list`.
+- **`kludge db recover [--json]`**
+  - Refused while a server runs.
+  - Reads the age secret from /dev/tty with echo off, or as one line on
+    stdin.
+  - Decrypts, proves the key opens the store, then writes it into the
+    Keychain under the account rule. It replaces an item only when that
+    item's key does not open the store.
+  - JSON: `{"account", "changed"}`.
+  - Errors: no sealed key, a wrong secret, a sealed key that does not
+    open this store (all exit 1), and a malformed secret (exit 2).
+- **Tests and proof.** A scratch age pair, sealing, recovery into a
+  second scratch dir, a wrong secret refused. Fake key providers come
+  first; the real Keychain only with the owner's OK.
