@@ -51,6 +51,10 @@ struct Inner {
     key: Option<Key>,
     /// Why there is no `conn`.
     locked: Option<String>,
+    /// Locked before the migration could run: the old plaintext state,
+    /// read (never written) so a hot-swap still finds every session's
+    /// layout instead of giving each adopted pane a tab of its own.
+    legacy: Option<redb::Database>,
 }
 
 /// `LayoutSnapshot` as written by v1.0.0 and earlier (no `cwds`).
@@ -395,15 +399,22 @@ impl Storage {
                     conn: Some(conn),
                     key: Some(key.clone()),
                     locked: None,
+                    legacy: None,
                 };
                 drop(inner);
                 self.after_open(&key);
                 Ok(line)
             }
             Err(e) => {
+                let legacy = self.dir.join(LEGACY_FILE);
+                let legacy = legacy
+                    .exists()
+                    .then(|| redb::Database::open(&legacy).ok())
+                    .flatten();
                 let mut inner = self.inner.lock().unwrap();
                 *inner = Inner {
                     locked: Some(format!("{e:#}")),
+                    legacy,
                     ..Inner::default()
                 };
                 Err(e)
@@ -562,7 +573,10 @@ impl Storage {
     }
 
     pub fn load_layout(&self, name: &str) -> Result<Option<LayoutSnapshot>> {
-        let blob = self.with_db(None, |c| get(c, "layouts", name))?;
+        let blob = match self.legacy_get(LEGACY_LAYOUTS, name) {
+            Some(b) => Some(b),
+            None => self.with_db(None, |c| get(c, "layouts", name))?,
+        };
         blob.map(|b| decode_layout(&b)).transpose()
     }
 
@@ -582,7 +596,11 @@ impl Storage {
     /// the pane still comes back, just without its scrollback — so anything
     /// unrecognised reads as `None` and is overwritten by the next save.
     pub fn load_replay(&self, name: &str) -> Result<Option<ReplaySnapshot>> {
-        let Some(v) = self.with_db(None, |c| get(c, "replays", name))? else {
+        let v = match self.legacy_get(LEGACY_REPLAYS, name) {
+            Some(b) => Some(b),
+            None => self.with_db(None, |c| get(c, "replays", name))?,
+        };
+        let Some(v) = v else {
             return Ok(None);
         };
         let Some(body) = v.strip_prefix(REPLAY_MAGIC) else {
@@ -596,6 +614,16 @@ impl Storage {
                 Ok(None)
             }
         }
+    }
+
+    /// A row from the plaintext state a locked migration left in place.
+    fn legacy_get(&self, def: redb::TableDefinition<&str, &[u8]>, name: &str) -> Option<Vec<u8>> {
+        let inner = self.inner.lock().unwrap();
+        let db = inner.legacy.as_ref()?;
+        let txn = db.begin_read().ok()?;
+        let table = txn.open_table(def).ok()?;
+        let v = table.get(name).ok()??;
+        Some(v.value().to_vec())
     }
 
     pub fn list_session_names(&self) -> Result<Vec<String>> {
@@ -803,6 +831,7 @@ impl Storage {
             conn: Some(conn),
             key: Some(stored.clone()),
             locked: None,
+            legacy: None,
         };
         self.after_open(&stored);
         Ok(format!("recovered: the state is open, {n} sessions"))
@@ -1510,8 +1539,16 @@ mod tests {
         let s = Storage::open_with(dir.path(), refusing, None);
         assert_eq!(s.status().state, "locked");
         assert!(!dir.path().join(DB_FILE).exists());
-        assert_eq!(std::fs::read(&legacy).unwrap(), before);
+        // A hot-swap adopting its panes still finds the layouts and
+        // screens, read from the old file; nothing is written to it.
+        assert!(s.load_layout("alpha").unwrap().is_some());
+        assert_eq!(
+            s.load_replay("alpha").unwrap().unwrap().panes[&PaneId(1)],
+            FAKE_SECRET
+        );
+        s.save_layout("gamma", &layout()).unwrap();
         drop(s);
+        assert_eq!(std::fs::read(&legacy).unwrap(), before);
         // Next start, with a keystore that works: migrated.
         let s = Storage::open_with(dir.path(), keys_in(dir.path()), None);
         assert_eq!(s.status().sessions, 2);
