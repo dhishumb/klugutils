@@ -1877,9 +1877,14 @@ impl HelpSlot {
         (read.tools, read.key)
     }
 
-    /// The embedder's model id (the cache key's second half).
-    pub(crate) fn model_id(&self) -> &str {
-        &self.model_id
+    /// The embedder's model id (the cache key's second half): the
+    /// embedder's current `<backend>:<model>` - it follows a
+    /// reconfigured client - else the id the slot was built with.
+    pub(crate) fn model_id(&self) -> String {
+        self.embedder
+            .name()
+            .map(|(b, m)| format!("{b}:{m}"))
+            .unwrap_or_else(|| self.model_id.clone())
     }
 
     /// Take the live tab help (`note_tab_help` calls it when a tab is
@@ -1927,7 +1932,10 @@ impl HelpSlot {
         // The tools' docs: stat every file, re-read the changed ones (disk
         // wins: an edited doc is in this turn's index).
         let (tools, docs_key) = self.read_docs();
-        let key = format!("{}:{docs_key}", Self::live_key(&live));
+        // The model is part of the key: another model's vectors are
+        // never reused, in memory or from the cache.
+        let model = self.model_id();
+        let key = format!("{}:{docs_key}:{model}", Self::live_key(&live));
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(ix) = st.index.clone()
             && st.live_key == key
@@ -1944,7 +1952,10 @@ impl HelpSlot {
             }
             return ix;
         }
-        let previous = st.index.take();
+        let previous = st
+            .index
+            .take()
+            .filter(|_| st.live_key.ends_with(&format!(":{model}")));
         let mut chunks = corpus_chunks(&live);
         chunks.extend(tool_chunks(&tools));
         let names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
@@ -1984,7 +1995,7 @@ impl HelpSlot {
     }
 
     fn cache_key(&self, sha: &str) -> String {
-        format!("{sha}:{}", self.model_id)
+        format!("{sha}:{}", self.model_id())
     }
 
     fn load_vectors(&self, ix: &HelpIndex) -> bool {

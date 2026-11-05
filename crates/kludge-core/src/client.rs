@@ -874,7 +874,7 @@ fn built_tab_lines(sessions: &[SessionInfo]) -> Vec<String> {
 }
 
 /// The summary lines `kludge server status` prints above the table.
-fn status_lines(st: &ServerStatus) -> Vec<String> {
+pub(crate) fn status_lines(st: &ServerStatus) -> Vec<String> {
     let attached = st.sessions.iter().filter(|s| s.attached).count();
     let detached = st.sessions.len() - attached;
     let threads = if st.threads == 0 {
@@ -882,20 +882,24 @@ fn status_lines(st: &ServerStatus) -> Vec<String> {
     } else {
         st.threads.to_string()
     };
-    let model = match (st.model.state.as_str(), st.model.last_used_secs) {
-        ("none", _) => format!("{} (no in-process model)", st.model.backend),
-        (state, Some(age)) => format!(
-            "{} model {state}, last used {} ago",
+    // `state`'s first line is the state word, the rest one line per
+    // vector table (the wire type unchanged).
+    let mut state_lines = st.model.state.lines();
+    let state = state_lines.next().unwrap_or("");
+    let model = match st.model.last_used_secs {
+        Some(age) => format!(
+            "{}, {state}, last used {} ago",
             st.model.backend,
             format_age(age)
         ),
-        (state, None) => format!("{} model {state} (not used yet)", st.model.backend),
+        None => format!("{}, {state}", st.model.backend),
     };
     let mut out = vec![
         format!("  sessions: {attached} attached, {detached} detached"),
         format!("  embeddings: {model}"),
-        format!("  threads: {threads}"),
     ];
+    out.extend(state_lines.map(|l| format!("    {l}")));
+    out.push(format!("  threads: {threads}"));
     if !st.store.is_empty() {
         out.push(format!("  store: {}", st.store));
     }
@@ -1010,7 +1014,7 @@ mod tests {
                 info(3, false, 0, 1),
             ],
             model: ModelStatus {
-                backend: "bundled".into(),
+                backend: "bundled bge-small-en-v1.5 (384-dim)".into(),
                 state: "resident".into(),
                 last_used_secs: Some(90),
             },
@@ -1025,7 +1029,10 @@ mod tests {
         assert!(built_tab_lines(&[lazy])[0].ends_with("editor git"));
         let lines = status_lines(&st);
         assert!(lines[0].contains("1 attached, 2 detached"));
-        assert!(lines[1].contains("bundled model resident, last used 1m ago"));
+        assert_eq!(
+            lines[1],
+            "  embeddings: bundled bge-small-en-v1.5 (384-dim), resident, last used 1m ago"
+        );
         assert!(lines[2].contains("14"));
         assert_eq!(lines[3], "  store: /home/u/.kludge/kludge.db (65536 bytes)");
         assert_eq!(lines[4], "  index upgraded to 5.1 (5 repos, 2m 10s)");
@@ -1037,5 +1044,26 @@ mod tests {
         let lines = status_lines(&two);
         assert_eq!(lines[4], "  index: up to date (2 roots)");
         assert_eq!(lines[5], "  llm: qwen3-4b resident (metal), 2.4 GB");
+        // The vector tables ride on the state, indented under it.
+        let tables = ServerStatus {
+            model: ModelStatus {
+                backend: "bundled bge-small-en-v1.5 (384-dim)".into(),
+                state: "failed: ort init\nnotes/items  3 rows  768-dim  nomic-embed-text  \
+                        MISMATCH - waiting: ort init"
+                    .into(),
+                last_used_secs: None,
+            },
+            ..two
+        };
+        let lines = status_lines(&tables);
+        assert_eq!(
+            lines[1],
+            "  embeddings: bundled bge-small-en-v1.5 (384-dim), failed: ort init"
+        );
+        assert_eq!(
+            lines[2],
+            "    notes/items  3 rows  768-dim  nomic-embed-text  MISMATCH - waiting: ort init"
+        );
+        assert!(lines[3].starts_with("  threads: "));
     }
 }

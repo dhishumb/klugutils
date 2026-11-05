@@ -635,6 +635,16 @@ fn area_words(n: &Names, area: &str, rest: &[String], cur: &str) -> Vec<String> 
                 },
             ),
         },
+        "embeddings" => match rest.split_first() {
+            None => verb_names(crate::embeddings_cmd::VERBS),
+            Some((verb, rest)) => after_verb(
+                crate::embeddings_cmd::usage_of(verb),
+                rest,
+                cur,
+                |_| Vec::new(),
+                |_, _| Vec::new(),
+            ),
+        },
         "completions" if rest.is_empty() => SHELLS.iter().map(|s| s.to_string()).collect(),
         // Its flags; a file after `--from` is the script's file fallback.
         "fetch-models" if cur.starts_with('-') => crate::fetch_models::FLAGS
@@ -888,6 +898,9 @@ mod tests {
         assert_eq!(candidates(&n, false, &w("completions ")), SHELLS);
         assert_eq!(candidates(&n, false, &w("--tab fi")), ["files"]);
         assert_eq!(candidates(&n, false, &w("db r")), ["rows"]);
+        assert_eq!(candidates(&n, false, &w("embe")), ["embeddings"]);
+        assert_eq!(candidates(&n, false, &w("embeddings ")), ["check"]);
+        assert_eq!(candidates(&n, false, &w("embeddings check -")), ["--json"]);
         assert_eq!(
             candidates(&n, false, &w("db rows t -")),
             ["--prefix", "-n", "--after", "--json"]

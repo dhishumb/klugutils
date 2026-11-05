@@ -21,6 +21,19 @@ pub trait LocalModel: Send + Sync {
 /// Builds a [`LocalModel`]. Runs on its own thread; may take seconds.
 pub type Loader = Arc<dyn Fn() -> Result<Arc<dyn LocalModel>, String> + Send + Sync>;
 
+/// Where "now" comes from: [`system_clock`] in the product, a clock the
+/// test moves otherwise.
+pub type Clock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+/// `Instant::now`.
+pub fn system_clock() -> Clock {
+    Arc::new(Instant::now)
+}
+
+/// How long a failed load stays failed: the next explicit use after this
+/// tries again (an ORT hiccup must not need a server restart).
+pub const RETRY_FAILED_AFTER: Duration = Duration::from_secs(60);
+
 /// Where an in-process model is in its lifecycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelState {
@@ -32,7 +45,8 @@ pub enum ModelState {
     Loading,
     /// In memory; embeds run straight away.
     Resident,
-    /// The last load failed; embeds return its error.
+    /// The last load failed; embeds return its error until
+    /// [`RETRY_FAILED_AFTER`] has passed, then the next use loads again.
     Failed,
 }
 
@@ -40,7 +54,8 @@ enum Slot {
     Unloaded,
     Loading,
     Resident(Arc<dyn LocalModel>),
-    Failed(String),
+    /// The error, and when it happened.
+    Failed(String, Instant),
 }
 
 /// A model slot shared by every consumer of one `EmbeddingClient`.
@@ -53,10 +68,22 @@ pub struct LazyModel {
     /// `Duration::ZERO` keeps the model resident once loaded.
     idle: Duration,
     loads: std::sync::atomic::AtomicU32,
+    clock: Clock,
 }
 
 impl LazyModel {
     pub fn new(label: impl Into<String>, loader: Loader, idle: Duration) -> Arc<Self> {
+        Self::with_clock(label, loader, idle, system_clock())
+    }
+
+    /// [`LazyModel::new`] reading time from `clock` (the failed-load
+    /// retry's clock; the idle reaper is handed its `now`).
+    pub fn with_clock(
+        label: impl Into<String>,
+        loader: Loader,
+        idle: Duration,
+        clock: Clock,
+    ) -> Arc<Self> {
         Arc::new(Self {
             label: label.into(),
             loader,
@@ -65,6 +92,7 @@ impl LazyModel {
             last_used: Mutex::new(Instant::now()),
             idle,
             loads: std::sync::atomic::AtomicU32::new(0),
+            clock,
         })
     }
 
@@ -81,14 +109,14 @@ impl LazyModel {
             Slot::Unloaded => ModelState::Unloaded,
             Slot::Loading => ModelState::Loading,
             Slot::Resident(_) => ModelState::Resident,
-            Slot::Failed(_) => ModelState::Failed,
+            Slot::Failed(..) => ModelState::Failed,
         }
     }
 
     /// The error the last load failed with, while the slot is `Failed`.
     pub fn failure(&self) -> Option<String> {
         match &*self.slot() {
-            Slot::Failed(e) => Some(e.clone()),
+            Slot::Failed(e, _) => Some(e.clone()),
             _ => None,
         }
     }
@@ -106,20 +134,23 @@ impl LazyModel {
         self.loads.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Start a load if nothing is loaded or loading. Never blocks.
+    /// Start a load if nothing is loaded or loading - or the last load
+    /// failed more than [`RETRY_FAILED_AFTER`] ago. Never blocks.
     pub fn begin_load(self: &Arc<Self>) -> ModelState {
         let mut slot = self.slot();
+        let retry = matches!(&*slot, Slot::Failed(_, at)
+            if (self.clock)().saturating_duration_since(*at) >= RETRY_FAILED_AFTER);
         match &*slot {
-            Slot::Unloaded => {
-                *slot = Slot::Loading;
-                drop(slot);
-                self.spawn_load();
-                ModelState::Loading
-            }
-            Slot::Loading => ModelState::Loading,
-            Slot::Resident(_) => ModelState::Resident,
-            Slot::Failed(_) => ModelState::Failed,
+            Slot::Unloaded => {}
+            Slot::Failed(..) if retry => {}
+            Slot::Loading => return ModelState::Loading,
+            Slot::Resident(_) => return ModelState::Resident,
+            Slot::Failed(..) => return ModelState::Failed,
         }
+        *slot = Slot::Loading;
+        drop(slot);
+        self.spawn_load();
+        ModelState::Loading
     }
 
     /// The load runs on its own thread rather than a tokio worker: it is
@@ -145,7 +176,7 @@ impl LazyModel {
                     }
                     Err(e) => {
                         log(&format!("embeddings: loading {} failed: {e}", me.label));
-                        Slot::Failed(e)
+                        Slot::Failed(e, (me.clock)())
                     }
                 };
                 drop(slot);
@@ -153,7 +184,7 @@ impl LazyModel {
                 me.loaded.notify_waiters();
             });
         if let Err(e) = spawned {
-            *self.slot() = Slot::Failed(format!("spawn embed loader: {e}"));
+            *self.slot() = Slot::Failed(format!("spawn embed loader: {e}"), (self.clock)());
             self.loaded.notify_waiters();
         }
     }
@@ -183,7 +214,7 @@ impl LazyModel {
                     // Unloaded between the two reads; go round again.
                 }
                 ModelState::Failed => {
-                    if let Slot::Failed(e) = &*self.slot() {
+                    if let Slot::Failed(e, _) = &*self.slot() {
                         return Err(e.clone());
                     }
                 }
@@ -250,7 +281,7 @@ pub const NOT_RESIDENT: &str = "embedding model not resident";
 
 /// One line to the server log. Under the daemon stderr *is* the log;
 /// in standalone mode it is the terminal the TUI owns, so stay quiet.
-fn log(msg: &str) {
+pub(crate) fn log(msg: &str) {
     use std::io::IsTerminal;
     if !std::io::stderr().is_terminal() {
         eprintln!("{msg}");
@@ -406,5 +437,45 @@ mod tests {
         let e = rt().block_on(m.embed("x")).unwrap_err();
         assert!(e.contains("no model.onnx"));
         assert_eq!(m.state(), ModelState::Failed);
+    }
+
+    /// A failed load stays failed for a minute (every use answers the
+    /// error at once, no load), then the next explicit use loads again -
+    /// here successfully. The clock is the test's.
+    #[test]
+    fn a_failed_load_retries_on_use_after_a_minute() {
+        let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let tries = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let (f, t) = (fail.clone(), tries.clone());
+        let loader: Loader = Arc::new(move || {
+            t.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if f.load(std::sync::atomic::Ordering::SeqCst) {
+                Err("ort: session init failed".to_string())
+            } else {
+                Ok(Arc::new(FakeModel { dims: 4 }) as Arc<dyn LocalModel>)
+            }
+        });
+        let t0 = Instant::now();
+        let now = Arc::new(Mutex::new(t0));
+        let n = now.clone();
+        let clock: Clock = Arc::new(move || *n.lock().unwrap());
+        let m = LazyModel::with_clock("flaky", loader, Duration::ZERO, clock);
+        let r = rt();
+        assert!(r.block_on(m.embed("x")).is_err());
+        assert_eq!(m.state(), ModelState::Failed);
+        *now.lock().unwrap() = t0 + Duration::from_secs(59);
+        assert!(r.block_on(m.embed("x")).unwrap_err().contains("ort"));
+        assert_eq!(m.begin_load(), ModelState::Failed);
+        assert_eq!(
+            tries.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "no retry yet"
+        );
+        fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        *now.lock().unwrap() = t0 + RETRY_FAILED_AFTER;
+        assert_eq!(r.block_on(m.embed("x")).unwrap().len(), 4);
+        assert_eq!(m.state(), ModelState::Resident);
+        assert_eq!(tries.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(m.failure(), None);
     }
 }

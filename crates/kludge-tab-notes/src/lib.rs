@@ -744,7 +744,7 @@ impl NotesTab {
             // Edited: the conflict copy is resolved.
             conflict: false,
         };
-        let embed_input = format!("{title}\n{body}");
+        let embed_input = NoteStore::embed_text(&payload);
         let embed = match self
             .rt
             .block_on(async { self.embedder.embed(&embed_input).await })
@@ -756,6 +756,7 @@ impl NotesTab {
             Ok(v) => v,
             Err(e) => return self.keep_editing(state, format!("serialize - {e}")),
         };
+        let dim = embed.len();
         let row = VectorRow {
             id: id.clone(),
             embedding: embed,
@@ -764,6 +765,7 @@ impl NotesTab {
         if let Err(e) = self.vec.upsert(NOTES_TABLE, &[row]) {
             return self.keep_editing(state, format!("store - {e}"));
         }
+        self.store.record_written(dim);
         self.last_status = Some(format!("note saved: {title}"));
         let decision = payload
             .tags
@@ -1127,7 +1129,7 @@ impl NotesTab {
         // Re-embed `title + body` since save uses the same shape.
         // No semantic change but keeps the embedding aligned with
         // the current content/timestamp.
-        let embed_input = format!("{}\n{}", new_payload.title, new_payload.body_md);
+        let embed_input = NoteStore::embed_text(&new_payload);
         let embed = match self
             .rt
             .block_on(async { self.embedder.embed(&embed_input).await })
@@ -1145,6 +1147,7 @@ impl NotesTab {
                 return;
             }
         };
+        let dim = embed.len();
         let row = VectorRow {
             id: summary.id.clone(),
             embedding: embed,
@@ -1154,6 +1157,7 @@ impl NotesTab {
             self.last_status = Some(format!("pin: save failed: {e}"));
             return;
         }
+        self.store.record_written(dim);
         self.last_status = Some(format!(
             "{} {}",
             if new_payload.pinned {
@@ -1410,12 +1414,13 @@ impl NotesTab {
     /// CAN be reused, but re-embed keeps the code path uniform and
     /// safe against future text mutations).
     fn reembed_and_upsert(&mut self, id: &str, payload: &NotePayload) -> Result<(), String> {
-        let embed_input = format!("{}\n{}", payload.title, payload.body_md);
+        let embed_input = NoteStore::embed_text(payload);
         let embed = self
             .rt
             .block_on(async { self.embedder.embed(&embed_input).await })
             .map_err(|e| format!("embed: {e}"))?;
         let payload_json = serde_json::to_value(payload).map_err(|e| format!("serialize: {e}"))?;
+        let dim = embed.len();
         let row = VectorRow {
             id: id.to_string(),
             embedding: embed,
@@ -1424,6 +1429,7 @@ impl NotesTab {
         self.vec
             .upsert(NOTES_TABLE, &[row])
             .map_err(|e| format!("upsert: {e}"))?;
+        self.store.record_written(dim);
         self.details.insert(id.to_string(), payload.clone());
         self.detail = Some(payload.clone());
         self.after_write();

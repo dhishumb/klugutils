@@ -206,7 +206,42 @@ bumps `last_used`. `spawn_idle_reaper(rt, 30 s)` drops the model once
 `last_used` is older than `idle_unload_minutes` (5; `0` keeps it).
 `begin_load()` never blocks and `embed_if_resident()` never loads — use
 those from anything that must not wait (help modal, code under the
-chat lock). A failed load stays `Failed` until the server restarts.
+chat lock). A failed load stays `Failed` for `RETRY_FAILED_AFTER` (60 s,
+the model's injected `Clock`), then the next explicit use (`embed`,
+`begin_load`) loads again - an ORT hiccup needs no restart (test
+`a_failed_load_retries_on_use_after_a_minute`).
+
+## One client per process, swappable (6.7)
+
+`EmbeddingClient` keeps its backend behind a lock (`Slot { cfg,
+top_network, backend, dim, revalidate_at }`); every method clones the
+backend out and drops the lock before any wait. So every holder of the
+`Arc` - tabs, the chat, `KgEmbedder` (the index), the help corpus -
+reaches the current backend:
+
+- `reconfigure(&cfg)`: a `[router.embeddings]` that differs (its JSON)
+  builds a new backend in place and bumps `generation()` (kludge-core's
+  `Services::sync_embedder`, from `reload_config` and every session's
+  `sync_config`). The old model drops when its in-flight embeds finish.
+- A bundled backend disabled for **missing files** looks again on use,
+  at most every `REVALIDATE_EVERY` (30 s, the injected `Clock`:
+  `new_with_clock`), so `kludge fetch-models` needs no restart; found ->
+  a lazy model (not loaded), `generation()` bumped.
+- `identity()` -> `kludge_storage::vec_meta::ActiveIdentity { backend,
+  model, dim }`: the dimension from the bundled model's `config.json`
+  (`hidden_size`, `bundled::model_dim`) or the fake's, else learned from
+  the first embed of this generation; a disabled client names its
+  configured backend. `written(dim)` is the `VecIdentity` a writer
+  records (`vec/meta`); `state_text()` is `kludge server status`'s word.
+  `model_id()` = `<backend>:<model>` from the identity (the help
+  corpus's cache key; `HelpSlot::model_id` follows a swap through
+  `Embedder::name`).
+- `EmbeddingsRouter` keys its agent vectors by the client's
+  generation, so a swapped model never scores against old vectors.
+- Tests: `embeddings::tests::{identity_names_backend_model_and_dimension,
+  reconfigure_swaps_in_place,
+  a_disabled_bundled_client_finds_the_files_after_they_appear}`;
+  `with_fake_model_named(model, dims)` for the re-embed tests.
 
 Threads: fastembed 4 hardcodes `with_intra_threads(available_parallelism())`,
 so the cap is `ort::init().with_global_thread_pool(intra = threads,

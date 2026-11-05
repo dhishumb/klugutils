@@ -21,6 +21,7 @@
 //! [`EmbeddingClient::embed_if_resident`].
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,6 +31,7 @@ use kludge_config::{
     AgentConfig, Config, EmbeddingBackend, EmbeddingsConfig, NetworkConfig,
     OpenAiCompatEmbedConfig,
 };
+use kludge_storage::vec_meta::{ActiveIdentity, VecIdentity};
 
 use super::router::{MatchInput, RoutingDecision};
 
@@ -37,7 +39,7 @@ use super::router::{MatchInput, RoutingDecision};
 mod bundled;
 pub mod lazy;
 
-pub use lazy::{ModelState, NOT_RESIDENT};
+pub use lazy::{Clock, ModelState, NOT_RESIDENT, system_clock};
 
 /// Status line shown while an in-process model is loading.
 pub const LOADING_STATUS: &str = "embeddings: loading model...";
@@ -45,13 +47,37 @@ pub const LOADING_STATUS: &str = "embeddings: loading model...";
 /// How often the idle reaper checks the model.
 pub const IDLE_REAPER_TICK: Duration = Duration::from_secs(30);
 
-/// Pluggable embedder. Cheap to clone — backends either hold an
-/// `Arc`-wrapped `reqwest::Client` (its connection pool is internally
-/// shared) or an `Arc`-wrapped local model handle.
-#[derive(Clone)]
+/// How often a client disabled for missing bundled model files looks for
+/// them again (on use), so `kludge fetch-models` needs no restart.
+pub const REVALIDATE_EVERY: Duration = Duration::from_secs(30);
+
+/// Pluggable embedder: one per process, every consumer holding the same
+/// `Arc`. The backend sits behind a lock so it can change under them -
+/// [`EmbeddingClient::reconfigure`] on a config reload that changed
+/// `[router.embeddings]`, and a bundled backend disabled for missing
+/// files turning live once they appear - and every holder (tabs, the
+/// chat, the index, the help corpus) reaches the current one. Methods
+/// clone the backend out (an `Arc` / a `reqwest::Client`) and release the
+/// lock before any wait.
 pub struct EmbeddingClient {
+    slot: Mutex<Slot>,
+    clock: Clock,
+    /// Bumped on every backend swap: a cache keyed to one backend (the
+    /// router's agent vectors, a learned dimension) compares it.
+    generation: AtomicU64,
+}
+
+struct Slot {
     cfg: EmbeddingsConfig,
+    /// The top-level `[network]` the backend was built over.
+    top_network: NetworkConfig,
     backend: Backend,
+    /// The vectors' dimension: from the bundled model's `config.json` or
+    /// the fake's, else learned from the first embed of this backend.
+    dim: Option<usize>,
+    /// A bundled backend disabled because its files were missing: when
+    /// to look again.
+    revalidate_at: Option<Instant>,
 }
 
 #[derive(Clone)]
@@ -67,6 +93,89 @@ enum Backend {
     Disabled(String),
 }
 
+/// A built backend, its known dimension, and whether a failure is worth
+/// looking at again (missing bundled files).
+struct Built {
+    backend: Backend,
+    dim: Option<usize>,
+    revalidate: bool,
+}
+
+fn build_backend(cfg: &EmbeddingsConfig, top_network: &NetworkConfig, clock: &Clock) -> Built {
+    let effective_net = top_network.overlay(&cfg.network);
+    let plain = |backend| Built {
+        backend,
+        dim: None,
+        revalidate: false,
+    };
+    match cfg.backend {
+        EmbeddingBackend::Ollama => plain(match build_http(&effective_net, cfg.timeout_ms) {
+            Ok(client) => Backend::Ollama(OllamaBackend {
+                endpoint: cfg.endpoint.clone(),
+                model: cfg.model.clone(),
+                client,
+                extra_headers: effective_net.resolved_headers(),
+            }),
+            Err(e) => Backend::Disabled(format!("ollama embedder init: {e}")),
+        }),
+        EmbeddingBackend::OpenaiCompat => plain(
+            match OpenAiCompatBackend::build(
+                &cfg.openai_compat,
+                &cfg.model,
+                &effective_net,
+                cfg.timeout_ms,
+            ) {
+                Ok(b) => Backend::OpenAi(b),
+                Err(e) => Backend::Disabled(format!("openai-compat embedder init: {e}")),
+            },
+        ),
+        EmbeddingBackend::Bundled => {
+            #[cfg(feature = "bundled-embeddings")]
+            {
+                // Only the cheap file check here — the model itself
+                // loads on the first embed.
+                match bundled::validate(&cfg.bundled, &cfg.model) {
+                    Ok(dir) => Built {
+                        dim: bundled::model_dim(&dir),
+                        backend: Backend::Local(lazy::LazyModel::with_clock(
+                            format!("bundled model {}", cfg.model),
+                            bundled::loader(dir, cfg.bundled.sha256.clone(), cfg.threads),
+                            idle_from_minutes(cfg.idle_unload_minutes),
+                            clock.clone(),
+                        )),
+                        revalidate: false,
+                    },
+                    Err(e) => Built {
+                        backend: Backend::Disabled(format!("bundled embedder init: {e}")),
+                        dim: None,
+                        revalidate: true,
+                    },
+                }
+            }
+            #[cfg(not(feature = "bundled-embeddings"))]
+            {
+                let _ = clock;
+                plain(Backend::Disabled(
+                    "bundled embedder selected but the `bundled-embeddings` feature is not compiled in"
+                        .into(),
+                ))
+            }
+        }
+        EmbeddingBackend::Disabled => {
+            plain(Backend::Disabled("embeddings disabled by config".into()))
+        }
+    }
+}
+
+/// A config's identity for "did `[router.embeddings]` change": its JSON.
+fn cfg_key(cfg: &EmbeddingsConfig, top: &NetworkConfig) -> String {
+    format!(
+        "{}\n{}",
+        serde_json::to_string(cfg).unwrap_or_default(),
+        serde_json::to_string(top).unwrap_or_default()
+    )
+}
+
 impl EmbeddingClient {
     pub fn new(cfg: EmbeddingsConfig) -> Self {
         Self::new_with_network(cfg, &NetworkConfig::default())
@@ -77,51 +186,43 @@ impl EmbeddingClient {
     /// `Config.network` is non-default; today's call sites use
     /// `EmbeddingClient::new` which passes an empty `NetworkConfig`.
     pub fn new_with_network(cfg: EmbeddingsConfig, top_network: &NetworkConfig) -> Self {
-        let effective_net = top_network.overlay(&cfg.network);
-        let backend = match cfg.backend {
-            EmbeddingBackend::Ollama => match build_http(&effective_net, cfg.timeout_ms) {
-                Ok(client) => Backend::Ollama(OllamaBackend {
-                    endpoint: cfg.endpoint.clone(),
-                    model: cfg.model.clone(),
-                    client,
-                    extra_headers: effective_net.resolved_headers(),
-                }),
-                Err(e) => Backend::Disabled(format!("ollama embedder init: {e}")),
-            },
-            EmbeddingBackend::OpenaiCompat => match OpenAiCompatBackend::build(
-                &cfg.openai_compat,
-                &cfg.model,
-                &effective_net,
-                cfg.timeout_ms,
-            ) {
-                Ok(b) => Backend::OpenAi(b),
-                Err(e) => Backend::Disabled(format!("openai-compat embedder init: {e}")),
-            },
-            EmbeddingBackend::Bundled => {
-                #[cfg(feature = "bundled-embeddings")]
-                {
-                    // Only the cheap file check here — the model itself
-                    // loads on the first embed.
-                    match bundled::validate(&cfg.bundled, &cfg.model) {
-                        Ok(dir) => Backend::Local(lazy::LazyModel::new(
-                            format!("bundled model {}", cfg.model),
-                            bundled::loader(dir, cfg.bundled.sha256.clone(), cfg.threads),
-                            idle_from_minutes(cfg.idle_unload_minutes),
-                        )),
-                        Err(e) => Backend::Disabled(format!("bundled embedder init: {e}")),
-                    }
-                }
-                #[cfg(not(feature = "bundled-embeddings"))]
-                {
-                    Backend::Disabled(
-                        "bundled embedder selected but the `bundled-embeddings` feature is not compiled in"
-                            .into(),
-                    )
-                }
-            }
-            EmbeddingBackend::Disabled => Backend::Disabled("embeddings disabled by config".into()),
-        };
-        Self { cfg, backend }
+        Self::new_with_clock(cfg, top_network, system_clock())
+    }
+
+    /// [`Self::new_with_network`] reading time from `clock` (tests move
+    /// it instead of waiting out the revalidate / retry intervals).
+    pub fn new_with_clock(
+        cfg: EmbeddingsConfig,
+        top_network: &NetworkConfig,
+        clock: Clock,
+    ) -> Self {
+        let built = build_backend(&cfg, top_network, &clock);
+        let revalidate_at = built.revalidate.then(|| clock() + REVALIDATE_EVERY);
+        Self {
+            slot: Mutex::new(Slot {
+                cfg,
+                top_network: top_network.clone(),
+                backend: built.backend,
+                dim: built.dim,
+                revalidate_at,
+            }),
+            clock,
+            generation: AtomicU64::new(0),
+        }
+    }
+
+    fn over(cfg: EmbeddingsConfig, backend: Backend, dim: Option<usize>) -> Self {
+        Self {
+            slot: Mutex::new(Slot {
+                cfg,
+                top_network: NetworkConfig::default(),
+                backend,
+                dim,
+                revalidate_at: None,
+            }),
+            clock: system_clock(),
+            generation: AtomicU64::new(0),
+        }
     }
 
     /// [`Self::with_fake_model`] whose load finishes only when the
@@ -130,14 +231,15 @@ impl EmbeddingClient {
     #[doc(hidden)]
     pub fn with_gated_fake_model(idle: Duration) -> (Self, lazy::LoadGate) {
         let gate = lazy::LoadGate::default();
-        let client = Self {
-            cfg: EmbeddingsConfig::default(),
-            backend: Backend::Local(lazy::LazyModel::new(
+        let client = Self::over(
+            EmbeddingsConfig::default(),
+            Backend::Local(lazy::LazyModel::new(
                 "fake model",
                 lazy::gated_loader(gate.clone(), 16),
                 idle,
             )),
-        };
+            Some(16),
+        );
         (client, gate)
     }
 
@@ -146,48 +248,183 @@ impl EmbeddingClient {
     /// that need the lazy-load behaviour without the real ONNX files.
     #[doc(hidden)]
     pub fn with_fake_model(load_delay: Duration, idle: Duration) -> Self {
-        Self {
-            cfg: EmbeddingsConfig::default(),
-            backend: Backend::Local(lazy::LazyModel::new(
+        Self::over(
+            EmbeddingsConfig::default(),
+            Backend::Local(lazy::LazyModel::new(
                 "fake model",
                 lazy::fake_loader(load_delay, 16),
                 idle,
             )),
+            Some(16),
+        )
+    }
+
+    /// A fake model named `model` making `dims`-dim vectors (identity
+    /// `bundled <model> (<dims>-dim)`): tests of the re-embed conversion.
+    #[doc(hidden)]
+    pub fn with_fake_model_named(model: &str, dims: usize) -> Self {
+        let cfg = EmbeddingsConfig {
+            model: model.to_string(),
+            ..EmbeddingsConfig::default()
+        };
+        Self::over(
+            cfg,
+            Backend::Local(lazy::LazyModel::new(
+                format!("fake model {model}"),
+                lazy::fake_loader(Duration::ZERO, dims),
+                Duration::ZERO,
+            )),
+            Some(dims),
+        )
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Slot> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The backend now (and its generation): a bundled backend disabled
+    /// for missing files first looks for them again, at most every
+    /// [`REVALIDATE_EVERY`] - a `stat` (and the model's small
+    /// `config.json` once they are there).
+    fn current(&self) -> (Backend, u64) {
+        let mut s = self.lock();
+        if let Some(at) = s.revalidate_at
+            && (self.clock)() >= at
+        {
+            let built = build_backend(&s.cfg, &s.top_network, &self.clock);
+            if built.revalidate {
+                s.revalidate_at = Some((self.clock)() + REVALIDATE_EVERY);
+                s.backend = built.backend;
+            } else {
+                s.revalidate_at = None;
+                s.backend = built.backend;
+                s.dim = built.dim;
+                self.generation.fetch_add(1, Ordering::SeqCst);
+                lazy::log("embeddings: the bundled model's files are there now");
+            }
+        }
+        (s.backend.clone(), self.generation.load(Ordering::SeqCst))
+    }
+
+    /// Swap in a backend built from `cfg` when it differs from the one in
+    /// use (a config reload changed `[router.embeddings]`). Returns
+    /// whether it swapped. Cheap: a model-file `stat` or an HTTP client
+    /// build, never a load; the old model is dropped once the embeds in
+    /// flight on it finish.
+    pub fn reconfigure(&self, cfg: &EmbeddingsConfig) -> bool {
+        let mut s = self.lock();
+        if cfg_key(cfg, &s.top_network) == cfg_key(&s.cfg, &s.top_network) {
+            return false;
+        }
+        let built = build_backend(cfg, &s.top_network, &self.clock);
+        s.cfg = cfg.clone();
+        s.backend = built.backend;
+        s.dim = built.dim;
+        s.revalidate_at = built.revalidate.then(|| (self.clock)() + REVALIDATE_EVERY);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        lazy::log(&format!(
+            "embeddings: reconfigured to {} {}",
+            label_of(&s.backend),
+            s.cfg.model
+        ));
+        true
+    }
+
+    /// Bumped on every backend swap ([`Self::reconfigure`], missing files
+    /// turning up).
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    /// The `[router.embeddings]` this client was built from.
+    pub fn config(&self) -> EmbeddingsConfig {
+        self.lock().cfg.clone()
+    }
+
+    /// The configured model name.
+    pub fn model(&self) -> String {
+        self.lock().cfg.model.clone()
+    }
+
+    /// What this client's vectors are: backend, model and, once known,
+    /// dimension. Never embeds.
+    ///
+    /// A disabled client names the backend it is configured for (bundled
+    /// with its files missing is still `bundled`), so a store written by
+    /// another model reads as a mismatch while the model is missing too.
+    pub fn identity(&self) -> ActiveIdentity {
+        let (backend, _) = self.current();
+        let s = self.lock();
+        let label = match (&backend, &s.cfg.backend) {
+            (Backend::Disabled(_), EmbeddingBackend::Ollama) => "ollama",
+            (Backend::Disabled(_), EmbeddingBackend::OpenaiCompat) => "openai_compat",
+            (Backend::Disabled(_), EmbeddingBackend::Bundled) => "bundled",
+            (b, _) => label_of(b),
+        };
+        ActiveIdentity {
+            backend: label.to_string(),
+            model: s.cfg.model.clone(),
+            dim: s.dim,
         }
     }
 
-    #[allow(dead_code)]
-    pub fn config(&self) -> &EmbeddingsConfig {
-        &self.cfg
+    /// The `kludge server status` state word: `resident` / `unloaded` /
+    /// `loading` / `failed: <why>` for an in-process model, `remote` for
+    /// an HTTP backend, `disabled: <why>`.
+    pub fn state_text(&self) -> String {
+        match &self.current().0 {
+            Backend::Disabled(why) => format!("disabled: {why}"),
+            Backend::Ollama(_) | Backend::OpenAi(_) => "remote".to_string(),
+            Backend::Local(m) => match m.state() {
+                ModelState::Failed => {
+                    format!("failed: {}", m.failure().unwrap_or_default())
+                }
+                ModelState::Resident => "resident".to_string(),
+                ModelState::Loading => "loading".to_string(),
+                ModelState::Unloaded | ModelState::NoModel => "unloaded".to_string(),
+            },
+        }
+    }
+
+    /// The identity to record beside vectors of `dim` this client just
+    /// wrote.
+    pub fn written(&self, dim: usize) -> VecIdentity {
+        let id = self.identity();
+        VecIdentity::new(id.backend, id.model, dim)
+    }
+
+    /// Learn the dimension from an embed of generation `generation`
+    /// (ignored when the backend changed meanwhile).
+    fn learn(&self, generation: u64, dim: usize) {
+        let mut s = self.lock();
+        if self.generation.load(Ordering::SeqCst) == generation && dim > 0 {
+            s.dim = Some(dim);
+        }
     }
 
     /// `false` when the backend is intentionally off or failed to
     /// initialize. Callers may use this to skip work (e.g. skip RAG
     /// augmentation) instead of issuing a query that's known to fail.
     pub fn is_enabled(&self) -> bool {
-        !matches!(self.backend, Backend::Disabled(_))
+        !matches!(self.current().0, Backend::Disabled(_))
     }
 
     /// Which vectors this client makes: `<backend>:<model>`. Two clients
     /// with the same id make comparable vectors (a cache key's half).
     pub fn model_id(&self) -> String {
-        format!("{}:{}", self.backend_label(), self.cfg.model)
+        let id = self.identity();
+        format!("{}:{}", id.backend, id.model)
     }
 
     /// Short backend name for status output.
     pub fn backend_label(&self) -> &'static str {
-        match &self.backend {
-            Backend::Ollama(_) => "ollama",
-            Backend::OpenAi(_) => "openai_compat",
-            Backend::Local(_) => "bundled",
-            Backend::Disabled(_) => "disabled",
-        }
+        label_of(&self.current().0)
     }
 
     /// Where the in-process model is; `NoModel` for HTTP backends and
     /// for a disabled backend.
     pub fn model_state(&self) -> ModelState {
-        match &self.backend {
+        match &self.current().0 {
             Backend::Local(m) => m.state(),
             _ => ModelState::NoModel,
         }
@@ -197,7 +434,7 @@ impl EmbeddingClient {
     /// HTTP backend, or an in-process model already in memory. False
     /// when disabled.
     pub fn is_resident(&self) -> bool {
-        match &self.backend {
+        match &self.current().0 {
             Backend::Ollama(_) | Backend::OpenAi(_) => true,
             Backend::Local(m) => m.state() == ModelState::Resident,
             Backend::Disabled(_) => false,
@@ -208,7 +445,7 @@ impl EmbeddingClient {
     /// message (missing model files name `kludge fetch-models`), or the
     /// in-process model's failed load. `None` when embeds can run.
     pub fn unavailable_reason(&self) -> Option<String> {
-        match &self.backend {
+        match &self.current().0 {
             Backend::Disabled(msg) => Some(msg.clone()),
             Backend::Local(m) => m.failure(),
             _ => None,
@@ -222,7 +459,7 @@ impl EmbeddingClient {
 
     /// Time since the in-process model was last used; `None` without one.
     pub fn last_used_age(&self) -> Option<Duration> {
-        match &self.backend {
+        match &self.current().0 {
             Backend::Local(m) => Some(m.last_used_age()),
             _ => None,
         }
@@ -230,7 +467,7 @@ impl EmbeddingClient {
 
     /// Completed model loads so far (0 for HTTP backends). For tests.
     pub fn load_count(&self) -> u32 {
-        match &self.backend {
+        match &self.current().0 {
             Backend::Local(m) => m.load_count(),
             _ => 0,
         }
@@ -240,7 +477,7 @@ impl EmbeddingClient {
     /// loaded or loading, and report where it stands. Never blocks —
     /// this is what code under the chat lock calls instead of `embed`.
     pub fn begin_load(&self) -> ModelState {
-        match &self.backend {
+        match &self.current().0 {
             Backend::Local(m) => m.begin_load(),
             _ => ModelState::NoModel,
         }
@@ -250,18 +487,16 @@ impl EmbeddingClient {
     /// `now`. Returns true when it unloaded. The reaper calls this; tests
     /// pass a future `now` instead of waiting.
     pub fn unload_if_idle(&self, now: Instant) -> bool {
-        match &self.backend {
+        match &self.lock().backend {
             Backend::Local(m) => m.unload_if_idle(now),
             _ => false,
         }
     }
 
-    /// Check for an idle model every `tick` on `rt` and unload it. A no-op
-    /// for backends without a model; stops once the client is dropped.
+    /// Check for an idle model every `tick` on `rt` and unload it (a
+    /// no-op while the backend holds no model: it may swap to one);
+    /// stops once the client is dropped.
     pub fn spawn_idle_reaper(self: &Arc<Self>, rt: &tokio::runtime::Handle, tick: Duration) {
-        if !matches!(self.backend, Backend::Local(_)) {
-            return;
-        }
         let weak = Arc::downgrade(self);
         rt.spawn(async move {
             let mut iv = tokio::time::interval(tick);
@@ -278,21 +513,38 @@ impl EmbeddingClient {
     /// resident. Waits for that load — call it from a worker, never from
     /// code holding the chat lock.
     pub async fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
-        match &self.backend {
+        let (backend, generation) = self.current();
+        let v = match &backend {
             Backend::Ollama(b) => b.embed(text).await,
             Backend::OpenAi(b) => b.embed(text).await,
             Backend::Local(m) => m.embed(text).await,
             Backend::Disabled(msg) => Err(msg.clone()),
-        }
+        }?;
+        self.learn(generation, v.len());
+        Ok(v)
     }
 
     /// Embed only if that needs no model load; otherwise
     /// `Err(NOT_RESIDENT)`. HTTP backends always embed.
     pub async fn embed_if_resident(&self, text: &str) -> Result<Vec<f32>, String> {
-        match &self.backend {
-            Backend::Local(m) => m.embed_if_resident(text).await,
+        let (backend, generation) = self.current();
+        match &backend {
+            Backend::Local(m) => {
+                let v = m.embed_if_resident(text).await?;
+                self.learn(generation, v.len());
+                Ok(v)
+            }
             _ => self.embed(text).await,
         }
+    }
+}
+
+fn label_of(b: &Backend) -> &'static str {
+    match b {
+        Backend::Ollama(_) => "ollama",
+        Backend::OpenAi(_) => "openai_compat",
+        Backend::Local(_) => "bundled",
+        Backend::Disabled(_) => "disabled",
     }
 }
 
@@ -527,6 +779,10 @@ impl EmbeddingsRouter {
         if config.agents.is_empty() {
             return None;
         }
+        // The agents' vectors are the backend's: keyed by its generation,
+        // so a reconfigured embedder never scores against old vectors.
+        let generation = self.client.generation();
+        let key = |name: &str| format!("{generation}\0{name}");
         let prompt_embed = self.client.embed(input.prompt).await.ok()?;
         *self.last_prompt.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((input.prompt.to_string(), prompt_embed.clone()));
@@ -536,15 +792,14 @@ impl EmbeddingsRouter {
                 .cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&agent.name);
+                .contains_key(&key(&agent.name));
             if needs {
                 // Never hold the cache lock across the await.
                 let text = agent_text(agent);
                 let emb = self.client.embed(&text).await.ok()?;
-                self.cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(agent.name.clone(), emb);
+                let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.retain(|k, _| k.starts_with(&format!("{generation}\0")));
+                cache.insert(key(&agent.name), emb);
             }
         }
 
@@ -555,7 +810,7 @@ impl EmbeddingsRouter {
                 .iter()
                 .filter_map(|a| {
                     cache
-                        .get(&a.name)
+                        .get(&key(&a.name))
                         .map(|e| (a.name.clone(), cosine(&prompt_embed, e) * a.weight))
                 })
                 .collect()
@@ -649,6 +904,11 @@ impl KgEmbedder {
 }
 
 impl kludge_kg::Embedder for KgEmbedder {
+    fn name(&self) -> Option<(String, String)> {
+        let id = self.client.identity();
+        Some((id.backend, id.model))
+    }
+
     fn embed(&self, text: &str) -> Result<Vec<f32>, String> {
         let client = self.client.clone();
         let text = text.to_string();
@@ -668,5 +928,118 @@ impl kludge_kg::Embedder for KgEmbedder {
 
     fn unavailable_reason(&self) -> Option<String> {
         self.client.unavailable_reason()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    fn cfg(backend: EmbeddingBackend, model: &str) -> EmbeddingsConfig {
+        EmbeddingsConfig {
+            backend,
+            model: model.into(),
+            endpoint: "http://127.0.0.1:9".into(),
+            ..EmbeddingsConfig::default()
+        }
+    }
+
+    /// The identity names the backend and model; the dimension is the
+    /// fake's (known before any embed) and an embed confirms it.
+    #[test]
+    fn identity_names_backend_model_and_dimension() {
+        let c = EmbeddingClient::with_fake_model_named("bge-small-en-v1.5", 384);
+        let id = c.identity();
+        assert_eq!(
+            (id.backend.as_str(), id.model.as_str(), id.dim),
+            ("bundled", "bge-small-en-v1.5", Some(384))
+        );
+        assert_eq!(id.label(), "bundled bge-small-en-v1.5 (384-dim)");
+        assert_eq!(rt().block_on(c.embed("x")).unwrap().len(), 384);
+        assert_eq!(
+            c.written(384).label(),
+            "bundled bge-small-en-v1.5 (384-dim)"
+        );
+        // An HTTP backend's dimension is unknown until it embeds.
+        let h = EmbeddingClient::new(cfg(EmbeddingBackend::Ollama, "nomic-embed-text"));
+        assert_eq!(h.identity().dim, None);
+        assert_eq!(
+            h.identity().label(),
+            "ollama nomic-embed-text (dim unknown)"
+        );
+    }
+
+    /// A changed `[router.embeddings]` swaps the backend under every
+    /// holder of the `Arc` and bumps the generation; the same config is a
+    /// no-op.
+    #[test]
+    fn reconfigure_swaps_in_place() {
+        let c = Arc::new(EmbeddingClient::new(cfg(EmbeddingBackend::Disabled, "x")));
+        let holder = c.clone();
+        assert!(!holder.is_enabled());
+        assert!(!c.reconfigure(&cfg(EmbeddingBackend::Disabled, "x")));
+        assert_eq!(c.generation(), 0);
+        assert!(c.reconfigure(&cfg(EmbeddingBackend::Ollama, "nomic-embed-text")));
+        assert_eq!(holder.generation(), 1);
+        assert!(holder.is_enabled());
+        assert_eq!(holder.model_id(), "ollama:nomic-embed-text");
+        assert!(!c.reconfigure(&cfg(EmbeddingBackend::Ollama, "nomic-embed-text")));
+        assert!(c.reconfigure(&cfg(EmbeddingBackend::Ollama, "mxbai-embed-large")));
+        assert_eq!(holder.model(), "mxbai-embed-large");
+        assert_eq!(holder.generation(), 2);
+    }
+
+    /// Bundled with no model files is disabled; once `kludge
+    /// fetch-models` puts them there, the next use after 30 s finds them
+    /// (the clock is the test's) - no restart - and the dimension comes
+    /// from the model's `config.json`.
+    #[cfg(feature = "bundled-embeddings")]
+    #[test]
+    fn a_disabled_bundled_client_finds_the_files_after_they_appear() {
+        let dir = std::env::temp_dir().join(format!(
+            "kludge-embed-revalidate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut c = cfg(EmbeddingBackend::Bundled, "bge-small-en-v1.5");
+        c.bundled.model_dir = dir.display().to_string();
+        let t0 = Instant::now();
+        let now = Arc::new(Mutex::new(t0));
+        let n = now.clone();
+        let clock: Clock = Arc::new(move || *n.lock().unwrap());
+        let client = EmbeddingClient::new_with_clock(c, &NetworkConfig::default(), clock);
+        let why = client.unavailable_reason().unwrap();
+        assert!(why.contains("kludge fetch-models"), "{why}");
+        // The files land.
+        let model = dir.join("bge-small-en-v1.5");
+        std::fs::create_dir_all(&model).unwrap();
+        std::fs::write(model.join("model.onnx"), b"onnx").unwrap();
+        std::fs::write(model.join("config.json"), br#"{"hidden_size": 384}"#).unwrap();
+        // Not looked at again within 30 s.
+        *now.lock().unwrap() = t0 + Duration::from_secs(29);
+        assert!(!client.is_enabled());
+        assert_eq!(client.generation(), 0);
+        *now.lock().unwrap() = t0 + REVALIDATE_EVERY;
+        assert!(client.is_enabled());
+        assert_eq!(client.unavailable_reason(), None);
+        assert_eq!(client.generation(), 1);
+        assert_eq!(
+            client.model_state(),
+            ModelState::Unloaded,
+            "found, not loaded"
+        );
+        assert_eq!(client.identity().dim, Some(384));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

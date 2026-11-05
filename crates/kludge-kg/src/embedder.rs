@@ -14,6 +14,12 @@ pub trait Embedder: Send + Sync {
     /// Why nothing can be embedded (a disabled backend, a failed model
     /// load), when that is so.
     fn unavailable_reason(&self) -> Option<String>;
+    /// Which embedder this is, `(backend, model)`: recorded beside the
+    /// vectors it writes (`vec/meta`), so a store written by another
+    /// model is found. `None` (the default): unnamed, nothing recorded.
+    fn name(&self) -> Option<(String, String)> {
+        None
+    }
 }
 
 /// A deterministic fake for tests and probes: 64 dimensions, each word
@@ -62,6 +68,9 @@ impl Embedder for HashEmbedder {
     }
     fn unavailable_reason(&self) -> Option<String> {
         None
+    }
+    fn name(&self) -> Option<(String, String)> {
+        Some(("hash".into(), format!("hash-{HASH_DIM}")))
     }
 }
 

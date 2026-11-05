@@ -19,6 +19,7 @@ mod mask;
 mod opening;
 mod sqlite_store;
 mod traits;
+pub mod vec_meta;
 
 pub use cloud_creds::{
     CLOUD_CREDS_TABLE, CLOUD_VALKEY_AWS_TABLE, CLOUD_VALKEY_TABLE, HTTP_HISTORY_BODY_TABLE,
@@ -43,9 +44,10 @@ pub use mask::{Masked, Shown, mask_value, shown_value};
 pub use opening::{OpenedStore, open, open_at};
 pub use sqlite_store::{SCHEMA_VERSION, SqliteStore, default_db_path};
 pub use traits::{
-    CompactReport, KvHandle, KvStore, SearchHit, StorageError, StorageResult, TableStats, TextHit,
-    TextSearch, VectorHandle, VectorRow, VectorStore,
+    CompactReport, KvHandle, KvStore, Replaced, SearchHit, StorageError, StorageResult, TableStats,
+    TextHit, TextSearch, VectorHandle, VectorRow, VectorStore,
 };
+pub use vec_meta::{VEC_META_TABLE, VecIdentity};
 
 #[cfg(test)]
 mod guard_tests {

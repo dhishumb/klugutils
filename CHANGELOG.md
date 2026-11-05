@@ -6,6 +6,54 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `kludge embeddings check [--json]`: builds the embedder from
+  `[router.embeddings]`, embeds one probe and compares every vector table
+  with it - the embedder (`bundled bge-small-en-v1.5 (384-dim)`), the
+  probe's time (a model load included), each table's rows, dimension and
+  the model that wrote it, and a verdict. Exit 1 on a failure or a
+  mismatch, with the fix in one line (`kludge fetch-models`, a config
+  edit, or the server's own re-embed). Read-only; in the completions.
+- `kludge server status` names the embedder and why it can't embed:
+  `embeddings: bundled bge-small-en-v1.5 (384-dim), resident | unloaded
+  | failed: <reason> | disabled: <reason>`, then one line per vector
+  table (`notes/items  3 rows  768-dim  nomic-embed-text  MISMATCH -
+  re-embedding` / `... ok`). `kludge db list` shows each vector table's
+  dimension and model.
+
+### Fixed
+
+- Every vector search found nothing on a store written by another
+  embedder (notes embedded with `nomic-embed-text`, 768-dim, searched
+  with the bundled `bge-small-en-v1.5`, 384-dim: `'notes/items' holds
+  768-dim embeddings, the query has 384`), and `kludge notes import` /
+  `kludge kg index` skip unchanged items, so nothing ever re-embedded
+  them. kludge now records which model wrote each vector table, and the
+  server re-embeds a table another model wrote by itself, in the
+  background - at start, after a config change to `[router.embeddings]`,
+  and when the model becomes available: the notes from their text,
+  swapped in one transaction (no note is ever lost), the code index root
+  by root (`index: re-embedding (1/3)` on the status row). A change
+  between two models of the same size (whose searches ran but ranked
+  garbage) re-embeds too. Meanwhile a search says `re-embedding for
+  <model>: n/m`.
+- The server's embedder no longer needs a restart: a saved config that
+  changes `[router.embeddings]` (Settings, `!reload`, `kludge config
+  import`) swaps it for every tab, the chat and the index; a bundled
+  model whose files were missing at start is found within 30 s of
+  `kludge fetch-models` (which now says so); a model that failed to load
+  is tried again on the next use a minute later.
+
+### Upgrading
+
+- A store whose vectors another embedder wrote re-embeds by itself on
+  the first start of this release (the status row and `kludge server
+  status` show the progress); nothing to run. Tables written before
+  this release carry no record of their model: one whose dimension is
+  the active model's is assumed to be its vectors and recorded, not
+  re-embedded.
+
 ## [6.7.0] — 2026-11-04
 
 Upgrading: `git fetch --tags && git checkout v6.7.0 && ./scripts/install.sh --upgrade && kludge server restart`.

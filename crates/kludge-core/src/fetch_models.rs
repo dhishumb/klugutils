@@ -123,6 +123,14 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
     )) {
         Ok(()) => {
             eprintln!("fetch-models: extracted into {}", dest_dir.display());
+            eprintln!(
+                "fetch-models: {}",
+                after_fetch_line(
+                    crate::server::server_running(),
+                    &cfg.router.embeddings,
+                    &model
+                )
+            );
             Ok(())
         }
         Err(e) => Err(eyre!(
@@ -169,6 +177,33 @@ fn print_help() {
 
 /// Whether `<dest_dir>/<marker>` is there already (and `force` is off),
 /// saying so.
+/// What happens next with the model just fetched: a running server whose
+/// `[router.embeddings]` is bundled with this model finds the files on
+/// its next search (a disabled bundled embedder looks again every 30 s,
+/// on use); one configured otherwise follows a config change (a reload
+/// rebuilds its embedder); with no server, the next start uses them.
+pub(crate) fn after_fetch_line(
+    server_running: bool,
+    cfg: &kludge_config::EmbeddingsConfig,
+    fetched: &str,
+) -> String {
+    if !server_running {
+        return "the server uses it when it starts".into();
+    }
+    if !matches!(cfg.backend, kludge_config::EmbeddingBackend::Bundled) {
+        return "set [router.embeddings] backend = \"bundled\" to use it (kludge config edit; \
+                the running server follows the change)"
+            .into();
+    }
+    if cfg.model != fetched {
+        return format!(
+            "set [router.embeddings] model = \"{fetched}\" to use it (kludge config edit; \
+             the running server follows the change)"
+        );
+    }
+    "the running server picks it up on its next search".into()
+}
+
 fn already_present(dest_dir: &Path, marker: &str, force: bool) -> bool {
     let p = dest_dir.join(marker);
     let there = p.exists() && !force;
@@ -735,6 +770,29 @@ mod tests {
         .unwrap();
         assert_eq!(std::fs::read(raw.join("out/model.gguf")).unwrap(), model);
         assert!(p.exists() && q.exists());
+    }
+
+    #[test]
+    fn the_closing_line_says_what_happens_next() {
+        let mut cfg = kludge_config::EmbeddingsConfig {
+            backend: kludge_config::EmbeddingBackend::Bundled,
+            model: "bge-small-en-v1.5".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            super::after_fetch_line(true, &cfg, "bge-small-en-v1.5"),
+            "the running server picks it up on its next search"
+        );
+        assert_eq!(
+            super::after_fetch_line(false, &cfg, "bge-small-en-v1.5"),
+            "the server uses it when it starts"
+        );
+        assert!(super::after_fetch_line(true, &cfg, "other").contains("model = \"other\""));
+        cfg.backend = kludge_config::EmbeddingBackend::Ollama;
+        assert!(
+            super::after_fetch_line(true, &cfg, "bge-small-en-v1.5")
+                .contains("backend = \"bundled\"")
+        );
     }
 
     #[test]

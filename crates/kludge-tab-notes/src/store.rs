@@ -64,9 +64,35 @@ impl NoteStore {
         list_payloads(&*self.vec)
     }
 
-    /// The text a note is embedded from.
+    /// The text a note is embedded from: every writer (the editor, the
+    /// importer, the vault, the server's re-embed conversion) uses this.
     pub(crate) fn embed_text(p: &NotePayload) -> String {
         format!("{}\n{}", p.title, p.body_md)
+    }
+
+    /// [`NoteStore::embed_text`] of a stored payload (JSON as the vector
+    /// table holds it). A row that is not a whole note (an older shape)
+    /// gives the same `title \n body_md` from its fields; `None` when it
+    /// has neither.
+    pub fn embed_text_of(payload: &serde_json::Value) -> Option<String> {
+        if let Ok(p) = serde_json::from_value::<NotePayload>(payload.clone()) {
+            return Some(Self::embed_text(&p));
+        }
+        let field = |k: &str| payload.get(k).and_then(|v| v.as_str());
+        let (title, body) = (field("title"), field("body_md"));
+        (title.is_some() || body.is_some())
+            .then(|| format!("{}\n{}", title.unwrap_or(""), body.unwrap_or("")))
+    }
+
+    /// Record the embedder beside the notes' vectors (`vec/meta`) after
+    /// a write of `dim`-dim vectors: a store later read with another
+    /// model is found and re-embedded.
+    pub(crate) fn record_written(&self, dim: usize) {
+        let _ = kludge_storage::vec_meta::record(
+            self.kv.as_ref(),
+            NOTES_TABLE,
+            &self.embedder.written(dim),
+        );
     }
 
     /// Embed `p` (blocks on the runtime).
@@ -99,7 +125,9 @@ impl NoteStore {
         }
         self.vec
             .upsert(NOTES_TABLE, &rows)
-            .map_err(|e| format!("upsert: {e}"))
+            .map_err(|e| format!("upsert: {e}"))?;
+        self.record_written(rows[0].embedding.len());
+        Ok(())
     }
 
     /// Move a note to the trash: the payload goes to `notes/trash`, the
@@ -232,4 +260,39 @@ pub(crate) fn image_id(bytes: &[u8]) -> String {
 pub(crate) fn text_hash(text: &str) -> String {
     let digest = Sha256::digest(text.as_bytes());
     digest.iter().take(16).map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod identity_tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::test_support::{MemKv, MemVec, store_over};
+
+    /// A note save records which embedder wrote the vectors, and the
+    /// conversion's text of a stored payload is the save path's.
+    #[test]
+    fn a_save_records_the_embedder() {
+        let kv = Arc::new(MemKv::default());
+        let (store, _rt) = store_over(kv.clone(), Arc::new(MemVec::default()));
+        assert_eq!(
+            kludge_storage::vec_meta::recorded(kv.as_ref(), NOTES_TABLE),
+            None
+        );
+        let p = crate::graph::tests::note("Sourdough", "feed it daily", &[]);
+        store.upsert("n1", &p).unwrap();
+        let id = kludge_storage::vec_meta::recorded(kv.as_ref(), NOTES_TABLE).unwrap();
+        assert_eq!(id.backend, "bundled");
+        assert_eq!(id.dim, 16);
+        let json = serde_json::to_value(&p).unwrap();
+        assert_eq!(
+            NoteStore::embed_text_of(&json).as_deref(),
+            Some(NoteStore::embed_text(&p).as_str())
+        );
+        assert_eq!(
+            NoteStore::embed_text_of(&serde_json::json!({"title": "T"})).as_deref(),
+            Some("T\n")
+        );
+        assert_eq!(NoteStore::embed_text_of(&serde_json::json!({"x": 1})), None);
+    }
 }

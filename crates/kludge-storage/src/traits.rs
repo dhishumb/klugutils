@@ -240,6 +240,55 @@ pub trait VectorStore: Send + Sync {
     fn list(&self, table: &str, limit: usize) -> StorageResult<Vec<(String, serde_json::Value)>>;
     fn count(&self, table: &str) -> StorageResult<usize>;
     fn clear(&self, table: &str) -> StorageResult<()>;
+
+    /// The names of every vector table (empty for a backend that can't
+    /// list them).
+    fn vector_tables(&self) -> StorageResult<Vec<String>> {
+        Ok(Vec::new())
+    }
+
+    /// `table`'s embedding dimension; `None` when there is no such
+    /// vector table (or the backend can't tell).
+    fn dim(&self, _table: &str) -> StorageResult<Option<usize>> {
+        Ok(None)
+    }
+
+    /// Re-embed `table` in one step: every row gets the vector `rows`
+    /// holds for it, at `identity.dim` (the vec0 table is recreated at
+    /// that dimension), and `identity` is recorded - all or nothing. A
+    /// row is only taken when `rows` holds it with the payload stored
+    /// now; otherwise nothing is written and the ids that need a fresh
+    /// embed come back as [`Replaced::Stale`]. Ids in `rows` the table no
+    /// longer has are ignored. Payloads and ids never change.
+    fn replace_vectors(
+        &self,
+        table: &str,
+        _identity: &crate::vec_meta::VecIdentity,
+        _rows: &[VectorRow],
+    ) -> StorageResult<Replaced> {
+        Err(format!(
+            "replace_vectors `{table}`: not supported by this store"
+        ))
+    }
+
+    /// Mark `table` busy (`Some(why)`: every `search` over it answers
+    /// `Err(why)` - a conversion in progress) or free again (`None`).
+    fn set_busy(&self, _table: &str, _why: Option<String>) {}
+
+    /// Why `table` is busy, while it is.
+    fn busy(&self, _table: &str) -> Option<String> {
+        None
+    }
+}
+
+/// What [`VectorStore::replace_vectors`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Replaced {
+    /// Every row got its new vector; the count.
+    Done(usize),
+    /// Nothing written: these rows are new or changed since they were
+    /// read, and need an embed first.
+    Stale(Vec<String>),
 }
 
 pub type VectorHandle = Arc<dyn VectorStore>;

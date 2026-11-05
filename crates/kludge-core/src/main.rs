@@ -12,6 +12,7 @@ mod config_hub;
 mod db_cmd;
 mod debug_cmd;
 mod edit_args;
+mod embeddings_cmd;
 mod fetch_models;
 mod frontend;
 mod glyph_probe;
@@ -36,6 +37,7 @@ mod paths;
 mod process_view;
 mod profile_cmd;
 mod profile_picker;
+mod reembed;
 mod rules;
 mod runtime;
 mod search;
@@ -99,6 +101,10 @@ fn main() -> color_eyre::Result<()> {
         Some("slm") => {
             let runtime = Runtime::spawn();
             return slm_cmd::run(runtime.handle().clone(), &args[1..]);
+        }
+        Some("embeddings") => {
+            let runtime = Runtime::spawn();
+            return embeddings_cmd::run(runtime.handle().clone(), &args[1..]);
         }
         // `env` is the pre-v3.11 name: hidden, still accepted (with a note).
         Some(word @ ("profile" | "env")) => return profile_cmd::run(&args[1..], word),
@@ -407,6 +413,7 @@ fn help_text() -> String {
              kludge cloud logout [profile|--all]  Remove stored temporary cloud credentials.\n  \
              kludge completions zsh|bash|fish  A completion script for kludge and kl: source <(kludge completions zsh).\n  \
              kludge fetch-models [opts]    Download the bundled-embedder model from GitHub Releases.\n  \
+             kludge embeddings check [--json]  Probe the embedder; compare every vector table with it (exit 1 + the fix).\n  \
              kludge fetch-models --llm [--from <file>...]  The local model: download it, or install it from files on disk.\n  \
              kludge init [--force]         Interactive first-run wizard (config overlay + embedding backend).\n  \
              kludge models <list|refresh>  Inspect or refresh the per-agent models[] catalog.\n  \

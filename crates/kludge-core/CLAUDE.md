@@ -132,9 +132,14 @@ Two consequences worth knowing:
   `<leader> t p` posts the same action with `run: false`. Test:
   `app::ship_action_tests`.
 - `refresh_embeddings` builds its router with `EmbeddingsRouter::from_client`
-  around the shared `EmbeddingClient`. Changing `[router.embeddings]` and
-  running `!reload` therefore won't swap the backend until the server
-  restarts — the alternative was one ONNX model per attached client.
+  around the shared `EmbeddingClient`. Since 6.7 a reload that changes
+  `[router.embeddings]` swaps the backend inside that client
+  (`Services::sync_embedder`, from `reload_config` and `App::sync_config`;
+  test `config_reload_tests::a_reload_that_changes_the_embeddings_swaps_the_client`);
+  the router's agent vectors are keyed by the client's generation. Before
+  6.7 the backend did not change until the server restarted (one
+  shared client - the alternative was one ONNX model per attached
+  client).
 
 ## Config hub (`config_hub.rs`)
 
@@ -1171,6 +1176,63 @@ notices in order, the line gone after 30 s), `an_unavailable_embedder_
 waits_and_an_empty_store_claims_nothing`, `a_branch_change_re_indexes_
 the_root_once`; `app::session_switch_tests::the_index_notice_shares_
 the_update_slot`.
+
+## The re-embed conversion (`reembed.rs`, 6.7)
+
+A vector table another embedder wrote fixes itself. Every writer records
+its embedder per table in KV `vec/meta` (`kludge_storage::vec_meta`; the
+Notes tab's writes through `NoteStore::record_written`, the index's run
+through `Embedder::name`); `vec_meta::verdict(info, active)` compares a
+table with `EmbeddingClient::identity()`: `Empty`, `Ok`, `AssumedMatch` (a
+table with no record at the active model's dimension - recorded, never
+re-embedded), `Mismatch(why)` (another model, or another dimension -
+whatever the record says), `Unknown` (no record and an HTTP backend's
+dimension not known yet: the pass probes once with `PROBE_TEXT`).
+
+`Services::reembed: Arc<Reembed>` (+ `reembed_deps`), the
+`IndexUpgrade` shape: every session's `poll_async` calls
+`maybe_start(now, &deps)` - due when never checked, when
+`embed.generation()` moved (a reload swapped the backend, missing bundled
+files turned up), or a minute (`RETRY`) after a check that waited - and
+the check and the conversion run on one `kludge-reembed` thread. Off in
+tests (`Reembed::default()` under `cfg(test)`; `live()` runs).
+
+- **Notes** (`reembed_notes`): every row of `notes/items` re-embedded from
+  its stored payload with the save path's text
+  (`kludge_tab_notes::NoteStore::embed_text_of`; the same `title \n
+  body_md` without the Notes tab), then **one transaction**
+  (`VectorStore::replace_vectors`): the vec0 table recreated at the new
+  dimension under the same rowids, `vec_meta` (ids, payloads) and the full
+  text untouched, the identity recorded. A row added or changed since it
+  was read makes the swap write nothing and answer `Replaced::Stale(ids)`;
+  those are embedded and the swap tried again (`SWAP_TRIES` 4). Until it
+  commits the old vectors stay, so no note is ever lost.
+- **The code index** (`reembed_index`): `Index::reset_for_reembed` (the
+  roots, then the chunk table dropped and every other index table
+  emptied) and `IndexUpgrade::queue_reembed(index, roots, model)` - a
+  `Why::Reembed` batch: `index: re-embedding (i/n) (<repo>)`, then `index:
+  re-embedded N repos (took)`.
+- **Meanwhile** a search over the table answers `re-embedding for
+  <model>: n/m` (`VectorStore::set_busy`; per store, never global).
+- **Waiting**: with a mismatch and `unavailable_reason()`, nothing runs;
+  `embeddings: re-embed waiting - <reason>` on the status row (before the
+  index's line) and in `kludge server status`.
+- **Status**: `notice(now)` (`embeddings: re-embedding notes/items for
+  <model>: n/m`, `embeddings: re-embedded for <model> - 5 notes (2s)` for
+  30 s); `table_lines` (`notes/items  3 rows  768-dim  nomic-embed-text
+  MISMATCH - re-embedding` / `... ok`), carried in
+  `ServerStatus::model.state` after its first line and printed under the
+  embeddings line (the wire type unchanged).
+
+Tests: `reembed::tests::{a_768_notes_table_is_re_embedded_for_a_384_model,
+a_same_dim_model_change_re_embeds,
+an_unknown_same_dim_table_is_recorded_not_re_embedded,
+the_code_index_re_embeds_through_the_upgrade_pass,
+an_unavailable_embedder_waits_and_a_swap_rechecks}`,
+`server::tests::status_names_the_embedder_and_each_vector_table`,
+`embeddings_cmd::tests` (`kludge embeddings check`: ok, mismatch, a
+missing model), `db_cmd::tests::list_names_each_vector_tables_dim_and_model`,
+`fetch_models::tests::the_closing_line_says_what_happens_next`.
 
 `kg_cmd.rs` also has `hub [<root>|--all] [--json]` (`hub_out`: name,
 root, package, counts, languages, layout, entry points, dependencies,

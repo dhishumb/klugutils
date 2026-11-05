@@ -215,6 +215,38 @@ Run `ollama serve` separately and `ollama pull nomic-embed-text` (or
 your preferred model). On any HTTP error or timeout the router falls
 back to `rules` and tags the explanation `embeddings unavailable → ...`.
 
+## Changing the embedding model
+
+Vectors from one model can't be searched with another's: a store whose
+notes were embedded with `nomic-embed-text` (768 numbers each) finds
+nothing with `bge-small-en-v1.5` (384), and two models of the same size
+rank garbage. kludge records which model wrote each vector table, and
+the server re-embeds a table another model wrote **by itself**, in the
+background: at start, after a save that changed `[router.embeddings]`
+(no restart - the running server swaps its embedder), and once the
+model becomes available. The notes are re-embedded from their text and
+swapped in one step (none is ever lost); the code index re-runs every
+root (`index: re-embedding (1/3)` on the status row). Meanwhile a
+search says `re-embedding for <model>: n/m`. A table written before
+6.7 with no record of its model is assumed to match when its size is
+the model's.
+
+To check by hand:
+
+```sh
+kludge embeddings check          # the embedder, a probe, every table, a verdict
+kludge server status             # embeddings: bundled bge-small-en-v1.5 (384-dim), resident
+                                 #   notes/items  3 rows  768-dim  nomic-embed-text  MISMATCH - re-embedding
+kludge db list                   # each vector table's size and model
+```
+
+`kludge embeddings check` exits 1 on a failure or a mismatch and prints
+the fix in one line: `kludge fetch-models` when the bundled model's
+files are missing (a running server finds them on its next search - it
+looks again every 30 s), a config edit when the backend is off, or the
+server's own re-embed. A model that failed to load is tried again on
+the next use a minute later.
+
 ## `[[agents]]`
 
 Each `[[agents]]` block declares one agent. Order matters only as a

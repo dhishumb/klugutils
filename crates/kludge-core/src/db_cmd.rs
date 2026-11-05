@@ -433,8 +433,18 @@ pub(crate) fn human_bytes(b: u64) -> String {
 }
 
 /// `db list`: table, rows, size; then the total.
-pub(crate) fn list_lines(kv: &dyn KvStore) -> Result<Vec<String>, String> {
+/// `vec`, when given, adds each vector table's dimension and the model
+/// that wrote it (`(768-dim, nomic-embed-text)`; `unknown` for a table
+/// written before the record existed).
+pub(crate) fn list_lines(
+    kv: &dyn KvStore,
+    vec: Option<&dyn kludge_storage::VectorStore>,
+) -> Result<Vec<String>, String> {
     let stats = kv.tables_with_stats()?;
+    let vectors = match vec {
+        Some(v) => kludge_storage::vec_meta::vector_tables(kv, v)?,
+        None => Vec::new(),
+    };
     let w = stats.iter().map(|t| t.name.len()).max().unwrap_or(5).max(5);
     let mut out = vec![format!("{:<w$}  {:>9}  {:>10}", "TABLE", "ROWS", "SIZE")];
     let (mut rows, mut bytes) = (0usize, 0u64);
@@ -442,9 +452,11 @@ pub(crate) fn list_lines(kv: &dyn KvStore) -> Result<Vec<String>, String> {
         rows += t.rows;
         bytes += t.bytes_on_disk.unwrap_or(0);
         let mark = if is_protected(&t.name) {
-            "  (config)"
+            "  (config)".to_string()
+        } else if let Some(v) = vectors.iter().find(|v| v.table == t.name) {
+            format!("  ({}-dim, {})", v.dim, v.model_label())
         } else {
-            ""
+            String::new()
         };
         out.push(format!(
             "{:<w$}  {:>9}  {:>10}{mark}",
@@ -809,7 +821,7 @@ pub fn run(args: &[String]) -> color_eyre::Result<()> {
     let opened = crate::config_cmd::open_db()?;
     let kv: Arc<dyn KvStore> = opened.kv.clone();
     let Some(op) = op else {
-        for l in list_lines(&*kv).map_err(|e| eyre!(e))? {
+        for l in list_lines(&*kv, Some(opened.vec.as_ref())).map_err(|e| eyre!(e))? {
             println!("{l}");
         }
         for l in file_lines(&opened.sqlite).map_err(|e| eyre!(e))? {
@@ -989,7 +1001,7 @@ mod tests {
         let l = perform(&*kv, &drop_op("scratch", false)).unwrap();
         assert_eq!(l[0], "dropped `scratch` (1 row(s))");
         assert!(!kv.tables().unwrap().contains(&"scratch".to_string()));
-        let lines = list_lines(&*kv).unwrap();
+        let lines = list_lines(&*kv, None).unwrap();
         assert!(lines[0].starts_with("TABLE"));
         assert!(
             lines
@@ -997,6 +1009,46 @@ mod tests {
                 .any(|l| l.starts_with("config/docs") && l.ends_with("(config)"))
         );
         assert!(lines.iter().any(|l| l.starts_with("total (")));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// `db list` puts each vector table's dimension and model beside it;
+    /// a table with no record reads `unknown`.
+    #[test]
+    fn list_names_each_vector_tables_dim_and_model() {
+        use kludge_storage::{VectorRow, VectorStore};
+        let dir = crate::search::test_dir("db-list-vec");
+        let db = Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).unwrap());
+        let row = |dim: usize| VectorRow {
+            id: "a".into(),
+            embedding: vec![0.5; dim],
+            payload: serde_json::json!({"title": "a"}),
+        };
+        db.upsert(kludge_storage::NOTES_TABLE, &[row(768)]).unwrap();
+        db.upsert(kludge_storage::CODER_CHUNKS_TABLE, &[row(384)])
+            .unwrap();
+        kludge_storage::vec_meta::record(
+            db.as_ref(),
+            kludge_storage::CODER_CHUNKS_TABLE,
+            &kludge_storage::VecIdentity::new("bundled", "bge-small-en-v1.5", 384),
+        )
+        .unwrap();
+        let lines = list_lines(db.as_ref(), Some(db.as_ref())).unwrap();
+        let line = |t: &str| {
+            lines
+                .iter()
+                .find(|l| l.starts_with(t))
+                .cloned()
+                .unwrap_or_default()
+        };
+        assert!(
+            line("notes/items").ends_with("  (768-dim, unknown)"),
+            "{lines:?}"
+        );
+        assert!(
+            line("coder/index/chunks").ends_with("  (384-dim, bge-small-en-v1.5)"),
+            "{lines:?}"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

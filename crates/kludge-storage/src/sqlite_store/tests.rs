@@ -784,3 +784,127 @@ fn rows_page_orders_by_key_with_prefix_and_after() {
     assert_eq!(keys("v", b"", Some(b"m"), 1), [b"n1".to_vec()]);
     cleanup(&s);
 }
+
+fn note_row(id: &str, dim: usize, title: &str) -> VectorRow {
+    let mut e = vec![0.0; dim];
+    e[id.len() % dim] = 1.0;
+    VectorRow {
+        id: id.to_string(),
+        embedding: e,
+        payload: serde_json::json!({"title": title, "body_md": format!("{title} body")}),
+    }
+}
+
+/// A 768-dim notes table re-embedded at 384 in one step: same ids, same
+/// payloads (and full text), the new dimension, the identity recorded;
+/// search works at 384 and refuses 768.
+#[test]
+fn replace_vectors_swaps_the_dimension_and_keeps_every_row() {
+    use crate::vec_meta::{self, VecIdentity};
+    let s = store("replace");
+    let rows: Vec<VectorRow> = ["a", "bb", "ccc"]
+        .iter()
+        .map(|id| note_row(id, 768, &format!("note {id}")))
+        .collect();
+    s.upsert(NOTES_TABLE, &rows).unwrap();
+    assert_eq!(VectorStore::dim(&s, NOTES_TABLE).unwrap(), Some(768));
+    assert_eq!(s.vector_tables().unwrap(), vec![NOTES_TABLE.to_string()]);
+    assert_eq!(
+        vec_meta::recorded(&s, NOTES_TABLE),
+        None,
+        "legacy: no record"
+    );
+
+    let new: Vec<VectorRow> = rows
+        .iter()
+        .map(|r| VectorRow {
+            embedding: note_row(&r.id, 384, "x").embedding,
+            ..r.clone()
+        })
+        .collect();
+    let id = VecIdentity::new("bundled", "bge", 384);
+    // A row missing from the batch: nothing is written.
+    assert_eq!(
+        s.replace_vectors(NOTES_TABLE, &id, &new[..2]).unwrap(),
+        Replaced::Stale(vec!["ccc".into()])
+    );
+    assert_eq!(VectorStore::dim(&s, NOTES_TABLE).unwrap(), Some(768));
+    // A payload changed since it was read: stale too.
+    let mut changed = new.clone();
+    changed[0].payload = serde_json::json!({"title": "edited"});
+    assert_eq!(
+        s.replace_vectors(NOTES_TABLE, &id, &changed).unwrap(),
+        Replaced::Stale(vec!["a".into()])
+    );
+    assert_eq!(
+        s.replace_vectors(NOTES_TABLE, &id, &new).unwrap(),
+        Replaced::Done(3)
+    );
+    assert_eq!(VectorStore::dim(&s, NOTES_TABLE).unwrap(), Some(384));
+    assert_eq!(vec_meta::recorded(&s, NOTES_TABLE), Some(id));
+    let mut ids: Vec<String> = s
+        .list(NOTES_TABLE, 10)
+        .unwrap()
+        .into_iter()
+        .map(|(i, _)| i)
+        .collect();
+    ids.sort();
+    assert_eq!(ids, ["a", "bb", "ccc"]);
+    let hits = VectorStore::search(&s, NOTES_TABLE, &new[1].embedding, 3).unwrap();
+    assert_eq!(hits[0].id, "bb");
+    assert_eq!(hits[0].payload, rows[1].payload);
+    assert!(VectorStore::search(&s, NOTES_TABLE, &rows[0].embedding, 3).is_err());
+    // The full-text side was never touched.
+    let t = s.text_search().unwrap();
+    assert_eq!(t.search(NOTES_TABLE, "note", 10).unwrap().len(), 3);
+    // A new row at the new dimension goes in.
+    s.upsert(NOTES_TABLE, &[note_row("dddd", 384, "later")])
+        .unwrap();
+    assert_eq!(VectorStore::count(&s, NOTES_TABLE).unwrap(), 4);
+    // Clearing forgets the identity.
+    VectorStore::clear(&s, NOTES_TABLE).unwrap();
+    assert_eq!(vec_meta::recorded(&s, NOTES_TABLE), None);
+    cleanup(&s);
+}
+
+/// A busy table answers every search with the note, and only that table.
+#[test]
+fn a_busy_table_says_why_and_the_rest_search() {
+    let s = store("busy");
+    s.upsert(NOTES_TABLE, &[note_row("a", 4, "a")]).unwrap();
+    s.upsert("other", &[note_row("a", 4, "a")]).unwrap();
+    s.set_busy(NOTES_TABLE, Some("re-embedding for bge: 1/3".into()));
+    assert_eq!(
+        VectorStore::search(&s, NOTES_TABLE, &[1.0, 0.0, 0.0, 0.0], 3).unwrap_err(),
+        "re-embedding for bge: 1/3"
+    );
+    assert!(VectorStore::search(&s, "other", &[1.0, 0.0, 0.0, 0.0], 3).is_ok());
+    s.set_busy(NOTES_TABLE, None);
+    assert!(VectorStore::search(&s, NOTES_TABLE, &[1.0, 0.0, 0.0, 0.0], 3).is_ok());
+    cleanup(&s);
+}
+
+/// Dropping a vector table forgets its record too; `vector_tables`
+/// reads the rows, dimension and identity.
+#[test]
+fn vector_tables_report_and_drop_forgets() {
+    use crate::vec_meta::{self, VecIdentity};
+    let s = store("vtables");
+    s.upsert(
+        CODER_CHUNKS_TABLE,
+        &[note_row("a", 8, "a"), note_row("bb", 8, "b")],
+    )
+    .unwrap();
+    s.upsert(NOTES_TABLE, &[note_row("a", 4, "a")]).unwrap();
+    let id = VecIdentity::new("ollama", "nomic", 8);
+    vec_meta::record(&s, CODER_CHUNKS_TABLE, &id).unwrap();
+    let infos = vec_meta::vector_tables(&s, &s).unwrap();
+    assert_eq!(infos.len(), 2);
+    assert_eq!(infos[0].table, CODER_CHUNKS_TABLE);
+    assert_eq!((infos[0].rows, infos[0].dim), (2, 8));
+    assert_eq!(infos[0].identity.as_ref(), Some(&id));
+    assert_eq!(infos[1].identity, None);
+    KvStore::drop_table(&s, CODER_CHUNKS_TABLE).unwrap();
+    assert_eq!(vec_meta::recorded(&s, CODER_CHUNKS_TABLE), None);
+    cleanup(&s);
+}

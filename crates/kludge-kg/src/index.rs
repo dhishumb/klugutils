@@ -745,6 +745,7 @@ impl Index {
                 self.vec
                     .upsert(CHUNKS_TREE, &rows)
                     .map_err(|e| format!("vec upsert {rel_str}: {e}"))?;
+                self.record_identity(rows[0].embedding.len());
                 stats.chunks_added += rows.len();
             }
             if let Some(ts) = self.text() {
@@ -963,6 +964,44 @@ impl Index {
             .collect();
         out.sort_by_key(|s: &Symbol| (s.start, s.depth));
         out
+    }
+
+    /// Record which embedder wrote the chunks (`vec/meta`), when it has a
+    /// name; a write only when the record changes.
+    fn record_identity(&self, dim: usize) {
+        if let Some((backend, model)) = self.embedder.name() {
+            let id = kludge_storage::VecIdentity::new(backend, model, dim);
+            let _ = kludge_storage::vec_meta::record(self.kv.as_ref(), CHUNKS_TREE, &id);
+        }
+    }
+
+    /// For a re-embed with another model: every indexed root (and the
+    /// configured ones) that exists, then the chunk vectors dropped - their table
+    /// too, so the next run creates it at the new model's dimension -
+    /// and every other index table emptied. The caller re-runs the roots
+    /// (the server's upgrade pass).
+    pub fn reset_for_reembed(&self) -> Result<Vec<PathBuf>, String> {
+        // Only directories there now (an unmounted root is left out, as
+        // `stale_roots` does).
+        let roots: Vec<PathBuf> = self
+            .all_roots()
+            .into_iter()
+            .filter(|r| r.is_dir())
+            .collect();
+        if self.vec.dim(CHUNKS_TREE)?.is_some() {
+            self.kv.drop_table(CHUNKS_TREE)?;
+        }
+        for t in &INDEX_TABLES[1..] {
+            self.kv.clear(t)?;
+        }
+        self.kv.flush()?;
+        Ok(roots)
+    }
+
+    /// Mark the chunk vectors busy (`Some(why)`: a search over them
+    /// answers `why`) or free (`None`). See `VectorStore::set_busy`.
+    pub fn set_vectors_busy(&self, why: Option<String>) {
+        self.vec.set_busy(CHUNKS_TREE, why);
     }
 
     /// Remove every stored chunk and reset every other table of
@@ -1302,6 +1341,59 @@ pub(crate) mod test_support {
 mod root_tests {
     use super::test_support::{bump_mtime, index, repo, write};
     use super::*;
+
+    /// An index run records the embedder beside the chunks; a table
+    /// written before the record existed reads as unknown with the vec0
+    /// dimension. The re-embed reset drops the table (so another
+    /// dimension can follow) and hands back the roots.
+    #[test]
+    fn a_run_records_the_embedder_and_the_reset_drops_the_vectors() {
+        use kludge_storage::vec_meta;
+        let (ix, db) = index();
+        let a = repo("ident", &[("src/a.rs", "fn alpha() {}\n")]);
+        ix.index_repo(&a).unwrap();
+        let infos = vec_meta::vector_tables(db.as_ref(), db.as_ref()).unwrap();
+        let chunks = infos.iter().find(|i| i.table == CHUNKS_TREE).unwrap();
+        assert_eq!(
+            chunks.identity,
+            Some(kludge_storage::VecIdentity::new(
+                "hash",
+                "hash-64",
+                crate::embedder::HASH_DIM
+            ))
+        );
+        // Legacy: the record gone, the dimension still read.
+        KvStore::delete(
+            db.as_ref(),
+            vec_meta::VEC_META_TABLE,
+            CHUNKS_TREE.as_bytes(),
+        )
+        .unwrap();
+        let infos = vec_meta::vector_tables(db.as_ref(), db.as_ref()).unwrap();
+        let chunks = infos.iter().find(|i| i.table == CHUNKS_TREE).unwrap();
+        assert_eq!(
+            (chunks.identity.as_ref(), chunks.dim),
+            (None, crate::embedder::HASH_DIM)
+        );
+        assert_eq!(chunks.model_label(), "unknown");
+        let roots = ix.reset_for_reembed().unwrap();
+        assert_eq!(roots, vec![canonical_root(&a)]);
+        assert_eq!(
+            kludge_storage::VectorStore::dim(db.as_ref(), CHUNKS_TREE).unwrap(),
+            None
+        );
+        assert!(ix.indexed_roots().is_empty());
+        // Busy: a search says why.
+        ix.index_repo(&a).unwrap();
+        ix.set_vectors_busy(Some("re-embedding for hash-64: 0/1".into()));
+        assert_eq!(
+            kludge_storage::VectorStore::search(db.as_ref(), CHUNKS_TREE, &[0.0; 64], 3)
+                .unwrap_err(),
+            "re-embedding for hash-64: 0/1"
+        );
+        ix.set_vectors_busy(None);
+        let _ = std::fs::remove_dir_all(a);
+    }
 
     /// The semantic-search root cause: one meta row shared by every root
     /// made indexing root B sweep all of root A's chunks as "stale".

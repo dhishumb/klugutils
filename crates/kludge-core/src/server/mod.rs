@@ -406,20 +406,16 @@ fn http_curl_import(_: &Services, _: &kludge_ipc::CurlImport) -> ServerMsg {
 
 /// Snapshot for `kludge server status`.
 fn server_status(services: &Services, registry: &Registry) -> ServerStatus {
-    use kludge_agents::embeddings::ModelState;
     let embed = &services.embed;
-    let state = match embed.model_state() {
-        ModelState::NoModel => "none",
-        ModelState::Unloaded => "unloaded",
-        ModelState::Loading => "loading",
-        ModelState::Resident => "resident",
-        ModelState::Failed => "failed",
-    };
     ServerStatus {
         sessions: registry.list(),
+        // `backend` is the identity (`bundled bge-small-en-v1.5
+        // (384-dim)`), `state` its state word then one line per vector
+        // table (the wire type unchanged: the client prints them under the
+        // embeddings line).
         model: ModelStatus {
-            backend: embed.backend_label().to_string(),
-            state: state.to_string(),
+            backend: embed.identity().label(),
+            state: embeddings_state(services),
             // Never loaded means never used: report no age at all.
             last_used_secs: embed
                 .last_used_age()
@@ -442,6 +438,22 @@ fn server_status(services: &Services, registry: &Registry) -> ServerStatus {
             ),
         ),
     }
+}
+
+/// `kludge server status`'s embeddings state: `resident` / `unloaded` /
+/// `failed: <why>` / `disabled: <why>` / `remote`, then a line per vector
+/// table - `notes/items  3 rows  768-dim  nomic-embed-text  MISMATCH -
+/// re-embedding` / `... ok` (store reads; a control thread, never a
+/// session's).
+fn embeddings_state(services: &Services) -> String {
+    let mut lines = vec![services.embed.state_text()];
+    lines.extend(crate::reembed::table_lines(
+        services.kv.as_ref(),
+        services.vec.as_ref(),
+        &services.embed.identity(),
+        &services.reembed,
+    ));
+    lines.join("\n")
 }
 
 /// The LLM's line, then (with `[[chat.help_docs]]`) the help docs' (`help
@@ -470,6 +482,15 @@ fn status_tail(index: &str, llm: &str) -> String {
 /// whether every root is current (store reads: this runs on a control
 /// connection's thread, never a session's).
 fn index_status(services: &Services, now: std::time::Instant) -> String {
+    let index = index_line(services, now);
+    match services.reembed.notice(now) {
+        Some(r) => status_tail(&r, &index),
+        None => index,
+    }
+}
+
+/// The index's own line (see [`index_status`]).
+fn index_line(services: &Services, now: std::time::Instant) -> String {
     if let Some(n) = services.index_upgrade.notice(now) {
         return n;
     }
@@ -2291,13 +2312,96 @@ mod tests {
         };
         assert_eq!(st.sessions.len(), 1);
         assert!(!st.sessions[0].attached);
-        // The default config embeds through ollama: no in-process model.
-        assert_eq!(st.model.backend, "ollama");
-        assert_eq!(st.model.state, "none");
+        // The default config embeds through ollama: no in-process model,
+        // its dimension unknown until it embeds; no vector table yet.
+        assert_eq!(st.model.backend, "ollama nomic-embed-text (dim unknown)");
+        assert_eq!(st.model.state, "remote");
         assert_eq!(st.model.last_used_secs, None);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         assert!(st.threads > 1, "a live process has threads: {}", st.threads);
         handle_control(ClientMsg::EndSession { id: s.id }, &services, &registry);
+    }
+
+    /// `kludge server status`'s embeddings: the identity and state, then
+    /// a line per vector table with its verdict - a notes table another
+    /// model wrote is a MISMATCH, the code index the model's own is ok;
+    /// a disabled embedder says why.
+    #[test]
+    fn status_names_the_embedder_and_each_vector_table() {
+        let embed = Arc::new(
+            kludge_agents::embeddings::EmbeddingClient::with_fake_model_named(
+                "bge-small-en-v1.5",
+                384,
+            ),
+        );
+        let services = crate::app::test_support::test_services_with_embed(
+            kludge_config::Config::default(),
+            embed,
+        );
+        let row = |id: &str, dim: usize| kludge_storage::VectorRow {
+            id: id.into(),
+            embedding: vec![0.5; dim],
+            payload: serde_json::json!({"title": id, "body_md": "x"}),
+        };
+        services
+            .vec
+            .upsert(
+                kludge_storage::NOTES_TABLE,
+                &[row("a", 768), row("b", 768), row("c", 768)],
+            )
+            .unwrap();
+        kludge_storage::vec_meta::record(
+            services.kv.as_ref(),
+            kludge_storage::NOTES_TABLE,
+            &kludge_storage::VecIdentity::new("ollama", "nomic-embed-text", 768),
+        )
+        .unwrap();
+        services
+            .vec
+            .upsert(kludge_storage::CODER_CHUNKS_TABLE, &[row("k", 384)])
+            .unwrap();
+        kludge_storage::vec_meta::record(
+            services.kv.as_ref(),
+            kludge_storage::CODER_CHUNKS_TABLE,
+            &services.embed.written(384),
+        )
+        .unwrap();
+        let registry = Arc::new(Registry::new());
+        let ServerMsg::Status(st) = handle_control(ClientMsg::Status, &services, &registry) else {
+            panic!("expected Status");
+        };
+        assert_eq!(st.model.backend, "bundled bge-small-en-v1.5 (384-dim)");
+        let lines: Vec<&str> = st.model.state.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "unloaded",
+                "coder/index/chunks  1 row  384-dim  bge-small-en-v1.5  ok",
+                "notes/items  3 rows  768-dim  nomic-embed-text  MISMATCH - re-embedding",
+            ]
+        );
+        let printed = crate::client::status_lines(&st);
+        assert!(
+            printed.contains(
+                &"  embeddings: bundled bge-small-en-v1.5 (384-dim), unloaded".to_string()
+            ),
+            "{printed:?}"
+        );
+        assert!(
+            printed.contains(
+                &"    notes/items  3 rows  768-dim  nomic-embed-text  MISMATCH - re-embedding"
+                    .to_string()
+            ),
+            "{printed:?}"
+        );
+        // A disabled embedder says why.
+        let mut config = kludge_config::Config::default();
+        config.router.embeddings.backend = kludge_config::EmbeddingBackend::Disabled;
+        let off = crate::app::test_support::test_services_with(config);
+        let ServerMsg::Status(st) = handle_control(ClientMsg::Status, &off, &registry) else {
+            panic!("expected Status");
+        };
+        assert_eq!(st.model.state, "disabled: embeddings disabled by config");
     }
 
     /// `kludge server status` names the in-process LLM's state on its own

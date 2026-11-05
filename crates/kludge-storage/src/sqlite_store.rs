@@ -30,6 +30,7 @@
 //! cosine distance (`1 - cos`), as the callers expect, and a stored row
 //! reads back bit for bit.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, Once};
@@ -39,9 +40,10 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use crate::fts;
 use crate::traits::{
-    CompactReport, KvStore, SearchHit, StorageResult, TableStats, TextHit, TextSearch, VectorRow,
-    VectorStore,
+    CompactReport, KvStore, Replaced, SearchHit, StorageResult, TableStats, TextHit, TextSearch,
+    VectorRow, VectorStore,
 };
+use crate::vec_meta::{VEC_META_TABLE, VecIdentity};
 
 /// `meta.schema_version` this build writes.
 pub const SCHEMA_VERSION: &str = "1";
@@ -154,6 +156,9 @@ pub struct SqliteStore {
     writer: Mutex<Connection>,
     readers: Vec<Mutex<Connection>>,
     next_reader: AtomicUsize,
+    /// Vector tables a conversion holds: table -> what a search answers
+    /// meanwhile ([`VectorStore::set_busy`]). Per store, never global.
+    busy: Mutex<HashMap<String, String>>,
 }
 
 impl SqliteStore {
@@ -193,6 +198,7 @@ impl SqliteStore {
             writer: Mutex::new(writer),
             readers,
             next_reader: AtomicUsize::new(0),
+            busy: Mutex::new(HashMap::new()),
         })
     }
 
@@ -218,6 +224,7 @@ impl SqliteStore {
             writer: Mutex::new(conn),
             readers: Vec::new(),
             next_reader: AtomicUsize::new(0),
+            busy: Mutex::new(HashMap::new()),
         })
     }
 
@@ -233,6 +240,7 @@ impl SqliteStore {
             writer: Mutex::new(writer),
             readers: Vec::new(),
             next_reader: AtomicUsize::new(0),
+            busy: Mutex::new(HashMap::new()),
         })
     }
 
@@ -610,6 +618,8 @@ fn table_clear(c: &Connection, table: &str) -> StorageResult<()> {
             .map_err(sql_err("vec0 clear"))?;
         c.execute("DELETE FROM vec_meta WHERE tbl = ?1", [table])
             .map_err(sql_err("vec_meta"))?;
+        // No vectors, no embedder: the next writer records its own.
+        kv_delete(c, VEC_META_TABLE, table.as_bytes())?;
     } else {
         c.execute("DELETE FROM kv WHERE tbl = ?1", [table])
             .map_err(sql_err("clear"))?;
@@ -1128,6 +1138,9 @@ impl VectorStore for SqliteStore {
     }
 
     fn search(&self, table: &str, embedding: &[f32], k: usize) -> StorageResult<Vec<SearchHit>> {
+        if let Some(why) = self.busy(table) {
+            return Err(why);
+        }
         if k == 0 {
             return Ok(Vec::new());
         }
@@ -1202,6 +1215,110 @@ impl VectorStore for SqliteStore {
 
     fn clear(&self, table: &str) -> StorageResult<()> {
         <Self as KvStore>::clear(self, table)
+    }
+
+    fn vector_tables(&self) -> StorageResult<Vec<String>> {
+        self.read(|c| {
+            let mut stmt = c
+                .prepare_cached("SELECT tbl FROM vec_dims ORDER BY tbl")
+                .map_err(sql_err("vec_dims"))?;
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(0))
+                .map_err(sql_err("vec_dims"))?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(sql_err("vec_dims"))
+        })
+    }
+
+    fn dim(&self, table: &str) -> StorageResult<Option<usize>> {
+        self.read(|c| Ok(vec_info(c, table)?.map(|(d, _)| d)))
+    }
+
+    fn replace_vectors(
+        &self,
+        table: &str,
+        identity: &VecIdentity,
+        rows: &[VectorRow],
+    ) -> StorageResult<Replaced> {
+        if identity.dim == 0 {
+            return Err(format!("replace_vectors `{table}`: empty embedding"));
+        }
+        if let Some(r) = rows.iter().find(|r| r.embedding.len() != identity.dim) {
+            return Err(format!(
+                "replace_vectors `{table}`: `{}` is {}-dim, not {}",
+                r.id,
+                r.embedding.len(),
+                identity.dim
+            ));
+        }
+        let given: HashMap<&str, &VectorRow> = rows.iter().map(|r| (r.id.as_str(), r)).collect();
+        self.write(|c| {
+            let Some((_, vt)) = vec_info(c, table)? else {
+                return Err(format!("no vector table `{table}`"));
+            };
+            let stored: Vec<(i64, String, String)> = {
+                let mut stmt = c
+                    .prepare_cached("SELECT rid, id, payload FROM vec_meta WHERE tbl = ?1")
+                    .map_err(sql_err("vec_meta"))?;
+                let it = stmt
+                    .query_map([table], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(sql_err("vec_meta"))?;
+                it.collect::<Result<Vec<_>, _>>()
+                    .map_err(sql_err("vec_meta"))?
+            };
+            let stale: Vec<String> = stored
+                .iter()
+                .filter(|(_, id, payload)| {
+                    let now: serde_json::Value =
+                        serde_json::from_str(payload).unwrap_or(serde_json::Value::Null);
+                    given.get(id.as_str()).is_none_or(|r| r.payload != now)
+                })
+                .map(|(_, id, _)| id.clone())
+                .collect();
+            if !stale.is_empty() {
+                return Ok(Replaced::Stale(stale));
+            }
+            // One transaction: the old vec0 table goes, the new one is
+            // filled under the same rowids, so `vec_meta` (ids, payloads)
+            // and the full-text rows are never touched.
+            c.execute_batch(&format!(
+                "DROP TABLE {vt};
+                 CREATE VIRTUAL TABLE {vt} USING vec0(embedding float[{}] distance_metric=cosine);",
+                identity.dim
+            ))
+            .map_err(sql_err("recreate vec0"))?;
+            c.execute(
+                "UPDATE vec_dims SET dim = ?2 WHERE tbl = ?1",
+                params![table, identity.dim as i64],
+            )
+            .map_err(sql_err("vec_dims"))?;
+            let ins = format!("INSERT INTO {vt}(rowid, embedding) VALUES (?1, ?2)");
+            for (rid, id, _) in &stored {
+                let row = given[id.as_str()];
+                c.prepare_cached(&ins)
+                    .and_then(|mut s| s.execute(params![rid, f32_blob(&row.embedding)]))
+                    .map_err(sql_err("vec0 insert"))?;
+            }
+            let bytes = serde_json::to_vec(identity).map_err(|e| e.to_string())?;
+            kv_put(c, VEC_META_TABLE, table.as_bytes(), &bytes)?;
+            Ok(Replaced::Done(stored.len()))
+        })
+    }
+
+    fn set_busy(&self, table: &str, why: Option<String>) {
+        let mut b = lock(&self.busy);
+        match why {
+            Some(w) => {
+                b.insert(table.to_string(), w);
+            }
+            None => {
+                b.remove(table);
+            }
+        }
+    }
+
+    fn busy(&self, table: &str) -> Option<String> {
+        lock(&self.busy).get(table).cloned()
     }
 }
 

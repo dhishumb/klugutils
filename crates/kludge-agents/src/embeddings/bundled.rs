@@ -38,6 +38,19 @@ pub fn validate(cfg: &BundledEmbedConfig, model: &str) -> Result<PathBuf, String
     Ok(dir)
 }
 
+/// The model's vector dimension from its `config.json` (`hidden_size`,
+/// BERT-style; `dim` / `d_model` otherwise), without loading it. `None`
+/// when the file is missing or says neither.
+pub fn model_dim(dir: &Path) -> Option<usize> {
+    let text = std::fs::read_to_string(dir.join("config.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    ["hidden_size", "dim", "d_model"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(|n| n.as_u64()))
+        .map(|n| n as usize)
+        .filter(|n| *n > 0)
+}
+
 /// The expensive half, deferred until an embed needs it.
 pub fn loader(dir: PathBuf, sha256: String, threads: usize) -> Loader {
     Arc::new(move || {

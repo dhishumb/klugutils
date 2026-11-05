@@ -44,6 +44,10 @@ enum Why {
     NewRoot,
     /// Its checked-out branch moved.
     Branch,
+    /// Its chunks were embedded by another model: the index was reset
+    /// (`Index::reset_for_reembed`) and every root runs again
+    /// (`IndexUpgrade::queue_reembed`, from the server's `reembed.rs`).
+    Reembed,
 }
 
 #[derive(Clone, Debug)]
@@ -86,6 +90,9 @@ struct State {
     running: bool,
     last_check: Option<Instant>,
     queue: VecDeque<Job>,
+    /// The model a re-embed batch is for (the status line, and what a
+    /// search over the chunks says meanwhile).
+    reembed_model: Option<String>,
     /// Workers started (tests).
     started: u64,
     /// Every notice text, in order (tests).
@@ -270,13 +277,50 @@ impl IndexUpgrade {
             }
         }
         if added > 0 {
-            st.batch = Some(Batch {
-                why,
-                total: added,
-                done: 0,
-                started: Instant::now(),
-                error: None,
-            });
+            match st.batch.as_mut() {
+                // A batch already running (a re-embed) counts them in.
+                Some(b) => b.total += added,
+                None => {
+                    st.batch = Some(Batch {
+                        why,
+                        total: added,
+                        done: 0,
+                        started: Instant::now(),
+                        error: None,
+                    });
+                }
+            }
+        }
+    }
+
+    /// Queue `roots` to run again after a re-embed reset for `model` (the
+    /// worker starts on the next `maybe_start`). While the batch runs a
+    /// search over the chunks answers `re-embedding for <model>: n/m`.
+    pub fn queue_reembed(&self, index: &Index, roots: Vec<PathBuf>, model: &str) {
+        let mut st = self.lock();
+        let mut added = 0;
+        for root in roots {
+            if !st.queue.iter().any(|j| j.root == root) {
+                st.queue.push_back(Job {
+                    root,
+                    why: Why::Reembed,
+                });
+                added += 1;
+            }
+        }
+        st.reembed_model = Some(model.to_string());
+        st.batch = Some(Batch {
+            why: Why::Reembed,
+            total: added,
+            done: 0,
+            started: Instant::now(),
+            error: None,
+        });
+        drop(st);
+        if added == 0 {
+            index.set_vectors_busy(None);
+        } else {
+            index.set_vectors_busy(Some(format!("re-embedding for {model}: 0/{added}")));
         }
     }
 
@@ -343,12 +387,21 @@ impl IndexUpgrade {
                 match st.queue.pop_front() {
                     Some(j) => {
                         let name = root_name(&j.root);
+                        if let (Some(model), Some(b)) = (&st.reembed_model, &st.batch) {
+                            index.set_vectors_busy(Some(format!(
+                                "re-embedding for {model}: {}/{}",
+                                b.done, b.total
+                            )));
+                        }
                         self.set_phase(&mut st, Phase::Running { why: j.why, name });
                         j
                     }
                     None => {
                         st.running = false;
                         st.last_check = Some(Instant::now());
+                        if st.reembed_model.take().is_some() {
+                            index.set_vectors_busy(None);
+                        }
                         let end = match st.batch.take() {
                             Some(Batch {
                                 error: Some(reason),
@@ -375,6 +428,7 @@ impl IndexUpgrade {
                         Why::Upgrade => "upgrade",
                         Why::NewRoot => "new root",
                         Why::Branch => "branch changed",
+                        Why::Reembed => "re-embed",
                     },
                     job.root.display(),
                     s.files_indexed,
@@ -427,6 +481,12 @@ impl IndexUpgrade {
     pub fn history(&self) -> Vec<String> {
         self.lock().history.clone()
     }
+
+    /// Whether a re-embed batch is queued or running (tests).
+    #[cfg(test)]
+    pub fn reembedding(&self) -> bool {
+        self.lock().reembed_model.is_some()
+    }
 }
 
 fn notice_of(st: &State, now: Instant) -> Option<String> {
@@ -446,6 +506,7 @@ fn notice_of(st: &State, now: Instant) -> Option<String> {
                 ),
                 Why::NewRoot => format!("index: indexing new roots - {i} of {n} ({name})"),
                 Why::Branch => format!("index: re-indexing {name} (branch changed)"),
+                Why::Reembed => format!("index: re-embedding ({i}/{n}) ({name})"),
             })
         }
         Phase::Done {
@@ -456,6 +517,11 @@ fn notice_of(st: &State, now: Instant) -> Option<String> {
         } => (now.saturating_duration_since(*at) < DONE_SHOWN).then(|| match why {
             Why::NewRoot => format!(
                 "index: indexed {roots} new root{} ({})",
+                plural(*roots),
+                took_text(*took)
+            ),
+            Why::Reembed => format!(
+                "index: re-embedded {roots} repo{} ({})",
                 plural(*roots),
                 took_text(*took)
             ),

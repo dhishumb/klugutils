@@ -117,6 +117,30 @@ fts_kg_chunks USING fts5(id UNINDEXED, path, symbol, content, tokenize='porter u
   writer leaves one behind. A rebuild (`derived: false`) leaves it
   alone.
 
+## Which model wrote a vector table (`vec_meta.rs`, 6.7)
+
+KV table `vec/meta` (`VEC_META_TABLE`): vector table name ->
+`VecIdentity { backend, model, dim }` JSON. Every writer records the
+embedder it used (`vec_meta::record`, a write only when it differs);
+a table with rows and no record is a legacy one (`identity: None`, its
+dimension the vec0 table's). Clearing or dropping a vector table deletes
+its record in the same transaction (`table_clear`). `vector_tables(kv,
+vec) -> Vec<VecTableInfo { table, rows, dim, identity }>`;
+`verdict(info, &ActiveIdentity)` -> `Empty | Ok | AssumedMatch |
+Mismatch(why) | Unknown`; `table_line` is the status line.
+
+`VectorStore` gained (defaults for fakes): `vector_tables()`,
+`dim(table)`, `replace_vectors(table, &VecIdentity, rows) -> Replaced`
+(one transaction: the vec0 table recreated at `identity.dim` under the
+same rowids, every row's new vector, the identity recorded - or nothing
+and `Replaced::Stale(ids)` when a row is missing from `rows` or its
+payload changed since it was read; payloads, ids and the full text are
+never touched), `set_busy(table, Some(why))` / `busy(table)` (a search
+over a busy table answers `Err(why)`: a conversion in progress; per
+store). Tests: `sqlite_store::tests::{replace_vectors_swaps_the_dimension_and_keeps_every_row,
+a_busy_table_says_why_and_the_rest_search,
+vector_tables_report_and_drop_forgets}`, `vec_meta::tests`.
+
 ## Masking a value for showing (`mask.rs`)
 
 `mask_value(table, bytes) -> Masked { shown: Shown, masked }` is the one
@@ -309,6 +333,11 @@ Tables are owned by the tab that uses them:
   version) and, since 5.1, `kg/repos` (one `RepoHub` per root) - all
   owned by `kludge-kg`'s `Index`, listed in its `INDEX_TABLES`; `kludge
   db clear-index` empties them all
+- `vec/meta` (6.7, `VEC_META_TABLE`): per vector table, the embedder
+  that wrote it (`VecIdentity` JSON; see `vec_meta.rs` above) - written
+  by the Notes tab's store, the importer and the index run, read by the
+  server's re-embed pass, `kludge server status`, `kludge embeddings
+  check` and `kludge db list`
 - `notes/code_links` (5.1): the Notes tab's code links, `repo \0 path
   \0 symbol` -> `[{id, title, line}]`, rebuilt whole by the tab; read
   by the editor and `kludge kg links`. The notes' table, not the

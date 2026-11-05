@@ -54,6 +54,7 @@ pub(crate) const DISPATCH_WORDS: &[&str] = &[
     "init",
     "models",
     "fetch-models",
+    "embeddings",
     "completions",
     "env",
     "__complete",

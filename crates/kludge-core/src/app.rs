@@ -344,10 +344,9 @@ enum TerminalState {
 /// processes, instead of ten of each.
 pub struct Services {
     pub kv: Arc<dyn KvStore>,
-    /// The vector store. Read by the Notes tab, its CLI hooks and tests
-    /// only (the index and the chat get their own clones in
-    /// [`Services::with_embed`]), so a build without `tab-notes` has none.
-    #[cfg(any(test, feature = "tab-notes"))]
+    /// The vector store: the Notes tab, its CLI hooks, the re-embed
+    /// conversion and `kludge server status` (the index and the chat get
+    /// their own clones in [`Services::with_embed`]).
     pub vec: Arc<dyn VectorStore>,
     pub rt: tokio::runtime::Handle,
     pub lsp: Arc<LspManager>,
@@ -359,6 +358,10 @@ pub struct Services {
     /// single-controller, so two clients launching one would collide.
     pub hub: Arc<ConfigHub>,
     pub index: Arc<Index>,
+    /// The one embedder: every holder (tabs, the chat, the index, the
+    /// help corpus) has this `Arc`, and a reload that changes
+    /// `[router.embeddings]` swaps the backend inside it
+    /// ([`Services::sync_embedder`]).
     pub embed: Arc<kludge_agents::embeddings::EmbeddingClient>,
     pub sysmon: Arc<SysMonitor>,
     /// Shared document text, keyed by path. A file open in several
@@ -397,6 +400,12 @@ pub struct Services {
     /// The code index's upgrade pass and git watch: one per server, its
     /// line on every session's status row (after the update notice).
     pub index_upgrade: Arc<crate::index_upgrade::IndexUpgrade>,
+    /// The re-embed conversion: a vector table another embedder wrote
+    /// is re-embedded in the background (`reembed.rs`); its line on the
+    /// status row before the index's.
+    pub reembed: Arc<crate::reembed::Reembed>,
+    /// What [`Services::reembed`] works on.
+    pub reembed_deps: crate::reembed::Deps,
     /// What the store is, for `kludge server status`: the database file
     /// and its size (`<path> (<n> bytes)`), set by `startup_services`.
     pub store_desc: Mutex<Option<Box<dyn Fn() -> String + Send + Sync>>>,
@@ -706,7 +715,19 @@ impl Services {
     /// tick (they watch `hub.generation()`), tabs via
     /// `Tab::config_changed`. Store I/O: never call under the chat lock.
     pub fn reload_config(&self) -> Warnings {
-        self.hub.reload()
+        let w = self.hub.reload();
+        self.sync_embedder();
+        w
+    }
+
+    /// Swap the embedder's backend when the config's
+    /// `[router.embeddings]` differs from the one it was built from (a
+    /// file `stat` / an HTTP client build, never a model load). Every
+    /// session's `sync_config` calls it too, so any reload path (a
+    /// `ConfigPut`, a bundle import) reaches it; the first caller swaps,
+    /// the rest find it current. Returns whether it swapped.
+    pub fn sync_embedder(&self) -> bool {
+        self.embed.reconfigure(&self.hub.config().router.embeddings)
     }
 
     /// Answer `retrieved` turns from `slot` (tests: a slot over a counting
@@ -768,6 +789,14 @@ impl Services {
         #[cfg(not(feature = "tab-notes"))]
         let on_run_done: crate::index_upgrade::RunHook = Arc::new(|_: &Index| {});
         let index_upgrade = Arc::new(crate::index_upgrade::IndexUpgrade::new(on_run_done));
+        let reembed_deps = crate::reembed::Deps {
+            kv: kv.clone(),
+            vec: vec.clone(),
+            embed: embed.clone(),
+            index: index.clone(),
+            upgrade: index_upgrade.clone(),
+            rt: rt.clone(),
+        };
         let sysmon = SysMonitor::spawn(&rt);
         let docs = kludge_buffer::new_shared_docs();
 
@@ -812,7 +841,6 @@ impl Services {
             #[cfg(feature = "tab-cloud")]
             cloud,
             kv,
-            #[cfg(any(test, feature = "tab-notes"))]
             vec,
             rt,
             lsp,
@@ -827,6 +855,8 @@ impl Services {
             help,
             update: Arc::new(crate::update_check::UpdateCheck::default()),
             index_upgrade,
+            reembed: Arc::new(crate::reembed::Reembed::default()),
+            reembed_deps,
             store_desc: Mutex::new(None),
         })
     }
@@ -1079,6 +1109,9 @@ impl App {
         self.search_deps.config = cfg.clone();
         // `[search] exclude` also shapes the shared index's walk.
         self.services.index.set_search_exclude(&cfg.search.exclude);
+        // `[router.embeddings]` changed: the shared embedder swaps (every
+        // tab's next search uses the new one).
+        self.services.sync_embedder();
         self.dap.set_config(hub.debug());
         let rule_warnings = self.chat_view.reload_rules(hub.user_rules().as_ref());
         // A tab not built yet gets the new config from its constructor.
@@ -1513,7 +1546,16 @@ impl App {
         self.services
             .index_upgrade
             .maybe_start(now, &self.services.index, self.watch_git);
-        let index_notice = self.services.index_upgrade.notice(now);
+        // The re-embed check: at start, when the embedder swapped or
+        // became available, and once a minute while it waits.
+        self.services
+            .reembed
+            .maybe_start(now, &self.services.reembed_deps);
+        let index_notice = self
+            .services
+            .reembed
+            .notice(now)
+            .or_else(|| self.services.index_upgrade.notice(now));
         let notice_moved = index_notice != self.index_notice;
         self.index_notice = index_notice;
         let tab_active = self.poll_tabs();
@@ -8521,6 +8563,48 @@ mod diet_tests {
 mod config_reload_tests {
     use super::test_support::*;
     use super::*;
+
+    /// A reload that changes `[router.embeddings]` swaps the shared
+    /// embedder in place: the search modal's deps, the index (and so the
+    /// Notes tab's Related and the chat's RAG, which hold the same `Arc`)
+    /// embed through the new backend on their next search - here a
+    /// disabled one becomes bundled with its files missing (no model, no
+    /// network). The same config again swaps nothing.
+    #[test]
+    fn a_reload_that_changes_the_embeddings_swaps_the_client() {
+        let dir = crate::search::test_dir("embed-swap");
+        let mut config = Config::default();
+        config.router.embeddings.backend = kludge_config::EmbeddingBackend::Disabled;
+        let services = test_services_with(config);
+        let mut a = test_app(services.clone(), dir.clone());
+        let gen0 = services.embed.generation();
+        let e = services.index.embedder().embed("load user").unwrap_err();
+        assert_eq!(e, "embeddings disabled by config");
+        let text = format!(
+            "[router.embeddings]\nbackend = \"bundled\"\nmodel = \"bge-small-en-v1.5\"\n\n\
+             [router.embeddings.bundled]\nmodel_dir = \"{}\"\n",
+            dir.join("models").display()
+        );
+        services.hub.put("config", &text).unwrap();
+        a.poll_async();
+        assert_eq!(services.embed.generation(), gen0 + 1, "swapped once");
+        assert!(Arc::ptr_eq(&a.search_deps.embed, &services.embed));
+        let e = services.index.embedder().embed("load user").unwrap_err();
+        assert!(
+            e.contains("bundled") && !e.contains("disabled by config"),
+            "{e}"
+        );
+        assert_eq!(
+            services.index.embedder().name(),
+            Some(("bundled".to_string(), "bge-small-en-v1.5".to_string()))
+        );
+        // Another session's sync and a second reload find it current.
+        let mut b = test_app(services.clone(), dir.clone());
+        b.poll_async();
+        services.reload_config();
+        assert_eq!(services.embed.generation(), gen0 + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Records the `tab_width` of every config it is handed.
     struct Probe(Arc<Mutex<Vec<usize>>>);

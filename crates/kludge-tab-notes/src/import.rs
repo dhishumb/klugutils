@@ -514,6 +514,9 @@ pub fn import_dir(
             .vec
             .upsert(NOTES_TABLE, &rows)
             .map_err(|e| format!("write: {e}"))?;
+        if let Some(r) = rows.first() {
+            store.record_written(r.embedding.len());
+        }
         report.write_ms += t.elapsed().as_millis();
     }
     Ok(report)
