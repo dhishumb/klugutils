@@ -122,8 +122,8 @@ tatamid (all of the above)    tatami (protocol, config)
   libc: `geteuid`/`getpeereid` in `tatamid/src/ipc.rs`, `getuid` in
   `tatami/src/service.rs`.
 - **tatamid**: wiring: run loop, `step()`, autosave, IPC, signals,
-  config watcher, profiles and desks, the log's one-hour trim
-  (`logtrim`). **tatami**: the CLI, `service`,
+  config watcher, profiles and desks, the log's trim
+  (`logtrim`: an hour, errors a day). **tatami**: the CLI, `service`,
   `doctor`.
 
 ## The reactor

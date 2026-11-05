@@ -375,6 +375,13 @@ fn init_logging() {
         .with_target(false)
         .compact()
         .init();
+    // A panic as a stamped error line first, so the log keeps it a day
+    // (`logtrim`); the default message and backtrace follow it.
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        tracing::error!("panic: {info}");
+        default(info);
+    }));
 }
 
 /// The launchd agent `tatami service install|enable` writes; its presence
@@ -1163,12 +1170,14 @@ fn timestamp_name() -> String {
     format!("auto-{secs}")
 }
 
-/// Cut the log to its last hour (`logtrim`).
+/// Cut the log to its last hour, and its errors to the last day (`logtrim`).
 fn trim_log() {
-    let cutoff = rfc3339_at(std::time::SystemTime::now() - logtrim::KEEP);
-    match logtrim::trim(&tatami_state::log_path(), &cutoff) {
+    let now = std::time::SystemTime::now();
+    let cutoff = rfc3339_at(now - logtrim::KEEP);
+    let error_cutoff = rfc3339_at(now - logtrim::KEEP_ERRORS);
+    match logtrim::trim(&tatami_state::log_path(), &cutoff, &error_cutoff) {
         Ok(0) => {}
-        Ok(n) => tracing::debug!(bytes = n, "log: dropped lines older than an hour"),
+        Ok(n) => tracing::debug!(bytes = n, "log: dropped old lines"),
         Err(e) => tracing::warn!("log not trimmed: {e}"),
     }
 }

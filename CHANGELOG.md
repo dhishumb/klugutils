@@ -6,6 +6,14 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Changed
+
+- **Errors and panics stay in the log for a day.** With every line cut
+  after an hour, a failure overnight left nothing to look at in the
+  morning. Error lines, and a panic with its message and backtrace, are
+  now kept 24 hours; everything else still goes after one. A panic is
+  written as a timestamped error line first, so it can be dated.
+
 ## [1.3.3] - 2026-11-05
 
 ### Security
