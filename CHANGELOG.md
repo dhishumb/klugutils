@@ -6,6 +6,10 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [6.9.0] — 2026-11-04
+
+Upgrading: `git fetch --tags && git checkout v6.9.0 && ./scripts/install.sh --upgrade && kludge server restart`.
+
 The local help chat's retrieval, measured and fixed first
 (docs/plans/help-accuracy.md, designs 1-5): the section holding the
 answer now reaches the local model for 74% (nomic-embed-text) / 79%
