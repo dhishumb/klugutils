@@ -9,8 +9,8 @@ use ermine_core::config::{Config, Value};
 use ermine_core::urlmatch::UrlPattern;
 use std::sync::RwLock;
 
-/// A `.netrc` entry (`default` has an empty machine).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A `.netrc` entry (`default` has an empty machine). Its `Debug` leaves the password out.
+#[derive(Clone, PartialEq, Eq)]
 pub struct NetrcEntry {
     pub machine: String,
     pub login: String,
@@ -74,11 +74,23 @@ pub fn parse_netrc(text: &str) -> Vec<NetrcEntry> {
     entries
 }
 
+impl std::fmt::Debug for NetrcEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetrcEntry")
+            .field("machine", &self.machine)
+            .field("login", &self.login)
+            .field("password", &"<hidden>")
+            .finish()
+    }
+}
+
+/// The entry for `host` by name. A `default` entry answers no one: a browser is asked
+/// for credentials by every site it visits, and `default` would hand its password to any
+/// of them that answers with a 401.
 fn lookup_netrc(entries: &[NetrcEntry], host: &str) -> Option<(String, String)> {
     entries
         .iter()
-        .find(|e| e.machine.eq_ignore_ascii_case(host))
-        .or_else(|| entries.iter().find(|e| e.machine.is_empty()))
+        .find(|e| !e.machine.is_empty() && e.machine.eq_ignore_ascii_case(host))
         .filter(|e| !e.login.is_empty())
         .map(|e| (e.login.clone(), e.password.clone()))
 }
@@ -244,11 +256,10 @@ mod tests {
             lookup_netrc(&e, "CORP.example.com"),
             Some(("alice".into(), "s3cret".into()))
         );
-        assert_eq!(
-            lookup_netrc(&e, "nowhere"),
-            Some(("guest".into(), "guest".into()))
-        );
-        assert_eq!(lookup_netrc(&e[..2], "nowhere"), None);
+        // `default` answers no host.
+        assert_eq!(lookup_netrc(&e, "nowhere"), None);
+        assert_eq!(lookup_netrc(&e, ""), None);
+        assert!(!format!("{:?}", e[0]).contains("s3cret"));
         assert!(parse_netrc("").is_empty());
     }
 

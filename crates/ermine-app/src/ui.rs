@@ -684,7 +684,7 @@ impl Gfx {
         let response = self.state.on_window_event(window, event);
         if response.repaint {
             self.event_requested_redraws += 1;
-            tracing::trace!("egui-winit repaint for {event:?}");
+            tracing::trace!("egui-winit repaint for {}", event_kind(event));
             window.request_redraw();
         }
         response.consumed
@@ -1457,6 +1457,17 @@ pub fn parse_color(s: &str, fallback: egui::Color32) -> egui::Color32 {
     match ermine_core::themes::parse_color(s) {
         Some([r, g, b, _]) => egui::Color32::from_rgb(r, g, b),
         None => fallback,
+    }
+}
+
+/// A window event for a trace line: keys, IME text and dropped files by kind only (the
+/// command line and the prompts, a password prompt among them, are typed here).
+fn event_kind(event: &WindowEvent) -> String {
+    match event {
+        WindowEvent::KeyboardInput { .. } => "KeyboardInput".into(),
+        WindowEvent::Ime(_) => "Ime".into(),
+        WindowEvent::DroppedFile(_) | WindowEvent::HoveredFile(_) => "file".into(),
+        other => format!("{other:?}"),
     }
 }
 

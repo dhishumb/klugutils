@@ -49,6 +49,35 @@ pub fn expand_user(path: &str) -> String {
     path.to_string()
 }
 
+/// Variables of Ermine's own that a process it starts for the user does not get: the
+/// test knobs that carry a password (`ERMINE_TEST_AUTH=user:pass`). The rest of the
+/// environment is passed on, as a shell does: a userscript or an editor needs `PATH`,
+/// `HOME`, the locale and the display, and what else the user's session holds is theirs.
+const SCRUBBED_ENV: &[&str] = &["ERMINE_TEST_AUTH"];
+
+/// A process started for the user: without Ermine's test knobs (`SCRUBBED_ENV`), and with
+/// the umask Ermine was started with instead of its own 077 (`private.rs`).
+pub fn scrub_env(c: &mut Command) {
+    for name in SCRUBBED_ENV {
+        c.env_remove(name);
+    }
+    restore_umask(c);
+}
+
+/// The child starts with the umask Ermine was started with (a relaunched Ermine sets its
+/// own 077 again and must learn the user's from it).
+pub fn restore_umask(c: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    let mask = crate::private::user_umask();
+    // SAFETY: umask is async-signal-safe and touches nothing but the child's own mask.
+    unsafe {
+        c.pre_exec(move || {
+            libc::umask(mask);
+            Ok(())
+        });
+    }
+}
+
 /// Start a process detached from Ermine (its own process group; keeps running after quit).
 /// A thread reaps it: it is still Ermine's child, and one that exits first (`open`,
 /// `xdg-open`, `:spawn -d`) would stay a zombie until Ermine quits.
@@ -60,6 +89,7 @@ pub fn start_detached(cmd: &str, args: &[String]) -> Result<u32, String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
+    scrub_env(&mut c);
     let mut child = c.spawn().map_err(|e| e.to_string())?;
     let pid = child.id();
     std::thread::Builder::new()
@@ -86,15 +116,23 @@ pub fn start(spec: Spec) -> Result<u32, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    scrub_env(&mut c);
     let mut child = c
         .spawn()
         .map_err(|e| format!("Error while spawning {what}: {e}"))?;
     let pid = child.id();
+    // The program and the number of arguments: an argument may be a URL with its
+    // query, the clipboard or a page's text (`{url}`, `{clipboard}`, hint targets).
+    tracing::debug!(
+        pid,
+        args = args.len(),
+        "executing {what}: {}",
+        program_name(&cmd)
+    );
     let cmdline = std::iter::once(cmd.clone())
         .chain(args.iter().cloned())
         .collect::<Vec<_>>()
         .join(" ");
-    tracing::debug!(pid, "executing {what}: {cmdline}");
     if report.verbose {
         let line = cmdline.clone();
         call_on_main(move |s| s.show_info(format!("Executing: {line}")));
@@ -131,7 +169,7 @@ pub fn start(spec: Spec) -> Result<u32, String> {
                     Some(c) => {
                         s.show_error(format!("{} exited with status {c}.", capitalize(what)));
                         if !stderr.trim().is_empty() && !report.output_messages {
-                            tracing::warn!("{what} stderr:\n{}", stderr.trim_end());
+                            tracing::warn!(bytes = stderr.len(), "{what} wrote to stderr");
                         }
                     }
                     None => s.show_error(format!("{} was killed.", capitalize(what))),
@@ -336,6 +374,19 @@ pub fn find_userscript(cmd: &str) -> Result<PathBuf, String> {
     ))
 }
 
+/// The file name of a program, for a log line (a path may name the user's files).
+pub fn program_name(cmd: &str) -> &str {
+    cmd.rsplit('/').next().unwrap_or(cmd)
+}
+
+/// An empty file only this user can read, in the runtime directory: where the external
+/// file picker writes the chosen paths.
+pub fn private_file(prefix: &str) -> Result<PathBuf, String> {
+    let path = runtime_dir()?.join(unique_name(prefix));
+    write_private(&path, "").map_err(|e| format!("Failed to create {}: {e}", path.display()))?;
+    Ok(path)
+}
+
 /// Directory (0700) for the userscript FIFOs, page dumps and editor files, like
 /// qutebrowser's runtime dir. They hold page contents and form text, so they stay out of
 /// a shared `/tmp`.
@@ -419,7 +470,10 @@ pub fn run_userscript(
                 if line.is_empty() {
                     continue;
                 }
-                tracing::debug!("got userscript command: {line}");
+                tracing::debug!(
+                    "got userscript command: {}",
+                    line.split_whitespace().next().unwrap_or_default()
+                );
                 call_on_main(move |s| s.run_command_line(&line, None));
             }
         })
@@ -482,7 +536,12 @@ pub fn read_login_env() {
                 tracing::debug!("login shell environment: {e}");
                 LoginEnv::default()
             });
-            tracing::debug!(?env, "login shell environment");
+            tracing::debug!(
+                visual = env.visual.is_some(),
+                editor = env.editor.is_some(),
+                path = env.path.is_some(),
+                "login shell environment"
+            );
             let _ = LOGIN_ENV.set(env);
         });
 }
@@ -618,15 +677,22 @@ pub fn edit_file(
     let args = ermine_core::editor::fill(args, &file.to_string_lossy(), line, column);
     let cmd = expand_user(cmd);
     let started = std::time::Instant::now();
-    let mut child = Command::new(&cmd)
-        .args(&args)
+    let mut c = Command::new(&cmd);
+    c.args(&args)
         .env("PATH", editor_path())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    scrub_env(&mut c);
+    let mut child = c
         .spawn()
         .map_err(|e| format!("Error while spawning editor: {e}"))?;
-    tracing::debug!(pid = child.id(), "editor: {cmd} {}", args.join(" "));
+    tracing::debug!(
+        pid = child.id(),
+        args = args.len(),
+        "editor: {}",
+        program_name(&cmd)
+    );
     let stderr = child.stderr.take();
     std::thread::Builder::new()
         .name("editor".into())
@@ -693,7 +759,7 @@ pub fn edit_file(
                     None => "Editor was killed!".to_string(),
                 };
                 if !detail.trim().is_empty() {
-                    tracing::warn!("editor stderr: {}", detail.trim_end());
+                    tracing::warn!(bytes = detail.len(), "editor wrote to stderr");
                 }
                 call_on_main(move |s| s.show_error(msg));
             }

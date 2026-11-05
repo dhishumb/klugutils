@@ -395,7 +395,10 @@ impl Shell {
                 env.push(("ERMINE_RPC_SOCKET".to_string(), s.clone()));
             }
             let label = entry.clone();
-            tracing::info!("startup: {entry}");
+            tracing::info!(
+                "startup: {}",
+                crate::process::program_name(entry.split_whitespace().next().unwrap_or_default())
+            );
             if let Err(e) = crate::process::start(crate::process::Spec {
                 what: "startup script",
                 cmd,

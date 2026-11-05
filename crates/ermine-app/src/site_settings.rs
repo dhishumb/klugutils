@@ -174,6 +174,39 @@ pub fn accept_languages(header: &str) -> String {
 /// are preferences rather than `BrowserSettings`, which Chrome-bootstrapped CEF ignores for
 /// fonts (verified 1.4: `minimum_font_size` and `default_font_size` had no effect); as
 /// preferences they also apply to open tabs at once. Global values only.
+/// Chromium profile preferences Ermine always sets, so nothing of a page is sent to a
+/// Google service:
+/// - `safebrowsing.enabled`, `safebrowsing.enhanced`: Chromium's Safe Browsing (URL
+///   lookups, list updates, download pings); Ermine's own `content.safety` checks pages
+///   on the computer;
+/// - `net.network_prediction_options` = 2 (never): DNS prefetch and preconnects to the
+///   links of a page and the search engine;
+/// - `search.suggest_enabled`, `alternate_error_pages.enabled`: search suggestions and the
+///   "did you mean" lookups of an error page (Ermine has neither UI);
+/// - `spellcheck.use_spelling_service`: Google's online spelling service;
+/// - `url_keyed_anonymized_data_collection.enabled`: "make searches and browsing better";
+/// - `translate.enabled`, `media_router.enable_media_router`: translate, casting;
+/// - `credentials_enable_service`, `autofill.profile_enabled`,
+///   `autofill.credit_card_enabled`: Chromium's password manager and autofill (Ermine
+///   saves logins itself, `passwords.*`).
+const QUIET_PREFS: &[(&str, Pref)] = &[
+    ("safebrowsing.enabled", Pref::Bool(false)),
+    ("safebrowsing.enhanced", Pref::Bool(false)),
+    ("net.network_prediction_options", Pref::Int(2)),
+    ("search.suggest_enabled", Pref::Bool(false)),
+    ("alternate_error_pages.enabled", Pref::Bool(false)),
+    ("spellcheck.use_spelling_service", Pref::Bool(false)),
+    (
+        "url_keyed_anonymized_data_collection.enabled",
+        Pref::Bool(false),
+    ),
+    ("translate.enabled", Pref::Bool(false)),
+    ("media_router.enable_media_router", Pref::Bool(false)),
+    ("credentials_enable_service", Pref::Bool(false)),
+    ("autofill.profile_enabled", Pref::Bool(false)),
+    ("autofill.credit_card_enabled", Pref::Bool(false)),
+];
+
 fn prefs(config: &Config) -> Vec<(&'static str, Pref)> {
     let mut out = vec![
         (
@@ -211,6 +244,10 @@ fn prefs(config: &Config) -> Vec<(&'static str, Pref)> {
             e => Pref::Str(e),
         },
     ));
+    // Chromium's services that would send pages, typing or forms to Google, off whatever
+    // a Chrome profile would default to (the switches in `early::QUIET_SWITCHES` stop
+    // what runs before these are read; docs/SECURITY.md lists both).
+    out.extend(QUIET_PREFS.iter().map(|(name, pref)| (*name, pref.clone())));
     // content.https_upgrade: Chromium's HTTPS-Upgrades (`upgrade.rs`). Its enterprise
     // policy preferences are the switches: off everywhere, and the hosts never upgraded
     // (content settings patterns, as `third_party_sites`).

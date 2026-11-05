@@ -959,13 +959,17 @@ impl Shell {
             self.core.modeman.mode,
         ) {
             tracing::warn!(
-                cmd,
+                cmd = cmd.split_whitespace().next().unwrap_or_default(),
                 page,
                 "page action refused: not one command of that page"
             );
             return refused;
         }
-        tracing::debug!(cmd, page, "page action");
+        tracing::debug!(
+            cmd = cmd.split_whitespace().next().unwrap_or_default(),
+            page,
+            "page action"
+        );
         self.run_command_line(&cmd, None);
         back
     }

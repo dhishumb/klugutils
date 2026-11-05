@@ -281,8 +281,11 @@ class Instance:
 
     def start(self, url):
         env = dict(os.environ)
+        # ERMINE_TEST_MOCK_KEYCHAIN: the throwaway profile's cookie key is Chromium's mock
+        # one, not a new item in the login Keychain per run (2.0.0 on; older builds always
+        # used the mock key).
         env.update(ERMINE_DIR=self.home, ERMINE_RPC_SOCKET=self.sock, ERMINE_FOREGROUND="1",
-                   ERMINE_NEW_INSTANCE="1",
+                   ERMINE_NEW_INSTANCE="1", ERMINE_TEST_MOCK_KEYCHAIN="1",
                    RUST_LOG=self.opts.log)
         log = open(self.logpath, "w")
         t0 = time.time() * 1000

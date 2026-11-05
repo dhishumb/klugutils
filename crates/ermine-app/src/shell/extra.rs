@@ -278,6 +278,7 @@ impl Shell {
             shell_quote(&exe.display().to_string())
         );
         let mut cmd = std::process::Command::new("sh");
+        crate::process::restore_umask(&mut cmd);
         cmd.args(["-c", &script])
             .env("ERMINE_NEW_INSTANCE", "1")
             .env("ERMINE_FOREGROUND", "1")

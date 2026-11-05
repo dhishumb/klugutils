@@ -25,8 +25,13 @@ Every change to this list is called out in `CHANGELOG.md`. `tools/check-interfac
 | `history.sqlite` | browsing history, qutebrowser's schema | yes |
 | `userscripts/` | `:spawn --userscript` looks here first, then qutebrowser's directories | never |
 | `greasemonkey/` | user scripts (`*.js`), then qutebrowser's directory | never |
-| `ermine.log` | the log when Ermine detached from a terminal | yes |
+| `ermine.log` | the log when Ermine detached from a terminal; appended to, and since 2.0.0 it keeps the last hour (error and panic records a day), as `cache/cef/cef.log` does | yes |
 | `cache/` | Chromium's profile (`cache/cef/`), downloads parked by a dismissed prompt | yes |
+
+Since 2.0.0 the home directory and everything in it is the user's alone: Ermine runs with
+the umask 077 and at every start takes group and other permissions off whatever it finds
+there (directories 0700, files 0600, an executable keeps its owner's execute bit; links
+are not followed). `cache/.private` records that `cache/` was walked once.
 
 `bookmarks.toml` is TOML with two arrays of tables. `[[folder]]` has `path`, a folder path
 like `"Work/Jira"` (segments separated by `/`); every folder is listed, in display order,
@@ -93,6 +98,7 @@ Ermine's own settings (`EXTRA` in `tools/gen-settings.py`):
 | `content.viewer.markdown` | bool, per-site (Markdown documents shown rendered, Raw toggle) | `true` |
 | `tabs.discard.after` | int, minutes, per-site (background tabs unused this long are discarded; `0` never) | `30` |
 | `extras.enabled` | bool (start the bundled `ermine-extras`: `:jump`, `:prs`, `:term`) | `true` |
+| `chromium.components.enabled` | bool (Chromium's component updater: Widevine, CRLSet and others from `update.googleapis.com`; since 2.0.0) | `false` |
 | `chromium.update_check.enabled` | bool (once a day, ask Google's version history API whether Chrome stable is ahead of Ermine's Chromium) | `true` |
 | `content.retention.forget_after` | int, minutes (a site's cookies, storage and history are forgotten this long after its last page closed; `0` never) | `0` |
 | `content.retention.keep` | list of domains (each with its subdomains, never forgotten) | `[]` |
@@ -239,7 +245,9 @@ Not promised: `ERMINE_TEST_AUTH`, `ERMINE_TEST_CLIENT_CERT`,
 `ERMINE_TEST_IGNORE_CERT_ERRORS`, `ERMINE_TEST_ENTRA_AUTHORITY`, `ERMINE_AUTH_SERVER_ALLOWLIST`,
 `ERMINE_CHROMIUM_CHECK_URL`, `ERMINE_CHROMIUM_CHECK_NOW`, `ERMINE_TEST_RETENTION_SECONDS`, `ERMINE_TEST_BACKGROUND`,
 `ERMINE_TEST_PASSWORD_STORE` (a plain-text password store, tests only),
-`ERMINE_TEST_KEYCHAIN` (a throwaway keychain file instead of the default one, macOS tests)
+`ERMINE_TEST_KEYCHAIN` (a throwaway keychain file instead of the default one, macOS tests),
+`ERMINE_TEST_MOCK_KEYCHAIN` (Chromium's mock cookie key instead of a login Keychain item,
+macOS tests; `ERMINE_TEST_BACKGROUND` implies it)
 (test knobs),
 `ERMINE_BENCH_LISTS` (a benchmark's input), and `RUST_LOG` filters.
 

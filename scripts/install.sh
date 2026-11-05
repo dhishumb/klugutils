@@ -312,9 +312,11 @@ swap_in() {
     local exe="$1" cli="$2" log="$ERMINE_DIR/ermine.log"
     (
         set -m
+        # Appended to (Ermine keeps its last hour), and created 0600 if it is new.
+        umask 077
         env -u __CFBundleIdentifier ERMINE_NEW_INSTANCE=1 ERMINE_FOREGROUND=1 \
             "$exe" ':session-load --force --temp --delete _upgrade' \
-            </dev/null >"$log" 2>&1 &
+            </dev/null >>"$log" 2>&1 &
     ) 2>/dev/null
     SWAP_CLI="$cli"
     local ticks=0
@@ -523,9 +525,11 @@ if [[ "$MODE" == "upgrade" ]]; then
 fi
 
 # 6. Full install: the home directory. Config, the Chromium profile (cache/), sessions and
-#    logs all live here; nothing is seeded until config.toml lands.
+#    logs all live here; nothing is seeded until config.toml lands. It is yours alone
+#    (0700; Ermine makes everything in it 0600/0700 at every start).
 mkdir -p "$ERMINE_DIR"
-ok "home directory $ERMINE_DIR"
+chmod 700 "$ERMINE_DIR"
+ok "home directory $ERMINE_DIR (0700)"
 
 echo
 bold "Ermine is installed."

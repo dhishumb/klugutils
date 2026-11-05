@@ -581,7 +581,8 @@ frames included. KEY is a secret of the run (`world::keyed` puts it into the sou
 `world::signal` checks it): one for the scripts in Ermine's world, one for `clip.js` in
 the page's. A page can write any console message but read neither key, so it cannot fake
 a signal; a message without a key of this run is the page's own and stays in its
-console. A recognised one is taken (returning 1, so it does not reach the log) and handed
+console (DevTools shows it; since 2.0.0 the handler returns 1 for it too, so a page's
+console output and its source URL no longer reach `cef.log`). A recognised one is taken and handed
 to `page_signal` (`shell/marks.rs`) with its source: `insert.js` sends `focus:click`,
 `focus:auto`, `focus:load` and `blur`, `passwords.js` `pw:submitted` (a login was
 submitted; no values: the shell takes them through DevTools), `signin.js` `signin:`, all

@@ -1289,20 +1289,16 @@ fn tiles(heading: &str, items: &[(String, String)]) -> String {
             .map(|c| c.to_uppercase().to_string())
             .unwrap_or_else(|| "·".into());
         let icon = match host {
-            // The favicon covers the initial once it loads; a missing one is removed.
-            Some(h) => {
-                let scheme = if url.starts_with("https://") {
-                    "https"
-                } else {
-                    "http"
-                };
-                format!(
-                    "<img src=\"{scheme}://{}/favicon.ico\" alt=\"\" \
-                     onerror=\"this.remove()\">",
-                    esc(h)
-                )
-            }
-            None => String::new(),
+            // The favicon covers the initial once it loads; a missing one is removed. Only
+            // for https sites: an http request would show the network which sites are on
+            // this page each time it opens. No referrer, and the site's cookies stay home
+            // (a third-party request from an `ermine://` page).
+            Some(h) if url.starts_with("https://") => format!(
+                "<img src=\"https://{}/favicon.ico\" alt=\"\" referrerpolicy=\"no-referrer\" \
+                 onerror=\"this.remove()\">",
+                esc(h)
+            ),
+            _ => String::new(),
         };
         out.push_str(&format!(
             "<a class=\"tile\"{} title=\"{}\"><span class=\"icon\">\

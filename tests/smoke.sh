@@ -88,9 +88,12 @@ export RUST_LOG=${RUST_LOG:-ermine=info,ermine::upgrade=debug}
 # Names 1.0.0 removed (`removed::REMOVED`), in every spelling: the config must still load
 # (`tabs.wrap` applies), the old values go nowhere, and each name warns "removed in 1.0.0".
 mkdir -p "$ERMINE_DIR"
-# No phishing list downloads (content.safety.lists) but where a check asks for one.
+# No phishing list downloads (content.safety.lists) but where a check asks for one. Since
+# 2.0.0 a Hunspell dictionary is downloaded only for a language named in
+# spellcheck.languages, so the spell check names en-US.
 cat >"$ERMINE_DIR/config.toml" <<'TOML'
 "content.safety.lists" = []
+"spellcheck.languages" = ["en-US"]
 "auth.netrc" = false
 "tabs.layout" = "tile"
 "tabs.wrap" = false
@@ -1096,7 +1099,7 @@ open_page spell.html
 if grep -q 'spellcheck: en-US' "$log" &&
     retry 30 compgen -G "$ERMINE_DIR/cache/cef/Dictionaries/en-US-*.bdic" >/dev/null &&
     retry 20 spelled; then
-    pass "spell checking: en-US from Accept-Language, $(basename "$(compgen -G "$ERMINE_DIR/cache/cef/Dictionaries/en-US-*.bdic")") downloaded, misspelt words underlined ($spell_red red pixels)"
+    pass "spell checking: en-US (spellcheck.languages), $(basename "$(compgen -G "$ERMINE_DIR/cache/cef/Dictionaries/en-US-*.bdic")") downloaded, misspelt words underlined ($spell_red red pixels)"
 else
     fail "spell checking: log '$(grep -a -o 'spellcheck: .*' "$log" | head -n 1)', dictionaries: $(ls "$ERMINE_DIR/cache/cef/Dictionaries" 2>&1), red pixels in the field: $spell_red"
 fi
@@ -2033,6 +2036,27 @@ cli close "id:$btab" >/dev/null
 cli close "id:$front" >/dev/null
 cli close "id:$htab" >/dev/null
 
+# --- 2.0.0: the RPC socket is 0600 in a 0700 directory; a page's query, fragment and
+# form values reach no log (checked after the quit, Chromium's cef.log included).
+sock=$(jcli call version | pyj 'v["socket"]')
+sock_mode=$(stat -c %a "$sock" 2>/dev/null)
+sock_dir_mode=$(stat -c %a "$(dirname "$sock")" 2>/dev/null)
+if [[ $sock_mode == 600 && $sock_dir_mode == 700 ]]; then
+    pass "rpc socket $sock_mode in a $sock_dir_mode directory"
+else
+    fail "rpc socket: $sock_mode in a $sock_dir_mode directory (expected 600 in 700)"
+fi
+cli ":open -t $pages/login.html?token=SMOKESECRET1#SMOKESECRET2" >/dev/null
+if retry 15 eval_is "location.pathname === '/login.html' && document.readyState === 'complete'" true; then
+    # A username only: no password, so no save prompt.
+    cli eval 'document.getElementById("user").value = "SMOKESECRET3"; document.getElementById("f").submit(); 1' >/dev/null
+    retry 10 eval_is 'document.title' 'landed POST /land/login-ok' ||
+        fail "redaction: the form did not post: $(cli eval document.title)"
+else
+    fail "redaction: login.html did not load"
+fi
+cli :tab-close >/dev/null 2>&1
+
 # --- quit
 cli :quit >/dev/null 2>&1
 deadline=$((SECONDS + 10))
@@ -2056,6 +2080,41 @@ if grep -q 'panicked' "$log"; then
     fail "log has a panic: $(grep -m1 'panicked' "$log")"
 else
     pass "no panic in the log"
+fi
+
+# The page above, as the log has it: its URL without query and fragment, no form value.
+cef_log=$ERMINE_DIR/cache/cef/cef.log
+redacted=$(grep -ac 'login.html?…#…' "$log")
+if grep -aq 'SMOKESECRET' "$log" "$cef_log" 2>/dev/null; then
+    fail "redaction: a secret is in the log: $(grep -aho '.\{0,60\}SMOKESECRET.\{0,20\}' "$log" "$cef_log" | head -n 2)"
+elif ((redacted == 0)); then
+    fail "redaction: the page's URL is not in the log at all (expected login.html?…#…)"
+else
+    pass "redaction: no query, fragment or form value in the log or cef.log ($redacted lines name login.html?…#…)"
+fi
+
+# Everything in the home directory is the user's alone: 0600 files, 0700 directories
+# (the smoke made it with the shell's umask; Ermine tightens what it finds).
+loose=$(python3 -I -B - "$ERMINE_DIR" <<'PY'
+import os, stat, sys
+home = sys.argv[1]
+bad = []
+for root, dirs, files in os.walk(home):
+    for name in dirs + files:
+        path = os.path.join(root, name)
+        st = os.lstat(path)
+        if not stat.S_ISLNK(st.st_mode) and st.st_mode & 0o077:
+            bad.append("%o %s" % (st.st_mode & 0o7777, os.path.relpath(path, home)))
+if os.lstat(home).st_mode & 0o077:
+    bad.append("%o ." % (os.lstat(home).st_mode & 0o7777))
+print(len(bad), " ".join(bad[:4]))
+PY
+)
+entries=$(find "$ERMINE_DIR" | wc -l)
+if [[ $loose == "0 " ]]; then
+    pass "home directory: $entries entries, every file 0600 or tighter, every directory 0700"
+else
+    fail "home directory: entries others can read: $loose"
 fi
 
 # --- qt.chromium.process_model (a Chromium switch, read before CEF starts): with

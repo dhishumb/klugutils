@@ -15,6 +15,12 @@
 //! `content.headers.accept_language` that name a region (`default_languages`), else the
 //! locale's (`LANG`).
 //!
+//! Since 2.0.0 a dictionary is downloaded only for a language the user named: on Linux the
+//! languages an empty `spellcheck.languages` stands for are kept only when their
+//! dictionary is in the profile already (`downloaded`), so a default start asks Google's
+//! dictionary server (Chromium's `redirector.gvt1.com`) for nothing. Naming a language
+//! downloads its dictionary once, as before.
+//!
 //! Preferences are written on the UI thread once CEF runs (`ready`); before that `sync`
 //! only keeps the list. `set_preference` needs an initialised error string: the `cef`
 //! crate passes a default `CefString` as a null pointer, and CEF's C API refuses the call
@@ -40,6 +46,9 @@ pub fn sync(config: &Config) {
             &config.get_string("content.headers.accept_language"),
             locale.as_deref(),
         );
+        if cfg!(target_os = "linux") {
+            langs.retain(|l| downloaded(l));
+        }
     }
     let ready = {
         let Ok(mut g) = STATE.lock() else { return };
@@ -99,6 +108,19 @@ fn default_languages(accept_language: &str, locale: Option<&str>) -> Vec<String>
         out.push(l);
     }
     out
+}
+
+/// Whether the profile holds a Hunspell dictionary for `lang` (`en-US-10-2.bdic`).
+fn downloaded(lang: &str) -> bool {
+    let dir = crate::ermine_dir().join("cache/cef/Dictionaries");
+    let prefix = format!("{lang}-");
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(&prefix) && name.ends_with(".bdic")
+        })
+    })
 }
 
 fn apply(langs: &[String]) {

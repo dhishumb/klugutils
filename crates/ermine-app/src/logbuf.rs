@@ -1,6 +1,11 @@
 //! In-memory tail of the log for `ermine://log`: a `MakeWriter` that keeps the last lines
-//! and forwards everything to stderr.
-
+//! and forwards everything to stderr (`~/.ermine/ermine.log` once detached).
+//!
+//! Every line passes through `ermine_core::redact::text` on its way, so no URL in the log
+//! keeps its query, fragment or user name and password, whatever a log call formats (a
+//! sign-in callback's `?code=`, a reset link's token, `https://user:pass@host/`). Colour
+//! codes (only to a terminal, `main.rs`) are taken out of the tail, and out of a line
+//! that needed redacting: an escape right before a URL would hide where it starts.
 use std::collections::VecDeque;
 use std::io::Write;
 use std::sync::Mutex;
@@ -56,20 +61,41 @@ impl Drop for TeeWriter {
         if self.buf.is_empty() {
             return;
         }
-        let _ = std::io::stderr().write_all(&self.buf);
         let text = String::from_utf8_lossy(&self.buf);
+        let mut out = String::with_capacity(text.len());
+        let mut tail = Vec::new();
+        for line in text.split_inclusive('\n') {
+            let (body, end) = match line.strip_suffix('\n') {
+                Some(b) => (b, "\n"),
+                None => (line, ""),
+            };
+            let plain = if body.contains('\u{1b}') {
+                std::borrow::Cow::Owned(strip_ansi(body))
+            } else {
+                std::borrow::Cow::Borrowed(body)
+            };
+            let clean = ermine_core::redact::text(&plain);
+            // The line as written (colours and all) unless redacting changed it.
+            match &clean {
+                std::borrow::Cow::Borrowed(_) => out.push_str(body),
+                std::borrow::Cow::Owned(c) => out.push_str(c),
+            }
+            out.push_str(end);
+            tail.push(clean.into_owned());
+        }
+        let _ = std::io::stderr().write_all(out.as_bytes());
         if let Ok(mut lines) = LINES.lock() {
-            for line in text.lines() {
+            for line in tail {
                 if lines.len() >= MAX_LINES {
                     lines.pop_front();
                 }
-                lines.push_back(strip_ansi(line));
+                lines.push_back(line);
             }
         }
     }
 }
 
-/// Drop terminal color codes (the stderr output keeps them).
+/// Drop terminal colour codes.
 fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -91,6 +117,20 @@ fn strip_ansi(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    /// What reaches stderr and the tail: no query, fragment or password of a URL.
+    #[test]
+    fn lines_are_redacted() {
+        {
+            let mut w = Tee.make_writer();
+            w.write_all(b"\x1b[2murl\x1b[0m=\x1b[0mhttps://u:pw@a.example/cb?code=SECRET#t done\n")
+                .unwrap();
+        }
+        let last = lines().pop().unwrap();
+        assert_eq!(last, "url=https://a.example/cb?\u{2026}#\u{2026} done");
+        assert!(!last.contains("SECRET") && !last.contains("pw"));
+    }
 
     #[test]
     fn ansi_stripped() {

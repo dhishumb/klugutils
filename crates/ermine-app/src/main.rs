@@ -26,9 +26,11 @@ mod hardening;
 mod history;
 mod keymap;
 mod logbuf;
+mod logfiles;
 #[cfg(target_os = "macos")]
 mod mac;
 mod passwords;
+mod private;
 mod process;
 mod qos;
 mod rpc;
@@ -91,8 +93,7 @@ pub fn ermine_dir() -> PathBuf {
 
 /// The home directory holds history, bookmarks, sessions, cookies and the log: it is this
 /// user's only. Created 0700; an existing one that others could read is tightened to
-/// 0700 (Chromium's profile below it is 0700 already; the files Ermine writes next to it
-/// get the default mode, which the directory then keeps private).
+/// 0700. Everything in it is made 0600 (directories 0700) by `private::tighten_home`.
 fn make_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new()
@@ -180,6 +181,35 @@ fn write_config_template() {
         let _ = std::fs::write(&path, ermine_core::config::EXTRAS_TEMPLATE);
     }
 }
+
+/// Test instances (`ERMINE_TEST_BACKGROUND=1`, or `ERMINE_TEST_MOCK_KEYCHAIN=1`) encrypt
+/// the profile's cookies with Chromium's mock key (`--use-mock-keychain`, macOS) instead
+/// of a key in the login Keychain: a scratch home directory would otherwise add a
+/// Keychain item per run, and a test must not touch the user's Keychain.
+pub fn test_mock_keychain() -> bool {
+    test_background() || std::env::var_os("ERMINE_TEST_MOCK_KEYCHAIN").is_some()
+}
+
+/// The login Keychain item that holds the key Chromium encrypts cookies with (macOS):
+/// service `dev.dhishumb.ermine`, account `cookies` for `~/.ermine` and
+/// `cookies-<fnv1a64 of the directory>` for any other home directory, so two homes never
+/// share a key. Chromium's default, "Chromium Safe Storage", is shared by every
+/// Chromium-based program that keeps it.
+pub fn keychain_account(home: &std::path::Path) -> String {
+    let default = std::env::var_os("HOME")
+        .map(|h| PathBuf::from(h).join(".ermine"))
+        .is_some_and(|d| d == home);
+    if default {
+        "cookies".into()
+    } else {
+        format!(
+            "cookies-{:016x}",
+            ermine_rpc::fnv1a64(home.as_os_str().as_encoded_bytes())
+        )
+    }
+}
+
+pub const KEYCHAIN_SERVICE: &str = "dev.dhishumb.ermine";
 
 /// `ERMINE_TEST_BACKGROUND=1`: a test instance starts behind the app in front and its
 /// windows open inactive, so a test never takes the user's typing (RPC-driven checks need
@@ -288,8 +318,12 @@ wrap_app! {
             command_line: Option<&mut CommandLine>,
         ) {
             let Some(cmd) = command_line else { return };
-            // Avoid the "Chromium Safe Storage" keychain prompt during development.
-            cmd.append_switch(Some(&CefString::from("use-mock-keychain")));
+            // Cookies and other profile secrets are encrypted with a key from the login
+            // Keychain (`keychain_service_name` in `main`); test instances use Chromium's
+            // fixed mock key instead, so a test never reads or adds a Keychain item.
+            if test_mock_keychain() {
+                cmd.append_switch(Some(&CefString::from("use-mock-keychain")));
+            }
             // Route HTTP/proxy auth challenges to `RequestHandler::get_auth_credentials` instead
             // of Chromium's native "Sign in" dialog (verified: without this the callback never fires).
             cmd.append_switch(Some(&CefString::from("disable-chrome-login-prompt")));
@@ -312,7 +346,9 @@ wrap_app! {
                 );
                 let mut switches = early::switches(early::load());
                 switches.push(("disable-features", Some(early::DISABLED_FEATURES.into())));
+                switches.push(("disable-features", Some(early::QUIET_FEATURES.into())));
                 switches.extend(early::LEAN_SWITCHES.iter().map(|s| (*s, None)));
+                switches.extend(early::QUIET_SWITCHES.iter().map(|s| (*s, None)));
                 if cfg!(target_os = "macos") {
                     switches.push(("disable-features", Some(early::MAC_DISABLED_FEATURES.into())));
                 }
@@ -327,7 +363,13 @@ wrap_app! {
                                     v = format!("{had},{v}");
                                 }
                             }
-                            tracing::info!("switch: --{name}={v}");
+                            // A proxy URL may carry a user name and password without
+                            // a scheme the redaction would see.
+                            if name.starts_with("proxy-") {
+                                tracing::info!("switch: --{name}=(set)");
+                            } else {
+                                tracing::info!("switch: --{name}={v}");
+                            }
                             cmd.append_switch_with_value(
                                 Some(&CefString::from(name)),
                                 Some(&CefString::from(v.as_str())),
@@ -429,7 +471,12 @@ fn detach_from_terminal() {
     let dir = ermine_dir();
     let log = dir.join("ermine.log");
     let _ = std::fs::create_dir_all(&dir);
-    let Ok(file) = std::fs::File::create(&log) else {
+    // Appended to, not rewritten: the last hour stays (errors: a day; `logfiles.rs`).
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log)
+    else {
         return;
     };
     let Ok(exe) = std::env::current_exe() else {
@@ -440,6 +487,7 @@ fn detach_from_terminal() {
         return;
     };
     let mut cmd = std::process::Command::new(exe);
+    process::restore_umask(&mut cmd);
     cmd.args(&args)
         .env("ERMINE_FOREGROUND", "1")
         .env_remove("__CFBundleIdentifier")
@@ -479,6 +527,9 @@ fn wait_for_profile_unlock() {
 }
 
 fn main() {
+    // Everything Ermine, Chromium and the processes they start create is this user's
+    // only (`private.rs`).
+    private::set_umask();
     // A shell started from another app (plyterm) inherits that app's bundle id from Launch
     // Services; CoreFoundation would take it as ours. Still single-threaded here.
     #[cfg(target_os = "macos")]
@@ -495,11 +546,26 @@ fn main() {
         write_config_template();
     }
     detach_from_terminal();
+    let subprocess = std::env::args()
+        .nth(1)
+        .is_some_and(|a| a.starts_with("--type="));
+    if !subprocess {
+        // The logs keep the last hour (errors: a day), trimmed in place: stdout and
+        // stderr append from here on (`logfiles.rs`).
+        logfiles::append_stdio();
+        logfiles::trim_all(&ermine_dir());
+    }
     wait_for_profile_unlock();
+    // Colour only for a terminal: in a log file the codes are noise that breaks grep.
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
         .with_writer(logbuf::Tee)
         .init();
+    logfiles::install_panic_hook();
+    if !subprocess {
+        private::tighten_home(&ermine_dir());
+    }
 
     tracing::info!(pid = std::process::id(), "ermine {VERSION} starting");
     // 1. Load the CEF framework (macOS: from the app bundle next to the executable).
@@ -576,6 +642,9 @@ fn main() {
         cache_path: CefString::from(cache.join("default").to_str().unwrap()),
         log_file: CefString::from(cache.join("cef.log").to_str().unwrap()),
         log_severity: LogSeverity::WARNING,
+        // macOS: the Keychain item of the cookie key (`keychain_account`).
+        keychain_service_name: CefString::from(KEYCHAIN_SERVICE),
+        keychain_account_name: CefString::from(keychain_account(&ermine_dir()).as_str()),
         accept_language_list: CefString::from(early::load().accept_languages.as_str()),
         ..Default::default()
     };
