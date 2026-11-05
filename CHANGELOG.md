@@ -6,6 +6,18 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Changed
+
+- **The session picker searches every tab and pane.** Typing only
+  filtered the session names, because a session's tabs and panes were
+  rows only after you expanded it with Tab, so getting to a pane in
+  another session took a scroll, a Tab and another scroll. A query now
+  matches every session, tab and pane by session, tab and pane name and
+  by what the pane is running, and shows each hit under its session and
+  tab with the best one highlighted. Enter goes there. `*` works as a
+  wildcard; the match is fuzzy anyway. With nothing typed it is the
+  same collapsible tree as before.
+
 ### Fixed
 
 - **A pane comes back whole after the screen locks.** While a display

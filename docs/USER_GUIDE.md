@@ -280,6 +280,11 @@ masters = 1           # master panes a tab starts with
 `⌘o` (zellij: `Ctrl+o w`, palette: `sessions`) opens the session
 picker.
 
+- **Type to search everything**: a query matches every session, tab
+  and pane — expanded or not — by session name, tab name, pane name and
+  what the pane is running (its title). Hits show under their session
+  and tab, the best one highlighted. The match is fuzzy, so `wlogs`
+  finds tab `logs` in session `work`; `*` works as a wildcard too.
 - **↑ ↓** moves through the rows; **Tab** expands a session to show
   its tabs, and each tab's panes under it — the same session → tab →
   pane shape as the top strip.
@@ -287,7 +292,8 @@ picker.
   tab; on a pane row focuses that pane.
 - **`⌘r`** renames the highlighted row (session, tab of the attached
   session, or pane). **`⌘⌫`** deletes a session (not the attached one).
-- **Type a name not in the list** + Enter creates a new session.
+- **Type a name that matches nothing** + Enter creates a new session
+  (or `⌘n`).
 
 Sessions live in `~/.ply/state.redb`: tabs, pane trees, floats,
 pane names and each pane's directory. Screen content is not written
