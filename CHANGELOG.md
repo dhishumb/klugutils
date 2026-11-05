@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [2.6.0] — 2026-11-05
+
 ### Changed
 
 - **The session picker searches every tab and pane.** Typing only
