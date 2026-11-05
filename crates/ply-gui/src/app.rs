@@ -1499,10 +1499,11 @@ impl ApplicationHandler<UserEvent> for App {
                 // programs that issued queries (bat, less, neovim) get answers.
                 let responses = parser.take_responses();
                 if !responses.is_empty() {
-                    let _ = state.commands.send(ClientMsg::SendInput {
+                    let _ = state.commands.send(reply_msg(
+                        state.current_session.as_ref(),
                         pane,
-                        bytes: responses,
-                    });
+                        responses,
+                    ));
                 }
                 if dump_pty() {
                     let (rows, cols) = parser.size();
@@ -2124,6 +2125,21 @@ impl ApplicationHandler<UserEvent> for App {
             Some(t) => winit::event_loop::ControlFlow::WaitUntil(t),
             None => winit::event_loop::ControlFlow::Wait,
         });
+    }
+}
+
+/// A terminal's answer to its own query (DA, DSR, colours, OSC 52), for
+/// exactly the pane that asked. Not `SendInput`: in a tab with
+/// synchronized input that types into every pane, so one pane's clipboard
+/// answer would land in the others too, ssh panes included.
+fn reply_msg(session: Option<&String>, pane: PaneId, bytes: Vec<u8>) -> ClientMsg {
+    match session {
+        Some(session) => ClientMsg::SendInputTo {
+            session: session.clone(),
+            pane: Some(pane),
+            bytes,
+        },
+        None => ClientMsg::SendInput { pane, bytes },
     }
 }
 
@@ -4072,10 +4088,10 @@ impl State {
         } else {
             String::new()
         };
-        let _ = self.commands.send(ClientMsg::SendInput {
-            pane,
-            bytes: crate::osc52::query_reply(selection, &text),
-        });
+        let reply = crate::osc52::query_reply(selection, &text);
+        let _ = self
+            .commands
+            .send(reply_msg(self.current_session.as_ref(), pane, reply));
     }
 
     /// Put the clipboard prompt up if a query is waiting on it and the
@@ -7058,5 +7074,18 @@ mod tests {
         );
         assert_eq!(t, "aéb");
         assert_eq!(c, 3);
+    }
+
+    #[test]
+    fn a_terminal_reply_goes_to_the_pane_that_asked_only() {
+        // `SendInput` would fan out across a synchronized tab.
+        match reply_msg(Some(&"work".to_string()), PaneId(3), b"\x1b[?62c".to_vec()) {
+            ClientMsg::SendInputTo {
+                session,
+                pane: Some(PaneId(3)),
+                bytes,
+            } => assert!(session == "work" && bytes == b"\x1b[?62c"),
+            other => panic!("{other:?}"),
+        }
     }
 }

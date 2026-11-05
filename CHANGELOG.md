@@ -50,6 +50,13 @@ All notable changes to plyterm will be documented here. Format adapted from
   `"deny"` are the old behaviours, and the old `true` / `false` still
   parse as them.
 
+- **A pane's answers to its own queries go to that pane only.** The
+  replies ply types back for DA, DSR, colour and OSC 52 clipboard
+  queries went through plain input, which a tab with synchronized input
+  copies into every pane, so one pane's clipboard answer was typed into
+  the others too, ssh sessions included. They now go to the pane that
+  asked.
+
 ### Added
 
 - **`ply store`**: `status [--json]`, `unlock` (let macOS ask for the
