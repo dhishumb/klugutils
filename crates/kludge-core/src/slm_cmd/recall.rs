@@ -215,7 +215,7 @@ pub(crate) fn measure(
     let mut results = Vec::with_capacity(items.len());
     let (mut hits, mut empty, mut rr, mut semantic) = (0, 0, 0.0, false);
     let (mut keys_items, mut keys_hits) = (0, 0);
-    let system = sets::loose(&help_corpus::compact_system_prompt());
+    let system = loose_system();
     for it in items {
         let qv = ix.vectors().and_then(|_| embed(&it.q));
         let ranked = ix.rank(&it.q, qv.as_deref());
@@ -238,14 +238,7 @@ pub(crate) fn measure(
         }
         hits += usize::from(hit);
         empty += usize::from(packed.is_none());
-        let keys = sets::backticks(&it.answer);
-        let keys_found = (!keys.is_empty()).then(|| {
-            let text = sets::loose(&sets::section_text(&ix.chunks, &got_idx));
-            keys.iter().all(|k| {
-                let k = sets::loose(k);
-                has_key(&text, &k) || has_key(&system, &k)
-            })
-        });
+        let keys_found = keys_reach(ix, &got_idx, &it.answer, &system);
         keys_items += usize::from(keys_found.is_some());
         keys_hits += usize::from(keys_found == Some(true));
         results.push(ItemResult {
@@ -275,6 +268,31 @@ pub(crate) fn measure(
         keys_items,
         keys_hits,
     }
+}
+
+/// The fixed system prompt as [`keys_reach`] reads it (`sets::loose`).
+pub(crate) fn loose_system() -> String {
+    sets::loose(&help_corpus::compact_system_prompt())
+}
+
+/// Whether every backticked key of `answer` reaches the model: each a
+/// whole key ([`has_key`]) in the `packed` chunks' text or the fixed
+/// prompt (`system`, from [`loose_system`]); `None` when the answer names
+/// no key. `keys` in `slm recall`; `slm dataset --set chat`'s miss test.
+pub(crate) fn keys_reach(
+    ix: &HelpIndex,
+    packed: &[usize],
+    answer: &str,
+    system: &str,
+) -> Option<bool> {
+    let keys = sets::backticks(answer);
+    (!keys.is_empty()).then(|| {
+        let text = sets::loose(&sets::section_text(&ix.chunks, packed));
+        keys.iter().all(|k| {
+            let k = sets::loose(k);
+            has_key(&text, &k) || has_key(system, &k)
+        })
+    })
 }
 
 /// Whether `text` holds `key` as a whole key: not inside a word (`s` is
@@ -437,7 +455,8 @@ fn combinations(a: &RecallArgs) -> Vec<RetrievalParams> {
     out
 }
 
-fn params_json(p: &RetrievalParams) -> serde_json::Value {
+/// The retrieval tunables as `slm recall` / `slm dataset` report them.
+pub(crate) fn params_json(p: &RetrievalParams) -> serde_json::Value {
     serde_json::json!({
         "vec_weight": p.vec_weight,
         "chunk_words": p.chunk_words,
@@ -663,12 +682,7 @@ pub(super) fn exec(env: &SlmEnv, a: &RecallArgs, json: bool) -> Out {
             }
         }
     }
-    let emb_cfg = &env.config.router.embeddings;
-    let embedder_name = if a.lexical || env.embedder.is_none() {
-        "none".to_string()
-    } else {
-        format!("{:?}:{}", emb_cfg.backend, emb_cfg.model).to_lowercase()
-    };
+    let embedder_name = env.embedder_label(a.lexical);
     let mut text = format!(
         "slm recall ({}; question index {q_count} questions over {q_sections} sections; embedder \
          {embedder_name}{})\n\n",

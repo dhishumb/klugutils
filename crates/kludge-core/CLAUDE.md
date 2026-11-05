@@ -2260,11 +2260,51 @@ also checks each code source's `root` and its place after `ref`); `kludge_storag
     - token Jaccard >= 0.8 - is refused naming both), then key items
     generated from the key tables (`help_corpus::binding`: "How do I
     <description> in <place>?" or "What does `<key>` do in <place>?",
-    answer "In <place>, press `<key>`: <description>.") up to `--n`, a
-    near-duplicate key question skipped and counted. The source part that
-    ranks best is injected when retrieval missed it (`PackAdjust::
-    include`); about one item in ten with a source is built without it
-    (`PackAdjust::exclude`) and answers `NOT_COVERED`.
+    answer "In <place>, press `<key>`: <description>."; a binding whose key
+    or description holds a backtick is skipped) up to `--n`, a
+    near-duplicate key question skipped and counted. Every line's
+    excerpts are first retrieval's (`dataset_index`: the shipped corpus,
+    the live tunables, `SlmEnv::embedder`; the same `HelpIndex::excerpts`
+    `HelpSlot::excerpts` calls) over a question index without the
+    training items' own questions - hidden `--questions queries`
+    (default; `Questions::params`: `guide_questions` off,
+    `help-queries.jsonl` kept, as `slm recall --questions queries`) - since
+    the live index lets every train-guide question find itself (9 misses
+    in 360); `--questions all` is the live index (`sets::cli_index`) and
+    the old lines. The live server's index is unchanged. A miss is the
+    answer's (`answer_missed`): an answer naming backticked keys misses
+    when one is not in the packed excerpts or the fixed prompt as a whole
+    key (`recall::keys_reach` / `has_key` - `slm recall`'s `keys`, shared,
+    not forked), whatever section carries it (all there with the section
+    left out: `Excerpts::KeysElsewhere`, its own answer over the real
+    excerpts); one naming none falls back to the section. The manifest
+    has both `section_misses` and `answer_misses` (the ones acted on);
+    the summary names the answer misses. An injection prefers the
+    source part, not packed yet, holding the keys the excerpts lack. v3
+    (help-accuracy design 6): of the answerable items (keys, guides)
+    whose answer misses, `round(--keep-miss x answerable)` (hidden, 0..=1,
+    `KEEP_MISS` 0.10; capped by the misses; `kept_misses` picks them by a
+    seeded hash) keep the miss - the real excerpts, answer `NOT_COVERED`
+    (`Excerpts::KeptMissing`) - and the rest get the source part that
+    ranks best injected (`PackAdjust::include`, `Excerpts::Injected`); `0`
+    injects every miss, `1` keeps every one. 6.3's deliberate exclusion
+    (one in ten built without a source retrieval found) is gone for
+    answerable items; absent items keep 6.3's path whole (`absent_example`:
+    that exclusion, `PackAdjust::exclude`, and the injection). The
+    summary line (`summary_line`, first line of the text, `summary` in the
+    JSON / manifest) and the manifest give `answerable`, `retrieved`
+    (`in_prompt` included), `injected`, `kept_missing`, `keys_elsewhere`,
+    `answer_misses`, `section_misses`,
+    `absent` (+ `absent_excerpts`), `embedder` (`SlmEnv::embedder_label`,
+    as `slm recall` prints it), `retrieval` (params, `questions`,
+    `live_tunables`, `live_index`,
+    corpus sha) and `missed` (each injected / kept question). Tests:
+    `the_chat_dataset_holds_out_the_eval`,
+    `keep_miss_keeps_a_share_of_the_misses_and_leaves_absent_items_alone`,
+    `the_chat_dataset_files_are_private_and_split`,
+    `the_dataset_index_leaves_the_training_questions_out`,
+    `a_key_carried_by_a_neighbour_is_not_a_miss`,
+    `a_binding_with_backticks_in_its_description_gives_no_key_item`.
   - The sets (`sets.rs`): `docs/slm/{chat-eval,tests-eval,chat-train-
     guides}.jsonl` read in with `include_str!`; formats and the source
     forms in its module docs; every line checked (kinds, unique ids,

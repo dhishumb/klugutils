@@ -92,6 +92,8 @@ fn args(holdout: usize, max_chars: usize) -> DatasetArgs {
         holdout,
         max_chars,
         seed: 7,
+        keep_miss: super::dataset_chat::KEEP_MISS,
+        questions: Default::default(),
     }
 }
 
@@ -385,6 +387,20 @@ fn the_verbs_parse_and_a_usage_error_exits_2() {
     let (cmd, _) = super::parse_verb(&s(&["dataset", "--set", "chat", "--n", "50"])).unwrap();
     let super::Cmd::Dataset(d) = cmd else { panic!() };
     assert_eq!((d.set.as_str(), d.n), ("chat", 50));
+    assert_eq!(d.keep_miss, super::dataset_chat::KEEP_MISS);
+    let (cmd, _) = super::parse_verb(&s(&["dataset", "--set", "chat", "--keep-miss", "0.25"])).unwrap();
+    let super::Cmd::Dataset(d) = cmd else { panic!() };
+    assert_eq!(d.keep_miss, 0.25);
+    assert_eq!(d.questions, super::dataset_chat::Questions::Queries, "the default");
+    let (cmd, _) = super::parse_verb(&s(&["dataset", "--set", "chat", "--questions", "all"])).unwrap();
+    let super::Cmd::Dataset(d) = cmd else { panic!() };
+    assert_eq!(d.questions, super::dataset_chat::Questions::All);
+    let out = run_verb(&env, &s(&["dataset", "--set", "chat", "--questions", "guides"]), &mut io);
+    assert_eq!(out.code(), 2, "{:?}", out.notes);
+    for bad in ["1.5", "-0.1", "lots"] {
+        let out = run_verb(&env, &s(&["dataset", "--set", "chat", "--keep-miss", bad]), &mut io);
+        assert_eq!(out.code(), 2, "{bad}: {:?}", out.notes);
+    }
     let (cmd, _) = super::parse_verb(&s(&["bench", "--model", "m.gguf", "--set", "chat"])).unwrap();
     let super::Cmd::Bench(b) = cmd else { panic!() };
     assert_eq!((b.set.as_str(), b.budgets.as_slice(), b.n_given), ("chat", &[700][..], None));
@@ -752,11 +768,11 @@ fn eval_chat_and_tests_run_headless() {
 
 /// Plan test 17: the chat dataset holds the eval out (a near-duplicate
 /// guide question is refused, naming both), refuses a guide answer
-/// naming a key its source lacks, injects a source retrieval missed, and
-/// leaves about one item in ten without its source.
+/// naming a key its source lacks, injects a source retrieval missed or
+/// keeps the miss (`--keep-miss`), about one answerable item in ten.
 #[test]
 fn the_chat_dataset_holds_out_the_eval() {
-    use super::dataset_chat::{NOT_COVERED, build};
+    use super::dataset_chat::{Counts, Excerpts, KEEP_MISS, NOT_COVERED, Questions, build, dataset_index, messages};
     use super::sets;
     let emb: Arc<dyn kludge_kg::Embedder> = Arc::new(kludge_kg::HashEmbedder);
     let eval = sets::parse_chat_eval(sets::CHAT_EVAL, "chat-eval.jsonl").unwrap();
@@ -771,7 +787,7 @@ fn the_chat_dataset_holds_out_the_eval() {
     })
     .to_string();
     let dup = sets::parse_train_guides(&line, "g.jsonl").unwrap();
-    let e = build(Some(&emb), &dup, "g.jsonl", &eval, 10, 7, 700).unwrap_err();
+    let e = build(Some(&emb), &dup, "g.jsonl", &eval, 10, 7, 700, KEEP_MISS, Questions::Queries).unwrap_err();
     assert!(e.contains("g.jsonl:1"), "{e}");
     assert!(e.contains(&held.id) && e.contains(&held.q), "{e}");
     // A missing key, through the verb: exit 1, the line named.
@@ -794,51 +810,398 @@ fn the_chat_dataset_holds_out_the_eval() {
     assert_eq!(out.code(), 1);
     assert!(out.notes[0].contains("the answer names `F12`"), "{:?}", out.notes);
 
-    // A source retrieval misses is injected: the terminal section for a
-    // question about bookmarks.
+    // A source retrieval misses: injected with `--keep-miss 0`, kept a
+    // miss (the real excerpts, "not covered") with 1 - the terminal
+    // section for a question about bookmarks.
     let odd = sets::parse_train_guides(
-        r#"{"kind": "guide", "q": "Where do my directory bookmarks live?", "a": "Hiding the terminal keeps the shell; it goes away when you `exit` it.", "source": "docs/guides/terminal.md#Toggle / resize"}"#,
+        r#"{"kind": "guide", "q": "Where do my directory bookmarks live?", "a": "Hiding the terminal keeps the shell running until you leave it.", "source": "docs/guides/terminal.md#Toggle / resize"}"#,
         "g.jsonl",
     )
     .unwrap();
-    let b = build(Some(&emb), &odd, "g.jsonl", &eval, 1, 7, 700).unwrap();
+    let b = build(Some(&emb), &odd, "g.jsonl", &eval, 1, 7, 700, 0.0, Questions::Queries).unwrap();
     let ex = &b.examples[0];
-    assert!(ex.injected || ex.excluded, "the source was not retrieved");
-    if ex.injected {
-        assert!(
-            ex.user.contains("--- Inline terminal > Toggle / resize (docs/guides/terminal.md) ---"),
-            "{}",
-            ex.user
-        );
-    }
+    assert_eq!(ex.state, Excerpts::Injected, "the source was not retrieved");
+    assert_eq!(b.misses, 1);
+    assert!(
+        ex.user.contains("--- Inline terminal > Toggle / resize (docs/guides/terminal.md) ---"),
+        "{}",
+        ex.user
+    );
+    let kept = build(Some(&emb), &odd, "g.jsonl", &eval, 1, 7, 700, 1.0, Questions::Queries).unwrap();
+    let k = &kept.examples[0];
+    assert_eq!(k.state, Excerpts::KeptMissing);
+    assert_eq!(k.answer, NOT_COVERED);
+    assert!(!k.user.contains("(docs/guides/terminal.md) ---"), "{}", k.user);
+    let (ix, _) = dataset_index(Some(&emb), Questions::Queries);
+    let (_, plain, _) = messages(&ix, Some(&emb), &odd[0].q, 700, &Default::default());
+    assert_eq!(k.user, plain, "a kept miss carries the live turn's excerpts");
 
-    // The shipped set at 400: keys fill it up; about 10% go without their
-    // source and answer so; the system prompt is the live one.
+    // The shipped set at 400: keys fill it up; about one answerable item
+    // in ten keeps its miss and answers so; the system prompt is the live
+    // one.
     let guides = sets::parse_train_guides(sets::TRAIN_GUIDES, "g").unwrap();
-    let b = build(Some(&emb), &guides, "g", &eval, 400, 7, 700).unwrap();
+    let b = build(Some(&emb), &guides, "g", &eval, 400, 7, 700, KEEP_MISS, Questions::Queries).unwrap();
     assert_eq!(b.examples.len(), 400);
-    let excluded = b.examples.iter().filter(|e| e.excluded).count();
-    assert!((20..=60).contains(&excluded), "{excluded} of 400 left out");
     for e in &b.examples {
         assert_eq!(e.system, crate::help_corpus::compact_system_prompt());
         assert!(e.user.ends_with(&e.q), "the question last");
-        if e.excluded {
+        if matches!(e.state, Excerpts::KeptMissing | Excerpts::LeftOut) {
             assert_eq!(e.answer, NOT_COVERED);
+        } else if e.answerable() {
+            assert_ne!(e.answer, NOT_COVERED);
         }
         for c in &eval {
             assert!(sets::jaccard(&e.q, &c.q) < super::dataset_chat::NEAR_DUP, "{}", e.q);
         }
     }
+    let c = Counts::of(&b);
+    assert_eq!(c.injected + c.kept_missing, b.misses);
+    assert_eq!(
+        c.kept_missing,
+        ((KEEP_MISS * c.answerable as f64).round() as usize).min(b.misses)
+    );
     assert!(b.examples.iter().any(|e| e.kind == "keys" && e.answer.contains(", press `")));
     let absent = guides.iter().filter(|g| g.kind == "absent").count();
     assert_eq!(b.examples.iter().filter(|e| e.kind == "absent").count(), absent);
     assert!(b.lexical_only.is_none());
+    // The live tunables, the training questions left out of the index.
+    assert_eq!((b.params.clone(), b.questions), (Questions::Queries.params(), Questions::Queries));
+    assert_eq!(b.corpus_sha, ix.sha);
     // Deterministic.
-    let again = build(Some(&emb), &guides, "g", &eval, 400, 7, 700).unwrap();
+    let again = build(Some(&emb), &guides, "g", &eval, 400, 7, 700, KEEP_MISS, Questions::Queries).unwrap();
     assert_eq!(
-        b.examples.iter().map(|e| (&e.q, &e.user, &e.answer)).collect::<Vec<_>>(),
-        again.examples.iter().map(|e| (&e.q, &e.user, &e.answer)).collect::<Vec<_>>()
+        b.examples.iter().map(|e| (&e.q, &e.user, &e.answer, e.state)).collect::<Vec<_>>(),
+        again.examples.iter().map(|e| (&e.q, &e.user, &e.answer, e.state)).collect::<Vec<_>>()
     );
+}
+
+/// A fixture with a known miss count: ten questions that share nothing
+/// with their source (misses, counted here through the live turn's own
+/// excerpts) among thirty shipped guide lines.
+fn miss_fixture(
+    emb: &Arc<dyn kludge_kg::Embedder>,
+) -> (Vec<super::sets::GuideItem>, usize, usize) {
+    use super::sets;
+    let odd = [
+        "Where do my directory bookmarks live?",
+        "Which colour is the commit graph drawn in?",
+        "Can the response pane wrap long JSON lines?",
+        "How many notes fit on one page of the list?",
+        "Does the vault viewer keep a token on disk?",
+        "What does the status row show for a profile?",
+        "How is a DynamoDB table scanned page by page?",
+        "Where do the image previews of the files tab come from?",
+        "What happens to a breakpoint when the file changes?",
+        "Which agent drafts the pull request comment?",
+    ];
+    let mut text = String::new();
+    for q in odd {
+        text.push_str(&serde_json::json!({
+            "kind": "guide",
+            "q": q,
+            "a": "Hiding the terminal keeps the shell running until you leave it.",
+            "source": "docs/guides/terminal.md#Toggle / resize",
+        }).to_string());
+        text.push('\n');
+    }
+    for l in sets::TRAIN_GUIDES.lines().filter(|l| l.contains("\"guide\"")).take(30) {
+        text.push_str(l);
+        text.push('\n');
+    }
+    for l in sets::TRAIN_GUIDES.lines().filter(|l| l.contains("\"absent\"")).take(8) {
+        text.push_str(l);
+        text.push('\n');
+    }
+    let guides = sets::parse_train_guides(&text, "fixture.jsonl").unwrap();
+    let (ix, _) = super::dataset_chat::dataset_index(Some(emb), super::dataset_chat::Questions::Queries);
+    let mut misses = 0;
+    let mut answerable = 0;
+    for g in guides.iter().filter(|g| g.kind == "guide") {
+        answerable += 1;
+        let src = crate::help_corpus::resolve_source(&ix.chunks, g.source.as_deref().unwrap()).unwrap();
+        let got = sets::excerpts(&ix, Some(emb), &g.q, false, 700, &Default::default())
+            .map(|p| p.chunks)
+            .unwrap_or_default();
+        let section = src.iter().any(|&i| ix.chunks[i].in_system) || src.iter().any(|s| got.contains(s));
+        let keys = super::recall::keys_reach(&ix, &got, &g.a, &super::recall::loose_system());
+        if super::dataset_chat::answer_missed(section, keys) {
+            misses += 1;
+        }
+    }
+    (guides, answerable, misses)
+}
+
+/// Design 6: `--keep-miss` over a fixture with a known miss count - 0
+/// injects every miss (6.3's rule), 1 keeps every one with the "not
+/// covered" answer, the default keeps a tenth of the answerable items,
+/// the same ones on every run of a seed; absent items never change.
+#[test]
+fn keep_miss_keeps_a_share_of_the_misses_and_leaves_absent_items_alone() {
+    use super::dataset_chat::{Counts, Excerpts, KEEP_MISS, NOT_COVERED, Questions, build, dataset_index, messages};
+    let emb: Arc<dyn kludge_kg::Embedder> = Arc::new(kludge_kg::HashEmbedder);
+    let (guides, answerable, misses) = miss_fixture(&emb);
+    assert_eq!(answerable, 40);
+    assert!(misses >= 8, "the odd questions miss: {misses}");
+    let n = guides.len();
+    let run = |keep: f64| build(Some(&emb), &guides, "f", &[], n, 7, 700, keep, Questions::Queries).unwrap();
+    let (ix, _) = dataset_index(Some(&emb), Questions::Queries);
+    let plain = |q: &str| messages(&ix, Some(&emb), q, 700, &Default::default()).1;
+
+    // 0: every miss injected, the answers the items' own.
+    let none = run(0.0);
+    let c0 = Counts::of(&none);
+    assert_eq!((none.misses, c0.injected, c0.kept_missing), (misses, misses, 0));
+    assert_eq!(c0.answerable, answerable);
+    assert_eq!(c0.retrieved, answerable - misses);
+    for (e, g) in none.examples.iter().zip(&guides) {
+        if !e.answerable() {
+            continue;
+        }
+        assert_eq!(e.answer, g.a, "{}", e.q);
+        match e.state {
+            Excerpts::Injected => assert_ne!(e.user, plain(&e.q), "{}", e.q),
+            Excerpts::Retrieved | Excerpts::InPrompt | Excerpts::KeysElsewhere => assert_eq!(e.user, plain(&e.q)),
+            s => panic!("{s:?} with --keep-miss 0: {}", e.q),
+        }
+    }
+
+    // 1: every miss kept - the live excerpts, "not covered".
+    let all = run(1.0);
+    let c1 = Counts::of(&all);
+    assert_eq!((c1.injected, c1.kept_missing), (0, misses));
+    for (a, z) in all.examples.iter().zip(&none.examples) {
+        if !a.answerable() {
+            continue;
+        }
+        if z.state == Excerpts::Injected {
+            assert_eq!(a.state, Excerpts::KeptMissing, "{}", a.q);
+            assert_eq!(a.answer, NOT_COVERED);
+            assert_eq!(a.user, plain(&a.q), "{}", a.q);
+        } else {
+            assert_eq!((a.state, &a.user, &a.answer), (z.state, &z.user, &z.answer));
+        }
+    }
+
+    // The default: a tenth of the 40 answerable items keep their miss.
+    let d = run(KEEP_MISS);
+    let cd = Counts::of(&d);
+    assert_eq!(cd.kept_missing, 4, "round(0.10 x 40), there being {misses} misses");
+    assert_eq!(cd.injected, misses - 4);
+    assert_eq!(cd.retrieved, c0.retrieved);
+    let again = run(KEEP_MISS);
+    assert_eq!(Counts::of(&again), cd);
+    let kept = |b: &super::dataset_chat::Built| {
+        b.examples
+            .iter()
+            .filter(|e| e.state == Excerpts::KeptMissing)
+            .map(|e| e.q.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(kept(&d), kept(&again), "the same items on every run");
+    // Another seed may pick other misses, never another count.
+    let other = build(Some(&emb), &guides, "f", &[], n, 8, 700, KEEP_MISS, Questions::Queries).unwrap();
+    assert_eq!(Counts::of(&other).kept_missing, 4);
+    // Every kept item was a miss: kept + injected cover exactly 0's
+    // injected ones.
+    for (x, z) in d.examples.iter().zip(&none.examples) {
+        assert_eq!(
+            matches!(x.state, Excerpts::Injected | Excerpts::KeptMissing),
+            z.state == Excerpts::Injected,
+            "{}",
+            x.q
+        );
+    }
+
+    // Absent items: the same lines whatever --keep-miss says.
+    let absent = |b: &super::dataset_chat::Built| {
+        b.examples
+            .iter()
+            .filter(|e| !e.answerable())
+            .map(|e| (e.q.clone(), e.user.clone(), e.answer.clone(), e.state))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(absent(&none).len(), 8);
+    assert_eq!(absent(&none), absent(&all));
+    assert_eq!(absent(&none), absent(&d));
+    for (e, g) in d.examples.iter().zip(&guides).filter(|(e, _)| !e.answerable()) {
+        match e.state {
+            Excerpts::LeftOut => assert_eq!(e.answer, NOT_COVERED),
+            _ => assert_eq!(e.answer, g.a),
+        }
+    }
+}
+
+/// Design 6 (c): by default the dataset retrieves from an index that
+/// holds `help-queries.jsonl`'s questions but none of the training
+/// items' own (the train guides' questions; key questions never were),
+/// as `slm recall --questions queries` measures dev; `--questions all`
+/// is the live index and builds what the run before this change built.
+#[test]
+fn the_dataset_index_leaves_the_training_questions_out() {
+    use super::dataset_chat::{Excerpts, KEEP_MISS, Questions, build, dataset_index, messages};
+    use super::sets;
+    use std::collections::HashSet;
+    let emb: Arc<dyn kludge_kg::Embedder> = Arc::new(kludge_kg::HashEmbedder);
+    let attached = |ix: &crate::help_corpus::HelpIndex| -> HashSet<String> {
+        ix.chunks.iter().flat_map(|c| c.questions.iter().cloned()).collect()
+    };
+    let query_qs: HashSet<String> = crate::help_corpus::question_lines(true, false)
+        .into_iter()
+        .map(|(_, q)| q)
+        .collect();
+    let guides = sets::parse_train_guides(sets::TRAIN_GUIDES, "g").unwrap();
+    let own: Vec<&str> = guides
+        .iter()
+        .filter(|g| g.kind == "guide" && !query_qs.contains(&g.q))
+        .map(|g| g.q.as_str())
+        .collect();
+    assert!(own.len() > 50, "{} training questions", own.len());
+
+    let (honest, why) = dataset_index(Some(&emb), Questions::Queries);
+    assert!(why.is_none());
+    let qs = attached(&honest);
+    for q in &own {
+        assert!(!qs.contains(*q), "a training question is in the dataset's index: {q}");
+    }
+    assert!(!query_qs.is_empty() && query_qs.iter().all(|q| qs.contains(q)), "help-queries stays in");
+    assert!(!honest.params.guide_questions && honest.params.queries);
+
+    // `all` is the live index (the CLI's `cli_index`), which holds them.
+    let (all, _) = dataset_index(Some(&emb), Questions::All);
+    let (live, _) = sets::cli_index(Some(&emb));
+    assert_eq!(all.sha, live.sha);
+    assert_ne!(honest.sha, live.sha);
+    let live_qs = attached(&live);
+    assert!(own.iter().all(|q| live_qs.contains(*q)));
+
+    // `--questions all` builds the old lines: every retrieved or kept
+    // line carries the live index's excerpts.
+    let b = build(Some(&emb), &guides, "g", &[], 200, 7, 700, KEEP_MISS, Questions::All).unwrap();
+    assert_eq!(b.params, crate::help_corpus::RetrievalParams::default());
+    for e in b.examples.iter().filter(|e| e.answerable()) {
+        if matches!(e.state, Excerpts::Retrieved | Excerpts::InPrompt | Excerpts::KeysElsewhere | Excerpts::KeptMissing) {
+            let (_, user, _) = messages(&live, Some(&emb), &e.q, 700, &Default::default());
+            assert_eq!(e.user, user, "{}", e.q);
+        }
+    }
+    // ... and the honest default misses more of the training items.
+    let d = build(Some(&emb), &guides, "g", &[], 200, 7, 700, KEEP_MISS, Questions::Queries).unwrap();
+    assert!(d.misses > b.misses, "honest {} vs live {}", d.misses, b.misses);
+}
+
+/// The miss test is the answer's, not the section's: an answer naming
+/// keys misses only when one of them is not in the excerpts (or the fixed
+/// prompt) as a whole key; one naming none falls back to the section.
+/// Fixture: a question whose packed excerpts leave its source section out
+/// but carry the answer's key from a neighbour - not a miss, its own
+/// answer over the real excerpts, no injection; the same question with a
+/// keyless answer is a section miss and is acted on.
+#[test]
+fn a_key_carried_by_a_neighbour_is_not_a_miss() {
+    use super::dataset_chat::{Counts, Excerpts, NOT_COVERED, Questions, answer_missed, build, dataset_index, messages};
+    use super::recall::{has_key, keys_reach, loose_system};
+    use super::sets;
+    // The rule.
+    assert!(!answer_missed(false, Some(true)), "every key there, section absent: not a miss");
+    assert!(answer_missed(true, Some(false)), "a key missing, section there: a miss");
+    assert!(answer_missed(false, None) && !answer_missed(true, None), "no keys: the section");
+
+    let emb: Arc<dyn kludge_kg::Embedder> = Arc::new(kludge_kg::HashEmbedder);
+    let (ix, _) = dataset_index(Some(&emb), Questions::Queries);
+    let q = "Where do my directory bookmarks live?";
+    let (_, plain, got) = messages(&ix, Some(&emb), q, 700, &Default::default());
+    let got = got.unwrap();
+    let packed_text = sets::loose(&sets::section_text(&ix.chunks, &got));
+    let packed_sources: std::collections::HashSet<&str> =
+        got.iter().map(|&i| ix.chunks[i].source.as_str()).collect();
+    // A key the excerpts carry that a section they leave out names too.
+    let (key, source) = sets::backticks(&packed_text)
+        .into_iter()
+        .filter(|k| k.len() > 1 && has_key(&packed_text, &sets::loose(k)))
+        .find_map(|k| {
+            let lk = sets::loose(&k);
+            ix.chunks
+                .iter()
+                .filter(|c| !c.in_system && c.guide.is_some() && !packed_sources.contains(c.source.as_str()))
+                .find(|c| {
+                    let idx = crate::help_corpus::resolve_source(&ix.chunks, &c.source).unwrap_or_default();
+                    !idx.iter().any(|i| got.contains(i))
+                        && has_key(&sets::loose(&sets::section_text(&ix.chunks, &idx)), &lk)
+                })
+                .map(|c| (k.clone(), c.source.clone()))
+        })
+        .expect("a key both in the excerpts and in a section they leave out");
+    let line = |a: &str| {
+        serde_json::json!({"kind": "guide", "q": q, "a": a, "source": source}).to_string()
+    };
+    let keyed_answer = format!("Press `{key}`.");
+    let keyed = sets::parse_train_guides(&line(&keyed_answer), "g.jsonl").unwrap();
+    assert_eq!(
+        keys_reach(&ix, &got, &keyed_answer, &loose_system()),
+        Some(true),
+        "`{key}` reaches the model"
+    );
+    for keep in [0.0, 1.0] {
+        let b = build(Some(&emb), &keyed, "g.jsonl", &[], 1, 7, 700, keep, Questions::Queries).unwrap();
+        let e = &b.examples[0];
+        assert_eq!(e.state, Excerpts::KeysElsewhere, "{source} for `{key}`, keep-miss {keep}");
+        assert_eq!(e.answer, keyed_answer, "its real answer");
+        assert_eq!(e.user, plain, "the real excerpts, nothing injected");
+        assert_eq!((b.misses, b.section_misses), (0, 1));
+        let c = Counts::of(&b);
+        assert_eq!((c.retrieved, c.keys_elsewhere, c.injected, c.kept_missing), (1, 1, 0, 0));
+    }
+    // The same question, the answer naming no key: the section decides.
+    let prose = sets::parse_train_guides(&line("The guide explains it."), "g.jsonl").unwrap();
+    let b = build(Some(&emb), &prose, "g.jsonl", &[], 1, 7, 700, 1.0, Questions::Queries).unwrap();
+    assert_eq!((b.misses, b.section_misses), (1, 1));
+    assert_eq!(b.examples[0].state, Excerpts::KeptMissing);
+    assert_eq!(b.examples[0].answer, NOT_COVERED);
+    let b = build(Some(&emb), &prose, "g.jsonl", &[], 1, 7, 700, 0.0, Questions::Queries).unwrap();
+    assert_eq!(b.examples[0].state, Excerpts::Injected);
+}
+
+/// A binding whose description holds backticks (the editor's text
+/// objects: "Inside / around: `w` `W` ... - `diw` `ci\"` `da(`, and in
+/// visual mode") gives no key item - its prose would come back as keys
+/// (`, and in visual mode.`) - and every key item names its own key
+/// alone, in the question and the answer.
+#[test]
+fn a_binding_with_backticks_in_its_description_gives_no_key_item() {
+    let (ix, _) = super::sets::cli_index(None);
+    let line = ix
+        .chunks
+        .iter()
+        .flat_map(|c| c.text.lines())
+        .find(|l| l.contains("Inside / around:"))
+        .expect("the text-object binding is in the corpus");
+    let (key, desc) = crate::help_corpus::binding(line).unwrap();
+    assert!(desc.contains('`'), "{desc}");
+    // Every key a binding of the corpus has (`; / ,` is one: a comma in a
+    // key is fine, a comma of prose is not).
+    let binding_keys: std::collections::HashSet<&str> = ix
+        .chunks
+        .iter()
+        .flat_map(|c| c.text.lines())
+        .filter_map(|l| crate::help_corpus::binding(l).map(|(k, _)| k))
+        .collect();
+    let items = super::dataset_chat::key_items(&ix, 7);
+    assert!(items.len() > 100, "{} key items", items.len());
+    for it in &items {
+        assert!(!it.q.contains("Inside / around") && !it.q.contains("inside / around"), "{}", it.q);
+        assert!(!it.q.contains(&format!("`{key}`")), "{}", it.q);
+        // "In <place>, press `<key>`: <description>." - the place (a section
+        // title) may hold backticks of its own; the rest only the key.
+        let (head, rest) = it.a.split_once(", press ").expect(&it.a);
+        let place = head.strip_prefix("In ").unwrap_or(head);
+        let keys = super::sets::backticks(rest);
+        assert_eq!(keys.len(), 1, "one key in {:?}", it.a);
+        assert!(binding_keys.contains(keys[0].as_str()), "{:?} is no binding's key", keys[0]);
+        assert!(!keys[0].contains(", and"), "{:?}", keys[0]);
+        let q_rest = it.q.replacen(place, "", 1);
+        let in_q = super::sets::backticks(&q_rest);
+        assert!(in_q.is_empty() || in_q == keys, "{} / {}", it.q, it.a);
+    }
 }
 
 /// `slm dataset --set chat` writes `<stamp>-chat/` (0700) with 90 / 10
@@ -886,6 +1249,67 @@ fn the_chat_dataset_files_are_private_and_split() {
     assert_eq!(v["items"], 300);
     assert_eq!(v["guides"], (shipped.len() - absent) as u64);
     assert_eq!(v["absent"], absent as u64);
+    // The counts design 6 asks for: answerable retrieved / injected / kept
+    // missing, absent, the embedder - in the manifest, the JSON and the
+    // summary line that leads the text.
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(set.join("manifest.json")).unwrap()).unwrap();
+    let (r, i, k) = (
+        v["retrieved"].as_u64().unwrap(),
+        v["injected"].as_u64().unwrap(),
+        v["kept_missing"].as_u64().unwrap(),
+    );
+    assert_eq!(v["answerable"], 300 - absent as u64);
+    assert_eq!(r + i + k, 300 - absent as u64);
+    assert_eq!(i + k, v["answer_misses"].as_u64().unwrap());
+    let section_misses = v["section_misses"].as_u64().unwrap();
+    // Every answer miss but a keyed one whose section was packed is a
+    // section miss too; a section miss whose keys all came is not one.
+    assert!(v["keys_elsewhere"].as_u64().unwrap() <= section_misses);
+    assert_eq!(v["keep_miss"], super::dataset_chat::KEEP_MISS);
+    assert_eq!(v["embedder"], "ollama:nomic-embed-text");
+    assert_eq!(v["retrieval"]["questions"], "queries");
+    assert_eq!(v["retrieval"]["live_tunables"], true);
+    assert_eq!(v["retrieval"]["live_index"], false);
+    let summary = format!(
+        "answerable {} (retrieved {r}, injected {i}, kept missing {k}; {} answer misses ({section_misses} section \
+         misses), keep-miss 0.1); absent {absent}; embedder \
+         ollama:nomic-embed-text",
+        300 - absent,
+        i + k
+    );
+    assert_eq!(v["summary"], summary.as_str());
+    for key in [
+        "summary",
+        "answerable",
+        "retrieved",
+        "injected",
+        "kept_missing",
+        "keys_elsewhere",
+        "answer_misses",
+        "section_misses",
+        "absent",
+        "embedder",
+    ] {
+        assert_eq!(manifest[key], v[key], "{key}");
+    }
+    let mut inp = std::io::Cursor::new(Vec::<u8>::new());
+    let mut display = Vec::new();
+    let mut io = Io {
+        input: &mut inp,
+        display: &mut display,
+    };
+    let text = run_verb(&env, &s(&["dataset", "--set", "chat", "--n", "300"]), &mut io);
+    assert_eq!(text.code(), 0, "{:?}", text.notes);
+    assert_eq!(text.stdout.lines().next(), Some(summary.as_str()), "{}", text.stdout);
+    assert!(text.stdout.contains("answerable: retrieved / injected / kept missing"));
+    assert!(
+        text.stdout
+            .lines()
+            .any(|l| l.starts_with("embedder ") && l.ends_with(" ollama:nomic-embed-text")),
+        "{}",
+        text.stdout
+    );
 }
 
 /// MEASUREMENT (ignored): the local chat and tests turns on a real GGUF,

@@ -41,6 +41,15 @@ pub(crate) struct DatasetArgs {
     pub holdout: usize,
     pub max_chars: usize,
     pub seed: u64,
+    /// `--set chat` (hidden `--keep-miss`, 0..=1, default
+    /// [`super::dataset_chat::KEEP_MISS`]): the share of the answerable
+    /// items whose retrieval miss stays a miss (answering "not covered")
+    /// instead of having its source injected.
+    pub keep_miss: f64,
+    /// `--set chat` (hidden `--questions all|queries`, default `queries`):
+    /// the question index the dataset retrieves with - `queries` leaves
+    /// the training questions out of it, `all` is the live index's.
+    pub questions: super::dataset_chat::Questions,
 }
 
 pub(super) fn parse(a: &mut Args) -> Result<DatasetArgs, Usage> {
@@ -64,6 +73,23 @@ pub(super) fn parse(a: &mut Args) -> Result<DatasetArgs, Usage> {
         holdout: a.number(&["--holdout"], 30)?,
         max_chars: a.number(&["--max-chars"], 12_000)?,
         seed: a.number(&["--seed"], 7)? as u64,
+        keep_miss: match a.value(&["--keep-miss"])? {
+            None => super::dataset_chat::KEEP_MISS,
+            Some(v) => match v.trim().parse::<f64>() {
+                Ok(f) if (0.0..=1.0).contains(&f) => f,
+                _ => {
+                    return Err(Usage(format!(
+                        "--keep-miss: `{v}` is not a share from 0 to 1"
+                    )));
+                }
+            },
+        },
+        questions: match a.value(&["--questions"])? {
+            None => super::dataset_chat::Questions::default(),
+            Some(v) => super::dataset_chat::Questions::parse(v.trim()).ok_or_else(|| {
+                Usage(format!("--questions: `{v}` is not all or queries"))
+            })?,
+        },
     })
 }
 

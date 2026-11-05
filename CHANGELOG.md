@@ -6,6 +6,53 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `kludge slm dataset --set chat` builds v3 training lines on the real
+  retrieval (docs/plans/help-accuracy.md design 6). Every line starts
+  from the excerpts a live help turn retrieves. An answerable item (a
+  key or guide question) whose source retrieval missed no longer always
+  gets that source injected: a share of the answerable items keeps the
+  miss - the real excerpts, answering "The excerpts I have don't cover
+  that..." - and the rest are injected as before. The share is the
+  hidden `--keep-miss <0..1>` (default 0.10, the dev miss rate: a miss
+  stays a miss in about one item in ten), picked among the misses by
+  `--seed`; `--keep-miss 0` injects every miss, `1` keeps every one.
+  6.3's deliberate exclusion (one item in ten built without a source
+  retrieval had found) is gone for answerable items - the real misses
+  teach "not covered" now; absent items are built as before. The summary
+  (first line of the output, `summary` in `--json` and `manifest.json`)
+  names the answerable items retrieved / injected / kept missing, the
+  absent count and the embedder; the manifest adds the retrieval
+  parameters (`retrieval.questions`), the corpus hash and each missed
+  question.
+- The dataset retrieves from an index without the training items' own
+  questions: the live index holds every train-guide question as
+  retrieval text, so each guide item found its own section (9 misses in
+  360). By default (hidden `--questions queries`, as `slm recall
+  --questions queries` measures dev) only `help-queries.jsonl`'s
+  questions are attached; `--questions all` is the live index and
+  builds the earlier lines byte for byte. The live server's index is
+  unchanged.
+- The generated key questions skip a binding whose description holds
+  backticks (as they skipped a key holding one): the editor's text
+  objects ("Inside / around: `w` `W` ... `da(`, and in visual mode")
+  made a broken question and keys of prose (`, and in visual mode.`).
+  The set still fills `--n` from the other bindings.
+- A dataset miss is the answer's, not the section's: an answer naming
+  backticked keys misses only when one of them does not reach the model
+  as a whole key (`slm recall`'s `keys` check, shared: the packed
+  excerpts or the fixed prompt), whatever section carries it - every key
+  there with the section left out is no miss and keeps its own answer
+  (`keys_elsewhere`); one naming no key falls back to the section. The
+  manifest reports `section_misses` and `answer_misses` (the ones acted
+  on); an injection adds the source part that holds the keys the
+  excerpts lack. The shipped set at `--n 400` with nomic: `answerable
+  360 (retrieved 327, injected 0, kept missing 33; 33 answer misses (27
+  section misses), keep-miss 0.1); absent 40; embedder
+  ollama:nomic-embed-text` - under the 36 the 0.10 share asks, so every
+  miss keeps it.
+
 ## [6.12.0] — 2026-11-04
 
 Upgrading: `git fetch --tags && git checkout v6.12.0 && ./scripts/install.sh --upgrade && kludge server restart`.

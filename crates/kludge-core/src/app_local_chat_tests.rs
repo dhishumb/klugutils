@@ -474,9 +474,27 @@ fn the_chat_dataset_prompt_is_the_live_prompt() {
         "g",
     )
     .unwrap();
-    let b = crate::slm_cmd::dataset_chat::build(Some(&emb), &guides, "g", &[], 1, 7, 700).unwrap();
+    let b = crate::slm_cmd::dataset_chat::build(
+        Some(&emb),
+        &guides,
+        "g",
+        &[],
+        1,
+        7,
+        700,
+        crate::slm_cmd::dataset_chat::KEEP_MISS,
+        // `all`: the live index's question index, so the line is the live
+        // turn's byte for byte (the default leaves the training questions
+        // out of the dataset's index).
+        crate::slm_cmd::dataset_chat::Questions::All,
+    )
+    .unwrap();
     let ex = &b.examples[0];
-    assert!(!ex.injected && !ex.excluded, "the plain case");
+    assert_eq!(
+        ex.state,
+        crate::slm_cmd::dataset_chat::Excerpts::Retrieved,
+        "the plain case"
+    );
     assert_eq!(
         (ex.system.as_str(), ex.user.as_str()),
         (live_system.as_str(), live_user.as_str())

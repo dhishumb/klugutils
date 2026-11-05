@@ -186,6 +186,20 @@ pub(crate) struct SlmEnv {
     pub pytest: Option<PathBuf>,
 }
 
+impl SlmEnv {
+    /// The help corpus's embedder as the `slm` verbs report it:
+    /// `<backend>:<model>` of `[router.embeddings]`
+    /// (`ollama:nomic-embed-text`), `none` when the run is lexical only.
+    pub(crate) fn embedder_label(&self, lexical: bool) -> String {
+        let cfg = &self.config.router.embeddings;
+        if lexical || self.embedder.is_none() {
+            "none".to_string()
+        } else {
+            format!("{:?}:{}", cfg.backend, cfg.model).to_lowercase()
+        }
+    }
+}
+
 /// The interactive half of a verb: `eval` shows drafts on `display` and
 /// reads ratings from `input`.
 pub(crate) struct Io<'a> {
