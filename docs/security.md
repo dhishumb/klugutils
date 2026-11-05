@@ -129,7 +129,7 @@ prints.
 | `ollama serve` | child process | the Ollama provider isn't answering | `--config` path only | yes |
 | Clipboard (copy) | system pasteboard | a selection is yanked or copied | the selected text | yes |
 | Clipboard (OSC 52 set) | system pasteboard | a program in a pane asks | what the program sent | the program did; on by default, like other terminals |
-| Clipboard (OSC 52 read) | to the program in the pane, which may be a remote host over ssh | a program asks | the whole pasteboard, without asking | **on by default** (neovim pastes over ssh this way); `[clipboard] osc52_read = false` answers with an empty clipboard |
+| Clipboard (OSC 52 read) | to the program in the pane, which may be a remote host over ssh | a program asks | the whole pasteboard, once you allow it | **asks by default**: the first query in a session puts a y / n question on the window naming the pane, its program and title; the answer holds for that session, and a no answers with an empty clipboard. `[clipboard] osc52_read = "allow"` answers without asking (neovim pastes over ssh this way), `"deny"` always answers empty |
 | URLs | `open` / `xdg-open` | a link is ⌘-clicked | the URL | yes |
 | A new window | `open -na Plyterm.app` | `ply`, `ply attach`, `ply run` with no window open | session name | yes |
 | `$EDITOR`, the diff viewer | typed into a pane at a prompt | the finder or AI opens a file | the path | yes |

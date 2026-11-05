@@ -749,9 +749,32 @@ titlebar = "native"
 
 ### Clipboard reads by programs in panes
 
+A program in a pane can ask the terminal for the clipboard with OSC 52;
+neovim's OSC 52 provider pastes over ssh this way. So can anything
+else in a pane, including the remote host at the other end of an ssh.
+The first time a program asks in a session, ply asks you on the sheet
+at the bottom of the window, naming the pane, what runs in it and its
+title (over ssh the title usually names the host):
+
+```
+pane 2 (ssh · vg@box: ~/src) wants to read your clipboard. allow for this session?
+  y       allow clipboard reads for this session
+  n Esc   refuse them for this session
+```
+
+`y` lets every pane of the session read it until the window closes or
+moves to another session; `n` or Esc refuses them all, and each asker
+gets an empty clipboard, as if the terminal had no OSC 52. Enter, and a
+`y` in the first moment the sheet is up, don't count: it opens on its
+own, maybe while you are typing. The question waits while the palette,
+a picker or a ⌘ group is open, and the program waits with it. Writes
+(a program setting the clipboard) are never asked about.
+
 ```toml
 [clipboard]
-osc52_read = false     # neovim over ssh pastes via OSC 52 when true
+osc52_read = "ask"     # default; "allow" answers every query, "deny"
+                       # answers with an empty clipboard (true / false
+                       # from 2.8 still mean allow / deny)
 ```
 
 ### Debug logging

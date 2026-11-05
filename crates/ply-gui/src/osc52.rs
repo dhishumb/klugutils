@@ -29,7 +29,7 @@ struct Sink {
 impl Perform for Sink {
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
         // params[0] = b"52", params[1] = selection ("c", "p", "s", or mix),
-        // params[2] = base64 payload (or "?" for a query — which we ignore).
+        // params[2] = base64 payload, or "?" for a query (answered by the app).
         if params.len() < 3 || params[0] != b"52" {
             return;
         }
@@ -96,10 +96,151 @@ impl Sniffer {
     }
 }
 
+/// What the window does with one clipboard query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Reply now: the clipboard on `true`, an empty one on `false`.
+    Answer(bool),
+    /// Held, and nothing was waiting before it: open the prompt.
+    Ask,
+    /// Held behind a prompt that is already up (or waiting to go up).
+    Held,
+}
+
+/// `[clipboard] osc52_read` as one window applies it. Under `ask` the
+/// first query in a session is held until the user answers the prompt;
+/// that answer then covers every later query in the session. Every
+/// query is answered in the end, with an empty clipboard if refused, so
+/// the program that asked never sits waiting on a reply.
+pub struct ReadGate {
+    policy: ply_config::Osc52Read,
+    /// The prompt's answer for this session (`ask` only).
+    decided: Option<bool>,
+    /// Queries waiting on the prompt, oldest first: (pane, selection).
+    held: Vec<(ply_protocol::PaneId, String)>,
+}
+
+impl ReadGate {
+    pub fn new(policy: ply_config::Osc52Read) -> Self {
+        Self {
+            policy,
+            decided: None,
+            held: Vec::new(),
+        }
+    }
+
+    pub fn query(&mut self, pane: ply_protocol::PaneId, selection: String) -> Step {
+        use ply_config::Osc52Read;
+        match (self.policy, self.decided) {
+            (Osc52Read::Allow, _) => Step::Answer(true),
+            (Osc52Read::Deny, _) => Step::Answer(false),
+            (Osc52Read::Ask, Some(allow)) => Step::Answer(allow),
+            (Osc52Read::Ask, None) => {
+                self.held.push((pane, selection));
+                if self.held.len() == 1 {
+                    Step::Ask
+                } else {
+                    Step::Held
+                }
+            }
+        }
+    }
+
+    /// The pane the prompt names: the first one still waiting.
+    pub fn asker(&self) -> Option<ply_protocol::PaneId> {
+        self.held.first().map(|(p, _)| *p)
+    }
+
+    /// The user answered the prompt. Returns the held queries, to be
+    /// answered with the clipboard if `allow`, empty otherwise.
+    pub fn decide(&mut self, allow: bool) -> Vec<(ply_protocol::PaneId, String)> {
+        self.decided = Some(allow);
+        std::mem::take(&mut self.held)
+    }
+
+    /// A pane went away: nobody is left to read its replies.
+    pub fn forget_pane(&mut self, pane: ply_protocol::PaneId) {
+        self.held.retain(|(p, _)| *p != pane);
+    }
+
+    /// The window moved to another session: the answer was for the old
+    /// one. Returns the held queries, to be answered empty.
+    pub fn new_session(&mut self) -> Vec<(ply_protocol::PaneId, String)> {
+        self.decided = None;
+        std::mem::take(&mut self.held)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use base64::Engine;
+    use ply_config::Osc52Read;
+    use ply_protocol::PaneId;
+
+    #[test]
+    fn ask_holds_the_first_query_and_remembers_yes() {
+        let mut g = ReadGate::new(Osc52Read::Ask);
+        assert_eq!(g.query(PaneId(3), "c".into()), Step::Ask);
+        assert_eq!(g.asker(), Some(PaneId(3)));
+        // A second query while the prompt is up waits with the first
+        // instead of opening another prompt.
+        assert_eq!(g.query(PaneId(4), "p".into()), Step::Held);
+        assert_eq!(g.asker(), Some(PaneId(3)));
+        assert_eq!(
+            g.decide(true),
+            vec![(PaneId(3), "c".to_string()), (PaneId(4), "p".to_string())]
+        );
+        assert_eq!(g.asker(), None);
+        // The rest of the session is answered without asking.
+        assert_eq!(g.query(PaneId(3), "c".into()), Step::Answer(true));
+        assert_eq!(g.query(PaneId(5), "c".into()), Step::Answer(true));
+    }
+
+    #[test]
+    fn ask_remembers_no() {
+        let mut g = ReadGate::new(Osc52Read::Ask);
+        assert_eq!(g.query(PaneId(1), "c".into()), Step::Ask);
+        assert_eq!(g.decide(false), vec![(PaneId(1), "c".to_string())]);
+        assert_eq!(g.query(PaneId(1), "c".into()), Step::Answer(false));
+    }
+
+    #[test]
+    fn ask_starts_over_in_a_new_session() {
+        let mut g = ReadGate::new(Osc52Read::Ask);
+        g.query(PaneId(1), "c".into());
+        g.decide(true);
+        assert_eq!(g.query(PaneId(2), "c".into()), Step::Answer(true));
+        assert!(g.new_session().is_empty());
+        assert_eq!(g.query(PaneId(9), "c".into()), Step::Ask);
+        // What was waiting when the session changed is handed back to be
+        // refused, not dropped: the asker must get a reply.
+        assert_eq!(g.new_session(), vec![(PaneId(9), "c".to_string())]);
+        assert_eq!(g.query(PaneId(9), "c".into()), Step::Ask);
+    }
+
+    #[test]
+    fn closed_pane_leaves_the_prompt() {
+        let mut g = ReadGate::new(Osc52Read::Ask);
+        g.query(PaneId(1), "c".into());
+        g.query(PaneId(2), "c".into());
+        g.forget_pane(PaneId(1));
+        assert_eq!(g.asker(), Some(PaneId(2)));
+        g.forget_pane(PaneId(2));
+        assert_eq!(g.asker(), None);
+        // Nothing was decided, so the next query asks again.
+        assert_eq!(g.query(PaneId(3), "c".into()), Step::Ask);
+    }
+
+    #[test]
+    fn allow_and_deny_never_ask() {
+        let mut g = ReadGate::new(Osc52Read::Allow);
+        assert_eq!(g.query(PaneId(1), "c".into()), Step::Answer(true));
+        assert_eq!(g.asker(), None);
+        let mut g = ReadGate::new(Osc52Read::Deny);
+        assert_eq!(g.query(PaneId(1), "c".into()), Step::Answer(false));
+        assert_eq!(g.asker(), None);
+    }
 
     fn encode(s: &str) -> String {
         base64::engine::general_purpose::STANDARD.encode(s.as_bytes())

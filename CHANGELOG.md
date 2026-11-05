@@ -37,6 +37,18 @@ All notable changes to plyterm will be documented here. Format adapted from
   localhost sees the text as before, and the local history keeps what
   you typed. The rules leave ordinary code and command output alone, so
   a secret in no known shape still goes out.
+- **A pane asks before it reads your clipboard.** Any program in a
+  pane, or the remote host behind an ssh, could read the whole
+  clipboard with an OSC 52 query, silently, because answering was on by
+  default for neovim's paste over ssh. `[clipboard] osc52_read` now
+  defaults to `"ask"`: the first query in a session holds the reply and
+  puts a y / n question on the window naming the pane, its program and
+  title. `y` answers it and every later one in that session; `n` or Esc
+  answers each with an empty clipboard, so the asker never hangs. Only
+  a deliberate `y` counts (not Enter, not one typed as the question
+  appeared), since it opens while you may be typing. `"allow"` and
+  `"deny"` are the old behaviours, and the old `true` / `false` still
+  parse as them.
 
 ### Added
 

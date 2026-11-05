@@ -679,8 +679,9 @@ audible = false                # system alert sound
 enabled = true                 # drag-select, click-to-focus, divider drag
 
 [clipboard]
-osc52_read = true              # answer OSC 52 clipboard queries (nvim paste over
-                               # ssh); off = reply with an empty clipboard
+osc52_read = "ask"             # OSC 52 clipboard queries (nvim paste over ssh):
+                               # y / n once per session; "allow" = always,
+                               # "deny" = reply with an empty clipboard
 
 [shell]
 # program = "/opt/homebrew/bin/fish"   # default: $SHELL

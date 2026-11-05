@@ -67,19 +67,27 @@ impl Default for Layout {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Clipboard {
-    /// Answer OSC 52 clipboard *queries* (`ESC ] 52 ; c ; ?`) with the
-    /// clipboard contents. neovim's OSC 52 provider uses this for paste
-    /// over ssh. Any program in a pane can read your clipboard while this
-    /// is on; turn it off if that worries you.
-    pub osc52_read: bool,
+    /// What an OSC 52 clipboard *query* (`ESC ] 52 ; c ; ?`) gets back.
+    /// neovim's OSC 52 provider pastes over ssh this way, but any program
+    /// in a pane, or the remote host behind an ssh, can read the whole
+    /// clipboard the same way; `Ask` puts that in front of the user.
+    pub osc52_read: Osc52Read,
 }
 
-impl Default for Clipboard {
-    fn default() -> Self {
-        Self { osc52_read: true }
-    }
+/// `[clipboard] osc52_read`. The booleans of 2.8 still parse: `true` is
+/// `allow`, `false` is `deny`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Osc52Read {
+    /// The first query in a session opens a y / n prompt in the window;
+    /// the answer holds for the rest of that session.
+    #[default]
+    Ask,
+    /// Answer every query with the clipboard.
+    Allow,
+    /// Answer every query with an empty clipboard.
+    Deny,
 }
 
 /// `[keys]`: a preset plus overrides. Chords and action names are kept as
@@ -445,7 +453,8 @@ struct RawLayout {
 
 #[derive(Debug, Deserialize, Default)]
 struct RawClipboard {
-    osc52_read: Option<bool>,
+    /// A word, or the boolean of 2.8 so those configs keep loading.
+    osc52_read: Option<toml::Value>,
 }
 
 /// `"action"` or `["action", "action"]` → list.
@@ -704,8 +713,18 @@ fn try_load(path: &std::path::Path) -> Result<Config, ConfigError> {
     if let Some(r) = raw.window.rows {
         cfg.window.rows = r.clamp(5, 200);
     }
-    if let Some(b) = raw.clipboard.osc52_read {
-        cfg.clipboard.osc52_read = b;
+    if let Some(v) = raw.clipboard.osc52_read {
+        match &v {
+            toml::Value::Boolean(true) => cfg.clipboard.osc52_read = Osc52Read::Allow,
+            toml::Value::Boolean(false) => cfg.clipboard.osc52_read = Osc52Read::Deny,
+            toml::Value::String(s) => match s.to_ascii_lowercase().as_str() {
+                "ask" => cfg.clipboard.osc52_read = Osc52Read::Ask,
+                "allow" => cfg.clipboard.osc52_read = Osc52Read::Allow,
+                "deny" => cfg.clipboard.osc52_read = Osc52Read::Deny,
+                other => tracing::warn!(osc52_read = other, "unknown clipboard.osc52_read; asking"),
+            },
+            other => tracing::warn!(%other, "clipboard.osc52_read is not a word; asking"),
+        }
     }
     if let Some(s) = raw.layout.tiling.as_deref() {
         match s.to_ascii_lowercase().as_str() {
@@ -1403,6 +1422,37 @@ preset = "zellij"
         assert_eq!(cfg.layout.masters, 1);
         std::fs::write(&path, "[font]\nsize = 15\n").unwrap();
         assert_eq!(load(&path).layout, Layout::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_osc52_read() {
+        let dir = std::env::temp_dir().join(format!("ply-cfg-osc52-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        // The font line proves the file was read: a failed parse would
+        // fall back to every default, `Ask` among them.
+        let read = |value: &str| {
+            std::fs::write(
+                &path,
+                format!("[font]\nsize = 15\n[clipboard]\nosc52_read = {value}\n"),
+            )
+            .unwrap();
+            let cfg = load(&path);
+            assert_eq!(cfg.font.size, 15.0, "osc52_read = {value} failed the file");
+            cfg.clipboard.osc52_read
+        };
+        assert_eq!(read("\"ask\""), Osc52Read::Ask);
+        assert_eq!(read("\"allow\""), Osc52Read::Allow);
+        assert_eq!(read("\"Deny\""), Osc52Read::Deny);
+        // 2.8 configs said yes or no.
+        assert_eq!(read("true"), Osc52Read::Allow);
+        assert_eq!(read("false"), Osc52Read::Deny);
+        // Nonsense asks rather than failing the whole file.
+        assert_eq!(read("\"sometimes\""), Osc52Read::Ask);
+        assert_eq!(read("3"), Osc52Read::Ask);
+        std::fs::write(&path, "[font]\nsize = 15\n").unwrap();
+        assert_eq!(load(&path).clipboard.osc52_read, Osc52Read::Ask);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

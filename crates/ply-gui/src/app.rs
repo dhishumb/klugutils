@@ -255,19 +255,13 @@ enum Mode {
     Copy(CopyState),
     /// Incremental scrollback search in the focused pane.
     Search(SearchState),
-    /// Confirmation prompt before destructive server-wide actions
-    /// (currently only "clear all sessions"). The `message` is the
-    /// human-readable warning shown in the modal; Enter / `y` confirms,
-    /// Esc / `n` cancels.
-    Confirm {
-        message: &'static str,
-        on_confirm: ConfirmAction,
-    },
+    /// A y / n question on the which-key sheet: before a destructive
+    /// server-wide action, or when a pane asks to read the clipboard.
+    /// The title row carries the question (`State::confirm_title`);
+    /// Esc / `n` says no.
+    Confirm(ConfirmAction),
 }
 
-/// Which destructive server-wide command a `Mode::Confirm` modal
-/// commits when the user accepts. Each variant maps 1:1 to a
-/// `ClientMsg` we'll send on confirmation.
 #[derive(Debug, Clone)]
 struct SearchState {
     pane: PaneId,
@@ -331,10 +325,21 @@ impl SearchState {
     }
 }
 
+/// What a `Mode::Confirm` question is about, and so what yes does.
 #[derive(Debug, Clone, Copy)]
 enum ConfirmAction {
+    /// `ClientMsg::ClearAllSessions`; Enter or `y`.
     ClearAllSessions,
+    /// The OSC 52 read prompt for the queries `osc52_gate` holds. Only
+    /// `y` allows, and not in the first `CLIPBOARD_PROMPT_ARM` after
+    /// `opened`: the prompt appears while the user may be typing, and a
+    /// `y` or Enter meant for the shell must not hand over the clipboard.
+    ClipboardRead { opened: Instant },
 }
+
+/// How long a fresh clipboard prompt ignores `y`. Keys typed ahead of
+/// it are a few tens of ms apart; reading the prompt takes longer.
+const CLIPBOARD_PROMPT_ARM: Duration = Duration::from_millis(400);
 
 #[derive(Debug, Clone, Copy)]
 struct CopyState {
@@ -906,8 +911,9 @@ struct State {
     rg_due: Option<Instant>,
     rg_gen: Arc<std::sync::atomic::AtomicU64>,
     osc_sniffer: crate::osc52::Sniffer,
-    /// `[clipboard] osc52_read`: answer clipboard queries from panes.
-    osc52_read: bool,
+    /// `[clipboard] osc52_read`: whether a pane's clipboard query gets
+    /// the clipboard, and the queries held while the prompt is up.
+    osc52_gate: crate::osc52::ReadGate,
     decorations_on: bool,
     /// `[window] titlebar`: how the title bar is dressed when it is on.
     titlebar: ply_config::Titlebar,
@@ -1216,7 +1222,7 @@ impl ApplicationHandler<UserEvent> for App {
             rg_due: None,
             rg_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             osc_sniffer: crate::osc52::Sniffer::new(),
-            osc52_read: self.config.clipboard.osc52_read,
+            osc52_gate: crate::osc52::ReadGate::new(self.config.clipboard.osc52_read),
             decorations_on: self.config.window.decorations,
             titlebar: self.config.window.titlebar,
             last_input_at: None,
@@ -1279,6 +1285,20 @@ impl ApplicationHandler<UserEvent> for App {
                 // Persist so the next launch attaches here by default
                 // instead of always falling back to "default".
                 save_last_session(&session);
+                // A clipboard answer was for the session it was given in;
+                // a reconnect to the same one (hot-swap) keeps it. What
+                // was held is refused by name, since `SendInput` only
+                // reaches the session we are now attached to.
+                if let Some(old) = state.current_session.clone().filter(|s| *s != session) {
+                    for (p, sel) in state.osc52_gate.new_session() {
+                        let _ = state.commands.send(ClientMsg::SendInputTo {
+                            session: old.clone(),
+                            pane: Some(p),
+                            bytes: crate::osc52::query_reply(&sel, ""),
+                        });
+                    }
+                    state.close_stale_clipboard_prompt();
+                }
                 state.current_session = Some(session);
                 state.apply_layout(layout);
                 // Refresh the tab bar — Attach may have just created a
@@ -1504,21 +1524,19 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                         crate::osc52::Event::Query(sel) => {
                             // Read side (nvim's provider pastes this way).
-                            // Always answer so the asker doesn't hang; an
-                            // empty payload when reads are off.
-                            let text = if state.osc52_read {
-                                state
-                                    .clipboard
-                                    .as_mut()
-                                    .and_then(|cb| cb.get_text().ok())
-                                    .unwrap_or_default()
-                            } else {
-                                String::new()
-                            };
-                            let _ = state.commands.send(ClientMsg::SendInput {
-                                pane,
-                                bytes: crate::osc52::query_reply(&sel, &text),
-                            });
+                            match state.osc52_gate.query(pane, sel.clone()) {
+                                crate::osc52::Step::Answer(allow) => {
+                                    state.answer_clipboard_query(pane, &sel, allow)
+                                }
+                                crate::osc52::Step::Ask => {
+                                    // The prompt names the foreground
+                                    // program; the cached session list
+                                    // may predate it.
+                                    let _ = state.commands.send(ClientMsg::ListSessions);
+                                    state.maybe_open_clipboard_prompt();
+                                }
+                                crate::osc52::Step::Held => {}
+                            }
                         }
                     }
                 }
@@ -1528,6 +1546,8 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Server(ServerMsg::PaneExit { pane, .. }) => {
                 state.panes.remove(&pane);
+                state.osc52_gate.forget_pane(pane);
+                state.close_stale_clipboard_prompt();
                 let dropped: Vec<(PaneId, u32)> = state
                     .decoded_images
                     .keys()
@@ -1574,6 +1594,10 @@ impl ApplicationHandler<UserEvent> for App {
                 tracing::info!(session = %kept, "daemon cleared all sessions");
                 state.panes.clear();
                 state.pane_names.clear();
+                // Same name, new session: every pane that asked for the
+                // clipboard is dead, and the answer was for them.
+                state.osc52_gate.new_session();
+                state.close_stale_clipboard_prompt();
                 // Re-fetch the session list so the tab bar reflects
                 // the single surviving session (Attached's follow-up
                 // ListSessions will also refresh this, but doing it
@@ -2528,10 +2552,13 @@ impl State {
                     };
                     wk_footer = "Esc  close";
                 }
-                Mode::Confirm { message, .. } => {
+                Mode::Confirm(action) => {
                     wk_entries = builtin_mode_keys(&self.mode);
-                    wk_title = (*message).to_string();
-                    wk_footer = "Esc  cancel";
+                    wk_title = self.confirm_title(*action);
+                    wk_footer = match action {
+                        ConfirmAction::ClearAllSessions => "Esc  cancel",
+                        ConfirmAction::ClipboardRead { .. } => "Esc  deny",
+                    };
                 }
                 _ => {
                     wk_entries = Vec::new();
@@ -3158,10 +3185,7 @@ impl State {
                 self.window.set_maximized(now_maxed);
             }
             Action::ClearAllSessions => {
-                self.mode = Mode::Confirm {
-                    message: "clear ALL sessions on the server? this kills every shell.",
-                    on_confirm: ConfirmAction::ClearAllSessions,
-                };
+                self.mode = Mode::Confirm(ConfirmAction::ClearAllSessions);
             }
             Action::AiRight | Action::AiDown => {
                 let from = match need_pane(pane) {
@@ -4000,6 +4024,7 @@ impl State {
         {
             self.which_key.clear();
             self.window.request_redraw();
+            self.maybe_open_clipboard_prompt();
             return;
         }
         let before = self.which_key_level();
@@ -4030,6 +4055,87 @@ impl State {
                 }
             }
         }
+        // A query that arrived mid-palette, mid-chord or under another
+        // question gets its prompt once the user is back at the terminal.
+        self.maybe_open_clipboard_prompt();
+    }
+
+    /// Reply to an OSC 52 query: the clipboard if `allow`, otherwise an
+    /// empty one, which is what a terminal without OSC 52 reads looks
+    /// like. Always a reply, so the program that asked never hangs.
+    fn answer_clipboard_query(&mut self, pane: PaneId, selection: &str, allow: bool) {
+        let text = if allow {
+            self.clipboard
+                .as_mut()
+                .and_then(|cb| cb.get_text().ok())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let _ = self.commands.send(ClientMsg::SendInput {
+            pane,
+            bytes: crate::osc52::query_reply(selection, &text),
+        });
+    }
+
+    /// Put the clipboard prompt up if a query is waiting on it and the
+    /// window is free to ask: not over the palette, a finder, another
+    /// question, or a ⌘ group waiting for its letter, which would eat
+    /// the key. Called again after every key, so a deferred one follows.
+    fn maybe_open_clipboard_prompt(&mut self) {
+        if self.osc52_gate.asker().is_none()
+            || !matches!(self.mode, Mode::Terminal)
+            || self.key_mode.is_some()
+        {
+            return;
+        }
+        self.mode = Mode::Confirm(ConfirmAction::ClipboardRead {
+            opened: Instant::now(),
+        });
+        self.which_key.pin();
+        self.window.request_redraw();
+    }
+
+    /// Take the clipboard prompt down once nobody is waiting on it (the
+    /// asking panes closed, or the session changed under it).
+    fn close_stale_clipboard_prompt(&mut self) {
+        if matches!(
+            self.mode,
+            Mode::Confirm(ConfirmAction::ClipboardRead { .. })
+        ) && self.osc52_gate.asker().is_none()
+        {
+            self.mode = Mode::Terminal;
+            self.which_key.clear();
+            self.window.request_redraw();
+        }
+    }
+
+    /// The question on a `Mode::Confirm` sheet's title row.
+    fn confirm_title(&self, action: ConfirmAction) -> String {
+        match action {
+            ConfirmAction::ClearAllSessions => {
+                "clear ALL sessions on the server? this kills every shell.".to_string()
+            }
+            ConfirmAction::ClipboardRead { .. } => {
+                let who = match self.osc52_gate.asker() {
+                    Some(pane) => {
+                        let summary = self
+                            .sessions
+                            .iter()
+                            .find(|s| Some(s.name.as_str()) == self.current_session.as_deref())
+                            .and_then(|s| s.panes.iter().find(|p| p.id == pane));
+                        pane_identity(
+                            pane,
+                            self.pane_names.get(&pane).map(|s| s.as_str()),
+                            summary,
+                            self.panes.get(&pane).map(|t| t.title()),
+                        )
+                    }
+                    None => "a pane".to_string(),
+                };
+                format!("{who} wants to read your clipboard. allow for this session?")
+            }
+        }
     }
 
     /// Where the which-key sheet would look for its content right now.
@@ -4041,7 +4147,7 @@ impl State {
             },
             Mode::Copy(_) => WkLevel::Copy,
             Mode::Search(_) => WkLevel::Search,
-            Mode::Confirm { .. } => WkLevel::Confirm,
+            Mode::Confirm(_) => WkLevel::Confirm,
             _ => WkLevel::None,
         }
     }
@@ -4801,44 +4907,25 @@ impl State {
                 self.blink_anchor = Instant::now();
                 self.window.request_redraw();
             }
-            Mode::Confirm {
-                message,
-                on_confirm,
-            } => {
-                use winit::keyboard::{Key as WKey, NamedKey};
-                let accept = matches!(
-                    &event.logical_key,
-                    WKey::Named(NamedKey::Enter) | WKey::Character(_)
-                ) && match &event.logical_key {
-                    WKey::Named(NamedKey::Enter) => true,
-                    WKey::Character(s) => {
-                        let c = s.chars().next().unwrap_or(' ');
-                        c.eq_ignore_ascii_case(&'y')
-                    }
-                    _ => false,
-                };
-                let cancel = matches!(&event.logical_key, WKey::Named(NamedKey::Escape))
-                    || matches!(
-                        &event.logical_key,
-                        WKey::Character(s) if s.chars().next().is_some_and(|c| c.eq_ignore_ascii_case(&'n'))
-                    );
-                if accept {
-                    match on_confirm {
-                        ConfirmAction::ClearAllSessions => {
-                            let _ = self.commands.send(ClientMsg::ClearAllSessions);
+            Mode::Confirm(on_confirm) => {
+                match confirm_verdict(on_confirm, &event.logical_key, Instant::now()) {
+                    Some(accept) => {
+                        match on_confirm {
+                            ConfirmAction::ClearAllSessions if accept => {
+                                let _ = self.commands.send(ClientMsg::ClearAllSessions);
+                            }
+                            ConfirmAction::ClearAllSessions => {}
+                            ConfirmAction::ClipboardRead { .. } => {
+                                for (pane, sel) in self.osc52_gate.decide(accept) {
+                                    self.answer_clipboard_query(pane, &sel, accept);
+                                }
+                            }
                         }
+                        self.mode = Mode::Terminal;
+                        self.window.request_redraw();
                     }
-                    self.mode = Mode::Terminal;
-                    self.window.request_redraw();
-                } else if cancel {
-                    self.mode = Mode::Terminal;
-                    self.window.request_redraw();
-                } else {
-                    // Keep the modal up for anything that wasn't y/n/Enter/Esc.
-                    self.mode = Mode::Confirm {
-                        message,
-                        on_confirm,
-                    };
+                    // Keep the modal up for anything that wasn't an answer.
+                    None => self.mode = Mode::Confirm(on_confirm),
                 }
             }
         }
@@ -6252,7 +6339,13 @@ fn builtin_mode_keys(mode: &Mode) -> Vec<crate::keymap::WhichKeyEntry> {
             ("Enter ↓", "older match"),
             ("⇧Enter ↑", "newer match"),
         ],
-        Mode::Confirm { .. } => &[("y Enter", "confirm — destructive"), ("n", "cancel")],
+        Mode::Confirm(ConfirmAction::ClearAllSessions) => {
+            &[("y Enter", "confirm — destructive"), ("n", "cancel")]
+        }
+        Mode::Confirm(ConfirmAction::ClipboardRead { .. }) => &[
+            ("y", "allow clipboard reads for this session"),
+            ("n Esc", "refuse them for this session"),
+        ],
         _ => &[],
     };
     rows.iter()
@@ -6609,9 +6702,147 @@ fn help_overlay_sections() -> Vec<HelpSection<'static>> {
     ]
 }
 
+/// A key's answer to a `Mode::Confirm` question: `Some(true)` yes,
+/// `Some(false)` no, `None` not an answer (the question stays up). Esc
+/// and `n` always say no. The clipboard prompt takes only `y`, and not
+/// in its first `CLIPBOARD_PROMPT_ARM`, because it opens on its own
+/// while the user may be typing into a shell.
+fn confirm_verdict(
+    action: ConfirmAction,
+    key: &winit::keyboard::Key,
+    now: Instant,
+) -> Option<bool> {
+    use winit::keyboard::{Key as WKey, NamedKey};
+    let is_char = |want: char| {
+        matches!(
+            key,
+            WKey::Character(s) if s.chars().next().is_some_and(|c| c.eq_ignore_ascii_case(&want))
+        )
+    };
+    if matches!(key, WKey::Named(NamedKey::Escape)) || is_char('n') {
+        return Some(false);
+    }
+    let yes = match action {
+        ConfirmAction::ClearAllSessions => {
+            is_char('y') || matches!(key, WKey::Named(NamedKey::Enter))
+        }
+        ConfirmAction::ClipboardRead { opened } => {
+            is_char('y') && now.saturating_duration_since(opened) >= CLIPBOARD_PROMPT_ARM
+        }
+    };
+    yes.then_some(true)
+}
+
+/// A pane as the clipboard prompt names it: its label or number, then
+/// what runs in it and its title. Over ssh the program is `ssh` and the
+/// title, set by the remote shell, usually names the host. `summary` is
+/// the session list's row for it, only as fresh as the last
+/// `ListSessions`, so the live terminal title wins over the row's copy.
+fn pane_identity(
+    id: PaneId,
+    name: Option<&str>,
+    summary: Option<&ply_protocol::PaneSummary>,
+    live_title: Option<&str>,
+) -> String {
+    let name = name
+        .filter(|n| !n.is_empty())
+        .or_else(|| summary.map(|s| s.name.as_str()).filter(|n| !n.is_empty()));
+    let label = match (name, summary) {
+        (Some(n), _) => format!("pane “{n}”"),
+        (None, Some(s)) => format!("pane {}", s.index),
+        (None, None) => format!("pane {}", id.0),
+    };
+    let title = live_title
+        .filter(|t| !t.is_empty())
+        .or_else(|| summary.map(|s| s.title.as_str()));
+    let mut about: Vec<String> = Vec::new();
+    if let Some(p) = summary
+        .map(|s| s.process.as_str())
+        .filter(|p| !p.is_empty())
+    {
+        about.push(p.to_string());
+    }
+    if let Some(t) = title.filter(|t| !t.is_empty() && !about.iter().any(|a| a == t)) {
+        // The title is the program's to set and can be long; the sheet's
+        // title row is one line.
+        let short: String = t.chars().take(48).collect();
+        about.push(if short.len() < t.len() {
+            format!("{short}…")
+        } else {
+            short
+        });
+    }
+    if about.is_empty() {
+        label
+    } else {
+        format!("{label} ({})", about.join(" · "))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_prompt_takes_only_a_deliberate_y() {
+        use winit::keyboard::{Key, NamedKey, SmolStr};
+        let opened = Instant::now();
+        let ask = ConfirmAction::ClipboardRead { opened };
+        let later = opened + CLIPBOARD_PROMPT_ARM;
+        let ch = |c: &str| Key::Character(SmolStr::new(c));
+        assert_eq!(confirm_verdict(ask, &ch("y"), later), Some(true));
+        assert_eq!(confirm_verdict(ask, &ch("Y"), later), Some(true));
+        // A `y` typed for the shell just as the prompt opened is not one.
+        assert_eq!(confirm_verdict(ask, &ch("y"), opened), None);
+        // Nor is Enter, which ends every command line.
+        assert_eq!(
+            confirm_verdict(ask, &Key::Named(NamedKey::Enter), later),
+            None
+        );
+        assert_eq!(confirm_verdict(ask, &ch("x"), later), None);
+        // No needs no deliberation.
+        assert_eq!(confirm_verdict(ask, &ch("n"), opened), Some(false));
+        assert_eq!(
+            confirm_verdict(ask, &Key::Named(NamedKey::Escape), opened),
+            Some(false)
+        );
+        // The destructive confirm is as it was.
+        let clear = ConfirmAction::ClearAllSessions;
+        assert_eq!(
+            confirm_verdict(clear, &Key::Named(NamedKey::Enter), opened),
+            Some(true)
+        );
+        assert_eq!(confirm_verdict(clear, &ch("y"), opened), Some(true));
+        assert_eq!(confirm_verdict(clear, &ch("n"), opened), Some(false));
+    }
+
+    #[test]
+    fn clipboard_prompt_names_the_asking_pane() {
+        let mut row = session("s", &[("1", &["zsh", "vg@box: ~/src"])], 0).panes[1].clone();
+        row.process = "ssh".into();
+        // The program and the host the remote shell put in the title.
+        assert_eq!(
+            pane_identity(row.id, None, Some(&row), Some("vg@box: ~/src")),
+            "pane 2 (ssh · vg@box: ~/src)"
+        );
+        // The live title is newer than the session list's.
+        assert_eq!(
+            pane_identity(row.id, None, Some(&row), Some("vg@other: ~")),
+            "pane 2 (ssh · vg@other: ~)"
+        );
+        // A label the user gave it; a title that only repeats the program.
+        assert_eq!(
+            pane_identity(row.id, Some("prod"), Some(&row), Some("ssh")),
+            "pane “prod” (ssh)"
+        );
+        // A pane the session list hasn't caught up with yet.
+        assert_eq!(pane_identity(PaneId(7), None, None, None), "pane 7");
+        let long = "x".repeat(80);
+        assert_eq!(
+            pane_identity(PaneId(7), None, None, Some(&long)),
+            format!("pane 7 ({}…)", "x".repeat(48))
+        );
+    }
 
     fn session(name: &str, tabs: &[(&str, &[&str])], first_id: u64) -> ply_protocol::SessionInfo {
         let mut id = first_id;
