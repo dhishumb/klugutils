@@ -37,7 +37,31 @@ only, and piped to each product on stdin; never argv, env, log or file.
   `--replace` only works first). Pluck asks before stopping the user's
   server and says so; it never stops it unasked.
 
-### Issei, Ply, Ermine, Pluck
+### Issei 2.0.0: `issei store …`
+
+- Additive only: `doctor --json` gains `store` `{"path","encrypted",
+  "key":{"service":"dev.dhishumb.issei","account","present"},"recovery":
+  "sealed"|"stale"|"none","recipient","sealed_to","blob"}`.
+- Exit 1 failure, 2 usage, data on stdout. Passphrase as Kludge (one
+  stdin line when not a TTY; /dev/tty echo off, asked twice; 12+ chars,
+  else exit 2).
+- `issei store export <file> [--json]` → `{"file","tables","rows"}`.
+- `issei store import <file> [--replace] [--rewrite OLD=NEW]… [--json]` →
+  `{"file","tables","rows","replaced":<path|null>,"missing_roots":
+  [{"project","root"}]}`. Wrong passphrase: exit 1, `issei: store import:
+  that passphrase does not open <file>` (store untouched). Data present
+  without `--replace`: exit 1, the line names `--replace`.
+- `issei store seal [--check] [--json]`, `issei store recover [--json]`:
+  Kludge's shape, lines and error strings with `issei` (`{"account",
+  "changed"}`; non-age input exit 2).
+- No or wrong Keychain key: Kludge's two lines, e.g. `issei: the store is
+  encrypted but this Mac's Keychain has no key for it (account …);
+  restore it with: issei store recover, or issei store import <export>`.
+- Reseal line `recovery: key sealed to <recipient>` on stderr only.
+- On the new Mac, `--rewrite OLD=NEW` moves project roots; Pluck asks for
+  the old and new home or source root and lists `missing_roots`.
+
+### Ply, Ermine, Pluck
 
 Pending: their reports.
 
