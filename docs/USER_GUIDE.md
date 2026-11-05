@@ -33,9 +33,9 @@ with a logged-in account (`gh auth login` once).
 
 ```sh
 # fresh machine
-gh release download v2.9.0 --repo dhishumb/plyterm -p '*.tar.gz'
-tar xzf ply-2.9.0-aarch64-apple-darwin.tar.gz
-cd ply-2.9.0-aarch64-apple-darwin
+gh release download v3.0.0 --repo dhishumb/plyterm -p '*.tar.gz'
+tar xzf ply-3.0.0-aarch64-apple-darwin.tar.gz
+cd ply-3.0.0-aarch64-apple-darwin
 PLY_BIN=. ./scripts/install.sh            # binaries + ~/.ply/config.toml + Plyterm.app
 
 # upgrading an existing install (config untouched)
@@ -794,7 +794,7 @@ and the fix for each; the short version:
 ply --version
 ply ls                     # what sessions does the daemon know about?
 pgrep -laf plyd            # is the daemon running? from which binary?
-gh release view v2.9.0 --repo dhishumb/plyterm --json assets
+gh release view v3.0.0 --repo dhishumb/plyterm --json assets
 ```
 
 - A version or protocol mismatch between `plyterm` and a running `plyd`

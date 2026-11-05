@@ -6,6 +6,11 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.0.0] — 2026-11-05
+
+The session state is encrypted, and the change is one way: 2.x can't
+read `state.db`, and has no `ply store import` to bring an export back.
+
 ### Security
 
 - **The session state is encrypted.** `~/.ply/state.redb` held every
