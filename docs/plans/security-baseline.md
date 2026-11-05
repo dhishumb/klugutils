@@ -413,3 +413,32 @@ The fix has five parts:
 - **`scripts/upgrade-proof.sh`.** Build A creates a scratch item. Build
   B, with a different cdhash, fails headless. `B db unlock` prompts once
   (the owner answers it), and after that B headless succeeds.
+
+## Addendum F - safe upgrade (7.1.0)
+
+From Pluck's baseline section 2: Ply 3.0.1's upgrade locked a live
+session.
+
+- **New commands.**
+  - `kludge db backup --tag <t> [--keep 2]` writes an encrypted
+    `kludge.db.pre-<t>` (0600) and keeps the newest two.
+  - `kludge db unlock --dry-run` migrates a copy under a throwaway key,
+    with no Keychain access, and prints the plan.
+  - `kludge db unlock --no-migrate` makes the one Keychain prompt in the
+    foreground while the old server still runs.
+- **The install order** (`install.sh --upgrade`, when a store exists):
+  1. Stage and sign the new build.
+  2. Dry-run the migration.
+  3. Unlock: on Deny the install aborts and the old server keeps
+     running.
+  4. Back up the store.
+  5. List the sessions, say what survives a restart, and ask before
+     restarting.
+  6. Install, then restart; the key goes to the new server over
+     `--key-fd`.
+  7. Post-check that `store: encrypted` shows and the server answers.
+     - If the store is still plaintext, put the old binary back.
+     - If it is already encrypted, a 6.x binary cannot read it, so
+       report instead of rolling back.
+- **Documentation.** What survives a server restart is written down in
+  `docs/security.md` and in the installer's prompt.
