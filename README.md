@@ -48,7 +48,7 @@ A single workspace producing three binaries:
 - **`ply`** — the GUI client. winit + wgpu + glyphon; cosmic-text glyph
   shaping via a rayon pool; full Kitty graphics protocol (transmit,
   place-by-id, deletes, z-ordering, cell coverage, LRU eviction).
-- **`plyd`** — the daemon. Owns PTYs, persists session layouts in redb,
+- **`plyd`** — the daemon. Owns PTYs, persists sessions in an encrypted SQLCipher file,
   keeps session state across GUI restarts.
 - **`ply-ai`** — the AI sidecar binary. Streams chat from Ollama
   (default), aalpaca, Anthropic, GitHub Copilot, or any
@@ -200,7 +200,7 @@ Workspace layout under `crates/`:
 | Crate           | Owns                                                                |
 | --------------- | ------------------------------------------------------------------- |
 | `ply-gui`      | winit window, wgpu renderer, glyphon text, input dispatch, palette  |
-| `ply-daemon`   | PTY ownership, session/window/pane lifecycle, redb persistence      |
+| `ply-daemon`   | PTY ownership, session/window/pane lifecycle, encrypted persistence |
 | `ply-protocol` | postcard wire types between GUI and daemon                          |
 | `ply-term`     | ANSI parser (vte 0.13) + grid + scrollback + Kitty graphics decoder |
 | `ply-mux`      | session/pane tree + layout math                                     |
@@ -579,7 +579,9 @@ after launch. See [Troubleshooting](#troubleshooting) below.
 
 ## Sessions
 
-Sessions persist in `~/.ply/state.redb`. While `plyd` runs, every
+Sessions persist in `~/.ply/state.db`, encrypted with a key in your
+login keychain (`ply store status`; see
+[the user guide](docs/USER_GUIDE.md#the-encrypted-state-ply-store)). While `plyd` runs, every
 pane's screen and scrollback live in the daemon; reopening plyterm
 re-renders them cleanly (tmux-style). If the daemon itself restarts
 (upgrade, reboot), each session comes back with the same layout and
@@ -604,7 +606,7 @@ ply daemon stop                # save and stop the daemon (refuses while shells 
 [the user guide](docs/USER_GUIDE.md#scripting-ply-run-ply-ls---json-ply-close-pane-ply-daemon-stop).
 
 To wipe **everything** on the daemon at once: **`⌘s !`**, confirm with
-`y` (kills every shell, drops every redb entry, leaves you in a
+`y` (kills every shell, drops every saved session, leaves you in a
 fresh session under the name you were on).
 
 ## Copy mode + selection

@@ -500,6 +500,14 @@ hot_swap_daemon() {
                     rm -f "$STALE_DAEMONS.tmp" "$STALE_DAEMONS"
                 fi
             fi
+            # Safe now that the daemon is this build: a client of another
+            # version would start the upgrade path. The new image reads
+            # the state key without asking; when it can't, it runs
+            # without saving until told to try again.
+            if "$BIN_DIR/ply" store status 2>/dev/null | grep -q '^state: locked'; then
+                warn "the session state is locked, so nothing is being saved: run  ply store unlock"
+                "$BIN_DIR/ply" store status 2>/dev/null | head -1 >&2 || true
+            fi
             return 0
             ;;
         failed\ *)
@@ -731,7 +739,7 @@ Next steps:
 
 Layout under $CONFIG_DIR:
   config.toml          live config (theme/font reload live; keys on relaunch)
-  state.redb           session layouts (tabs, panes, floats, cwds)
+  state.db             sessions, encrypted (key in the login keychain; ply store status)
   shell/               zsh integration shim (written by the daemon)
   run/                 AI sidecar context + keymap files (transient)
   ai_history/          per-session JSONL chat logs (created on use)

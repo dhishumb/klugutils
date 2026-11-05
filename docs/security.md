@@ -35,19 +35,73 @@ readable are fixed too.
 
 | Path | Holds |
 | --- | --- |
-| `state.redb` | every session's layout, cwds, pane names, and each pane's screen and scrollback |
-| `checkpoints/<name>/` | copies of `state.redb`, `config.toml`, `last_session` |
+| `state.db` (`-wal`, `-shm`) | every session's layout, cwds, pane names, and each pane's screen and scrollback; **encrypted** |
+| `state.db.bak-*` | what `ply store import --replace` replaced; encrypted the same way |
+| `db-key.age`, `db-key.age.recipient` | the state key sealed to your age recovery recipient, and which one |
+| `checkpoints/<name>/` | an encrypted copy of `state.db`, `config.toml`, `last_session`, `db-key.age` |
 | `ai_history/<session>.jsonl` | the AI sidecar's conversation, questions and answers |
 | `run/sock` | the daemon socket (`0600`, in a `0700` dir) |
-| `run/ctx-<pane>.txt` | the last 40 lines of a pane, for the AI sidecar; removed on a cold daemon start |
-| `run/ai-diff-*.patch` | diffs the AI proposed, for the viewer; removed on a cold daemon start |
+| `run/ctx-<pane>.txt` | the last 40 lines of a pane, for the AI sidecar; deleted after an hour, and on a cold daemon start |
+| `run/ai-diff-*.patch` | diffs the AI proposed, for the viewer; deleted after an hour, and on a cold daemon start |
 | `run/keymap.txt` | the key bindings, for the AI sidecar |
 | `shell/` | zsh integration files (`ZDOTDIR` shim) |
 | `config.toml`, `config.toml.bak-*` | settings; the backups are tightened like the rest |
 
 Scrollback is terminal output and can hold anything a program printed,
-secrets included. `state.redb` is not encrypted yet; owner-only modes
-keep other users of the machine out, not the owner's own processes.
+secrets included, so the state is encrypted:
+
+- **The database** is SQLCipher 4 (`rusqlite` with `bundled-sqlcipher`;
+  on macOS it uses CommonCrypto, no OpenSSL), opened with a raw 32-byte
+  key (`PRAGMA key = "x'…'"`) as its first statement. WAL stays on; WAL
+  frames are encrypted too.
+- **The key** is 32 random bytes made once, a generic password in the
+  macOS **login keychain**: service `dev.dhishumb.ply`, account `db-key`
+  for the real `~/.ply` and `db-key-<12 hex of sha256(state dir)>` for any
+  other (a `PLY_STATE_DIR`, a scratch `HOME`), so a scratch run can never
+  touch the real item. The real home comes from the password database,
+  not `$HOME`. The login keychain is never iCloud-synced;
+  `WhenUnlockedThisDeviceOnly` would need the data-protection keychain
+  and an entitlement a self-signed binary can't have. plyd makes the item
+  and is the only process that reads it (every `ply store` verb is done
+  by the daemon), so the item's ACL holds one binary: plyd as signed by
+  the installer's identity. On Linux the key goes to the Secret Service
+  (GNOME Keyring, KWallet), or, where there is none, a `0600` file
+  `db-key` beside the state; `ply store status` says which.
+- **plyd never waits on the keychain.** It reads the key with user
+  interaction turned off and a 5 s bound, at start and on every
+  hot-swap. If that fails, it runs with persistence off: sessions work,
+  nothing is written, `ply ls` prints `state: locked (run: ply store
+  unlock)`, and `ply store unlock` reads the key again letting macOS ask.
+  It never falls back to plaintext, and never makes a new key over a
+  state it can't open.
+- **Migration.** The first start of 3.0 copies `state.redb` into
+  `state.db` in one transaction, checks `integrity_check` and the row
+  counts, closes it, opens it again with the key read back from the
+  keychain and checks again, renames it into place, and only then
+  deletes `state.redb`. Any failure leaves `state.redb` for the next
+  start. Plaintext checkpoints are converted the same way.
+- **Moving to a new Mac.** `ply store export <file>` writes the state
+  re-encrypted under a passphrase (SQLCipher's own KDF; 12 characters at
+  least; never the keychain key), `0600`. `ply store import <file>`
+  checks the passphrase, `integrity_check` and the counts, and stores
+  the sessions under the new Mac's key; it refuses a state that has
+  sessions unless `--replace`, which keeps the old one aside first.
+- **Recovery.** With an age X25519 recipient in `DHISHUMB_RECOVERY_PUB`
+  (the recipient, or a file holding it) or
+  `~/.config/dhishumb/recovery.pub`, plyd seals the key to it as
+  `db-key.age`, again whenever the recipient changes. Only the public
+  half is ever on this machine. `ply store recover` reads the secret key
+  from the terminal (echo off) or one line of stdin, decrypts the blob in
+  the CLI, and hands the daemon the key, which proves it opens
+  `state.db` before storing it.
+- **Debug builds** never touch a real keychain or the real `~/.ply`
+  state: they keep keys in a directory (`PLY_TEST_KEYSTORE`, else
+  `<state dir>/.test-keystore`) and refuse the `db-key` account. A
+  release build compiles that path out.
+
+Owner-only modes keep other users of the machine out; the encryption
+keeps the state unreadable to a scanner or a copied disk without the
+key. Neither stops a process running as you.
 
 ## Sockets
 
@@ -92,4 +146,4 @@ The whole history (`git log -p --all`) was pattern-scanned for AWS,
 GitHub, Anthropic, OpenAI, Slack and Google keys, JWTs, private key
 blocks and `key/secret/token/password = "…"` assignments: no hits. No
 database, key or `.env` file has ever been committed; `.gitignore`
-covers `target/`, `dist/`, `*.redb`, `*.db` and `.env*`.
+covers `target/`, `dist/`, `*.redb`, `*.db*` and `.env*`.

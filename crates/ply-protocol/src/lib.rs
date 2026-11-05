@@ -20,8 +20,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// IncMasters). 16 = `LayoutSnapshot::protocol`, and dwm tiling is the
 /// default for a tab. 17 = `RunIn` / `ClosePaneById` / `Spawned` / `Raise`,
 /// and per-pane cwd, process, idle and focus in `PaneSummary`. 18 =
-/// `ClosePaneById`'s session and name checks, `StopDaemon`.
-pub const PROTOCOL_VERSION: u32 = 18;
+/// `ClosePaneById`'s session and name checks, `StopDaemon`. 19 = `Store`
+/// (the encrypted state: status, unlock, export, import, recover, seal).
+pub const PROTOCOL_VERSION: u32 = 19;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -502,6 +503,73 @@ pub enum ClientMsg {
     StopDaemon {
         force: bool,
     },
+    /// `ply store …`: the encrypted state file and its key, which only the
+    /// daemon ever touches. Replies `Store` or `Error`.
+    Store(StoreOp),
+}
+
+/// A passphrase or key on the wire. Its `Debug` never shows it, so a
+/// logged `ClientMsg` can't leak one.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Secret(pub Vec<u8>);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret([redacted])")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum StoreOp {
+    Status,
+    /// Read the key again, this time letting the keychain ask.
+    Unlock,
+    /// Re-encrypt the state into `path` under a passphrase.
+    Export {
+        path: String,
+        passphrase: Secret,
+    },
+    /// Replace the state with an export's; `replace` when it has data.
+    Import {
+        path: String,
+        passphrase: Secret,
+        replace: bool,
+    },
+    /// The state key, decrypted by the CLI from `db-key.age`.
+    Recover {
+        key: Secret,
+    },
+    /// Seal the key to the recovery recipient now.
+    Seal,
+    /// A consistent encrypted copy at `path` (`ply checkpoint`).
+    Snapshot {
+        path: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum StoreReply {
+    Status(StoreStatus),
+    /// Done; one line saying what happened.
+    Done(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoreStatus {
+    /// "open", or "locked": the daemon is running with persistence off.
+    pub state: String,
+    pub reason: Option<String>,
+    pub db: String,
+    /// "keychain", "secret-service", "file" (Linux without one), "test".
+    pub keystore: String,
+    pub account: String,
+    pub sessions: u32,
+    /// "sealed" to the current recipient, "stale" (an old one, or no
+    /// current one), or "none".
+    pub recovery: String,
+    pub recipient: Option<String>,
+    pub sealed_to: Option<String>,
+    pub blob: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -577,6 +645,8 @@ pub enum ServerMsg {
     /// Bring this window forward: something was just started in the
     /// session for the user to look at (`RunIn`).
     Raise,
+    /// The answer to `ClientMsg::Store`.
+    Store(StoreReply),
 }
 
 #[derive(Debug, thiserror::Error)]

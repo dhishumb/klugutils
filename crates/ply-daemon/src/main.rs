@@ -9,6 +9,7 @@ use tracing_subscriber::EnvFilter;
 
 mod connection;
 mod handoff;
+mod keystore;
 mod mux;
 mod pty_adopt;
 mod shell_integration;
@@ -19,7 +20,7 @@ use connection::handle_client;
 use mux::{Mux, SelfImage};
 use storage::Storage;
 
-// Multi-threaded so one client's PTY write or redb commit can't stall
+// Multi-threaded so one client's PTY write or state commit can't stall
 // every other session's output pump. Two workers is plenty: the daemon's
 // work is I/O fan-out, not compute.
 /// Effective uid of the process on the other end of a Unix socket.
@@ -51,15 +52,19 @@ async fn shutdown(mux: &Arc<Mutex<Mux>>, sock: &std::path::Path) {
 }
 
 /// The AI sidecar's hand-offs in `~/.ply/run`: `ctx-<pane>.txt` (a pane's
-/// last screenful) and `ai-diff-*.patch`. Nothing removed them, so every
-/// pane the AI was ever shown stayed on disk. Only on a cold start, when
-/// no pane, and so no sidecar reading one, has survived; a hot-swap keeps
-/// them for the panes it adopts.
-fn clear_ai_scratch() {
-    let Some(home) = std::env::var_os("HOME") else {
-        return;
-    };
-    let Ok(entries) = fs::read_dir(std::path::Path::new(&home).join(".ply/run")) else {
+/// last screenful) and `ai-diff-*.patch`. They used to stay forever; now
+/// nothing older than `max_age` does. A cold start clears them all (no
+/// sidecar that reads one survived); a running daemon sweeps every few
+/// minutes with an hour's grace, and the GUI writes a pane's context
+/// afresh each time the pane is back at a prompt.
+fn sweep_ai_scratch(max_age: std::time::Duration) {
+    if let Some(home) = std::env::var_os("HOME") {
+        sweep_ai_scratch_in(&std::path::Path::new(&home).join(".ply/run"), max_age);
+    }
+}
+
+fn sweep_ai_scratch_in(dir: &std::path::Path, max_age: std::time::Duration) {
+    let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     let mut n = 0;
@@ -68,17 +73,22 @@ fn clear_ai_scratch() {
         let name = name.to_string_lossy();
         let ours = (name.starts_with("ctx-") && name.ends_with(".txt"))
             || (name.starts_with("ai-diff-") && name.ends_with(".patch"));
-        if ours && fs::remove_file(e.path()).is_ok() {
+        let old = e
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= max_age);
+        if ours && old && fs::remove_file(e.path()).is_ok() {
             n += 1;
         }
     }
     if n > 0 {
-        tracing::info!(
-            n,
-            "removed the AI sidecar's leftover context and diff files"
-        );
+        tracing::info!(n, "removed old AI context and diff files");
     }
 }
+
+const AI_SCRATCH_RETENTION: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
@@ -176,7 +186,7 @@ async fn main() -> Result<()> {
                     .with_context(|| format!("chmod 600 {path:?}"))?;
             }
             tracing::info!(?path, "plyd listening");
-            clear_ai_scratch();
+            sweep_ai_scratch(std::time::Duration::ZERO);
             (listener, None)
         }
     };
@@ -187,9 +197,11 @@ async fn main() -> Result<()> {
     if let Some(dir) = shell_integration::ensure_files() {
         tracing::info!(?dir, "shell integration files ready");
     }
-    let state_path = storage::default_path();
-    let storage = Arc::new(Storage::open(&state_path)?);
-    tracing::info!(?state_path, "state at");
+    // Never fails: a state that can't be opened leaves persistence off
+    // for this run (and on a hot-swap, every adopted shell still alive).
+    let state_dir = storage::default_dir();
+    tracing::info!(?state_dir, "state at");
+    let storage = Arc::new(Storage::open_dir(&state_dir));
     let image = SelfImage::capture(Some(listener.as_raw_fd()));
     let mux = Arc::new(Mutex::new(Mux::new(storage, image)));
     if let Some(m) = manifest {
@@ -197,6 +209,14 @@ async fn main() -> Result<()> {
         tracing::info!("adopted {panes} panes in {sessions} sessions");
         handoff::write_status(&format!("ok {}", env!("CARGO_PKG_VERSION")));
     }
+
+    tokio::spawn(async {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(5 * 60));
+        loop {
+            tick.tick().await;
+            sweep_ai_scratch(AI_SCRATCH_RETENTION);
+        }
+    });
 
     loop {
         let stream = tokio::select! {
@@ -235,5 +255,45 @@ async fn main() -> Result<()> {
                 tracing::warn!(error = ?e, "client task error");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ai_scratch_older_than_an_hour_goes_and_nothing_else_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 60 * 60);
+        for (name, aged) in [
+            ("ctx-1.txt", true),
+            ("ctx-2.txt", false),
+            ("ai-diff-9-1.patch", true),
+            ("keymap.txt", true),
+            ("sock-notes.txt", true),
+        ] {
+            let p = dir.path().join(name);
+            fs::write(&p, "fake").unwrap();
+            if aged {
+                fs::File::options()
+                    .write(true)
+                    .open(&p)
+                    .unwrap()
+                    .set_modified(old)
+                    .unwrap();
+            }
+        }
+        sweep_ai_scratch_in(dir.path(), AI_SCRATCH_RETENTION);
+        let mut left: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["ctx-2.txt", "keymap.txt", "sock-notes.txt"]);
+        // A cold start takes the fresh one too.
+        sweep_ai_scratch_in(dir.path(), std::time::Duration::ZERO);
+        assert!(!dir.path().join("ctx-2.txt").exists());
     }
 }

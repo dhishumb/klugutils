@@ -8,20 +8,21 @@ matching fix. Every command is safe to run on a working install.
 ## 0. Before a reboot or an OS upgrade
 
 Sessions already survive a reboot: layouts, tabs, pane names and
-directories live in `~/.ply/state.redb`, and the daemon saves every
+directories live in `~/.ply/state.db`, and the daemon saves every
 session when the OS sends it SIGTERM at shutdown. A checkpoint is the
 belt to those braces — a copy you can put back if the upgrade eats
 `~/.ply`, plus a note of how to pick up where you were.
 
 ```sh
-ply checkpoint pre-os-upgrade        # daemon keeps running; state copied with a stable read
+ply checkpoint pre-os-upgrade        # daemon keeps running and copies the state itself
 ply checkpoint --stop pre-os-upgrade # stops plyd first for a guaranteed-consistent copy (every shell ends)
 ply checkpoints                      # what you have
 ply restore pre-os-upgrade           # only if the state is gone after the upgrade
 ```
 
 The checkpoint directory (`~/.ply/checkpoints/<name>/`) holds
-`config.toml`, `keymaps/`, `state.redb`, `last_session`, `ai/` and a
+`config.toml`, `keymaps/`, `state.db` (encrypted, under this Mac's
+keychain key), `db-key.age`, `last_session`, `ai/` and a
 `README.txt` that lists the sessions at the time and the three steps
 to get back: launch plyterm, restore only if needed, and
 `cd <where you were> && claude --continue` to resume Claude Code in
@@ -77,7 +78,7 @@ rebuild (only useful when iterating on the binaries).
   restarted from the new binary and the window reattaches. A daemon of
   the same release keeps serving until `restart now` or `upgrade`.
 - Sessions, tabs, pane layout, pane names and each pane's directory
-  come back from `~/.ply/state.redb`. The **shells inside are fresh**:
+  come back from `~/.ply/state.db`. The **shells inside are fresh**:
   anything running in a pane at that moment is gone. Finish or detach
   long-running work before restarting the daemon.
 - The daemon rewrites the shell-integration shim in `~/.ply/shell/`
@@ -226,7 +227,7 @@ clock, starship time) can trip over.
 - `pkill -x plyd` is safe for layout/state (it persists) but kills
   every shell in every session. Say so before doing it.
 - The one config file is `~/.ply/config.toml`; keymaps live in
-  `~/.ply/keymaps/*.toml`; state in `~/.ply/state.redb`; the last
+  `~/.ply/keymaps/*.toml`; state in `~/.ply/state.db`; the last
   session name in `~/.ply/last_session`; the shell shim in
   `~/.ply/shell/`; the daemon socket in `$XDG_RUNTIME_DIR/ply/sock` or
   `~/.ply/run/sock`.

@@ -26,8 +26,17 @@ tracing-subscriber = { workspace = true }
 redb = { workspace = true }
 postcard = { workspace = true }
 sha2 = { workspace = true }
+rusqlite = { version = "0.41.1", features = ["bundled-sqlcipher"] }
+age = "0.12.1"
+getrandom = "0.4.3"
 
 [dev-dependencies]
 tokio = { workspace = true }
 ply-protocol = { workspace = true }
 tempfile = "3"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7.0"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }

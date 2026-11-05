@@ -1,11 +1,14 @@
 // Scripting commands that talk to plyd without a window: `ply ls --json`,
-// `ply run`, `ply close-pane`, `ply daemon stop`, and `ply __keep`, the wrapper `ply run
+// `ply run`, `ply close-pane`, `ply daemon stop`, `ply store`, and `ply __keep`, the wrapper `ply run
 // --keep` puts around a command. Launchers (Pluck) drive these to start a
 // long-running job in a pane the user picked, instead of typing into
 // whatever pane happens to have focus.
 
 use anyhow::{Context, Result, bail};
-use ply_protocol::{ClientMsg, PaneId, RunPlace, ServerMsg, SessionInfo, SplitDir};
+use ply_protocol::{
+    ClientMsg, PaneId, RunPlace, Secret, ServerMsg, SessionInfo, SplitDir, StoreOp, StoreReply,
+    StoreStatus,
+};
 use ply_protocol::{read_frame, write_frame};
 use serde_json::json;
 
@@ -298,6 +301,170 @@ pub fn daemon(args: &[String]) -> Result<()> {
         }
         Ok(())
     })
+}
+
+const STORE_USAGE: &str = "usage: ply store status [--json] | unlock | seal | export <file> \
+| import <file> [--replace] | recover";
+
+fn store_request(op: StoreOp) -> Result<StoreReply> {
+    match request(ClientMsg::Store(op))? {
+        ServerMsg::Store(r) => Ok(r),
+        ServerMsg::Error(e) => bail!("{e}"),
+        other => bail!("unexpected reply: {other:?}"),
+    }
+}
+
+fn store_done(op: StoreOp) -> Result<()> {
+    match store_request(op)? {
+        StoreReply::Done(line) => {
+            println!("{line}");
+            Ok(())
+        }
+        other => bail!("unexpected reply: {other:?}"),
+    }
+}
+
+pub fn store_status() -> Result<StoreStatus> {
+    match store_request(StoreOp::Status)? {
+        StoreReply::Status(s) => Ok(s),
+        other => bail!("unexpected reply: {other:?}"),
+    }
+}
+
+/// `ply checkpoint`'s copy of the state, made by the daemon.
+pub fn store_snapshot(path: &std::path::Path) -> Result<()> {
+    let path = std::path::absolute(path)?;
+    match store_request(StoreOp::Snapshot {
+        path: path.to_string_lossy().into_owned(),
+    })? {
+        StoreReply::Done(_) => Ok(()),
+        other => bail!("unexpected reply: {other:?}"),
+    }
+}
+
+/// `ply store …`: the encrypted state and its key. Every verb is carried
+/// out by the daemon, the one process that holds the key; secrets go to
+/// it over the owner-only socket, never through argv or the environment.
+pub fn store(args: &[String]) -> Result<()> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words[..] {
+        ["status"] => {
+            let s = store_status()?;
+            match &s.reason {
+                None => println!("state: open, {} sessions ({})", s.sessions, s.db),
+                Some(why) => println!("state: locked: {why}"),
+            }
+            println!("key: {}, account {}", s.keystore, s.account);
+            match (s.recovery.as_str(), &s.sealed_to) {
+                ("sealed", Some(r)) => println!("recovery: sealed to {r}"),
+                ("stale", Some(r)) => println!("recovery: stale, sealed to {r} (ply store seal)"),
+                ("stale", None) => println!("recovery: stale (ply store seal)"),
+                _ => println!("recovery: none"),
+            }
+            Ok(())
+        }
+        ["status", "--json"] => {
+            let s = store_status()?;
+            println!(
+                "{}",
+                json!({
+                    "state": s.state,
+                    "reason": s.reason,
+                    "db": s.db,
+                    "keystore": s.keystore,
+                    "account": s.account,
+                    "sessions": s.sessions,
+                    "recovery": s.recovery,
+                    "recipient": s.recipient,
+                    "sealed_to": s.sealed_to,
+                    "blob": s.blob,
+                })
+            );
+            Ok(())
+        }
+        ["unlock"] => store_done(StoreOp::Unlock),
+        ["seal"] => store_done(StoreOp::Seal),
+        ["export", file] => {
+            let path = std::path::absolute(file)?;
+            let pass = read_secret("passphrase for the export (12+ characters): ")?;
+            if pass.chars().count() < 12 {
+                bail!("the passphrase must be at least 12 characters");
+            }
+            if is_tty() && read_secret("again: ")? != pass {
+                bail!("the passphrases don't match");
+            }
+            store_done(StoreOp::Export {
+                path: path.to_string_lossy().into_owned(),
+                passphrase: Secret(pass.into_bytes()),
+            })
+        }
+        ["import", file] | ["import", file, "--replace"] | ["import", "--replace", file] => {
+            let path = std::path::absolute(file)?;
+            if !path.is_file() {
+                bail!("{} doesn't exist", path.display());
+            }
+            let pass = read_secret("passphrase of the export: ")?;
+            store_done(StoreOp::Import {
+                path: path.to_string_lossy().into_owned(),
+                passphrase: Secret(pass.into_bytes()),
+                replace: words.contains(&"--replace"),
+            })
+        }
+        ["recover"] => {
+            let status = store_status()?;
+            if status.state == "open" {
+                println!("the state is already open; nothing to recover");
+                return Ok(());
+            }
+            let Some(blob) = status.blob else {
+                bail!(
+                    "there is no db-key.age beside {}; nothing to recover from",
+                    status.db
+                );
+            };
+            let sealed = std::fs::read(&blob).with_context(|| format!("read {blob}"))?;
+            let secret = read_secret("recovery key (AGE-SECRET-KEY-…): ")?;
+            let identity: age::x25519::Identity = secret
+                .trim()
+                .parse()
+                .map_err(|_| anyhow::anyhow!("that isn't an age secret key (AGE-SECRET-KEY-…)"))?;
+            let key = age::decrypt(&identity, &sealed)
+                .map_err(|_| anyhow::anyhow!("that recovery key doesn't open {blob}"))?;
+            store_done(StoreOp::Recover { key: Secret(key) })
+        }
+        _ => bail!("{STORE_USAGE}"),
+    }
+}
+
+fn is_tty() -> bool {
+    unsafe { libc::isatty(0) == 1 }
+}
+
+/// One line: typed on the terminal with echo off, or the first line of
+/// stdin when it isn't one (so a launcher can pipe it in).
+fn read_secret(prompt: &str) -> Result<String> {
+    let mut line = String::new();
+    if is_tty() {
+        eprint!("{prompt}");
+        unsafe {
+            let mut saved: libc::termios = std::mem::zeroed();
+            libc::tcgetattr(0, &mut saved);
+            let mut quiet = saved;
+            quiet.c_lflag &= !libc::ECHO;
+            libc::tcsetattr(0, libc::TCSANOW, &quiet);
+            let read = std::io::stdin().read_line(&mut line);
+            libc::tcsetattr(0, libc::TCSANOW, &saved);
+            eprintln!();
+            read?;
+        }
+    } else {
+        std::io::stdin().read_line(&mut line)?;
+    }
+    let line = line.trim_end_matches(['\r', '\n']).to_string();
+    if line.is_empty() {
+        bail!("nothing was entered");
+    }
+    Ok(line)
 }
 
 static HUNG_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

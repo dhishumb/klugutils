@@ -529,6 +529,20 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 send(&writer, &reply).await?;
             }
 
+            ClientMsg::Store(op) => {
+                let storage = mux.lock().await.storage();
+                // Off the runtime: an export takes a moment, and `unlock`
+                // may sit on a keychain dialog until the user answers it.
+                let reply = tokio::task::spawn_blocking(move || store_op(&storage, op))
+                    .await
+                    .unwrap_or_else(|e| Err(anyhow::anyhow!("store: {e}")));
+                let reply = match reply {
+                    Ok(r) => ServerMsg::Store(r),
+                    Err(e) => ServerMsg::Error(format!("{e:#}")),
+                };
+                send(&writer, &reply).await?;
+            }
+
             ClientMsg::StopDaemon { force } => {
                 let live = crate::mux::live_panes(&mux).await;
                 if !force && !live.is_empty() {
@@ -1098,6 +1112,40 @@ fn live_session_info(name: &str, s: &Session) -> SessionInfo {
         clients: s.client_sizes.len() as u32,
         last_used: s.last_used,
     }
+}
+
+/// `ClientMsg::Store`, carried out by the daemon: it is the only process
+/// that holds the state key.
+fn store_op(
+    storage: &crate::storage::Storage,
+    op: ply_protocol::StoreOp,
+) -> anyhow::Result<ply_protocol::StoreReply> {
+    use ply_protocol::{StoreOp, StoreReply};
+    let path = |p: &str| -> anyhow::Result<std::path::PathBuf> {
+        let p = std::path::PathBuf::from(p);
+        anyhow::ensure!(p.is_absolute(), "{} isn't an absolute path", p.display());
+        Ok(p)
+    };
+    Ok(match op {
+        StoreOp::Status => StoreReply::Status(storage.status()),
+        StoreOp::Unlock => StoreReply::Done(storage.unlock()?),
+        StoreOp::Seal => StoreReply::Done(storage.seal()?),
+        StoreOp::Export {
+            path: p,
+            passphrase,
+        } => StoreReply::Done(storage.export(&path(&p)?, &passphrase.0)?),
+        StoreOp::Import {
+            path: p,
+            passphrase,
+            replace,
+        } => StoreReply::Done(storage.import(&path(&p)?, &passphrase.0, replace)?),
+        StoreOp::Recover { key } => {
+            let key = crate::keystore::Key::from_bytes(&key.0)
+                .ok_or_else(|| anyhow::anyhow!("that recovery key doesn't open this state"))?;
+            StoreReply::Done(storage.recover(key)?)
+        }
+        StoreOp::Snapshot { path: p } => StoreReply::Done(storage.snapshot(&path(&p)?)?),
+    })
 }
 
 #[cfg(test)]

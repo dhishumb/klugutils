@@ -71,6 +71,7 @@ fn main() -> Result<()> {
         Some("run") => cli::run(&args[2..]),
         Some("close-pane") => cli::close_pane(&args[2..]),
         Some("daemon") => cli::daemon(&args[2..]),
+        Some("store") => cli::store(&args[2..]),
         // `ply run --keep`'s wrapper, run inside the pane; not for people.
         Some("__keep") => std::process::exit(cli::keep(&args[2..])?),
         Some("attach") => {
@@ -292,6 +293,12 @@ fn print_help() {
     println!(
         "    ply daemon stop [--force] save every session and stop plyd; refuses while shells run unless --force"
     );
+    println!(
+        "    ply store status [--json] | unlock | seal | export <file> | import <file> [--replace] | recover"
+    );
+    println!(
+        "                              the encrypted state: its key, moving it to a new Mac, recovery"
+    );
     println!("    ply checkpoints           list checkpoints");
     println!(
         "    ply restore <name>        put a checkpoint back (stops the daemon; keeps a copy of what it replaced)"
@@ -446,6 +453,12 @@ fn run_ls() -> Result<()> {
             s.name
         );
     }
+    // On stderr: stdout stays one session per line.
+    if let Ok(st) = cli::store_status()
+        && st.state != "open"
+    {
+        eprintln!("state: locked (run: ply store unlock)");
+    }
     Ok(())
 }
 
@@ -458,7 +471,7 @@ fn ply_dir() -> Result<std::path::PathBuf> {
 }
 
 /// Stop plyd and wait for it to go. The daemon saves every session on
-/// SIGTERM, so this is the consistent way to get at state.redb. Every
+/// SIGTERM, so this is the consistent way to get at state.db. Every
 /// shell in every session ends; layouts come back on the next launch.
 fn stop_daemon_blocking() -> Result<()> {
     let _ = std::process::Command::new("pkill")
@@ -482,29 +495,6 @@ fn stop_daemon_blocking() -> Result<()> {
     bail!("plyd is still running after 5s")
 }
 
-/// Copy `src` to `dst` while the daemon may still be writing it: read it
-/// twice with a pause between and only accept two identical reads, so
-/// the copy is never a torn write.
-fn copy_stable(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
-    let mut last = std::fs::read(src).with_context(|| format!("read {}", src.display()))?;
-    for _ in 0..5 {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        let again = std::fs::read(src)?;
-        if again == last {
-            ply_config::private::write(dst, &again)
-                .with_context(|| format!("write {}", dst.display()))?;
-            return Ok(());
-        }
-        last = again;
-    }
-    eprintln!(
-        "warning: {} kept changing; copied the latest read",
-        src.display()
-    );
-    ply_config::private::write(dst, &last)?;
-    Ok(())
-}
-
 fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
     ply_config::private::create_dir(dst)?;
     for e in std::fs::read_dir(src)? {
@@ -521,7 +511,31 @@ fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
 
 /// What a checkpoint carries: everything under ~/.ply that isn't
 /// regenerated at start (the socket dir, the shell shim) or a checkpoint.
-const CHECKPOINT_FILES: &[&str] = &["config.toml", "last_session", "state.redb"];
+/// The state itself (`state.db`) is copied by the daemon, which holds its
+/// key; `db-key.age` is that key sealed for recovery.
+const CHECKPOINT_FILES: &[&str] = &[
+    "config.toml",
+    "last_session",
+    "db-key.age",
+    "db-key.age.recipient",
+];
+/// The encrypted state, and the plaintext one builds before 3.0 kept
+/// (a checkpoint older than that; plyd migrates it on start).
+const STATE_DB: &str = "state.db";
+const STATE_LEGACY: &str = "state.redb";
+
+/// `path`, `path-wal`, `path-shm`: SQLite's files for one database. A
+/// stale -wal beside a restored db would be replayed into it.
+fn db_files(path: &std::path::Path) -> Vec<std::path::PathBuf> {
+    ["", "-wal", "-shm"]
+        .iter()
+        .map(|s| {
+            let mut p = path.as_os_str().to_owned();
+            p.push(s);
+            std::path::PathBuf::from(p)
+        })
+        .collect()
+}
 const CHECKPOINT_DIRS: &[&str] = &["keymaps", "ai"];
 
 fn timestamp() -> String {
@@ -547,19 +561,29 @@ fn run_checkpoint(stop: bool, name: Option<String>) -> Result<()> {
     }
     // Ask the daemon what it has before (maybe) stopping it.
     let sessions = fetch_sessions().unwrap_or_default();
+    ply_config::private::create_dir(&dir)?;
+    // A consistent copy, still encrypted under this Mac's key, made by the
+    // daemon while it runs. Without one (no daemon, or its state locked),
+    // the file as it is on disk.
+    let snapshot = cli::store_snapshot(&dir.join(STATE_DB));
     if stop {
         println!("stopping plyd (every shell ends; layouts persist)…");
         stop_daemon_blocking()?;
     }
-    ply_config::private::create_dir(&dir)?;
+    if let Err(e) = snapshot {
+        let src = root.join(STATE_DB);
+        if src.exists() {
+            eprintln!("note: the daemon didn't copy the state ({e:#}); copying the file");
+            for (from, to) in db_files(&src).iter().zip(db_files(&dir.join(STATE_DB))) {
+                if from.exists() {
+                    std::fs::copy(from, to)?;
+                }
+            }
+        }
+    }
     for f in CHECKPOINT_FILES {
         let src = root.join(f);
-        if !src.exists() {
-            continue;
-        }
-        if *f == "state.redb" && !stop {
-            copy_stable(&src, &dir.join(f))?;
-        } else {
+        if src.exists() {
             std::fs::copy(&src, dir.join(f))?;
         }
     }
@@ -580,7 +604,7 @@ fn run_checkpoint(stop: bool, name: Option<String>) -> Result<()> {
         if stop {
             "stopped first (consistent copy)"
         } else {
-            "left running (stable-read copy)"
+            "left running (the daemon's own copy)"
         }
     ));
     readme.push_str("sessions at the time:\n");
@@ -601,7 +625,7 @@ fn run_checkpoint(stop: bool, name: Option<String>) -> Result<()> {
     readme.push_str(&format!(
         "\nafter the reboot / OS upgrade:\n  \
          1. launch plyterm (Spotlight, Dock, or `ply`) — sessions, tabs and panes\n     \
-            come back from ~/.ply/state.redb with fresh shells in their directories\n  \
+            come back from ~/.ply/state.db with fresh shells in their directories\n  \
          2. only if that state is missing or broken:  ply restore {name}\n  \
          3. resume Claude Code where you were:  cd {cwd} && claude --continue\n"
     ));
@@ -674,6 +698,21 @@ fn run_restore(name: String) -> Result<()> {
         if src.exists() {
             std::fs::copy(&src, &cur)?;
         }
+    }
+    // The state: whichever form the checkpoint has replaces both forms
+    // here, so plyd opens (or migrates) exactly what was restored.
+    let (db, legacy) = (dir.join(STATE_DB), dir.join(STATE_LEGACY));
+    if db.exists() || legacy.exists() {
+        let mut current = db_files(&root.join(STATE_DB));
+        current.push(root.join(STATE_LEGACY));
+        for cur in current {
+            if cur.exists() {
+                std::fs::copy(&cur, backup.join(cur.file_name().unwrap()))?;
+                std::fs::remove_file(&cur)?;
+            }
+        }
+        let from = if db.exists() { db } else { legacy };
+        std::fs::copy(&from, root.join(from.file_name().unwrap()))?;
     }
     for d in CHECKPOINT_DIRS {
         let cur = root.join(d);

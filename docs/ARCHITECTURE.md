@@ -35,7 +35,7 @@ Two long-running processes plus on-demand workers:
   pane. On attach it sends a clean re-render of each screen
   (`Term::dump_state`) rather than raw output bytes, the way tmux
   does — so a client never starts mid-escape-sequence. Layouts (tree,
-  names, each pane's cwd) persist to redb; output does not. A daemon
+  names, each pane's cwd, its last screen) persist to the encrypted state. A daemon
   restart respawns every shell in its saved directory with a fresh
   prompt.
 - **ply-ai** is just another process the daemon spawns into a pane.
@@ -236,10 +236,12 @@ forwarded as `ServerMsg::PaneOutput` / `PaneResized`, and the GUI's
 main thread feeds its per-pane `Term` replica; `PaneResized` is the
 only thing that sizes a replica, never the `Layout` that follows it.
 
-Persistence: `Storage` (redb) saves layouts (`postcard::to_allocvec`
-of `LayoutSnapshot`, including per-pane cwd) on every mutation and
-every 5 s when the snapshot changed. Screen content is never written
-to disk.
+Persistence: `Storage` (SQLCipher, `state.db`; the key in the keychain,
+`keystore.rs`) saves layouts (`postcard::to_allocvec` of
+`LayoutSnapshot`, including per-pane cwd) on every mutation and every
+5 s when the snapshot changed, and each pane's screen every 30 s and on
+a clean shutdown. A state it can't open leaves persistence off for the
+run; see `docs/security.md`.
 
 ### Daemon upgrade (hot-swap)
 
@@ -265,7 +267,7 @@ ever execs its own path (`current_exe`, or `PLYD_EXEC_PATH` in tests).
 4. The new image installs its signal handlers, unblocks them, wraps
    the inherited listener (clients that connected meanwhile wait in
    its backlog, so `ply` never sees a refused connect and never spawns
-   a second daemon) and rebuilds each session from its redb layout
+   a second daemon) and rebuilds each session from its saved layout
    with pane ids kept, attaching `pty_adopt::AdoptedMaster` /
    `AdoptedChild` to the inherited fds and pids. It writes `ok <ver>`
    to `swap-status` for the installer.

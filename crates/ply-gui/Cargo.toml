@@ -42,3 +42,4 @@ arboard = { workspace = true }
 notify-debouncer-mini = { workspace = true }
 rayon = { workspace = true }
 image = { workspace = true }
+age = "0.12.1"

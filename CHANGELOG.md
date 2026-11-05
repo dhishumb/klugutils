@@ -6,6 +6,42 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Security
+
+- **The session state is encrypted.** `~/.ply/state.redb` held every
+  pane's screen and scrollback, which is terminal output and can hold
+  any secret a program printed, as a plaintext file. It is now
+  `state.db`, an SQLCipher 4 database whose 32-byte key is a generic
+  password in the login keychain (`dev.dhishumb.ply`), made and read
+  only by plyd; on Linux, the Secret Service or a 0600 key file. The
+  first start of this version migrates `state.redb`, checks the copy
+  (integrity, row counts, and a fresh open with the key read back from
+  the keychain) and only then deletes it; old checkpoints are converted
+  too. plyd never waits on the keychain: if the key can't be read
+  without asking, it runs with persistence off and `ply ls` says
+  `state: locked (run: ply store unlock)`. It never falls back to
+  plaintext and never makes a new key over a state it can't open.
+- **AI context files are kept an hour.** `~/.ply/run/ctx-<pane>.txt`
+  and the AI's diff files are deleted once they're an hour old, as well
+  as on a cold daemon start.
+
+### Added
+
+- **`ply store`**: `status [--json]`, `unlock` (let macOS ask for the
+  key), `export <file>` and `import <file> [--replace]` (the state under
+  a passphrase of 12 characters or more, for moving to a new Mac),
+  `recover` (open it with an age recovery key) and `seal`. With an age
+  recipient in `~/.config/dhishumb/recovery.pub` or
+  `DHISHUMB_RECOVERY_PUB`, plyd keeps the key sealed to it as
+  `db-key.age`. Secrets are read from the terminal with echo off or one
+  line of stdin, never argv or the environment.
+
+### Changed
+
+- **`ply checkpoint` asks the daemon for its copy of the state**, which
+  is consistent while it runs, instead of reading the file twice and
+  hoping. `ply restore` clears a stale `-wal` beside the restored file.
+
 ## [2.9.0] — 2026-11-05
 
 ### Security

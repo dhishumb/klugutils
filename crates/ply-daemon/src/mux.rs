@@ -3629,7 +3629,7 @@ mod tests {
     #[tokio::test]
     async fn adoption_skips_a_pane_whose_fd_is_gone() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = Arc::new(Storage::open(dir.path().join("state.redb")).unwrap());
+        let storage = Arc::new(crate::storage::scratch(dir.path()));
         let (good, bad) = (PaneId(1), PaneId(2));
         let mut tree = PaneTree::single(good);
         assert!(tree.split(good, bad, SplitDir::Vertical));

@@ -354,9 +354,44 @@ picker.
 - **Type a name that matches nothing** + Enter creates a new session
   (or `⌘n`).
 
-Sessions live in `~/.ply/state.redb`: tabs, pane trees, floats,
-pane names and each pane's directory. Screen content is not written
-to disk, so a daemon restart gives fresh shells in the right places.
+Sessions live in `~/.ply/state.db`, encrypted (see below): tabs, pane
+trees, floats, pane names, each pane's directory and its last screen
+and scrollback. A daemon restart gives fresh shells in the right places,
+with the old screen above the new prompt.
+
+### The encrypted state: `ply store`
+
+`state.db` is an SQLCipher database whose key lives in your login
+keychain (Linux: the Secret Service, else a `0600` key file); only
+`plyd` ever reads it. Upgrading from 2.x converts `state.redb` on the
+first start and deletes it once the new file has been checked.
+
+```sh
+ply store status [--json]    # open or locked, where the key is, recovery
+ply store unlock             # read the key again, letting macOS ask
+ply store export <file>      # the state under a passphrase, for a new Mac
+ply store import <file> [--replace]
+ply store recover            # open it with your age recovery key
+ply store seal               # seal the key to your recovery recipient now
+```
+
+- **Locked.** When the key can't be read without asking (a locked
+  keychain, an ssh session), plyd runs with persistence off: everything
+  works but nothing is saved, and `ply ls` says `state: locked (run: ply
+  store unlock)`. It never falls back to an unencrypted file.
+- **A new Mac.** `ply store export move.plystate` asks for a passphrase
+  (12 characters or more) twice; copy the file over and run `ply store
+  import move.plystate` there. Import refuses a state that already has
+  sessions unless `--replace`, which keeps it aside as
+  `state.db.bak-<time>`. From a script, pipe the passphrase in as one
+  line: neither verb takes it from the command line or the environment.
+- **Recovery.** If `~/.config/dhishumb/recovery.pub` (or
+  `DHISHUMB_RECOVERY_PUB`) names an age recipient, plyd keeps the key
+  sealed to it in `db-key.age`. On a machine whose keychain doesn't have
+  the key, copy `~/.ply` over and run `ply store recover`, then type the
+  `AGE-SECRET-KEY-…` line (or pipe it in).
+- Exit status is 0 on success and 1 on any failure, with one line on
+  stderr, e.g. `Error: wrong passphrase, or not a ply export`.
 
 ## Finding files and text
 
