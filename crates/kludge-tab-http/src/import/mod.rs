@@ -654,6 +654,7 @@ fn updated_from_file(old: &SavedRequest, mut f: SavedRequest) -> SavedRequest {
     n.access_token = o.access_token.clone();
     n.refresh_token = o.refresh_token.clone();
     n.expires_at = o.expires_at;
+    n.token_key = o.token_key.clone();
     f
 }
 

@@ -504,8 +504,8 @@ impl std::fmt::Debug for TokenOutcome {
 /// The bearer token request `path`'s auth produces, as a send would get
 /// it: its token preset's (`preset_token`: the cached one while good,
 /// else fetched and cached), a manual OAuth 2.0 config's (`fresh_manual`:
-/// the request's own while good, the shared cache, else fetched), or a
-/// Bearer auth's value. No request is sent.
+/// the request's own while good and this profile's user's, the shared
+/// cache, else fetched), or a Bearer auth's value. No request is sent.
 pub fn token_headless(
     kv: Arc<dyn KvStore>,
     rt: Handle,
@@ -683,14 +683,16 @@ fn token_of_job(rt: &Handle, job: &crate::SendJob) -> Result<TokenOutcome, Strin
                     preset: None,
                 }),
                 None => {
-                    let token = apply_vars(&auth.oauth.access_token, &job.env_vars);
+                    // The request's own, only when it is this profile's.
+                    let own = oauth::own_tokens(&auth.oauth, &job.env_vars);
+                    let token = apply_vars(&own.access_token, &job.env_vars);
                     if token.is_empty() {
                         return Err("OAuth 2.0 without a token or a token URL".into());
                     }
                     Ok(TokenOutcome {
                         token,
                         source: TokenSource::Request,
-                        expires_at: auth.oauth.expires_at,
+                        expires_at: own.expires_at,
                         preset: None,
                     })
                 }

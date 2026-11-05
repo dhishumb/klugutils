@@ -84,10 +84,18 @@ pub(crate) fn to_curl(
             "Authorization".into(),
             format!("Bearer {}", v(&state.auth.bearer_token)),
         )),
-        AuthKind::OAuth2 if !state.auth.oauth.access_token.is_empty() => headers.push((
-            "Authorization".into(),
-            format!("Bearer {}", v(&state.auth.oauth.access_token)),
-        )),
+        // The request's token only when it is this profile's user's
+        // (`oauth::own_tokens`); another user's is left out.
+        AuthKind::OAuth2
+            if !crate::oauth::own_tokens(&state.auth.oauth, vars)
+                .access_token
+                .is_empty() =>
+        {
+            headers.push((
+                "Authorization".into(),
+                format!("Bearer {}", v(&state.auth.oauth.access_token)),
+            ))
+        }
         AuthKind::Basic => {
             user = Some(format!(
                 "{}:{}",

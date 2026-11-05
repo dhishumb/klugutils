@@ -12,11 +12,17 @@
 //!   (`g` then `f`) and the request goes with the old token.
 //!
 //! One refresh is in flight per auth config ([`ensure_fresh`] holds a
-//! per-config async lock, keyed by token URL, client, grant, scope and
-//! user): a second send that arrives meanwhile waits and takes the token
+//! per-config async lock, keyed by [`manual_cache_key`], the cache's
+//! key): a second send that arrives meanwhile waits and takes the token
 //! the first one got. The new tokens come back with the response
 //! (`SendMsg::Done::oauth`) and land on the auth they came from - the
 //! request's, or the folder's / collection's it inherits.
+//!
+//! **Tokens are per user** ([`own_tokens`]): the tokens a request carries
+//! were fetched for one resolved config (`OAuth2State::token_key`, its
+//! [`manual_cache_key`]); under a profile that resolves another user (or
+//! client, secret, scope...) they are not this send's and are ignored -
+//! the shared cache by this config's key, else a fetch.
 //!
 //! **Token presets** (`kludge-oauth`): a request whose `Auth::preset`
 //! names one gets `Authorization: Bearer <token>` from [`preset_token`]
@@ -276,26 +282,54 @@ pub(crate) fn forget_tokens(kv: &dyn KvStore, keys: &[String]) -> usize {
     n
 }
 
-/// The in-flight lock's key for a manual config: token URL, client,
-/// grant, scope and user.
-fn inflight_key(o: &OAuth2State, vars: &BTreeMap<String, String>) -> String {
-    format!(
-        "{}\n{}\n{:?}\n{}\n{}",
-        apply_vars(&o.token_url, vars),
-        apply_vars(&o.client_id, vars),
-        o.grant,
-        apply_vars(&o.scope, vars),
-        apply_vars(&o.username, vars)
-    )
-}
-
 /// Forget the last token a manual config's refresh got (`o`), so the
-/// next send can't take it from the in-flight memo.
+/// next send can't take it from the in-flight memo (keyed like the cache).
 pub(crate) fn forget_inflight(o: &OAuth2State, vars: &BTreeMap<String, String>) {
     IN_FLIGHT
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&inflight_key(o, vars));
+        .remove(&manual_cache_key(o, vars));
+}
+
+/// Whether the tokens on `o` are this config's under `vars`: no token URL
+/// (a pasted bearer), or fetched / cached under the same
+/// [`manual_cache_key`] (`o.token_key`). An empty `token_key` (a request
+/// an older build saved) with a token URL is not.
+pub(crate) fn owns_tokens(o: &OAuth2State, vars: &BTreeMap<String, String>) -> bool {
+    apply_vars(&o.token_url, vars).trim().is_empty()
+        || (!o.token_key.is_empty() && o.token_key == manual_cache_key(o, vars))
+}
+
+/// A `{{KEY}}` reference and nothing else: resolved per profile, so never
+/// another user's token.
+fn is_var_ref(t: &str) -> bool {
+    let t = t.trim();
+    t.len() > 4 && t.starts_with("{{") && t.ends_with("}}") && !t[2..t.len() - 2].contains("}}")
+}
+
+/// `o` with the tokens that are not this config's under `vars` dropped
+/// ([`owns_tokens`]): the access token (unless it is a `{{KEY}}`
+/// reference) with its expiry, and the refresh token - except the
+/// refresh-token grant's (the grant's input) and an older build's
+/// authorization-code one (no `token_key` yet: its key names no user, the
+/// identity is the browser login, and it is the only way to a new token
+/// without authorizing again). What a send, `yc`, the code exports, the
+/// Auth pane and `kludge http token` / `show` use.
+pub(crate) fn own_tokens(o: &OAuth2State, vars: &BTreeMap<String, String>) -> OAuth2State {
+    let mut o = o.clone();
+    if owns_tokens(&o, vars) {
+        return o;
+    }
+    if !is_var_ref(&o.access_token) {
+        o.access_token.clear();
+        o.expires_at = 0;
+    }
+    let keep_refresh = o.grant == OAuthGrant::RefreshToken
+        || (o.grant == OAuthGrant::AuthorizationCode && o.token_key.is_empty());
+    if !keep_refresh {
+        o.refresh_token.clear();
+    }
+    o
 }
 
 /// `manual:<sha256 of the resolved config>` for a manual OAuth 2.0 auth:
@@ -339,6 +373,7 @@ pub(crate) enum ManualCache {
 /// the store `block_on`s). A stale row is settled on the spot.
 pub(crate) async fn manual_cached(kv: Arc<dyn KvStore>, key: String) -> ManualCache {
     let now = now_secs();
+    let token_key = key.clone();
     let Some(t) = blocking(move || take_cached(&*kv, &key, now))
         .await
         .flatten()
@@ -351,6 +386,7 @@ pub(crate) async fn manual_cached(kv: Arc<dyn KvStore>, key: String) -> ManualCa
             refresh_token: t.refresh_token,
             expires_at: t.expires_at,
             fetched_at: t.fetched_at,
+            token_key,
         })
     } else {
         ManualCache::Stale {
@@ -360,18 +396,21 @@ pub(crate) async fn manual_cached(kv: Arc<dyn KvStore>, key: String) -> ManualCa
 }
 
 /// A manual OAuth 2.0 config's token for a send (or `kludge http
-/// token`): `Ok(None)` while the request's own token is good (or there is
-/// no token URL), else the shared cache's good token, else one fetched now
-/// ([`ensure_fresh`]; a stale cached row - settled, its access token gone -
-/// still lends its refresh token to an auth that has none, the only way an
-/// authorization-code config gets a new one) and stored back. The flag:
-/// the token came from the shared cache.
+/// token`): `Ok(None)` while the request's own token is good and this
+/// config's ([`own_tokens`]: fetched for the user `vars` resolve), or there
+/// is no token URL; else the shared cache's good token, else one fetched
+/// now ([`ensure_fresh`]; a stale cached row - settled, its access token
+/// gone - still lends its refresh token to an auth that has none, the only
+/// way an authorization-code config gets a new one) and stored back. On
+/// `Ok(None)` / `Err` the caller sends `own_tokens(o, vars)`, never `o`'s
+/// tokens as they are. The flag: the token came from the shared cache.
 pub(crate) async fn fresh_manual(
     o: &OAuth2State,
     vars: &BTreeMap<String, String>,
     kv: Arc<dyn KvStore>,
 ) -> (Result<Option<Refreshed>, String>, bool) {
-    let key = (needs_token(o, now_secs()) && !o.token_url.trim().is_empty())
+    let o = &own_tokens(o, vars);
+    let key = (needs_token(o, now_secs()) && !apply_vars(&o.token_url, vars).trim().is_empty())
         .then(|| manual_cache_key(o, vars));
     let shared = match &key {
         Some(k) => manual_cached(kv.clone(), k.clone()).await,
@@ -543,16 +582,24 @@ pub(crate) struct Refreshed {
     pub expires_at: i64,
     /// When it was fetched (Unix seconds).
     pub fetched_at: i64,
+    /// The [`manual_cache_key`] it was fetched or cached under (empty from
+    /// `fetch` until [`ensure_fresh`] stamps it).
+    pub token_key: String,
 }
 
 impl Refreshed {
-    /// Put the tokens on `o`.
+    /// Put the tokens on `o`, with the key they belong to
+    /// (`OAuth2State::token_key`). An empty refresh token keeps `o`'s only
+    /// when it is the same key's (or the refresh-token grant's input):
+    /// another user's is never kept beside this one's access token.
     pub(crate) fn apply(&self, o: &mut OAuth2State) {
         o.access_token = self.access_token.clone();
-        if !self.refresh_token.is_empty() {
+        let same = o.token_key == self.token_key;
+        if !self.refresh_token.is_empty() || (!same && o.grant != OAuthGrant::RefreshToken) {
             o.refresh_token = self.refresh_token.clone();
         }
         o.expires_at = self.expires_at;
+        o.token_key = self.token_key.clone();
     }
 
     fn still_good(&self, now: i64) -> bool {
@@ -664,6 +711,7 @@ async fn fetch(
                 },
                 expires_at: if expires_in > 0 { now + expires_in } else { 0 },
                 fetched_at: now,
+                token_key: String::new(),
             })
         }
         OAuthMsg::Error(e) => Err(e),
@@ -688,10 +736,11 @@ pub(crate) async fn ensure_fresh(
     }
     let client_id = apply_vars(&o.client_id, vars);
     let client_secret = apply_vars(&o.client_secret, vars);
-    let key = inflight_key(o, vars);
+    // The cache's key: the memo below is this user's, never another's.
+    let key = manual_cache_key(o, vars);
     let slot = {
         let mut map = IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(key).or_default().clone()
+        map.entry(key.clone()).or_default().clone()
     };
     let mut last = slot.lock().await;
     // Another send refreshed while this one waited: take its token.
@@ -702,7 +751,7 @@ pub(crate) async fn ensure_fresh(
         return Ok(Some(r.clone()));
     }
     let refresh = apply_vars(&o.refresh_token, vars);
-    let got = if !refresh.is_empty() {
+    let mut got = if !refresh.is_empty() {
         match fetch(
             &token_url,
             refresh_form(o, vars),
@@ -727,6 +776,7 @@ pub(crate) async fn ensure_fresh(
         let form = grant_form(o, vars, o.grant)?;
         fetch(&token_url, form, &client_id, &client_secret, "").await
     }?;
+    got.token_key = key;
     *last = Some(got.clone());
     Ok(Some(got))
 }
@@ -974,6 +1024,7 @@ impl HttpTab {
         o.access_token.clear();
         o.refresh_token.clear();
         o.expires_at = 0;
+        o.token_key.clear();
         o.last_state.clear();
         o.last_code_verifier.clear();
         for k in &keys {

@@ -93,10 +93,16 @@ pub(crate) fn auth(a: &Auth) -> Option<Value> {
                 ("service", &a.aws_service),
             ],
         ),
+        // No profile here: a token the request fetched (a token URL set)
+        // belongs to one profile's user and stays out; a pasted one with
+        // no token URL, or a `{{KEY}}`, goes as before.
         AuthKind::OAuth2 => pairs(
             "oauth2",
             &[
-                ("accessToken", &a.oauth.access_token),
+                (
+                    "accessToken",
+                    &crate::oauth::own_tokens(&a.oauth, &Default::default()).access_token,
+                ),
                 ("accessTokenUrl", &a.oauth.token_url),
                 ("clientId", &a.oauth.client_id),
                 ("scope", &a.oauth.scope),

@@ -775,8 +775,8 @@ s` passed): a refresh token -> the `refresh_token` grant (failing that,
 client credentials / password re-run their grant); none -> those two
 re-run, refresh-token can't, authorization code returns an error (the
 send goes on with the old token). A process-wide map of per-config
-`tokio::sync::Mutex<Option<Refreshed>>` (key: token URL, client, grant,
-scope, user) keeps one refresh in flight: a waiter takes the token the
+`tokio::sync::Mutex<Option<Refreshed>>` (key: `manual_cache_key`, the
+cache's) keeps one refresh in flight: a waiter takes the token the
 first got when it differs from its own and is still good. The result
 rides `SendMsg::Done::oauth` with the `AuthSrc` (`Request`, `Folder`,
 `Collection`; `inherit::auth_origin`), and `apply_oauth_result` puts it
@@ -791,6 +791,40 @@ and stores what it refreshed there, so another tab / session with the
 same config takes it. KV calls from the worker go through
 `spawn_blocking` (store calls are blocking file I/O: never on a
 runtime thread).
+
+**Tokens are per user** (one client id and token URL, a different
+`USERNAME` per profile - local / dev / qa at work). `OAuth2State::token_key`
+(serde default, skipped when empty) is the `manual_cache_key` the
+request's tokens were fetched or cached under; `Refreshed` carries it and
+`apply` stamps it (a send's result, the `f` fetch - which also stores its
+token in the shared cache now). `oauth::owns_tokens` trusts the request's
+own tokens only with no token URL (a pasted bearer) or `token_key ==
+manual_cache_key(o, vars)` for this send's vars; `oauth::own_tokens` is
+the auth with the rest dropped (the access token unless it is a whole
+`{{KEY}}`; the refresh token unless it is the refresh-token grant's input,
+or an older build's authorization-code one with no `token_key`), and is
+what `execute`, `fresh_manual`, `token_of_job` (`kl http token`),
+`to_curl` (`yc`), `codegen::resolve` (`yC`, `kl http show`) and the Auth
+pane use - the pane reads `(no token for this profile yet)` for another
+user's token. Untrusted: the shared cache by this config's key, else a
+fetch; another user's refresh token is never sent, and `apply` does not
+keep it beside a new key's access token. An older build's request (empty
+`token_key`, token URL set) does one cache lookup or fetch per profile
+after the upgrade. A hand-typed access token (`OAuthField::AccessToken`'s
+edit path, `stamp_typed_token`; no key reaches that field today) takes
+the key of the profile it was typed under. The Postman export writes
+`accessToken` only when `own_tokens` with no profile keeps it (no token
+URL, or a `{{KEY}}`); hurl never writes a token (`{{kludge_token}}`,
+filled by `token_of_job`). The authorization-code grant's key names no
+user (the identity is the browser login): it stays token URL, client,
+secret, grant, scope. Presets were already per user (`PresetConfig::
+cache_key` hashes the resolved inputs; the request holds no preset
+token). Tests: `user_token_tests` (a profile switch fetches b's and
+never sends a's, back on dev a's cached one with no fetch; the same
+headless; an older build's token; a's refresh token never refreshes b;
+one user in two profiles shares one token; a pasted token with no URL; a
+hand-typed one; the preset version; the in-flight memo keyed like the
+cache).
 
 **Token presets** (`oauth.rs` bottom half; the engine is the
 `kludge-oauth` crate - read its CLAUDE.md). There is no preset table: a

@@ -94,10 +94,18 @@ pub(crate) fn resolve(
             "Authorization".into(),
             format!("Bearer {}", v(&a.bearer_token)),
         )),
-        AuthKind::OAuth2 if !a.oauth.access_token.is_empty() => headers.push((
-            "Authorization".into(),
-            format!("Bearer {}", v(&a.oauth.access_token)),
-        )),
+        // The request's token only when it is this profile's user's
+        // (`oauth::own_tokens`); another user's is left out.
+        AuthKind::OAuth2
+            if !crate::oauth::own_tokens(&a.oauth, vars)
+                .access_token
+                .is_empty() =>
+        {
+            headers.push((
+                "Authorization".into(),
+                format!("Bearer {}", v(&a.oauth.access_token)),
+            ))
+        }
         AuthKind::Basic => {
             use base64::{Engine, engine::general_purpose::STANDARD as B64};
             let creds = format!("{}:{}", v(&a.basic_username), v(&a.basic_password));

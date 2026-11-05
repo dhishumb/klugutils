@@ -117,6 +117,8 @@ mod oauth;
 mod pass2_tests;
 #[cfg(test)]
 mod preset_tests;
+#[cfg(test)]
+mod user_token_tests;
 mod popup;
 mod profiles;
 mod providers;
@@ -740,6 +742,13 @@ pub struct OAuth2State {
     pub refresh_token: String,
     #[serde(default)]
     pub expires_at: i64,
+    /// The `oauth::manual_cache_key` (the resolved token URL, client,
+    /// secret, grant, scope, user and password) the tokens above were
+    /// fetched or cached under: a send under a profile that resolves
+    /// another key ignores them (`oauth::own_tokens`). Empty from an older
+    /// build: not trusted while a token URL is set.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub token_key: String,
     #[serde(default)]
     pub last_state: String,
     #[serde(default)]
@@ -1422,7 +1431,8 @@ pub struct HttpTab {
     send_rx: Option<mpsc::Receiver<SendMsg>>,
     /// The send's task, so `Esc` can stop a streamed body.
     send_abort: Option<tokio::task::AbortHandle>,
-    oauth_rx: Option<mpsc::Receiver<OAuthMsg>>,
+    /// A manual `f` fetch: the cache key it runs for, and its answer.
+    oauth_rx: Option<mpsc::Receiver<(String, OAuthMsg)>>,
 
     /// Folder / collection runs (`Enter` on one in the tree) and their
     /// kept results.
@@ -1587,7 +1597,7 @@ struct RequestSlot {
     script_logs: ScriptLogs,
     send_rx: Option<mpsc::Receiver<SendMsg>>,
     send_abort: Option<tokio::task::AbortHandle>,
-    oauth_rx: Option<mpsc::Receiver<OAuthMsg>>,
+    oauth_rx: Option<mpsc::Receiver<(String, OAuthMsg)>>,
 }
 
 impl RequestSlot {
@@ -3572,6 +3582,16 @@ impl HttpTab {
         self.edit_cursor = new_cursor;
         if mutated {
             self.dirty = true;
+            self.stamp_typed_token(field);
+        }
+    }
+
+    /// A hand-typed access token belongs to the profile it was typed
+    /// under: its `token_key` is the config's key now.
+    fn stamp_typed_token(&mut self, f: OAuthField) {
+        if f == OAuthField::AccessToken {
+            let vars = self.merged_vars_map();
+            self.auth.oauth.token_key = oauth::manual_cache_key(&self.auth.oauth, &vars);
         }
     }
 
@@ -4015,6 +4035,7 @@ impl HttpTab {
                     cell.insert_str(cursor, &normalised);
                     self.edit_cursor = cursor + normalised.len();
                     self.dirty = true;
+                    self.stamp_typed_token(f);
                 }
             }
             // Numeric cells don't accept paste (would corrupt the
@@ -4992,25 +5013,41 @@ impl HttpTab {
             return false;
         };
         match rx.try_recv() {
-            Ok(OAuthMsg::Done {
-                access_token,
-                refresh_token,
-                expires_in,
-            }) => {
-                self.auth.oauth.access_token = access_token;
-                if !refresh_token.is_empty() {
-                    self.auth.oauth.refresh_token = refresh_token;
-                }
-                self.auth.oauth.expires_at = if expires_in > 0 {
-                    now_secs() + expires_in
-                } else {
-                    0
+            Ok((
+                key,
+                OAuthMsg::Done {
+                    access_token,
+                    refresh_token,
+                    expires_in,
+                },
+            )) => {
+                let now = now_secs();
+                let r = oauth::Refreshed {
+                    access_token,
+                    refresh_token,
+                    expires_at: if expires_in > 0 { now + expires_in } else { 0 },
+                    fetched_at: now,
+                    token_key: key,
                 };
+                r.apply(&mut self.auth.oauth);
+                // In the shared cache too, so a send under this profile
+                // (here or in another tab) takes it after a switch back.
+                let o = &self.auth.oauth;
+                oauth::store_token(
+                    &*self.kv,
+                    &r.token_key,
+                    &oauth::CachedToken {
+                        access_token: o.access_token.clone(),
+                        refresh_token: o.refresh_token.clone(),
+                        expires_at: o.expires_at,
+                        fetched_at: now,
+                    },
+                );
                 self.dirty = true;
                 self.set_status("oauth: token received".into(), StatusKind::Info);
                 self.oauth_rx = None;
             }
-            Ok(OAuthMsg::Error(e)) => {
+            Ok((_, OAuthMsg::Error(e))) => {
                 self.set_status(format!("oauth failed: {e}"), StatusKind::Error);
                 self.oauth_rx = None;
             }
@@ -5161,13 +5198,16 @@ impl HttpTab {
             form.push(("client_secret".into(), client_secret.clone()));
         }
 
-        let (tx, rx) = mpsc::channel::<OAuthMsg>();
+        // The key the token will belong to: this profile's, as the fetch
+        // starts.
+        let key = oauth::manual_cache_key(&self.auth.oauth, &env_vars);
+        let (tx, rx) = mpsc::channel::<(String, OAuthMsg)>();
         self.oauth_rx = Some(rx);
         self.set_status(format!("oauth: fetching from {}", token_url), StatusKind::Info);
 
         self.rt.spawn(async move {
             let res = perform_oauth_token_fetch(token_url, form, client_id, client_secret).await;
-            let _ = tx.send(res);
+            let _ = tx.send((key, res));
         });
     }
 
@@ -7665,6 +7705,7 @@ impl HttpTab {
         let fields = oauth_visible_fields(self.auth.oauth.grant);
         let cur = cursor.min(fields.len().saturating_sub(1));
         let mut lines: Vec<Line<'static>> = Vec::new();
+        let mut own: Option<OAuth2State> = None;
         for (i, f) in fields.iter().copied().enumerate() {
             let selected = i == cur;
             let prefix = if selected { "> " } else { "  " };
@@ -7709,26 +7750,33 @@ impl HttpTab {
                     ));
                 }
                 OAuthField::AccessToken | OAuthField::RefreshToken => {
-                    let (val, has) = match f {
-                        OAuthField::AccessToken => (
-                            mask_token(&self.auth.oauth.access_token),
-                            !self.auth.oauth.access_token.is_empty(),
-                        ),
-                        OAuthField::RefreshToken => (
-                            mask_token(&self.auth.oauth.refresh_token),
-                            !self.auth.oauth.refresh_token.is_empty(),
-                        ),
-                        _ => unreachable!(),
+                    // Another profile's user's tokens are not shown as
+                    // this one's (`oauth::own_tokens`).
+                    let own = own.get_or_insert_with(|| {
+                        oauth::own_tokens(&self.auth.oauth, &self.merged_vars_map())
+                    });
+                    let (stored, shown) = match f {
+                        OAuthField::AccessToken => {
+                            (&self.auth.oauth.access_token, &own.access_token)
+                        }
+                        _ => (&self.auth.oauth.refresh_token, &own.refresh_token),
                     };
+                    let has = !shown.is_empty();
+                    let val = if !has && !stored.is_empty() {
+                        "(no token for this profile yet)".to_string()
+                    } else {
+                        mask_token(shown)
+                    };
+                    let expires_at = own.expires_at;
                     spans.push(Span::styled(
                         val,
                         Style::default()
                             .fg(if has { Color::LightYellow } else { Color::DarkGray })
                             .italic(),
                     ));
-                    if matches!(f, OAuthField::AccessToken) && self.auth.oauth.expires_at > 0 {
+                    if matches!(f, OAuthField::AccessToken) && expires_at > 0 {
                         let now = now_secs();
-                        let secs = self.auth.oauth.expires_at - now;
+                        let secs = expires_at - now;
                         let exp = if secs <= 0 {
                             "  (expired)".to_string()
                         } else if secs < 60 {
@@ -9869,9 +9917,12 @@ async fn execute(job: SendJob, stream: Option<&mpsc::Sender<SendMsg>>) -> SendMs
             }
         }
     } else if state.auth.kind == AuthKind::OAuth2 {
-        // An OAuth token about to expire: another send's cached one for
-        // the same config, else refreshed here, before the send.
+        // The request's tokens only when they are this profile's user's
+        // (`own_tokens`); then, about to expire or not ours: another
+        // send's cached one for the same config, else refreshed here,
+        // before the send.
         let (res, _) = oauth::fresh_manual(&state.auth.oauth, &env_vars, kv.clone()).await;
+        state.auth.oauth = oauth::own_tokens(&state.auth.oauth, &env_vars);
         match res {
             Ok(Some(r)) => {
                 r.apply(&mut state.auth.oauth);
@@ -10687,7 +10738,8 @@ mod poll_tests {
             &SessionCtx::default(),
         );
         let (tx, rx) = mpsc::channel();
-        tx.send(OAuthMsg::Error("denied".into())).unwrap();
+        tx.send((String::new(), OAuthMsg::Error("denied".into())))
+            .unwrap();
         t.oauth_rx = Some(rx);
         t
     }

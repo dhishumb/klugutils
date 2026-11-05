@@ -6,6 +6,26 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- HTTP tab: OAuth 2.0 tokens follow the profile's user. With one client
+  id and token URL and a different `USERNAME` / `PASSWORD` per profile
+  (local / dev / qa), a request sent under dev and then under qa sent
+  dev's user's token, saved on the request, until it expired (and could
+  refresh qa with dev's refresh token). A request's token now remembers
+  the config it was fetched for (the token URL, client, secret, grant,
+  scope, user and password as the profile resolves them) and is used only
+  under a profile that resolves the same: otherwise the shared token
+  cache's token for this profile's user, else a fetch, and the other
+  user's refresh token is never sent. Switching back reuses the first
+  user's cached token with no fetch; one user in two profiles still
+  shares one token. The same holds for `kl http send` / `token` / `show`,
+  `yc` / `yC` and the Auth pane (`(no token for this profile yet)`), and
+  the Postman export leaves a fetched token out. A token pasted with no
+  token URL is sent as before. Token presets were already per user. After
+  the upgrade, a saved request's first send per profile does one cache
+  lookup or token fetch.
+
 ## [6.6.0] — 2026-11-04
 
 The Cloud tab's Valkey client understands Valkey Cluster (an ElastiCache
