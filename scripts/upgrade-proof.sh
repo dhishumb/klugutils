@@ -42,10 +42,10 @@ if [[ "$(uname -s)" != "Darwin" ]]; then
     echo "upgrade-proof: macOS only" >&2
     exit 2
 fi
-if [[ ! -t 0 || ! -t 1 ]]; then
-    echo "upgrade-proof: run it in a terminal: step 4 needs you to answer a prompt" >&2
-    exit 2
-fi
+# Step 4's prompt is a macOS dialog (SecurityAgent), not a tty prompt, and
+# `db unlock` always allows it - so no terminal is required, only someone
+# at the screen to answer it.
+echo "upgrade-proof: step 4 opens a macOS dialog: enter the login password and choose Always Allow"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SERVICE="dev.dhishumb.kludge"

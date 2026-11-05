@@ -11,8 +11,12 @@
 # the Keychain would prompt (or refuse) before kludge could open its own
 # store. Signing with ONE stable self-signed certificate (created once,
 # kept in the login keychain) gives every build the same designated
-# requirement, so the grant survives upgrades. No paid Apple developer
-# account is involved.
+# requirement - but a self-signed binary has no team ID, so macOS still
+# partitions the item by cdhash: each rebuild asks once ("Always Allow",
+# the login password), which install.sh does in the foreground through
+# `kludge db unlock`. The stable identity keeps that to one prompt per
+# build and lets no other app sign itself as kludge. No paid Apple
+# developer account is involved.
 #
 # Knobs:
 #   KLUDGE_SKIP_CODESIGN=1       don't sign (the Keychain then prompts
@@ -150,7 +154,7 @@ sign_for_keychain() {
     cert="$(resolve_codesign_identity)" || return 1
     _cs_info "codesign may ask once for access to the kludge-codesign key: choose Always Allow"
     if codesign --force --sign "$cert" "$target" 2>/dev/null; then
-        _cs_ok "signed $(basename "$target") with '$cert' (the store key's Keychain grant persists across upgrades)"
+        _cs_ok "signed $(basename "$target") with '$cert' (a new build asks the Keychain once: kludge db unlock)"
         return 0
     fi
     _cs_warn "codesign failed for $target"

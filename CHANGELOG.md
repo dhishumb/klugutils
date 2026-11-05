@@ -6,7 +6,9 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-Upgrading: `git fetch --tags && git checkout v7.1.0 && ./scripts/install.sh --upgrade && kludge server restart`.
+## [7.1.0] — 2026-11-05
+
+Upgrading: `git fetch --tags && git checkout v7.1.0 && ./scripts/install.sh --upgrade` (the installer restarts the server itself, after it asks; from 6.x this is the upgrade that encrypts the store, with a rollback copy until the new server is proven).
 
 - **One Keychain prompt per upgrade, at install time.** A rebuilt kludge
   is a new app to the Keychain (a self-signed binary has no team ID, so
