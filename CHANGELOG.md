@@ -6,6 +6,8 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [6.8.0] — 2026-11-04
+
 ### Added
 
 - `kludge embeddings check [--json]`: builds the embedder from
@@ -50,6 +52,8 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   too (they waited for a session before).
 
 ### Upgrading
+
+`git fetch --tags && git checkout v6.8.0 && ./scripts/install.sh --upgrade && kludge server restart`.
 
 - A store whose vectors another embedder wrote re-embeds by itself on
   the first start of this release (the status row and `kludge server
