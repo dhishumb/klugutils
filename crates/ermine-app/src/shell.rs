@@ -51,6 +51,7 @@ mod spawn;
 mod urlmarks;
 mod viewer;
 mod windows;
+mod world;
 use ermine_core::panes::{Layout, NewPosition, Removed};
 use panes::Tab;
 use std::collections::VecDeque;
@@ -69,6 +70,7 @@ use winit::{
     keyboard::ModifiersState,
     window::{Fullscreen, Window, WindowId},
 };
+use world::{Doc, Eval};
 
 /// Maximum interval between pumps while CEF is active (CEF's reference pump uses 30 fps).
 const CEF_HEARTBEAT: Duration = Duration::from_millis(1000 / 30);
@@ -587,6 +589,8 @@ pub struct Pane {
     page_scripts: Vec<String>,
     /// The DevTools sessions of its cross-site frames and their page scripts (`frames.rs`).
     frames: Vec<frames::FrameSession>,
+    /// Ermine's world in its documents (`world.rs`).
+    worlds: world::Worlds,
     /// The fingerprinting levels (`content.fingerprinting`) of the script installed for
     /// the documents it loads next, None without one (`scripts.rs`).
     fp_next: Option<ermine_core::fingerprint::Plan>,
@@ -791,8 +795,8 @@ pub struct Shell {
     cmdline_from_caret: bool,
     /// The hint the caret target fired: caret mode starts at its text (in the page, or
     /// in a frame of another site's session).
-    caret_hint: Option<(Option<String>, u32)>,
-    /// Where caret mode runs: the page, or a cross-site frame's DevTools session.
+    caret_hint: Option<(Doc, u32)>,
+    /// Where caret mode runs: the page, or a frame's document of another origin.
     caret_target: caret::CaretTarget,
     /// Counts caret mode entries and exits: a frame search answering late is dropped.
     caret_gen: u64,
@@ -860,6 +864,9 @@ pub struct Shell {
     /// to (failed when it closes: `fail_pending_js`).
     pending_js: HashMap<i32, (i32, JsCallback)>,
     next_js_id: i32,
+    /// Ermine's world asked for in a document, with the calls that wait for it
+    /// (`world.rs`).
+    world_waiting: world::WorldWaiting,
     /// Next discard check (`discard.rs`); None while there is nothing to discard.
     discard_at: Option<Instant>,
     /// The system reported memory pressure and it has not eased yet.
@@ -963,6 +970,7 @@ impl Shell {
             window_closing: false,
             pending_js: HashMap::new(),
             next_js_id: 0,
+            world_waiting: HashMap::new(),
             discard_at: None,
             memory_pressure: false,
             restoring: false,
@@ -2142,25 +2150,30 @@ impl Shell {
         }
     }
 
-    fn eval_js(&self, code: &str) {
-        if let Some(frame) = self.frame() {
-            frame.execute_java_script(Some(&CefString::from(code)), None, 0);
+    /// Run Ermine's JavaScript in the current pane's page (in Ermine's world, `world.rs`;
+    /// fire and forget).
+    fn eval_js(&mut self, code: &str) {
+        if let Some(id) = self.current_id() {
+            self.eval_js_in(id, code);
         }
     }
 
     /// A call on `js/scroll.js` (`__ermine_scroll`) in the current tab: scrolls the focused
     /// element's scroller, the window, or the largest scrollable element, in the document
-    /// the keyboard focus is in. A page without frames of other sites gets it fire and
-    /// forget, as before frames counted (a frame of the same site but another origin,
-    /// which it cannot see into, scrolls the page around it); with them it goes through
-    /// `eval_focused`, which follows the focus into those frames (two DevTools round trips
-    /// for a key in such a frame: the page says which frame, the frame scrolls).
+    /// the keyboard focus is in. A page without frames of other origins gets it in one
+    /// call, as before frames counted; with them it goes through `eval_focused`, which
+    /// follows the focus into those frames (two DevTools round trips for a key in such a
+    /// frame: the page says which frame, the frame scrolls). A PDF answers where to send a
+    /// mouse wheel (Chromium's viewer scrolls in a frame no page script reaches).
     fn scroll_js(&mut self, call: &str) {
         let Some(pane) = self.current_id() else {
             return;
         };
-        if self.frame_sessions(pane).is_empty() {
-            return self.eval_js(&format!("{SCROLL_JS}\n__ermine_scroll.outer.{call}"));
+        if !self.has_foreign_frames(pane) {
+            let code = format!("{SCROLL_JS}\n__ermine_scroll.outer.{call}");
+            return self.world_eval(pane, &Doc::default(), &code, Eval::VALUE, move |s, r| {
+                s.scrolled(pane, None, r)
+            });
         }
         let call = call.to_string();
         let code: framemap::FocusedCode = Rc::new(move |outer| {
@@ -2169,31 +2182,47 @@ impl Shell {
         });
         self.eval_focused(
             pane,
-            None,
+            Doc::default(),
             code,
             false,
-            Box::new(|_s, at, r| match r {
-                Ok(v) => tracing::trace!(frame = ?at, "scrolled {v}"),
-                Err(e) => tracing::debug!(frame = ?at, "scroll: {e}"),
-            }),
+            Box::new(move |s, at, r| s.scrolled(pane, Some(at), r)),
         );
     }
 
-    /// Run JavaScript in the pane with browser id `id` (fire and forget).
-    fn eval_js_in(&self, id: i32, code: &str) {
-        if let Some(frame) = self
-            .pane_by_id(id)
-            .and_then(|t| t.browser.as_ref())
-            .and_then(|b| b.main_frame())
-        {
-            frame.execute_java_script(Some(&CefString::from(code)), None, 0);
-        }
+    /// A scroll call answered: what it scrolled, or `{wheel: [x, y, dx, dy]}` from a PDF.
+    fn scrolled(&mut self, pane: i32, at: Option<Doc>, r: Result<serde_json::Value, String>) {
+        let v = match r {
+            Ok(v) => v,
+            Err(e) => return tracing::debug!(frame = ?at, "scroll: {e}"),
+        };
+        let wheel: Vec<f64> = v["wheel"]
+            .as_array()
+            .map(|a| a.iter().filter_map(|n| n.as_f64()).collect())
+            .unwrap_or_default();
+        let [x, y, dx, dy] = wheel[..] else {
+            return tracing::trace!(frame = ?at, "scrolled {v}");
+        };
+        let params = serde_json::json!({
+            "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy,
+        });
+        self.devtools_call_in(pane, "Input.dispatchMouseEvent", params, |_s, r| {
+            if let Err(e) = r {
+                tracing::warn!("PDF scroll: Input.dispatchMouseEvent: {e}");
+            }
+        });
     }
 
-    /// Evaluate JavaScript in the current tab and get its value back. CEF has no direct
-    /// "evaluate with result" for the browser process, so this goes through the DevTools
-    /// protocol (`Runtime.evaluate`, `returnByValue`); the observer attaches lazily per tab
-    /// and the answer arrives as `BrowserEvent::JsResult` on the main thread.
+    /// Run Ermine's JavaScript in the page of the pane with browser id `id` (fire and
+    /// forget).
+    fn eval_js_in(&mut self, id: i32, code: &str) {
+        self.world_js(id, &Doc::default(), code, Eval::VALUE);
+    }
+
+    /// Evaluate Ermine's JavaScript in the current tab's page and get its value back. CEF
+    /// has no direct "evaluate with result" for the browser process, so this goes through
+    /// the DevTools protocol (`Runtime.evaluate`, `returnByValue`, in Ermine's world:
+    /// `world_eval`); the observer attaches lazily per tab and the answer arrives as
+    /// `BrowserEvent::JsResult` on the main thread.
     fn eval_js_result(
         &mut self,
         code: &str,
@@ -2207,6 +2236,17 @@ impl Shell {
 
     /// `eval_js_result` in the tab with browser id `tab_id`.
     fn eval_js_result_in(
+        &mut self,
+        tab_id: i32,
+        code: &str,
+        callback: impl FnOnce(&mut Shell, Result<serde_json::Value, String>) + 'static,
+    ) {
+        self.world_eval(tab_id, &Doc::default(), code, Eval::VALUE, callback);
+    }
+
+    /// Evaluate JavaScript in the page's own world of pane `tab_id` (RPC `js.eval`, which
+    /// scripts use to read the page's globals; a read that leaves nothing behind).
+    fn eval_page_result_in(
         &mut self,
         tab_id: i32,
         code: &str,
@@ -5231,6 +5271,16 @@ wrap_dev_tools_message_observer! {
             let Some(message) = message else { return 0 };
             match frames::route(message) {
                 frames::Route::Pass => 0,
+                frames::Route::Navigated(n) => {
+                    let id = browser_id(browser);
+                    call_on_main(move |s| s.world_navigated(id, n));
+                    1
+                }
+                frames::Route::FrameGone { session, frame, removed } => {
+                    let id = browser_id(browser);
+                    call_on_main(move |s| s.world_detached(id, session, frame, removed));
+                    1
+                }
                 frames::Route::Attached(a) => {
                     let (id, at) = (browser_id(browser), Instant::now());
                     call_on_main(move |s| s.frame_attached(id, a, at));
@@ -5365,8 +5415,9 @@ wrap_display_handler! {
     struct ErmineDisplayHandler;
 
     impl DisplayHandler {
-        /// `__ermine:` messages come from our page scripts (insert-mode signals) and are
-        /// swallowed; everything else stays in the page's console.
+        /// Signals of our page scripts (`__ermine:KEY:...` with a key of this run,
+        /// `world::signal`) are taken and swallowed; everything else stays in the page's
+        /// console.
         fn on_console_message(
             &self,
             browser: Option<&mut Browser>,
@@ -5376,12 +5427,12 @@ wrap_display_handler! {
             _line: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
             let msg = cef_str(message);
-            let Some(signal) = msg.strip_prefix("__ermine:") else {
+            let Some((from, signal)) = world::signal(&msg) else {
                 return 0;
             };
             let id = browser_id(browser);
             let signal = signal.to_string();
-            shell_call(move |s| s.page_signal(id, &signal));
+            shell_call(move |s| s.page_signal(id, from, &signal));
             1
         }
 

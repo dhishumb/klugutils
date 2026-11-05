@@ -8,8 +8,8 @@ server (<code>localhost</code> and <code>127.0.0.1</code> are different sites, s
 isolation it is an out-of-process iframe) and <code>#same</code> this host. Each holds a
 text field filling the frame (<code>xframe-field.html</code>), which reports to this page
 on load, focus, blur and input: <code>window.results.cross</code> /
-<code>.same</code> hold <code>{loaded, ermine, css, value, focused}</code> (<code>ermine</code>:
-Ermine's page scripts run in the frame's document). <code>?src=URL</code> puts URL in
+<code>.same</code> hold <code>{loaded, host, value, focused}</code>.
+<code>?src=URL</code> puts URL in
 <code>#cross</code> instead (a framed fake sign-in, a framed clipboard trap); a path is
 served by the other host.</p>
 <p><input id="top" placeholder="a field of the page"> <button id="plain">not editable</button></p>

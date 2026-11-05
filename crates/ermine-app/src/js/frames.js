@@ -1,17 +1,18 @@
 // Ermine frames, page side (`__ermine_frames`): the frames of this document, for
-// `frame-focus` and for hints in frames of other sites.
+// `frame-focus` and for hints in frames of other origins.
 //
-// A document sees into its same-origin frames but not into a frame of another site, which
-// runs in a renderer of its own; the shell reaches that one through its DevTools session
-// (`shell/frames.rs`) and runs this file there too. `list` describes every frame this
-// document can see (same-origin ones nested, open shadow roots included) in document
-// order, each with its viewport (its content box) and the part of it on screen, in this
-// document's viewport coordinates. A frame of another site is named by a tag kept on its
-// <iframe> element (`tag`): the shell learns which session is behind which tag once, from
-// the element `DOM.getFrameOwner` names (`Shell::frame_tags`), and composes the
-// documents' lists into one map of the page.
+// A document sees into its same-origin frames but not into a frame of another origin; the
+// shell reaches that one's document itself (a frame of another site through its DevTools
+// session, `shell/frames.rs`, one of the same site by its frame id) and runs this file
+// there too. `list` describes every frame this document can see (same-origin ones nested,
+// open shadow roots included) in document order, each with its viewport (its content box)
+// and the part of it on screen, in this document's viewport coordinates. A frame of
+// another origin is named by a tag kept on its <iframe> element (`tag`): the shell learns
+// which document is behind a tag once, from the element `owner` answers
+// (`Shell::resolve_tag`), and composes the documents' lists into one map of the page.
 //
-// Installed under `window.__ermine_frames`; every call is prefixed with this file.
+// Installed under `window.__ermine_frames` in Ermine's world (`shell/world.rs`: the page
+// sees neither it nor the tags); every call is prefixed with this file.
 (function () {
     if (window.__ermine_frames) {
         return;
@@ -216,11 +217,45 @@
         return true;
     }
 
+    // The frame element of this document (or of one of its same-origin frames) that
+    // carries tag `t` (given by `tag`, here or by `scroll.js`), or null.
+    function owner(t) {
+        for (const el of owners) {
+            if (el[KEY] === t && el.isConnected) {
+                return el;
+            }
+        }
+        let found = null;
+        function walk(root) {
+            for (const el of root.querySelectorAll("*")) {
+                if (found) {
+                    return;
+                }
+                if (isFrame(el)) {
+                    if (el[KEY] === t) {
+                        found = el;
+                        return;
+                    }
+                    const d = frameDoc(el);
+                    if (d) {
+                        walk(d);
+                    }
+                }
+                if (el.shadowRoot) {
+                    walk(el.shadowRoot);
+                }
+            }
+        }
+        walk(document);
+        return found;
+    }
+
     window.__ermine_frames = {
         list: list,
         focus: focus,
         focusMain: focusMain,
         flash: flash,
         tag: tag,
+        owner: owner,
     };
 })();

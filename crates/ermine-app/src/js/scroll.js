@@ -7,12 +7,13 @@
 //   3. the largest visible scrollable element (as vimium does),
 // in the document the keyboard focus is in: the page's, or a frame's (`frame-focus`, a
 // click into it). A frame with nothing to scroll on that axis passes the scroll on to the
-// document around it, as Chromium does with the wheel. A frame of another site runs in a
-// renderer of its own: the call answers {remote: tag} without scrolling, and the shell
-// sends it on to that frame's DevTools session (`Shell::eval_focused`); there, a frame
-// with nothing to scroll answers {none: true} and the shell scrolls the document around
-// it (`mode` "outer": the focus is in a frame of another site, scroll around it).
-// Installed under `window.__ermine_scroll`; every call is prefixed with this file.
+// document around it, as Chromium does with the wheel. A frame of another origin is out of
+// this document's reach: the call answers {remote: tag} without scrolling, and the shell
+// sends it on to that frame's document (`Shell::eval_focused`); there, a frame with
+// nothing to scroll answers {none: true} and the shell scrolls the document around it
+// (`mode` "outer": the focus is in a frame of another origin, scroll around it).
+// Installed under `window.__ermine_scroll` in Ermine's world (`shell/world.rs`); every call
+// is prefixed with this file.
 (function () {
     if (window.__ermine_scroll) {
         return;
@@ -203,20 +204,20 @@
     }
 
     // Chromium's PDF viewer scrolls inside its own extension frame, out of this script's
-    // reach: ask the browser for a mouse wheel over the middle of the view instead
-    // (`__ermine:wheel:x:y:dx:dy`, `Shell::page_signal`). True when the page is a PDF.
+    // reach: the answer asks the browser for a mouse wheel over the middle of the view
+    // instead ({wheel: [x, y, dx, dy]}, `Shell::scrolled`). Null when the page is no PDF.
     function pdf(dx, dy) {
         if (document.contentType !== "application/pdf") {
-            return false;
+            return null;
         }
-        console.log("__ermine:wheel:" + Math.round(window.innerWidth / 2) + ":" +
-            Math.round(window.innerHeight / 2) + ":" + Math.round(dx) + ":" + Math.round(dy));
-        return true;
+        return {wheel: [Math.round(window.innerWidth / 2), Math.round(window.innerHeight / 2),
+            Math.round(dx), Math.round(dy)]};
     }
 
     function by(dx, dy, mode) {
-        if (pdf(dx, dy)) {
-            return "pdf";
+        const wheel = pdf(dx, dy);
+        if (wheel) {
+            return wheel;
         }
         const t = pick(dy !== 0 ? "y" : "x", mode);
         if (t.w) {
@@ -227,8 +228,9 @@
 
     // Pages: fx/fy in viewports of the scrolled element.
     function page(fx, fy, mode) {
-        if (pdf(window.innerWidth * fx, window.innerHeight * fy)) {
-            return "pdf";
+        const wheel = pdf(window.innerWidth * fx, window.innerHeight * fy);
+        if (wheel) {
+            return wheel;
         }
         const t = pick(fy !== 0 ? "y" : "x", mode);
         if (t.w) {
@@ -244,10 +246,7 @@
         // A PDF's length is unknown here: the ends (gg, G) only, by an oversized wheel.
         const end = perc <= 0 ? -1e6 : (perc >= 1 ? 1e6 : 0);
         if (document.contentType === "application/pdf") {
-            if (end !== 0) {
-                pdf(horizontal ? end : 0, horizontal ? 0 : end);
-            }
-            return "pdf";
+            return end !== 0 ? pdf(horizontal ? end : 0, horizontal ? 0 : end) : "pdf";
         }
         const t = pick(horizontal ? "x" : "y", mode);
         const el = t.el;

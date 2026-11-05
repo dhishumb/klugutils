@@ -261,12 +261,24 @@ impl Shell {
         });
     }
 
-    /// A `__ermine:` message from the safety page scripts; false for any other.
-    pub(super) fn safety_signal(&mut self, browser: i32, signal: &str) -> bool {
-        if let Some(rest) = signal.strip_prefix("signin:") {
+    /// A signal from the safety page scripts; false for any other. The sign-in check runs
+    /// in Ermine's world, the clipboard guard in the page's (`world::Source`): each one's
+    /// reports count only with its own key.
+    pub(super) fn safety_signal(
+        &mut self,
+        browser: i32,
+        from: world::Source,
+        signal: &str,
+    ) -> bool {
+        if from == world::Source::World
+            && let Some(rest) = signal.strip_prefix("signin:")
+        {
             let (names, href) = rest.split_once(' ').unwrap_or((rest, ""));
             self.safety_signin(browser, names, href);
             return true;
+        }
+        if from != world::Source::Main {
+            return false;
         }
         if signal == "clip:refused" {
             self.safety.refused += 1;

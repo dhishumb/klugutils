@@ -16,7 +16,9 @@
 //! its `sessionId`, and the frame's answers and events come back with `sessionId` as their
 //! last key. CEF's parser for `on_dev_tools_method_result` expects nothing after
 //! `"result"`, so `ErmineDevToolsObserver::on_dev_tools_message` takes those answers
-//! (`route`) and the two target events itself and passes everything else on.
+//! (`route`), the two target events and the two frame events Ermine's world keeps its
+//! contexts by (`Page.frameNavigated`, `Page.frameDetached`, `world.rs`; the Page domain
+//! the scripts need sends them anyway) itself and passes everything else on.
 
 use super::*;
 
@@ -36,6 +38,25 @@ pub(super) enum Route {
         success: bool,
         result: String,
     },
+    /// `Page.frameNavigated`: a frame of a session's renderer has a new document.
+    Navigated(Navigated),
+    /// `Page.frameDetached` (`removed`: the frame is gone, else it moved to another
+    /// renderer).
+    FrameGone {
+        session: Option<String>,
+        frame: String,
+        removed: bool,
+    },
+}
+
+/// A `Page.frameNavigated` (`world.rs` keeps the frames and their contexts by it).
+#[derive(Debug, PartialEq, Clone)]
+pub(super) struct Navigated {
+    /// The session it came on (None: the tab's own).
+    pub session: Option<String>,
+    pub frame: String,
+    pub parent: Option<String>,
+    pub origin: String,
 }
 
 /// A target the auto-attach attached to.
@@ -60,14 +81,13 @@ pub(super) struct FrameSession {
     pub frame: String,
     /// The session of the document holding its `<iframe>` (None: the tab's own).
     pub parent: Option<String>,
-    /// The tag `frames.js` gave its `<iframe>` element there, once learnt
-    /// (`Shell::frame_tags`).
-    pub owner: Option<String>,
     pub scripts: Vec<String>,
 }
 
 const ATTACHED: &[u8] = b"{\"method\":\"Target.attachedToTarget\"";
 const DETACHED: &[u8] = b"{\"method\":\"Target.detachedFromTarget\"";
+const NAVIGATED: &[u8] = b"{\"method\":\"Page.frameNavigated\"";
+const FRAME_DETACHED: &[u8] = b"{\"method\":\"Page.frameDetached\"";
 const RESULT: &[u8] = b"{\"id\":";
 const SESSION_KEY: &[u8] = b"\"sessionId\":\"";
 
@@ -110,6 +130,35 @@ pub(super) fn route(msg: &[u8]) -> Route {
                 session: s.to_string(),
             },
             None => Route::Pass,
+        };
+    }
+    if msg.starts_with(NAVIGATED) {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(msg) else {
+            return Route::Pass;
+        };
+        let f = &v["params"]["frame"];
+        let Some(frame) = f["id"].as_str() else {
+            return Route::Pass;
+        };
+        return Route::Navigated(Navigated {
+            session: v["sessionId"].as_str().map(str::to_string),
+            frame: frame.to_string(),
+            parent: f["parentId"].as_str().map(str::to_string),
+            origin: f["securityOrigin"].as_str().unwrap_or_default().to_string(),
+        });
+    }
+    if msg.starts_with(FRAME_DETACHED) {
+        let Ok(v) = serde_json::from_slice::<serde_json::Value>(msg) else {
+            return Route::Pass;
+        };
+        let p = &v["params"];
+        let Some(frame) = p["frameId"].as_str() else {
+            return Route::Pass;
+        };
+        return Route::FrameGone {
+            session: v["sessionId"].as_str().map(str::to_string),
+            frame: frame.to_string(),
+            removed: p["reason"].as_str() != Some("swap"),
         };
     }
     if msg.starts_with(RESULT) && has_session(msg) {
@@ -189,13 +238,15 @@ impl Shell {
             let session = a.session.as_str();
             if a.kind == "iframe" {
                 match s.pane_mut(id) {
-                    Some(p) => p.frames.push(FrameSession {
-                        session: session.to_string(),
-                        frame: a.target.clone(),
-                        parent: a.parent.clone(),
-                        owner: None,
-                        scripts: Vec::new(),
-                    }),
+                    Some(p) => {
+                        p.frames.push(FrameSession {
+                            session: session.to_string(),
+                            frame: a.target.clone(),
+                            parent: a.parent.clone(),
+                            scripts: Vec::new(),
+                        });
+                        p.worlds.set_main(Some(session), &a.target);
+                    }
                     None => tracing::debug!(id, "frame attached to a pane that is gone"),
                 }
                 s.install_scripts_in(id, Some(session));
@@ -238,6 +289,7 @@ impl Shell {
         self.with_browser_window(Some(id), |s| {
             if let Some(p) = s.pane_mut(id) {
                 p.frames.retain(|f| f.session != session);
+                p.worlds.session_gone(session);
             }
         });
     }
@@ -332,6 +384,39 @@ mod tests {
         assert_eq!(
             route(b"{\"method\":\"Target.attachedToTarget\""),
             Route::Pass
+        );
+        let msg = br#"{"method":"Page.frameNavigated","params":{"frame":{"id":"F","parentId":"M","loaderId":"L","url":"http://b.test/","securityOrigin":"http://b.test","mimeType":"text/html"},"type":"Navigation"},"sessionId":"S1"}"#;
+        assert_eq!(
+            route(msg),
+            Route::Navigated(Navigated {
+                session: Some("S1".into()),
+                frame: "F".into(),
+                parent: Some("M".into()),
+                origin: "http://b.test".into(),
+            })
+        );
+        let msg = br#"{"method":"Page.frameNavigated","params":{"frame":{"id":"M","loaderId":"L","url":"http://a.test/","securityOrigin":"http://a.test"},"type":"BackForwardCacheRestore"}}"#;
+        let Route::Navigated(n) = route(msg) else {
+            panic!("not navigated");
+        };
+        assert_eq!((n.session, n.parent), (None, None));
+        assert_eq!(
+            route(br#"{"method":"Page.frameDetached","params":{"frameId":"F","reason":"swap"}}"#),
+            Route::FrameGone {
+                session: None,
+                frame: "F".into(),
+                removed: false
+            }
+        );
+        assert_eq!(
+            route(
+                br#"{"method":"Page.frameDetached","params":{"frameId":"F","reason":"remove"},"sessionId":"S"}"#
+            ),
+            Route::FrameGone {
+                session: Some("S".into()),
+                frame: "F".into(),
+                removed: true
+            }
         );
         let big = format!(
             r#"{{"id":10,"result":{{"data":"{}"}}}}"#,

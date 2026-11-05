@@ -1,18 +1,21 @@
 //! The page's frames as the keyboard reaches them: `frame-focus`, the commands that act in
 //! the document the focus is in (`eval_focused`), and the map of the frames that hints in
-//! frames of other sites are placed by.
+//! frames of other origins are placed by.
 //!
-//! A document sees into its same-origin frames, not into a frame of another site, which
-//! runs in a renderer of its own behind a DevTools session of the pane (`frames.rs`). So
-//! each document that has a session of its own (the page, every such frame) describes the
-//! frames it can see (`js/frames.js` `list`: document order, viewport rectangles, what is
-//! on screen, the frame the focus is in), and the shell composes those lists into one map
-//! (`compose`): a frame of another site is an entry in its parent's list, named by a tag
-//! on its `<iframe>` element, and the session behind a tag is learnt once per frame from
-//! the element `DOM.getFrameOwner` names (`frame_tag`, three round trips on the parent's
-//! session, in parallel with the lists). Offsets add up from the page down (the frame's
-//! content box in its parent's viewport), the part on screen is cut by every frame around
-//! it. CSS transforms other than a translation are not followed.
+//! A document sees into its same-origin frames, not into a frame of another origin: one of
+//! another site runs in a renderer of its own behind a DevTools session of the pane
+//! (`frames.rs`), one of another origin of the same site (`www.example.com` framing
+//! `app.example.com`) in the page's renderer, reached there by its frame id (`world.rs`
+//! `Doc`). So each document JavaScript cannot reach from the page (the page, every such
+//! frame) describes the frames it can see (`js/frames.js` `list`: document order,
+//! viewport rectangles, what is on screen, the frame the focus is in), and the shell
+//! composes those lists into one map (`compose`): a frame of another origin is an entry in
+//! its parent's list, named by a tag on its `<iframe>` element (in Ermine's world, which
+//! the page does not see). The frame behind a tag is learnt once per element, in the
+//! document that listed it: its element by reference, `DOM.describeNode` for its frame id
+//! (`resolve_tag`, two round trips). Offsets add up from the page down (the frame's content
+//! box in its parent's viewport), the part on screen is cut by every frame around it. CSS
+//! transforms other than a translation are not followed.
 //!
 //! The lists are asked for in parallel; once the page's own document answered, the frames
 //! get `FRAME_WAIT` more and a frame that has not answered by then is left out (a hung
@@ -20,7 +23,7 @@
 
 use super::*;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 pub(super) const FRAMES_JS: &str = include_str!("../js/frames.js");
@@ -32,14 +35,7 @@ pub(super) const FRAME_WAIT: Duration = Duration::from_millis(100);
 /// smaller ones are trackers, spacers and hidden widgets.
 const MIN_FRAME: f64 = 40.0;
 
-/// Run on the `<iframe>` element `DOM.getFrameOwner` names: its tag (`frames.js` `tag`).
-const TAG_FN: &str = concat!(
-    "function () {\n",
-    include_str!("../js/frames.js"),
-    "\nreturn window.__ermine_frames.tag(this);\n}"
-);
-
-/// DevTools' object group for the frame elements `frame_tag` resolves.
+/// DevTools' object group for the frame elements `resolve_tag` asks for.
 const GROUP: &str = "ermine-frames";
 
 /// A rectangle of a viewport, CSS px.
@@ -95,7 +91,7 @@ pub(super) struct Listed {
     pub rect: Rect,
     /// The part on screen (None: hidden, scrolled away, covered by a modal dialog).
     pub visible: Option<Rect>,
-    /// The tag of a frame of another site (None: same origin).
+    /// The tag of a frame of another origin (None: same origin).
     pub tag: Option<String>,
     /// A same-origin frame's host.
     pub host: Option<String>,
@@ -147,17 +143,27 @@ impl FrameList {
                 .to_string(),
         })
     }
+
+    /// The tags of its frames on screen, and of the one the focus is in: those a gather
+    /// learns the documents of.
+    fn wanted_tags(&self) -> impl Iterator<Item = &str> {
+        self.frames
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| f.visible.is_some() || self.focus == Some(*i))
+            .filter_map(|(_, f)| f.tag.as_deref())
+    }
 }
 
 /// A frame of the page.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct MapFrame {
-    /// The session of the document its element is in (None: the page's own).
-    pub root: Option<String>,
+    /// The document its element is in.
+    pub root: Doc,
     /// Its index in that document's `list`.
     pub index: usize,
-    /// Its own session (a frame of another site whose session is known).
-    pub session: Option<String>,
+    /// Its own document, for a frame of another origin whose document is known.
+    pub doc: Option<Doc>,
     /// Its viewport in the page's viewport, and the part of it on screen.
     pub rect: Rect,
     pub visible: Option<Rect>,
@@ -173,26 +179,22 @@ pub(super) struct FrameMap {
 }
 
 impl FrameMap {
-    pub fn by_session(&self, session: &str) -> Option<&MapFrame> {
-        self.frames
-            .iter()
-            .find(|f| f.session.as_deref() == Some(session))
+    pub fn by_doc(&self, doc: &Doc) -> Option<&MapFrame> {
+        self.frames.iter().find(|f| f.doc.as_ref() == Some(doc))
     }
 
-    /// The session of the frame of another site the focus is in, if it is in one.
-    pub fn focused_session(&self) -> Option<&str> {
-        self.focused.and_then(|i| self.frames[i].session.as_deref())
+    /// The document of the frame of another origin the focus is in, if it is in one.
+    pub fn focused_doc(&self) -> Option<&Doc> {
+        self.focused.and_then(|i| self.frames[i].doc.as_ref())
     }
 }
 
-/// A frame session as `compose` needs it: (session, parent session, owner tag).
-pub(super) type Link = (String, Option<String>, Option<String>);
-
-/// Put the lists of the page (`top`) and of its frames' sessions (`lists`) together.
+/// Put the lists of the page (`top`) and of the documents of its frames of other origins
+/// (`lists`) together; `children` names the document behind each frame tag.
 pub(super) fn compose(
     top: &FrameList,
-    lists: &HashMap<String, FrameList>,
-    links: &[Link],
+    lists: &HashMap<Doc, FrameList>,
+    children: &HashMap<String, Doc>,
 ) -> FrameMap {
     let mut map = FrameMap::default();
     let everything = Rect {
@@ -203,13 +205,13 @@ pub(super) fn compose(
     };
     add_list(
         &mut map,
-        None,
+        &Doc::default(),
         top,
         (0.0, 0.0),
         Some(everything),
         true,
         lists,
-        links,
+        children,
         0,
     );
     map
@@ -218,13 +220,13 @@ pub(super) fn compose(
 #[allow(clippy::too_many_arguments)]
 fn add_list(
     map: &mut FrameMap,
-    root: Option<&str>,
+    root: &Doc,
     list: &FrameList,
     (dx, dy): (f64, f64),
     clip: Option<Rect>,
     focus_here: bool,
-    lists: &HashMap<String, FrameList>,
-    links: &[Link],
+    lists: &HashMap<Doc, FrameList>,
+    children: &HashMap<String, Doc>,
     depth: usize,
 ) {
     for (i, f) in list.frames.iter().enumerate() {
@@ -233,14 +235,8 @@ fn add_list(
             .visible
             .map(|v| v.shifted(dx, dy))
             .and_then(|v| clip.and_then(|c| v.intersect(&c)));
-        let session = f.tag.as_ref().and_then(|t| {
-            links
-                .iter()
-                .rev()
-                .find(|(_, p, o)| p.as_deref() == root && o.as_ref() == Some(t))
-                .map(|(s, _, _)| s.clone())
-        });
-        let inner = session.as_ref().and_then(|s| lists.get(s));
+        let doc = f.tag.as_ref().and_then(|t| children.get(t)).cloned();
+        let inner = doc.as_ref().and_then(|d| lists.get(d));
         let host = f
             .host
             .clone()
@@ -251,25 +247,25 @@ fn add_list(
             map.focused = Some(map.frames.len());
         }
         map.frames.push(MapFrame {
-            root: root.map(str::to_string),
+            root: root.clone(),
             index: i,
-            session: session.clone(),
+            doc: doc.clone(),
             rect,
             visible,
             host,
         });
-        if let (Some(s), Some(l)) = (&session, inner)
+        if let (Some(d), Some(l)) = (&doc, inner)
             && depth < 16
         {
             add_list(
                 map,
-                Some(s),
+                d,
                 l,
                 (rect.x, rect.y),
                 visible,
                 focused,
                 lists,
-                links,
+                children,
                 depth + 1,
             );
         }
@@ -314,23 +310,29 @@ pub(super) fn focusable(map: &FrameMap) -> Vec<usize> {
 pub(super) struct Gathered {
     /// The page's own document.
     pub top: Result<serde_json::Value, String>,
-    /// The frames' sessions that answered in time.
-    pub frames: HashMap<String, serde_json::Value>,
+    /// The documents of frames of other origins that answered in time.
+    pub frames: HashMap<Doc, serde_json::Value>,
     pub map: FrameMap,
 }
 
 type GatherThen = Box<dyn FnOnce(&mut Shell, Gathered)>;
 
 struct Gather {
+    /// The calls not answered yet.
     left: usize,
     top: Option<Result<serde_json::Value, String>>,
-    frames: HashMap<String, serde_json::Value>,
+    frames: HashMap<Doc, serde_json::Value>,
+    /// The documents asked, and the tags being learnt.
+    asked: HashSet<Doc>,
+    learning: HashSet<String>,
+    /// The call for a frame's document.
+    code: String,
     then: Option<GatherThen>,
     timer: bool,
     at: Instant,
 }
 
-/// A `{remote: tag}` answer: the focus is in a frame of another site.
+/// A `{remote: tag}` answer: the focus is in a frame of another origin.
 fn remote_tag(r: &Result<serde_json::Value, String>) -> Option<String> {
     r.as_ref()
         .ok()?
@@ -350,23 +352,22 @@ fn is_none(r: &Result<serde_json::Value, String>) -> bool {
 }
 
 /// Builds a page call for `eval_focused`: true for its form that acts around a frame of
-/// another site the focus is in instead of naming it.
+/// another origin the focus is in instead of naming it.
 pub(super) type FocusedCode = Rc<dyn Fn(bool) -> String>;
 
-/// Gets the answer of `eval_focused` and the session it came from (None: the page's).
-pub(super) type FocusedThen =
-    Box<dyn FnOnce(&mut Shell, Option<String>, Result<serde_json::Value, String>)>;
+/// Gets the answer of `eval_focused` and the document it came from.
+pub(super) type FocusedThen = Box<dyn FnOnce(&mut Shell, Doc, Result<serde_json::Value, String>)>;
 
-fn evaluate(expression: String, gesture: bool) -> serde_json::Value {
-    serde_json::json!({
-        "expression": expression, "returnByValue": true, "userGesture": gesture,
-    })
-}
+/// Gets the document behind a frame tag, if it could be learnt.
+type TagThen = Box<dyn FnOnce(&mut Shell, Option<Doc>)>;
 
 impl Shell {
-    /// Evaluate `top` in pane `pane`'s page and `frame` in each of its frames of other
-    /// sites, learn the tags of frames not tagged yet, and hand everything to `then` with
-    /// the composed map (each answer's `frames` key is that document's `list`).
+    /// Evaluate `top` in pane `pane`'s page and `frame` in the documents of its frames of
+    /// other origins, learn the documents behind the frame tags not known yet, and hand
+    /// everything to `then` with the composed map (each answer's `frames` key is that
+    /// document's `list`). The documents known beforehand (the sessions of frames of other
+    /// sites, the frames of other origins in the page's renderer) are asked at once; one
+    /// a list names that was not is asked when its tag is learnt.
     pub(super) fn frame_gather(
         &mut self,
         pane: i32,
@@ -374,304 +375,195 @@ impl Shell {
         frame: String,
         then: impl FnOnce(&mut Shell, Gathered) + 'static,
     ) {
-        let (sessions, untagged): (Vec<String>, Vec<String>) = match self.pane_by_id(pane) {
-            Some(p) => (
-                p.frames.iter().map(|f| f.session.clone()).collect(),
-                p.frames
-                    .iter()
-                    .filter(|f| f.owner.is_none())
-                    .map(|f| f.session.clone())
-                    .collect(),
-            ),
-            None => (Vec::new(), Vec::new()),
+        let docs: Vec<Doc> = match self.pane_by_id(pane) {
+            Some(p) => p
+                .frames
+                .iter()
+                .map(|f| Doc::session(&f.session))
+                .chain(p.worlds.foreign_frames())
+                .collect(),
+            None => Vec::new(),
         };
         let state = Rc::new(RefCell::new(Gather {
-            left: 1 + sessions.len() + untagged.len(),
+            left: 1,
             top: None,
             frames: HashMap::new(),
+            asked: HashSet::new(),
+            learning: HashSet::new(),
+            code: frame,
             then: Some(Box::new(then)),
             timer: false,
             at: Instant::now(),
         }));
         let st = state.clone();
-        self.devtools_call(
-            pane,
-            None,
-            "Runtime.evaluate",
-            evaluate(top, false),
-            move |s, r| {
-                let wait = {
-                    let mut g = st.borrow_mut();
-                    g.top = Some(r);
-                    g.left -= 1;
-                    let wait = g.left > 0 && !g.timer;
-                    g.timer |= wait;
-                    wait
-                };
-                if wait {
-                    let st = st.clone();
-                    s.call_after(FRAME_WAIT, move |s| {
-                        s.with_browser_window(Some(pane), |s| gather_done(s, pane, &st))
-                    });
-                } else {
-                    gather_done(s, pane, &st);
-                }
-            },
-        );
-        for session in sessions {
-            let st = state.clone();
-            let id = session.clone();
-            self.devtools_call(
-                pane,
-                Some(&session),
-                "Runtime.evaluate",
-                evaluate(frame.clone(), false),
-                move |s, r| {
-                    {
-                        let mut g = st.borrow_mut();
-                        g.left -= 1;
-                        match r {
-                            Ok(v) => {
-                                g.frames.insert(id, v);
-                            }
-                            Err(e) => tracing::debug!(session = id, "frame gather: {e}"),
-                        }
-                    }
-                    gather_step(s, pane, &st);
-                },
-            );
-        }
-        for session in untagged {
-            let st = state.clone();
-            self.frame_tag(pane, session, move |s| {
-                st.borrow_mut().left -= 1;
-                gather_step(s, pane, &st);
-            });
+        self.world_eval(pane, &Doc::default(), &top, Eval::VALUE, move |s, r| {
+            if let Ok(v) = &r {
+                gather_tags(s, pane, &st, &Doc::default(), v);
+            }
+            let wait = {
+                let mut g = st.borrow_mut();
+                g.top = Some(r);
+                g.left -= 1;
+                let wait = g.left > 0 && !g.timer;
+                g.timer |= wait;
+                wait
+            };
+            if wait {
+                let st = st.clone();
+                s.call_after(FRAME_WAIT, move |s| {
+                    s.with_browser_window(Some(pane), |s| gather_done(s, pane, &st))
+                });
+            } else {
+                gather_done(s, pane, &st);
+            }
+        });
+        for doc in docs {
+            gather_ask(self, pane, &state, doc);
         }
     }
 
-    /// Learn the tag of frame session `session`'s `<iframe>` element: the element
-    /// `DOM.getFrameOwner` names in the parent's session, resolved and asked.
-    fn frame_tag(&mut self, pane: i32, session: String, then: impl FnOnce(&mut Shell) + 'static) {
-        let Some((frame, parent)) = self.pane_by_id(pane).and_then(|p| {
-            p.frames
-                .iter()
-                .find(|f| f.session == session)
-                .map(|f| (f.frame.clone(), f.parent.clone()))
-        }) else {
-            return then(self);
-        };
-        let params = serde_json::json!({"frameId": frame});
-        let p1 = parent.clone();
-        self.devtools_call(
-            pane,
-            parent.as_deref(),
-            "DOM.getFrameOwner",
-            params,
-            move |s, r| {
-                let node = match r {
-                    Ok(v) => v.get("backendNodeId").and_then(|n| n.as_i64()),
-                    Err(e) => {
-                        tracing::debug!(session, "DOM.getFrameOwner: {e}");
-                        None
-                    }
-                };
-                let Some(node) = node else { return then(s) };
-                let params = serde_json::json!({"backendNodeId": node, "objectGroup": GROUP});
-                let p2 = p1.clone();
-                s.devtools_call(pane, p1.as_deref(), "DOM.resolveNode", params, move |s, r| {
-                let object = r
-                    .ok()
-                    .and_then(|v| v["object"]["objectId"].as_str().map(str::to_string));
-                let Some(object) = object else { return then(s) };
-                let params = serde_json::json!({
-                    "objectId": object, "functionDeclaration": TAG_FN, "returnByValue": true,
-                });
-                let p3 = p2.clone();
-                s.devtools_call(pane, p2.as_deref(), "Runtime.callFunctionOn", params, move |s, r| {
-                    match r {
-                        Ok(serde_json::Value::String(tag)) if !tag.is_empty() => {
-                            if let Some(f) = s
-                                .pane_mut(pane)
-                                .and_then(|p| p.frames.iter_mut().find(|f| f.session == session))
-                            {
-                                tracing::debug!(session, tag, "frame tagged");
-                                f.owner = Some(tag);
-                            }
-                        }
-                        Ok(v) => tracing::debug!(session, "frame tag: {v}"),
-                        Err(e) => tracing::debug!(session, "frame tag: {e}"),
-                    }
+    /// The document behind tag `tag` of a frame `listed_by` listed: learnt once per
+    /// element there (its element by reference, then its frame id).
+    fn resolve_tag(&mut self, pane: i32, listed_by: Doc, tag: String, then: TagThen) {
+        let known = self
+            .pane_by_id(pane)
+            .and_then(|p| p.worlds.tag(&tag))
+            .map(|(frame, by)| (frame.clone(), by.session.clone()));
+        if let Some((frame, session)) = known {
+            let doc = self.doc_of_frame(pane, session.as_deref(), &frame);
+            return then(self, Some(doc));
+        }
+        let at = Instant::now();
+        let code = format!(
+            "{FRAMES_JS}\n__ermine_frames.owner({})",
+            serde_json::Value::from(tag.as_str())
+        );
+        let doc = listed_by.clone();
+        self.world_eval(pane, &doc, &code, Eval::reference(GROUP), move |s, r| {
+            let object = r
+                .ok()
+                .and_then(|v| v["objectId"].as_str().map(str::to_string));
+            let Some(object) = object else {
+                tracing::debug!(tag, "frame tag: no element");
+                return then(s, None);
+            };
+            let session = listed_by.session.clone();
+            let params = serde_json::json!({"objectId": object});
+            let to = session.clone();
+            s.devtools_call(
+                pane,
+                to.as_deref(),
+                "DOM.describeNode",
+                params,
+                move |s, r| {
+                    let frame = r
+                        .ok()
+                        .and_then(|v| v["node"]["frameId"].as_str().map(str::to_string));
                     let params = serde_json::json!({"objectGroup": GROUP});
                     s.devtools_call(
                         pane,
-                        p3.as_deref(),
+                        session.as_deref(),
                         "Runtime.releaseObjectGroup",
                         params,
                         |_s, _r| {},
                     );
-                    then(s);
-                });
-            });
-            },
-        );
-    }
-
-    /// The session of the frame whose `<iframe>` in session `root`'s document (None: the
-    /// page's) has tag `tag`; tags not learnt yet are learnt first.
-    fn resolve_tag(
-        &mut self,
-        pane: i32,
-        root: Option<String>,
-        tag: String,
-        then: impl FnOnce(&mut Shell, Option<String>) + 'static,
-    ) {
-        let find = {
-            let (root, tag) = (root.clone(), tag.clone());
-            move |s: &Shell| -> Option<String> {
-                s.pane_by_id(pane)?
-                    .frames
-                    .iter()
-                    .rev()
-                    .find(|f| f.parent == root && f.owner.as_deref() == Some(tag.as_str()))
-                    .map(|f| f.session.clone())
-            }
-        };
-        if let Some(found) = find(self) {
-            return then(self, Some(found));
-        }
-        let children: Vec<(String, bool)> = self
-            .pane_by_id(pane)
-            .map(|p| {
-                p.frames
-                    .iter()
-                    .filter(|f| f.parent == root)
-                    .map(|f| (f.session.clone(), f.owner.is_none()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        // The frames not tagged yet, else all of them (one may have a new element).
-        let todo: Vec<String> = if children.iter().any(|c| c.1) {
-            children.into_iter().filter(|c| c.1).map(|c| c.0).collect()
-        } else {
-            children.into_iter().map(|c| c.0).collect()
-        };
-        if todo.is_empty() {
-            return then(self, None);
-        }
-        type Then = Box<dyn FnOnce(&mut Shell, Option<String>)>;
-        let left = Rc::new(RefCell::new((todo.len(), Some(Box::new(then) as Then))));
-        let find = Rc::new(find);
-        for session in todo {
-            let (left, find) = (left.clone(), find.clone());
-            self.frame_tag(pane, session, move |s| {
-                let done = {
-                    let mut l = left.borrow_mut();
-                    l.0 -= 1;
-                    if l.0 == 0 { l.1.take() } else { None }
-                };
-                if let Some(then) = done {
-                    let found = find(s);
-                    then(s, found);
-                }
-            });
-        }
+                    let Some(frame) = frame else {
+                        tracing::debug!(tag, "frame tag: no frame id");
+                        return then(s, None);
+                    };
+                    if let Some(p) = s.pane_mut(pane) {
+                        p.worlds.set_tag(&tag, &frame, &listed_by);
+                    }
+                    let doc = s.doc_of_frame(pane, session.as_deref(), &frame);
+                    tracing::debug!(tag, frame, ?doc, elapsed = ?at.elapsed(), "frame tagged");
+                    then(s, Some(doc));
+                },
+            );
+        });
     }
 
     /// Run a page call in the document the keyboard focus is in: `code(false)` goes to
-    /// pane `pane`'s page (`session` None) and answers there, or answers `{remote: tag}`
-    /// when the focus is in a frame of another site, which is then asked in turn; a frame
+    /// `doc` (the page's to start with) and answers there, or answers `{remote: tag}`
+    /// when the focus is in a frame of another origin, which is then asked in turn; a frame
     /// answering `{none: true}` (nothing to scroll) passes the call to the document around
     /// it as `code(true)`. `gesture`: with user activation (focusing a field).
     pub(super) fn eval_focused(
         &mut self,
         pane: i32,
-        session: Option<String>,
+        doc: Doc,
         code: FocusedCode,
         gesture: bool,
         then: FocusedThen,
     ) {
-        self.eval_focused_at(pane, session, code, gesture, 0, then);
+        self.eval_focused_at(pane, doc, code, gesture, 0, then);
     }
 
     fn eval_focused_at(
         &mut self,
         pane: i32,
-        session: Option<String>,
+        doc: Doc,
         code: FocusedCode,
         gesture: bool,
         depth: u8,
         then: FocusedThen,
     ) {
-        let params = evaluate(code(false), gesture);
-        let at = session.clone();
-        self.devtools_call(
-            pane,
-            at.as_deref(),
-            "Runtime.evaluate",
-            params,
-            move |s, r| {
-                if let Some(tag) = remote_tag(&r).filter(|_| depth < 8) {
-                    let root = session.clone();
-                    return s.resolve_tag(pane, root, tag, move |s, child| match child {
+        let how = if gesture {
+            Eval::VALUE.gesture()
+        } else {
+            Eval::VALUE
+        };
+        let at = doc.clone();
+        self.world_eval(pane, &at, &code(false), how, move |s, r| {
+            if let Some(tag) = remote_tag(&r).filter(|_| depth < 8) {
+                let root = doc.clone();
+                return s.resolve_tag(
+                    pane,
+                    root,
+                    tag,
+                    Box::new(move |s, child| match child {
                         Some(child) => {
-                            s.eval_focused_at(pane, Some(child), code, gesture, depth + 1, then)
+                            s.eval_focused_at(pane, child, code, gesture, depth + 1, then)
                         }
-                        // A frame without a session of its own (another origin of the same
-                        // site shares the renderer, out of the script's reach): around it.
-                        None => s.eval_outer(pane, session, code, gesture, depth, then),
-                    });
-                }
-                if is_none(&r)
-                    && let Some(frame) = &session
-                {
-                    let parent = s
-                        .pane_by_id(pane)
-                        .and_then(|p| p.frames.iter().find(|f| &f.session == frame))
-                        .and_then(|f| f.parent.clone());
-                    return s.eval_outer(pane, parent, code, gesture, depth + 1, then);
-                }
-                then(s, session, r)
-            },
-        );
+                        // A frame whose document is out of reach: around it.
+                        None => s.eval_outer(pane, doc, code, gesture, depth, then),
+                    }),
+                );
+            }
+            if is_none(&r) && !doc.is_top() {
+                let parent = s.parent_doc(pane, &doc);
+                return s.eval_outer(pane, parent, code, gesture, depth + 1, then);
+            }
+            then(s, doc, r)
+        });
     }
 
-    /// `code(true)` in session `session` (None: the page's), and on up while frames answer
-    /// `{none: true}`.
+    /// `code(true)` in `doc`, and on up while frames answer `{none: true}`.
     fn eval_outer(
         &mut self,
         pane: i32,
-        session: Option<String>,
+        doc: Doc,
         code: FocusedCode,
         gesture: bool,
         depth: u8,
         then: FocusedThen,
     ) {
-        let params = evaluate(code(true), gesture);
-        let at = session.clone();
-        self.devtools_call(
-            pane,
-            at.as_deref(),
-            "Runtime.evaluate",
-            params,
-            move |s, r| {
-                if is_none(&r)
-                    && depth < 16
-                    && let Some(frame) = &session
-                {
-                    let parent = s
-                        .pane_by_id(pane)
-                        .and_then(|p| p.frames.iter().find(|f| &f.session == frame))
-                        .and_then(|f| f.parent.clone());
-                    return s.eval_outer(pane, parent, code, gesture, depth + 1, then);
-                }
-                then(s, session, r)
-            },
-        );
+        let how = if gesture {
+            Eval::VALUE.gesture()
+        } else {
+            Eval::VALUE
+        };
+        let at = doc.clone();
+        self.world_eval(pane, &at, &code(true), how, move |s, r| {
+            if is_none(&r) && depth < 16 && !doc.is_top() {
+                let parent = s.parent_doc(pane, &doc);
+                return s.eval_outer(pane, parent, code, gesture, depth + 1, then);
+            }
+            then(s, doc, r)
+        });
     }
 
     /// `frame-focus [next|prev|main]`: move the keyboard focus into the next (previous)
-    /// frame on screen, in document order, frames of other sites and nested ones
+    /// frame on screen, in document order, frames of other origins and nested ones
     /// included; past the last back to the page's own document (`main`: there at once).
     /// The frame is outlined for a moment and the statusbar names its host.
     pub(super) fn cmd_frame_focus(&mut self, which: Option<&str>, count: usize) {
@@ -729,11 +621,11 @@ impl Shell {
             }
         );
         let root = f.root.clone();
-        self.devtools_call(
+        self.world_eval(
             pane,
-            root.as_deref(),
-            "Runtime.evaluate",
-            evaluate(code, true),
+            &root,
+            &code,
+            Eval::VALUE.gesture(),
             move |s, r| match r {
                 Ok(serde_json::Value::Bool(true)) => {
                     if let Some(v) = f.visible {
@@ -755,15 +647,89 @@ impl Shell {
 
     fn frame_focus_main(&mut self, pane: i32) {
         let code = format!("{FRAMES_JS}\n__ermine_frames.focusMain()");
-        self.devtools_call(
+        self.world_eval(
             pane,
-            None,
-            "Runtime.evaluate",
-            evaluate(code, true),
+            &Doc::default(),
+            &code,
+            Eval::VALUE.gesture(),
             |s, r| match r {
                 Ok(_) => s.info("Main document focused".into()),
                 Err(e) => s.error(format!("frame-focus: {e}")),
             },
+        );
+    }
+}
+
+/// Ask document `doc` of a gather for its frames (once).
+fn gather_ask(s: &mut Shell, pane: i32, st: &Rc<RefCell<Gather>>, doc: Doc) {
+    let code = {
+        let mut g = st.borrow_mut();
+        if g.then.is_none() || !g.asked.insert(doc.clone()) {
+            return;
+        }
+        g.left += 1;
+        g.code.clone()
+    };
+    let st = st.clone();
+    let at = doc.clone();
+    s.world_eval(pane, &at, &code, Eval::VALUE, move |s, r| {
+        match r {
+            Ok(v) => {
+                gather_tags(s, pane, &st, &doc, &v);
+                st.borrow_mut().frames.insert(doc, v);
+            }
+            Err(e) => tracing::debug!(?doc, "frame gather: {e}"),
+        }
+        st.borrow_mut().left -= 1;
+        gather_step(s, pane, &st);
+    });
+}
+
+/// Learn the documents behind the tags `doc`'s answer lists that are not known yet, and
+/// ask those not asked yet.
+fn gather_tags(
+    s: &mut Shell,
+    pane: i32,
+    st: &Rc<RefCell<Gather>>,
+    doc: &Doc,
+    answer: &serde_json::Value,
+) {
+    let Some(list) = answer.get("frames").and_then(FrameList::from_json) else {
+        return;
+    };
+    let mut known = Vec::new();
+    let mut unknown = Vec::new();
+    for tag in list.wanted_tags() {
+        match s.pane_by_id(pane).and_then(|p| p.worlds.tag(tag)) {
+            Some((frame, by)) => known.push((frame.clone(), by.session.clone())),
+            None => unknown.push(tag.to_string()),
+        }
+    }
+    for (frame, session) in known {
+        let child = s.doc_of_frame(pane, session.as_deref(), &frame);
+        gather_ask(s, pane, st, child);
+    }
+    let tags: Vec<String> = {
+        let mut g = st.borrow_mut();
+        unknown
+            .into_iter()
+            .filter(|t| g.learning.insert(t.clone()))
+            .collect()
+    };
+    for tag in tags {
+        st.borrow_mut().left += 1;
+        let st = st.clone();
+        s.resolve_tag(
+            pane,
+            doc.clone(),
+            tag,
+            Box::new(move |s, child| {
+                if let Some(child) = child {
+                    gather_ask(s, pane, &st, child);
+                }
+                st.borrow_mut().left -= 1;
+                gather_step(s, pane, &st);
+            }),
         );
     }
 }
@@ -792,26 +758,28 @@ fn gather_done(s: &mut Shell, pane: i32, st: &Rc<RefCell<Gather>>) {
             g.at,
         )
     };
-    let lists: HashMap<String, FrameList> = frames
+    let lists: HashMap<Doc, FrameList> = frames
         .iter()
         .filter_map(|(k, v)| Some((k.clone(), FrameList::from_json(v.get("frames")?)?)))
         .collect();
-    let links: Vec<Link> = s
-        .pane_by_id(pane)
-        .map(|p| {
-            p.frames
-                .iter()
-                .map(|f| (f.session.clone(), f.parent.clone(), f.owner.clone()))
-                .collect()
-        })
-        .unwrap_or_default();
     let top_list = top
         .as_ref()
         .ok()
         .and_then(|v| v.get("frames"))
         .and_then(FrameList::from_json)
         .unwrap_or_default();
-    let map = compose(&top_list, &lists, &links);
+    let tags: Vec<String> = std::iter::once(&top_list)
+        .chain(lists.values())
+        .flat_map(|l| l.frames.iter().filter_map(|f| f.tag.clone()))
+        .collect();
+    let children: HashMap<String, Doc> = tags
+        .into_iter()
+        .filter_map(|t| {
+            let (frame, by) = s.pane_by_id(pane)?.worlds.tag(&t)?.clone();
+            Some((t, s.doc_of_frame(pane, by.session.as_deref(), &frame)))
+        })
+        .collect();
+    let map = compose(&top_list, &lists, &children);
     tracing::debug!(
         pane,
         frames = map.frames.len(),
@@ -851,15 +819,25 @@ mod tests {
         assert_eq!(Rect::from_json(&json!([1, 2])), None);
     }
 
+    fn local(frame: &str) -> Doc {
+        Doc {
+            session: None,
+            frame: Some(frame.to_string()),
+        }
+    }
+
     /// The page: a same-origin frame `A` (with a frame of another site `B` in it), a frame
-    /// of another site `C` (with a frame `D` of a third site in it), and a hidden frame.
-    fn page() -> (FrameList, HashMap<String, FrameList>, Vec<Link>) {
+    /// of another site `C` (with a frame `D` of a third site in it), a frame of another
+    /// origin of the page's site `E` (in the page's renderer, with a frame `G` of another
+    /// site in it), and a hidden frame.
+    fn page() -> (FrameList, HashMap<Doc, FrameList>, HashMap<String, Doc>) {
         let top = FrameList::from_json(&json!({
             "frames": [
                 {"x": 10, "y": 100, "w": 400, "h": 200, "v": [10, 100, 400, 200], "p": -1, "t": null, "host": "a.test"},
                 {"x": 20, "y": 120, "w": 300, "h": 100, "v": [20, 120, 300, 100], "p": 0, "t": "tB", "host": null},
                 {"x": 10, "y": 700, "w": 400, "h": 300, "v": [10, 700, 400, 100], "p": -1, "t": "tC", "host": null},
                 {"x": 0, "y": 0, "w": 300, "h": 150, "v": null, "p": -1, "t": "tH", "host": null},
+                {"x": 500, "y": 100, "w": 200, "h": 200, "v": [500, 100, 200, 200], "p": -1, "t": "tE", "host": null},
             ],
             "focus": 2,
             "host": "page.test",
@@ -867,11 +845,11 @@ mod tests {
         .unwrap();
         let mut lists = HashMap::new();
         lists.insert(
-            "SB".to_string(),
+            Doc::session("SB"),
             FrameList::from_json(&json!({"frames": [], "focus": -1, "host": "b.test"})).unwrap(),
         );
         lists.insert(
-            "SC".to_string(),
+            Doc::session("SC"),
             FrameList::from_json(&json!({
                 "frames": [{"x": 5, "y": 50, "w": 100, "h": 100, "v": [5, 50, 100, 100], "p": -1, "t": "tD"}],
                 "focus": 0,
@@ -880,46 +858,85 @@ mod tests {
             .unwrap(),
         );
         lists.insert(
-            "SD".to_string(),
+            Doc::session("SD"),
             FrameList::from_json(&json!({"frames": [], "focus": -1, "host": "d.test"})).unwrap(),
         );
-        let links = vec![
-            ("SB".to_string(), None, Some("tB".to_string())),
-            ("SC".to_string(), None, Some("tC".to_string())),
-            (
-                "SD".to_string(),
-                Some("SC".to_string()),
-                Some("tD".to_string()),
-            ),
-            // Not tagged yet: its frame stays without a session.
-            ("SH".to_string(), None, None),
-        ];
-        (top, lists, links)
+        lists.insert(
+            local("E"),
+            FrameList::from_json(&json!({
+                "frames": [{"x": 10, "y": 10, "w": 50, "h": 50, "v": [10, 10, 50, 50], "p": -1, "t": "tG"}],
+                "focus": -1,
+                "host": "e.page.test",
+            }))
+            .unwrap(),
+        );
+        lists.insert(
+            Doc::session("SG"),
+            FrameList::from_json(&json!({"frames": [], "focus": -1, "host": "g.test"})).unwrap(),
+        );
+        // tH is not known: its frame stays without a document.
+        let children: HashMap<String, Doc> = [
+            ("tB", Doc::session("SB")),
+            ("tC", Doc::session("SC")),
+            ("tD", Doc::session("SD")),
+            ("tE", local("E")),
+            ("tG", Doc::session("SG")),
+        ]
+        .into_iter()
+        .map(|(t, d)| (t.to_string(), d))
+        .collect();
+        (top, lists, children)
     }
 
     #[test]
     fn composes_the_page_s_frames() {
-        let (top, lists, links) = page();
-        let map = compose(&top, &lists, &links);
+        let (top, lists, children) = page();
+        let map = compose(&top, &lists, &children);
         let hosts: Vec<&str> = map.frames.iter().map(|f| f.host.as_str()).collect();
-        assert_eq!(hosts, ["a.test", "b.test", "c.test", "d.test", ""]);
-        let sessions: Vec<Option<&str>> = map.frames.iter().map(|f| f.session.as_deref()).collect();
-        assert_eq!(sessions, [None, Some("SB"), Some("SC"), Some("SD"), None]);
+        assert_eq!(
+            hosts,
+            [
+                "a.test",
+                "b.test",
+                "c.test",
+                "d.test",
+                "",
+                "e.page.test",
+                "g.test"
+            ]
+        );
+        let docs: Vec<Option<Doc>> = map.frames.iter().map(|f| f.doc.clone()).collect();
+        assert_eq!(
+            docs,
+            [
+                None,
+                Some(Doc::session("SB")),
+                Some(Doc::session("SC")),
+                Some(Doc::session("SD")),
+                None,
+                Some(local("E")),
+                Some(Doc::session("SG")),
+            ]
+        );
         // D is at C's offset plus its own; only C's on-screen part of it shows.
-        let d = map.by_session("SD").unwrap();
+        let d = map.by_doc(&Doc::session("SD")).unwrap();
         assert_eq!(d.rect, r(15.0, 750.0, 100.0, 100.0));
         assert_eq!(d.visible, Some(r(15.0, 750.0, 100.0, 50.0)));
-        assert_eq!((d.root.as_deref(), d.index), (Some("SC"), 0));
+        assert_eq!((&d.root, d.index), (&Doc::session("SC"), 0));
+        // G, in the frame of the same site, at E's offset; listed by E's document.
+        let g = map.by_doc(&Doc::session("SG")).unwrap();
+        assert_eq!(g.rect, r(510.0, 110.0, 50.0, 50.0));
+        assert_eq!(g.root, local("E"));
         // The focus is in C, and on in D.
         assert_eq!(map.focused, Some(3));
-        assert_eq!(map.focused_session(), Some("SD"));
-        assert_eq!(focusable(&map), vec![0, 1, 2, 3]);
+        assert_eq!(map.focused_doc(), Some(&Doc::session("SD")));
+        assert_eq!(focusable(&map), vec![0, 1, 2, 3, 5, 6]);
         // The focus in C's list counts only while C has it.
         let mut top2 = top.clone();
         top2.focus = Some(0);
-        let map = compose(&top2, &lists, &links);
+        let map = compose(&top2, &lists, &children);
         assert_eq!(map.focused, Some(0));
-        assert_eq!(map.focused_session(), None);
+        assert_eq!(map.focused_doc(), None);
     }
 
     #[test]
@@ -934,9 +951,24 @@ mod tests {
             "focus": -1,
         }))
         .unwrap();
-        let map = compose(&top, &HashMap::new(), &[]);
+        let map = compose(&top, &HashMap::new(), &HashMap::new());
         assert_eq!(focusable(&map), vec![3]);
         assert_eq!(map.focused, None);
+    }
+
+    #[test]
+    fn learns_the_tags_on_screen_and_in_focus() {
+        let list = FrameList::from_json(&json!({
+            "frames": [
+                {"x": 0, "y": 0, "w": 10, "h": 10, "v": [0, 0, 10, 10], "t": "a"},
+                {"x": 0, "y": 0, "w": 10, "h": 10, "v": null, "t": "hidden"},
+                {"x": 0, "y": 0, "w": 10, "h": 10, "v": null, "t": "focused"},
+                {"x": 0, "y": 0, "w": 10, "h": 10, "v": [0, 0, 10, 10], "t": null, "host": "same"},
+            ],
+            "focus": 2,
+        }))
+        .unwrap();
+        assert_eq!(list.wanted_tags().collect::<Vec<_>>(), ["a", "focused"]);
     }
 
     #[test]
@@ -966,8 +998,5 @@ mod tests {
         assert_eq!(remote_tag(&Err("e".into())), None);
         assert!(is_none(&Ok(json!({"none": true}))));
         assert!(!is_none(&Ok(json!("window"))));
-        assert!(
-            TAG_FN.starts_with("function () {") && TAG_FN.contains("__ermine_frames.tag(this)")
-        );
     }
 }

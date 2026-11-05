@@ -642,7 +642,7 @@ else
 fi
 cli ':/needle' >/dev/null
 cli ':mode-enter caret' >/dev/null
-if retry 5 eval_is 'String(getSelection()) + "@" + __ermine_caret.state()' 'needle@chars'; then
+if retry 5 eval_is 'String(getSelection())' 'needle'; then
     pass "caret mode after /needle starts selecting the match"
 else
     fail "caret mode after /needle: selection $(cli eval 'String(getSelection())')"
@@ -857,6 +857,28 @@ else
     fail "hints with a hung frame: $n labels after $took ms"
 fi
 sleep 3
+# --- Ermine's page code runs in an isolated world (`shell/world.rs`): after the hints,
+# frame-focus, scrolling, gI and insert-text above, the page's world has no global it did
+# not make itself (frame-nav.html noted its globals first), none named like Ermine, and its
+# frame elements carry no property; the clipboard guard's functions look like the
+# browser's own.
+globals=$(cli eval '(() => {
+    const own = new Set(window.names0.concat(["names0", "results"]));
+    const added = Object.getOwnPropertyNames(window).filter(n => !own.has(n));
+    const named = Object.getOwnPropertyNames(window).filter(n => /ermine/i.test(n));
+    const props = Array.from(document.querySelectorAll("iframe")).flatMap(f =>
+        Object.getOwnPropertyNames(f).concat(Object.getOwnPropertySymbols(f).map(String)));
+    const fn = Function.prototype.toString;
+    const native = [Clipboard.prototype.writeText, Document.prototype.execCommand,
+        DataTransfer.prototype.setData, fn].every(f =>
+        fn.call(f) === "function " + f.name + "() { [native code] }");
+    return JSON.stringify({added, named, props, native});
+})()')
+if [[ $globals == '{"added":[],"named":[],"props":[],"native":true}' ]]; then
+    pass "page globals: Ermine left none on frame-nav.html (nor on its frames), the clipboard guard looks native"
+else
+    fail "page globals: $globals"
+fi
 # The localhost renderer goes with its frames (the tab discarding check below counts one).
 cli eval '["cross", "outer", "tiny", "hidden", "invisible"].forEach(id => document.getElementById(id).remove())' >/dev/null
 # No frames: the labels and their order are as before frames counted.
@@ -870,6 +892,147 @@ if [[ $order == "0a 1s 2d 3f 4g 5h 6j 7k" ]]; then
 else
     fail "hints on a page without frames: $order"
 fi
+
+# --- frames of the page's site, another origin (tools/testpages/frame-site.html on
+# a.ermine-test.com framing b.ermine-test.com): they share the page's renderer, so they
+# have no DevTools session of their own, and the page's JavaScript cannot reach into them;
+# Ermine calls into their documents by frame id (`world.rs` `Doc`). frame-focus stops at
+# both and at the cross-site frame nested in #siteouter, j scrolls the focused one, hints
+# reach their links (and the nested frame's) and a followed one navigates in its frame,
+# gI focuses the field, insert mode follows and insert-text types there, caret mode starts
+# in the frame and selects there.
+fs="http://a.ermine-test.com/frame-site.html?port=$pages_port"
+cli ":open $fs" >/dev/null
+retry 15 eval_is '["site", "siteouter", "sitenested"].every(k => window.results && window.results[k])' true
+seen=""
+for want in "Frame 1/3: b.ermine-test.com@site" "Frame 2/3: b.ermine-test.com@siteouter" \
+    "Frame 3/3: 127.0.0.1:$pages_port@siteouter" "Main document focused@"; do
+    n=$(log_lines)
+    cli :frame-focus >/dev/null
+    if retry 5 frame_message "$n" "${want%@*}" && retry 5 eval_is 'document.activeElement.id' "${want#*@}"; then
+        seen="$seen|${want%@*}"
+    else
+        seen="$seen|MISSING ${want%@*} (active: $(cli eval 'document.activeElement.id'))"
+    fi
+done
+n=$(log_lines)
+cli :frame-focus prev >/dev/null
+if [[ $seen != *MISSING* ]] && retry 5 frame_message "$n" "Frame 3/3: 127.0.0.1" &&
+    retry 5 fnav_is siteouter active inner; then
+    pass "frame-focus in frames of the same site: site, siteouter, the one nested in it, then the page"
+else
+    fail "frame-focus in frames of the same site: $seen; prev: $(cli eval 'JSON.stringify(window.results.siteouter)')"
+fi
+cli ':frame-focus main' >/dev/null
+cli :frame-focus >/dev/null
+retry 5 eval_is 'document.activeElement.id' site
+cli ':scroll down' >/dev/null
+cli ':scroll down' >/dev/null
+if retry 5 eval_is "window.results.site.scrollY === 80 && scrollY === 0" true; then
+    pass "j in the focused frame of the same site scrolls it, not the page"
+else
+    fail "j in the frame of the same site: page $(cli eval scrollY), $(cli eval 'JSON.stringify(window.results.site)')"
+fi
+cli ':scroll-to-perc 0' >/dev/null
+retry 5 eval_is "window.results.site.scrollY === 0" true
+n=$(hint_count links)
+site_labels=$(labels_in site)
+if [[ $n == 10 && $(wc -w <<<"$site_labels") == 3 ]]; then
+    pass "hints: 10 links (the page's 1, 3 in each frame of the same site and in the cross-site one nested in one)"
+else
+    fail "hints in frames of the same site: expected 10 with 3 in #site, got $n (#site: $site_labels)"
+fi
+cli ":hint-follow ${site_labels%% *}" >/dev/null
+if retry 5 fnav_is site landed 1 && eval_is 'location.pathname' '/frame-site.html'; then
+    pass "hints: following a link of the frame of the same site navigates inside that frame"
+else
+    fail "hints: follow in #site: $(cli eval 'JSON.stringify(window.results.site)')"
+fi
+retry 10 eval_is 'window.results.site.landed === "1" && document.readyState === "complete"' true
+sleep 0.5
+fmodes=$work/frame-site-modes.txt
+: >"$fmodes"
+timeout 60 "$bundle/ermine-cli" events mode.entered mode.left >>"$fmodes" 2>&1 &
+fmodes_pid=$!
+sleep 0.5
+cli ':frame-focus main' >/dev/null
+cli :frame-focus >/dev/null
+retry 5 eval_is 'document.activeElement.id' site
+cli :focus-input >/dev/null
+if retry 5 fnav_is site active field && retry 5 grep -q '"mode":"insert"' "$fmodes"; then
+    cli ':insert-text typed' >/dev/null
+    if retry 5 fnav_is site value typed; then
+        pass "gI in the focused frame of the same site focuses its field, insert mode follows, insert-text types there"
+    else
+        fail "insert-text in the frame of the same site: $(cli eval 'JSON.stringify(window.results.site)')"
+    fi
+else
+    fail "gI in the frame of the same site: $(cli eval 'JSON.stringify(window.results.site)'); modes: $(tr '\n' ' ' <"$fmodes")"
+fi
+cli :mode-leave >/dev/null 2>&1
+kill "$fmodes_pid" 2>/dev/null
+cli eval 'document.getElementById("site").contentWindow.postMessage({blur: true}, "*")' >/dev/null
+retry 5 fnav_is site active body
+cli ':mode-enter caret' >/dev/null
+cli ':selection-toggle' >/dev/null
+cli ':move-to-end-of-line' >/dev/null
+if retry 5 eval_is 'window.results.site.sel.length > 0 && String(getSelection()) === ""' true; then
+    pass "caret mode in the frame of the same site selects there ($(cli eval 'JSON.stringify(window.results.site.sel)'))"
+else
+    fail "caret mode in the frame of the same site: $(cli eval 'JSON.stringify(window.results.site)')"
+fi
+cli :mode-leave >/dev/null 2>&1
+
+# --- tamper (tools/testpages/tamper.html): the page defines fakes of the globals Ermine's
+# page code used to keep on `window` and wraps the DOM functions it calls, recording any
+# use, and writes console messages shaped like Ermine's signals. Hints, scrolling, caret
+# mode and gI work as on any page and the page's fakes are never touched (Ermine's code
+# runs in its own world); the fake signals change no mode and warn about nothing.
+tmodes=$work/tamper-modes.txt
+: >"$tmodes"
+timeout 60 "$bundle/ermine-cli" events mode.entered mode.left >>"$tmodes" 2>&1 &
+tmodes_pid=$!
+sleep 0.5
+open_page tamper.html
+cli ":hint links" >/dev/null
+retry 5 eval_is "labels().length > 0" true
+n=$(cli eval "labels().length")
+cli :mode-leave >/dev/null 2>&1
+cli ':scroll down' >/dev/null
+retry 5 eval_is 'scrollY > 0' true
+cli ':scroll-to-perc 0' >/dev/null
+cli ':mode-enter caret' >/dev/null
+cli ':move-to-next-word' >/dev/null
+cli :mode-leave >/dev/null 2>&1
+cli :frame-focus >/dev/null
+cli ':frame-focus main' >/dev/null
+tampered=$(cli eval 'JSON.stringify(window.tampered)')
+if [[ $n == 6 && $tampered == '[]' ]]; then
+    pass "tamper: 6 hints and scrolling, caret, frame-focus on a page faking Ermine's globals; none of its fakes used"
+else
+    fail "tamper: $n hints (expected 6), the page recorded $tampered"
+fi
+cli ':hint links' >/dev/null
+retry 5 eval_is "labels().length > 0" true
+second=$(cli eval 'labels()[1]')
+cli ":hint-follow $second" >/dev/null
+if retry 10 eval_is 'location.pathname' '/land/t2'; then
+    pass "tamper: a followed hint clicks the link it labels"
+else
+    fail "tamper: following label $second: now on $(cli eval location.href)"
+fi
+open_page tamper.html
+n=$(wc -l <"$tmodes")
+ln=$(log_lines)
+cli eval 'spoof()' >/dev/null
+sleep 1.5
+if [[ $(wc -l <"$tmodes") == "$n" ]] && eval_is 'location.pathname' '/tamper.html' &&
+    ! tail -n +$((ln + 1)) "$log" | grep -q 'safety'; then
+    pass "tamper: messages shaped like Ermine's signals (insert mode, sign-in, clipboard) do nothing"
+else
+    fail "tamper: after the fake signals: modes $(tail -n +$((n + 1)) "$tmodes" | tr '\n' ' '), on $(cli eval location.href), $(tail -n +$((ln + 1)) "$log" | grep 'safety' | tail -n 1)"
+fi
+kill "$tmodes_pid" 2>/dev/null
 
 # --- spell checking: with spellcheck.languages empty (the default) the dictionaries are the
 # Accept-Language header's regional languages (en-US): Chromium downloads its Hunspell
@@ -1361,7 +1524,8 @@ import json, sys
 # A checker error is a failure: it prints, and the check passes only on no output.
 sys.excepthook = lambda kind, e, tb: print("checker error: %s %r" % (kind.__name__, e))
 NOISE =["canvas", "image", "blob", "offscreen", "webgl", "webglImage", "audio"]
-KNOWN = {"__ermine_insert", "__ermine_pw", "__ermine_signin", "__ermine_clip"}
+# Ermine's own page code leaves no global since 1.17.0 (its isolated world).
+KNOWN = set()
 what, *paths = sys.argv[1:]
 v = []
 for p in paths:
@@ -2180,10 +2344,10 @@ mode_lines() { wc -l <"$modes"; }
 # mode_after N EVENT: an event line containing EVENT came after line N.
 mode_after() { tail -n +$(($1 + 1)) "$modes" | grep -q "$2"; }
 cli ":open $xf" >/dev/null
-if retry 15 frame_is cross loaded true && frame_is cross ermine true && frame_is same ermine true &&
+if retry 15 frame_is cross loaded true && frame_is same loaded true &&
     grep -q 'frame attached' "$saf_log" && grep -q 'frame resumed' "$saf_log"; then
     attach=$(sed 's/\x1b\[[0-9;]*m//g' "$saf_log" | grep -o 'frame resumed.*elapsed=[^ ]*' | tail -n 1 | grep -o 'elapsed=.*')
-    pass "cross-site frame: attached, resumed (it loaded) and given the page scripts; same-origin frame too ($attach)"
+    pass "cross-site frame: attached and resumed (it loaded; its page scripts show in the insert-mode checks below); same-origin frame too ($attach)"
 else
     fail "cross-site frame: results $(cli eval 'JSON.stringify(window.results)'); $(grep -a 'frames' "$saf_log" | tail -n 3)"
 fi

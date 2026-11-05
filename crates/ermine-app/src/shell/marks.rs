@@ -157,7 +157,7 @@ impl Shell {
     }
 
     /// `insert-text TEXT`: type into the focused editable element, in the document the
-    /// keyboard focus is in (a frame's, of another site too: `eval_focused`).
+    /// keyboard focus is in (a frame's, of another origin too: `eval_focused`).
     pub(super) fn cmd_insert_text(&mut self, text: &str) {
         let Some(pane) = self.current_id() else {
             return self.error("No element focused!".into());
@@ -182,7 +182,7 @@ impl Shell {
         });
         self.eval_focused(
             pane,
-            None,
+            Doc::default(),
             code,
             true,
             Box::new(|s, _at, result| match result {
@@ -193,14 +193,13 @@ impl Shell {
         );
     }
 
-    /// A `__ermine:` console message from the page script in `browser` (UI thread, via
-    /// `shell_call`): insert-mode signals, and `wheel:x:y:dx:dy` from `js/scroll.js` on a
-    /// PDF (Chromium's viewer scrolls in a frame page scripts cannot reach, so the scroll
-    /// commands become a DevTools mouse wheel there). Any page can send these; the worst
-    /// it gets is its own pane scrolled.
-    pub(super) fn page_signal(&mut self, browser: i32, signal: &str) {
+    /// A signal of a page script in `browser` (a console message with a key of this run,
+    /// `world::signal`; UI thread, via `shell_call`): the insert-mode signals of
+    /// `insert.js` (Ermine's world) and the safety scripts' reports. A page cannot send
+    /// these: it does not know the keys.
+    pub(super) fn page_signal(&mut self, browser: i32, from: world::Source, signal: &str) {
         // The safety scripts' reports come from any pane, current or not.
-        if self.safety_signal(browser, signal) {
+        if self.safety_signal(browser, from, signal) || from != world::Source::World {
             return;
         }
         // A login was submitted in some document of the pane (`passwords.rs` reads it).
@@ -209,30 +208,6 @@ impl Shell {
         }
         self.with_browser_window(Some(browser), |s| {
             if s.current_id() != Some(browser) {
-                return;
-            }
-            if let Some(args) = signal.strip_prefix("wheel:") {
-                let v: Vec<f64> = args
-                    .split(':')
-                    .filter_map(|n| n.parse::<f64>().ok())
-                    .filter(|n| n.is_finite())
-                    .map(|n| n.clamp(-1e6, 1e6))
-                    .collect();
-                if let [x, y, dx, dy] = v[..] {
-                    let params = serde_json::json!({
-                        "type": "mouseWheel", "x": x, "y": y, "deltaX": dx, "deltaY": dy,
-                    });
-                    s.devtools_call_in(browser, "Input.dispatchMouseEvent", params, |_s, r| {
-                        if let Err(e) = r {
-                            tracing::warn!("PDF scroll: Input.dispatchMouseEvent: {e}");
-                        }
-                    });
-                }
-                return;
-            }
-            // A caret key found no `caret.js` (a new document): the next one brings it.
-            if signal == "caret-lost" {
-                s.caret_installed = false;
                 return;
             }
             let mode = s.core.modeman.mode;

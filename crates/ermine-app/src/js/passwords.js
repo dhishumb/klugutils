@@ -6,8 +6,10 @@
 // (or a username-only form, the first step of a two-step sign-in), or a click on a button
 // or Enter in a field of a form-less login that is followed by a request (fetch or XHR,
 // seen as a resource timing entry) or by leaving the page. The script keeps what the
-// fields held and tells the browser `__ermine:pw:submitted`, nothing more: console
-// messages may be logged, and any page can send one. The browser then takes the values
+// fields held and tells the browser `__ermine:KEY:pw:submitted`, nothing more: console
+// messages may be logged. It runs in Ermine's world (`shell/world.rs`), so the page sees
+// neither `__ermine_pw` nor what it holds, and KEY (this run's) keeps the page from
+// sending the signal itself. The browser then takes the values
 // with `__ermine_pw.take()` through DevTools in each of the pane's documents and asks
 // whether to save them under the origin CEF reports for that frame, never one the page
 // names. A page that fakes the signal only makes the browser look.

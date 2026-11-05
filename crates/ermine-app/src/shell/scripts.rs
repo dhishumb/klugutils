@@ -29,6 +29,33 @@ pub(super) fn farble_source(plan: &Plan, key: [u32; 4]) -> String {
     farble_template().replacen("/*CONFIG*/ null", &plan.script_config(key), 1)
 }
 
+/// A script for every new document of a tab.
+pub(super) struct PageScript {
+    source: String,
+    /// Also run in the document already there (`runImmediately`).
+    now: bool,
+    /// In Ermine's world (`world.rs`), not the page's.
+    ermine: bool,
+}
+
+impl PageScript {
+    fn page(source: String, now: bool) -> PageScript {
+        PageScript {
+            source,
+            now,
+            ermine: false,
+        }
+    }
+
+    fn ermine(source: String) -> PageScript {
+        PageScript {
+            source,
+            now: true,
+            ermine: true,
+        }
+    }
+}
+
 impl Shell {
     /// Read the greasemonkey directories and rebuild the bundle.
     pub(super) fn load_greasemonkey(&mut self, quiet: bool) {
@@ -140,56 +167,53 @@ impl Shell {
         }
     }
 
-    /// The scripts every new document in a tab gets, in order, each with whether it also
-    /// runs in the document already there (`runImmediately`), and the fingerprinting
+    /// The scripts every new document in a tab gets, in order, and the fingerprinting
     /// levels (None: no `farble.js`, every page is off). `farble.js` goes first, so it
     /// runs before the page's scripts and the user's, and only in new documents: run again
-    /// in one (a reinstall), its noise would be applied twice and cancel out.
-    fn page_script_sources(&mut self) -> (Vec<(String, bool)>, Option<Plan>) {
+    /// in one (a reinstall), its noise would be applied twice and cancel out. The clipboard
+    /// guard also runs in new documents only: it wraps the page's functions, and a page
+    /// must not be able to tell it is there (no global says it ran already).
+    fn page_script_sources(&mut self) -> (Vec<PageScript>, Option<Plan>) {
         let plan = Plan::from_config(&self.core.config);
         let plan = plan.any_on().then_some(plan);
         let mut out = Vec::new();
         if let Some(plan) = &plan {
             let key = self.fp_key();
-            out.push((farble_source(plan, key), false));
+            out.push(PageScript::page(farble_source(plan, key), false));
         }
-        // The insert-mode signals and the login watch (`passwords.js`) as one source.
-        out.push((
-            format!(
-                "{}\n{}",
-                super::marks::INSERT_JS,
-                super::passwords::page_js()
-            ),
-            true,
-        ));
-        // The safety checks as one source: one DevTools call per tab, not two.
-        let safety: Vec<&str> = [
-            (self.safety.scripts.0, super::safety::SIGNIN_JS),
-            (self.safety.scripts.1, super::safety::CLIP_JS),
-        ]
-        .iter()
-        .filter(|(on, _)| *on)
-        .map(|(_, js)| *js)
-        .collect();
-        if !safety.is_empty() {
-            out.push((safety.join("\n"), true));
+        if self.safety.scripts.1 {
+            let js = world::keyed(super::safety::CLIP_JS, world::Source::Main);
+            out.push(PageScript::page(js, false));
         }
+        // Ermine's world: the insert-mode signals, the login watch (`passwords.js`) and the
+        // sign-in check as one source (one DevTools call per document, not three).
+        let mut own = format!(
+            "{}\n{}",
+            super::marks::INSERT_JS,
+            super::passwords::page_js()
+        );
+        if self.safety.scripts.0 {
+            own.push('\n');
+            own.push_str(super::safety::SIGNIN_JS);
+        }
+        out.push(PageScript::ermine(world::keyed(&own, world::Source::World)));
         if let Some(css) = &self.user_css {
             // A new document has no element yet when this runs: the style goes in once the
-            // parser made `<html>`. Run again (a reinstall), it replaces the text.
-            out.push((format!(
+            // parser made `<html>`. Run again (a reinstall), it replaces the text of the
+            // element it added (kept in Ermine's world, so the page cannot find it by name).
+            out.push(PageScript::ermine(format!(
                 "(function(){{var css={};function add(){{\
-                 var s=document.getElementById('ermine-user-css');if(s){{s.textContent=css;return true;}}\
+                 var s=window.__ermine_css;if(s&&s.isConnected){{s.textContent=css;return true;}}\
                  var r=document.head||document.documentElement;if(!r)return false;\
-                 s=document.createElement('style');s.id='ermine-user-css';s.textContent=css;\
-                 r.appendChild(s);return true;}}\
+                 s=document.createElement('style');s.textContent=css;\
+                 r.appendChild(s);window.__ermine_css=s;return true;}}\
                  if(!add()){{var o=new MutationObserver(function(){{if(add())o.disconnect();}});\
                  o.observe(document,{{childList:true}});}}}})();",
                 serde_json::to_string(css).unwrap_or_default()
-            ), true));
+            )));
         }
         if let Some(gm) = &self.greasemonkey {
-            out.push((gm.clone(), true));
+            out.push(PageScript::page(gm.clone(), true));
         }
         (out, plan)
     }
@@ -220,13 +244,19 @@ impl Shell {
             serde_json::json!({}),
             |_s, _r| {},
         );
-        for (source, now) in sources {
+        for script in sources {
             let owner = session.map(str::to_string);
+            let mut params = serde_json::json!({
+                "source": script.source, "runImmediately": script.now,
+            });
+            if script.ermine {
+                params["worldName"] = world::WORLD.into();
+            }
             self.devtools_call(
                 tab_id,
                 session,
                 "Page.addScriptToEvaluateOnNewDocument",
-                serde_json::json!({"source": source, "runImmediately": now}),
+                params,
                 move |s, result| match result {
                     Ok(v) => {
                         let (Some(id), Some(pane)) = (
