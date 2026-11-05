@@ -95,7 +95,8 @@ opens the [note editor](#notes).
 **Tatami** is listed only when the `tatami` command is installed (see
 [Tatami](#tatami)), **Containers** only when Podman or Docker is (see
 [Containers](#containers)), **Kludge** only when `kludge` is (see
-[Kludge](#kludge)).
+[Kludge](#kludge)), and **Issei**, the last one, only when `issei` is
+(see [Issei](#issei)).
 
 - `Enter` or `Right` opens the highlighted source; inside it the search
   field says `Search Clipboard` (or `Search Processes`), and the footer
@@ -463,6 +464,72 @@ under Kludge's own name, then shows it there.
 (`kludge_hotkey`) opens the panel straight into Kludge. It is off
 (empty) by default; for example `Ctrl+Shift+k`.
 
+## Issei
+
+With Issei installed (Pluck looks for `issei` in your `PATH`,
+`~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin` once when the
+daemon starts; macOS only), the launcher's last entry is **Issei**: your
+projects, their env values, their launches and your stories, as menus
+over Issei's command line. It needs Issei 1.4.0 or newer; with an older
+one every level but Help and Open Issei says `needs a newer Issei (1.4.0
+or later)`.
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ Search Issei                                                   │
+│ ▸ Projects                                                  2  │
+│ ▸ Env                 each project's values per env         2  │
+│ ▸ Run                 profiles and launches                    │
+│ ▸ Stories                                                   1  │
+│ ▸ Lint                Enter runs issei lint      6 errors · 9 … │
+│   Doctor              issei doctor: model servers, ACP comma…  │
+│   Help                issei --help                             │
+│ ▸ Open Issei          in one of your Ply sessions              │
+│ Enter open   Ctrl+r reload   Left back   Esc                   │
+└──────────────────────────────────────────────────────────────┘
+```
+
+| Menu | What it does |
+| --- | --- |
+| **Projects** | `issei list`: each project with its app count and root (`1 app · ~/src/demo-shop`); `Ctrl+c` copies the root. Inside, each app as `id  kind · role · port` (the local port). `Enter` on an app shows its dir, `.env` target, sample, the port in each env, its run, test and debug commands and its required keys. |
+| **Env** | Each project › **local**, **dev**, **qa**, **prod** › each app › its keys (`issei env show`), each row `KEY  value`. Exactly like a [Kludge profile's keys](#kludge): a secret shows as `••••••••` until `Ctrl+e`, which fetches the project's values with the secrets and hides them again on a second press, when you leave the project's levels or when the panel closes. `Ctrl+c` copies a key's real value (never the dots), kept out of Pluck's history. `Enter` edits a value in the search field (dots for a secret until `Ctrl+e`), filled with the real value; `Ctrl+s` turns secret on or off; `Enter` saves it (`issei env set`, the value on stdin, never on a command line); Issei's own line says what happened (`demo-shop/demo-api local API_TOKEN: set (secret)`). Secret on or off is passed only when you changed it, because Issei applies it to the key in every env of the app; a new key is otherwise marked secret by its name, as Issei does. `Ctrl+n` in an app's keys (or on an app in an env) adds a key: its name, `Enter`, then its value. `Ctrl+Backspace` pressed twice within 3 s deletes a key (`issei env unset`). |
+| **Run** | Your saved run profiles (`issei profile list`, `local · run · 3 apps`), then each project with twelve launches, `local · run` first, then debug and test, then dev, qa, prod. `Enter` starts it (`issei launch <project> --env <env> --mode <mode>`, or `--profile <name>`) in a run view: `starting api:8000 web:3000`, each app's output as `web  \| <line>` (its stderr dim, `!`), `api  up`, `all up`, a failure as `fail api: …`, and at the end `torn down · 2 files restored`. A launch keeps going when you leave the view (`Esc`) or close the panel: it belongs to Pluck's daemon. Its row says `running 3 m · 3 up`, then `stopped` or `failed`; `Enter` on a running one shows it, `Ctrl+o` shows the last one. `Ctrl+k` in the view stops it with one SIGTERM, never a kill: Issei stops every app and puts each `.env` back, and the view says `stopping…`, then `still stopping…` after 20 s (Pluck still sends nothing more; Issei's own grace kills what does not stop). A **prod** launch (a prod row or profile) starts only on a second `Enter` within 3 s. When pre-flight warnings refuse a launch (a `.env.local` next to the `.env`, say), the view lists them and `Ctrl+Enter` launches it with `--force`; pre-flight errors (a port in use, a blank required value) cannot be forced. Of the apps' output the last 1 MiB is kept (the oldest lines go first); Issei's own lines are always kept. |
+| **Run › Restore after a crash** | `issei restore`, on a second `Enter` within 3 s: stops what a launch that was killed left running and puts its `.env` files back, then says `restored 1 file(s), stopped 1 app(s)` (or `nothing to restore`), which the log keeps too. It treats every launch that is not over as crashed, so it would also stop one running in Issei's own TUI or in a terminal: use it when none is. It is refused while one of Pluck's own launches runs. Pluck never runs it by itself. |
+| **Stories** | `issei story list`: `KEY  summary`, its state and status in grey. `Enter` shows the story (`issei story show`): state, status, type, source, URL, its repos and their branches, the text, the notes. `Ctrl+Enter` puts every repo of the story on its feature branch (`issei story prep`) in a run view. `Ctrl+c` copies the story's URL. |
+| **Lint** | Opening it runs `issei lint`: errors first (`error  demo-shop/demo-api/qa PORT: duplicate port (…)`), then warnings; its row says how many (`6 errors · 9 warnings`, `clean`); `no findings` when there are none. `Enter` shows a finding in full and where to edit it. `Ctrl+r` runs it again. |
+| **Doctor** | `issei doctor`: the local model servers and their model counts, the ACP command, Kludge's store, the agent setting and the verdict. |
+| **Help** | `issei --help`; in each group, that group's (`issei env --help`, `issei launch --help`, …). |
+| **Open Issei** | Your Ply sessions, as in Open Kludge: `Enter` types `issei` into that session's focused pane. |
+
+**A launch's PATH.** Pluck's daemon runs under launchd, whose PATH is
+`/usr/bin:/bin:/usr/sbin:/sbin`, where `npm`, `uv` or `cargo` are not;
+a launch with it fails pre-flight (`` `npm` not found ``). So a launch
+gets the directories that exist of `~/.local/bin`, `~/.cargo/bin`,
+nvm's default node (`~/.nvm/alias/default`, else the newest installed),
+`~/.bun/bin`, `~/.deno/bin`, `~/go/bin`, `/opt/homebrew/bin`,
+`/opt/homebrew/sbin` and `/usr/local/bin`, then the daemon's own. To use
+another, set `issei_path` in `config.json` (`"issei_path":
+"/Users/me/.local/bin:/opt/homebrew/bin:/usr/bin:/bin"`); Pluck never
+asks your login shell, which would run your shell's startup files.
+
+**When Pluck stops.** Quitting Pluck (Settings → Daemon → Quit, `pluck
+daemon stop`) or launchd stopping it (logging out, `pluck daemon
+restart`, an upgrade) first sends each running launch its SIGTERM and
+waits up to 4 s for it to tear down. If Pluck itself is killed, the
+apps can be left running with their `.env` replaced: **Run › Restore
+after a crash** puts that right.
+
+Every call runs `issei` directly (no shell) in the background with a
+time limit (none for a launch); the log notes the verb, exit code and
+time (`issei: env show exit 0 in 13 ms`, `issei: launch demo-shop
+stopped (SIGTERM), exit 0 in 898 ms · 1 up · 1 file restored`), never a
+value or what it printed. Only a launch, a story's prep, Restore after a
+crash, Open Issei and a key's save or delete change anything.
+
+**A hotkey for it.** Settings → Hotkeys → **Show Issei**
+(`issei_hotkey`) opens the panel straight into Issei. It is off (empty)
+by default; for example `Ctrl+Shift+i`.
+
 ## `pluck menu`
 
 dmenu for the panel: pipe lines in, pick one, get it back on stdout.
@@ -551,9 +618,13 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Ctrl+e` · `Ctrl+c` (Kludge, a DB value) | Reveal or hide what Kludge masked · copy the real value |
 | `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` (Kludge, a profile's keys) | Reveal or hide the values · new key · delete it (press twice within 3 s) |
 | `Ctrl+s` · `Ctrl+e` · `Enter` · `Esc` (editing a value) | Secret on or off · show what you type · save · cancel |
-| `Ctrl+r` (Kludge) | Load the level again                                                   |
+| `Ctrl+r` (Kludge, Issei) | Load the level again                                            |
+| `Enter` · `Ctrl+c` (Issei, Projects) | Open a project · copy its root; on an app, its details |
+| `Enter` · `Ctrl+c` · `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` (Issei, Env) | Edit a value · copy the real value · reveal or hide the project's values · new key · delete it (press twice within 3 s) |
+| `Enter` · `Ctrl+Enter` · `Ctrl+o` (Issei, Run) | Launch it in a run view (prod: press twice; Restore after a crash: press twice) · launch with `--force` after pre-flight warnings · its last run |
+| `Enter` · `Ctrl+Enter` · `Ctrl+c` (Issei, Stories) | Show the story · `story prep` in a run view · copy its URL |
 | `Ctrl+e` (detail view) | Reveal its hidden values, or hide them again                     |
-| `Ctrl+k` (run view) | Stop the run                                                        |
+| `Ctrl+k` (run view) | Stop the run (an Issei launch: one SIGTERM, then it tears down)    |
 
 ### Naming (after `Ctrl+n`)
 
@@ -774,6 +845,8 @@ window still edits `config.json`; the daemon reads it when it starts.
   found.
 - **Show Kludge** — off (empty) by default: straight into
   [Kludge](#kludge). Registered only when `kludge` was found.
+- **Show Issei** — off (empty) by default: straight into
+  [Issei](#issei). Registered only when `issei` was found.
 - **Copy chord** — default `Ctrl+Shift+c`. Pluck sends the OS copy
   keystroke to the app you're in; plain `Ctrl+c` is deliberately not
   used because it is the interrupt key in terminals.

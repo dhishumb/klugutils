@@ -1,5 +1,58 @@
 # Changelog
 
+## v3.12.0 — 2026-11-04
+
+An **Issei** entry, the last one in the launcher: your Issei store
+(projects, env values, launches, stories) as menus. "lastly can we also
+build a last tab called issei. it is another product i have." It needs
+Issei 1.4.0 or newer (`--json`, `env`, `launch --json`); with an older
+one its levels say `needs a newer Issei (1.4.0 or later)`.
+
+- **Projects**: each project's apps (`id  kind · role · port`); `Enter`
+  on an app shows its dir, sample, port per env, run / test / debug
+  commands and required keys; `Ctrl+c` copies a project's root.
+- **Env**: project › local, dev, qa, prod › app › its keys, working as
+  a Kludge profile's do: masked until `Ctrl+e` (masked again on leaving
+  or hiding), `Ctrl+c` copies the real value (kept out of the history),
+  `Enter` edits it in the search field (`Ctrl+s` secret), `Ctrl+n` adds
+  a key, `Ctrl+Backspace` twice deletes one. Values reach Issei on stdin
+  (`issei env set`), never on a command line; secret on or off is passed
+  only when you changed it, since Issei applies it to every env of the
+  app.
+- **Run**: your saved profiles, then each project's launches in each env
+  and mode. `Enter` runs `issei launch … --json` in a run view: `api
+  up`, `web  | <output>`, `all up`, `fail api: …`, `torn down · 1 file
+  restored`. It keeps running when you leave the view or close the
+  panel; its row says `running 3 m · 3 up`, `stopped` or `failed`.
+  `Ctrl+k` stops it with one SIGTERM and never more: Issei stops the apps
+  and puts the `.env` files back (`still stopping…` after 20 s). Prod
+  asks for a second `Enter`; pre-flight warnings offer `Ctrl+Enter` to
+  launch with `--force`. **Restore after a crash** runs `issei restore`
+  on a second `Enter`, never by itself (below).
+- **Stories** (`Enter`: `story show`; `Ctrl+Enter`: `story prep` in a run
+  view; `Ctrl+c`: its URL), **Lint** (errors first, `no findings` when
+  clean, its row counts them), **Doctor**, **Help**, **Open Issei**
+  (types `issei` into one of your Ply sessions).
+- **A launch's PATH.** The daemon has launchd's PATH, with which every
+  real launch failed pre-flight (`` `npm` not found ``). A launch now
+  gets your tool directories that exist (`~/.local/bin`, `~/.cargo/bin`,
+  nvm's node, Homebrew, `/usr/local/bin`) before it; `issei_path` in
+  `config.json` sets your own.
+- **Quitting stops a launch first.** `pluck daemon stop`, Settings →
+  Quit, and launchd's SIGTERM (logout, `pluck daemon restart`, an
+  upgrade) send each running launch its SIGTERM and wait up to 4 s.
+- **No restore at start.** `issei restore` cannot yet tell a crashed
+  launch from one running in Issei's TUI or a terminal, so running it
+  when Pluck starts could stop yours. Until Issei records who owns a
+  run, it is the Run row only.
+- Settings → Hotkeys → **Show Issei** (`issei_hotkey`, off by default).
+- Under the hood: Kludge's runner, call logging and profile-key editing
+  moved to `sources/cli.rs` and `sources/env.rs`, shared by both
+  sources; the panel's key edit modes now serve whichever source is
+  open. An older tool's usage error also matches clap's words
+  (`unrecognized subcommand`, `unexpected argument`). A run view counts
+  long runs in minutes (`running · 3 m 5 s`).
+
 ## v3.11.1 — 2026-11-04
 
 Kludge's searches answer where you type. "teh vector stuff just does not

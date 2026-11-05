@@ -163,7 +163,7 @@ at most 103 bytes, gotcha 13), and usually `PLUCK_ISOLATED=1`:
 | `ipc.rs`         | `Request`/`Response`/`WireItem`/`WireKind` (serde, base64 image bytes), the daemon's socket server thread and `request()` / `request_timeout(req, Option<Duration>)` for clients; `Menu` waits for the pick with no timeout; `request_cap` (the request-size limit, also checked by `pluck menu`); Windows stubs return "unsupported" |
 | `app.rs`         | `PluckApp`: the centred panel (38 pt header, 30 pt rows, 20 pt footer), show/hide, resize-to-content, keyboard handling, paste flow; `View` (`Root`, `In { source, section, from_root, trail }` or `Note { id, from }`, the note editor, or `ImportCurl`, the Import curl form of 3.11.0 with `FormUi` its focus and `form_back` where Esc goes, `FORM_ROWS` high), `Trail` (a tree source's path and each level's selection), `OpenDetail` (the detail view), `NoteEdit` (the editor's buffers, focus, autosave clock), `Row` (`Item`, `Secret`, `Line`, `Source`, `Node`), tree navigation (`descend`, `ascend`, `track_query`, `drive_trees`), the breadcrumb (`fit_crumbs`), the root's rows and search (`root_rows`, `root_action`, `root_prefix`), the search hint (`hint_text`), `Action` execution; `rows_on_show(panel_rows, event)` for the native show path |
 | `notes.rs`       | Notes (3.5.0): `Note`, the pure `Notes` model (`create` refuses a blank note, `update` reports `Changed`/`Unchanged`/`Missing` and moves `updated` only on a change, `delete`), `read_file`/`write_file` with the cipher passed in (tests use a fixed key), and the daemon's copy behind a `Mutex` + generation counter; each change is written on a worker thread under a save lock (`crypto::encrypt` → `atomic_write`). An unreadable file goes to `notes.json.corrupt` |
-| `sources/`       | The launcher's sources (see "The launcher" below). `mod.rs`: `Source` trait (`id`, `name`, `sections`, `rows`, `activate`, `hint`; for trees `is_tree`, `rows_at`, `crumbs`, `detail`, `on_open`, `visit`, `visit_root`, `reload`, `open_detail`, `take_status`; 3.8.0: `close_detail`, `can_reveal`, `reveal`, `copy_detail`, `detail_keys`; 3.9.0: `on_hide`), `Action`, `SourceId`, `Detail`/`Body` (`Body::Rich`: `Span`s, dim or secret, and a run's `RunState`; `mask`), `Waker`, `Registry` (Clipboard, Notes, Processes, Tatami when found, Containers when Podman or Docker was found, Kludge when found, then Menu while one is pending; `get_mut`). `kludge/` (3.7.0): `mod.rs` the tree (an arena of `Node`s with `Kids` static, lazy or a query level), the `Runner` (real binary or a test fake), jobs on threads (`spawn`, `receive`, an epoch drops stale work), query levels (`drive_query`: debounce, cancel), `Op`s for the panel (a run, the last run, a profile, Fetch all, the Ply session level, typing into a session), `keys`/`ctrl_enter`/`ctrl_o`/`copy`, `start_run`/`stop`/`run_detail`, the Ply session level (`Item::Sessions`, child `PICK` for a code hit); 3.9.0: `launch` (every run, the REAL AWS `confirm`), `Import file…` (`drive_import`, `start_scan`, `import_rows`), a profile's keys (`env`, `env_reveal`, `toggle_env_reveal`, `begin_edit`/`begin_new`/`name_edit`/`save_edit`, `delete_key`); 3.10.0: a DB table's level (`DbRows`, `drive_db`, `db_page`, `more_rows`, `table_rows`) and a row's value (`get_value` through `Runner::run_cap`, `value_body`, `copy_value`, `db_value_here`); 3.11.0: `reload_http` and `stale` (a listing begun before an import is dropped), `jump_to`/`take_jump`/`http_index` (the panel opens at a request by its path); `form.rs` (3.11.0) the Import curl form (`ImportForm`, `Field`, `Support`, `Preview`, `filter`, `clean_folder`, `import_args`; the source's `open_form`, `drive_form` with the debounced dry run, `collections`, `folders`, `suggestions`, `is_new`, `submit_form`, `take_imported`, `close_form`, `form_done`); `files.rs` (3.9.0) the import candidates (`scan`, `kind_of` with an 8 KiB sniff, `expand`, `shorten`); `run.rs` (3.8.0) a run's output (`RunOut`: lines per pipe, `\r` and ANSI cleaned, the cap, a JSON verb's stdout aside, the token while its view is open) and its thread (`run_thread`); `parse.rs` the CLI output (`http_tree`, `notes_tree`, `kg_hits`, `db_tables`, `profiles`, `s3_page`, `presets`, `token`, `login`, `needs_newer`, `secret_span`, `error_text`; 3.9.0: `curl_command`, `curl_target`, `imported_line`, `run_line`, `env_entries`, `set_answer`, `unset_answer`, `valid_key`; 3.10.0: `db_page`, `db_value`, `db_rows_args`, `db_get_args`, …; 3.11.0: `http_tree` on `collection`/`folder`/`name`, `path_parts`, `request_text`, `curl_preview`, `imported`, `added_request`, `old_import`, `import_flags`, `refusal_about`; 3.11.1: `note_scored`/`kg_scored`/`kg_symbols_scored` (`Scored`), `stderr_note`, `embed_trouble`, `ask_event`, `ask_source`); 3.11.1 in `mod.rs`: Ask Kludge… (`QueryKind::Ask`, `AskPart`, `Hits`/`Found`, `search_call`, `ask_rows`, `hits_rows`, `why_row`, `answer_sources`), `read` (a parse error says so), `with_code`, `log_line`/`looks_secret`; `doctor.rs` (3.11.1) Check Kludge and `pluck doctor kludge` (`report`, `report_with`, `daemon_report`). `clipboard.rs` also holds a secret's detail view (3.8.0). `notes.rs`: rows from a notes snapshot, ages. `tatami.rs`: `find_binary`/`detect`, `parse` of `list-windows --all --json` + `list-monitors --json`, `run` with a timeout, `act` (focus, then `close` / `move-node-to-workspace`). `clipboard.rs`: `Tab` and the four sections, rows from the store snapshot. `processes.rs`: `ps` parsing (`parse_ps`, `display_name`), refresh, signals via `/bin/kill`, the refusal for our own pid. `menu.rs`: the pending `pluck menu` (`submit`, `answer`, `current`, sequence numbers) and `MenuSource`. `containers.rs` (3.6.0): `find_engine`/`detect`, `parse_podman` / `parse_docker` / `parse_machines`, `merge` (dedupe by full id, order), `short_image`, `list` (the three CLIs side by side), `act` (stop/start), the `Worker` thread and its `Update`s, `ContainersSource` (`apply` keeps the last rows on a failed listing), `ContainerOp` and its terminal argv |
+| `sources/`       | The launcher's sources (see "The launcher" below). `mod.rs`: `Source` trait (`id`, `name`, `sections`, `rows`, `activate`, `hint`; for trees `is_tree`, `rows_at`, `crumbs`, `detail`, `on_open`, `visit`, `visit_root`, `reload`, `open_detail`, `take_status`; 3.8.0: `close_detail`, `can_reveal`, `reveal`, `copy_detail`, `detail_keys`; 3.9.0: `on_hide`), `Action`, `SourceId`, `Detail`/`Body` (`Body::Rich`: `Span`s, dim or secret, and a run's `RunState`; `mask`), `Waker`, `Registry` (Clipboard, Notes, Processes, Tatami when found, Containers when Podman or Docker was found, Kludge when found, Issei when found, then Menu while one is pending; `get_mut`; 3.12.0: `editor`/`editor_mut`/`editors_mut`, the `env::KeyEditor` of Kludge or Issei). `cli.rs` (3.12.0, out of `kludge/`): the `Runner` trait (now with `stream_term`) and `Bin`, `find_binary(name, …)`, a `Tool` (log prefix, name, newer-version line) for `call`/`call_in`/`call_cap`/`reported`/`read`/`with_code`, `log_line`/`looks_secret`/`secret_span`, `needs_newer` (Kludge's words and clap's `unrecognized subcommand` / `unexpected argument`), `error_text`/`strip_ansi`/`one_line`, `ply_sessions` (an Open … level), `Armed` (press twice), `took` (a run's time), `CAP`, `CONFIRM`. `env.rs` (3.12.0, out of Kludge's profile env): `EnvEntry` (part, key, value, secret, masked, hide), `Envs` (values by scope, the revealed scope: `hint`, `real_value`, `put` keeping hidden ones hidden, `start_reveal`/`put_revealed`/`unreveal`), `find_value`, `valid_key`, `KeyEdit<T>` and `take_value`, and the `KeyEditor` trait the panel's `Mode::KeyName` / `Mode::KeyValue` drive. `issei/` (3.12.0): `mod.rs` the tree (an arena like Kludge's: `Item`, `Built`, lazy levels, `ensure`, `receive`, `count`, `keys`, `ctrl_enter`/`ctrl_o`, `start_run` with the prod and restore `Armed`, `stop`, `run_detail`, `copy`, the env scope and `KeyEditor` impl, the version gate `version_ok`, `call_stdout` for `lint`'s exit 1); `parse.rs` (`version`, `projects`/`App::text`/`hint`, `env_entries` with part `<env>/<app>`, `said`, `profiles`, `stories`/`Story::text`, `lint`/`Finding::line`, `doctor_text`, `event`/`event_line` for `launch --json`); `launch.rs` (`RunOut`: events and plain lines, the last 1 MiB of app output, the counts; `run_thread`; `run_tag`; the `LIVE` pid table, `stop_all`, `install_term_handler`/`on_sigterm`; `launch_path`/`nvm_bin`). `kludge/` (3.7.0): `mod.rs` the tree (an arena of `Node`s with `Kids` static, lazy or a query level), the `Runner` (real binary or a test fake), jobs on threads (`spawn`, `receive`, an epoch drops stale work), query levels (`drive_query`: debounce, cancel), `Op`s for the panel (a run, the last run, a profile, Fetch all, the Ply session level, typing into a session), `keys`/`ctrl_enter`/`ctrl_o`/`copy`, `start_run`/`stop`/`run_detail`, the Ply session level (`Item::Sessions`, child `PICK` for a code hit); 3.9.0: `launch` (every run, the REAL AWS `confirm`), `Import file…` (`drive_import`, `start_scan`, `import_rows`), a profile's keys (`env`, `env_reveal`, `toggle_env_reveal`, `begin_edit`/`begin_new`/`name_edit`/`save_edit`, `delete_key`); 3.10.0: a DB table's level (`DbRows`, `drive_db`, `db_page`, `more_rows`, `table_rows`) and a row's value (`get_value` through `Runner::run_cap`, `value_body`, `copy_value`, `db_value_here`); 3.11.0: `reload_http` and `stale` (a listing begun before an import is dropped), `jump_to`/`take_jump`/`http_index` (the panel opens at a request by its path); `form.rs` (3.11.0) the Import curl form (`ImportForm`, `Field`, `Support`, `Preview`, `filter`, `clean_folder`, `import_args`; the source's `open_form`, `drive_form` with the debounced dry run, `collections`, `folders`, `suggestions`, `is_new`, `submit_form`, `take_imported`, `close_form`, `form_done`); `files.rs` (3.9.0) the import candidates (`scan`, `kind_of` with an 8 KiB sniff, `expand`, `shorten`); `run.rs` (3.8.0) a run's output (`RunOut`: lines per pipe, `\r` and ANSI cleaned, the cap, a JSON verb's stdout aside, the token while its view is open) and its thread (`run_thread`); `parse.rs` the CLI output (`http_tree`, `notes_tree`, `kg_hits`, `db_tables`, `profiles`, `s3_page`, `presets`, `token`, `login`, `needs_newer`, `secret_span`, `error_text`; 3.9.0: `curl_command`, `curl_target`, `imported_line`, `run_line`, `env_entries`, `set_answer`, `unset_answer`, `valid_key`; 3.10.0: `db_page`, `db_value`, `db_rows_args`, `db_get_args`, …; 3.11.0: `http_tree` on `collection`/`folder`/`name`, `path_parts`, `request_text`, `curl_preview`, `imported`, `added_request`, `old_import`, `import_flags`, `refusal_about`; 3.11.1: `note_scored`/`kg_scored`/`kg_symbols_scored` (`Scored`), `stderr_note`, `embed_trouble`, `ask_event`, `ask_source`); 3.11.1 in `mod.rs`: Ask Kludge… (`QueryKind::Ask`, `AskPart`, `Hits`/`Found`, `search_call`, `ask_rows`, `hits_rows`, `why_row`, `answer_sources`), `read` (a parse error says so), `with_code`, `log_line`/`looks_secret`; `doctor.rs` (3.11.1) Check Kludge and `pluck doctor kludge` (`report`, `report_with`, `daemon_report`). `clipboard.rs` also holds a secret's detail view (3.8.0). `notes.rs`: rows from a notes snapshot, ages. `tatami.rs`: `find_binary`/`detect`, `parse` of `list-windows --all --json` + `list-monitors --json`, `run` with a timeout, `act` (focus, then `close` / `move-node-to-workspace`). `clipboard.rs`: `Tab` and the four sections, rows from the store snapshot. `processes.rs`: `ps` parsing (`parse_ps`, `display_name`), refresh, signals via `/bin/kill`, the refusal for our own pid. `menu.rs`: the pending `pluck menu` (`submit`, `answer`, `current`, sequence numbers) and `MenuSource`. `containers.rs` (3.6.0): `find_engine`/`detect`, `parse_podman` / `parse_docker` / `parse_machines`, `merge` (dedupe by full id, order), `short_image`, `list` (the three CLIs side by side), `act` (stop/start), the `Worker` thread and its `Update`s, `ContainersSource` (`apply` keeps the last rows on a failed listing), `ContainerOp` and its terminal argv |
 | `command.rs`     | `run(bin, args, timeout)`: an external command with stdin closed, both pipes drained on threads, killed at the deadline; `run_with` adds a cancel flag, a stdout cap and returns the exit code (`Output` keeps stderr); `stream_input` (3.8.0 as `stream`) hands each stdout / stderr chunk to a sink as it arrives (`Pipe`); 3.9.0: `run_input` and `stream_input` write an input to the child's stdin on a thread, then close it (a value for `profile set`, a curl command); `Failure` (`Spawn`, `TimedOut`, `Exit(stderr)`, `Cancelled`); `is_executable` |
 | `terminal.rs`    | Open a command in a terminal window (3.6.0): `Kind`, `Installed::detect`, `choose`/`resolve` (config `terminal`, `auto` order), `shell_quote`/`shell_line`, `session_name`, `open` and the Plyterm recipe (`open_plyterm`, `plyterm_script`, `typed_line`); 3.8.0: `parse_ply_sessions` (attached marks), `is_pluck_session`, `reap` / `reap_in_background` (delete `pluck-` sessions without a window), `type_into` (`ply send` into a user's session, then Plyterm forward; never creates one). 3.7.0's `hold` is gone |
 | `settings.rs`    | The Settings sections General / Capture / Hotkeys / Containers / Appearance (egui widgets; every change goes through `config::update` and is reported in `Edits`; hotkey fields are drafts committed when the field is left) |
@@ -704,7 +704,7 @@ each:
     `Ctrl+e`, on leaving the profile's subtree (`visit` checks
     `env_scope`) and on `on_hide`. An edit fetches the real value with
     `--reveal` (`take_edit_value`, polled by the panel), the panel's
-    field holds it (`Mode::KludgeValue`, a password field for a secret
+    field holds it (`Mode::KeyValue` since 3.12.0, `KludgeValue` before; a password field for a secret
     until `Ctrl+e`), and `save_edit` sends it on stdin through
     `Runner::run_in`; `profile set` and `unset` always get `--http` or
     `--env` from the group (without one Kludge guesses from a unique
@@ -882,6 +882,66 @@ each:
     `~/.local/bin`, `/opt/homebrew/bin` or `/usr/local/bin`: elsewhere the
     Kludge source is off (`kludge: no kludge CLI …` in the log).
 
+28. **Issei (3.12.0).** "lastly can we also build a last tab called
+    issei. it is another product i have." Issei 1.4.0 grew a CLI for it
+    (`--json` listings, `env show | set | unset`, `launch --json`), and
+    1.5.0 a `restore` that stops what a killed launch left running; the
+    source is plan `docs/plans/pluck-issei.md`, built like Kludge's
+    (decision 16). What the two share is in `sources/cli.rs` and
+    `sources/env.rs` rather than copied: the runner and its logging, and
+    a level of keys. A Kludge profile and an Issei project are both a
+    *scope* of `Envs` (Issei's *part* is `<env>/<app>`), and the panel's
+    edit modes became `Mode::KeyName` / `Mode::KeyValue` over the open
+    source's `KeyEditor`, with `Ctrl+e`, `Ctrl+n`, `Ctrl+Backspace` in a
+    key level going to it (`PluckApp::key_chords`). An `env set` passes
+    `--secret` / `--plain` only when `Ctrl+s` changed the flag: Issei
+    sets it in every env of the app, and names a new key's by itself.
+    `issei --version` is asked once per open (kept 60 s); below 1.4.0
+    a level that needs the verbs is the `needs a newer Issei (1.4.0 or
+    later)` row without a call, and clap's usage error from any call
+    becomes the same row (`cli::needs_newer`). `lint --json` exits 1
+    with errors and still prints the JSON, so it is read through
+    `stream` (`call_stdout`), which keeps stdout whatever the exit code.
+
+    **A launch** is a run kept by the source (`launch.rs`), so it
+    outlives its view and the panel hiding; the child is the daemon's
+    (stdin closed). `command::stream_term` has no deadline and stops it
+    with one SIGTERM when `stop` turns true, then waits, never SIGKILL
+    (Issei's own teardown kills its apps after its grace); the view says
+    `still stopping…` after 20 s. Each JSONL line is turned into a run
+    line as it comes (`api  up`, `web  | …`, `torn down · 1 file
+    restored`); app output past 1 MiB drops its oldest lines, the events
+    never. A pre-flight-warnings refusal (exit 1, warnings, no `planned`)
+    sets `needs_force`: `Ctrl+Enter` runs it again with `--force`. A
+    prod launch and Restore after a crash take a second `Enter` within
+    3 s (`cli::Armed`).
+
+    **PATH.** Measured: with launchd's PATH (`/usr/bin:/bin:/usr/sbin:
+    /sbin`, the daemon's, `launchctl print`) a launch fails pre-flight
+    (`` `npm` not found ``). Asking the login shell (`zsh -lic`) would run
+    the user's dotfiles from the daemon, so a launch gets config
+    `issei_path`, else `launch::launch_path`: the tool directories that
+    exist (`~/.local/bin`, `~/.cargo/bin`, nvm's default node, `~/.bun`,
+    `~/.deno`, `~/go/bin`, Homebrew, `/usr/local/bin`), then the daemon's.
+
+    **Pluck's own end.** A SIGKILLed parent leaves Issei's apps running
+    and, measured, an orphaned `issei` whose stdout broke stopped its
+    apps but left the `.env` replaced (`issei restore` then said
+    `restored 1 file(s), stopped 0 app(s)`). So live launches' pids sit in
+    `LIVE`, a fixed table of atomics: `quit_now` calls `stop_all` (SIGTERM,
+    up to 4 s), and the daemon installs `on_sigterm` when Issei was found:
+    SIGTERM to each live launch, `waitpid(WNOHANG)` polls for up to 4 s
+    (launchd's `exit timeout` for the job is 5 s), two static lines on
+    stderr, then the default action. Only async-signal-safe calls.
+
+    **No restore at start.** `issei restore` with nothing open is cheap
+    (30 ms, `nothing to restore`), but Issei's `runs` table has no owner:
+    `restore_open_runs` treats every run without `ended_at` as crashed,
+    so a launch running right then in Issei's TUI or a terminal would be
+    stopped and its files put back. Pluck therefore only offers **Run ›
+    Restore after a crash** (press twice, refused while one of its own
+    launches runs); restoring at start waits on Issei recording the owner.
+
 ## Gotchas, in the order we hit them
 
 1. **macOS Dock icon flash**. Setting `NSApplication.activationPolicy =
@@ -1031,6 +1091,15 @@ each:
     processes plus 149 `root` and 18 `_rmd` ones. The Processes source
     uses `-x -U <uid>` (658 of ours, plus 2 setuid ones whose real uid
     is ours).
+17. **A spawned child inherits the spawning thread's signal mask.**
+    std's `Command::spawn` says so ("Inherit the signal mask from the
+    parent rather than resetting it", `posix_spawn` without
+    `SETSIGMASK`). The first live Issei launch blocked SIGTERM on its
+    thread (to keep the daemon's handler off it) and `issei` started with
+    SIGTERM blocked: `Ctrl+k`'s SIGTERM never arrived, and 30 s later the
+    view said `still stopping…`. Never block a signal on a thread that
+    spawns; `launch::tests::a_run_thread_childs_one_sigterm_reaches_it`
+    fails (in 3 s) if one is.
 
 ## Adding a feature
 
@@ -1121,6 +1190,22 @@ from its `added` line; a reload asked for while HTTP lists; in
 Esc back or hidden, hide dropping it, Tab / Shift+Tab / Enter with keys
 typed in the same frame, a suggestion picked with Down and Tab, the
 panel at the new request with `added … to …`),
+Issei 3.12.0 (fixtures from Issei 1.5.0 on a scratch store with two
+fake projects and fake values: every level's rows, hints and tags, an
+app's detail, a project's keys masked, revealed, masked again on
+leaving and hiding, an edit fetched with `--reveal` and saved over stdin
+with the flag only when `Ctrl+s` changed it, a new key named, a delete on
+the second press; a launch's lines, tags (`running 0 s · 1 up`,
+`stopped`, `failed`) and footer lines, `Ctrl+k`'s one stop, a PATH
+given; pre-flight warnings offering `--force`, a dying app, prod and
+Restore after a crash on a second press, Restore refused beside a
+launch; stories, lint grouped and clean, doctor, help; 1.3.2 and clap's
+usage error giving the newer-Issei row; the Ply session level;
+`RunOut`'s events, cap and plain lines, `run_thread` with a child that
+traps TERM, `launch_path` over a scratch home; `command::stream_term`
+sending one SIGTERM and waiting; `cli::needs_newer` on clap's words; in
+`app::tests` an Issei key edited through the key modes and a launch
+shown, stopped with `Ctrl+k` and reported in the footer),
 Kludge 3.8.0 (fixtures of the announced 5.18.0
 shapes with fake values and 5.17.0's usage errors: presets, the token
 view masked and dropped on close, Login's lines and its call never
@@ -1265,6 +1350,28 @@ keychain is manual:
   with `/` (one row `POST GET a/b`), each import 17–19 ms and each jump
   12–46 ms, without a server and through a scratch 6.4.0 server (its
   log: `imported`, `imported`, `replaced`, `imported`)
+- `issei_live_scratch_levels_edits_and_a_launch` (3.12.0, `issei/tests.rs`)
+  writes, so it runs only against a scratch Issei store: build the
+  tests, then run the test binary with `ISSEI_HOME=$S/store HOME=$S/home`
+  (it refuses a `/Users/<name>` home and `~/.config/issei`) on a store
+  holding a fake project `demo-shop` (one Node app listening on
+  127.0.0.1:4517, an `.env.example`, an original `api/.env`) and fake
+  values; `env -i … PATH=/usr/bin:/bin:/usr/sbin:/sbin:~/.local/bin` with
+  `PLUCK_ISSEI_TOOLS_HOME=$HOME_REAL` shows what a launch gets under
+  launchd. It lists every level, reveals and masks a project, edits,
+  adds and deletes a key, launches `local · run`, stops it with
+  `Ctrl+k`'s SIGTERM, checks `torn down · 1 file restored`, the tag
+  `stopped` and the port free, then runs lint, doctor and stories. It
+  prints names and yes/no answers, never a value. Measured 2026-11-04
+  (Issei 1.5.0): listings 8–30 ms, `env set` 15–18 ms, `env unset` 31
+  ms, `doctor` 573 ms, the launch `all up` in 0.8–1.4 s and `down` 64 ms
+  after the SIGTERM, the `.env` back byte for byte.
+  `issei_live_scratch_sigterm` (`PLUCK_ISSEI_ENV=$S/proj/demo-shop/api/.env`
+  as well) starts the test binary again as a child that installs the
+  daemon's SIGTERM handler and launches `demo-shop`, then SIGTERMs it:
+  the child ended by SIGTERM 60–226 ms later with the launch down, the
+  `.env` restored, no `.env.issei.bak` and the port free; `issei
+  restore` afterwards: `nothing to restore`
 - The form by eye: a scratch daemon (`PLUCK_HOME` under `$TMPDIR`,
   `PLUCK_ISOLATED=1`), `pluck copy` a fake curl, `pluck import-curl`, then
   `screencapture -x -R<x>,<y>,640,478` with the position from the log's

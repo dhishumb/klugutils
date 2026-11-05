@@ -17,7 +17,7 @@ pluck ls                   # index, kind, age, preview
 
 Press **`Ctrl+Shift+v`** anywhere for the panel: type to filter, `Up`/`Down`, `Enter` pastes.
 Press **`Ctrl+Shift+Space`** for the launcher (Clipboard, Notes, Processes,
-Tatami, Containers, Kludge), **`Ctrl+Shift+n`** to jot a note, and pipe lines into **`pluck
+Tatami, Containers, Kludge, Issei), **`Ctrl+Shift+n`** to jot a note, and pipe lines into **`pluck
 menu`** to pick one from a script, dmenu-style.
 
 ## How it works
@@ -97,6 +97,29 @@ short-lived clients that talk to it over a private Unix socket
   Levels load in the
   background; `Ctrl+r` reloads one. It complements the command line, it
   does not replace it.
+- **Issei** — with Issei 1.4.0 or later installed (`issei` in `PATH` or
+  `~/.local/bin`), the last launcher entry is your Issei store:
+  **Projects** (each project's apps; `Enter` shows an app's dir, sample,
+  port per env and run / test / debug commands; `Ctrl+c` copies a
+  project's root), **Env** (project › local, dev, qa, prod › app › its
+  keys, masked until `Ctrl+e`; `Enter` edits a value in the search
+  field, `Ctrl+n` adds a key, `Ctrl+Backspace` twice deletes one, `Ctrl+c`
+  copies the real value; values go to Issei on stdin, never on a command
+  line), **Run** (your saved profiles, then each project's launches in
+  each env and mode: `Enter` starts `issei launch` in a run view that
+  keeps going when you leave it or hide the panel; the row says `running
+  3 m · 3 up`, `stopped` or `failed`; `Ctrl+k` stops it with one SIGTERM,
+  so Issei stops the apps and puts the `.env` files back; prod asks for a
+  second `Enter`; pre-flight warnings offer `Ctrl+Enter` to launch with
+  `--force`; **Restore after a crash** runs `issei restore`), **Stories**
+  (`Enter` shows one, `Ctrl+Enter` puts its repos on their feature
+  branches, `Ctrl+c` copies its URL), **Lint** (errors first),
+  **Doctor**, **Help**, and **Open Issei** (types `issei` into one of
+  your Ply sessions). A launch gets a PATH with your tool directories
+  (`~/.local/bin`, `~/.cargo/bin`, nvm's node, Homebrew), since the
+  daemon's own is launchd's; `issei_path` in `config.json` sets it.
+  Quitting Pluck, or launchd stopping it, stops a running launch first.
+  An older Issei's levels say `needs a newer Issei (1.4.0 or later)`.
 - **Hidden until you reveal** — tokens, auth headers and cookies in a
   response, a request's secrets and your clipboard Secrets show as
   `••••••••abcd` until `Ctrl+e`; `Ctrl+c` copies the real value, and
@@ -227,7 +250,7 @@ command line.
 | Key | Where | Action |
 | --- | --- | --- |
 | `Ctrl+Shift+v` | anywhere | Toggle the panel (Clipboard) |
-| `Ctrl+Shift+Space` | anywhere | Open the launcher: Clipboard, Notes, Processes, Tatami, Containers, Kludge |
+| `Ctrl+Shift+Space` | anywhere | Open the launcher: Clipboard, Notes, Processes, Tatami, Containers, Kludge, Issei |
 | `Ctrl+Shift+p` | anywhere | Open Processes directly |
 | `Ctrl+Shift+n` | anywhere | New note (the panel as a note editor) |
 | `Ctrl+Shift+c` | anywhere | Copy in the current app |
@@ -259,9 +282,13 @@ command line.
 | `Enter` | Kludge, a search's dim `Enter: check embeddings` row | Run `kludge embeddings check` in the panel |
 | `Enter` · `Ctrl+Enter` · `Ctrl+c` | Kludge, code search hit | Its source (`kg show`) · open Kludge at the line in a Ply session · copy `path:line` |
 | `Ctrl+o` | Kludge row · Clipboard secret | The row's last run · view the secret (hidden) |
+| `Enter` · `Ctrl+c` | Issei, a project · an app | Open it · copy the project's root · (an app) its details |
+| `Enter` · `Ctrl+c` · `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` | Issei, Env › a key | Edit its value · copy the value · reveal or hide the project's values · new key · delete (press twice) |
+| `Enter` · `Ctrl+Enter` · `Ctrl+o` | Issei, Run › a profile or a launch | Launch it in the panel (prod: press twice) · launch with `--force` after pre-flight warnings · its last run |
+| `Enter` · `Ctrl+Enter` · `Ctrl+c` | Issei, a story | `story show` · `story prep` in the panel · copy its URL |
 | `Up` `Down` `PageUp` `PageDown` · `Ctrl+c` · `Left`/`Esc` | detail view | Scroll · copy the text (the real values) · back |
 | `Ctrl+e` · `Ctrl+k` | detail view | Reveal or hide its secrets · stop a running run |
-| `Ctrl+r` | Kludge | Load the level again |
+| `Ctrl+r` | Kludge, Issei | Load the level again |
 
 Everything is on Control, also on Windows. Full reference:
 [User Guide](docs/USER_GUIDE.md).
