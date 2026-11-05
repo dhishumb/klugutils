@@ -37,14 +37,19 @@
 #   ERMINE_DIR=~/somewhere       ./scripts/install.sh   # config/profile dir (default ~/.ermine)
 #   ERMINE_SKIP_CODESIGN=1       ./scripts/install.sh   # macOS: leave the bundle unsigned
 #   ERMINE_CODESIGN_CERT=name    ./scripts/install.sh   # macOS: sign with this identity
+#   ERMINE_CODESIGN_KEYCHAIN=f   ./scripts/install.sh   # macOS, tests: keep the identity in this
+#                                                       # keychain file, not the login keychain
 #   ERMINE_FORCE=1               ./scripts/install.sh   # replace the bundle while Ermine runs
 #   ERMINE_NO_RESTART=1          ./scripts/install.sh   # no swap: stop if Ermine runs (as before 1.4)
 #   SKIP_BUILD=1                 ./scripts/install.sh   # reuse bundle/ as it is
 #
 # macOS signs the bundle with a stable self-signed identity (`ermine-codesign`, created in
 # your login keychain on first run; one password prompt) so that macOS privacy grants such as
-# Downloads, camera and microphone survive upgrades. Unsigned builds get a fresh identity on
-# every install and are asked again each time.
+# Downloads, camera and microphone, and the Keychain item holding the store's key (2.0), keep
+# trusting Ermine across upgrades. Unsigned builds get a fresh identity on every install and
+# are asked again each time. The identity's private key is usable by codesign only (imported
+# with `-T /usr/bin/codesign`; codesign asks once, "Always Allow"): a program that could sign
+# with it could read the store key without a prompt.
 #
 # Inside a release tarball:
 #   tar xzf ermine-0.1.0-aarch64-apple-darwin.tar.gz
@@ -274,8 +279,10 @@ swap_out() {
     if [[ "$SWAP_PRIVATE" -gt 0 ]]; then
         warn "$(plural "$SWAP_PRIVATE" "private window") will close: private windows are never saved."
     fi
+    # Before 2.0 the session is a file; since 2.0 it is in the encrypted store, and the
+    # command's own answer (an error exits non-zero) is what tells.
     if ! ask_ermine ':session-save --force --quiet _upgrade' >/dev/null \
-        || [[ ! -f "$ERMINE_DIR/sessions/_upgrade.toml" ]]; then
+        || [[ ! -f "$ERMINE_DIR/sessions/_upgrade.toml" && ! -f "$ERMINE_DIR/store.db" ]]; then
         warn "Ermine could not save its windows (session _upgrade); it is left running."
         refuse_if_running "$exe"
         return
@@ -327,14 +334,18 @@ swap_in() {
         sleep 1
         ticks=$((ticks + 1))
     done
-    # The session is deleted once it is loaded; further windows open right after.
+    # The session is loaded (and deleted) once the first tab exists; further windows open
+    # right after. A 1.x session file is moved into the store at start, so the tab count
+    # tells, not the file.
+    local before_w="$SWAP_WINDOWS" before_t="$SWAP_TABS" to
     ticks=0
-    while [[ -f "$ERMINE_DIR/sessions/_upgrade.toml" ]] && (( ticks < 100 )); do
+    while (( ticks < 100 )); do
+        count_windows "$(ask_ermine --json call window.list 2>/dev/null || true)"
+        (( SWAP_TABS >= before_t )) && break
         sleep 0.1
         ticks=$((ticks + 1))
     done
     sleep 1
-    local before_w="$SWAP_WINDOWS" before_t="$SWAP_TABS" to
     count_windows "$(ask_ermine --json call window.list 2>/dev/null || true)"
     to="$("$exe" --version 2>/dev/null | sed 's/^ermine //')"
     ok "restarted Ermine ${SWAP_FROM:-?} → ${to:-?} with $(plural "$SWAP_WINDOWS" window), $(plural "$SWAP_TABS" tab)"
@@ -413,8 +424,25 @@ DESKTOP
     ok "installed desktop entry $DESKTOP_DIR/ermine.desktop"
 fi
 
-# 4. macOS: sign the bundle with a stable self-signed identity so privacy (TCC) grants
-#    survive upgrades. The cert is created once in the login keychain.
+# 4. macOS: sign the bundle with a stable self-signed identity so privacy (TCC) grants and
+#    the store key's Keychain ACL survive upgrades. The cert is created once in the login
+#    keychain (ERMINE_CODESIGN_KEYCHAIN: a test keychain file instead).
+codesign_keychain() {
+    printf '%s' "${ERMINE_CODESIGN_KEYCHAIN:-$HOME/Library/Keychains/login.keychain-db}"
+}
+
+# Whether identity $1 is in the signing keychain: valid (trusted) in the login keychain; in a
+# test keychain present at all, since its trust step is skipped (see create_codesign_cert).
+has_codesign_identity() {
+    local cert="$1" kc
+    kc="$(codesign_keychain)"
+    if [[ -n "${ERMINE_CODESIGN_KEYCHAIN:-}" ]]; then
+        security find-identity -p codesigning "$kc" 2>/dev/null | grep -q "\"$cert\""
+    else
+        security find-identity -p codesigning -v "$kc" 2>/dev/null | grep -q "\"$cert\""
+    fi
+}
+
 create_codesign_cert() {
     local cert="$1"
     info "creating '$cert' self-signed code-signing certificate (one-time)…"
@@ -450,16 +478,24 @@ CNF
             -out "$tmpdir/bundle.p12" -password "pass:$p12_pass" -name "$cert" >/dev/null 2>&1; then
         warn "openssl pkcs12 failed; certificate not created"; rm -rf "$tmpdir"; return 1
     fi
-    local login_kc="$HOME/Library/Keychains/login.keychain-db"
-    if ! security import "$tmpdir/bundle.p12" -k "$login_kc" -P "$p12_pass" -A \
-            -T /usr/bin/codesign -T /usr/bin/security >/dev/null 2>&1; then
+    local kc
+    kc="$(codesign_keychain)"
+    # The private key trusts codesign only: never -A (every app) and never
+    # -T /usr/bin/security (which can export it), since the store key's Keychain item
+    # trusts whatever this identity signs.
+    if ! security import "$tmpdir/bundle.p12" -k "$kc" -P "$p12_pass" \
+            -T /usr/bin/codesign >/dev/null 2>&1; then
         warn "security import failed; certificate not created"; rm -rf "$tmpdir"; return 1
     fi
-    security add-trusted-cert -r trustRoot -p codeSign -k "$login_kc" "$tmpdir/cert.pem" \
-        >/dev/null 2>&1 || warn "trust setup did not complete (re-run install.sh to retry)"
+    # Trust is a user setting outside any keychain file (and asks for the password): a
+    # test keychain skips it, so a test never changes the user's trust settings.
+    if [[ -z "${ERMINE_CODESIGN_KEYCHAIN:-}" ]]; then
+        security add-trusted-cert -r trustRoot -p codeSign -k "$kc" "$tmpdir/cert.pem" \
+            >/dev/null 2>&1 || warn "trust setup did not complete (re-run install.sh to retry)"
+    fi
     rm -rf "$tmpdir"
-    if security find-identity -p codesigning -v 2>/dev/null | grep -q "\"$cert\""; then
-        ok "created '$cert' in your login keychain"
+    if has_codesign_identity "$cert"; then
+        ok "created '$cert' in $kc"
     else
         warn "certificate imported but not usable for code signing"; return 1
     fi
@@ -471,24 +507,39 @@ sign_bundle() {
         info "ERMINE_SKIP_CODESIGN=1: leaving the bundle unsigned"
         return 0
     fi
-    local cert="${ERMINE_CODESIGN_CERT:-ermine-codesign}"
-    if ! security find-identity -p codesigning -v 2>/dev/null | grep -q "\"$cert\""; then
+    local cert="${ERMINE_CODESIGN_CERT:-ermine-codesign}" kc
+    kc="$(codesign_keychain)"
+    if ! has_codesign_identity "$cert"; then
         if [[ "$cert" == "ermine-codesign" ]]; then
             create_codesign_cert "$cert" || return 0
         else
-            warn "no '$cert' code-signing identity in your login keychain; the bundle is installed unsigned"
+            warn "no '$cert' code-signing identity in $kc; the bundle is installed unsigned"
             return 0
         fi
     fi
     info "signing $APP with '$cert'…"
     # --deep signs the Chromium framework, its libraries and the five helper apps too.
-    if codesign --force --deep --sign "$cert" "$APP" 2>/dev/null; then
+    if codesign --force --deep --keychain "$kc" --sign "$cert" "$APP" 2>/dev/null; then
         ok "signed with '$cert' (privacy grants persist across upgrades)"
     else
         warn "codesign failed; the bundle is installed unsigned"
     fi
 }
 sign_bundle
+
+# 4b. macOS: every new build is a new program to the Keychain item that holds the store's key
+#     (no team ID, so macOS partitions the item by cdhash, signed or not): its first read
+#     asks once. Read it now, in the foreground, so that prompt comes here ("Always Allow")
+#     and not at Ermine's start or in a headless `ermine store` call. A fresh install has no
+#     store yet; its first start makes the key, which needs no prompt.
+unlock_store() {
+    [[ "$OS" == "Darwin" && -s "$ERMINE_DIR/store.db" ]] || return 0
+    info "reading the store key once with the new build (macOS may ask: choose Always Allow)…"
+    if ! ERMINE_DIR="$ERMINE_DIR" "$APP/Contents/MacOS/ermine" store unlock; then
+        warn "the store key was not read; Ermine will ask at its next start, or run: ermine store unlock"
+    fi
+}
+unlock_store
 
 # 5. Smoke test and PATH checks.
 if version_out="$("$BIN_DIR/ermine" --version 2>&1)"; then
