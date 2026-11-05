@@ -6,6 +6,8 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.3.4] - 2026-11-05
+
 ### Changed
 
 - **Errors and panics stay in the log for a day.** With every line cut
