@@ -123,6 +123,10 @@ pub enum Command {
         dry_run: bool,
         #[arg(long)]
         json: bool,
+        /// Only this run (an id from `--dry-run`); repeatable. A run
+        /// whose issei is alive is still skipped.
+        #[arg(long = "run", value_name = "ID")]
+        runs: Vec<i64>,
     },
     /// Stories (the work half): add from Jira or a file, list, show,
     /// put their repos on feature branches.
@@ -279,7 +283,11 @@ pub fn main() -> anyhow::Result<()> {
             file,
             env,
         }) => import(&slug, &app, &file, env),
-        Some(Command::Restore { dry_run, json }) => restore(dry_run, json),
+        Some(Command::Restore {
+            dry_run,
+            json,
+            runs,
+        }) => restore(dry_run, json, &runs),
         Some(Command::Fake(f)) => crate::fake::run(f),
         Some(Command::Remove { slug }) => {
             let db = Db::open_default()?;
@@ -650,23 +658,18 @@ fn kludge(apply: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn restore(dry_run: bool, json: bool) -> anyhow::Result<()> {
-    use crate::launch::envwrite::{self, Restored};
+fn restore(dry_run: bool, json: bool, only: &[i64]) -> anyhow::Result<()> {
+    use crate::launch::envwrite;
     let db = Db::open_default()?;
     let cfg = Config::load(&db)?;
+    let only = (!only.is_empty()).then_some(only);
     let r = if dry_run {
-        let runs = envwrite::restore_plan(&db)?;
-        Restored {
-            files: envwrite::crashed(&runs).map(|p| p.run.backups.len()).sum(),
-            stopped: envwrite::crashed(&runs).map(|p| p.live.len()).sum(),
-            skipped: runs.iter().filter(|p| p.skip()).count(),
-            errors: Vec::new(),
-            runs,
-        }
+        envwrite::restore_dry_run(&db, only)?
     } else {
-        envwrite::restore_open_runs(
+        envwrite::restore_runs(
             &db,
             std::time::Duration::from_secs(cfg.timeouts.term_grace_secs.max(1)),
+            only,
         )?
     };
     if json {

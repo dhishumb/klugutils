@@ -102,11 +102,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v1.6.0             # optional: pin to the latest tagged release
+git checkout v1.6.1             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v1.6.0 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v1.6.1 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -170,7 +170,7 @@ issei profile save checkout payments billing web --env qa --mode debug
 issei launch --profile checkout                  # the saved set; issei profile list | rm checkout
 issei alias payments-service-backend pay         # the name it goes by from now on
 issei restore                   # undo a run whose issei died: stop its apps, put back its .env files
-issei restore --dry-run         # say what that would do; --json on either
+issei restore --dry-run         # say what that would do; --json on either; --run ID picks runs
 issei story add PAY-12 --repos payments,web      # fetch from Jira (or --from-file story.txt)
 issei story prep PAY-12         # every repo onto its feature branch
 issei story plan PAY-12         # the plan file, with kludge's related code when it has an index

@@ -50,11 +50,15 @@ impl OpenRun {
     /// system reused does not count. A row without an owner (written by
     /// an older issei) is taken as crashed.
     pub fn owner_alive(&self) -> bool {
-        match (self.owner_pid, &self.owner_start) {
-            (Some(pid), Some(stamp)) => {
-                crate::launch::child::start_stamp(pid).as_deref() == Some(stamp.as_str())
-            }
-            _ => false,
+        let (Some(pid), Some(stamp)) = (self.owner_pid, &self.owner_start) else {
+            return false;
+        };
+        match crate::launch::child::start_stamp(pid) {
+            Some(now) => &now == stamp,
+            // `ps` said nothing: gone, unless the kernel still knows the
+            // pid. Then assume alive: skipping a run is the safe error,
+            // stopping a live one is not.
+            None => crate::launch::child::process_exists(pid),
         }
     }
 }

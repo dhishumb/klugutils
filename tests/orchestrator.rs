@@ -19,12 +19,26 @@ fn bin() -> String {
     env!("CARGO_BIN_EXE_issei").to_string()
 }
 
+/// A port for a test's service. Not `bind(0)`, and not a probe
+/// listener either: macOS has no `SOCK_CLOEXEC`, so a socket is
+/// briefly inheritable between `socket()` and `fcntl(FD_CLOEXEC)`, and
+/// a child another test thread spawns in that moment keeps the bound
+/// port for its lifetime, which made pre-flight say "already in use"
+/// for a port nobody else had. So: a run of ports outside the
+/// ephemeral range (macOS: 49152 and up), one per call, each checked
+/// with a connect (refused = nothing listens; a leaked client socket
+/// holds nothing).
 fn free_port() -> u16 {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = 20000 + (std::process::id() % 20000) as u16;
+    loop {
+        let port = base + NEXT.fetch_add(1, Ordering::SeqCst);
+        let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err() {
+            return port;
+        }
+    }
 }
 
 fn app(id: &str, role: AppRole, port: Option<u16>, args: &[String], dir: &Path) -> AppLaunch {

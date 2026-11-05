@@ -99,6 +99,15 @@ pub fn start_stamp(pid: u32) -> Option<String> {
     (out.status.success() && !s.is_empty()).then_some(s)
 }
 
+/// Whether the kernel knows `pid` (`kill(pid, 0)`; EPERM counts).
+pub fn process_exists(pid: u32) -> bool {
+    match nix::sys::signal::kill(Pid::from_raw(pid as i32), None) {
+        Ok(()) => true,
+        Err(nix::errno::Errno::EPERM) => true,
+        Err(_) => false,
+    }
+}
+
 /// Whether any process in the group still exists.
 pub fn group_alive(pid: u32) -> bool {
     match killpg(Pid::from_raw(pid as i32), None) {

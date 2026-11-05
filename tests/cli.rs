@@ -731,18 +731,34 @@ fn env_show_set_and_unset() {
 /// launcher stops it: JSON events, the app's `.env` put back.
 /// A store with one project whose one service is `issei fake listen`
 /// on a free port, its repo holding `ORIGINAL=1` in `.env`.
-fn launch_fixture() -> (tempfile::TempDir, tempfile::TempDir, u16) {
-    use std::net::{Ipv4Addr, TcpListener};
+/// A port for a test's service. Not `bind(0)`, and not a probe
+/// listener either: macOS has no `SOCK_CLOEXEC`, so a socket is
+/// briefly inheritable between `socket()` and `fcntl(FD_CLOEXEC)`, and
+/// a child another test thread spawns in that moment keeps the bound
+/// port for its lifetime, which made pre-flight say "already in use"
+/// for a port nobody else had. So: a run of ports outside the
+/// ephemeral range (macOS: 49152 and up), one per call, each checked
+/// with a connect (refused = nothing listens; a leaked client socket
+/// holds nothing).
+fn free_port() -> u16 {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let base = 20000 + (std::process::id() % 20000) as u16;
+    loop {
+        let port = base + NEXT.fetch_add(1, Ordering::SeqCst);
+        let addr = std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err() {
+            return port;
+        }
+    }
+}
 
+fn launch_fixture() -> (tempfile::TempDir, tempfile::TempDir, u16) {
     use issei::model::{App, AppKind, AppRole, Project};
     let home = tempfile::tempdir().unwrap();
     let repo = tempfile::tempdir().unwrap();
     std::fs::write(repo.path().join(".env"), "ORIGINAL=1\n").unwrap();
-    let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let port = free_port();
     let mut app = App::new("svc", ".", AppKind::Custom);
     app.role = AppRole::Service;
     app.default_port = Some(port);
@@ -1181,4 +1197,112 @@ fn restore_dry_run_and_json_tell_a_crashed_run_from_a_live_one() {
         .assert()
         .success()
         .stdout(predicates::str::contains("\"runs\": []"));
+
+    // `--run ID` (repeatable): only those runs, in the report and in
+    // what is done; an id that is not open is an error before anything
+    // is touched; the live run is still skipped when named.
+    let db = issei::db::Db::open(home.path()).unwrap();
+    let mut crashed_ids = Vec::new();
+    for name in ["one", "two"] {
+        let r = db
+            .run_start(None, issei::model::EnvName::Local, issei::model::Mode::Run)
+            .unwrap();
+        let t = work.path().join(name).join(".env");
+        db.run_add_backup(
+            r,
+            &issei::launch::envwrite::write_with_backup(&t, "X=1\n").unwrap(),
+        )
+        .unwrap();
+        db.run_disown(r).unwrap();
+        crashed_ids.push(r);
+    }
+    drop(db);
+    let one = crashed_ids[0].to_string();
+    let out = assert_cmd::Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .args(["restore", "--run", "999999", "--run", &one, "--json"])
+        .assert()
+        .failure();
+    assert_eq!(out.get_output().status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.get_output().stderr).contains("no open run 999999"),
+        "{out:?}"
+    );
+    assert!(work.path().join("one/.env").exists(), "nothing touched");
+    let v = json_of(
+        &assert_cmd::Command::cargo_bin("issei")
+            .unwrap()
+            .env("ISSEI_HOME", home.path())
+            .args([
+                "restore",
+                "--dry-run",
+                "--json",
+                "--run",
+                &one,
+                "--run",
+                &live.to_string(),
+            ])
+            .assert()
+            .success(),
+    );
+    assert_eq!(v["runs"].as_array().unwrap().len(), 2, "{v}");
+    assert_eq!(
+        (v["restored"].as_u64(), v["skipped"].as_u64()),
+        (Some(1), Some(1)),
+        "{v}"
+    );
+    let v = json_of(
+        &assert_cmd::Command::cargo_bin("issei")
+            .unwrap()
+            .env("ISSEI_HOME", home.path())
+            .args([
+                "restore",
+                "--json",
+                "--run",
+                &one,
+                "--run",
+                &live.to_string(),
+            ])
+            .assert()
+            .success(),
+    );
+    assert_eq!(
+        (v["restored"].as_u64(), v["skipped"].as_u64()),
+        (Some(1), Some(1)),
+        "{v}"
+    );
+    // Reported in run order: the live run was started first.
+    assert_eq!(v["runs"][0]["run"], live);
+    assert_eq!(v["runs"][0]["action"], "skip");
+    assert_eq!(v["runs"][1]["run"], crashed_ids[0]);
+    assert_eq!(v["runs"][1]["action"], "restore");
+    assert!(
+        !work.path().join("one/.env").exists(),
+        "restored (no original)"
+    );
+    assert!(
+        work.path().join("two/.env").exists(),
+        "not named: untouched"
+    );
+    let db = issei::db::Db::open(home.path()).unwrap();
+    let open: Vec<i64> = db
+        .runs_open()
+        .unwrap()
+        .into_iter()
+        .map(|r| r.run_id)
+        .collect();
+    assert_eq!(open, vec![live, crashed_ids[1]]);
+    drop(db);
+    // Plain text with `--run`: the same line.
+    let out = assert_cmd::Command::cargo_bin("issei")
+        .unwrap()
+        .env("ISSEI_HOME", home.path())
+        .args(["restore", "--run", &crashed_ids[1].to_string()])
+        .assert()
+        .success();
+    assert_eq!(
+        String::from_utf8_lossy(&out.get_output().stdout).trim(),
+        "restored 1 file(s), stopped 0 app(s)"
+    );
 }

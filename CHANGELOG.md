@@ -7,6 +7,36 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [1.6.1] — 2026-11-04
+
+**1.6.1** (patch): `issei restore --run <id>` restores one run.
+
+### Upgrading
+
+`git fetch --tags && git checkout v1.6.1 && ./scripts/install.sh
+--upgrade`. Nothing to run.
+
+### Added
+- **`issei restore --run <id>`** (repeatable, with `--dry-run` and
+  `--json` as before) acts on, and reports, only the runs named: ids
+  from `--dry-run`. An id that is not an open run is an error (exit 1)
+  before anything is touched. Naming a run never overrides the owner
+  rule: one whose issei is alive is still skipped. For a launcher that
+  restores the runs it chooses (Pluck leaves runs with no recorded
+  owner to a manual step).
+
+### Fixed
+- **The owner check fails safe**: when `ps` answers nothing for a
+  recorded owner pid that the kernel still knows, the run counts as
+  alive and is skipped, rather than restored under a running issei.
+- **The gate's flaky launch test** (pre-flight: "port N is already in
+  use", for a port nobody held) was the test's own port probe: macOS
+  has no `SOCK_CLOEXEC`, so the probe's listening socket is briefly
+  inheritable, and a process another test thread spawned in that moment
+  kept the port until it exited. Tests now take ports from a run
+  outside the ephemeral range and check them with a connect, never a
+  listener; sixty runs in a row pass where one in ten failed.
+
 ## [1.6.0] — 2026-11-04
 
 **1.6.0** (minor): `issei restore` is safe to run unattended, a

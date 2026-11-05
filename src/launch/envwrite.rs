@@ -145,6 +145,40 @@ pub fn crashed(plans: &[RunPlan]) -> impl Iterator<Item = &RunPlan> {
     plans.iter().filter(|p| !p.skip())
 }
 
+/// The plans `only` names (every open run when `None`); a named run
+/// that is not open is an error, before anything is touched.
+fn select(plans: Vec<RunPlan>, only: Option<&[i64]>) -> anyhow::Result<Vec<RunPlan>> {
+    let Some(ids) = only else { return Ok(plans) };
+    let missing: Vec<String> = ids
+        .iter()
+        .filter(|id| !plans.iter().any(|p| p.run.run_id == **id))
+        .map(|id| id.to_string())
+        .collect();
+    if !missing.is_empty() {
+        anyhow::bail!(
+            "no open run {} (issei restore --dry-run lists them)",
+            missing.join(", ")
+        );
+    }
+    Ok(plans
+        .into_iter()
+        .filter(|p| ids.contains(&p.run.run_id))
+        .collect())
+}
+
+/// What [`restore_runs`] would do, as a [`Restored`] whose counts are
+/// the would-be ones; nothing is touched.
+pub fn restore_dry_run(db: &crate::db::Db, only: Option<&[i64]>) -> anyhow::Result<Restored> {
+    let runs = select(restore_plan(db)?, only)?;
+    Ok(Restored {
+        files: crashed(&runs).map(|p| p.run.backups.len()).sum(),
+        stopped: crashed(&runs).map(|p| p.live.len()).sum(),
+        skipped: runs.iter().filter(|p| p.skip()).count(),
+        errors: Vec::new(),
+        runs,
+    })
+}
+
 /// Undo every run whose issei is gone: stop the process groups it
 /// started that are still there (SIGTERM, `grace`, then SIGKILL; a pid
 /// that no longer leads a group running the same program is left
@@ -154,10 +188,21 @@ pub fn restore_open_runs(
     db: &crate::db::Db,
     grace: std::time::Duration,
 ) -> anyhow::Result<Restored> {
+    restore_runs(db, grace, None)
+}
+
+/// [`restore_open_runs`] narrowed to the runs `only` names (`None` =
+/// all). Narrowing never overrides the owner rule: a named run whose
+/// issei is alive is still skipped.
+pub fn restore_runs(
+    db: &crate::db::Db,
+    grace: std::time::Duration,
+    only: Option<&[i64]>,
+) -> anyhow::Result<Restored> {
     use nix::sys::signal::Signal;
 
     use super::child;
-    let plans = restore_plan(db)?;
+    let plans = select(restore_plan(db)?, only)?;
     let mut out = Restored::default();
     for plan in &plans {
         if plan.skip() {
@@ -256,6 +301,52 @@ mod tests {
         let open = db.runs_open().unwrap();
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].run_id, alive);
+    }
+
+    #[test]
+    fn only_narrows_to_the_runs_named_and_rejects_unknown_ones() {
+        use crate::model::{EnvName, Mode};
+        let store = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(store.path()).unwrap();
+        let mut ids = Vec::new();
+        for name in ["a", "b", "c"] {
+            let run = db.run_start(None, EnvName::Local, Mode::Run).unwrap();
+            let target = d.path().join(name).join(".env");
+            db.run_add_backup(run, &write_with_backup(&target, "X=1\n").unwrap())
+                .unwrap();
+            db.run_disown(run).unwrap();
+            ids.push(run);
+        }
+        let dry = restore_dry_run(&db, Some(&[ids[0], ids[2]])).unwrap();
+        assert_eq!(dry.runs.len(), 2);
+        assert_eq!((dry.files, dry.skipped), (2, 0));
+        assert_eq!(
+            db.runs_open().unwrap().len(),
+            3,
+            "a dry run touches nothing"
+        );
+        let err = restore_dry_run(&db, Some(&[ids[1], 9999])).unwrap_err();
+        assert!(err.to_string().contains("no open run 9999"), "{err}");
+        let err =
+            restore_runs(&db, std::time::Duration::from_millis(10), Some(&[9999])).unwrap_err();
+        assert!(err.to_string().contains("9999"), "{err}");
+        assert_eq!(
+            db.runs_open().unwrap().len(),
+            3,
+            "an unknown id touches nothing"
+        );
+        let r = restore_runs(&db, std::time::Duration::from_millis(10), Some(&[ids[1]])).unwrap();
+        assert_eq!((r.files, r.skipped, r.runs.len()), (1, 0, 1));
+        assert!(!d.path().join("b/.env").exists());
+        assert!(d.path().join("a/.env").exists() && d.path().join("c/.env").exists());
+        let open: Vec<i64> = db
+            .runs_open()
+            .unwrap()
+            .into_iter()
+            .map(|r| r.run_id)
+            .collect();
+        assert_eq!(open, vec![ids[0], ids[2]]);
     }
 
     #[test]
