@@ -6,6 +6,25 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [6.15.1] — 2026-11-05
+
+Upgrading: `git fetch --tags && git checkout v6.15.1 && ./scripts/install.sh --upgrade && kludge server restart` (dependencies only).
+
+### Security
+
+- `cargo update`: `cargo audit` goes from 15 vulnerabilities and 11
+  warnings to 0 vulnerabilities (rustls 0.23.46, rustls-webpki
+  0.103.16, webpki-roots 1.0.11, quinn-proto 0.11.19, h2,
+  crossbeam-epoch, quick-xml 0.42 via plist 1.10; tokio 1.54.1, anyhow,
+  memmap2 and the yanked clipboard-win taken up too).
+- `scripts/audit.sh` (`cargo audit --deny warnings`) is a release gate.
+  The seven warnings left (bincode, number_prefix, paste, rustybuzz,
+  ttf-parser, yaml-rust unmaintained; lru 0.16 unsound) are ignored in
+  `.cargo/audit.toml`, each with its reason. `ort-sys` stays at rc.9
+  (rc.15's build script needs a TLS feature for its download) and
+  ratatui at 0.30.0 (0.30.2 deprecates `Cell::skip`, which kludge-ipc
+  uses; moving off it lifts the lru ignore).
+
 ## [6.15.0] — 2026-11-05
 
 Upgrading: `git fetch --tags && git checkout v6.15.0 && ./scripts/install.sh --upgrade && kludge server restart` (a local agent gets the second look by itself; `second_look = 0` turns it off).

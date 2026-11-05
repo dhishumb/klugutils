@@ -1,0 +1,19 @@
+# cargo audit configuration. Every entry is a warning (unmaintained or unsound)
+# with no fix to take; see docs/security.md. Vulnerabilities are never ignored.
+[advisories]
+ignore = [
+  # bincode 1.3.3: kludge-ipc wire codec and syntect's dump format; no vulnerability, frozen 1.x is stable, local socket frames only.
+  "RUSTSEC-2025-0141",
+  # number_prefix: via indicatif 0.17 (model download progress bar); formats byte counts only.
+  "RUSTSEC-2025-0119",
+  # paste: proc-macro only, via pulp / rav1e / tokenizers; runs at build time, no runtime code.
+  "RUSTSEC-2024-0436",
+  # rustybuzz: via resvg -> usvg (Files tab SVG preview); shapes text of local SVG files, no network input.
+  "RUSTSEC-2026-0206",
+  # ttf-parser: via fontdb / usvg / rustybuzz (Files tab SVG preview); parses system fonts and local SVGs only.
+  "RUSTSEC-2026-0192",
+  # yaml-rust: via syntect (bundled syntax dumps) and kludge-tab-http (OpenAPI / collection import of user-chosen files); no network input.
+  "RUSTSEC-2024-0320",
+  # lru 0.16.4: via ratatui-widgets 0.3.0 (the pinned ratatui 0.30.0); LruCache::pop panic-safety UAF, a cache of UI data, never reached with a panicking drop. Fixed in lru 0.18 (ratatui-widgets 0.3.2), which needs Cell::skip -> CellDiffOption in kludge-ipc first.
+  "RUSTSEC-2026-0253",
+]
