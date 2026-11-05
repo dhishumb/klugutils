@@ -1,5 +1,44 @@
 # Changelog
 
+## v3.13.1 — 2026-11-04
+
+Issei 1.6.2, as it really answers. Issei 1.6.2 made a lost `.env`
+backup an error instead of a success, and `issei restore` now exits 1
+when it has errors while still printing its JSON. Every shape below
+was measured on a scratch Issei store (fake Node projects, fake
+values).
+
+- **A restore with errors is a result, not a failure.** When `issei
+  restore --json` exits 1 with its answer on stdout, the run view
+  shows what it did and each error on its own line (`error  ~/…/.env:
+  backup ~/…/.env.issei.bak is gone and the file still holds what issei
+  wrote; the original is lost`), and the footer reads `issei restore
+  --run 1: no file put back, stopped 0 app(s), 1 error`. When no file
+  went back, the summary never says `restored`, and the run's own line
+  says `1 file could not be put back: still open`. An exit 1 with no
+  JSON (a store error) is still a failure, and `no open run` is still
+  "closed meanwhile".
+- **Restore after a crash says what to fix.** Issei keeps such a run
+  open with just the file it could not put back, and its next dry run
+  lists that file without saying why. So the run's row now starts with
+  `1 file could not be put back: fix it by hand, then restore again`,
+  and `Enter` on it shows the error. Once the file is fixed, the next
+  restore closes the run.
+- **The restore at start counts its errors.** The log says `issei: at
+  start: 1 run(s) whose issei was gone: no file put back, stopped 1
+  app(s); 1 error(s); Run › Restore after a crash shows them`. The
+  error text is never logged, because it names paths. Restore after a
+  crash shows the errors on the run's row.
+- **Running apps are counted right.** Issei 1.6.2 now sees a running
+  npm app as running (also for a launch that is still alive), so a
+  row's `1 app (1 running)` is true and a restore stops an orphaned npm
+  app. Pluck shows the field as Issei gives it.
+- Under the hood: `RestorePlan::counts` / `not_put_back`,
+  `OpenRun::hint` / `text` taking the last restore's errors,
+  `restore::at_start_with` / `noted`, `Payload::Ran { failed }`, the
+  restore at start through `call_stdout`, and fixtures from Issei 1.6.2
+  (`issei-restore-{lost,lost-dry,lost-stopped,dry-live}.json`).
+
 ## v3.13.0 — 2026-11-04
 
 Issei 1.6.x, as Issei 1.6.1 really prints it. Issei now records which

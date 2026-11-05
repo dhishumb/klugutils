@@ -1,4 +1,4 @@
-# Pluck: Issei source (3.12.0; Issei 1.6.x in 3.13.0)
+# Pluck: Issei source (3.12.0; Issei 1.6.x in 3.13.0, 1.6.2 in 3.13.1)
 
 ## Goal
 
@@ -105,6 +105,53 @@ nothing): no open run.
 - **`launch_path`** (Settings › launch PATH, stored JSON-encoded in
   `settings`): with it set, a launch under launchd's PATH passes
   pre-flight and comes up; without it, `` `npm` not found ``.
+
+## Facts measured with Issei 1.6.2 (2026-11-04, 3.13.1)
+
+Scratch store (`ISSEI_HOME`, `HOME` under the session's scratch dir),
+three fake Node projects again (`demo-shop` 4517, `demo-web` 4518,
+`demo-pay` 4519; `PORT` and a fake `GREETING` set with `env set`). A
+crashed run is the 1.6.1 snapshot; a lost backup is that with
+`.env.issei.bak` deleted; an orphan is an `npm run start` started in
+its own process group (`perl -e 'setpgrp(0,0); exec @ARGV'`) whose pid
+was written into the crashed run's `run_pids` row; a live run is a
+launch whose parent shell stays alive (a launch whose parent exits
+tears down: `stopping: parent exited`). Real store: `restore --dry-run
+--json` only, no open run.
+
+- `issei --version`: `issei 1.6.2`. `run_backups` has a `written`
+  column (store schema v7).
+- **A lost backup** (fixture `issei-restore-lost.json`): `restore
+  --json` exits 1, stderr empty, the whole object on stdout: `"restored":
+  0, "stopped": 0, "errors": ["<target>: backup <backup> is gone and the
+  file still holds what issei wrote; the original is lost"]`, the run
+  listed with its file and app. Same with `--run 1`. Plain `restore`:
+  exit 1, stdout `restored 0 file(s), stopped 0 app(s); errors: <the
+  error>`, the error also on stderr. The `.env` is left as issei wrote
+  it.
+- **The dry run after it** (`issei-restore-lost-dry.json`): exit 0,
+  `errors: []`, `"restored": 1`, the run with `"apps": []` and its one
+  file, nothing saying the backup is gone; plain `would restore 1
+  file(s), stop 0 app(s), skip 0 run(s)`. Each later `restore` fails the
+  same way.
+- **Fixed by hand** (the `.env` rewritten): the next `restore --json`
+  exits 0, `"restored": 1`, `errors: []`, the run closed and the
+  hand-written file untouched. The dry run then has no run.
+- **A dir it cannot write** (`chmod 555` on the app dir, the backup
+  there): exit 1, `"errors": ["<target>: Permission denied (os error
+  13)"]`, `"restored": 0`; the dry run lists the file; with the dir
+  writable again the next restore puts the original back (`restored:
+  1`, exit 0) and closes the run.
+- **Running apps** (`issei-restore-dry-live.json`): a dry run with the
+  orphaned run (`owner alive: false`) and a live launch (`owner alive:
+  true`, `action: skip`) has `"running": true` for both apps (`ps`
+  shows the orphan as `npm run start`), `"stopped": 1`, `"skipped": 1`.
+- **The orphan stopped, the backup lost**
+  (`issei-restore-lost-stopped.json`): `restore --run 2 --json` exit 1,
+  `"restored": 0, "stopped": 1`, one error; the npm process and its
+  `node server.js` child gone, the port free; the next dry run lists the
+  run with `"apps": []` and its file only.
+- Times: `restore` 14–76 ms, dry run 18–19 ms.
 
 ## Design
 
@@ -269,6 +316,19 @@ Issei
     counts only. A scratch, isolated daemon does it only with
     `ISSEI_HOME` set. **This resolves 3.12.0's reason for no restore at
     start** (the facts above).
+16. **A restore's errors (3.13.1, Issei 1.6.2).** An exit 1 whose stdout
+    parses as the restore JSON is a result: at start `Auto::Restored`
+    with an error count (`…; 1 error(s); Run › Restore after a crash
+    shows them`), in the run view the summary (`no file put back,
+    stopped 0 app(s), 1 error` when `restored` is 0, never `restored`),
+    a line per run (`1 file could not be put back: still open`) and each
+    error, the footer `<title>: <summary>`. Exit 1 with no JSON stays a
+    failure, `no open run` stays closed meanwhile. Since the next dry run
+    does not say why a file is still listed, Pluck keeps the last
+    restore's errors by run (the source's own restore, else the one at
+    start) and the run's row hint starts `1 file could not be put back:
+    fix it by hand, then restore again`; its detail shows the error. The
+    error's text never goes in the log.
 
 ### Asked of Issei (projectrunner-8b owns it; not changed here)
 
@@ -281,7 +341,10 @@ Done in Issei 1.6.0–1.6.1 and adopted in 3.13.0:
   stdout (`stopping: parent exited | stdout closed`).
 - **`env set --json` / `env unset --json`**.
 
-Asked after 3.13.0's measurements:
+Done in Issei 1.6.2 and adopted in 3.13.1: `apps[].running` (also for a
+live run; npm matched by file name), a lost backup as an error with exit
+1, `restored` counting only the files put back (the two asks
+below, as asked):
 
 - **`apps[].running` is false for a running app.** In a dry run while
   `demo-shop` was up, its app `{"pid": 4663, "program": "npm",
@@ -294,7 +357,28 @@ Asked after 3.13.0's measurements:
   `"restored": 1, "errors": []` and the run was closed. An error per
   file not put back would let Pluck show it.
 
+Asked after 3.13.1's measurements:
+
+- **A dry run does not say a file cannot be put back.** After a restore
+  failed on a lost backup, `restore --dry-run --json` lists the run's
+  file with `errors: []` and `"restored": 1` (`would restore 1
+  file(s)`), the `backup` path given though it is gone. Pluck can only
+  say so from a restore it saw (here or at start); after its daemon
+  restarts with an ownerless run, or a failure in Issei's TUI, it
+  cannot. A per-file flag (`"backup": {"path", "exists"}`, or `"lost":
+  true`) or dry-run warnings would let it.
+- **A file fixed by hand counts as restored.** With the backup gone and
+  the `.env` rewritten by hand, `restore --json` answered `"restored":
+  1`, exit 0, though nothing was put back (the file kept the hand-made
+  text). A separate count (`settled`, say) or 0 would match "`restored`
+  counts only the files actually put back".
+
 ## Files
+
+3.13.1: `issei/{restore,launch,mod,parse,tests}.rs`, fixtures
+`issei-restore-{lost,lost-dry,lost-stopped,dry-live}.json`; docs
+(USER_GUIDE, DEVELOPER, this plan), CHANGELOG 3.13.1, Cargo.toml,
+Cargo.lock.
 
 3.13.0: `src/sources/issei/restore.rs` (new), `issei/{mod,parse,launch,
 tests}.rs`, `src/main.rs` (the restore at start), fixtures
