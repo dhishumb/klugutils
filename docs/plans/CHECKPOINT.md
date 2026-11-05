@@ -4,6 +4,14 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-11-03)
 
+- **1.16.0 published and installed** (2026-11-04, v1.16.0 = 705a752): saved passwords
+  (`passwords.rs` Keychain FFI / `secret-tool`, `shell/passwords.rs`, `js/passwords.js` in
+  the insert.js source, `<Ctrl-Shift-L>` = `:password-fill`, `ermine://passwords`,
+  `passwords.save`); typed keys no longer reach the log. Never install gnome-keyring on
+  megabox (D-Bus activation made every Chromium wait on an invisible unlock prompt).
+  megabox 184/184 vk+gl. Building: `isolated` (Ermine JS in an isolated world, same-site
+  frames), `bookmark-jump` (labelled bookmark picker).
+
 - **1.15.0 published and installed** (2026-11-04): `]f`/`[f`/`gF` (`frame-focus`),
   scroll/`gi`/`gI`/insert-text follow Chromium's focus chain into frames (cross-site via
   `framemap.rs` + `frames.js`, tags learnt per `FrameSession`), hints in cross-site frames
