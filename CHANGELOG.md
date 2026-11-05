@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.0.4] — 2026-11-05
+
 ### Fixed
 
 - **A build that fails the key check isn't left installed.** When the
