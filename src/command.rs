@@ -87,9 +87,15 @@ pub fn run_with(
 /// Start `bin args…`, both output pipes captured; `input` (None: stdin
 /// closed) is written to its stdin on a thread, which then closes it, so
 /// a child that writes before it reads cannot deadlock us.
-fn spawn(bin: &Path, args: &[&str], input: Option<&[u8]>) -> Result<std::process::Child, Failure> {
+fn spawn(
+    bin: &Path,
+    args: &[&str],
+    input: Option<&[u8]>,
+    env: &[(String, String)],
+) -> Result<std::process::Child, Failure> {
     let mut child = Command::new(bin)
         .args(args)
+        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .stdin(if input.is_some() {
             Stdio::piped()
         } else {
@@ -118,7 +124,7 @@ pub fn run_input(
     cancel: Option<&AtomicBool>,
     cap: usize,
 ) -> (Option<i32>, Result<Output, Failure>) {
-    let mut child = match spawn(bin, args, input) {
+    let mut child = match spawn(bin, args, input, &[]) {
         Ok(c) => c,
         Err(f) => return (None, Err(f)),
     };
@@ -204,10 +210,60 @@ pub fn stream_input(
     cancel: Option<&AtomicBool>,
     sink: &mut dyn FnMut(Pipe, &[u8]),
 ) -> (Option<i32>, Result<(), Failure>) {
-    let mut child = match spawn(bin, args, input) {
-        Ok(c) => c,
-        Err(f) => return (None, Err(f)),
-    };
+    match spawn(bin, args, input, &[]) {
+        Ok(child) => pump(child, Some(Instant::now() + timeout), cancel, false, sink),
+        Err(f) => (None, Err(f)),
+    }
+}
+
+/// `stream_input` for a run that is stopped, not killed (an Issei
+/// launch, 3.12.0): stdin closed, `env` added to the child's
+/// environment, `on_pid` told its pid, and no deadline. When `stop`
+/// turns true the child gets one SIGTERM and is waited for, however long
+/// it takes; it is never sent SIGKILL. A child that ends after the
+/// SIGTERM reports its own exit (0 when it tore down cleanly).
+pub fn stream_term(
+    bin: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    stop: &AtomicBool,
+    on_pid: &mut dyn FnMut(u32),
+    sink: &mut dyn FnMut(Pipe, &[u8]),
+) -> (Option<i32>, Result<(), Failure>) {
+    match spawn(bin, args, None, env) {
+        Ok(child) => {
+            on_pid(child.id());
+            pump(child, None, Some(stop), true, sink)
+        }
+        Err(f) => (None, Err(f)),
+    }
+}
+
+/// Send SIGTERM to `pid` (an Issei launch's `stream_term` child).
+pub fn terminate(pid: u32) {
+    #[cfg(target_os = "macos")]
+    // SAFETY: kill(2) with a pid we started and have not reaped yet.
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGTERM);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = Command::new("/bin/kill")
+            .args(["-TERM", &pid.to_string()])
+            .status();
+    }
+}
+
+/// Read both pipes into `sink` while `child` runs. Past `deadline` it is
+/// killed; when `cancel` turns true it is killed too, or with `term`
+/// sent one SIGTERM and still waited for.
+fn pump(
+    mut child: std::process::Child,
+    deadline: Option<Instant>,
+    cancel: Option<&AtomicBool>,
+    term: bool,
+    sink: &mut dyn FnMut(Pipe, &[u8]),
+) -> (Option<i32>, Result<(), Failure>) {
     let (tx, rx) = mpsc::channel::<(Pipe, Vec<u8>)>();
     let reader = |r: Option<Box<dyn Read + Send>>, pipe: Pipe| {
         let tx = tx.clone();
@@ -241,16 +297,22 @@ pub fn stream_input(
         Pipe::Err,
     );
     drop(tx);
-    let deadline = Instant::now() + timeout;
+    let mut termed = false;
     let ended = loop {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            let _ = child.kill();
-            let _ = child.wait();
-            break Err(Failure::Cancelled);
+            if !term {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(Failure::Cancelled);
+            }
+            if !termed {
+                termed = true;
+                terminate(child.id());
+            }
         }
         match child.try_wait() {
             Ok(Some(st)) => break Ok(st),
-            Ok(None) if Instant::now() < deadline => {
+            Ok(None) if deadline.is_none_or(|d| Instant::now() < d) => {
                 if let Ok((pipe, b)) = rx.recv_timeout(Duration::from_millis(5)) {
                     sink(pipe, &b);
                 }
@@ -380,6 +442,38 @@ mod tests {
         assert_eq!(r, Err(Failure::TimedOut));
         let (code, r) = stream_input(sh, &["-c", "printf x"], None, t, None, &mut |_, _| {});
         assert_eq!((code, r), (Some(0), Ok(())));
+    }
+
+    #[test]
+    fn a_term_stream_sends_sigterm_once_and_waits_for_the_end() {
+        let sh = Path::new("/bin/sh");
+        let stop = AtomicBool::new(false);
+        let mut pid = 0;
+        let mut got = String::new();
+        // It traps TERM, says so, takes a while and exits 0 on its own:
+        // nothing kills it, and its environment has what was given.
+        let script = "trap 'echo got-term; sleep 0.3; echo done; exit 0' TERM; \
+                      echo \"up $PLUCK_T\"; while :; do sleep 0.05; done";
+        let started = Instant::now();
+        std::thread::scope(|s| {
+            let stop = &stop;
+            s.spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                stop.store(true, Ordering::Relaxed);
+            });
+            let (code, r) = stream_term(
+                sh,
+                &["-c", script],
+                &[("PLUCK_T".to_string(), "fake-1".to_string())],
+                stop,
+                &mut |p| pid = p,
+                &mut |_, b| got.push_str(&String::from_utf8_lossy(b)),
+            );
+            assert_eq!((code, r), (Some(0), Ok(())));
+        });
+        assert!(pid > 0);
+        assert_eq!(got, "up fake-1\ngot-term\ndone\n");
+        assert!(started.elapsed() >= Duration::from_millis(600));
     }
 
     #[test]

@@ -36,6 +36,7 @@ pub struct Form {
     containers: Option<String>,
     kludge: Option<String>,
     kludge_profile: Option<String>,
+    issei: Option<String>,
     copy: Option<String>,
     slot: Option<String>,
 }
@@ -270,6 +271,17 @@ impl Form {
         ) {
             cfg.kludge_hotkey = v.clone();
             commit_hotkey(e, |c| c.kludge_hotkey = v);
+        }
+        if let Some(v) = hotkey_row_inner(
+            ui,
+            "Show Issei",
+            &mut self.issei,
+            &cfg.issei_hotkey,
+            "empty = off · Ctrl+Shift+i  (needs the issei CLI)",
+            true,
+        ) {
+            cfg.issei_hotkey = v.clone();
+            commit_hotkey(e, |c| c.issei_hotkey = v);
         }
         if let Some(v) = hotkey_row(
             ui,

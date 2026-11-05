@@ -56,6 +56,8 @@ pub enum Event {
     ShowContainers,
     /// Open the panel straight into Kludge (`kludge_hotkey`).
     ShowKludge,
+    /// Open the panel straight into Issei (`issei_hotkey`, 3.12.0).
+    ShowIssei,
     /// Open the Import curl form (`pluck import-curl`, 3.11.0) on the
     /// newest curl command on the clipboard.
     ImportCurl,
@@ -158,6 +160,11 @@ fn run_daemon() {
     notes::init();
     ipc::serve();
     launchagent::sync_on_startup();
+    // An Issei launch is the daemon's child: launchd's SIGTERM (logout,
+    // `pluck daemon restart`) stops it first, so its .env files go back.
+    if sources::issei::detect().is_some() {
+        sources::issei::launch::install_term_handler();
+    }
     // The synthesized paste keystroke needs the Accessibility grant. When
     // that mode is on, ask now (the system dialog) rather than silently
     // dropping the first paste.
@@ -251,6 +258,7 @@ fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
         | Event::ShowTatami
         | Event::ShowContainers
         | Event::ShowKludge
+        | Event::ShowIssei
         | Event::ImportCurl
         | Event::Menu
             if !visible =>
@@ -321,6 +329,7 @@ pub fn reload_config() {
         || old.tatami_hotkey != new.tatami_hotkey
         || old.containers_hotkey != new.containers_hotkey
         || old.kludge_hotkey != new.kludge_hotkey
+        || old.issei_hotkey != new.issei_hotkey
         || old.copy_hotkey != new.copy_hotkey
         || old.slot_modifier != new.slot_modifier;
     // Also retry when registration had failed (another app held a chord).
@@ -503,6 +512,15 @@ fn bindings(cfg: &config::Config) -> Vec<(String, Event)> {
             say!("kludge_hotkey {kludge} not registered: no kludge CLI was found");
         }
     }
+    // Off unless set; and only with an Issei CLI to run.
+    let issei = cfg.issei_hotkey.trim();
+    if !issei.is_empty() {
+        if sources::issei::detect().is_some() {
+            out.push((normalize_accel(issei), Event::ShowIssei));
+        } else {
+            say!("issei_hotkey {issei} not registered: no issei CLI was found");
+        }
+    }
     let slot_mod = normalize_accel(&cfg.slot_modifier);
     for n in 1..=9usize {
         out.push((format!("{slot_mod}+{n}"), Event::PasteSlot(n - 1)));
@@ -629,6 +647,8 @@ pub fn reload_hotkeys() {
 /// Terminate the process unconditionally.
 pub fn quit_now() -> ! {
     say!("quit_now");
+    // A running Issei launch tears down and puts its .env files back.
+    sources::issei::launch::stop_all(sources::issei::launch::EXIT_GRACE);
     launchagent::before_quit();
     log::flush();
     platform::exit_now()

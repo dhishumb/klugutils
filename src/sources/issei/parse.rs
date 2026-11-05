@@ -1,0 +1,906 @@
+//! Issei's CLI output (1.4.0's program contract, measured with 1.5.0 on
+//! 2026-11-04) turned into rows, details and run lines. Every parser is
+//! pure; the fixtures under `../testdata/issei-*` are real output from a
+//! scratch store (`ISSEI_HOME`, `HOME` in a scratch dir) holding two fake
+//! projects with fake values, the scratch path replaced by
+//! `/Users/me/src`.
+//!
+//! Data is on stdout, messages on stderr; `--json` prints one pretty
+//! value (`launch --json` one event per line); exit 1 is the thing
+//! failed, 2 a usage error (clap's `unrecognized …`, an older Issei).
+
+use std::collections::BTreeMap;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::sources::env::EnvEntry;
+
+/// The first Issei with the verbs the source needs (`--json`, `env`,
+/// `launch --json` that stops on SIGTERM).
+pub const NEWEST_NEEDED: (u32, u32, u32) = (1, 4, 0);
+/// What an older Issei's usage error (or `--version`) turns into.
+pub const NEEDS_NEWER: &str = "needs a newer Issei (1.4.0 or later)";
+/// What a secret value is until revealed (Issei's own mask).
+pub const ISSEI_MASK: &str = "********";
+/// The envs, in Issei's order.
+pub const ENVS: [&str; 4] = ["local", "dev", "qa", "prod"];
+/// The launch modes, in the order the Run level offers them.
+pub const MODES: [&str; 3] = ["run", "debug", "test"];
+
+/// `issei --version`: `issei 1.5.0`.
+pub fn version(text: &str) -> Option<(u32, u32, u32)> {
+    let v = text.split_whitespace().nth(1)?;
+    let mut parts = v.split(['.', '-', '+']).map(|p| p.parse::<u32>().ok());
+    Some((parts.next()??, parts.next()??, parts.next()??))
+}
+
+/// One project of `list --json`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Project {
+    pub slug: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub root: String,
+    #[serde(default)]
+    pub apps: Vec<App>,
+}
+
+/// One app of a project.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct App {
+    pub id: String,
+    #[serde(default)]
+    pub dir: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub env_target: Option<String>,
+    #[serde(default)]
+    pub sample: Option<String>,
+    #[serde(default)]
+    pub port_key: Option<String>,
+    /// By env: a number, a string the store holds that is not one, or null.
+    #[serde(default)]
+    pub ports: BTreeMap<String, Value>,
+    #[serde(default)]
+    pub run: Vec<String>,
+    #[serde(default)]
+    pub test: Vec<String>,
+    #[serde(default)]
+    pub debug: Vec<String>,
+    #[serde(default)]
+    pub debug_pre: Vec<String>,
+    #[serde(default)]
+    pub debug_kind: Option<String>,
+    #[serde(default)]
+    pub debug_program: Option<String>,
+    #[serde(default)]
+    pub required_keys: Vec<String>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+pub fn projects(json: &str) -> Result<Vec<Project>, String> {
+    serde_json::from_str(json).map_err(|e| format!("list: {e}"))
+}
+
+impl App {
+    /// The port in `env`, as words (`4517`, `-`).
+    pub fn port(&self, env: &str) -> String {
+        match self.ports.get(env) {
+            Some(Value::Number(n)) => n.to_string(),
+            Some(Value::String(s)) if !s.is_empty() => s.clone(),
+            _ => "-".into(),
+        }
+    }
+
+    /// The row's hint: `node · service · 4517` (the local port).
+    pub fn hint(&self) -> String {
+        let mut v = vec![self.kind.clone(), self.role.clone()];
+        let port = self.port("local");
+        if port != "-" {
+            v.push(port);
+        }
+        if !self.enabled {
+            v.push("off".into());
+        }
+        v.retain(|s| !s.is_empty());
+        v.join(" · ")
+    }
+
+    /// Its detail view, from the listing (no call).
+    pub fn text(&self, project: &Project, home: Option<&std::path::Path>) -> String {
+        let argv = |a: &[String]| {
+            if a.is_empty() {
+                "-".to_string()
+            } else {
+                crate::terminal::shell_line(a)
+            }
+        };
+        let opt = |o: &Option<String>| o.clone().filter(|s| !s.is_empty()).unwrap_or("-".into());
+        let mut t = format!(
+            "{} · {}\n\n\
+             kind        {}\n\
+             role        {}\n\
+             enabled     {}\n\
+             dir         {}\n\
+             .env        {}\n\
+             sample      {}\n\
+             port key    {}\n\
+             ports       {}\n\n\
+             run         {}\n\
+             test        {}\n\
+             debug       {}\n",
+            project.slug,
+            self.id,
+            self.kind,
+            self.role,
+            if self.enabled { "yes" } else { "no" },
+            if self.dir.is_empty() || self.dir == "." {
+                tilde(&project.root, home)
+            } else {
+                format!("{}/{}", tilde(&project.root, home), self.dir)
+            },
+            opt(&self.env_target),
+            opt(&self.sample),
+            opt(&self.port_key),
+            ENVS.iter()
+                .map(|e| format!("{e} {}", self.port(e)))
+                .collect::<Vec<_>>()
+                .join(" · "),
+            argv(&self.run),
+            argv(&self.test),
+            argv(&self.debug),
+        );
+        if !self.debug_pre.is_empty() {
+            t.push_str(&format!("debug pre   {}\n", argv(&self.debug_pre)));
+        }
+        if let Some(k) = self.debug_kind.as_ref().filter(|k| !k.is_empty()) {
+            t.push_str(&format!("debug kind  {k}\n"));
+        }
+        if let Some(p) = self.debug_program.as_ref().filter(|p| !p.is_empty()) {
+            t.push_str(&format!("debug prog  {p}\n"));
+        }
+        t.push_str(&format!(
+            "\nrequired    {}\n",
+            if self.required_keys.is_empty() {
+                "-".to_string()
+            } else {
+                self.required_keys.join(", ")
+            }
+        ));
+        t
+    }
+}
+
+/// `path` with the home directory as `~`.
+pub fn tilde(path: &str, home: Option<&std::path::Path>) -> String {
+    match home.map(|h| h.to_string_lossy().into_owned()) {
+        Some(h) if !h.is_empty() && (path == h || path.starts_with(&format!("{h}/"))) => {
+            format!("~{}", &path[h.len()..])
+        }
+        _ => path.to_string(),
+    }
+}
+
+/// One row of `env show --json`: `{app, env, key, value, secret, masked}`.
+#[derive(Deserialize)]
+struct EnvRow {
+    app: String,
+    env: String,
+    key: String,
+    #[serde(default)]
+    value: String,
+    #[serde(default)]
+    secret: bool,
+    #[serde(default)]
+    masked: bool,
+}
+
+/// Where a key of `app` in `env` sits in its project's values.
+pub fn part(env: &str, app: &str) -> String {
+    format!("{env}/{app}")
+}
+
+/// `env show <slug> [--app a] [--env e] [--reveal] --json`, as entries
+/// of the project's scope (`part` = `<env>/<app>`), in Issei's order.
+pub fn env_entries(json: &str) -> Result<Vec<EnvEntry>, String> {
+    let rows: Vec<EnvRow> = serde_json::from_str(json).map_err(|e| format!("env show: {e}"))?;
+    Ok(rows
+        .into_iter()
+        .map(|r| EnvEntry {
+            part: part(&r.env, &r.app),
+            key: r.key,
+            hide: r.masked || r.secret,
+            value: r.value,
+            secret: r.secret,
+            masked: r.masked,
+        })
+        .collect())
+}
+
+/// `env set` and `env unset` print one line on stdout
+/// (`demo-shop/demo-api qa K: created`, `…: removed K`): the footer's.
+pub fn said(stdout: &str) -> Option<String> {
+    stdout
+        .lines()
+        .map(str::trim)
+        .rfind(|l| !l.is_empty())
+        .map(str::to_string)
+}
+
+/// One saved run profile of `profile list --json`.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Profile {
+    pub name: String,
+    #[serde(default)]
+    pub env: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub apps: Vec<Value>,
+}
+
+pub fn profiles(json: &str) -> Result<Vec<Profile>, String> {
+    serde_json::from_str(json).map_err(|e| format!("profile list: {e}"))
+}
+
+impl Profile {
+    /// `local · run · 1 app`.
+    pub fn hint(&self) -> String {
+        let n = self.apps.len();
+        format!(
+            "{} · {} · {n} app{}",
+            self.env,
+            self.mode,
+            if n == 1 { "" } else { "s" }
+        )
+    }
+}
+
+/// A story of `story list --json` (and `story show --json`, which adds
+/// the text, the notes and the transcript's size).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Story {
+    pub key: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub issue_type: Option<String>,
+    #[serde(default)]
+    pub repos: Vec<Repo>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub notes: Option<String>,
+    #[serde(default)]
+    pub transcript_lines: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Repo {
+    pub project: String,
+    #[serde(default)]
+    pub root: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+}
+
+pub fn stories(json: &str) -> Result<Vec<Story>, String> {
+    serde_json::from_str(json).map_err(|e| format!("story list: {e}"))
+}
+
+pub fn story(json: &str) -> Result<Story, String> {
+    serde_json::from_str(json).map_err(|e| format!("story show: {e}"))
+}
+
+impl Story {
+    /// The row's hint: `state · status` (the state alone without one).
+    pub fn hint(&self) -> String {
+        match self.status.as_deref().filter(|s| !s.is_empty()) {
+            Some(s) => format!("{} · {s}", self.state),
+            None => self.state.clone(),
+        }
+    }
+
+    /// `story show`, readable.
+    pub fn text(&self, home: Option<&std::path::Path>) -> String {
+        let opt = |o: &Option<String>| o.clone().filter(|s| !s.is_empty()).unwrap_or("-".into());
+        let mut t = format!(
+            "{}  {}\n\n\
+             state       {}\n\
+             status      {}\n\
+             type        {}\n\
+             source      {}\n\
+             url         {}\n",
+            self.key,
+            self.summary,
+            self.state,
+            opt(&self.status),
+            opt(&self.issue_type),
+            self.source,
+            opt(&self.url),
+        );
+        if self.repos.is_empty() {
+            t.push_str("repos       none yet\n");
+        }
+        for (i, r) in self.repos.iter().enumerate() {
+            t.push_str(&format!(
+                "{}{}  {}  {}\n",
+                if i == 0 {
+                    "repos       "
+                } else {
+                    "            "
+                },
+                r.project,
+                tilde(&r.root, home),
+                r.branch.as_deref().unwrap_or("(no branch)")
+            ));
+        }
+        if let Some(n) = self.transcript_lines {
+            t.push_str(&format!("transcript  {n} line(s)\n"));
+        }
+        if let Some(d) = self.description.as_deref().filter(|d| !d.trim().is_empty()) {
+            t.push_str(&format!("\n{}\n", d.trim_end()));
+        }
+        if let Some(n) = self.notes.as_deref().filter(|n| !n.trim().is_empty()) {
+            t.push_str(&format!("\nnotes\n{}\n", n.trim_end()));
+        }
+        t
+    }
+}
+
+/// `lint --json`: `{findings: [...], errors: n}` (exit 1 when errors).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Lint {
+    #[serde(default)]
+    pub findings: Vec<Finding>,
+    #[serde(default)]
+    pub errors: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Finding {
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub app: Option<String>,
+    #[serde(default)]
+    pub env: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub detail: String,
+}
+
+pub fn lint(json: &str) -> Result<Lint, String> {
+    serde_json::from_str(json).map_err(|e| format!("lint: {e}"))
+}
+
+impl Lint {
+    /// Errors first, then warnings, each in Issei's order.
+    pub fn sorted(&self) -> Vec<&Finding> {
+        let mut v: Vec<&Finding> = self.findings.iter().collect();
+        v.sort_by_key(|f| f.severity != "error");
+        v
+    }
+
+    /// `2 errors · 3 warnings`, `clean`.
+    pub fn tally(&self) -> String {
+        let warns = self.findings.len() - self.errors.min(self.findings.len());
+        let n = |c: usize, w: &str| format!("{c} {w}{}", if c == 1 { "" } else { "s" });
+        match (self.errors, warns) {
+            (0, 0) => "clean".into(),
+            (e, 0) => n(e, "error"),
+            (0, w) => n(w, "warning"),
+            (e, w) => format!("{} · {}", n(e, "error"), n(w, "warning")),
+        }
+    }
+}
+
+impl Finding {
+    /// `error  demo-shop/demo-api/qa API_TOKEN: blank (detail)`.
+    pub fn line(&self) -> String {
+        let mut place = self.project.clone();
+        for p in [&self.app, &self.env].into_iter().flatten() {
+            place.push('/');
+            place.push_str(p);
+        }
+        if let Some(k) = &self.key {
+            place.push(' ');
+            place.push_str(k);
+        }
+        let label = if self.label.is_empty() {
+            &self.kind
+        } else {
+            &self.label
+        };
+        let detail = if self.detail.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", self.detail)
+        };
+        format!("{:<5}  {place}: {label}{detail}", self.severity)
+    }
+
+    /// Its detail view.
+    pub fn text(&self) -> String {
+        let opt = |o: &Option<String>| o.clone().unwrap_or("-".into());
+        let mut t = format!(
+            "{}\n\n\
+             severity    {}\n\
+             kind        {}\n\
+             project     {}\n\
+             app         {}\n\
+             env         {}\n\
+             key         {}\n",
+            self.line(),
+            self.severity,
+            self.kind,
+            self.project,
+            opt(&self.app),
+            opt(&self.env),
+            opt(&self.key),
+        );
+        if !self.detail.is_empty() {
+            t.push_str(&format!("detail      {}\n", self.detail));
+        }
+        if let (Some(app), Some(env)) = (&self.app, &self.env) {
+            t.push_str(&format!(
+                "\nEnv › {} › {env} › {app} has the key (Enter edits it there).\n",
+                self.project
+            ));
+        }
+        t
+    }
+}
+
+/// `doctor --json`, readable: the local model servers, the ACP command,
+/// Kludge's store, the agent, the verdict.
+pub fn doctor_text(json: &str) -> Result<String, String> {
+    let v: Value = serde_json::from_str(json).map_err(|e| format!("doctor: {e}"))?;
+    let s = |v: &Value| v.as_str().unwrap_or("").to_string();
+    let mut t = String::from("local model servers\n");
+    let servers = v["servers"].as_array().cloned().unwrap_or_default();
+    if servers.is_empty() {
+        t.push_str("  none set\n");
+    }
+    for srv in &servers {
+        let what = if srv["ok"].as_bool() == Some(true) {
+            let n = srv["models"].as_array().map_or(0, Vec::len);
+            format!("{n} model(s)")
+        } else {
+            format!("down: {}", super::super::cli::one_line(&s(&srv["error"])))
+        };
+        t.push_str(&format!(
+            "  {:<10} {:<28} {what}\n",
+            s(&srv["name"]),
+            s(&srv["url"])
+        ));
+    }
+    let acp = &v["acp"];
+    let command = acp["command"]
+        .as_array()
+        .map(|a| a.iter().map(s).collect::<Vec<_>>().join(" "))
+        .unwrap_or_default();
+    let path = match acp["path"].as_str() {
+        Some(p) => p.to_string(),
+        None => "not found".into(),
+    };
+    t.push_str(&format!("acp command   {command}   {path}\n"));
+    t.push_str(&match &v["kludge"] {
+        Value::Null => "kludge store  none (fine: nothing needs it)\n".to_string(),
+        k => format!(
+            "kludge store  {}   {} repo(s) indexed\n",
+            s(&k["path"]),
+            k["repos"].as_u64().unwrap_or(0)
+        ),
+    });
+    t.push_str(&format!("work: agent   {}\n", s(&v["agent"])));
+    let verdict = &v["verdict"];
+    let action = s(&verdict["action"]);
+    let to = match verdict["to"].as_str() {
+        Some(to) if action == "set" => format!(" {to}"),
+        _ => String::new(),
+    };
+    let applied = if verdict["applied"].as_bool() == Some(true) {
+        " (applied)"
+    } else {
+        ""
+    };
+    t.push_str(&format!(
+        "\n→ {action}{to}{applied}: {}\n",
+        s(&verdict["why"])
+    ));
+    Ok(t)
+}
+
+/// One line of `launch --json`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Event {
+    Preflight {
+        level: String,
+        app: Option<String>,
+        text: String,
+    },
+    Planned {
+        apps: Vec<(String, Option<u64>)>,
+    },
+    Env {
+        app: String,
+        backed_up: bool,
+    },
+    Pre {
+        app: String,
+        phase: String,
+        ok: Option<bool>,
+    },
+    Spawned {
+        app: String,
+        pid: u64,
+    },
+    Output {
+        app: String,
+        stderr: bool,
+        line: String,
+    },
+    Up {
+        app: String,
+    },
+    Done {
+        app: String,
+    },
+    Exited {
+        app: String,
+        code: Option<i64>,
+        signal: Option<i64>,
+    },
+    Fail {
+        app: String,
+        reason: String,
+    },
+    AllUp,
+    Teardown {
+        reason: String,
+        culprits: Vec<String>,
+    },
+    Stopping {
+        signal: String,
+    },
+    LaunchJson {
+        path: String,
+    },
+    Down {
+        restored: u64,
+        errors: Vec<String>,
+    },
+    /// A `type` this Pluck does not know (a newer Issei's).
+    Other(String),
+}
+
+/// A line of `launch --json`; None when it is not an event (not JSON,
+/// no `type`).
+pub fn event(line: &str) -> Option<Event> {
+    let v: Value = serde_json::from_str(line.trim()).ok()?;
+    let s = |k: &str| v[k].as_str().unwrap_or("").to_string();
+    let o = |k: &str| v[k].as_str().map(str::to_string);
+    let strings = |k: &str| {
+        v[k].as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    Some(match v["type"].as_str()? {
+        "preflight" => Event::Preflight {
+            level: s("level"),
+            app: o("app"),
+            text: s("text"),
+        },
+        "planned" => Event::Planned {
+            apps: v["apps"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|x| {
+                            (
+                                x["app"].as_str().unwrap_or("").to_string(),
+                                x["port"].as_u64(),
+                            )
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+        },
+        "env" => Event::Env {
+            app: s("app"),
+            backed_up: v["backed_up"].as_bool().unwrap_or(false),
+        },
+        "pre" => Event::Pre {
+            app: s("app"),
+            phase: s("phase"),
+            ok: v["ok"].as_bool(),
+        },
+        "spawned" => Event::Spawned {
+            app: s("app"),
+            pid: v["pid"].as_u64().unwrap_or(0),
+        },
+        "output" => Event::Output {
+            app: s("app"),
+            stderr: v["stream"].as_str() == Some("stderr"),
+            line: s("line"),
+        },
+        "up" => Event::Up { app: s("app") },
+        "done" => Event::Done { app: s("app") },
+        "exited" => Event::Exited {
+            app: s("app"),
+            code: v["code"].as_i64(),
+            signal: v["signal"].as_i64(),
+        },
+        "fail" => Event::Fail {
+            app: s("app"),
+            reason: s("reason"),
+        },
+        "all_up" => Event::AllUp,
+        "teardown" => Event::Teardown {
+            reason: s("reason"),
+            culprits: strings("culprits"),
+        },
+        "stopping" => Event::Stopping {
+            signal: s("signal"),
+        },
+        "launch_json" => Event::LaunchJson { path: s("path") },
+        "down" => Event::Down {
+            restored: v["restored"].as_u64().unwrap_or(0),
+            errors: strings("errors"),
+        },
+        other => Event::Other(other.to_string()),
+    })
+}
+
+/// `1 file restored`, `2 files restored`, `no file restored`.
+pub fn restored_words(n: u64) -> String {
+    match n {
+        0 => "no file restored".into(),
+        1 => "1 file restored".into(),
+        n => format!("{n} files restored"),
+    }
+}
+
+/// What a run line of `event` reads as: its text and whether it is dim
+/// (`w`: the app column's width).
+pub fn event_line(ev: &Event, w: usize) -> (String, bool) {
+    let col = |app: &str| format!("{app:<w$}");
+    match ev {
+        Event::Preflight { level, app, text } => (
+            format!("{level:<5}  {}  {text}", col(app.as_deref().unwrap_or(""))),
+            false,
+        ),
+        Event::Planned { apps } => (
+            format!(
+                "starting  {}",
+                apps.iter()
+                    .map(|(a, p)| match p {
+                        Some(p) => format!("{a}:{p}"),
+                        None => a.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("  ")
+            ),
+            false,
+        ),
+        Event::Env { app, backed_up } => (
+            format!(
+                "{}  .env written{}",
+                col(app),
+                if *backed_up {
+                    " (the original kept aside)"
+                } else {
+                    ""
+                }
+            ),
+            true,
+        ),
+        Event::Pre { app, phase, ok } => match (phase.as_str(), ok) {
+            ("done", Some(false)) => (format!("{}  pre-step failed", col(app)), false),
+            ("done", _) => (format!("{}  pre-step done", col(app)), true),
+            _ => (format!("{}  pre-step running", col(app)), true),
+        },
+        Event::Spawned { app, pid } => (format!("{}  started (pid {pid})", col(app)), true),
+        Event::Output { app, stderr, line } => {
+            let bar = if *stderr { "!" } else { "|" };
+            (format!("{} {bar} {line}", col(app)), *stderr)
+        }
+        Event::Up { app } => (format!("{}  up", col(app)), false),
+        Event::Done { app } => (format!("{}  done", col(app)), false),
+        Event::Exited { app, code, signal } => (
+            format!(
+                "{}  exited ({})",
+                col(app),
+                match (code, signal) {
+                    (Some(c), _) => format!("code {c}"),
+                    (None, Some(s)) => format!("signal {s}"),
+                    (None, None) => "no status".into(),
+                }
+            ),
+            true,
+        ),
+        Event::Fail { app, reason } => (format!("fail {app}: {reason}"), false),
+        Event::AllUp => ("all up".into(), false),
+        Event::Teardown { reason, culprits } => (
+            format!(
+                "tearing down: {reason}{}",
+                if culprits.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", culprits.join(", "))
+                }
+            ),
+            reason == "stopped",
+        ),
+        Event::Stopping { signal } => (format!("stopping ({signal})"), true),
+        Event::LaunchJson { path } => (format!("wrote {path}"), true),
+        Event::Down { restored, errors } => (
+            format!(
+                "torn down · {}{}",
+                restored_words(*restored),
+                if errors.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · errors: {}", errors.join("; "))
+                }
+            ),
+            false,
+        ),
+        Event::Other(t) => (format!("({t})"), true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LIST: &str = include_str!("../testdata/issei-list.json");
+    const ENV_SHOW: &str = include_str!("../testdata/issei-env-show.json");
+    const PROFILES: &str = include_str!("../testdata/issei-profile-list.json");
+    const STORIES: &str = include_str!("../testdata/issei-story-list.json");
+    const STORY: &str = include_str!("../testdata/issei-story-show.json");
+    const LINT: &str = include_str!("../testdata/issei-lint.json");
+    const DOCTOR: &str = include_str!("../testdata/issei-doctor.json");
+    const LAUNCH: &str = include_str!("../testdata/issei-launch.jsonl");
+
+    #[test]
+    fn the_version_is_read_from_its_line() {
+        assert_eq!(version("issei 1.5.0\n"), Some((1, 5, 0)));
+        assert_eq!(version("issei 1.4.0-rc.1"), Some((1, 4, 0)));
+        assert_eq!(version("issei"), None);
+        assert!(version("issei 1.3.2").unwrap() < NEWEST_NEEDED);
+    }
+
+    #[test]
+    fn projects_and_their_apps_read_as_rows_and_a_detail() {
+        let p = projects(LIST).unwrap();
+        assert_eq!(
+            p.iter().map(|p| p.slug.as_str()).collect::<Vec<_>>(),
+            ["demo-shop", "demo-web"]
+        );
+        let api = &p[0].apps[0];
+        assert_eq!(api.id, "demo-api");
+        assert_eq!(api.hint(), "node · service · 4517");
+        let home = std::path::Path::new("/Users/me");
+        let t = api.text(&p[0], Some(home));
+        assert!(t.contains("dir         ~/src/demo-shop/api"), "{t}");
+        assert!(t.contains("ports       local 4517 · dev 4517 · qa 4517 · prod 4517"));
+        assert!(t.contains("run         npm run start"));
+        assert!(t.contains("debug       node '--inspect=127.0.0.1:{debug_port}' server.js"));
+        assert!(t.contains("required    PORT"));
+        assert_eq!(tilde("/Users/me/src/x", Some(home)), "~/src/x");
+        assert_eq!(tilde("/Users/meme/x", Some(home)), "/Users/meme/x");
+    }
+
+    #[test]
+    fn env_rows_become_entries_of_the_project_masked_as_issei_says() {
+        let e = env_entries(ENV_SHOW).unwrap();
+        let token = e
+            .iter()
+            .find(|x| x.part == "local/demo-api" && x.key == "API_TOKEN")
+            .unwrap();
+        assert!(token.secret && token.masked && token.hide);
+        assert_eq!(token.value, ISSEI_MASK);
+        let port = e.iter().find(|x| x.key == "PORT").unwrap();
+        assert_eq!((port.value.as_str(), port.hide), ("4517", false));
+        assert_eq!(
+            said("demo-shop/demo-api qa K: created\n").as_deref(),
+            Some("demo-shop/demo-api qa K: created")
+        );
+    }
+
+    #[test]
+    fn profiles_stories_lint_and_doctor_read() {
+        let p = profiles(PROFILES).unwrap();
+        assert_eq!(p[1].name, "shop-local");
+        assert_eq!(p[1].hint(), "local · run · 1 app");
+        let s = stories(STORIES).unwrap();
+        assert_eq!((s[0].key.as_str(), s[0].hint().as_str()), ("DEMO-1", "new"));
+        let full = story(STORY).unwrap();
+        let t = full.text(Some(std::path::Path::new("/Users/me")));
+        assert!(t.starts_with("DEMO-1  Add a fake refund endpoint\n"), "{t}");
+        assert!(t.contains("repos       demo-shop  ~/src/demo-shop  (no branch)"));
+        assert!(t.contains("transcript  0 line(s)"));
+        assert!(t.contains("The demo API needs a fake refund route"));
+        let l = lint(LINT).unwrap();
+        assert_eq!(l.errors, 6);
+        assert_eq!(l.tally(), "6 errors · 9 warnings");
+        let sorted = l.sorted();
+        assert!(sorted[..6].iter().all(|f| f.severity == "error"));
+        assert!(
+            sorted[0]
+                .line()
+                .starts_with("error  demo-shop/demo-api/local PORT: duplicate port (")
+        );
+        let blank = sorted
+            .iter()
+            .find(|f| f.kind == "blank" && f.env.as_deref() == Some("prod"))
+            .unwrap();
+        assert_eq!(
+            blank.line(),
+            "warn   demo-shop/demo-api/prod API_TOKEN: blank"
+        );
+        assert_eq!(
+            lint(r#"{"findings":[],"errors":0}"#).unwrap().tally(),
+            "clean"
+        );
+        let d = doctor_text(DOCTOR).unwrap();
+        assert!(
+            d.contains("aalpaca    http://127.0.0.1:11435       8 model(s)"),
+            "{d}"
+        );
+        assert!(d.contains("acp command   copilot --acp   /opt/homebrew/bin/copilot"));
+        assert!(d.contains("kludge store  none"));
+        assert!(d.contains("→ keep: a local server answers"));
+    }
+
+    #[test]
+    fn launch_events_read_as_run_lines() {
+        let evs: Vec<Event> = LAUNCH.lines().filter_map(event).collect();
+        assert_eq!(evs.len(), LAUNCH.lines().count(), "every line is an event");
+        let lines: Vec<String> = evs.iter().map(|e| event_line(e, 8).0).collect();
+        assert_eq!(lines[0], "starting  demo-api:4517");
+        assert!(lines.contains(&"demo-api | demo api listening on 127.0.0.1:4517".to_string()));
+        assert!(lines.contains(&"demo-api ! a line on stderr".to_string()));
+        assert!(lines.contains(&"demo-api  up".to_string()));
+        assert!(lines.contains(&"all up".to_string()));
+        assert!(lines.contains(&"stopping (SIGTERM)".to_string()));
+        assert_eq!(lines.last().unwrap(), "torn down · 1 file restored");
+        assert_eq!(event("not json"), None);
+        assert_eq!(
+            event(r#"{"type":"bloom"}"#),
+            Some(Event::Other("bloom".into()))
+        );
+        assert_eq!(restored_words(2), "2 files restored");
+    }
+}

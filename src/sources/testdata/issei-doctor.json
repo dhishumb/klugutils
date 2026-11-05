@@ -1,0 +1,53 @@
+{
+  "acp": {
+    "command": [
+      "copilot",
+      "--acp"
+    ],
+    "path": "/opt/homebrew/bin/copilot"
+  },
+  "agent": "auto",
+  "kludge": null,
+  "servers": [
+    {
+      "error": null,
+      "models": [
+        "qwen3-32b",
+        "llama3.2-1b",
+        "llama3.1-8b",
+        "gemma4-31b",
+        "nomic-embed-text",
+        "qwen3-30b-a3b",
+        "llama3.1-8b-long",
+        "whisper-large-v3-turbo"
+      ],
+      "name": "aalpaca",
+      "ok": true,
+      "url": "http://127.0.0.1:11435"
+    },
+    {
+      "error": null,
+      "models": [
+        "qwen2.5vl:7b",
+        "qwen3:4b",
+        "llama3.2:3b",
+        "qwen3:30b-a3b",
+        "llama3.2:1b",
+        "llama3.1:8b",
+        "nomic-embed-text:latest",
+        "mistral-medium-3.5:128b-q4_K_M",
+        "gemma4:31b",
+        "qwen3:32b"
+      ],
+      "name": "ollama",
+      "ok": true,
+      "url": "http://127.0.0.1:11434"
+    }
+  ],
+  "verdict": {
+    "action": "keep",
+    "applied": false,
+    "to": null,
+    "why": "a local server answers and the ACP command is there: auto tries the server first"
+  }
+}

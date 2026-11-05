@@ -1,0 +1,1250 @@
+//! The Issei source against a fake `issei` (no process is started) that
+//! answers from the fixtures measured on a scratch store, and the live
+//! tests against the real Issei on a scratch store (`#[ignore]`).
+
+use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+
+use super::*;
+use crate::command::{Failure, Output};
+
+const LIST: &str = include_str!("../testdata/issei-list.json");
+const ENV_SHOW: &str = include_str!("../testdata/issei-env-show.json");
+const ENV_REVEAL: &str = include_str!("../testdata/issei-env-show-reveal.json");
+const PROFILES: &str = include_str!("../testdata/issei-profile-list.json");
+const STORIES: &str = include_str!("../testdata/issei-story-list.json");
+const STORY: &str = include_str!("../testdata/issei-story-show.json");
+const LINT: &str = include_str!("../testdata/issei-lint.json");
+const DOCTOR: &str = include_str!("../testdata/issei-doctor.json");
+const HELP: &str = include_str!("../testdata/issei-help.txt");
+const LAUNCH: &str = include_str!("../testdata/issei-launch.jsonl");
+const LAUNCH_FAIL: &str = include_str!("../testdata/issei-launch-fail.jsonl");
+const LAUNCH_WARN: &str = include_str!("../testdata/issei-launch-warn.jsonl");
+const LAUNCH_WARN_ERR: &str = include_str!("../testdata/issei-launch-warn.txt");
+const UNKNOWN_VERB: &str = include_str!("../testdata/issei-unknown-verb.txt");
+
+/// Answers by the call's first words; records every call, what went to
+/// stdin and a launch's environment. `old`: an Issei that knows none of
+/// the 1.4.0 verbs (clap's usage error), `version` what it says it is. A launch streams the measured JSONL up to
+/// `all_up` and the rest once it is stopped; `demo-web` is refused for
+/// pre-flight warnings unless `--force`, a `qa` launch dies.
+pub struct Fake {
+    pub calls: Mutex<Vec<Vec<String>>>,
+    pub inputs: Mutex<Vec<(Vec<String>, String)>>,
+    pub envs: Mutex<Vec<Vec<(String, String)>>>,
+    pub old: bool,
+    pub version: &'static str,
+    /// `lint` answers clean.
+    pub clean: std::sync::atomic::AtomicBool,
+}
+
+fn out(code: i32, text: &str) -> (Option<i32>, Result<Output, Failure>) {
+    (
+        Some(code),
+        Ok(Output {
+            text: text.to_string(),
+            truncated: false,
+            stderr: String::new(),
+        }),
+    )
+}
+
+fn fail(code: i32, stderr: &str) -> (Option<i32>, Result<Output, Failure>) {
+    (Some(code), Err(Failure::Exit(stderr.to_string())))
+}
+
+/// `env show`'s fixture rows for `--app` / `--env`.
+fn env_rows(json: &str, a: &[&str]) -> String {
+    let flag = |f: &str| a.iter().position(|x| *x == f).and_then(|i| a.get(i + 1));
+    let rows: Vec<serde_json::Value> = serde_json::from_str(json).unwrap();
+    let kept: Vec<serde_json::Value> = rows
+        .into_iter()
+        .filter(|r| flag("--app").is_none_or(|v| r["app"] == **v))
+        .filter(|r| flag("--env").is_none_or(|v| r["env"] == **v))
+        .collect();
+    serde_json::Value::Array(kept).to_string()
+}
+
+impl Runner for Fake {
+    fn run_in(
+        &self,
+        args: &[String],
+        input: Option<&[u8]>,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> (Option<i32>, Result<Output, Failure>) {
+        if let Some(i) = input {
+            self.inputs
+                .lock()
+                .unwrap()
+                .push((args.to_vec(), String::from_utf8_lossy(i).into_owned()));
+        }
+        self.run(args, timeout, cancel)
+    }
+
+    fn run(
+        &self,
+        args: &[String],
+        _timeout: Duration,
+        _cancel: Option<&AtomicBool>,
+    ) -> (Option<i32>, Result<Output, Failure>) {
+        self.calls.lock().unwrap().push(args.to_vec());
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        if a == ["--version"] {
+            return out(0, self.version);
+        }
+        if a.last() == Some(&"--help") {
+            return out(0, HELP);
+        }
+        if self.old {
+            return fail(2, UNKNOWN_VERB);
+        }
+        match a.as_slice() {
+            ["list", "--json"] => out(0, LIST),
+            ["profile", "list", "--json"] => out(0, PROFILES),
+            ["story", "list", "--json"] => out(0, STORIES),
+            ["story", "show", "DEMO-1", "--json"] => out(0, STORY),
+            ["story", "show", k, ..] => fail(1, &format!("issei: no story `{k}`\n")),
+            ["story", "prep", k] => out(0, &format!("{k}: demo-shop on feature/fake-branch\n")),
+            ["lint", "--json"] if self.clean.load(Ordering::Relaxed) => {
+                out(0, r#"{"findings": [], "errors": 0}"#)
+            }
+            // Exit 1 with the JSON still printed, as Issei does.
+            ["lint", "--json"] => out(1, LINT),
+            ["doctor", "--json"] => out(0, DOCTOR),
+            ["env", "show", "demo-shop", rest @ ..] => {
+                let json = if rest.contains(&"--reveal") {
+                    ENV_REVEAL
+                } else {
+                    ENV_SHOW
+                };
+                out(0, &env_rows(json, &a))
+            }
+            ["env", "show", slug, ..] => fail(1, &format!("issei: no project `{slug}`\n")),
+            ["env", "set", slug, app, env, key, ..] => {
+                let known = ENV_SHOW.contains(&format!("\"{key}\""));
+                let secret = if a.contains(&"--secret") {
+                    " (secret)"
+                } else {
+                    ""
+                };
+                let what = if known { "set" } else { "created" };
+                out(0, &format!("{slug}/{app} {env} {key}: {what}{secret}\n"))
+            }
+            ["env", "unset", slug, app, env, keys @ ..] => {
+                if keys.contains(&"NOT_THERE") {
+                    fail(
+                        1,
+                        &format!("issei: {slug}/{app} {env} has no NOT_THERE; nothing removed\n"),
+                    )
+                } else {
+                    out(
+                        0,
+                        &format!("{slug}/{app} {env}: removed {}\n", keys.join(", ")),
+                    )
+                }
+            }
+            ["restore"] => out(0, "nothing to restore\n"),
+            _ => fail(2, UNKNOWN_VERB),
+        }
+    }
+
+    fn stream_term(
+        &self,
+        args: &[String],
+        env: &[(String, String)],
+        stop: &AtomicBool,
+        on_pid: &mut dyn FnMut(u32),
+        sink: &mut dyn FnMut(Pipe, &[u8]),
+    ) -> (Option<i32>, Result<(), Failure>) {
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        if a.first() != Some(&"launch") {
+            return self.stream(args, None, Duration::from_secs(5), Some(stop), sink);
+        }
+        self.calls.lock().unwrap().push(args.to_vec());
+        self.envs.lock().unwrap().push(env.to_vec());
+        if self.old {
+            sink(Pipe::Err, UNKNOWN_VERB.as_bytes());
+            return (Some(2), Err(Failure::Exit(String::new())));
+        }
+        // No real pid: 0 is never put in the live table.
+        on_pid(0);
+        let lines = |t: &str, sink: &mut dyn FnMut(Pipe, &[u8])| {
+            for l in t.lines() {
+                sink(Pipe::Out, format!("{l}\n").as_bytes());
+            }
+        };
+        if a.contains(&"demo-web") && !a.contains(&"--force") {
+            lines(LAUNCH_WARN, sink);
+            sink(Pipe::Err, LAUNCH_WARN_ERR.as_bytes());
+            return (Some(1), Err(Failure::Exit(String::new())));
+        }
+        if a.contains(&"qa") {
+            lines(LAUNCH_FAIL, sink);
+            return (Some(1), Err(Failure::Exit(String::new())));
+        }
+        let (up, rest) = LAUNCH.split_at(LAUNCH.find("{\"signal\"").unwrap());
+        lines(up, sink);
+        let t = Instant::now();
+        while !stop.load(Ordering::Relaxed) && t.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        lines(rest, sink);
+        (Some(0), Ok(()))
+    }
+}
+
+/// `old`: Issei 1.3.2; `version`: what `--version` says.
+pub fn fake_issei(old: bool) -> (IsseiSource, Arc<Fake>) {
+    fake_with(
+        old,
+        if old {
+            "issei 1.3.2\n"
+        } else {
+            "issei 1.5.0\n"
+        },
+    )
+}
+
+fn fake_with(old: bool, version: &'static str) -> (IsseiSource, Arc<Fake>) {
+    let f = Arc::new(Fake {
+        calls: Mutex::new(Vec::new()),
+        inputs: Mutex::new(Vec::new()),
+        envs: Mutex::new(Vec::new()),
+        old,
+        version,
+        clean: AtomicBool::new(false),
+    });
+    let mut k = IsseiSource::with_runner(f.clone(), PathBuf::from("/x/issei"));
+    k.home = Some(PathBuf::from("/Users/me"));
+    (k, f)
+}
+
+pub fn fake() -> (IsseiSource, Arc<Fake>) {
+    fake_issei(false)
+}
+
+pub fn waker() -> Waker {
+    Arc::new(|| {})
+}
+
+/// Visit `path` until `done` holds (2 s at most).
+pub fn settle(k: &mut IsseiSource, path: &[usize], done: impl Fn(&IsseiSource) -> bool) {
+    let w = waker();
+    let t = Instant::now();
+    loop {
+        k.visit(path, "", &w);
+        if done(k) || t.elapsed() > Duration::from_secs(2) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn loading(k: &IsseiSource, path: &[usize]) -> bool {
+    k.rows_at(path, 0, "")
+        .iter()
+        .any(|r| matches!(r, Row::Node { hint, dim: true, .. } if hint == "loading…"))
+}
+
+/// The rows at `path`, once loaded.
+fn level(k: &mut IsseiSource, path: &[usize]) -> Vec<Row> {
+    settle(k, path, |k| !loading(k, path));
+    k.rows_at(path, 0, "")
+}
+
+fn texts(rows: &[Row]) -> Vec<String> {
+    rows.iter()
+        .map(|r| match r {
+            Row::Node {
+                text, hint, dim, ..
+            } => {
+                if *dim {
+                    format!("({hint})")
+                } else {
+                    text.clone()
+                }
+            }
+            _ => panic!("issei rows are nodes"),
+        })
+        .collect()
+}
+
+fn hint_of(r: &Row) -> String {
+    match r {
+        Row::Node { hint, .. } => hint.clone(),
+        _ => String::new(),
+    }
+}
+
+fn tag_of(r: &Row) -> String {
+    match r {
+        Row::Node { tag, .. } => tag.clone(),
+        _ => String::new(),
+    }
+}
+
+fn id_of(r: &Row) -> u64 {
+    match r {
+        Row::Node { id, .. } => *id,
+        _ => panic!("a node"),
+    }
+}
+
+fn calls(f: &Fake) -> Vec<Vec<String>> {
+    f.calls.lock().unwrap().clone()
+}
+
+fn called(f: &Fake, want: &[&str]) -> bool {
+    calls(f).iter().any(|c| c == want)
+}
+
+fn status_soon(k: &mut IsseiSource) -> Option<String> {
+    let t = Instant::now();
+    loop {
+        if let Some(s) = k.take_status() {
+            return Some(s);
+        }
+        if t.elapsed() > Duration::from_secs(3) {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The text of `id`'s detail once loaded.
+fn detail_text(k: &mut IsseiSource, id: u64) -> String {
+    k.open_detail(id, &waker());
+    let t = Instant::now();
+    loop {
+        k.receive();
+        match k.detail(id).map(|d| d.body) {
+            Some(Body::Text { text, .. }) => return text,
+            Some(Body::Failed(e)) => return format!("failed: {e}"),
+            Some(Body::Rich { spans, .. }) => {
+                return spans.iter().map(|s| s.text.as_str()).collect();
+            }
+            _ if t.elapsed() > Duration::from_secs(2) => return "timed out".into(),
+            _ => std::thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+/// Env › demo-shop › `env` › demo-api, loaded.
+fn env_keys(k: &mut IsseiSource, env: usize) -> Vec<usize> {
+    level(k, &[1]);
+    let p = vec![1, 0, env, 0];
+    level(k, &[1, 0]);
+    level(k, &p);
+    p
+}
+
+#[test]
+fn the_top_level_names_each_part_of_issei() {
+    let (k, _) = fake();
+    assert_eq!(
+        texts(&k.rows_at(&[], 0, "")),
+        [
+            "Projects",
+            "Env",
+            "Run",
+            "Stories",
+            "Lint",
+            "Doctor",
+            "Help",
+            "Open Issei"
+        ]
+    );
+    assert_eq!(k.rows_at(&[], 0, "").len(), TOP_ROWS);
+    assert_eq!(k.crumbs(&[]), ["Issei"]);
+}
+
+#[test]
+fn projects_list_their_apps_and_an_app_shows_its_details() {
+    let (mut k, f) = fake();
+    let rows = level(&mut k, &[0]);
+    assert_eq!(texts(&rows), ["demo-shop", "demo-web", "Help"]);
+    assert_eq!(hint_of(&rows[0]), "1 app · ~/src/demo-shop");
+    assert_eq!(tag_of(&rows[0]), "1");
+    assert!(called(&f, &["--version"]) && called(&f, &["list", "--json"]));
+    assert!(
+        k.keys(&rows[0])
+            .contains(&"Ctrl+c copy the root".to_string())
+    );
+    let apps = level(&mut k, &[0, 0]);
+    assert_eq!(texts(&apps), ["demo-api"]);
+    assert_eq!(hint_of(&apps[0]), "node · service · 4517");
+    assert_eq!(k.crumbs(&[0, 0]), ["Issei", "Projects", "demo-shop"]);
+    let Action::Detail(id) = k.activate(&apps[0]) else {
+        panic!("Enter shows the app")
+    };
+    let t = detail_text(&mut k, id);
+    assert!(t.contains("run         npm run start"), "{t}");
+    assert!(t.contains("dir         ~/src/demo-shop/api"));
+    // The root's search finds an app.
+    let hits = k.rows(0, "api");
+    assert_eq!(texts(&hits), ["demo-api"]);
+    assert_eq!(tag_of(&hits[0]), "Projects › demo-shop");
+}
+
+#[test]
+fn a_projects_keys_are_masked_revealed_with_ctrl_e_and_masked_again() {
+    let (mut k, f) = fake();
+    let p = env_keys(&mut k, 0);
+    assert_eq!(
+        k.crumbs(&p),
+        ["Issei", "Env", "demo-shop", "local", "demo-api"]
+    );
+    let keys = k.rows_at(&p, 0, "");
+    assert_eq!(
+        texts(&keys),
+        ["PORT", "GREETING", "API_TOKEN", "ORIGINAL_ENV"]
+    );
+    assert_eq!(
+        keys.iter().map(hint_of).collect::<Vec<_>>(),
+        ["4517", "hello", "••••••••", "keep-me"]
+    );
+    assert!(called(&f, &["env", "show", "demo-shop", "--json"]));
+    assert!(k.keys(&keys[2]).contains(&"Ctrl+e reveal".to_string()));
+    // The env's tag counts the keys under it.
+    assert_eq!(tag_of(&k.rows_at(&[1, 0], 0, "")[0]), "4");
+    assert_eq!(
+        k.toggle_env_reveal(&p, &waker()).as_deref(),
+        Some("revealing…")
+    );
+    settle(&mut k, &p, |k| k.env.shows_secrets("demo-shop"));
+    let token = |k: &IsseiSource| hint_of(&k.rows_at(&p, 0, "")[2]);
+    assert_eq!(token(&k), "fake-token-not-real-0000");
+    assert!(called(
+        &f,
+        &["env", "show", "demo-shop", "--reveal", "--json"]
+    ));
+    assert!(
+        k.keys(&k.rows_at(&p, 0, "")[2])
+            .contains(&"Ctrl+e hide".to_string())
+    );
+    // Leaving the project masks it and drops the real values.
+    settle(&mut k, &[1], |_| true);
+    assert!(k.env.revealing().is_none());
+    assert!(
+        k.env
+            .get("demo-shop")
+            .unwrap()
+            .entries
+            .iter()
+            .all(|e| !e.value.contains("fake-"))
+    );
+    level(&mut k, &p);
+    assert_eq!(token(&k), "••••••••");
+    // Hiding the panel does too.
+    k.toggle_env_reveal(&p, &waker());
+    settle(&mut k, &p, |k| k.env.shows_secrets("demo-shop"));
+    k.on_hide();
+    assert!(!k.env.shows_secrets("demo-shop"));
+    // Outside a project's keys Ctrl+e is nothing.
+    assert_eq!(k.toggle_env_reveal(&[1], &waker()), None);
+}
+
+#[test]
+fn an_app_with_no_keys_in_an_env_offers_ctrl_n() {
+    let (mut k, _) = fake();
+    let p = env_keys(&mut k, 3);
+    assert_eq!(k.crumbs(&p)[3], "prod");
+    let rows = k.rows_at(&p, 0, "");
+    assert!(!texts(&rows).is_empty());
+    // A level of an app is where Ctrl+n adds one.
+    assert!(k.begin_new(&p, None));
+    assert_eq!(
+        k.edit_hint(true).as_deref(),
+        Some("Name the new key of demo-api (demo-shop prod), then Enter")
+    );
+    k.cancel_edit();
+    // In an env, the highlighted app.
+    let apps = k.rows_at(&[1, 0, 3], 0, "");
+    assert!(k.begin_new(&[1, 0, 3], Some(id_of(&apps[0]))));
+    assert!(!k.begin_new(&[1], None), "not a level of keys");
+}
+
+#[test]
+fn a_key_is_edited_with_its_real_value_and_saved_over_stdin() {
+    let (mut k, f) = fake();
+    let p = env_keys(&mut k, 0);
+    let token = k.rows_at(&p, 0, "").remove(2);
+    let Action::Issei(Op::EditKey(n)) = k.activate(&token) else {
+        panic!("Enter edits")
+    };
+    assert_eq!(
+        k.begin_edit(n, &waker()).as_deref(),
+        Some("fetching API_TOKEN…")
+    );
+    let t = Instant::now();
+    let got = loop {
+        if let Some(v) = k.take_edit_value() {
+            break v;
+        }
+        assert!(t.elapsed() < Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!(got.as_deref(), Ok("fake-token-not-real-0000"));
+    assert!(called(
+        &f,
+        &[
+            "env",
+            "show",
+            "demo-shop",
+            "--app",
+            "demo-api",
+            "--env",
+            "local",
+            "--reveal",
+            "--json"
+        ]
+    ));
+    assert_eq!(k.edit_secret(), Some(true));
+    assert_eq!(
+        k.edit_hint(false).as_deref(),
+        Some("Value of API_TOKEN (demo-shop demo-api local), then Enter")
+    );
+    let shows = |f: &Fake| {
+        calls(f)
+            .iter()
+            .filter(|c| c.len() > 2 && c[..2] == ["env", "show"])
+            .count()
+    };
+    let before = shows(&f);
+    assert_eq!(
+        k.save_edit("fake-new-value", &waker()).as_deref(),
+        Some("saving API_TOKEN…")
+    );
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("demo-shop/demo-api local API_TOKEN: set")
+    );
+    // The flag unchanged: none passed (it would set every env's).
+    let inputs = f.inputs.lock().unwrap().clone();
+    assert_eq!(
+        inputs,
+        [(
+            ["env", "set", "demo-shop", "demo-api", "local", "API_TOKEN"]
+                .map(String::from)
+                .to_vec(),
+            "fake-new-value".to_string()
+        )]
+    );
+    assert!(calls(&f).iter().flatten().all(|a| a != "fake-new-value"));
+    // The project lists again.
+    settle(&mut k, &p, |_| shows(&f) > before);
+    assert!(shows(&f) > before);
+    // Ctrl+s turned it plain: `--plain`.
+    let row = level(&mut k, &p).remove(2);
+    let Action::Issei(Op::EditKey(n)) = k.activate(&row) else {
+        panic!()
+    };
+    k.begin_edit(n, &waker());
+    k.toggle_edit_secret();
+    k.save_edit("v", &waker());
+    status_soon(&mut k);
+    let last = f.inputs.lock().unwrap().last().unwrap().0.clone();
+    assert_eq!(last.last().map(String::as_str), Some("--plain"));
+}
+
+#[test]
+fn ctrl_n_names_a_new_key_and_ctrl_backspace_deletes_on_a_second_press() {
+    let (mut k, f) = fake();
+    let p = env_keys(&mut k, 1);
+    assert!(k.begin_new(&p, None));
+    assert!(k.name_edit("2BAD").is_err());
+    k.name_edit("NEW_KEY").unwrap();
+    k.toggle_edit_secret();
+    k.save_edit("fake-new", &waker());
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("demo-shop/demo-api dev NEW_KEY: created (secret)")
+    );
+    let (args, input) = f.inputs.lock().unwrap()[0].clone();
+    assert_eq!(
+        args,
+        [
+            "env",
+            "set",
+            "demo-shop",
+            "demo-api",
+            "dev",
+            "NEW_KEY",
+            "--secret"
+        ]
+    );
+    assert_eq!(input, "fake-new");
+    // Not toggled: no flag (Issei flags a new key by its name). The
+    // project lists again after a save first.
+    level(&mut k, &p);
+    assert!(k.begin_new(&p, None));
+    k.name_edit("PLAIN_ONE").unwrap();
+    k.save_edit("x", &waker());
+    status_soon(&mut k);
+    assert_eq!(f.inputs.lock().unwrap()[1].0.len(), 6);
+    let gone = level(&mut k, &p).remove(1);
+    assert_eq!(
+        k.delete_key(id_of(&gone), &waker()).as_deref(),
+        Some("Ctrl+Backspace again within 3 s to delete GREETING")
+    );
+    assert!(
+        !calls(&f)
+            .iter()
+            .any(|c| c.len() > 2 && c[..2] == ["env", "unset"])
+    );
+    k.delete_key(id_of(&gone), &waker());
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("demo-shop/demo-api dev: removed GREETING")
+    );
+    assert!(called(
+        &f,
+        &["env", "unset", "demo-shop", "demo-api", "dev", "GREETING"]
+    ));
+}
+
+#[test]
+fn run_lists_profiles_then_each_projects_launch_rows() {
+    let (mut k, _) = fake();
+    let rows = level(&mut k, &[2]);
+    assert_eq!(
+        texts(&rows),
+        [
+            "shop-dev-debug",
+            "shop-local",
+            "demo-shop",
+            "demo-web",
+            "Restore after a crash",
+            "Help",
+            "Help: profiles"
+        ]
+    );
+    assert_eq!(hint_of(&rows[1]), "local · run · 1 app");
+    let launches = level(&mut k, &[2, 2]);
+    assert_eq!(launches.len(), 12);
+    assert_eq!(
+        texts(&launches)[..3],
+        ["local · run", "local · debug", "local · test"]
+    );
+    assert_eq!(
+        hint_of(&launches[0]),
+        "issei launch demo-shop --env local --mode run"
+    );
+    assert_eq!(texts(&launches)[9], "prod · run");
+    assert_eq!(k.keys(&launches[9])[0], "Enter launch (twice: prod)");
+}
+
+/// Start the run of `row` (Enter) and return its view's id.
+fn start(k: &mut IsseiSource, row: &Row) -> Option<u64> {
+    let Action::Issei(Op::Run(n)) = k.activate(row) else {
+        panic!("Enter runs it")
+    };
+    k.start_run(n, false, &waker())
+}
+
+fn view_text(k: &IsseiSource, id: u64) -> String {
+    match k.detail(id).map(|d| d.body) {
+        Some(Body::Rich { spans, .. }) => spans.iter().map(|s| s.text.as_str()).collect(),
+        _ => String::new(),
+    }
+}
+
+#[test]
+fn a_launch_streams_into_its_view_and_ctrl_k_stops_it_with_sigterm() {
+    let (mut k, f) = fake();
+    let launches = level(&mut k, &[2, 2]);
+    let id = start(&mut k, &launches[0]).expect("a run view");
+    assert!(k.running(id));
+    let t = Instant::now();
+    while !view_text(&k, id).contains("all up") && t.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let v = view_text(&k, id);
+    assert!(v.starts_with("starting  demo-api:4517\n"), "{v}");
+    assert!(v.contains("demo-api | demo api listening on 127.0.0.1:4517\n"));
+    assert!(v.contains("demo-api  up\n"));
+    let row = |k: &mut IsseiSource| level(k, &[2, 2]).remove(0);
+    assert_eq!(tag_of(&row(&mut k)), "running 0 s · 1 up");
+    let r = row(&mut k);
+    assert_eq!(k.keys(&r)[0], "Enter show it");
+    assert_eq!(k.detail_keys(id), ["Ctrl+k stop"]);
+    // Enter again shows the same run.
+    let r = row(&mut k);
+    assert_eq!(start(&mut k, &r), Some(id));
+    assert_eq!(k.stop(id).as_deref(), Some("stopping… (SIGTERM sent)"));
+    assert!(view_text(&k, id).contains("stopping… SIGTERM sent"));
+    assert!(
+        k.stop(id).unwrap().contains("Pluck sends nothing more"),
+        "a second Ctrl+k sends nothing"
+    );
+    let status = status_soon(&mut k);
+    assert_eq!(
+        status.as_deref(),
+        Some("issei launch demo-shop --env local --mode run: torn down · 1 file restored")
+    );
+    assert!(!k.running(id));
+    assert!(view_text(&k, id).ends_with("torn down · 1 file restored\n"));
+    assert_eq!(tag_of(&row(&mut k)), "stopped");
+    match k.detail(id).map(|d| d.body) {
+        Some(Body::Rich {
+            run: Some(RunState::Done(e)),
+            ..
+        }) => assert!(e.starts_with("stopped · "), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    // The launch got a PATH (launchd's alone has no npm).
+    let env = f.envs.lock().unwrap()[0].clone();
+    assert_eq!(env[0].0, "PATH");
+    assert!(!env[0].1.is_empty());
+    assert!(called(
+        &f,
+        &[
+            "launch",
+            "demo-shop",
+            "--env",
+            "local",
+            "--mode",
+            "run",
+            "--json"
+        ]
+    ));
+    let r = row(&mut k);
+    assert_eq!(
+        k.ctrl_o(id_of(&r)),
+        Some(Op::LastRun((id & !RUN_ID) as usize))
+    );
+}
+
+#[test]
+fn pre_flight_warnings_offer_ctrl_enter_with_force() {
+    let (mut k, f) = fake();
+    let web = level(&mut k, &[2, 3]);
+    let id = start(&mut k, &web[0]).unwrap();
+    let status = status_soon(&mut k).unwrap();
+    assert_eq!(
+        status,
+        "issei launch demo-web --env local --mode run: pre-flight warnings; Ctrl+Enter launches \
+         with --force"
+    );
+    let v = view_text(&k, id);
+    assert!(
+        v.contains("warn   demo-api  .env.local exists next to .env"),
+        "{v}"
+    );
+    assert!(v.contains("issei: pre-flight has warnings; pass --force to start anyway"));
+    assert!(v.contains("Ctrl+Enter launches with --force"));
+    assert_eq!(k.detail_keys(id), ["Ctrl+Enter launch with --force"]);
+    let row = level(&mut k, &[2, 3]).remove(0);
+    assert_eq!(tag_of(&row), "failed");
+    assert!(
+        k.keys(&row)
+            .contains(&"Ctrl+Enter launch with --force".to_string())
+    );
+    let n = id as usize & !(RUN_ID as usize);
+    assert_eq!(k.ctrl_enter(id), Some(Op::Force(n)));
+    let id2 = k.start_run(n, true, &waker()).unwrap();
+    assert_eq!(id2, id);
+    let t = Instant::now();
+    while !view_text(&k, id).contains("all up") && t.elapsed() < Duration::from_secs(2) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(called(
+        &f,
+        &[
+            "launch", "demo-web", "--env", "local", "--mode", "run", "--force", "--json"
+        ]
+    ));
+    assert_eq!(
+        k.detail(id).unwrap().title,
+        "issei launch demo-web --env local --mode run --force"
+    );
+    k.stop(id);
+    status_soon(&mut k);
+}
+
+#[test]
+fn a_dying_app_fails_the_launch_and_a_prod_launch_asks_twice() {
+    let (mut k, f) = fake();
+    let launches = level(&mut k, &[2, 2]);
+    let qa = &launches[6];
+    assert_eq!(texts(std::slice::from_ref(qa)), ["qa · run"]);
+    let id = start(&mut k, qa).unwrap();
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("issei launch demo-shop --env qa --mode run: fail demo-api: service exited (code 3)")
+    );
+    assert!(view_text(&k, id).contains("tearing down: service exited (demo-api)"));
+    assert_eq!(tag_of(&level(&mut k, &[2, 2])[6]), "failed");
+    // Prod: the first Enter only arms it.
+    let prod = &launches[9];
+    assert_eq!(start(&mut k, prod), None);
+    assert_eq!(
+        k.take_status().as_deref(),
+        Some("prod: Enter again within 3 s to launch")
+    );
+    assert!(!called(
+        &f,
+        &[
+            "launch",
+            "demo-shop",
+            "--env",
+            "prod",
+            "--mode",
+            "run",
+            "--json"
+        ]
+    ));
+    let id = start(&mut k, prod).expect("the second press launches");
+    k.stop(id);
+    status_soon(&mut k);
+    assert!(called(
+        &f,
+        &[
+            "launch",
+            "demo-shop",
+            "--env",
+            "prod",
+            "--mode",
+            "run",
+            "--json"
+        ]
+    ));
+}
+
+#[test]
+fn a_profile_launches_with_its_name() {
+    let (mut k, f) = fake();
+    let rows = level(&mut k, &[2]);
+    let id = start(&mut k, &rows[1]).unwrap();
+    assert_eq!(
+        k.detail(id).unwrap().title,
+        "issei launch --profile shop-local"
+    );
+    k.stop(id);
+    status_soon(&mut k);
+    assert!(called(&f, &["launch", "--profile", "shop-local", "--json"]));
+}
+
+#[test]
+fn restore_runs_on_a_second_press_and_never_beside_a_launch_of_ours() {
+    let (mut k, f) = fake();
+    let rows = level(&mut k, &[2]);
+    let restore = &rows[4];
+    assert_eq!(k.keys(restore)[0], "Enter restore (twice)");
+    assert_eq!(start(&mut k, restore), None);
+    assert!(
+        k.take_status()
+            .unwrap()
+            .starts_with("Enter again within 3 s")
+    );
+    assert!(!called(&f, &["restore"]));
+    let id = start(&mut k, restore).unwrap();
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("issei restore: nothing to restore")
+    );
+    assert!(view_text(&k, id).contains("nothing to restore"));
+    // While a launch of Pluck's runs, it is refused.
+    let launches = level(&mut k, &[2, 2]);
+    let lid = start(&mut k, &launches[0]).unwrap();
+    let rows = level(&mut k, &[2]);
+    assert_eq!(start(&mut k, &rows[4]), None);
+    assert_eq!(
+        k.take_status().as_deref(),
+        Some("a launch runs here: stop it first (Ctrl+k in its view)")
+    );
+    k.stop(lid);
+    status_soon(&mut k);
+}
+
+#[test]
+fn stories_show_their_text_prep_their_branches_and_copy_a_url() {
+    let (mut k, f) = fake();
+    let rows = level(&mut k, &[3]);
+    assert_eq!(texts(&rows), ["DEMO-1  Add a fake refund endpoint", "Help"]);
+    assert_eq!(hint_of(&rows[0]), "new");
+    let Action::Detail(id) = k.activate(&rows[0]) else {
+        panic!("Enter shows the story")
+    };
+    let t = detail_text(&mut k, id);
+    assert!(
+        t.contains("repos       demo-shop  ~/src/demo-shop  (no branch)"),
+        "{t}"
+    );
+    assert_eq!(k.detail(id).unwrap().title, "issei story show DEMO-1");
+    assert_eq!(k.detail_keys(id), ["Ctrl+Enter prep branches"]);
+    assert_eq!(k.ctrl_enter(id), Some(Op::Run(id as usize)));
+    let run = k.start_run(id as usize, false, &waker()).unwrap();
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("issei story prep DEMO-1: DEMO-1: demo-shop on feature/fake-branch")
+    );
+    assert!(view_text(&k, run).contains("on feature/fake-branch"));
+    assert!(called(&f, &["story", "prep", "DEMO-1"]));
+    // No URL: said so, nothing copied.
+    assert_eq!(k.copy(id, &waker()).as_deref(), Some("DEMO-1 has no URL"));
+}
+
+#[test]
+fn lint_lists_errors_first_and_says_when_it_is_clean() {
+    let (mut k, f) = fake();
+    let rows = level(&mut k, &[4]);
+    assert_eq!(rows.len(), 15);
+    assert!(
+        texts(&rows)[0].starts_with(
+            "error  demo-shop/demo-api/local PORT: duplicate port (port 4517 also used"
+        )
+    );
+    assert!(texts(&rows)[5].starts_with("error"));
+    assert!(texts(&rows)[6].starts_with("warn "));
+    assert_eq!(tag_of(&k.rows_at(&[], 0, "")[4]), "6 errors · 9 warnings");
+    let Action::Detail(id) = k.activate(&rows[0]) else {
+        panic!()
+    };
+    assert!(detail_text(&mut k, id).contains("Env › demo-shop › local › demo-api"));
+    f.clean.store(true, Ordering::Relaxed);
+    k.reload(&[4]);
+    assert_eq!(texts(&level(&mut k, &[4])), ["(no findings)"]);
+    assert_eq!(tag_of(&k.rows_at(&[], 0, "")[4]), "clean");
+}
+
+#[test]
+fn doctor_and_help_are_details() {
+    let (mut k, _) = fake();
+    level(&mut k, &[]);
+    let top = k.rows_at(&[], 0, "");
+    let Action::Detail(doc) = k.activate(&top[5]) else {
+        panic!()
+    };
+    let t = detail_text(&mut k, doc);
+    assert!(t.contains("local model servers\n  aalpaca"), "{t}");
+    assert_eq!(k.detail(doc).unwrap().title, "issei doctor");
+    let Action::Detail(help) = k.activate(&top[6]) else {
+        panic!()
+    };
+    assert!(detail_text(&mut k, help).contains("one env store and launcher"));
+    let env_help = level(&mut k, &[1]).pop().unwrap();
+    let Action::Detail(h) = k.activate(&env_help) else {
+        panic!()
+    };
+    assert_eq!(k.detail(h).unwrap().title, "issei env --help");
+}
+
+#[test]
+fn an_older_issei_says_it_needs_a_newer_one_and_help_still_works() {
+    let (mut k, f) = fake_issei(true);
+    for p in [[0], [1], [2], [3], [4]] {
+        assert_eq!(
+            texts(&level(&mut k, &p)),
+            ["(needs a newer Issei (1.4.0 or later))"],
+            "{p:?}"
+        );
+    }
+    assert!(
+        !calls(&f).iter().any(|c| c[0] == "list"),
+        "the version said so: no call made"
+    );
+    let top = k.rows_at(&[], 0, "");
+    let Action::Detail(doc) = k.activate(&top[5]) else {
+        panic!()
+    };
+    assert_eq!(
+        detail_text(&mut k, doc),
+        "failed: needs a newer Issei (1.4.0 or later)"
+    );
+    let Action::Detail(help) = k.activate(&top[6]) else {
+        panic!()
+    };
+    assert!(detail_text(&mut k, help).contains("one env store and launcher"));
+}
+
+#[test]
+fn a_usage_error_from_a_new_issei_also_means_a_newer_one_is_needed() {
+    // An Issei that says 1.5.0 but answers clap's `unrecognized
+    // subcommand`: the same row, from the call's stderr.
+    let (mut k, f) = fake_with(true, "issei 1.5.0\n");
+    assert_eq!(
+        texts(&level(&mut k, &[3])),
+        ["(needs a newer Issei (1.4.0 or later))"]
+    );
+    assert!(called(&f, &["story", "list", "--json"]), "it was asked");
+    // A launch says so in its view and the footer.
+    let launches = level(&mut k, &[2]);
+    assert_eq!(texts(&launches), ["(needs a newer Issei (1.4.0 or later))"]);
+}
+
+#[test]
+fn open_issei_lists_the_ply_sessions_and_types_issei() {
+    let (mut k, _) = fake();
+    k.ply = Some(Arc::new(crate::sources::kludge::tests::FakePly {
+        ls: "* work\nside\npluck-x\n".into(),
+        calls: Mutex::new(Vec::new()),
+    }));
+    let rows = level(&mut k, &[7]);
+    assert_eq!(texts(&rows), ["work", "side"]);
+    assert_eq!(
+        k.activate(&rows[0]),
+        Action::Issei(Op::TypeInto {
+            session: "work".into(),
+            attached: true,
+            argv: vec!["/x/issei".into()],
+        })
+    );
+}
+
+// ───────── live, on a scratch Issei store (`#[ignore]`) ─────────
+
+/// The real Issei on the scratch store `ISSEI_HOME` names, with a scratch
+/// `HOME`: refused unless both are set and neither is the user's.
+fn live() -> IsseiSource {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let store = std::env::var("ISSEI_HOME").expect("ISSEI_HOME: a scratch store");
+    assert!(
+        !(home.starts_with("/Users/") && home.matches('/').count() == 2),
+        "HOME must be a scratch dir, not {home}"
+    );
+    assert!(!store.contains(".config/issei"), "not the real store");
+    let bin = detect().expect("issei installed");
+    let mut k = IsseiSource::new(bin);
+    // `PLUCK_ISSEI_TOOLS_HOME`: where the launch PATH looks for the tool
+    // directories (only checked to exist), so a run with launchd's PATH
+    // shows what the daemon's launch gets.
+    k.home = Some(PathBuf::from(
+        std::env::var("PLUCK_ISSEI_TOOLS_HOME").unwrap_or(home),
+    ));
+    k
+}
+
+fn live_level(k: &mut IsseiSource, path: &[usize]) -> Vec<Row> {
+    let t = Instant::now();
+    loop {
+        k.visit(path, "", &waker());
+        if !loading(k, path) || t.elapsed() > Duration::from_secs(10) {
+            return k.rows_at(path, 0, "");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn print_rows(what: &str, rows: &[Row]) {
+    for r in rows {
+        if let Row::Node { text, tag, dim, .. } = r {
+            // Names, never a value (hints hold values).
+            eprintln!("{what}: {}{text} [{tag}]", if *dim { "(dim) " } else { "" });
+        }
+    }
+}
+
+/// Every level against the real Issei, a key edited, added and deleted,
+/// a launch stopped with SIGTERM and its `.env` checked. Run with
+/// `ISSEI_HOME=$S/store HOME=$S/home` on a store holding `demo-shop`
+/// (fake values; its `api/.env` holds `ORIGINAL_ENV=keep-me`).
+#[test]
+#[ignore]
+fn issei_live_scratch_levels_edits_and_a_launch() {
+    let mut k = live();
+    let t = Instant::now();
+    let top = live_level(&mut k, &[0]);
+    eprintln!("projects listed in {} ms", t.elapsed().as_millis());
+    print_rows("projects", &top);
+    assert_eq!(texts(&top)[0], "demo-shop");
+    let apps = live_level(&mut k, &[0, 0]);
+    print_rows("demo-shop", &apps);
+    // Env: masked, revealed, masked again.
+    live_level(&mut k, &[1]);
+    live_level(&mut k, &[1, 0]);
+    let p = [1, 0, 0, 0];
+    let keys = live_level(&mut k, &p);
+    print_rows("local demo-api", &keys);
+    let i = texts(&keys).iter().position(|t| t == "API_TOKEN").unwrap();
+    assert_eq!(hint_of(&keys[i]), "••••••••", "masked");
+    k.toggle_env_reveal(&p, &waker());
+    let t = Instant::now();
+    while !k.env.shows_secrets("demo-shop") && t.elapsed() < Duration::from_secs(5) {
+        k.visit(&p, "", &waker());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let shown = hint_of(&k.rows_at(&p, 0, "")[i]);
+    eprintln!(
+        "revealed: {}",
+        if shown.starts_with("fake-") {
+            "a fake value"
+        } else {
+            "?"
+        }
+    );
+    assert!(shown.starts_with("fake-"));
+    k.visit(&[1], "", &waker());
+    assert!(!k.env.shows_secrets("demo-shop"));
+    // Edit, add, delete.
+    let keys = live_level(&mut k, &p);
+    let Action::Issei(Op::EditKey(n)) = k.activate(&keys[i]) else {
+        panic!()
+    };
+    k.begin_edit(n, &waker());
+    let t = Instant::now();
+    let got = loop {
+        if let Some(v) = k.take_edit_value() {
+            break v;
+        }
+        assert!(t.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(got.unwrap().starts_with("fake-"));
+    k.save_edit("fake-token-live-1111", &waker());
+    eprintln!("save: {:?}", status_soon(&mut k));
+    live_level(&mut k, &p);
+    assert!(k.begin_new(&p, None));
+    k.name_edit("PLUCK_LIVE_KEY").unwrap();
+    k.save_edit("fake-live-value", &waker());
+    eprintln!("add: {:?}", status_soon(&mut k));
+    let keys = live_level(&mut k, &p);
+    let j = texts(&keys)
+        .iter()
+        .position(|t| t == "PLUCK_LIVE_KEY")
+        .expect("the new key is listed");
+    eprintln!("delete 1: {:?}", k.delete_key(id_of(&keys[j]), &waker()));
+    k.delete_key(id_of(&keys[j]), &waker());
+    eprintln!("delete 2: {:?}", status_soon(&mut k));
+    let keys = live_level(&mut k, &p);
+    assert!(!texts(&keys).contains(&"PLUCK_LIVE_KEY".to_string()));
+    // Run: a launch, stopped with SIGTERM.
+    let run = live_level(&mut k, &[2]);
+    print_rows("run", &run);
+    let shop = texts(&run).iter().position(|t| t == "demo-shop").unwrap();
+    let launches = live_level(&mut k, &[2, shop]);
+    let id = start(&mut k, &launches[0]).unwrap();
+    let t = Instant::now();
+    while !view_text(&k, id).contains("all up") && t.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let up_in = t.elapsed();
+    eprintln!(
+        "all up in {} ms; tag {}",
+        up_in.as_millis(),
+        tag_of(&live_level(&mut k, &[2, shop])[0])
+    );
+    assert!(
+        view_text(&k, id).contains("all up"),
+        "{}",
+        view_text(&k, id)
+    );
+    let probe = std::net::TcpStream::connect("127.0.0.1:4517").is_ok();
+    eprintln!("port 4517 answers while up: {probe}");
+    let stopped = Instant::now();
+    eprintln!("{:?}", k.stop(id));
+    let status = status_soon_long(&mut k);
+    eprintln!("down in {} ms: {status:?}", stopped.elapsed().as_millis());
+    let v = view_text(&k, id);
+    for l in v
+        .lines()
+        .filter(|l| !l.contains(" | ") && !l.contains(" ! "))
+    {
+        eprintln!("view: {l}");
+    }
+    assert!(v.contains("torn down · 1 file restored"));
+    assert_eq!(tag_of(&live_level(&mut k, &[2, shop])[0]), "stopped");
+    let free = std::net::TcpStream::connect("127.0.0.1:4517").is_err();
+    eprintln!("port 4517 free after: {free}");
+    assert!(free);
+    // Lint, doctor, stories.
+    let lint = live_level(&mut k, &[4]);
+    eprintln!(
+        "lint: {} finding(s), tag {}",
+        lint.len(),
+        tag_of(&k.rows_at(&[], 0, "")[4])
+    );
+    let top = k.rows_at(&[], 0, "");
+    let Action::Detail(doc) = k.activate(&top[5]) else {
+        panic!()
+    };
+    let d = detail_text(&mut k, doc);
+    eprintln!("doctor: {}", d.lines().next().unwrap_or(""));
+    let stories = live_level(&mut k, &[3]);
+    print_rows("stories", &stories);
+}
+
+fn status_soon_long(k: &mut IsseiSource) -> Option<String> {
+    let t = Instant::now();
+    while t.elapsed() < Duration::from_secs(30) {
+        if let Some(s) = k.take_status() {
+            return Some(s);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+/// The daemon's SIGTERM with a launch running: run as a child of this
+/// test binary (`issei_live_scratch_sigterm` starts it), it installs the
+/// handler, launches `demo-shop` and says `READY` once all is up; the
+/// parent then SIGTERMs it.
+#[test]
+#[ignore]
+fn issei_live_sigterm_child() {
+    if std::env::var("PLUCK_ISSEI_TERM_CHILD").is_err() {
+        return;
+    }
+    let mut k = live();
+    launch::install_term_handler();
+    let run = live_level(&mut k, &[2]);
+    let shop = texts(&run).iter().position(|t| t == "demo-shop").unwrap();
+    let launches = live_level(&mut k, &[2, shop]);
+    let id = start(&mut k, &launches[0]).unwrap();
+    let t = Instant::now();
+    while !view_text(&k, id).contains("all up") && t.elapsed() < Duration::from_secs(30) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    println!("READY");
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+/// SIGTERM to a process with a launch running (what launchd does to the
+/// daemon): the launch is down and the `.env` back before it exits.
+/// `PLUCK_ISSEI_ENV`: the fake app's `.env`, whose original content is
+/// `ORIGINAL_ENV=keep-me`.
+#[test]
+#[ignore]
+fn issei_live_scratch_sigterm() {
+    let env_file = std::env::var("PLUCK_ISSEI_ENV").expect("PLUCK_ISSEI_ENV: the app's .env");
+    let original = std::fs::read_to_string(&env_file).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "sources::issei::tests::issei_live_sigterm_child",
+            "--ignored",
+            "--exact",
+            "--nocapture",
+        ])
+        .env("PLUCK_ISSEI_TERM_CHILD", "1")
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let t = Instant::now();
+    loop {
+        line.clear();
+        use std::io::BufRead;
+        if out.read_line(&mut line).unwrap_or(0) == 0 || line.contains("READY") {
+            break;
+        }
+        assert!(t.elapsed() < Duration::from_secs(60));
+    }
+    assert!(line.contains("READY"), "the child's launch came up");
+    let swapped = std::fs::read_to_string(&env_file).unwrap() != original;
+    eprintln!(".env replaced while up: {swapped}");
+    let sent = Instant::now();
+    crate::command::terminate(child.id());
+    let st = child.wait().unwrap();
+    eprintln!("child ended in {} ms: {st:?}", sent.elapsed().as_millis());
+    let back = std::fs::read_to_string(&env_file).unwrap() == original;
+    let bak = Path::new(&env_file)
+        .with_file_name(".env.issei.bak")
+        .exists();
+    let free = std::net::TcpStream::connect("127.0.0.1:4517").is_err();
+    eprintln!(".env restored: {back}; .env.issei.bak left: {bak}; port free: {free}");
+    assert!(back && !bak && free);
+}

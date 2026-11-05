@@ -1,0 +1,2 @@
+{"app":"demo-api","level":"error","text":"port 4517 is already in use","type":"preflight"}
+{"app":"demo-api","level":"warn","text":".env.local exists next to .env and may override the values issei writes","type":"preflight"}

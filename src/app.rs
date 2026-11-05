@@ -31,6 +31,7 @@ use crate::platform::{self, MOD_LABEL, MonitorRect};
 use crate::secrets::SecretRef;
 use crate::sources::clipboard::Tab;
 use crate::sources::containers::{INFO_ROW, RowKind};
+use crate::sources::env::KeyEditor;
 use crate::sources::kludge::form::{self, Field};
 use crate::sources::{self, Action, ContainerOp, Registry, Source, SourceId, TatamiThen, menu};
 use crate::store::{self, Item, Kind, SlotItem};
@@ -48,12 +49,13 @@ enum Mode {
         id: u64,
         is_secret: bool,
     },
-    /// The search field is the name of a new key of a Kludge profile
-    /// (3.9.0; where it goes is `KludgeSource::editing`).
-    KludgeKey,
-    /// The search field is the value of a Kludge profile's key, drawn as
+    /// The search field is the name of a new key of the open source (a
+    /// Kludge profile's, 3.9.0; an Issei app's, 3.12.0; where it goes is
+    /// the source's, `sources::env::KeyEditor`).
+    KeyName,
+    /// The search field is the value of the open source's key, drawn as
     /// a password for a secret until Ctrl+e (`value_shown`).
-    KludgeValue,
+    KeyValue,
 }
 
 /// Where the panel is: the list of sources, or inside one.
@@ -316,8 +318,9 @@ pub fn rows_on_show(panel_rows: usize, event: Event) -> usize {
         Event::ShowProcesses | Event::NewNote | Event::ShowTatami => usize::MAX,
         // One dim `loading…` line until the worker's first listing.
         Event::ShowContainers => 1,
-        // Kludge's top level: Profile … Open Kludge.
+        // Kludge's top level: Profile … Open Kludge; Issei's: Projects …
         Event::ShowKludge => sources::kludge::TOP_ROWS,
+        Event::ShowIssei => sources::issei::TOP_ROWS,
         // The form has its own height.
         Event::ImportCurl => return FORM_ROWS.max(panel_rows),
         Event::Menu => menu::pending_len().unwrap_or(0),
@@ -386,18 +389,13 @@ fn hint_text(view: &View, reg: &Registry, mode: Mode) -> String {
             is_secret: true, ..
         } => "Rename secret, then Enter".into(),
         Mode::Rename { .. } => "Name this item (empty clears), then Enter".into(),
-        Mode::KludgeKey | Mode::KludgeValue => {
-            let Some(e) = reg.kludge.as_ref().and_then(|k| k.editing()) else {
-                return String::new();
-            };
-            let part = if e.part == "http" { "HTTP" } else { "Env" };
-            let new = if e.new { "new " } else { "" };
-            if mode == Mode::KludgeKey {
-                format!("Name the new {part} key of {}, then Enter", e.profile)
-            } else {
-                format!("Value of {new}{} ({} {part}), then Enter", e.key, e.profile)
-            }
-        }
+        Mode::KeyName | Mode::KeyValue => match view {
+            View::In { source, .. } => reg
+                .editor(*source)
+                .and_then(|e| e.edit_hint(mode == Mode::KeyName))
+                .unwrap_or_default(),
+            _ => String::new(),
+        },
         Mode::Search => match view {
             View::Root => "Search".into(),
             View::In { source, trail, .. } => match reg.get(*source) {
@@ -593,6 +591,9 @@ impl PluckApp {
                 if let Some(k) = r.kludge.as_mut() {
                     k.set_profile(&cfg.kludge_profile);
                 }
+                if let Some(i) = r.issei.as_mut() {
+                    i.set_path(&cfg.issei_path);
+                }
                 r
             },
             mode: Mode::Search,
@@ -682,6 +683,9 @@ impl PluckApp {
             }
             if let Some(k) = self.registry.kludge.as_mut() {
                 k.set_profile(&self.cfg.kludge_profile);
+            }
+            if let Some(i) = self.registry.issei.as_mut() {
+                i.set_path(&self.cfg.issei_path);
             }
         }
         let pref = match self.cfg.theme {
@@ -851,9 +855,7 @@ impl PluckApp {
     fn rows(&self) -> Vec<Row> {
         let q = match self.mode {
             Mode::Search => self.query.trim(),
-            Mode::SaveSecret { .. } | Mode::Rename { .. } | Mode::KludgeKey | Mode::KludgeValue => {
-                ""
-            }
+            Mode::SaveSecret { .. } | Mode::Rename { .. } | Mode::KeyName | Mode::KeyValue => "",
         };
         match &self.view {
             View::Root => root_rows(&self.registry, q),
@@ -900,9 +902,9 @@ impl PluckApp {
         self.query.clear();
         self.mode = Mode::Search;
         self.value_shown = false;
-        // A Kludge key edit does not follow to another view.
-        if let Some(k) = self.registry.kludge.as_mut() {
-            k.cancel_edit();
+        // A key edit does not follow to another view.
+        for e in self.registry.editors_mut() {
+            e.cancel_edit();
         }
         self.selected = 0;
         self.scroll_to_selected = true;
@@ -1076,18 +1078,13 @@ impl PluckApp {
         {
             self.status = Some((msg, Instant::now()));
         }
-        // A Kludge key's value arrived: edit it in the search field.
-        if self.open_source() == Some(SourceId::Kludge)
-            && self.mode == Mode::Search
-            && let Some(got) = self
-                .registry
-                .kludge
-                .as_mut()
-                .and_then(|k| k.take_edit_value())
+        // A key's value arrived (Kludge, Issei): edit it in the search field.
+        if self.mode == Mode::Search
+            && let Some(got) = self.editor_mut().and_then(|e| e.take_edit_value())
         {
             match got {
                 Ok(v) => {
-                    self.mode = Mode::KludgeValue;
+                    self.mode = Mode::KeyValue;
                     self.query = v;
                     self.value_shown = false;
                     self.focus_search = true;
@@ -1188,16 +1185,7 @@ impl PluckApp {
                 session,
                 attached,
                 argv,
-            } => {
-                let inst = terminal::Installed::detect();
-                self.hide(ctx);
-                std::thread::spawn(move || {
-                    match terminal::type_into(&inst, &session, attached, &argv) {
-                        Ok(()) => say!("kludge: typed into Ply session {session}"),
-                        Err(e) => say!("kludge: Ply session {session}: {e}"),
-                    }
-                });
-            }
+            } => self.type_into(ctx, session, attached, argv, "kludge"),
             Op::SetProfile(p) => {
                 k.set_profile(&p);
                 self.cfg.kludge_profile = p.clone();
@@ -1217,6 +1205,58 @@ impl PluckApp {
                 self.scroll_to_selected = true;
                 self.status = Some((format!("using {shown}"), Instant::now()));
             }
+        }
+    }
+
+    /// Open Kludge, Open Issei: hide, then type `argv` into Ply session
+    /// `session` (`terminal::type_into`) and bring Plyterm forward.
+    fn type_into(
+        &mut self,
+        ctx: &egui::Context,
+        session: String,
+        attached: bool,
+        argv: Vec<String>,
+        log: &'static str,
+    ) {
+        let inst = terminal::Installed::detect();
+        self.hide(ctx);
+        std::thread::spawn(
+            move || match terminal::type_into(&inst, &session, attached, &argv) {
+                Ok(()) => say!("{log}: typed into Ply session {session}"),
+                Err(e) => say!("{log}: Ply session {session}: {e}"),
+            },
+        );
+    }
+
+    /// Something only Issei does.
+    fn issei_op(&mut self, ctx: &egui::Context, op: sources::issei::Op) {
+        use sources::issei::Op;
+        let wake = self.waker(ctx);
+        let Some(i) = self.registry.issei.as_mut() else {
+            return;
+        };
+        match op {
+            Op::Run(n) | Op::Force(n) => {
+                let force = matches!(op, Op::Force(_));
+                if let Some(id) = i.start_run(n, force, &wake) {
+                    self.open_detail(ctx, SourceId::Issei, id);
+                }
+            }
+            Op::LastRun(n) => {
+                if i.has_run(n) {
+                    self.open_detail(ctx, SourceId::Issei, sources::issei::RUN_ID | n as u64);
+                }
+            }
+            Op::EditKey(n) => {
+                if let Some(msg) = i.begin_edit(n, &wake) {
+                    self.status = Some((msg, Instant::now()));
+                }
+            }
+            Op::TypeInto {
+                session,
+                attached,
+                argv,
+            } => self.type_into(ctx, session, attached, argv, "issei"),
         }
     }
 
@@ -1531,11 +1571,14 @@ impl PluckApp {
         // A detail's token or secret does not outlive the panel; nor do
         // revealed profile values or a value being typed.
         self.drop_detail();
-        if matches!(self.mode, Mode::KludgeKey | Mode::KludgeValue) {
+        if matches!(self.mode, Mode::KeyName | Mode::KeyValue) {
             self.mode = Mode::Search;
             self.query.clear();
         }
         self.value_shown = false;
+        if let Some(i) = self.registry.issei.as_mut() {
+            i.on_hide();
+        }
         if let Some(k) = self.registry.kludge.as_mut() {
             k.on_hide();
             // Nor does a curl command typed in the form (it can hold a
@@ -1619,6 +1662,13 @@ impl PluckApp {
                 self.cancel_menu();
                 self.show(ctx, View::open(SourceId::Kludge, 0, false));
             }
+            Event::ShowIssei if self.registry.issei.is_none() => {
+                say!("issei hotkey: no issei CLI was found; nothing to show");
+            }
+            Event::ShowIssei => {
+                self.cancel_menu();
+                self.show(ctx, View::open(SourceId::Issei, 0, false));
+            }
             Event::ImportCurl if self.registry.kludge.is_none() => {
                 say!("import curl: no kludge CLI was found; nothing to show");
             }
@@ -1680,6 +1730,7 @@ impl PluckApp {
             Action::Descend(child) => self.descend(child),
             Action::Detail(id) => self.open_detail(ctx, row.source(), id),
             Action::Kludge(op) => self.kludge_op(ctx, op),
+            Action::Issei(op) => self.issei_op(ctx, op),
             Action::Refresh => self.refresh_processes(true),
             Action::Nothing => {}
         }
@@ -1970,8 +2021,8 @@ impl PluckApp {
                                     ui.add(egui::Spinner::new().size(12.0).color(pal.dim));
                                     ui.label(
                                         RichText::new(format!(
-                                            "running · {:.1} s",
-                                            since.elapsed().as_secs_f64()
+                                            "running · {}",
+                                            sources::cli::took(since.elapsed())
                                         ))
                                         .color(pal.dim),
                                     );
@@ -2650,6 +2701,101 @@ impl PluckApp {
         {
             self.kludge_op(ctx, op);
         }
+        // An Issei run view: Ctrl+k sends its one SIGTERM; Ctrl+Enter
+        // launches again (with --force after pre-flight warnings) or preps
+        // a story's branches.
+        if source == SourceId::Issei
+            && chord(Key::K)
+            && let Some(msg) = self.registry.issei.as_mut().and_then(|i| i.stop(id))
+        {
+            self.status = Some((msg, Instant::now()));
+        }
+        if let Some(OpenDetail {
+            source: SourceId::Issei,
+            id,
+        }) = self.detail
+            && chord(Key::Enter)
+            && let Some(op) = self.registry.issei.as_ref().and_then(|i| i.ctrl_enter(id))
+        {
+            self.issei_op(ctx, op);
+        }
+    }
+
+    /// The open source's key editor (Kludge's profiles, Issei's env).
+    fn editor(&self) -> Option<&dyn KeyEditor> {
+        self.registry.editor(self.open_source()?)
+    }
+
+    fn editor_mut(&mut self) -> Option<&mut dyn KeyEditor> {
+        let id = self.open_source()?;
+        self.registry.editor_mut(id)
+    }
+
+    /// The keys of a level of keys, in a source that has them (Kludge's
+    /// profiles, Issei's env): Ctrl+e reveals them, Ctrl+n adds one (also
+    /// on an empty level's dim row), Ctrl+Backspace on a key deletes it
+    /// on a second press. True when one acted.
+    fn key_chords(
+        &mut self,
+        ctx: &egui::Context,
+        row: Option<&Row>,
+        chord: &impl Fn(Key) -> bool,
+    ) -> bool {
+        let Some(source) = self.open_source() else {
+            return false;
+        };
+        if self.registry.editor(source).is_none() {
+            return false;
+        }
+        let wake = self.waker(ctx);
+        let path = self
+            .view
+            .trail()
+            .map(|t| t.path.clone())
+            .unwrap_or_default();
+        let (row_id, leaf) = match row {
+            Some(Row::Node {
+                source: s,
+                id,
+                child,
+                dim: false,
+                ..
+            }) if *s == source => (Some(*id), child.is_none()),
+            _ => (None, false),
+        };
+        if chord(Key::E) {
+            if let Some(msg) = self
+                .registry
+                .editor_mut(source)
+                .and_then(|e| e.toggle_env_reveal(&path, &wake))
+            {
+                self.status = Some((msg, Instant::now()));
+            }
+            return true;
+        }
+        if chord(Key::N)
+            && let Some(e) = self.registry.editor_mut(source)
+        {
+            if e.begin_new(&path, row_id) {
+                self.mode = Mode::KeyName;
+                self.query.clear();
+                self.focus_search = true;
+            }
+            return true;
+        }
+        if let (Some(id), true) = (row_id, leaf)
+            && (chord(Key::Backspace) || chord(Key::Delete))
+        {
+            if let Some(msg) = self
+                .registry
+                .editor_mut(source)
+                .and_then(|e| e.delete_key(id, &wake))
+            {
+                self.status = Some((msg, Instant::now()));
+            }
+            return true;
+        }
+        false
     }
 
     /// Kludge's keys on a row (in the source, or a root search hit).
@@ -2661,45 +2807,6 @@ impl PluckApp {
         chord: &impl Fn(Key) -> bool,
     ) -> bool {
         let wake = self.waker(ctx);
-        let path = self
-            .view
-            .trail()
-            .map(|t| t.path.clone())
-            .unwrap_or_default();
-        let inside = self.open_source() == Some(SourceId::Kludge);
-        let row_id = match row {
-            Some(Row::Node {
-                source: SourceId::Kludge,
-                id,
-                dim: false,
-                ..
-            }) => Some(*id),
-            _ => None,
-        };
-        // A profile's keys: Ctrl+e reveals them, Ctrl+n adds one (also
-        // on an empty part's dim row).
-        if inside && chord(Key::E) {
-            if let Some(msg) = self
-                .registry
-                .kludge
-                .as_mut()
-                .and_then(|k| k.toggle_env_reveal(&path, &wake))
-            {
-                self.status = Some((msg, Instant::now()));
-            }
-            return true;
-        }
-        if inside
-            && chord(Key::N)
-            && let Some(k) = self.registry.kludge.as_mut()
-        {
-            if k.begin_new(&path, row_id) {
-                self.mode = Mode::KludgeKey;
-                self.query.clear();
-                self.focus_search = true;
-            }
-            return true;
-        }
         let Some(Row::Node {
             source: SourceId::Kludge,
             id,
@@ -2728,17 +2835,6 @@ impl PluckApp {
         if group {
             return false;
         }
-        if chord(Key::Backspace) || chord(Key::Delete) {
-            if let Some(msg) = self
-                .registry
-                .kludge
-                .as_mut()
-                .and_then(|k| k.delete_key(id, &wake))
-            {
-                self.status = Some((msg, Instant::now()));
-            }
-            return true;
-        }
         for (key, token) in [(Key::C, false), (Key::T, true)] {
             if chord(key) {
                 if let Some(msg) = self
@@ -2751,6 +2847,47 @@ impl PluckApp {
                 }
                 return true;
             }
+        }
+        false
+    }
+
+    /// Issei's keys on a row (in the source, or a root search hit):
+    /// Ctrl+Enter, Ctrl+o, Ctrl+c. True when one acted.
+    fn issei_chords(
+        &mut self,
+        ctx: &egui::Context,
+        row: Option<&Row>,
+        chord: &impl Fn(Key) -> bool,
+    ) -> bool {
+        let Some(Row::Node {
+            source: SourceId::Issei,
+            id,
+            dim: false,
+            ..
+        }) = row
+        else {
+            return false;
+        };
+        let id = *id;
+        if chord(Key::Enter) {
+            if let Some(op) = self.registry.issei.as_ref().and_then(|i| i.ctrl_enter(id)) {
+                self.issei_op(ctx, op);
+            }
+            return true;
+        }
+        if chord(Key::O) {
+            match self.registry.issei.as_ref().and_then(|i| i.ctrl_o(id)) {
+                Some(op) => self.issei_op(ctx, op),
+                None => self.status = Some(("no run here yet".into(), Instant::now())),
+            }
+            return true;
+        }
+        if chord(Key::C) {
+            let wake = self.waker(ctx);
+            if let Some(msg) = self.registry.issei.as_mut().and_then(|i| i.copy(id, &wake)) {
+                self.status = Some((msg, Instant::now()));
+            }
+            return true;
         }
         false
     }
@@ -2780,10 +2917,10 @@ impl PluckApp {
         let in_save = !matches!(self.mode, Mode::Search);
         if consume(Modifiers::NONE, Key::Escape) {
             if in_save {
-                if matches!(self.mode, Mode::KludgeKey | Mode::KludgeValue)
-                    && let Some(k) = self.registry.kludge.as_mut()
+                if matches!(self.mode, Mode::KeyName | Mode::KeyValue)
+                    && let Some(e) = self.editor_mut()
                 {
-                    k.cancel_edit();
+                    e.cancel_edit();
                 }
                 self.mode = Mode::Search;
                 self.query.clear();
@@ -2793,12 +2930,12 @@ impl PluckApp {
                 return;
             }
         }
-        // A Kludge key's value: Ctrl+s secret or not, Ctrl+e shows it.
-        if self.mode == Mode::KludgeValue {
+        // A key's value: Ctrl+s secret or not, Ctrl+e shows it.
+        if self.mode == Mode::KeyValue {
             if chord(Key::S)
-                && let Some(k) = self.registry.kludge.as_mut()
+                && let Some(e) = self.editor_mut()
             {
-                k.toggle_edit_secret();
+                e.toggle_edit_secret();
             }
             if chord(Key::E) {
                 self.value_shown = !self.value_shown;
@@ -2880,7 +3017,10 @@ impl PluckApp {
                     self.reload_level();
                     return;
                 }
-                if self.kludge_chords(ctx, selected, &chord) {
+                if self.key_chords(ctx, selected, &chord)
+                    || self.kludge_chords(ctx, selected, &chord)
+                    || self.issei_chords(ctx, selected, &chord)
+                {
                     return;
                 }
                 if self.open_source() == Some(SourceId::Containers) {
@@ -2950,15 +3090,12 @@ impl PluckApp {
                         self.hide(ctx);
                     }
                 }
-                Mode::KludgeKey => {
-                    let named = self
-                        .registry
-                        .kludge
-                        .as_mut()
-                        .map(|k| k.name_edit(&self.query));
+                Mode::KeyName => {
+                    let typed = self.query.clone();
+                    let named = self.editor_mut().map(|e| e.name_edit(&typed));
                     match named {
                         Some(Ok(())) => {
-                            self.mode = Mode::KludgeValue;
+                            self.mode = Mode::KeyValue;
                             self.query.clear();
                             self.value_shown = false;
                             self.focus_search = true;
@@ -2967,15 +3104,11 @@ impl PluckApp {
                         None => self.mode = Mode::Search,
                     }
                 }
-                Mode::KludgeValue => {
+                Mode::KeyValue => {
                     // The value leaves the field at once, saved or not.
                     let value = std::mem::take(&mut self.query);
                     let wake = self.waker(ctx);
-                    let msg = self
-                        .registry
-                        .kludge
-                        .as_mut()
-                        .and_then(|k| k.save_edit(&value, &wake));
+                    let msg = self.editor_mut().and_then(|e| e.save_edit(&value, &wake));
                     self.mode = Mode::Search;
                     self.value_shown = false;
                     self.focus_search = true;
@@ -3112,15 +3245,10 @@ impl PluckApp {
             }
             _ => hint_text(&self.view, &self.registry, self.mode),
         };
-        // A Kludge secret's value is dots until Ctrl+e.
-        let password = self.mode == Mode::KludgeValue
+        // A secret key's value is dots until Ctrl+e.
+        let password = self.mode == Mode::KeyValue
             && !self.value_shown
-            && self
-                .registry
-                .kludge
-                .as_ref()
-                .and_then(|k| k.editing())
-                .is_some_and(|e| e.secret);
+            && self.editor().and_then(|e| e.edit_secret()) == Some(true);
         let edit = egui::TextEdit::singleline(&mut self.query)
             .hint_text(RichText::new(hint).color(pal.dim))
             .text_color(pal.fg)
@@ -3226,14 +3354,9 @@ impl PluckApp {
         let m = MOD_LABEL;
         match self.mode {
             Mode::Search => {}
-            Mode::KludgeKey => return "Enter next: its value   Esc cancel".to_string(),
-            Mode::KludgeValue => {
-                let secret = self
-                    .registry
-                    .kludge
-                    .as_ref()
-                    .and_then(|k| k.editing())
-                    .is_some_and(|e| e.secret);
+            Mode::KeyName => return "Enter next: its value   Esc cancel".to_string(),
+            Mode::KeyValue => {
+                let secret = self.editor().and_then(|e| e.edit_secret()) == Some(true);
                 let mut v = vec![
                     "Enter save".to_string(),
                     format!("{m}s secret: {}", if secret { "on" } else { "off" }),
@@ -3310,6 +3433,12 @@ impl PluckApp {
                 (Some(k), Some(row)) => k.keys(row),
                 _ => Vec::new(),
             },
+            Some(SourceId::Issei) => {
+                match (self.registry.issei.as_ref(), self.rows().get(self.selected)) {
+                    (Some(i), Some(row)) => i.keys(row),
+                    _ => Vec::new(),
+                }
+            }
             Some(SourceId::Notes) => vec![
                 "Enter open".into(),
                 format!("{m}Enter paste"),
@@ -4109,6 +4238,7 @@ mod tests {
             tatami: None,
             containers: None,
             kludge: None,
+            issei: None,
             menu: Some(MenuSource::new(
                 7,
                 vec!["alpha".into(), "beta".into()],
@@ -4518,8 +4648,8 @@ mod tests {
                     id: 1,
                     is_secret: true,
                 },
-                Mode::KludgeKey,
-                Mode::KludgeValue,
+                Mode::KeyName,
+                Mode::KeyValue,
             ] {
                 app.enter_view(v.clone());
                 app.mode = mode;
@@ -5272,7 +5402,7 @@ mod tests {
         app.selected = 1;
         assert!(app.footer_text().contains("Ctrl+Backspace delete"));
         key(&mut app, &ctx, Key::Enter);
-        settle_app(&mut app, &ctx, |a| a.mode == Mode::KludgeValue);
+        settle_app(&mut app, &ctx, |a| a.mode == Mode::KeyValue);
         assert_eq!(app.query, "fake-api-token-0000-abcd");
         let footer = app.footer_text();
         assert!(
@@ -5293,7 +5423,7 @@ mod tests {
         assert!(app.registry.kludge.as_ref().unwrap().editing().is_none());
         // Hiding clears it too.
         key(&mut app, &ctx, Key::Enter);
-        settle_app(&mut app, &ctx, |a| a.mode == Mode::KludgeValue);
+        settle_app(&mut app, &ctx, |a| a.mode == Mode::KeyValue);
         app.hide(&ctx);
         assert_eq!(app.mode, Mode::Search);
         assert!(app.query.is_empty());
@@ -5304,14 +5434,14 @@ mod tests {
         }
         settle_app(&mut app, &ctx, |a| texts(a).len() == 3);
         press(&mut app, &ctx, Key::N, Modifiers::CTRL);
-        assert_eq!(app.mode, Mode::KludgeKey);
+        assert_eq!(app.mode, Mode::KeyName);
         assert_eq!(app.footer_text(), "Enter next: its value   Esc cancel");
         app.query = "BAD-1".into();
         key(&mut app, &ctx, Key::Enter);
-        assert_eq!(app.mode, Mode::KludgeKey, "a bad name is refused");
+        assert_eq!(app.mode, Mode::KeyName, "a bad name is refused");
         app.query = "NEW_KEY".into();
         key(&mut app, &ctx, Key::Enter);
-        assert_eq!(app.mode, Mode::KludgeValue);
+        assert_eq!(app.mode, Mode::KeyValue);
         assert!(app.query.is_empty());
         app.query = "fake-v".into();
         key(&mut app, &ctx, Key::Enter);
@@ -5324,6 +5454,103 @@ mod tests {
         let (args, input) = f.inputs.lock().unwrap()[0].clone();
         assert_eq!(input, "fake-v");
         assert_eq!(args[..5], ["profile", "set", "local", "NEW_KEY", "--env"]);
+    }
+
+    /// Issei on a fake CLI: a key edited through the panel's key modes
+    /// (3.12.0, the ones Kludge's profile keys use), and a launch shown,
+    /// stopped with Ctrl+k and reported in the footer.
+    #[test]
+    fn an_issei_key_is_edited_and_a_launch_stopped_from_the_panel() {
+        let ctx = egui::Context::default();
+        let mut reg = registry();
+        let (i, f) = crate::sources::issei::tests::fake();
+        reg.issei = Some(i);
+        let mut app = PluckApp::for_test(reg);
+        let ids: Vec<SourceId> = app.registry.sources().iter().map(|s| s.id()).collect();
+        assert_eq!(ids[ids.len() - 2..], [SourceId::Issei, SourceId::Menu]);
+        app.enter_view(View::open(SourceId::Issei, 0, true));
+        let rows_of = |a: &PluckApp| a.registry.issei.as_ref().unwrap().rows_at(&path(a), 0, "");
+        for (p, n) in [(vec![1], 3), (vec![1, 0], 4), (vec![1, 0, 0, 0], 4)] {
+            if let View::In { trail, .. } = &mut app.view {
+                trail.path = p.clone();
+            }
+            settle_app(&mut app, &ctx, |a| rows_of(a).len() == n);
+        }
+        assert_eq!(
+            texts(&app),
+            ["PORT", "GREETING", "API_TOKEN", "ORIGINAL_ENV"]
+        );
+        app.selected = 2;
+        let footer = app.footer_text();
+        assert!(
+            footer.contains("Ctrl+Backspace delete") && footer.contains("Ctrl+e reveal"),
+            "{footer}"
+        );
+        key(&mut app, &ctx, Key::Enter);
+        settle_app(&mut app, &ctx, |a| a.mode == Mode::KeyValue);
+        assert_eq!(app.query, "fake-token-not-real-0000");
+        assert_eq!(
+            super::hint_text(&app.view, &app.registry, app.mode),
+            "Value of API_TOKEN (demo-shop demo-api local), then Enter"
+        );
+        assert!(app.footer_text().contains("Ctrl+s secret: on"));
+        press(&mut app, &ctx, Key::S, Modifiers::CTRL);
+        assert!(app.footer_text().contains("Ctrl+s secret: off"));
+        app.query = "fake-edited".into();
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.mode, Mode::Search);
+        let t = Instant::now();
+        while f.inputs.lock().unwrap().is_empty() && t.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (args, input) = f.inputs.lock().unwrap()[0].clone();
+        assert_eq!(
+            args,
+            [
+                "env",
+                "set",
+                "demo-shop",
+                "demo-api",
+                "local",
+                "API_TOKEN",
+                "--plain"
+            ]
+        );
+        assert_eq!(input, "fake-edited");
+        // Ctrl+n in an app's keys names a new one.
+        settle_app(&mut app, &ctx, |a| rows_of(a).len() == 4);
+        press(&mut app, &ctx, Key::N, Modifiers::CTRL);
+        assert_eq!(app.mode, Mode::KeyName);
+        key(&mut app, &ctx, Key::Escape);
+        assert_eq!(app.mode, Mode::Search);
+        // Run › demo-shop › local · run: Enter shows the launch.
+        if let View::In { trail, .. } = &mut app.view {
+            trail.path = vec![2, 2];
+        }
+        settle_app(&mut app, &ctx, |a| rows_of(a).len() == 12);
+        app.selected = 0;
+        assert!(app.footer_text().starts_with("Enter launch"));
+        key(&mut app, &ctx, Key::Enter);
+        assert!(app.detail.is_some(), "the run view");
+        let shows = |a: &PluckApp, what: &str| {
+            a.detail_content()
+                .is_some_and(|d| d.body.copy_text().is_some_and(|(t, _)| t.contains(what)))
+        };
+        settle_app(&mut app, &ctx, |a| shows(a, "all up"));
+        assert!(app.footer_text().contains("Ctrl+k stop"));
+        press(&mut app, &ctx, Key::K, Modifiers::CTRL);
+        assert_eq!(
+            app.status.as_ref().map(|s| s.0.as_str()),
+            Some("stopping… (SIGTERM sent)")
+        );
+        settle_app(&mut app, &ctx, |a| {
+            a.status.as_ref().is_some_and(|s| s.0.contains("torn down"))
+        });
+        assert_eq!(
+            app.status.as_ref().map(|s| s.0.as_str()),
+            Some("issei launch demo-shop --env local --mode run: torn down · 1 file restored")
+        );
+        assert!(app.footer_text().contains("Ctrl+Enter launch again"));
     }
 
     #[test]

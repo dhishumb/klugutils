@@ -262,98 +262,10 @@ pub fn login_lines(l: &Login, now: i64) -> Vec<String> {
     v
 }
 
-/// An older Kludge's answer to a verb or flag it does not know: a
-/// usage error (`unknown subcommand`, `unknown or malformed subcommand`,
-/// `unknown flag`) after the usage text. Not a bare `unknown`: an unknown
-/// preset prefix is an ordinary error.
-pub fn needs_newer(stderr: &str) -> bool {
-    let t = strip_ansi(stderr).to_lowercase();
-    [
-        "unknown subcommand",
-        "unknown or malformed subcommand",
-        "unknown flag",
-        // 6.6.0, a verb it does not know at the top (`ask`, `embeddings`).
-        "unknown argument \"",
-    ]
-    .iter()
-    .any(|m| t.contains(m))
-}
-
-/// Where the secret is in one line of `http send -i` output, as a byte
-/// range: the value of an `Authorization`, `Proxy-Authorization`,
-/// `Cookie` or `Set-Cookie` header, or of any header whose name has
-/// `token`, `secret` or `key`; or the value of a JSON string field whose
-/// name has `token`, `secret` or `password` (a token endpoint's body).
-pub fn secret_span(line: &str) -> Option<std::ops::Range<usize>> {
-    secret_header(line).or_else(|| secret_json(line))
-}
-
-fn secret_header(line: &str) -> Option<std::ops::Range<usize>> {
-    let (name, rest) = line.split_once(':')?;
-    let n = name.trim();
-    if n.is_empty() || n != name || !n.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
-        return None;
-    }
-    let n = n.to_ascii_lowercase();
-    let named = [
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "set-cookie",
-    ]
-    .contains(&n.as_str());
-    if !named && !["token", "secret", "key"].iter().any(|w| n.contains(w)) {
-        return None;
-    }
-    let value = rest.trim();
-    if value.is_empty() {
-        return None;
-    }
-    let start = line.len() - rest.len() + (rest.len() - rest.trim_start().len());
-    Some(start..start + value.len())
-}
-
-/// The first `"…name…": "value"` in `line` whose name says secret.
-fn secret_json(line: &str) -> Option<std::ops::Range<usize>> {
-    let mut at = 0;
-    while let Some(q) = line[at..].find('"') {
-        let ks = at + q + 1;
-        let ke = ks + line[ks..].find('"')?;
-        let after = &line[ke + 1..];
-        let colon = after.trim_start();
-        if let Some(v) = colon.strip_prefix(':') {
-            let v = v.trim_start();
-            let name = line[ks..ke].to_ascii_lowercase();
-            if let Some(body) = v.strip_prefix('"') {
-                let vs = line.len() - body.len();
-                let mut end = None;
-                let mut esc = false;
-                for (i, c) in body.char_indices() {
-                    match c {
-                        '\\' if !esc => esc = true,
-                        '"' if !esc => {
-                            end = Some(vs + i);
-                            break;
-                        }
-                        _ => esc = false,
-                    }
-                }
-                let ve = end?;
-                if ["token", "secret", "password"]
-                    .iter()
-                    .any(|w| name.contains(w))
-                    && ve > vs
-                {
-                    return Some(vs..ve);
-                }
-                at = ve + 1;
-                continue;
-            }
-        }
-        at = ke + 1;
-    }
-    None
-}
+// Kept for its callers; they live in `sources::cli` and `sources::env`
+// since 3.12.0 (Issei's source uses them too).
+pub use crate::sources::cli::{error_text, needs_newer, one_line, secret_span, strip_ansi};
+pub use crate::sources::env::EnvEntry;
 
 /// `http curl <path> --json`: `{"command": …}`.
 pub fn curl(json: &str) -> Result<String, String> {
@@ -1085,69 +997,9 @@ pub fn human_size(n: u64) -> String {
     }
 }
 
-/// Text with ANSI colour codes removed (Kludge's error reports are coloured).
-pub fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for c in chars.by_ref() {
-                    if c.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
-
-/// What a failed call said, cleaned: ANSI codes gone, and for a coloured
-/// report (`Error:` / `0: <message>` / `Location:` …) only the message
-/// lines. The error row shows the first line, the detail view all of it.
-pub fn error_text(stderr: &str) -> String {
-    let clean = strip_ansi(stderr);
-    let mut lines: Vec<String> = Vec::new();
-    for line in clean.lines() {
-        let t = line.trim();
-        if t.is_empty() || t == "Error:" {
-            continue;
-        }
-        // A usage error (6.4.0's `http import`, exit 2) prints the usage
-        // after its message.
-        if t.starts_with("Location:") || t.starts_with("Backtrace omitted") || t == "usage:" {
-            break;
-        }
-        let t = t
-            .split_once(": ")
-            .filter(|(n, _)| n.chars().all(|c| c.is_ascii_digit()))
-            .map_or(t, |(_, rest)| rest);
-        lines.push(t.to_string());
-    }
-    if lines.is_empty() {
-        "failed".into()
-    } else {
-        lines.join("\n")
-    }
-}
-
 /// The arguments of a `Run` verb (`kg show <arg>`, …).
 pub fn run_args(verb: RunVerb, arg: &str) -> Vec<String> {
     vec!["kg".into(), verb.word().into(), arg.to_string()]
-}
-
-/// The first 200 characters of `t` on one line.
-pub fn one_line(t: &str) -> String {
-    t.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(200)
-        .collect()
 }
 
 /// A curl command in clipboard text: `curl ` after trimming, a shell
@@ -1351,25 +1203,8 @@ pub fn run_line(text: &str) -> Option<&str> {
         .rfind(|l| l.starts_with("run ") && l.contains(" passed"))
 }
 
-/// One key of a profile (`profile show --json`, Kludge 5.19.0): `part`
-/// is `http` or `env`; `secret` is the stored flag; `masked` says that
-/// `value` is Kludge's mask (`********`), not the value — a secret, or a
-/// key that only looks secret — unless `--reveal`.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-pub struct EnvEntry {
-    pub part: String,
-    pub key: String,
-    #[serde(default)]
-    pub value: String,
-    #[serde(default)]
-    pub secret: bool,
-    #[serde(default)]
-    pub masked: bool,
-    /// Drawn hidden until revealed: masked, or a stored secret (set here,
-    /// and kept across a `--reveal` answer, where nothing is masked).
-    #[serde(skip)]
-    pub hide: bool,
-}
+// One key of a profile (`profile show --json`, Kludge 5.19.0) is a
+// `sources::env::EnvEntry`: `part` is `http` or `env`.
 
 /// `profile show <name> --all --json`: `[{key, masked, part, secret,
 /// value}]`, http first, in the profile's order.
@@ -1418,14 +1253,6 @@ pub fn unset_answer(json: &str) -> Result<String, String> {
     } else {
         format!("deleted {}", keys.join(", "))
     })
-}
-
-/// A profile key name Kludge takes: `[A-Za-z_][A-Za-z0-9_]*`.
-pub fn valid_key(k: &str) -> bool {
-    let mut c = k.chars();
-    c.next()
-        .is_some_and(|f| f.is_ascii_alphabetic() || f == '_')
-        && c.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
 }
 
 #[cfg(test)]
@@ -2158,6 +1985,7 @@ mod tests {
             "deleted MY_SECRET_THING"
         );
         assert!(env_entries("not json").is_err());
+        use crate::sources::env::valid_key;
         for good in ["A", "_x", "AWS_REGION_2", "baseUrl"] {
             assert!(valid_key(good), "{good}");
         }

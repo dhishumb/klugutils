@@ -52,6 +52,14 @@ pub struct Config {
     /// empty (the default) follows Kludge's own `[profiles] active`.
     /// Picked in the panel (Kludge › Profile) or set here.
     pub kludge_profile: String,
+    /// Opens the panel straight into the Issei source (3.12.0). Empty (the
+    /// default) means off, and a blank value stays blank.
+    pub issei_hotkey: String,
+    /// The PATH an Issei launch gets (`a:b:c`). Empty (the default): the
+    /// usual tool directories that exist (`~/.local/bin`, `~/.cargo/bin`,
+    /// nvm's node, Homebrew, `/usr/local/bin`) before the daemon's own,
+    /// which under launchd is only `/usr/bin:/bin:/usr/sbin:/sbin`.
+    pub issei_path: String,
     /// The collection the Import curl form (3.11.0) last imported into:
     /// what it offers next time. Empty: none yet (the form asks).
     pub kludge_import_collection: String,
@@ -117,6 +125,8 @@ impl Default for Config {
             kludge_hotkey: String::new(),
             kludge_profile: String::new(),
             kludge_import_collection: String::new(),
+            issei_hotkey: String::new(),
+            issei_path: String::new(),
             containers_show_all: false,
             terminal: "auto".into(),
             copy_hotkey: "Ctrl+Shift+c".into(),
@@ -324,6 +334,7 @@ impl Config {
         }
         self.kludge_profile = self.kludge_profile.trim().to_string();
         self.kludge_import_collection = self.kludge_import_collection.trim().to_string();
+        self.issei_path = self.issei_path.trim().to_string();
         let term = self.terminal.trim().to_lowercase();
         self.terminal = if crate::terminal::CONFIG_VALUES.contains(&term.as_str()) {
             term
@@ -421,6 +432,17 @@ mod tests {
         let (odd, rewrite) = parse(r#"{"terminal": "xterm"}"#).unwrap();
         assert_eq!(odd.terminal, "auto", "unknown → auto");
         assert!(rewrite, "and config.json is rewritten to say so");
+    }
+
+    #[test]
+    fn the_issei_hotkey_is_off_unless_set_and_its_path_is_built_unless_set() {
+        let (cfg, _) = parse("{}").unwrap();
+        assert_eq!(cfg.issei_hotkey, "", "missing → off");
+        assert_eq!(cfg.issei_path, "", "missing → built from the tool dirs");
+        let (set, _) =
+            parse(r#"{"issei_hotkey": "Ctrl+Shift+i", "issei_path": " /a/bin:/b "}"#).unwrap();
+        assert_eq!(set.issei_hotkey, "Ctrl+Shift+i");
+        assert_eq!(set.issei_path, "/a/bin:/b", "trimmed");
     }
 
     #[test]

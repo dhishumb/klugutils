@@ -83,9 +83,12 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+pub use super::cli::Runner;
+use super::cli::{self, Armed, Bin, Tool, log_line, looks_secret, verb_of};
+use super::env::{EnvEntry, Envs, KeyEdit, KeyEditor};
 use super::{Action, Body, Detail, RunState, Source, SourceId, Span, Waker};
 use crate::app::Row;
-use crate::command::{self, Failure, Output, Pipe};
+use crate::command::{self, Failure, Output};
 use crate::platform::MOD_LABEL;
 pub use parse::{About, CurlPreview, Imported, NEEDS_NEWER, Pair, curl_command};
 use run::{Run, RunKind, RunOut, lock, run_tag, run_thread};
@@ -101,7 +104,7 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(5);
 const EMBED_FIRST: Duration = Duration::from_secs(30);
 const EMBED_LATER: Duration = Duration::from_secs(10);
 /// Most output kept from one call; past it the detail says `… truncated`.
-pub const CAP: usize = 1024 * 1024;
+pub const CAP: usize = cli::CAP;
 /// What the root search loaded (HTTP requests, note titles) is reused
 /// this long; a level loaded longer ago is loaded again on the next open.
 const FRESH: Duration = Duration::from_secs(60);
@@ -143,120 +146,16 @@ const COLLECTION_TIMEOUT: Duration = Duration::from_secs(600);
 const ASK_TIMEOUT: Duration = Duration::from_secs(180);
 /// `kludge embeddings check` reads each vector table.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
-/// A second press within this long confirms (a REAL AWS run, a delete).
-pub const CONFIRM: Duration = Duration::from_secs(3);
 pub const COSTS_MONEY: &str = "costs money: Ctrl+Enter again within 3 s to run";
 /// What a secret value of a profile is until revealed (Kludge's own mask).
 const KLUDGE_MASK: &str = "********";
 
-/// Runs `kludge args…` (or `ply args…`): the real binary, or a fake in
-/// tests.
-pub trait Runner: Send + Sync {
-    fn run(
-        &self,
-        args: &[String],
-        timeout: Duration,
-        cancel: Option<&AtomicBool>,
-    ) -> (Option<i32>, Result<Output, Failure>);
-
-    /// `run` with `input` on stdin (a value for `profile set`). The
-    /// default drops it (a fake records it).
-    fn run_in(
-        &self,
-        args: &[String],
-        input: Option<&[u8]>,
-        timeout: Duration,
-        cancel: Option<&AtomicBool>,
-    ) -> (Option<i32>, Result<Output, Failure>) {
-        let _ = input;
-        self.run(args, timeout, cancel)
-    }
-
-    /// `run`, keeping up to `cap` bytes of stdout (a `db get` value). The
-    /// default keeps what `run` keeps (the fakes).
-    fn run_cap(
-        &self,
-        args: &[String],
-        timeout: Duration,
-        cap: usize,
-    ) -> (Option<i32>, Result<Output, Failure>) {
-        let _ = cap;
-        self.run(args, timeout, None)
-    }
-
-    /// `run_in`, handing the output to `sink` as it comes (a run view).
-    /// The default hands it over at the end, stdout then stderr (the
-    /// fakes).
-    fn stream(
-        &self,
-        args: &[String],
-        input: Option<&[u8]>,
-        timeout: Duration,
-        cancel: Option<&AtomicBool>,
-        sink: &mut dyn FnMut(Pipe, &[u8]),
-    ) -> (Option<i32>, Result<(), Failure>) {
-        let (code, r) = self.run_in(args, input, timeout, cancel);
-        match r {
-            Ok(o) => {
-                sink(Pipe::Out, o.text.as_bytes());
-                sink(Pipe::Err, o.stderr.as_bytes());
-                (code, Ok(()))
-            }
-            Err(Failure::Exit(e)) => {
-                sink(Pipe::Err, e.as_bytes());
-                (code, Err(Failure::Exit(String::new())))
-            }
-            Err(f) => (code, Err(f)),
-        }
-    }
-}
-
-struct Bin(PathBuf);
-
-impl Runner for Bin {
-    fn run(
-        &self,
-        args: &[String],
-        timeout: Duration,
-        cancel: Option<&AtomicBool>,
-    ) -> (Option<i32>, Result<Output, Failure>) {
-        let a: Vec<&str> = args.iter().map(String::as_str).collect();
-        command::run_with(&self.0, &a, timeout, cancel, CAP)
-    }
-
-    fn run_cap(
-        &self,
-        args: &[String],
-        timeout: Duration,
-        cap: usize,
-    ) -> (Option<i32>, Result<Output, Failure>) {
-        let a: Vec<&str> = args.iter().map(String::as_str).collect();
-        command::run_with(&self.0, &a, timeout, None, cap)
-    }
-
-    fn run_in(
-        &self,
-        args: &[String],
-        input: Option<&[u8]>,
-        timeout: Duration,
-        cancel: Option<&AtomicBool>,
-    ) -> (Option<i32>, Result<Output, Failure>) {
-        let a: Vec<&str> = args.iter().map(String::as_str).collect();
-        command::run_input(&self.0, &a, input, timeout, cancel, CAP)
-    }
-
-    fn stream(
-        &self,
-        args: &[String],
-        input: Option<&[u8]>,
-        timeout: Duration,
-        cancel: Option<&AtomicBool>,
-        sink: &mut dyn FnMut(Pipe, &[u8]),
-    ) -> (Option<i32>, Result<(), Failure>) {
-        let a: Vec<&str> = args.iter().map(String::as_str).collect();
-        command::stream_input(&self.0, &a, input, timeout, cancel, sink)
-    }
-}
+/// Kludge's calls in the log and in what a failure says (`sources::cli`).
+pub const TOOL: Tool = Tool {
+    log: "kludge",
+    name: "Kludge",
+    newer: NEEDS_NEWER,
+};
 
 /// The first `kludge` that `is_exe` accepts among `$PATH`, `~/.local/bin`,
 /// `/opt/homebrew/bin` and `/usr/local/bin` (launchd's PATH is minimal).
@@ -265,15 +164,7 @@ pub fn find_binary(
     home: Option<&Path>,
     is_exe: impl Fn(&Path) -> bool,
 ) -> Option<PathBuf> {
-    let mut candidates: Vec<PathBuf> = path_var
-        .map(|p| std::env::split_paths(p).map(|d| d.join("kludge")).collect())
-        .unwrap_or_default();
-    if let Some(h) = home {
-        candidates.push(h.join(".local/bin/kludge"));
-    }
-    candidates.push(PathBuf::from("/opt/homebrew/bin/kludge"));
-    candidates.push(PathBuf::from("/usr/local/bin/kludge"));
-    candidates.into_iter().find(|c| is_exe(c))
+    cli::find_binary("kludge", path_var, home, is_exe)
 }
 
 /// The `kludge` CLI, looked up once per run. None off macOS.
@@ -887,26 +778,15 @@ enum Payload {
     Import(Result<Imported, String>),
 }
 
-/// A profile's values, as `profile show` gave them.
-struct EnvValues {
-    revealed: bool,
-    entries: Vec<parse::EnvEntry>,
-}
-
-/// A key being added or edited (the panel's field holds the name, then
-/// the value; this holds where it goes).
-pub struct EnvEdit {
+/// Where a profile key being added or edited goes.
+pub struct ProfilePart {
     pub profile: String,
     /// `http` or `env`: always passed (`--http` / `--env`).
     pub part: String,
-    /// Empty while a new key is being named.
-    pub key: String,
-    pub secret: bool,
-    pub new: bool,
-    seq: u64,
-    /// The real value fetched for an edit, until the panel takes it.
-    value: Option<Result<String, String>>,
 }
+
+/// A profile key being added or edited (`sources::env`).
+pub type EnvEdit = KeyEdit<ProfilePart>;
 
 /// The candidates of `Import file…` (node ids), and whether a scan runs.
 #[derive(Default)]
@@ -966,12 +846,11 @@ pub struct KludgeSource {
     /// `~`: where `Import file…` looks (`Downloads`, `Desktop`) and what
     /// `~/` in a typed path means.
     pub(crate) home: Option<PathBuf>,
-    /// A first press waiting for its second (`CONFIRM`): what it was for.
-    armed: Option<(String, Instant)>,
+    /// A first press waiting for its second (`CONFIRM`).
+    armed: Armed,
     /// Profile values by profile name (`profile show`), masked unless
-    /// `env_reveal` names the profile.
-    env: HashMap<String, EnvValues>,
-    env_reveal: Option<String>,
+    /// revealed (`sources::env`).
+    env: Envs,
     edit: Option<EnvEdit>,
     edit_seq: u64,
     status: Vec<String>,
@@ -1062,11 +941,6 @@ fn now_secs() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// `http show` / `kg search` … : the words the log names a call by.
-fn verb_of(args: &[String]) -> String {
-    args.iter().take(2).cloned().collect::<Vec<_>>().join(" ")
-}
-
 /// Run one call: logged as verb, exit code and time (never its output).
 fn call(
     runner: &dyn Runner,
@@ -1074,50 +948,13 @@ fn call(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<Output, String> {
-    let t = Instant::now();
-    let (code, r) = runner.run(args, timeout, cancel);
-    reported(args, timeout, t, code, r)
+    cli::call(&TOOL, runner, args, timeout, cancel)
 }
 
 /// A parser's answer for the call `args`: its error says Kludge's answer
-/// could not be read (another Kludge's shape), and the log names the
-/// verb and the error (serde's words, never the output).
+/// could not be read (another Kludge's shape).
 fn read<T>(args: &[String], r: Result<T, String>) -> Result<T, String> {
-    r.map_err(|e| {
-        say!("kludge: {}: couldn't read its answer: {e}", verb_of(args));
-        format!("couldn't read Kludge's answer ({e})")
-    })
-}
-
-/// Whether a line of Kludge's output looks like it holds a secret (a
-/// header or JSON field `secret_span` knows, or a word like `token`).
-fn looks_secret(line: &str) -> bool {
-    let low = line.to_lowercase();
-    parse::secret_span(line).is_some()
-        || [
-            "token",
-            "secret",
-            "password",
-            "bearer",
-            "api_key",
-            "apikey",
-            "authorization",
-            "cookie",
-        ]
-        .iter()
-        .any(|w| low.contains(w))
-}
-
-/// A failed call's first stderr line for the log, masked
-/// (`super::mask`) when it looks like it holds a secret.
-fn log_line(stderr: &str) -> String {
-    let first = parse::error_text(stderr);
-    let first = first.lines().next().unwrap_or("").trim();
-    if looks_secret(first) {
-        super::mask(first)
-    } else {
-        first.chars().take(200).collect()
-    }
+    cli::read(&TOOL, args, r)
 }
 
 /// `call` keeping up to `cap` bytes of stdout (`db get`).
@@ -1127,51 +964,7 @@ fn call_cap(
     timeout: Duration,
     cap: usize,
 ) -> Result<Output, String> {
-    let t = Instant::now();
-    let (code, r) = runner.run_cap(args, timeout, cap);
-    reported(args, timeout, t, code, r)
-}
-
-/// A call's end in the log, and its failure in words.
-fn reported(
-    args: &[String],
-    timeout: Duration,
-    t: Instant,
-    code: Option<i32>,
-    r: Result<Output, Failure>,
-) -> Result<Output, String> {
-    let ms = t.elapsed().as_millis();
-    let verb = verb_of(args);
-    match (&r, code) {
-        (Err(Failure::Cancelled), _) => say!("kludge: {verb} cancelled after {ms} ms"),
-        (Err(Failure::TimedOut), _) => say!("kludge: {verb} timed out after {ms} ms"),
-        (Err(Failure::Spawn(e)), _) => say!("kludge: {verb} did not start ({ms} ms): {e}"),
-        (Err(Failure::Exit(err)), Some(c)) => {
-            say!("kludge: {verb} exit {c} in {ms} ms: {}", log_line(err))
-        }
-        (_, Some(c)) => say!("kludge: {verb} exit {c} in {ms} ms"),
-        (_, None) => say!("kludge: {verb} did not run ({ms} ms)"),
-    }
-    r.map_err(|f| match f {
-        Failure::Exit(err) if parse::needs_newer(&err) => NEEDS_NEWER.into(),
-        // The exit code after the first line: a level that failed says
-        // how, never only that it is empty.
-        Failure::Exit(err) => with_code(parse::error_text(&err), code),
-        Failure::TimedOut => format!("kludge {verb} did not answer in {} s", timeout.as_secs()),
-        Failure::Cancelled => "cancelled".into(),
-        Failure::Spawn(e) => format!("kludge: {e}"),
-    })
-}
-
-/// `text` with ` (exit N)` after its first line.
-fn with_code(text: String, code: Option<i32>) -> String {
-    let Some(c) = code else {
-        return text;
-    };
-    match text.split_once('\n') {
-        Some((first, rest)) => format!("{first} (exit {c})\n{rest}"),
-        None => format!("{text} (exit {c})"),
-    }
+    cli::call_cap(&TOOL, runner, args, timeout, cap)
 }
 
 /// `db get <table> <key> [--reveal] --json`: the value, whole (a cut
@@ -1234,25 +1027,7 @@ fn call_in(
     input: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<Output, String> {
-    let t = Instant::now();
-    let (code, r) = runner.run_in(args, input, timeout, None);
-    let ms = t.elapsed().as_millis();
-    let verb = verb_of(args);
-    match (&r, code) {
-        (Err(Failure::Exit(err)), Some(c)) => {
-            say!("kludge: {verb} exit {c} in {ms} ms: {}", log_line(err))
-        }
-        (Err(Failure::Spawn(e)), _) => say!("kludge: {verb} did not start ({ms} ms): {e}"),
-        (_, Some(c)) => say!("kludge: {verb} exit {c} in {ms} ms"),
-        (_, None) => say!("kludge: {verb} did not finish ({ms} ms)"),
-    }
-    r.map_err(|f| match f {
-        Failure::Exit(err) if parse::needs_newer(&err) => NEEDS_NEWER.into(),
-        Failure::Exit(err) => parse::error_text(&err),
-        Failure::TimedOut => format!("kludge {verb} did not answer in {} s", timeout.as_secs()),
-        Failure::Cancelled => "cancelled".into(),
-        Failure::Spawn(e) => format!("kludge: {e}"),
-    })
+    cli::call_in(&TOOL, runner, args, input, timeout)
 }
 
 /// A `kg` verb's detail: its stdout, then what it said on stderr, dim
@@ -1321,9 +1096,8 @@ impl KludgeSource {
             stale: HashSet::new(),
             scan: Scan::default(),
             home: home_dir(),
-            armed: None,
-            env: HashMap::new(),
-            env_reveal: None,
+            armed: Armed::default(),
+            env: Envs::default(),
             edit: None,
             edit_seq: 0,
             status: Vec::new(),
@@ -1491,9 +1265,8 @@ impl KludgeSource {
             self.runs.retain(|_, r| r.running());
             self.revealed = None;
             self.env.clear();
-            self.env_reveal = None;
             self.edit = None;
-            self.armed = None;
+            self.armed.clear();
             // Everything loads again; answers on their way are dropped.
             self.stale.clear();
             self.answers.clear();
@@ -1704,16 +1477,9 @@ impl KludgeSource {
                         entries,
                     },
                 ) => {
-                    let r = entries.map(|mut list| {
-                        self.keep_hidden(&profile, &mut list);
+                    let r = entries.map(|list| {
                         let groups = env_groups(&profile, &list);
-                        self.env.insert(
-                            profile,
-                            EnvValues {
-                                revealed,
-                                entries: list,
-                            },
-                        );
+                        self.env.put(profile, revealed, list);
                         groups
                     });
                     self.loaded(n, r);
@@ -1721,25 +1487,15 @@ impl KludgeSource {
                 (
                     Target::EnvValues,
                     Payload::Env {
-                        profile,
-                        entries,
-                        revealed,
+                        profile, entries, ..
                     },
                 ) => match entries {
-                    // Still wanted: the reveal was not undone meanwhile.
-                    Ok(mut list) if self.env_reveal.as_deref() == Some(profile.as_str()) => {
-                        self.keep_hidden(&profile, &mut list);
-                        self.env.insert(
-                            profile,
-                            EnvValues {
-                                revealed,
-                                entries: list,
-                            },
-                        );
+                    // Kept while still wanted (the reveal was not undone).
+                    Ok(list) => {
+                        self.env.put_revealed(profile, list);
                     }
-                    Ok(_) => {}
                     Err(e) => {
-                        self.env_reveal = None;
+                        self.env.reveal_failed();
                         self.status.push(e.lines().next().unwrap_or("").to_string());
                     }
                 },
@@ -1969,7 +1725,7 @@ impl KludgeSource {
                 list(with_p(a(&["http", "ls", "--json"])), parse::http_tree),
             ),
             Item::ProfileEnv { name } => {
-                let revealed = self.env_reveal.as_deref() == Some(name.as_str());
+                let revealed = self.env.revealing() == Some(name.as_str());
                 let args = env_show_args(&name, None, revealed);
                 self.spawn(target, wake, move |r| Payload::Env {
                     entries: call(r, &args, LIST_TIMEOUT, None)
@@ -2042,23 +1798,11 @@ impl KludgeSource {
                     });
                     return;
                 };
-                let line = crate::terminal::shell_line(&argv);
                 self.spawn_with(ply, target, wake, move |r| {
-                    let (_, out) = r.run(&a(&["ls"]), LIST_TIMEOUT, None);
-                    let sessions = match out {
-                        Ok(o) => crate::terminal::parse_ply_sessions(&o.text),
-                        Err(e) => {
-                            // No Ply daemon is the same as no session.
-                            say!("kludge: ply ls: {e}");
-                            Vec::new()
-                        }
-                    };
-                    Payload::Kids(Ok(sessions
+                    let found = cli::ply_sessions(r, &argv, TOOL.log, LIST_TIMEOUT);
+                    Payload::Kids(Ok(found
                         .into_iter()
-                        .filter(|(name, _)| !crate::terminal::is_pluck_session(name))
-                        .map(|(name, attached)| {
-                            let window = if attached { "window open" } else { "no window" };
-                            let hint = format!("types `{line}` into its focused pane · {window}");
+                        .map(|(name, attached, hint)| {
                             let item = Item::Session {
                                 name: name.clone(),
                                 attached,
@@ -3069,16 +2813,7 @@ impl KludgeSource {
     /// Whether a second press within `CONFIRM` of a first one for `what`
     /// confirms it; a first press arms it.
     fn confirm(&mut self, what: String) -> bool {
-        match &self.armed {
-            Some((w, at)) if *w == what && at.elapsed() < CONFIRM => {
-                self.armed = None;
-                true
-            }
-            _ => {
-                self.armed = Some((what, Instant::now()));
-                false
-            }
-        }
+        self.armed.confirm(what)
     }
 
     fn launch(&mut self, n: usize, linked: bool, wake: &Waker) -> Option<u64> {
@@ -3206,7 +2941,7 @@ impl KludgeSource {
         }
         if !money {
             // Something else ran: a first press waiting is forgotten.
-            self.armed = None;
+            self.armed.clear();
         }
         let out = Arc::new(Mutex::new(RunOut {
             viewing: true,
@@ -3546,46 +3281,25 @@ impl KludgeSource {
         out
     }
 
-    // ───────── profile env (3.9.0) ─────────
+    // ───────── profile env (3.9.0; `sources::env` since 3.12.0) ─────────
 
     /// A key row's hint: its value, a secret one masked unless revealed.
     fn env_hint(&self, profile: &str, part: &str, key: &str) -> String {
-        let Some(e) = self.entry(profile, part, key) else {
-            return String::new();
-        };
-        if e.hide && !self.shows_secrets(profile) {
-            super::mask(&e.value)
-        } else {
-            parse::one_line(&e.value)
-        }
+        self.env.hint(profile, part, key)
     }
 
-    fn entry(&self, profile: &str, part: &str, key: &str) -> Option<&parse::EnvEntry> {
-        self.env
-            .get(profile)?
-            .entries
-            .iter()
-            .find(|e| e.part == part && e.key == key)
-    }
-
+    #[cfg(test)]
     fn shows_secrets(&self, profile: &str) -> bool {
-        self.env_reveal.as_deref() == Some(profile)
-            && self.env.get(profile).is_some_and(|v| v.revealed)
+        self.env.shows_secrets(profile)
     }
 
     /// The real value when it is here (not secret, or revealed).
     fn real_value(&self, profile: &str, part: &str, key: &str) -> Option<String> {
-        let e = self.entry(profile, part, key)?;
-        // `masked`: what is here is Kludge's `********`, never copied.
-        (!e.masked).then(|| e.value.clone())
+        self.env.real_value(profile, part, key)
     }
 
     fn reveal_key(&self, profile: &str) -> String {
-        if self.env_reveal.as_deref() == Some(profile) {
-            format!("{MOD_LABEL}e hide")
-        } else {
-            format!("{MOD_LABEL}e reveal")
-        }
+        self.env.reveal_key(profile)
     }
 
     /// The profile whose keys `path` is in (its `<name> env` level or
@@ -3602,60 +3316,12 @@ impl KludgeSource {
         found
     }
 
-    /// `Ctrl+e` in a profile's keys: fetch them revealed, or mask them
-    /// again (the real values are dropped). The footer line.
-    pub fn toggle_env_reveal(&mut self, path: &[usize], wake: &Waker) -> Option<String> {
-        let profile = self.env_scope(path)?;
-        // Nothing listed (an older Kludge, a failed load): nothing to show.
-        if !self.env.contains_key(&profile) {
-            return None;
-        }
-        if self.env_reveal.as_deref() == Some(profile.as_str()) {
-            self.unreveal();
-            return Some("values hidden".into());
-        }
-        self.unreveal();
-        self.env_reveal = Some(profile.clone());
-        let args = env_show_args(&profile, None, true);
-        self.spawn(Target::EnvValues, wake, move |r| Payload::Env {
-            entries: call(r, &args, LIST_TIMEOUT, None)
-                .and_then(|o| read(&args, parse::env_entries(&o.text))),
-            profile,
-            revealed: true,
-        });
-        Some("revealing…".into())
-    }
-
-    /// A `--reveal` answer masks nothing: a key shown hidden before (a
-    /// secret, or one Kludge masked for its name) stays hidden.
-    fn keep_hidden(&self, profile: &str, list: &mut [parse::EnvEntry]) {
-        let Some(old) = self.env.get(profile) else {
-            return;
-        };
-        for e in list.iter_mut() {
-            e.hide |= old
-                .entries
-                .iter()
-                .any(|o| o.hide && o.part == e.part && o.key == e.key);
-        }
-    }
-
-    /// Mask the revealed profile again: every value of the revealed
-    /// answer goes (one only Kludge's name rule masks included), the
-    /// hidden ones as `********` at once, and the level loads masked again.
+    /// Mask the revealed profile again (`Envs::unreveal`): its level
+    /// loads masked again.
     fn unreveal(&mut self) {
-        let Some(p) = self.env_reveal.take() else {
+        let Some(p) = self.env.unreveal(KLUDGE_MASK) else {
             return;
         };
-        if let Some(v) = self.env.get_mut(&p) {
-            for e in v.entries.iter_mut() {
-                if e.hide {
-                    e.value = KLUDGE_MASK.to_string();
-                    e.masked = true;
-                }
-            }
-            v.revealed = false;
-        }
         if let Some(n) = self.find(&Item::ProfileEnv { name: p }) {
             self.idle_below(n);
         }
@@ -3684,86 +3350,94 @@ impl KludgeSource {
             )
         });
         let msg = format!("fetching {key}…");
-        self.edit = Some(EnvEdit {
-            profile,
-            part,
+        self.edit = Some(KeyEdit::existing(
+            ProfilePart { profile, part },
             key,
             secret,
-            new: false,
             seq,
-            value: None,
-        });
+        ));
         Some(msg)
     }
 
-    /// `Ctrl+n` at `path` with `row` highlighted: a new key in the part
-    /// the level (or the highlighted group) is. False when it is not one.
-    pub fn begin_new(&mut self, path: &[usize], row: Option<u64>) -> bool {
-        let level = self.resolve(path).map(|n| self.nodes[n].item.clone());
-        let at_row = row.and_then(|id| self.node_of(id)).map(|n| n.item.clone());
-        let target = match (level, at_row) {
-            (Some(Item::EnvPart { profile, part }), _) => Some((profile, part)),
-            (
-                Some(Item::ProfileEnv { .. }),
-                Some(Item::EnvPart { profile, part } | Item::EnvKey { profile, part, .. }),
-            ) => Some((profile, part)),
-            _ => None,
-        };
-        let Some((profile, part)) = target else {
-            return false;
-        };
-        self.edit_seq += 1;
-        self.edit = Some(EnvEdit {
-            profile,
-            part,
-            key: String::new(),
-            secret: false,
-            new: true,
-            seq: self.edit_seq,
-            value: None,
-        });
-        true
-    }
-
-    /// The new key's name, typed: checked, kept. Err: why not.
-    pub fn name_edit(&mut self, name: &str) -> Result<(), String> {
-        let e = self.edit.as_mut().ok_or("nothing being added")?;
-        let name = name.trim();
-        if !parse::valid_key(name) {
-            return Err("a key is letters, digits and _, not starting with a digit".into());
-        }
-        e.key = name.to_string();
-        Ok(())
-    }
-
+    #[cfg(test)]
     pub fn editing(&self) -> Option<&EnvEdit> {
         self.edit.as_ref()
     }
 
-    /// The fetched value an edit starts from, once (the panel puts it in
-    /// its field); an error ends the edit.
-    pub fn take_edit_value(&mut self) -> Option<Result<String, String>> {
-        self.receive();
-        let r = self.edit.as_mut()?.value.take()?;
-        if r.is_err() {
-            self.edit = None;
-        }
-        Some(r)
+    /// `Fetch all`: each preset's token in turn, in the background; the
+    /// tokens are dropped (Kludge caches them), the expiries kept.
+    pub fn fetch_all(&mut self, wake: &Waker) {
+        let p = self.pflag();
+        let prefixes: Vec<String> = self
+            .find(&Item::Tokens)
+            .and_then(|t| self.kids_of(t))
+            .map(|k| {
+                k.iter()
+                    .filter_map(|&c| match &self.nodes[c].item {
+                        Item::Preset { prefix } => Some(prefix.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.spawn(Target::Status, wake, move |r| Payload::Tokens {
+            list: fetch_tokens(r, &prefixes, &p),
+            copied: false,
+        });
+        self.status.push("fetching every token…".into());
     }
 
-    pub fn toggle_edit_secret(&mut self) {
+    #[cfg(test)]
+    fn node_text(&self, id: u64) -> &str {
+        &self.nodes[id as usize].text
+    }
+}
+
+/// A profile's keys, edited in the panel's search field (3.9.0).
+impl KeyEditor for KludgeSource {
+    fn edit_hint(&self, naming: bool) -> Option<String> {
+        let e = self.edit.as_ref()?;
+        let part = if e.at.part == "http" { "HTTP" } else { "Env" };
+        let new = if e.new { "new " } else { "" };
+        Some(if naming {
+            format!("Name the new {part} key of {}, then Enter", e.at.profile)
+        } else {
+            format!(
+                "Value of {new}{} ({} {part}), then Enter",
+                e.key, e.at.profile
+            )
+        })
+    }
+
+    fn edit_secret(&self) -> Option<bool> {
+        self.edit.as_ref().map(|e| e.secret)
+    }
+
+    /// The fetched value an edit starts from, once (the panel puts it in
+    /// its field); an error ends the edit.
+    fn take_edit_value(&mut self) -> Option<Result<String, String>> {
+        self.receive();
+        super::env::take_value(&mut self.edit)
+    }
+
+    /// The new key's name, typed: checked, kept. Err: why not.
+    fn name_edit(&mut self, name: &str) -> Result<(), String> {
+        self.edit.as_mut().ok_or("nothing being added")?.name(name)
+    }
+
+    fn toggle_edit_secret(&mut self) {
         if let Some(e) = self.edit.as_mut() {
             e.secret = !e.secret;
         }
     }
 
-    pub fn cancel_edit(&mut self) {
+    fn cancel_edit(&mut self) {
         self.edit = None;
     }
 
     /// Enter in the value field: `profile set` with the value on stdin
     /// and the part always named. The footer line.
-    pub fn save_edit(&mut self, value: &str, wake: &Waker) -> Option<String> {
+    fn save_edit(&mut self, value: &str, wake: &Waker) -> Option<String> {
         let e = self.edit.take()?;
         if e.key.is_empty() {
             return None;
@@ -3771,9 +3445,9 @@ impl KludgeSource {
         let args: Vec<String> = [
             "profile",
             "set",
-            &e.profile,
+            &e.at.profile,
             &e.key,
-            part_flag(&e.part),
+            part_flag(&e.at.part),
             if e.secret { "--secret" } else { "--plain" },
             "--json",
         ]
@@ -3781,7 +3455,7 @@ impl KludgeSource {
         .map(|x| x.to_string())
         .collect();
         let input = value.as_bytes().to_vec();
-        let (profile, key) = (e.profile.clone(), e.key.clone());
+        let (profile, key) = (e.at.profile.clone(), e.key.clone());
         self.spawn(Target::Status, wake, move |r| {
             let got = call_in(r, &args, Some(&input), LIST_TIMEOUT)
                 .and_then(|o| parse::set_answer(&o.text));
@@ -3796,9 +3470,54 @@ impl KludgeSource {
         Some(format!("saving {}…", e.key))
     }
 
+    /// `Ctrl+n` at `path` with `row` highlighted: a new key in the part
+    /// the level (or the highlighted group) is. False when it is not one.
+    fn begin_new(&mut self, path: &[usize], row: Option<u64>) -> bool {
+        let level = self.resolve(path).map(|n| self.nodes[n].item.clone());
+        let at_row = row.and_then(|id| self.node_of(id)).map(|n| n.item.clone());
+        let target = match (level, at_row) {
+            (Some(Item::EnvPart { profile, part }), _) => Some((profile, part)),
+            (
+                Some(Item::ProfileEnv { .. }),
+                Some(Item::EnvPart { profile, part } | Item::EnvKey { profile, part, .. }),
+            ) => Some((profile, part)),
+            _ => None,
+        };
+        let Some((profile, part)) = target else {
+            return false;
+        };
+        self.edit_seq += 1;
+        self.edit = Some(KeyEdit::fresh(ProfilePart { profile, part }, self.edit_seq));
+        true
+    }
+
+    /// `Ctrl+e` in a profile's keys: fetch them revealed, or mask them
+    /// again (the real values are dropped). The footer line.
+    fn toggle_env_reveal(&mut self, path: &[usize], wake: &Waker) -> Option<String> {
+        let profile = self.env_scope(path)?;
+        // Nothing listed (an older Kludge, a failed load): nothing to show.
+        if !self.env.has(&profile) {
+            return None;
+        }
+        if self.env.revealing() == Some(profile.as_str()) {
+            self.unreveal();
+            return Some("values hidden".into());
+        }
+        self.unreveal();
+        self.env.start_reveal(&profile, KLUDGE_MASK);
+        let args = env_show_args(&profile, None, true);
+        self.spawn(Target::EnvValues, wake, move |r| Payload::Env {
+            entries: call(r, &args, LIST_TIMEOUT, None)
+                .and_then(|o| read(&args, parse::env_entries(&o.text))),
+            profile,
+            revealed: true,
+        });
+        Some("revealing…".into())
+    }
+
     /// `Ctrl+Backspace` on a key: a second press within `CONFIRM`
     /// deletes it (`profile unset`, the part named). The footer line.
-    pub fn delete_key(&mut self, id: u64, wake: &Waker) -> Option<String> {
+    fn delete_key(&mut self, id: u64, wake: &Waker) -> Option<String> {
         let Item::EnvKey {
             profile, part, key, ..
         } = self.node_of(id)?.item.clone()
@@ -3830,34 +3549,6 @@ impl KludgeSource {
             }
         });
         Some("deleting…".into())
-    }
-
-    /// `Fetch all`: each preset's token in turn, in the background; the
-    /// tokens are dropped (Kludge caches them), the expiries kept.
-    pub fn fetch_all(&mut self, wake: &Waker) {
-        let p = self.pflag();
-        let prefixes: Vec<String> = self
-            .find(&Item::Tokens)
-            .and_then(|t| self.kids_of(t))
-            .map(|k| {
-                k.iter()
-                    .filter_map(|&c| match &self.nodes[c].item {
-                        Item::Preset { prefix } => Some(prefix.clone()),
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        self.spawn(Target::Status, wake, move |r| Payload::Tokens {
-            list: fetch_tokens(r, &prefixes, &p),
-            copied: false,
-        });
-        self.status.push("fetching every token…".into());
-    }
-
-    #[cfg(test)]
-    fn node_text(&self, id: u64) -> &str {
-        &self.nodes[id as usize].text
     }
 }
 
@@ -4119,8 +3810,8 @@ impl Source for KludgeSource {
             n = c;
         }
         // Leaving a profile's keys masks them again.
-        if let Some(p) = &self.env_reveal
-            && self.env_scope(path).as_ref() != Some(p)
+        if let Some(p) = self.env.revealing().map(str::to_string)
+            && self.env_scope(path).as_ref() != Some(&p)
         {
             self.unreveal();
         }
@@ -4539,7 +4230,7 @@ fn env_show_args(name: &str, part: Option<&str>, reveal: bool) -> Vec<String> {
 
 /// A profile's level: `HTTP`, then `Env`, each with its keys in
 /// Kludge's order.
-fn env_groups(profile: &str, list: &[parse::EnvEntry]) -> Vec<Built> {
+fn env_groups(profile: &str, list: &[EnvEntry]) -> Vec<Built> {
     [("HTTP", "http"), ("Env", "env")]
         .into_iter()
         .map(|(label, part)| {
@@ -4577,18 +4268,10 @@ fn env_groups(profile: &str, list: &[parse::EnvEntry]) -> Vec<Built> {
         .collect()
 }
 
-/// The value of `part`/`key` in a `profile show` answer.
 /// The value of `part`/`key` in a `profile show --reveal` answer; never
 /// Kludge's mask (`masked`), which must not be copied or edited.
-fn find_value(list: Vec<parse::EnvEntry>, part: &str, key: &str) -> Result<String, String> {
-    let e = list
-        .into_iter()
-        .find(|e| e.part == part && e.key == key)
-        .ok_or_else(|| format!("{key} is no longer in the profile"))?;
-    if e.masked {
-        return Err(format!("{key}: Kludge gave its mask, not its value"));
-    }
-    Ok(e.value)
+fn find_value(list: Vec<EnvEntry>, part: &str, key: &str) -> Result<String, String> {
+    super::env::find_value(list, part, key, "Kludge", "the profile")
 }
 
 /// Why a code search found nothing when Kludge said nothing: no root is

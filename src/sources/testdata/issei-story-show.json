@@ -1,0 +1,21 @@
+{
+  "created_at": "2026-11-05T00:42:59Z",
+  "description": "The demo API needs a fake refund route for testing.",
+  "fetched_at": null,
+  "issue_type": null,
+  "key": "DEMO-1",
+  "notes": "",
+  "repos": [
+    {
+      "branch": null,
+      "project": "demo-shop",
+      "root": "/Users/me/src/demo-shop"
+    }
+  ],
+  "source": "manual",
+  "state": "new",
+  "status": null,
+  "summary": "Add a fake refund endpoint",
+  "transcript_lines": 0,
+  "url": null
+}

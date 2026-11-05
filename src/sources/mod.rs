@@ -6,17 +6,25 @@
 //! running processes (flat, refreshed while open), Tatami's windows (3.5.0,
 //! macOS, only when the `tatami` CLI is found), containers (3.6.0, macOS,
 //! only when `podman` or `docker` is found), Kludge (3.7.0, a tree: nested
-//! levels loaded from Kludge's CLI, only when `kludge` is found) and a
+//! levels loaded from Kludge's CLI, only when `kludge` is found), Issei
+//! (3.12.0, a tree over Issei's CLI, only when `issei` is found) and a
 //! transient `pluck menu` (flat, lines from stdin, present only while one
 //! is pending). The panel's root lists them in `Registry` order.
+//!
+//! `cli.rs` and `env.rs` (3.12.0) are what the two tool sources share:
+//! running a tool and logging its calls, and a level of keys edited in
+//! the panel's search field (`env::KeyEditor`).
 //!
 //! A tree source (decision 1 of the Kludge plan) answers `rows_at(path, …)`
 //! for a path of child indices from its top; the panel keeps the path, the
 //! selection of each level and the breadcrumb. Flat sources are trees of
 //! depth one: the default `rows_at` is `rows` at the top and nothing below.
 
+pub mod cli;
 pub mod clipboard;
 pub mod containers;
+pub mod env;
+pub mod issei;
 pub mod kludge;
 pub mod menu;
 pub mod notes;
@@ -27,6 +35,7 @@ use crate::app::Row;
 
 pub use clipboard::ClipboardSource;
 pub use containers::{ContainerOp, ContainersSource};
+pub use issei::IsseiSource;
 pub use kludge::KludgeSource;
 pub use menu::MenuSource;
 pub use notes::NotesSource;
@@ -41,6 +50,7 @@ pub enum SourceId {
     Tatami,
     Containers,
     Kludge,
+    Issei,
     Menu,
 }
 
@@ -54,6 +64,7 @@ impl SourceId {
             SourceId::Tatami => "tatami",
             SourceId::Containers => "containers",
             SourceId::Kludge => "kludge",
+            SourceId::Issei => "issei",
             SourceId::Menu => "menu",
         }
     }
@@ -89,6 +100,8 @@ pub enum Action {
     Detail(u64),
     /// Something only Kludge does: a run, a profile, a Ply session.
     Kludge(kludge::Op),
+    /// Something only Issei does: a launch, a key's edit, a Ply session.
+    Issei(issei::Op),
     /// Stay open and rebuild the rows. Nothing returns it in phase one; a
     /// phase-two `Run` item with `keep_open` will.
     #[allow(dead_code)]
@@ -281,7 +294,8 @@ pub trait Source {
 
 /// The sources in root order: Clipboard, Notes, Processes, Tatami (when its
 /// CLI was found), Containers (when Podman or Docker was found), Kludge
-/// (when its CLI was found), then Menu while one is pending. The fields are typed because the panel drives a few
+/// and Issei (when their CLI was found), then Menu while one is pending.
+/// The fields are typed because the panel drives a few
 /// source-specific things (the clipboard's snapshot, the process refresh,
 /// the menu's answer); everything else goes through `Source`.
 pub struct Registry {
@@ -291,6 +305,7 @@ pub struct Registry {
     pub tatami: Option<TatamiSource>,
     pub containers: Option<ContainersSource>,
     pub kludge: Option<KludgeSource>,
+    pub issei: Option<IsseiSource>,
     pub menu: Option<MenuSource>,
 }
 
@@ -298,6 +313,7 @@ impl Registry {
     pub fn new() -> Registry {
         let mut r = Registry::with_tools(tatami::detect(), containers::detect());
         r.kludge = kludge::detect().map(KludgeSource::new);
+        r.issei = issei::detect().map(IsseiSource::new);
         r
     }
 
@@ -321,6 +337,7 @@ impl Registry {
             tatami: tatami.map(TatamiSource::new),
             containers: engines.any().then(|| ContainersSource::new(engines)),
             kludge: None,
+            issei: None,
             menu: None,
         }
     }
@@ -336,6 +353,9 @@ impl Registry {
         }
         if let Some(k) = &self.kludge {
             v.push(k);
+        }
+        if let Some(i) = &self.issei {
+            v.push(i);
         }
         if let Some(m) = &self.menu {
             v.push(m);
@@ -355,8 +375,39 @@ impl Registry {
             SourceId::Tatami => self.tatami.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Containers => self.containers.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Kludge => self.kludge.as_mut().map(|s| s as &mut dyn Source),
+            SourceId::Issei => self.issei.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Menu => self.menu.as_mut().map(|s| s as &mut dyn Source),
         }
+    }
+
+    /// The source's key editor, when it has levels of keys (Kludge's
+    /// profiles, Issei's env).
+    pub fn editor(&self, id: SourceId) -> Option<&dyn env::KeyEditor> {
+        match id {
+            SourceId::Kludge => self.kludge.as_ref().map(|s| s as &dyn env::KeyEditor),
+            SourceId::Issei => self.issei.as_ref().map(|s| s as &dyn env::KeyEditor),
+            _ => None,
+        }
+    }
+
+    pub fn editor_mut(&mut self, id: SourceId) -> Option<&mut dyn env::KeyEditor> {
+        match id {
+            SourceId::Kludge => self.kludge.as_mut().map(|s| s as &mut dyn env::KeyEditor),
+            SourceId::Issei => self.issei.as_mut().map(|s| s as &mut dyn env::KeyEditor),
+            _ => None,
+        }
+    }
+
+    /// Every key editor (an edit ends on any view change).
+    pub fn editors_mut(&mut self) -> Vec<&mut dyn env::KeyEditor> {
+        let mut v: Vec<&mut dyn env::KeyEditor> = Vec::new();
+        if let Some(k) = self.kludge.as_mut() {
+            v.push(k);
+        }
+        if let Some(i) = self.issei.as_mut() {
+            v.push(i);
+        }
+        v
     }
 }
 
@@ -366,6 +417,7 @@ pub fn root_len_on_show() -> usize {
     3 + usize::from(tatami::detect().is_some())
         + usize::from(containers::detect().any())
         + usize::from(kludge::detect().is_some())
+        + usize::from(issei::detect().is_some())
         + usize::from(menu::pending_len().is_some())
 }
 

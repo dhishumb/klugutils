@@ -1,0 +1,23 @@
+one env store and launcher for all your projects
+
+Usage: issei [COMMAND]
+
+Commands:
+  add      Onboard a project from its path (scan for apps and env samples)
+  list     List stored projects and their apps
+  env      Env values: show them (secrets masked), set one from stdin, unset some
+  remove   Remove a project from the store (the repo is untouched)
+  alias    Give a project a short name to go by everywhere (sidebar, CLI, stories), e.g. `issei alias payments-service-backend pay`
+  lint     Check env hygiene across every project (exit 1 on errors)
+  kludge   Show the agents kludge's store knows and, with `--apply`, copy them into the settings (local servers, ACP command; never claude)
+  doctor   What this machine has for the work half: the local model servers asked, the ACP command looked up, kludge's store. `--apply` pins *work: agent* when it is `auto` and only one kind is there (`acp` on a machine without aalpaca or Ollama). The install script runs it
+  launch   Launch the apps of one or more projects headlessly, together; Ctrl-C or SIGTERM stops them all and puts the `.env` files back. `--profile` starts a saved run profile
+  profile  Run profiles: a named set of apps with an env and a mode, started with one pick on the Run tab or `issei launch --profile`
+  import   Merge a .env-style file (or stdin with `-`) into one env of an app
+  restore  Undo a run that never ended (issei was killed): stop the apps it left running and put back their `.env` files
+  story    Stories (the work half): add from Jira or a file, list, show, put their repos on feature branches
+  help     Print this message or the help of the given subcommand(s)
+
+Options:
+  -h, --help     Print help
+  -V, --version  Print version

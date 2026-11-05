@@ -1,0 +1,2142 @@
+//! Issei (3.12.0, plan `docs/plans/pluck-issei.md`): the user's "one env
+//! store and launcher for all your projects", as nested menus over its
+//! CLI. "lastly can we also build a last tab called issei."
+//!
+//! ```text
+//! Issei
+//!   Projects       each project's apps (Enter: an app's details)
+//!   Env            project › local | dev | qa | prod › app › its keys
+//!   Run            the saved profiles, each project's Launch rows,
+//!                  Restore after a crash
+//!   Stories        `story show` (Enter), `story prep` (Ctrl+Enter)
+//!   Lint           the findings, errors first
+//!   Doctor
+//!   Help
+//!   Open Issei     the Ply sessions to type `issei` into
+//! ```
+//!
+//! Built like the Kludge source: an arena of nodes (a row's `id` is its
+//! node), lazy levels loaded on a thread when first shown and kept for
+//! `FRESH` across opens, `Ctrl+r` reloads; every call goes through a
+//! `Runner` (never a shell), with a timeout, logged as verb, exit code
+//! and time, never its output (`sources::cli`). A project's keys work as
+//! a Kludge profile's (`sources::env`): masked until `Ctrl+e`, copied for
+//! real, edited with the value on stdin. A launch streams into a run
+//! view the source keeps (`launch.rs`) and is stopped with SIGTERM only.
+//!
+//! Issei 1.4.0 has the verbs (`--json`, `env`, `launch --json`); an older
+//! one's levels say `needs a newer Issei (1.4.0 or later)`, from `issei
+//! --version` or from clap's usage error.
+
+pub mod launch;
+pub mod parse;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use super::cli::{self, Armed, Bin, Runner, Tool};
+use super::env::{EnvEntry, Envs, KeyEdit, KeyEditor};
+use super::{Action, Body, Detail, RunState, Source, SourceId, Span, Waker};
+use crate::app::Row;
+use crate::command::{self, Pipe};
+use crate::platform::MOD_LABEL;
+use launch::{Run, RunKind, RunOut, lock, run_tag, run_thread};
+pub use parse::NEEDS_NEWER;
+use parse::{ENVS, ISSEI_MASK, MODES, Project};
+
+/// The root entry, the breadcrumb's first crumb.
+pub const NAME: &str = "Issei";
+/// Rows of the top level, for sizing the panel before it shows.
+pub const TOP_ROWS: usize = 8;
+/// Listings, shows, an `env set`: 10–30 ms measured.
+const LIST_TIMEOUT: Duration = Duration::from_secs(10);
+/// `doctor` asks the local model servers (0.6 s measured).
+const DOCTOR_TIMEOUT: Duration = Duration::from_secs(30);
+/// A level loaded longer ago is loaded again on the next open.
+const FRESH: Duration = Duration::from_secs(60);
+/// An error row's id: this bit plus the failed group's node.
+const ERROR_ID: u64 = 1 << 63;
+/// A dim note (loading…): nothing to open.
+pub const INFO_ID: u64 = u64::MAX;
+/// A run view's detail id: this bit plus the row's node.
+pub const RUN_ID: u64 = 1 << 62;
+
+/// Issei's calls in the log and in what a failure says.
+pub const TOOL: Tool = Tool {
+    log: "issei",
+    name: "Issei",
+    newer: NEEDS_NEWER,
+};
+
+/// The `issei` CLI, looked up once per run. None off macOS.
+pub fn detect() -> Option<PathBuf> {
+    static BIN: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    BIN.get_or_init(|| {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        let home = home_dir();
+        let found = cli::find_binary(
+            "issei",
+            std::env::var_os("PATH").as_deref(),
+            home.as_deref(),
+            command::is_executable,
+        );
+        match &found {
+            Some(p) => say!("issei: found {}", p.display()),
+            None => say!(
+                "issei: no issei CLI in PATH, ~/.local/bin, /opt/homebrew/bin or /usr/local/bin; \
+                 the Issei source is off"
+            ),
+        }
+        found
+    })
+    .clone()
+}
+
+fn home_dir() -> Option<PathBuf> {
+    directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf())
+}
+
+/// What a node stands for (also what a run is kept under, so a level
+/// loaded again finds its rows' runs).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Item {
+    Top,
+    Projects,
+    Project {
+        slug: String,
+    },
+    App {
+        slug: String,
+        id: String,
+    },
+    Env,
+    /// A project's keys (`env show <slug>`): its envs below.
+    EnvProject {
+        slug: String,
+    },
+    EnvName {
+        slug: String,
+        env: String,
+    },
+    EnvApp {
+        slug: String,
+        env: String,
+        app: String,
+    },
+    /// One key (its value is in `IsseiSource::env`).
+    EnvKey {
+        slug: String,
+        env: String,
+        app: String,
+        key: String,
+        secret: bool,
+    },
+    Run,
+    /// A saved run profile (`launch --profile`).
+    Profile {
+        name: String,
+        env: String,
+    },
+    /// A project's Launch rows.
+    RunProject {
+        slug: String,
+    },
+    Launch {
+        slug: String,
+        env: String,
+        mode: String,
+    },
+    /// `issei restore`, on a second Enter.
+    Restore,
+    Stories,
+    Story {
+        key: String,
+        url: Option<String>,
+    },
+    Lint,
+    /// A lint finding: its detail's text.
+    Finding {
+        text: String,
+    },
+    Doctor,
+    /// `issei [verb] --help`.
+    Help {
+        verb: Option<&'static str>,
+    },
+    /// The Ply sessions to type `argv` into (Open Issei).
+    Sessions {
+        argv: Vec<String>,
+    },
+    Session {
+        name: String,
+        attached: bool,
+        argv: Vec<String>,
+    },
+}
+
+impl Item {
+    /// Counted in a group's dim count.
+    fn counts(&self) -> bool {
+        matches!(
+            self,
+            Item::Project { .. }
+                | Item::App { .. }
+                | Item::EnvProject { .. }
+                | Item::EnvKey { .. }
+                | Item::Profile { .. }
+                | Item::RunProject { .. }
+                | Item::Story { .. }
+                | Item::Finding { .. }
+        )
+    }
+
+    /// A subtree the count and the search skip.
+    fn aside(&self) -> bool {
+        matches!(self, Item::Sessions { .. } | Item::Lint)
+    }
+
+    /// A level that needs the 1.4.0 verbs.
+    fn gated(&self) -> bool {
+        !matches!(
+            self,
+            Item::Top | Item::Help { .. } | Item::Sessions { .. } | Item::Session { .. }
+        )
+    }
+
+    /// A launch into prod (asks twice).
+    fn prod(&self) -> bool {
+        matches!(self, Item::Launch { env, .. } | Item::Profile { env, .. } if env == "prod")
+    }
+}
+
+/// A parsed level, before it goes into the arena.
+#[derive(Clone, Debug)]
+pub struct Built {
+    pub text: String,
+    pub hint: String,
+    pub item: Item,
+    pub kids: BuiltKids,
+}
+
+#[derive(Clone, Debug)]
+pub enum BuiltKids {
+    Leaf,
+    Static(Vec<Built>),
+    Lazy,
+}
+
+impl Built {
+    fn leaf(text: &str, hint: &str, item: Item) -> Built {
+        Built {
+            text: text.into(),
+            hint: hint.into(),
+            item,
+            kids: BuiltKids::Leaf,
+        }
+    }
+    fn group(text: &str, hint: &str, item: Item, kids: Vec<Built>) -> Built {
+        Built {
+            text: text.into(),
+            hint: hint.into(),
+            item,
+            kids: BuiltKids::Static(kids),
+        }
+    }
+    fn lazy(text: &str, hint: &str, item: Item) -> Built {
+        Built {
+            text: text.into(),
+            hint: hint.into(),
+            item,
+            kids: BuiltKids::Lazy,
+        }
+    }
+    fn help(verb: Option<&'static str>) -> Built {
+        let hint = match verb {
+            Some(v) => format!("issei {v} --help"),
+            None => "issei --help".into(),
+        };
+        Built::leaf("Help", &hint, Item::Help { verb })
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Load {
+    Idle,
+    Loading,
+    Ready { kids: Vec<usize>, at: Instant },
+    Failed(String),
+}
+
+#[derive(Clone, Debug)]
+enum Kids {
+    Leaf,
+    Static(Vec<usize>),
+    Lazy(Load),
+}
+
+#[derive(Clone, Debug)]
+struct Node {
+    text: String,
+    hint: String,
+    item: Item,
+    kids: Kids,
+}
+
+enum DetailState {
+    Loading,
+    Ready(String),
+    Failed(String),
+}
+
+/// What `issei --version` said, and when.
+enum Version {
+    Unknown,
+    Asking,
+    /// None: a version line it could not read (the calls then decide).
+    Known(Result<Option<(u32, u32, u32)>, String>, Instant),
+}
+
+/// Something the panel does for an Issei row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Op {
+    /// Start node `n`'s run (a launch, a prep, a restore) unless it is
+    /// running, and show its view.
+    Run(usize),
+    /// The same, with `--force` (pre-flight warnings refused it).
+    Force(usize),
+    /// Show node `n`'s last run.
+    LastRun(usize),
+    /// Edit node `n`'s value: fetched, then the field.
+    EditKey(usize),
+    /// Type `argv` into Ply session `session`, then bring Plyterm forward.
+    TypeInto {
+        session: String,
+        attached: bool,
+        argv: Vec<String>,
+    },
+}
+
+enum Target {
+    Kids(usize),
+    Detail(u64),
+    Version,
+    /// A project's values fetched again revealed (`Ctrl+e`).
+    EnvValues,
+    /// The value an edit starts from (`KeyEdit::seq`).
+    Edit(u64),
+    Status,
+    Run,
+}
+
+enum Payload {
+    /// A level; with the projects `list` gave when it is one of theirs.
+    Kids {
+        kids: Result<Vec<Built>, String>,
+        projects: Option<Vec<Project>>,
+        tally: Option<String>,
+    },
+    /// A project's keys: the level, and the values.
+    Env {
+        slug: String,
+        revealed: bool,
+        got: Result<(Vec<Built>, Vec<EnvEntry>), String>,
+    },
+    /// The project's values only (`Ctrl+e`).
+    Values {
+        slug: String,
+        entries: Result<Vec<EnvEntry>, String>,
+    },
+    Text(Result<String, String>),
+    Version(Result<Option<(u32, u32, u32)>, String>),
+    EditValue(Result<String, String>),
+    /// An `env set` or `unset` ended: the footer line; the project lists
+    /// again.
+    Saved {
+        slug: String,
+        status: String,
+    },
+    Status(String),
+    /// A run ended: the footer line.
+    Ran {
+        status: String,
+    },
+}
+
+struct Done {
+    epoch: u64,
+    target: Target,
+    payload: Payload,
+}
+
+/// Where a key being added or edited goes.
+pub struct AppEnv {
+    pub slug: String,
+    pub env: String,
+    pub app: String,
+}
+
+pub struct IsseiSource {
+    runner: Arc<dyn Runner>,
+    bin: PathBuf,
+    nodes: Vec<Node>,
+    details: HashMap<u64, DetailState>,
+    /// What `list` said last (an app's details, a project's apps).
+    projects: Vec<Project>,
+    /// The Lint row's tag once it ran (`6 errors · 9 warnings`).
+    lint_tally: Option<String>,
+    version: Version,
+    runs: HashMap<Item, Run>,
+    /// `ply`, when found: Open Issei lists `ply ls`.
+    pub(crate) ply: Option<Arc<dyn Runner>>,
+    /// The level `visit` saw last (the Ply sessions list again on entry).
+    last_level: Option<usize>,
+    pub(crate) home: Option<PathBuf>,
+    armed: Armed,
+    /// Each project's values (`env show`), masked unless revealed.
+    env: Envs,
+    edit: Option<KeyEdit<AppEnv>>,
+    edit_seq: u64,
+    status: Vec<String>,
+    /// Config `issei_path` (empty: `launch::launch_path` builds one).
+    path_setting: String,
+    /// Bumped when the tree resets: work started before is dropped.
+    epoch: u64,
+    tx: Sender<Done>,
+    rx: Receiver<Done>,
+}
+
+fn top(bin: &str) -> Built {
+    Built::group(
+        NAME,
+        "",
+        Item::Top,
+        vec![
+            Built::lazy("Projects", "", Item::Projects),
+            Built::lazy("Env", "each project's values per env", Item::Env),
+            Built::lazy("Run", "profiles and launches", Item::Run),
+            Built::lazy("Stories", "", Item::Stories),
+            Built::lazy("Lint", "Enter runs issei lint", Item::Lint),
+            Built::leaf(
+                "Doctor",
+                "issei doctor: model servers, ACP command, Kludge's store",
+                Item::Doctor,
+            ),
+            Built::help(None),
+            Built::lazy(
+                "Open Issei",
+                "in one of your Ply sessions",
+                Item::Sessions {
+                    argv: vec![bin.to_string()],
+                },
+            ),
+        ],
+    )
+}
+
+/// `n app(s)` (or `n app`).
+fn apps_words(n: usize) -> String {
+    format!("{n} app{}", if n == 1 { "" } else { "s" })
+}
+
+/// Projects: each project with its apps, then Help.
+fn projects_level(list: &[Project], home: Option<&Path>) -> Vec<Built> {
+    let mut v: Vec<Built> = list
+        .iter()
+        .map(|p| {
+            let apps = p
+                .apps
+                .iter()
+                .map(|a| {
+                    Built::leaf(
+                        &a.id,
+                        &a.hint(),
+                        Item::App {
+                            slug: p.slug.clone(),
+                            id: a.id.clone(),
+                        },
+                    )
+                })
+                .collect();
+            let hint = format!(
+                "{} · {}",
+                apps_words(p.apps.len()),
+                parse::tilde(&p.root, home)
+            );
+            Built::group(
+                &p.slug,
+                &hint,
+                Item::Project {
+                    slug: p.slug.clone(),
+                },
+                apps,
+            )
+        })
+        .collect();
+    v.push(Built::help(Some("list")));
+    v
+}
+
+/// Env: each project, its keys loaded when opened, then Help.
+fn env_level(list: &[Project]) -> Vec<Built> {
+    let mut v: Vec<Built> = list
+        .iter()
+        .map(|p| {
+            Built::lazy(
+                &p.slug,
+                &format!("{} · local, dev, qa, prod", apps_words(p.apps.len())),
+                Item::EnvProject {
+                    slug: p.slug.clone(),
+                },
+            )
+        })
+        .collect();
+    v.push(Built::help(Some("env")));
+    v
+}
+
+/// A project's keys: local, dev, qa, prod, each with the project's apps
+/// (`apps`, from `list`, so one with no keys is there too), each with its
+/// keys in Issei's order.
+fn env_project(slug: &str, apps: &[String], entries: &[EnvEntry]) -> Vec<Built> {
+    let mut apps: Vec<String> = apps.to_vec();
+    for e in entries {
+        let app = e.part.split_once('/').map_or("", |(_, a)| a);
+        if !app.is_empty() && !apps.iter().any(|a| a == app) {
+            apps.push(app.to_string());
+        }
+    }
+    ENVS.iter()
+        .map(|env| {
+            let kids = apps
+                .iter()
+                .map(|app| {
+                    let part = parse::part(env, app);
+                    let keys = entries
+                        .iter()
+                        .filter(|e| e.part == part)
+                        .map(|e| {
+                            Built::leaf(
+                                &e.key,
+                                "",
+                                Item::EnvKey {
+                                    slug: slug.to_string(),
+                                    env: env.to_string(),
+                                    app: app.clone(),
+                                    key: e.key.clone(),
+                                    secret: e.secret,
+                                },
+                            )
+                        })
+                        .collect();
+                    Built::group(
+                        app,
+                        "",
+                        Item::EnvApp {
+                            slug: slug.to_string(),
+                            env: env.to_string(),
+                            app: app.clone(),
+                        },
+                        keys,
+                    )
+                })
+                .collect();
+            Built::group(
+                env,
+                "",
+                Item::EnvName {
+                    slug: slug.to_string(),
+                    env: env.to_string(),
+                },
+                kids,
+            )
+        })
+        .collect()
+}
+
+/// Run: the saved profiles, each project's Launch rows (`local · run`
+/// first), Restore after a crash, Help.
+fn run_level(profiles: &[parse::Profile], list: &[Project]) -> Vec<Built> {
+    let mut v: Vec<Built> = profiles
+        .iter()
+        .map(|p| {
+            Built::leaf(
+                &p.name,
+                &p.hint(),
+                Item::Profile {
+                    name: p.name.clone(),
+                    env: p.env.clone(),
+                },
+            )
+        })
+        .collect();
+    for p in list {
+        let mut rows = Vec::new();
+        for env in ENVS {
+            for mode in MODES {
+                rows.push(Built::leaf(
+                    &format!("{env} · {mode}"),
+                    &format!("issei launch {} --env {env} --mode {mode}", p.slug),
+                    Item::Launch {
+                        slug: p.slug.clone(),
+                        env: env.into(),
+                        mode: mode.into(),
+                    },
+                ));
+            }
+        }
+        v.push(Built::group(
+            &p.slug,
+            &format!("{}: launch in an env and a mode", apps_words(p.apps.len())),
+            Item::RunProject {
+                slug: p.slug.clone(),
+            },
+            rows,
+        ));
+    }
+    v.push(Built::leaf(
+        "Restore after a crash",
+        "issei restore: stops what a killed launch left running, puts its .env files back",
+        Item::Restore,
+    ));
+    v.push(Built::help(Some("launch")));
+    v.push(Built {
+        text: "Help: profiles".into(),
+        ..Built::help(Some("profile"))
+    });
+    v
+}
+
+/// Stories: `KEY  summary` (`state · status`), then Help.
+fn stories_level(list: &[parse::Story]) -> Vec<Built> {
+    let mut v: Vec<Built> = list
+        .iter()
+        .map(|s| {
+            Built::leaf(
+                &format!("{}  {}", s.key, s.summary),
+                &s.hint(),
+                Item::Story {
+                    key: s.key.clone(),
+                    url: s.url.clone().filter(|u| !u.is_empty()),
+                },
+            )
+        })
+        .collect();
+    v.push(Built::help(Some("story")));
+    v
+}
+
+/// Lint's findings, errors first.
+fn lint_level(l: &parse::Lint) -> Vec<Built> {
+    l.sorted()
+        .into_iter()
+        .map(|f| Built::leaf(&f.line(), "", Item::Finding { text: f.text() }))
+        .collect()
+}
+
+/// A level built from `list --json` by `f`, the projects kept.
+fn listed(
+    f: fn(&[Project], Option<&Path>) -> Vec<Built>,
+    home: Option<PathBuf>,
+) -> impl FnOnce(&dyn Runner) -> Payload + Send + 'static {
+    move |r: &dyn Runner| {
+        let args = s(&["list", "--json"]);
+        match call(r, &args, LIST_TIMEOUT).and_then(|t| read(&args, parse::projects(&t))) {
+            Ok(p) => Payload::Kids {
+                kids: Ok(f(&p, home.as_deref())),
+                projects: Some(p),
+                tally: None,
+            },
+            Err(e) => Payload::Kids {
+                kids: Err(e),
+                projects: None,
+                tally: None,
+            },
+        }
+    }
+}
+
+/// `call` through Issei's `Tool`.
+fn call(r: &dyn Runner, args: &[String], timeout: Duration) -> Result<String, String> {
+    cli::call(&TOOL, r, args, timeout, None).map(|o| o.text)
+}
+
+fn read<T>(args: &[String], r: Result<T, String>) -> Result<T, String> {
+    cli::read(&TOOL, args, r)
+}
+
+/// A call whose answer is on stdout also when it exits 1 (`lint --json`
+/// with errors): logged like `call`; Err for any other failure.
+fn call_stdout(r: &dyn Runner, args: &[String], timeout: Duration) -> Result<String, String> {
+    let t = Instant::now();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let (code, res) = r.stream(args, None, timeout, None, &mut |pipe, b| match pipe {
+        Pipe::Out => out.extend_from_slice(b),
+        Pipe::Err => err.extend_from_slice(b),
+    });
+    let stdout = String::from_utf8_lossy(&out).into_owned();
+    let stderr = String::from_utf8_lossy(&err).into_owned();
+    let answered = matches!(code, Some(0 | 1)) && !stdout.trim().is_empty();
+    let r = match res {
+        Err(command::Failure::Exit(_)) if answered => Ok(command::Output {
+            text: stdout,
+            truncated: false,
+            stderr,
+        }),
+        Err(command::Failure::Exit(_)) => Err(command::Failure::Exit(stderr)),
+        Err(f) => Err(f),
+        Ok(()) => Ok(command::Output {
+            text: stdout,
+            truncated: false,
+            stderr,
+        }),
+    };
+    cli::reported(&TOOL, args, timeout, t, code, r).map(|o| o.text)
+}
+
+fn s(v: &[&str]) -> Vec<String> {
+    v.iter().map(|x| x.to_string()).collect()
+}
+
+impl IsseiSource {
+    pub fn new(bin: PathBuf) -> IsseiSource {
+        let mut k = IsseiSource::with_runner(Arc::new(Bin(bin.clone())), bin);
+        k.ply = crate::terminal::Installed::detect()
+            .ply
+            .map(|p| Arc::new(Bin(p)) as Arc<dyn Runner>);
+        k
+    }
+
+    pub fn with_runner(runner: Arc<dyn Runner>, bin: PathBuf) -> IsseiSource {
+        let (tx, rx) = mpsc::channel();
+        let mut k = IsseiSource {
+            runner,
+            bin,
+            nodes: Vec::new(),
+            details: HashMap::new(),
+            projects: Vec::new(),
+            lint_tally: None,
+            version: Version::Unknown,
+            runs: HashMap::new(),
+            ply: None,
+            last_level: None,
+            home: home_dir(),
+            armed: Armed::default(),
+            env: Envs::default(),
+            edit: None,
+            edit_seq: 0,
+            status: Vec::new(),
+            path_setting: String::new(),
+            epoch: 0,
+            tx,
+            rx,
+        };
+        let top = top(&k.bin.to_string_lossy());
+        k.insert(top);
+        k
+    }
+
+    /// Config `issei_path` (the PATH a launch gets; empty: built).
+    pub fn set_path(&mut self, p: &str) {
+        self.path_setting = p.to_string();
+    }
+
+    fn insert(&mut self, b: Built) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push(Node {
+            text: b.text,
+            hint: b.hint,
+            item: b.item,
+            kids: Kids::Leaf,
+        });
+        let kids = match b.kids {
+            BuiltKids::Leaf => Kids::Leaf,
+            BuiltKids::Lazy => Kids::Lazy(Load::Idle),
+            BuiltKids::Static(v) => Kids::Static(v.into_iter().map(|c| self.insert(c)).collect()),
+        };
+        self.nodes[id].kids = kids;
+        id
+    }
+
+    fn resolve(&self, path: &[usize]) -> Option<usize> {
+        let mut at = 0;
+        for &i in path {
+            at = self.child(at, i)?;
+        }
+        Some(at)
+    }
+
+    fn child(&self, at: usize, i: usize) -> Option<usize> {
+        self.kids_of(at)?.get(i).copied()
+    }
+
+    fn kids_of(&self, n: usize) -> Option<&Vec<usize>> {
+        match &self.nodes.get(n)?.kids {
+            Kids::Static(k) | Kids::Lazy(Load::Ready { kids: k, .. }) => Some(k),
+            _ => None,
+        }
+    }
+
+    /// The node of `want` in the tree as it is now (the top's rows and
+    /// theirs; the arena keeps nodes of earlier loads).
+    fn find(&self, want: &Item) -> Option<usize> {
+        let top = self.kids_of(0)?;
+        top.iter()
+            .copied()
+            .chain(
+                top.iter()
+                    .filter_map(|&c| self.kids_of(c))
+                    .flatten()
+                    .copied(),
+            )
+            .find(|&c| &self.nodes[c].item == want)
+    }
+
+    fn idle_below(&mut self, n: usize) {
+        let kids: Vec<usize> = self.kids_of(n).cloned().unwrap_or_default();
+        if let Kids::Lazy(load) = &mut self.nodes[n].kids {
+            *load = Load::Idle;
+        }
+        for k in kids {
+            self.idle_below(k);
+        }
+    }
+
+    /// Drop the levels loaded longer ago than `older` (an open of the
+    /// source); details go too. The version is asked again then.
+    fn reset(&mut self, older: Duration) {
+        for n in &mut self.nodes {
+            if let Kids::Lazy(load) = &mut n.kids {
+                let stale = match &*load {
+                    Load::Ready { at, .. } => at.elapsed() > older,
+                    Load::Failed(_) => true,
+                    Load::Idle | Load::Loading => false,
+                };
+                if stale {
+                    *load = Load::Idle;
+                }
+            }
+        }
+        if let Version::Known(_, at) = &self.version
+            && at.elapsed() > older
+        {
+            self.version = Version::Unknown;
+        }
+        self.details.clear();
+    }
+
+    fn spawn(
+        &self,
+        target: Target,
+        wake: &Waker,
+        f: impl FnOnce(&dyn Runner) -> Payload + Send + 'static,
+    ) {
+        self.spawn_with(self.runner.clone(), target, wake, f);
+    }
+
+    fn spawn_with(
+        &self,
+        runner: Arc<dyn Runner>,
+        target: Target,
+        wake: &Waker,
+        f: impl FnOnce(&dyn Runner) -> Payload + Send + 'static,
+    ) {
+        let tx = self.tx.clone();
+        let wake = wake.clone();
+        let epoch = self.epoch;
+        std::thread::spawn(move || {
+            let payload = f(&*runner);
+            let _ = tx.send(Done {
+                epoch,
+                target,
+                payload,
+            });
+            wake();
+        });
+    }
+
+    /// Take in what the worker threads finished.
+    fn receive(&mut self) {
+        while let Ok(d) = self.rx.try_recv() {
+            // A run's end is reported whatever happened since it started.
+            if let (Target::Run, Payload::Ran { status }) = (&d.target, &d.payload) {
+                self.status.push(status.clone());
+                continue;
+            }
+            if d.epoch != self.epoch {
+                continue;
+            }
+            match (d.target, d.payload) {
+                (
+                    Target::Kids(n),
+                    Payload::Kids {
+                        kids,
+                        projects,
+                        tally,
+                    },
+                ) => {
+                    if let Some(p) = projects {
+                        self.projects = p;
+                    }
+                    if tally.is_some() {
+                        self.lint_tally = tally;
+                    }
+                    self.loaded(n, kids);
+                }
+                (
+                    Target::Kids(n),
+                    Payload::Env {
+                        slug,
+                        revealed,
+                        got,
+                    },
+                ) => {
+                    let kids = got.map(|(kids, entries)| {
+                        self.env.put(slug, revealed, entries);
+                        kids
+                    });
+                    self.loaded(n, kids);
+                }
+                (Target::EnvValues, Payload::Values { slug, entries }) => match entries {
+                    Ok(list) => {
+                        self.env.put_revealed(slug, list);
+                    }
+                    Err(e) => {
+                        self.env.reveal_failed();
+                        self.status.push(e.lines().next().unwrap_or("").to_string());
+                    }
+                },
+                (Target::Version, Payload::Version(r)) => {
+                    if let Ok(Some(v)) = &r {
+                        say!("issei: version {}.{}.{}", v.0, v.1, v.2);
+                    }
+                    self.version = Version::Known(r, Instant::now());
+                }
+                (Target::Detail(id), Payload::Text(r)) => {
+                    let st = match r {
+                        Ok(t) => DetailState::Ready(t),
+                        Err(e) => DetailState::Failed(e),
+                    };
+                    self.details.insert(id, st);
+                }
+                (Target::Edit(seq), Payload::EditValue(r)) => {
+                    if let Some(e) = self.edit.as_mut().filter(|e| e.seq == seq) {
+                        e.value = Some(r);
+                    }
+                }
+                (_, Payload::Saved { slug, status }) => {
+                    self.status.push(status);
+                    if let Some(n) = self.env_project_node(&slug) {
+                        self.idle_below(n);
+                    }
+                }
+                (_, Payload::Status(msg)) => self.status.push(msg),
+                _ => {}
+            }
+        }
+    }
+
+    fn loaded(&mut self, n: usize, r: Result<Vec<Built>, String>) {
+        if !matches!(self.nodes[n].kids, Kids::Lazy(Load::Loading)) {
+            return;
+        }
+        let load = match r {
+            Ok(v) => Load::Ready {
+                kids: v.into_iter().map(|b| self.insert(b)).collect(),
+                at: Instant::now(),
+            },
+            Err(e) => Load::Failed(e),
+        };
+        self.nodes[n].kids = Kids::Lazy(load);
+    }
+
+    /// The version check's verdict for a level that needs the 1.4.0
+    /// verbs: Some(Ok) go, Some(Err) the row to show, None not known yet.
+    fn version_ok(&self) -> Option<Result<(), String>> {
+        match &self.version {
+            Version::Known(Ok(Some(v)), _) if *v < parse::NEWEST_NEEDED => {
+                Some(Err(NEEDS_NEWER.into()))
+            }
+            Version::Known(Ok(_), _) => Some(Ok(())),
+            Version::Known(Err(e), _) => Some(Err(e.clone())),
+            Version::Unknown | Version::Asking => None,
+        }
+    }
+
+    fn ask_version(&mut self, wake: &Waker) {
+        if !matches!(self.version, Version::Unknown) {
+            return;
+        }
+        self.version = Version::Asking;
+        let args = s(&["--version"]);
+        self.spawn(Target::Version, wake, move |r| {
+            Payload::Version(call(r, &args, LIST_TIMEOUT).map(|t| {
+                let v = parse::version(&t);
+                if v.is_none() {
+                    say!("issei: couldn't read its version line; trying the verbs");
+                }
+                v
+            }))
+        });
+    }
+
+    /// Start loading node `n`'s children if nobody has.
+    fn ensure(&mut self, n: usize, wake: &Waker) {
+        if !matches!(self.nodes[n].kids, Kids::Lazy(Load::Idle)) {
+            return;
+        }
+        let item = self.nodes[n].item.clone();
+        if item.gated() {
+            match self.version_ok() {
+                None => return,
+                Some(Err(e)) => {
+                    self.nodes[n].kids = Kids::Lazy(Load::Failed(e));
+                    return;
+                }
+                Some(Ok(())) => {}
+            }
+        }
+        let target = Target::Kids(n);
+        let home = self.home.clone();
+        self.nodes[n].kids = Kids::Lazy(Load::Loading);
+        match item {
+            Item::Projects => self.spawn(target, wake, listed(projects_level, home)),
+            Item::Env => self.spawn(target, wake, listed(|p, _| env_level(p), home)),
+            Item::Run => self.spawn(target, wake, move |r| {
+                let pa = s(&["profile", "list", "--json"]);
+                let la = s(&["list", "--json"]);
+                let profiles =
+                    call(r, &pa, LIST_TIMEOUT).and_then(|t| read(&pa, parse::profiles(&t)));
+                let projects =
+                    call(r, &la, LIST_TIMEOUT).and_then(|t| read(&la, parse::projects(&t)));
+                match (profiles, projects) {
+                    (Ok(pr), Ok(p)) => Payload::Kids {
+                        kids: Ok(run_level(&pr, &p)),
+                        projects: Some(p),
+                        tally: None,
+                    },
+                    (Err(e), _) | (_, Err(e)) => Payload::Kids {
+                        kids: Err(e),
+                        projects: None,
+                        tally: None,
+                    },
+                }
+            }),
+            Item::EnvProject { slug } => {
+                let revealed = self.env.revealing() == Some(slug.as_str());
+                let apps: Vec<String> = self
+                    .projects
+                    .iter()
+                    .find(|p| p.slug == slug)
+                    .map(|p| p.apps.iter().map(|a| a.id.clone()).collect())
+                    .unwrap_or_default();
+                let args = env_show_args(&slug, None, revealed);
+                self.spawn(target, wake, move |r| {
+                    let got = call(r, &args, LIST_TIMEOUT)
+                        .and_then(|t| read(&args, parse::env_entries(&t)))
+                        .map(|entries| (env_project(&slug, &apps, &entries), entries));
+                    Payload::Env {
+                        slug,
+                        revealed,
+                        got,
+                    }
+                });
+            }
+            Item::Stories => self.spawn(target, wake, |r| {
+                let args = s(&["story", "list", "--json"]);
+                Payload::Kids {
+                    kids: call(r, &args, LIST_TIMEOUT)
+                        .and_then(|t| read(&args, parse::stories(&t)))
+                        .map(|l| stories_level(&l)),
+                    projects: None,
+                    tally: None,
+                }
+            }),
+            Item::Lint => self.spawn(target, wake, |r| {
+                let args = s(&["lint", "--json"]);
+                match call_stdout(r, &args, LIST_TIMEOUT).and_then(|t| read(&args, parse::lint(&t)))
+                {
+                    Ok(l) => Payload::Kids {
+                        kids: Ok(lint_level(&l)),
+                        projects: None,
+                        tally: Some(l.tally()),
+                    },
+                    Err(e) => Payload::Kids {
+                        kids: Err(e),
+                        projects: None,
+                        tally: None,
+                    },
+                }
+            }),
+            Item::Sessions { argv } => {
+                let Some(ply) = self.ply.clone() else {
+                    self.nodes[n].kids = Kids::Lazy(Load::Ready {
+                        kids: Vec::new(),
+                        at: Instant::now(),
+                    });
+                    return;
+                };
+                self.spawn_with(ply, target, wake, move |r| {
+                    let found = cli::ply_sessions(r, &argv, TOOL.log, LIST_TIMEOUT);
+                    Payload::Kids {
+                        kids: Ok(found
+                            .into_iter()
+                            .map(|(name, attached, hint)| {
+                                let item = Item::Session {
+                                    name: name.clone(),
+                                    attached,
+                                    argv: argv.clone(),
+                                };
+                                Built::leaf(&name, &hint, item)
+                            })
+                            .collect()),
+                        projects: None,
+                        tally: None,
+                    }
+                });
+            }
+            _ => {
+                self.nodes[n].kids = Kids::Lazy(Load::Ready {
+                    kids: Vec::new(),
+                    at: Instant::now(),
+                })
+            }
+        }
+    }
+
+    /// The Env level's node of project `slug`.
+    fn env_project_node(&self, slug: &str) -> Option<usize> {
+        self.find(&Item::EnvProject {
+            slug: slug.to_string(),
+        })
+    }
+
+    fn node_index(&self, id: u64) -> Option<usize> {
+        if id & ERROR_ID != 0 {
+            return None;
+        }
+        let n = (id & !RUN_ID) as usize;
+        (n < self.nodes.len()).then_some(n)
+    }
+
+    fn node_of(&self, id: u64) -> Option<&Node> {
+        self.node_index(id).map(|n| &self.nodes[n])
+    }
+
+    /// Whether node `n` has a run (going or done).
+    pub fn has_run(&self, n: usize) -> bool {
+        self.nodes
+            .get(n)
+            .is_some_and(|node| self.runs.contains_key(&node.item))
+    }
+
+    /// The dim count of what is listed under `n`, when it is loaded.
+    fn count(&self, n: usize) -> Option<usize> {
+        let k = match &self.nodes[n].kids {
+            Kids::Static(k) | Kids::Lazy(Load::Ready { kids: k, .. }) => k,
+            _ => return None,
+        };
+        let mut total = 0;
+        let mut known = matches!(self.nodes[n].kids, Kids::Lazy(_));
+        for &c in k {
+            let node = &self.nodes[c];
+            if node.item.aside() {
+                continue;
+            }
+            if node.item.counts() {
+                total += 1;
+                known = true;
+            } else if let Some(sub) = self.count(c) {
+                total += sub;
+                known = true;
+            }
+        }
+        known.then_some(total)
+    }
+
+    fn row(&self, n: usize, child: Option<usize>, tag: String) -> Row {
+        let node = &self.nodes[n];
+        let hint = match &node.item {
+            Item::EnvKey {
+                slug,
+                env,
+                app,
+                key,
+                ..
+            } => self.env.hint(slug, &parse::part(env, app), key),
+            _ => node.hint.clone(),
+        };
+        let tag = match (&node.item, self.runs.get(&node.item)) {
+            (_, Some(r)) => run_tag(r),
+            (Item::Lint, None) => self.lint_tally.clone().unwrap_or(tag),
+            // A project in Run: its launch that is running.
+            (Item::RunProject { .. }, None) => self
+                .kids_of(n)
+                .into_iter()
+                .flatten()
+                .filter_map(|c| self.runs.get(&self.nodes[*c].item))
+                .find(|r| r.running())
+                .map_or(String::new(), run_tag),
+            _ => tag,
+        };
+        Row::Node {
+            source: SourceId::Issei,
+            text: node.text.clone(),
+            hint,
+            tag,
+            id: n as u64,
+            child,
+            dim: false,
+        }
+    }
+
+    fn info(text: &str, id: u64) -> Row {
+        Row::Node {
+            source: SourceId::Issei,
+            text: String::new(),
+            hint: text.to_string(),
+            tag: String::new(),
+            id,
+            child: None,
+            dim: true,
+        }
+    }
+
+    /// A level's own rows (no search).
+    fn level_rows(&self, n: usize) -> Vec<Row> {
+        let kids = match &self.nodes[n].kids {
+            Kids::Leaf => return Vec::new(),
+            Kids::Lazy(Load::Idle | Load::Loading) => return vec![Self::info("loading…", INFO_ID)],
+            Kids::Lazy(Load::Failed(e)) if e == NEEDS_NEWER => {
+                return vec![Self::info(NEEDS_NEWER, INFO_ID)];
+            }
+            Kids::Lazy(Load::Failed(e)) => {
+                let first = e.lines().next().unwrap_or("failed");
+                return vec![Self::info(first, ERROR_ID | n as u64)];
+            }
+            Kids::Static(k) | Kids::Lazy(Load::Ready { kids: k, .. }) => k,
+        };
+        if kids.is_empty() {
+            return vec![Self::info(empty_line(&self.nodes[n].item), INFO_ID)];
+        }
+        kids.iter()
+            .enumerate()
+            .map(|(i, &c)| {
+                let group = !matches!(self.nodes[c].kids, Kids::Leaf);
+                let tag = if group && !self.nodes[c].item.aside() {
+                    self.count(c).map_or(String::new(), |n| n.to_string())
+                } else {
+                    String::new()
+                };
+                self.row(c, group.then_some(i), tag)
+            })
+            .collect()
+    }
+
+    /// The loaded leaves under `n` matching `q`, each tagged with the
+    /// groups between `n` and it.
+    fn search(&self, n: usize, q: &str, path: &mut Vec<String>, out: &mut Vec<Row>) {
+        let Some(kids) = self.kids_of(n) else {
+            return;
+        };
+        for &c in kids {
+            let node = &self.nodes[c];
+            if node.item.aside() {
+                continue;
+            }
+            let hit = super::matches(&node.text, q) || super::matches(&node.hint, q);
+            match node.kids {
+                Kids::Leaf => {
+                    if hit {
+                        out.push(self.row(c, None, path.join(" › ")));
+                    }
+                }
+                _ => {
+                    path.push(node.text.clone());
+                    self.search(c, q, path, out);
+                    path.pop();
+                }
+            }
+        }
+    }
+
+    /// Footer words for the highlighted row.
+    pub fn keys(&self, row: &Row) -> Vec<String> {
+        let m = MOD_LABEL;
+        let Row::Node { id, child, dim, .. } = row else {
+            return Vec::new();
+        };
+        if *dim {
+            return if id & ERROR_ID != 0 && *id != INFO_ID {
+                vec!["Enter details".into(), format!("{m}r retry")]
+            } else {
+                Vec::new()
+            };
+        }
+        let Some(node) = self.node_of(*id) else {
+            return Vec::new();
+        };
+        if child.is_some() {
+            let mut v = vec!["Enter open".to_string()];
+            match &node.item {
+                Item::Project { .. } | Item::RunProject { .. } => {
+                    v.push(format!("{m}c copy the root"))
+                }
+                Item::EnvApp { .. } => v.push(format!("{m}n new key")),
+                Item::EnvProject { slug } | Item::EnvName { slug, .. } => {
+                    v.push(self.env.reveal_key(slug))
+                }
+                _ => {}
+            }
+            v.push(format!("{m}r reload"));
+            return v;
+        }
+        let run = self.runs.get(&node.item);
+        let running = run.is_some_and(Run::running);
+        let force = run.is_some_and(|r| lock(&r.out).needs_force);
+        let mut v: Vec<String> = match &node.item {
+            Item::App { .. } | Item::Finding { .. } => vec!["Enter details".into()],
+            Item::EnvKey { slug, .. } => vec![
+                "Enter edit".into(),
+                format!("{m}c copy value"),
+                self.env.reveal_key(slug),
+                format!("{m}n new key"),
+                format!("{m}Backspace delete"),
+            ],
+            Item::Launch { .. } | Item::Profile { .. } if running => {
+                vec!["Enter show it".into()]
+            }
+            item @ (Item::Launch { .. } | Item::Profile { .. }) => {
+                let mut v = vec![if item.prod() {
+                    "Enter launch (twice: prod)".to_string()
+                } else {
+                    "Enter launch".to_string()
+                }];
+                if force {
+                    v.push(format!("{m}Enter launch with --force"));
+                }
+                v
+            }
+            Item::Restore => vec!["Enter restore (twice)".into()],
+            Item::Story { .. } => vec![
+                "Enter details".into(),
+                format!("{m}Enter prep branches"),
+                format!("{m}c copy URL"),
+            ],
+            Item::Session { .. } => vec!["Enter type it there".into()],
+            _ => vec!["Enter show".into()],
+        };
+        if run.is_some() {
+            v.push(format!("{m}o last run"));
+        }
+        v
+    }
+
+    /// `Ctrl+Enter` on a row or in its view: prep a story's branches,
+    /// launch again with `--force` after pre-flight warnings, run again.
+    pub fn ctrl_enter(&self, id: u64) -> Option<Op> {
+        let n = self.node_index(id)?;
+        let item = &self.nodes[n].item;
+        let run = self.runs.get(item);
+        match item {
+            Item::Story { .. } => Some(Op::Run(n)),
+            Item::Launch { .. } | Item::Profile { .. } => match run {
+                Some(r) if lock(&r.out).needs_force => Some(Op::Force(n)),
+                Some(r) if id & RUN_ID != 0 && !r.running() => Some(Op::Run(n)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// `Ctrl+o` on a row: its last run.
+    pub fn ctrl_o(&self, id: u64) -> Option<Op> {
+        let n = self.node_index(id)?;
+        self.has_run(n).then_some(Op::LastRun(n))
+    }
+
+    fn activate_node(&self, n: usize) -> Action {
+        match &self.nodes[n].item {
+            Item::EnvKey { .. } => Action::Issei(Op::EditKey(n)),
+            Item::Launch { .. } | Item::Profile { .. } | Item::Restore => Action::Issei(Op::Run(n)),
+            Item::Session {
+                name,
+                attached,
+                argv,
+            } => Action::Issei(Op::TypeInto {
+                session: name.clone(),
+                attached: *attached,
+                argv: argv.clone(),
+            }),
+            _ => Action::Detail(n as u64),
+        }
+    }
+
+    /// Whether a launch of Pluck's runs now.
+    fn launching(&self) -> bool {
+        self.runs
+            .values()
+            .any(|r| r.kind == RunKind::Launch && r.running())
+    }
+
+    /// Start node `n`'s run unless it is running (a prod launch and a
+    /// restore only on a second press); the id of its run view.
+    pub fn start_run(&mut self, n: usize, force: bool, wake: &Waker) -> Option<u64> {
+        let item = self.nodes.get(n)?.item.clone();
+        let id = RUN_ID | n as u64;
+        if let Some(r) = self.runs.get(&item)
+            && r.running()
+        {
+            return Some(id);
+        }
+        if let Some(Err(e)) = self.version_ok() {
+            self.status.push(e);
+            return None;
+        }
+        let (kind, title, mut args) = match &item {
+            Item::Launch { slug, env, mode } => (
+                RunKind::Launch,
+                format!("issei launch {slug} --env {env} --mode {mode}"),
+                s(&["launch", slug, "--env", env, "--mode", mode]),
+            ),
+            Item::Profile { name, .. } => (
+                RunKind::Launch,
+                format!("issei launch --profile {name}"),
+                s(&["launch", "--profile", name]),
+            ),
+            Item::Story { key, .. } => (
+                RunKind::Prep,
+                format!("issei story prep {key}"),
+                s(&["story", "prep", key]),
+            ),
+            Item::Restore => (RunKind::Restore, "issei restore".into(), s(&["restore"])),
+            _ => return None,
+        };
+        if kind == RunKind::Launch {
+            if force {
+                args.push("--force".into());
+            }
+            args.push("--json".into());
+        }
+        if kind == RunKind::Restore {
+            // It would also stop a launch of Pluck's own as crashed.
+            if self.launching() {
+                self.status
+                    .push("a launch runs here: stop it first (Ctrl+k in its view)".into());
+                return None;
+            }
+            if !self.armed.confirm("restore".into()) {
+                self.status.push(
+                    "Enter again within 3 s: stops any run Issei lost track of (its TUI's too)"
+                        .into(),
+                );
+                return None;
+            }
+        } else if item.prod() {
+            if !self.armed.confirm(format!("launch {title} {force}")) {
+                self.status
+                    .push("prod: Enter again within 3 s to launch".into());
+                return None;
+            }
+        } else {
+            self.armed.clear();
+        }
+        let title = if force {
+            format!("{title} --force")
+        } else {
+            title
+        };
+        let path = launch::launch_path(
+            &self.path_setting,
+            self.home.as_deref(),
+            &std::env::var("PATH").unwrap_or_default(),
+        );
+        let env = vec![("PATH".to_string(), path)];
+        let out = Arc::new(Mutex::new(RunOut::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        self.runs.insert(
+            item.clone(),
+            Run {
+                title: title.clone(),
+                kind,
+                since: Instant::now(),
+                stop: stop.clone(),
+                out: out.clone(),
+            },
+        );
+        let runner = self.runner.clone();
+        let tx = self.tx.clone();
+        let wake = wake.clone();
+        let epoch = self.epoch;
+        std::thread::spawn(move || {
+            let payload = run_thread(&*runner, &args, &env, &stop, &out, kind, &title);
+            let _ = tx.send(Done {
+                epoch,
+                target: Target::Run,
+                payload,
+            });
+            wake();
+        });
+        Some(id)
+    }
+
+    /// `Ctrl+k` in a run view: one SIGTERM (`launch.rs`). False when
+    /// nothing runs; the footer line otherwise.
+    pub fn stop(&mut self, id: u64) -> Option<String> {
+        if id & RUN_ID == 0 {
+            return None;
+        }
+        let r = self.node_of(id).and_then(|n| self.runs.get(&n.item))?;
+        let mut o = lock(&r.out);
+        if o.end.is_some() {
+            return None;
+        }
+        Some(match o.stop_at {
+            Some(at) => format!(
+                "stopping… (SIGTERM sent {} s ago; Pluck sends nothing more)",
+                at.elapsed().as_secs()
+            ),
+            None => {
+                o.stop_at = Some(Instant::now());
+                r.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                say!(
+                    "issei: {}: SIGTERM sent",
+                    r.title.trim_start_matches("issei ")
+                );
+                "stopping… (SIGTERM sent)".into()
+            }
+        })
+    }
+
+    /// Whether `id` is a run view that is still going.
+    #[cfg(test)]
+    pub fn running(&self, id: u64) -> bool {
+        id & RUN_ID != 0
+            && id != INFO_ID
+            && self
+                .node_of(id)
+                .and_then(|n| self.runs.get(&n.item))
+                .is_some_and(Run::running)
+    }
+
+    /// The run view of node `n`.
+    fn run_detail(&self, n: usize) -> Option<Detail> {
+        let node = self.nodes.get(n)?;
+        let run = self.runs.get(&node.item)?;
+        let o = lock(&run.out);
+        let mut spans = Vec::new();
+        if o.dropped {
+            spans.push(Span::dim(
+                "… older output dropped (the last 1 MiB is kept)\n",
+            ));
+        }
+        for l in &o.lines {
+            let t = format!("{}\n", l.text);
+            spans.push(if l.dim { Span::dim(t) } else { Span::plain(t) });
+        }
+        if o.newer {
+            spans.push(Span::plain(format!("\n{NEEDS_NEWER}\n")));
+        }
+        if o.needs_force {
+            spans.push(Span::plain(
+                "\npre-flight has warnings: Ctrl+Enter launches with --force\n",
+            ));
+        }
+        if let (None, Some(at)) = (&o.end, o.stop_at) {
+            let secs = at.elapsed().as_secs();
+            spans.push(Span::dim(if at.elapsed() >= launch::STILL_STOPPING {
+                format!(
+                    "\nstill stopping… {secs} s since the SIGTERM; Issei is still tearing down \
+                     (its own grace kills what does not stop); Pluck sends nothing more\n"
+                )
+            } else {
+                "\nstopping… SIGTERM sent; waiting for Issei to stop the apps and put the \
+                 .env files back\n"
+                    .to_string()
+            }));
+        }
+        let state = match &o.end {
+            None => RunState::Running { since: run.since },
+            Some(e) => RunState::Done(e.clone()),
+        };
+        Some(Detail {
+            title: run.title.clone(),
+            body: Body::Rich {
+                spans,
+                truncated: false,
+                run: Some(state),
+            },
+        })
+    }
+
+    /// `Ctrl+c` on a row: a project's root, a story's URL, a key's real
+    /// value (through the copy history skips; fetched revealed when only
+    /// the mask is here, never the mask). Some(footer line) at once.
+    pub fn copy(&mut self, id: u64, wake: &Waker) -> Option<String> {
+        let node = self.node_of(id)?.clone();
+        match &node.item {
+            Item::Project { slug } | Item::RunProject { slug } => {
+                let root = self.projects.iter().find(|p| &p.slug == slug)?.root.clone();
+                let shown = parse::tilde(&root, self.home.as_deref());
+                Some(match crate::paste::copy_text(&root, true) {
+                    Ok(()) => format!("copied {shown}"),
+                    Err(e) => e,
+                })
+            }
+            Item::Story { key, url } => Some(match url {
+                Some(u) => match crate::paste::copy_text(u, true) {
+                    Ok(()) => format!("copied {key}'s URL"),
+                    Err(e) => e,
+                },
+                None => format!("{key} has no URL"),
+            }),
+            Item::EnvKey {
+                slug,
+                env,
+                app,
+                key,
+                ..
+            } => {
+                let part = parse::part(env, app);
+                if let Some(v) = self.env.real_value(slug, &part, key) {
+                    return Some(match crate::paste::copy_text(&v, false) {
+                        Ok(()) => format!("copied {key}"),
+                        Err(e) => e,
+                    });
+                }
+                let args = env_show_args(slug, Some((app, env)), true);
+                let key = key.clone();
+                self.spawn(Target::Status, wake, move |r| {
+                    let got = call(r, &args, LIST_TIMEOUT)
+                        .and_then(|t| read(&args, parse::env_entries(&t)))
+                        .and_then(|list| find_value(list, &part, &key));
+                    Payload::Status(match got.and_then(|v| crate::paste::copy_text(&v, false)) {
+                        Ok(()) => format!("copied {key}"),
+                        Err(e) => e.lines().next().unwrap_or("").to_string(),
+                    })
+                });
+                Some("fetching the value…".into())
+            }
+            _ => None,
+        }
+    }
+
+    // ───────── a project's keys (`sources::env`) ─────────
+
+    /// The project whose keys `path` is in (its Env level or below).
+    pub fn env_scope(&self, path: &[usize]) -> Option<String> {
+        let mut at = 0;
+        let mut found = None;
+        for &i in path {
+            at = self.child(at, i)?;
+            if let Item::EnvProject { slug } = &self.nodes[at].item {
+                found = Some(slug.clone());
+            }
+        }
+        found
+    }
+
+    /// Mask the revealed project again; its level loads masked again.
+    fn unreveal(&mut self) {
+        let Some(slug) = self.env.unreveal(ISSEI_MASK) else {
+            return;
+        };
+        if let Some(n) = self.env_project_node(&slug) {
+            self.idle_below(n);
+        }
+    }
+
+    /// `Enter` on a key: fetch its real value for the edit field.
+    pub fn begin_edit(&mut self, n: usize, wake: &Waker) -> Option<String> {
+        let Item::EnvKey {
+            slug,
+            env,
+            app,
+            key,
+            secret,
+        } = self.nodes.get(n)?.item.clone()
+        else {
+            return None;
+        };
+        self.edit_seq += 1;
+        let seq = self.edit_seq;
+        let args = env_show_args(&slug, Some((&app, &env)), true);
+        let (part, k2) = (parse::part(&env, &app), key.clone());
+        self.spawn(Target::Edit(seq), wake, move |r| {
+            Payload::EditValue(
+                call(r, &args, LIST_TIMEOUT)
+                    .and_then(|t| read(&args, parse::env_entries(&t)))
+                    .and_then(|list| find_value(list, &part, &k2)),
+            )
+        });
+        let msg = format!("fetching {key}…");
+        self.edit = Some(KeyEdit::existing(
+            AppEnv { slug, env, app },
+            key,
+            secret,
+            seq,
+        ));
+        Some(msg)
+    }
+}
+
+/// What a detail view runs on a thread: its text, or why not.
+type DetailJob = Box<dyn FnOnce(&dyn Runner) -> Result<String, String> + Send>;
+
+/// `env show <slug> [--app a --env e] [--reveal] --json`.
+fn env_show_args(slug: &str, one: Option<(&str, &str)>, reveal: bool) -> Vec<String> {
+    let mut a = s(&["env", "show", slug]);
+    if let Some((app, env)) = one {
+        a.extend(s(&["--app", app, "--env", env]));
+    }
+    if reveal {
+        a.push("--reveal".into());
+    }
+    a.push("--json".into());
+    a
+}
+
+/// The value of `part`/`key` in a revealed answer; never Issei's mask.
+fn find_value(list: Vec<EnvEntry>, part: &str, key: &str) -> Result<String, String> {
+    super::env::find_value(list, part, key, "Issei", "the project")
+}
+
+fn empty_line(item: &Item) -> &'static str {
+    match item {
+        Item::Projects | Item::Env => "no projects: issei add <path> onboards one",
+        Item::Run => "no profiles or projects",
+        Item::Project { .. } | Item::RunProject { .. } => "no apps",
+        Item::EnvName { .. } => "no apps",
+        Item::EnvApp { .. } => "no keys (Ctrl+n adds one)",
+        Item::Stories => "no stories",
+        Item::Lint => "no findings",
+        Item::Sessions { .. } => super::kludge::NO_SESSION,
+        _ => "nothing here",
+    }
+}
+
+/// A project's keys, edited in the panel's search field.
+impl KeyEditor for IsseiSource {
+    fn edit_hint(&self, naming: bool) -> Option<String> {
+        let e = self.edit.as_ref()?;
+        let AppEnv { slug, env, app } = &e.at;
+        let new = if e.new { "new " } else { "" };
+        Some(if naming {
+            format!("Name the new key of {app} ({slug} {env}), then Enter")
+        } else {
+            format!("Value of {new}{} ({slug} {app} {env}), then Enter", e.key)
+        })
+    }
+
+    fn edit_secret(&self) -> Option<bool> {
+        self.edit.as_ref().map(|e| e.secret)
+    }
+
+    fn take_edit_value(&mut self) -> Option<Result<String, String>> {
+        self.receive();
+        super::env::take_value(&mut self.edit)
+    }
+
+    fn name_edit(&mut self, name: &str) -> Result<(), String> {
+        self.edit.as_mut().ok_or("nothing being added")?.name(name)
+    }
+
+    fn toggle_edit_secret(&mut self) {
+        if let Some(e) = self.edit.as_mut() {
+            e.secret = !e.secret;
+        }
+    }
+
+    fn cancel_edit(&mut self) {
+        self.edit = None;
+    }
+
+    /// Enter in the value field: `env set <slug> <app> <env> <KEY>` with
+    /// the value on stdin; `--secret` / `--plain` only when `Ctrl+s`
+    /// changed the flag (they set it in every env of the app; a new key
+    /// is otherwise flagged by its name). The footer line.
+    fn save_edit(&mut self, value: &str, wake: &Waker) -> Option<String> {
+        let e = self.edit.take()?;
+        if e.key.is_empty() {
+            return None;
+        }
+        let AppEnv { slug, env, app } = e.at;
+        let mut args = s(&["env", "set", &slug, &app, &env, &e.key]);
+        if e.secret != e.was_secret {
+            args.push(if e.secret { "--secret" } else { "--plain" }.into());
+        }
+        let input = value.as_bytes().to_vec();
+        let key = e.key.clone();
+        self.spawn(Target::Status, wake, move |r| {
+            let got = cli::call_in(&TOOL, r, &args, Some(&input), LIST_TIMEOUT);
+            Payload::Saved {
+                slug,
+                status: match got {
+                    Ok(o) => parse::said(&o.text).unwrap_or_else(|| format!("saved {key}")),
+                    Err(e) => format!("{key}: {}", e.lines().next().unwrap_or("")),
+                },
+            }
+        });
+        Some(format!("saving {}…", e.key))
+    }
+
+    /// `Ctrl+n` in an app's keys (or on an app in an env): a new key of
+    /// that app in that env.
+    fn begin_new(&mut self, path: &[usize], row: Option<u64>) -> bool {
+        let level = self.resolve(path).map(|n| self.nodes[n].item.clone());
+        let at_row = row.and_then(|id| self.node_of(id)).map(|n| n.item.clone());
+        let target = match (level, at_row) {
+            (Some(Item::EnvApp { slug, env, app }), _) => Some((slug, env, app)),
+            (
+                Some(Item::EnvName { .. }),
+                Some(Item::EnvApp { slug, env, app } | Item::EnvKey { slug, env, app, .. }),
+            ) => Some((slug, env, app)),
+            _ => None,
+        };
+        let Some((slug, env, app)) = target else {
+            return false;
+        };
+        self.edit_seq += 1;
+        self.edit = Some(KeyEdit::fresh(AppEnv { slug, env, app }, self.edit_seq));
+        true
+    }
+
+    /// `Ctrl+e` under a project in Env: fetch its values revealed, or
+    /// mask them again (the real values are dropped). The footer line.
+    fn toggle_env_reveal(&mut self, path: &[usize], wake: &Waker) -> Option<String> {
+        let slug = self.env_scope(path)?;
+        if !self.env.has(&slug) {
+            return None;
+        }
+        if self.env.revealing() == Some(slug.as_str()) {
+            self.unreveal();
+            return Some("values hidden".into());
+        }
+        self.unreveal();
+        self.env.start_reveal(&slug, ISSEI_MASK);
+        let args = env_show_args(&slug, None, true);
+        self.spawn(Target::EnvValues, wake, move |r| Payload::Values {
+            entries: call(r, &args, LIST_TIMEOUT).and_then(|t| read(&args, parse::env_entries(&t))),
+            slug,
+        });
+        Some("revealing…".into())
+    }
+
+    /// `Ctrl+Backspace` on a key: a second press within 3 s deletes it
+    /// (`env unset`). The footer line.
+    fn delete_key(&mut self, id: u64, wake: &Waker) -> Option<String> {
+        let Item::EnvKey {
+            slug,
+            env,
+            app,
+            key,
+            ..
+        } = self.node_of(id)?.item.clone()
+        else {
+            return None;
+        };
+        if !self
+            .armed
+            .confirm(format!("unset {slug} {app} {env} {key}"))
+        {
+            return Some(format!("Ctrl+Backspace again within 3 s to delete {key}"));
+        }
+        let args = s(&["env", "unset", &slug, &app, &env, &key]);
+        self.spawn(Target::Status, wake, move |r| {
+            let got = call(r, &args, LIST_TIMEOUT);
+            Payload::Saved {
+                slug,
+                status: match got {
+                    Ok(t) => parse::said(&t).unwrap_or_else(|| format!("deleted {key}")),
+                    Err(e) => format!("{key}: {}", e.lines().next().unwrap_or("")),
+                },
+            }
+        });
+        Some("deleting…".into())
+    }
+}
+
+impl Source for IsseiSource {
+    fn id(&self) -> SourceId {
+        SourceId::Issei
+    }
+
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn sections(&self) -> &[&str] {
+        &[]
+    }
+
+    /// Root search: the projects' apps and the stories loaded so far.
+    fn rows(&self, _section: usize, query: &str) -> Vec<Row> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for item in [Item::Projects, Item::Stories] {
+            if let Some(n) = self.find(&item) {
+                let mut path = vec![self.nodes[n].text.clone()];
+                self.search(n, &q, &mut path, &mut out);
+            }
+        }
+        out
+    }
+
+    fn activate(&self, row: &Row) -> Action {
+        match row {
+            Row::Node {
+                source: SourceId::Issei,
+                child: Some(i),
+                ..
+            } => Action::Descend(*i),
+            Row::Node {
+                source: SourceId::Issei,
+                id,
+                ..
+            } if *id == INFO_ID => Action::Nothing,
+            Row::Node {
+                source: SourceId::Issei,
+                id,
+                ..
+            } if id & ERROR_ID != 0 => Action::Detail(*id),
+            Row::Node {
+                source: SourceId::Issei,
+                id,
+                ..
+            } if (*id as usize) < self.nodes.len() => self.activate_node(*id as usize),
+            _ => Action::Nothing,
+        }
+    }
+
+    fn is_tree(&self) -> bool {
+        true
+    }
+
+    fn rows_at(&self, path: &[usize], _section: usize, query: &str) -> Vec<Row> {
+        let Some(n) = self.resolve(path) else {
+            return vec![Self::info("loading…", INFO_ID)];
+        };
+        let q = query.trim();
+        if q.is_empty() {
+            return self.level_rows(n);
+        }
+        let mut out = Vec::new();
+        self.search(n, &q.to_lowercase(), &mut Vec::new(), &mut out);
+        out
+    }
+
+    fn crumbs(&self, path: &[usize]) -> Vec<String> {
+        let mut v = vec![NAME.to_string()];
+        let mut at = 0;
+        for &i in path {
+            let Some(c) = self.child(at, i) else {
+                break;
+            };
+            v.push(self.nodes[c].text.clone());
+            at = c;
+        }
+        v
+    }
+
+    fn detail(&self, id: u64) -> Option<Detail> {
+        if id == INFO_ID {
+            return None;
+        }
+        if id & ERROR_ID == 0 && id & RUN_ID != 0 {
+            return self.run_detail(self.node_index(id)?);
+        }
+        if id & ERROR_ID != 0 {
+            let n = (id & !ERROR_ID) as usize;
+            let Kids::Lazy(Load::Failed(e)) = &self.nodes.get(n)?.kids else {
+                return None;
+            };
+            return Some(Detail {
+                title: format!("{} failed", self.nodes[n].text),
+                body: Body::Failed(e.clone()),
+            });
+        }
+        let node = self.nodes.get(id as usize)?;
+        let local = |t: String| Body::Text {
+            text: t,
+            truncated: false,
+        };
+        let body = match &node.item {
+            Item::App { slug, id: app } => {
+                let p = self.projects.iter().find(|p| &p.slug == slug)?;
+                let a = p.apps.iter().find(|a| &a.id == app)?;
+                local(a.text(p, self.home.as_deref()))
+            }
+            Item::Finding { text } => local(text.clone()),
+            _ => match self.details.get(&id) {
+                None | Some(DetailState::Loading) => Body::Loading,
+                Some(DetailState::Ready(t)) => local(t.clone()),
+                Some(DetailState::Failed(e)) => Body::Failed(e.clone()),
+            },
+        };
+        let title = match &node.item {
+            Item::Doctor => "issei doctor".into(),
+            Item::Help { verb: Some(v) } => format!("issei {v} --help"),
+            Item::Help { verb: None } => "issei --help".into(),
+            Item::Story { key, .. } => format!("issei story show {key}"),
+            _ => node.text.clone(),
+        };
+        Some(Detail { title, body })
+    }
+
+    fn on_open(&mut self) {
+        self.receive();
+        self.reset(FRESH);
+    }
+
+    fn visit(&mut self, path: &[usize], _query: &str, wake: &Waker) {
+        self.receive();
+        self.ask_version(wake);
+        let mut n = 0;
+        for &i in path {
+            self.ensure(n, wake);
+            let Some(c) = self.child(n, i) else {
+                return;
+            };
+            n = c;
+        }
+        // Leaving a project's keys masks them again.
+        if let Some(p) = self.env.revealing().map(str::to_string)
+            && self.env_scope(path).as_ref() != Some(&p)
+        {
+            self.unreveal();
+        }
+        // The Ply sessions are listed afresh each time the level is entered.
+        if self.last_level != Some(n) {
+            self.last_level = Some(n);
+            if matches!(self.nodes[n].item, Item::Sessions { .. })
+                && !matches!(self.nodes[n].kids, Kids::Lazy(Load::Loading))
+            {
+                self.nodes[n].kids = Kids::Lazy(Load::Idle);
+            }
+        }
+        self.ensure(n, wake);
+    }
+
+    fn visit_root(&mut self, _query: &str, wake: &Waker) {
+        self.receive();
+        self.ask_version(wake);
+        for item in [Item::Projects, Item::Stories] {
+            if let Some(n) = self.find(&item) {
+                self.ensure(n, wake);
+            }
+        }
+    }
+
+    fn reload(&mut self, path: &[usize]) {
+        let Some(n) = self.resolve(path) else {
+            return;
+        };
+        self.idle_below(n);
+        if n == 0 {
+            self.version = Version::Unknown;
+        }
+        self.details.clear();
+        self.status.push("reloading…".into());
+    }
+
+    fn open_detail(&mut self, id: u64, wake: &Waker) {
+        if id & (ERROR_ID | RUN_ID) != 0 || self.details.contains_key(&id) {
+            return;
+        }
+        let Some(node) = self.nodes.get(id as usize) else {
+            return;
+        };
+        let item = node.item.clone();
+        if item.gated()
+            && matches!(item, Item::Story { .. } | Item::Doctor)
+            && let Some(Err(e)) = self.version_ok()
+        {
+            self.details.insert(id, DetailState::Failed(e));
+            return;
+        }
+        let home = self.home.clone();
+        let job: DetailJob = match item {
+            Item::Story { key, .. } => Box::new(move |r| {
+                let args = s(&["story", "show", &key, "--json"]);
+                call(r, &args, LIST_TIMEOUT)
+                    .and_then(|t| read(&args, parse::story(&t)))
+                    .map(|st| st.text(home.as_deref()))
+            }),
+            Item::Doctor => Box::new(|r| {
+                let args = s(&["doctor", "--json"]);
+                call(r, &args, DOCTOR_TIMEOUT).and_then(|t| read(&args, parse::doctor_text(&t)))
+            }),
+            Item::Help { verb } => Box::new(move |r| {
+                let mut args: Vec<String> = verb.map(|v| vec![v.to_string()]).unwrap_or_default();
+                args.push("--help".into());
+                call(r, &args, LIST_TIMEOUT).map(|t| cli::strip_ansi(&t))
+            }),
+            _ => return,
+        };
+        self.details.insert(id, DetailState::Loading);
+        self.spawn(Target::Detail(id), wake, move |r| Payload::Text(job(r)));
+    }
+
+    fn take_status(&mut self) -> Option<String> {
+        self.receive();
+        self.status.pop()
+    }
+
+    /// Revealed values and an edit do not outlive the panel.
+    fn on_hide(&mut self) {
+        self.unreveal();
+        self.edit = None;
+    }
+
+    /// A story or the doctor's report is fetched again next time.
+    fn close_detail(&mut self, id: u64) {
+        if id & (ERROR_ID | RUN_ID) == 0
+            && self
+                .node_of(id)
+                .is_some_and(|n| matches!(n.item, Item::Story { .. } | Item::Doctor))
+        {
+            self.details.remove(&id);
+        }
+    }
+
+    fn detail_keys(&self, id: u64) -> Vec<String> {
+        let m = MOD_LABEL;
+        let Some(n) = self.node_index(id) else {
+            return Vec::new();
+        };
+        let item = &self.nodes[n].item;
+        if id & RUN_ID != 0 {
+            let Some(r) = self.runs.get(item) else {
+                return Vec::new();
+            };
+            if r.running() {
+                return vec![format!("{m}k stop")];
+            }
+            if lock(&r.out).needs_force {
+                return vec![format!("{m}Enter launch with --force")];
+            }
+            return match item {
+                Item::Story { .. } => vec![format!("{m}Enter prep again")],
+                Item::Launch { .. } | Item::Profile { .. } => {
+                    vec![format!("{m}Enter launch again")]
+                }
+                _ => Vec::new(),
+            };
+        }
+        match item {
+            Item::Story { .. } => vec![format!("{m}Enter prep branches")],
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

@@ -3,6 +3,7 @@
 use std::sync::Mutex;
 
 use super::*;
+use crate::sources::cli::CONFIRM;
 
 const HTTP_LS: &str = include_str!("../testdata/kludge-http-ls.json");
 const NOTES_LS: &str = include_str!("../testdata/kludge-notes-ls.json");
@@ -1745,8 +1746,9 @@ fn real_aws_runs_and_sends_start_only_on_a_second_press_within_3_s() {
     std::thread::sleep(Duration::from_millis(30));
     assert!(!ran(&f));
     // Too late: it arms again instead.
-    let what = k.armed.as_ref().unwrap().0.clone();
-    k.armed = Some((what, Instant::now() - CONFIRM - Duration::from_millis(1)));
+    let what = k.armed.what().unwrap().to_string();
+    k.armed
+        .arm_at(what, Instant::now() - CONFIRM - Duration::from_millis(1));
     assert_eq!(k.start_run(n, &waker()), None);
     let id = k
         .start_run(n, &waker())
@@ -1848,8 +1850,8 @@ fn profile_env_lists_masked_keys_and_reveals_until_left() {
     assert!(k.real_value("local", "env", "MY_SECRET_THING").is_some());
     // Leaving the profile's keys masks them and drops the real values.
     settle(&mut k, &[0], "", |_| true);
-    assert!(k.env_reveal.is_none());
-    let held = &k.env["local"].entries;
+    assert!(k.env.revealing().is_none());
+    let held = &k.env.get("local").unwrap().entries;
     assert!(
         held.iter()
             .filter(|e| e.hide)
@@ -1867,7 +1869,9 @@ fn profile_env_lists_masked_keys_and_reveals_until_left() {
     k.on_hide();
     assert!(!k.shows_secrets("local"));
     assert!(
-        k.env["local"]
+        k.env
+            .get("local")
+            .unwrap()
             .entries
             .iter()
             .all(|e| !e.value.contains("fake-"))
@@ -1904,7 +1908,7 @@ fn a_key_is_edited_with_its_real_value_and_saved_over_stdin_with_its_part() {
         )
     );
     let e = k.editing().unwrap();
-    assert!(e.secret && !e.new && e.part == "http");
+    assert!(e.secret && !e.new && e.at.part == "http");
     let shows = |f: &Fake| {
         calls(f)
             .iter()
@@ -1954,7 +1958,7 @@ fn ctrl_n_adds_a_key_to_the_part_and_ctrl_backspace_deletes_on_a_second_press() 
     // In `<name> env` the highlighted group picks the part.
     let groups = k.rows_at(&p, 0, "");
     assert!(k.begin_new(&p, Some(id_of(&groups[1]))));
-    assert_eq!(k.editing().unwrap().part, "env");
+    assert_eq!(k.editing().unwrap().at.part, "env");
     assert!(k.name_edit("2BAD").is_err());
     assert!(k.name_edit("A-B").is_err());
     k.name_edit("NEW_KEY").unwrap();
@@ -1975,7 +1979,7 @@ fn ctrl_n_adds_a_key_to_the_part_and_ctrl_backspace_deletes_on_a_second_press() 
     let http = [p.clone(), vec![0]].concat();
     settle(&mut k, &http, "", |k| !loading(k, &http));
     assert!(k.begin_new(&http, None));
-    assert_eq!(k.editing().unwrap().part, "http");
+    assert_eq!(k.editing().unwrap().at.part, "http");
     k.cancel_edit();
     assert!(!k.begin_new(&[1], None));
     // Delete: the first press only asks.
@@ -2157,7 +2161,9 @@ fn kludge_live_scratch_profile_env() {
     settle(&mut k, &http, "", |k| !loading(k, &http));
     eprintln!("left     HTTP {:?}", states(&k, &http));
     assert!(
-        k.env["pluck-scratch"]
+        k.env
+            .get("pluck-scratch")
+            .unwrap()
             .entries
             .iter()
             .all(|e| !e.value.starts_with("fake-"))

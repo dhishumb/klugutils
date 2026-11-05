@@ -1,0 +1,155 @@
+{
+  "errors": 6,
+  "findings": [
+    {
+      "app": "demo-api",
+      "detail": "port 4517 also used by demo-web/demo-web",
+      "env": "local",
+      "key": "PORT",
+      "kind": "duplicate_port",
+      "label": "duplicate port",
+      "project": "demo-shop",
+      "severity": "error"
+    },
+    {
+      "app": "demo-api",
+      "detail": "port 4517 also used by demo-web/demo-web",
+      "env": "dev",
+      "key": "PORT",
+      "kind": "duplicate_port",
+      "label": "duplicate port",
+      "project": "demo-shop",
+      "severity": "error"
+    },
+    {
+      "app": "demo-api",
+      "detail": "port 4517 also used by demo-web/demo-web",
+      "env": "qa",
+      "key": "PORT",
+      "kind": "duplicate_port",
+      "label": "duplicate port",
+      "project": "demo-shop",
+      "severity": "error"
+    },
+    {
+      "app": "demo-web",
+      "detail": "port 4517 also used by demo-shop/demo-api",
+      "env": "local",
+      "key": "PORT",
+      "kind": "duplicate_port",
+      "label": "duplicate port",
+      "project": "demo-web",
+      "severity": "error"
+    },
+    {
+      "app": "demo-web",
+      "detail": "port 4517 also used by demo-shop/demo-api",
+      "env": "dev",
+      "key": "PORT",
+      "kind": "duplicate_port",
+      "label": "duplicate port",
+      "project": "demo-web",
+      "severity": "error"
+    },
+    {
+      "app": "demo-web",
+      "detail": "port 4517 also used by demo-shop/demo-api",
+      "env": "qa",
+      "key": "PORT",
+      "kind": "duplicate_port",
+      "label": "duplicate port",
+      "project": "demo-web",
+      "severity": "error"
+    },
+    {
+      "app": "demo-api",
+      "detail": "",
+      "env": "prod",
+      "key": "API_TOKEN",
+      "kind": "blank",
+      "label": "blank",
+      "project": "demo-shop",
+      "severity": "warn"
+    },
+    {
+      "app": "demo-api",
+      "detail": "",
+      "env": "prod",
+      "key": "PORT",
+      "kind": "blank",
+      "label": "blank",
+      "project": "demo-shop",
+      "severity": "warn"
+    },
+    {
+      "app": "demo-api",
+      "detail": "present in other envs",
+      "env": "dev",
+      "key": "ORIGINAL_ENV",
+      "kind": "missing_in_env",
+      "label": "missing in env",
+      "project": "demo-shop",
+      "severity": "warn"
+    },
+    {
+      "app": "demo-api",
+      "detail": "present in other envs",
+      "env": "qa",
+      "key": "ORIGINAL_ENV",
+      "kind": "missing_in_env",
+      "label": "missing in env",
+      "project": "demo-shop",
+      "severity": "warn"
+    },
+    {
+      "app": "demo-api",
+      "detail": "present in other envs",
+      "env": "prod",
+      "key": "ORIGINAL_ENV",
+      "kind": "missing_in_env",
+      "label": "missing in env",
+      "project": "demo-shop",
+      "severity": "warn"
+    },
+    {
+      "app": "demo-api",
+      "detail": "in the store, not in the sample",
+      "env": null,
+      "key": "ORIGINAL_ENV",
+      "kind": "extra_vs_sample",
+      "label": "extra vs sample",
+      "project": "demo-shop",
+      "severity": "warn"
+    },
+    {
+      "app": "demo-web",
+      "detail": "",
+      "env": "dev",
+      "key": "SESSION_SECRET",
+      "kind": "blank",
+      "label": "blank",
+      "project": "demo-web",
+      "severity": "warn"
+    },
+    {
+      "app": "demo-web",
+      "detail": "",
+      "env": "qa",
+      "key": "SESSION_SECRET",
+      "kind": "blank",
+      "label": "blank",
+      "project": "demo-web",
+      "severity": "warn"
+    },
+    {
+      "app": "demo-web",
+      "detail": "",
+      "env": "prod",
+      "key": "SESSION_SECRET",
+      "kind": "blank",
+      "label": "blank",
+      "project": "demo-web",
+      "severity": "warn"
+    }
+  ]
+}
