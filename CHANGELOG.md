@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.18.0] — 2026-11-04
+
 ### Added
 
 - A bookmark picker that opens a bookmark by its keys. Opening one by keyboard meant
