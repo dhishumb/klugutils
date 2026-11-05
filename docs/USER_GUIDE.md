@@ -404,7 +404,7 @@ tagged `Source · code 0.43`, `Source · note` or `Source · http`.
 
 - `Enter` on a code source shows its lines (`kg show`), and
   `Ctrl+Enter` opens Kludge's editor at that file and line in a Ply
-  session, as on a code search hit.
+  session you pick (a new tab, with Ply 2.7.0), as on a code search hit.
 - `Enter` on a note shows the note.
 - `Enter` on an HTTP source shows that history entry (`kludge http
   history show`), with secret headers and token fields hidden until
@@ -477,11 +477,11 @@ is dropped when its view closes; none is ever written to the log.
 | **HTTP › Import file…** | Type a path (`~` works) for an **Import …** row, or pick one of the files offered below: what `kludge http import` takes in `~/Downloads` and `~/Desktop` (and one folder level below), changed in the last 30 days, newest first — `.json` exports from Postman or Insomnia, OpenAPI `.yaml`/`.yml`, `.har`, and Bruno folders (with a `bruno.json`). A `.json` or `.yaml` is offered only when its start looks like such an export. Typing filters them. `Enter` imports into a run view (`imported Fake API (OpenAPI 3): 4 request(s), 1 folder(s)`), then HTTP loads again with the new collection; on a Bruno folder `Ctrl+Enter` imports it linked (`--link`: Kludge re-reads it later). The first time, macOS may ask whether Pluck may read Downloads and Desktop. |
 | **Profile › *name* env** | After the profiles, one level per profile with its keys (`kludge profile show`, Kludge 5.19.0 or newer), in two groups, **HTTP** (the HTTP tab's `{{KEY}}`s) and **Env** (the environment of what a Kludge session starts). Each row is `KEY  value`; a secret value, or one Kludge hides because its name looks secret, shows as `••••••••` until `Ctrl+e`, which fetches the real values for that profile and hides them again on a second press, when you leave the profile's levels or when the panel closes. `Ctrl+c` copies a key's real value, kept out of Pluck's history. `Enter` edits a value: the search field becomes the value (dots for a secret until `Ctrl+e`), filled with the real value; `Ctrl+s` turns secret on or off; `Enter` saves it (`kludge profile set`, the value on stdin, never on a command line), `Esc` cancels. `Ctrl+n` in **HTTP** or **Env** adds a key: type its name (letters, digits and `_`, not starting with a digit), `Enter`, then its value as above. `Ctrl+Backspace` deletes a key once you press it a second time within 3 s (`kludge profile unset`). With an older Kludge the level says `needs a newer Kludge (update Kludge)` and nothing else. |
 | **Notes** | **Search text…** and **Related (vector)…** (type, and `kludge notes search` runs after a short pause), then the category tree (`a/b/c` → nested levels; pinned notes first, then newest), then **Help**. `Enter` on a note shows its markdown (`notes show --raw`); `Ctrl+c` copies it. |
-| **Code index (kg)** | The verbs of `kludge kg --help`, in its order. **Search** and **Symbol**: type, and the hits come back (a newer search stops the older one); `Enter` shows the symbol's source (`kg show`), `Ctrl+Enter` opens Kludge's editor at the line in one of your Ply sessions (see **Open Kludge**), `Ctrl+c` copies `path:line`. **Show**, **Why**, **Neighbourhood**, **Links**: type the argument, `Enter` runs it. **Hub**, **Deps**, **Roots**: lists. **Index**: `Ctrl+Enter` indexes a root (or all) in a run view. |
+| **Code index (kg)** | The verbs of `kludge kg --help`, in its order. **Search** and **Symbol**: type, and the hits come back (a newer search stops the older one); `Enter` shows the symbol's source (`kg show`), `Ctrl+Enter` asks which Ply session to open Kludge's editor at the line in (see **Open Kludge**), `Ctrl+c` copies `path:line`. **Show**, **Why**, **Neighbourhood**, **Links**: type the argument, `Enter` runs it. **Hub**, **Deps**, **Roots**: lists. **Index**: `Ctrl+Enter` indexes a root (or all) in a run view. |
 | **Cloud** | **Login** runs `kludge cloud login` in a run view: it gets the profile's credentials (stored ones while they are valid, else the login command) and stores them, with no AWS call, then says `logged in: dev · stored · expires in 54m` (`static keys` for fixed keys) and the Cloud levels reload. A login command that asks for something (MFA) fails there with its message; use the command line for it. **Logout** removes the stored credentials; S3 and DynamoDB list only the buckets and tables the profile names (Kludge's `cloud s3 ls` and `cloud ddb ls`); **S3** (buckets, then one level per `/`; `Enter` on a key shows it when it is text under 1 MiB), **DynamoDB** (tables, then the first 50 items; `Enter` shows one as JSON), **Valkey** (keys; `Enter` shows a value), **Vault** (paths only; values are never read). All read-only. Without credentials each shows Kludge's message. |
 | **DB** | `kludge db list`: one level per table, its rows and size in grey (the full-text indexes are not tables); a vector table also shows the dimension and model that wrote it (`403 rows  1.3 MiB  (768-dim, nomic-embed-text)`, Kludge 6.8.0 or newer). `Enter` on a table lists its rows (`kludge db rows`, Kludge 6.2.0 or newer), 200 at a time: each row is its key, then its size and the start of its value (`812 B · {"env":…`), or `••••••••` when Kludge masked a secret in it. The search field shows the table's rows and size (`… › DB › env/profiles · 5 rows  4.2 KiB`). Typing lists the keys that start with what you typed (Kludge filters, after a short pause). A last **more…** row loads the next 200 with `Enter`. A key that is not text shows as Kludge gives it, `hex:` and its bytes; the 8-byte time keys of `http/history` also show their time in grey (`2026-11-04 04:20:19 UTC · 1.3 KiB · ••••••••`), and typing `hex:` and digits lists the keys that start with them. `Ctrl+c` on a row copies its key. `Enter` on a row shows its value (`kludge db get`), pretty JSON when it is JSON; a value Kludge masked (cloud credentials, OAuth tokens, a profile's secrets and cookies, HTTP headers and parameters, any field whose name looks secret) is hidden until `Ctrl+e`, which fetches it with the secrets (`--reveal`) and hides it again on a second press or when you leave the view or close the panel. `Ctrl+c` there copies the real value, fetched with the secrets when only the masked one is shown, and kept out of Pluck's history. A value over 1 MiB is cut in the view (`… truncated`); `Ctrl+c` copies all of it. Nothing that deletes, drops or compacts is offered. With an older Kludge a table's level says `needs a newer Kludge (update Kludge)` and nothing else. |
 | **Help** | In every group: that group's `kludge <group> --help`. |
-| **Open Kludge** | Your Ply sessions (`ply ls`; Pluck's own `pluck-…` ones left out), each marked `window open` or `no window`. `Enter` types `kludge` (or, from a code hit, `kludge <file>:<line>`) into that session's focused pane with `ply send` and brings Plyterm forward. It types into whatever runs there, so pick a session at a shell prompt. With no session open (or no Plyterm) the level says `no Ply session open: start one in Plyterm first` and nothing opens; Pluck never starts a session for it. |
+| **Open Kludge** | Where to open Kludge. With Ply 2.7.0 or later it opens in a **new tab**, never typed into a pane that is there (`ply run <session> --tab --cwd <dir> -- kludge [<file>:<line>]`): from a code hit, first the Ply sessions with a pane inside the hit's root (`demo · tab 1 · ~/src/demo · idle`: the pane, where it is, and `idle` when only its shell runs there), then your other live sessions, most recently used first, then the sessions on disk (Ply brings one back), then **New Ply session demo in ~/src/demo**, named after the root and made unique (`demo-2`); type a name to get a row for that session instead. The tab opens in the root (in your home for Open Kludge itself). The place you picked last for that root is highlighted, so `Enter` twice opens it there again. There is no "here in Pluck" choice for the editor. With an older Ply, the level lists your sessions (`ply ls`; Pluck's own `pluck-…` ones left out), each marked `window open` or `no window`, and says `Ply 2.7.0 or later runs this in a Ply tab`; `Enter` types `kludge` (or `kludge <file>:<line>`) into that session's focused pane with `ply send` and brings Plyterm forward, so pick a session at a shell prompt. With no session open (or no Plyterm) it says `no Ply session open: start one in Plyterm first`. |
 
 **When a search is empty, partial or failed.** A search never shows a
 blank list. Kludge's own line comes first, grey. When the embedder does
@@ -619,15 +619,95 @@ or later)`.
 
 | Menu | What it does |
 | --- | --- |
-| **Projects** | `issei list`: each project with its app count and root (`1 app · ~/src/demo-shop`); `Ctrl+c` copies the root. Inside, each app as `id  kind · role · port` (the local port). `Enter` on an app shows its dir, `.env` target, sample, the port in each env, its run, test and debug commands and its required keys. |
+| **Projects** | `issei list`: each project with its app count and root (`1 app · ~/src/demo-shop`); `Ctrl+c` copies the root. Inside, each app as `id  kind · role · port` (the local port). `Enter` on an app shows its dir, `.env` target, sample, the port in each env, its run, test and debug commands and its required keys. With Issei 1.8.0 an app opens to two rows: **Details** (that) and **Env policy: replace (inherited)** (see **Env policy** below). |
 | **Env** | Each project › **local**, **dev**, **qa**, **prod** › each app › its keys (`issei env show`), each row `KEY  value`. Exactly like a [Kludge profile's keys](#kludge): a secret shows as `••••••••` until `Ctrl+e`, which fetches the project's values with the secrets and hides them again on a second press, when you leave the project's levels or when the panel closes. `Ctrl+c` copies a key's real value (never the dots), kept out of Pluck's history. `Enter` edits a value in the search field (dots for a secret until `Ctrl+e`), filled with the real value; `Ctrl+s` turns secret on or off; `Enter` saves it (`issei env set`, the value on stdin, never on a command line); Issei's own line says what happened (`demo-shop/demo-api local API_TOKEN: set (secret)`). Secret on or off is passed only when you changed it, because Issei applies it to the key in every env of the app; a new key is otherwise marked secret by its name, as Issei does. `Ctrl+n` in an app's keys (or on an app in an env) adds a key: its name, `Enter`, then its value. `Ctrl+Backspace` pressed twice within 3 s deletes a key (`issei env unset`). |
-| **Run** | Your saved run profiles (`issei profile list`, `local · run · 3 apps`), then each project with twelve launches, `local · run` first, then debug and test, then dev, qa, prod. `Enter` starts it (`issei launch <project> --env <env> --mode <mode>`, or `--profile <name>`) in a run view: `starting api:8000 web:3000`, each app's output as `web  \| <line>` (its stderr dim, `!`), `api  up`, `all up`, a failure as `fail api: …`, and at the end `torn down · 2 files restored`. A launch keeps going when you leave the view (`Esc`) or close the panel: it belongs to Pluck's daemon. Its row says `running 3 m · 3 up`, then `stopped` or `failed`; `Enter` on a running one shows it, `Ctrl+o` shows the last one. `Ctrl+k` in the view stops it with one SIGTERM, never a kill: Issei stops every app and puts each `.env` back, and the view says `stopping…`, then `still stopping…` after 20 s (Pluck still sends nothing more; Issei's own grace kills what does not stop). A **prod** launch (a prod row or profile) starts only on a second `Enter` within 3 s. When pre-flight warnings refuse a launch (a `.env.local` next to the `.env`, say), the view lists them and `Ctrl+Enter` launches it with `--force`; pre-flight errors (a port in use, a blank required value) cannot be forced. Of the apps' output the last 1 MiB is kept (the oldest lines go first); Issei's own lines are always kept. |
+| **Run** | Launches running in Ply tabs first (**Running in Ply**, below). Then your saved run profiles (`issei profile list`, `local · run · 3 apps`), then each project with twelve launches, `local · run` first, then debug and test, then dev, qa, prod; with Issei 1.8.0 each launch's hint ends with the env policy it will use (`· env policy replace`). With Ply 2.7.0 `Enter` first asks where it should run (**Where a launch runs**, below); **Here in Pluck** is what follows. `Enter` starts it (`issei launch <project> --env <env> --mode <mode>`, or `--profile <name>`) in a run view: `starting api:8000 web:3000`, each app's output as `web  \| <line>` (its stderr dim, `!`), `api  up`, `all up`, a failure as `fail api: …`, and at the end `torn down · 2 files restored`. A launch keeps going when you leave the view (`Esc`) or close the panel: it belongs to Pluck's daemon. Its row says `running 3 m · 3 up`, then `stopped` or `failed`; `Enter` on a running one shows it, `Ctrl+o` shows the last one. `Ctrl+k` in the view stops it with one SIGTERM, never a kill: Issei stops every app and puts each `.env` back, and the view says `stopping…`, then `still stopping…` after 20 s (Pluck still sends nothing more; Issei's own grace kills what does not stop). A **prod** launch (a prod row or profile) starts only on a second `Enter` within 3 s. When pre-flight warnings refuse a launch (a `.env.local` next to the `.env`, say), the view lists them and `Ctrl+Enter` launches it with `--force`; pre-flight errors (a port in use, a blank required value) cannot be forced. Of the apps' output the last 1 MiB is kept (the oldest lines go first); Issei's own lines are always kept. |
 | **Run › Restore after a crash** | With Issei 1.6.0 or later, opening it lists what `issei restore --dry-run` finds open, one row per run: `run 2 · demo-web`, then when it started, its owner (`owner dead (pid 4569)`: the issei that ran it is gone; `owner alive`: a launch running now, in Issei's TUI, a terminal or Pluck; `owner unknown`: a run from before Issei 1.6.0), how many files and apps, and `restore` or `skip`. `Enter` on a run shows its `.env` files and their backups and its apps. The last row, **Restore 2 runs**, pressed twice within 3 s, restores exactly the runs listed as `restore` (`issei restore --run 1 --run 4` with Issei 1.6.1): it stops the apps they left and puts their `.env` files back. A running launch is always skipped. A run with `owner unknown` is restored too, and its hint says so: if it is in fact a launch running now, it is stopped. The view has a line per run, then Issei's summary (`restored 1 file(s), stopped 0 app(s), skipped 1 run(s) still running`) and each error on its own line; the log keeps the counts. With Issei 1.6.2, a restore that could not put a file back (its `.env.issei.bak` is gone, or its directory cannot be written) ends with its errors listed and a summary like `no file put back, stopped 0 app(s), 1 error`. Issei keeps that run open with just that file, and its row then starts with `1 file could not be put back: fix it by hand, then restore again` (`Enter` shows the error). Fix the file by hand, then restore again: that closes the run. With Issei 1.6.3 the list itself says so before any restore: a run whose `.env.issei.bak` is gone while its `.env` still holds what issei wrote starts with `1 file LOST (backup gone): fix it by hand, then restore again`, a run with files back already says `1 file (1 back already)`, and `Enter` shows each file's state (`backup`: its backup goes back over it; `delete`: there was no original, so issei's file is deleted; `resolved`: back already, nothing to do; `LOST`). The summaries count those files (`would restore 2 file(s), 1 back already, 1 LOST (backup gone), stop 0 app(s)`; after a restore `… 1 not put back …`), and a restore that put nothing back never says `restored`. A file in a directory Issei could not write is listed as `backup` again; its row keeps `1 file could not be put back` from the last restore. With Issei 1.7.0 Issei says itself why: the row starts with `last restore failed: Permission denied: fix it, then restore again` (also after Pluck's daemon restarts, or after a restore in Issei's TUI), `Enter` shows the whole message under the file, and a restore's summary counts each outcome on its own (`put back 1 file(s), deleted 1 (no original), 1 back already, 1 LOST (backup gone), 1 error, stopped 0 app(s)`): LOST is a lost backup, an error anything else, such as a directory it cannot write. If a run closed between the list and the restore, the list is simply read again. It is refused while one of Pluck's own launches runs. With Issei 1.4 or 1.5 it is one row: `issei restore` on a second `Enter`, which treats every launch that is not over as crashed (use it when none is running). |
 | **Stories** | `issei story list`: `KEY  summary`, its state and status in grey. `Enter` shows the story (`issei story show`): state, status, type, source, URL, its repos and their branches, the text, the notes. `Ctrl+Enter` puts every repo of the story on its feature branch (`issei story prep`) in a run view. `Ctrl+c` copies the story's URL. |
 | **Lint** | Opening it runs `issei lint`: errors first (`error  demo-shop/demo-api/qa PORT: duplicate port (…)`), then warnings; its row says how many (`6 errors · 9 warnings`, `clean`); `no findings` when there are none. `Enter` shows a finding in full and where to edit it. `Ctrl+r` runs it again. |
 | **Doctor** | `issei doctor`: the local model servers and their model counts, the ACP command, Kludge's store, the agent setting and the verdict. |
 | **Help** | `issei --help`; in each group, that group's (`issei env --help`, `issei launch --help`, …). |
-| **Open Issei** | Your Ply sessions, as in Open Kludge: `Enter` types `issei` into that session's focused pane. |
+| **Open Issei** | Where to open Issei's TUI, as in Open Kludge: with Ply 2.7.0 a new tab of the session you pick (from your home); with an older Ply, `Enter` types `issei` into that session's focused pane. |
+
+**Where a launch runs (Ply 2.7.0).** A launch's logs read better in a
+terminal than in the panel. With Ply 2.7.0 or later, `Enter` on a
+launch or a profile opens **Where should this run?**:
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ Issei › Run › demo-shop › Where should this run?               │
+│   demo · tab 1 · ~/src/demo-shop/api · idle   in the project…  │
+│   notes               a new tab · no window (Ply opens one) …  │
+│   old                 on disk: Ply brings it back, then a ne…  │
+│   New Ply session demo-shop in ~/src/demo-shop  or type a name │
+│   Here in Pluck       the run view in the panel                │
+│ Enter run it there   Left back   Esc                           │
+└──────────────────────────────────────────────────────────────┘
+```
+
+In order: the Ply sessions with a pane inside the project's root (the
+pane named by its tab, where it is, and `idle` when only its shell runs
+there, else what runs there); your other live sessions, most recently
+used first; the sessions on disk; a new session named after the project
+(made unique: `demo-shop-2`), or, when you type, a session of the name
+you typed; and **Here in Pluck**, the run view as before. The place you
+picked last for the project (kept in `config.json` as `run_places`) is
+highlighted, so `Enter` twice launches there again. A prod launch asks
+for a second `Enter` on the place, within 3 s.
+
+A launch in Ply always gets a **new tab** in the project's root, titled
+`demo-shop · local · run`, never typed into a pane that is there: `ply
+run <session> --tab --cwd <root> --title … --keep -- issei launch
+demo-shop --env local --mode run`, with the launch PATH below. Ply
+focuses the tab and raises its window (or opens one). Issei's output is
+its own, in the terminal, as on the command line. When it ends, the tab
+stays with `[… exited 0 — press any key to close]` so you can read it.
+
+**Running in Ply.** Each launch Pluck started in Ply is a row at the
+top of **Run**: `demo-shop · local · run`, `in Ply demo · tab 2 · pane
+7`, and `running 3 m 5 s`, then `ended · ran 12 m` once its tab is gone
+(Pluck reads `ply ls` every 2 s while the panel shows Issei) or `ended ·
+its tab is held` while Ply keeps it for you to read. The launch's own
+row says `in Ply · running …`. `Enter` shows where it is. `Ctrl+k`
+stops it: Pluck asks Ply to close that pane (`ply close-pane`), Ply
+sends it SIGHUP, and Issei stops the apps and puts each `.env` back, as
+on `Ctrl+c`; on an ended one whose tab is held, `Ctrl+k` closes the
+tab. Pluck only ever closes a pane it started, and only once `ply ls`
+shows that pane with the title Pluck gave it. A launch in Ply belongs to
+Ply, not to Pluck: quitting Pluck leaves it running, and the restore at
+daemon start leaves it alone (its issei, in the pane, is alive).
+
+With an older Ply, or without one, a launch runs in the panel as
+before, and its view starts with `Ply 2.7.0 or later runs this in a Ply
+tab`.
+
+**Env policy (Issei 1.8.0).** What a launch does with an app's own
+`.env`: `replace` (Issei's values only; Issei's default), `issei-wins`
+(the project's file kept line for line, Issei's keys written over it)
+or `project-wins` (the project's non-blank keys kept, Issei fills in the
+rest). Whichever it is, Issei backs the file up and puts it back when
+the launch ends. Under **Projects › project › app**, **Env policy:
+project-wins (set)** (or `replace (inherited)`, when the app follows
+Issei's *env policy* setting) opens the four choices, the app's own
+tagged `current`; `Enter` on one sets it (`issei app set <project>
+<app> --env-policy <policy>`), and **inherit** goes back to the setting.
+For one launch only, `Ctrl+p` on its row steps through `replace`,
+`issei-wins`, `project-wins` and back to each app's own; the hint says
+`env policy issei-wins (one-off)`, and the next launch passes
+`--env-policy issei-wins` (here or in Ply), then it is forgotten. The
+run view's `.env` line says what was done: `demo-api  .env written (the
+original kept aside), project-wins, 3 keys kept`. With an older Issei
+there are no policy rows and `Ctrl+p` says `env policies need Issei
+1.8.0 or later`.
+
+**The run view's size.** A run view (an Issei launch here, a story's
+prep, Restore after a crash; a Kludge send, run or answer) keeps the
+panel at the height it had when it opened, at least five rows and at
+most your **Rows** setting, in a smaller monospace font than other
+details (11 pt). It follows the output as it comes; scrolling up
+(`Up`, `PageUp`, `Home`, the wheel) stops following, and `End` (or
+scrolling back to the bottom) follows again. The `running · 12 s` line
+stays above the output.
 
 **A launch's PATH.** Pluck's daemon runs under launchd, whose PATH is
 `/usr/bin:/bin:/usr/sbin:/sbin`, where `npm`, `uv` or `cargo` are not;
@@ -856,7 +936,7 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Enter` (`pluck menu`) | Print the highlighted line and close; `Esc` cancels (exit 1)     |
 | `Enter` · `Right` (Kludge) | Open a group; on a row, its details                          |
 | `Left` · `Esc` (Kludge) | Up one level (`Left` with an empty search field)                |
-| `Ctrl+Enter` (Kludge) | Send the request / run the collection or folder / index, in a run view (`REAL AWS`: press twice within 3 s); on a Bruno folder in Import file…: import it linked; on a code hit: open Kludge at the line in a Ply session |
+| `Ctrl+Enter` (Kludge) | Send the request / run the collection or folder / index, in a run view (`REAL AWS`: press twice within 3 s); on a Bruno folder in Import file…: import it linked; on a code hit: pick where to open Kludge at the line (a new Ply tab, with Ply 2.7.0) |
 | `Ctrl+c` · `Ctrl+t` (Kludge) | Copy (curl, note text, `path:line`, a token, a detail's text) · copy a request's token |
 | `Ctrl+o` (Kludge) | The row's last run (send, collection run, import, token, Login, Logout, index) |
 | `Enter` · `Ctrl+c` (Kludge, a profile's key) | Edit its value · copy the real value          |
@@ -867,12 +947,17 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Ctrl+r` (Kludge, Issei, Artifactory) | Load the level again                               |
 | `Enter` · `Ctrl+c` (Issei, Projects) | Open a project · copy its root; on an app, its details |
 | `Enter` · `Ctrl+c` · `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` (Issei, Env) | Edit a value · copy the real value · reveal or hide the project's values · new key · delete it (press twice within 3 s) |
-| `Enter` · `Ctrl+Enter` · `Ctrl+o` (Issei, Run) | Launch it in a run view (prod: press twice; Restore after a crash: press twice) · launch with `--force` after pre-flight warnings · its last run |
+| `Enter` · `Ctrl+Enter` · `Ctrl+o` (Issei, Run) | Pick where it runs (with Ply 2.7.0), or launch it in a run view (prod: press twice; Restore after a crash: press twice) · launch with `--force` after pre-flight warnings · its last run |
+| `Ctrl+p` (Issei, Run › a launch or a profile) | Its next launch's env policy, one-off: `replace`, `issei-wins`, `project-wins`, then each app's own (Issei 1.8.0) |
+| `Enter` (Issei, Where should this run?) | Run it there (prod: press twice); type a name for a new Ply session of that name |
+| `Enter` · `Ctrl+k` (Issei, Run › Running in Ply) | Where it runs · stop it (`ply close-pane`: SIGHUP, and Issei puts the `.env` back); an ended one held by Ply: close its tab |
+| `Enter` (Issei, Projects › app › Env policy) | Set the app's env policy (`inherit`: Issei's setting) |
 | `Enter` · `Ctrl+Enter` · `Ctrl+c` (Issei, Stories) | Show the story · `story prep` in a run view · copy its URL |
 | `Enter` · `Ctrl+Enter` (Artifactory, a version) | Its files · restore that version only, its `.tar.gz` and `.whl` (press twice within 3 s; also in its detail) |
 | `Enter` (Artifactory, Update credentials) | Your user ID, `Enter`, then your password or API key (dots), `Enter` |
 | `Ctrl+e` (detail view) | Reveal its hidden values, or hide them again                     |
 | `Ctrl+k` (run view) | Stop the run (an Issei launch: one SIGTERM, then it tears down)    |
+| `Home` · `End` (detail or run view) | The first line · the last (a run view follows its output again) |
 
 ### Naming (after `Ctrl+n`)
 

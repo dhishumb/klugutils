@@ -102,8 +102,9 @@ short-lived clients that talk to it over a private Unix socket
   Logout, S3, DynamoDB, Valkey, Vault, read-only), **DB** (each table's
   rows, filtered by key prefix, and a row's value, Kludge's masked
   secrets hidden until `Ctrl+e`; read-only), a
-  **Help** row in each, and **Open Kludge** (in one of your Ply
-  sessions). Sends, collection runs, imports, token fetches, Login,
+  **Help** row in each, and **Open Kludge** (with Ply 2.7.0, in a new
+  tab of the Ply session you pick; a code hit's `Ctrl+Enter` opens it at
+  the line the same way, the sessions in its root first). Sends, collection runs, imports, token fetches, Login,
   Logout and indexing run inside the panel, no terminal: their output streams into a run view
   (`Ctrl+k` stops one, `Esc` leaves it running). Anything in a
   collection named `REAL AWS` needs `Ctrl+Enter` twice within 3 s.
@@ -121,7 +122,13 @@ short-lived clients that talk to it over a private Unix socket
   field, `Ctrl+n` adds a key, `Ctrl+Backspace` twice deletes one, `Ctrl+c`
   copies the real value; values go to Issei on stdin, never on a command
   line), **Run** (your saved profiles, then each project's launches in
-  each env and mode: `Enter` starts `issei launch` in a run view that
+  each env and mode: with Ply 2.7.0, `Enter` asks **where should this
+  run?** (the Ply sessions in the project's root, your other sessions,
+  a new session named after the project, or here in Pluck; the place
+  you picked last is highlighted, so `Enter` twice launches there): a
+  launch in Ply gets a new tab, and a **Running in Ply** row at the top
+  of Run, where `Ctrl+k` closes its pane through Ply (SIGHUP, so Issei
+  puts the `.env` files back). Here in Pluck, it is a run view that
   keeps going when you leave it or hide the panel; the row says `running
   3 m · 3 up`, `stopped` or `failed`; `Ctrl+k` stops it with one SIGTERM,
   so Issei stops the apps and puts the `.env` files back; prod asks for a
@@ -131,8 +138,13 @@ short-lived clients that talk to it over a private Unix socket
   **Stories**
   (`Enter` shows one, `Ctrl+Enter` puts its repos on their feature
   branches, `Ctrl+c` copies its URL), **Lint** (errors first),
-  **Doctor**, **Help**, and **Open Issei** (types `issei` into one of
-  your Ply sessions). A launch gets a PATH with your tool directories
+  **Doctor**, **Help**, and **Open Issei** (Issei's TUI in a new tab of
+  the Ply session you pick). With Issei 1.8.0, an app's **Env policy**
+  (`replace`, `issei-wins`, `project-wins`, or inherit Issei's setting)
+  is set under Projects, each launch's hint names the policy it will
+  use, `Ctrl+p` picks a one-off one for the next launch, and the run
+  view says what was kept. A run view keeps the panel's height and
+  follows its output (`Home`, `End`). A launch gets a PATH with your tool directories
   (`~/.local/bin`, `~/.cargo/bin`, nvm's node, Homebrew), since the
   daemon's own is launchd's; `issei_path` in `config.json` sets it (or
   Issei 1.6.0's own `launch_path` setting).
@@ -322,15 +334,17 @@ command line.
 | `Ctrl+k` · `Esc` · `Ctrl+c` | Kludge, an answer streaming in | Stop it · back, leaving it running · copy the answer so far |
 | `Enter` · `Ctrl+Enter` | Kludge, an answer's source row | Its lines, the note or the HTTP history entry · (code) open Kludge at the file and line |
 | `Enter` | Kludge, a search's dim `Enter: check embeddings` row | Run `kludge embeddings check` in the panel |
-| `Enter` · `Ctrl+Enter` · `Ctrl+c` | Kludge, code search hit | Its source (`kg show`) · open Kludge at the line in a Ply session · copy `path:line` |
+| `Enter` · `Ctrl+Enter` · `Ctrl+c` | Kludge, code search hit | Its source (`kg show`) · pick where to open Kludge at the line (a new Ply tab) · copy `path:line` |
 | `Ctrl+o` | Kludge row · Clipboard secret | The row's last run · view the secret (hidden) |
 | `Enter` · `Ctrl+c` | Issei, a project · an app | Open it · copy the project's root · (an app) its details |
 | `Enter` · `Ctrl+c` · `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` | Issei, Env › a key | Edit its value · copy the value · reveal or hide the project's values · new key · delete (press twice) |
-| `Enter` · `Ctrl+Enter` · `Ctrl+o` | Issei, Run › a profile or a launch | Launch it in the panel (prod: press twice) · launch with `--force` after pre-flight warnings · its last run |
+| `Enter` · `Ctrl+Enter` · `Ctrl+o` · `Ctrl+p` | Issei, Run › a profile or a launch | Pick where it runs (Ply 2.7.0), or launch it in the panel (prod: press twice) · launch with `--force` after pre-flight warnings · its last run · a one-off env policy for the next launch |
+| `Enter` | Issei, Where should this run? | Run it there (prod: press twice); type a name for a new Ply session |
+| `Enter` · `Ctrl+k` | Issei, Run › Running in Ply | Where it runs · stop it through Ply (SIGHUP; Issei puts the `.env` back) |
 | `Enter` · `Ctrl+Enter` · `Ctrl+c` | Issei, a story | `story show` · `story prep` in the panel · copy its URL |
 | `Enter` · `Ctrl+Enter` | Artifactory, a deleted version (or its detail) | Its files: original path, size, deleted time · restore that version only (press twice within 3 s) |
 | `Enter` | Artifactory, Update credentials | Your user ID, then your password or API key, in the search field |
-| `Up` `Down` `PageUp` `PageDown` · `Ctrl+c` · `Left`/`Esc` | detail view | Scroll · copy the text (the real values) · back |
+| `Up` `Down` `PageUp` `PageDown` `Home` `End` · `Ctrl+c` · `Left`/`Esc` | detail view | Scroll (`End` in a run view: follow its output) · copy the text (the real values) · back |
 | `Ctrl+e` · `Ctrl+k` | detail view | Reveal or hide its secrets · stop a running run |
 | `Ctrl+r` | Kludge, Issei, Artifactory | Load the level again |
 

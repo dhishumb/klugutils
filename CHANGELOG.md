@@ -1,5 +1,72 @@
 # Changelog
 
+## v3.16.0 — 2026-11-05
+
+Pluck, Ply, Issei and Kludge, tied together. "when i do a run or debug
+session in issei where will it open? right now it opens inside pluck
+which is not really feasible since logs might not fit well. can we
+somehow tie it to plyterm and give user a prompt to choose where the
+run session should run? … this can also be extended for edits using
+kludge." Needs Ply 2.7.0 for the Ply parts and Issei 1.8.0 for env
+policies; with older ones everything works as in 3.15.0.
+
+- **Where should this run?** With Ply 2.7.0, `Enter` on an Issei launch
+  or profile asks where it should run, in this order:
+  - the Ply sessions with a pane inside the project's root (`demo · tab
+    1 · ~/src/demo-shop/api · idle`);
+  - your other live sessions, most recently used first;
+  - the sessions on disk;
+  - **New Ply session demo-shop in ~/src/demo-shop**, named after the
+    project and made unique (type a name for another);
+  - **Here in Pluck**, the run view as before.
+  The place you picked last for the project is highlighted, so `Enter`
+  twice launches there. Prod still asks twice.
+- **A new tab, never typing.** A launch in Ply is `ply run <session>
+  --tab --cwd <root> --title "demo-shop · local · run" --keep -- issei
+  launch …`, with Issei's own output in the terminal and the launch PATH
+  handed on. The tab stays open when it ends, so the log can be read.
+- **Running in Ply.** Each launch Pluck started there is a row at the top
+  of Issei › Run with its session, tab, time and state (running, ended,
+  or ended with its tab held), read from `ply ls --json` every 2 s while
+  the panel shows Issei. `Ctrl+k` closes its pane through Ply (SIGHUP),
+  so Issei stops the apps and puts each `.env` back. Pluck closes only a
+  pane it started, and only after `ply ls` shows it with the title Pluck
+  gave it. A launch in Ply outlives Pluck, and the restore at daemon
+  start leaves it alone.
+- **Kludge opens the same way.** Open Kludge and a code hit's
+  `Ctrl+Enter` (a search's, an answer's code source) ask which session
+  to open Kludge in, the sessions in the hit's root first, and open it
+  in a new tab there; there is no in-Pluck choice for an edit. Open
+  Issei does the same for Issei's TUI.
+- **Issei 1.8.0's env policy.** Under Projects › app, **Env policy:
+  replace (inherited)** opens `replace`, `issei-wins`, `project-wins`
+  and `inherit` (`issei app set … --env-policy …`). Each launch's hint
+  names the policy it will use, `Ctrl+p` on a launch picks a one-off
+  one for its next launch (`--env-policy`, here or in Ply), and the run
+  view's `.env` line says `project-wins, 3 keys kept`.
+- **A compact run view.** It used to take the panel's full height
+  whatever level it came from, open at its first line and never follow
+  the output. Now it keeps the panel's height (at least 5 rows, at most
+  your Rows setting), draws its output at 11 pt, follows the newest
+  line until you scroll up (`End` follows again, `Home` goes to the
+  top), and keeps its `running · 12 s` line in view.
+- With an older Ply, or none, a launch runs in the panel and its view
+  starts with `Ply 2.7.0 or later runs this in a Ply tab`; Open Kludge
+  and Open Issei type into a session as before and say the same.
+- Fixed: on Ply 2.7.0 the Containers source's leftover `pluck-*`
+  sessions were never cleaned up, since plain `ply ls` now marks every
+  live session `*`; `reap` reads `ls --json`'s `windows_open`.
+- Under the hood:
+  - Code: `ply.rs` (the picker's rows, `ply run`, `close-pane`,
+    `ls --json` past the daemon's start-up line, which Ply prints on
+    stdout); `sources/issei/inply.rs`; `Runner::run_env`;
+    `Source::take_preselect`; config `run_places`; `Item::Hit::root`.
+  - Tests: fakes on shapes measured from scratch Ply daemons and a
+    scratch Issei store, and a live `#[ignore]` test that launches a
+    fake project in a scratch Ply tab once per policy, checks the merged
+    `.env`, closes the pane and finds the `.env` back byte for byte.
+  - Plan: `docs/plans/pluck-ply.md`.
+
 ## v3.15.0 — 2026-11-05
 
 **Artifactory**, the launcher's last entry: what was deleted into

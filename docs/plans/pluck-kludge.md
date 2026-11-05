@@ -1483,3 +1483,16 @@ local llama3.2:1b (dry runs only). Config variants for `ask_agent =
   the request that was sent.
 - `http show` does not mask a secret JSON field of the request body
   (`"password"`), while `http history show` does.
+
+## 3.16.0: where Kludge opens (Ply 2.7.0)
+
+Plan `docs/plans/pluck-ply.md` (shared with Issei). With Ply 2.7.0,
+Open Kludge and a code hit's `Ctrl+Enter` (a search's, an answer's code
+source) no longer type into a session: the level lists the Ply sessions
+with a pane in the hit's root (`Item::Hit` now carries its `root`), the
+other live ones, those on disk and a new session named after the root
+(or typed), and `Enter` opens `kludge [<file>:<line>]` in a new tab
+there (`ply run … --tab -- kludge …`, no `--keep`). There is no
+in-Pluck choice for an edit. The place picked last for the root is
+highlighted (config `run_places`, `kludge:<root>`). An older Ply keeps
+3.8.0's typed rows, with a line saying what 2.7.0 does.

@@ -653,3 +653,25 @@ CHANGELOG 3.13.0, Cargo.toml.
   before it exits.
 - A scratch Pluck daemon (`PLUCK_HOME`, `PLUCK_ISOLATED=1`) logs `issei:
   found …` and lists Issei last in the root.
+
+## 3.16.0: where a launch runs, and Issei 1.8.0's env policy
+
+Plan `docs/plans/pluck-ply.md` (shared with Kludge). With Ply 2.7.0,
+Enter on a launch or a profile asks **Where should this run?**: the Ply
+sessions in the project's root, the other live ones, those on disk, a
+new session named after the project (or the name typed), or Here in
+Pluck. A Ply launch is a new tab (`ply run … --tab --keep -- issei
+launch …`, the launch PATH handed on), tracked as a **Running in Ply**
+row under Run; `Ctrl+k` there is `ply close-pane` (SIGHUP; Issei puts
+the `.env` back), only for a pane Pluck started. Open Issei uses the
+same picker. The restore at start needs no change: the pane's issei is
+the run's owner and alive (verified live). Below Ply 2.7.0 a launch runs
+in the panel, its view saying so.
+
+Issei 1.8.0 (`parse::POLICY`): an app's **Env policy** row under
+Projects (`app set … --env-policy … --json`), the policy a launch will
+use in its hint, `Ctrl+p` for a one-off `--env-policy`, and the `env`
+event's `policy` and `kept` in the run view. Measured on a scratch
+store: the shapes and each policy's merged `.env` are in
+`pluck-ply.md`. The run view keeps the panel's height and follows its
+output (`pluck-ply.md`, decision 11).
