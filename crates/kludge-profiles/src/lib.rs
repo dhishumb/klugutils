@@ -99,8 +99,9 @@ pub fn section_marker(line: &str) -> Option<Section> {
     Section::parse(inner)
 }
 
-/// One variable of a profile.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// One variable of a profile. Its `Debug` never prints the value (a
+/// profile value is a secret more often than not), only its length.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvVar {
     pub key: String,
     #[serde(default)]
@@ -127,6 +128,19 @@ impl EnvVar {
     }
 }
 
+impl std::fmt::Debug for EnvVar {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvVar")
+            .field("key", &self.key)
+            .field(
+                "value",
+                &format_args!("<{} bytes, not shown>", self.value.len()),
+            )
+            .field("secret", &self.secret)
+            .finish()
+    }
+}
+
 /// The one "hide this value" rule for a `key = value` pair (`profile
 /// show`, `http show`, `kludge db`, the DB view): flagged `secret` or a
 /// secret-looking key ([`is_secret_key`]); an empty value hides nothing.
@@ -139,8 +153,9 @@ pub fn is_masked_var(key: &str, value: &str, secret: bool) -> bool {
 ///
 /// The stored JSON keeps the HTTP part under `vars` (the field's name
 /// before the split), so rows written by earlier versions load with an
-/// empty `env`; `http` is accepted as an alias.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+/// empty `env`; `http` is accepted as an alias. Its `Debug` shows the
+/// vars through [`EnvVar`]'s (no value) and only counts the cookies.
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EnvProfile {
     pub name: String,
     #[serde(default, rename = "vars", alias = "http")]
@@ -150,6 +165,20 @@ pub struct EnvProfile {
     /// The HTTP tab's cookies for this profile, opaque here.
     #[serde(default)]
     pub cookies: Vec<serde_json::Value>,
+}
+
+impl std::fmt::Debug for EnvProfile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvProfile")
+            .field("name", &self.name)
+            .field("http", &self.http)
+            .field("env", &self.env)
+            .field(
+                "cookies",
+                &format_args!("<{} cookie(s), not shown>", self.cookies.len()),
+            )
+            .finish()
+    }
 }
 
 /// What [`EnvProfile::set`] did.
@@ -976,5 +1005,21 @@ mod tests {
         assert_eq!(template_base("example"), None);
         assert_eq!(template_base(".example"), None);
         assert_eq!(template_base("dev"), None);
+    }
+
+    /// `Debug` of a var and of a whole profile names keys, never a value
+    /// or a cookie (security baseline: no secret in a log line).
+    #[test]
+    fn debug_never_shows_a_value_or_a_cookie() {
+        let mut p = EnvProfile::new("dev");
+        p.set(Section::Http, "API_KEY", "sk-test-not-a-real-key-0001");
+        p.set(Section::Env, "DB_URL", "postgres://u:hunter2-fake@h/db");
+        p.cookies.push(serde_json::json!({"name": "sid", "value": "cookie-fake-0002"}));
+        let shown = format!("{p:?} {:?}", p.http[0]);
+        for secret in ["sk-test-not-a-real-key-0001", "hunter2-fake", "cookie-fake-0002"] {
+            assert!(!shown.contains(secret), "{secret} leaked: {shown}");
+        }
+        assert!(shown.contains("API_KEY") && shown.contains("DB_URL"), "{shown}");
+        assert!(shown.contains("1 cookie(s)"), "{shown}");
     }
 }

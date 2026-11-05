@@ -137,7 +137,9 @@ pub struct ServerStatus {
 /// These map 1:1 onto the `TabAction` variants that tear down the TUI
 /// and hand the tty to a child process. In standalone mode the same
 /// operations run in-process against the local terminal.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Its `Debug` names the env's keys only (the session's child env is
+/// the active profile's `[env]` part: secrets) and counts the arguments.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientOp {
     /// Drop out of the alternate screen, run a child to completion,
     /// then restore. Used for installers and `SuspendAndRun`.
@@ -209,7 +211,8 @@ pub struct KgIndexStats {
 
 /// A note `kludge notes add` asks the server to make (a plain copy of
 /// the Notes tab's `NewNote`, so this crate needs no tab dependency).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Its `Debug` gives the body's length only.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NoteDraft {
     pub title: String,
     /// A template's title: `decision` (built in), or a note in the
@@ -336,8 +339,10 @@ pub struct OpenFileTarget {
     pub col: Option<u32>,
 }
 
-/// Client → server.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Client → server. Its `Debug` (an error line, a panic) never shows a
+/// document, profile or bundle text, a note body, a typed key or a paste:
+/// names, lengths and counts.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMsg {
     /// Always the first message on a connection. Answered with
     /// [`ServerMsg::Welcome`] (or `Refused`). An `Attach::New` /
@@ -495,8 +500,9 @@ pub enum ClientMsg {
     HttpCurlImport(CurlImport),
 }
 
-/// Server → client.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Server → client. Its `Debug` counts a frame's cells (the screen can
+/// show a revealed secret) and goes through [`ClientOp`]'s.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerMsg {
     /// Reply to `Hello` once the protocol matches. Carries what the
     /// client needs before touching its tty.
@@ -577,4 +583,240 @@ pub enum ServerMsg {
     /// Reply to [`ClientMsg::HttpCurlImport`]: saved (the row is in the
     /// store before this is sent).
     HttpCurlImported(CurlImported),
+}
+
+/// `<N bytes, not shown>` for a `Debug` field.
+struct Len(usize);
+
+impl std::fmt::Debug for Len {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<{} bytes, not shown>", self.0)
+    }
+}
+
+/// An env's keys only, for a `Debug` field.
+struct EnvKeys<'a>(&'a [(String, String)]);
+
+impl std::fmt::Debug for EnvKeys<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.0.iter().map(|(k, _)| k)).finish()
+    }
+}
+
+impl std::fmt::Debug for ClientOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClientOp::SuspendAndRun {
+                program,
+                args,
+                cwd,
+                env,
+            } => f
+                .debug_struct("SuspendAndRun")
+                .field("program", program)
+                .field("args", &format_args!("<{} arg(s)>", args.len()))
+                .field("cwd", cwd)
+                .field("env", &EnvKeys(env))
+                .finish(),
+            ClientOp::FzfSelect {
+                producer,
+                fzf_args,
+                cwd,
+            } => f
+                .debug_struct("FzfSelect")
+                .field("producer", producer)
+                .field("fzf_args", fzf_args)
+                .field("cwd", cwd)
+                .finish(),
+            ClientOp::ShellSuspend { shell, cwd, env } => f
+                .debug_struct("ShellSuspend")
+                .field("shell", shell)
+                .field("cwd", cwd)
+                .field("env", &EnvKeys(env))
+                .finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for NoteDraft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NoteDraft")
+            .field("title", &self.title)
+            .field("template", &self.template)
+            .field("links", &self.links)
+            .field("tags", &self.tags)
+            .field("category", &self.category)
+            .field("body", &self.body.as_ref().map(|b| Len(b.len())))
+            .finish()
+    }
+}
+
+/// A terminal event's kind, never what was typed or pasted.
+fn event_kind(e: &crossterm::event::Event) -> String {
+    use crossterm::event::Event;
+    match e {
+        Event::Key(_) => "Key".into(),
+        Event::Paste(s) => format!("Paste(<{} bytes, not shown>)", s.len()),
+        Event::Mouse(_) => "Mouse".into(),
+        Event::Resize(c, r) => format!("Resize({c}, {r})"),
+        Event::FocusGained => "FocusGained".into(),
+        Event::FocusLost => "FocusLost".into(),
+    }
+}
+
+impl std::fmt::Debug for ClientMsg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ClientMsg::Hello {
+                protocol,
+                binary_version,
+                cwd,
+                shell,
+                attach,
+            } => f
+                .debug_struct("Hello")
+                .field("protocol", protocol)
+                .field("binary_version", binary_version)
+                .field("cwd", cwd)
+                .field("shell", shell)
+                .field("attach", attach)
+                .finish(),
+            ClientMsg::Caps(c) => f.debug_tuple("Caps").field(c).finish(),
+            ClientMsg::Input(e) => write!(f, "Input({})", event_kind(e)),
+            ClientMsg::Resize { cols, rows } => f
+                .debug_struct("Resize")
+                .field("cols", cols)
+                .field("rows", rows)
+                .finish(),
+            ClientMsg::OpResult {
+                id,
+                success,
+                stdout,
+            } => f
+                .debug_struct("OpResult")
+                .field("id", id)
+                .field("success", success)
+                .field("stdout", &stdout.as_ref().map(|s| Len(s.len())))
+                .finish(),
+            ClientMsg::Detach => f.write_str("Detach"),
+            ClientMsg::EndSession { id } => f.debug_struct("EndSession").field("id", id).finish(),
+            ClientMsg::EndDetached => f.write_str("EndDetached"),
+            ClientMsg::Status => f.write_str("Status"),
+            ClientMsg::ConfigPut { doc, text } => f
+                .debug_struct("ConfigPut")
+                .field("doc", doc)
+                .field("text", &Len(text.len()))
+                .finish(),
+            ClientMsg::EnvPut {
+                profile,
+                section,
+                text,
+            } => f
+                .debug_struct("EnvPut")
+                .field("profile", profile)
+                .field("section", section)
+                .field("text", &Len(text.len()))
+                .finish(),
+            ClientMsg::EnvEdit { profile, edit } => f
+                .debug_struct("EnvEdit")
+                .field("profile", profile)
+                .field("edit", edit)
+                .finish(),
+            ClientMsg::BundleImport { text, mode, only } => f
+                .debug_struct("BundleImport")
+                .field("text", &Len(text.len()))
+                .field("mode", mode)
+                .field("only", only)
+                .finish(),
+            ClientMsg::DbOp(op) => f.debug_tuple("DbOp").field(op).finish(),
+            ClientMsg::KgIndex { roots, reset } => f
+                .debug_struct("KgIndex")
+                .field("roots", roots)
+                .field("reset", reset)
+                .finish(),
+            ClientMsg::HttpImport { path, link } => f
+                .debug_struct("HttpImport")
+                .field("path", path)
+                .field("link", link)
+                .finish(),
+            ClientMsg::OpenTab { name } => f.debug_struct("OpenTab").field("name", name).finish(),
+            ClientMsg::OpenFiles { targets } => f
+                .debug_struct("OpenFiles")
+                .field("targets", targets)
+                .finish(),
+            ClientMsg::Switch(id) => f.debug_tuple("Switch").field(id).finish(),
+            ClientMsg::Bye => f.write_str("Bye"),
+            ClientMsg::NotesAdd { note } => f.debug_struct("NotesAdd").field("note", note).finish(),
+            ClientMsg::HttpCurlImport(c) => f.debug_tuple("HttpCurlImport").field(c).finish(),
+        }
+    }
+}
+
+impl std::fmt::Debug for ServerMsg {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ServerMsg::Welcome { sessions, client } => f
+                .debug_struct("Welcome")
+                .field("sessions", sessions)
+                .field("client", client)
+                .finish(),
+            ServerMsg::Attached { session_id } => f
+                .debug_struct("Attached")
+                .field("session_id", session_id)
+                .finish(),
+            ServerMsg::Refused { reason } => {
+                f.debug_struct("Refused").field("reason", reason).finish()
+            }
+            ServerMsg::Frame {
+                cells,
+                cursor,
+                cursor_visible,
+                skip,
+            } => f
+                .debug_struct("Frame")
+                .field("cells", &format_args!("<{} cell(s), not shown>", cells.len()))
+                .field("cursor", cursor)
+                .field("cursor_visible", cursor_visible)
+                .field("skip", &skip.len())
+                .finish(),
+            ServerMsg::Redraw => f.write_str("Redraw"),
+            ServerMsg::SwitchTo { id } => f.debug_struct("SwitchTo").field("id", id).finish(),
+            ServerMsg::RunOnClient { id, op } => f
+                .debug_struct("RunOnClient")
+                .field("id", id)
+                .field("op", op)
+                .finish(),
+            ServerMsg::Quit { code } => f.debug_struct("Quit").field("code", code).finish(),
+            ServerMsg::Ended { ids } => f.debug_struct("Ended").field("ids", ids).finish(),
+            ServerMsg::Status(s) => f.debug_tuple("Status").field(s).finish(),
+            ServerMsg::ConfigPutOk { warnings } => f
+                .debug_struct("ConfigPutOk")
+                .field("warnings", warnings)
+                .finish(),
+            ServerMsg::EnvPutOk {
+                added,
+                replaced,
+                unchanged,
+            } => f
+                .debug_struct("EnvPutOk")
+                .field("added", added)
+                .field("replaced", replaced)
+                .field("unchanged", unchanged)
+                .finish(),
+            ServerMsg::BundleImportOk { lines } => f
+                .debug_struct("BundleImportOk")
+                .field("lines", lines)
+                .finish(),
+            ServerMsg::DbOpOk { lines } => f.debug_struct("DbOpOk").field("lines", lines).finish(),
+            ServerMsg::KgIndexed(r) => f.debug_tuple("KgIndexed").field(r).finish(),
+            ServerMsg::HttpImportOk { summary, lines } => f
+                .debug_struct("HttpImportOk")
+                .field("summary", summary)
+                .field("lines", lines)
+                .finish(),
+            ServerMsg::NoteAdded { id } => f.debug_struct("NoteAdded").field("id", id).finish(),
+            ServerMsg::EnvEditOk(e) => f.debug_tuple("EnvEditOk").field(e).finish(),
+            ServerMsg::HttpCurlImported(c) => f.debug_tuple("HttpCurlImported").field(c).finish(),
+        }
+    }
 }

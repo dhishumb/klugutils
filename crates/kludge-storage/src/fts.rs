@@ -87,8 +87,9 @@ pub(crate) const SPECS: &[Spec] = &[
 
 /// Bumped when what the indexes hold changes; a store opened with an
 /// older value rebuilds them from their tables ([`upgrade`]). `3`
-/// (6.12.1): a history row's URL is indexed masked.
-pub(crate) const FTS_VERSION: &str = "3";
+/// (6.12.1): a history row's URL is indexed masked. `4` (7.0): masked by
+/// the wider rule (signatures, OAuth codes, `key` / `sig` parameters).
+pub(crate) const FTS_VERSION: &str = "4";
 
 /// The schema: the FTS5 tables and the id map.
 pub(crate) fn schema_sql() -> String {
@@ -456,12 +457,12 @@ pub(crate) fn on_kv_delete(conn: &Connection, table: &str, key: &[u8]) -> Storag
 }
 
 /// Bring a store's indexes written at `from` (its `fts_version`) up to
-/// [`FTS_VERSION`]: from `2` only `fts_http_history` changed (the masked
-/// URL), so only it is re-derived and then merged (`optimize`, so no
+/// [`FTS_VERSION`]: from `2` or `3` only `fts_http_history` changed (the
+/// masked URL), so only it is re-derived and then merged (`optimize`, so no
 /// segment keeps an unmasked term); anything else rebuilds every derived
 /// index.
 pub(crate) fn upgrade(conn: &Connection, from: Option<&str>) -> StorageResult<()> {
-    if from != Some("2") {
+    if !matches!(from, Some("2" | "3")) {
         return rebuild(conn);
     }
     let spec = spec_of(HTTP_HISTORY_TABLE).expect("http spec");

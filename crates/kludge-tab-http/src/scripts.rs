@@ -253,14 +253,16 @@ fn py_module() -> Option<(std::path::PathBuf, String)> {
         (dir, module, file)
     });
     // Every run: a temp cleaner may have taken it (a stat). The first run
-    // in this process also checks the text.
+    // in this process also checks the text, and that the directory is
+    // owner-only (it goes first on python's import path).
     let fresh = if CHECKED.load(Ordering::Relaxed) {
         file.is_file()
     } else {
+        private_dir(dir)?;
         std::fs::read_to_string(file).is_ok_and(|t| t == PY_SHIM)
     };
     if !fresh {
-        std::fs::create_dir_all(dir).ok()?;
+        private_dir(dir)?;
         // Written beside and renamed: a concurrent run never imports half
         // a file.
         let tmp = dir.join(format!("{module}.{}.tmp", std::process::id()));
@@ -269,6 +271,36 @@ fn py_module() -> Option<(std::path::PathBuf, String)> {
     }
     CHECKED.store(true, Ordering::Relaxed);
     Some((dir.clone(), module.clone()))
+}
+
+/// `dir` exists as a real directory only its owner can enter (made
+/// `0700`; an older one tightened). `None` when it can't be - a
+/// symlink, or a directory another user made on a shared `/tmp`: python
+/// imports from it first, so a module planted there would run as us.
+/// An owner-only directory of another user is unreadable to us, so the
+/// shim's write fails and the caller falls back to `-c`.
+fn private_dir(dir: &std::path::Path) -> Option<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
+        }
+        let meta = std::fs::symlink_metadata(dir).ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+        if meta.permissions().mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+        }
+        Some(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir).ok()
+    }
 }
 
 /// A process's output.
@@ -391,6 +423,34 @@ impl ScriptOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The python shim's directory goes first on the import path: it is
+    /// made owner-only, an older looser one is tightened, and a symlink
+    /// in its place is refused (the shim then runs with `-c`).
+    #[cfg(unix)]
+    #[test]
+    fn the_shim_directory_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("kludge-shim-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+
+        let made = base.join("made");
+        assert!(private_dir(&made).is_some());
+        assert_eq!(mode(&made), 0o700);
+
+        let loose = base.join("loose");
+        std::fs::create_dir(&loose).unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(private_dir(&loose).is_some());
+        assert_eq!(mode(&loose), 0o700);
+
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&made, &link).unwrap();
+        assert!(private_dir(&link).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
     use crate::{BodyKind, KvPair};
 
     fn has(program: &str) -> bool {

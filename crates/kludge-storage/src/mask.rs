@@ -223,7 +223,12 @@ fn mask_secret_keys(v: &mut Value) -> bool {
                 }
             }
             for (k, c) in o.iter_mut() {
-                if is_secret_key(k) {
+                if is_secret_object_key(k) && (c.is_object() || c.is_array()) {
+                    // `"credentials": {...}`: everything in it.
+                    masked |= mask_every_nonempty_string(c);
+                    continue;
+                }
+                if is_secret_field(k) {
                     masked |= mask_nonempty_string(c);
                     if let Value::Array(a) = c {
                         for e in a.iter_mut() {
@@ -238,6 +243,95 @@ fn mask_secret_keys(v: &mut Value) -> bool {
     }
     masked
 }
+
+/// Every non-empty string in `v`, at any depth, becomes [`MASK`].
+fn mask_every_nonempty_string(v: &mut Value) -> bool {
+    match v {
+        Value::Array(a) => a
+            .iter_mut()
+            .fold(false, |m, c| mask_every_nonempty_string(c) | m),
+        Value::Object(o) => o
+            .values_mut()
+            .fold(false, |m, c| mask_every_nonempty_string(c) | m),
+        v => mask_nonempty_string(v),
+    }
+}
+
+/// Field names whose value is a credential although [`is_secret_key`]
+/// (the profile-var rule, which these must not change) does not say so.
+const SECRET_FIELDS: &[&str] = &[
+    "private_key",
+    "privatekey",
+    "aws_access_key_id",
+    "jwt",
+    "credentials",
+];
+
+/// Fields whose object / array value is masked whole.
+const SECRET_OBJECT_FIELDS: &[&str] = &["credentials"];
+
+/// URL query parameters that carry a credential (a signature, an API
+/// key, an OAuth code) beyond the field names.
+const SECRET_PARAMS: &[&str] = &[
+    "key",
+    "sig",
+    "signature",
+    "x-amz-signature",
+    "x-amz-credential",
+    "x-amz-security-token",
+    "code",
+    "access_token",
+    "id_token",
+    "client_secret",
+];
+
+/// A JSON / free-text field whose value [`mask_value`] and [`mask_text`]
+/// hide: [`is_secret_key`] or one of `SECRET_FIELDS` (any case).
+fn is_secret_field(key: &str) -> bool {
+    is_secret_key(key) || SECRET_FIELDS.iter().any(|n| key.eq_ignore_ascii_case(n))
+}
+
+fn is_secret_object_key(key: &str) -> bool {
+    SECRET_OBJECT_FIELDS
+        .iter()
+        .any(|n| key.eq_ignore_ascii_case(n))
+}
+
+/// A query parameter whose value [`mask_query`] and [`mask_text`] hide.
+fn is_secret_param(key: &str) -> bool {
+    is_secret_field(key) || SECRET_PARAMS.iter().any(|n| key.eq_ignore_ascii_case(n))
+}
+
+/// Whether `path` names a file whose content must never reach a model,
+/// an index or a chat turn: its last component (any case) holds
+/// `password`, `secret` or `credential`; starts `.env`; ends `.pem`,
+/// `.key`, `.p12`, `.pfx`, `.tfvars` (or `.tfvars.json`); is an SSH key
+/// (`id_rsa*`, `id_ed25519*`, `id_ecdsa*`, `id_dsa*`), `.npmrc`,
+/// `.netrc`, `.pgpass`, `kubeconfig`; or the path ends `.kube/config`.
+/// The one rule for `kludge ask`, the chat's context and RAG, the code
+/// index's walk and the Git drafts.
+pub fn is_secret_path(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    if lower.ends_with(".kube/config") {
+        return true;
+    }
+    let name = lower.rsplit('/').next().unwrap_or(&lower);
+    ["password", "secret", "credential"]
+        .iter()
+        .any(|w| name.contains(w))
+        || name.starts_with(".env")
+        || [".pem", ".key", ".p12", ".pfx", ".tfvars", ".tfvars.json"]
+            .iter()
+            .any(|e| name.ends_with(e))
+        || ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]
+            .iter()
+            .any(|p| name.starts_with(p))
+        || [".npmrc", ".netrc", ".pgpass", "kubeconfig"].contains(&name)
+}
+
+/// The line that stands in for a secret file's content.
+pub const SECRET_FILE_WITHHELD: &str = "(secret file - content withheld)";
 
 fn mask_nonempty_string(v: &mut Value) -> bool {
     match v {
@@ -260,7 +354,7 @@ pub fn mask_query(url: &str) -> String {
     let parts: Vec<String> = query
         .split('&')
         .map(|p| match p.split_once('=') {
-            Some((k, v)) if is_secret_key(k) && !v.is_empty() && v != MASK => {
+            Some((k, v)) if is_secret_param(k) && !v.is_empty() && v != MASK => {
                 format!("{k}={MASK}")
             }
             _ => p.to_string(),
@@ -276,12 +370,31 @@ pub fn mask_query(url: &str) -> String {
 /// bracket, so a URL's query is read pair by pair); everything after a
 /// credential header (`Authorization: Bearer ...`, its scheme kept); a
 /// `Bearer <token>` (one with a digit, or 20 characters or more); a
-/// URL's `user:password@`. An empty value hides nothing.
+/// URL's `user:password@`; a URL query's credential parameters (`sig`,
+/// `X-Amz-Signature`, `code`, `key`...); a bare JWT (`eyJ..`.`eyJ..`.`..`);
+/// a PEM private key block (`-----BEGIN ... PRIVATE KEY-----` to its
+/// `END`, or to the end of the text). An empty value hides nothing.
 pub fn mask_text(text: &str) -> (String, bool) {
+    static PEM: OnceLock<Regex> = OnceLock::new();
+    static JWT: OnceLock<Regex> = OnceLock::new();
+    static QUERY: OnceLock<Regex> = OnceLock::new();
     static HEADER: OnceLock<Regex> = OnceLock::new();
     static BEARER: OnceLock<Regex> = OnceLock::new();
     static USERINFO: OnceLock<Regex> = OnceLock::new();
     static PAIR: OnceLock<Regex> = OnceLock::new();
+    let pem = PEM.get_or_init(|| {
+        Regex::new(
+            r"(?s)-----BEGIN ((?:[A-Z0-9]+ )*)PRIVATE KEY-----(?:.*?-----END (?:[A-Z0-9]+ )*PRIVATE KEY-----|.*\z)",
+        )
+        .expect("pem regex")
+    });
+    let jwt = JWT.get_or_init(|| {
+        Regex::new(r"\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*")
+            .expect("jwt regex")
+    });
+    let query = QUERY.get_or_init(|| {
+        Regex::new(r#"([?&])([A-Za-z0-9_.-]+)=([^&\s#"'<>]+)"#).expect("query regex")
+    });
     let header = HEADER.get_or_init(|| {
         Regex::new(
             r#"(?i)\b(proxy-authorization|authorization|set-cookie|cookie)(["']?[ \t]*[:=][ \t]*["']?)((?:bearer|basic|digest|token|negotiate)[ \t]+)?([^"'\r\n]+)"#,
@@ -301,8 +414,30 @@ pub fn mask_text(text: &str) -> (String, bool) {
         .expect("pair regex")
     });
     let mut masked = false;
-    let mut out = header
+    let mut out = pem
         .replace_all(text, |c: &Captures| {
+            masked = true;
+            let kind = &c[1];
+            format!("-----BEGIN {kind}PRIVATE KEY-----\n{MASK}\n-----END {kind}PRIVATE KEY-----")
+        })
+        .into_owned();
+    out = jwt
+        .replace_all(&out, |_: &Captures| {
+            masked = true;
+            MASK.to_string()
+        })
+        .into_owned();
+    out = query
+        .replace_all(&out, |c: &Captures| {
+            if !is_secret_param(&c[2]) || &c[3] == MASK {
+                return c[0].to_string();
+            }
+            masked = true;
+            format!("{}{}={MASK}", &c[1], &c[2])
+        })
+        .into_owned();
+    out = header
+        .replace_all(&out, |c: &Captures| {
             if c[4].trim() == MASK {
                 return c[0].to_string();
             }
@@ -335,7 +470,7 @@ pub fn mask_text(text: &str) -> (String, bool) {
                 Some(q @ ('"' | '\'')) => (q.to_string(), &value[1..value.len() - 1]),
                 _ => (String::new(), value),
             };
-            if !is_secret_key(&c[2]) || inner.is_empty() || inner == MASK {
+            if !is_secret_field(&c[2]) || inner.is_empty() || inner == MASK {
                 return c[0].to_string();
             }
             masked = true;
@@ -586,6 +721,108 @@ mod tests {
             let (got, masked) = mask_text(plain);
             assert_eq!(got, plain);
             assert!(!masked, "{plain}");
+        }
+    }
+
+    /// The 7.0 shapes: signed-URL / OAuth query parameters, the AWS /
+    /// key-file JSON fields, a bare JWT and a PEM private key - in free
+    /// text, in a URL and in JSON.
+    #[test]
+    fn signatures_jwts_pem_keys_and_aws_fields_are_masked() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJl";
+        let cases: Vec<(String, &str)> = vec![
+            (
+                "GET https://b.s3/x?X-Amz-Credential=AKIAFAKE&X-Amz-Signature=abc123&a=1".into(),
+                "GET https://b.s3/x?X-Amz-Credential=********&X-Amz-Signature=********&a=1",
+            ),
+            (
+                "cb?code=oauth-code-1&state=s".into(),
+                "cb?code=********&state=s",
+            ),
+            ("maps?key=AIzaFAKE&sig=zz".into(), "maps?key=********&sig=********"),
+            (format!("token is {jwt} here"), "token is ******** here"),
+            (format!("x {jwt}"), "x ********"),
+            (
+                "a\n-----BEGIN RSA PRIVATE KEY-----\nMIIEfake\nline2\n-----END RSA PRIVATE KEY-----\nb".into(),
+                "a\n-----BEGIN RSA PRIVATE KEY-----\n********\n-----END RSA PRIVATE KEY-----\nb",
+            ),
+            (
+                "-----BEGIN PRIVATE KEY-----\ncut off".into(),
+                "-----BEGIN PRIVATE KEY-----\n********\n-----END PRIVATE KEY-----",
+            ),
+            (
+                r#"{"private_key": "pk-fake", "aws_access_key_id": "AKIAFAKE"}"#.into(),
+                r#"{"private_key": "********", "aws_access_key_id": "********"}"#,
+            ),
+        ];
+        for (input, want) in &cases {
+            let (got, masked) = mask_text(input);
+            assert_eq!(&got, want, "{input}");
+            assert!(masked, "{input}");
+        }
+        assert_eq!(
+            mask_query("https://h/x?X-Amz-Signature=s1&code=c1&page=2"),
+            "https://h/x?X-Amz-Signature=********&code=********&page=2"
+        );
+        let raw = br#"{"private_key":"pk-fake","aws_access_key_id":"AKIAFAKE","jwt":"j-fake","Credentials":{"AccessKeyId":"AKIAFAKE","Expiration":"2026"},"key":"plain-field","code":"c"}"#;
+        let m = mask_value("t", raw);
+        let v = json_of(&m);
+        assert_eq!(v["private_key"], MASK);
+        assert_eq!(v["aws_access_key_id"], MASK);
+        assert_eq!(v["jwt"], MASK);
+        assert_eq!(v["Credentials"]["AccessKeyId"], MASK);
+        assert_eq!(v["Credentials"]["Expiration"], MASK);
+        // `key` / `code` are credentials as query parameters, not as
+        // JSON fields (a lookup key, an error code).
+        assert_eq!(v["key"], "plain-field");
+        assert_eq!(v["code"], "c");
+        // Not secrets: a single `eyJ` word, a public key, prose.
+        for plain in [
+            "eyJhbGciOiJIUzI1NiJ9 alone",
+            "-----BEGIN PUBLIC KEY-----\nMIIBfake\n-----END PUBLIC KEY-----",
+            "the code is in src/ and the key is the id",
+        ] {
+            assert_eq!(mask_text(plain), (plain.to_string(), false), "{plain}");
+        }
+    }
+
+    /// The secret-file rule: the names a model, the index or a chat turn
+    /// never sees the content of, and the near misses that stay.
+    #[test]
+    fn secret_paths_are_named_by_their_last_component() {
+        for p in [
+            "api/Passwords.md",
+            "conf/db_secret.yaml",
+            "aws/credentials",
+            "app/.env",
+            ".env.local",
+            "certs/server.pem",
+            "tls/server.KEY",
+            "id.p12",
+            "a.pfx",
+            "prod.tfvars",
+            "prod.tfvars.json",
+            "/home/u/.ssh/id_rsa",
+            "id_ed25519.pub",
+            "id_ecdsa",
+            ".npmrc",
+            "x/.netrc",
+            ".pgpass",
+            "kubeconfig",
+            "/home/u/.kube/config",
+            r"C:\u\.env",
+        ] {
+            assert!(is_secret_path(p), "{p}");
+        }
+        for p in [
+            "src/main.rs",
+            "keymaps.rs",
+            "docs/environment.md",
+            "src/token.rs",
+            "config/settings.toml",
+            "monkey.py",
+        ] {
+            assert!(!is_secret_path(p), "{p}");
         }
     }
 

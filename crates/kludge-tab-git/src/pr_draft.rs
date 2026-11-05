@@ -248,7 +248,9 @@ pub fn build_prompt(input: &DraftInput) -> String {
         commits.push_str("(none)\n");
     }
 
-    let files = split_diff(&input.diff);
+    // A secret file's hunks never reach the model (its stat line stays).
+    let withheld = crate::draft_prompt::withhold_secret_files(&input.diff);
+    let files = split_diff(&withheld);
     let room = PROMPT_MAX
         .saturating_sub(head.len() + commits.len() + LEFT_OUT_ROOM + 200)
         .min(DIFF_BUDGET);

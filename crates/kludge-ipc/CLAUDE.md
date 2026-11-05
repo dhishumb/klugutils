@@ -86,7 +86,12 @@ created_collection, replaced })` or `Refused { reason }` (a taken name
 without `replace`, bad options, no URL: nothing saved). `CurlImport`'s
 `Debug` is hand-written and shows the command's length only
 (`a_curl_import_debug_never_shows_the_command`); the server's log line
-names the request's path, never the command.
+names the request's path, never the command. Since 7.0 `ClientMsg`,
+`ServerMsg`, `ClientOp` and `NoteDraft` have hand-written `Debug`s too
+(an "unexpected reply" error, a panic): document / profile / bundle
+text, a note body, a paste and a stdout as `<N bytes, not shown>`, a key
+event as `Input(Key)`, a child env as its keys, a frame as its cell
+count (`no_message_debug_shows_a_secret`). A new variant gets its arm.
 
 `ClientMsg::OpenTab { name }` (v6, attached clients) is sent right
 after `Attached` by `kludge config edit` with a server running

@@ -455,6 +455,34 @@ pub use kludge_storage::template_base;
 /// environment's values land first.
 pub fn merge_envs(store: &EnvStore, envs: &[ImportedEnv]) -> Vec<String> {
     let mut lines = Vec::new();
+    // An imported file never sets kludge's connection keys (`_proxy`,
+    // `_tls_verify`, the certificates...): a collection from elsewhere
+    // must not quietly route a profile's sends through a proxy or turn
+    // its certificate checks off. Named in a line, never imported.
+    let envs: Vec<ImportedEnv> = envs
+        .iter()
+        .map(|e| {
+            let is_conn = |k: &str| crate::conn::KEYS.iter().any(|c| c.eq_ignore_ascii_case(k));
+            let mut skipped: Vec<String> = Vec::new();
+            let mut e = e.clone();
+            e.vars.retain(|(k, _)| !is_conn(k) || {
+                skipped.push(k.clone());
+                false
+            });
+            e.secrets.retain(|k| !is_conn(k) || {
+                skipped.push(k.clone());
+                false
+            });
+            if !skipped.is_empty() {
+                lines.push(format!(
+                    "environment `{}`: {} not imported (connection settings are set in the profile itself)",
+                    e.name,
+                    skipped.join(", ")
+                ));
+            }
+            e
+        })
+        .collect();
     let (templates, plain): (Vec<&ImportedEnv>, Vec<&ImportedEnv>) =
         envs.iter().partition(|e| template_base(&e.name).is_some());
     for e in plain {

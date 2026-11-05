@@ -55,10 +55,11 @@ pub const INDEX_TABLES: [&str; 7] = [
 /// What `kg/meta`'s `index_version` holds for an index this build cut;
 /// each root's `index_version:<root>` too. Any change to what a run
 /// stores bumps it (5: K1's symbols and chunks; 6: K2's hubs and
-/// dependency edges), and the server's upgrade pass re-runs every root
-/// whose version differs ([`Index::stale_roots`]). An index without it
+/// dependency edges; 7: secret files - `kludge_storage::is_secret_path` -
+/// are no longer indexed, and a run drops what an older one stored), and
+/// the server's upgrade pass re-runs every root whose version differs ([`Index::stale_roots`]). An index without it
 /// (4.x: no symbols, no chunk text) is stale.
-pub const INDEX_VERSION: &str = "6";
+pub const INDEX_VERSION: &str = "7";
 const INDEX_VERSION_KEY: &[u8] = b"index_version";
 /// A file's chunks are current when its meta carries this.
 const FILE_VERSION: u32 = 5;
@@ -665,7 +666,9 @@ impl Index {
             stats.files_walked += 1;
             all_files.push(rel_str.clone());
 
-            if self.is_excluded(&rel_str) {
+            // A secret file (`.env`, a key, `*password*`...) never reaches
+            // the embedder, the full-text index or a model.
+            if self.is_excluded(&rel_str) || kludge_storage::is_secret_path(&rel_str) {
                 stats.files_skipped += 1;
                 continue;
             }
@@ -1444,6 +1447,34 @@ pub(crate) mod test_support {
 mod root_tests {
     use super::test_support::{bump_mtime, index, repo, write};
     use super::*;
+
+    /// A secret file (`.env`, a key, `*password*`) is walked but never
+    /// cut, embedded or full-text indexed: no chunk, no symbol, nothing
+    /// a search returns.
+    #[test]
+    fn secret_files_are_never_indexed() {
+        let (ix, db) = index();
+        let a = repo(
+            "secrets",
+            &[
+                ("src/app.py", "def handler():\n    return 1\n"),
+                (".env", "API_KEY=sk-fake-env\n"),
+                ("conf/db_password.py", "def pw():\n    return 'pw-fake'\n"),
+                ("certs/server.key", "fake-key-material\n"),
+            ],
+        );
+        let stats = ix.index_repo(&a).unwrap();
+        assert_eq!(stats.files_skipped, 3, "{stats:?}");
+        let paths: Vec<String> = kludge_storage::VectorStore::list(db.as_ref(), CHUNKS_TREE, 1000)
+            .unwrap()
+            .into_iter()
+            .filter_map(|(_, p)| p.get("path").and_then(|p| p.as_str()).map(str::to_string))
+            .collect();
+        assert!(!paths.is_empty());
+        assert!(paths.iter().all(|p| p == "src/app.py"), "{paths:?}");
+        assert!(ix.symbol(None, "pw").is_empty());
+        assert!(!ix.symbol(None, "handler").is_empty());
+    }
 
     /// An index run records the embedder beside the chunks; a table
     /// written before the record existed reads as unknown with the vec0

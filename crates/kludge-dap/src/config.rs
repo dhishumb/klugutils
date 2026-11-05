@@ -254,7 +254,15 @@ impl LaunchVars {
         out.program = s(&cfg.program);
         out.args = cfg.args.iter().map(|a| s(a)).collect();
         out.cwd = cfg.cwd.as_deref().map(s);
-        out.pre_launch = cfg.pre_launch.as_deref().map(s);
+        // `pre_launch` runs through `sh -c`: a variable whose value holds a
+        // shell character (a crafted file or package name) must not become
+        // shell syntax, so such a command is refused, not run.
+        out.pre_launch = cfg.pre_launch.as_deref().map(|p| match self.substitute_for_shell(p) {
+            Ok(v) => v,
+            Err(name) => format!(
+                "echo 'pre_launch refused: ${{{name}}} expands to a value with a shell character' >&2; exit 1"
+            ),
+        });
         out.env = cfg
             .env
             .iter()
@@ -266,6 +274,25 @@ impl LaunchVars {
             .map(|(k, v)| (k.clone(), self.substitute_toml(v.clone())))
             .collect();
         out
+    }
+
+    /// [`Self::substitute`] for a shell command: `Err(name)` when a
+    /// variable it uses resolves to a value holding a shell character
+    /// (`` ` `` `$` `;` `|` `&` `<` `>` `(` `)` `\` `"` `'`, a newline).
+    fn substitute_for_shell(&self, raw: &str) -> Result<String, String> {
+        let mut rest = raw;
+        while let Some(start) = rest.find("${") {
+            let after = &rest[start + 2..];
+            let Some(end) = after.find('}') else { break };
+            let name = &after[..end];
+            if let Some(v) = self.resolve(name)
+                && v.chars().any(|c| "`$;|&<>()\\\"'\n\r".contains(c))
+            {
+                return Err(name.to_string());
+            }
+            rest = &after[end + 1..];
+        }
+        Ok(self.substitute(raw))
     }
 
     fn substitute(&self, raw: &str) -> String {
@@ -623,6 +650,15 @@ mod tests {
             out.pre_launch.as_deref(),
             Some("cargo build --package fib-debug"),
         );
+        // A crafted name is never shell syntax: the command is refused
+        // (it prints why and fails), and the payload is not in it.
+        vars.cargo_package_name = Some("x; touch /tmp/pwned".into());
+        let out = vars.expand(&cfg);
+        let p = out.pre_launch.unwrap();
+        assert!(p.starts_with("echo 'pre_launch refused: ${cargoPackageName}"), "{p}");
+        assert!(!p.contains("pwned") && p.ends_with("exit 1"), "{p}");
+        // The program / args are not run through a shell: substituted as is.
+        assert!(out.program.is_empty());
     }
 
     #[test]

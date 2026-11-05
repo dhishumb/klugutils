@@ -96,6 +96,18 @@ debugpy attach example (`connect = { host, port }`). Tests:
 `cwd` before the adapter spawns — e.g. `cargo build --package
 ${cargoPackageName}` for Rust templates. Non-zero exit aborts the
 launch with the command's stdout/stderr surfaced as Output events.
+A variable whose value holds a shell character (`` ` $ ; | & < > ( ) \
+" ' `` or a newline: a crafted file or package name) makes `expand`
+replace the command with one that prints `pre_launch refused: ${name}
+expands to a value with a shell character` and fails (7.0;
+`substitute_for_shell`, test `launch_vars_expand_substitutes_pre_launch`).
+
+**The trace masks env values (7.0).** `log_outbound` / `log_inbound`
+write every `env` object of a message (the `launch` request's child
+env, js-debug's `startDebugging` configuration) with its values as
+`********`, keys kept (`logged_body`), so the profile's `[env]` part
+never reaches `dap.log` or the protocol view; the file is created
+`0600` (`env_values_never_reach_the_trace`).
 
 **The session's child env.** `LaunchConfig::extra_env` (`#[serde(skip)]`
 - never read from the `debug` document) is the launching session's

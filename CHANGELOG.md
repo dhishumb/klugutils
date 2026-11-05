@@ -6,6 +6,80 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security (W3 of `docs/plans/security-baseline.md`: egress, logs, history)
+
+- `docs/security.md`: the egress inventory - every network call, spawned
+  process, clipboard write, listener and file written outside
+  `~/.kludge`, what each carries and whether the user asked for it; TLS
+  and proxy behaviour; what a chat turn's context holds; logs and
+  `Debug`s; the git-history secret scan; the gaps listed, not fixed.
+- `scripts/secret-scan.sh`: a pattern scan of `git log -p --all` (AWS
+  keys, private-key headers, GitHub / `sk-` / Slack tokens, JWTs,
+  `password|secret|token = <literal>`) that prints commit, path and kind,
+  never the value. This repo: 22 hits, all fake test values.
+- Secret files never reach a model or the index. One rule,
+  `kludge_storage::is_secret_path` (`*password*` `*secret*`
+  `*credential*`, `.env*`, `*.pem` `*.key` `*.p12` `*.pfx` `*.tfvars`,
+  SSH keys, `.npmrc` `.netrc` `.pgpass`, kubeconfig), replaces `kludge
+  ask`'s private one: the code index skips those files (`INDEX_VERSION`
+  7 - the server's upgrade pass re-indexes every root by itself and the
+  old chunks go), a dirty Editor / Files buffer of one goes to chat as
+  its path and `(secret file - content withheld)`, `!file` refuses one,
+  and the Git commit / PR / ship drafts withhold such a file's hunks
+  (its `--stat` line stays).
+- The chat's code RAG, `!agent`, `!design` and the search modal's RAG /
+  Ask pack what `kludge ask` packs: secret files out, every chunk, note
+  and signature masked (`Neighbourhood::for_a_model`, shared).
+- The HTTP tab's chat context is masked as `kl http show` masks it:
+  credential headers (request and response, `Set-Cookie` included),
+  secret query values, a JSON body's secret fields. A Settings row whose
+  key is a secret's goes to chat as `********`.
+- `mask_text` / `mask_query` / `mask_value` also hide signed-URL and
+  OAuth query parameters (`X-Amz-Signature`, `X-Amz-Credential`, `sig`,
+  `signature`, `key`, `code`, `access_token`, `id_token`,
+  `client_secret`), the JSON fields `private_key`, `aws_access_key_id`,
+  `jwt`, `credentials` (whole), bare JWTs and PEM private-key blocks.
+  The history full-text index re-derives its URLs once on the next open
+  (`FTS_VERSION` 4).
+- The Cloud login command's `{password}` is now `"$CLOUD_PASSWORD"` (the
+  login already ran with it in its environment): the password is never
+  in `sh`'s command line, where `ps` shows it to every process.
+- `dap.log` and the editor's protocol view log every `env` object of a
+  DAP message (the launch request's child env: the profile's `[env]`
+  part) with its values as `********`; `dap.log` and `draft.log` are
+  created owner-only.
+- A DAP `pre_launch` whose `${...}` variable expands to a value holding a
+  shell character (a crafted file or package name) is refused instead of
+  run through `sh -c`.
+- An imported collection (Bruno, Postman...) never sets a profile's
+  connection keys (`_proxy`, `_tls_verify`, the certificate keys): they
+  are dropped with a line.
+- `[ui] update_remote` is passed to `git ls-remote` after `--` (a value
+  starting `-` is refused), and its error line is masked before the
+  server log.
+- `kludge fetch-models` no longer sends `[network] extra_headers` to
+  GitHub, and unpacks the embedder tarball only when its sha256 matches
+  the new `[router.embeddings.bundled] release_sha256` (pinned to the
+  published `models-v1` asset; empty refuses, naming the key).
+  `auto_fetch`'s comment now says what is true: nothing downloads by
+  itself.
+- `kludge models refresh` and the `azure-oauth` agent refuse to send a
+  bearer token over plain `http://` to a host that is not loopback.
+- `kludge ask --profile`'s `[env]` part now reaches the agent it spawns
+  (a one-shot process; the chat's shared ACP agents still never get it).
+- An ACP agent's spawn line in the shared transcript names the program
+  only, never its arguments; an agent stderr line that holds a secret is
+  replaced by a note.
+- Redacting `Debug`s (each with a test): `EnvVar` / `EnvProfile`,
+  `NetworkConfig`, `OpenAiCompatEmbedConfig`, `AgentConfig`, the HTTP
+  tab's `Refreshed`, and the wire messages `ClientMsg` / `ServerMsg` /
+  `ClientOp` / `NoteDraft`.
+- The HTTP python shim's `$TMPDIR/kludge-shim` is owner-only (a planted
+  module on a shared `/tmp` can no longer run); `kludge config edit`'s
+  temp copy is `0600` and never written through a link.
+- `.gitignore`: `*.db` (+ `-wal` / `-shm`), `*.sqlite*`, `.env*`, key
+  and certificate files (the TLS test fixtures excepted).
+
 ## [6.15.1] — 2026-11-05
 
 Upgrading: `git fetch --tags && git checkout v6.15.1 && ./scripts/install.sh --upgrade && kludge server restart` (dependencies only).

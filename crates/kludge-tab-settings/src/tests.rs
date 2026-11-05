@@ -1465,3 +1465,19 @@ fn measure_a_200_kb_security_context() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The chat context names a config row; a secret one's value is never in
+/// it (an embedder `api_key`, a header token, a value holding a JWT).
+#[test]
+fn a_secret_rows_value_stays_out_of_the_chat_context() {
+    let key = |k: &str| vec![grid::Seg::Key("router".into()), grid::Seg::Key(k.into())];
+    assert!(row_is_secret(&key("api_key"), "\"sk-fake-1\""));
+    assert!(row_is_secret(&key("Authorization"), "\"Bearer t-fake\""));
+    assert!(row_is_secret(
+        &key("note"),
+        "\"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2ln\""
+    ));
+    assert!(!row_is_secret(&key("api_key"), "\"\""), "empty hides nothing");
+    assert!(!row_is_secret(&key("tab_width"), "4"));
+    assert!(!row_is_secret(&key("token_url"), "\"https://auth/token\""));
+}

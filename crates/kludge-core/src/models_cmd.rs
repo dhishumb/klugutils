@@ -180,6 +180,10 @@ async fn discover(agent: &AgentConfig, net: &NetworkConfig) -> Result<Vec<String
                 .cloned()
                 .unwrap_or_else(|| "2024-10-21".into());
             let url = format!("{base}/models?api-version={api_version}");
+            // A bearer token never crosses the network in the clear.
+            if let Some(why) = kludge_config::token_over_plain_http(&url) {
+                return Err(why);
+            }
             let token_env = agent
                 .env
                 .get("AZURE_TOKEN_ENV")

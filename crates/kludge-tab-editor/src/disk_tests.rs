@@ -81,6 +81,27 @@ fn status(tab: &EditorTab) -> String {
     tab.status.as_ref().map(|s| s.0.clone()).unwrap_or_default()
 }
 
+/// A dirty secret file (`.env`) goes to a chat turn as its path and a
+/// line, never its text; an ordinary dirty file's text goes.
+#[test]
+fn a_dirty_secret_files_text_stays_out_of_the_chat_context() {
+    let mut fx = fixture("secret-ctx");
+    let body_of = |tab: &EditorTab| match tab.chat_context().unwrap().attachments.first() {
+        Some(Attachment::Text { body, .. }) => body.clone(),
+        _ => panic!("no dirty-buffer attachment"),
+    };
+    let secret = fx.dir.join(".env");
+    fs::write(&secret, "API_KEY=sk-fake-1\n").unwrap();
+    fx.tab.open_or_focus(secret);
+    feed(&mut fx.tab, "x");
+    assert_eq!(body_of(&fx.tab), kludge_storage::SECRET_FILE_WITHHELD);
+    let plain = fx.dir.join("app.txt");
+    fs::write(&plain, "hello\n").unwrap();
+    fx.tab.open_or_focus(plain);
+    feed(&mut fx.tab, "x");
+    assert_eq!(body_of(&fx.tab), "ello\n");
+}
+
 #[test]
 fn a_file_changed_on_disk_reloads_or_warns() {
     let mut fx = fixture("reload");

@@ -198,6 +198,13 @@ A placeholder whose key is unset stops the login before anything runs,
 naming the key (`set CLOUD_ROLE in the profile (CLOUD_LOGIN_CMD uses
 it)`). Other text in braces is left alone.
 
+`{password}` is filled as `"$CLOUD_PASSWORD"`, not as the value: the
+login runs with `CLOUD_PASSWORD` in its environment, so the password
+never sits in `sh`'s command line, which any process on the machine can
+read with `ps` (7.0). If your login tool takes it as an argument, it
+still lands in *that* tool's argv; a tool that reads `$CLOUD_PASSWORD`
+or stdin keeps it out of every command line.
+
 How it runs:
 
 - **Automatically, on entering the tab**: when the Cloud tab comes to

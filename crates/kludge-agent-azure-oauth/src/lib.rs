@@ -116,6 +116,10 @@ fn spawn(cfg: &AgentConfig, rt: &Handle) -> Result<Session, String> {
         deployment,
         api_version
     );
+    // The bearer token goes on every request: never in the clear.
+    if let Some(why) = kludge_config::token_over_plain_http(&url) {
+        return Err(format!("agent '{}': {why}", cfg.name));
+    }
     let env_snapshot: BTreeMap<String, String> = cfg.env.clone();
     let name = cfg.name.clone();
 

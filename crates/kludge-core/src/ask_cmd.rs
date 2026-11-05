@@ -32,7 +32,9 @@ use kludge_agents::index::{Index, canonical_root, is_under};
 use kludge_config::{AgentConfig, Config};
 use kludge_kg::neighbourhood::est_tokens;
 use kludge_kg::{Hit, Neighbourhood, NeighbourhoodOpts, SectionKind};
-use kludge_storage::{KvStore, mask_text};
+use kludge_storage::KvStore;
+#[cfg(feature = "tab-http")]
+use kludge_storage::mask_text;
 use kludge_tab_api::SessionCtx;
 use serde_json::json;
 
@@ -374,7 +376,9 @@ pub(crate) fn exec(
         .collect();
     let prompt = build_ask_prompt_with(question, &packed, &extra);
 
-    // Answer.
+    // Answer. The agent is a one-shot process of this command, so it gets
+    // the profile's `[env]` part (the chat's shared ACP agents never do).
+    let agent = with_profile_env(agent, &child_env);
     let ctx = SessionCtx::new(env.cwd.clone(), env.shell.clone());
     ctx.set_child_env(child_env);
     let job = spawn_answer(
@@ -453,6 +457,22 @@ pub(crate) fn exec(
         let _ = out.flush();
     }
     EXIT_OK
+}
+
+/// `agent` with the profile's `[env]` part added to the env its process
+/// is spawned with (an ACP agent reads only `[[agents]] env`): a key the
+/// agent's own config sets wins (it is the more specific), and an empty
+/// value - an unset - is left out.
+pub(crate) fn with_profile_env(
+    mut agent: kludge_config::AgentConfig,
+    child_env: &[(String, String)],
+) -> kludge_config::AgentConfig {
+    for (k, v) in child_env {
+        if !v.is_empty() {
+            agent.env.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    agent
 }
 
 /// Where the agent of an ask was chosen: `--agent`.
@@ -632,51 +652,10 @@ fn neighbourhood(
     if let Some(e) = &n.vectors_unavailable {
         lines.push(kludge_kg::vectors_unavailable_line(e));
     }
-    let keep = |h: &Hit| repo.is_none_or(|r| is_under(&h.abs_path(), r)) && !secret_file(&h.path);
-    (scrub(n.retain_hits(&keep, code_k)), lines)
-}
-
-/// Whether a file name (or a note title) looks like it holds secrets:
-/// `*password*`, `*secret*`, `*credential*`, `.env*`, `*.pem`, `*.key`,
-/// any case. A path is judged by its last component.
-fn secret_file(path: &str) -> bool {
-    let name = path
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(path)
-        .to_ascii_lowercase();
-    ["password", "secret", "credential"]
-        .iter()
-        .any(|w| name.contains(w))
-        || name.starts_with(".env")
-        || name.ends_with(".pem")
-        || name.ends_with(".key")
-}
-
-/// `n` with the notes titled like a secret file dropped (the hits went
-/// in `retain_hits`), the hubs' entries naming one left out, and every
-/// text the pack reads masked (`mask_text`).
-fn scrub(mut n: Neighbourhood) -> Neighbourhood {
-    let m = |s: &mut String| *s = mask_text(s).0;
-    n.notes.retain(|x| !secret_file(&x.title));
-    n.linked
-        .retain(|l| !secret_file(&l.title) && !secret_file(&l.path));
-    for h in &mut n.hits {
-        m(&mut h.snippet);
-    }
-    for x in &mut n.notes {
-        m(&mut x.snippet);
-    }
-    for s in &mut n.symbols {
-        m(&mut s.signature);
-        m(&mut s.doc);
-    }
-    for h in &mut n.hubs {
-        h.layout
-            .retain(|l| !secret_file(l.split_whitespace().next().unwrap_or(l)));
-        h.entry_points.retain(|(p, _)| !secret_file(p));
-    }
-    n
+    // Secret files out and every text masked: the one rule the chat's RAG
+    // and the search modal share (`Neighbourhood::for_a_model`).
+    let keep = |h: &Hit| repo.is_none_or(|r| is_under(&h.abs_path(), r));
+    (n.for_a_model().retain_hits(&keep, code_k), lines)
 }
 
 /// The sources the pack holds, in prompt order: each note section and

@@ -469,8 +469,9 @@ pub struct ProfileConfig {
 /// does the right thing on a stock machine. Designed to be embedded inside
 /// per-agent or per-embedder config sections — the agent/embedder merges
 /// its local block on top of the top-level `[network]` to produce its
-/// effective config.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// effective config. Its `Debug` names the extra headers' keys only and
+/// hides a password in the proxy URL ([`url_for_debug`]).
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetworkConfig {
     /// HTTP(S) proxy URL. Empty = honor `HTTPS_PROXY` / `HTTP_PROXY` env.
@@ -483,6 +484,68 @@ pub struct NetworkConfig {
     /// Extra headers injected on every request. Values may reference env
     /// vars as `${VAR_NAME}`; missing vars resolve to empty string.
     pub extra_headers: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for NetworkConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkConfig")
+            .field("proxy", &url_for_debug(&self.proxy))
+            .field("ca_bundle", &self.ca_bundle)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("extra_headers", &KeysOnly(&self.extra_headers))
+            .finish()
+    }
+}
+
+/// `Debug` of a map whose values may be secrets (headers, an agent's
+/// env): its keys only.
+struct KeysOnly<'a>(&'a BTreeMap<String, String>);
+
+impl std::fmt::Debug for KeysOnly<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
+/// Why a bearer token / API key must not go to `url`: plain `http://` to a
+/// host that is not this machine (`localhost`, `127.0.0.1`, `[::1]`), where
+/// anything on the path reads it. `None`: `https://`, or loopback.
+pub fn token_over_plain_http(url: &str) -> Option<String> {
+    let rest = url.trim().strip_prefix("http://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = if let Some(v6) = host_port.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || host.parse::<std::net::Ipv4Addr>().is_ok_and(|ip| ip.is_loopback());
+    (!loopback).then(|| {
+        format!(
+            "refusing to send a token over plain http to {host} - use https:// (http is allowed for localhost only)"
+        )
+    })
+}
+
+/// `url` with its userinfo hidden, for a `Debug` or a log line: the
+/// password of `scheme://user:password@host` becomes `********`, and a
+/// lone `scheme://userinfo@host` (often a token: `https://<token>@host`)
+/// is hidden whole. A URL without userinfo is returned as is.
+pub fn url_for_debug(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(auth_end);
+    let Some((userinfo, host)) = authority.rsplit_once('@') else {
+        return url.to_string();
+    };
+    match userinfo.split_once(':') {
+        Some((user, _)) => format!("{scheme}://{user}:********@{host}{tail}"),
+        None => format!("{scheme}://********@{host}{tail}"),
+    }
 }
 
 impl NetworkConfig {
@@ -1304,8 +1367,9 @@ pub struct EmbeddingsConfig {
 
 /// OpenAI-compatible HTTP embedder. Covers vanilla OpenAI, Azure OpenAI
 /// (via APIM), Voyage, vLLM, and anything else that speaks
-/// `POST /embeddings` with `{ "input": ..., "model": ... }`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// `POST /embeddings` with `{ "input": ..., "model": ... }`. Its `Debug`
+/// never prints `api_key`.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OpenAiCompatEmbedConfig {
     /// Base URL of the embeddings endpoint. Examples:
@@ -1329,11 +1393,30 @@ pub struct OpenAiCompatEmbedConfig {
     pub deployment: String,
 }
 
+impl std::fmt::Debug for OpenAiCompatEmbedConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let key = if self.api_key.is_empty() {
+            "<empty>"
+        } else {
+            "<set, not shown>"
+        };
+        f.debug_struct("OpenAiCompatEmbedConfig")
+            .field("endpoint", &url_for_debug(&self.endpoint))
+            .field("auth_header", &self.auth_header)
+            .field("api_key_env", &self.api_key_env)
+            .field("api_key", &key)
+            .field("api_version", &self.api_version)
+            .field("deployment", &self.deployment)
+            .finish()
+    }
+}
+
 /// In-process ONNX embedder. Files live under `model_dir/<model>/` and are
 /// loaded via fastembed's user-defined-model path so we never reach out to
-/// HuggingFace at runtime. `auto_fetch = true` triggers a GitHub-release
-/// download on first use if files are missing; air-gapped users set
-/// `auto_fetch = false` and drop files in manually.
+/// HuggingFace at runtime. Nothing downloads by itself: `kludge
+/// fetch-models` (or `kludge init` when you accept the fetch) fetches the
+/// release asset, checked against `release_sha256` before it is unpacked;
+/// air-gapped users drop the files in by hand.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BundledEmbedConfig {
@@ -1342,8 +1425,8 @@ pub struct BundledEmbedConfig {
     pub model_dir: String,
     /// SHA-256 of `model.onnx` for integrity checking. Empty = skip check.
     pub sha256: String,
-    /// Try a GitHub-release download via `kludge fetch-models` (or implicitly
-    /// on first use) when files are missing. Set false for air-gapped.
+    /// Read by nothing (kept so older documents load): no download ever
+    /// starts by itself - `kludge fetch-models` is the only one.
     pub auto_fetch: bool,
     /// GitHub repo holding the model release asset.
     pub release_repo: String,
@@ -1352,9 +1435,20 @@ pub struct BundledEmbedConfig {
     /// Release asset filename — a tar/tgz that extracts into
     /// `<model_dir>/<model>/`.
     pub release_asset: String,
+    /// SHA-256 of the release asset (the tarball), checked by `kludge
+    /// fetch-models` before anything is unpacked; empty refuses the fetch.
+    /// Defaults to the published `models-v1` asset's ([`BUNDLED_ASSET_SHA256`]).
+    pub release_sha256: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// `[router.embeddings.bundled] release_sha256`'s default: the published
+/// `models-v1` `kludge-models-bge-small-en-v1.5.tar.gz`.
+pub const BUNDLED_ASSET_SHA256: &str =
+    "4a43a84dd13d3a374aec2de5d9bca3dde6a169888670671b27851ce29cbb5974";
+
+/// One `[[agents]]` entry. Its `Debug` names `env`'s keys only (an
+/// agent's env often holds an API key) and hides an endpoint's userinfo.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
     pub name: String,
@@ -1421,6 +1515,33 @@ pub struct AgentConfig {
     pub second_look_guard: bool,
     /// `kind = "local"`: how the second look asks ([`SecondLookMode`]).
     pub second_look_mode: SecondLookMode,
+}
+
+impl std::fmt::Debug for AgentConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentConfig")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("command", &self.command)
+            .field("roles", &self.roles)
+            .field("weight", &self.weight)
+            .field("shim", &self.shim)
+            .field("env", &KeysOnly(&self.env))
+            .field("description", &self.description)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("system_prompt", &self.system_prompt)
+            .field("endpoint", &self.endpoint.as_deref().map(url_for_debug))
+            .field("model", &self.model)
+            .field("models", &self.models)
+            .field("default_model", &self.default_model)
+            .field("fallback_model", &self.fallback_model)
+            .field("policy", &self.policy)
+            .field("help", &self.help)
+            .field("second_look", &self.second_look)
+            .field("second_look_guard", &self.second_look_guard)
+            .field("second_look_mode", &self.second_look_mode)
+            .finish()
+    }
 }
 
 /// How a local help turn's second look asks (`[[agents]]
@@ -1614,6 +1735,7 @@ impl Default for BundledEmbedConfig {
             // new model bundle lands.
             release_tag: "models-v1".into(),
             release_asset: "kludge-models-bge-small-en-v1.5.tar.gz".into(),
+            release_sha256: BUNDLED_ASSET_SHA256.into(),
         }
     }
 }
@@ -1897,16 +2019,18 @@ threads             = 4
 # Bundled-ONNX embedder. Used when backend = "bundled". The model files
 # live under <model_dir>/<model>/ - set `model` above to the dir name
 # (e.g. "bge-small-en-v1.5"). `kludge fetch-models` downloads the
-# tarball from a tagged GitHub Release; air-gapped users set
-# auto_fetch = false and drop the files in manually.
+# tarball from a tagged GitHub Release (checked against release_sha256
+# before it is unpacked); nothing downloads by itself. Air-gapped users
+# drop the files in manually.
 #
 # [router.embeddings.bundled]
 # model_dir     = "~/.kludge/models"  # or set $KLUDGE_MODELS_DIR
-# sha256        = ""                   # optional integrity pin
-# auto_fetch    = true
+# sha256        = ""                   # optional: model.onnx's, checked on load
+# auto_fetch    = true                 # read by nothing (older documents)
 # release_repo  = "dhishumb/kludge"
 # release_tag   = "models-v1"          # pin per release
 # release_asset = "kludge-models-bge-small-en-v1.5.tar.gz"
+# release_sha256 = "4a43a84dd13d3a374aec2de5d9bca3dde6a169888670671b27851ce29cbb5974"
 
 # In-process LLM for agents of `kind = "local"` (feature bundled-llm,
 # default-on). Nothing loads until the first local turn, and the model is
@@ -2628,6 +2752,56 @@ mod tests {
 
     fn no_profiles(_: &str) -> Result<Option<String>, String> {
         Ok(None)
+    }
+
+    /// The configs that can hold a credential (an embedder's API key, an
+    /// agent's env, extra headers, a proxy or endpoint password) never
+    /// show it in `Debug` (security baseline: no secret in a log line).
+    #[test]
+    fn debug_never_shows_a_key_header_env_value_or_url_password() {
+        let net = NetworkConfig {
+            proxy: "http://me:proxy-pass-fake@proxy.example:3128".into(),
+            extra_headers: [("X-Api-Key".to_string(), "hdr-fake-0001".to_string())].into(),
+            ..Default::default()
+        };
+        let emb = OpenAiCompatEmbedConfig {
+            endpoint: "https://tok-fake-0002@api.example/v1".into(),
+            api_key: "sk-fake-0003".into(),
+            ..Default::default()
+        };
+        let agent = AgentConfig {
+            env: [("OPENAI_API_KEY".to_string(), "sk-fake-0004".to_string())].into(),
+            endpoint: Some("http://u:pw-fake-0005@localhost:11434".into()),
+            ..Default::default()
+        };
+        let shown = format!("{net:?} {emb:?} {agent:?}");
+        for secret in [
+            "proxy-pass-fake",
+            "hdr-fake-0001",
+            "tok-fake-0002",
+            "sk-fake-0003",
+            "sk-fake-0004",
+            "pw-fake-0005",
+        ] {
+            assert!(!shown.contains(secret), "{secret} leaked: {shown}");
+        }
+        for name in ["X-Api-Key", "OPENAI_API_KEY", "proxy.example", "api.example"] {
+            assert!(shown.contains(name), "{name} missing: {shown}");
+        }
+        for ok in [
+            "https://gw.example/openai",
+            "http://localhost:8080/x",
+            "http://127.0.0.1/x",
+            "http://[::1]:9/x",
+        ] {
+            assert_eq!(token_over_plain_http(ok), None, "{ok}");
+        }
+        let why = token_over_plain_http("http://gw.example/openai").unwrap();
+        assert!(why.contains("gw.example") && why.contains("https"), "{why}");
+        assert!(token_over_plain_http("http://u:p@10.0.0.5:80").is_some());
+        assert_eq!(url_for_debug("https://h/p?q=1"), "https://h/p?q=1");
+        assert_eq!(url_for_debug("redis://u:p@h:1/0"), "redis://u:********@h:1/0");
+        assert_eq!(url_for_debug("https://t@h/x@y"), "https://********@h/x@y");
     }
 
     /// `[ui] tabs`: the default order; a custom one (case-insensitive,

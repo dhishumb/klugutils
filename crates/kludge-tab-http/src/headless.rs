@@ -292,7 +292,7 @@ pub fn show_headless(
 /// `Set-Cookie` - or a secret-looking name, the DB view's rule): masked,
 /// an `Authorization` / `Proxy-Authorization` keeping its scheme (`Bearer
 /// ********`). `None`: it shows as it is.
-fn masked_header(name: &str, value: &str) -> Option<String> {
+pub(crate) fn masked_header(name: &str, value: &str) -> Option<String> {
     if value == SHOW_MASK || !kludge_storage::is_secret_header(name, value) {
         return None;
     }
@@ -304,6 +304,34 @@ fn masked_header(name: &str, value: &str) -> Option<String> {
     })
 }
 
+/// A header value as the tab's chat context sends it: [`masked_header`]'s
+/// rule, else the value with any secret shape in it masked (`mask_text`:
+/// a JWT, a `Bearer` token).
+pub(crate) fn chat_masked_header(name: &str, value: &str) -> String {
+    masked_header(name, value).unwrap_or_else(|| kludge_storage::mask_text(value).0)
+}
+
+/// A URL as the chat context sends it: its secret query values
+/// ([`mask_query`]) and any other secret shape (`mask_text`: a
+/// `user:password@`, a signature parameter) masked.
+pub(crate) fn chat_masked_url(url: &str) -> String {
+    kludge_storage::mask_text(&mask_query(url)).0
+}
+
+/// A query parameter as the chat context sends it: masked when its name
+/// is a secret's (a header's rule, or a query credential like `sig` /
+/// `code`).
+pub(crate) fn chat_masked_param(key: &str, value: &str) -> String {
+    let probe = format!("?{key}=v");
+    if kludge_storage::is_secret_header(key, value)
+        || (!value.is_empty() && mask_query(&probe) != probe)
+    {
+        SHOW_MASK.to_string()
+    } else {
+        kludge_storage::mask_text(value).0
+    }
+}
+
 /// A body (request or response) as `history show` prints it, with its
 /// secrets masked, and whether any was. JSON by `kludge_storage::
 /// mask_value`'s rule (the DB view's: a non-empty string under a
@@ -312,7 +340,7 @@ fn masked_header(name: &str, value: &str) -> Option<String> {
 /// order (re-printed pretty only when a hidden string's text cannot be
 /// found as written); anything else by `kludge_storage::mask_text` (`key=value`
 /// pairs, credential headers, a `Bearer` token, a URL's password).
-fn masked_body(body: &str) -> (String, bool) {
+pub(crate) fn masked_body(body: &str) -> (String, bool) {
     let Some((hidden, masked)) = json_secrets(body) else {
         return kludge_storage::mask_text(body);
     };

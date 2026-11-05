@@ -5976,20 +5976,23 @@ impl Tab for HttpTab {
             })
             .unwrap_or_else(|| "(unsaved)".into());
 
+        // A chat turn carries this to an agent: masked as `kl http show` /
+        // `history show` mask (`chat_masked_*`).
+        let url = headless::chat_masked_url(&self.url);
         let summary = format!(
             "HTTP | {} {} | req: {} | profile: {}",
             METHODS[self.method_idx],
-            if self.url.is_empty() { "(no url)" } else { self.url.as_str() },
+            if url.is_empty() { "(no url)" } else { url.as_str() },
             current_label,
             env_name
         );
 
         let req_summary = serde_json::json!({
             "method": METHODS[self.method_idx],
-            "url": self.url,
-            "headers": self.headers.iter().filter(|h| h.enabled).map(|h| (h.key.clone(), providers::cut(&h.value, 512))).collect::<Vec<_>>(),
-            "params": self.params.iter().filter(|p| p.enabled).map(|p| (p.key.clone(), p.value.clone())).collect::<Vec<_>>(),
-            "body": self.body,
+            "url": url,
+            "headers": self.headers.iter().filter(|h| h.enabled).map(|h| (h.key.clone(), providers::cut(&headless::chat_masked_header(&h.key, &h.value), 512))).collect::<Vec<_>>(),
+            "params": self.params.iter().filter(|p| p.enabled).map(|p| (p.key.clone(), headless::chat_masked_param(&p.key, &p.value))).collect::<Vec<_>>(),
+            "body": headless::masked_body(&self.body).0,
             "profile": env_name,
         });
 
@@ -6005,7 +6008,7 @@ impl Tab for HttpTab {
                     "status": d.status,
                     "elapsed_ms": d.elapsed_ms,
                     "size_bytes": d.size_bytes,
-                    "headers": d.headers,
+                    "headers": d.headers.iter().map(|(k, v)| (k.clone(), headless::chat_masked_header(k, v))).collect::<Vec<_>>(),
                 }),
             });
         }
@@ -11592,5 +11595,70 @@ mod nav_tests {
         assert_eq!(t.auth.oauth.pkce, pkce);
         keys(&mut t, "\n");
         assert_eq!(t.auth.oauth.pkce, !pkce);
+    }
+}
+
+/// The chat context (what a chat turn carries from this tab) masks as
+/// `kl http show` / `history show` mask.
+#[cfg(test)]
+mod chat_context_mask_tests {
+    use kludge_tab_api::Tab;
+
+    use crate::KvPair;
+    use crate::test_support::{MemKv, net_rt, tab_with_requests};
+
+    fn pair(k: &str, v: &str) -> KvPair {
+        KvPair {
+            key: k.into(),
+            value: v.into(),
+            enabled: true,
+            secret: false,
+        }
+    }
+
+    #[test]
+    fn the_chat_context_masks_credentials_queries_and_bodies() {
+        let rt = net_rt();
+        let mut t = tab_with_requests(&rt, std::sync::Arc::new(MemKv::default()), 0);
+        t.url =
+            "https://me:pw-fake-1@api.example/x?api_key=ak-fake-2&X-Amz-Signature=sig-fake-3&page=2"
+                .into();
+        t.headers = vec![
+            pair("Authorization", "Bearer tok-fake-4"),
+            pair("X-Api-Key", "hk-fake-5"),
+            pair("Accept", "application/json"),
+        ];
+        t.params = vec![pair("code", "code-fake-6"), pair("page", "2")];
+        t.body = r#"{"user": "me", "password": "pw-fake-7"}"#.into();
+        let ctx = t.chat_context().unwrap();
+        let bodies: Vec<String> = ctx
+            .attachments
+            .iter()
+            .map(|a| match a {
+                kludge_tab_api::Attachment::Json { value, .. } => value.to_string(),
+                kludge_tab_api::Attachment::Text { body, .. } => body.clone(),
+                kludge_tab_api::Attachment::File { path, .. } => path.display().to_string(),
+            })
+            .collect();
+        let text = format!("{} {}", ctx.summary, bodies.join(" "));
+        for secret in [
+            "pw-fake-1",
+            "ak-fake-2",
+            "sig-fake-3",
+            "tok-fake-4",
+            "hk-fake-5",
+            "code-fake-6",
+            "pw-fake-7",
+        ] {
+            assert!(!text.contains(secret), "{secret} leaked: {text}");
+        }
+        for kept in ["api.example", "page=2", "Bearer", "application/json"] {
+            assert!(text.contains(kept), "{kept} missing: {text}");
+        }
+        // A response's `Set-Cookie` goes through the same header rule.
+        assert_eq!(
+            crate::headless::chat_masked_header("Set-Cookie", "sid=ck-fake-8; Path=/"),
+            "********"
+        );
     }
 }

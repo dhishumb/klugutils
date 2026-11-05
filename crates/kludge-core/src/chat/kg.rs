@@ -175,6 +175,7 @@ impl ChatPane {
             .spawn(move || {
                 let res = index
                     .neighbourhood(&q, &kludge_kg::NeighbourhoodOpts::default())
+                    .map(|n| n.for_a_model())
                     .map(|n| DesignBuilt {
                         packed: n.pack(budget),
                         links: n.links(),

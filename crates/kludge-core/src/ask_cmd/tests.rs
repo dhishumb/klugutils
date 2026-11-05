@@ -287,6 +287,23 @@ fn the_arguments_parse() {
     }
 }
 
+/// `--profile`'s `[env]` part reaches the agent `kludge ask` spawns: the
+/// agent's own `env` keys win, an empty (unset) value is left out.
+#[test]
+fn the_profile_env_reaches_the_one_shot_agent() {
+    let mut agent = kludge_config::AgentConfig::default();
+    agent.env.insert("OWN".into(), "agent".into());
+    let child = vec![
+        ("OWN".to_string(), "profile".to_string()),
+        ("AWS_PROFILE".to_string(), "dev".to_string()),
+        ("UNSET_ME".to_string(), String::new()),
+    ];
+    let a = with_profile_env(agent, &child);
+    assert_eq!(a.env.get("OWN").map(String::as_str), Some("agent"));
+    assert_eq!(a.env.get("AWS_PROFILE").map(String::as_str), Some("dev"));
+    assert!(!a.env.contains_key("UNSET_ME"));
+}
+
 #[test]
 fn secret_files_are_named_by_their_last_component() {
     for yes in [
@@ -299,7 +316,7 @@ fn secret_files_are_named_by_their_last_component() {
         "id.key",
         "Passwords",
     ] {
-        assert!(secret_file(yes), "{yes}");
+        assert!(kludge_storage::is_secret_path(yes), "{yes}");
     }
     for no in [
         "auth.py",
@@ -308,7 +325,7 @@ fn secret_files_are_named_by_their_last_component() {
         "env.py",
         "monkey.js",
     ] {
-        assert!(!secret_file(no), "{no}");
+        assert!(!kludge_storage::is_secret_path(no), "{no}");
     }
 }
 
@@ -319,8 +336,9 @@ fn secret_files_are_named_by_their_last_component() {
 fn the_prompt_holds_code_notes_and_http_masked_and_the_sources_follow() {
     let fx = Fixture::new("ask-plain");
     let env = fx.env(config(), fx.embedder.clone());
-    // The question does reach the secret file and note: they are dropped,
-    // not missed.
+    // The question does reach the secret note: it is dropped, not missed.
+    // The secret file is never indexed at all (7.0: the index's walk skips
+    // `is_secret_path`).
     let raw = env
         .index
         .neighbourhood(
@@ -331,7 +349,7 @@ fn the_prompt_holds_code_notes_and_http_masked_and_the_sources_follow() {
             },
         )
         .unwrap();
-    assert!(raw.hits.iter().any(|h| h.path == "Passwords.md"));
+    assert!(!raw.hits.iter().any(|h| h.path == "Passwords.md"));
     assert!(raw.notes.iter().any(|n| n.title == "Passwords"));
     let (code, out, err) = ask(&env, &["how does auth work"]);
     assert_eq!(code, 0, "{err}");

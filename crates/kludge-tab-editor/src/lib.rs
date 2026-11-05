@@ -3852,9 +3852,16 @@ impl Tab for EditorTab {
             if self.buffers.len() == 1 { "" } else { "s" }
         );
         let attachment = if buf.dirty {
+            // A secret file's text never goes to a chat turn: the path
+            // and a line saying so (`kludge_storage::is_secret_path`).
+            let body = if kludge_storage::is_secret_path(&buf.path.to_string_lossy()) {
+                kludge_storage::SECRET_FILE_WITHHELD.to_string()
+            } else {
+                String::from(buf.editor.lines.clone())
+            };
             Attachment::Text {
                 label: format!("dirty buffer | {}{dirty_marker}", buf.path.display()),
-                body: String::from(buf.editor.lines.clone()),
+                body,
             }
         } else {
             Attachment::File {

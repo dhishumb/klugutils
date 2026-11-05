@@ -304,8 +304,23 @@ pub(crate) fn import_text(store: &ConfigStore, name: &str, text: &str) -> color_
     store.save(name, text).map_err(|e| eyre!(e))
 }
 
+/// `bytes` into a new file at `path`, owner-only (`0600`): a document
+/// can hold a header token or an API key. A file already there (another
+/// user's, or a symlink planted in a shared temp dir) is removed first
+/// and the write refuses to follow a link that reappears.
+fn write_private_new(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let _ = std::fs::remove_file(path);
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    o.open(path)?.write_all(bytes)
+}
+
 /// `config edit` with no server running: `$VISUAL` / `$EDITOR` on a temp
-/// copy, then import it. (With a server, the Settings tab opens instead.)
+/// copy (`0600`), then import it. (With a server, the Settings tab opens
+/// instead.)
 fn edit(cli: &CliStore, name: &str) -> color_eyre::Result<()> {
     let before = export_text(&cli.store, name)?;
     let file = std::env::temp_dir().join(format!(
@@ -313,7 +328,7 @@ fn edit(cli: &CliStore, name: &str) -> color_eyre::Result<()> {
         name.replace(':', "-"),
         std::process::id()
     ));
-    std::fs::write(&file, &before)?;
+    write_private_new(&file, before.as_bytes())?;
     let editor = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
         .unwrap_or_else(|_| "vi".into());
@@ -391,6 +406,27 @@ fn print_help() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `config edit`'s temp copy is owner-only and replaces whatever was
+    /// at its name (a planted symlink is never followed).
+    #[cfg(unix)]
+    #[test]
+    fn the_edit_copy_is_private_and_never_follows_a_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = std::env::temp_dir().join(format!("kludge-cfg-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let target = d.join("elsewhere");
+        std::fs::write(&target, "untouched").unwrap();
+        let file = d.join("kludge-config-1.toml");
+        std::os::unix::fs::symlink(&target, &file).unwrap();
+        write_private_new(&file, b"api_key = \"x\"\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched");
+        let meta = std::fs::symlink_metadata(&file).unwrap();
+        assert!(meta.is_file());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn store(tag: &str) -> (ConfigStore, std::path::PathBuf) {
         let (kv, dir) = crate::config_hub::tests::temp_store(tag);

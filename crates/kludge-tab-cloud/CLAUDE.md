@@ -99,7 +99,9 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
   worker (stdin null, `kill_on_drop`, 60 s timeout - both pipes drained as they fill (`drain`), so a timeout keeps the redacted stderr printed so far, e.g. an MFA prompt waiting on /dev/tty; `auth::source_timed` takes another timeout - the profile's env
   part applied, the five resolved values also exported as `CLOUD_*` /
   `AWS_REGION` env vars) with `{user} {password} {region} {role}
-  {account}` single-quoted in one pass. stdout must be the AWS
+  {account}` single-quoted in one pass - except `{password}`, which is
+  `"$CLOUD_PASSWORD"` so the password is never in `sh`'s argv (7.0;
+  test `the_password_is_never_in_the_command_line`). stdout must be the AWS
   `credential_process` JSON (`AccessKeyId`, `SecretAccessKey`, optional
   `SessionToken`, `Expiration` RFC3339 or epoch; the `{"Credentials":…}`
   shape from `aws sts assume-role` is accepted; key names matched
@@ -116,7 +118,7 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
   naming it, a URL that isn't `http(s)://` too, a bad
   `CLOUD_TOKEN_TTL_MIN` as for the command. Then, on the worker:
   - **HTTP**: one `reqwest::Client` per login, `redirect::Policy::none()`,
-    30 s (`PING_TIMEOUT`), rustls. `PingSession::go` follows up to
+    30 s (`PING_TIMEOUT`), reqwest's default TLS (the system's - native-tls - in the full build, where fastembed turns `default-tls` on; rustls in the slim one; certificates checked either way). `PingSession::go` follows up to
     `MAX_REDIRECTS` (10) by hand - 303, and 301 / 302 after a POST,
     become a GET without body - and keeps a hand-rolled `Jar` (no
     reqwest `cookies` feature): `Set-Cookie` name=value by host,

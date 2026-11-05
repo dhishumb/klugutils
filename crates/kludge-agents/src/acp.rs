@@ -61,6 +61,30 @@ pub fn spawn(cfg: &AgentConfig, rt: &Handle, ctx: &SessionCtx) -> Result<Session
     })
 }
 
+/// The transcript line for a spawned agent: the program only, never its
+/// arguments (a configured `command` may carry a key or a token; the
+/// transcript is shared by every attached terminal).
+fn spawn_line(agent_name: &str, command: &[String]) -> String {
+    let program = command.first().map(String::as_str).unwrap_or("");
+    let more = if command.len() > 1 {
+        format!(" + {} arg(s)", command.len() - 1)
+    } else {
+        String::new()
+    };
+    format!("spawned ACP agent '{agent_name}' ({program}{more})")
+}
+
+/// The transcript line for one line of the agent's stderr: as it is,
+/// unless it holds a secret shape (`kludge_storage::mask_text` would
+/// change it) - then a note in its place, never a masked copy.
+fn stderr_line(agent_name: &str, line: &str) -> String {
+    if kludge_storage::mask_text(line).1 {
+        format!("{agent_name} > (agent stderr line withheld: looked like a secret)")
+    } else {
+        format!("{agent_name} > {line}")
+    }
+}
+
 async fn run_acp_loop(
     agent_name: String,
     command: Vec<String>,
@@ -97,10 +121,7 @@ async fn run_acp_loop(
         .ok_or_else(|| "no stdout on agent child".to_string())?;
     let stderr = child.stderr.take();
 
-    let _ = event_tx.send(AgentEvent::System(format!(
-        "spawned ACP agent '{agent_name}' ({})",
-        command.join(" ")
-    )));
+    let _ = event_tx.send(AgentEvent::System(spawn_line(&agent_name, &command)));
 
     // Forward stderr to system messages so the user can see startup errors.
     if let Some(stderr) = stderr {
@@ -109,7 +130,7 @@ async fn run_acp_loop(
         tokio::spawn(async move {
             let mut reader = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = reader.next_line().await {
-                let _ = event_tx.send(AgentEvent::System(format!("{agent_name} > {line}")));
+                let _ = event_tx.send(AgentEvent::System(stderr_line(&agent_name, &line)));
             }
         });
     }
@@ -414,6 +435,22 @@ fn json_rpc_request(id: u64, method: &str, params: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The shared transcript names the program, never its arguments, and
+    /// withholds a stderr line that looks like a secret.
+    #[test]
+    fn the_spawn_and_stderr_lines_keep_secrets_out() {
+        let cmd = vec!["my-agent".to_string(), "--api-key".into(), "sk-fake-1".into()];
+        let line = spawn_line("claude", &cmd);
+        assert_eq!(line, "spawned ACP agent 'claude' (my-agent + 2 arg(s))");
+        assert_eq!(
+            spawn_line("c", &["claude-code-acp".into()]),
+            "spawned ACP agent 'c' (claude-code-acp)"
+        );
+        assert_eq!(stderr_line("c", "starting up"), "c > starting up");
+        let s = stderr_line("c", "using token=tok-fake-2");
+        assert!(!s.contains("tok-fake-2") && s.contains("withheld"), "{s}");
+    }
 
     async fn written(value: &Value) -> Vec<u8> {
         let mut writer = Writer::new(Vec::<u8>::new());

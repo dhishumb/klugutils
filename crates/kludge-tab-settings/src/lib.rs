@@ -2294,6 +2294,15 @@ impl Tab for SettingsTab {
         let row = self
             .current_row()
             .map(|r| match r.kind {
+                // A value under a secret key (`api_key`, a token...) is
+                // named, never sent.
+                RowKind::Value if row_is_secret(&r.path, &r.value) => {
+                    format!(
+                        ", row {} = {}",
+                        grid::describe(&r.path),
+                        kludge_storage::MASK
+                    )
+                }
                 RowKind::Value => format!(", row {} = {}", grid::describe(&r.path), r.value),
                 _ => format!(", row {}", r.label),
             })
@@ -2309,6 +2318,20 @@ impl Tab for SettingsTab {
             attachments: Vec::new(),
         })
     }
+}
+
+/// Whether a config row's value is a secret the chat context must not
+/// carry: its key is a secret's or a credential header's
+/// (`kludge_storage::is_secret_header`: `api_key`, `token`,
+/// `Authorization`...), or the value holds a secret shape (`mask_text`).
+fn row_is_secret(path: &grid::Path, value: &str) -> bool {
+    let key = path.iter().rev().find_map(|s| match s {
+        grid::Seg::Key(k) => Some(k.as_str()),
+        grid::Seg::Index(_) => None,
+    });
+    let bare = value.trim_matches('"');
+    key.is_some_and(|k| kludge_storage::is_secret_header(k, bare))
+        || kludge_storage::mask_text(value).1
 }
 
 #[cfg(test)]

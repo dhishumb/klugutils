@@ -9182,11 +9182,12 @@ fn dlog_append(path: &std::path::Path, line: &str) {
         old.push(".1");
         let _ = std::fs::rename(path, old);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-    {
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).append(true);
+    // Owner-only, like every file under ~/.kludge (security baseline).
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    if let Ok(mut f) = o.open(path) {
         let _ = f.write_all(line.as_bytes());
     }
 }
@@ -9206,6 +9207,12 @@ mod dlog_tests {
         dlog_append(&log, "one\n");
         dlog_append(&log, "two\n");
         assert_eq!(std::fs::read_to_string(&log).unwrap(), "one\ntwo\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&log).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "the draft log is owner-only");
+        }
         assert!(!old.exists());
         std::fs::write(&old, "older").unwrap();
         let big = "x".repeat(DLOG_MAX as usize + 1);

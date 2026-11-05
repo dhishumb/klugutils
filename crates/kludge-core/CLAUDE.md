@@ -2072,17 +2072,20 @@ handed (tests pass buffers).
   `ASK_HITS` 8, times `SLACK` 2 - room for the dropped files - or
   `FETCH_FACTOR` 4 when `--repo` is not an indexed root itself; `note_k`
   = `--k` or 6; `repo` = `--repo` when it is an indexed root exactly),
-  then `retain_hits(under --repo && !secret_file(path), k)`. The
+  then `Neighbourhood::for_a_model()` (below) and `retain_hits(under
+  --repo, k)`. The
   neighbourhood's own text fallback: `vectors_unavailable` prints
   `vectors unavailable: <reason>; text matches only` (bare, the shared
   line); an `Err` (nothing from either side) is `ask: code and notes
   unavailable: <e>` and an empty neighbourhood - the ask goes on.
-- **`scrub`** (before packing, so the budget counts the masked text):
-  notes and links titled like a secret file dropped (`secret_file`: the
-  last path component, any case, holding `password` / `secret` /
-  `credential`, starting `.env`, ending `.pem` / `.key`); a hub's layout
-  lines and entry points naming one left out; `mask_text` over every
-  hit snippet, note snippet, symbol signature and doc.
+- **`for_a_model`** (kludge-kg, before packing, so the budget counts the
+  masked text; 7.0 - the chat's RAG, `!agent`, `!design` and the search
+  modal's RAG / Ask call it too): hits in a secret file and notes /
+  links titled like one dropped (`kludge_storage::is_secret_path`, the
+  one rule - it replaced this file's `secret_file`; the index no longer
+  holds such files at all); a hub's layout lines and entry points naming
+  one left out; `mask_text` over every hit snippet, note snippet, symbol
+  signature and doc.
 - **HTTP** (feature `tab-http`; none without it): `history_headless(kv,
   k, question)` (`kl http history <q>`'s search: every word, or the
   full-text AND), topped up to `k` (default `HTTP_K` 3) by

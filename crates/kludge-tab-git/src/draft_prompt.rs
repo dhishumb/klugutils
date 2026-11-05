@@ -128,10 +128,61 @@ impl DiffBudget {
     }
 }
 
+/// The line that stands in for a secret file's hunks in a draft prompt.
+pub const SECRET_DIFF_WITHHELD: &str = "(secret file - diff withheld)";
+
+/// `diff` with every secret file's section (`kludge_storage::
+/// is_secret_path` on either side's path: `.env`, a key, `*password*`)
+/// cut to its `diff --git` header and [`SECRET_DIFF_WITHHELD`]: its
+/// hunks never reach a model, while `--stat` still names it. A diff with
+/// no such file comes back as it is (the goldens are byte-identical).
+pub fn withhold_secret_files(diff: &str) -> std::borrow::Cow<'_, str> {
+    let secret_header = |line: &str| {
+        let rest = line.trim_start_matches("diff --git ");
+        let (a, b) = match rest.rfind(" b/") {
+            Some(i) => (&rest[..i], &rest[i + 3..]),
+            None => (rest, rest),
+        };
+        kludge_storage::is_secret_path(a.trim_start_matches("a/"))
+            || kludge_storage::is_secret_path(b)
+    };
+    if !diff
+        .lines()
+        .any(|l| l.starts_with("diff --git ") && secret_header(l))
+    {
+        return std::borrow::Cow::Borrowed(diff);
+    }
+    let mut out = String::with_capacity(diff.len());
+    let mut skipping = false;
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            skipping = secret_header(line);
+            out.push_str(line);
+            out.push('\n');
+            if skipping {
+                out.push_str(SECRET_DIFF_WITHHELD);
+                out.push('\n');
+            }
+            continue;
+        }
+        if !skipping {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    if !diff.ends_with('\n') {
+        out.pop();
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// The commit draft's user prompt: the `--stat` summary and the diff,
 /// sliced per file to `budget`. `stat` and `diff` are `git diff --cached
-/// --stat` (trimmed) and `git diff --cached` as the tab reads them.
+/// --stat` (trimmed) and `git diff --cached` as the tab reads them. A
+/// secret file's hunks are withheld ([`withhold_secret_files`]).
 pub fn commit_user_prompt(stat: &str, diff: &str, budget: DiffBudget) -> String {
+    let withheld = withhold_secret_files(diff);
+    let diff: &str = &withheld;
     let collapsed;
     let diff = if budget.collapse {
         collapsed = collapse_repeated_hunks(diff);
@@ -170,6 +221,8 @@ pub fn commit_user_prompt(stat: &str, diff: &str, budget: DiffBudget) -> String 
 /// The PR review comment's user prompt over `gh pr diff <number>`'s text:
 /// 20 lines from each file, 300 in all.
 pub fn pr_comment_user_prompt(number: u64, diff: &str) -> Result<String, String> {
+    let withheld = withhold_secret_files(diff);
+    let diff: &str = &withheld;
     let total_lines = diff.lines().count();
     if total_lines == 0 {
         return Err(format!("PR #{number}: empty diff"));

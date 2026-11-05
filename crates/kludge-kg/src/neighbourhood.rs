@@ -223,6 +223,38 @@ fn thousands(n: usize) -> String {
 pub const MAX_CHUNK_LINES: usize = 60;
 
 impl Neighbourhood {
+    /// The neighbourhood a model may see (`kludge ask`, the chat's RAG,
+    /// the search modal's RAG / Ask): hits in a secret file
+    /// ([`kludge_storage::is_secret_path`]) dropped with what only they
+    /// brought ([`Neighbourhood::retain_hits`]), notes and links titled
+    /// or pathed like one dropped, the hubs' layout lines and entry points
+    /// naming one left out, and every text a pack reads through
+    /// [`kludge_storage::mask_text`].
+    pub fn for_a_model(self) -> Self {
+        use kludge_storage::{is_secret_path, mask_text};
+        let mut n = self.retain_hits(&|h: &Hit| !is_secret_path(&h.path), 0);
+        let m = |s: &mut String| *s = mask_text(s).0;
+        n.notes.retain(|x| !is_secret_path(&x.title));
+        n.linked
+            .retain(|l| !is_secret_path(&l.title) && !is_secret_path(&l.path));
+        for h in &mut n.hits {
+            m(&mut h.snippet);
+        }
+        for x in &mut n.notes {
+            m(&mut x.snippet);
+        }
+        for s in &mut n.symbols {
+            m(&mut s.signature);
+            m(&mut s.doc);
+        }
+        for h in &mut n.hubs {
+            h.layout
+                .retain(|l| !is_secret_path(l.split_whitespace().next().unwrap_or(l)));
+            h.entry_points.retain(|(p, _)| !is_secret_path(p));
+        }
+        n
+    }
+
     /// The same neighbourhood with `hits` in the caller's order (the
     /// chat's recency blend); the pack follows it.
     pub fn with_hits(mut self, hits: Vec<Hit>) -> Self {
@@ -1020,6 +1052,55 @@ pub(crate) mod tests {
             fused: 0.5,
             symbol_lines: None,
         }
+    }
+
+    /// What a model may see: a hit in a secret file and a note titled
+    /// like one dropped, every other text masked.
+    #[test]
+    fn for_a_model_drops_secret_files_and_masks_the_rest() {
+        let n = Neighbourhood {
+            hits: vec![
+                hit("api", "config/.env", None, "DB=x"),
+                hit(
+                    "api",
+                    "auth.py",
+                    Some("login"),
+                    "API_SECRET = \"sk-fake-123\"\nok()",
+                ),
+            ],
+            notes: vec![
+                NoteHit {
+                    id: "1".into(),
+                    title: "Passwords".into(),
+                    snippet: "root: hunter2".into(),
+                    score: 0.4,
+                    decision: false,
+                },
+                NoteHit {
+                    id: "2".into(),
+                    title: "Onboarding".into(),
+                    snippet: "token = tok-fake-9".into(),
+                    score: 0.3,
+                    decision: false,
+                },
+            ],
+            ..Default::default()
+        }
+        .for_a_model();
+        assert_eq!(n.hits.len(), 1);
+        assert_eq!(n.hits[0].path, "auth.py");
+        assert!(
+            !n.hits[0].snippet.contains("sk-fake"),
+            "{}",
+            n.hits[0].snippet
+        );
+        assert_eq!(n.notes.len(), 1);
+        assert_eq!(n.notes[0].snippet, "token = ********");
+        let text = n.pack(0).text();
+        assert!(
+            !text.contains("sk-fake") && !text.contains("hunter2"),
+            "{text}"
+        );
     }
 
     #[test]

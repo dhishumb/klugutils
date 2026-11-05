@@ -608,6 +608,16 @@ files of 60 lines, both caps hit), `pr_prompts_match_the_old_builders`
 diff`, every system prompt). A non-local agent's prompt is byte-identical
 to 5.19's.
 
+**Secret files (7.0).** `withhold_secret_files(diff)` cuts every
+section whose path (either side) is `kludge_storage::is_secret_path` to
+its `diff --git` header and `(secret file - diff withheld)`
+(`SECRET_DIFF_WITHHELD`); `commit_user_prompt`, `pr_comment_user_prompt`,
+`pr_draft::build_prompt` and `ship::commit_prompt` all run it first, so
+no draft prompt carries such a file's hunks (the `--stat` still names
+it). A diff without one is borrowed back unchanged (the goldens hold).
+Test: `draft_prompt_tests::secret_files_hunks_are_withheld_from_every_draft_prompt`.
+`draft.log` is created `0600`.
+
 **Budgets.** `DiffBudget::COPILOT` (50 lines a file, 800 in all, no
 collapse) is the prompt every agent but a local one gets.
 `DiffBudget::local(n)` (`[router.local] commit_budget`, 400) first runs

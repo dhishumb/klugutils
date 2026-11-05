@@ -43,3 +43,20 @@ work/azure-oauth-integration.instructions.md
 # macOS Finder metadata
 .DS_Store
 .claude/worktrees/
+
+# Never committed: databases (a kludge store or a scratch copy of one,
+# with its WAL / shm), env files, and key material outside the test
+# fixtures (security baseline; scripts/secret-scan.sh checks history).
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.env
+.env.*
+*.p12
+*.pfx
+*.pem
+*.key
+!crates/kludge-tab-http/tests/fixtures/tls/*.pem
+!crates/kludge-tab-http/tests/fixtures/tls/*.key

@@ -573,8 +573,8 @@ pub(crate) const EARLY_SECS: i64 = 30;
 /// A token with no expiry is reused from the in-flight cache this long.
 const NO_EXPIRY_REUSE_SECS: i64 = 60;
 
-/// A token a send fetched.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A token a send fetched. Its `Debug` masks both tokens.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Refreshed {
     pub access_token: String,
     pub refresh_token: String,
@@ -585,6 +585,19 @@ pub(crate) struct Refreshed {
     /// The [`manual_cache_key`] it was fetched or cached under (empty from
     /// `fetch` until [`ensure_fresh`] stamps it).
     pub token_key: String,
+}
+
+impl std::fmt::Debug for Refreshed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = |t: &str| if t.is_empty() { "" } else { kludge_oauth::MASK };
+        f.debug_struct("Refreshed")
+            .field("access_token", &shown(&self.access_token))
+            .field("refresh_token", &shown(&self.refresh_token))
+            .field("expires_at", &self.expires_at)
+            .field("fetched_at", &self.fetched_at)
+            .field("token_key", &"<cache key, not shown>")
+            .finish()
+    }
 }
 
 impl Refreshed {
@@ -1387,6 +1400,24 @@ impl HttpTab {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A refreshed token's `Debug` (a log line, a panic) shows neither
+    /// token nor the cache key.
+    #[test]
+    fn a_refreshed_debug_never_shows_a_token() {
+        let r = Refreshed {
+            access_token: "at-fake-1".into(),
+            refresh_token: "rt-fake-2".into(),
+            expires_at: 5,
+            fetched_at: 1,
+            token_key: "manual:keyfake3".into(),
+        };
+        let shown = format!("{r:?}");
+        for s in ["at-fake-1", "rt-fake-2", "keyfake3"] {
+            assert!(!shown.contains(s), "{s} leaked: {shown}");
+        }
+        assert!(shown.contains("expires_at: 5"), "{shown}");
+    }
 
     use crate::test_support::{net_rt, respond, serve};
 

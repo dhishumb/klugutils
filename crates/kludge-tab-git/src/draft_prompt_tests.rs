@@ -423,3 +423,31 @@ fn write_local_golden() {
     );
     std::fs::write(golden_dir().join("commit_local_collapse.txt"), p).unwrap();
 }
+
+/// A secret file's hunks never reach a draft prompt (commit, PR comment,
+/// ship): its header stays with the withheld line, every other file's
+/// hunks are kept; a diff with no secret file is unchanged.
+#[test]
+fn secret_files_hunks_are_withheld_from_every_draft_prompt() {
+    use crate::draft_prompt::{
+        DiffBudget, SECRET_DIFF_WITHHELD, commit_user_prompt, pr_comment_user_prompt,
+        withhold_secret_files,
+    };
+    let diff = "diff --git a/src/app.py b/src/app.py\n@@ -1 +1 @@\n-a\n+b\n\
+                diff --git a/.env b/.env\n@@ -1 +1 @@\n-API_KEY=old-fake\n+API_KEY=sk-fake-1\n\
+                diff --git a/certs/a.pem b/certs/b.pem\nrename from certs/a.pem\n";
+    let w = withhold_secret_files(diff);
+    assert!(w.contains("+b") && w.contains("diff --git a/.env b/.env"), "{w}");
+    assert!(!w.contains("sk-fake-1") && !w.contains("old-fake"), "{w}");
+    assert_eq!(w.matches(SECRET_DIFF_WITHHELD).count(), 2, "{w}");
+    let plain = "diff --git a/x b/x\n@@ -1 +1 @@\n-a\n+b";
+    assert!(matches!(withhold_secret_files(plain), std::borrow::Cow::Borrowed(_)));
+    for p in [
+        commit_user_prompt(" .env | 2 +-", diff, DiffBudget::COPILOT),
+        pr_comment_user_prompt(7, diff).unwrap(),
+        crate::ship::commit_prompt("main", "", diff),
+    ] {
+        assert!(!p.contains("sk-fake-1"), "{p}");
+        assert!(p.contains(SECRET_DIFF_WITHHELD), "{p}");
+    }
+}

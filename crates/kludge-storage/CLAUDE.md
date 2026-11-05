@@ -193,7 +193,22 @@ credential header (`Authorization: Bearer ********`, the scheme kept),
 a `Bearer <token>` with a digit or 20+ characters (`bearer header.` is
 prose), a URL's `user:password@`; regexes compiled once (`regex`, a
 direct dependency for it - already in the tree through
-kludge-profiles). Tests: `mask::tests`,
+kludge-profiles). Since 7.0 also: a URL query's credential parameters
+(`SECRET_PARAMS`: `sig`, `signature`, `key`, `code`, `X-Amz-Signature`,
+`X-Amz-Credential`, ...; `mask_query` too), the fields `SECRET_FIELDS`
+(`private_key`, `aws_access_key_id`, `jwt`, `credentials` - an object
+under `credentials` masked whole; `mask_value` too), a bare JWT and a
+PEM private-key block (to its `END`, or the end of the text) -
+`is_secret_key`, the profile-var rule, is unchanged. `is_secret_path(path)`
+is the one secret-file rule (the last component: `*password*`
+`*secret*` `*credential*`, `.env*`, `*.pem` `*.key` `*.p12` `*.pfx`
+`*.tfvars[.json]`, `id_rsa*` / `id_ed25519*` / `id_ecdsa*` / `id_dsa*`,
+`.npmrc` `.netrc` `.pgpass` `kubeconfig`; or `.kube/config`), with
+`SECRET_FILE_WITHHELD` the line that stands in for one's content: the
+code index's walk, the chat's context and RAG, `!file`, `kludge ask` and
+the commit / PR drafts use it. Tests: `mask::tests` (incl.
+`signatures_jwts_pem_keys_and_aws_fields_are_masked`,
+`secret_paths_are_named_by_their_last_component`),
 `sqlite_store::tests::rows_page_orders_by_key_with_prefix_and_after`.
 
 ## Connections and durability

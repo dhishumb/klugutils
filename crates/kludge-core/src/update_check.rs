@@ -94,7 +94,13 @@ pub fn ls_remote(remote: &Remote) -> Result<String, String> {
     let mut cmd = Command::new("git");
     match remote {
         Remote::Url(u) => {
-            cmd.args(["ls-remote", "--tags", u]);
+            // A value from the config (or an imported bundle) is a
+            // repository, never an option: `--upload-pack=<cmd>` would run
+            // a command on every daily check.
+            if u.starts_with('-') {
+                return Err("[ui] update_remote: not a repository (starts with -)".into());
+            }
+            cmd.args(["ls-remote", "--tags", "--", u]);
         }
         Remote::Checkout(dir) => {
             cmd.arg("-C")
@@ -126,11 +132,11 @@ pub fn ls_remote(remote: &Remote) -> Result<String, String> {
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        return Err(err
-            .lines()
-            .next()
-            .unwrap_or("git ls-remote failed")
-            .to_string());
+        // It becomes a server-log line: a URL's credential never in it.
+        return Err(kludge_storage::mask_text(
+            err.lines().next().unwrap_or("git ls-remote failed"),
+        )
+        .0);
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }

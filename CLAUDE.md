@@ -368,6 +368,15 @@ on the view.
   only (`kludge_ipc::EnvEdit`'s `Debug` drops the value). Tests:
   `profile_cmd::tests::set_and_unset_never_print_the_value`,
   `kludge-ipc` `an_env_edit_debug_never_shows_the_value`.
+- **What a model reads goes through one rule.** A secret file
+  (`kludge_storage::is_secret_path`) never reaches a model, the index or
+  a chat turn as content (`SECRET_FILE_WITHHELD`); a neighbourhood handed
+  to a model is `Neighbourhood::for_a_model()`; other text a model reads
+  goes through `mask_text` / `mask_value` (a tab's `chat_context`
+  included). A type holding a secret gets a hand-written `Debug` and a
+  test. A new network call, process, clipboard write, listener or file
+  outside `~/.kludge` adds its row to `docs/security.md`;
+  `scripts/secret-scan.sh` checks the history.
 - **Split shared state from view state.** `ChatPane` holds the
   conversation; `ChatView` holds the half-typed input, the scroll
   position and the context queued for the turn this session is about to

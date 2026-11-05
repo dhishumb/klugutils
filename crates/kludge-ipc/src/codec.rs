@@ -482,6 +482,110 @@ mod tests {
         assert!(!shown.contains("hunter2"), "{shown}");
     }
 
+    /// No message's `Debug` (an "unexpected reply" error, a panic) shows a
+    /// document's, a profile's or a bundle's text, a note body, a paste, a
+    /// typed key, a child env value or the screen: names and lengths.
+    #[test]
+    fn no_message_debug_shows_a_secret() {
+        use crate::proto::{ClientOp, NoteDraft};
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+        let env = vec![(
+            "AWS_SECRET_ACCESS_KEY".to_string(),
+            "aws-fake-1".to_string(),
+        )];
+        let shown = [
+            format!(
+                "{:?}",
+                ClientMsg::ConfigPut {
+                    doc: "config".into(),
+                    text: "api_key = \"cfg-fake-2\"".into()
+                }
+            ),
+            format!(
+                "{:?}",
+                ClientMsg::EnvPut {
+                    profile: "dev".into(),
+                    section: "env".into(),
+                    text: "TOKEN=env-fake-3".into()
+                }
+            ),
+            format!(
+                "{:?}",
+                ClientMsg::BundleImport {
+                    text: "PASSWORD=bundle-fake-4".into(),
+                    mode: "merge".into(),
+                    only: None
+                }
+            ),
+            format!(
+                "{:?}",
+                ClientMsg::Input(Event::Paste("paste-fake-5".into()))
+            ),
+            format!(
+                "{:?}",
+                ClientMsg::Input(Event::Key(KeyEvent::new(
+                    KeyCode::Char('Q'),
+                    KeyModifiers::NONE
+                )))
+            ),
+            format!(
+                "{:?}",
+                ClientMsg::NotesAdd {
+                    note: NoteDraft {
+                        title: "t".into(),
+                        body: Some("note-fake-6".into()),
+                        ..Default::default()
+                    }
+                }
+            ),
+            format!(
+                "{:?}",
+                ServerMsg::RunOnClient {
+                    id: 1,
+                    op: ClientOp::ShellSuspend {
+                        shell: "zsh".into(),
+                        cwd: "/".into(),
+                        env: env.clone()
+                    }
+                }
+            ),
+            format!(
+                "{:?}",
+                ServerMsg::RunOnClient {
+                    id: 2,
+                    op: ClientOp::SuspendAndRun {
+                        program: "x".into(),
+                        args: vec!["--pw=arg-fake-7".into()],
+                        cwd: "/".into(),
+                        env
+                    }
+                }
+            ),
+        ]
+        .join("\n");
+        for secret in [
+            "aws-fake-1",
+            "cfg-fake-2",
+            "env-fake-3",
+            "bundle-fake-4",
+            "paste-fake-5",
+            "'Q'",
+            "note-fake-6",
+            "arg-fake-7",
+        ] {
+            assert!(!shown.contains(secret), "{secret} leaked:\n{shown}");
+        }
+        for name in [
+            "AWS_SECRET_ACCESS_KEY",
+            "ConfigPut",
+            "config",
+            "Paste(<12 bytes",
+            "Input(Key)",
+        ] {
+            assert!(shown.contains(name), "{name} missing:\n{shown}");
+        }
+    }
+
     /// The curl command often holds a credential: a `Debug` of the
     /// request (a log line, a panic) shows its length, never its text.
     #[test]

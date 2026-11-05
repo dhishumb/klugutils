@@ -112,6 +112,10 @@ pub fn shell_quote(v: &str) -> String {
 /// One left-to-right pass, so a value that contains `{role}` is not
 /// expanded again. A placeholder whose key is unset is an error naming
 /// the key; text in braces that isn't a placeholder stays as it is.
+///
+/// `{password}` is the exception: it becomes `"$CLOUD_PASSWORD"` (the
+/// variable the login's environment carries), so the password is never
+/// in `sh`'s argv, where any process of the machine could read it.
 pub fn expand(template: &str, env: &CloudEnv) -> Result<String, AuthError> {
     let mut out = String::with_capacity(template.len() + 32);
     let mut missing: Vec<&str> = Vec::new();
@@ -121,7 +125,21 @@ pub fn expand(template: &str, env: &CloudEnv) -> Result<String, AuthError> {
         let tail = &rest[i..];
         match PLACEHOLDERS.iter().find(|(p, _)| tail.starts_with(p)) {
             Some((p, key)) => {
+                let mut after = &tail[p.len()..];
                 match value(env, key) {
+                    Some(_) if *key == "CLOUD_PASSWORD" => {
+                        // A template that quotes the placeholder itself
+                        // ('{password}' or "{password}", which worked when
+                        // the value was spliced in) keeps working: the
+                        // quotes are absorbed, not nested.
+                        if let Some(q) = out.chars().last().filter(|c| *c == '\'' || *c == '"')
+                            && after.starts_with(q)
+                        {
+                            out.pop();
+                            after = &after[1..];
+                        }
+                        out.push_str("\"$CLOUD_PASSWORD\"")
+                    }
                     Some(v) => out.push_str(&shell_quote(v)),
                     None => {
                         if !missing.contains(key) {
@@ -129,7 +147,7 @@ pub fn expand(template: &str, env: &CloudEnv) -> Result<String, AuthError> {
                         }
                     }
                 }
-                rest = &tail[p.len()..];
+                rest = after;
             }
             None => {
                 out.push('{');
@@ -795,6 +813,31 @@ mod tests {
             r"x '{role}' 'it'\''s' 'us-east-2' {nope} {"
         );
         assert_eq!(expand("plain", &CloudEnv::default()).unwrap(), "plain");
+    }
+
+    /// The password never reaches `sh -c`'s argv: `{password}` is the
+    /// variable the login's environment carries, which `sh` expands.
+    #[test]
+    fn the_password_is_never_in_the_command_line() {
+        let env = CloudEnv::new(
+            "dev",
+            vec![
+                ("CLOUD_USER".into(), "me".into()),
+                ("CLOUD_PASSWORD".into(), "pw-fake-it's".into()),
+            ],
+            vec![],
+        );
+        let line = expand("login {user} {password}", &env).unwrap();
+        assert_eq!(line, "login 'me' \"$CLOUD_PASSWORD\"");
+        assert!(!line.contains("pw-fake"), "{line}");
+        // A template that quoted the placeholder itself keeps working.
+        for t in ["login --pw '{password}'", "login --pw \"{password}\""] {
+            assert_eq!(
+                expand(t, &env).unwrap(),
+                "login --pw \"$CLOUD_PASSWORD\"",
+                "{t}"
+            );
+        }
     }
 
     #[test]

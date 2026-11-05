@@ -35,7 +35,7 @@ server's `ClientMsg::KgIndex`, its upgrade pass and git watch
 | `manifests.rs` | `parse(rel, text) -> Manifest { path, package, deps, entries }` for `Cargo.toml` / `pyproject.toml` / `requirements*.txt` / `package.json` / `go.mod`; `pep508`, `normalize` |
 | `walk.rs` | `Excludes` (`[search] exclude` + `.kludge/search-ignore`), shared with the search modal |
 | `code_links.rs` | `notes/code_links` (moved from kludge-tab-api in 5.2; `kludge_tab_api::code_links` re-exports it): key / value encoding, `lookup`, the Notes targets. Pure |
-| `neighbourhood.rs` | K3: `NeighbourhoodOpts`, `Neighbourhood`, `NoteRef`, `NoteHit`, `Index::neighbourhood`, `with_hits` / `retain_hits`, `pack` -> `Packed` (`Section`, `SectionKind`, `Anchor`), `provenance`, `links`, `to_json`, `est_tokens`, `is_decision`, `note_snippet` |
+| `neighbourhood.rs` | K3: `NeighbourhoodOpts`, `Neighbourhood`, `NoteRef`, `NoteHit`, `Index::neighbourhood`, `with_hits` / `retain_hits`, `for_a_model` (7.0: secret files out, every text through `mask_text` - what any model is handed), `pack` -> `Packed` (`Section`, `SectionKind`, `Anchor`), `provenance`, `links`, `to_json`, `est_tokens`, `is_decision`, `note_snippet` |
 | `why.rs` | K3: `Index::why(sym, note_rows, uses_cap) -> WhyData { symbol, decisions, notes: Vec<NoteMention>, used_by, uses }`; `Index::why_file(repo_root, rel, symbols, note_rows, uses_cap) -> WhyFileData { repo, rel, symbols, decisions, term, notes, used_by, uses }` (the chat's `!why <path>`) (store reads only; git is the caller's) |
 | `probe.rs` | the ignored timing probes |
 
@@ -104,7 +104,7 @@ otherwise; the stored content has no header. `chunk_id` stays
 | `kg/symbols` | KV | `repo \0 path \0 qualname` -> `Symbol` JSON; full-text `fts_kg_symbols` (the store keeps it) |
 | `kg/names` | KV | `n \0 name \0 repo \0 path \0 qualkey` and `q \0 qualname \0 repo \0 path \0 qualkey` -> the kind: exact lookups by prefix scan |
 | `kg/edges` | KV | `out \0 src \0 kind \0 dst` and `in \0 dst \0 kind \0 src` -> `{ w, repo }`; `src` / `dst` are `repo \0 path \0 qualname` (a file is the empty qualname, a repo's node `repo \0 \0`, a dependency `dep \0 <name> \0`); kinds `uses`, `dep`, `depends` |
-| `kg/meta` | KV | `index_version` = `INDEX_VERSION` (`"6"` since K2; `"5"` K1), and `index_version:<root>` per root |
+| `kg/meta` | KV | `index_version` = `INDEX_VERSION` (`"7"` since 7.0: secret files - `kludge_storage::is_secret_path` - are never indexed, `secret_files_are_never_indexed`; `"6"` K2; `"5"` K1), and `index_version:<root>` per root |
 | `kg/repos` | KV | `<canonical root>` -> `RepoHub { name, root, package, languages: [(lang, files, lines)], layout, entry_points: [(path, label)], deps: [Dep { name, version, kind, manifest }], symbols, chunks, indexed_at }` JSON (K2), written at the end of every run |
 | `fts_kg_chunks` | FTS5 | fed by the run (`TextSearch::index("kg/chunks", id, [path, symbol, content])`); the store drops a row with its vector |
 

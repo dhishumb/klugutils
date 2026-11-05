@@ -142,11 +142,13 @@ impl DapTrace {
                 if let Some(parent) = p.parent() {
                     let _ = std::fs::create_dir_all(parent);
                 }
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&p)
-                    .ok()
+                let mut o = std::fs::OpenOptions::new();
+                o.create(true).append(true);
+                // The program's output lands here: owner-only (security
+                // baseline), like every file kludge writes under ~/.kludge.
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+                o.open(&p).ok()
             }
             None => None,
         };
@@ -364,13 +366,48 @@ impl DapTrace {
     }
 
     pub fn log_outbound(&self, msg: &Message) {
-        let body = serde_json::to_string(msg).unwrap_or_else(|e| format!("<encode error: {e}>"));
-        self.log_raw(">>        ", &body);
+        self.log_raw(">>        ", &logged_body(msg));
     }
 
     pub fn log_inbound(&self, msg: &Message) {
-        let body = serde_json::to_string(msg).unwrap_or_else(|e| format!("<encode error: {e}>"));
-        self.log_raw("<<        ", &body);
+        self.log_raw("<<        ", &logged_body(msg));
+    }
+}
+
+/// `msg` as the trace writes it: its JSON with every `env` object's
+/// values replaced by `********` (keys kept). A `launch` / `attach`
+/// request carries the session's child env - the active profile's `env`
+/// part, secrets and all - and js-debug's `startDebugging` hands it back;
+/// none of it belongs in `dap.log` or the protocol view.
+fn logged_body(msg: &Message) -> String {
+    match serde_json::to_value(msg) {
+        Ok(mut v) => {
+            mask_env_values(&mut v);
+            v.to_string()
+        }
+        Err(e) => format!("<encode error: {e}>"),
+    }
+}
+
+fn mask_env_values(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, child) in map.iter_mut() {
+                if k == "env"
+                    && let serde_json::Value::Object(env) = child
+                {
+                    for val in env.values_mut() {
+                        if !val.is_null() {
+                            *val = serde_json::Value::String("********".into());
+                        }
+                    }
+                } else {
+                    mask_env_values(child);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(mask_env_values),
+        _ => {}
     }
 }
 
@@ -413,6 +450,46 @@ fn iso_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A launch request's env (the profile's `env` part) and a
+    /// `startDebugging` configuration's reach neither the file nor the
+    /// ring: keys only. The file is created owner-only.
+    #[test]
+    fn env_values_never_reach_the_trace() {
+        let dir = std::env::temp_dir().join(format!("kludge-dap-trace-{}", std::process::id()));
+        let path = dir.join("dap.log");
+        let _ = std::fs::remove_file(&path);
+        let t = DapTrace::open(Some(path.clone()));
+        t.log_outbound(&Message::Request {
+            seq: 1,
+            command: "launch".into(),
+            arguments: serde_json::json!({
+                "program": "app.py",
+                "env": {"API_TOKEN": "tok-fake-0001", "EMPTY": null}
+            }),
+        });
+        t.log_inbound(&Message::Request {
+            seq: 2,
+            command: "startDebugging".into(),
+            arguments: serde_json::json!({
+                "configuration": {"env": {"AWS_SECRET_ACCESS_KEY": "aws-fake-0002"}}
+            }),
+        });
+        let file = std::fs::read_to_string(&path).unwrap();
+        let ring = t.recent_lines(10).join("\n");
+        for text in [&file, &ring] {
+            assert!(!text.contains("tok-fake-0001"), "{text}");
+            assert!(!text.contains("aws-fake-0002"), "{text}");
+            assert!(text.contains("API_TOKEN") && text.contains("app.py"), "{text}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// `lines_since` hands back only what is new, and says when the ring
     /// lost lines the reader never saw.

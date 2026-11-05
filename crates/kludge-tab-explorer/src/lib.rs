@@ -2001,7 +2001,12 @@ impl Tab for ExplorerTab {
             let dirty = if edit.dirty { " (dirty)" } else { "" };
             summary = format!("editing {}{}", edit.path.display(), dirty);
             if edit.dirty {
-                let body = String::from(edit.editor.lines.clone());
+                // A secret file's text never goes to a chat turn.
+                let body = if kludge_storage::is_secret_path(&edit.path.to_string_lossy()) {
+                    kludge_storage::SECRET_FILE_WITHHELD.to_string()
+                } else {
+                    String::from(edit.editor.lines.clone())
+                };
                 attachments.push(Attachment::Text {
                     label: format!("dirty buffer | {}", edit.path.display()),
                     body,
@@ -3086,6 +3091,29 @@ mod inline_edit_esc_tests {
 
     fn edit(f: &Fixture) -> &Buffer {
         f.tab.edit.as_ref().expect("inline edit open")
+    }
+
+    /// A dirty inline edit of a secret file sends its path to chat, never
+    /// its text; an ordinary file's text goes.
+    #[test]
+    fn a_secret_files_dirty_text_stays_out_of_the_chat_context() {
+        let body_of = |tab: &ExplorerTab| match tab.chat_context().unwrap().attachments.first() {
+            Some(Attachment::Text { body, .. }) => body.clone(),
+            _ => panic!("no dirty-buffer attachment"),
+        };
+        let mut f = fixture("secret", new_shared_docs());
+        fs::write(f.dir.join("db_password.txt"), "pw-fake-1\n").unwrap();
+        press(&mut f.tab, KeyCode::Char('R'));
+        press(&mut f.tab, KeyCode::Char('j'));
+        open_inline(&mut f);
+        press(&mut f.tab, KeyCode::Char('x'));
+        assert_eq!(body_of(&f.tab), kludge_storage::SECRET_FILE_WITHHELD);
+        press(&mut f.tab, KeyCode::Char('u'));
+        press(&mut f.tab, KeyCode::Esc);
+        press(&mut f.tab, KeyCode::Char('k'));
+        open_inline(&mut f);
+        press(&mut f.tab, KeyCode::Char('x'));
+        assert_eq!(body_of(&f.tab), "ello\n");
     }
 
     #[test]

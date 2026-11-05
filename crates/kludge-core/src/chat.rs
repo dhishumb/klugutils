@@ -2380,6 +2380,16 @@ impl ChatPane {
         } else {
             view.ctx.cwd().join(&path)
         };
+        // A secret file (`.env`, a key, `*password*`) never goes to an
+        // agent as content.
+        if kludge_storage::is_secret_path(&path.to_string_lossy()) {
+            self.transcript.push(Entry::Error(format!(
+                "!file {}: {}",
+                path.display(),
+                kludge_storage::SECRET_FILE_WITHHELD
+            )));
+            return;
+        }
         // Read off the render thread. This handler runs under the
         // process-wide chat lock, so a synchronous read of a large file
         // (or a slow disk) would stall every attached terminal, not
@@ -6416,6 +6426,7 @@ fn spawn_retrieval(
                 ..Default::default()
             };
             let res = index.neighbourhood(&query, &opts).map(|n| {
+                let n = n.for_a_model();
                 let packed = n.pack(budget);
                 let mut summary = packed.summary();
                 // Text matches only: the `context |` line says so.
@@ -6666,7 +6677,8 @@ fn rag_attachment(
         top_k,
         ..Default::default()
     };
-    let n = match index.neighbourhood(text, &opts) {
+    // Secret files out, every text masked (`kludge ask`'s rule).
+    let n = match index.neighbourhood(text, &opts).map(|n| n.for_a_model()) {
         Ok(n) if !n.hits.is_empty() => n,
         Ok(_) => return skipped("no indexed code matched".into()),
         Err(e) => return skipped(e),
@@ -7196,6 +7208,21 @@ mod kg_chat_tests {
             assert!(Instant::now() < deadline, "never saw `{needle}`");
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// `!file` on a secret file (`.env`) is refused with the withheld
+    /// line; nothing is read or queued.
+    #[test]
+    fn file_refuses_a_secret_file() {
+        let a = repo("chat-file-secret");
+        std::fs::write(a.join(".env"), "API_KEY=sk-fake-1\n").unwrap();
+        let s = services(Config::default());
+        let mut view = ChatView::new(SessionCtx::new(a.clone(), "sh".into()), None);
+        let mut chat = s.chat.lock().unwrap_or_else(|e| e.into_inner());
+        chat.run_command_external("file .env", &mut view);
+        assert!(chat.transcript_contains(kludge_storage::SECRET_FILE_WITHHELD));
+        assert!(!chat.transcript_contains("sk-fake-1"));
+        assert!(view.ctx_jobs.is_empty(), "nothing is read");
     }
 
     /// `!index --all` covers the indexed root and `[coder.index] roots`

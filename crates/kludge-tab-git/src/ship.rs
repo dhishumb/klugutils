@@ -968,6 +968,9 @@ pub fn push_argv(remote: &str, branch: &str, set_upstream: bool) -> Vec<String> 
 /// The commit draft's prompt: the branch, the last subjects (for style)
 /// and the staged diff capped at [`DIFF_PROMPT_LINES`] lines.
 pub fn commit_prompt(branch: &str, subjects: &str, diff: &str) -> String {
+    // A secret file's hunks never reach the model.
+    let withheld = crate::draft_prompt::withhold_secret_files(diff);
+    let diff: &str = &withheld;
     let mut p = format!("Branch: {branch}\n");
     let subjects: Vec<&str> = subjects.lines().filter(|l| !l.trim().is_empty()).collect();
     if !subjects.is_empty() {

@@ -183,7 +183,8 @@ pub fn run_query(
         ..Default::default()
     };
     let accept = hit_filter(&canon, filters);
-    match index.neighbourhood(query, &opts) {
+    // What RAG shows and Ask sends: secret files out, every text masked.
+    match index.neighbourhood(query, &opts).map(|n| n.for_a_model()) {
         Ok(n) => RagOutcome::Found(Box::new(filter_to_root(n, &canon, top_k, &*accept))),
         Err(e) => RagOutcome::Error(embedding_error(&e)),
     }

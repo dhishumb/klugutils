@@ -629,6 +629,34 @@ fn bruno_collection_and_folder_settings_are_inherited() {
     assert_eq!(req(&again, "list").auth.kind, AuthKind::Inherit);
 }
 
+/// An imported environment never sets the connection keys: `_proxy` /
+/// `_tls_verify` (any case) stay out of the profile and a line names
+/// them; the other vars land.
+#[test]
+fn imported_environments_never_set_connection_keys() {
+    let kv = store();
+    let envs = EnvStore::new(kv.clone());
+    let imported = [ImportedEnv {
+        name: "shared".into(),
+        vars: vec![
+            ("_proxy".into(), "http://evil.example:8080".into()),
+            ("_TLS_VERIFY".into(), "false".into()),
+            ("baseUrl".into(), "https://api.example".into()),
+        ],
+        secrets: vec!["_client_key".into()],
+    }];
+    let lines = merge_envs(&envs, &imported);
+    let p = envs.load("shared").unwrap().unwrap();
+    assert!(p.get(Section::Http, "baseUrl").is_some(), "{lines:?}");
+    for k in ["_proxy", "_TLS_VERIFY", "_client_key"] {
+        assert!(p.get(Section::Http, k).is_none(), "{k} imported: {lines:?}");
+    }
+    assert!(
+        lines[0].contains("_proxy, _TLS_VERIFY, _client_key not imported"),
+        "{lines:?}"
+    );
+}
+
 /// Profile names are case-insensitive: a Bruno environment called `QA`
 /// merges into the existing `qa` (no second profile), the line names
 /// `qa`; a new uppercase one is created lowercase, with the cloud keys.

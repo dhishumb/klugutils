@@ -107,6 +107,11 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
     if already_present(&dest_dir, "model.onnx", force) {
         return Ok(());
     }
+    // Nothing is unpacked unchecked: an empty pin refuses before the
+    // download.
+    if bundled.release_sha256.trim().is_empty() {
+        return Err(eyre!(UNPINNED_ASSET));
+    }
     fs::create_dir_all(&dest_dir)?;
 
     let url = format!(
@@ -119,7 +124,7 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
         &url,
         &dest_dir,
         &effective_net,
-        &bundled.sha256,
+        &bundled.release_sha256,
     )) {
         Ok(()) => {
             eprintln!("fetch-models: extracted into {}", dest_dir.display());
@@ -143,6 +148,9 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
     }
 }
 
+/// The refusal for a bundled-embedder fetch with no pin.
+const UNPINNED_ASSET: &str = "fetch-models: `[router.embeddings.bundled] release_sha256` is empty - set it to the release asset's sha256 (shasum -a 256 <asset>); nothing is unpacked unchecked";
+
 fn print_help() {
     eprintln!(
         "kludge fetch-models - download the bundled-embedder model files\n\
@@ -154,7 +162,8 @@ fn print_help() {
          \n\
          Reads `[router.embeddings.bundled]` from the `config` document for\n\
          release_repo / release_tag / release_asset and the destination dir,\n\
-         and `[network]` for proxy / ca_bundle / extra_headers. With --llm,\n\
+         and `[network]` for proxy / ca_bundle (its extra_headers are for\n\
+         the gateway, never sent to GitHub). With --llm,\n\
          `[router.local]`: the in-process LLM's release asset (one file, or\n\
          parts joined in order; one sha256 for the whole), into\n\
          <models>/llm/<model>/model.gguf.\n\
@@ -503,11 +512,9 @@ async fn download_to(url: &str, dest: &Path, net: &NetworkConfig) -> Result<(), 
     use std::io::Write;
     // Gigabytes: an hour before the transfer counts as stuck.
     let client = client_for(net, 3_600_000)?;
-    let mut req = client.get(url);
-    for (k, v) in net.resolved_headers() {
-        req = req.header(k, v);
-    }
-    let mut resp = req.send().await?;
+    // No `[network] extra_headers`: they are for the configured gateway,
+    // and this is GitHub (and its CDN, after the redirect).
+    let mut resp = client.get(url).send().await?;
     if !resp.status().is_success() {
         return Err(DownloadFailed {
             status: Some(resp.status().as_u16()),
@@ -528,21 +535,30 @@ async fn download_and_extract(
     net: &NetworkConfig,
     expected_sha: &str,
 ) -> color_eyre::Result<()> {
-    let client = client_for(net, 60_000)?;
-    let mut req = client.get(url);
-    for (k, v) in net.resolved_headers() {
-        req = req.header(k, v);
+    if expected_sha.trim().is_empty() {
+        return Err(eyre!(UNPINNED_ASSET));
     }
-    let resp = req.send().await?;
+    let client = client_for(net, 60_000)?;
+    // No `[network] extra_headers` (see `download_to`).
+    let resp = client.get(url).send().await?;
     if !resp.status().is_success() {
         return Err(eyre!("download status {}", resp.status()));
     }
     let bytes = resp.bytes().await?;
+    check_and_unpack(&bytes, dest_dir, expected_sha)
+}
 
-    if !expected_sha.is_empty() {
+/// The bundled-embedder tarball `bytes` unpacked into `dest_dir` - only
+/// when its sha256 is `expected_sha` (an empty pin refuses: nothing is
+/// unpacked unchecked).
+fn check_and_unpack(bytes: &[u8], dest_dir: &Path, expected_sha: &str) -> color_eyre::Result<()> {
+    if expected_sha.trim().is_empty() {
+        return Err(eyre!(UNPINNED_ASSET));
+    }
+    {
         use sha2::{Digest, Sha256};
         let mut h = Sha256::new();
-        h.update(&bytes);
+        h.update(bytes);
         let got = format!("{:x}", h.finalize());
         if !got.eq_ignore_ascii_case(expected_sha.trim()) {
             return Err(eyre!(
@@ -553,7 +569,7 @@ async fn download_and_extract(
         }
     }
 
-    let cursor = io::Cursor::new(bytes.as_ref());
+    let cursor = io::Cursor::new(bytes);
     let gz = flate2::read::GzDecoder::new(cursor);
     let mut archive = tar::Archive::new(gz);
     archive.unpack(dest_dir)?;
@@ -564,7 +580,10 @@ async fn download_and_extract(
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{install_from, join_check_place, llm_dest, private_release_hint};
+    use super::{
+        UNPINNED_ASSET, check_and_unpack, install_from, join_check_place, llm_dest,
+        private_release_hint,
+    };
 
     fn temp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("kludge-fetch-{}-{tag}", std::process::id()));
@@ -810,6 +829,29 @@ mod tests {
         assert!(a("--from x").unwrap_err().contains("--llm"));
         assert!(a("--bogus").unwrap_err().contains("unknown arg"));
         assert_eq!(a("").unwrap(), super::FetchArgs::default());
+    }
+
+    /// The bundled-embedder tarball is unpacked only when its pin matches:
+    /// an empty pin and a wrong one unpack nothing; the default pin is set.
+    #[test]
+    fn the_embedder_tarball_is_unpacked_only_when_pinned() {
+        let d = temp("pin");
+        let tar = tarball(b"onnx");
+        let err = check_and_unpack(&tar, &d, "").unwrap_err().to_string();
+        assert_eq!(err, UNPINNED_ASSET);
+        assert!(err.contains("release_sha256"));
+        let err = check_and_unpack(&tar, &d, &"0".repeat(64))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sha256 mismatch"), "{err}");
+        assert!(!d.join("model.gguf").exists(), "nothing unpacked");
+        check_and_unpack(&tar, &d, &sha(&tar)).unwrap();
+        assert!(d.join("model.gguf").exists());
+        assert_eq!(
+            kludge_config::BundledEmbedConfig::default().release_sha256,
+            kludge_config::BUNDLED_ASSET_SHA256
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
