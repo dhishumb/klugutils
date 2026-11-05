@@ -63,7 +63,7 @@ The browser process and everything with side effects. `main.rs` is the entry poi
 the rest are subsystems with their own threads or global state: `rpc.rs`, `history.rs`,
 `scheme.rs`, `blocking.rs`, `entra.rs`, `auth.rs`, `early.rs`, `cookies.rs`, `process.rs`,
 `session.rs`, `greasemonkey.rs`, `fetch.rs`, `tracking.rs`, `upgrade.rs`, `safety.rs`,
-`passwords.rs`, `keymap.rs`, `ui.rs`, `logbuf.rs`, `mac.rs`.
+`passwords.rs`, `keymap.rs`, `ui.rs`, `logbuf.rs`, `mac.rs`, `qos.rs`.
 Page-side JavaScript lives in `src/js/` and is compiled in with `include_str!`.
 
 ### ermine-rpc, ermine-cli, SDKs
@@ -145,7 +145,12 @@ browser process, on `UserEvent::CefReady` (`scheme::register`).
 9. After the loop: `shell::uninstall()` drops the shell, then `rpc::shutdown()`, then
    `cef::shutdown()`. The shell must be dropped before CEF shuts down and before
    thread-local destruction; dropping it during TLS teardown panics in winit/objc2
-   destructors.
+   destructors. On macOS `qos::quitting()` (from `Shell::quit`, and again here) first
+   raises every thread of the browser, and with `SIGUSR2` every thread of its helpers
+   (`ermine_helper.rs` calls `qos::boost_on_signal`, which also lifts the App Nap
+   suppression Chromium puts on hidden pages' renderers), to user-initiated QoS: Chromium's
+   shutdown waits on its background-QoS workers and on the network service's, which a
+   busy machine starves past the 10 s teardown watchdog.
 
 ## Threads
 

@@ -2468,6 +2468,9 @@ impl Shell {
             return;
         }
         self.quitting = true;
+        // From here on Chromium waits on its background threads (closing pages, then its
+        // shutdown); on a busy machine they get no CPU unless boosted.
+        crate::qos::quitting();
         self.quit_deadline = Some(Instant::now() + Duration::from_secs(3));
         self.rpc_emit("quit", serde_json::json!({}));
         crate::rpc::shutdown();

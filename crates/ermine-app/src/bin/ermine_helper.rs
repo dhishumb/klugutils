@@ -8,6 +8,8 @@ use cef::{args::Args, *};
 
 #[path = "../custom_schemes.rs"]
 mod custom_schemes;
+#[path = "../qos.rs"]
+mod qos;
 
 wrap_app! {
     struct HelperApp;
@@ -26,6 +28,9 @@ wrap_app! {
 }
 
 fn main() {
+    // Chromium's shutdown waits on this process's background threads; the browser asks
+    // for them to be boosted when it quits (`qos.rs`).
+    qos::boost_on_signal();
     let args = Args::new();
 
     #[cfg(all(target_os = "macos", feature = "sandbox"))]

@@ -9,6 +9,25 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Fixed
+
+- On macOS, quitting while the machine was busy (a build running, say) took 10 s and
+  ended with exit status 2 and "Teardown watchdog expired; recording dump and
+  terminating." in the log, for `:quit`, `:restart` and the hot swap of
+  `install.sh --upgrade` alike (about two of three upgrades in our checks). Chromium does
+  its chores (opening its databases, writing preferences, cookies and the cache) on
+  threads of the lowest priority, which macOS runs only on the efficiency cores and only
+  with CPU to spare; at shutdown Chromium waits for those threads, and for the network
+  service process, whose own such threads must finish its writes first. With every core
+  busy they never ran, Chromium's teardown watchdog (new in Chromium 156) ended the browser
+  after 10 s, and the network service, its writes still pending, outlived it by 15 s and
+  more, while the new Ermine of an upgrade was already starting on the same profile.
+  When Ermine quits it now raises every thread of the browser and of its helper processes
+  to the priority of work you wait for, and lifts the App Nap stand-in Chromium puts on
+  the renderers of hidden tabs, so Chromium's shutdown takes 40 to 50 ms with every core
+  busy, as on an idle machine: 10 of 10 quits under load ended with status 0 and no
+  helper left behind, where all 10 had hit the watchdog before.
+
 ## [1.18.0] — 2026-11-04
 
 ### Added

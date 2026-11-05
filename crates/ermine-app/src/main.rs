@@ -30,6 +30,7 @@ mod logbuf;
 mod mac;
 mod passwords;
 mod process;
+mod qos;
 mod rpc;
 mod safety;
 mod scheme;
@@ -619,8 +620,12 @@ fn main() {
     rpc::shutdown();
     // Chromium 156's teardown watchdog (`chrome/browser/shutdown_watchdog_mac.cc`) ends the
     // process with status 2 and "Teardown watchdog expired" when its part of `shutdown`
-    // takes more than 10 s; these two lines tell such a quit from a slow one of ours.
+    // takes more than 10 s; these two lines tell such a quit from a slow one of ours. That
+    // part waits on Chromium's background threads, here and in the network service, which
+    // a busy machine starves: `qos::quitting` boosts them (already done by `Shell::quit`
+    // on the usual path; this covers the others).
     tracing::debug!("cef shutdown");
+    qos::quitting();
     shutdown();
     tracing::info!(elapsed = ?quit_started.elapsed(), "shut down");
 }
