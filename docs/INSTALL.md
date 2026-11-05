@@ -101,6 +101,17 @@ password (to trust the certificate) and needs a logged-in GUI session; over SSH,
 the Mac or use `ERMINE_SKIP_CODESIGN=1`. Later installs reuse it.
 `codesign -dv /Applications/Ermine.app 2>&1 | grep Authority` shows the signature.
 
+Its private key is usable by `codesign` only (imported with `-T /usr/bin/codesign`;
+`codesign` asks once, "Always Allow"): the Keychain item that holds the store's key
+trusts what this identity signs, so no other program may sign with it. An identity an
+install before 2.0 made is usable by every program: open Keychain Access, find the
+`ermine-codesign` private key, and under Access Control keep only `codesign`.
+
+After installing, the installer reads the store's key once with the new build (`ermine
+store unlock`): without an Apple team ID macOS ties the item to each build, so the first
+read of every new version asks ("Always Allow"), and this puts that dialog at install
+time.
+
 ## Upgrading
 
 Ermine can stay open. When the installed copy is running on your home directory, the
@@ -152,9 +163,12 @@ ERMINE_BUNDLE=. ./scripts/install.sh            # or --upgrade
 ## Where your data lives
 
 Everything Ermine keeps is in `~/.ermine/`, or in `$ERMINE_DIR` if you set it: `config.toml`
-and `autoconfig.toml`, `bookmarks.toml`, `quickmarks`, `history.sqlite`, `sessions/`,
-`userscripts/`, `greasemonkey/`, `ermine.log`, and Chromium's profile (cookies, storage,
-cache) under `cache/`. It is not XDG. Upgrades never touch it.
+and `autoconfig.toml`, `bookmarks.toml`, `quickmarks`, `store.db` (history and sessions,
+encrypted; the key is in your keychain), `userscripts/`, `greasemonkey/`, `ermine.log`, and
+Chromium's profile (cookies, storage, cache) under `cache/`. It is not XDG. Upgrades never
+touch it, except that 2.0's first start moves a plain `history.sqlite` and `sessions/`
+into `store.db`. To take it to another Mac, see
+[SECURITY.md](SECURITY.md#moving-to-a-new-mac).
 
 ## Uninstalling
 
@@ -163,6 +177,7 @@ macOS:
 ```sh
 rm -rf /Applications/Ermine.app ~/.local/bin/ermine ~/.local/bin/ermine-cli
 security delete-identity -c ermine-codesign   # the signing identity, if you want it gone
+security delete-generic-password -s dev.dhishumb.ermine -a db-key   # the store's key
 ```
 
 Linux:

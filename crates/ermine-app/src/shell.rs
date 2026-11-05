@@ -916,7 +916,7 @@ impl Shell {
             cmd_history: Vec::new(),
             history_pos: None,
             completion_requested: false,
-            history: History::open(crate::ermine_dir().join("history.sqlite")),
+            history: History::open(),
             prompts: VecDeque::new(),
             active_prompt: None,
             prompt_save: false,
@@ -1557,6 +1557,13 @@ impl Shell {
                         false
                     }
                 });
+        // A closed store (no key, a key that does not open it) is never replaced by a
+        // plain-text one: say so, with the way out.
+        if let Err(e) = crate::store::key() {
+            self.core
+                .config_warnings
+                .push(format!("History and sessions are off: {e}"));
+        }
         let url = explicit_url.unwrap_or_else(|| self.start_page());
         if restored || self.open_tab(&url, false, 0) {
             // Every further URL gets its own tab, in order, the last one current (as

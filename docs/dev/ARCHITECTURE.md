@@ -721,8 +721,20 @@ sequenceDiagram
 
 ## Subsystems
 
-**History** (`history.rs`): SQLite with qutebrowser's schema, so an existing
-`history.sqlite` can be copied over. All database work happens on one worker thread;
+**The store** (`store.rs`): `store.db`, SQLCipher 4 under a raw 32-byte key from the
+keychain (`load_key`/`create_key`, account rule `account_for`, test overrides refused for
+the real account in `choose_keyring`). `store::init_in_background` runs `init` once on a
+thread of its own, started in `main` after `execute_process` and overlapping CEF's start
+(`store::key` waits for it; the history worker and the session restore are its first
+callers): `prepare` unlocks (never a new key over a store), migrates a
+plain `history.sqlite` (`migrate_history`: `sqlcipher_export` into an empty store, else a
+merge in one transaction; `Step` marks the points a crash may fall between) and session
+files, and reseals the key to the recovery recipient. `store::connect` gives each thread
+its own connection (WAL); the main thread keeps one for sessions (`store::sessions`).
+`store::cli` is `ermine store ...`, run from `handle_cli_flags`.
+
+**History** (`history.rs`): qutebrowser's schema in the store, so a qutebrowser
+`history.sqlite` copied in is migrated. All database work happens on one worker thread;
 `History::open` starts it and the worker sends the completion table as
 `UserEvent::HistoryLoaded`. The main thread keeps an in-memory copy for completion and the
 start page and never touches the database; `visit` and `set_title` update the copy and
@@ -742,7 +754,8 @@ answer is in (`retention_answer`) and logs a line per site. The startup sweep
 (`retention_start`) waits for the history and the first tab, and seeds each history
 site's clock with its last visit.
 
-**Sessions** (`session.rs`): TOML under `~/.ermine/sessions/`. `Shell::snapshot_session`
+**Sessions** (`session.rs`): TOML documents in the store's `ErmineSessions` table
+(`store::sessions`); a `sessions/*.toml` file is taken in. `Shell::snapshot_session`
 builds a `Session`; `_autosave` is written on quit when `auto_save.session` is set, and
 periodically by `autosave_tick` (`shell/extra.rs`). A tab with several panes adds
 `panes`, `focused`, `layout`, `ratio` and `masters`; a single-pane tab is written as 0.25

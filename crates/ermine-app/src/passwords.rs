@@ -283,7 +283,7 @@ fn parts(login: &Login) -> Result<Parts, String> {
 }
 
 #[cfg_attr(target_os = "macos", allow(dead_code))]
-mod secret_tool {
+pub(crate) mod secret_tool {
     use super::*;
     use ermine_core::passwords::{APP, ATTR_APP, ATTR_ORIGIN, ATTR_USER};
     use std::io::{Read, Write};
@@ -305,7 +305,7 @@ mod secret_tool {
     }
 
     /// Run `tool args`, `input` on its stdin: (exit success, stdout, stderr).
-    fn run(
+    pub(crate) fn run(
         tool: &str,
         args: &[String],
         input: Option<&str>,
@@ -458,7 +458,7 @@ mod secret_tool {
 }
 
 #[cfg(target_os = "macos")]
-mod keychain {
+pub(crate) mod keychain {
     //! Security.framework's SecItem calls on Keychain internet passwords, with the bits of
     //! CoreFoundation they need, as raw FFI (no crate binds them yet in this workspace).
     use super::*;
@@ -539,6 +539,8 @@ mod keychain {
     unsafe extern "C" {
         static kSecClass: CFTypeRef;
         static kSecClassInternetPassword: CFTypeRef;
+        static kSecClassGenericPassword: CFTypeRef;
+        static kSecAttrService: CFTypeRef;
         static kSecAttrServer: CFTypeRef;
         static kSecAttrProtocol: CFTypeRef;
         static kSecAttrProtocolHTTP: CFTypeRef;
@@ -900,6 +902,167 @@ mod keychain {
         // SAFETY: a valid query naming one item reference.
         let st = unsafe {
             q.own(kSecMatchItemList, array(&[it.0]));
+            SecItemDelete(q.as_ptr())
+        };
+        if st == 0 {
+            Ok(true)
+        } else {
+            Err(status_text(st))
+        }
+    }
+
+    // Generic passwords: the store's key (`store.rs`), service and account, as raw bytes.
+    // They go into the default keychain (the login keychain: never synced to iCloud;
+    // its ACL names the program that made the item, so Ermine is signed with one stable
+    // identity) or, for tests, the keychain file given.
+
+    /// Whether Keychain calls of this process may show a dialog (`ermine store` run
+    /// headless turns them off: a call that would ask fails at once instead).
+    pub fn set_interaction(allowed: bool) {
+        // SAFETY: a plain call on a process-wide setting.
+        unsafe { SecKeychainSetUserInteractionAllowed(allowed as u8) };
+    }
+
+    /// Whether an error from these calls means "only a dialog would have given access"
+    /// (interaction not allowed, or the access check failed without one).
+    pub fn needs_prompt(err: &str) -> bool {
+        err.ends_with("(-25308)") || err.ends_with("(-25293)")
+    }
+
+    /// A query for one generic password, limited to the test keychain when one is given.
+    fn generic_query(kc: Option<&Path>, service: &str, account: &str) -> Result<Dict, String> {
+        let mut q = Dict::new();
+        // SAFETY: the Security constants are valid CFStrings for the process.
+        unsafe {
+            q.set(kSecClass, kSecClassGenericPassword);
+            q.own(kSecAttrService, string(service));
+            q.own(kSecAttrAccount, string(account));
+            if let Some(path) = kc {
+                let k = test_keychain(path)?;
+                q.own(kSecMatchSearchList, array(&[k]));
+            }
+        }
+        Ok(q)
+    }
+
+    /// The item's bytes, None when there is no such item.
+    pub fn generic_get(
+        kc: Option<&Path>,
+        service: &str,
+        account: &str,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let mut q = generic_query(kc, service, account)?;
+        let mut out: CFTypeRef = std::ptr::null();
+        // SAFETY: a valid query; `out` receives a CFData we own.
+        let st = unsafe {
+            q.set(kSecReturnData, kCFBooleanTrue);
+            q.set(kSecMatchLimit, kSecMatchLimitOne);
+            SecItemCopyMatching(q.as_ptr(), &mut out)
+        };
+        if st == ERR_NOT_FOUND {
+            return Ok(None);
+        }
+        if st != 0 {
+            return Err(status_text(st));
+        }
+        let out = Cf(out);
+        // SAFETY: type-checked CFData; its bytes are copied out before it is released.
+        unsafe {
+            if CFGetTypeID(out.0) != CFDataGetTypeID() {
+                return Err("Keychain: an unexpected answer".into());
+            }
+            Ok(Some(
+                std::slice::from_raw_parts(
+                    CFDataGetBytePtr(out.0),
+                    CFDataGetLength(out.0) as usize,
+                )
+                .to_vec(),
+            ))
+        }
+    }
+
+    /// The item (a reference we own), None when there is none.
+    fn generic_item(kc: Option<&Path>, service: &str, account: &str) -> Result<Option<Cf>, String> {
+        let mut q = generic_query(kc, service, account)?;
+        let mut out: CFTypeRef = std::ptr::null();
+        // SAFETY: a valid query; `out` receives an item reference we own.
+        let st = unsafe {
+            q.set(kSecReturnRef, kCFBooleanTrue);
+            q.set(kSecMatchLimit, kSecMatchLimitOne);
+            SecItemCopyMatching(q.as_ptr(), &mut out)
+        };
+        match st {
+            0 => Ok(Some(Cf(out))),
+            ERR_NOT_FOUND => Ok(None),
+            _ => Err(status_text(st)),
+        }
+    }
+
+    /// Keep `bytes` as the item, replacing what it held.
+    pub fn generic_set(
+        kc: Option<&Path>,
+        service: &str,
+        account: &str,
+        label: &str,
+        bytes: &[u8],
+    ) -> Result<(), String> {
+        let secret = data(bytes);
+        if let Some(it) = generic_item(kc, service, account)? {
+            let mut q = Dict::new();
+            let mut attrs = Dict::new();
+            // SAFETY: valid dictionaries of live CF objects.
+            let st = unsafe {
+                q.set(kSecClass, kSecClassGenericPassword);
+                q.own(kSecMatchItemList, array(&[it.0]));
+                if let Some(path) = kc {
+                    q.own(kSecMatchSearchList, array(&[test_keychain(path)?]));
+                }
+                attrs.set(kSecValueData, secret.0);
+                SecItemUpdate(q.as_ptr(), attrs.as_ptr())
+            };
+            return if st == 0 {
+                Ok(())
+            } else {
+                Err(status_text(st))
+            };
+        }
+        let mut a = Dict::new();
+        // SAFETY: as above; the item goes into the test keychain when one is set.
+        let st = unsafe {
+            a.set(kSecClass, kSecClassGenericPassword);
+            a.own(kSecAttrService, string(service));
+            a.own(kSecAttrAccount, string(account));
+            a.own(kSecAttrLabel, string(label));
+            a.own(
+                kSecAttrComment,
+                string("Made by Ermine; encrypts its store"),
+            );
+            a.set(kSecValueData, secret.0);
+            if let Some(path) = kc {
+                a.set(kSecUseKeychain, test_keychain(path)?);
+            }
+            SecItemAdd(a.as_ptr(), std::ptr::null_mut())
+        };
+        if st == 0 {
+            Ok(())
+        } else {
+            Err(status_text(st))
+        }
+    }
+
+    /// Delete the item; false when there was none.
+    pub fn generic_delete(kc: Option<&Path>, service: &str, account: &str) -> Result<bool, String> {
+        let Some(it) = generic_item(kc, service, account)? else {
+            return Ok(false);
+        };
+        let mut q = Dict::new();
+        // SAFETY: a valid query naming one item reference.
+        let st = unsafe {
+            q.set(kSecClass, kSecClassGenericPassword);
+            q.own(kSecMatchItemList, array(&[it.0]));
+            if let Some(path) = kc {
+                q.own(kSecMatchSearchList, array(&[test_keychain(path)?]));
+            }
             SecItemDelete(q.as_ptr())
         };
         if st == 0 {

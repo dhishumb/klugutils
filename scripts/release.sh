@@ -138,7 +138,8 @@ scripts/install.sh --help).
 
 macOS signing: install.sh signs Ermine.app with a self-signed identity,
 'ermine-codesign', so privacy grants (Downloads, camera, microphone) survive
-upgrades. The first install creates it in your login keychain, and macOS asks
+upgrades. The first install creates it in your login keychain (its key usable by
+codesign only, never -A), and macOS asks
 once for your login password to trust it; later installs reuse it without asking.
 ERMINE_SKIP_CODESIGN=1 leaves the bundle unsigned. Check the signature with
 

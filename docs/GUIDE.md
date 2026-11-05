@@ -395,8 +395,10 @@ cannot get a login of another site.
 
 ## History
 
-Every page you visit outside private windows goes into `~/.ermine/history.sqlite`
-(qutebrowser's schema). `:open` completion searches it; `Sh` (`:history`) shows it at
+Every page you visit outside private windows goes into the encrypted store,
+`~/.ermine/store.db` (qutebrowser's schema, under a key in your keychain;
+[SECURITY.md](SECURITY.md#data-at-rest)). A qutebrowser `history.sqlite` copied into
+`~/.ermine/` is moved in at the next start. `:open` completion searches it; `Sh` (`:history`) shows it at
 `ermine://history`; `:history-clear` empties it. `completion.web_history.exclude` keeps
 URLs out of the completion.
 
@@ -410,7 +412,7 @@ See [Forgetting sites](CONFIG.md#forgetting-sites).
 
 | Command | Does |
 |---|---|
-| `:session-save [NAME]` (`:w`) | save the windows, tabs and panes to `~/.ermine/sessions/NAME.toml` |
+| `:session-save [NAME]` (`:w`) | save the windows, tabs and panes as NAME, in the encrypted store (a `sessions/NAME.toml` you write is taken in) |
 | `:session-load NAME` | open a saved session; `-c` closes the current windows first |
 | `:session-delete NAME` | delete one |
 | `:quit --save` (`ZZ`, `:wq`) | save, then quit |

@@ -178,7 +178,8 @@ impl Captured {
 }
 
 /// The sites never asked about (`N` at the save prompt, `:password-never`): one origin per
-/// line in the home directory's `passwords-never`, in the order they were added.
+/// line, in the order they were added; kept in the encrypted store under `passwords-never`
+/// (a file of that name in the home directory before 2.0).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Never(Vec<String>);
 

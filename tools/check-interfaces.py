@@ -32,9 +32,9 @@ Checks:
   8. unsupported  every `(setting, value)` in config.rs's `UNSUPPORTED_VALUES` (qutebrowser
                   values Ermine refuses) names a setting, and a paragraph of INTERFACES.md
                   names both.
-  9. ermine flags the flags `ermine` handles (the `match` in main.rs's `handle_cli_flags`
-                  and the `a == "-f"` tests) against INTERFACES.md's usage block and the
-                  `--help` text.
+  9. ermine flags the flags and subcommands (`store`) `ermine` handles (the `match` in
+                  main.rs's `handle_cli_flags` and the `a == "-f"` tests) against
+                  INTERFACES.md's usage block and the `--help` text.
 """
 
 import ast
@@ -529,6 +529,10 @@ def code_app_flags():
         m = re.match(r"^  (-\S.*?)(?:\s{2,}|$)", line)
         if m:
             helped.update(f.strip() for f in m[1].split(","))
+        # A subcommand (`  store VERB ...`): its first word.
+        m = re.match(r"^  ([a-z][\w-]*)\s", line)
+        if m:
+            helped.add(m[1])
     return flags, helped
 
 
@@ -852,7 +856,13 @@ def check_app_flags(docs):
     documented = set()
     for line in block.split("\n"):
         if line.strip().startswith("ermine"):
-            documented.update(re.findall(r"(?<![\w-])--?[A-Za-z][\w-]*", line))
+            # A subcommand (`ermine store export FILE [--json]`) documents `store`; its
+            # own flags are the subcommand's, not `ermine`'s.
+            m = re.match(r"ermine ([a-z][\w-]*)\b", line.strip())
+            if m:
+                documented.add(m[1])
+            else:
+                documented.update(re.findall(r"(?<![\w-])--?[A-Za-z][\w-]*", line))
     for where, names in ((INTERFACES, documented), (f"{MAIN_RS} --help", helped)):
         for n in sorted(names - flags):
             out.append(f"{where} documents the ermine flag `{n}`, which main.rs does not handle")

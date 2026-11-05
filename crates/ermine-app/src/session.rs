@@ -1,5 +1,8 @@
-//! Sessions: the open tabs saved to `~/.ermine/sessions/<name>.toml` and restored later.
-//! TOML rather than qutebrowser's YAML (same information; an importer can come later).
+//! Sessions: the open tabs saved by name and restored later. Since 2.0 they live in the
+//! encrypted store (`store::sessions`, one TOML document per name); a
+//! `sessions/<name>.toml` file (from an older Ermine, or written by hand) is moved into
+//! the store on the next start or session command. TOML rather than qutebrowser's YAML
+//! (same information; an importer can come later).
 //!
 //! A tab with one pane is written as before panes existed (`url`, `title`, `pinned`), so
 //! older sessions load unchanged and older Ermines read newer sessions as the focused
@@ -11,8 +14,6 @@
 //! height}`: the outer position and the inner size in logical pixels), for the first
 //! window at the top level and for the others in their `[[windows]]` entry. Files without
 //! it load as before, and older Ermines ignore it.
-
-use std::path::PathBuf;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Session {
@@ -151,15 +152,8 @@ impl SessionTab {
     }
 }
 
-pub fn dir() -> PathBuf {
-    crate::ermine_dir().join("sessions")
-}
-
-pub fn path(name: &str) -> PathBuf {
-    dir().join(format!("{name}.toml"))
-}
-
-/// Session names are file stems: no separators, no hidden files.
+/// Session names: no separators, no hidden files (they were file stems before 2.0, and a
+/// `sessions/<name>.toml` is still taken in).
 pub fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('.')
@@ -169,26 +163,14 @@ pub fn valid_name(name: &str) -> bool {
 }
 
 pub fn list() -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let p = e.path();
-            (p.extension().and_then(|x| x.to_str()) == Some("toml"))
-                .then(|| p.file_stem()?.to_str().map(str::to_string))
-                .flatten()
-        })
-        .collect();
-    names.sort();
-    names
+    crate::store::sessions::list()
 }
 
 pub fn exists(name: &str) -> bool {
-    path(name).is_file()
+    crate::store::sessions::exists(name)
 }
 
-/// The session as TOML text (what `save` writes, minus the header comment).
+/// The session as TOML text (what `save` keeps).
 pub fn to_text(session: &Session) -> String {
     let mut doc = toml::Table::new();
     doc.insert(
@@ -220,16 +202,7 @@ pub fn to_text(session: &Session) -> String {
 }
 
 pub fn save(name: &str, session: &Session) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir())?;
-    let text = format!(
-        "# Ermine session: {} tab(s). Restore with :session-load {name}\n{}",
-        session.tabs.len(),
-        to_text(session)
-    );
-    // Write then rename so a crash never leaves a half-written session.
-    let tmp = path(&format!(".{name}.tmp"));
-    std::fs::write(&tmp, text)?;
-    std::fs::rename(tmp, path(name))
+    crate::store::sessions::save(name, session)
 }
 
 fn tabs_to_toml(tabs: &[SessionTab]) -> Vec<toml::Value> {
@@ -339,8 +312,7 @@ fn tab_from_toml(t: &toml::Table) -> SessionTab {
 }
 
 pub fn load(name: &str) -> Result<Session, String> {
-    let text = std::fs::read_to_string(path(name)).map_err(|e| format!("Session {name}: {e}"))?;
-    from_text(&text).map_err(|e| format!("Session {name}: {e}"))
+    crate::store::sessions::load(name)
 }
 
 /// Parse a session file's text (what `to_text` writes, or any older version of it).
@@ -380,7 +352,7 @@ pub fn from_text(text: &str) -> Result<Session, String> {
 }
 
 pub fn delete(name: &str) -> std::io::Result<()> {
-    std::fs::remove_file(path(name))
+    crate::store::sessions::delete(name)
 }
 
 #[cfg(test)]

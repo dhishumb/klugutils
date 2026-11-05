@@ -1,6 +1,6 @@
-//! Session files (`~/.ermine/sessions/*.toml`). The parser lives in the app crate,
-//! which links CEF; `session.rs` itself needs only `toml` and `crate::ermine_dir`, so it
-//! is compiled in here as a module. Each restored tab is rebuilt as the core pane model
+//! Session documents (in the store, or `~/.ermine/sessions/*.toml`). The parser lives in
+//! the app crate, which links CEF; `session.rs` itself needs only `toml` and
+//! `crate::store::sessions` (a stub here), so it is compiled in here as a module. Each restored tab is rebuilt as the core pane model
 //! the shell makes of it (`open_session_tab`) and laid out.
 //!
 //! Invariants: nothing panics; what Ermine writes it reads back and writes the same again.
@@ -14,9 +14,33 @@ mod session;
 use ermine_core::panes::{Layout, NewPosition, Rect, Tab};
 use libfuzzer_sys::fuzz_target;
 
-/// What `session.rs` calls for its directory; never used by the functions fuzzed here.
-fn ermine_dir() -> std::path::PathBuf {
-    std::env::temp_dir()
+/// What `session.rs` keeps sessions in (the encrypted store since 2.0); never used by the
+/// functions fuzzed here.
+#[allow(dead_code)]
+mod store {
+    pub mod sessions {
+        use crate::session::Session;
+
+        pub fn list() -> Vec<String> {
+            Vec::new()
+        }
+
+        pub fn exists(_: &str) -> bool {
+            false
+        }
+
+        pub fn save(_: &str, _: &Session) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        pub fn load(name: &str) -> Result<Session, String> {
+            Err(format!("Session {name}: no store in the fuzzer"))
+        }
+
+        pub fn delete(_: &str) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 }
 
 fn restore(saved: &session::SessionTab) {

@@ -38,6 +38,7 @@ mod session;
 mod shell;
 mod site_settings;
 mod spellcheck;
+mod store;
 mod tracking;
 mod ui;
 mod upgrade;
@@ -237,9 +238,13 @@ fn handle_cli_flags() {
             std::process::exit(0);
         }
         Some("--check-config") => std::process::exit(check_config()),
+        Some("store") => {
+            let args: Vec<String> = std::env::args().skip(2).collect();
+            std::process::exit(store::cli::run(&args));
+        }
         Some("--help" | "-h") => {
             println!(
-                "ermine {VERSION}\n\nusage: ermine [-f] [URL...] [:command ...]\n\n  -f, --foreground  stay attached to the terminal (default: run in the background,\n                    log to ~/.ermine/ermine.log)\n  -V, --version     print the version\n  --check-config    check config.toml and autoconfig.toml (deprecated and unknown\n                    names, bad values and bindings); exit 1 if anything is listed\n  -h, --help        print this help\n\n\
+                "ermine {VERSION}\n\nusage: ermine [-f] [URL...] [:command ...]\n\n  -f, --foreground  stay attached to the terminal (default: run in the background,\n                    log to ~/.ermine/ermine.log)\n  -V, --version     print the version\n  --check-config    check config.toml and autoconfig.toml (deprecated and unknown\n                    names, bad values and bindings); exit 1 if anything is listed\n  -h, --help        print this help\n  store VERB        the encrypted store (history, sessions): status, export FILE,\n                    import FILE [--replace], seal [--check], recover, unlock\n                    (`ermine store` lists them)\n\n\
                  While Ermine runs, `ermine URL` opens the URL in it.\n\
                  ERMINE_DIR overrides the home directory (default ~/.ermine).\n\
                  RUST_LOG=ermine=debug traces keys, modes and commands."
@@ -531,6 +536,17 @@ fn main() {
     }
     // $VISUAL/$EDITOR/$PATH from the login shell for a Dock launch (`editor.command`).
     process::read_login_env();
+    // The encrypted store (history, sessions): its key from the keyring, a plain history
+    // or session files moved in. Closed (and said so in the statusbar) when that fails.
+    // On a thread, overlapping CEF's start; the history worker and the session restore
+    // wait for it (`store::key`).
+    store::init_in_background();
+    let forgot =
+        store::forget_chromium_history(&ermine_dir().join("cache").join("cef").join("default"));
+    tracing::debug!(
+        files = forgot,
+        "store: Chromium's own history files deleted"
+    );
 
     // 4. winit event loop with a user-event channel for CEF wake-ups.
     let event_loop = {

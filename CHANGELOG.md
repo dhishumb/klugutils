@@ -9,6 +9,64 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Changed
+
+- Your browsing history and sessions were plain files anyone with the disk could read:
+  `history.sqlite`, a plain SQLite file (0644, in a 0700 directory), and
+  `sessions/*.toml`; a work machine's scanners flag exactly that. They now live in one
+  encrypted file, `~/.ermine/store.db` (SQLCipher 4, CommonCrypto on macOS; a random
+  32-byte key in the login keychain, service `dev.dhishumb.ermine`, account `db-key`, or
+  in the Secret Service on Linux; no key file). The first start moves the plain history
+  and session files in (`sqlcipher_export`, an integrity check and the row counts, the copy
+  opened with the key read back from the keychain) and only then deletes them with their
+  `-wal`/`-shm`; a crash halfway leaves the plain file and the next start finishes; the
+  log gives counts only. The never-save list for passwords (`passwords-never`) moves in
+  too. Without a readable key the store stays closed for the run (history and sessions
+  off, the statusbar says why and how to restore it); Ermine never falls back to plain
+  text and never makes a new key over an existing store. Reading and writing cost little:
+  loading 5000 visits takes 6 ms instead of 3 ms, on the history thread, and the store
+  opens on a thread of its own while Chromium starts, so the first page is not later.
+- Chromium kept a history of its own in the profile (`cache/cef/default/History`, plain
+  SQLite with every URL and title, plus `Top Sites`, `Favicons` and the predictor's
+  table), which Ermine never used. It is turned off (`history.saving_disabled`), and those
+  files are deleted at every start, so what earlier versions let it record goes too.
+
+### Added
+
+- `ermine store status|export|import|seal|recover|unlock`, the same verbs as the other
+  dhishumb tools, for moving to a new Mac and for a lost keychain item. `export FILE`
+  writes a copy under a passphrase you type (12 characters or more, asked twice, never on
+  the command line); `import FILE` re-encrypts it under this Mac's key (refused while
+  Ermine runs, and over a store with data unless `--replace`, which keeps the old one as
+  `store.db.before-import-<UTC stamp>`). With a recovery key in
+  `~/.config/dhishumb/recovery.pub`, every start seals the store key to it
+  (`db-key.age`); `seal` does it now, `seal --check` reports it, and `recover` puts the
+  key back into a new Mac's keychain from the recovery secret. `unlock` reads the key in
+  the foreground: macOS asks once for every new build, and `install.sh` runs it right
+  after installing so the dialog comes then. Exit codes 0, 1, 2 and `--json` everywhere;
+  `docs/INTERFACES.md` lists the lines.
+
+### Security
+
+- `install.sh` created the `ermine-codesign` identity with `-A` and `-T
+  /usr/bin/security`, so any program could sign with it, and the Keychain trusts what it
+  signs. It now imports the key for `codesign` only. An identity made by an earlier
+  install keeps working; narrow its key's access to codesign in Keychain Access once.
+
+### Upgrading
+
+- `history.sqlite` and `sessions/<name>.toml` are gone after the first start: a userscript
+  or tool that read `history.sqlite` (or copied it to qutebrowser) finds nothing; there is
+  no plain-text history any more. A session file you edit by hand or drop into
+  `sessions/` is still taken in (and deleted) at the next start or session command, so
+  write one there to load it; Ermine no longer writes them. `install.sh --upgrade` reads
+  either kind when it restarts Ermine. An older Ermine started after 2.0 sees no history
+  and no sessions (it does not read `store.db`), and its plain `history.sqlite` is merged
+  in by the next 2.0 start.
+- Moving to a new Mac: Migration Assistant brings the keychain and the store opens; a Mac
+  set up afresh does not, so run `ermine store export FILE` before, or set up a recovery
+  key. The Chromium profile (cookies, site sign-ins) does not move either way.
+
 ## [1.18.2] — 2026-11-05
 
 ### Fixed
