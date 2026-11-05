@@ -2,7 +2,16 @@
 
 Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedback.
 
-## State (2026-11-03)
+## State (2026-11-04)
+
+- **1.17.0 published and installed** (2026-11-04, v1.17.0 = c7038d9): Ermine's page JS in
+  the isolated world `ermine` (`shell/world.rs`: `Doc {session, frame}`, `world_eval`/
+  `world_call` via `Page.createIsolatedWorld` context ids cached per frame, never
+  `Runtime.enable`); console signals keyed per run (`world::keyed`/`signal`); only
+  `farble.js`, `clip.js`, greasemonkey, RPC `js.eval` and the viewer probe stay in the page
+  world. Same-site cross-origin frames reachable (hints, frame-focus, scroll, gI, caret).
+  Fixtures `tamper.html`, `frame-site.html`. megabox 194/194 vk+gl. Building:
+  `bookmark-jump` (labelled bookmark picker), merging 1.17.0.
 
 - **1.16.0 published and installed** (2026-11-04, v1.16.0 = 705a752): saved passwords
   (`passwords.rs` Keychain FFI / `secret-tool`, `shell/passwords.rs`, `js/passwords.js` in
