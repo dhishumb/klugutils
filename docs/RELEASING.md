@@ -53,7 +53,11 @@ private repository spends no Actions minutes and nothing waits for it). Before t
 on this machine: `cargo fmt --check`, `cargo clippy -p ermine-core -p ermine-rpc -p
 ermine-cli -p ermine-extras -p ermine-app -p xtask --all-targets -- -D warnings` (ermine-app
 has been warning-free since 1.5), `cargo test -p ermine-core -p ermine-app -p ermine-rpc -p
-ermine-extras -p xtask` and the audit above. On `megabox`, from the release commit: `cargo xtask bundle && tests/smoke.sh`,
+ermine-extras -p xtask`, the interface audit above and `scripts/audit.sh` (`cargo audit
+--deny warnings`: no RustSec vulnerability, and no unmaintained, unsound or yanked crate
+except the ones `.cargo/audit.toml` ignores, each with a one-line reason there and in
+`docs/SECURITY.md`; a new advisory is fixed with `cargo update` or a replaced crate before
+the release, not ignored by default). On `megabox`, from the release commit: `cargo xtask bundle && tests/smoke.sh`,
 then `VK_DRIVER_FILES=/nonexistent tests/smoke.sh` for the GL path (`SMOKE_DISPLAY=:98`
 when `:99` is taken). `docs/dev/TESTING.md` describes them.
 

@@ -55,7 +55,8 @@ def desc_for(name, desc):
 # have, `content.javascript.jit`, `content.viewer.*`, `content.tracking_params`,
 # `content.fingerprinting`,
 # `content.https_upgrade`, `tabs.discard.*`, `extras.enabled`,
-# `chromium.update_check.enabled`, `content.retention.*`, `window.fullscreen`,
+# `chromium.components.enabled`, `chromium.update_check.enabled`, `content.retention.*`,
+# `window.fullscreen`,
 # `colors.theme`, `content.safety.*` and `passwords.save`); same shape as configdata.yml
 # entries.
 EXTRA = {
@@ -164,6 +165,10 @@ EXTRA = {
     "extras.enabled": {
         "type": "Bool", "default": True, "restart": True,
         "desc": "Start the `ermine-extras` script that ships with Ermine once the first tab exists, as a `startup` entry would be: it adds `:jump` (a fuzzy picker over every tab, pane and bookmark), `:prs` (your open pull requests, through `gh`) and `:term` (a terminal in the local clone of the GitHub repository on the page), bound to `<Space>o`, `<Space>p` and `<Space>T` where those keys are free. Skipped when a `startup` entry runs an `ermine-extras` of its own. Its configuration is `extras.toml` in the Ermine home directory. Applies at the next start.",
+    },
+    "chromium.components.enabled": {
+        "type": "Bool", "default": False, "restart": True,
+        "desc": "Let Chromium's component updater ask Google (`update.googleapis.com`) at every start for the components Chrome downloads after it is installed: Widevine (DRM video, needed by Netflix, Spotify's web player and the like), the certificate revocation list (CRLSet), Certificate Transparency's log list, and about twenty more. Off (the default since 2.0.0), nothing is asked and nothing downloaded: Chromium uses what it was built with, which is as fresh as Ermine's CEF, and DRM video does not play. Applies at the next start.",
     },
     "chromium.update_check.enabled": {
         "type": "Bool", "default": True,

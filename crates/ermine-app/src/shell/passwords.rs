@@ -407,10 +407,10 @@ impl Shell {
                 move |s, r| match r {
                     Ok(Some(old)) if old.expose() == pass.expose() => {
                         if manual {
-                            s.info(format!(
-                                "The password for {} is saved already",
-                                shown_user(&login)
-                            ));
+                            s.info_unlogged(
+                                "passwords: saved already",
+                                format!("The password for {} is saved already", shown_user(&login)),
+                            );
                         }
                     }
                     Ok(_) => s.ask_save(login, pass, true),
@@ -464,11 +464,14 @@ impl Shell {
                                 s.passwords.logins.sort();
                             }
                             s.reload_password_pages();
-                            s.info(format!(
-                                "{} the password for {} on {host}",
-                                if update { "Updated" } else { "Saved" },
-                                shown_user(&login)
-                            ));
+                            s.info_unlogged(
+                                "passwords: saved",
+                                format!(
+                                    "{} the password for {} on {host}",
+                                    if update { "Updated" } else { "Saved" },
+                                    shown_user(&login)
+                                ),
+                            );
                         }
                         Err(e) => s.error(format!("Passwords: saving: {e}")),
                     },
@@ -577,10 +580,10 @@ impl Shell {
             move |s, r| match r {
                 Ok(Some(pass)) => s.send_fill(pane, session, login, pass, false),
                 Ok(None) => {
-                    s.error(format!(
-                        "The login for {} is no longer saved",
-                        shown_user(&login)
-                    ));
+                    s.error_unlogged(
+                        "passwords: no longer saved",
+                        format!("The login for {} is no longer saved", shown_user(&login)),
+                    );
                     s.passwords.loaded = false;
                 }
                 Err(e) => s.error(format!("Passwords: {e}")),
@@ -614,7 +617,10 @@ impl Shell {
                     pw::host(&login.origin)
                 )),
                 Ok("no form") | Ok("nothing") | Ok("") => s.error("No login fields to fill".into()),
-                Ok(what) => s.info(format!("Filled the {what} for {}", shown_user(&login))),
+                Ok(what) => s.info_unlogged(
+                    "passwords: filled",
+                    format!("Filled the {what} for {}", shown_user(&login)),
+                ),
                 Err(e) => s.error(format!("password-fill: {e}")),
             },
         );
@@ -685,16 +691,22 @@ impl Shell {
                 s.passwords.logins.retain(|x| x != &login);
                 s.reload_password_pages();
                 match r {
-                    Ok(true) => s.info(format!(
-                        "Deleted the saved login {} on {}",
-                        shown_user(&login),
-                        pw::host(&login.origin)
-                    )),
-                    Ok(false) => s.error(format!(
-                        "No saved login {} on {}",
-                        shown_user(&login),
-                        pw::host(&login.origin)
-                    )),
+                    Ok(true) => s.info_unlogged(
+                        "passwords: deleted",
+                        format!(
+                            "Deleted the saved login {} on {}",
+                            shown_user(&login),
+                            pw::host(&login.origin)
+                        ),
+                    ),
+                    Ok(false) => s.error_unlogged(
+                        "passwords: nothing to delete",
+                        format!(
+                            "No saved login {} on {}",
+                            shown_user(&login),
+                            pw::host(&login.origin)
+                        ),
+                    ),
                     Err(e) => s.error(format!("Passwords: deleting: {e}")),
                 }
             },

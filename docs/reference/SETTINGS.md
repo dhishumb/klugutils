@@ -3309,6 +3309,14 @@ Start the `ermine-extras` script that ships with Ermine once the first tab exist
 
 ## chromium
 
+### chromium.components.enabled
+
+Let Chromium's component updater ask Google (`update.googleapis.com`) at every start for the components Chrome downloads after it is installed: Widevine (DRM video, needed by Netflix, Spotify's web player and the like), the certificate revocation list (CRLSet), Certificate Transparency's log list, and about twenty more. Off (the default since 2.0.0), nothing is asked and nothing downloaded: Chromium uses what it was built with, which is as fresh as Ermine's CEF, and DRM video does not play. Applies at the next start.
+
+- Type: `Bool`
+- Default: `false`
+- Needs a restart
+
 ### chromium.update_check.enabled
 
 Once a day, some seconds after the first page has loaded, ask Google's version history API (`versionhistory.googleapis.com`, a request of under a kilobyte) which Chrome stable releases for this platform are newer than the Chromium Ermine runs on. When there are, the statusbar says so once a day (a security update of the same major, or a newer major) and `ermine://version` shows the latest stable release: the cue to update Ermine, or to ask for a release that carries it. Nothing else is sent; the answer is kept in `cache/chromium-check.json`. Failures (offline, a timeout) are logged at debug level only.

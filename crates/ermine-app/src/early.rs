@@ -29,6 +29,8 @@ pub struct Early {
     pub process_model: String,
     /// `qt.chromium.low_end_device_mode`: auto | always | never.
     pub low_end: String,
+    /// `chromium.components.enabled`: Chromium's component updater may call Google.
+    pub components: bool,
 }
 
 static EARLY: OnceLock<Early> = OnceLock::new();
@@ -61,6 +63,50 @@ pub const DISABLED_FEATURES: &str =
 /// CEF never reports.
 pub const LEAN_SWITCHES: &[&str] = &["disable-stack-profiler"];
 
+/// Switches that keep Chromium's own background services from calling Google (or any
+/// host) unasked; docs/SECURITY.md ("What leaves your computer") lists what each stopped,
+/// measured with a net log behind a refusing proxy. Ermine's own downloads (the safety
+/// lists, the update check, block lists) are CEF `URLRequest`s and not affected.
+/// - `disable-background-networking`: the umbrella switch (variations seed, component
+///   and extension updates, Safe Browsing list updates, translate ranking, the network
+///   time and other startup fetches of the Chrome layer);
+/// - `disable-domain-reliability`: the network error reports to Google's collectors;
+/// - `disable-client-side-phishing-detection`: Chromium's phishing classifier and its
+///   model download (Ermine checks pages itself, `content.safety`);
+/// - `disable-breakpad`: no crash dump collection (CEF ships no crash reporter config,
+///   so none was uploaded; this keeps it so);
+/// - `disable-sync`, `no-first-run`, `no-default-browser-check`, `disable-default-apps`:
+///   Chrome-layer services with no use in Ermine.
+pub const QUIET_SWITCHES: &[&str] = &[
+    "disable-background-networking",
+    "disable-domain-reliability",
+    "disable-client-side-phishing-detection",
+    "disable-breakpad",
+    "disable-sync",
+    "no-first-run",
+    "no-default-browser-check",
+    "disable-default-apps",
+];
+
+/// Chromium features Ermine turns off because they call out (`--disable-features`; each
+/// name is one of this CEF's, checked against the framework's strings):
+/// - `NetworkTimeServiceQuerying`: the clock check against `clients2.google.com/time`
+///   (1.18.2 asked it at every start);
+/// - `AimEnabled`, `AimServerEligibilityEnabled`, `AimServerRequestOnStartupEnabled`:
+///   Chrome's "AI Mode", whose eligibility check fetched `www.google.com/async/folae` at
+///   every start (Ermine has no omnibox to show it in);
+/// - `PreconnectToSearch`: a connection to the default search engine at start;
+/// - `OptimizationHints`, `OptimizationTargetPrediction`: the optimization guide's hints
+///   per visited page and its model downloads;
+/// - `Translate`: page language detection and the translate service;
+/// - `MediaRouter`, `DialMediaRouteProvider`, `CastMediaRouteProvider`: casting, which
+///   looks for devices on the local network (mDNS, DIAL);
+/// - `AutofillServerCommunication`: form field type queries to Google's autofill server.
+pub const QUIET_FEATURES: &str = "NetworkTimeServiceQuerying,AimEnabled,\
+AimServerEligibilityEnabled,AimServerRequestOnStartupEnabled,PreconnectToSearch,\
+OptimizationHints,OptimizationTargetPrediction,Translate,MediaRouter,DialMediaRouteProvider,\
+CastMediaRouteProvider,AutofillServerCommunication";
+
 pub fn load() -> &'static Early {
     EARLY.get_or_init(|| {
         let dir = crate::ermine_dir();
@@ -90,6 +136,7 @@ pub fn load() -> &'static Early {
             ),
             process_model: config.get_string("qt.chromium.process_model"),
             low_end: config.get_string("qt.chromium.low_end_device_mode"),
+            components: config.get_bool("chromium.components.enabled"),
         }
     })
 }
@@ -165,6 +212,16 @@ pub fn switches(early: &Early) -> Vec<(&'static str, Option<String>)> {
         "never" => out.push(("disable-low-end-device-mode", None)),
         _ => {} // auto: Chromium decides by the machine's memory
     }
+    if !early.components {
+        // `chromium.components.enabled` off: no component is registered, and the one or
+        // two Chromium asks for on demand (an "AI Mode" eligibility list in 156) go to a
+        // local port nothing listens on instead of `update.googleapis.com`.
+        out.push(("disable-component-update", None));
+        out.push((
+            "component-updater",
+            Some("url-source=http://127.0.0.1:9/".into()),
+        ));
+    }
     out
 }
 
@@ -237,6 +294,7 @@ mod tests {
             accept_languages: String::new(),
             process_model: "process-per-site-instance".into(),
             low_end: "auto".into(),
+            components: true,
         }
     }
 
@@ -276,6 +334,21 @@ mod tests {
             switches(&e),
             vec![("enable-features", Some("WebContentsForceDark".into()))]
         );
+    }
+
+    #[test]
+    fn component_updater_off_by_default() {
+        let mut e = early("system", "light", false);
+        e.components = false;
+        let s = switches(&e);
+        assert!(s.contains(&("disable-component-update", None)), "{s:?}");
+        assert!(
+            s.iter().any(|(n, v)| *n == "component-updater"
+                && v.as_deref().is_some_and(|v| v.contains("127.0.0.1"))),
+            "{s:?}"
+        );
+        let defaults = Config::new();
+        assert!(!defaults.get_bool("chromium.components.enabled"));
     }
 
     #[test]

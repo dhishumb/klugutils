@@ -9,8 +9,88 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Security
+
+- Cookies were encrypted in name only. Ermine ran Chromium with `--use-mock-keychain` to
+  spare development builds a Keychain prompt, and the mock key is a fixed one that every
+  Chromium build knows, so anyone who could read `cache/cef/default/Cookies` could
+  decrypt every session cookie in it. The key is now a random one in the login Keychain,
+  in Ermine's own item (service `dev.dhishumb.ermine`, account `cookies`) rather than
+  Chromium's shared "Chromium Safe Storage"; test instances (`ERMINE_TEST_BACKGROUND=1`,
+  `ERMINE_TEST_MOCK_KEYCHAIN=1`) keep the mock key, so a test never touches the Keychain.
+  On Linux nothing changes: the key comes from the Secret Service when one runs, else it
+  is Chromium's fixed fallback, and the profile's modes are what protect it.
+- Ermine's files could be read by every user of the machine below the home directory's
+  0700: `cache/`, `sessions/`, the config files and the log were 0755 and 0644, which a
+  copy, a backup or a looser parent directory would have exposed. Ermine now runs with the
+  umask 077 and makes everything in its home directory 0600 (directories 0700) at every
+  start; the first start of this version walks Chromium's profile once, on a thread of its
+  own (0.6 s for 20,000 entries, then marked done). Programs Ermine starts for you get your
+  own umask back. The file picker's temporary file moved from a shared `/tmp`, where its
+  name was predictable and another user could have planted it, into `~/.ermine/runtime/`.
+- The logs kept what they should not and kept it too long. A URL in a log line kept its
+  query and fragment (sign-in codes, reset tokens, search terms), the debug log had every
+  command line, completion and page title, a yank put the clipboard text into the log, a
+  failed userscript its whole stderr, and Chromium wrote every page's console messages,
+  with their URLs, into `cef.log`, which nothing ever trimmed. Now every URL loses its query,
+  fragment and password on the way into the log, commands are logged by name, statusbar
+  messages with clipboard text, usernames or a program's output are shown but not logged,
+  console messages stay in DevTools, and both logs keep the last hour (errors and panics a
+  day), trimmed at the start and every 5 minutes. `ermine.log` is plain text unless it is a
+  terminal, appended to instead of rewritten at each start, and a panic is first written as
+  a stamped `ERROR panic:` line, so it is kept a day like other errors.
+- Chromium called Google within a second of every start, unasked: its component updater
+  (21 components, from `update.googleapis.com`), its clock check
+  (`clients2.google.com/time`) and Chrome's "AI Mode" eligibility check
+  (`www.google.com/async/folae`). Those and Chromium's other background services (Safe
+  Browsing, network prediction and DNS prefetch, translate, the optimization guide,
+  domain reliability reports, casting's network discovery, autofill's server queries,
+  spelling suggestions from Google) are switched off; a net log of a start and a minute
+  idle behind a proxy that forwards nothing shows no host contacted but Ermine's own
+  phishing lists and update check. `docs/SECURITY.md` has the table of everything that
+  leaves the computer, every program Ermine starts and what it gets, and the switches.
+- A `default` entry in `~/.netrc` answered every site's sign-in request: any page could
+  send a 401 and get its password, over plain http too. netrc now answers only a machine it
+  names, and a server only over https or on this machine.
+- `{url}` in `:spawn` and the hint target `spawn` put a URL's password into the program's
+  arguments, which `ps` shows to every user. They now leave it out, as qutebrowser's `{url}`
+  does; `{url:password}` still names it.
+- `ERMINE_TEST_AUTH` (a test knob holding a password) is no longer passed to the programs
+  Ermine starts.
+- `install.sh` created the `ermine-codesign` identity with `-A` and `-T
+  /usr/bin/security`, so any program could sign with it, and the Keychain trusts what it
+  signs. It now imports the key for `codesign` only. An identity made by an earlier
+  install keeps working; narrow its key's access to codesign in Keychain Access once.
+
+### Added
+
+- `chromium.components.enabled` (default `false`): let Chromium's component updater
+  fetch its components again, for Widevine (DRM video) and the certificate revocation
+  list.
+- `scripts/audit.sh`, `cargo audit --deny warnings` as a release gate.
+- `ermine store status|export|import|seal|recover|unlock`, the same verbs as the other
+  dhishumb tools, for moving to a new Mac and for a lost keychain item. `export FILE`
+  writes a copy under a passphrase you type (12 characters or more, asked twice, never on
+  the command line); `import FILE` re-encrypts it under this Mac's key (refused while
+  Ermine runs, and over a store with data unless `--replace`, which keeps the old one as
+  `store.db.before-import-<UTC stamp>`). With a recovery key in
+  `~/.config/dhishumb/recovery.pub`, every start seals the store key to it
+  (`db-key.age`); `seal` does it now, `seal --check` reports it, and `recover` puts the
+  key back into a new Mac's keychain from the recovery secret. `unlock` reads the key in
+  the foreground: macOS asks once for every new build, and `install.sh` runs it right
+  after installing so the dialog comes then. Exit codes 0, 1, 2 and `--json` everywhere;
+  `docs/INTERFACES.md` lists the lines.
+
 ### Changed
 
+- The start page's site icons are fetched only for https sites, without a referrer: for an
+  http one the request told the network which sites were on the page each time it opened.
+- On Linux a spell-check dictionary is downloaded only for a language `spellcheck.languages`
+  names; the languages Ermine guesses from Accept-Language are used only when their
+  dictionary is there already.
+- Dependencies are current, and winit and egui-winit are built for X11 only, which drops
+  the unmaintained `ttf-parser` (RUSTSEC-2026-0192) and 45 other crates: `cargo audit`
+  reports 0 vulnerabilities and 0 warnings for 420 crates (466 and one warning before).
 - Your browsing history and sessions were plain files anyone with the disk could read:
   `history.sqlite`, a plain SQLite file (0644, in a 0700 directory), and
   `sessions/*.toml`; a work machine's scanners flag exactly that. They now live in one
@@ -31,30 +111,25 @@ their `Upgrading` part here names each one.
   table), which Ermine never used. It is turned off (`history.saving_disabled`), and those
   files are deleted at every start, so what earlier versions let it record goes too.
 
-### Added
-
-- `ermine store status|export|import|seal|recover|unlock`, the same verbs as the other
-  dhishumb tools, for moving to a new Mac and for a lost keychain item. `export FILE`
-  writes a copy under a passphrase you type (12 characters or more, asked twice, never on
-  the command line); `import FILE` re-encrypts it under this Mac's key (refused while
-  Ermine runs, and over a store with data unless `--replace`, which keeps the old one as
-  `store.db.before-import-<UTC stamp>`). With a recovery key in
-  `~/.config/dhishumb/recovery.pub`, every start seals the store key to it
-  (`db-key.age`); `seal` does it now, `seal --check` reports it, and `recover` puts the
-  key back into a new Mac's keychain from the recovery secret. `unlock` reads the key in
-  the foreground: macOS asks once for every new build, and `install.sh` runs it right
-  after installing so the dialog comes then. Exit codes 0, 1, 2 and `--json` everywhere;
-  `docs/INTERFACES.md` lists the lines.
-
-### Security
-
-- `install.sh` created the `ermine-codesign` identity with `-A` and `-T
-  /usr/bin/security`, so any program could sign with it, and the Keychain trusts what it
-  signs. It now imports the key for `codesign` only. An identity made by an earlier
-  install keeps working; narrow its key's access to codesign in Keychain Access once.
-
 ### Upgrading
 
+- On macOS the cookies of the profile become unreadable once: they were encrypted with the
+  mock key, and the new key is a new one. Chromium drops them, so every site asks you to
+  sign in again once (Entra ID sign-in through the system's SSO extension usually signs you
+  in by itself). The first start adds the Keychain item `dev.dhishumb.ermine` / `cookies`;
+  a build whose signature changed asks once for access to it ("Always Allow").
+- File modes in `~/.ermine` change to 0600/0700 at the first start, and stay so.
+- `ermine.log` and `cache/cef/cef.log` keep the last hour (errors a day) instead of
+  everything since the start; `ermine.log` is appended to, not rewritten at each start.
+- Chromium's component updater is off (`chromium.components.enabled`): Widevine is not
+  downloaded, so DRM video (Netflix, Spotify's web player) does not play until you set it
+  to `true`; the CRLSet and the Certificate Transparency log list stay as built into
+  Ermine's CEF.
+- A netrc `default` entry no longer answers any host, and netrc no longer answers a server
+  over plain http (other than this machine): those sign-ins ask in the statusbar.
+- `{url}`, `{url:pretty}` and `{url:yank}` no longer contain the URL's password.
+- On Linux, with `spellcheck.languages` empty and no dictionary downloaded yet, nothing is
+  spell-checked until you name a language.
 - `history.sqlite` and `sessions/<name>.toml` are gone after the first start: a userscript
   or tool that read `history.sqlite` (or copied it to qutebrowser) finds nothing; there is
   no plain-text history any more. A session file you edit by hand or drop into

@@ -307,11 +307,13 @@ impl Shell {
         self.open_tab("ermine://spawn-output", false, pos);
     }
 
+    /// What a spawned process or userscript printed, and `--verbose`'s command line: shown,
+    /// not logged (it may hold anything the process was given or found).
     pub fn show_info(&mut self, msg: String) {
-        self.info(msg);
+        self.info_unlogged("process output", msg);
     }
 
     pub fn show_error(&mut self, msg: String) {
-        self.error(msg);
+        self.error_unlogged("process error output", msg);
     }
 }

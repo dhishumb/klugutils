@@ -1078,6 +1078,18 @@ impl Shell {
         }
     }
 
+    /// Trim the logs every 5 minutes (`logfiles.rs`; the start trimmed them already), on
+    /// a thread of its own that ends when done.
+    fn schedule_log_trim(&mut self) {
+        self.call_after(
+            Duration::from_secs(ermine_core::logtrim::EVERY),
+            |s: &mut Shell| {
+                crate::logfiles::trim_in_background(crate::ermine_dir());
+                s.schedule_log_trim();
+            },
+        );
+    }
+
     /// Run `f` on the shell after `delay` (from `tick`; the active window's fields are
     /// whichever window is active then).
     fn call_after(&mut self, delay: Duration, f: impl FnOnce(&mut Shell) + 'static) {
@@ -1106,6 +1118,7 @@ impl Shell {
                 crate::spellcheck::ready();
                 crate::scheme::register();
                 crate::cookies::prune();
+                self.schedule_log_trim();
                 self.load_greasemonkey(true);
                 self.sync_blocking_config();
                 let safety_lists = self.core.config.get_str_list("content.safety.lists");
@@ -1161,12 +1174,10 @@ impl Shell {
     fn browser_event(&mut self, ev: BrowserEvent) {
         self.stats.events += 1;
         tracing::trace!(target: "ermine_perf", "browser event {}", {
-            // A DevTools answer may hold what a page's form held: its id only.
-            let s = match &ev {
-                BrowserEvent::JsResult { id, .. } => format!("JsResult {{ id: {id} }}"),
-                _ => format!("{ev:?}"),
-            };
-            s.chars().take(80).collect::<String>()
+            // The kind only: a title, a URL or a DevTools answer (what a page's form held)
+            // stays out of the log.
+            let s = format!("{ev:?}");
+            s.split([' ', '{', '(']).next().unwrap_or_default().to_string()
         });
         {
             {
@@ -1186,7 +1197,7 @@ impl Shell {
                         self.browser_closed(id);
                     }
                     BrowserEvent::Title { id, title } => {
-                        tracing::debug!(id, "title: {title}");
+                        tracing::debug!(id, chars = title.chars().count(), "title changed");
                         let url = self.pane_mut(id).map(|t| {
                             t.title = title.clone();
                             t.url.clone()
@@ -2762,7 +2773,9 @@ impl Shell {
         let parsed = url::Url::parse(url).map_err(|_| "Current URL is invalid!".to_string());
         let port = |u: &url::Url| u.port().map(|p| p.to_string()).unwrap_or_default();
         Ok(match name {
-            "url" | "url:pretty" | "url:yank" => url.to_string(),
+            // Without the password, as qutebrowser does (`{url:password}` and `{url:auth}`
+            // name it on purpose): a spawned command's arguments are visible to `ps`.
+            "url" | "url:pretty" | "url:yank" => without_password(url),
             "url:domain" => {
                 let u = parsed?;
                 format!(
@@ -2794,7 +2807,14 @@ impl Shell {
     }
 
     pub fn run_command_line(&mut self, text: &str, count: Option<usize>) {
-        tracing::debug!(count, "command line: {text}");
+        // The commands' names, not their arguments (URLs, search terms, `:insert-text`).
+        tracing::debug!(count, chars = text.chars().count(), "command line: {}", {
+            let names: Vec<&str> = text
+                .split(";;")
+                .filter_map(|c| c.split_whitespace().next())
+                .collect();
+            names.join(" ;; ")
+        });
         self.rpc_emit("command", serde_json::json!({"text": text, "count": count}));
         self.macro_note(text, count);
         let mode = self.core.modeman.mode;
@@ -2841,17 +2861,36 @@ impl Shell {
 
     fn error(&mut self, msg: String) {
         tracing::warn!("{msg}");
-        self.message_shown("error", &msg);
-        self.state.message = Some(msg);
-        self.state.message_level = ui::MessageLevel::Error;
-        self.request_redraw();
+        self.show_message(ui::MessageLevel::Error, msg);
     }
 
     fn info(&mut self, msg: String) {
         tracing::info!("{msg}");
-        self.message_shown("info", &msg);
+        self.show_message(ui::MessageLevel::Info, msg);
+    }
+
+    /// A statusbar message whose text stays out of the log: the log gets `what` instead.
+    /// For text that is the user's or a page's: what went to the clipboard, a username,
+    /// what a spawned process printed.
+    pub(crate) fn info_unlogged(&mut self, what: &str, msg: String) {
+        tracing::info!("{what} (message not logged)");
+        self.show_message(ui::MessageLevel::Info, msg);
+    }
+
+    /// [`info_unlogged`](Self::info_unlogged) for an error.
+    pub(crate) fn error_unlogged(&mut self, what: &str, msg: String) {
+        tracing::warn!("{what} (message not logged)");
+        self.show_message(ui::MessageLevel::Error, msg);
+    }
+
+    fn show_message(&mut self, level: ui::MessageLevel, msg: String) {
+        let name = match level {
+            ui::MessageLevel::Error => "error",
+            _ => "info",
+        };
+        self.message_shown(name, &msg);
         self.state.message = Some(msg);
-        self.state.message_level = ui::MessageLevel::Info;
+        self.state.message_level = level;
         self.request_redraw();
     }
 
@@ -3098,7 +3137,9 @@ impl Shell {
                     .map(|i| i.text.clone());
                 match text {
                     Some(t) => match clipboard_set(&t) {
-                        Ok(()) => self.info(format!("Yanked {t}")),
+                        Ok(()) => {
+                            self.info_unlogged("yanked a completion item", format!("Yanked {t}"))
+                        }
                         Err(e) => self.error(e),
                     },
                     None => self.error("No completion item selected".into()),
@@ -4371,7 +4412,8 @@ impl Shell {
         tracing::debug!(
             items = completion.len(),
             categories = completion.categories.len(),
-            "completion for {text:?}"
+            chars = text.chars().count(),
+            "completion"
         );
         self.completion = Some(completion);
         self.set_completion_view();
@@ -4382,7 +4424,7 @@ impl Shell {
         if let Some(c) = &self.completion {
             self.state.cmdline = format!(":{}", c.text());
             self.state.focus_cmdline = true;
-            tracing::debug!(selected = ?c.selected, "completion text: {}", self.state.cmdline);
+            tracing::debug!(selected = ?c.selected, "completion text applied");
         }
         self.set_completion_view();
     }
@@ -4483,7 +4525,7 @@ impl Shell {
             Some(i) => {
                 self.history_pos = Some((i, typed));
                 self.state.cmdline = format!(":{}", self.cmd_history[i]);
-                tracing::debug!("history {which}: {}", self.state.cmdline);
+                tracing::debug!(entry = i, "history {which}");
             }
             None if which == "next" => {
                 // Past the newest entry: back to what was typed.
@@ -4955,7 +4997,10 @@ impl Shell {
         match clipboard_set(&text) {
             Ok(()) => {
                 if !quiet {
-                    self.info(format!("Yanked {label} to clipboard: {text}"));
+                    self.info_unlogged(
+                        "yanked to the clipboard",
+                        format!("Yanked {label} to clipboard: {text}"),
+                    );
                 }
             }
             Err(e) => self.error(format!("Clipboard: {e}")),
@@ -5474,8 +5519,10 @@ wrap_display_handler! {
             _line: ::std::os::raw::c_int,
         ) -> ::std::os::raw::c_int {
             let msg = cef_str(message);
+            // 1 for every message: CEF writes the others to `cef.log` with their source
+            // URL, and a page's console output is page data (DevTools still shows it).
             let Some((from, signal)) = world::signal(&msg) else {
-                return 0;
+                return 1;
             };
             let id = browser_id(browser);
             let signal = signal.to_string();
@@ -5576,6 +5623,17 @@ fn browser_id(browser: Option<&mut Browser>) -> i32 {
 }
 
 /// Modes whose keys type into a field or a prompt: their log lines leave the text out.
+/// `url` with the password of its user info taken out (`https://u:p@h/` is `https://u@h/`).
+pub(crate) fn without_password(url: &str) -> String {
+    match url::Url::parse(url) {
+        Ok(mut u) if u.password().is_some() => {
+            let _ = u.set_password(None);
+            u.to_string()
+        }
+        _ => url.to_string(),
+    }
+}
+
 fn typing_mode(mode: KeyMode) -> bool {
     matches!(
         mode,
@@ -5692,7 +5750,7 @@ wrap_request_handler! {
         fn auth_credentials(
             &self,
             _browser: Option<&mut Browser>,
-            _origin_url: Option<&CefString>,
+            origin_url: Option<&CefString>,
             is_proxy: ::std::os::raw::c_int,
             host: Option<&CefString>,
             port: ::std::os::raw::c_int,
@@ -5706,13 +5764,21 @@ wrap_request_handler! {
             let Some(cb) = callback else { return 0 };
             if let Ok(creds) = std::env::var("ERMINE_TEST_AUTH") {
                 let (user, pass) = creds.split_once(':').unwrap_or((creds.as_str(), ""));
-                tracing::info!("auth: {what} {host}:{port} realm={realm:?} scheme={scheme} -> ERMINE_TEST_AUTH as {user}");
+                tracing::info!("auth: {what} {host}:{port} realm={realm:?} scheme={scheme} -> ERMINE_TEST_AUTH");
                 cb.cont(Some(&CefString::from(user)), Some(&CefString::from(pass)));
                 return 1;
             }
-            // auth.netrc.enabled: answer from the netrc file without asking.
-            if let Some((user, pass)) = crate::auth::netrc_credentials(&host) {
-                tracing::info!("auth: {what} {host}:{port} realm={realm:?} scheme={scheme} -> netrc as {user}");
+            // auth.netrc.enabled: answer from the netrc file without asking, for a machine
+            // it names, and a server only over https (or on this machine): a password from
+            // netrc never crosses the network unencrypted to a host that merely asked.
+            let origin = cef_str(origin_url);
+            let encrypted = is_proxy != 0
+                || origin.starts_with("https://")
+                || ermine_core::passwords::is_loopback(&host);
+            if let Some((user, pass)) =
+                crate::auth::netrc_credentials(&host).filter(|_| encrypted)
+            {
+                tracing::info!("auth: {what} {host}:{port} realm={realm:?} scheme={scheme} -> netrc");
                 cb.cont(Some(&CefString::from(user.as_str())), Some(&CefString::from(pass.as_str())));
                 return 1;
             }
@@ -5758,7 +5824,9 @@ wrap_request_handler! {
             for (i, cert) in certs.iter().enumerate() {
                 let subject = cert.subject().map(|p| userfree(&p.display_name())).unwrap_or_default();
                 let issuer = cert.issuer().map(|p| userfree(&p.display_name())).unwrap_or_default();
-                lines.push(format!("[{i}] subject={subject:?} issuer={issuer:?}"));
+                // The subject names the user (and often their mail address): its length
+                // only.
+                lines.push(format!("[{i}] subject=({} chars) issuer={issuer:?}", subject.chars().count()));
             }
             let host = cef_str(host);
             tracing::info!(

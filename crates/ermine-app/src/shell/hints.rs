@@ -970,7 +970,10 @@ impl Shell {
                         content = format!("{old}\n{url}");
                     }
                     match clipboard_set(&content) {
-                        Ok(()) => self.info(format!("Yanked URL to clipboard: {url}")),
+                        Ok(()) => self.info_unlogged(
+                            "hint: yanked a URL",
+                            format!("Yanked URL to clipboard: {url}"),
+                        ),
                         Err(e) => self.error(format!("Clipboard: {e}")),
                     }
                     if add_history {
@@ -1027,7 +1030,9 @@ impl Shell {
             HintTarget::Spawn => {
                 // `hint_spawn` runs `spawn ARGS` as a command line, so the page's URL must
                 // not carry a `;;` into it (`https://x/;;quit` ran `:quit`).
-                let url = elem.url.clone().unwrap_or_default();
+                // Without a password in the link: a spawned command's arguments are
+                // visible to `ps`.
+                let url = without_password(elem.url.as_deref().unwrap_or_default());
                 let args = hint_args_for_command_line(args, &url);
                 self.hint_spawn(&args);
             }

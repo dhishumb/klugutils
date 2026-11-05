@@ -8,12 +8,11 @@
 
 use super::*;
 use ermine_core::fileselect::{self as picker, Mode};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `fileselect.handler == external`, for `on_file_dialog` (which must answer at once
 /// whether it takes the dialog, and may run while the shell is borrowed).
 static EXTERNAL: AtomicBool = AtomicBool::new(false);
-static PICKS: AtomicU32 = AtomicU32::new(0);
 
 /// The config changed: keep the handler choice for the CEF callback.
 pub(super) fn sync(config: &ermine_core::config::Config) {
@@ -82,25 +81,29 @@ impl Shell {
             self.error(format!("{} is empty", mode.setting()));
             return done(self, Vec::new());
         }
-        let tmp = std::env::temp_dir().join(format!(
-            "ermine-fileselect-{}-{}",
-            std::process::id(),
-            PICKS.fetch_add(1, Ordering::Relaxed)
-        ));
-        if let Err(e) = std::fs::write(&tmp, "") {
-            self.error(format!("Failed to create {}: {e}", tmp.display()));
-            return done(self, Vec::new());
-        }
+        // A new 0600 file in Ermine's runtime directory, never an existing one: in a
+        // shared /tmp another user could have planted a link or a file of their own.
+        let tmp = match crate::process::private_file("fileselect-") {
+            Ok(p) => p,
+            Err(e) => {
+                self.error(e);
+                return done(self, Vec::new());
+            }
+        };
         let home = std::env::var("HOME").unwrap_or_default();
         let (argv, from_stdout) = picker::argv(&command, &tmp.to_string_lossy(), &home);
         let path = crate::process::editor_path();
-        tracing::info!(?argv, "fileselect: running the picker");
+        tracing::info!(
+            "fileselect: running the picker {}",
+            crate::process::program_name(&argv[0])
+        );
         std::thread::spawn(move || {
-            let out = std::process::Command::new(&argv[0])
-                .args(&argv[1..])
+            let mut c = std::process::Command::new(&argv[0]);
+            c.args(&argv[1..])
                 .env("PATH", path)
-                .stdin(std::process::Stdio::null())
-                .output();
+                .stdin(std::process::Stdio::null());
+            crate::process::scrub_env(&mut c);
+            let out = c.output();
             let text = match out {
                 Ok(o) if from_stdout => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
                 Ok(_) => std::fs::read_to_string(&tmp)

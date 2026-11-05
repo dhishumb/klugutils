@@ -5,9 +5,9 @@
 | Where | What |
 |---|---|
 | `ermine://log` | the recent log; `?level=error` or `?level=warn` filters it, `:messages` opens it at `info`, `ermine://plainlog` is plain text |
-| `~/.ermine/ermine.log` | the whole log of a run started from a terminal (rewritten at each start) |
+| `~/.ermine/ermine.log` | the log of a run started from a terminal: the last hour, errors and panics the last day (since 2.0.0) |
 | `RUST_LOG=ermine=debug ermine -f` | run in the foreground with key, mode and command tracing on the terminal; `ermine=trace` adds raw key events |
-| `~/.ermine/cache/cef/cef.log` | Chromium's own warnings and errors |
+| `~/.ermine/cache/cef/cef.log` | Chromium's own warnings and errors, kept as long |
 | `ermine --check-config` | problems in `config.toml` and `autoconfig.toml` |
 | `ermine://version` | versions, the home directory and the profile in use |
 

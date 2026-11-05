@@ -1,5 +1,5 @@
 # Cargo build artefacts
-/target
+target/
 debug
 **/*.rs.bk
 *.pdb
@@ -9,10 +9,19 @@ rustc-ice-*.txt
 /bundle
 
 # scripts/release.sh staging + tarball output
-/dist
+dist/
 
 # Local-only state never useful in tree
 .DS_Store
 .claude/settings.local.json
 .claude/worktrees/
 __pycache__/
+
+# Never committed: databases and environment files (they hold user data or secrets)
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*

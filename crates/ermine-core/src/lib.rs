@@ -17,7 +17,8 @@
 //! ([`chromium`]), which sites' data is forgotten when ([`retention`]), the tracking
 //! parameters taken out of navigations ([`urlclean`]), the colour themes ([`themes`]) and
 //! the phishing and malware checks ([`safety`]), the fingerprinting levels
-//! ([`fingerprint`]) and saved logins without their passwords ([`passwords`]).
+//! ([`fingerprint`]), saved logins without their passwords ([`passwords`]) and what the
+//! log may say about a URL ([`redact`]) and how long it keeps a line ([`logtrim`]).
 //! The browser (`crates/ermine-app`) owns all I/O and turns the values and events
 //! returned here into CEF calls.
 //!
@@ -42,12 +43,14 @@ pub mod hints;
 pub mod keyhint;
 pub mod keyparser;
 pub mod keys;
+pub mod logtrim;
 pub mod markdown;
 pub mod modeman;
 pub mod navigate;
 pub mod panes;
 pub mod passwords;
 pub mod permissions;
+pub mod redact;
 pub mod removed;
 pub mod retention;
 pub mod runner;
