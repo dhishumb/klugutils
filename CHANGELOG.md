@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [2.7.0] — 2026-11-05
+
 ### Added
 
 - **`ply run`, `ply ls --json` and `ply close-pane`, for launchers.** A
