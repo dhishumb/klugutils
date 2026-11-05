@@ -6,6 +6,10 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [6.15.0] — 2026-11-05
+
+Upgrading: `git fetch --tags && git checkout v6.15.0 && ./scripts/install.sh --upgrade && kludge server restart` (a local agent gets the second look by itself; `second_look = 0` turns it off).
+
 ### Added
 
 - The local help chat takes a second look before "not covered"
