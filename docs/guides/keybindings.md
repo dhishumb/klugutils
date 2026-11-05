@@ -843,9 +843,27 @@ sources:
 | `--repo <root>` | Only that root's code (notes and HTTP history still searched) |
 | `--k <n>` | Hits per source (default: 8 code, 6 notes, 3 HTTP rows) |
 | `--budget <tokens>` | What the context is packed to (default `[search] rag_budget_tokens`) |
-| `--json` | JSON lines: `{"type":"text",...}` per chunk, `{"type":"source","kind":"note\|code\|http","ref":...,"score":...}`, `{"type":"done","agent":...}`; `{"type":"error","message":...}` last on a failure |
+| `--dry-run` | Print what an ask would use and stop - no retrieval, no agent call; the question may be left out |
+| `--json` | JSON lines: `{"type":"text",...}` per chunk, `{"type":"source","kind":"note\|code\|http","ref":...,"score":...}` (a `code` source adds `"root"`, its root's absolute path, after `ref`), `{"type":"done","agent":...}`; `{"type":"error","message":...}` last on a failure |
 
 Exit 0 on an answer, 1 when there is no agent, it fails or times out
 (3 minutes), 2 for a usage error. It opens the store read-only and
 writes nothing; no terminal is needed and it never prompts.
+
+`kludge ask --dry-run` answers "which agent, which model?" without
+reading the config yourself:
+
+```
+$ kludge ask --dry-run
+agent     claude (kind acp, from [search] ask_agent)
+embedder  bundled bge-small-en-v1.5
+budget    1500 tokens
+k         code 8  notes 6  http 3
+```
+
+The agent's source is `--agent`, `[search] ask_agent` or `chat default`.
+With `--json` it is one line, `{"type":"plan","agent":{"name","kind",
+"source"},"embedder":{"backend","model"},"budget":N,"k":{"code",
+"notes","http"}}`; with no agent configured it exits 1 with the reason
+(and the `error` event with `--json`).
 

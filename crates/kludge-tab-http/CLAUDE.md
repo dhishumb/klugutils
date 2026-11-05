@@ -1151,8 +1151,20 @@ while a `{{KEY}}` remains; `expires_at` a still-good cached token's
 expiry, else 0; reads the cache only, never fetches; no secret), `export_headless(.., ExportFormat::{Curl, Code(CodeLang),
 Hurl}) -> Exported { text, warnings }` (`to_curl` / `codegen::render`;
 hurl below),
-`history_headless` (`history::matching`, shared with the overlay's `/`)
-/ `history_entry_headless`, `providers_headless` /
+`history_headless(kv, n, query, reveal)` (`history::matching`, shared
+with the overlay's `/`) / `history_entry_headless(kv, id, reveal)` -
+masked unless `reveal` through `show`'s path: `masked_header` (one rule
+for both verbs - `kludge_storage::is_secret_header`, the credential
+headers incl. `Cookie` / `Set-Cookie` and `is_secret_key` names; an
+`Authorization` keeps its scheme; an empty value hides nothing),
+`mask_query` (via `masked_url`), `masked_body` (JSON: `json_secrets` -
+the strings `mask_value(HTTP_HISTORY_BODY_TABLE, ..)` hides - replaced
+in place as JSON string values, never a key, by `replace_json_values`;
+re-printed pretty from the masked value only when a string's encoding
+is not found as written or the result would not parse; not JSON:
+`mask_text`); a list row's snippet gets its body's `json_secrets` and
+`mask_text` (`mask_row`). `HistoryRow::masked` (flattened into
+`HistoryDetail`) says whether anything was hidden. `providers_headless` /
 `provider_body_headless` (`provider_names_blocking`: one `SCAN`; the
 listing is the row's - `adaptv2:dev:not-a-provider` is a name under the
 prefix, so it is listed as the row lists it), `saved_provider_names(kv)`
@@ -1163,6 +1175,7 @@ read. Writes: the token cache (as any send) and a send's history row;
 no cookie, profile, collection or strip write. Tests:
 `headless::tests` (`ls_is_tree_order_and_paths_resolve`,
 `show_resolves_and_masks_unless_revealed`,
+`history_masking_keeps_the_body_layout_and_the_scheme`,
 `send_records_history_and_curl_matches_yc`,
 `providers_without_a_reader_need_the_cloud_addon`); the CLI's in
 kludge-core `http_cmd::tests` / `cli_out::tests`.

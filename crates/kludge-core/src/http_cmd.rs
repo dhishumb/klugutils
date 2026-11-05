@@ -172,10 +172,12 @@ pub(crate) const VERBS: &[(&str, &str)] = &[
     ),
     (
         "history",
-        "kludge http history [-n 20] [query] [--json]\n\
-         kludge http history show <id> [--json]\n\
+        "kludge http history [-n 20] [query] [--reveal] [--json]\n\
+         kludge http history show <id> [--reveal] [--json]\n\
          Recent sends, newest first; a query matches the line or (full text) the\n\
-         response body. `show` prints one entry: request, status, headers, body.",
+         response body. `show` prints one entry: request, status, headers, body.\n\
+         Secrets masked unless --reveal: credential and secret-named headers,\n\
+         secret query values, secret JSON fields (and key=value text) in the bodies.",
     ),
     (
         "providers",
@@ -265,9 +267,11 @@ enum Verb {
     History {
         n: usize,
         query: String,
+        reveal: bool,
     },
     HistoryShow {
         id: i64,
+        reveal: bool,
     },
     Providers {
         filter: String,
@@ -388,6 +392,7 @@ fn parse_verb(verb: &str, args: &[String]) -> Result<Cmd, Usage> {
         }
         "history" => {
             let n = a.number(&["-n", "--limit"], 20)?;
+            let reveal = a.flag(&["--reveal"]);
             let pos = a.positionals(0, usize::MAX)?;
             if pos.first().map(String::as_str) == Some("show") {
                 let [_, id] = pos.as_slice() else {
@@ -396,11 +401,12 @@ fn parse_verb(verb: &str, args: &[String]) -> Result<Cmd, Usage> {
                 let id = id
                     .parse()
                     .map_err(|_| Usage(format!("`{id}` is not a history id")))?;
-                Verb::HistoryShow { id }
+                Verb::HistoryShow { id, reveal }
             } else {
                 Verb::History {
                     n,
                     query: pos.join(" "),
+                    reveal,
                 }
             }
         }
@@ -541,6 +547,9 @@ pub(crate) fn run_verb(env: &CliEnv, args: &[String]) -> Out {
     }
 }
 
+/// The stderr line of a history verb that masked something.
+const HISTORY_MASKED_NOTE: &str = "http history: secret values masked (--reveal shows them)";
+
 /// Run a parsed verb.
 fn exec(env: &CliEnv, cmd: Cmd) -> Out {
     let (kv, rt) = (env.kv.clone(), env.rt.clone());
@@ -645,8 +654,9 @@ fn exec(env: &CliEnv, cmd: Cmd) -> Out {
                 ),
             }
         }
-        Verb::History { n, query } => {
-            let rows = kludge_tab_http::history_headless(&*kv, n, &query);
+        Verb::History { n, query, reveal } => {
+            let rows = kludge_tab_http::history_headless(&*kv, n, &query, reveal);
+            let masked = rows.iter().any(|r| r.masked);
             let text = table(
                 &rows
                     .iter()
@@ -664,55 +674,63 @@ fn exec(env: &CliEnv, cmd: Cmd) -> Out {
                     .collect::<Vec<_>>(),
             );
             let empty = rows.is_empty();
-            let out = Out::data(json, json!(rows), text);
+            let mut out = Out::data(json, json!(rows), text);
+            if masked {
+                out = out.note(HISTORY_MASKED_NOTE);
+            }
             if empty {
                 out.note("http history: no sends")
             } else {
                 out
             }
         }
-        Verb::HistoryShow { id } => match kludge_tab_http::history_entry_headless(&*kv, id) {
-            None => Out::failure(format!("http history: no entry {id}")),
-            Some(d) => {
-                let r = &d.row;
-                let mut text = format!(
-                    "{} {}  ({}{}{})\n",
-                    r.method,
-                    r.url,
-                    r.time,
-                    r.request
-                        .as_deref()
-                        .map(|n| format!(", {n}"))
-                        .unwrap_or_default(),
-                    r.profile
-                        .as_deref()
-                        .map(|p| format!(", profile {p}"))
-                        .unwrap_or_default(),
-                );
-                for (k, v) in &d.request_headers {
-                    text.push_str(&format!("{k}: {v}\n"));
-                }
-                if !d.request_body.is_empty() {
+        Verb::HistoryShow { id, reveal } => {
+            match kludge_tab_http::history_entry_headless(&*kv, id, reveal) {
+                None => Out::failure(format!("http history: no entry {id}")),
+                Some(d) => {
+                    let r = &d.row;
+                    let mut text = format!(
+                        "{} {}  ({}{}{})\n",
+                        r.method,
+                        r.url,
+                        r.time,
+                        r.request
+                            .as_deref()
+                            .map(|n| format!(", {n}"))
+                            .unwrap_or_default(),
+                        r.profile
+                            .as_deref()
+                            .map(|p| format!(", profile {p}"))
+                            .unwrap_or_default(),
+                    );
+                    for (k, v) in &d.request_headers {
+                        text.push_str(&format!("{k}: {v}\n"));
+                    }
+                    if !d.request_body.is_empty() {
+                        text.push('\n');
+                        text.push_str(&with_newline(d.request_body.clone()));
+                    }
+                    text.push_str(&format!(
+                        "\nHTTP {} {}  {} ms  {} B\n",
+                        r.status, d.status_text, r.elapsed_ms, r.size_bytes
+                    ));
+                    for (k, v) in &d.response_headers {
+                        text.push_str(&format!("{k}: {v}\n"));
+                    }
                     text.push('\n');
-                    text.push_str(&with_newline(d.request_body.clone()));
-                }
-                text.push_str(&format!(
-                    "\nHTTP {} {}  {} ms  {} B\n",
-                    r.status, d.status_text, r.elapsed_ms, r.size_bytes
-                ));
-                for (k, v) in &d.response_headers {
-                    text.push_str(&format!("{k}: {v}\n"));
-                }
-                text.push('\n');
-                text.push_str(&with_newline(d.body.clone()));
-                let out = Out::data(json, json!(d), text);
-                if d.body_cut {
-                    out.note("http history: the body was cut at [http] history_body_kb")
-                } else {
-                    out
+                    text.push_str(&with_newline(d.body.clone()));
+                    let mut out = Out::data(json, json!(d), text);
+                    if r.masked {
+                        out = out.note(HISTORY_MASKED_NOTE);
+                    }
+                    if d.body_cut {
+                        out.note("http history: the body was cut at [http] history_body_kb")
+                    } else {
+                        out
+                    }
                 }
             }
-        },
+        }
         Verb::Providers { filter } => {
             match kludge_tab_http::providers_headless(kv, rt, &req, &filter) {
                 Err(e) => fail("providers", e),
@@ -1667,12 +1685,31 @@ pub(crate) mod tests {
                 .verb,
             Verb::History {
                 n: 3,
-                query: "zebra crossing".into()
+                query: "zebra crossing".into(),
+                reveal: false,
             }
         );
         assert_eq!(
             p("history", &["show", "17"]).unwrap().verb,
-            Verb::HistoryShow { id: 17 }
+            Verb::HistoryShow {
+                id: 17,
+                reveal: false
+            }
+        );
+        assert_eq!(
+            p("history", &["show", "17", "--reveal"]).unwrap().verb,
+            Verb::HistoryShow {
+                id: 17,
+                reveal: true
+            }
+        );
+        assert_eq!(
+            p("history", &["--reveal", "-n", "2"]).unwrap().verb,
+            Verb::History {
+                n: 2,
+                query: String::new(),
+                reveal: true,
+            }
         );
         assert!(p("history", &["show", "x"]).is_err());
         assert!(p("send", &["a", "--var", "nokey"]).is_err());
@@ -2188,6 +2225,178 @@ pub(crate) mod tests {
         );
         assert_eq!(out.code(), 1, "{:?}", out.notes);
         assert!(out.stdout.is_empty());
+    }
+
+    /// The secrets of the history entry [`put_secret_entry`] stores.
+    const ENTRY_SECRETS: &[&str] = &[
+        "xyz-q", "abc123", "c00kie", "hk-777", "pw-123", "sc-999", "st-zzz",
+    ];
+
+    /// One history entry holding a secret in every place `history show`
+    /// masks: the URL's query, a request `Authorization` / `Cookie` /
+    /// `X-Api-Key`, a JSON request body's `password`, a response
+    /// `Set-Cookie`, a JSON response body's `session_token`. Its id.
+    fn put_secret_entry(kv: &Arc<dyn KvStore>) -> i64 {
+        let id: i64 = 1_730_000_000_000_000;
+        let url = "https://api.example/me?api_key=xyz-q&page=2";
+        let row = json!({
+            "ts": id,
+            "method": "POST",
+            "url": url,
+            "status": 200,
+            "elapsed_ms": 12,
+            "size_bytes": 60,
+            "request_name": "api/me",
+            "env_name": "dev",
+            "collection": "api",
+            "request": {
+                "name": "me",
+                "method": "POST",
+                "url": url,
+                "headers": [
+                    { "key": "Authorization", "value": "Bearer abc123", "enabled": true },
+                    { "key": "Cookie", "value": "sid=c00kie", "enabled": true },
+                    { "key": "X-Api-Key", "value": "hk-777", "enabled": true },
+                    { "key": "Accept", "value": "application/json", "enabled": true },
+                ],
+                "body": "{\"user\":\"me\",\"password\":\"pw-123\"}",
+            },
+            "response": {
+                "status_text": "OK",
+                "headers": [["Set-Cookie", "sid=sc-999; Path=/"], ["Content-Type", "application/json"]],
+                "body_cut": false,
+            },
+        });
+        kv.put(
+            kludge_storage::HTTP_HISTORY_TABLE,
+            &id.to_be_bytes(),
+            row.to_string().as_bytes(),
+        )
+        .unwrap();
+        kv.put(
+            kludge_storage::HTTP_HISTORY_BODY_TABLE,
+            &id.to_be_bytes(),
+            br#"{"user":"me","session_token":"st-zzz","n":1}"#,
+        )
+        .unwrap();
+        id
+    }
+
+    /// `history show` masks as `show` does - the query, the credential and
+    /// secret-named headers (an `Authorization` keeping its scheme), the
+    /// JSON bodies' secret fields in place - plain and `--json` (with
+    /// `masked`), with a note; `--reveal` shows every value, `masked:
+    /// false`, no note. The list masks its URL and its snippet the same.
+    #[test]
+    fn history_masks_headers_bodies_and_the_query_unless_revealed() {
+        let fx = Fixture::new();
+        let env = fx.env();
+        let id = put_secret_entry(&fx.kv).to_string();
+        let leaks = |what: &str, s: &str| {
+            for secret in ENTRY_SECRETS {
+                assert!(!s.contains(secret), "{what}: {secret} leaked:\n{s}");
+            }
+        };
+
+        let out = verb(&env, &["history", "show", &id]);
+        assert_eq!(out.code(), 0, "{:?}", out.notes);
+        for want in [
+            "POST https://api.example/me?api_key=********&page=2  (",
+            "\nAuthorization: Bearer ********\n",
+            "\nCookie: ********\n",
+            "\nX-Api-Key: ********\n",
+            "\nAccept: application/json\n",
+            "\n{\"user\":\"me\",\"password\":\"********\"}\n",
+            "\nSet-Cookie: ********\n",
+            "\nContent-Type: application/json\n",
+            "\n{\"user\":\"me\",\"session_token\":\"********\",\"n\":1}\n",
+        ] {
+            assert!(out.stdout.contains(want), "{want:?} in\n{}", out.stdout);
+        }
+        leaks("show", &out.stdout);
+        assert!(
+            out.notes.iter().any(|n| n == HISTORY_MASKED_NOTE),
+            "{:?}",
+            out.notes
+        );
+
+        let out = verb(&env, &["history", "show", &id, "--json"]);
+        let v = &out.value;
+        assert_eq!(v["masked"], true);
+        assert_eq!(v["url"], "https://api.example/me?api_key=********&page=2");
+        assert_eq!(
+            v["request_headers"][0],
+            json!(["Authorization", "Bearer ********"])
+        );
+        assert_eq!(
+            v["request_headers"][3],
+            json!(["Accept", "application/json"])
+        );
+        assert_eq!(v["response_headers"][0], json!(["Set-Cookie", "********"]));
+        assert_eq!(
+            v["request_body"],
+            "{\"user\":\"me\",\"password\":\"********\"}"
+        );
+        assert_eq!(
+            v["body"],
+            "{\"user\":\"me\",\"session_token\":\"********\",\"n\":1}"
+        );
+        leaks("show --json", &out.stdout);
+
+        for args in [
+            &["history", "show", &id, "--reveal"][..],
+            &["history", "show", &id, "--reveal", "--json"][..],
+        ] {
+            let out = verb(&env, args);
+            assert_eq!(out.code(), 0, "{:?}", out.notes);
+            for secret in ENTRY_SECRETS {
+                assert!(
+                    out.stdout.contains(secret),
+                    "{args:?}: {secret} shown:\n{}",
+                    out.stdout
+                );
+            }
+            assert!(
+                !out.notes.iter().any(|n| n.contains("masked")),
+                "{:?}",
+                out.notes
+            );
+        }
+        let out = verb(&env, &["history", "show", &id, "--reveal", "--json"]);
+        assert_eq!(out.value["masked"], false);
+
+        // The list: the URL, and a body match's snippet.
+        let out = verb(&env, &["history"]);
+        assert!(
+            out.stdout.contains("api_key=********&page=2"),
+            "{}",
+            out.stdout
+        );
+        leaks("history", &out.stdout);
+        assert!(
+            out.notes.iter().any(|n| n == HISTORY_MASKED_NOTE),
+            "{:?}",
+            out.notes
+        );
+        let out = verb(&env, &["history", "zzz", "--json"]);
+        let rows = out.value.as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{}", out.stdout);
+        assert_eq!(rows[0]["masked"], true);
+        let snippet = rows[0]["snippet"].as_str().expect("a body match's snippet");
+        assert!(snippet.contains("session_token"), "{snippet}");
+        leaks("history --json", &out.stdout);
+        let out = verb(&env, &["history", "zzz", "--json", "--reveal"]);
+        let rows = out.value.as_array().unwrap();
+        assert_eq!(rows[0]["masked"], false);
+        assert!(rows[0]["url"].as_str().unwrap().contains("api_key=xyz-q"));
+        assert!(
+            rows[0]["snippet"].as_str().unwrap().contains("st-"),
+            "{}",
+            out.stdout
+        );
+        let out = verb(&env, &["history", "--reveal"]);
+        assert!(out.stdout.contains("api_key=xyz-q"), "{}", out.stdout);
+        assert!(out.notes.is_empty(), "{:?}", out.notes);
     }
 
     /// `http token` returns the preset's token; a second call within its

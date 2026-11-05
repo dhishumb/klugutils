@@ -76,8 +76,12 @@ pub fn run(args: &[String]) -> color_eyre::Result<()> {
         }
         (Some("export"), rest) if rest.len() <= 1 => {
             let name = rest.first().map(String::as_str).unwrap_or(doc::CONFIG);
+            let (text, note) = export_with(&cli.store, name, &Overrides::from_env())?;
+            if let Some(note) = note {
+                eprintln!("{note}");
+            }
             let mut out = std::io::stdout().lock();
-            out.write_all(export_text(&cli.store, name)?.as_bytes())?;
+            out.write_all(text.as_bytes())?;
             out.flush()?;
             Ok(())
         }
@@ -269,6 +273,30 @@ pub(crate) fn export_text(store: &ConfigStore, name: &str) -> color_eyre::Result
     }
 }
 
+/// `config export` as the server loads the document (`config_hub`'s
+/// order): with an override file set for it (`$KLUDGE_CONFIG_PATH` /
+/// `$KLUDGE_DEBUG_CONFIG` / `$KLUDGE_RULES_PATH` in `ov`), that file's
+/// text - a missing file is the built-in default, as the hub reads it -
+/// and the stderr line saying so; else [`export_text`] and no line. An
+/// unreadable override file is an error.
+pub(crate) fn export_with(
+    store: &ConfigStore,
+    name: &str,
+    ov: &Overrides,
+) -> color_eyre::Result<(String, Option<String>)> {
+    let Some((var, path)) = ov.for_doc(name) else {
+        return Ok((export_text(store, name)?, None));
+    };
+    let from = format!("config: from {var} {}", path.display());
+    match config_hub::read_override(path).map_err(|e| eyre!("{var}: {e}"))? {
+        Some(text) => Ok((text, Some(from))),
+        None => Ok((
+            config_hub::default_text(name).to_string(),
+            Some(format!("{from} (missing: the built-in default)")),
+        )),
+    }
+}
+
 /// `config import` without a server: validate with the document's real
 /// deserializer, then save (history first).
 pub(crate) fn import_text(store: &ConfigStore, name: &str, text: &str) -> color_eyre::Result<()> {
@@ -403,6 +431,75 @@ mod tests {
         assert!(lines[0].starts_with("DOCUMENT"));
         assert!(lines.iter().any(|l| l.starts_with("keymaps")));
         assert!(lines.iter().any(|l| l.starts_with("profile:work")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `config export` honours the override files as the hub does: the
+    /// file's text over the store's row, with the `config: from $VAR
+    /// <path>` line; a missing file is the default; a document with no
+    /// override (or none set) is the store's, no line. The override is
+    /// handed in (`Overrides`), never set in this process's environment.
+    #[test]
+    fn export_honours_the_override_files() {
+        let (s, dir) = store("cli-export-override");
+        import_text(&s, "config", "[editor]\ntab_width = 2\n").unwrap();
+        import_text(&s, "rules", "# stored rules\n").unwrap();
+        let file = dir.join("override.toml");
+        std::fs::write(&file, "# from the override\n[editor]\ntab_width = 8\n").unwrap();
+        let debug_file = dir.join("debug.toml");
+        std::fs::write(&debug_file, "# debug override\n").unwrap();
+        let ov = Overrides {
+            config: Some(file.clone()),
+            debug: Some(debug_file.clone()),
+            rules: Some(dir.join("missing-rules.toml")),
+        };
+
+        let (text, note) = export_with(&s, "config", &ov).unwrap();
+        assert_eq!(text, "# from the override\n[editor]\ntab_width = 8\n");
+        assert_eq!(
+            note.as_deref(),
+            Some(&format!("config: from $KLUDGE_CONFIG_PATH {}", file.display())[..])
+        );
+        // The hub reads the same text.
+        let snap = config_hub::load_snapshot(&s, &ov);
+        assert_eq!(snap.config.editor.tab_width, 8);
+
+        let (text, note) = export_with(&s, "debug", &ov).unwrap();
+        assert_eq!(text, "# debug override\n");
+        assert_eq!(
+            note.as_deref(),
+            Some(&format!("config: from $KLUDGE_DEBUG_CONFIG {}", debug_file.display())[..])
+        );
+        let (text, note) = export_with(&s, "rules", &ov).unwrap();
+        assert_eq!(
+            text,
+            config_hub::default_text("rules"),
+            "missing: the default, not the row"
+        );
+        assert!(
+            note.as_deref()
+                .unwrap()
+                .starts_with("config: from $KLUDGE_RULES_PATH ")
+                && note
+                    .as_deref()
+                    .unwrap()
+                    .ends_with(" (missing: the built-in default)"),
+            "{note:?}"
+        );
+        // No override for keymaps; none set: the store's text, no line.
+        let (text, note) = export_with(&s, "keymaps", &ov).unwrap();
+        assert_eq!(text, config_hub::default_text("keymaps"));
+        assert_eq!(note, None);
+        let (text, note) = export_with(&s, "config", &Overrides::default()).unwrap();
+        assert_eq!(text, "[editor]\ntab_width = 2\n");
+        assert_eq!(note, None);
+        // An unreadable override is an error, not a silent default.
+        let ov = Overrides {
+            config: Some(dir.clone()),
+            ..Overrides::default()
+        };
+        assert!(export_with(&s, "config", &ov).is_err());
+        assert!(export_with(&s, "bogus", &ov).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

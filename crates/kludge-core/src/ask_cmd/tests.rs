@@ -217,9 +217,21 @@ fn the_arguments_parse() {
             k: None,
             budget: None,
             json: false,
+            dry_run: false,
         }
     );
     assert_eq!(p(&["-"]).unwrap().question, None);
+    // `--dry-run` needs no question.
+    let dry = p(&["--dry-run"]).unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.question.as_deref(), Some(""));
+    assert_eq!(
+        p(&["--dry-run", "--json", "why"])
+            .unwrap()
+            .question
+            .as_deref(),
+        Some("why")
+    );
     let full = p(&[
         "--agent",
         "a",
@@ -245,6 +257,7 @@ fn the_arguments_parse() {
             k: Some(3),
             budget: Some(500),
             json: true,
+            dry_run: false,
         }
     );
     assert_eq!(
@@ -446,6 +459,180 @@ fn json_is_text_then_sources_then_done() {
     for s in SECRETS {
         assert!(!out.contains(s), "{s} leaked");
     }
+    // A code source names its absolute root, after `ref` (written in that
+    // order); a note or http source has none.
+    let roots = [fx.api.display().to_string(), fx.web.display().to_string()];
+    let mut code = 0;
+    for (line, e) in out.lines().zip(&events) {
+        if e["type"] != "source" {
+            continue;
+        }
+        if e["kind"] == "code" {
+            code += 1;
+            let root = e["root"].as_str().expect("a code source's root");
+            assert!(roots.iter().any(|r| r == root), "{root} in {roots:?}");
+            assert!(Path::new(root).is_absolute(), "{root}");
+            let name = Path::new(root).file_name().unwrap().to_string_lossy();
+            assert!(
+                e["ref"].as_str().unwrap().starts_with(&format!("{name}:")),
+                "{e}"
+            );
+            let (r, ro, s) = (
+                line.find("\"ref\":").unwrap(),
+                line.find("\"root\":").unwrap(),
+                line.find("\"score\":").unwrap(),
+            );
+            assert!(
+                line.starts_with("{\"type\":\"source\",\"kind\":\"code\",") && r < ro && ro < s,
+                "{line}"
+            );
+        } else {
+            assert!(e.get("root").is_none(), "{e}");
+        }
+    }
+    assert!(code > 0, "{out}");
+}
+
+/// A config with a second agent, `other` (the echo agent's copy).
+fn two_agents() -> Config {
+    let mut c = config();
+    let mut other = c.agents[0].clone();
+    other.name = "other".into();
+    c.agents.push(other);
+    c
+}
+
+/// `dry_run` over `config` with `argv`: (exit code, stdout, stderr).
+fn plan(config: &Config, argv: &[&str]) -> (i32, String, String) {
+    let cmd = parse(&args(argv), &std::env::temp_dir()).expect("parses");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = dry_run(config, &cmd, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
+}
+
+/// `--dry-run` names the agent and where it was chosen - the chat's
+/// default, `[search] ask_agent`, `--agent` - the embedder, the budget
+/// and the k per source, plain and `--json`; `--k` / `--budget` show in
+/// it. No store, no index, no agent is involved: `dry_run` takes the
+/// config alone.
+#[test]
+fn dry_run_prints_the_plan_for_each_source() {
+    let mut c = two_agents();
+    c.router.embeddings.backend = kludge_config::EmbeddingBackend::Bundled;
+    c.router.embeddings.model = "bge-small-en-v1.5".into();
+    let budget = c.search_rag_budget();
+    let http_k = if cfg!(feature = "tab-http") { 3 } else { 0 };
+
+    let (code, out, err) = plan(&c, &["--dry-run"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out,
+        format!(
+            "agent     echo (kind echo, from chat default)\n\
+             embedder  bundled bge-small-en-v1.5\n\
+             budget    {budget} tokens\n\
+             k         code 8  notes 6  http {http_k}\n"
+        )
+    );
+    assert!(err.is_empty(), "{err}");
+
+    let (code, out, _) = plan(&c, &["--dry-run", "--json", "any question"]);
+    assert_eq!(code, 0);
+    assert_eq!(out.lines().count(), 1, "{out}");
+    assert!(out.starts_with("{\"type\":\"plan\","), "{out}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        v,
+        json!({
+            "type": "plan",
+            "agent": { "name": "echo", "kind": "echo", "source": "chat default" },
+            "embedder": { "backend": "bundled", "model": "bge-small-en-v1.5" },
+            "budget": budget,
+            "k": { "code": 8, "notes": 6, "http": http_k },
+        })
+    );
+
+    c.search.ask_agent = "other".into();
+    let (code, out, _) = plan(&c, &["--dry-run", "--json"]);
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["agent"]["name"], "other");
+    assert_eq!(v["agent"]["source"], "[search] ask_agent");
+    let (_, out, _) = plan(&c, &["--dry-run"]);
+    assert!(
+        out.starts_with("agent     other (kind echo, from [search] ask_agent)\n"),
+        "{out}"
+    );
+
+    let (code, out, _) = plan(
+        &c,
+        &[
+            "--dry-run",
+            "--json",
+            "--agent",
+            "echo",
+            "--k",
+            "2",
+            "--budget",
+            "0",
+        ],
+    );
+    assert_eq!(code, 0);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["agent"]["name"], "echo");
+    assert_eq!(v["agent"]["source"], "--agent");
+    assert_eq!(v["budget"], 0);
+    assert_eq!(
+        v["k"],
+        json!({ "code": 2, "notes": 2, "http": if http_k == 0 { 0 } else { 2 } })
+    );
+    let (_, out, _) = plan(&c, &["--dry-run", "--agent", "echo", "--budget", "0"]);
+    assert!(out.contains("\nbudget    0 (no cap)\n"), "{out}");
+    assert!(
+        out.starts_with("agent     echo (kind echo, from --agent)\n"),
+        "{out}"
+    );
+}
+
+/// `--dry-run` with no agent to use: exit 1 with the reason, the `error`
+/// event alone with `--json` - no agents at all, an `[search] ask_agent`
+/// that is not one, an `--agent` that is not one.
+#[test]
+fn dry_run_without_an_agent_is_exit_1_with_the_reason() {
+    let mut none = config();
+    none.agents.clear();
+    let (code, out, err) = plan(&none, &["--dry-run"]);
+    assert_eq!(code, 1);
+    assert!(out.is_empty(), "{out}");
+    assert!(err.starts_with("ask: no agent configured"), "{err}");
+    let (code, out, _) = plan(&none, &["--dry-run", "--json"]);
+    assert_eq!(code, 1);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 1, "{out}");
+    let e: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(e["type"], "error");
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("no agent configured")
+    );
+
+    let mut named = config();
+    named.search.ask_agent = "nope".into();
+    let (code, _, err) = plan(&named, &["--dry-run"]);
+    assert_eq!(code, 1);
+    assert_eq!(
+        err.trim(),
+        "ask: no agent `nope` in [[agents]] ([search] ask_agent)"
+    );
+    let (code, _, err) = plan(&config(), &["--dry-run", "--agent", "nope"]);
+    assert_eq!(code, 1);
+    assert_eq!(err.trim(), "ask: no agent `nope` in [[agents]]");
 }
 
 /// The embedder is down: the text matches answer, the line says so, exit

@@ -170,7 +170,9 @@ an array there); in `env/profiles` every non-empty `cookies[*].value`
 (a session cookie is a credential; name / domain / path show).
 `is_secret_key("Authorization")` is false, so the credential headers
 (`CREDENTIAL_HEADERS`: `Authorization`, `Proxy-Authorization`, `Cookie`,
-`Set-Cookie`, any case) are masked as flagged vars. `masked` = something was replaced. No encryption at rest
+`Set-Cookie`, any case) are masked as flagged vars; `is_secret_header(name,
+value)` is that rule for one header (the HTTP tab's `show` / `history
+show` and `kludge ask` call it). `masked` = something was replaced. No encryption at rest
 exists, so there is no encrypted marker. `SqliteStore::rows_page(table,
 prefix, after, limit)` is `kludge db rows`' page: key order (memcmp) on
 the `(tbl, key)` index, a vector table's `(id, payload)` in id order, the

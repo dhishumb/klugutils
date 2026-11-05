@@ -184,6 +184,22 @@ const CREDENTIAL_HEADERS: &[&str] = &[
     "set-cookie",
 ];
 
+/// Whether a header (or any `{key, value}` row without a `secret` flag)
+/// is hidden by [`mask_value`]'s rule: a credential header
+/// (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, any
+/// case) or a name [`is_secret_key`] calls secret, with a non-empty value.
+pub fn is_secret_header(name: &str, value: &str) -> bool {
+    secret_var(name, value, false)
+}
+
+/// [`is_masked_var`] with the credential headers counted as flagged.
+fn secret_var(key: &str, value: &str, secret: bool) -> bool {
+    let credential = CREDENTIAL_HEADERS
+        .iter()
+        .any(|h| key.eq_ignore_ascii_case(h));
+    is_masked_var(key, value, secret || credential)
+}
+
 /// At any depth: an object shaped like a var (string `key` and `value`,
 /// optional `secret`) gets [`is_masked_var`]'s rule on its `value`; a
 /// non-empty string under an object key [`is_secret_key`] calls secret
@@ -200,11 +216,8 @@ fn mask_secret_keys(v: &mut Value) -> bool {
             if let (Some(Value::String(key)), Some(Value::String(value))) =
                 (o.get("key"), o.get("value"))
             {
-                let secret = o.get("secret").and_then(Value::as_bool).unwrap_or(false)
-                    || CREDENTIAL_HEADERS
-                        .iter()
-                        .any(|h| key.eq_ignore_ascii_case(h));
-                if value != MASK && is_masked_var(key, value, secret) {
+                let secret = o.get("secret").and_then(Value::as_bool).unwrap_or(false);
+                if value != MASK && secret_var(key, value, secret) {
                     o.insert("value".into(), Value::String(MASK.to_string()));
                     masked = true;
                 }
@@ -434,6 +447,21 @@ mod tests {
         assert_eq!(v["params"][2]["value"], MASK);
         assert!(!m.shown.pretty().contains("SECRET"));
         assert!(!mask_value("t", br#"[{"key":"Accept","value":"x"}]"#).masked);
+        // The same rule for one header.
+        for secret in [
+            "Authorization",
+            "proxy-authorization",
+            "Cookie",
+            "SET-COOKIE",
+            "X-Api-Key",
+        ] {
+            assert!(is_secret_header(secret, "v"), "{secret}");
+            assert!(
+                !is_secret_header(secret, ""),
+                "{secret}: empty hides nothing"
+            );
+        }
+        assert!(!is_secret_header("Accept", "application/json"));
     }
 
     /// Any table: a string under a secret-looking key, at any depth.

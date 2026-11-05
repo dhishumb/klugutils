@@ -923,6 +923,7 @@ mod tests {
                 "--repo",
                 "--k",
                 "--budget",
+                "--dry-run",
                 "--json"
             ]
         );

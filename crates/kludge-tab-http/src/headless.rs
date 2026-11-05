@@ -242,7 +242,7 @@ pub struct ShownRequest {
 }
 
 /// What a mask leaves of a secret.
-const SHOW_MASK: &str = "********";
+const SHOW_MASK: &str = kludge_storage::MASK;
 
 /// Request `path` as a send would put it on the wire (`codegen::resolve`
 /// over the tab's `live_job`), secrets masked unless `reveal`: the values
@@ -278,21 +278,127 @@ pub fn show_headless(
         shown.url = mask_query(&m(&shown.url));
         shown.body = m(&shown.body);
         for (k, v) in &mut shown.headers {
-            *v = if k.eq_ignore_ascii_case("authorization")
-                || k.eq_ignore_ascii_case("proxy-authorization")
-            {
-                match v.split_once(' ') {
-                    Some((scheme, _)) => format!("{scheme} {SHOW_MASK}"),
-                    None => SHOW_MASK.to_string(),
-                }
-            } else if is_secret_key(k) {
-                SHOW_MASK.to_string()
-            } else {
-                m(v)
-            };
+            *v = masked_header(k, v).unwrap_or_else(|| m(v));
         }
     }
     Ok(shown)
+}
+
+/// Header `name: value`'s value as `show` and `history show` print it,
+/// when it is a secret (`kludge_storage::is_secret_header`: a credential
+/// header - `Authorization`, `Proxy-Authorization`, `Cookie`,
+/// `Set-Cookie` - or a secret-looking name, the DB view's rule): masked,
+/// an `Authorization` / `Proxy-Authorization` keeping its scheme (`Bearer
+/// ********`). `None`: it shows as it is.
+fn masked_header(name: &str, value: &str) -> Option<String> {
+    if value == SHOW_MASK || !kludge_storage::is_secret_header(name, value) {
+        return None;
+    }
+    let auth = name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization");
+    Some(match value.split_once(' ') {
+        Some((scheme, _)) if auth => format!("{scheme} {SHOW_MASK}"),
+        _ => SHOW_MASK.to_string(),
+    })
+}
+
+/// A body (request or response) as `history show` prints it, with its
+/// secrets masked, and whether any was. JSON by `kludge_storage::
+/// mask_value`'s rule (the DB view's: a non-empty string under a
+/// secret-looking key, a `{key, value}` row by the var rule), each hidden
+/// string replaced where it stands, so the body keeps its layout and key
+/// order (re-printed pretty only when a hidden string's text cannot be
+/// found as written); anything else by `kludge_storage::mask_text` (`key=value`
+/// pairs, credential headers, a `Bearer` token, a URL's password).
+fn masked_body(body: &str) -> (String, bool) {
+    let Some((hidden, masked)) = json_secrets(body) else {
+        return kludge_storage::mask_text(body);
+    };
+    if hidden.is_empty() {
+        return (body.to_string(), false);
+    }
+    let pretty = || serde_json::to_string_pretty(&masked).unwrap_or_default();
+    let with = serde_json::to_string(SHOW_MASK).unwrap_or_default();
+    let mut out = body.to_string();
+    for s in &hidden {
+        let enc = serde_json::to_string(s).unwrap_or_default();
+        match replace_json_values(&out, &enc, &with) {
+            Some(o) => out = o,
+            None => return (pretty(), true),
+        }
+    }
+    if serde_json::from_str::<serde_json::Value>(&out).is_err() {
+        return (pretty(), true);
+    }
+    (out, true)
+}
+
+/// A JSON `body`'s secrets by `mask_value`'s rule: the strings it hides
+/// (longest first) and the masked document; `None` when `body` is not
+/// JSON.
+fn json_secrets(body: &str) -> Option<(Vec<String>, serde_json::Value)> {
+    let original = serde_json::from_str::<serde_json::Value>(body).ok()?;
+    let m = kludge_storage::mask_value(kludge_storage::HTTP_HISTORY_BODY_TABLE, body.as_bytes());
+    let kludge_storage::Shown::Json(masked) = m.shown else {
+        return None;
+    };
+    let mut hidden = Vec::new();
+    if m.masked {
+        hidden_strings(&original, &masked, &mut hidden);
+        hidden.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        hidden.dedup();
+    }
+    Some((hidden, masked))
+}
+
+/// The strings of `original` that are [`SHOW_MASK`] in `masked` (the
+/// same document after `mask_value`).
+fn hidden_strings(original: &serde_json::Value, masked: &serde_json::Value, out: &mut Vec<String>) {
+    use serde_json::Value;
+    match (original, masked) {
+        (Value::String(a), Value::String(b)) if b == SHOW_MASK && a != SHOW_MASK => {
+            out.push(a.clone())
+        }
+        (Value::Array(a), Value::Array(b)) => {
+            for (x, y) in a.iter().zip(b) {
+                hidden_strings(x, y, out);
+            }
+        }
+        (Value::Object(a), Value::Object(b)) => {
+            for (k, x) in a {
+                if let Some(y) = b.get(k) {
+                    hidden_strings(x, y, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `text` (JSON) with every `enc` (a JSON string token, quotes included)
+/// that is a value - not an object key, followed by `:` - replaced by
+/// `with`; `None` when no value occurrence is there.
+fn replace_json_values(text: &str, enc: &str, with: &str) -> Option<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut found = false;
+    while let Some(i) = rest.find(enc) {
+        let after = &rest[i + enc.len()..];
+        let is_key = after.trim_start().starts_with(':');
+        out.push_str(&rest[..i]);
+        out.push_str(if is_key { enc } else { with });
+        found |= !is_key;
+        rest = after;
+    }
+    out.push_str(rest);
+    found.then_some(out)
+}
+
+/// `url` with its secrets masked (`mask_query`), and whether one was.
+fn masked_url(url: &str) -> (String, bool) {
+    let out = mask_query(url);
+    let masked = out != url;
+    (out, masked)
 }
 
 /// A resolved body as text.
@@ -325,7 +431,7 @@ fn mask_values(s: &str, secrets: &[String]) -> String {
 }
 
 /// `url` with the value of every query parameter whose name looks secret
-/// masked.
+/// masked (an empty value hides nothing).
 fn mask_query(url: &str) -> String {
     let Some((base, query)) = url.split_once('?') else {
         return url.to_string();
@@ -333,7 +439,9 @@ fn mask_query(url: &str) -> String {
     let parts: Vec<String> = query
         .split('&')
         .map(|p| match p.split_once('=') {
-            Some((k, _)) if is_secret_key(k) => format!("{k}={SHOW_MASK}"),
+            Some((k, v)) if is_secret_key(k) && !v.is_empty() && v != SHOW_MASK => {
+                format!("{k}={SHOW_MASK}")
+            }
             _ => p.to_string(),
         })
         .collect();
@@ -1042,6 +1150,9 @@ pub struct HistoryRow {
     pub profile: Option<String>,
     /// Where a full-text match was found (the body, say).
     pub snippet: Option<String>,
+    /// Something in it was masked (in `history show`: anywhere in the
+    /// entry); `false` with `--reveal`.
+    pub masked: bool,
 }
 
 fn history_row(e: &HistoryEntry, snippet: Option<String>) -> HistoryRow {
@@ -1056,20 +1167,50 @@ fn history_row(e: &HistoryEntry, snippet: Option<String>) -> HistoryRow {
         request: e.request_name.clone(),
         profile: e.env_name.clone(),
         snippet,
+        masked: false,
     }
+}
+
+/// `row` with its secrets masked, as `history show` masks the entry: the
+/// URL's secret query values and, in the snippet, every string `history
+/// show` hides in the body (`body_secrets`) and `mask_text`'s rule.
+fn mask_row(row: &mut HistoryRow, body_secrets: &[String]) {
+    let (url, mut masked) = masked_url(&row.url);
+    row.url = url;
+    if let Some(s) = &mut row.snippet {
+        let mut t = s.clone();
+        for v in body_secrets {
+            if t.contains(v.as_str()) {
+                t = t.replace(v.as_str(), SHOW_MASK);
+                masked = true;
+            }
+        }
+        let (t, m) = kludge_storage::mask_text(&t);
+        masked |= m;
+        *s = t;
+    }
+    row.masked = masked;
 }
 
 /// The newest `n` sends, newest first; with a `query`, those it matches
 /// as the history overlay's `/` does (every word in the line, or the
-/// store's full-text index - response bodies included).
-pub fn history_headless(kv: &dyn KvStore, n: usize, query: &str) -> Vec<HistoryRow> {
+/// store's full-text index - response bodies included). Secrets masked
+/// unless `reveal` (`mask_row`: the URL's query, the snippet).
+pub fn history_headless(kv: &dyn KvStore, n: usize, query: &str, reveal: bool) -> Vec<HistoryRow> {
     let entries = history::load(kv);
+    let row = |e: &HistoryEntry, snippet: Option<String>| {
+        let mut r = history_row(e, snippet);
+        if !reveal {
+            let secrets = match r.snippet {
+                Some(_) => json_secrets(&history::body_of(kv, e.ts)).map_or_else(Vec::new, |s| s.0),
+                None => Vec::new(),
+            };
+            mask_row(&mut r, &secrets);
+        }
+        r
+    };
     if query.trim().is_empty() {
-        return entries
-            .iter()
-            .take(n)
-            .map(|e| history_row(e, None))
-            .collect();
+        return entries.iter().take(n).map(|e| row(e, None)).collect();
     }
     let hay: Vec<String> = entries.iter().map(history::hay_of).collect();
     let (shown, snippets) = history::matching(kv, &hay, &entries, query, None);
@@ -1078,7 +1219,7 @@ pub fn history_headless(kv: &dyn KvStore, n: usize, query: &str) -> Vec<HistoryR
         .take(n)
         .map(|i| {
             let e = &entries[i];
-            history_row(e, snippets.get(&e.ts).cloned())
+            row(e, snippets.get(&e.ts).cloned())
         })
         .collect()
 }
@@ -1099,8 +1240,38 @@ pub struct HistoryDetail {
     pub body_cut: bool,
 }
 
-/// History entry `id` (its key), or `None`.
-pub fn history_entry_headless(kv: &dyn KvStore, id: i64) -> Option<HistoryDetail> {
+/// History entry `id` (its key), or `None`; secrets masked unless
+/// `reveal`, as `show` masks a request: the URL's secret query values,
+/// every secret request and response header (`masked_header`), and both
+/// bodies (`masked_body`). `row.masked` says whether anything was.
+pub fn history_entry_headless(kv: &dyn KvStore, id: i64, reveal: bool) -> Option<HistoryDetail> {
+    let mut d = history_entry_raw(kv, id)?;
+    if reveal {
+        return Some(d);
+    }
+    let (url, mut masked) = masked_url(&d.row.url);
+    d.row.url = url;
+    for (k, v) in d
+        .request_headers
+        .iter_mut()
+        .chain(d.response_headers.iter_mut())
+    {
+        if let Some(m) = masked_header(k, v) {
+            *v = m;
+            masked = true;
+        }
+    }
+    for b in [&mut d.request_body, &mut d.body] {
+        let (t, m) = masked_body(b);
+        *b = t;
+        masked |= m;
+    }
+    d.row.masked = masked;
+    Some(d)
+}
+
+/// History entry `id` as stored.
+fn history_entry_raw(kv: &dyn KvStore, id: i64) -> Option<HistoryDetail> {
     let bytes = kv.get(crate::TREE_HISTORY, &id.to_be_bytes()).ok()??;
     let e: HistoryEntry = serde_json::from_slice(&bytes).ok()?;
     let resp = e.response.clone().unwrap_or_default();
@@ -1314,12 +1485,14 @@ mod tests {
         assert_eq!(out.status, 200);
         assert_eq!(out.body, r#"{"word":"zebra"}"#);
         assert!(out.pretty.unwrap().contains("\n"));
-        let h = history_headless(&*kv, 10, "");
+        let h = history_headless(&*kv, 10, "", false);
         assert_eq!(h.len(), 1);
         assert_eq!(h[0].request.as_deref(), Some("api/ping"));
         assert_eq!(Some(h[0].id), out.history_id);
-        let d = history_entry_headless(&*kv, h[0].id).unwrap();
+        assert!(!h[0].masked);
+        let d = history_entry_headless(&*kv, h[0].id, false).unwrap();
         assert_eq!(d.body, r#"{"word":"zebra"}"#);
+        assert!(!d.row.masked, "nothing secret: nothing masked");
         let curl = export_headless(
             kv.clone(),
             rt.handle().clone(),
@@ -1376,5 +1549,63 @@ mod tests {
         ] {
             assert_eq!(url_host(url), host, "{url}");
         }
+    }
+
+    /// `history show`'s masking: a JSON body's secret strings replaced
+    /// where they stand (layout, key order and a key named like the
+    /// secret kept; numbers under a secret-looking key untouched), a text
+    /// body by `mask_text`; headers by the DB view's rule, the scheme of
+    /// an `Authorization` kept; an empty value hides nothing.
+    #[test]
+    fn history_masking_keeps_the_body_layout_and_the_scheme() {
+        let body = "{\n  \"user\": \"me\",\n  \"session_token\": \"st-zzz\",\n  \"st-zzz\": 1,\n  \"usage\": {\"total_tokens\": 12},\n  \"keys\": [{\"key\": \"X-Api-Key\", \"value\": \"hk-1\"}]\n}";
+        let (out, masked) = masked_body(body);
+        assert!(masked);
+        assert_eq!(
+            out,
+            "{\n  \"user\": \"me\",\n  \"session_token\": \"********\",\n  \"st-zzz\": 1,\n  \"usage\": {\"total_tokens\": 12},\n  \"keys\": [{\"key\": \"X-Api-Key\", \"value\": \"********\"}]\n}"
+        );
+        assert_eq!(
+            masked_body(r#"{"b":1,"a":"x"}"#),
+            (r#"{"b":1,"a":"x"}"#.into(), false)
+        );
+        let (out, masked) = masked_body("grant_type=password&password=pw-1&user=me");
+        assert!(masked);
+        assert_eq!(out, "grant_type=password&password=********&user=me");
+        assert_eq!(masked_body(""), (String::new(), false));
+        // A secret written with an escape serde would not use: re-printed.
+        let escaped = format!("{{\"token\":\"a{}0062c\"}}", "\\u");
+        let (out, masked) = masked_body(&escaped);
+        assert!(masked);
+        assert!(!out.contains("abc") && !out.contains("\\u0062"), "{out}");
+        assert!(out.contains("\"token\": \"********\""), "{out}");
+
+        assert_eq!(
+            masked_header("Authorization", "Bearer abc123").as_deref(),
+            Some("Bearer ********")
+        );
+        assert_eq!(
+            masked_header("authorization", "abc123").as_deref(),
+            Some("********")
+        );
+        assert_eq!(
+            masked_header("Set-Cookie", "sid=1; Path=/").as_deref(),
+            Some("********")
+        );
+        assert_eq!(
+            masked_header("Cookie", "sid=1").as_deref(),
+            Some("********")
+        );
+        assert_eq!(masked_header("X-Api-Key", "k").as_deref(), Some("********"));
+        assert_eq!(masked_header("Accept", "application/json"), None);
+        assert_eq!(masked_header("Authorization", ""), None);
+        assert_eq!(
+            masked_url("https://h/x?api_key=xyz&page=2&token="),
+            ("https://h/x?api_key=********&page=2&token=".into(), true)
+        );
+        assert_eq!(
+            masked_url("https://h/x?page=2"),
+            ("https://h/x?page=2".into(), false)
+        );
     }
 }

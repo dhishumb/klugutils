@@ -41,13 +41,16 @@ use crate::search::ask::{ASK_HITS, AskMsg, build_ask_prompt_with, spawn_answer};
 
 /// `kludge ask`'s usage (the help, the usage errors, the completion's
 /// flags).
-pub(crate) const USAGE: &str = "kludge ask <question|-> [--agent <name>] [--profile <p>] [--repo <root>] [--k <n>] [--budget <tokens>] [--json]\n\
+pub(crate) const USAGE: &str = "kludge ask <question|-> [--agent <name>] [--profile <p>] [--repo <root>] [--k <n>] [--budget <tokens>] [--dry-run] [--json]\n\
      A one-shot answer from the store: the code and notes around the question\n\
      (every indexed root, or --repo) and the HTTP history's best rows, secrets\n\
      masked, sent to --agent (else [search] ask_agent, else the chat's default).\n\
      The answer streams to stdout, then `sources:`. `-` reads the question from\n\
      stdin. --k caps the hits per source (code 8, notes 6, http 3); --budget the\n\
-     packed tokens (default [search] rag_budget_tokens). --json: JSON lines.";
+     packed tokens (default [search] rag_budget_tokens). --json: JSON lines.\n\
+     --dry-run prints what an ask would use - the agent and where it was chosen,\n\
+     the embedder, the budget, the k per source - with no retrieval and no agent\n\
+     call; the question is optional there.";
 
 /// HTTP history rows an ask takes when `--k` is not given.
 const HTTP_K: usize = 3;
@@ -76,6 +79,9 @@ pub(crate) struct AskCmd {
     pub k: Option<usize>,
     pub budget: Option<usize>,
     pub json: bool,
+    /// `--dry-run`: print the plan only (the question is optional, and
+    /// stdin is never read).
+    pub dry_run: bool,
 }
 
 /// `kludge ask <args>`, parsed (pure; `--repo` resolved against `cwd`).
@@ -100,14 +106,15 @@ pub(crate) fn parse(args: &[String], cwd: &Path) -> Result<AskCmd, Usage> {
                 .map_err(|_| Usage(format!("--budget: not a number: {v}")))?,
         ),
     };
-    let words = a.positionals(1, usize::MAX)?;
+    let dry_run = a.flag(&["--dry-run"]);
+    let words = a.positionals(usize::from(!dry_run), usize::MAX)?;
     let question = if words.len() == 1 && words[0] == "-" {
         None
     } else if words.iter().any(|w| w == "-") {
         return Err(Usage("`-` (the question on stdin) stands alone".into()));
     } else {
         let q = words.join(" ");
-        if q.trim().is_empty() {
+        if q.trim().is_empty() && !dry_run {
             return Err(Usage("the question is empty".into()));
         }
         Some(q.trim().to_string())
@@ -120,6 +127,7 @@ pub(crate) fn parse(args: &[String], cwd: &Path) -> Result<AskCmd, Usage> {
         k,
         budget,
         json,
+        dry_run,
     })
 }
 
@@ -173,28 +181,7 @@ impl AskEnv {
     /// config, `[router.embeddings]` in this process and every agent kind
     /// this build has. Config warnings go to stderr.
     fn open(rt: tokio::runtime::Handle) -> Result<Self, String> {
-        crate::legacy_store::refuse_legacy_store().map_err(|e| e.to_string())?;
-        let db = kludge_storage::default_db_path();
-        if !db.is_file() {
-            return Err(format!(
-                "no store at {} (start kludge once first)",
-                db.display()
-            ));
-        }
-        let store = Arc::new(
-            kludge_storage::SqliteStore::open_read_only(&db)
-                .map_err(|e| format!("open the store: {e}"))?,
-        );
-        let snap = crate::config_hub::load_snapshot(
-            &kludge_storage::ConfigStore::new(store.clone()),
-            &crate::config_hub::Overrides::from_env(),
-        );
-        if let Some(w) = &snap.warnings.config {
-            for l in w.lines() {
-                eprintln!("kludge: {l}");
-            }
-        }
-        let config = (*snap.config).clone();
+        let (store, config) = open_config()?;
         crate::slm_cmd::configure_local(&config);
         let client = Arc::new(kludge_agents::embeddings::EmbeddingClient::new(
             config.router.embeddings.clone(),
@@ -218,9 +205,38 @@ impl AskEnv {
     }
 }
 
+/// The user's store, read-only (`KLUDGE_DB_PATH` or `~/.kludge`), and its
+/// config as the server loads it (`load_snapshot`, the override files
+/// honoured). Config warnings go to stderr.
+fn open_config() -> Result<(Arc<kludge_storage::SqliteStore>, Config), String> {
+    crate::legacy_store::refuse_legacy_store().map_err(|e| e.to_string())?;
+    let db = kludge_storage::default_db_path();
+    if !db.is_file() {
+        return Err(format!(
+            "no store at {} (start kludge once first)",
+            db.display()
+        ));
+    }
+    let store = Arc::new(
+        kludge_storage::SqliteStore::open_read_only(&db)
+            .map_err(|e| format!("open the store: {e}"))?,
+    );
+    let snap = crate::config_hub::load_snapshot(
+        &kludge_storage::ConfigStore::new(store.clone()),
+        &crate::config_hub::Overrides::from_env(),
+    );
+    if let Some(w) = &snap.warnings.config {
+        for l in w.lines() {
+            eprintln!("kludge: {l}");
+        }
+    }
+    Ok((store, (*snap.config).clone()))
+}
+
 /// Run `kludge ask <args>`: parse (a usage error answers before the store
 /// opens), the question (stdin for `-`), then [`exec`] onto this
-/// process's stdout / stderr; the exit code is the result's.
+/// process's stdout / stderr; the exit code is the result's. `--dry-run`
+/// opens the config only and prints [`dry_run`]'s plan.
 pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{USAGE}");
@@ -231,6 +247,17 @@ pub fn run(rt: tokio::runtime::Handle, args: &[String]) -> color_eyre::Result<()
         Ok(c) => c,
         Err(u) => return crate::cli_out::exit(usage(u).emit()),
     };
+    if cmd.dry_run {
+        let mut out = std::io::stdout().lock();
+        let mut err = std::io::stderr().lock();
+        let code = match open_config() {
+            Ok((_, config)) => dry_run(&config, &cmd, &mut out, &mut err),
+            Err(e) => fail(cmd.json, &mut out, &mut err, &e),
+        };
+        drop(out);
+        drop(err);
+        return crate::cli_out::exit(code);
+    }
     let question = match &cmd.question {
         Some(q) => q.clone(),
         None => match question_from_stdin() {
@@ -280,6 +307,9 @@ struct Source {
     /// The plain line without the kind: `<title>`, `<repo>:<path>:<a>-<b>
     /// <symbol>`, `<METHOD> <url> #<id>`.
     reference: String,
+    /// A code source's absolute root (`--json`'s `root`); none for the
+    /// others.
+    root: Option<String>,
     score: f32,
 }
 
@@ -296,10 +326,13 @@ pub(crate) fn exec(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> i32 {
+    if cmd.dry_run {
+        return dry_run(&env.config, cmd, out, err);
+    }
     let failed =
         |out: &mut dyn Write, err: &mut dyn Write, why: &str| fail(cmd.json, out, err, why);
     let agent = match resolve_agent(&env.config, cmd.agent.as_deref()) {
-        Ok(a) => a,
+        Ok((a, _)) => a,
         Err(e) => return failed(out, err, &e),
     };
     let profile = cmd
@@ -388,15 +421,16 @@ pub(crate) fn exec(
     // Sources, then done.
     if cmd.json {
         for s in &sources {
-            let _ = event(
-                out,
-                &[
-                    ("type", json!("source")),
-                    ("kind", json!(s.kind)),
-                    ("ref", json!(s.reference)),
-                    ("score", json!(round4(s.score))),
-                ],
-            );
+            let mut fields = vec![
+                ("type", json!("source")),
+                ("kind", json!(s.kind)),
+                ("ref", json!(s.reference)),
+            ];
+            if let Some(root) = &s.root {
+                fields.push(("root", json!(root)));
+            }
+            fields.push(("score", json!(round4(s.score))));
+            let _ = event(out, &fields);
         }
         let _ = event(
             out,
@@ -421,17 +455,109 @@ pub(crate) fn exec(
     EXIT_OK
 }
 
-/// `--agent <name>`, else `[search] ask_agent`, else the chat's default.
-fn resolve_agent(config: &Config, name: Option<&str>) -> Result<AgentConfig, String> {
-    match name {
-        Some(n) => config
+/// Where the agent of an ask was chosen: `--agent`.
+const FROM_FLAG: &str = "--agent";
+/// ... `[search] ask_agent`.
+const FROM_ASK_AGENT: &str = "[search] ask_agent";
+/// ... the chat's default agent.
+const FROM_CHAT_DEFAULT: &str = "chat default";
+
+/// `--agent <name>`, else `[search] ask_agent`, else the chat's default;
+/// and which of the three chose it.
+fn resolve_agent(
+    config: &Config,
+    name: Option<&str>,
+) -> Result<(AgentConfig, &'static str), String> {
+    if let Some(n) = name {
+        return config
             .agent(n)
             .cloned()
-            .ok_or_else(|| format!("no agent `{n}` in [[agents]]")),
-        None => config.search_ask_agent().cloned().ok_or_else(|| {
-            "no agent configured: set [search] ask_agent or add an [[agents]] entry".to_string()
-        }),
+            .map(|a| (a, FROM_FLAG))
+            .ok_or_else(|| format!("no agent `{n}` in [[agents]]"));
     }
+    let named = config.search.ask_agent.trim();
+    if !named.is_empty() {
+        return config
+            .agent(named)
+            .cloned()
+            .map(|a| (a, FROM_ASK_AGENT))
+            .ok_or_else(|| format!("no agent `{named}` in [[agents]] ([search] ask_agent)"));
+    }
+    config
+        .search_ask_agent()
+        .cloned()
+        .map(|a| (a, FROM_CHAT_DEFAULT))
+        .ok_or_else(|| {
+            "no agent configured: set [search] ask_agent or add an [[agents]] entry".to_string()
+        })
+}
+
+/// `--dry-run`: what an ask would use - the agent (name, kind, where it
+/// was chosen), the embedder (`[router.embeddings]` backend and model),
+/// the budget and the k per source - printed to `out` with no retrieval
+/// and no agent call. `--json`: one `plan` object. No agent is exit 1
+/// with the reason ([`fail`]).
+pub(crate) fn dry_run(
+    config: &Config,
+    cmd: &AskCmd,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let (agent, source) = match resolve_agent(config, cmd.agent.as_deref()) {
+        Ok(a) => a,
+        Err(e) => return fail(cmd.json, out, err, &e),
+    };
+    let emb = &config.router.embeddings;
+    let backend = serde_json::to_value(emb.backend)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let budget = cmd.budget.unwrap_or_else(|| config.search_rag_budget());
+    let code_k = cmd.k.unwrap_or(ASK_HITS);
+    let note_k = cmd.k.unwrap_or(NeighbourhoodOpts::default().note_k);
+    let http_k = if cfg!(feature = "tab-http") {
+        cmd.k.unwrap_or(HTTP_K)
+    } else {
+        0
+    };
+    let written = if cmd.json {
+        event(
+            out,
+            &[
+                ("type", json!("plan")),
+                (
+                    "agent",
+                    json!({ "name": agent.name, "kind": agent.kind, "source": source }),
+                ),
+                (
+                    "embedder",
+                    json!({ "backend": backend, "model": emb.model }),
+                ),
+                ("budget", json!(budget)),
+                (
+                    "k",
+                    json!({ "code": code_k, "notes": note_k, "http": http_k }),
+                ),
+            ],
+        )
+    } else {
+        let budget = match budget {
+            0 => "0 (no cap)".to_string(),
+            b => format!("{b} tokens"),
+        };
+        let text = format!(
+            "agent     {} (kind {}, from {source})\n\
+             embedder  {backend} {}\n\
+             budget    {budget}\n\
+             k         code {code_k}  notes {note_k}  http {http_k}\n",
+            agent.name, agent.kind, emb.model
+        );
+        out.write_all(text.as_bytes()).and_then(|_| out.flush())
+    };
+    if written.is_err() {
+        return EXIT_FAILED;
+    }
+    EXIT_OK
 }
 
 /// A failure: `ask: <why>` on stderr and, with `json`, the `error` event
@@ -571,6 +697,7 @@ fn packed_sources(n: &Neighbourhood, packed: &kludge_kg::Packed) -> Vec<Source> 
                 out.push(Source {
                     kind: "note",
                     reference: title,
+                    root: None,
                     score,
                 });
             }
@@ -584,6 +711,7 @@ fn packed_sources(n: &Neighbourhood, packed: &kludge_kg::Packed) -> Vec<Source> 
                     out.push(Source {
                         kind: "code",
                         reference,
+                        root: Some(h.repo_root.clone()),
                         score: h.score,
                     });
                 }
@@ -658,13 +786,14 @@ fn masked_body(body: &str, n: usize) -> String {
 /// The HTTP history's best rows for `question`, at most `k`: the `kl http
 /// history <query>` search first (every word, or the full-text index),
 /// then an any-word full-text match of its words (stop words dropped),
-/// each row read whole and masked - the URL's secret query values and
-/// password, the request headers by the store's rule (`mask_value` over
-/// a `{key, value}` row: `is_masked_var`, the credential headers), the
-/// bodies by [`masked_body`].
+/// each row read whole and masked - `history show`'s masking
+/// (`history_entry_headless` without reveal), then the URL by `mask_text`
+/// (its password too), each request header by the store's rule
+/// (`is_secret_header`: `is_masked_var`, the credential headers; no scheme
+/// kept), the bodies by [`masked_body`].
 #[cfg(feature = "tab-http")]
 fn http_rows(kv: &dyn KvStore, question: &str, k: usize) -> Vec<HttpRow> {
-    let mut ids: Vec<i64> = kludge_tab_http::history_headless(kv, k, question)
+    let mut ids: Vec<i64> = kludge_tab_http::history_headless(kv, k, question, false)
         .into_iter()
         .map(|r| r.id)
         .collect();
@@ -693,7 +822,7 @@ fn http_rows(kv: &dyn KvStore, question: &str, k: usize) -> Vec<HttpRow> {
         }
     }
     ids.into_iter()
-        .filter_map(|id| kludge_tab_http::history_entry_headless(kv, id))
+        .filter_map(|id| kludge_tab_http::history_entry_headless(kv, id, false))
         .map(|d| {
             let r = &d.row;
             let url = mask_text(&r.url).0;
@@ -703,8 +832,8 @@ fn http_rows(kv: &dyn KvStore, question: &str, k: usize) -> Vec<HttpRow> {
                 .request_headers
                 .iter()
                 .map(|(k, v)| {
-                    let row = json!({ "key": k, "value": v }).to_string();
-                    let v = if kludge_storage::mask_value("", row.as_bytes()).masked {
+                    // A credential leaves no scheme behind in a prompt.
+                    let v = if kludge_storage::is_secret_header(k, v) {
                         kludge_storage::MASK.to_string()
                     } else {
                         mask_text(v).0
@@ -735,6 +864,7 @@ fn http_rows(kv: &dyn KvStore, question: &str, k: usize) -> Vec<HttpRow> {
             let source = Source {
                 kind: "http",
                 reference: format!("{} {url}  #{}", r.method, r.id),
+                root: None,
                 score: 0.0,
             };
             (title, body, source)

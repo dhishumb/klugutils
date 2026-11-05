@@ -1626,6 +1626,18 @@ The title counts what shows (`(3 of 120)`). An entry from before this
 version has only its method and URL, which is what `Enter` loads; a
 body cut at the cap says so in the status line.
 
+From the shell, `kl http history [-n 20] [query]` lists the sends and
+`kl http history show <id>` prints one (request headers and body, the
+status, response headers and body). Both mask secrets the way `kl http
+show` does: the credential headers (`Authorization: Bearer ********`
+keeps its scheme, `Cookie`, `Set-Cookie`) and any header named like a
+secret, a secret query value (`?api_key=********`), and in a JSON body
+every field named like a secret (`"session_token": "********"`, in
+place - the body keeps its layout and key order); another body (a form)
+and a search match's snippet get the free-text rule (`password=********`).
+`--reveal` shows everything. `--json` adds `"masked": true` when
+something was hidden, and a stderr line says so.
+
 ## Saving / persistence
 
 | Key | Effect                                                      |

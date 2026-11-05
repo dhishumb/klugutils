@@ -50,6 +50,19 @@ impl Overrides {
             rules: crate::rules::user_rules_override(),
         }
     }
+
+    /// The override file that wins over the store for document `name`,
+    /// with the variable naming it (`config`, `debug`, `rules`; no other
+    /// document has one).
+    pub fn for_doc(&self, name: &str) -> Option<(&'static str, &Path)> {
+        let (var, path) = match name {
+            doc::CONFIG => ("$KLUDGE_CONFIG_PATH", &self.config),
+            doc::DEBUG => ("$KLUDGE_DEBUG_CONFIG", &self.debug),
+            doc::RULES => ("$KLUDGE_RULES_PATH", &self.rules),
+            _ => return None,
+        };
+        path.as_deref().map(|p| (var, p))
+    }
 }
 
 /// Non-fatal problems from the last load, surfaced in the chat.
@@ -134,7 +147,7 @@ pub fn prepare_store(store: &ConfigStore, home: Option<&Path>) -> Vec<String> {
 
 /// Read an override file. Missing means "use the default", like a store
 /// with no row; any other error is a warning.
-fn read_override(path: &Path) -> Result<Option<String>, String> {
+pub(crate) fn read_override(path: &Path) -> Result<Option<String>, String> {
     match std::fs::read_to_string(path) {
         Ok(t) => Ok(Some(t)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),

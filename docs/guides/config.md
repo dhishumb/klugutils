@@ -656,7 +656,7 @@ for the full schema.
 | Variable               | Effect                                                |
 | ---------------------- | ----------------------------------------------------- |
 | `KLUDGE_DB_PATH`       | Path to the database file (config included) instead of `~/.kludge/kludge.db` |
-| `KLUDGE_CONFIG_PATH`   | An override *file* read instead of the `config` document (missing = defaults). Tests and isolated daemons only |
+| `KLUDGE_CONFIG_PATH`   | An override *file* read instead of the `config` document (missing = defaults). Tests and isolated daemons only. `kludge config export` prints that file then (and says `config: from $KLUDGE_CONFIG_PATH <path>` on stderr), as the three overrides below do for their documents |
 | `KLUDGE_DEBUG_CONFIG`  | Same, for the `debug` document                        |
 | `KLUDGE_RULES_PATH`    | Same, for the `rules` document                        |
 | `KLUDGE_PROFILE`       | Profile to overlay; wins over `[profile] active`      |

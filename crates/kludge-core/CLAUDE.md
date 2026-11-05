@@ -1844,7 +1844,11 @@ terminal - see that crate's CLAUDE.md). `VERBS` holds each verb's usage
 status line `HTTP 200 OK  12 ms  34 B` and the checks (`ok <line>` / `x
 <line>  <detail>`) on stderr, the body on stdout (`SendOutcome::pretty`
 on a tty, else as received), `-i` puts the status and headers on stdout
-first. The providers verbs and `send --provider` get a
+first. `history [--reveal]` / `history show <id> [--reveal]` pass
+`reveal` to `history_headless` / `history_entry_headless`, which mask
+unless it is set (the tab crate's `masked_header` / `masked_url` /
+`masked_body`, `show`'s path); a masked result adds the stderr line
+`HISTORY_MASKED_NOTE`, the JSON carries each row's `masked`. The providers verbs and `send --provider` get a
 `CloudValkeyReader` over a `CloudHub::new` of the CLI's own (none
 without `tab-cloud`: `(needs the Cloud addon)`).
 
@@ -1860,7 +1864,11 @@ recording bodies, the Adapt mocks behind a `CloudValkeyReader`;
 `the_verbs_parse`, `ls_lists_the_tree_in_order`, `show_resolves_and_masks`,
 `send_then_history`, `token_is_fetched_once_then_cached`,
 `curl_and_code`, `providers_list_show_and_send`,
-`providers_without_the_cloud_addon`, `hurl_exports_and_runs_a_fake_hurl`
+`providers_without_the_cloud_addon`,
+`history_masks_headers_bodies_and_the_query_unless_revealed` (a raw
+history row, `put_secret_entry`, with a secret in the query, three
+request headers, both bodies and a `Set-Cookie`: plain, `--json`,
+`--reveal`, the list and a snippet), `hurl_exports_and_runs_a_fake_hurl`
 - a fake `hurl` on the profile's `[env]` `PATH` recording argv, the
 variables file, its mode and the child env; `import_curl_flags_parse`,
 `import_curl_into_a_new_collection_and_folder`,
@@ -2080,10 +2088,11 @@ handed (tests pass buffers).
   full-text AND), topped up to `k` (default `HTTP_K` 3) by
   `search_any(http/history, kludge_kg::hybrid::text_terms(question))`
   (stop words dropped: a question rarely has every word in a row); each
-  row through `history_entry_headless` and masked: the URL by
+  row through `history_entry_headless(.., reveal: false)` (`history
+  show`'s masking) and masked again: the URL by
   `mask_text` (a secret-named query value, a userinfo password), each
-  request header by `mask_value` over a `{key, value}` row
-  (`is_masked_var`, the credential headers), the request (200 chars) and
+  request header by `kludge_storage::is_secret_header` (`is_masked_var`,
+  the credential headers; `********` whole, no scheme), the request (200 chars) and
   response (400) bodies by `masked_body` (JSON: `mask_value` then
   `one_line` then `mask_text`; else `mask_text`). Title `http: GET <url>
   -> 200 (#<id>)`, body `request headers: ...` / `request body: ...` /
@@ -2105,9 +2114,26 @@ handed (tests pass buffers).
   <url>  #<id>`; the definitions and hubs are context, not sources;
   none: `sources: none`). `--json`: one object per line, flushed -
   `{"type":"text","text"}` per token, `{"type":"source","kind","ref",
-  "score"}` (`ref` = the plain line without the kind; `score` the cosine,
-  0 for a text-only hit and for http), `{"type":"done","agent"}`, or
-  `{"type":"error","message"}` last on a failure.
+  "root"?,"score"}` (`ref` = the plain line without the kind; `root` - a
+  code source only - the hit's absolute `repo_root`, `Source::root`;
+  `score` the cosine, 0 for a text-only hit and for http),
+  `{"type":"done","agent"}`, or `{"type":"error","message"}` last on a
+  failure.
+- **`--dry-run`** (`AskCmd::dry_run`; the question optional, `-` never
+  read): `run` opens the config only (`open_config`: the read-only store
+  and `load_snapshot`, shared with `AskEnv::open`; no index, registry or
+  `configure_local`) and calls `dry_run(config, cmd, out, err)` (pure;
+  `exec` routes a dry run there too). `resolve_agent` returns the agent
+  and its source (`FROM_FLAG` `--agent` / `FROM_ASK_AGENT` `[search]
+  ask_agent` / `FROM_CHAT_DEFAULT` `chat default`; an `ask_agent` naming
+  no agent is `no agent `x` in [[agents]] ([search] ask_agent)`). Plain:
+  `agent     <name> (kind <k>, from <source>)` / `embedder  <backend>
+  <model>` (`[router.embeddings]` as configured) / `budget    N tokens`
+  (`0 (no cap)`) / `k         code 8  notes 6  http 3` (`--k` for all
+  three; http 0 without `tab-http`). `--json`: one `event` line
+  `{"type":"plan","agent":{name,kind,source},"embedder":{backend,model},
+  "budget":N,"k":{code,notes,http}}`. No agent: `fail` (exit 1, the
+  `error` event with `--json`).
 
 Tests: `ask_cmd::tests` (`Fixture`: two roots - `api` with `auth.py`
 holding `API_SECRET = "sk-live-..."` and `Passwords.md`, `web` with
@@ -2121,7 +2147,9 @@ prompt): `the_arguments_parse`, `secret_files_are_named_by_their_last_component`
 not missed), `json_is_text_then_sources_then_done`,
 `a_failed_embed_keeps_the_text_matches_and_says_so`,
 `no_agent_is_exit_1_with_the_reason`, `nothing_matched_still_asks_the_agent`,
-`repo_and_k_narrow_the_code`; `kludge_storage` `mask::tests::mask_text_hides_secret_values_in_free_text`;
+`repo_and_k_narrow_the_code`, `dry_run_prints_the_plan_for_each_source`,
+`dry_run_without_an_agent_is_exit_1_with_the_reason` (the JSON test
+also checks each code source's `root` and its place after `ref`); `kludge_storage` `mask::tests::mask_text_hides_secret_values_in_free_text`;
 `completions::tests::the_first_word_and_the_verbs_come_from_the_tables`
 (`ask`'s flags), `help_tests::help_lists_ask`.
 

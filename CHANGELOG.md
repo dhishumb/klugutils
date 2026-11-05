@@ -6,6 +6,41 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `kludge ask --dry-run [--json] ["<question>"]`: what an ask would use,
+  with no retrieval and no agent call - the agent (name, kind, and
+  whether `--agent`, `[search] ask_agent` or the chat's default chose
+  it), the embedder (`[router.embeddings]` backend and model), the
+  budget and the k per source. `--json` prints one
+  `{"type":"plan","agent":{name,kind,source},"embedder":{backend,model},"budget":N,"k":{code,notes,http}}`;
+  no agent is exit 1 with the reason. An `[search] ask_agent` naming no
+  agent now says so (`no agent `x` in [[agents]] ([search] ask_agent)`)
+  instead of `no agent configured`.
+- `kludge ask --json`: a code `source` event carries `"root"`, the
+  absolute path of its indexed root, after `ref`. Note and http sources
+  and the plain `sources:` lines are unchanged.
+
+### Changed
+
+- `kl http history show <id>` masks secrets as `kl http show` does:
+  credential and secret-named request / response headers
+  (`Authorization: Bearer ********`, `Cookie`, `Set-Cookie`, `X-Api-Key`),
+  secret query values in the URL, and a JSON body's secret fields by the
+  DB view's rule (replaced in place: the body keeps its layout and key
+  order); a non-JSON body gets the free-text rule (`password=********`).
+  `kl http history` masks its URLs and search snippets the same way.
+  `--reveal` shows everything; the JSON gains `"masked": true|false` (as
+  `db get`), and a stderr line says when something was masked.
+  `kl http show` now masks a `Cookie` / `Set-Cookie` header too, and no
+  longer masks an empty value. The rule is one function,
+  `kludge_storage::is_secret_header`, shared with the DB view and `kludge
+  ask`.
+- `kludge config export <doc>` honours `$KLUDGE_CONFIG_PATH` /
+  `$KLUDGE_DEBUG_CONFIG` / `$KLUDGE_RULES_PATH` as the server does: with
+  one set, it prints that file's text (a missing file: the built-in
+  default) and says `config: from $KLUDGE_CONFIG_PATH <path>` on stderr.
+
 ## [6.11.0] — 2026-11-04
 
 ### Added
