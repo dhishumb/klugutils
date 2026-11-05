@@ -44,6 +44,7 @@ fn a_watch_tick_rescans_keeps_the_key_and_rereads_the_value() {
     let mocks = Mocks::sample();
     let (mut t, _) = tab(&mocks, configured_env("dev"));
     settle(&mut t);
+    all_keys(&mut t);
     // Keys: leaderboard, profile:1, queue:jobs, tags, user:1, user:2.
     for _ in 0..4 {
         press(&mut t, KeyCode::Char('j'));
@@ -115,7 +116,8 @@ fn a_watch_tick_rescans_keeps_the_key_and_rereads_the_value() {
 /// until the next tick.
 #[test]
 fn a_tick_while_a_request_is_in_flight_starts_none() {
-    let hold = Arc::new(tokio::sync::Semaphore::new(1));
+    // The first listings (the connect's sample, its group, then `*`).
+    let hold = Arc::new(tokio::sync::Semaphore::new(3));
     let mocks = Mocks {
         kv: Arc::new(MockKv {
             scan_hold: Some(hold.clone()),
@@ -124,8 +126,9 @@ fn a_tick_while_a_request_is_in_flight_starts_none() {
         ..Mocks::sample()
     };
     let (mut t, _) = tab(&mocks, configured_env("dev"));
-    // The first listing has its permit.
+    // The first listings have their permits.
     settle(&mut t);
+    all_keys(&mut t);
     let n = scans(&mocks);
     press(&mut t, KeyCode::Char('w'));
     t.valkey_watch_due_now();
@@ -243,6 +246,7 @@ fn r_in_the_keys_rereads_the_open_value() {
     let mocks = Mocks::sample();
     let (mut t, _) = tab(&mocks, configured_env("dev"));
     settle(&mut t);
+    all_keys(&mut t);
     for _ in 0..4 {
         press(&mut t, KeyCode::Char('j'));
     }
@@ -277,6 +281,9 @@ fn r_in_the_keys_rereads_the_open_value() {
 #[test]
 fn the_tick_follows_its_interval() {
     let mut v = ValkeyView::default();
+    // `*  all keys` chosen (a fresh view lists nothing).
+    v.pattern = "*".into();
+    v.ns = "*".into();
     v.merge(Outcome::KvScan {
         pattern: "*".into(),
         page: crate::valkey::ScanPage {
@@ -327,6 +334,7 @@ fn a_tick_rereads_a_filtered_value_and_keeps_the_hits() {
     let mocks = Mocks::sample();
     let (mut t, _) = tab(&mocks, configured_env("dev"));
     settle(&mut t);
+    all_keys(&mut t);
     for _ in 0..4 {
         press(&mut t, KeyCode::Char('j'));
     }

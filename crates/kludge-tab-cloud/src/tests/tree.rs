@@ -196,6 +196,8 @@ fn measure_namespace_tree() {
     let mut times = Vec::new();
     for _ in 0..15 {
         let mut v = crate::views::valkey::ValkeyView::default();
+        v.pattern = "*".into();
+        v.ns = "*".into();
         let mut all = keys.clone();
         all.sort();
         v.merge(page(all));

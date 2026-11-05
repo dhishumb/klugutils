@@ -61,6 +61,7 @@ fn a_opens_the_provider_from_its_hash() {
     let mocks = adapt_mocks(6, 0);
     let (mut t, _) = tab(&mocks, adapt_env("dev"));
     settle(&mut t);
+    all_keys(&mut t);
     // The first key: a hash without metadata.provider_id.
     assert_eq!(t.valkey.listed()[0], mock::ADAPT_NOT_A_PROVIDER);
     t.valkey.base.focus = Focus::Middle;

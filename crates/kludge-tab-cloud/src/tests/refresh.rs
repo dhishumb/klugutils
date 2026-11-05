@@ -339,6 +339,7 @@ fn r_in_the_keys_keeps_the_filter_scroll_badges_and_value() {
     let m = mocks();
     let mut t = store_tab(&m, &[]);
     settle_drawn(&mut t);
+    all_keys(&mut t);
     assert_eq!(t.focus(), Focus::Middle);
     typ(&mut t, "/user\n");
     settle_drawn(&mut t);

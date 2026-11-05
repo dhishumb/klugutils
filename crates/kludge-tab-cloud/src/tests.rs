@@ -129,6 +129,25 @@ fn calls(m: &Mutex<Vec<String>>) -> Vec<String> {
     m.lock().unwrap().clone()
 }
 
+/// `*  all keys` on the left and `Enter`, as a user picks it (a connect
+/// lists the first group, never every key), then settled: the keys pane
+/// lists every key and has the focus.
+fn all_keys(t: &mut CloudTab) {
+    t.valkey.base.focus = Focus::Left;
+    let i = t
+        .valkey
+        .base
+        .left
+        .rows
+        .iter()
+        .position(|r| r.starts_with("*  all keys"))
+        .unwrap_or_else(|| panic!("no * row: {:?}", t.valkey.base.left.rows));
+    t.valkey.base.left.select_row(i);
+    press(t, KeyCode::Enter);
+    settle(t);
+    assert_eq!(t.valkey.pattern, "*");
+}
+
 /// Plan test 5: all three views with mocks - lists, detail, navigation,
 /// the status row.
 #[test]
@@ -136,6 +155,13 @@ fn three_views_render_with_mocks() {
     let mocks = Mocks::sample();
     let (mut t, _) = tab(&mocks, configured_env("dev"));
     settle(&mut t);
+    // A connect lists the first group (`profile:`), not every key.
+    let s = screen(&mut t);
+    assert!(
+        s.contains("keys  match profile:*  1") && s.contains("profile:1") && !s.contains("user:2"),
+        "{s}"
+    );
+    all_keys(&mut t);
     let s = screen(&mut t);
     assert!(
         s.contains("keys  match *  6") && s.contains("profile:1") && s.contains("user:2"),
@@ -809,6 +835,7 @@ fn filter_more_and_copy() {
     mocks.s3 = Arc::new(s3);
     let (mut t, clip) = tab(&mocks, configured_env("dev"));
     settle(&mut t);
+    all_keys(&mut t);
     // `/` on Valkey filters live, and Enter makes it the server's MATCH.
     press(&mut t, KeyCode::Char('/'));
     assert!(t.captures_input());
@@ -885,6 +912,7 @@ fn a_ten_thousand_key_list_is_windowed() {
     };
     let (mut t, _) = tab(&mocks, configured_env("dev"));
     settle(&mut t);
+    all_keys(&mut t);
     // One job is one batch (SCAN_BATCH); `m` until the scan completes.
     for _ in 0..20 {
         press(&mut t, KeyCode::Char('m'));
@@ -1169,6 +1197,7 @@ fn slash_filters_every_level_and_value_search() {
     let mocks = Mocks::sample();
     let (mut t, _) = tab(&mocks, configured_env("dev"));
     settle(&mut t);
+    all_keys(&mut t);
     // S3 buckets, live (no Enter yet).
     switch(&mut t, '2');
     settle(&mut t);
@@ -1503,6 +1532,7 @@ fn exports_and_overwrite_confirm() {
     // Valkey: the listed keys as JSON, and one key's value.
     switch(&mut t, '1');
     settle(&mut t);
+    all_keys(&mut t);
     press(&mut t, KeyCode::Char('s'));
     assert!(screen(&mut t).contains("export 6 listed keys"));
     press(&mut t, KeyCode::Enter);
@@ -1541,6 +1571,7 @@ fn pagination_loads_pages_on_g() {
     };
     let (mut t, _) = tab(&mocks, configured_env("dev"));
     settle(&mut t);
+    all_keys(&mut t);
     // Valkey: SCAN cursor pages.
     assert!(screen(&mut t).contains("keys  match *  1000 of ?"));
     press(&mut t, KeyCode::Char('G'));
@@ -1889,9 +1920,11 @@ fn valkey_connections_list_connect_add_edit_remove() {
     );
 
     // A [manual] connection: the URL's target, no AWS credentials.
+    // (The left cursor is on the connect's first group: `local` is the
+    // fifth row, after [aws], prod, [manual] and profile.)
     press(&mut t, KeyCode::Char('['));
     assert_eq!(t.focus(), Focus::Left);
-    typ(&mut t, "j\n");
+    typ(&mut t, "gjjjj\n");
     settle(&mut t);
     assert_eq!(last(&mocks), "redis://10.1.1.1:7000 (acl) nocreds");
     let s = screen(&mut t);
@@ -1911,7 +1944,9 @@ fn valkey_connections_list_connect_add_edit_remove() {
 
     // `n` on an [aws] row: the field form, section `aws` from the
     // cursor - a profile entry: alias, host, port; the rest is IAM auth.
+    // (The connect put the left cursor on its first group: back to prod.)
     press(&mut t, KeyCode::Char('['));
+    typ(&mut t, "gj");
     press(&mut t, KeyCode::Char('n'));
     assert!(t.captures_input(), "the form is up");
     let s = screen(&mut t);
@@ -2165,6 +2200,7 @@ fn value_search_hits_open_in_a_vim_viewer() {
     let mocks = Mocks::sample();
     let (mut t, clip) = tab(&mocks, configured_env("dev"));
     settle(&mut t);
+    all_keys(&mut t);
     press(&mut t, KeyCode::Char('?'));
     typ(&mut t, "lang\n");
     settle(&mut t);
@@ -2529,6 +2565,7 @@ fn typed_values_against_a_fake_valkey() {
     );
     let mut t = tab_over(b, env);
     settle(&mut t);
+    all_keys(&mut t);
     let s = screen(&mut t);
     for row in [
         "zset board  ttl 300s",
@@ -2739,3 +2776,6 @@ mod refresh;
 
 /// The Valkey view over a cluster (the real client, the fake cluster).
 mod cluster;
+
+/// What a Valkey connect lists: one sample page, then the first group.
+mod connect;

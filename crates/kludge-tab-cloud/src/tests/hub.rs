@@ -112,6 +112,8 @@ fn two_sessions_share_the_valkey_pool_but_not_their_views() {
     let mut b = session(&hub, env.clone());
     settle(&mut a);
     settle(&mut b);
+    all_keys(&mut a);
+    all_keys(&mut b);
     assert!(screen(&mut a).contains("zset board"));
     assert!(screen(&mut b).contains("zset board"));
     assert_eq!(f.accepts(), 1, "one connection for both key lists");

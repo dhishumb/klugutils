@@ -75,6 +75,7 @@ fn the_tab_opens_a_second_shard_key_and_everything_works() {
     let mut t = CloudTab::with_parts(None, rt(), &ctx, b.clone(), Box::new(MemClip(clip)));
     t.install_for_tests(b, env);
     settle(&mut t);
+    all_keys(&mut t);
     let _ = screen(&mut t);
     settle(&mut t);
 
@@ -219,6 +220,8 @@ fn an_unreadable_topology_lists_one_node_and_says_so_once() {
         append,
     };
     let mut v = ValkeyView::default();
+    v.pattern = "*".into();
+    v.ns = "*".into();
     assert!(matches!(v.merge(page(false)), crate::views::Act::Note(n) if n == note));
     assert!(matches!(v.merge(page(true)), crate::views::Act::None));
     assert!(matches!(v.merge(page(false)), crate::views::Act::None));

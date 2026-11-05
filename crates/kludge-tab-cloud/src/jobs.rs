@@ -235,6 +235,13 @@ pub enum Job {
         pattern: String,
         append: bool,
     },
+    /// The Valkey view's sample: one `SCAN 0 MATCH * COUNT` [`SCAN_COUNT`]
+    /// page (on a cluster the first primary with a key), never more -
+    /// enough keys to draw the namespace tree. `pick`: the connect's,
+    /// whose merge lists the first group.
+    KvDiscover {
+        pick: bool,
+    },
     /// `TYPE` + `TTL` of a screenful of listed keys (the middle pane's
     /// badges): one pipeline (`valkey::meta_batch`). Skipped when
     /// `cancel` is set before it runs (a detail was asked meanwhile).
@@ -335,6 +342,7 @@ impl Job {
     pub fn view(&self) -> ViewId {
         match self {
             Job::KvScan { .. }
+            | Job::KvDiscover { .. }
             | Job::KvMeta { .. }
             | Job::KvInspect { .. }
             | Job::KvMore { .. }
@@ -366,7 +374,11 @@ impl Job {
     pub fn is_page(&self) -> bool {
         matches!(
             self,
-            Job::KvScan { .. } | Job::S3List { .. } | Job::DdbOpen { .. } | Job::DdbItems { .. }
+            Job::KvScan { .. }
+                | Job::KvDiscover { .. }
+                | Job::S3List { .. }
+                | Job::DdbOpen { .. }
+                | Job::DdbItems { .. }
         )
     }
 
@@ -394,6 +406,8 @@ pub enum Outcome {
         page: ScanPage,
         append: bool,
     },
+    /// [`Job::KvDiscover`]'s one page.
+    KvDiscover { page: ScanPage, pick: bool },
     /// `(key, type, ttl)` per key read, and the keys of a batch that was
     /// cancelled before it ran (asked again when shown).
     KvMeta {
@@ -608,6 +622,12 @@ pub async fn execute(
                 page,
                 append,
             }
+        }
+        Job::KvDiscover { pick } => {
+            let mut page = b.kv.scan(a, ScanCursor::START, "*", SCAN_COUNT).await?;
+            page.keys.sort();
+            page.keys.dedup();
+            Outcome::KvDiscover { page, pick }
         }
         Job::KvMeta { keys, cancel } => {
             if cancel.load(Ordering::Relaxed) {

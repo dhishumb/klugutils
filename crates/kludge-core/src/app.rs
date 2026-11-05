@@ -4191,8 +4191,10 @@ mod cloud_login_tests {
                 false
             }
         });
+        // A connect is two SCANs: the sample page, then its first group.
+        let n0 = scans(&mocks);
         press(&mut app, KeyCode::Enter, NONE);
-        until(&mut app, &|a| idle(a, 2));
+        until(&mut app, &|a| idle(a, n0 + 2));
         let (_, conn, epoch) = cloud(&mut app).1.valkey_place(Focus::Middle);
         assert_eq!(conn.as_deref(), Some("aws:orders"));
         // The keys: a cursor, a value open, back in the keys.
@@ -4201,7 +4203,7 @@ mod cloud_login_tests {
         }
         press(&mut app, KeyCode::Enter, NONE);
         until(&mut app, &|a| {
-            idle(a, 2) && cloud(a).1.detail_rows().is_some()
+            idle(a, n0 + 2) && cloud(a).1.detail_rows().is_some()
         });
         press(&mut app, KeyCode::Char('['), NONE);
         let place = |a: &mut App, f: Focus| {
@@ -6359,6 +6361,19 @@ mod glyph_guard_tests {
             // overwrite confirm, the write confirm and put form.
             let mocks = install(&mut app, configured_env("dev"), true);
             press(&mut app, KeyCode::Char('1'), NONE);
+            // A connect lists the first group (`profile:`); `*  all keys`
+            // is the row above it.
+            let buf = settle(&mut app, 3, |t| t.contains("keys  match profile:*  1"));
+            assert!(
+                screen_text(&buf).contains("keys  match profile:*  1")
+                    && !screen_text(&buf).contains("leaderboard"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("cloud:valkey-first-group".into(), buf));
+            press(&mut app, KeyCode::Char('['), NONE);
+            press(&mut app, KeyCode::Char('k'), NONE);
+            press(&mut app, KeyCode::Enter, NONE);
             out.push((
                 "cloud:valkey-middle".into(),
                 settle(&mut app, 3, |t| t.contains("zset leaderboard  ttl 90s")),
@@ -6842,6 +6857,31 @@ mod glyph_guard_tests {
                     t.contains("- a:  3") && t.contains("b:  2")
                 }),
             ));
+            // A keyspace with no `:` group: the connect lists nothing and
+            // the keys pane says how to pick (never every key).
+            {
+                let mut kv = kludge_tab_cloud::mock::MockKv::default();
+                for k in ["alpha", "beta", "gamma"] {
+                    kv.keys.insert(
+                        k.into(),
+                        (kludge_tab_cloud::mock::MockValue::Str("v".into()), -1),
+                    );
+                }
+                let mocks = kludge_tab_cloud::mock::Mocks {
+                    kv: std::sync::Arc::new(kv),
+                    ..kludge_tab_cloud::mock::Mocks::sample()
+                };
+                reinstall(&mut app, mocks.backends(), configured_env("flat"));
+            }
+            to_keys(&mut app);
+            let pick = kludge_tab_cloud::views::valkey::PICK_GROUP;
+            let buf = settle(&mut app, 3, |t| t.contains(pick));
+            assert!(
+                screen_text(&buf).contains(pick) && !screen_text(&buf).contains("alpha"),
+                "{}",
+                screen_text(&buf)
+            );
+            out.push(("cloud:valkey-pick-group".into(), buf));
             // Vault (`4`, over the fake Vault on loopback): the top level
             // under the divider, the hint when it may not be listed, the
             // `a` prompt, the lazy tree, a secret masked / one row

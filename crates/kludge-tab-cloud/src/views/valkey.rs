@@ -3,7 +3,9 @@
 //! and, once connected, the namespace tree (every `:` segment of the
 //! keys seen so far: `adaptv2:` > `dev:` > ...; `Enter` / `l` expands or
 //! lists a node's keys, `h` collapses, a one-child chain is one row) on
-//! the left,
+//! the left. A connect reads one bounded `SCAN` page to draw the tree and
+//! lists the first group's keys - never every key; with no group the
+//! keys pane says so and `*  all keys` stays one `Enter` away,
 //! the keys `SCAN MATCH` finds in the middle (type and TTL filled in by a
 //! follow-up job), the selected key's value on the right. `/` in the
 //! middle filters the loaded keys live and, on `Enter`, becomes the
@@ -35,6 +37,10 @@ use crate::valkey::{ScanCursor, Typed, badge};
 
 /// The keys pane's footer while a cluster's topology is not readable.
 pub const ONE_NODE: &str = "one node: topology not readable";
+
+/// The keys pane's hint while no group is chosen (the connect's sample
+/// found no `:` group, or the keyspace is empty).
+pub const PICK_GROUP: &str = "pick a group, or * for all keys";
 
 /// A cursor move in the key list opens the detail after this long
 /// without another move (scrolling past keys reads none of them).
@@ -253,10 +259,14 @@ pub fn glob_escape(s: &str) -> String {
 #[derive(Debug)]
 pub struct ValkeyView {
     pub base: Base,
-    /// The `SCAN MATCH` pattern in force.
+    /// The `SCAN MATCH` pattern in force (empty: nothing listed).
     pub pattern: String,
-    /// The namespace chosen on the left (`*` = every key).
+    /// The namespace chosen on the left (`*` = every key, `a:*` a group;
+    /// empty: none chosen yet - nothing is listed).
     pub ns: String,
+    /// A group to choose after the connect's sample when it is still
+    /// there (the same connection again: [`ValkeyView::prefer_group`]).
+    prefer: Option<String>,
     /// Where the next page continues ([`ScanCursor::START`] = complete).
     pub cursor: ScanCursor,
     /// A listing's note already shown (a cluster whose topology is not
@@ -322,8 +332,9 @@ impl Default for ValkeyView {
                 focus: Focus::Middle,
                 ..Base::default()
             },
-            pattern: "*".into(),
-            ns: "*".into(),
+            pattern: String::new(),
+            ns: String::new(),
+            prefer: None,
             cursor: ScanCursor::START,
             scan_note: None,
             keys: Vec::new(),
@@ -388,7 +399,12 @@ pub fn meta_line(t: &Typed) -> String {
 }
 
 impl ValkeyView {
+    /// The SCAN of the pattern in force; with none (no group chosen) the
+    /// one bounded sample page that draws the tree again.
     fn scan(&self) -> Job {
+        if self.pattern.is_empty() {
+            return Job::KvDiscover { pick: false };
+        }
         Job::KvScan {
             cursor: ScanCursor::START,
             pattern: self.pattern.clone(),
@@ -398,8 +414,75 @@ impl ValkeyView {
 
     /// The SCAN again, the cursor to stay on its key by name.
     fn rescan(&mut self) -> Job {
-        self.keep = Some(self.pattern.clone());
+        if !self.pattern.is_empty() {
+            self.keep = Some(self.pattern.clone());
+        }
         self.scan()
+    }
+
+    /// The group listed now (its prefix, `a:`), if one is: `None` for
+    /// `*` or nothing chosen.
+    pub fn group(&self) -> Option<String> {
+        let g = self.ns.strip_suffix('*').filter(|g| !g.is_empty())?;
+        let mut out = String::with_capacity(g.len());
+        let mut esc = false;
+        for c in g.chars() {
+            if c == '\\' && !esc {
+                esc = true;
+                continue;
+            }
+            esc = false;
+            out.push(c);
+        }
+        Some(out)
+    }
+
+    /// After the connect's sample, choose `group` instead of the first
+    /// one when the sample still has it (a reconnect to the same
+    /// connection keeps the user's group).
+    pub fn prefer_group(&mut self, group: Option<String>) {
+        self.prefer = group;
+    }
+
+    /// The group a connect lists: the preferred one when it is a row of
+    /// the tree, else the first row (a top-level node).
+    fn default_group(&mut self) -> Option<String> {
+        if let Some(p) = self.prefer.take()
+            && self.tree.contains_key(&p)
+        {
+            return Some(p);
+        }
+        tree_rows(&self.namespaces, &self.expanded)
+            .into_iter()
+            .next()
+            .map(|r| r.prefix)
+    }
+
+    /// List the keys under `prefix` (`SCAN MATCH <prefix>*`), its row
+    /// under the left cursor (its ancestors opened).
+    fn list_group(&mut self, prefix: &str) -> Act {
+        let mut up = self.tree.get(prefix).and_then(|r| r.parent.clone());
+        let opened = up.is_some();
+        while let Some(p) = up {
+            up = self.tree.get(&p).and_then(|r| r.parent.clone());
+            self.expanded.insert(p);
+        }
+        if opened {
+            self.rebuild_left();
+        }
+        self.select_ns(prefix);
+        self.ns = format!("{}*", glob_escape(prefix));
+        self.pattern = self.ns.clone();
+        self.base.mid.set_filter("");
+        Act::Run(self.scan())
+    }
+
+    /// Nothing listed (no group chosen): the keys pane empties.
+    fn unlist(&mut self) {
+        self.set_keys(Vec::new(), false, false);
+        self.cursor = ScanCursor::START;
+        self.prune = None;
+        self.keep = None;
     }
 
     /// The keys' level (`R` in the keys or the left pane, a watch tick):
@@ -897,8 +980,10 @@ impl View for ValkeyView {
         &mut self.base
     }
 
+    /// One bounded sample page, never the whole keyspace: its merge
+    /// draws the tree and lists the first group (or the preferred one).
     fn initial(&mut self) -> Job {
-        self.scan()
+        Job::KvDiscover { pick: true }
     }
 
     fn open_left(&mut self) -> Act {
@@ -1102,6 +1187,10 @@ impl View for ValkeyView {
             return Act::None;
         }
         self.pattern = pattern;
+        if self.pattern.is_empty() {
+            self.unlist();
+            return Act::None;
+        }
         Act::Run(self.scan())
     }
 
@@ -1120,6 +1209,12 @@ impl View for ValkeyView {
         self.base.mid.set_filter("");
         if self.pattern != self.ns {
             self.pattern = self.ns.clone();
+            if self.pattern.is_empty() {
+                // No group chosen: back to nothing listed, never a scan
+                // of everything.
+                self.unlist();
+                return Act::None;
+            }
             return Act::Run(self.scan());
         }
         Act::None
@@ -1239,6 +1334,41 @@ impl View for ValkeyView {
                     _ => Act::None,
                 }
             }
+            Outcome::KvDiscover { page, pick } => {
+                if self.count_keys(&page.keys) || self.ns_rows.is_empty() {
+                    self.rebuild_left();
+                }
+                self.base.loaded = true;
+                if page.note.is_some() {
+                    self.base.mid.footer = Some(ONE_NODE.into());
+                }
+                let mut acts = Vec::new();
+                if let Some(n) = page.note
+                    && self.scan_note.as_ref() != Some(&n)
+                {
+                    self.scan_note = Some(n.clone());
+                    acts.push(Act::Note(n));
+                }
+                // The connect's sample: the first group's keys (a pick made
+                // meanwhile wins). No group: nothing listed, the left pane
+                // takes the keys so one is picked there.
+                if pick && self.ns.is_empty() {
+                    match self.default_group() {
+                        Some(g) => acts.push(self.list_group(&g)),
+                        None => {
+                            self.prefer = None;
+                            if self.base.focus == Focus::Middle {
+                                self.base.focus = Focus::Left;
+                            }
+                        }
+                    }
+                }
+                match acts.len() {
+                    0 => Act::None,
+                    1 => acts.remove(0),
+                    _ => Act::Batch(acts),
+                }
+            }
             Outcome::KvMeta { meta, skipped } => {
                 self.badge_cancels.retain(|c| !c.load(Ordering::Relaxed));
                 for k in skipped {
@@ -1354,6 +1484,9 @@ impl View for ValkeyView {
     }
 
     fn mid_title(&self) -> String {
+        if self.pattern.is_empty() {
+            return "keys".into();
+        }
         let mut t = format!(
             "keys  match {}  {}",
             self.pattern,
@@ -1372,12 +1505,17 @@ impl View for ValkeyView {
     fn mid_hint(&self) -> &'static str {
         if self.connected.is_none() && !self.conns.is_empty() {
             "(not connected)  Enter on a connection connects  n adds one"
+        } else if self.pattern.is_empty() {
+            PICK_GROUP
         } else {
             "(no keys match)  R re-reads"
         }
     }
 
     fn summary(&self) -> String {
+        if self.pattern.is_empty() {
+            return "Valkey: no group chosen (no keys listed)".into();
+        }
         format!(
             "Valkey: {} keys matching {}{}",
             self.keys.len(),

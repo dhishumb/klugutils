@@ -45,7 +45,7 @@ crate** in the tree, so HMAC-SHA256 is RFC 2104 over `sha2` in
 | `filter_expr.rs` | DynamoDB condition expressions typed with literals: `parse` -> `Cond` (`Operand`, `Lit`, `Seg`, `Cmp`, `Func`), `render` with `Placeholders` (`#n` / `:v`, or `#k` / `:k` for a key condition), `compile` -> `Compiled { expression, names, values, cond, source }`, `matches` (evaluates a `Cond` on a DynamoDB-JSON item: the mocks) |
 | `s3.rs` | `ObjectStore` (+ `probe`, default over `list`), `parse_buckets` / `parse_list` / `parse_error` / `error_line`, `request` / `list_request` / `probe_request`, `RealS3` |
 | `dynamo.rs` | `TableStore`, `TableDesc` (+ `indexes: Vec<IndexDef>`, `attr_types`, `keys_of(index)`, `attr_type`), `ItemSource::{Scan(Option<Compiled>), Query(QuerySpec)}`, `QuerySpec`, `scan_body` / `query_body` (the request bodies; the mock logs them), `parse_tables` / `parse_describe` / `describe_table` / `parse_items` / `parse_error` / `error_line`, `plain` / `plain_item` / `key_of` / `summary`, `RealDynamo` |
-| `jobs.rs` | `ViewId` (`Valkey S3 Dynamo Vault Lambda Adapt`; `DIGITS` 5), Lambda: `Job::Lambda { request, work: LambdaWork::{List, Function, Versions, Aliases, Policy, Logs { lines }} }` -> `Outcome::Lambda { request, work, result: Result<LambdaData::{Functions { list, configured }, Function, Versions, Aliases, Policy, Logs}, String> }` (`lambda_work`, `cached_functions`), Vault: `Job::Vault { request, work: VaultWork::{Top { fresh }, List { path }, Secret { path, version }} }` -> `Outcome::Vault { request, work, result: Result<VaultData::{Top { lease, list }, Keys, Secret { data, meta }}, VaultError> }` (`vault_work`), `Job` (`KvMeta { keys, cancel }`, `KvInspect { key, request }`), `Outcome` (incl. partial `Progress` / `KvValueHits`; `KvMeta { meta, skipped }`, `KvDetail { request, .. }`), `execute(job, b, a, cwd, progress)`, `cached_buckets` / `cached_tables` (the hub's list cache), page / batch constants, `text_of`, `item_row`; Adapt: `Job::Adapt { tag: AdaptTag::{Open, Tables, Part}, work: AdaptWork::{Query, Get, Tables, Hash} }` -> `Outcome::Adapt { tag, result: Result<AdaptData::{Items, Got, Tables, Hash}, String> }` (`adapt_work`) |
+| `jobs.rs` | `ViewId` (`Valkey S3 Dynamo Vault Lambda Adapt`; `DIGITS` 5), Valkey's connect sample `Job::KvDiscover { pick }` -> `Outcome::KvDiscover { page, pick }` (one `SCAN` page), Lambda: `Job::Lambda { request, work: LambdaWork::{List, Function, Versions, Aliases, Policy, Logs { lines }} }` -> `Outcome::Lambda { request, work, result: Result<LambdaData::{Functions { list, configured }, Function, Versions, Aliases, Policy, Logs}, String> }` (`lambda_work`, `cached_functions`), Vault: `Job::Vault { request, work: VaultWork::{Top { fresh }, List { path }, Secret { path, version }} }` -> `Outcome::Vault { request, work, result: Result<VaultData::{Top { lease, list }, Keys, Secret { data, meta }}, VaultError> }` (`vault_work`), `Job` (`KvMeta { keys, cancel }`, `KvInspect { key, request }`), `Outcome` (incl. partial `Progress` / `KvValueHits`; `KvMeta { meta, skipped }`, `KvDetail { request, .. }`), `execute(job, b, a, cwd, progress)`, `cached_buckets` / `cached_tables` (the hub's list cache), page / batch constants, `text_of`, `item_row`; Adapt: `Job::Adapt { tag: AdaptTag::{Open, Tables, Part}, work: AdaptWork::{Query, Get, Tables, Hash} }` -> `Outcome::Adapt { tag, result: Result<AdaptData::{Items, Got, Tables, Hash}, String> }` (`adapt_work`) |
 | `adapt.rs` | The Adapt model: `Role` (`suffix`, `key`, `label`), `AdaptConfig::from_env` (overrides), `PROFILE_KEYS`, `discover` -> `Tables` (`of`, `failed`), `key_parts`, `Hash` (`provider_id`, `metadata_version`), the requests (`key_query`, `versions_query`, `runtime_query` + `RUNTIME_FIELDS`, `installs_query`, `rbac_key` / `install_key` / `user_key`), `LATEST_VERSION` / `is_latest` / `version_label`, `Runtime` / `Install` / `RoleUsers` / `roles` / `notify_ids`, `Loaded`, `Tags` / `people`, `jwt_claims` / `shown_claims` / `mask_user` / `Person` / `MASKED` / `epoch_ms`, `health` (`Facts` -> `Flag { Level, text }`), `age` / `ago` / `stamp` / `when`, `mapping_keys` / `mapping_text` / `mappings_doc` / `unified`; tests in `adapt/tests.rs` |
 | `views/vault.rs` | `VaultView`: `set_config`, `header`, `prompt_app` / `add_app` / `forget_selected`, the tree (`Node`, `walk`, lazy `Folder`s, `expanded`, `visible` via `Pane::set_only`), the secret (`Open`: `revealed`, `all`, `showing_meta`; `secret_text`, `title`, `meta_line`, `meta_doc`, `redraw`), `detail_key` (`v V Y m [ ]`), `yank`, `step`, `leave_secret`, `MASK`, `DIVIDER`, `FORBIDDEN` |
 | `mock/vault.rs` | The fake Vault on loopback (std threads, `connection: close`): `vault_fake(VaultState)` -> `FakeVault { address, log, state }` (`lines`, `count`, `logins`), `VaultState` (`sample`: `ap000001` / `ap000002` under `plat/`, a deleted version; `wide(n, per)`; `top_forbidden`, `forbidden`, `lease`, `renewable`, `server_id`, `role`), `vault_env`, `VAULT_SECRET` / `VAULT_ROLE` / `VAULT_ROLE_ARN`; re-exported from `mock` |
@@ -470,7 +470,9 @@ credentials are still fetched for the profile's env (so the
 `CredCache` print is unchanged). `connect(name)` (`Act::Connect`, from
 `Enter` on a connection row) bumps `valkey_epoch` (results of the old
 connection, tagged `Done::conn_epoch`, are dropped), resets the view and
-focuses the keys; the status row adds `valkey:<name>`. The view
+focuses the keys (the same connection again hands the new view the group
+listed now, `ValkeyView::prefer_group`; see "What a connect lists"); the
+status row adds `valkey:<name>`. The view
 (`ValkeyView::set_conns`) lists, whenever there is any entry, `[aws]  N`
 and `[manual]  N` headers (`LeftRow::Section`, both always shown, in
 `ConnAuth::SECTIONS` order) each followed by its `  @ name  shown` rows,
@@ -987,6 +989,45 @@ what `s` exports; the function list lives in the hub's `ListCache`
   (`...:function:f:live`) there is passed as is (the log group drops the
   qualifier) and untested; written against the documented
   Lambda / Logs APIs and botocore's request shapes, not a live account.
+
+## What a connect lists (`views/valkey.rs`, `jobs.rs`)
+
+A connect never lists every key (since 6.6.0 that walks every primary of
+a cluster). `ValkeyView::initial` is `Job::KvDiscover { pick: true }`:
+**one** `SCAN 0 MATCH * COUNT 1000` (`SCAN_COUNT`; `KvBrowser::scan`
+once: on a cluster `scan_page` stops at the first page holding a key,
+so the first primary with keys answers it and the seed is never asked;
+its skip loop only goes on past empty pages - an empty primary, or one
+whose first page held only expired keys) -> `Outcome::KvDiscover {
+page, pick }`. Its merge counts the keys into the tree (the `*  all
+keys` count is the sample's until something walks further), sets the
+`ONE_NODE` footer / the scan note as a `KvScan` does, and - with `pick`
+and nothing chosen meanwhile (`ns` empty) - `default_group`: the
+preferred group (`prefer`, set by `CloudTab::connect` for a reconnect to
+the connection in use: `ValkeyView::group()` of the old view) when it is
+a row of the new tree, else the first tree row (a top-level node);
+`list_group` opens its ancestors, puts the left cursor on it and runs
+`SCAN MATCH <glob_escape(prefix)>*` (paged as ever). No group (no `:` in
+the sample, an empty keyspace): `ns` / `pattern` stay empty, nothing is
+listed, the focus moves Middle -> Left, the keys pane's title is `keys`
+and its hint `PICK_GROUP` (`pick a group, or * for all keys`). An empty
+`pattern` means "nothing listed" everywhere: `scan()` is then a
+`KvDiscover { pick: false }` (`R`, a watch tick: the sample again, no
+walk, no pick), `Esc` / an emptied `/` in the keys `unlist` instead of
+scanning. `*  all keys` stays the second row and behaves as before when
+picked (`Enter`). `kl cloud valkey keys` is unchanged (`*`, `-n 200`).
+Tests: `tests::connect::*` over the RESP fakes (which page by 10, so a
+full walk is more than one `SCAN`):
+`a_connect_lists_the_first_group_after_one_sample_page` (one `SCAN 0
+MATCH * COUNT 1000`, `a:*` listed, no `b:*`; `*` then walks all 13),
+`no_group_lists_nothing_and_says_so` (15 flat keys / none: one `SCAN`,
+the hint, `R` samples again, `*` lists them),
+`a_reconnect_keeps_the_group_and_another_connection_starts_on_its_first`,
+`a_cluster_connect_samples_once_and_lists_the_first_group_on_every_primary`;
+the glyph guard's `cloud:valkey-first-group` / `cloud:valkey-pick-group`,
+kludge-core `cloud_login_tests::r_in_each_valkey_pane_keeps_the_focus_and_the_cursor`
+(a connect is two SCANs). The tab tests that need
+every key pick `*` first (`tests::all_keys`).
 
 ## The Valkey namespace tree (`views/valkey.rs`)
 

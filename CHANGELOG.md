@@ -6,6 +6,21 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Cloud > Valkey: connecting no longer lists every key. A connect reads
+  one `SCAN` page (`COUNT 1000`; on a cluster, from the first primary
+  with keys - never a walk of every primary) to draw the namespace tree,
+  selects its first group and lists that group's keys (`SCAN MATCH
+  <group>*`, paged as before). When the sample holds no group (no key
+  with a `:`, or an empty keyspace) nothing is listed and the keys pane
+  says `pick a group, or * for all keys`. `*  all keys` stays in the left
+  pane and lists everything, as before, once you pick it. `Enter` again
+  on the connection in use keeps your group when it is still there;
+  another connection starts on its own first group. Standalone and
+  cluster behave the same; the `one node: topology not readable` footer
+  still shows. `kl cloud valkey keys` is unchanged (`*`, `-n 200`).
+
 ## [6.6.1] — 2026-11-04
 
 Upgrading: `git fetch --tags && git checkout v6.6.1 && ./scripts/install.sh --upgrade && kludge server restart`.

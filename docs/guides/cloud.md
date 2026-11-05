@@ -359,7 +359,8 @@ The Valkey view's left pane lists two sections, one source each:
   @ profile  VALKEY_URL redis://...
     local  127.0.0.1:6379/0
 *  all keys  42
-user:*  12
++ session:  30
+  user:  12
 ```
 
 **ElastiCache caches are named in the profile.** `ELASTICACHE_CACHES`
@@ -395,6 +396,18 @@ that still sets `VALKEY_URL` or `VALKEY_HOST` (legacy) adds the
 `[manual]`; `VALKEY_HOST`: `[aws]`). Once connected the namespace tree
 follows (see [The namespace tree](#the-namespace-tree)). With nothing
 to list at all the view says so and points at `n`.
+
+**A connect lists one group, not every key.** Connecting reads one
+`SCAN` page (`COUNT 1000`; on a cluster, from the first primary that
+has keys) to draw the tree, selects its first group (`session:` above)
+and lists that group's keys (`SCAN MATCH session:*`, paged as ever).
+When the sample has no group - no key with a `:`, or no key at all -
+nothing is listed and the keys pane says `pick a group, or * for all
+keys`. `*  all keys` is still the row under the connections: `Enter` on
+it lists everything, as before. `Enter` again on the connection in use
+keeps the group you were on (when the new sample still has it); another
+connection starts on its own first group. `kl cloud valkey keys` still
+lists `*` (`-n 200`).
 
 | Key (left pane) | |
 | --- | --- |
@@ -706,7 +719,9 @@ with no keys of its own and one child is one row (`adaptv2:rest:`), so
 a deep single path is not five presses. `Enter` / `l` on a collapsed
 node expands it; on an open or leaf node it lists the keys under that
 whole prefix in the middle (`SCAN MATCH adaptv2:rest:*`). `h` collapses.
-`/` searches every node, open or not. `*  all keys` stays first. The
+`/` searches every node, open or not. `*  all keys` stays first, but a
+connect starts on the first group (see [Valkey
+connections](#valkey-connections)). The
 counts are of the keys the SCANs returned (no extra SCAN); after an
 `R` (or a watch tick) the keys the pattern listed before and the fresh
 listing lacks leave the tree once that listing is complete, so a count

@@ -415,6 +415,8 @@ fn a_topology_change_restarts_a_scan_once_and_twice_is_an_error() {
         let a = access(&c.url(""));
         let kv = RealValkey::default();
         let mut v = crate::views::valkey::ValkeyView::default();
+        v.pattern = "*".into();
+        v.ns = "*".into();
         let first = kv.scan(&a, ScanCursor::START, "*", 10).await.unwrap();
         assert!(first.cursor.more() && !first.cursor.restarted());
         let mut cursor = first.cursor;

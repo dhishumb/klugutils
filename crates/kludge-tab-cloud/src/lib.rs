@@ -847,8 +847,14 @@ impl CloudTab {
     /// `Enter` on a connection: use it in this session (an `[aws]` row
     /// with no user to sign for asks first).
     fn connect(&mut self, name: String) {
+        // The same connection again keeps the group listed now, when the
+        // new sample still has it; another one starts on its first group.
+        let keep = (self.valkey.connected.as_deref() == Some(name.as_str()))
+            .then(|| self.valkey.group())
+            .flatten();
         self.valkey_conn = Some(name.clone());
         self.reset_valkey();
+        self.valkey.prefer_group(keep);
         self.valkey.base_mut().focus = views::Focus::Middle;
         match self.valkey_target() {
             Some((_, Err(e))) => self.error = Some(e),
@@ -3415,7 +3421,7 @@ const CLOUD_VALKEY_LEFT_HERE: &[kludge_tab_api::HereKey] = &[
     (
         "Enter",
         "connect / open",
-        "Connect (an [aws] cache with IAM auth as VALKEY_USER - the profile's, else shared's); on a namespace, list its keys",
+        "Connect (an [aws] cache with IAM auth as VALKEY_USER - the profile's, else shared's): the first namespace's keys, never every key; on a namespace or * all keys, list its keys",
     ),
     (
         "n",

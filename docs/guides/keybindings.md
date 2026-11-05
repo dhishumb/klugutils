@@ -653,7 +653,7 @@ use `F1`).
 | `1` / `2` / `3` / `4` / `5` | Valkey / S3 / DynamoDB / Vault / Lambda view (from the lists; the detail takes digits as counts) |
 | `]` / `[` | Next / previous pane |
 | (detail) | A read-only vim viewer (above), also over a `.` filtered value and a `?` value-search hit |
-| `Enter` (Valkey, left) | Connect to the connection under the cursor (`@` = this terminal's); on a namespace, list its keys |
+| `Enter` (Valkey, left) | Connect to the connection under the cursor (`@` = this terminal's) - it lists the first namespace's keys, never every key; on a namespace (or `*  all keys`), list its keys |
 | `n` / `e` / `d` (Valkey, left) | Add / edit / remove a Valkey connection (name, url, auth `url` or `aws`); `e` on the `profile` entry opens the profile in Settings |
 | `e` (a "not configured" screen) | Open the profile in the Settings tab |
 | `n` (Valkey "not configured") | Add a Valkey connection |

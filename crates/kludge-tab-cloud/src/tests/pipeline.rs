@@ -74,6 +74,7 @@ fn a_settled_cursor_opens_the_detail_and_a_newer_one_wins() {
     let mocks = Mocks::sample();
     let (mut t, _) = tab(&mocks, configured_env("dev"));
     settle(&mut t);
+    all_keys(&mut t);
     let gets = |m: &Mocks| {
         calls(&m.kv.calls)
             .iter()
@@ -162,6 +163,8 @@ fn a_detail_request_cancels_the_pending_badges() {
     };
     let _ = mocks;
     let mut v = crate::views::valkey::ValkeyView::default();
+    v.pattern = "*".into();
+    v.ns = "*".into();
     v.merge(Outcome::KvScan {
         pattern: "*".into(),
         page: crate::valkey::ScanPage {
