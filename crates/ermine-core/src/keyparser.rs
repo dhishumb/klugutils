@@ -347,7 +347,10 @@ impl KeyParser {
     /// its log lines leave typed characters out, so a password typed into a page or a
     /// prompt never reaches a log at any level.
     fn types_text(&self) -> bool {
-        matches!(self.mode.as_str(), "insert" | "passthrough" | "prompt")
+        matches!(
+            self.mode.as_str(),
+            "insert" | "passthrough" | "prompt" | "command"
+        )
     }
 
     /// `seq` for a log line: as it is, or `<text>` when it holds typed characters in a
@@ -460,7 +463,8 @@ impl KeyParser {
         config: &InputConfig,
     ) -> SequenceMatch {
         if self.kind == ParserKind::Normal && self.inhibited_until.is_some_and(|t| t > now) {
-            tracing::debug!("ignoring key {:?}, normal mode inhibited", ev.text);
+            // Right after insert mode: the key may be the end of a typed password.
+            tracing::debug!("ignoring a key, normal mode inhibited");
             return SequenceMatch::NoMatch;
         }
         if self.kind == ParserKind::Hint {
