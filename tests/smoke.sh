@@ -1496,7 +1496,7 @@ import json, sys
 # A checker error is a failure: it prints, and the check passes only on no output.
 sys.excepthook = lambda kind, e, tb: print("checker error: %s %r" % (kind.__name__, e))
 NOISE =["canvas", "image", "blob", "offscreen", "webgl", "webglImage", "audio"]
-KNOWN = {"__ermine_insert", "__ermine_signin", "__ermine_clip"}
+KNOWN = {"__ermine_insert", "__ermine_pw", "__ermine_signin", "__ermine_clip"}
 what, *paths = sys.argv[1:]
 v = []
 for p in paths:
@@ -2383,6 +2383,202 @@ ret_quit
 kill "$saf_pages_pid" 2>/dev/null
 if grep -q 'panicked' "$saf_log"; then
     fail "safety log has a panic: $(grep -m1 'panicked' "$saf_log")"
+fi
+
+# --- saved logins (passwords.save, :password-fill, ermine://passwords) against the test
+# store (ERMINE_TEST_PASSWORD_STORE: one plain-text file, tests only), in a fresh home
+# directory and at trace level, so the last check (the test password is nowhere in the
+# log) covers every key, mode and DevTools line. http on this machine (127.0.0.1,
+# localhost) may be saved; www.ermine-test.com is http to "another machine" and is not
+# offered. One login is saved beforehand for localhost, the frame of login-frame.html.
+pw_port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+python3 -I "$root/tools/testpages/serve.py" "$pw_port" >"$work/pw-pages.log" 2>&1 &
+pw_pages_pid=$!
+export ERMINE_DIR=$work/pw
+mkdir -p "$ERMINE_DIR"
+printf '"content.safety.lists" = []\n' >"$ERMINE_DIR/config.toml"
+pw_store=$work/pwstore
+mkdir -p "$pw_store"
+pw_secret=Erm1neT3stS3cret
+pw_b64=$(printf %s "$pw_secret" | base64)
+pw_top=http://127.0.0.1:$pw_port
+pw_local=http://localhost:$pw_port
+printf '[{"origin": "%s", "user": "framed", "password": "frame-%s"}]\n' "$pw_local" "$pw_secret" >"$pw_store/passwords.json"
+pw_log=$work/passwords.log
+ERMINE_TEST_PASSWORD_STORE=$pw_store RUST_LOG=ermine=trace "$bundle/ermine" \
+    "--host-resolver-rules=MAP *.ermine-test.com:80 127.0.0.1:$pw_port, MAP *.ermine-test.com:443 127.0.0.1:$https_port" \
+    about:blank ':later 180000 quit' >"$pw_log" 2>&1 &
+ermine_pid=$!
+retry 60 has_tabs 1
+# stored ORIGIN USER: the test store holds that login.
+stored() {
+    python3 -I -B -c 'import json, sys
+entries = json.load(open(sys.argv[1]))
+sys.exit(0 if any(e["origin"] == sys.argv[2] and e["user"] == sys.argv[3] for e in entries) else 1)' \
+        "$pw_store/passwords.json" "$1" "$2"
+}
+# A prompt is up when :prompt-accept is not refused.
+answer() { retry "${2:-10}" cli ":prompt-accept $1" >/dev/null 2>&1; }
+no_prompt() { sleep 3 && ! cli ':prompt-accept no' >/dev/null 2>&1; }
+pw_loaded() { eval_is "location.href.startsWith('$1') && document.readyState === 'complete'" true; }
+# set_fields ID=VALUE...: what typing does (the native setter and an input event each).
+set_fields() {
+    local js="(() => { const d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');"
+    local kv
+    for kv in "$@"; do
+        js+=" { const el = document.getElementById('${kv%%=*}'); el.focus(); d.set.call(el, ${kv#*=});"
+        js+=" el.dispatchEvent(new Event('input', {bubbles: true})); }"
+    done
+    cli eval "$js return true; })()" >/dev/null
+}
+pw="atob('$pw_b64')"
+asked() { grep -c 'passwords: asking to save' "$pw_log"; }
+
+cli ":open $pw_top/login.html" >/dev/null
+retry 15 pw_loaded "$pw_top/login.html"
+if command -v xdotool >/dev/null; then
+    # Typed for real: the key lines of the trace log must not hold the letters.
+    cli :click-element id user >/dev/null && sleep 0.5 && xdotool type --delay 30 amy
+    cli :click-element id pass >/dev/null && sleep 0.5 && xdotool type --delay 30 "$pw_secret"
+    retry 5 eval_is "results.user === 'amy' && results.passLen === ${#pw_secret}" true ||
+        set_fields "user='amy'" "pass=$pw"
+else
+    set_fields "user='amy'" "pass=$pw"
+fi
+cli :click-element id go >/dev/null
+if answer yes && retry 5 stored "$pw_top" amy && retry 5 pw_loaded "$pw_top/land/login-ok"; then
+    pass "passwords: a form login submitted asks to save, y stores $pw_top amy"
+else
+    fail "passwords: classic login: store $(cat "$pw_store/passwords.json"); $(grep -a 'passwords' "$pw_log" | tail -n 3)"
+fi
+cli ":open $pw_top/login.html" >/dev/null
+retry 15 pw_loaded "$pw_top/login.html"
+cli :password-fill >/dev/null
+if retry 5 eval_is "results.user === 'amy' && results.passLen === ${#pw_secret} && results.inputs >= 2 && results.changes >= 2 && pass.value === $pw" true; then
+    pass "passwords: :password-fill fills username and password, the page sees input and change events"
+else
+    fail "passwords: fill: $(cli eval 'JSON.stringify(results)'); $(grep -a 'password' "$pw_log" | tail -n 2)"
+fi
+
+# A React-like login: no form, a button's click and a fetch.
+cli ":open $pw_top/login-js.html" >/dev/null
+retry 15 pw_loaded "$pw_top/login-js.html"
+set_fields "user='bob'" "pass=$pw"
+cli :click-element id go >/dev/null
+if answer yes && retry 5 stored "$pw_top" bob && eval_is 'results.sent' 200; then
+    pass "passwords: a form-less login (click, fetch) asks to save, y stores bob"
+else
+    fail "passwords: script login: sent $(cli eval 'results.sent'); store $(cat "$pw_store/passwords.json")"
+fi
+cli ":open $pw_top/login-js.html" >/dev/null
+retry 15 pw_loaded "$pw_top/login-js.html"
+cli :password-fill >/dev/null
+# Two logins of the origin: the choice (amy, bob); 2 is bob. The page's own state must
+# have taken the values, which a plain `el.value = x` would not give it.
+if answer 2 && retry 5 eval_is "results.state.user === 'bob' && results.state.pass === $pw" true; then
+    pass "passwords: two logins ask which; the React-like page's state took the filled values"
+else
+    fail "passwords: choice fill: $(cli eval 'JSON.stringify(results.state.user)')"
+fi
+
+# A two-step login: the username's page, then the password's.
+cli ":open $pw_top/login-step1.html" >/dev/null
+retry 15 pw_loaded "$pw_top/login-step1.html"
+set_fields "user='carol@example.com'"
+cli :click-element id go >/dev/null
+retry 15 pw_loaded "$pw_top/login-step2.html"
+set_fields "pass=$pw"
+cli :click-element id go >/dev/null
+if answer yes && retry 5 stored "$pw_top" carol@example.com; then
+    pass "passwords: a two-step login saves the first page's username with the second's password"
+else
+    fail "passwords: two-step: store $(cat "$pw_store/passwords.json"); $(grep -a 'passwords' "$pw_log" | tail -n 3)"
+fi
+
+# A cross-site frame (localhost in a 127.0.0.1 page): filled with the frame's login, never
+# one of the page's three.
+cli ":open $pw_top/login-frame.html" >/dev/null
+retry 15 pw_loaded "$pw_top/login-frame.html"
+retry 15 eval_is '!!(window.results && results.frame)' true
+cli :password-fill >/dev/null
+if retry 5 eval_is "results.frame.user === 'framed' && results.frame.passLen === $((${#pw_secret} + 6))" true; then
+    pass "passwords: a cross-site frame is filled with its own origin's login"
+else
+    fail "passwords: frame fill: $(cli eval 'JSON.stringify(results.frame)'); $(grep -a 'password' "$pw_log" | tail -n 3)"
+fi
+
+# N: never for this site.
+cli ":open $pw_local/login.html" >/dev/null
+retry 15 pw_loaded "$pw_local/login.html"
+set_fields "user='dave'" "pass=$pw"
+cli :click-element id go >/dev/null
+answer '--save no'
+cli ":open $pw_local/login.html" >/dev/null
+retry 15 pw_loaded "$pw_local/login.html"
+set_fields "user='dave'" "pass=$pw"
+cli :click-element id go >/dev/null
+if grep -qx "$pw_local" "$ERMINE_DIR/passwords-never" 2>/dev/null && no_prompt && ! stored "$pw_local" dave; then
+    pass "passwords: N puts the site on the never list; its next login is not offered"
+else
+    fail "passwords: never: list '$(cat "$ERMINE_DIR/passwords-never" 2>&1)'; $(grep -a 'passwords' "$pw_log" | tail -n 3)"
+fi
+
+# Nothing offered over http to another machine, nor in a private window.
+before=$(asked)
+cli ":open http://www.ermine-test.com/login.html" >/dev/null
+retry 20 pw_loaded "http://www.ermine-test.com/login.html"
+set_fields "user='erin'" "pass=$pw"
+cli :click-element id go >/dev/null
+if retry 10 grep -q 'Not saving the password: www.ermine-test.com is not https' "$pw_log" && no_prompt; then
+    pass "passwords: an http login on another host is not offered (a statusbar note says why)"
+else
+    fail "passwords: http: now on $(cli eval location.href); $(grep -a 'passwords\|Not saving' "$pw_log" | tail -n 3)"
+fi
+cli ":open -p $pw_top/login.html" >/dev/null
+retry 15 pw_loaded "$pw_top/login.html"
+set_fields "user='frank'" "pass=$pw"
+cli :click-element id go >/dev/null
+if retry 10 pw_loaded "$pw_top/land/login-ok" && no_prompt && [[ $(asked) -eq $before ]] && ! stored "$pw_top" frank; then
+    pass "passwords: a private window offers nothing"
+else
+    fail "passwords: private: asked $(asked) (before $before); now on $(cli eval location.href)"
+fi
+cli :close >/dev/null
+# Back in the first window (on the http page's landing).
+retry 10 eval_is 'location.pathname' /land/login-ok
+
+# ermine://passwords lists the logins (no passwords) and deletes one.
+on_pw_page() {
+    local out
+    out=$(cli ":open ermine://passwords" 2>&1) || echo "  (:open ermine://passwords: $out)"
+    retry 5 eval_is 'location.href' ermine://passwords/
+}
+retry 15 on_pw_page
+lists_logins() { eval_is "['amy', 'bob', 'carol@example.com', 'framed', '$pw_top', '$pw_local'].every(t => document.body.innerText.includes(t)) && !document.body.innerHTML.includes('$pw_secret')" true; }
+if retry 10 lists_logins; then
+    pass "ermine://passwords lists origins and usernames, no password"
+else
+    fail "ermine://passwords: $(cli text | head -c 600)"
+fi
+del=$(cli eval "[...document.querySelectorAll('a.act')].find(a => a.closest('tr').textContent.includes('amy')).id")
+cli ":click-element id $del" >/dev/null
+gone() { ! stored "$pw_top" amy && eval_is "location.href === 'ermine://passwords/' && !document.body.innerText.includes('amy') && document.body.innerText.includes('bob')" true; }
+if retry 10 gone; then
+    pass "ermine://passwords: its delete link deletes the login ($del)"
+else
+    fail "ermine://passwords delete: store $(cat "$pw_store/passwords.json"); page $(cli text | head -c 300)"
+fi
+ret_quit
+kill "$pw_pages_pid" 2>/dev/null
+if grep -qF "$pw_secret" "$pw_log"; then
+    fail "passwords: the test password is in the log: $(grep -aF "$pw_secret" "$pw_log" | head -n 2 | cut -c1-160)"
+elif [[ $(wc -l <"$pw_log") -gt 100 ]]; then
+    pass "passwords: the test password is nowhere in the trace log ($(wc -l <"$pw_log") lines)"
+else
+    fail "passwords: the trace log is too short to tell: $(wc -l <"$pw_log") lines"
+fi
+if grep -q 'panicked' "$pw_log"; then
+    fail "passwords log has a panic: $(grep -m1 'panicked' "$pw_log")"
 fi
 
 if ((failures > 0)); then

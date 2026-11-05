@@ -343,6 +343,32 @@ impl KeyParser {
         &self.sequence
     }
 
+    /// Whether keys in this mode type text into a field (insert, passthrough, a prompt):
+    /// its log lines leave typed characters out, so a password typed into a page or a
+    /// prompt never reaches a log at any level.
+    fn types_text(&self) -> bool {
+        matches!(self.mode.as_str(), "insert" | "passthrough" | "prompt")
+    }
+
+    /// `seq` for a log line: as it is, or `<text>` when it holds typed characters in a
+    /// mode that types text (bindings with Ctrl, Alt or Meta, and named keys, stay).
+    fn shown(&self, seq: &KeySequence) -> String {
+        if self.types_text() && seq.iter().any(|k| !k.is_special()) {
+            "<text>".into()
+        } else {
+            seq.to_string()
+        }
+    }
+
+    /// `info` for a log line, as [`shown`](Self::shown) does it.
+    fn shown_key(&self, info: KeyInfo) -> String {
+        if self.types_text() && !info.is_special() {
+            "<text>".into()
+        } else {
+            info.to_string()
+        }
+    }
+
     pub fn count(&self) -> &str {
         &self.count
     }
@@ -364,7 +390,7 @@ impl KeyParser {
     pub fn tick(&mut self, now: Instant) {
         if self.partial_deadline.is_some_and(|t| t <= now) {
             self.partial_deadline = None;
-            tracing::debug!(mode = %self.mode, "clearing partial keystring {}", self.sequence);
+            tracing::debug!(mode = %self.mode, "clearing partial keystring {}", self.shown(&self.sequence));
             self.sequence = KeySequence::new();
             self.events
                 .push(ParserEvent::KeystringUpdated(self.count.clone()));
@@ -394,7 +420,7 @@ impl KeyParser {
     fn match_key_mapping(&self, sequence: &KeySequence, config: &InputConfig) -> MatchResult {
         let mapped = sequence.with_mappings(|k| config.key_mappings.get(k));
         if &mapped != sequence {
-            tracing::debug!("mapped {sequence} -> {mapped}");
+            tracing::debug!("mapped {} -> {}", self.shown(sequence), self.shown(&mapped));
             return self.match_key(&mapped);
         }
         MatchResult {
@@ -556,7 +582,7 @@ impl KeyParser {
 
     fn handle_base(&mut self, ev: &KeyEvent, dry_run: bool, config: &InputConfig) -> SequenceMatch {
         let info = ev.info();
-        tracing::trace!(mode = %self.mode, "got key {info:?} (dry_run {dry_run})");
+        tracing::trace!(mode = %self.mode, "got key {} (dry_run {dry_run})", self.shown_key(info));
         if info.is_modifier_key() {
             return SequenceMatch::NoMatch;
         }
@@ -592,7 +618,7 @@ impl KeyParser {
         match result.match_type {
             SequenceMatch::ExactMatch => {
                 let command = result.command.expect("exact match carries a command");
-                tracing::debug!(mode = %self.mode, "definitive match for '{}'", result.sequence);
+                tracing::debug!(mode = %self.mode, "definitive match for '{}'", self.shown(&result.sequence));
                 let count = if self.count.is_empty() {
                     None
                 } else {
@@ -610,14 +636,14 @@ impl KeyParser {
                 self.events.push(ParserEvent::Execute { command, count });
             }
             SequenceMatch::PartialMatch => {
-                tracing::debug!(mode = %self.mode, "no match for '{}' (added {info})", result.sequence);
+                tracing::debug!(mode = %self.mode, "no match for '{}' (added {})", self.shown(&result.sequence), self.shown_key(*info));
                 self.events.push(ParserEvent::KeystringUpdated(format!(
                     "{}{}",
                     self.count, result.sequence
                 )));
             }
             SequenceMatch::NoMatch => {
-                tracing::debug!(mode = %self.mode, "giving up with '{}', no matches", result.sequence);
+                tracing::debug!(mode = %self.mode, "giving up with '{}', no matches", self.shown(&result.sequence));
                 self.clear_keystring();
             }
         }
@@ -628,7 +654,7 @@ impl KeyParser {
     pub fn clear_keystring(&mut self) {
         self.partial_deadline = None;
         if !self.sequence.is_empty() || !self.count.is_empty() {
-            tracing::debug!(mode = %self.mode, "clearing keystring (was: {}{})", self.count, self.sequence);
+            tracing::debug!(mode = %self.mode, "clearing keystring (was: {}{})", self.count, self.shown(&self.sequence));
             self.sequence = KeySequence::new();
             self.count.clear();
             self.events
@@ -657,6 +683,23 @@ pub fn key_event(key: Key, modifiers: Modifiers) -> KeyEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_text_stays_out_of_logs() {
+        let seq = |s: &str| KeySequence::parse(s).unwrap();
+        for mode in ["insert", "passthrough", "prompt"] {
+            let p = KeyParser::new(mode, ParserKind::Normal, true, false);
+            assert_eq!(p.shown(&seq("hunter2")), "<text>", "{mode}");
+            assert_eq!(p.shown(&seq("jk")), "<text>", "{mode}");
+            assert_eq!(p.shown_key(seq("A").keys()[0]), "<text>", "{mode}");
+            // Chords and named keys are bindings, not text.
+            assert_eq!(p.shown(&seq("<Ctrl-e>")), seq("<Ctrl-e>").to_string());
+            assert_eq!(p.shown(&seq("<Escape>")), "<Escape>");
+        }
+        let normal = KeyParser::new("normal", ParserKind::Normal, false, true);
+        assert_eq!(normal.shown(&seq("gg")), "gg");
+        assert_eq!(normal.shown_key(seq("x").keys()[0]), "x");
+    }
 
     fn seq(s: &str) -> KeySequence {
         KeySequence::parse(s).unwrap()

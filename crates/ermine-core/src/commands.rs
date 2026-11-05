@@ -200,6 +200,49 @@ pub fn builtin_commands() -> CommandRegistry {
         )),
     );
     // Ermine-only end.
+    // Ermine-only: saved logins in the OS secret store (`passwords.save`, `ermine://passwords`).
+    r.register(
+        CommandSpec::new(
+            "password-fill",
+            "Fill the login form of the focused frame (else the page's first) with a saved login of that frame's exact origin; with several, asks which. Never runs by itself: a page gets a password only when you ask.",
+        )
+        .arg(ArgSpec::flag(
+            "username-only",
+            'u',
+            "Fill the username only.",
+        )),
+    );
+    r.register(CommandSpec::new(
+        "password-save",
+        "Save the login in the focused frame's form (else the page's first) now, asking first as after a sign-in; also where `passwords.save` is false or the site is on the never list.",
+    ));
+    r.register(
+        CommandSpec::new(
+            "password-delete",
+            "Delete a saved login from the secret store. Without arguments, asks which login of the current page's origin.",
+        )
+        .arg(ArgSpec::optional(
+            "origin",
+            "The login's origin (`https://example.com`, `http://localhost:8080`).",
+        ))
+        .arg(ArgSpec::optional(
+            "username",
+            "The login's username; may be left out when the origin has one login.",
+        )),
+    );
+    r.register(
+        CommandSpec::new(
+            "password-never",
+            "Never offer to save a login on a site (the current page's origin, or ORIGIN), as `N` at the save prompt does; with --remove, offer again.",
+        )
+        .arg(ArgSpec::optional("origin", "The site's origin."))
+        .arg(ArgSpec::flag(
+            "remove",
+            'r',
+            "Take the site off the never list.",
+        )),
+    );
+    // Ermine-only end.
     r.register(
         CommandSpec::new("back", "Go back in the history of the current tab.")
             .arg(ArgSpec::flag("tab", 't', "Go back in a new tab."))

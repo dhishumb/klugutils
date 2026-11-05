@@ -273,7 +273,7 @@ impl Shell {
         let (head, tail) = path.split_once('/').unwrap_or((path, ""));
         match head {
             "" | "start" => self.page_start(),
-            "bookmarks" | "tabs" | "themes" if tail == "do" => {
+            "bookmarks" | "tabs" | "themes" | "passwords" if tail == "do" => {
                 self.page_action(head, query, initiator)
             }
             "bookmarks" if tail == "refused" => Page::forbidden(
@@ -291,6 +291,11 @@ impl Shell {
                  this run of Ermine, or it was not `set colors.theme NAME`.",
             ),
             "themes" => self.page_themes(),
+            "passwords" if tail == "refused" => Page::forbidden(
+                "A passwords page action was refused: it did not come from \
+                 ermine://passwords in this run of Ermine.",
+            ),
+            "passwords" => self.page_passwords(),
             "warning" if tail == "do" => self.warning_action(query, initiator),
             "warning" => self.page_warning(query),
             "security" => self.page_security(),

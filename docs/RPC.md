@@ -105,7 +105,7 @@ discarded}`: `id` is the pane id, `tab` its tab's id, `focused` whether it is th
 focused pane, `name` its `:pane-rename` name or `null` and `discarded` whether its page is
 unloaded (it loads when shown). A
 `bookmark` is `{url, title, folder, added, key}`: `folder` `""` is the top level, `added` is
-RFC 3339 (`""` when unknown), `key` (since 1.16) its own `:bookmark-jump` key or `null`.
+RFC 3339 (`""` when unknown), `key` (since 1.17) its own `:bookmark-jump` key or `null`.
 
 ## Remote commands
 

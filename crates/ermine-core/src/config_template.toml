@@ -47,6 +47,8 @@
 # "content.safety.lists" = []                # no block lists of phishing and malware sites
 # "content.safety.lookalike" = false         # no warning for look-alike domains
 # "content.safety.clipboard" = false         # pages may copy commands to the clipboard
+# "passwords.save" = false                   # never offer to save a login (default: ask
+#                                            # after a sign-in; Keychain / Secret Service)
 
 # --- Memory and speed --------------------------------------------------------------
 # "tabs.discard.after" = 30                  # minutes before an unused background tab sleeps

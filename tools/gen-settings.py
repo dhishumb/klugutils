@@ -56,7 +56,8 @@ def desc_for(name, desc):
 # `content.fingerprinting`,
 # `content.https_upgrade`, `tabs.discard.*`, `extras.enabled`,
 # `chromium.update_check.enabled`, `content.retention.*`, `window.fullscreen`,
-# `colors.theme` and `content.safety.*`); same shape as configdata.yml entries.
+# `colors.theme`, `content.safety.*` and `passwords.save`); same shape as configdata.yml
+# entries.
 EXTRA = {
     "auth.kerberos.server_allowlist": {
         "type": {"name": "List", "valtype": "String"}, "default": [], "restart": True,
@@ -139,6 +140,10 @@ EXTRA = {
     "content.fingerprinting": {
         "type": {"name": "String", "valid_values": ["standard", "strict", "off"]}, "default": "standard", "supports_pattern": True,
         "desc": "Disguise what a page can read to tell this browser apart from others, as Brave's fingerprinting protection does. `standard`: what a page reads back from a canvas (`toDataURL`, `toBlob`, `getImageData`), from WebGL (`readPixels`) and from Web Audio (an `AudioBuffer`'s samples, an analyser's data) carries a little noise no one sees or hears, the GPU's model is left out of WebGL's renderer string, `navigator.hardwareConcurrency` and `navigator.deviceMemory` report a value at or below the real one, and `navigator.userAgentData.getHighEntropyValues` reports versions without their minor numbers. The noise is the same for one site (registrable domain) in all its tabs and frames, different for every other site and new at every start (and in every private window), so sites cannot recognise you across sites or runs by it. `strict` also gives WebGL a generic vendor and renderer, reports the window's size as the screen's and the window at the screen's corner, removes `navigator.getBattery` and lists one media device per kind before a permission. `off` leaves pages alone. Takes URL patterns, matched against the page in the tab (its frames follow it) on scheme, host and port. Applies to pages loaded after a change. `ermine://security` shows the level of each open page.",
+    },
+    "passwords.save": {
+        "type": "Bool", "default": True, "supports_pattern": True,
+        "desc": "Offer to save a login when a form with a password is submitted: Ermine asks \"Save password for USER on HOST?\" (`y` saves, `n` not now, `N` never for this site) and keeps the password in the operating system's secret store (the macOS Keychain, the Secret Service of GNOME Keyring or KWallet on Linux), with the origin (scheme, host and port of the form's frame) and the username. A known username with another password asks to update it. Only on https pages and http pages of this machine (`localhost`, `127.0.0.1`), never in private windows. `false` never asks; `:password-save` still saves the focused form. Takes URL patterns. Saved logins are filled only on a key press (`:password-fill`, `<Ctrl-Shift-L>`), into a frame of the login's exact origin; `ermine://passwords` lists and deletes them.",
     },
     "content.https_upgrade": {
         "type": "Bool", "default": True, "supports_pattern": True,

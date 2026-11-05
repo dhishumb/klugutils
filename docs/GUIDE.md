@@ -24,6 +24,7 @@ every key by what it does: type `back`, `find`, `copy` or `folder`.
 | Copy the URL | `yy` |
 | Bookmark (⌘D) | `M`; `gM` asks for a folder, `<Tab>` picks one, a new name creates it |
 | Bookmark manager (⌘⌥B) | `Sq` opens `ermine://bookmarks`: **move** files a bookmark into a folder, **rename** renames or nests a folder, **new folder** makes an empty one |
+| Saved passwords | sign in and answer `y`; later `<Ctrl-Shift-L>` fills the login form ([Passwords](#passwords)) |
 | History (⌘Y) | `Sh` |
 | Downloads (⌘⇧J) | the downloads bar under the tabs; `gd` downloads the page, `;d` a link, `:download-open` opens the last |
 | Zoom (⌘+ ⌘- ⌘0) | `+`, `-`, `=` |
@@ -81,6 +82,9 @@ Bookmark folders, step by step:
 - `auto_save.session = true` reopens your tabs after a crash or restart, as Chrome does.
 - `ermine --check-config` checks your config without starting the browser.
 - `:adblock-update` once, and ads are blocked from then on.
+- Ermine saves logins in the macOS Keychain or the Linux Secret Service when you answer
+  `y` after signing in; `<Ctrl-Shift-L>` fills them, `ermine://passwords` lists them
+  ([Passwords](#passwords)).
 - Tabs of the same site share one renderer process (`qt.chromium.process_model`, since
   1.7.0): ten such tabs take 40% less memory. Two busy panes of one web app side by side
   run smoother with `"process-per-site-instance"` ([CONFIG.md](CONFIG.md#memory-and-speed)).
@@ -346,6 +350,49 @@ Quickmarks are `~/.ermine/quickmarks` (qutebrowser's format), bookmarks
 `~/.ermine/bookmarks.toml`. If you edit `bookmarks.toml` by hand and break it, Ermine
 says so and never overwrites it; fix it and run `:bookmarks-reload`.
 
+## Passwords
+
+Sign in to a site and Ermine asks in the statusbar: "Save password for amy on
+example.com? (y/n, N: never for this site)". `y` saves the login in the operating
+system's secret store (the macOS Keychain; on Linux the Secret Service of GNOME Keyring
+or KWallet), `n` not this time, `N` never on this site. A username saved with another
+password asks to update it. Two-step sign-ins (the username on one page, the password on
+the next) are saved as one login.
+
+| Key | Command | Does |
+|---|---|---|
+| `<Ctrl-Shift-L>` | `:password-fill` | fill the login form with this site's saved login (asks which when there are several); works in a field too |
+| | `:password-fill -u` | the username only |
+| | `:password-save` | save the form you filled now, also where Ermine did not ask |
+| | `:password-delete [ORIGIN] [USERNAME]` | delete a saved login; without arguments, asks which of this site's |
+| | `:password-never [ORIGIN] [-r]` | never ask on a site (`-r`: ask again) |
+
+`ermine://passwords` lists the saved logins by site and username, never the passwords,
+with a **delete** link each, and the sites you said never to.
+
+What to know:
+
+- Nothing is filled until you press the key, and a login fills only the site it was saved
+  for, to the scheme, host and port: a login for `https://example.com` is not offered on
+  `https://login.example.com`. In a page that frames another site's login, the frame's
+  own logins fill it.
+- Nothing is offered in private windows, nor on an `http://` page of another machine
+  (the password went over the network unencrypted; `localhost` is fine).
+  `passwords.save = false` turns the question off, everywhere or per site with
+  `[[pattern]]`; `:password-save` still saves.
+- macOS may ask "Ermine wants to use your confidential information stored in ... in your
+  keychain" the first time a new Ermine build reads a login; "Always Allow" answers it
+  for that build. On Linux, saving needs `secret-tool` (Arch `libsecret`, Debian and
+  Ubuntu `libsecret-tools`) and a running Secret Service; `ermine://passwords` says
+  when one is missing.
+- Your logins stay in the system's store when you uninstall Ermine; Keychain Access or
+  Seahorse shows them as "Ermine: HOST".
+- Already using `pass`? The bundled example plugin `:pass` fills from it
+  ([examples/README.md](../examples/README.md)).
+
+[SECURITY.md](SECURITY.md#saved-passwords) says what is stored where and why a page
+cannot get a login of another site.
+
 ## History
 
 Every page you visit outside private windows goes into `~/.ermine/history.sqlite`
@@ -493,6 +540,7 @@ on the way); a local file works too (`file:///path`, `/path` or `~/path`).
 | `ermine://configdiff` | settings you changed (`:config-diff`) |
 | `ermine://bookmarks` | quickmarks and bookmarks (`Sq`) |
 | `ermine://tabs` | tabs and their panes, as links |
+| `ermine://passwords` | saved logins by site and username, no passwords, with delete links ([Passwords](#passwords)) |
 | `ermine://history` | browsing history (`Sh`) |
 | `ermine://log` | the log (`:messages`); `ermine://plainlog` as text |
 | `ermine://version` | versions, CEF build date, sandbox and site isolation, platform, home directory, profile, user agent (`:version`) |

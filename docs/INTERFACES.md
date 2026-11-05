@@ -32,7 +32,7 @@ Every change to this list is called out in `CHANGELOG.md`. `tools/check-interfac
 like `"Work/Jira"` (segments separated by `/`); every folder is listed, in display order,
 so empty folders are kept. `[[bookmark]]` has `url`, `title`, `folder` (a path, `""` for
 the top level; a folder named only here exists too), `added` (an RFC 3339 date-time;
-a string is accepted when reading) and, since 1.16, `key` (the bookmark's own
+a string is accepted when reading) and, since 1.17, `key` (the bookmark's own
 `:bookmark-jump` key, written only when it has one; a key that is not lowercase, clashes
 with an earlier one in its folder or is no key at all is dropped with a warning when
 reading). Unknown keys are ignored. Ermine writes the file
@@ -40,7 +40,10 @@ through a temporary file and a rename, and never writes it when it could not rea
 
 Ermine 1.x reads the files that any earlier 1.x wrote. The contents of `cache/`, and the
 files Ermine keeps in the home directory for itself (`runtime/`, `blocked-hosts`,
-`adblock-cache.dat`, `safety-lists.dat`, `config-offered`), are not part of the interface.
+`adblock-cache.dat`, `safety-lists.dat`, `config-offered`, `passwords-never`), are not part
+of the interface. Saved logins are not in the home directory at all: they live in the
+system's secret store (the macOS Keychain, the Linux Secret Service), and how Ermine names
+its items there is not promised either.
 
 ## Configuration
 
@@ -100,6 +103,7 @@ Ermine's own settings (`EXTRA` in `tools/gen-settings.py`):
 | `content.safety.clipboard` | bool, per-site (clipboard writes only with user activation; a command copied for the Run box or a terminal is taken back with a warning) | `true` |
 | `content.safety.allow` | list of domains (each with its subdomains, no warning stops them) | `[]` |
 | `window.fullscreen` | bool (every window opens fullscreen) | `false` |
+| `passwords.save` | bool, per-site (offer to save a login after a sign-in; the password goes into the OS secret store) | `true` |
 | `colors.theme` | `ermine`, `light`, `catppuccin-mocha`, `catppuccin-latte`, `gruvbox-dark`, `gruvbox-light`, `nord` or `tokyo-night` (the chrome's and the `ermine://` pages' colours; `colors.*` values you set win) | `ermine` |
 
 New settings may arrive in minor releases with defaults that keep the old behaviour.
@@ -115,7 +119,7 @@ variables (`{url}`, ...) and the default aliases. Ermine's own commands: `keys`,
 bookmark folders `bookmark-move` (asks for the folder when none is given),
 `bookmark-folder-new`, `bookmark-folder-rename`, `bookmark-folder-del`,
 `bookmark-import` (`chrome`, `firefox-html`, `qutebrowser`), the bookmark picker
-`bookmark-jump` (since 1.16; `<Space>b`; `-t`, `-b`, `-w` as for `bookmark-load`) and `bookmark-key [-u/--url URL] [KEY]`
+`bookmark-jump` (since 1.17; `<Space>b`; `-t`, `-b`, `-w` as for `bookmark-load`) and `bookmark-key [-u/--url URL] [KEY]`
 plus
 `bookmark-add`'s `-f/--folder` and `-F/--ask-folder` (bound to `gM`), and the pane
 commands. A tab has one or more panes (one web view each); commands that act on the
@@ -138,6 +142,10 @@ page act on the focused pane of the current tab, `tab-*` commands on whole tabs:
   labels each element that has text of its own (`;c`, `hint text caret`);
 - `selection-toggle --on` (`-o`) starts a selection and never stops one (caret mode's
   Shift-arrows);
+- `password-fill [-u/--username-only]` (bound to `<Ctrl-Shift-L>` in normal and insert
+  mode), `password-save`, `password-delete [ORIGIN] [USERNAME]` and
+  `password-never [ORIGIN] [-r/--remove]`: saved logins, kept in the OS secret store and
+  filled only into a frame of the login's exact origin;
 - `tab-select TAB.PANE` (`2.3`: the third pane of tab 2) focuses that pane and its tab,
   as the tab completion and `ermine://tabs` list them; a substring focuses the first pane
   whose title or URL contains it.
@@ -229,7 +237,9 @@ not promised.
 
 Not promised: `ERMINE_TEST_AUTH`, `ERMINE_TEST_CLIENT_CERT`,
 `ERMINE_TEST_IGNORE_CERT_ERRORS`, `ERMINE_TEST_ENTRA_AUTHORITY`, `ERMINE_AUTH_SERVER_ALLOWLIST`,
-`ERMINE_CHROMIUM_CHECK_URL`, `ERMINE_CHROMIUM_CHECK_NOW`, `ERMINE_TEST_RETENTION_SECONDS`, `ERMINE_TEST_BACKGROUND`
+`ERMINE_CHROMIUM_CHECK_URL`, `ERMINE_CHROMIUM_CHECK_NOW`, `ERMINE_TEST_RETENTION_SECONDS`, `ERMINE_TEST_BACKGROUND`,
+`ERMINE_TEST_PASSWORD_STORE` (a plain-text password store, tests only),
+`ERMINE_TEST_KEYCHAIN` (a throwaway keychain file instead of the default one, macOS tests)
 (test knobs),
 `ERMINE_BENCH_LISTS` (a benchmark's input), and `RUST_LOG` filters.
 
@@ -237,7 +247,7 @@ Not promised: `ERMINE_TEST_AUTH`, `ERMINE_TEST_CLIENT_CERT`,
 
 These `ermine://` URLs exist (`qute://` is an alias): `start`, `bookmarks`, `tabs`,
 `history`, `version`, `log`, `plainlog`, `settings`, `bindings`, `configdiff`, `help`,
-`back`, `spawn-output`, `sso`, `retention`, `themes`, `warning`, `security`. Their
+`back`, `spawn-output`, `sso`, `retention`, `themes`, `warning`, `security`, `passwords`. Their
 content and layout are not promised.
 
 ## Removed in 1.0.0

@@ -40,6 +40,7 @@ mod marks;
 mod nav;
 pub mod pages;
 mod panes;
+mod passwords;
 mod permissions;
 mod retention;
 mod rpc;
@@ -880,6 +881,8 @@ pub struct Shell {
     retention: retention::Retention,
     /// Phishing and malware warnings (`safety.rs`); the shell's, not a window's.
     safety: safety::Safety,
+    /// Saved logins (`passwords.rs`); the shell's, not a window's.
+    passwords: passwords::Passwords,
 }
 
 impl Shell {
@@ -973,6 +976,7 @@ impl Shell {
             chromium_check: Default::default(),
             retention: Default::default(),
             safety: Default::default(),
+            passwords: Default::default(),
         }
     }
 
@@ -1149,7 +1153,11 @@ impl Shell {
     fn browser_event(&mut self, ev: BrowserEvent) {
         self.stats.events += 1;
         tracing::trace!(target: "ermine_perf", "browser event {}", {
-            let s = format!("{ev:?}");
+            // A DevTools answer may hold what a page's form held: its id only.
+            let s = match &ev {
+                BrowserEvent::JsResult { id, .. } => format!("JsResult {{ id: {id} }}"),
+                _ => format!("{ev:?}"),
+            };
             s.chars().take(80).collect::<String>()
         });
         {
@@ -1342,7 +1350,12 @@ impl Shell {
             WindowEvent::KeyboardInput {
                 event: key_event, ..
             } if key_event.state == ElementState::Pressed => {
-                tracing::debug!(target: "ermine_perf", key = ?key_event.logical_key, "key in (chrome)");
+                // Named keys only: characters may be a password typed into a prompt.
+                let named = match &key_event.logical_key {
+                    winit::keyboard::Key::Named(n) => Some(*n),
+                    _ => None,
+                };
+                tracing::debug!(target: "ermine_perf", key = ?named, "key in (chrome)");
                 // Chrome keyboard path (macOS: the winit view is first responder in command
                 // mode). Bound keys run commands; the rest reach egui's text edit.
                 let core_ev = keymap::from_winit(key_event, self.winit_modifiers);
@@ -2481,7 +2494,15 @@ impl Shell {
             .modeman
             .handle_keypress(&core_ev, false, Instant::now());
         self.process_mode_events();
-        tracing::trace!("page key {core_ev:?} -> filtered={filtered}");
+        // A key typed into a field (a password, say) is logged without its text.
+        tracing::trace!(
+            "page key {} -> filtered={filtered}",
+            if typing_mode(self.core.modeman.mode) && !core_ev.info().is_special() {
+                "<text>".to_string()
+            } else {
+                format!("{core_ev:?}")
+            }
+        );
         if !filtered && self.edit_chord(&core_ev) {
             return true;
         }
@@ -3582,6 +3603,10 @@ impl Shell {
             | "tab-merge" | "pane-rename" | "tab-rename" => self.cmd_pane(&inv),
             "tab-discard" => self.cmd_tab_discard(&inv),
             "retention-forget" => self.cmd_retention_forget(args.pos(0)),
+            "password-fill" => self.cmd_password_fill(args.flag("username-only")),
+            "password-save" => self.cmd_password_save(),
+            "password-delete" => self.cmd_password_delete(args.pos(0), args.pos(1)),
+            "password-never" => self.cmd_password_never(args.pos(0), args.flag("remove")),
             "insert-text" => {
                 let text = args.pos(0).unwrap_or("").to_string();
                 self.cmd_insert_text(&text);
@@ -4290,6 +4315,7 @@ impl Shell {
             bookmarks: self.urlmarks.bookmarks.as_slice(),
             folders: self.urlmarks.bookmarks.folders(),
             bindings: &cache.bindings,
+            logins: &self.passwords.logins,
         };
         let completion = Completion::for_text(&text, &sources);
         tracing::debug!(
@@ -5089,7 +5115,11 @@ wrap_keyboard_handler! {
             match event.type_ {
                 KeyEventType::RAWKEYDOWN | KeyEventType::KEYDOWN => {
                     // `tools/perf.py` measures interaction latency from here.
-                    tracing::debug!(target: "ermine_perf", code = ev.windows_key_code, "key in");
+                    // The key code only for keys that type nothing: a typed password must
+                    // not reach the log as codes either.
+                    let code = (ev.character < 0x20 || ev.character == 0x7f)
+                        .then_some(ev.windows_key_code);
+                    tracing::debug!(target: "ermine_perf", ?code, "key in");
                     let started = Instant::now();
                     let bid = browser_id(_browser);
                     let consumed = with_shell(|s| {
@@ -5484,6 +5514,14 @@ fn browser_id(browser: Option<&mut Browser>) -> i32 {
     browser.map(|b| b.identifier()).unwrap_or(0)
 }
 
+/// Modes whose keys type into a field or a prompt: their log lines leave the text out.
+fn typing_mode(mode: KeyMode) -> bool {
+    matches!(
+        mode,
+        KeyMode::Insert | KeyMode::Passthrough | KeyMode::Prompt
+    )
+}
+
 fn cef_str(s: Option<&CefString>) -> String {
     s.map(CefString::to_string).unwrap_or_default()
 }
@@ -5800,6 +5838,7 @@ wrap_resource_request_handler! {
             let url = userfree(&req.url());
             let kind = req.resource_type();
             let navigation = kind == ResourceType::MAIN_FRAME || kind == ResourceType::SUB_FRAME;
+            let bid = browser.as_ref().map_or(0, |b| b.identifier());
             if kind == ResourceType::MAIN_FRAME && url.starts_with("http://") {
                 crate::upgrade::http_request(browser_id(browser), &url);
             } else if kind == ResourceType::MAIN_FRAME
@@ -5897,6 +5936,16 @@ wrap_resource_request_handler! {
             }
             if kind == ResourceType::MAIN_FRAME {
                 tracing::debug!("navigation {} {url}", userfree(&req.method()));
+            }
+            // A login was just submitted in this browser: the form's request waits until the
+            // shell has read the values from the document that is still there
+            // (`passwords::hold`, a few milliseconds).
+            if navigation
+                && let Some(cb) = callback
+                && crate::passwords::park(bid, ThreadSafe(cb.clone()))
+            {
+                tracing::debug!("passwords: a navigation waits for the login to be read");
+                return ReturnValue::CONTINUE_ASYNC;
             }
             ReturnValue::CONTINUE
         }

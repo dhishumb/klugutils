@@ -52,6 +52,11 @@ is mostly Chromium's; what Ermine adds must not open holes around it.
   page may write the clipboard only while you interact with it. Your organisation's own
   sign-in hosts go in `content.safety.signin_hosts`; Microsoft's are never warned about.
   [CONFIG.md](CONFIG.md#phishing-and-malware-warnings) has the details.
+- **Saved passwords in the system's keychain, filled only when you ask.** A login you
+  agree to save goes into the macOS Keychain or the Linux Secret Service, never into a
+  file of Ermine's; it is filled into a page only when you press `<Ctrl-Shift-L>`, and
+  only into a frame of exactly the origin it was saved for. [Saved
+  passwords](#saved-passwords) below has the details.
 - **An audit of Ermine's own layer** (below), with a test for every fix.
 
 What that means in practice:
@@ -108,6 +113,80 @@ Not covered:
   country's second-level names (`example.co.uk`) and under common hosting domains
   (`alice.github.io`). Two sites under a hosting domain that list does not know share
   their noise.
+
+## Saved passwords
+
+Ermine saves and fills logins itself (`passwords.save`, `:password-fill`,
+`ermine://passwords`; the [guide](GUIDE.md#passwords) says how to use it).
+
+**What is stored where.** A login is an origin (the scheme, host and port of the
+document the form was in, `https://example.com`, as Chrome keys its logins), a username
+and a password. All three go into the operating system's secret store, nothing into
+Ermine's home directory:
+
+- macOS: an internet password in your default keychain (the login keychain), named
+  "Ermine: HOST", with the host, protocol, port and username as its attributes and
+  Ermine's creator code `ErMn`; Ermine only ever looks at items with that code. The
+  Keychain encrypts it with your login password. Other programs can ask the Keychain
+  for it like for any item: macOS asks you before it hands an item to a program other
+  than the one that saved it, and "Always Allow" there lets that program read it from
+  then on. Keychain Access shows and deletes these items too.
+- Linux: an item of the Secret Service (GNOME Keyring, KWallet) with the attributes
+  `application=ermine`, `ermine-origin` and `ermine-user`, through `secret-tool` from
+  libsecret, which takes the password on its standard input (never on a command line,
+  where `ps` would show it). The Secret Service hands its items to any program of your
+  desktop session that asks, as it does for every other application's; Seahorse
+  (Passwords and Keys) shows and deletes them. Without `secret-tool` or a running
+  Secret Service, saving is off and the statusbar and `ermine://passwords` say what to
+  install.
+
+The only file is `passwords-never` in the home directory: the origins you answered `N`
+(never) for.
+
+**When Ermine offers to save.** After a form with a filled password field is submitted,
+or after a click or Enter in a form-less login is followed by a request or by leaving the
+page. Never in a private window, never on an `http://` page of another machine (the
+password just went over the network unencrypted; a statusbar note says so; `http://`
+on `localhost` and loopback addresses is fine), never where `passwords.save` is false or
+for a site on the never list. A username that is saved with another password asks to
+update it.
+
+**The origin rule.** The page script that notices a sign-in sends the browser one fixed
+message (`__ermine:pw:submitted`) and nothing else. Ermine then asks each document of the
+tab, through DevTools, for what was submitted, and takes the document's origin from the
+browser process (CEF's address of the main frame, or `Target.getTargetInfo` for a frame
+of another site), never from the page. A page that sends the message itself gets at most
+a prompt to save its own form under its own origin. Filling looks for the focused login
+field (else the page's form, else a frame's), takes that frame's origin from the browser
+the same way, offers only logins saved for exactly that origin (`https://example.com`
+does not fill `https://login.example.com`, nor `http://example.com`, nor a frame of
+`example.com` in another site's page with another site's login), and the fill itself
+checks the document's origin once more in the same step that sets the fields, so a frame
+that navigated away in between gets nothing.
+
+**No autofill.** Nothing is filled when a page loads: a password reaches a page only when
+you press the key (`<Ctrl-Shift-L>`, `:password-fill`), so an invisible form cannot
+collect it. A login whose page you visit is not even looked up until then.
+
+**Nothing secret in logs, console messages or RPC.** The page script's message carries
+no values; the password travels from the page to the browser as the answer to a DevTools
+call and back into a page as a DevTools call, and Ermine logs neither. The log keeps the
+text of keys out at every level while you type into a page or a prompt (insert,
+passthrough and prompt modes show `<text>`; bindings and named keys stay visible), and
+the key latency lines no longer carry key codes of characters. Statusbar messages and
+RPC events name the site and the username, never the password; `ermine://passwords`
+lists origins and usernames only, and its delete links work like the bookmark page's
+(only from that page, with this run's secret). `RUST_LOG=ermine=trace` was checked by
+the smoke test: a password typed into a field and saved and filled appears nowhere in
+the log.
+
+**Limits.** A login in a frame of a different origin but the same site (a
+`login.example.com` frame in an `example.com` page) is neither saved nor filled: such a
+frame shares the page's process and has no DevTools session of its own, and the page's
+document may not look into it. A form
+inside a shadow root is seen through its button's click, not its submit event. A
+password that a page reads from the field is the page's: filling it into the right
+origin is what Ermine can promise, not what that origin does with it.
 
 ## Reporting a problem
 
