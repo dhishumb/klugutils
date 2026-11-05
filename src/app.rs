@@ -4922,7 +4922,7 @@ mod tests {
                 &["kg", "search"][..],
                 "fibonacci",
                 "main",
-                "(type to search notes / code)",
+                "(type a question: notes and code as you type, Enter on Ask: for an answer)",
             ),
         ] {
             let (mut app, f) = kludge_app();
@@ -4999,11 +4999,33 @@ mod tests {
         frames_until(&mut app, &ctx, |a| settled(a) && texts(a).len() > 1);
         assert!(ran(&f, &["kg", "search"], "fibonacci"));
         let t = texts(&app);
-        assert_eq!(t[0], "main", "{t:?}");
-        assert_eq!(
-            t.last().map(String::as_str),
-            Some("(Answer: needs a newer Kludge (update Kludge))")
+        assert_eq!(t[..2], ["Ask: fibonacci", "main"], "{t:?}");
+        assert!(!ran(&f, &["ask", "-"], "--json"), "no ask before Enter");
+        // Enter on the Ask row: `kludge ask` in its run view.
+        app.selected = 0;
+        frame(&mut app, &ctx, vec![key_event(Key::Enter, Modifiers::NONE)]);
+        frames_until(&mut app, &ctx, |a| {
+            a.detail_content().is_some_and(|d| {
+                matches!(
+                    d.body,
+                    sources::Body::Rich {
+                        run: Some(sources::RunState::Done(_)),
+                        ..
+                    }
+                )
+            })
+        });
+        assert_eq!(app.detail_content().unwrap().title, "Ask: fibonacci");
+        assert!(ran(&f, &["ask", "-"], "--json"));
+        // Esc: back to the list, the sources under the Ask row.
+        frame(
+            &mut app,
+            &ctx,
+            vec![key_event(Key::Escape, Modifiers::NONE)],
         );
+        assert!(app.detail.is_none());
+        frame(&mut app, &ctx, vec![]);
+        assert_eq!(texts(&app)[1], "Ping endpoint");
         // Esc: Kludge's top, Ask Kludge… highlighted.
         frame(
             &mut app,

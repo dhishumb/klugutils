@@ -15,6 +15,12 @@
 //! the embedder and the tables written by another model; whether the
 //! server runs, its embedder and its re-embed. Never a probe's error,
 //! the store's path or a row.
+//!
+//! 3.14.0: `kludge ask --help`, one line: `ask: available (agent <name>)`
+//! or `needs a newer Kludge`. The agent is `[search] ask_agent`, read from
+//! the file `KLUDGE_CONFIG_PATH` names, else from `kludge config export
+//! config` (only that key is kept). A real ask is never run: it is a
+//! model call.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -110,7 +116,63 @@ pub fn report_with(runner: Option<&dyn Runner>, bin: Option<&Path>, where_: &str
     out.push_str(&embeddings(runner));
     out.push('\n');
     out.push_str(&server(runner));
+    out.push('\n');
+    out.push_str(&ask(
+        runner,
+        std::env::var_os("KLUDGE_CONFIG_PATH").as_deref(),
+    ));
     out
+}
+
+/// `kludge ask --help`: whether this Kludge has `ask`, and which agent
+/// answers when that is cheap to know.
+pub(super) fn ask(r: &dyn Runner, config_path: Option<&std::ffi::OsStr>) -> String {
+    let args = ["ask", "--help"].map(String::from);
+    let t = Instant::now();
+    let (code, res) = cli::answer(&TOOL, r, &args, LIST_TIMEOUT, None);
+    let ms = t.elapsed().as_millis();
+    let mut out = "$ kludge ask --help\n".to_string();
+    let o = match res {
+        Ok(o) => o,
+        Err(f) => {
+            out.push_str(&not_run(&f, LIST_TIMEOUT));
+            return out;
+        }
+    };
+    let code = code.map_or("none".to_string(), |c| c.to_string());
+    out.push_str(&format!("  exit {code} in {ms} ms\n"));
+    if !parse::ask_known(&format!("{}{}", o.text, o.stderr)) {
+        out.push_str(&format!("  ask: {NEEDS_NEWER}\n"));
+        return out;
+    }
+    let agent = match config_path {
+        // The override file wins over the store; without the key the
+        // chat's default answers.
+        Some(p) => std::fs::read_to_string(p)
+            .ok()
+            .map(|t| parse::ask_agent(&t).unwrap_or_default()),
+        None => {
+            let export = ["config", "export", "config"].map(String::from);
+            cli::call(&TOOL, r, &export, LIST_TIMEOUT, None)
+                .ok()
+                .and_then(|o| parse::ask_agent(&o.text))
+        }
+    };
+    out.push_str(&format!(
+        "  ask: available{}\n",
+        agent_words(agent.as_deref())
+    ));
+    out
+}
+
+/// ` (agent echo)`, ` (agent: the chat's default)`, or nothing when it
+/// is not known.
+fn agent_words(agent: Option<&str>) -> String {
+    match agent.map(str::trim) {
+        Some("") => " (agent: the chat's default; [search] ask_agent is empty)".into(),
+        Some(a) => format!(" (agent {a})"),
+        None => String::new(),
+    }
 }
 
 /// `kludge embeddings check --json` (exit 1 on a mismatch is its answer),
@@ -164,21 +226,18 @@ fn embeddings(r: &dyn Runner) -> String {
     }
 }
 
-/// `kludge server status`: whether it runs, its embedder, its re-embed.
+/// `kludge server status --json` (its text from an older Kludge):
+/// whether it runs, its embedder, its re-embed.
 fn server(r: &dyn Runner) -> String {
-    let args = vec!["server".to_string(), "status".to_string()];
     let t = Instant::now();
-    let (code, res) = cli::answer(&TOOL, r, &args, LIST_TIMEOUT, None);
+    let (args, code, res) = super::read_server_status(r);
     let ms = t.elapsed().as_millis();
-    let mut out = "$ kludge server status\n".to_string();
+    let mut out = format!("$ kludge {}\n", args.join(" "));
     match res {
-        Ok(o) => {
+        Ok(st) => {
             let code = code.map_or("none".to_string(), |c| c.to_string());
             out.push_str(&format!("  exit {code} in {ms} ms\n"));
-            out.push_str(&format!(
-                "  server: {}\n",
-                parse::server_status(&o.text).summary()
-            ));
+            out.push_str(&format!("  server: {}\n", st.summary()));
         }
         Err(f) => out.push_str(&not_run(&f, LIST_TIMEOUT)),
     }
@@ -371,7 +430,7 @@ mod tests {
             r.contains("$ kludge kg search test --k 20 --json\n  did not start: "),
             "{r}"
         );
-        assert_eq!(r.matches("did not start").count(), 7);
+        assert_eq!(r.matches("did not start").count(), 8);
         assert!(r.contains("\n  PATH="));
         let none = report(None, "in a test");
         assert!(none.contains("kludge: not found"));

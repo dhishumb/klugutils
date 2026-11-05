@@ -1,0 +1,11 @@
+kludge server: running (pid 60935, kludge 6.11.0, protocol v19)
+  sessions: 0 attached, 0 detached
+  embeddings: ollama llama3.2:1b (2048-dim), remote
+    coder/index/chunks  153 rows  2048-dim  llama3.2:1b  re-embedding 153/307
+    notes/items  403 rows  768-dim  nomic-embed-text  re-embedding 153/403
+  threads: 12
+  store: /tmp/pluck-scratch/home/.kludge/kludge.db (21247688 bytes)
+  embeddings: re-embedding notes/items for llama3.2:1b: 153/403
+  index: re-embedding (1/2 repos, 153/307 chunks)
+  llm: not loaded
+no kludge sessions running

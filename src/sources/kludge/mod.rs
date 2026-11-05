@@ -61,10 +61,25 @@
 //! them grouped Code, then Notes, each row tagged with its kind and
 //! score; the top level's search shows the same below the menu rows it
 //! matches, and the root offers a row that opens it. Above them an
-//! `Answer` row runs `kludge ask` (when Kludge has it) in a run view, its
-//! sources rows to open. Kludge's stderr note (`nothing matches …`,
+//! `Ask:` row runs `kludge ask` (3.14.0, below). Kludge's stderr note (`nothing matches …`,
 //! `vectors unavailable: …`) is a dim row, never a blank; an embedder's
 //! failure offers `kludge embeddings check` in a run view.
+//!
+//! 3.14.0: Kludge 6.10.0's `kludge ask`. Ask Kludge… (and the top's
+//! search) puts an `Ask: <question>` row first; only Enter on it runs
+//! `kludge ask - --json` (the question on stdin, never in argv: `ps`
+//! would show it), one model call per question asked, never per
+//! keystroke. The answer streams into its run view (`Ctrl+k` stops it,
+//! Esc leaves it running, `Ctrl+c` copies it out of the history), Kludge's
+//! notes dim above it, its sources dim below and as rows under the `Ask:`
+//! row: a note by its title, code as a code hit (its root from `kg
+//! roots`), an HTTP source its history entry (`http history show`, its
+//! secrets hidden). The log has the exit code, the time, the sources per
+//! kind and the agent, never the question, the answer or a source.
+//! Kludge 6.11.0 is read too: `server status --json` (the text from an
+//! older one), the check's `reembedding` verdict as healthy and in
+//! progress, a vector search's fallback rows (`"vectors": false`) tagged
+//! `text` in place of a score.
 //!
 //! The tree is an arena of nodes; a row's `id` is its node's index, so a
 //! detail view, a copy or a key can find what the row stands for.
@@ -91,7 +106,7 @@ use crate::app::Row;
 use crate::command::{self, Failure, Output};
 use crate::platform::MOD_LABEL;
 pub use parse::{About, CurlPreview, Imported, NEEDS_NEWER, Pair, curl_command};
-use run::{Run, RunKind, RunOut, lock, run_tag, run_thread};
+use run::{AskOut, Run, RunKind, RunOut, lock, run_tag, run_thread};
 
 /// The root entry, the breadcrumb's first crumb, the root-search prefix.
 pub const NAME: &str = "Kludge";
@@ -271,7 +286,9 @@ impl QueryKind {
             QueryKind::NotesRelated => "type to search notes (by meaning)",
             QueryKind::KgSearch => "type to search code",
             QueryKind::KgSymbol => "type to search code (a symbol name)",
-            QueryKind::Ask => "type to search notes / code",
+            QueryKind::Ask => {
+                "type a question: notes and code as you type, Enter on Ask: for an answer"
+            }
             QueryKind::Run(RunVerb::Show) => "type a symbol or repo:path#symbol, then Enter",
             QueryKind::Run(RunVerb::Why) => "type a symbol or repo:path#symbol, then Enter",
             QueryKind::Run(RunVerb::Neighbourhood) => "type a question, then Enter",
@@ -476,10 +493,20 @@ pub enum Item {
     /// `kludge embeddings check` (3.11.1), offered by a search the
     /// embedder failed or left empty; one node, outside the tree.
     EmbedCheck,
-    /// Ask Kludge…'s Answer row for question `q`: `kludge ask` in a run
-    /// view (a run per question).
+    /// Ask Kludge…'s `Ask: <q>` row for question `q`: `kludge ask` in a
+    /// run view (a run per question), its sources rows under it.
     Answer {
         q: String,
+    },
+    /// An answer's HTTP source (3.14.0): its history entry (`http history
+    /// show <id>`), secrets drawn hidden.
+    History {
+        id: String,
+    },
+    /// An answer's source Pluck cannot open (a code ref under no known
+    /// root): its detail says so.
+    AskSource {
+        text: String,
     },
     /// The Ply sessions to type `argv` into (Open Kludge, a code hit).
     Sessions {
@@ -631,9 +658,8 @@ struct QueryState {
     cancel: Option<Arc<AtomicBool>>,
     /// The latest answer (a Run level: its one row).
     results: Option<Hits>,
-    /// Ask Kludge…'s answers, by part, and its Answer row for `ran`.
+    /// Ask Kludge…'s answers, by part.
     parts: HashMap<AskPart, Hits>,
-    answer: Option<usize>,
 }
 
 /// One search's answer: its query, its rows (or the error) and the note
@@ -652,6 +678,8 @@ struct Found {
     node: usize,
     kind: String,
     score: Option<f64>,
+    /// A text match the vector search fell back to (`Scored::text_only`).
+    text_only: bool,
 }
 
 enum DetailState {
@@ -895,6 +923,10 @@ pub struct KludgeSource {
     ask_asked: bool,
     /// An answer's sources (by question), once its run ended.
     answers: HashMap<String, Vec<Found>>,
+    /// Each question's `Ask: <q>` row (one node per question, made as it
+    /// is typed), and the one asked last (`Last answer`, `Ctrl+o`).
+    ask_nodes: HashMap<String, usize>,
+    last_answer: Option<usize>,
     pub debounce_scale: f32,
 }
 
@@ -959,6 +991,60 @@ fn top(bin: &str) -> Built {
             ),
         ],
     )
+}
+
+/// An ask's run view (3.14.0): Kludge's notes dim on top (`vectors
+/// unavailable: …`, `ask: nothing in the store matched; …`), the answer as
+/// it streams, then why it failed, or its sources dim (they are rows
+/// under its `Ask:` row, to open).
+fn ask_spans(a: &AskOut, lines: &[(bool, String)], over: bool, spans: &mut Vec<Span>) {
+    let error = a.error.as_deref().map(str::trim);
+    for (err, line) in lines {
+        let l = line.trim();
+        // The failure's own stderr line repeats the error event.
+        if l.is_empty() || error.is_some_and(|e| l.strip_prefix("ask: ") == Some(e)) {
+            continue;
+        }
+        if *err || !l.starts_with('{') {
+            spans.push(Span::dim(format!("{l}\n")));
+        }
+    }
+    if !a.text.is_empty() {
+        spans.push(Span::plain(a.text.trim_end().to_string()));
+        spans.push(Span::plain("\n"));
+    }
+    if let Some(e) = error {
+        spans.push(Span::plain(format!(
+            "\nKludge could not answer: {}\n",
+            parse::ask_failure(e)
+        )));
+        return;
+    }
+    if !a.done {
+        if a.text.is_empty() && !over {
+            spans.push(Span::dim(
+                "asking… (Kludge finds the context, then the agent writes)\n",
+            ));
+        }
+        return;
+    }
+    if a.sources.is_empty() {
+        spans.push(Span::dim("\nsources: none\n"));
+        return;
+    }
+    spans.push(Span::dim(format!(
+        "\nsources ({}; Esc: open them under the Ask: row)\n",
+        a.counts()
+    )));
+    for src in &a.sources {
+        let score = src
+            .shown_score()
+            .map_or(String::new(), |s| format!("  {s:.2}"));
+        spans.push(Span::dim(format!(
+            "  {:<4}  {}{score}\n",
+            src.kind, src.reference
+        )));
+    }
 }
 
 fn now_secs() -> i64 {
@@ -1075,6 +1161,24 @@ fn run_spans(o: Output) -> (Vec<Span>, bool) {
     (spans, o.truncated)
 }
 
+/// `http history show <id>` (an answer's HTTP source, 3.14.0) as a send's
+/// run view draws it: a header or JSON field that holds a secret hidden
+/// until `Ctrl+e` (the history keeps responses as they came).
+fn history_spans(o: Output) -> (Vec<Span>, bool) {
+    let mut spans = Vec::new();
+    for line in parse::strip_ansi(&o.text).lines() {
+        match parse::secret_span(line) {
+            Some(r) => {
+                spans.push(Span::plain(&line[..r.start]));
+                spans.push(Span::secret(&line[r.clone()]));
+                spans.push(Span::plain(format!("{}\n", &line[r.end..])));
+            }
+            None => spans.push(Span::plain(format!("{line}\n"))),
+        }
+    }
+    (spans, o.truncated)
+}
+
 /// A detail's text: stdout, or stderr when stdout is empty (Kludge prints
 /// its `--help` on stderr).
 fn text_of(o: Output) -> (String, bool) {
@@ -1137,6 +1241,8 @@ impl KludgeSource {
             ask_verb: None,
             ask_asked: false,
             answers: HashMap::new(),
+            ask_nodes: HashMap::new(),
+            last_answer: None,
             debounce_scale: 1.0,
         };
         let top = top(&k.bin.to_string_lossy());
@@ -1467,6 +1573,7 @@ impl KludgeSource {
                                     node: self.insert(h.row),
                                     kind: h.kind,
                                     score: h.score,
+                                    text_only: h.text_only,
                                 })
                                 .collect();
                             (Ok(found), note)
@@ -1642,27 +1749,24 @@ impl KludgeSource {
             return Vec::new();
         };
         let mut seen = HashSet::new();
-        let sources: Vec<parse::Scored> = lock(&run.out)
-            .lines
-            .iter()
-            .filter(|(err, _)| !*err)
-            .filter_map(|(_, l)| match parse::ask_event(l)? {
-                parse::AskEvent::Source {
-                    kind,
-                    reference,
-                    score,
-                } => seen
-                    .insert((kind.clone(), reference.clone()))
-                    .then(|| parse::ask_source(&kind, &reference, score)),
-                _ => None,
-            })
-            .collect();
+        let sources: Vec<parse::Scored> = {
+            let o = lock(&run.out);
+            let Some(a) = o.ask.as_ref() else {
+                return Vec::new();
+            };
+            a.sources
+                .iter()
+                .filter(|s| seen.insert((s.kind.clone(), s.reference.clone())))
+                .map(|s| parse::ask_source(s, &a.roots))
+                .collect()
+        };
         sources
             .into_iter()
             .map(|h| Found {
                 node: self.insert(h.row),
                 kind: h.kind,
                 score: h.score,
+                text_only: h.text_only,
             })
             .collect()
     }
@@ -1958,7 +2062,6 @@ impl KludgeSource {
             cancel: None,
             results: None,
             parts: HashMap::new(),
-            answer: None,
         })
     }
 
@@ -1991,6 +2094,7 @@ impl KludgeSource {
                         node: id,
                         kind: String::new(),
                         score: None,
+                        text_only: false,
                     }]),
                     note: None,
                     why: None,
@@ -2000,6 +2104,9 @@ impl KludgeSource {
         }
         if kind == QueryKind::Ask && !q.is_empty() {
             self.ask_verb_known(wake);
+            // The row to ask on, at once (the searches wait for the
+            // debounce).
+            self.answer_node(q);
         }
         let debounce = kind.debounce().mul_f32(self.debounce_scale);
         let st = self.query_state(node);
@@ -2032,7 +2139,6 @@ impl KludgeSource {
         st.cancel = Some(flag.clone());
         st.ran = Some(q.to_string());
         st.parts.clear();
-        st.answer = None;
         if kind != QueryKind::Ask {
             self.search_call(node, kind, None, q, &flag, wake);
             return;
@@ -2040,12 +2146,22 @@ impl KludgeSource {
         for part in AskPart::ALL {
             self.search_call(node, part.kind(), Some(part), q, &flag, wake);
         }
-        let answer = self.insert(Built::leaf(
-            "Answer",
-            "Enter asks Kludge: a model answers from your notes and code",
+    }
+
+    /// The `Ask: <q>` row's node for question `q` (made once per
+    /// question). Nothing runs until Enter on it: one model call per
+    /// question asked, never per keystroke.
+    fn answer_node(&mut self, q: &str) -> usize {
+        if let Some(&n) = self.ask_nodes.get(q) {
+            return n;
+        }
+        let n = self.insert(Built::leaf(
+            &format!("Ask: {q}"),
+            "Enter: Kludge's agent answers from your notes, code and HTTP history",
             Item::Answer { q: q.to_string() },
         ));
-        self.query_state(node).answer = Some(answer);
+        self.ask_nodes.insert(q.to_string(), n);
+        n
     }
 
     /// One search on a thread: `kind`'s verb on `q` (for `part` of Ask
@@ -2101,8 +2217,8 @@ impl KludgeSource {
         });
     }
 
-    /// Ask once per run whether this Kludge has `ask` (`ask --help`: an
-    /// older one says `unknown argument "ask"`).
+    /// Ask once per run whether this Kludge has `ask` (`ask --help`: 6.10.0
+    /// prints its usage, an older one says `unknown argument "ask"`).
     fn ask_verb_known(&mut self, wake: &Waker) {
         if self.ask_asked {
             return;
@@ -2122,10 +2238,7 @@ impl KludgeSource {
                 Err(Failure::Exit(e)) => e,
                 Err(_) => return Payload::AskVerb(false),
             };
-            let t = parse::strip_ansi(&said).to_lowercase();
-            Payload::AskVerb(
-                !(t.contains("unknown argument \"ask\"") || t.contains("unknown subcommand")),
-            )
+            Payload::AskVerb(parse::ask_known(&said))
         });
     }
 
@@ -2401,7 +2514,19 @@ impl KludgeSource {
             return self.import_rows(n, q);
         }
         if q.is_empty() {
-            return vec![Self::info(kind.prompt(), INFO_ID)];
+            let mut out = vec![Self::info(kind.prompt(), INFO_ID)];
+            // The answer asked last, to read again (`Ctrl+o` too).
+            if kind == QueryKind::Ask
+                && let Some(a) = self.last_answer.filter(|&a| self.has_run(a))
+                && let Item::Answer { q } = &self.nodes[a].item
+            {
+                let mut r = self.row(a, None, String::new());
+                if let Row::Node { text, .. } = &mut r {
+                    *text = format!("Last answer: {q}");
+                }
+                out.push(r);
+            }
+            return out;
         }
         if kind == QueryKind::Ask {
             return self.ask_rows(n, q);
@@ -2478,27 +2603,35 @@ impl KludgeSource {
         }
     }
 
-    /// Ask Kludge…'s rows for `q`: Code (`kg search`), then Notes (the
-    /// related search's, then the text search's it missed, a note both
-    /// found once), each tagged `Group · kind score`. The Answer row
-    /// (`kludge ask`) sits on top, its sources under it once it ran; with
-    /// a Kludge that has no `ask` it is a dim line at the bottom, so the
-    /// first hit stays the first row.
+    /// Ask Kludge…'s rows for `q`: the `Ask: <q>` row (`kludge ask` on
+    /// Enter) on top, its answer's sources under it once it ran (`Source
+    /// · code 0.71`; a note's or an HTTP row's score is not a cosine and
+    /// is left out), then Code (`kg search`), then Notes (the related
+    /// search's, then the text search's it missed, a note both found
+    /// once), each tagged `Group · kind score`. With a Kludge that has no
+    /// `ask` the Ask row is a dim line at the bottom, so the first hit
+    /// stays the first row.
     fn ask_rows(&self, n: usize, q: &str) -> Vec<Row> {
-        let Some(st) = self.queries.get(&n).filter(|s| s.ran.as_deref() == Some(q)) else {
-            return vec![Self::info("searching notes and code…", INFO_ID)];
+        // A text match the vector search fell back to says `text`, not 0.
+        let score = |f: &Found| match f.score {
+            _ if f.text_only => " text".to_string(),
+            Some(s) => format!(" {s:.2}"),
+            None => String::new(),
         };
-        let score = |f: &Found| f.score.map_or(String::new(), |s| format!(" {s:.2}"));
         let mut out = Vec::new();
         if self.ask_verb != Some(false)
-            && let Some(a) = st.answer
+            && let Some(&a) = self.ask_nodes.get(q)
         {
             out.push(self.row(a, None, String::new()));
             for f in self.answers.get(q).into_iter().flatten() {
-                let tag = format!("source · {}{}", f.kind, score(f));
+                let tag = format!("Source · {}{}", f.kind, score(f));
                 out.push(self.row(f.node, None, tag));
             }
         }
+        let Some(st) = self.queries.get(&n).filter(|s| s.ran.as_deref() == Some(q)) else {
+            out.push(Self::info("searching notes and code…", INFO_ID));
+            return out;
+        };
         let part = |p: AskPart| st.parts.get(&p).filter(|h| h.q == q);
         let (code, notes) = (AskPart::Code.group(), AskPart::Related.group());
         // Code.
@@ -2531,6 +2664,11 @@ impl KludgeSource {
             }) if rows.is_empty() && !text_ids.is_empty() => {}
             Some(h) => {
                 self.hits_rows(h, true, Some(notes), &mut out, |f| {
+                    // A text match the related search fell back to is a
+                    // text hit, whoever else found it.
+                    if f.text_only {
+                        return format!("{notes} · text");
+                    }
                     let both = note_id(f).is_some_and(|id| text_ids.contains(&id));
                     let also = if both { " · text" } else { "" };
                     format!("{notes} · related{}{also}", score(f))
@@ -2559,7 +2697,7 @@ impl KludgeSource {
             None => {}
         }
         if self.ask_verb == Some(false) {
-            out.push(Self::info(&format!("Answer: {NEEDS_NEWER}"), INFO_ID));
+            out.push(Self::info(&format!("Ask: {NEEDS_NEWER}"), INFO_ID));
         }
         out
     }
@@ -2662,10 +2800,13 @@ impl KludgeSource {
             Item::Profile(_) | Item::ProfileFollow => vec!["Enter use it".into()],
             Item::Session { .. } => vec!["Enter type it there".into()],
             Item::Run { .. } => vec!["Enter run".into()],
-            Item::Answer { .. } if self.runs.contains_key(&node.item) => {
-                vec!["Enter last answer".into(), format!("{m}Enter ask again")]
-            }
+            Item::Answer { .. } if self.runs.contains_key(&node.item) => vec![
+                "Enter the answer".into(),
+                format!("{m}Enter ask again"),
+                format!("{m}c copy answer"),
+            ],
             Item::Answer { .. } => vec!["Enter ask".into()],
+            Item::History { .. } => vec!["Enter the history entry".into()],
             Item::EmbedCheck => vec!["Enter check embeddings".into()],
             Item::ImportCurl => vec!["Enter fill in and import".into()],
             Item::ImportPath { bruno: true, .. } => vec![
@@ -2960,13 +3101,19 @@ impl KludgeSource {
                 s(&["embeddings", "check", "--json"]),
                 CHECK_TIMEOUT,
             ),
+            // The question on stdin (`-`): never on a command line `ps`
+            // shows.
             Item::Answer { q } => (
                 RunKind::Ask,
-                format!("kludge ask {q}"),
-                s(&["ask", q, "--json"]),
+                format!("Ask: {q}"),
+                s(&["ask", "-", "--json"]),
                 ASK_TIMEOUT,
             ),
             _ => return None,
+        };
+        let input = match &item {
+            Item::Answer { q } => Some(q.clone().into_bytes()),
+            _ => None,
         };
         if matches!(kind, RunKind::Send | RunKind::Token | RunKind::Ask) {
             args.extend(p);
@@ -2974,6 +3121,7 @@ impl KludgeSource {
         // Asked again: the sources come from the new answer.
         if let Item::Answer { q } = &item {
             self.answers.remove(q);
+            self.last_answer = Some(n);
         }
         // A REAL AWS collection: the first press only arms it.
         let money = match &item {
@@ -2990,6 +3138,7 @@ impl KludgeSource {
         }
         let out = Arc::new(Mutex::new(RunOut {
             viewing: true,
+            ask: (kind == RunKind::Ask).then(AskOut::default),
             ..RunOut::default()
         }));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -3006,7 +3155,16 @@ impl KludgeSource {
         let wake = wake.clone();
         let epoch = self.epoch;
         std::thread::spawn(move || {
-            let payload = run_thread(&*runner, &args, None, timeout, &cancel, &out, kind, &title);
+            let payload = run_thread(
+                &*runner,
+                &args,
+                input.as_deref(),
+                timeout,
+                &cancel,
+                &out,
+                kind,
+                &title,
+            );
             let _ = tx.send(Done {
                 epoch,
                 target: Target::Run(item),
@@ -3067,27 +3225,10 @@ impl KludgeSource {
                     spans.push(Span::plain(format!("{l}\n")));
                 }
             }
-            for (err, line) in &o.lines {
-                // `kludge ask --json`: the answer's text as it comes, its
-                // sources dim below it (and as rows in Ask Kludge…).
-                if run.kind == RunKind::Ask
-                    && !*err
-                    && let Some(ev) = parse::ask_event(line)
-                {
-                    match ev {
-                        parse::AskEvent::Text(t) => spans.push(Span::plain(t)),
-                        parse::AskEvent::Source {
-                            kind,
-                            reference,
-                            score,
-                        } => {
-                            let score = score.map_or(String::new(), |s| format!("  {s:.2}"));
-                            spans.push(Span::dim(format!("\nsource  {kind}  {reference}{score}")));
-                        }
-                        parse::AskEvent::Done => spans.push(Span::plain("\n")),
-                    }
-                    continue;
-                }
+            if let Some(a) = &o.ask {
+                ask_spans(a, &o.lines, o.end.is_some(), &mut spans);
+            }
+            for (err, line) in o.lines.iter().filter(|_| o.ask.is_none()) {
                 let secret = if run.kind == RunKind::Send {
                     parse::secret_span(line)
                 } else {
@@ -3126,6 +3267,7 @@ impl KludgeSource {
         let p = self.pflag();
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
         match (&node.item, token) {
+            (Item::Answer { .. }, false) => Some(self.copy_answer(self.node_index(id)?)),
             (Item::Request { path }, true) | (Item::Preset { prefix: path }, _) => {
                 let preset = matches!(node.item, Item::Preset { .. });
                 let mut args = if preset {
@@ -3259,6 +3401,7 @@ impl KludgeSource {
                 node,
                 kind: String::new(),
                 score: None,
+                text_only: false,
             })
             .collect();
         self.query_state(node).results = Some(Hits {
@@ -3663,7 +3806,7 @@ impl Source for KludgeSource {
         let mut out = vec![Row::Node {
             source: SourceId::Kludge,
             text: "Ask Kludge".into(),
-            hint: "search notes and code for this".into(),
+            hint: "search notes and code for this; Enter on Ask: there for an answer".into(),
             tag: String::new(),
             id: ASK_ID,
             child: None,
@@ -3788,7 +3931,7 @@ impl Source for KludgeSource {
             truncated: false,
         };
         let body = match &node.item {
-            Item::Dep { text } => local(text.clone()),
+            Item::Dep { text } | Item::AskSource { text } => local(text.clone()),
             Item::DynamoRow { json } => local(json.clone()),
             Item::VaultPath { path } => local(format!(
                 "{path}\n\nVault values are never read here (Kludge's Vault view is read-only too)."
@@ -3913,7 +4056,6 @@ impl Source for KludgeSource {
                     s.ran = None;
                     s.results = None;
                     s.parts.clear();
-                    s.answer = None;
                 }
             }
             _ => self.idle_below(n),
@@ -3959,6 +4101,7 @@ impl Source for KludgeSource {
         let mut timeout = LIST_TIMEOUT;
         let mut s3 = false;
         let kg_verb = matches!(node.item, Item::Run { .. });
+        let history = matches!(node.item, Item::History { .. });
         let args = match &node.item {
             Item::Request { path } => {
                 let mut a = s(&["http", "show", path]);
@@ -3967,6 +4110,7 @@ impl Source for KludgeSource {
             }
             Item::Note { id } => s(&["notes", "show", id, "--raw"]),
             Item::Hit { show: Some(t), .. } => s(&["kg", "show", t]),
+            Item::History { id } => s(&["http", "history", "show", id]),
             Item::Run { verb, arg } => {
                 if *verb == RunVerb::Neighbourhood {
                     timeout = if self.warm.load(Ordering::Relaxed) {
@@ -4004,6 +4148,9 @@ impl Source for KludgeSource {
             // found - index a root first`): dim below its output.
             if kg_verb {
                 return Payload::Spans(out.map(run_spans));
+            }
+            if history {
+                return Payload::Spans(out.map(history_spans));
             }
             Payload::Text(out.and_then(|o| {
                 if s3 {
@@ -4114,6 +4261,9 @@ impl Source for KludgeSource {
         }
         if id & RUN_ID != 0 {
             let run = self.runs.get(&self.nodes[n].item)?;
+            if run.kind == RunKind::Ask {
+                return Some(self.copy_answer(n));
+            }
             if run.kind != RunKind::Token {
                 return None;
             }
@@ -4155,10 +4305,35 @@ impl Source for KludgeSource {
     fn detail_keys(&self, id: u64) -> Vec<String> {
         let m = MOD_LABEL;
         if id & ERROR_ID == 0 && id & RUN_ID != 0 {
-            return if self.running(id) {
-                vec![format!("{m}k stop")]
-            } else {
-                vec![format!("{m}Enter run again")]
+            let ask = self
+                .node_of(id)
+                .is_some_and(|n| matches!(n.item, Item::Answer { .. }));
+            // An answer to copy once some of it is here.
+            let answered = self
+                .node_of(id)
+                .and_then(|n| self.runs.get(&n.item))
+                .is_some_and(|r| {
+                    lock(&r.out)
+                        .ask
+                        .as_ref()
+                        .is_some_and(|a| !a.text.is_empty())
+                });
+            let copy = answered.then(|| format!("{m}c copy answer"));
+            return match (self.running(id), ask) {
+                (true, true) => [
+                    Some(format!("{m}k stop")),
+                    copy,
+                    Some("Esc leave it running".into()),
+                ]
+                .into_iter()
+                .flatten()
+                .collect(),
+                (true, false) => vec![format!("{m}k stop")],
+                (false, true) => copy
+                    .into_iter()
+                    .chain([format!("{m}Enter ask again")])
+                    .collect(),
+                (false, false) => vec![format!("{m}Enter run again")],
             };
         }
         match self.node_of(id).map(|n| &n.item) {
@@ -4171,6 +4346,23 @@ impl Source for KludgeSource {
 }
 
 impl KludgeSource {
+    /// `Ctrl+c` on an `Ask:` row or in its run view: the answer's text so
+    /// far, kept out of the clipboard history. The footer line.
+    fn copy_answer(&self, n: usize) -> String {
+        let text = self
+            .runs
+            .get(&self.nodes[n].item)
+            .and_then(|r| lock(&r.out).ask.as_ref().map(|a| a.text.trim().to_string()))
+            .unwrap_or_default();
+        if text.is_empty() {
+            return "no answer to copy yet".into();
+        }
+        match crate::paste::copy_text(&text, false) {
+            Ok(()) => "copied the answer".into(),
+            Err(e) => e,
+        }
+    }
+
     /// `Ctrl+c` in a DB value: the real value, through the copy history
     /// skips; the one here unless Kludge masked it, else fetched with
     /// `--reveal`. Never the mask. The footer line.
@@ -4326,9 +4518,37 @@ type Checked = Arc<Mutex<Option<(Instant, Option<parse::EmbedCheck>)>>>;
 
 /// `kludge server status`'s embeddings parts (no server: not running).
 fn server_status(r: &dyn Runner) -> Option<parse::ServerStatus> {
-    let args = vec!["server".to_string(), "status".to_string()];
-    let o = call(r, &args, LIST_TIMEOUT, None).ok()?;
-    Some(parse::server_status(&o.text))
+    read_server_status(r).2.ok()
+}
+
+/// `kludge server status --json` (6.11.0; `{"server":null}` and exit 1
+/// with no server), else its text: 6.8.0 ignores the flag and prints the
+/// text, a Kludge that refuses it (exit 2) is asked without it. The call
+/// made, its exit code, and what it says.
+pub(super) fn read_server_status(
+    r: &dyn Runner,
+) -> (
+    Vec<String>,
+    Option<i32>,
+    Result<parse::ServerStatus, Failure>,
+) {
+    let mut args: Vec<String> = ["server", "status", "--json"].map(String::from).to_vec();
+    let (code, res) = cli::answer(&TOOL, r, &args, LIST_TIMEOUT, None);
+    let o = match res {
+        Ok(o) => o,
+        Err(f) => return (args, code, Err(f)),
+    };
+    if let Ok(st) = parse::server_status_json(&o.text) {
+        return (args, code, Ok(st));
+    }
+    let refused = code == Some(2) || cli::needs_newer(&o.stderr);
+    if !refused && !o.text.trim().is_empty() {
+        return (args, code, Ok(parse::server_status(&o.text)));
+    }
+    args.pop();
+    let (code, res) = cli::answer(&TOOL, r, &args, LIST_TIMEOUT, None);
+    let st = res.map(|o| parse::server_status(&o.text));
+    (args, code, st)
 }
 
 /// `kludge embeddings check --json`, its answer whether it exits 0 or 1;

@@ -53,7 +53,7 @@ const IMPORT_EMPTY_FOLDER: &str = include_str!("../testdata/kludge-import-empty-
 // 3.11.1: the searches. Measured with 6.6.0 on a scratch store (fake
 // notes, a scratch repo): `nothing matches`, an embedder that does not
 // answer, `kg neighbourhood` with nothing indexed, `ask` and `embeddings`
-// unknown. From kludge-99's announcement, fake values: `ask --json`.
+// unknown (`ask --json` is real since 3.14.0, below).
 // 3.12.1: measured with 6.8.0 on a scratch store (fake notes, a fake
 // code root; ollama's nomic-embed-text, then llama3.2:1b for a real
 // mismatch, a bundled model that is not there for a failed probe): the
@@ -73,7 +73,32 @@ const NEIGHBOURHOOD_EMPTY_STDERR: &str =
 const NOTHING_MATCHES: &str = include_str!("../testdata/kludge-notes-search-nothing.txt");
 const OLD_ASK: &str = include_str!("../testdata/kludge-old-ask.txt");
 const OLD_EMBEDDINGS: &str = include_str!("../testdata/kludge-old-embeddings-check.txt");
+// 3.14.0: Kludge 6.10.0's real `ask` (scratch store, fake notes and code,
+// the echo agent; the answer's text chunks rewritten, the sources and
+// errors as Kludge printed them).
 const ASK_JSONL: &str = include_str!("../testdata/kludge-ask.jsonl");
+const ASK_HELP: &str = include_str!("../testdata/kludge-ask-help.txt");
+const ASK_USAGE: &str = include_str!("../testdata/kludge-ask-usage.txt");
+const ASK_NO_AGENT: &str = include_str!("../testdata/kludge-ask-no-agent.jsonl");
+const ASK_NO_AGENT_STDERR: &str = include_str!("../testdata/kludge-ask-no-agent-stderr.txt");
+const ASK_NOTHING: &str = include_str!("../testdata/kludge-ask-nothing.jsonl");
+const ASK_NOTHING_STDERR: &str = include_str!("../testdata/kludge-ask-nothing-stderr.txt");
+const ASK_FALLBACK_STDERR: &str = include_str!("../testdata/kludge-ask-fallback-stderr.txt");
+const ASK_ROOTS: &str = include_str!("../testdata/kludge-6.10-kg-roots.json");
+const CONFIG_SEARCH: &str = include_str!("../testdata/kludge-config-search.toml");
+// Kludge 6.11.0 on a scratch store: the server's JSON status, a check
+// while it re-embeds, the searches' fallback rows.
+const STATUS_611: &str = include_str!("../testdata/kludge-6.11-server-status.json");
+const STATUS_611_REEMBEDDING: &str =
+    include_str!("../testdata/kludge-6.11-server-status-reembedding.json");
+const STATUS_611_OFF: &str = include_str!("../testdata/kludge-6.11-server-status-off.json");
+const CHECK_611_REEMBEDDING: &str =
+    include_str!("../testdata/kludge-6.11-embeddings-check-reembedding.json");
+const KG_FALLBACK_611: &str = include_str!("../testdata/kludge-6.11-kg-search-fallback.json");
+const RELATED_FALLBACK_611_JSON: &str =
+    include_str!("../testdata/kludge-6.11-notes-related-fallback.json");
+const RELATED_FALLBACK_611: &str =
+    include_str!("../testdata/kludge-6.11-notes-related-fallback-stderr.txt");
 const EMBEDDINGS_CHECK: &str = include_str!("../testdata/kludge-embeddings-check.txt");
 const VECTORS_NO_MODEL: &str = include_str!("../testdata/kludge-vectors-unavailable-no-model.txt");
 const KG_SEARCH_DIMS: &str = include_str!("../testdata/kludge-kg-search-dims.txt");
@@ -101,6 +126,8 @@ pub enum CheckMode {
     Mismatch,
     Failed,
     Assumed,
+    /// 6.11.0 while the server re-embeds: `reembedding`, exit 0.
+    Reembedding,
 }
 
 /// `db rows <table> --prefix <p>`: the table's fixture rows whose key
@@ -143,8 +170,10 @@ pub struct Fake {
     pub old_import: AtomicBool,
     /// What was imported, as `http ls` rows (listed after the fixture's).
     pub imported: Mutex<Vec<serde_json::Value>>,
-    /// Kludge has `ask` and `embeddings check` (kludge-99, not out yet).
-    pub ask: AtomicBool,
+    /// Kludge before 6.10.0: no `ask`.
+    pub old_ask: AtomicBool,
+    /// What `kg roots` lists.
+    pub roots: Mutex<&'static str>,
     /// No root is indexed (`kg roots`).
     pub unindexed: AtomicBool,
     pub check: Mutex<CheckMode>,
@@ -307,6 +336,11 @@ impl Runner for Fake {
             let cmd = input.map(String::from_utf8_lossy).unwrap_or_default();
             return self.import(&a, &cmd);
         }
+        if a.starts_with(&["ask", "-"]) && !self.old_ask.load(Ordering::Relaxed) {
+            self.calls.lock().unwrap().push(args.to_vec());
+            let q = input.map(String::from_utf8_lossy).unwrap_or_default();
+            return ask_answer(q.trim(), cancel);
+        }
         self.run(args, timeout, cancel)
     }
 
@@ -351,7 +385,7 @@ impl Runner for Fake {
                 }),
             )
         };
-        let ask = self.ask.load(Ordering::Relaxed);
+        let ask = !self.old_ask.load(Ordering::Relaxed);
         let wait_for_cancel = || {
             let t = Instant::now();
             while t.elapsed() < Duration::from_secs(2) {
@@ -431,7 +465,7 @@ impl Runner for Fake {
             ["kg", "roots", ..] if self.unindexed.load(Ordering::Relaxed) => {
                 ok(r#"[{"indexed": false, "root": "/tmp/fake-repo"}]"#)
             }
-            ["kg", "roots", ..] => ok(KG_ROOTS),
+            ["kg", "roots", ..] => ok(*self.roots.lock().unwrap()),
             ["kg", "index", "--all"] => {
                 if wait_for_cancel() {
                     (None, Err(Failure::Cancelled))
@@ -454,6 +488,11 @@ impl Runner for Fake {
             // `nomodel` (the same fallback), `mismatch` (768 vs 2048, no
             // server), `upgrading` (the index re-embedding), `zzzz`
             // (nothing).
+            // `fallback611`: 6.11.0's fallback rows (`"vectors": false`).
+            ["kg", "search", "fallback611", ..] => noted(KG_FALLBACK_611, RELATED_FALLBACK_611),
+            ["notes", "search", "fallback611", "--related", ..] => {
+                noted(RELATED_FALLBACK_611_JSON, RELATED_FALLBACK_611)
+            }
             ["kg", "search", "down", ..] => noted(KG_SEARCH, VECTORS_UNAVAILABLE),
             ["kg", "search", "down66", ..] => usage(1, KG_SEARCH_DOWN),
             ["kg", "search", "nomodel", ..] => noted(KG_SEARCH, VECTORS_NO_MODEL),
@@ -464,7 +503,7 @@ impl Runner for Fake {
             ["kg", "symbol", "zzzz", ..] => ok("[]"),
             ["kg", "symbol", ..] => ok(KG_SYMBOL),
             ["notes", "search", q, "--related", ..] => match *q {
-                "slow" => {
+                "hold on" => {
                     if wait_for_cancel() {
                         (None, Err(Failure::Cancelled))
                     } else {
@@ -498,8 +537,10 @@ impl Runner for Fake {
                 "python/main.py:20-28\n",
             ),
             ["ask", ..] if !ask => usage(1, OLD_ASK),
-            ["ask", "--help"] => said("kludge ask - answer a question from the store"),
-            ["ask", ..] => ok(ASK_JSONL),
+            ["ask", "--help"] => ok(ASK_HELP),
+            // A question on the command line, not on stdin.
+            ["ask", ..] => usage(2, ASK_USAGE),
+            ["config", "export", "config"] => ok(CONFIG_SEARCH),
             ["embeddings", ..] => {
                 let json = a.contains(&"--json");
                 // Exit 1 with the answer on stdout (`stream` hands both).
@@ -522,9 +563,26 @@ impl Runner for Fake {
                     CheckMode::Mismatch => one(CHECK_MISMATCH),
                     CheckMode::Failed => one(CHECK_FAILED),
                     CheckMode::Assumed => one(CHECK_ASSUMED),
+                    CheckMode::Reembedding => ok(CHECK_611_REEMBEDDING),
                 }
             }
-            ["server", "status"] => ok(*self.status.lock().unwrap()),
+            // 6.8.0 ignores `--json` (its text); 6.11.0's JSON exits 1
+            // with no server.
+            ["server", "status", ..] => {
+                let st = *self.status.lock().unwrap();
+                if st.contains("\"server\": null") {
+                    (
+                        Some(1),
+                        Ok(Output {
+                            text: st.to_string(),
+                            truncated: false,
+                            stderr: String::new(),
+                        }),
+                    )
+                } else {
+                    ok(st)
+                }
+            }
             ["http", "show", path, "--reveal", ..] => ok(&format!("GET {path} with secrets")),
             ["http", "show", path, ..] => ok(&format!("GET {path}")),
             // Kludge prints its help on stderr.
@@ -542,6 +600,40 @@ impl Runner for Fake {
     }
 }
 
+/// `kludge ask - --json` with `q` on stdin, as 6.10.0 answers: `no
+/// agent` fails (exit 1, the `error` event and `ask: …` on stderr),
+/// `nothing` and `fallback` carry Kludge's stderr notes, `hold on` waits to
+/// be stopped (2 s), anything else is the answer.
+fn ask_answer(q: &str, cancel: Option<&AtomicBool>) -> (Option<i32>, Result<Output, Failure>) {
+    let out = |code: i32, text: &str, stderr: &str| {
+        (
+            Some(code),
+            Ok(Output {
+                text: text.to_string(),
+                truncated: false,
+                stderr: stderr.to_string(),
+            }),
+        )
+    };
+    match q {
+        "" => (Some(2), Err(Failure::Exit(ASK_USAGE.to_string()))),
+        "no agent" => out(1, ASK_NO_AGENT, ASK_NO_AGENT_STDERR),
+        "nothing" => out(0, ASK_NOTHING, ASK_NOTHING_STDERR),
+        "fallback" => out(0, ASK_JSONL, ASK_FALLBACK_STDERR),
+        "hold on" => {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(2) {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    return (None, Err(Failure::Cancelled));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            out(0, ASK_JSONL, "")
+        }
+        _ => out(0, ASK_JSONL, ""),
+    }
+}
+
 pub fn fake() -> (KludgeSource, Arc<Fake>) {
     fake_kludge(false)
 }
@@ -553,7 +645,8 @@ pub fn fake_kludge(old: bool) -> (KludgeSource, Arc<Fake>) {
         old,
         old_import: AtomicBool::new(false),
         imported: Mutex::new(Vec::new()),
-        ask: AtomicBool::new(false),
+        old_ask: AtomicBool::new(false),
+        roots: Mutex::new(KG_ROOTS),
         unindexed: AtomicBool::new(false),
         check: Mutex::new(CheckMode::None),
         status: Mutex::new(STATUS_NOT_RUNNING),
@@ -2923,6 +3016,18 @@ fn kludge_live_scratch_import_form() {
 // ───────── 3.11.1: the searches, Ask Kludge… ─────────
 
 /// The calls whose first two words are `verb`.
+/// `calls_of` once there is one (a detail's call runs on a thread).
+fn called(f: &Fake, verb: [&str; 2]) -> Vec<String> {
+    let t = Instant::now();
+    loop {
+        if let Some(c) = calls_of(f, verb).pop() {
+            return c;
+        }
+        assert!(t.elapsed() < Duration::from_secs(2), "no {verb:?} call");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn calls_of(f: &Fake, verb: [&str; 2]) -> Vec<Vec<String>> {
     f.calls
         .lock()
@@ -3385,12 +3490,14 @@ fn a_kg_verb_run_on_enter_shows_its_stderr_dim() {
 #[test]
 fn ask_kludge_runs_code_and_note_searches_side_by_side_and_merges_them() {
     let (mut k, f) = fake();
+    // A Kludge without `ask`: the searches alone.
+    f.old_ask.store(true, Ordering::Relaxed);
     let ask = [k.ask_child().unwrap()];
     assert_eq!(ask, [8]);
     assert_eq!(k.crumbs(&ask), ["Kludge", "Ask Kludge…"]);
     assert_eq!(
         texts(&k.rows_at(&ask, 0, "")),
-        ["(type to search notes / code)"]
+        ["(type a question: notes and code as you type, Enter on Ask: for an answer)"]
     );
     let rows = searched(&mut k, &ask, "main");
     // One call each, on the typed text.
@@ -3406,7 +3513,7 @@ fn ask_kludge_runs_code_and_note_searches_side_by_side_and_merges_them() {
             "repo: python",
             "# Rust — codelldb",
             "Test",
-            "(Answer: needs a newer Kludge (update Kludge))"
+            "(Ask: needs a newer Kludge (update Kludge))"
         ]
     );
     let t = tags(&rows);
@@ -3435,53 +3542,225 @@ fn ask_kludge_runs_code_and_note_searches_side_by_side_and_merges_them() {
 }
 
 #[test]
-fn the_answer_row_runs_kludge_ask_and_its_sources_become_rows() {
+fn the_ask_row_runs_kludge_ask_on_stdin_and_its_sources_become_rows() {
     let (mut k, f) = fake();
-    f.ask.store(true, Ordering::Relaxed);
+    *f.roots.lock().unwrap() = ASK_ROOTS;
     let ask = [k.ask_child().unwrap()];
     let rows = searched(&mut k, &ask, "how is fib done");
-    assert_eq!(texts(&rows)[0], "Answer", "on top when Kludge has ask");
+    assert_eq!(texts(&rows)[0], "Ask: how is fib done", "on top");
     assert_eq!(k.keys(&rows[0]), ["Enter ask"]);
-    assert!(
-        calls_of(&f, ["ask", "how is fib done"]).is_empty(),
-        "only on Enter"
-    );
+    assert!(calls_of(&f, ["ask", "-"]).is_empty(), "only on Enter");
     let Action::Kludge(Op::Run(n)) = k.activate(&rows[0]) else {
         panic!("Enter asks")
     };
     let id = k.start_run(n, &waker()).unwrap();
     let d = finished(&mut k, id);
-    assert_eq!(d.title, "kludge ask how is fib done");
+    assert_eq!(d.title, "Ask: how is fib done");
+    // The question went on stdin, never on the command line.
+    let call = calls_of(&f, ["ask", "-"]);
+    assert_eq!(call[0][..3], ["ask", "-", "--json"]);
+    assert!(!call[0].iter().any(|a| a.contains("fib")));
+    let inputs = f.inputs.lock().unwrap().clone();
+    assert_eq!(inputs.last().unwrap().1, "how is fib done");
     assert_eq!(
         body_text(&d.body),
-        "fibonacci(n) in main.py adds the two numbers before it.\n\
-         [\nsource  code  python:main.py#fibonacci  0.82]\
-         [\nsource  note  656a9cb0929f87d7  0.61]\
-         [\nsource  http  cfaas-local (no AWS)/agentcore-addition/ping  0.20]\n"
+        "The fibonacci helper adds the two numbers before it [1][5].\n\n\
+         GET /ping answers pong [7].\n\
+         [\nsources (note 2, code 3, http 1; Esc: open them under the Ask: row)\n]\
+         [  note  Ping endpoint\n]\
+         [  note  Fibonacci notes\n]\
+         [  code  fakeproj:main.py:8-9  ping  0.66\n]\
+         [  code  fakeproj:settings_fake.py:4-4  0.59\n]\
+         [  code  fakeproj:main.py:1-5  fibonacci  0.43\n]\
+         [  http  GET http://127.0.0.1:18080/ping  #1793849043217181\n]"
     );
     assert_eq!(
-        calls_of(&f, ["ask", "how is fib done"])[0],
-        ["ask", "how is fib done", "--json"]
+        k.take_status().as_deref(),
+        Some("Ask: answered by echo · sources note 2, code 3, http 1 · 0.0 s")
     );
-    // The sources, under the Answer, to open.
+    // The sources, under the Ask row, to open: the score for code only.
     let rows = k.rows_at(&ask, 0, "how is fib done");
     assert_eq!(
-        texts(&rows)[..4],
+        texts(&rows)[..7],
         [
-            "Answer",
-            "python:main.py#fibonacci",
-            "656a9cb0929f87d7",
-            "cfaas-local (no AWS)/agentcore-addition/ping"
+            "Ask: how is fib done",
+            "Ping endpoint",
+            "Fibonacci notes",
+            "fakeproj:main.py:8-9  ping",
+            "fakeproj:settings_fake.py:4-4",
+            "fakeproj:main.py:1-5  fibonacci",
+            "GET http://127.0.0.1:18080/ping  #1793849043217181",
         ]
     );
-    assert_eq!(tags(&rows)[1], "source · code 0.82");
-    assert!(matches!(k.activate(&rows[2]), Action::Detail(_)));
+    let t = tags(&rows);
+    assert_eq!(
+        t[1..7],
+        [
+            "Source · note",
+            "Source · note",
+            "Source · code 0.66",
+            "Source · code 0.59",
+            "Source · code 0.43",
+            "Source · http"
+        ]
+    );
+    let node = |r: &Row| match r {
+        Row::Node { id, .. } => *id,
+        _ => unreachable!(),
+    };
+    // A note opens by its title; code as a code hit (its lines, then the
+    // file at its line in Kludge); HTTP its history entry.
+    assert!(matches!(k.activate(&rows[1]), Action::Detail(_)));
+    k.open_detail(node(&rows[1]), &waker());
+    assert_eq!(called(&f, ["notes", "show"])[2], "Ping endpoint");
+    assert_eq!(k.keys(&rows[3])[0], "Enter source");
+    k.open_detail(node(&rows[3]), &waker());
+    assert_eq!(called(&f, ["kg", "show"])[2], "fakeproj:main.py#ping");
+    assert_eq!(
+        k.ctrl_enter(node(&rows[3])),
+        Some(Op::Pick(vec![
+            k.bin.to_string_lossy().into_owned(),
+            "/tmp/pluck-scratch/code/fakeproj/main.py:8".into()
+        ]))
+    );
+    // No symbol: its place, and Ctrl+Enter opens it.
+    let d = k.detail(node(&rows[4])).unwrap();
+    assert_eq!(
+        body_text(&d.body),
+        "fakeproj:settings_fake.py:4\n\nCtrl+Enter opens it in Kludge."
+    );
+    assert!(k.ctrl_enter(node(&rows[4])).is_some());
+    assert_eq!(k.keys(&rows[6]), ["Enter the history entry"]);
+    k.open_detail(node(&rows[6]), &waker());
+    assert_eq!(
+        called(&f, ["http", "history"]),
+        ["http", "history", "show", "1793849043217181"]
+    );
     // Enter again shows the answer; Ctrl+Enter asks again.
     assert_eq!(k.activate(&rows[0]), Action::Kludge(Op::LastRun(n)));
-    let Row::Node { id: a, .. } = &rows[0] else {
-        unreachable!()
+    let a = node(&rows[0]);
+    assert_eq!(k.ctrl_enter(a), Some(Op::Run(n)));
+    assert_eq!(k.ctrl_o(a), Some(Op::LastRun(n)));
+    assert_eq!(
+        k.keys(&rows[0]),
+        [
+            "Enter the answer",
+            "Ctrl+Enter ask again",
+            "Ctrl+c copy answer"
+        ]
+        .map(|s| s.replace("Ctrl+", MOD_LABEL))
+    );
+    assert_eq!(
+        k.detail_keys(id),
+        ["Ctrl+c copy answer", "Ctrl+Enter ask again"].map(|s| s.replace("Ctrl+", MOD_LABEL))
+    );
+    // Ask Kudge… with nothing typed: the last answer, to read again.
+    let empty = k.rows_at(&ask, 0, "");
+    assert_eq!(texts(&empty)[1], "Last answer: how is fib done");
+    assert_eq!(k.activate(&empty[1]), Action::Kludge(Op::LastRun(n)));
+    // Without a known root a code source is still shown, never opened as
+    // a file: with a symbol `kg show`, else a line that says so.
+    let roots: Vec<String> = Vec::new();
+    let src = |r: &str| parse::AskSource {
+        kind: "code".into(),
+        reference: r.into(),
+        score: Some(0.5),
     };
-    assert_eq!(k.ctrl_enter(*a), Some(Op::Run(n)));
+    let item = |r: &str| parse::ask_source(&src(r), &roots).row.item;
+    assert_eq!(
+        item("fakeproj:main.py:1-5  fibonacci"),
+        Item::Run {
+            verb: RunVerb::Show,
+            arg: "fakeproj:main.py#fibonacci".into()
+        }
+    );
+    assert!(matches!(
+        item("fakeproj:settings_fake.py:4-4"),
+        Item::AskSource { .. }
+    ));
+}
+
+#[test]
+fn an_ask_says_why_it_failed_and_shows_kludges_notes_dim() {
+    let (mut k, f) = fake();
+    let ask = [k.ask_child().unwrap()];
+    let run = |k: &mut KludgeSource, q: &str| {
+        let rows = searched(k, &ask, q);
+        let Action::Kludge(Op::Run(n)) = k.activate(&rows[0]) else {
+            panic!("Enter asks")
+        };
+        let id = k.start_run(n, &waker()).unwrap();
+        (finished(k, id), id)
+    };
+    // No agent: Kludge's message and what to set, once (not its stderr
+    // line again); the footer says it too.
+    let (d, id) = run(&mut k, "no agent");
+    let t = body_text(&d.body);
+    assert_eq!(
+        t,
+        "\nKludge could not answer: no agent configured: set [search] ask_agent or add \
+         an [[agents]] entry (kludge config edit)\n"
+    );
+    assert!(
+        matches!(&d.body, Body::Rich { run: Some(RunState::Done(e)), .. } if e.starts_with("exit 1"))
+    );
+    assert!(
+        k.take_status()
+            .unwrap()
+            .starts_with("Ask: no agent configured: set [search] ask_agent")
+    );
+    assert_eq!(
+        k.copy_answer(k.node_index(id).unwrap()),
+        "no answer to copy yet"
+    );
+    assert_eq!(k.detail_keys(id), [format!("{MOD_LABEL}Enter ask again")]);
+    // Nothing matched: Kludge's notes dim, the answer anyway.
+    let (d, _) = run(&mut k, "nothing");
+    assert_eq!(
+        body_text(&d.body),
+        "[ask: code and notes unavailable: error sending request for url \
+         (http://127.0.0.1:1/api/embeddings)\n][ask: nothing in the store matched; \
+         answering without context\n][\nsources: none\n]"
+    );
+    // The embedder down: the text-only note above the answer.
+    let (d, _) = run(&mut k, "fallback");
+    assert!(
+        body_text(&d.body).starts_with(
+            "[vectors unavailable: error sending request for url \
+             (http://127.0.0.1:1/api/embeddings); text matches only\n]The fibonacci"
+        ),
+        "{}",
+        body_text(&d.body)
+    );
+    // Ctrl+k stops it; Esc (closing the view) leaves it running.
+    let rows = searched(&mut k, &ask, "hold on");
+    let Action::Kludge(Op::Run(n)) = k.activate(&rows[0]) else {
+        panic!("Enter asks")
+    };
+    let id = k.start_run(n, &waker()).unwrap();
+    assert!(k.running(id));
+    assert_eq!(
+        k.detail_keys(id),
+        ["Ctrl+k stop", "Esc leave it running"].map(|s| s.replace("Ctrl+", MOD_LABEL)),
+        "nothing to copy yet"
+    );
+    k.close_detail(id);
+    assert!(k.running(id), "Esc leaves it running");
+    assert!(k.stop(id));
+    let d = finished(&mut k, id);
+    assert!(
+        matches!(&d.body, Body::Rich { run: Some(RunState::Done(e)), .. } if e.starts_with("stopped"))
+    );
+    assert_eq!(calls_of(&f, ["ask", "-"]).len(), 4);
+    // An older Kludge: no Ask row, a dim line at the bottom.
+    let (mut k, f) = fake();
+    f.old_ask.store(true, Ordering::Relaxed);
+    let t = texts(&searched(&mut k, &ask, "main"));
+    assert_eq!(
+        t.last().unwrap(),
+        "(Ask: needs a newer Kludge (update Kludge))"
+    );
+    assert!(!t.iter().any(|r| r.starts_with("Ask: main")));
 }
 
 #[test]
@@ -3620,6 +3899,106 @@ fn check_kludge_reports_each_call_through_the_panels_runner() {
     assert!(k.detail(id).unwrap().body == Body::Loading);
 }
 
+/// 3.14.0: Kludge 6.11.0. `server status --json` (the text from an older
+/// Kludge), the check's `reembedding` verdict as healthy and in progress,
+/// a vector search's fallback rows tagged `text` in place of a score.
+#[test]
+fn kludge_6_11_status_json_a_reembedding_check_and_text_fallback_rows() {
+    let (mut k, f) = fake();
+    // The server re-embeds: the related search's row follows its JSON.
+    *f.status.lock().unwrap() = STATUS_611_REEMBEDDING;
+    *f.check.lock().unwrap() = CheckMode::Reembedding;
+    settle(&mut k, &[2], "", |k| !loading(k, &[2]));
+    let t = texts(&searched(&mut k, &[2, 1], "fallback611"));
+    assert!(
+        t.iter().any(|r| r
+            == "(re-embedding notes/items for llama3.2:1b: 37% (153/403)… results may be partial \
+                until it ends   Enter: check embeddings)"),
+        "{t:?}"
+    );
+    assert!(calls_of(&f, ["server", "status"])[0].ends_with(&["--json".to_string()]));
+    // Its rows are text matches: `text`, not a score of 0.
+    let rows = searched(&mut k, &[2, 1], "fallback611");
+    let hit = rows
+        .iter()
+        .find(|r| texts(std::slice::from_ref(r))[0] == "Fake note 1")
+        .unwrap();
+    assert!(hint_of(hit).ends_with("text"), "{}", hint_of(hit));
+    // In Ask Kludge… the tag says it.
+    let ask = [k.ask_child().unwrap()];
+    let rows = searched(&mut k, &ask, "fallback611");
+    let tg = tags(&rows);
+    assert!(tg.contains(&"Code · function text".to_string()), "{tg:?}");
+    assert!(tg.contains(&"Notes · text".to_string()), "{tg:?}");
+    assert!(!tg.iter().any(|t| t.contains("related")), "{tg:?}");
+    // The check view: re-embedding, no fix needed, never MISMATCH.
+    let id = k.start_run(k.check, &waker()).unwrap();
+    let d = finished(&mut k, id);
+    let body = body_text(&d.body);
+    assert!(
+        body.contains("verdict   re-embedding by the server: coder/index/chunks 49% (153/307)"),
+        "{body}"
+    );
+    assert!(body.contains("fix       none needed"));
+    assert!(!body.contains("MISMATCH"));
+    // The doctor reads the JSON; with no server `{"server":null}`, exit 1.
+    let report = |f: &Arc<Fake>| {
+        doctor::report_with(
+            Some(&**f as &dyn Runner),
+            Some(Path::new("/x/kludge")),
+            "in a test",
+        )
+    };
+    let r = report(&f);
+    assert!(
+        r.contains("$ kludge server status --json\n  exit 0 in "),
+        "{r}"
+    );
+    assert!(r.contains(
+        "  server: running · embeddings ollama llama3.2:1b (2048-dim), remote · re-embedding \
+         notes/items for llama3.2:1b: 37% (153/403)…\n"
+    ));
+    assert!(r.contains("  embeddings: re-embedding · ollama llama3.2:1b (2048-dim) · "));
+    assert!(!r.contains("pluck-scratch"), "never the store's path");
+    *f.status.lock().unwrap() = STATUS_611_OFF;
+    let r = report(&f);
+    assert!(
+        r.contains("$ kludge server status --json\n  exit 1 in "),
+        "{r}"
+    );
+    assert!(r.contains("  server: not running\n"));
+    *f.status.lock().unwrap() = STATUS_611;
+    assert!(report(&f).contains("  server: running · embeddings ollama nomic-embed-text"));
+    // 6.8.0's text (it ignores `--json`): read as before.
+    *f.status.lock().unwrap() = STATUS_REEMBEDDING;
+    assert!(report(&f).contains("  server: running · embeddings "));
+}
+
+/// 3.14.0: the doctor's `ask` line: whether this Kludge has it (`ask
+/// --help`, never a real ask) and the agent, from the file
+/// `KLUDGE_CONFIG_PATH` names or `config export config`.
+#[test]
+fn the_doctor_says_whether_ask_is_there_and_which_agent_answers() {
+    let (_, f) = fake();
+    let r = doctor::ask(&*f, None);
+    assert!(r.starts_with("$ kludge ask --help\n  exit 0 in "), "{r}");
+    assert!(
+        r.ends_with("  ask: available (agent: the chat's default; [search] ask_agent is empty)\n"),
+        "{r}"
+    );
+    assert!(calls_of(&f, ["ask", "-"]).is_empty(), "no real ask");
+    let dir = std::env::temp_dir().join(format!("pluck-ask-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("kludge.toml");
+    std::fs::write(&file, "[search]\nask_agent = \"tiny\"\n").unwrap();
+    let r = doctor::ask(&*f, Some(file.as_os_str()));
+    assert!(r.ends_with("  ask: available (agent tiny)\n"), "{r}");
+    std::fs::remove_dir_all(&dir).unwrap();
+    f.old_ask.store(true, Ordering::Relaxed);
+    let r = doctor::ask(&*f, None);
+    assert!(r.ends_with(&format!("  ask: {NEEDS_NEWER}\n")), "{r}");
+}
+
 /// 3.12.1: `pluck doctor kludge` and Check Kludge add the embeddings
 /// check and the server's status, one summary line each: never the
 /// probe's error, the store's path or a row.
@@ -3644,7 +4023,7 @@ fn the_doctor_sums_up_the_embeddings_check_and_the_server() {
         "  embeddings: MISMATCH · ollama llama3.2:1b (2048-dim) · mismatched: \
          coder/index/chunks, notes/items\n"
     ));
-    assert!(r.contains("$ kludge server status\n  exit 0 in "));
+    assert!(r.contains("$ kludge server status --json\n  exit 0 in "));
     assert!(r.contains(
         "  server: running · embeddings ollama nomic-embed-text (768-dim), remote · \
          re-embedding notes/items for nomic-embed-text: 19% (77/404)…\n"
@@ -3735,6 +4114,14 @@ fn kludge_live_scratch_embeddings() {
             "{name} in {} ms: {n} hits; notes {dim:?}",
             t.elapsed().as_millis()
         );
+        // 6.11.0: a fallback row's hint ends `text`, not a score.
+        if let Some(r) = rows
+            .iter()
+            .find(|r| !texts(std::slice::from_ref(r))[0].starts_with('('))
+        {
+            let h = hint_of(r);
+            eprintln!("  first hit's score: {:?}", h.rsplit("  ").next());
+        }
         for r in rows
             .iter()
             .filter(|r| texts(std::slice::from_ref(r))[0].starts_with('('))
@@ -3744,11 +4131,19 @@ fn kludge_live_scratch_embeddings() {
     }
     let ask = [k.ask_child().unwrap()];
     let t = Instant::now();
-    let (dim, n) = notes(&searched(&mut k, &ask, &q));
+    let rows = searched(&mut k, &ask, &q);
+    let (dim, n) = notes(&rows);
     eprintln!(
         "ask in {} ms: {n} rows; notes {dim:?}",
         t.elapsed().as_millis()
     );
+    let mut seen = Vec::new();
+    for t in tags(&rows) {
+        if !t.is_empty() && !seen.contains(&t) {
+            seen.push(t);
+        }
+    }
+    eprintln!("  tags: {seen:?}");
     // The doctor's two new lines.
     let r = doctor::report(Some(&bin), "in a live test");
     for l in r.lines().filter(|l| {
@@ -3757,6 +4152,173 @@ fn kludge_live_scratch_embeddings() {
             || l.starts_with("  embeddings:")
             || l.starts_with("  server:")
     }) {
+        eprintln!("doctor | {l}");
+    }
+}
+
+/// Live (3.14.0), a SCRATCH store only (`KLUDGE_DB_PATH`, `HOME` and
+/// `XDG_RUNTIME_DIR` in a scratch dir; `KLUDGE_CONFIG_PATH` names the
+/// embedder and `[search] ask_agent`): the `Ask:` row of Ask Kludge…
+/// against the installed Kludge, `kludge ask - --json` with the question
+/// on stdin; then a stopped ask, and the doctor's line. `PLUCK_LIVE_Q` is
+/// the question (default about the fake data). Prints the run's shape
+/// (never the answer's text: its size), the source rows (refs of the
+/// fake data), what Enter and Ctrl+Enter do on each.
+#[test]
+#[ignore]
+fn kludge_live_scratch_ask() {
+    let db = std::env::var("KLUDGE_DB_PATH").expect("KLUDGE_DB_PATH: a scratch store");
+    let home = std::env::var("HOME").unwrap();
+    assert!(
+        db.starts_with(&home) && Path::new(&home).parent() != Some(Path::new("/Users")),
+        "a scratch HOME and store only"
+    );
+    let q = std::env::var("PLUCK_LIVE_Q")
+        .unwrap_or_else(|_| "what does the ping endpoint answer".into());
+    let bin = detect().expect("kludge installed");
+    let mut k = KludgeSource::new(bin.clone());
+    settle(&mut k, &[], "", |k| k.active.is_some());
+    let ask = [k.ask_child().unwrap()];
+    let t = Instant::now();
+    let rows = loop {
+        let rows = searched(&mut k, &ask, &q);
+        if !texts(&rows).iter().any(|r| r.contains("searching"))
+            || t.elapsed() > Duration::from_secs(30)
+        {
+            break rows;
+        }
+    };
+    eprintln!(
+        "ask kludge… in {} ms: first row {:?}, keys {:?}, ask --help known: {:?}",
+        t.elapsed().as_millis(),
+        texts(&rows)[0].starts_with("Ask: "),
+        k.keys(&rows[0]),
+        k.ask_verb
+    );
+    let Action::Kludge(Op::Run(n)) = k.activate(&rows[0]) else {
+        panic!("Enter asks: {:?}", k.activate(&rows[0]))
+    };
+    let t = Instant::now();
+    let id = k.start_run(n, &waker()).unwrap();
+    let mut first_text = None;
+    while k.running(id) && t.elapsed() < Duration::from_secs(200) {
+        k.receive();
+        if first_text.is_none()
+            && let Some(r) = k.runs.get(&k.nodes[n].item)
+            && lock(&r.out)
+                .ask
+                .as_ref()
+                .is_some_and(|a| !a.text.is_empty())
+        {
+            first_text = Some(t.elapsed().as_millis());
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    k.receive();
+    let d = k.detail(id).unwrap();
+    let (chars, notes, sources) = {
+        let r = k.runs.get(&k.nodes[n].item).unwrap();
+        let o = lock(&r.out);
+        let a = o.ask.as_ref().unwrap();
+        (
+            a.text.chars().count(),
+            o.lines.iter().map(|(_, l)| l.clone()).collect::<Vec<_>>(),
+            a.counts(),
+        )
+    };
+    let end = match &d.body {
+        Body::Rich {
+            run: Some(RunState::Done(e)),
+            ..
+        } => e.clone(),
+        _ => "running".into(),
+    };
+    eprintln!(
+        "ask: {end}; first text at {first_text:?} ms; answer {chars} chars; sources {sources}"
+    );
+    eprintln!("  stderr notes (dim): {notes:?}");
+    eprintln!("  footer: {:?}", k.take_status());
+    eprintln!("  view keys: {:?}", k.detail_keys(id));
+    // The dim tail of the view (the sources block or the failure).
+    if let Body::Rich { spans, .. } = &d.body {
+        for s in spans.iter().filter(|s| s.dim) {
+            eprintln!("  | {}", s.text.trim_end());
+        }
+        if let Some(fail) = spans
+            .iter()
+            .find(|s| s.text.contains("Kludge could not answer"))
+        {
+            eprintln!("  | {}", fail.text.trim());
+        }
+    }
+    let rows = k.rows_at(&ask, 0, &q);
+    for r in rows.iter().skip(1) {
+        let t = texts(std::slice::from_ref(r))[0].clone();
+        let tag = tags(std::slice::from_ref(r))[0].clone();
+        if !tag.starts_with("Source") {
+            break;
+        }
+        let Row::Node { id, .. } = r else { continue };
+        let item = &k.nodes[*id as usize].item;
+        let what = match item {
+            Item::Hit {
+                file, line, show, ..
+            } => format!(
+                "Hit file={} line={line} show={show:?}",
+                file.replace(&home, "~")
+            ),
+            other => format!("{other:?}"),
+        };
+        eprintln!("  row {t:?}  [{tag}]  {what}");
+        eprintln!(
+            "      Enter {:?}  Ctrl+Enter {:?}",
+            k.activate(r),
+            k.ctrl_enter(*id)
+                .map(|op| format!("{op:?}").replace(&home, "~"))
+        );
+        // Enter's detail: its size only.
+        k.open_detail(*id, &waker());
+        let t = Instant::now();
+        let body = loop {
+            k.receive();
+            let b = k.detail(*id).map(|d| d.body);
+            if !matches!(b, Some(Body::Loading)) || t.elapsed() > Duration::from_secs(10) {
+                break b;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        if let Some(b) = body {
+            eprintln!(
+                "      detail: {} chars, secrets hidden: {}",
+                body_text(&b).len(),
+                b.has_secret()
+            );
+        }
+    }
+    // A second question, stopped as soon as it runs.
+    let rows = searched(&mut k, &ask, &format!("{q} again"));
+    let Action::Kludge(Op::Run(n2)) = k.activate(&rows[0]) else {
+        panic!()
+    };
+    let t = Instant::now();
+    let id2 = k.start_run(n2, &waker()).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(k.stop(id2) || !k.running(id2));
+    while k.running(id2) && t.elapsed() < Duration::from_secs(10) {
+        k.receive();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    eprintln!(
+        "stopped ask: {:?} in {} ms; footer {:?}",
+        k.runs.get(&k.nodes[n2].item).map(run_tag),
+        t.elapsed().as_millis(),
+        k.take_status()
+    );
+    let r = doctor::report(Some(&bin), "in a live test");
+    for l in r
+        .lines()
+        .filter(|l| l.starts_with("$ kludge ask") || l.starts_with("  ask:"))
+    {
         eprintln!("doctor | {l}");
     }
 }

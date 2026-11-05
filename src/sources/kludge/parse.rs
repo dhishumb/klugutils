@@ -25,6 +25,15 @@
 //! after a re-embed, `db list` with each vector table's dim and model.
 //! `kludge-embeddings-check-assumed.json` (a table written before 6.8.0)
 //! is built from kludge-99's field rules.
+//! 3.14.0: Kludge 6.10.0's `kludge ask` measured on a scratch store
+//! (fake notes, fake code, one localhost HTTP send; the echo agent and a
+//! local llama3.2:1b): its `--json` events, `--help`, the no-agent
+//! failure, the stderr notes, the usage error. `kludge-ask.jsonl` keeps
+//! the real source and done lines; its text chunks were rewritten (the
+//! echo agent prints the whole prompt back). Kludge 6.11.0 on the same
+//! store: `server status --json` idle, re-embedding and off, `embeddings
+//! check --json` while the server re-embeds, the searches' fallback rows
+//! (`"vectors": false`), `db list` during a re-embed.
 
 use std::collections::BTreeMap;
 
@@ -368,6 +377,10 @@ pub struct Scored {
     pub row: Built,
     pub kind: String,
     pub score: Option<f64>,
+    /// A text match where vectors were asked for (6.11.0's `"vectors":
+    /// false`: the vector search failed and Kludge fell back): shown as
+    /// `text`, never its score of 0.
+    pub text_only: bool,
 }
 
 /// `notes search <q> [--related] --json`: note rows, best first, with the
@@ -389,14 +402,19 @@ pub fn note_scored(json: &str) -> Result<Vec<Scored>, String> {
         snippet: Option<String>,
         #[serde(default)]
         score: Option<f64>,
+        #[serde(default)]
+        vectors: Option<bool>,
     }
     let hits: Vec<Hit> = serde_json::from_str(json).map_err(|e| format!("notes search: {e}"))?;
     Ok(hits
         .into_iter()
         .map(|h| {
-            let mut hint = match (&h.snippet, h.score) {
+            let text_only = h.vectors == Some(false);
+            let score = h.score.filter(|_| !text_only);
+            let mut hint = match (&h.snippet, score) {
                 (Some(s), _) => one_line(s),
                 (None, Some(s)) => format!("{s:.2}"),
+                (None, None) if text_only => "text".into(),
                 (None, None) => String::new(),
             };
             if !h.category.is_empty() {
@@ -413,7 +431,8 @@ pub fn note_scored(json: &str) -> Result<Vec<Scored>, String> {
             Scored {
                 row: note_row(&n, hint),
                 kind: String::new(),
-                score: h.score,
+                score,
+                text_only,
             }
         })
         .collect())
@@ -451,6 +470,8 @@ pub fn kg_scored(json: &str) -> Result<Vec<Scored>, String> {
         score: f64,
         #[serde(default)]
         snippet: String,
+        #[serde(default)]
+        vectors: Option<bool>,
     }
     let hits: Vec<Hit> = serde_json::from_str(json).map_err(|e| format!("kg search: {e}"))?;
     Ok(hits
@@ -460,9 +481,15 @@ pub fn kg_scored(json: &str) -> Result<Vec<Scored>, String> {
             let at = format!("{name}/{}:{}-{}", h.path, h.start, h.end);
             let kind = h.kind.clone().unwrap_or_else(|| "chunk".into());
             let text = h.symbol.clone().unwrap_or_else(|| h.path.clone());
+            let text_only = h.vectors == Some(false);
+            let score = if text_only {
+                "text".to_string()
+            } else {
+                format!("{:.2}", h.score)
+            };
             let row = Built::leaf(
                 &text,
-                &format!("{kind}  {at}  {:.2}", h.score),
+                &format!("{kind}  {at}  {score}"),
                 Item::Hit {
                     file: format!("{}/{}", h.repo.trim_end_matches('/'), h.path),
                     line: h.start,
@@ -473,7 +500,8 @@ pub fn kg_scored(json: &str) -> Result<Vec<Scored>, String> {
             Scored {
                 row,
                 kind,
-                score: Some(h.score),
+                score: (!text_only).then_some(h.score),
+                text_only,
             }
         })
         .collect())
@@ -521,6 +549,7 @@ pub fn kg_symbols_scored(json: &str) -> Result<Vec<Scored>, String> {
                 row,
                 kind: s.kind,
                 score: None,
+                text_only: false,
             }
         })
         .collect())
@@ -533,7 +562,20 @@ pub fn stderr_note(stderr: &str) -> Option<String> {
     if strip_ansi(stderr).trim().is_empty() {
         return None;
     }
-    error_text(stderr).lines().next().map(str::to_string)
+    // 6.11.0 with the bundled model: `embeddings: loaded bundled model …
+    // (N ms)` comes first, then the fallback line; the load is no note.
+    error_text(stderr)
+        .lines()
+        .find(|l| !model_loaded(l))
+        .map(str::to_string)
+}
+
+/// `[kludge: ]embeddings: loaded bundled model … (N ms)`: news, not
+/// trouble.
+fn model_loaded(line: &str) -> bool {
+    let l = line.trim();
+    let l = l.strip_prefix("kludge: ").unwrap_or(l);
+    l.starts_with("embeddings: loaded")
 }
 
 /// Whether a search's failure is the embedder's (a model missing, the
@@ -566,6 +608,31 @@ pub struct EmbedCheck {
     pub verdict: String,
     #[serde(default)]
     pub fix: Option<String>,
+    /// 6.11.0: whether a server answered (the check then reads its
+    /// re-embed).
+    #[serde(default)]
+    pub server: Option<bool>,
+}
+
+/// A re-embed's progress (6.11.0): `{done, total}`.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+pub struct Progress {
+    #[serde(default)]
+    pub done: u64,
+    #[serde(default)]
+    pub total: u64,
+}
+
+impl Progress {
+    /// `19% (77/404)`.
+    pub fn words(self) -> String {
+        format!(
+            "{}% ({}/{})",
+            pct(self.done, self.total),
+            self.done,
+            self.total
+        )
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -589,8 +656,11 @@ pub struct Probe {
 }
 
 /// A vector table: its verdict is `ok`, `empty`, `unknown` or
-/// `mismatch`; `dim`, `model` and `backend` are null when Kludge does not
-/// know them (a table written before 6.8.0 has no record of its model).
+/// `mismatch`, and since 6.11.0 `reembedding` (the server converts it:
+/// healthy, in progress, `progress` says how far); `dim`, `model` and
+/// `backend` are null when Kludge does not know them (a table written
+/// before 6.8.0 has no record of its model, a table being rebuilt none
+/// yet).
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 pub struct VecTable {
     pub table: String,
@@ -604,9 +674,23 @@ pub struct VecTable {
     pub verdict: String,
     #[serde(default)]
     pub detail: String,
+    #[serde(default)]
+    pub progress: Option<Progress>,
 }
 
 impl EmbedCheck {
+    /// The tables the server is re-embedding, with how far (6.11.0).
+    pub fn reembedding(&self) -> Vec<String> {
+        self.tables
+            .iter()
+            .filter(|t| t.verdict == "reembedding")
+            .map(|t| match t.progress {
+                Some(p) => format!("{} {}", t.table, p.words()),
+                None => t.table.clone(),
+            })
+            .collect()
+    }
+
     /// The tables written by another model.
     pub fn mismatched(&self) -> Vec<&str> {
         self.tables
@@ -627,10 +711,12 @@ impl EmbedCheck {
         )
     }
 
-    /// The verdict in a word (`ok`, `MISMATCH`, `FAILED`).
+    /// The verdict in a word (`ok`, `MISMATCH`, `FAILED`; 6.11.0's
+    /// `re-embedding`, which is healthy, in lower case like ok).
     pub fn verdict_word(&self) -> String {
         match self.verdict.as_str() {
             "ok" => "ok".into(),
+            "reembedding" => "re-embedding".into(),
             v => v.to_uppercase(),
         }
     }
@@ -654,12 +740,17 @@ impl EmbedCheck {
         for t in &self.tables {
             let word = match t.verdict.as_str() {
                 "mismatch" => "MISMATCH".to_string(),
+                "reembedding" => "re-embed".to_string(),
                 w => w.to_string(),
             };
             let rows = t.rows.map_or(String::new(), |r| format!("  {r} rows"));
             let dim = t.dim.map_or("dim unknown".into(), |d| format!("{d}-dim"));
             let model = t.model.as_deref().unwrap_or("model unknown");
             let detail = match (t.verdict.as_str(), t.detail.is_empty()) {
+                ("reembedding", _) => match t.progress {
+                    Some(p) => format!(": {}…", p.words()),
+                    None => ": in progress…".into(),
+                },
                 (_, true) => String::new(),
                 ("mismatch", false) => format!(": {}", t.detail),
                 (_, false) => format!(" ({})", t.detail),
@@ -675,9 +766,20 @@ impl EmbedCheck {
                 self.mismatched().join(", ")
             ),
             "failed" => "FAILED: the probe embed failed".into(),
+            "reembedding" => format!(
+                "re-embedding by the server: {}",
+                self.reembedding().join(", ")
+            ),
             _ => self.verdict_word(),
         };
         out.push(format!("verdict   {verdict}"));
+        if self.verdict == "reembedding" {
+            out.push(
+                "fix       none needed: the server re-embeds by itself; check again when it ends"
+                    .into(),
+            );
+            return out;
+        }
         if let Some(r) = reembed {
             out.push(format!("server    {r}"));
         }
@@ -702,8 +804,11 @@ impl EmbedCheck {
             s.push_str(" · the probe embed failed");
         }
         let m = self.mismatched();
+        let r = self.reembedding();
         if !m.is_empty() {
             s.push_str(&format!(" · mismatched: {}", m.join(", ")));
+        } else if !r.is_empty() {
+            s.push_str(&format!(" · {}", r.join(", ")));
         } else {
             s.push_str(&format!(" · {} vector tables", self.tables.len()));
         }
@@ -793,6 +898,88 @@ pub fn server_status(text: &str) -> ServerStatus {
     st
 }
 
+/// `kludge server status --json` (6.11.0): the same parts as the text,
+/// worded as the text words them, so the rest reads one shape. With no
+/// server it is `{"server":null}` (exit 1). Never kept: `store.path`,
+/// the sessions (their `cwd`). Err for anything that is not its JSON
+/// (an older Kludge ignores the flag and prints its text).
+pub fn server_status_json(json: &str) -> Result<ServerStatus, String> {
+    let v: Value = serde_json::from_str(json.trim()).map_err(|e| format!("server status: {e}"))?;
+    let obj = v.as_object().ok_or("server status: not an object")?;
+    if !obj.contains_key("server") {
+        return Err("server status: no `server`".into());
+    }
+    let mut st = ServerStatus {
+        running: v["server"].is_object(),
+        ..ServerStatus::default()
+    };
+    if !st.running {
+        return Ok(st);
+    }
+    let str_of = |x: &Value, k: &str| x.get(k).and_then(Value::as_str).map(str::to_string);
+    if let Some(e) = v.get("embeddings").filter(|e| e.is_object()) {
+        let dim = e
+            .get("dim")
+            .and_then(Value::as_u64)
+            .map_or("dim unknown".to_string(), |d| format!("{d}-dim"));
+        let mut line = format!(
+            "{} {} ({dim})",
+            str_of(e, "backend").unwrap_or_else(|| "?".into()),
+            str_of(e, "model").unwrap_or_else(|| "?".into())
+        );
+        if let Some(state) = str_of(e, "state") {
+            line.push_str(&format!(", {state}"));
+        }
+        st.embedder = Some(line);
+    }
+    for t in v
+        .get("tables")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let Some(name) = str_of(t, "table") else {
+            continue;
+        };
+        let progress = t
+            .get("progress")
+            .and_then(|p| serde_json::from_value::<Progress>(p.clone()).ok());
+        let state = str_of(t, "state");
+        let tail = match (str_of(t, "verdict").as_deref(), progress, state.as_deref()) {
+            (Some("reembedding"), Some(p), _) => format!("re-embedding {}/{}", p.done, p.total),
+            (Some("reembedding" | "mismatch"), _, Some(s)) => format!("MISMATCH - {s}"),
+            (Some("reembedding"), None, None) => "re-embedding".into(),
+            (Some("mismatch"), _, None) => "MISMATCH".into(),
+            (Some(v), _, _) => v.to_string(),
+            (None, _, _) => String::new(),
+        };
+        st.tables.push((name, tail));
+    }
+    if let Some(r) = v.get("reembed").filter(|r| r.is_object()) {
+        let state = str_of(r, "state").unwrap_or_default();
+        let table = str_of(r, "table").unwrap_or_default();
+        let model = str_of(r, "model").unwrap_or_default();
+        let n = |k: &str| r.get(k).and_then(Value::as_u64).unwrap_or(0);
+        st.notice = if let Some(why) = state.strip_prefix("waiting: ") {
+            Some(format!("re-embed waiting - {why}"))
+        } else if state == "running" || r.get("running").and_then(Value::as_bool) == Some(true) {
+            Some(format!(
+                "re-embedding {table} for {model}: {}/{}",
+                n("done"),
+                n("total")
+            ))
+        } else {
+            None
+        };
+    }
+    if let Some(i) = v.get("index").filter(|i| i.is_object())
+        && str_of(i, "state").as_deref() == Some("reembedding")
+    {
+        st.index = str_of(i, "detail").map(|d| d.strip_prefix("index: ").unwrap_or(&d).to_string());
+    }
+    Ok(st)
+}
+
 impl ServerStatus {
     /// Whether a re-embed runs, waits or is queued (the searches then ask
     /// again after each answer, so their note follows it and goes when
@@ -803,7 +990,10 @@ impl ServerStatus {
                 .notice
                 .as_deref()
                 .is_some_and(|n| n.starts_with("re-embedding") || n.starts_with("re-embed waiting"))
-            || self.tables.iter().any(|(_, t)| t.starts_with("MISMATCH"))
+            || self
+                .tables
+                .iter()
+                .any(|(_, t)| t.starts_with("MISMATCH") || t.starts_with("re-embedding"))
     }
 
     /// What the server is doing about `table` (all tables when None):
@@ -830,7 +1020,17 @@ impl ServerStatus {
             return Some(format!("code index: {i}…"));
         }
         for (t, state) in self.tables.iter().filter(|(t, _)| wanted(t)) {
-            if let Some(r) = state.strip_prefix("MISMATCH - ") {
+            // 6.11.0 lists a table the server converts as `re-embedding
+            // n/m`, without `MISMATCH - `.
+            // The code index converting is Kludge's own note on a code
+            // search (`index: re-embedding (…)`): not said twice.
+            if t == CODE_TABLE && !index && state.starts_with("re-embedding") {
+                continue;
+            }
+            if let Some(r) = state
+                .strip_prefix("MISMATCH - ")
+                .or_else(|| state.starts_with("re-embedding").then_some(state.as_str()))
+            {
                 if r == "queued" {
                     return Some(format!("{t} is queued to re-embed…"));
                 }
@@ -874,17 +1074,36 @@ fn pct(done: u64, total: u64) -> u64 {
     (done * 100).checked_div(total).unwrap_or(0)
 }
 
-/// One line of `kludge ask --json` (JSONL, announced by kludge-99): a
-/// piece of the answer, a source it used, or the end.
+/// One line of `kludge ask --json` (Kludge 6.10.0, JSONL, `type` first,
+/// one object a line, flushed): a piece of the answer, a source it used,
+/// the end (the agent that answered), or why it failed (the last line;
+/// exit 1).
 #[derive(Clone, Debug, PartialEq)]
 pub enum AskEvent {
     Text(String),
-    Source {
-        kind: String,
-        reference: String,
-        score: Option<f64>,
-    },
-    Done,
+    Source(AskSource),
+    Done { agent: Option<String> },
+    Error(String),
+}
+
+/// A source of an answer as Kludge names it: `kind` is `note`, `code` or
+/// `http`; `reference` the note's title, `<root-name>:<path>:<a>-<b>`
+/// (then two spaces and the symbol), or `<METHOD> <masked url>` (then two
+/// spaces and `#<history id>`). `score` is a cosine for code only: a
+/// note's is the neighbourhood's fused score (~0.016), an HTTP row's 0.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AskSource {
+    pub kind: String,
+    pub reference: String,
+    pub score: Option<f64>,
+}
+
+impl AskSource {
+    /// The score worth showing: code's cosine; the others' are not
+    /// comparable (and never a percentage).
+    pub fn shown_score(&self) -> Option<f64> {
+        self.score.filter(|_| self.kind == "code")
+    }
 }
 
 /// One JSONL line of `kludge ask --json`; None for anything else (a line
@@ -894,41 +1113,138 @@ pub fn ask_event(line: &str) -> Option<AskEvent> {
     let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
     match v.get("type")?.as_str()? {
         "text" => Some(AskEvent::Text(s("text")?)),
-        "source" => Some(AskEvent::Source {
+        "source" => Some(AskEvent::Source(AskSource {
             kind: s("kind").unwrap_or_default(),
             reference: s("ref")?,
             score: v.get("score").and_then(Value::as_f64),
-        }),
-        "done" => Some(AskEvent::Done),
+        })),
+        "done" => Some(AskEvent::Done { agent: s("agent") }),
+        "error" => Some(AskEvent::Error(s("message").unwrap_or_default())),
         _ => None,
     }
 }
 
-/// A source of an answer as a row to open: a note (`notes show`), code
-/// (`kg show <ref>`), an HTTP request (`http show`); tagged `kind score`.
-pub fn ask_source(kind: &str, reference: &str, score: Option<f64>) -> Scored {
-    let item = match kind {
-        "note" => Item::Note {
-            id: reference.to_string(),
-        },
-        "http" => Item::Request {
-            path: reference.to_string(),
-        },
-        _ => Item::Run {
-            verb: RunVerb::Show,
-            arg: reference.to_string(),
-        },
+/// A code source's ref, `<root-name>:<path>:<a>-<b>[  <symbol>]`: (root
+/// name, path, first line, symbol).
+pub fn code_ref(reference: &str) -> Option<(&str, &str, u32, Option<&str>)> {
+    let (at, symbol) = match reference.split_once("  ") {
+        Some((a, s)) if !s.trim().is_empty() => (a, Some(s.trim())),
+        _ => (reference.trim_end(), None),
     };
-    let hint = match kind {
-        "note" => "note",
-        "http" => "HTTP request",
-        _ => "code",
+    let (file, lines) = at.rsplit_once(':')?;
+    let start = lines.split('-').next()?.trim().parse().ok()?;
+    let (root, path) = file.split_once(':')?;
+    (!root.is_empty() && !path.is_empty()).then_some((root, path, start, symbol))
+}
+
+/// An HTTP source's ref, `<METHOD> <url>  #<id>`: the history id.
+pub fn http_ref_id(reference: &str) -> Option<&str> {
+    let (_, id) = reference.rsplit_once("  #")?;
+    let id = id.trim();
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())).then_some(id)
+}
+
+/// A source of an answer as a row to open, tagged with its kind and (code
+/// only) its score: a note (`notes show <title>`: Kludge matches the title
+/// first), code as a code search hit (Enter its lines, `Ctrl+Enter` the
+/// file at its line in Kludge; `roots` are `kg roots`' paths, whose last
+/// part is the ref's root name), an HTTP source its history entry (`http
+/// history show <id>`). A code ref under no known root, or a ref Pluck
+/// cannot read, is a row whose detail says so.
+pub fn ask_source(src: &AskSource, roots: &[String]) -> Scored {
+    let r = src.reference.as_str();
+    let inert = |why: &str| Item::AskSource {
+        text: format!("{r}\n\n{why}"),
+    };
+    let item = match src.kind.as_str() {
+        "note" => Item::Note { id: r.to_string() },
+        "http" => match http_ref_id(r) {
+            Some(id) => Item::History { id: id.to_string() },
+            None => inert("Kludge named no history entry for it."),
+        },
+        "code" => match code_ref(r) {
+            Some((name, path, line, symbol)) => {
+                let root = roots
+                    .iter()
+                    .find(|root| repo_name(root) == name)
+                    .map(|root| root.trim_end_matches('/'));
+                match (root, symbol) {
+                    (Some(root), _) => Item::Hit {
+                        file: format!("{root}/{path}"),
+                        line,
+                        show: symbol.map(|s| format!("{name}:{path}#{s}")),
+                        snippet: format!("{name}:{path}:{line}\n\nCtrl+Enter opens it in Kludge."),
+                    },
+                    (None, Some(s)) => Item::Run {
+                        verb: RunVerb::Show,
+                        arg: format!("{name}:{path}#{s}"),
+                    },
+                    (None, None) => inert("Its root is not one `kludge kg roots` lists."),
+                }
+            }
+            None => inert("Pluck could not read this reference."),
+        },
+        _ => inert("A kind of source Pluck does not know."),
     };
     Scored {
-        row: Built::leaf(reference, hint, item),
-        kind: kind.to_string(),
-        score,
+        row: Built::leaf(r, "", item),
+        kind: src.kind.clone(),
+        score: src.shown_score(),
+        text_only: false,
     }
+}
+
+/// `ask --help` (or the error an older Kludge gives it): whether this
+/// Kludge has `ask`. 6.6.0 says `unknown argument "ask"`; 6.10.0 prints
+/// its usage.
+pub fn ask_known(said: &str) -> bool {
+    let t = strip_ansi(said).to_lowercase();
+    !(t.contains("unknown argument \"ask\"")
+        || t.contains("unknown subcommand")
+        || t.contains("unrecognized subcommand"))
+}
+
+/// An `ask` failure in words: Kludge's message, and what to do when Pluck
+/// knows (no agent configured: where to set it; a profile Kludge does not
+/// have).
+pub fn ask_failure(message: &str) -> String {
+    let m = message.trim();
+    let m = m.strip_prefix("ask: ").unwrap_or(m);
+    if m.starts_with("no agent configured") {
+        // Kludge's own words say what to set; where to set it is ours.
+        format!("{m} (kludge config edit)")
+    } else if m.starts_with("no profile") {
+        format!("{m}: Kludge has no such profile; pick another under Profile")
+    } else if m.is_empty() {
+        "Kludge could not answer".to_string()
+    } else {
+        m.to_string()
+    }
+}
+
+/// `[search] ask_agent` in a Kludge config document (TOML; `config export
+/// config`, or the file `KLUDGE_CONFIG_PATH` names): Some("") when it is
+/// empty (the chat's default answers), None when it is not there. Only
+/// that one key is read.
+pub fn ask_agent(toml: &str) -> Option<String> {
+    let mut in_search = false;
+    for line in toml.lines() {
+        let l = line.trim();
+        if l.starts_with('[') {
+            in_search = l == "[search]";
+            continue;
+        }
+        if !in_search {
+            continue;
+        }
+        if let Some((k, v)) = l.split_once('=')
+            && k.trim() == "ask_agent"
+        {
+            let v = v.split('#').next().unwrap_or("").trim();
+            return Some(v.trim_matches(|c| c == '"' || c == '\'').to_string());
+        }
+    }
+    None
 }
 
 /// `kg hub --all --json`: one row per indexed repo.
@@ -2679,5 +2995,277 @@ mod tests {
              (http://localhost:1/api/embeddings); text matches only"
         );
         assert!(embed_trouble(&n));
+    }
+
+    // ───────── 3.14.0: Kludge 6.10.0's `ask` ─────────
+
+    #[test]
+    fn ask_jsonl_is_text_then_sources_then_done_or_an_error() {
+        let ev: Vec<AskEvent> = include_str!("../testdata/kludge-ask.jsonl")
+            .lines()
+            .filter_map(ask_event)
+            .collect();
+        assert_eq!(ev.len(), 13, "every line read");
+        let text: String = ev
+            .iter()
+            .filter_map(|e| match e {
+                AskEvent::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(text.starts_with("The fibonacci helper adds"));
+        let AskEvent::Source(code) = &ev[8] else {
+            panic!("{:?}", ev[8])
+        };
+        assert_eq!(
+            (
+                code.kind.as_str(),
+                code.reference.as_str(),
+                code.shown_score()
+            ),
+            ("code", "fakeproj:main.py:8-9  ping", Some(0.6585))
+        );
+        // A note's fused score and an HTTP row's 0 are not shown.
+        let AskEvent::Source(note) = &ev[6] else {
+            panic!()
+        };
+        assert_eq!((note.score, note.shown_score()), (Some(0.0328), None));
+        assert_eq!(
+            ev[12],
+            AskEvent::Done {
+                agent: Some("echo".into())
+            }
+        );
+        assert_eq!(
+            ask_event(include_str!("../testdata/kludge-ask-no-agent.jsonl")),
+            Some(AskEvent::Error(
+                "no agent configured: set [search] ask_agent or add an [[agents]] entry".into()
+            ))
+        );
+        assert_eq!(ask_event("sources: none"), None);
+        assert_eq!(ask_event(r#"{"type":"later","x":1}"#), None);
+    }
+
+    #[test]
+    fn ask_refs_name_a_file_and_line_or_a_history_entry() {
+        assert_eq!(
+            code_ref("fakeproj:main.py:1-5  fibonacci"),
+            Some(("fakeproj", "main.py", 1, Some("fibonacci")))
+        );
+        assert_eq!(
+            code_ref("fakeproj:settings_fake.py:4-4"),
+            Some(("fakeproj", "settings_fake.py", 4, None))
+        );
+        assert_eq!(
+            code_ref("web:src/a b.rs:10-20  impl X for Y"),
+            Some(("web", "src/a b.rs", 10, Some("impl X for Y")))
+        );
+        assert_eq!(code_ref("Ping endpoint"), None);
+        assert_eq!(code_ref("main.py:1-5"), None, "no root name");
+        assert_eq!(
+            http_ref_id("GET http://127.0.0.1:18080/ping  #1793849043217181"),
+            Some("1793849043217181")
+        );
+        assert_eq!(http_ref_id("GET http://h/x#frag"), None);
+        // An HTTP ref without an id is a row that says so.
+        let s = AskSource {
+            kind: "http".into(),
+            reference: "GET http://h/x".into(),
+            score: Some(0.0),
+        };
+        assert!(matches!(
+            ask_source(&s, &[]).row.item,
+            Item::AskSource { .. }
+        ));
+        assert_eq!(ask_source(&s, &[]).score, None);
+    }
+
+    #[test]
+    fn ask_is_known_from_its_help_and_its_agent_from_the_config() {
+        assert!(ask_known(include_str!("../testdata/kludge-ask-help.txt")));
+        assert!(!ask_known(include_str!("../testdata/kludge-old-ask.txt")));
+        assert!(!ask_known("error: unrecognized subcommand 'ask'"));
+        let cfg = include_str!("../testdata/kludge-config-search.toml");
+        assert_eq!(ask_agent(cfg), Some(String::new()));
+        assert_eq!(
+            ask_agent("[chat]\nask_agent = \"no\"\n[search]\nask_agent = \"echo\" # here\n"),
+            Some("echo".into())
+        );
+        assert_eq!(ask_agent("[chat]\nask_agent = \"no\"\n"), None);
+        assert_eq!(
+            ask_failure("no profile `nope`"),
+            "no profile `nope`: Kludge has no such profile; pick another under Profile"
+        );
+        assert_eq!(
+            ask_failure("ask: the agent stopped without an answer"),
+            "the agent stopped without an answer"
+        );
+    }
+
+    // ───────── 3.14.0: Kludge 6.11.0 (scratch store, real output) ─────────
+
+    const R611_STATUS: &str = include_str!("../testdata/kludge-6.11-server-status.json");
+    const R611_STATUS_REEMBEDDING: &str =
+        include_str!("../testdata/kludge-6.11-server-status-reembedding.json");
+    const R611_STATUS_REEMBEDDING_TXT: &str =
+        include_str!("../testdata/kludge-6.11-server-status-reembedding.txt");
+    const R611_STATUS_OFF: &str = include_str!("../testdata/kludge-6.11-server-status-off.json");
+
+    #[test]
+    fn server_status_json_6_11_reads_as_the_text_does() {
+        let idle = server_status_json(R611_STATUS).unwrap();
+        assert!(idle.running && !idle.reembedding());
+        assert_eq!(
+            idle.embedder.as_deref(),
+            Some("ollama nomic-embed-text (dim unknown), remote")
+        );
+        assert_eq!(
+            idle.tables,
+            [
+                ("coder/index/chunks".to_string(), "ok".to_string()),
+                ("notes/items".to_string(), "ok".to_string())
+            ]
+        );
+        assert_eq!(
+            idle.summary(),
+            "running · embeddings ollama nomic-embed-text (dim unknown), remote"
+        );
+        let r = server_status_json(R611_STATUS_REEMBEDDING).unwrap();
+        assert!(r.reembedding());
+        assert_eq!(
+            r.tables[1],
+            (
+                "notes/items".to_string(),
+                "re-embedding 153/403".to_string()
+            )
+        );
+        assert_eq!(
+            r.notice.as_deref(),
+            Some("re-embedding notes/items for llama3.2:1b: 153/403")
+        );
+        assert_eq!(
+            r.index.as_deref(),
+            Some("re-embedding (1/2 repos, 152/307 chunks)")
+        );
+        assert_eq!(
+            r.reembed_line(Some(NOTES_TABLE), false).as_deref(),
+            Some("re-embedding notes/items for llama3.2:1b: 37% (153/403)…")
+        );
+        // The code index's table, from its own progress (no notice names
+        // it), only when asked for: a code search has Kludge's own note.
+        assert_eq!(r.reembed_line(Some(CODE_TABLE), false), None);
+        assert_eq!(
+            r.reembed_line(Some(CODE_TABLE), true).as_deref(),
+            Some("code index: re-embedding (1/2 repos, 152/307 chunks)…")
+        );
+        // The text of the same moment says the same.
+        let t = server_status(R611_STATUS_REEMBEDDING_TXT);
+        assert_eq!((t.running, t.reembedding()), (true, true));
+        assert_eq!(t.tables[1].1, "re-embedding 153/403");
+        assert_eq!(t.notice, r.notice);
+        assert_eq!(
+            server_status_json(R611_STATUS_OFF).unwrap(),
+            ServerStatus::default()
+        );
+        // An older Kludge's text is not its JSON (read as text then).
+        assert!(server_status_json(R68_STATUS).is_err());
+        assert!(server_status_json("[]").is_err());
+        // A queued or waiting table (kludge-99's field rules).
+        let q = server_status_json(
+            r#"{"server":{"pid":1},"tables":[{"table":"notes/items","verdict":"mismatch","state":"queued"}],"reembed":{"running":false,"table":"notes/items","model":"m","done":0,"total":9,"state":"waiting: the embedder is busy"}}"#,
+        )
+        .unwrap();
+        assert_eq!(q.tables[0].1, "MISMATCH - queued");
+        assert_eq!(
+            q.reembed_line(Some(NOTES_TABLE), false).as_deref(),
+            Some("notes/items is queued to re-embed…")
+        );
+        assert_eq!(
+            q.notice.as_deref(),
+            Some("re-embed waiting - the embedder is busy")
+        );
+    }
+
+    #[test]
+    fn embeddings_check_6_11_reembedding_is_healthy_and_in_progress() {
+        let c = embed_check(include_str!(
+            "../testdata/kludge-6.11-embeddings-check-reembedding.json"
+        ))
+        .unwrap();
+        assert_eq!(
+            (c.verdict.as_str(), c.server, c.fix.as_deref()),
+            ("reembedding", Some(true), None)
+        );
+        assert!(c.mismatched().is_empty(), "not a mismatch");
+        assert_eq!(
+            c.summary(),
+            "re-embedding · ollama llama3.2:1b (2048-dim) · coder/index/chunks 49% (153/307), \
+             notes/items 37% (153/403)"
+        );
+        let l = c.lines(None);
+        assert_eq!(
+            l[1],
+            "re-embed  coder/index/chunks  153 rows  2048-dim  llama3.2:1b: 49% (153/307)…"
+        );
+        assert_eq!(
+            l[3],
+            "verdict   re-embedding by the server: coder/index/chunks 49% (153/307), notes/items \
+             37% (153/403)"
+        );
+        assert!(l[4].starts_with("fix       none needed"));
+        assert_eq!(l.len(), 5);
+    }
+
+    #[test]
+    fn vector_searches_6_11_mark_their_text_fallback_rows() {
+        let n = note_scored(include_str!(
+            "../testdata/kludge-6.11-notes-related-fallback.json"
+        ))
+        .unwrap();
+        assert_eq!(n.len(), 3);
+        assert!(n.iter().all(|h| h.text_only && h.score.is_none()));
+        assert_eq!(n[0].row.hint, "text");
+        let k = kg_scored(include_str!(
+            "../testdata/kludge-6.11-kg-search-fallback.json"
+        ))
+        .unwrap();
+        assert!(k[0].text_only && k[0].score.is_none());
+        assert!(k[0].row.hint.ends_with("  text"), "{}", k[0].row.hint);
+        // A partial answer during a re-embed has no `vectors` field: scores.
+        let p = kg_scored(include_str!(
+            "../testdata/kludge-6.11-kg-search-partial.json"
+        ))
+        .unwrap();
+        assert!(p.iter().all(|h| !h.text_only && h.score.is_some()));
+        // The fallback line is the note, also after the bundled model's
+        // load line.
+        let fall = include_str!("../testdata/kludge-6.11-notes-related-fallback-stderr.txt");
+        assert!(
+            stderr_note(fall)
+                .unwrap()
+                .starts_with("kludge: vectors unavailable: sqlite")
+        );
+        let loaded =
+            format!("kludge: embeddings: loaded bundled model bge-small-en-v1.5 (812 ms)\n{fall}");
+        assert_eq!(stderr_note(&loaded), stderr_note(fall));
+        assert!(embed_trouble(&stderr_note(fall).unwrap()));
+    }
+
+    #[test]
+    fn db_list_6_11_keeps_a_tables_reembed_in_its_hint() {
+        let t = db_tables(include_str!("../testdata/kludge-6.11-db-list.txt"));
+        let names: Vec<&str> = t.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(names.len(), 14);
+        assert!(names.contains(&"vec/reembed"));
+        assert_eq!(
+            t[0].hint,
+            "288 rows  2.3 MiB  (2048-dim, llama3.2:1b, re-embedding 288/307)"
+        );
+        // A table being rebuilt (kludge-99's form).
+        let d = db_tables("notes/items  0  0 B  (dropped, llama3.2:1b, re-embedding 0/302)\n");
+        assert_eq!(
+            d[0].hint,
+            "0 rows  0 B  (dropped, llama3.2:1b, re-embedding 0/302)"
+        );
     }
 }

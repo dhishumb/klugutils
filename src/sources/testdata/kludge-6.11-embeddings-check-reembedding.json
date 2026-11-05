@@ -1,0 +1,46 @@
+{
+  "embedder": {
+    "backend": "ollama",
+    "dim": 2048,
+    "model": "llama3.2:1b"
+  },
+  "fix": null,
+  "probe": {
+    "dim": 2048,
+    "error": null,
+    "ms": 198,
+    "ok": true
+  },
+  "server": true,
+  "tables": [
+    {
+      "backend": "ollama",
+      "detail": "rebuilt for llama3.2:1b",
+      "dim": 2048,
+      "model": "llama3.2:1b",
+      "progress": {
+        "done": 153,
+        "total": 307
+      },
+      "rows": 153,
+      "state": null,
+      "table": "coder/index/chunks",
+      "verdict": "reembedding"
+    },
+    {
+      "backend": "ollama",
+      "detail": "written by ollama nomic-embed-text at 768-dim, the active model makes 2048",
+      "dim": 768,
+      "model": "nomic-embed-text",
+      "progress": {
+        "done": 153,
+        "total": 403
+      },
+      "rows": 403,
+      "state": null,
+      "table": "notes/items",
+      "verdict": "reembedding"
+    }
+  ],
+  "verdict": "reembedding"
+}

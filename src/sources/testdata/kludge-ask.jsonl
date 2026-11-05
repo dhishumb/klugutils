@@ -1,6 +1,13 @@
-{"type":"text","text":"fibonacci(n) in main.py "}
-{"type":"text","text":"adds the two numbers before it.\n"}
-{"type":"source","kind":"code","ref":"python:main.py#fibonacci","score":0.82}
-{"type":"source","kind":"note","ref":"656a9cb0929f87d7","score":0.61}
-{"type":"source","kind":"http","ref":"cfaas-local (no AWS)/agentcore-addition/ping","score":0.2}
-{"type":"done","agent":"fake-agent"}
+{"type":"text","text":"The "}
+{"type":"text","text":"fibonacci "}
+{"type":"text","text":"helper "}
+{"type":"text","text":"adds "}
+{"type":"text","text":"the two numbers before it [1][5].\n\n"}
+{"type":"text","text":"GET /ping answers pong [7]."}
+{"type":"source","kind":"note","ref":"Ping endpoint","score":0.0328}
+{"type":"source","kind":"note","ref":"Fibonacci notes","score":0.0161}
+{"type":"source","kind":"code","ref":"fakeproj:main.py:8-9  ping","score":0.6585}
+{"type":"source","kind":"code","ref":"fakeproj:settings_fake.py:4-4","score":0.5894}
+{"type":"source","kind":"code","ref":"fakeproj:main.py:1-5  fibonacci","score":0.43}
+{"type":"source","kind":"http","ref":"GET http://127.0.0.1:18080/ping  #1793849043217181","score":0.0}
+{"type":"done","agent":"echo"}

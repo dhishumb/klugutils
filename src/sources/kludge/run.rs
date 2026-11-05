@@ -4,12 +4,21 @@
 //! no TTY and stdin closed (3.11.0: a curl import is the form's, with no
 //! run view); kept per row until the source resets, so leaving the view
 //! does not stop it.
+//!
+//! 3.14.0: `kludge ask - --json` (the question on stdin, so it never shows
+//! in `ps`) is read event by event into `AskOut`: the answer's text, its
+//! sources, the agent, Kludge's error. Its log line has the exit code,
+//! the time, the sources per kind and the agent, never the question, the
+//! answer, a source or Kludge's stderr.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{CAP, NEEDS_NEWER, Payload, Runner, log_line, now_secs, parse, server_status, verb_of};
+use super::{
+    CAP, LIST_TIMEOUT, NEEDS_NEWER, Payload, Runner, call, log_line, now_secs, parse,
+    server_status, verb_of,
+};
 use crate::command::{Failure, Pipe};
 
 /// What a run is.
@@ -28,7 +37,8 @@ pub(super) enum RunKind {
     /// `kludge embeddings check` (3.11.1); `--json` since 3.12.1, read
     /// into rows (`EmbedCheck::lines`), its exit 1 a result.
     Check,
-    /// `kludge ask <q> --json` (3.11.1): JSONL, drawn as it comes.
+    /// `kludge ask - --json` (3.11.1; real since 3.14.0): JSONL read
+    /// into `AskOut` as it comes.
     Ask,
 }
 
@@ -82,6 +92,60 @@ pub(super) struct RunOut {
     /// The fetched token, kept only while its view is open.
     pub(super) token: Option<String>,
     pub(super) viewing: bool,
+    /// An ask's answer (`RunKind::Ask`): its stdout lines go here.
+    pub(super) ask: Option<AskOut>,
+}
+
+/// `kludge ask --json`'s answer as it comes (3.14.0).
+#[derive(Default)]
+pub(super) struct AskOut {
+    pub(super) text: String,
+    pub(super) sources: Vec<parse::AskSource>,
+    /// The agent that answered (`done`).
+    pub(super) agent: Option<String>,
+    /// Kludge's `error` event (the last line of a failed ask).
+    pub(super) error: Option<String>,
+    pub(super) done: bool,
+    /// `kg roots`' paths (asked at the end when a source is code): what a
+    /// code ref's root name stands for.
+    pub(super) roots: Vec<String>,
+}
+
+impl AskOut {
+    /// One stdout line; false when it is not one of the events (kept as
+    /// a line, then).
+    fn take(&mut self, line: &str) -> bool {
+        match parse::ask_event(line) {
+            Some(parse::AskEvent::Text(t)) => self.text.push_str(&t),
+            Some(parse::AskEvent::Source(src)) => self.sources.push(src),
+            Some(parse::AskEvent::Done { agent }) => {
+                self.agent = agent;
+                self.done = true;
+            }
+            Some(parse::AskEvent::Error(e)) => self.error = Some(e),
+            None => return false,
+        }
+        true
+    }
+
+    /// The sources per kind, for the log and the footer: `code 3, note 2,
+    /// http 1` (`none`).
+    pub(super) fn counts(&self) -> String {
+        let mut by: Vec<(&str, usize)> = Vec::new();
+        for s in &self.sources {
+            match by.iter_mut().find(|(k, _)| *k == s.kind) {
+                Some((_, n)) => *n += 1,
+                None => by.push((s.kind.as_str(), 1)),
+            }
+        }
+        if by.is_empty() {
+            return "none".into();
+        }
+        by.iter()
+            .map(|(k, n)| format!("{k} {n}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
 }
 
 impl RunOut {
@@ -122,6 +186,12 @@ impl RunOut {
         }
         self.bytes += raw.len() + 1;
         let text = String::from_utf8_lossy(raw);
+        if !err
+            && let Some(a) = self.ask.as_mut()
+            && a.take(&text)
+        {
+            return;
+        }
         let last = text.rsplit('\r').find(|s| !s.is_empty()).unwrap_or("");
         self.lines.push((err, parse::strip_ansi(last)));
     }
@@ -175,7 +245,48 @@ pub(super) fn run_thread(
     let took = t.elapsed();
     let verb = verb_of(args);
     let ms = took.as_millis();
+    // A code source names its root by name: `kg roots` says where it is.
+    if kind == RunKind::Ask {
+        let code = lock(out)
+            .ask
+            .as_ref()
+            .is_some_and(|a| a.sources.iter().any(|s| s.kind == "code"));
+        if code {
+            let roots = ["kg", "roots", "--json"].map(String::from);
+            let found = call(r, &roots, LIST_TIMEOUT, None)
+                .ok()
+                .and_then(|o| parse::kg_roots(&o.text).ok())
+                .unwrap_or_default();
+            if let Some(a) = lock(out).ask.as_mut() {
+                a.roots = found.into_iter().map(|(root, _)| root).collect();
+            }
+        }
+    }
+    let asked = (kind == RunKind::Ask).then(|| {
+        let o = lock(out);
+        let a = o.ask.as_ref();
+        format!(
+            " · sources {} · agent {}",
+            a.map_or("none".into(), AskOut::counts),
+            a.and_then(|a| a.agent.as_deref()).unwrap_or("none")
+        )
+    });
     match (&res, code) {
+        // An ask: never its stderr (it can quote the question or the
+        // answer's sources).
+        (Err(Failure::Cancelled), _) if asked.is_some() => {
+            say!("kludge: ask stopped after {ms} ms")
+        }
+        (Err(Failure::TimedOut), _) if asked.is_some() => {
+            say!("kludge: ask timed out after {ms} ms")
+        }
+        (Err(Failure::Spawn(_)), _) if asked.is_some() => {
+            say!("kludge: ask did not start ({ms} ms)")
+        }
+        (_, Some(c)) if asked.is_some() => say!(
+            "kludge: ask exit {c} in {ms} ms{}",
+            asked.as_deref().unwrap_or("")
+        ),
         (Err(Failure::Cancelled), _) => say!("kludge: {verb} stopped after {ms} ms"),
         (Err(Failure::TimedOut), _) => say!("kludge: {verb} timed out after {ms} ms"),
         (Err(Failure::Spawn(e)), _) => say!("kludge: {verb} did not start ({ms} ms): {e}"),
@@ -273,6 +384,7 @@ pub(super) fn run_thread(
                 }
             },
             RunKind::Logout => o.summary = vec!["logged out (stored credentials removed)".into()],
+            RunKind::Ask if o.ask.as_ref().is_some_and(|a| a.error.is_some()) => o.ok = false,
             RunKind::Send
             | RunKind::Index
             | RunKind::Import
@@ -313,8 +425,26 @@ pub(super) fn run_thread(
         .map(str::trim)
         .find(|l| !l.is_empty())
         .map(str::to_string);
+    // An ask's footer: who answered and from what, or Kludge's error;
+    // never the question.
+    let asked = o.ask.as_ref().map(|a| match &a.error {
+        Some(e) => format!("Ask: {}", parse::ask_failure(e)),
+        None if o.ok => format!(
+            "Ask: answered by {} · sources {} · {secs}",
+            a.agent.as_deref().unwrap_or("the agent"),
+            a.counts()
+        ),
+        None => match &first_err {
+            Some(e) if res.is_err() && code.is_some() => {
+                format!("Ask: {}", parse::ask_failure(e))
+            }
+            _ => format!("Ask: {end}"),
+        },
+    });
     let status = if o.newer {
         NEEDS_NEWER.to_string()
+    } else if let Some(line) = asked {
+        line
     } else if let Some(line) = check_line {
         format!("{title}: {line}")
     } else if let Some(line) = said.filter(|_| o.ok || kind == RunKind::Collection) {
