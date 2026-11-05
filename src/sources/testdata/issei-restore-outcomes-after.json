@@ -1,0 +1,53 @@
+{
+  "dry_run": true,
+  "errors": [],
+  "lost": 1,
+  "resolved": 0,
+  "restored": 1,
+  "runs": [
+    {
+      "action": "restore",
+      "apps": [],
+      "files": [
+        {
+          "backup": "/Users/me/src/demo-ro/api/.env.issei.bak",
+          "error": null,
+          "last_error": "Permission denied (os error 13)",
+          "outcome": null,
+          "state": "backup",
+          "target": "/Users/me/src/demo-ro/api/.env"
+        }
+      ],
+      "owner": {
+        "alive": false,
+        "pid": 49702
+      },
+      "project": "demo-ro",
+      "run": 2,
+      "started_at": "2026-11-05T04:36:02Z"
+    },
+    {
+      "action": "restore",
+      "apps": [],
+      "files": [
+        {
+          "backup": "/Users/me/src/demo-web/api/.env.issei.bak",
+          "error": null,
+          "last_error": "backup /Users/me/src/demo-web/api/.env.issei.bak is gone and the file still holds what issei wrote; the original is lost",
+          "outcome": null,
+          "state": "lost",
+          "target": "/Users/me/src/demo-web/api/.env"
+        }
+      ],
+      "owner": {
+        "alive": false,
+        "pid": 49699
+      },
+      "project": "demo-web",
+      "run": 4,
+      "started_at": "2026-11-05T04:36:02Z"
+    }
+  ],
+  "skipped": 0,
+  "stopped": 0
+}

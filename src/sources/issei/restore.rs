@@ -24,12 +24,18 @@
 //! with a `lost` file has its apps stopped and stays open, Issei leaving
 //! the file as it is. A lost file is counted (`not put back`), never a
 //! failure, and its path never goes in the log.
+//!
+//! Issei 1.7.0 says what it did with each file (`outcome`) and keeps why
+//! a file could not go back (`last_error`) for every later dry run, so
+//! nothing is noted here then: the summary counts put back, deleted, back
+//! already, LOST and errors on their own, and the Restore level reads the
+//! reason from the dry run, also after the daemon restarts.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use super::parse::{self, OWNER_AWARE, RESTORE_BY_RUN, RestorePlan};
+use super::parse::{self, OUTCOMES, OWNER_AWARE, RESTORE_BY_RUN, RestorePlan};
 use super::{TOOL, s};
 use crate::sources::cli::{self, Bin, Runner};
 
@@ -51,21 +57,25 @@ pub enum Auto {
     Left {
         left: usize,
     },
-    /// `summary`: the counts (`RestorePlan::counts`); `errors`: how many
-    /// it had (1.6.2: what could not be put back stays open); `lost`:
-    /// 1.6.3's count of the files not put back (None before).
+    /// `summary`: the counts (`RestorePlan::counts`; 1.7.0's
+    /// `RestorePlan::summary`, which counts each error itself: `told`);
+    /// `errors`: how many it had (1.6.2: what could not be put back stays
+    /// open); `lost`: 1.6.3's count of the files not put back, 1.7.0's of
+    /// those whose backup is gone (None before).
     Restored {
         runs: usize,
         summary: String,
         errors: usize,
         lost: Option<u64>,
+        told: bool,
         left: usize,
     },
     Failed,
 }
 
 /// What the restore at start could not put back (paths: never logged),
-/// for the Restore level until a restore there says otherwise.
+/// for the Restore level until a restore there says otherwise (Issei
+/// before 1.7.0 only; empty with 1.7.0).
 static NOTED: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
 
 /// What the restore at start could not put back.
@@ -107,8 +117,14 @@ pub fn closed_meanwhile(err: &str) -> bool {
 /// tests run side by side).
 #[cfg(test)]
 pub fn auto(r: &dyn Runner, live: &dyn Fn() -> usize) -> Auto {
-    let (got, _) = auto_inner(r, live);
-    log(&got);
+    auto_noting(r, live).0
+}
+
+/// `auto`, and what `at_start_with` would note.
+#[cfg(test)]
+pub fn auto_noting(r: &dyn Runner, live: &dyn Fn() -> usize) -> (Auto, Vec<(u64, String)>) {
+    let got = auto_inner(r, live);
+    log(&got.0);
     got
 }
 
@@ -134,11 +150,14 @@ fn log(got: &Auto) {
             summary,
             errors,
             lost,
+            told,
             left,
         } => say!(
             "issei: at start: {runs} run(s) whose issei was gone: {summary}{}{}",
             match (errors, lost) {
                 (0, _) => String::new(),
+                // 1.7.0: `summary` counts LOST and errors itself.
+                _ if *told => "; Run › Restore after a crash shows them".into(),
                 // 1.6.3: `lost` counts them (`summary` says `not put back`).
                 (_, Some(n)) => format!("; lost {n}; Run › Restore after a crash shows them"),
                 (n, None) => format!("; {n} error(s); Run › Restore after a crash shows them"),
@@ -196,12 +215,26 @@ fn auto_inner(r: &dyn Runner, live: &dyn Fn() -> usize) -> (Auto, Vec<(u64, Stri
         match super::call_stdout(r, &args, TIMEOUT) {
             Ok(text) => {
                 return match cli::read(&TOOL, &args, parse::restore_plan(&text)) {
+                    // 1.7.0: each file's outcome, and its next dry run
+                    // says why one is still there: nothing to note.
+                    Ok(done) if done.outcomes() || v >= OUTCOMES => (
+                        Auto::Restored {
+                            runs: ids.len(),
+                            summary: done.summary(),
+                            errors: done.errors.len(),
+                            lost: done.lost,
+                            told: true,
+                            left,
+                        },
+                        Vec::new(),
+                    ),
                     Ok(done) => (
                         Auto::Restored {
                             runs: ids.len(),
                             summary: done.counts(),
                             errors: done.errors.len(),
                             lost: done.lost,
+                            told: false,
                             left,
                         },
                         done.not_put_back(),

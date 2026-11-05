@@ -1,0 +1,151 @@
+{
+  "dry_run": true,
+  "errors": [],
+  "lost": 1,
+  "resolved": 1,
+  "restored": 3,
+  "runs": [
+    {
+      "action": "restore",
+      "apps": [
+        {
+          "app": "demo-pay-api",
+          "pid": 49801,
+          "program": "npm",
+          "running": false
+        }
+      ],
+      "files": [
+        {
+          "backup": "/Users/me/src/demo-pay/api/.env.issei.bak",
+          "error": null,
+          "last_error": null,
+          "outcome": null,
+          "state": "resolved",
+          "target": "/Users/me/src/demo-pay/api/.env"
+        }
+      ],
+      "owner": {
+        "alive": false,
+        "pid": 49700
+      },
+      "project": "demo-pay",
+      "run": 1,
+      "started_at": "2026-11-05T04:36:02Z"
+    },
+    {
+      "action": "restore",
+      "apps": [
+        {
+          "app": "demo-ro-api",
+          "pid": 49802,
+          "program": "npm",
+          "running": false
+        }
+      ],
+      "files": [
+        {
+          "backup": "/Users/me/src/demo-ro/api/.env.issei.bak",
+          "error": null,
+          "last_error": null,
+          "outcome": null,
+          "state": "backup",
+          "target": "/Users/me/src/demo-ro/api/.env"
+        }
+      ],
+      "owner": {
+        "alive": false,
+        "pid": 49702
+      },
+      "project": "demo-ro",
+      "run": 2,
+      "started_at": "2026-11-05T04:36:02Z"
+    },
+    {
+      "action": "restore",
+      "apps": [
+        {
+          "app": "demo-shop-api",
+          "pid": 49804,
+          "program": "npm",
+          "running": false
+        }
+      ],
+      "files": [
+        {
+          "backup": "/Users/me/src/demo-shop/api/.env.issei.bak",
+          "error": null,
+          "last_error": null,
+          "outcome": null,
+          "state": "backup",
+          "target": "/Users/me/src/demo-shop/api/.env"
+        }
+      ],
+      "owner": {
+        "alive": false,
+        "pid": 49698
+      },
+      "project": "demo-shop",
+      "run": 3,
+      "started_at": "2026-11-05T04:36:02Z"
+    },
+    {
+      "action": "restore",
+      "apps": [
+        {
+          "app": "demo-web-api",
+          "pid": 49803,
+          "program": "npm",
+          "running": false
+        }
+      ],
+      "files": [
+        {
+          "backup": "/Users/me/src/demo-web/api/.env.issei.bak",
+          "error": null,
+          "last_error": null,
+          "outcome": null,
+          "state": "lost",
+          "target": "/Users/me/src/demo-web/api/.env"
+        }
+      ],
+      "owner": {
+        "alive": false,
+        "pid": 49699
+      },
+      "project": "demo-web",
+      "run": 4,
+      "started_at": "2026-11-05T04:36:02Z"
+    },
+    {
+      "action": "restore",
+      "apps": [
+        {
+          "app": "demo-new-api",
+          "pid": 49805,
+          "program": "npm",
+          "running": false
+        }
+      ],
+      "files": [
+        {
+          "backup": null,
+          "error": null,
+          "last_error": null,
+          "outcome": null,
+          "state": "delete",
+          "target": "/Users/me/src/demo-new/api/.env"
+        }
+      ],
+      "owner": {
+        "alive": false,
+        "pid": 49701
+      },
+      "project": "demo-new",
+      "run": 5,
+      "started_at": "2026-11-05T04:36:02Z"
+    }
+  ],
+  "skipped": 0,
+  "stopped": 0
+}

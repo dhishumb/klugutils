@@ -52,7 +52,7 @@ use crate::command;
 use crate::platform::MOD_LABEL;
 use launch::{Run, RunKind, RunOut, lock, run_tag, run_thread};
 pub use parse::NEEDS_NEWER;
-use parse::{ENVS, ISSEI_MASK, MODES, OWNER_AWARE, Project, RESTORE_BY_RUN, RestorePlan};
+use parse::{ENVS, ISSEI_MASK, MODES, OUTCOMES, OWNER_AWARE, Project, RESTORE_BY_RUN, RestorePlan};
 
 /// The root entry, the breadcrumb's first crumb.
 pub const NAME: &str = "Issei";
@@ -416,7 +416,8 @@ pub struct IsseiSource {
     /// What the last restore here could not put back, by run (1.6.2);
     /// None until one ran here, and the restore at start's is used. 1.6.3's
     /// dry run says LOST itself, but not why a file it still lists as
-    /// `backup` was not put back (a dir it cannot write): this does.
+    /// `backup` was not put back (a dir it cannot write): this does. Not
+    /// used with 1.7.0, whose dry run keeps each file's `last_error`.
     restore_failed: Option<Vec<(u64, String)>>,
     version: Version,
     runs: HashMap<Item, Run>,
@@ -656,15 +657,20 @@ fn run_level(profiles: &[parse::Profile], list: &[Project], preview: bool) -> Ve
 /// (1.6.3: its backup gone, from the dry run itself) says so first, and
 /// so does one whose file the last restore could not put back (`failed`,
 /// 1.6.2; on 1.6.3 only a file the dry run still has to put back, as in a
-/// dir it cannot write).
-fn restore_level(plan: &RestorePlan, by_run: bool, failed: &parse::NotPutBack) -> Vec<Built> {
+/// dir it cannot write; 1.7.0's dry run says it itself, `last_error`).
+fn restore_level(
+    plan: &RestorePlan,
+    by_run: bool,
+    failed: &parse::NotPutBack,
+    home: Option<&std::path::Path>,
+) -> Vec<Built> {
     let mut v: Vec<Built> = plan
         .runs
         .iter()
         .map(|r| {
             Built::leaf(
                 &r.title(),
-                &r.hint(failed),
+                &r.hint(failed, home),
                 Item::OpenRun {
                     run: r.run,
                     restore: r.restorable(),
@@ -1015,7 +1021,7 @@ impl IsseiSource {
                     let by_run = self.at_least(RESTORE_BY_RUN);
                     let failed = self.restore_failed();
                     let kids = got.map(|plan| {
-                        let kids = restore_level(&plan, by_run, &failed);
+                        let kids = restore_level(&plan, by_run, &failed, self.home.as_deref());
                         self.restore_plan = Some(plan);
                         kids
                     });
@@ -1088,8 +1094,11 @@ impl IsseiSource {
     }
 
     /// What the last restore could not put back: one run here, else the
-    /// restore at start.
+    /// restore at start. None with 1.7.0: its dry run says (`last_error`).
     fn restore_failed(&self) -> Vec<(u64, String)> {
+        if self.at_least(OUTCOMES) {
+            return Vec::new();
+        }
         self.restore_failed.clone().unwrap_or_else(restore::noted)
     }
 

@@ -35,6 +35,9 @@ const STATES_DRY: &str = include_str!("../testdata/issei-restore-states-dry.json
 const STATES: &str = include_str!("../testdata/issei-restore-states.json");
 const STATES_AFTER: &str = include_str!("../testdata/issei-restore-states-after.json");
 const STATES_UNWRITABLE: &str = include_str!("../testdata/issei-restore-states-unwritable.json");
+const OUTCOME_DRY: &str = include_str!("../testdata/issei-restore-outcomes-dry.json");
+const OUTCOME_RESTORE: &str = include_str!("../testdata/issei-restore-outcomes.json");
+const OUTCOME_AFTER: &str = include_str!("../testdata/issei-restore-outcomes-after.json");
 const STATES_UNWRITABLE_AFTER: &str =
     include_str!("../testdata/issei-restore-states-unwritable-after.json");
 const ENV_SET: &str = include_str!("../testdata/issei-env-set.json");
@@ -1136,6 +1139,7 @@ fn at_start_only_runs_whose_issei_is_gone_are_restored_by_id() {
             summary: "restored 1 file(s), stopped 0 app(s)".into(),
             errors: 0,
             lost: None,
+            told: false,
             left: 0
         }
     );
@@ -1202,6 +1206,7 @@ fn at_start_a_restore_with_errors_is_a_result_and_a_store_error_a_failure() {
             summary: "no file put back, stopped 0 app(s)".into(),
             errors: 1,
             lost: None,
+            told: false,
             left: 0
         }
     );
@@ -1444,6 +1449,7 @@ fn at_start_issei_1_6_3_restores_every_crashed_run_and_counts_a_lost_file() {
             summary: "restored 2 file(s), 1 back already, 1 not put back, stopped 0 app(s)".into(),
             errors: 1,
             lost: Some(1),
+            told: false,
             left: 0
         }
     );
@@ -1453,6 +1459,110 @@ fn at_start_issei_1_6_3_restores_every_crashed_run_and_counts_a_lost_file() {
             "restore", "--json", "--run", "1", "--run", "2", "--run", "3", "--run", "4"
         ]
     ));
+}
+
+#[test]
+fn at_start_issei_1_7_0_counts_each_outcome_and_notes_nothing() {
+    let (_, f) = fake_with(false, "issei 1.7.0\n");
+    *f.dry.lock().unwrap() = OUTCOME_DRY;
+    *f.restored.lock().unwrap() = OUTCOME_RESTORE;
+    let (got, noted) = restore::auto_noting(&*f, &|| 0);
+    assert_eq!(
+        got,
+        restore::Auto::Restored {
+            runs: 5,
+            summary: "put back 1 file(s), deleted 1 (no original), 1 back already, 1 LOST \
+                      (backup gone), 1 error, stopped 0 app(s)"
+                .into(),
+            errors: 2,
+            lost: Some(1),
+            told: true,
+            left: 0
+        }
+    );
+    // Its next dry run says why (`last_error`); 1.6.x's note is not kept.
+    assert!(noted.is_empty(), "{noted:?}");
+    // 1.6.3's restore of the same kind is still noted.
+    let (_, f) = fake_with(false, "issei 1.6.3\n");
+    *f.dry.lock().unwrap() = STATES_DRY;
+    *f.restored.lock().unwrap() = STATES_UNWRITABLE;
+    let (got, noted) = restore::auto_noting(&*f, &|| 0);
+    assert!(matches!(got, restore::Auto::Restored { told: false, .. }));
+    assert_eq!(noted.len(), 2);
+}
+
+#[test]
+fn with_issei_1_7_0_a_restore_counts_each_outcome_and_the_dry_run_says_why() {
+    let (mut k, f) = fake_with(false, "issei 1.7.0\n");
+    *f.dry.lock().unwrap() = OUTCOME_DRY;
+    level(&mut k, &[2]);
+    let rows = level(&mut k, &[2, 4]);
+    assert_eq!(texts(&rows).len(), 6, "five runs and the Restore row");
+    assert!(hint_of(&rows[3]).starts_with("1 file LOST (backup gone): fix it by hand"));
+    *f.restored.lock().unwrap() = OUTCOME_RESTORE;
+    start(&mut k, &rows[5]);
+    k.take_status();
+    let id = start(&mut k, &rows[5]).unwrap();
+    *f.dry.lock().unwrap() = OUTCOME_AFTER;
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some(
+            "issei restore --run 1 --run 2 --run 3 --run 4 --run 5: put back 1 file(s), deleted \
+             1 (no original), 1 back already, 1 LOST (backup gone), 1 error, stopped 0 app(s)"
+        )
+    );
+    let v = view_text(&k, id);
+    assert!(
+        v.contains("run 2 · demo-ro  still open: 1 error, 1 app\n"),
+        "{v}"
+    );
+    assert!(
+        v.contains("run 4 · demo-web  still open: 1 file LOST (backup gone), 1 app\n"),
+        "{v}"
+    );
+    match k.detail(id).map(|d| d.body) {
+        Some(Body::Rich {
+            run: Some(RunState::Done(e)),
+            ..
+        }) => assert!(e.starts_with("2 errors · exit 1 · "), "{e}"),
+        other => panic!("{other:?}"),
+    }
+    // The rows say why from the dry run, not from the restore seen here.
+    let rows = level(&mut k, &[2, 4]);
+    assert_eq!(
+        texts(&rows),
+        ["run 2 · demo-ro", "run 4 · demo-web", "Restore 2 runs"]
+    );
+    let said = |k: &mut IsseiSource, rows: &[Row]| {
+        let Action::Detail(d) = k.activate(&rows[0]) else {
+            panic!("Enter shows the run")
+        };
+        (hint_of(&rows[0]), hint_of(&rows[1]), detail_text(k, d))
+    };
+    let (ro, web, t) = said(&mut k, &rows);
+    assert_eq!(
+        ro,
+        "last restore failed: Permission denied: fix it, then restore again · started \
+         2026-11-05 04:36 · owner dead (pid 49702) · 1 file · 0 apps (0 running)"
+    );
+    assert!(
+        web.starts_with("1 file LOST (backup gone): fix it by hand"),
+        "{web}"
+    );
+    assert!(!web.contains("last restore failed") && !web.contains("could not be put back"));
+    assert!(
+        t.contains(
+            "last restore failed: Permission denied (os error 13); fix it, then restore again"
+        ),
+        "{t}"
+    );
+    assert!(!t.contains("\nerror "), "no note of the restore's own: {t}");
+    // A new source (the daemon restarted) says the same.
+    let (mut fresh, f) = fake_with(false, "issei 1.7.0\n");
+    *f.dry.lock().unwrap() = OUTCOME_AFTER;
+    level(&mut fresh, &[2]);
+    let rows = level(&mut fresh, &[2, 4]);
+    assert_eq!(said(&mut fresh, &rows), (ro, web, t));
 }
 
 #[test]
@@ -1972,6 +2082,77 @@ fn issei_live_scratch_restore_states() {
     assert_eq!(texts(&rows), ["run 2 · demo-web", "Restore 1 run"]);
     assert!(hint_of(&rows[0]).starts_with("1 file LOST (backup gone): fix it by hand"));
     assert!(!hint_of(&rows[0]).contains("could not be put back"));
+}
+
+/// Issei 1.7.0 on five crashed runs, one per outcome: `demo-pay`
+/// (resolved), `demo-ro` (its dir `chmod 555`: error), `demo-shop`
+/// (put back), `demo-web` (backup deleted: lost), `demo-new` (no
+/// original: deleted). The restore at start counts each outcome and notes
+/// nothing; a new source then reads why from the dry run alone. Prints
+/// counts, names and the scratch paths, never a value.
+#[test]
+#[ignore]
+fn issei_live_scratch_restore_outcomes() {
+    let restore_level = |k: &mut IsseiSource| {
+        let run = live_level(k, &[2]);
+        let i = texts(&run)
+            .iter()
+            .position(|t| t == "Restore after a crash")
+            .unwrap();
+        live_level(k, &[2, i])
+    };
+    let show = |what: &str, rows: &[Row]| {
+        for r in rows {
+            eprintln!(
+                "{what}: {} · {} [{}]",
+                texts(std::slice::from_ref(r))[0],
+                hint_of(r),
+                tag_of(r)
+            );
+        }
+    };
+    let mut k = live();
+    let rows = restore_level(&mut k);
+    show("before", &rows);
+    assert_eq!(rows.len(), 6, "five runs and the Restore row");
+    let bin = detect().unwrap();
+    let t = Instant::now();
+    let got = restore::at_start_with(&cli::Bin(bin), &|| 0);
+    eprintln!("at start: {got:?} in {} ms", t.elapsed().as_millis());
+    assert!(
+        matches!(
+            got,
+            restore::Auto::Restored {
+                runs: 5,
+                errors: 2,
+                lost: Some(1),
+                told: true,
+                ..
+            }
+        ),
+        "{got:?}"
+    );
+    assert!(restore::noted().is_empty());
+    let mut k = live();
+    let rows = restore_level(&mut k);
+    show("after", &rows);
+    assert_eq!(
+        texts(&rows),
+        ["run 2 · demo-ro", "run 4 · demo-web", "Restore 2 runs"]
+    );
+    assert!(
+        hint_of(&rows[0])
+            .starts_with("last restore failed: Permission denied: fix it, then restore again"),
+        "{}",
+        hint_of(&rows[0])
+    );
+    assert!(hint_of(&rows[1]).starts_with("1 file LOST (backup gone): fix it by hand"));
+    let Action::Detail(d) = k.activate(&rows[0]) else {
+        panic!("Enter shows the run")
+    };
+    for l in detail_text(&mut k, d).lines() {
+        eprintln!("detail: {l}");
+    }
 }
 
 fn status_soon_long(k: &mut IsseiSource) -> Option<String> {
