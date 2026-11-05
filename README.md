@@ -68,8 +68,13 @@ short-lived clients that talk to it over a private Unix socket
   with its kind and score (`Code · function 0.76`, `Notes · related 0.79
   · text`); `Enter` opens one. When a search finds nothing or fails, a
   dim row says why (Kludge's own words: `nothing matches …`, `nothing
-  indexed yet`, an embedder that does not answer); an embedding search's
-  row runs `kludge embeddings check` on `Enter`. An **Answer** row runs
+  indexed yet`, an embedder that does not answer); the code search's
+  text hits still show when the embedder is down (`vectors unavailable:
+  …; text matches only` above them), and a store being re-embedded says
+  how far it is (`re-embedding notes/items …: 19% (77/404)…`). An
+  embedding search's row opens **Check embeddings** on `Enter`: the
+  embedder, each vector table `ok` or `MISMATCH`, the verdict and
+  Kludge's fix. An **Answer** row runs
   `kludge ask` once Kludge has it (until then it says `needs a newer
   Kludge`). Then **Profile** (the profile HTTP and Cloud
   use, and each profile's keys to look at, reveal, edit, add and
@@ -234,7 +239,7 @@ deletes nothing. Details in the
 | `pluck show` | Open the panel. A bare `pluck` in a terminal does the same. |
 | `pluck note` | Open the panel as the note editor on a new note. |
 | `pluck import-curl` | Open the panel on the Import curl form (Kludge), with the newest curl command you copied in it. |
-| `pluck doctor kludge` | Run Kludge's calls (`--version`, `kg roots`, `kg search`, `notes ls`, `http ls`) from the daemon and from the terminal: exit codes, times, stderr, sizes, whether Pluck reads each answer, and the environment. Never a note's or code's text. Kludge › **Check Kludge** shows the same in the panel. |
+| `pluck doctor kludge` | Run Kludge's calls (`--version`, `kg roots`, `kg search`, `notes ls`, `http ls`) from the daemon and from the terminal: exit codes, times, stderr, sizes, whether Pluck reads each answer, and the environment; then one line each for `kludge embeddings check` (verdict, embedder, mismatched tables) and `kludge server status` (running, embedder, re-embed). Never a note's or code's text. Kludge › **Check Kludge** shows the same in the panel. |
 | `… \| pluck menu [--prompt TEXT]` | Pick one of stdin's lines in the panel; prints it (exit 0), or nothing on `Esc` (exit 1); errors exit 2. From a terminal, opens the launcher. |
 | `pluck status` | Running? pid, uptime, counts, hotkeys, the LaunchAgent, restarts. |
 | `pluck settings` | The Settings window (also: Spotlight → Pluck). |

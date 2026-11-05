@@ -975,3 +975,160 @@ to seeit".
   against a throwaway server on 127.0.0.1:8080, profile env, DB rows)
   pass on 6.4.0. The form in a scratch daemon against 6.4.0: the real
   dry run's preview, the query on its own lines, the secrets as dots.
+
+## 3.12.1: Kludge 6.8.0's embeddings
+
+kludge-99 announced for 6.7.0 and 6.8.0: the vector searches fall back
+to their text hits when the embed fails (`vectors unavailable: <reason>;
+text matches only` on stderr, exit 0); `kludge embeddings check
+[--json]`; `server status` with an `embeddings:` line and one line per
+vector table; a store written by another model re-embeds by itself in
+the server; `db list` with `(dim, model)`. Unchanged: the read verbs'
+`--json` rows, protocol v18. `kludge ask` is not out.
+
+### Facts (2026-11-04, Kludge 6.8.0 installed)
+
+Measured on a scratch store (`KLUDGE_DB_PATH`, `HOME`, `XDG_RUNTIME_DIR`
+in the scratch dir; fake notes from `notes import`, a fake code root of
+301 Python files from `kg index`; `KLUDGE_CONFIG_PATH` naming the
+embedder). The user's server was never touched: the scratch server had
+its own socket under `$TMPDIR`.
+
+- **Fallback.** `kg search` and `kg neighbourhood` with the embedder
+  down (port 1) or the bundled model missing: exit 0, the same `--json`
+  rows, stderr `kludge: vectors unavailable: <why>; text matches only`
+  (a `kludge: ` prefix). `notes search --related` does not fall back:
+  exit 1, `notes search --related: embed: error sending request …`,
+  `… embeddings unavailable: bundled embedder init: missing …`, or ``…
+  sqlite search: `notes/items` holds 768-dim embeddings, the query has
+  2048`` (no server, or during the server's re-embed). With a dimension
+  mismatch and no server, `kg search` fails too: exit 1, `kludge: search
+  failed: vec search: sqlite search: …` and an eyre report. During the
+  code index's re-embed `kg search` gives what it has, stderr `kludge:
+  index: upgrading in the background (0 repos left) - results may be
+  partial until it ends`.
+- **`embeddings check`.** Text: `embedder: ollama nomic-embed-text
+  (768-dim)`, `probe: ok, 768-dim, 42 ms`, one line per table (`notes/items
+  3 rows  768-dim  nomic-embed-text  ok` or `MISMATCH - written by ollama
+  nomic-embed-text at 768-dim, the active model makes 2048`), `verdict:
+  ok | MISMATCH - … | FAILED - <probe error>`, `fix: …`. `--json`: one
+  pretty-printed value, keys sorted: `embedder {backend, dim, model}`,
+  `fix` (null when ok), `probe {dim, error, ms, ok}`, `tables [{backend,
+  detail, dim, model, rows, table, verdict}]`, `verdict`. Exit 0 ok, 1
+  mismatch or failed (same output), 2 usage (`unknown flag `--bogus``
+  and the usage on stderr). A failed probe can list mismatched tables
+  (bundled model missing, store written by ollama). The fixes: `start or
+  restart the server (kludge server restart): it re-embeds them by
+  itself - kludge server status shows the progress`, `kludge fetch-models
+  (a running server picks the files up on its next search)`, `check
+  [router.embeddings] (kludge config edit) and that its backend answers,
+  then run this again`. 20–100 ms with a warm model, 0.9–2.6 s when
+  ollama loads one. It runs in-process and does not ask the server: while
+  the server re-embeds it still says MISMATCH and to restart.
+- **`server status`** (no `--json`; the flag is ignored): `embeddings:
+  ollama nomic-embed-text (dim unknown), remote` until the first embed,
+  then `(768-dim)`; under it `    <table>  N rows  D-dim  <model>  ok |
+  MISMATCH - queued | MISMATCH - re-embedding 77/404`; after `store:`,
+  `  embeddings: re-embedding notes/items for nomic-embed-text: 77/404`,
+  later `  embeddings: re-embedded for nomic-embed-text - the code index
+  (1 repo queued), 404 notes (9s)` (shown for a while), and `  index:
+  re-embedding (1/1) (fakeproj)`, then `index: re-embedded 1 repo (7s)`.
+  Not running: `kludge server: not running`. During the code re-embed
+  `coder/index/chunks` is listed `ok` with the rows done so far (75 of
+  302), or not at all just after the restart.
+- **`db list`**: `notes/items  403  1.3 MiB  (768-dim, nomic-embed-text)`;
+  a new table `vec/meta`.
+- Kludge's `server status` and `embeddings check` read the source in
+  `~/source/rust/kludge` (read only): `reembed.rs` (`notice`,
+  `table_state`, `waiting: <reason>`), `embeddings_cmd.rs`, `client.rs`
+  (`status_lines`).
+
+### Decisions
+
+1. The fallback note is a dim row above the hits, `Enter: check
+   embeddings` (3.11.1's `stderr_note` and `embed_trouble` already read
+   it; the fixture is now real).
+2. A vector search's thread runs `vector_why` after it: when the answer
+   failed, was empty or fell back, or the last status showed a re-embed,
+   `server status`; a re-embed of the search's table is a dim row
+   `re-embedding <table> for <model>: N% (n/m)… results may be partial
+   until it ends`. The code index's own re-embed is left to Kludge's
+   note. Else, for an empty or failed answer, `embeddings check --json`
+   (cached 60 s: it embeds a probe); a mismatched table is `embeddings
+   check: <table> <detail>; <fix>` (the fix only for a mismatch).
+3. Check embeddings runs `--json`, reads the whole of stdout as one
+   value, and draws rows: `embedder  … , probe ok in N ms | probe FAILED:
+   …`, `<verdict>  <table>  N rows  D-dim  <model>[: detail | (detail)]`,
+   `verdict   …`, `server    <re-embed>` when the server shows one, and
+   `fix       …` (`none needed: …` when the server is already
+   re-embedding a mismatch). A parsed answer is a result whatever the
+   exit code. `unknown flag` naming `--json`: asked again without it, the
+   text shown as is. No `embeddings` verb: `needs a newer Kludge`.
+4. The doctor: `$ kludge embeddings check --json` (or without `--json`)
+   and `embeddings: <verdict> · <embedder> · mismatched: <tables>`;
+   `$ kludge server status` and `server: running · embeddings <line> ·
+   <re-embed>` or `not running`. Never the probe's error or the store
+   path.
+5. `cli::answer` collects `stream`'s pipes so an exit 1 keeps its
+   stdout; Issei's `call_stdout` is built on it. `failure_text` is
+   `reported`'s wording, shared.
+6. `db_tables` keeps everything after the size as the hint.
+
+### Files
+
+- `src/sources/cli.rs`: `answer`, `failure_text`, `log_end`.
+- `src/sources/kludge/parse.rs`: `EmbedCheck`, `Embedder`, `Probe`,
+  `VecTable`, `embed_check`, `check_text_summary`, `ServerStatus`,
+  `server_status`, `CODE_TABLE`, `NOTES_TABLE`, `db_tables`.
+- `src/sources/kludge/mod.rs`: `Hits::why`, `Payload::Hits`'s second
+  field, `QueryKind::table`, `reembedding`, `checked`, `CHECK_FRESH`,
+  `vector_why`, `server_status`, `embed_check`, `hits_rows`; the check's
+  `--json` argv.
+- `src/sources/kludge/run.rs`: the check's JSON, retry and status line.
+- `src/sources/kludge/doctor.rs`: `embeddings`, `server`, `not_run`.
+- `src/sources/issei/mod.rs`: `call_stdout` on `cli::answer`.
+- Fixtures (real 6.8.0 unless noted): `kludge-embeddings-check{,-mismatch,
+  -failed}.{txt,json}`, `kludge-embeddings-check-assumed.json` (kludge-99's field rules),
+  `kludge-old-embeddings-check-json.txt` (6.8.0's unknown-flag answer,
+  `--json` put in), `kludge-vectors-unavailable{,-no-model}.txt`,
+  `kludge-kg-search-dims.txt`, `kludge-kg-search-upgrading.txt`,
+  `kludge-embed-dims.txt`, `kludge-embed-no-model.txt`,
+  `kludge-server-status{,-queued,-reembedding,-reembedded,-not-running}.txt`,
+  `kludge-6.8-db-list.txt`.
+- Docs: README, USER_GUIDE, DEVELOPER (note 29, the live test),
+  CHANGELOG 3.12.1, Cargo.toml.
+
+### Tests
+
+- Parsers: `db list` 6.8 (names, `(dim, model)`, `(config)`), the check
+  JSON (ok, mismatch, failed, assumed, nulls and `empty`), its text
+  summary, `server status` (idle, queued, re-embedding, re-embedded, not
+  running, waiting), the fallback note.
+- Fake runner (`CheckMode`, `status`): the 6.8.0 search answers (code
+  fallback, related failures, the 6.6.0 failure kept as `down66`), the
+  re-embed row and its going away, the check's finding and its cache,
+  the check view in each mode with its footer, the doctor's lines.
+- Live (`kludge_live_scratch_embeddings`, `#[ignore]`): below.
+
+### Measurement
+
+- Through a scratch server, all ok: check 0.4–1.6 s, searches 0.4–2.4 s
+  (ollama), the doctor's `embeddings: ok · ollama nomic-embed-text
+  (768-dim) · 2 vector tables` and `server: running · embeddings ollama
+  nomic-embed-text (768-dim), remote`.
+- No server, llama3.2:1b against a nomic store: both searches show
+  Kludge's dimension error and the `embeddings check:` row with the
+  restart fix; the view shows two MISMATCH rows; the doctor
+  `MISMATCH · ollama llama3.2:1b (2048-dim) · mismatched:
+  coder/index/chunks, notes/items`.
+- No server, embedder down / bundled model missing: the code search's 2
+  text hits under `vectors unavailable: …; text matches only`, the
+  related search's error, the view's `probe FAILED`, `verdict FAILED: the
+  probe embed failed` and Kludge's fix.
+- The scratch server restarted on llama3.2:1b: the view's `server
+  re-embedding notes/items for llama3.2:1b: 3% (14/404)…` and `fix none
+  needed`; the related search's `re-embedding … 6% (26/404)…`; Ask
+  Kludge…'s `Notes: re-embedding … 8% (33/404)…`; the code search's
+  Kludge note `index: upgrading in the background …` over 19 hits.
+- The DB live test (`kludge_live_scratch_db_rows`) reads 6.8.0's `db
+  list` (11 tables).

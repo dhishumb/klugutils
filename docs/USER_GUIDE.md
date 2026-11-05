@@ -411,9 +411,49 @@ is dropped when its view closes; none is ever written to the log.
 | **Notes** | **Search text…** and **Related (vector)…** (type, and `kludge notes search` runs after a short pause), then the category tree (`a/b/c` → nested levels; pinned notes first, then newest), then **Help**. `Enter` on a note shows its markdown (`notes show --raw`); `Ctrl+c` copies it. |
 | **Code index (kg)** | The verbs of `kludge kg --help`, in its order. **Search** and **Symbol**: type, and the hits come back (a newer search stops the older one); `Enter` shows the symbol's source (`kg show`), `Ctrl+Enter` opens Kludge's editor at the line in one of your Ply sessions (see **Open Kludge**), `Ctrl+c` copies `path:line`. **Show**, **Why**, **Neighbourhood**, **Links**: type the argument, `Enter` runs it. **Hub**, **Deps**, **Roots**: lists. **Index**: `Ctrl+Enter` indexes a root (or all) in a run view. |
 | **Cloud** | **Login** runs `kludge cloud login` in a run view: it gets the profile's credentials (stored ones while they are valid, else the login command) and stores them, with no AWS call, then says `logged in: dev · stored · expires in 54m` (`static keys` for fixed keys) and the Cloud levels reload. A login command that asks for something (MFA) fails there with its message; use the command line for it. **Logout** removes the stored credentials; S3 and DynamoDB list only the buckets and tables the profile names (Kludge's `cloud s3 ls` and `cloud ddb ls`); **S3** (buckets, then one level per `/`; `Enter` on a key shows it when it is text under 1 MiB), **DynamoDB** (tables, then the first 50 items; `Enter` shows one as JSON), **Valkey** (keys; `Enter` shows a value), **Vault** (paths only; values are never read). All read-only. Without credentials each shows Kludge's message. |
-| **DB** | `kludge db list`: one level per table, its rows and size in grey (the full-text indexes are not tables). `Enter` on a table lists its rows (`kludge db rows`, Kludge 6.2.0 or newer), 200 at a time: each row is its key, then its size and the start of its value (`812 B · {"env":…`), or `••••••••` when Kludge masked a secret in it. The search field shows the table's rows and size (`… › DB › env/profiles · 5 rows  4.2 KiB`). Typing lists the keys that start with what you typed (Kludge filters, after a short pause). A last **more…** row loads the next 200 with `Enter`. A key that is not text shows as Kludge gives it, `hex:` and its bytes; the 8-byte time keys of `http/history` also show their time in grey (`2026-11-04 04:20:19 UTC · 1.3 KiB · ••••••••`), and typing `hex:` and digits lists the keys that start with them. `Ctrl+c` on a row copies its key. `Enter` on a row shows its value (`kludge db get`), pretty JSON when it is JSON; a value Kludge masked (cloud credentials, OAuth tokens, a profile's secrets and cookies, HTTP headers and parameters, any field whose name looks secret) is hidden until `Ctrl+e`, which fetches it with the secrets (`--reveal`) and hides it again on a second press or when you leave the view or close the panel. `Ctrl+c` there copies the real value, fetched with the secrets when only the masked one is shown, and kept out of Pluck's history. A value over 1 MiB is cut in the view (`… truncated`); `Ctrl+c` copies all of it. Nothing that deletes, drops or compacts is offered. With an older Kludge a table's level says `needs a newer Kludge (update Kludge)` and nothing else. |
+| **DB** | `kludge db list`: one level per table, its rows and size in grey (the full-text indexes are not tables); a vector table also shows the dimension and model that wrote it (`403 rows  1.3 MiB  (768-dim, nomic-embed-text)`, Kludge 6.8.0 or newer). `Enter` on a table lists its rows (`kludge db rows`, Kludge 6.2.0 or newer), 200 at a time: each row is its key, then its size and the start of its value (`812 B · {"env":…`), or `••••••••` when Kludge masked a secret in it. The search field shows the table's rows and size (`… › DB › env/profiles · 5 rows  4.2 KiB`). Typing lists the keys that start with what you typed (Kludge filters, after a short pause). A last **more…** row loads the next 200 with `Enter`. A key that is not text shows as Kludge gives it, `hex:` and its bytes; the 8-byte time keys of `http/history` also show their time in grey (`2026-11-04 04:20:19 UTC · 1.3 KiB · ••••••••`), and typing `hex:` and digits lists the keys that start with them. `Ctrl+c` on a row copies its key. `Enter` on a row shows its value (`kludge db get`), pretty JSON when it is JSON; a value Kludge masked (cloud credentials, OAuth tokens, a profile's secrets and cookies, HTTP headers and parameters, any field whose name looks secret) is hidden until `Ctrl+e`, which fetches it with the secrets (`--reveal`) and hides it again on a second press or when you leave the view or close the panel. `Ctrl+c` there copies the real value, fetched with the secrets when only the masked one is shown, and kept out of Pluck's history. A value over 1 MiB is cut in the view (`… truncated`); `Ctrl+c` copies all of it. Nothing that deletes, drops or compacts is offered. With an older Kludge a table's level says `needs a newer Kludge (update Kludge)` and nothing else. |
 | **Help** | In every group: that group's `kludge <group> --help`. |
 | **Open Kludge** | Your Ply sessions (`ply ls`; Pluck's own `pluck-…` ones left out), each marked `window open` or `no window`. `Enter` types `kludge` (or, from a code hit, `kludge <file>:<line>`) into that session's focused pane with `ply send` and brings Plyterm forward. It types into whatever runs there, so pick a session at a shell prompt. With no session open (or no Plyterm) the level says `no Ply session open: start one in Plyterm first` and nothing opens; Pluck never starts a session for it. |
+
+**When a search is empty, partial or failed.** A search never shows a
+blank list. Kludge's own line comes first, grey. When the embedder does
+not answer, or its model is missing, Kludge 6.8.0's code search (and
+Neighbourhood) still gives its full-text hits: a grey `kludge: vectors
+unavailable: <why>; text matches only` row sits above them. The related
+note search has no such fallback in 6.8.0, so it shows Kludge's error
+instead (`notes search --related: embed: …`, `` `notes/items` holds
+768-dim embeddings, the query has 2048 ``). A second grey row may follow
+with what Pluck asked Kludge about it:
+
+- `re-embedding notes/items for nomic-embed-text: 19% (77/404)… results
+  may be partial until it ends`: the Kludge server found the table
+  written by another model and is re-embedding it by itself (`kludge
+  server status`). While it runs, every vector search asks again, so the
+  row follows the progress and goes away when it is done.
+- `embeddings check: notes/items written by ollama nomic-embed-text at
+  768-dim, the active model makes 2048; start or restart the server …`:
+  with no server re-embedding, an empty or failed vector search runs
+  `kludge embeddings check` (at most once a minute, since it embeds a
+  probe) and shows what it found about that table, with Kludge's fix.
+
+`Enter` on any of these rows (`Enter: check embeddings`) opens **Check
+embeddings**, `kludge embeddings check --json` as readable rows: the
+embedder and its probe (`embedder  ollama nomic-embed-text (768-dim),
+probe ok in 35 ms`), one row per vector table starting with `ok`,
+`empty`, `unknown` or `MISMATCH` (with Kludge's reason), the verdict,
+what the server is re-embedding when it is, and Kludge's fix. Exit 1 is
+how Kludge reports a mismatch, so the view shows it as an answer, not an
+error, and the footer sums it up (`kludge embeddings check: MISMATCH ·
+ollama llama3.2:1b (2048-dim) · mismatched: notes/items`). A Kludge
+whose check has no `--json` shows its text; one with no check at all
+says `needs a newer Kludge (update Kludge)`.
+
+**Check Kludge** (the last row of Kludge's top) and `pluck doctor
+kludge` also run the check and `kludge server status`. Each adds one
+line: `embeddings: MISMATCH · ollama llama3.2:1b (2048-dim) ·
+mismatched: notes/items`, and `server: running · embeddings ollama
+nomic-embed-text (768-dim), remote · re-embedding notes/items …`. They
+never show the probe's error, the store's path or anything from a note.
 
 Every call runs `kludge` directly (no shell) in the background with a
 time limit; the log notes the verb, exit code and time

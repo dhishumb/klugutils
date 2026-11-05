@@ -1,5 +1,52 @@
 # Changelog
 
+## v3.12.1 — 2026-11-04
+
+Kludge 6.8.0's embeddings, as Kludge really prints them. Kludge 6.7.0
+and 6.8.0 changed what a vector search says when the embedder fails,
+added `kludge embeddings check`, and a 6.8.0 server now re-embeds a
+store written by another model by itself. Every shape below was
+measured on a scratch store (fake notes and code, ollama's
+nomic-embed-text, then llama3.2:1b for a real mismatch).
+
+- **Text hits when the embedder fails.** Kludge 6.8.0's code search
+  (and Neighbourhood) still gives its full-text hits when the embed
+  fails, and Pluck shows them under a dim `kludge: vectors unavailable:
+  <why>; text matches only` row, never as an error or an empty list.
+  `Enter` on that row checks the embeddings. The related note search
+  has no such fallback in 6.8.0: it still fails, and its row says why.
+- **A store being re-embedded says how far it is.** When a vector
+  search is empty, failed or fell back, Pluck asks `kludge server
+  status`, and a re-embed of that search's table shows as `re-embedding
+  notes/items for nomic-embed-text: 19% (77/404)… results may be partial
+  until it ends`. While one runs, every vector search asks again, so the
+  row follows it and goes away when it is done.
+- **An empty search says what the embeddings check found.** With no
+  server re-embedding, an empty or failed vector search runs `kludge
+  embeddings check` (at most once a minute) and names a table written
+  by another model, with Kludge's fix: `embeddings check: notes/items
+  written by ollama nomic-embed-text at 768-dim, the active model makes
+  2048; start or restart the server …`.
+- **Check embeddings reads `--json`:** the embedder and its probe, one
+  row per vector table starting with `ok` or `MISMATCH` (with Kludge's
+  reason), the verdict, what the server is re-embedding, and the fix
+  (`none needed` while the server is already at it). Kludge's exit 1 on
+  a mismatch is shown as the answer it is, not as a failure. A Kludge
+  whose check has no `--json` shows its text.
+- **Check Kludge and `pluck doctor kludge`** add one line each for the
+  embeddings check (`MISMATCH · ollama llama3.2:1b (2048-dim) ·
+  mismatched: notes/items`) and the server (`running · embeddings …,
+  remote · re-embedding …`). They never show a probe's error, the
+  store's path or a note.
+- **Fixed: DB cut a vector table's model off its hint.** 6.8.0's `db
+  list` adds `(768-dim, nomic-embed-text)`, and the hint kept only
+  `(768-dim,`. It shows all of it now; table names were never affected.
+- Under the hood: `sources::cli::answer` reads a call whose exit 1
+  still carries its answer (Issei's `lint --json` uses it too), and
+  `failure_text` words a failure. The guessed 3.11.1 fixtures are now
+  real 6.8.0 output. `kludge ask` is still not out; its detection is
+  unchanged.
+
 ## v3.12.0 — 2026-11-04
 
 An **Issei** entry, the last one in the launcher: your Issei store

@@ -163,7 +163,7 @@ at most 103 bytes, gotcha 13), and usually `PLUCK_ISOLATED=1`:
 | `ipc.rs`         | `Request`/`Response`/`WireItem`/`WireKind` (serde, base64 image bytes), the daemon's socket server thread and `request()` / `request_timeout(req, Option<Duration>)` for clients; `Menu` waits for the pick with no timeout; `request_cap` (the request-size limit, also checked by `pluck menu`); Windows stubs return "unsupported" |
 | `app.rs`         | `PluckApp`: the centred panel (38 pt header, 30 pt rows, 20 pt footer), show/hide, resize-to-content, keyboard handling, paste flow; `View` (`Root`, `In { source, section, from_root, trail }` or `Note { id, from }`, the note editor, or `ImportCurl`, the Import curl form of 3.11.0 with `FormUi` its focus and `form_back` where Esc goes, `FORM_ROWS` high), `Trail` (a tree source's path and each level's selection), `OpenDetail` (the detail view), `NoteEdit` (the editor's buffers, focus, autosave clock), `Row` (`Item`, `Secret`, `Line`, `Source`, `Node`), tree navigation (`descend`, `ascend`, `track_query`, `drive_trees`), the breadcrumb (`fit_crumbs`), the root's rows and search (`root_rows`, `root_action`, `root_prefix`), the search hint (`hint_text`), `Action` execution; `rows_on_show(panel_rows, event)` for the native show path |
 | `notes.rs`       | Notes (3.5.0): `Note`, the pure `Notes` model (`create` refuses a blank note, `update` reports `Changed`/`Unchanged`/`Missing` and moves `updated` only on a change, `delete`), `read_file`/`write_file` with the cipher passed in (tests use a fixed key), and the daemon's copy behind a `Mutex` + generation counter; each change is written on a worker thread under a save lock (`crypto::encrypt` → `atomic_write`). An unreadable file goes to `notes.json.corrupt` |
-| `sources/`       | The launcher's sources (see "The launcher" below). `mod.rs`: `Source` trait (`id`, `name`, `sections`, `rows`, `activate`, `hint`; for trees `is_tree`, `rows_at`, `crumbs`, `detail`, `on_open`, `visit`, `visit_root`, `reload`, `open_detail`, `take_status`; 3.8.0: `close_detail`, `can_reveal`, `reveal`, `copy_detail`, `detail_keys`; 3.9.0: `on_hide`), `Action`, `SourceId`, `Detail`/`Body` (`Body::Rich`: `Span`s, dim or secret, and a run's `RunState`; `mask`), `Waker`, `Registry` (Clipboard, Notes, Processes, Tatami when found, Containers when Podman or Docker was found, Kludge when found, Issei when found, then Menu while one is pending; `get_mut`; 3.12.0: `editor`/`editor_mut`/`editors_mut`, the `env::KeyEditor` of Kludge or Issei). `cli.rs` (3.12.0, out of `kludge/`): the `Runner` trait (now with `stream_term`) and `Bin`, `find_binary(name, …)`, a `Tool` (log prefix, name, newer-version line) for `call`/`call_in`/`call_cap`/`reported`/`read`/`with_code`, `log_line`/`looks_secret`/`secret_span`, `needs_newer` (Kludge's words and clap's `unrecognized subcommand` / `unexpected argument`), `error_text`/`strip_ansi`/`one_line`, `ply_sessions` (an Open … level), `Armed` (press twice), `took` (a run's time), `CAP`, `CONFIRM`. `env.rs` (3.12.0, out of Kludge's profile env): `EnvEntry` (part, key, value, secret, masked, hide), `Envs` (values by scope, the revealed scope: `hint`, `real_value`, `put` keeping hidden ones hidden, `start_reveal`/`put_revealed`/`unreveal`), `find_value`, `valid_key`, `KeyEdit<T>` and `take_value`, and the `KeyEditor` trait the panel's `Mode::KeyName` / `Mode::KeyValue` drive. `issei/` (3.12.0): `mod.rs` the tree (an arena like Kludge's: `Item`, `Built`, lazy levels, `ensure`, `receive`, `count`, `keys`, `ctrl_enter`/`ctrl_o`, `start_run` with the prod and restore `Armed`, `stop`, `run_detail`, `copy`, the env scope and `KeyEditor` impl, the version gate `version_ok`, `call_stdout` for `lint`'s exit 1); `parse.rs` (`version`, `projects`/`App::text`/`hint`, `env_entries` with part `<env>/<app>`, `said`, `profiles`, `stories`/`Story::text`, `lint`/`Finding::line`, `doctor_text`, `event`/`event_line` for `launch --json`); `launch.rs` (`RunOut`: events and plain lines, the last 1 MiB of app output, the counts; `run_thread`; `run_tag`; the `LIVE` pid table, `stop_all`, `install_term_handler`/`on_sigterm`; `launch_path`/`nvm_bin`). `kludge/` (3.7.0): `mod.rs` the tree (an arena of `Node`s with `Kids` static, lazy or a query level), the `Runner` (real binary or a test fake), jobs on threads (`spawn`, `receive`, an epoch drops stale work), query levels (`drive_query`: debounce, cancel), `Op`s for the panel (a run, the last run, a profile, Fetch all, the Ply session level, typing into a session), `keys`/`ctrl_enter`/`ctrl_o`/`copy`, `start_run`/`stop`/`run_detail`, the Ply session level (`Item::Sessions`, child `PICK` for a code hit); 3.9.0: `launch` (every run, the REAL AWS `confirm`), `Import file…` (`drive_import`, `start_scan`, `import_rows`), a profile's keys (`env`, `env_reveal`, `toggle_env_reveal`, `begin_edit`/`begin_new`/`name_edit`/`save_edit`, `delete_key`); 3.10.0: a DB table's level (`DbRows`, `drive_db`, `db_page`, `more_rows`, `table_rows`) and a row's value (`get_value` through `Runner::run_cap`, `value_body`, `copy_value`, `db_value_here`); 3.11.0: `reload_http` and `stale` (a listing begun before an import is dropped), `jump_to`/`take_jump`/`http_index` (the panel opens at a request by its path); `form.rs` (3.11.0) the Import curl form (`ImportForm`, `Field`, `Support`, `Preview`, `filter`, `clean_folder`, `import_args`; the source's `open_form`, `drive_form` with the debounced dry run, `collections`, `folders`, `suggestions`, `is_new`, `submit_form`, `take_imported`, `close_form`, `form_done`); `files.rs` (3.9.0) the import candidates (`scan`, `kind_of` with an 8 KiB sniff, `expand`, `shorten`); `run.rs` (3.8.0) a run's output (`RunOut`: lines per pipe, `\r` and ANSI cleaned, the cap, a JSON verb's stdout aside, the token while its view is open) and its thread (`run_thread`); `parse.rs` the CLI output (`http_tree`, `notes_tree`, `kg_hits`, `db_tables`, `profiles`, `s3_page`, `presets`, `token`, `login`, `needs_newer`, `secret_span`, `error_text`; 3.9.0: `curl_command`, `curl_target`, `imported_line`, `run_line`, `env_entries`, `set_answer`, `unset_answer`, `valid_key`; 3.10.0: `db_page`, `db_value`, `db_rows_args`, `db_get_args`, …; 3.11.0: `http_tree` on `collection`/`folder`/`name`, `path_parts`, `request_text`, `curl_preview`, `imported`, `added_request`, `old_import`, `import_flags`, `refusal_about`; 3.11.1: `note_scored`/`kg_scored`/`kg_symbols_scored` (`Scored`), `stderr_note`, `embed_trouble`, `ask_event`, `ask_source`); 3.11.1 in `mod.rs`: Ask Kludge… (`QueryKind::Ask`, `AskPart`, `Hits`/`Found`, `search_call`, `ask_rows`, `hits_rows`, `why_row`, `answer_sources`), `read` (a parse error says so), `with_code`, `log_line`/`looks_secret`; `doctor.rs` (3.11.1) Check Kludge and `pluck doctor kludge` (`report`, `report_with`, `daemon_report`). `clipboard.rs` also holds a secret's detail view (3.8.0). `notes.rs`: rows from a notes snapshot, ages. `tatami.rs`: `find_binary`/`detect`, `parse` of `list-windows --all --json` + `list-monitors --json`, `run` with a timeout, `act` (focus, then `close` / `move-node-to-workspace`). `clipboard.rs`: `Tab` and the four sections, rows from the store snapshot. `processes.rs`: `ps` parsing (`parse_ps`, `display_name`), refresh, signals via `/bin/kill`, the refusal for our own pid. `menu.rs`: the pending `pluck menu` (`submit`, `answer`, `current`, sequence numbers) and `MenuSource`. `containers.rs` (3.6.0): `find_engine`/`detect`, `parse_podman` / `parse_docker` / `parse_machines`, `merge` (dedupe by full id, order), `short_image`, `list` (the three CLIs side by side), `act` (stop/start), the `Worker` thread and its `Update`s, `ContainersSource` (`apply` keeps the last rows on a failed listing), `ContainerOp` and its terminal argv |
+| `sources/`       | The launcher's sources (see "The launcher" below). `mod.rs`: `Source` trait (`id`, `name`, `sections`, `rows`, `activate`, `hint`; for trees `is_tree`, `rows_at`, `crumbs`, `detail`, `on_open`, `visit`, `visit_root`, `reload`, `open_detail`, `take_status`; 3.8.0: `close_detail`, `can_reveal`, `reveal`, `copy_detail`, `detail_keys`; 3.9.0: `on_hide`), `Action`, `SourceId`, `Detail`/`Body` (`Body::Rich`: `Span`s, dim or secret, and a run's `RunState`; `mask`), `Waker`, `Registry` (Clipboard, Notes, Processes, Tatami when found, Containers when Podman or Docker was found, Kludge when found, Issei when found, then Menu while one is pending; `get_mut`; 3.12.0: `editor`/`editor_mut`/`editors_mut`, the `env::KeyEditor` of Kludge or Issei). `cli.rs` (3.12.0, out of `kludge/`): the `Runner` trait (now with `stream_term`) and `Bin`, `find_binary(name, …)`, a `Tool` (log prefix, name, newer-version line) for `call`/`call_in`/`call_cap`/`reported`/`read`/`with_code` (3.12.1: `answer`, a call whose exit 1 still carries its answer, stdout kept whatever the code; `failure_text`, a failure in words; Issei's `call_stdout` is built on them), `log_line`/`looks_secret`/`secret_span`, `needs_newer` (Kludge's words and clap's `unrecognized subcommand` / `unexpected argument`), `error_text`/`strip_ansi`/`one_line`, `ply_sessions` (an Open … level), `Armed` (press twice), `took` (a run's time), `CAP`, `CONFIRM`. `env.rs` (3.12.0, out of Kludge's profile env): `EnvEntry` (part, key, value, secret, masked, hide), `Envs` (values by scope, the revealed scope: `hint`, `real_value`, `put` keeping hidden ones hidden, `start_reveal`/`put_revealed`/`unreveal`), `find_value`, `valid_key`, `KeyEdit<T>` and `take_value`, and the `KeyEditor` trait the panel's `Mode::KeyName` / `Mode::KeyValue` drive. `issei/` (3.12.0): `mod.rs` the tree (an arena like Kludge's: `Item`, `Built`, lazy levels, `ensure`, `receive`, `count`, `keys`, `ctrl_enter`/`ctrl_o`, `start_run` with the prod and restore `Armed`, `stop`, `run_detail`, `copy`, the env scope and `KeyEditor` impl, the version gate `version_ok`, `call_stdout` for `lint`'s exit 1); `parse.rs` (`version`, `projects`/`App::text`/`hint`, `env_entries` with part `<env>/<app>`, `said`, `profiles`, `stories`/`Story::text`, `lint`/`Finding::line`, `doctor_text`, `event`/`event_line` for `launch --json`); `launch.rs` (`RunOut`: events and plain lines, the last 1 MiB of app output, the counts; `run_thread`; `run_tag`; the `LIVE` pid table, `stop_all`, `install_term_handler`/`on_sigterm`; `launch_path`/`nvm_bin`). `kludge/` (3.7.0): `mod.rs` the tree (an arena of `Node`s with `Kids` static, lazy or a query level), the `Runner` (real binary or a test fake), jobs on threads (`spawn`, `receive`, an epoch drops stale work), query levels (`drive_query`: debounce, cancel), `Op`s for the panel (a run, the last run, a profile, Fetch all, the Ply session level, typing into a session), `keys`/`ctrl_enter`/`ctrl_o`/`copy`, `start_run`/`stop`/`run_detail`, the Ply session level (`Item::Sessions`, child `PICK` for a code hit); 3.9.0: `launch` (every run, the REAL AWS `confirm`), `Import file…` (`drive_import`, `start_scan`, `import_rows`), a profile's keys (`env`, `env_reveal`, `toggle_env_reveal`, `begin_edit`/`begin_new`/`name_edit`/`save_edit`, `delete_key`); 3.10.0: a DB table's level (`DbRows`, `drive_db`, `db_page`, `more_rows`, `table_rows`) and a row's value (`get_value` through `Runner::run_cap`, `value_body`, `copy_value`, `db_value_here`); 3.11.0: `reload_http` and `stale` (a listing begun before an import is dropped), `jump_to`/`take_jump`/`http_index` (the panel opens at a request by its path); `form.rs` (3.11.0) the Import curl form (`ImportForm`, `Field`, `Support`, `Preview`, `filter`, `clean_folder`, `import_args`; the source's `open_form`, `drive_form` with the debounced dry run, `collections`, `folders`, `suggestions`, `is_new`, `submit_form`, `take_imported`, `close_form`, `form_done`); `files.rs` (3.9.0) the import candidates (`scan`, `kind_of` with an 8 KiB sniff, `expand`, `shorten`); `run.rs` (3.8.0) a run's output (`RunOut`: lines per pipe, `\r` and ANSI cleaned, the cap, a JSON verb's stdout aside, the token while its view is open) and its thread (`run_thread`); `parse.rs` the CLI output (`http_tree`, `notes_tree`, `kg_hits`, `db_tables`, `profiles`, `s3_page`, `presets`, `token`, `login`, `needs_newer`, `secret_span`, `error_text`; 3.9.0: `curl_command`, `curl_target`, `imported_line`, `run_line`, `env_entries`, `set_answer`, `unset_answer`, `valid_key`; 3.10.0: `db_page`, `db_value`, `db_rows_args`, `db_get_args`, …; 3.11.0: `http_tree` on `collection`/`folder`/`name`, `path_parts`, `request_text`, `curl_preview`, `imported`, `added_request`, `old_import`, `import_flags`, `refusal_about`; 3.11.1: `note_scored`/`kg_scored`/`kg_symbols_scored` (`Scored`), `stderr_note`, `embed_trouble`, `ask_event`, `ask_source`; 3.12.1: `EmbedCheck` (`embed_check`, `lines`, `summary`, `mismatched`), `check_text_summary`, `ServerStatus` (`server_status`, `reembedding`, `reembed_line`, `summary`), `CODE_TABLE`/`NOTES_TABLE`, `db_tables` keeping a vector table's `(dim, model)`); 3.11.1 in `mod.rs`: Ask Kludge… (`QueryKind::Ask`, `AskPart`, `Hits`/`Found`, `search_call`, `ask_rows`, `hits_rows`, `why_row`, `answer_sources`), `read` (a parse error says so), `with_code`, `log_line`/`looks_secret`; `doctor.rs` (3.11.1) Check Kludge and `pluck doctor kludge` (`report`, `report_with`, `daemon_report`; 3.12.1: `embeddings`, `server`, `not_run`); 3.12.1 in `mod.rs`: `vector_why` (a vector search's re-embed line from `server status`, or the table's `embeddings check` finding), `Hits::why`, `QueryKind::table`, the `reembedding` flag and the `checked` cache, `server_status`, `embed_check`; in `run.rs` the check's `--json` read into rows, its text asked for again without `--json`. `clipboard.rs` also holds a secret's detail view (3.8.0). `notes.rs`: rows from a notes snapshot, ages. `tatami.rs`: `find_binary`/`detect`, `parse` of `list-windows --all --json` + `list-monitors --json`, `run` with a timeout, `act` (focus, then `close` / `move-node-to-workspace`). `clipboard.rs`: `Tab` and the four sections, rows from the store snapshot. `processes.rs`: `ps` parsing (`parse_ps`, `display_name`), refresh, signals via `/bin/kill`, the refusal for our own pid. `menu.rs`: the pending `pluck menu` (`submit`, `answer`, `current`, sequence numbers) and `MenuSource`. `containers.rs` (3.6.0): `find_engine`/`detect`, `parse_podman` / `parse_docker` / `parse_machines`, `merge` (dedupe by full id, order), `short_image`, `list` (the three CLIs side by side), `act` (stop/start), the `Worker` thread and its `Update`s, `ContainersSource` (`apply` keeps the last rows on a failed listing), `ContainerOp` and its terminal argv |
 | `command.rs`     | `run(bin, args, timeout)`: an external command with stdin closed, both pipes drained on threads, killed at the deadline; `run_with` adds a cancel flag, a stdout cap and returns the exit code (`Output` keeps stderr); `stream_input` (3.8.0 as `stream`) hands each stdout / stderr chunk to a sink as it arrives (`Pipe`); 3.9.0: `run_input` and `stream_input` write an input to the child's stdin on a thread, then close it (a value for `profile set`, a curl command); `Failure` (`Spawn`, `TimedOut`, `Exit(stderr)`, `Cancelled`); `is_executable` |
 | `terminal.rs`    | Open a command in a terminal window (3.6.0): `Kind`, `Installed::detect`, `choose`/`resolve` (config `terminal`, `auto` order), `shell_quote`/`shell_line`, `session_name`, `open` and the Plyterm recipe (`open_plyterm`, `plyterm_script`, `typed_line`); 3.8.0: `parse_ply_sessions` (attached marks), `is_pluck_session`, `reap` / `reap_in_background` (delete `pluck-` sessions without a window), `type_into` (`ply send` into a user's session, then Plyterm forward; never creates one). 3.7.0's `hold` is gone |
 | `settings.rs`    | The Settings sections General / Capture / Hotkeys / Containers / Appearance (egui widgets; every change goes through `config::update` and is reported in `Edits`; hotkey fields are drafts committed when the field is left) |
@@ -846,7 +846,8 @@ each:
     rows under it when it ends (`answer_sources`); without, a dim line at
     the bottom, so the first hit stays the selected row. `kludge ask`
     and `embeddings check` are written from kludge-99's announcement and
-    tested on the fake only. The `kg` verbs run on Enter show their
+    tested on the fake only (3.12.1: the check is measured on 6.8.0,
+    note 29). The `kg` verbs run on Enter show their
     stderr dim below stdout (`run_spans`). `PluckApp::frame_ui` is
     `eframe::App::ui` without the window setup, so tests run whole
     frames with `Context::run_ui` and type with `egui::Event::Text`.
@@ -882,6 +883,77 @@ each:
     `~/.local/bin`, `/opt/homebrew/bin` or `/usr/local/bin`: elsewhere the
     Kludge source is off (`kludge: no kludge CLI …` in the log).
 
+29. **Kludge 6.8.0's embeddings (3.12.1).** Kludge 6.7.0 and 6.8.0
+    changed what a vector search says, added `kludge embeddings check
+    [--json]`, and made a 6.8.0 server re-embed a store written by
+    another model by itself. Measured on a scratch store (fake notes, a
+    fake 300-file code root; `KLUDGE_CONFIG_PATH` naming ollama's
+    `nomic-embed-text`, then `llama3.2:1b` (2048-dim) for a real
+    mismatch, an endpoint on port 1 for an embedder that does not
+    answer, and a `bundled` model that is not there for a failed probe):
+    - `kg search` and `kg neighbourhood` fall back, exit 0, with the
+      text hits and `kludge: vectors unavailable: <why>; text matches
+      only` on stderr (the `kludge: ` prefix was not in kludge-99's
+      announcement). `notes search --related` does **not** fall back: it
+      exits 1 with `embed: …`, `embeddings unavailable: …` or
+      `` sqlite search: `notes/items` holds 768-dim embeddings, the query
+      has 2048 ``, also during a server's re-embed. A dimension mismatch
+      with no server fails `kg search` too (exit 1, `vec search: …`).
+      During the code index's re-embed `kg search` answers what it has,
+      with `index: upgrading in the background (0 repos left) - results
+      may be partial until it ends`.
+    - `embeddings check --json`: one pretty-printed value (`embedder`,
+      `probe`, `tables`, `verdict`, `fix`), exit 0 when ok and 1 on
+      `mismatch` or `failed`, the JSON on stdout either way; exit 2 is
+      a usage error. A failed probe can come with mismatched tables (the
+      bundled case). `cli::call` keeps no stdout on a non-zero exit, so
+      the check is read through `cli::answer` (it collects `stream`'s
+      pipes; Issei's `lint --json` now uses it too), and in a run view
+      through `RunKind::Check` keeping stdout aside as JSON. A Kludge
+      whose check has no `--json` (`unknown flag `--json``, the words
+      6.8.0 uses for any unknown flag) is asked again without it and its
+      text shown as is; one with no `embeddings` verb (6.6.0) is
+      `needs a newer Kludge`.
+    - `server status` has no `--json` (the flag is ignored). Under
+      `embeddings: <backend> <model> (<dim>-dim|dim unknown), <state>`
+      (`remote`, `resident, last used …`, `unloaded`, `failed: …`) there
+      is a line per vector table ending `ok`, `MISMATCH - queued`,
+      `MISMATCH - re-embedding n/m` or `MISMATCH - waiting: …`; later
+      `embeddings: re-embedding <table> for <model>: n/m` (`re-embed
+      waiting - …`, then `re-embedded for … (9s)` for a while) and
+      `index: re-embedding (i/n) (<repo>)`. 404 notes re-embedded in
+      about 9 s with nomic, 15–20 s with llama3.2:1b. The check runs in
+      its own process and does not ask the server, so while the server
+      re-embeds it still says MISMATCH and to restart the server.
+    - `db list` appends `(768-dim, nomic-embed-text)` to a vector table;
+      `db_tables` kept only the first word (`(768-dim,`); it keeps the
+      rest of the line now. `vec/meta` is a new table.
+
+    So: a vector search's answer goes through `vector_why` on its
+    thread. When the answer failed, was empty or fell back, or the last
+    status showed a re-embed (the `reembedding` flag, so the line
+    follows the progress and goes when it ends), it asks `server
+    status` (12–22 ms); a re-embed of the search's table (`QueryKind::
+    table`) becomes a dim `re-embedding …: N% (n/m)… results may be
+    partial until it ends` row. The code index's own re-embed is left to
+    Kludge's note. Otherwise an empty or failed answer runs `embeddings
+    check --json` (cached a minute in `checked`, since it embeds a
+    probe) and a mismatched table becomes `embeddings check: <table>
+    <detail>; <fix>` (the fix only for a mismatch: a failed probe is
+    already the search's own line). Both rows run the check on `Enter`.
+    The Check embeddings view (`EmbedCheck::lines`) draws the embedder
+    and probe, a row per table led by its verdict (`ok`, `empty`,
+    `unknown`, `MISMATCH`), the verdict, a `server` row when `server
+    status` shows a re-embed (whose fix, start the server, is then
+    replaced by `none needed`), and the fix. A parsed check is a result
+    (`ok`), whatever its exit code. The doctor adds the check's
+    `summary` and `server status`'s, never the probe's error (it holds
+    paths) or the store's path. Fixtures: real 6.8.0 captures with the
+    scratch paths shortened to `/tmp/pluck-scratch/…`;
+    `kludge-embeddings-check-assumed.json` (a table written before 6.8.0,
+    `model` null) and the `waiting` status follow kludge-99's field
+    rules, and `kludge-old-embeddings-check-json.txt` is 6.8.0's own
+    answer to an unknown flag with `--json` put in.
 28. **Issei (3.12.0).** "lastly can we also build a last tab called
     issei. it is another product i have." Issei 1.4.0 grew a CLI for it
     (`--json` listings, `env show | set | unset`, `launch --json`), and
@@ -1330,6 +1402,23 @@ keychain is manual:
   `nothing indexed yet: Code index (kg) › Index`); with no embedder
   `… embed: error sending request for url (…/api/embeddings)   Enter:
   check embeddings`
+- `kludge_live_scratch_embeddings` (3.12.1, `kludge/tests.rs`): the
+  same scratch setup, the embedder picked with `KLUDGE_CONFIG_PATH` (a
+  `[router.embeddings]` file); run the test binary itself
+  (`target/debug/deps/pluck-*`), since cargo needs the real `HOME`. It
+  runs Check embeddings, a code and a related search, Ask Kludge… and
+  the doctor, printing the dim rows, the hit counts and the verdicts.
+  Measured 2026-11-04 (6.8.0, ollama): all ok through a scratch server,
+  check 0.4–1.6 s (the probe), searches 0.4–2.4 s; a mismatch with no
+  server, the search error, then `embeddings check: notes/items written
+  by ollama nomic-embed-text at 768-dim, the active model makes 2048;
+  start or restart the server …`; the embedder down or the bundled
+  model missing, the code search's text hits under `vectors
+  unavailable: …`, the related search's error, the view's `probe
+  FAILED`; a scratch server restarted on the other model, `re-embedding
+  notes/items for llama3.2:1b: 6% (26/404)… results may be partial until
+  it ends` under the related search, the view's `server` row and `fix
+  none needed`, the doctor's `server: running · … · re-embedding …`
 - `kludge_live_scratch_import_form` (3.11.0), the same scratch setup,
   with or without a scratch Kludge server: the server needs a short
   socket path, so `XDG_RUNTIME_DIR=$(mktemp -d "${TMPDIR}pk.XXXX")`
