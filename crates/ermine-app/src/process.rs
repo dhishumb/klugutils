@@ -49,8 +49,10 @@ pub fn expand_user(path: &str) -> String {
     path.to_string()
 }
 
-/// Start a process detached from Ermine (its own session; keeps running after quit).
-pub fn start_detached(cmd: &str, args: &[String]) -> Result<(), String> {
+/// Start a process detached from Ermine (its own process group; keeps running after quit).
+/// A thread reaps it: it is still Ermine's child, and one that exits first (`open`,
+/// `xdg-open`, `:spawn -d`) would stay a zombie until Ermine quits.
+pub fn start_detached(cmd: &str, args: &[String]) -> Result<u32, String> {
     use std::os::unix::process::CommandExt;
     let mut c = Command::new(cmd);
     c.args(args)
@@ -58,7 +60,13 @@ pub fn start_detached(cmd: &str, args: &[String]) -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    c.spawn().map(|_| ()).map_err(|e| e.to_string())
+    let mut child = c.spawn().map_err(|e| e.to_string())?;
+    let pid = child.id();
+    std::thread::Builder::new()
+        .name(format!("detached-{pid}"))
+        .spawn(move || child.wait())
+        .map_err(|e| e.to_string())?;
+    Ok(pid)
 }
 
 /// Start `spec.cmd` and watch it from a thread. Fails synchronously only if the process
@@ -91,14 +99,12 @@ pub fn start(spec: Spec) -> Result<u32, String> {
         let line = cmdline.clone();
         call_on_main(move |s| s.show_info(format!("Executing: {line}")));
     }
-    let stdout = child.stdout.take().expect("piped stdout");
-    let stderr = child.stderr.take().expect("piped stderr");
-    // One thread per process: it reads both pipes to their ends, then reaps the process.
+    // One thread per process: it reads both pipes to their ends and reaps the process.
     std::thread::Builder::new()
         .name(format!("{what}-{pid}"))
         .spawn(move || {
             let mut out = [String::new(), String::new()];
-            read_lines(stdout, stderr, |is_err, line| {
+            let status = read_lines(&mut child, |is_err, line| {
                 let buf = &mut out[usize::from(is_err)];
                 buf.push_str(&line);
                 buf.push('\n');
@@ -112,7 +118,6 @@ pub fn start(spec: Spec) -> Result<u32, String> {
                     });
                 }
             });
-            let status = child.wait();
             let [stdout, stderr] = out;
             let code = status.ok().and_then(|s| s.code());
             tracing::debug!(pid, ?code, "{what} exited");
@@ -143,20 +148,28 @@ pub fn start(spec: Spec) -> Result<u32, String> {
     Ok(pid)
 }
 
-/// Read a process's stdout and stderr to their ends on the calling thread (`poll` on both),
-/// handing over each line (lossy UTF-8, without its line ending) and whether it came from
-/// stderr.
+/// Read a child's piped stdout and stderr to their ends on the calling thread (`poll` on
+/// both), handing over each line (lossy UTF-8, without its line ending) and whether it came
+/// from stderr, and reap the child. It is reaped as soon as it exits ([`exit_fd`] is polled
+/// with the pipes), not when the pipes close: a child that leaves a background job holding
+/// them (`cmd &`) would otherwise stay a zombie until that job exits.
 fn read_lines(
-    stdout: std::process::ChildStdout,
-    stderr: std::process::ChildStderr,
+    child: &mut std::process::Child,
     mut each: impl FnMut(bool, String),
-) {
+) -> std::io::Result<std::process::ExitStatus> {
     use std::io::Read;
     use std::os::fd::{AsRawFd, OwnedFd};
     let mut files = [
-        std::fs::File::from(OwnedFd::from(stdout)),
-        std::fs::File::from(OwnedFd::from(stderr)),
+        std::fs::File::from(OwnedFd::from(child.stdout.take().expect("piped stdout"))),
+        std::fs::File::from(OwnedFd::from(child.stderr.take().expect("piped stderr"))),
     ];
+    let exited = exit_fd(child.id());
+    // Without one (or when it exited before the kqueue saw it), reap it now if it is done.
+    let mut status = if exited.is_none() {
+        child.try_wait().ok().flatten()
+    } else {
+        None
+    };
     let mut bufs = [Vec::new(), Vec::new()];
     let mut open = [true, true];
     let mut chunk = [0u8; 8192];
@@ -176,6 +189,14 @@ fn read_lines(
                 revents: 0,
             })
             .collect();
+        let watch = exited.as_ref().filter(|_| status.is_none());
+        if let Some(fd) = watch {
+            fds.push(libc::pollfd {
+                fd: fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
         // SAFETY: `fds` is a valid array of `fds.len()` pollfd structs for the call.
         let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
         if n < 0 {
@@ -183,6 +204,10 @@ fn read_lines(
                 continue;
             }
             break;
+        }
+        if watch.is_some() && fds[which.len()].revents != 0 {
+            // It has exited: `wait` returns at once and the readable fd leaves the set.
+            status = Some(child.wait()?);
         }
         for (&i, p) in which.iter().zip(&fds) {
             if p.revents == 0 {
@@ -206,6 +231,54 @@ fn read_lines(
         if !buf.is_empty() {
             emit(i == 1, buf);
         }
+    }
+    match status {
+        Some(status) => Ok(status),
+        None => child.wait(),
+    }
+}
+
+/// A descriptor that turns readable when process `pid` (a child) exits: a pidfd on Linux, a
+/// kqueue with a `NOTE_EXIT` filter on macOS. None where there is none (a kernel before
+/// 5.3, a child that already exited).
+fn exit_fd(pid: u32) -> Option<std::os::fd::OwnedFd> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: pidfd_open takes a pid and flags and returns a new descriptor or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        // SAFETY: a descriptor pidfd_open just returned, owned by nobody else.
+        (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: kqueue has no preconditions.
+        let kq = unsafe { libc::kqueue() };
+        if kq < 0 {
+            return None;
+        }
+        // SAFETY: a descriptor kqueue just returned, owned by nobody else.
+        let kq = unsafe { OwnedFd::from_raw_fd(kq) };
+        let change = libc::kevent {
+            ident: pid as libc::uintptr_t,
+            filter: libc::EVFILT_PROC,
+            flags: libc::EV_ADD | libc::EV_ONESHOT,
+            fflags: libc::NOTE_EXIT,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        // SAFETY: one valid change, no event list, no timeout (registration only).
+        let n = unsafe {
+            libc::kevent(
+                std::os::fd::AsRawFd::as_raw_fd(&kq),
+                &change,
+                1,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+            )
+        };
+        (n >= 0).then_some(kq)
     }
 }
 
@@ -677,18 +750,65 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
         let mut got = (Vec::new(), Vec::new());
-        read_lines(stdout, stderr, |is_err, line| {
+        let status = read_lines(&mut child, |is_err, line| {
             if is_err {
                 got.1.push(line)
             } else {
                 got.0.push(line)
             }
         });
-        assert!(child.wait().unwrap().success());
+        assert!(status.unwrap().success());
         assert_eq!(got.0, ["a", "b", "c\u{fffd}"]);
         assert_eq!(got.1, ["e1", "e2"]);
+    }
+
+    /// Whether `pid` is gone, reaped (a zombie still exists for `kill`), within `limit`.
+    fn reaped_within(pid: u32, limit: Duration) -> bool {
+        let started = std::time::Instant::now();
+        while started.elapsed() < limit {
+            // SAFETY: signal 0 only checks that the process exists.
+            if unsafe { libc::kill(pid as libc::pid_t, 0) } != 0 {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    /// A child that exits while a background job still holds its pipes is reaped at once,
+    /// not when the job exits (until 1.18.1 it stayed a zombie that long).
+    #[test]
+    fn read_lines_reaps_before_the_pipes_close() {
+        // Reading from the start, and from after it exited (a zombie when the watch begins).
+        let readers: Vec<_> = [Duration::ZERO, Duration::from_millis(300)]
+            .into_iter()
+            .map(|delay| {
+                let mut child = Command::new("/bin/sh")
+                    .args(["-c", "sleep 3 & echo started"])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                let pid = child.id();
+                std::thread::sleep(delay);
+                let reader = std::thread::spawn(move || read_lines(&mut child, |_, _| {}));
+                assert!(reaped_within(pid, Duration::from_secs(2)), "sh is a zombie");
+                assert!(!reader.is_finished(), "sleep still holds the pipes");
+                reader
+            })
+            .collect();
+        for reader in readers {
+            assert!(reader.join().unwrap().unwrap().success());
+        }
+    }
+
+    /// A detached process is reaped when it exits, not left a zombie until Ermine quits.
+    #[test]
+    fn detached_process_is_reaped() {
+        let pid = start_detached("/bin/sh", &["-c".into(), "exit 0".into()]).unwrap();
+        assert!(reaped_within(pid, Duration::from_secs(2)), "sh is a zombie");
+        assert!(start_detached("/nonexistent/ermine-test", &[]).is_err());
     }
 
     #[test]

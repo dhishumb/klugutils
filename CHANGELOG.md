@@ -9,6 +9,21 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Fixed
+
+- Processes Ermine started stayed behind as zombies (`<defunct>` in `ps`). A detached one,
+  `:spawn -d` or the `open`/`xdg-open` behind `:download-open`, was never waited for, so
+  each stayed until Ermine quit; a `:spawn` or userscript that left a background job
+  holding its output (`cmd &`) stayed until that job ended, as Ermine reaped it only once
+  its output closed; and on Linux a `secret-tool` that stopped reading the password it was
+  handed stayed too. Detached processes are now reaped on a thread, a `:spawn`'s reader
+  learns of the exit from the process itself (a pidfd on Linux, a kqueue on macOS) and
+  reaps it at once while it goes on reading the output, and a failed `secret-tool` call
+  reaps its process. A scripted run (`:spawn`, `:spawn -u`, two `:spawn -d`, a
+  backgrounding `:spawn`, six tabs opened and four closed, quit) left 3 zombies, two of
+  them for the whole session; now none, sampled every 50 ms. Chromium's own helpers were
+  never among them.
+
 ## [1.18.1] — 2026-11-05
 
 ### Fixed

@@ -321,10 +321,14 @@ mod secret_tool {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("secret-tool: {e}"))?;
-        if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
-            stdin
-                .write_all(text.as_bytes())
-                .map_err(|e| format!("secret-tool: {e}"))?;
+        if let (Some(text), Some(mut stdin)) = (input, child.stdin.take())
+            && let Err(e) = stdin.write_all(text.as_bytes())
+        {
+            // It stopped reading (exited, most likely): reap it rather than leave a zombie.
+            drop(stdin);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("secret-tool: {e}"));
         }
         let mut out = child.stdout.take().expect("piped");
         let mut err = child.stderr.take().expect("piped");
@@ -420,6 +424,36 @@ mod secret_tool {
             return Err(failed("clear", &err));
         }
         Ok(found)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The input reaches the tool and its stdin is closed (`cat` ends); a tool that stops
+        /// reading fails the call and is reaped, not left a zombie.
+        #[test]
+        fn run_feeds_stdin_and_reaps_on_a_write_error() {
+            let (ok, out, _) = run("/bin/cat", &[], Some("secret")).unwrap();
+            assert!(ok);
+            assert_eq!(out.expose(), "secret");
+
+            let dir = std::env::temp_dir().join(format!("ermine-run-{}", std::process::id()));
+            let pidfile = dir.join("pid");
+            std::fs::create_dir_all(&dir).unwrap();
+            let script = format!("echo $$ > {}; exec 0<&-; exit 3", pidfile.display());
+            let big = "x".repeat(1 << 20);
+            let err = run("/bin/sh", &["-c".into(), script], Some(&big)).unwrap_err();
+            assert!(err.starts_with("secret-tool: "), "{err}");
+            let pid: libc::pid_t = std::fs::read_to_string(&pidfile)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+            // SAFETY: signal 0 only checks that the process exists (a zombie does).
+            assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "sh is a zombie");
+        }
     }
 }
 
