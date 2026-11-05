@@ -83,6 +83,20 @@ key or PEM file in the home directory, files other users can read.
   delete the plaintext file with its `-wal`, `-shm` and any `*.bak`
   copies the product made. Logged as counts only. Idempotent; a crash
   halfway leaves the plaintext file in place and retries.
+- **An upgrade never leaves the running product worse off** (Ply 3.0.1
+  locked a live session and lost its tab names and panes, 2026-11-05):
+  1. Before a storage migration, an automatic encrypted backup of the
+     current store (`<store>.pre-<version>`, 0600; the last two kept).
+  2. The installer proves the *new* build can read the key in the
+     foreground (the one prompt) before it stops or swaps the old one;
+     if it cannot, the old one keeps running and the installer says why.
+  3. After a swap or restart, the installer checks that the store is
+     open; if not, it puts the old build back.
+  4. State that lives only in a running process (layouts, names, open
+     sessions) is handed across the exec, never rebuilt from a store the
+     new build cannot read yet.
+  5. The migration is dry-run first on a copy (counts, integrity) and
+     the installer prints what will change before it does.
 - **A real store is never touched by a test or a build.** Migration is
   proved on scratch copies of fake data. The user's own store migrates
   when the user runs the installed new version.

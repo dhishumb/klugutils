@@ -15,6 +15,10 @@ pass WIP": a SQLCipher `store.rs`, a `redact.rs`, log and passwords
 changes, and winit features that drop ttf-parser on Linux. Use it,
 or drop it (`git stash drop`), as you see fit.
 
+Note: the baseline now has a rule that an upgrade never leaves the
+running product worse off (backup, prove the key, check, roll back).
+Follow it for the history migration.
+
 ## Ermine specifics
 
 1. **Dependencies.** `cargo audit` (`~/.cargo/bin/cargo-audit`) ends with
