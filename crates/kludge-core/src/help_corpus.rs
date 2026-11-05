@@ -2115,8 +2115,11 @@ impl HelpIndex {
         } else {
             ", lexical only"
         };
+        // The local session finds the excerpts by this label (its second
+        // look): `kludge_agents::local::is_help_excerpts`.
         let label = format!(
-            "kludge reference ({} excerpt{}, ~{tokens} tokens{lexical})",
+            "{} ({} excerpt{}, ~{tokens} tokens{lexical})",
+            kludge_agents::local::HELP_EXCERPTS_LABEL,
             picked.len(),
             if picked.len() == 1 { "" } else { "s" }
         );

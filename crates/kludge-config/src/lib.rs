@@ -1410,7 +1410,21 @@ pub struct AgentConfig {
     /// ([`AgentConfig::help_mode`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub help: Option<String>,
+    /// `kind = "local"`: a help turn whose reply is the fixed "excerpts
+    /// don't cover that" refusal is asked once more over only the best
+    /// `second_look` sections of its excerpts (0 = off). Ignored by other
+    /// kinds.
+    pub second_look: usize,
+    /// `kind = "local"`: keep the second look's answer only when every
+    /// backticked key in it is in those sections or the system prompt;
+    /// else the refusal stands.
+    pub second_look_guard: bool,
 }
+
+/// [`AgentConfig::second_look`]'s default.
+pub const SECOND_LOOK_SECTIONS: usize = 2;
+/// [`AgentConfig::second_look_guard`]'s default.
+pub const SECOND_LOOK_GUARD: bool = true;
 
 /// How a `help`-role agent gets the key reference (`AgentConfig::help`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1639,6 +1653,8 @@ impl Default for AgentConfig {
             fallback_model: None,
             policy: AgentPolicy::default(),
             help: None,
+            second_look: SECOND_LOOK_SECTIONS,
+            second_look_guard: SECOND_LOOK_GUARD,
         }
     }
 }
@@ -1899,6 +1915,11 @@ threads             = 4
 # the reason. `chat_rag_tokens` adds code RAG to a local turn (0 = none).
 # An agent's `help = "full" | "retrieved"` overrides the default
 # (`retrieved` for `kind = "local"`, `full` for every other kind).
+# A local agent's `second_look = 2` (0 = off) asks a help turn that
+# answered "The excerpts I have don't cover that" once more over only the
+# best 2 sections of its excerpts; `second_look_guard = true` keeps that
+# answer only when every backticked key in it is in those sections or
+# the system prompt, else the refusal stands.
 # See docs/guides/local-model.md.
 [router.local]
 model               = "llama3.2-3b-v3"

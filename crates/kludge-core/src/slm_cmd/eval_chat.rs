@@ -318,7 +318,10 @@ fn load_items(a: &EvalArgs, tools: &sets::ToolsCorpus) -> Result<Vec<Item>, Stri
                 shown: format!(
                     "-- question --\n{}\n-- reference answer ({}) --\n{}",
                     c.q,
-                    c.source.as_deref().unwrap_or("not in kludge"),
+                    c.source.clone().unwrap_or_else(|| match c.kind.as_str() {
+                        "absent" | "kludge" => "not in kludge".to_string(),
+                        tool => format!("not in {tool}"),
+                    }),
                     c.a
                 ),
                 record: serde_json::json!({

@@ -57,9 +57,10 @@ use super::{SlmEnv, private_dir, private_file};
 use crate::cli_out::{Out, table};
 use crate::help_corpus::{self, Chunk, HelpIndex, PackAdjust, RetrievalParams};
 
-/// What a turn whose excerpts left its source out is taught to answer.
-pub(crate) const NOT_COVERED: &str = "The excerpts I have don't cover that. Press `?` to search \
-kludge's key help, or see the guides (docs/guides/).";
+/// What a turn whose excerpts left its source out is taught to answer:
+/// the local session's own string, so the trained refusal and the one the
+/// second look listens for cannot drift.
+pub(crate) use kludge_agents::local::NOT_COVERED;
 
 /// Near-duplicate threshold against the eval questions.
 pub(crate) const NEAR_DUP: f64 = 0.8;

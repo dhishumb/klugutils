@@ -21,6 +21,12 @@
 //!   with `kind` a `[[chat.help_docs]]` tool's name (or `absent`) and the
 //!   source `<tool>:<path under the tool's docs root>#<heading>`, resolved
 //!   against the tools the run's config reads ([`tools_corpus`]).
+//! - `absent-eval.jsonl` (`--items`, help design 7): held-out questions
+//!   about features that do not exist, the chat format with no sources -
+//!   `kind` `absent` for kludge's, the tool's name for a tool's (a tool
+//!   item may have a null source: what the tool lacks). No question is
+//!   near a training guide's or the question index's (checked by
+//!   `the_shipped_slm_sets_parse`).
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
@@ -170,7 +176,9 @@ pub(crate) fn parse_chat_eval_in(
             return Err(format!("{file}:{n}: id `{id}` again"));
         }
         out.push(ChatItem {
-            source: source(&v, kind == "absent", file, n, tools)?,
+            // A tool's item with no source is one about something the
+            // tool lacks (`docs/slm/absent-eval.jsonl`).
+            source: source(&v, kind == "absent" || tools.names.contains(&kind), file, n, tools)?,
             q: field(&v, "q", file, n)?,
             a: field(&v, "a", file, n)?,
             id,
@@ -342,24 +350,13 @@ pub(crate) fn parse_queries(
     Ok(out)
 }
 
-/// The backticked spans of `text` (`` `zM` `` -> `zM`).
-pub(crate) fn backticks(text: &str) -> Vec<String> {
-    text.split('`')
-        .enumerate()
-        .filter(|(i, s)| i % 2 == 1 && !s.trim().is_empty())
-        .map(|(_, s)| s.to_string())
-        .collect()
-}
+/// The backticked spans of `text` (`` `zM` `` -> `zM`); the local
+/// session's, so the key check here and its second look's guard agree.
+pub(crate) use kludge_agents::local::backticks;
 
-/// Text as the key check compares it: runs of whitespace as one space
-/// (a table pads `auto_indent    = true`, a span wraps a line) and a
-/// table's escaped `\|` as `|`.
-pub(crate) fn loose(text: &str) -> String {
-    text.replace("\\|", "|")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
+/// Text as the key check compares it (runs of whitespace as one space, a
+/// table's `\|` as `|`); the local session's.
+pub(crate) use kludge_agents::local::loose;
 
 /// A section's whole text: its parts joined.
 pub(crate) fn section_text(chunks: &[Chunk], idx: &[usize]) -> String {

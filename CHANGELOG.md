@@ -6,6 +6,37 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- The local help chat takes a second look before "not covered"
+  (help-accuracy design 7, `docs/plans/help-second-look.md`). When a
+  `kind = "local"` agent answers a question that brought help excerpts
+  with the fixed "The excerpts I have don't cover that. ..." line, the
+  turn is asked once more with only the best `second_look` sections of
+  those excerpts (default 2) under a second-look intro; that answer is
+  shown unless it refuses again or - `second_look_guard = true`, the
+  default - it names a backticked key that neither those sections nor
+  the system prompt hold, in which case the refusal stands. The refusal
+  is never shown and then replaced: while a reply could still be it, its
+  first words are held back and released the moment it diverges. Only a
+  refusal pays (one more generation); a turn without excerpts (a Git
+  draft, "write unit tests for this") is unchanged, and `second_look = 0`
+  is the old turn exactly. The same in the chat and `kludge slm eval
+  --set chat` (both send the help excerpts; `kludge ask` sends none, so
+  it never looks twice). New per-agent keys `second_look` and
+  `second_look_guard` (`[[agents]]`; ignored by other kinds).
+- `docs/slm/absent-eval.jsonl`: 20 held-out questions about features
+  that do not exist (10 kludge, 10 for plyterm / ermine / tatami, the
+  tool's name as the kind and no source), for `kludge slm eval --set chat
+  --items`; checked against the training guides, the question index and
+  the other eval sets for near-duplicates.
+
+### Changed
+
+- `slm dataset --set chat`'s refusal (`NOT_COVERED`) and `slm recall`'s
+  whole-key matcher now live in kludge-agents' `local` module, shared
+  with the second look (behaviour unchanged).
+
 ## [6.14.0] — 2026-11-05
 
 Upgrading: `git fetch --tags && git checkout v6.14.0 && ./scripts/install.sh --upgrade && kludge server restart`; at work also download the new model with `gh release download models-v3 -R dhishumb/kludge -p 'llama3.2-3b-v3.tar.gz' && kludge fetch-models --llm --from llama3.2-3b-v3.tar.gz`; until then the installed v2 keeps running.

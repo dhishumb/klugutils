@@ -279,38 +279,21 @@ pub(crate) fn loose_system() -> String {
 /// whole key ([`has_key`]) in the `packed` chunks' text or the fixed
 /// prompt (`system`, from [`loose_system`]); `None` when the answer names
 /// no key. `keys` in `slm recall`; `slm dataset --set chat`'s miss test.
+/// The matcher is the local session's (`kludge_agents::local::
+/// keys_grounded`, its second look's guard), not a copy.
 pub(crate) fn keys_reach(
     ix: &HelpIndex,
     packed: &[usize],
     answer: &str,
     system: &str,
 ) -> Option<bool> {
-    let keys = sets::backticks(answer);
-    (!keys.is_empty()).then(|| {
-        let text = sets::loose(&sets::section_text(&ix.chunks, packed));
-        keys.iter().all(|k| {
-            let k = sets::loose(k);
-            has_key(&text, &k) || has_key(system, &k)
-        })
-    })
+    let text = sets::loose(&sets::section_text(&ix.chunks, packed));
+    kludge_agents::local::keys_grounded(answer, &[&text, system])
 }
 
-/// Whether `text` holds `key` as a whole key: not inside a word (`s` is
-/// not in "stage", but is in `` `s/u` ``).
-pub(crate) fn has_key(text: &str, key: &str) -> bool {
-    if key.is_empty() {
-        return false;
-    }
-    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
-    text.match_indices(key).any(|(i, _)| {
-        let before = text[..i].chars().next_back();
-        let after = text[i + key.len()..].chars().next();
-        let first = key.chars().next();
-        let last = key.chars().next_back();
-        // A boundary is needed only where the key itself is a word char.
-        (!word(first) || !word(before)) && (!word(last) || !word(after))
-    })
-}
+/// Whether `text` holds `key` as a whole key (the local session's
+/// matcher).
+pub(crate) use kludge_agents::local::has_key;
 
 /// The eval set's kludge items (those in `skip` left out).
 pub(crate) fn eval_items(skip: &[String]) -> Result<Vec<RecallItem>, String> {

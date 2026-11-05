@@ -112,7 +112,11 @@ no-op.
   when unset): `"full"` / `"retrieved"`; `AgentConfig::help_mode()` ->
   `HelpMode`, unset or unknown = `Retrieved` for `kind = "local"`, `Full`
   for every other kind, so every 6.2 document keeps its behaviour. Test:
-  `local_defaults_to_retrieved`.
+  `local_defaults_to_retrieved`. `second_look` (`usize`,
+  `SECOND_LOOK_SECTIONS` 2; 0 = off) / `second_look_guard` (`bool`,
+  `SECOND_LOOK_GUARD` true): a local help turn's second look before the
+  "not covered" refusal (kludge-agents `local.rs`); read only by `kind =
+  "local"`, in `AgentConfig::default()` and the `DEFAULT_TOML` comment.
 - `[coder]` — index + RAG + run / ship config. `auto_index` (default
   `true`): the Editor posts `IndexProject` the first time it opens a file
   in a project (a `.git` / `.kludge` / `.hg` / `.svn` root, never a

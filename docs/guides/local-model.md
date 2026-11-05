@@ -217,6 +217,35 @@ falls back once, the same way (`-> falling back to copilot`).
 answer stops after its first copy, with one line `local: stopped a
 repeat`.
 
+**A second look before "not covered".** When the model's answer to a
+question that brought excerpts is the fixed "The excerpts I have don't
+cover that. ..." line, it is asked once more, with only the best
+`second_look` sections of those excerpts (2 by default) under "These
+excerpts are the best matches for the question. Answer from them; ...".
+Fewer, better excerpts are what a small model reads well. You never see
+the first refusal: while the answer could still turn out to be it, its
+first words are held back (a normal answer loses nothing but those few
+words' head start); the refusal costs one more generation, about 1-2 s.
+With `second_look_guard = true` (the default) the new answer is kept only
+when every backticked key in it is in those sections or the system
+prompt - so a feature kludge does not have does not get a key the
+excerpts never named; otherwise, or when it refuses again, the refusal
+stands. Both are per agent (`second_look = 0` turns it off):
+
+```toml
+[[agents]]
+name              = "local"
+kind              = "local"
+roles             = ["help"]
+second_look       = 2      # sections the second look keeps; 0 = off
+second_look_guard = true   # keep its answer only when its keys are in them
+```
+
+It runs wherever a local turn carries the help excerpts: the chat and
+`kludge slm eval --set chat`. A turn without them (a Git draft, "write
+unit tests for this" on a selection, `kludge ask`, whose prompt holds
+code, notes and HTTP history instead) is never asked twice.
+
 ### Questions about your other tools (`[[chat.help_docs]]`)
 
 The local agent can also answer for other tools - a terminal, a browser,
@@ -311,6 +340,11 @@ share of 2s and 3s):
 So the recommended local roles are `commit` and `pr_comment`. `help` is
 opt-in while the chat's retrieval is improved: add it to the local
 agent's roles only if your own `--set chat` rating says so.
+`docs/slm/absent-eval.jsonl` holds 20 held-out questions about features
+that do not exist (10 about kludge, 10 about plyterm, ermine and tatami,
+the tool's name as the kind); `--set chat --items
+docs/slm/absent-eval.jsonl` rates them, with those tools in
+`[[chat.help_docs]]`.
 
 **How often the answer reaches the model: `kludge slm recall`.** Before
 a rating, measure the retrieval itself:

@@ -218,6 +218,54 @@ fn packing_respects_the_budget() {
     assert!(!without.chunks.contains(&first[0]));
 }
 
+/// Help design 7: the local session finds a turn's excerpts by the
+/// attachment's label and splits them at their `--- <section> (<source>)
+/// ---` headers (`kludge_agents::local::excerpt_sections`, which cannot
+/// see this module). Over real packed turns of the shipped corpus, the
+/// label is the shared one and the split gives the packed chunks back,
+/// whole and in order, the intro left out.
+#[test]
+fn the_local_split_gives_the_packed_excerpts_back_in_order() {
+    use kludge_agents::local::{excerpt_sections, is_help_excerpts};
+    let ix = hashed_index();
+    let mut checked = 0;
+    for q in [
+        "how do I fold all hunks",
+        "import a postman collection",
+        "switch profile",
+        "how do I stage one line in the review view",
+        "open the session switcher",
+    ] {
+        for budget in [400, 700, 2000] {
+            let qv = kludge_kg::HashEmbedder::vector(q);
+            let r = ix.rank(q, Some(&qv));
+            let Some(p) = ix.pack(&r, budget, &PackAdjust::default()) else {
+                continue;
+            };
+            let Attachment::Text { label, body } = &p.attachment else {
+                panic!("a text attachment")
+            };
+            assert!(is_help_excerpts(label), "{label}");
+            let got = excerpt_sections(body);
+            let want: Vec<String> = p
+                .chunks
+                .iter()
+                .map(|&i| ix.chunks[i].excerpt().trim_end().to_string())
+                .collect();
+            assert_eq!(got, want, "{q} at {budget}");
+            assert!(
+                !got.iter().any(|s| s.contains(EXCERPT_INTRO.trim())),
+                "{q}: the intro kept"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked >= 10, "only {checked} packed turns");
+    // A label that is not the excerpts' is not taken for them.
+    assert!(!is_help_excerpts("RAG (3 hits)"));
+    assert!(!is_help_excerpts("kludge references"));
+}
+
 /// Plan test 4: a build without the addon tabs has no chunk naming one -
 /// asked of the default build with the slim build's tab set, and of the
 /// real build when it is the slim one.

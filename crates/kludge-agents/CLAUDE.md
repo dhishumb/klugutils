@@ -120,6 +120,32 @@ portable CPU path elsewhere; see its `VENDORED.md`). Default-on;
   `Notice(REPEAT_STOPPED)` (`local: stopped a repeat`, forwarded as an
   `AgentEvent::System`, not an error) and `Done`. The vendored sampler
   has no repetition penalty and stays untouched.
+- **The second look** (help design 7, `docs/plans/help-second-look.md`):
+  `spawn_on` finds a turn's help excerpts by the attachment label
+  (`is_help_excerpts`: `HELP_EXCERPTS_LABEL` = `kludge reference`, the
+  label kludge-core's `help_corpus` packs under). With
+  `[[agents]] second_look > 0` (`kludge_config::SECOND_LOOK_SECTIONS`, 2)
+  and that attachment, the first generation goes through a
+  `RefusalHold`: pieces are held while the text so far is a prefix of
+  `REFUSAL_PREFIX` (`NOT_COVERED` up to "cover that"; `NOT_COVERED` lives
+  here, kludge-core's `slm dataset --set chat` re-exports it) and
+  released the moment it diverges. A finished, clean (no notice, not
+  cancelled) reply that `is_refusal` is not shown: the turn is generated
+  again once - same system prompt, context, question, params and cancel
+  flag - with the excerpt body replaced by `SECOND_LOOK_INTRO` plus the
+  best `second_look` sections (`excerpt_sections` splits at `--- <section>
+  (<source>) ---` headers, best first as packed; `best_sections` counts a
+  section's consecutive parts once). That answer is buffered, then shown
+  unless it is the refusal again, failed / was cancelled, or
+  (`second_look_guard`, `SECOND_LOOK_GUARD` true) `keys_grounded` finds a
+  backticked span that is no whole key (`has_key` over `loose` text) of
+  the narrowed sections or the system prompt - then the first refusal is
+  shown. One `Done` carries both generations' usage summed. No
+  `AgentEvent::System` line; one server-log line per second look. No
+  excerpts or `second_look = 0`: `stream_turn`, the old path event for
+  event. `has_key` / `keys_grounded` / `backticks` / `loose` are the one
+  matcher `kludge slm recall`'s `keys` and the chat dataset's miss test
+  use (kludge-core re-exports them).
 - `kludge_agents::aalpaca_lite` re-exports the vendored crate (feature
   `bundled-llm`) for callers that drive a model directly (`kludge slm
   bench`).
@@ -138,7 +164,16 @@ names the published model by default: the settings alone load nothing),
 session), `generation_never_runs_on_the_caller_thread`,
 `an_agents_own_model_overrides_the_config`,
 `the_status_line_names_the_state`,
-`the_previous_default_stands_in_until_the_default_is_installed`. The real model path is covered by
+`the_previous_default_stands_in_until_the_default_is_installed`; the second look over a `Scripted`
+generator (replies from a script, four characters a piece, every prompt
+recorded): `a_refusal_is_held_and_asked_again_with_fewer_excerpts`,
+`an_answer_streams_without_a_second_look`, `a_second_refusal_stands`,
+`a_refusal_without_excerpts_never_looks_again`,
+`the_guard_keeps_the_refusal_for_an_ungrounded_key` (and keeps a prose
+answer, a key of the system prompt), `second_look_zero_streams_as_before`,
+`the_refusal_prefix_and_the_key_matcher`; kludge-core's
+`help_corpus::tests::the_local_split_gives_the_packed_excerpts_back_in_order`
+packs real turns and checks the split. The real model path is covered by
 kludge-tab-git's role-walk tests on the tiny fixture GGUF.
 
 ## Model catalog + cost policy

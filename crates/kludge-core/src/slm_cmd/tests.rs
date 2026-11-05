@@ -579,6 +579,41 @@ fn the_shipped_slm_sets_parse() {
         }
         Err(e) => panic!("tools-eval.jsonl: {e}"),
     }
+    // The held-out absent set (help design 7): parsed as `--items` reads it
+    // with the three tools configured (a tool's item names no source), only
+    // features that do not exist, and no question near a training guide's,
+    // the question index's or another eval set's (token Jaccard < 0.8).
+    let absent_text = include_str!("../../../../docs/slm/absent-eval.jsonl");
+    let tools = sets::ToolsCorpus {
+        names: ["plyterm", "ermine", "tatami"].map(String::from).to_vec(),
+        ..Default::default()
+    };
+    let absent = sets::parse_chat_eval_in(absent_text, "absent-eval.jsonl", &tools).unwrap();
+    assert_eq!(absent.len(), 20);
+    assert_eq!(absent.iter().filter(|a| a.kind == "absent").count(), 10);
+    for t in ["plyterm", "ermine", "tatami"] {
+        assert!(absent.iter().filter(|a| a.kind == t).count() >= 3, "{t}");
+    }
+    assert!(absent.iter().all(|a| a.source.is_none()));
+    // Without the tools configured, a tool's item is refused.
+    assert!(sets::parse_chat_eval(absent_text, "absent-eval.jsonl").is_err());
+    let near = super::dataset_chat::NEAR_DUP;
+    for a in &absent {
+        for g in &guides {
+            assert!(sets::jaccard(&a.q, &g.q) < near, "{} ~ guide \"{}\"", a.q, g.q);
+        }
+        for c in &chat {
+            assert!(sets::jaccard(&a.q, &c.q) < near, "{} ~ chat-eval \"{}\"", a.q, c.q);
+        }
+    }
+    sets::parse_queries(crate::help_corpus::HELP_QUERIES, "help-queries.jsonl", &absent).unwrap();
+    if let Ok(text) = std::fs::read_to_string(docs.join("tools-eval.jsonl")) {
+        for t in sets::parse_tools_eval_shape(&text, "tools-eval.jsonl").unwrap() {
+            for a in &absent {
+                assert!(sets::jaccard(&a.q, &t.q) < near, "{} ~ tools-eval \"{}\"", a.q, t.q);
+            }
+        }
+    }
 }
 
 /// help-other-tools design 7: a tools set's items (a tool's name as the

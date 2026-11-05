@@ -53,6 +53,25 @@ pub const REPEAT_MIN: usize = 8;
 /// The longest.
 pub const REPEAT_MAX: usize = 48;
 
+/// The fixed refusal a local help turn is trained to give when its
+/// excerpts leave the answer out (`kludge slm dataset --set chat`'s
+/// target, and what the second look listens for).
+pub const NOT_COVERED: &str = "The excerpts I have don't cover that. Press `?` to search \
+kludge's key help, or see the guides (docs/guides/).";
+
+/// [`NOT_COVERED`] up to and including "cover that": a reply starting
+/// with it is the refusal.
+pub const REFUSAL_PREFIX: &str = "The excerpts I have don't cover that";
+
+/// The label the chat's help excerpt attachment starts with (`kludge
+/// reference (N excerpts, ~T tokens)`, kludge-core's `help_corpus`).
+pub const HELP_EXCERPTS_LABEL: &str = "kludge reference";
+
+/// What the second look's excerpt attachment starts with, in place of the
+/// first turn's intro.
+pub const SECOND_LOOK_INTRO: &str = "These excerpts are the best matches for the question. Answer \
+from them; if they do not answer it, say the excerpts don't cover it.\n\n";
+
 /// Who wrote a message of a local turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MsgRole {
@@ -735,6 +754,118 @@ pub fn user_message(
     user
 }
 
+/// Whether `reply` is the fixed refusal ([`REFUSAL_PREFIX`], leading
+/// whitespace ignored).
+pub fn is_refusal(reply: &str) -> bool {
+    reply.trim_start().starts_with(REFUSAL_PREFIX)
+}
+
+/// Whether an attachment label is the chat's help excerpts
+/// ([`HELP_EXCERPTS_LABEL`], alone or followed by ` (...)`).
+pub fn is_help_excerpts(label: &str) -> bool {
+    label
+        .strip_prefix(HELP_EXCERPTS_LABEL)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(" ("))
+}
+
+/// Whether `line` is an excerpt header: `--- <section> (<source>) ---`.
+fn is_excerpt_header(line: &str) -> bool {
+    line.len() > 8 && line.starts_with("--- ") && line.ends_with(") ---") && line.contains(" (")
+}
+
+/// The excerpts of a help attachment body, in order (best first, as
+/// packed): each `--- <section> (<source>) ---` header with its body, the
+/// trailing blank lines trimmed; the intro before the first header is
+/// dropped.
+pub fn excerpt_sections(text: &str) -> Vec<&str> {
+    let mut starts = Vec::new();
+    let mut at = 0;
+    for line in text.split_inclusive('\n') {
+        if is_excerpt_header(line.trim_end_matches(['\n', '\r'])) {
+            starts.push(at);
+        }
+        at += line.len();
+    }
+    starts
+        .iter()
+        .enumerate()
+        .map(|(k, &s)| {
+            let end = starts.get(k + 1).copied().unwrap_or(text.len());
+            text[s..end].trim_end()
+        })
+        .collect()
+}
+
+/// The excerpts of the best `n` sections: a section's parts (consecutive
+/// excerpts under one header, as the packer keeps them) count once.
+fn best_sections<'a>(excerpts: &[&'a str], n: usize) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut last: Option<&str> = None;
+    let mut sections = 0;
+    for e in excerpts {
+        let header = e.lines().next().unwrap_or("");
+        if last != Some(header) {
+            if sections == n {
+                break;
+            }
+            sections += 1;
+            last = Some(header);
+        }
+        out.push(*e);
+    }
+    out
+}
+
+/// The backticked spans of `text` (`` `zM` `` -> `zM`).
+pub fn backticks(text: &str) -> Vec<String> {
+    text.split('`')
+        .enumerate()
+        .filter(|(i, s)| i % 2 == 1 && !s.trim().is_empty())
+        .map(|(_, s)| s.to_string())
+        .collect()
+}
+
+/// Text as the key check compares it: runs of whitespace as one space (a
+/// table pads `auto_indent    = true`, a span wraps a line) and a table's
+/// escaped `\|` as `|`.
+pub fn loose(text: &str) -> String {
+    text.replace("\\|", "|")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether `text` holds `key` as a whole key: not inside a word (`s` is
+/// not in "stage", but is in `` `s/u` ``).
+pub fn has_key(text: &str, key: &str) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    let word = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    text.match_indices(key).any(|(i, _)| {
+        let before = text[..i].chars().next_back();
+        let after = text[i + key.len()..].chars().next();
+        let first = key.chars().next();
+        let last = key.chars().next_back();
+        // A boundary is needed only where the key itself is a word char.
+        (!word(first) || !word(before)) && (!word(last) || !word(after))
+    })
+}
+
+/// Whether every backticked span of `answer` (through [`loose`]) is a
+/// whole key ([`has_key`]) of one of `texts` (each already through
+/// [`loose`]); `None` when the answer names no key. `kludge slm recall`'s
+/// `keys`, the chat dataset's miss test and the second look's guard.
+pub fn keys_grounded(answer: &str, texts: &[&str]) -> Option<bool> {
+    let keys = backticks(answer);
+    (!keys.is_empty()).then(|| {
+        keys.iter().all(|k| {
+            let k = loose(k);
+            texts.iter().any(|t| has_key(t, &k))
+        })
+    })
+}
+
 /// Whether a prompt of `prompt` tokens leaves room for a `max_tokens`
 /// reply in a `window`-token K/V window; the refusal names the numbers.
 pub fn check_fits(prompt: usize, max_tokens: usize, window: usize) -> Result<(), String> {
@@ -766,6 +897,16 @@ impl AgentFactory for LocalFactory {
 
 /// A session whose turns run on `llm` with `settings` (the factory's,
 /// and tests' with a fake loader).
+///
+/// A help turn (one carrying the chat's excerpt attachment,
+/// [`is_help_excerpts`]) of an agent with `second_look > 0` holds its
+/// streamed text back while it could still be the fixed refusal
+/// ([`REFUSAL_PREFIX`]) and releases it the moment it diverges. A reply
+/// that is the refusal is asked again once over only the best
+/// `second_look` sections of the excerpts ([`SECOND_LOOK_INTRO`]); that
+/// answer is shown unless it refuses again or (`second_look_guard`) names
+/// a backticked key neither those sections nor the system prompt hold -
+/// then the refusal stands. Every other turn streams as it is generated.
 pub fn spawn_on(llm: Arc<LocalLlm>, settings: LocalSettings, cfg: &AgentConfig, rt: &Handle) -> Session {
     let (event_tx, event_rx) = std::sync::mpsc::channel::<AgentEvent>();
     let (user_tx, mut user_rx) = tokio::sync::mpsc::unbounded_channel::<UserMsg>();
@@ -774,6 +915,10 @@ pub fn spawn_on(llm: Arc<LocalLlm>, settings: LocalSettings, cfg: &AgentConfig, 
         max_tokens: settings.config.max_tokens.max(1),
         temperature: 0.0,
         seed: 0,
+    };
+    let look = SecondLook {
+        sections: cfg.second_look,
+        guard: cfg.second_look_guard,
     };
     let name = cfg.name.clone();
     rt.spawn(async move {
@@ -798,41 +943,37 @@ pub fn spawn_on(llm: Arc<LocalLlm>, settings: LocalSettings, cfg: &AgentConfig, 
                         let _ = event_tx.send(AgentEvent::Done { usage: None });
                         continue;
                     };
+                    let system = system_prompt.filter(|s| !s.trim().is_empty());
                     let user = user_message(&ctx, &attachments, &text);
-                    let mut messages = Vec::new();
-                    if let Some(sp) = system_prompt.filter(|s| !s.trim().is_empty()) {
-                        messages.push((MsgRole::System, sp));
-                    }
-                    messages.push((MsgRole::User, user));
-                    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-                    llm.submit(Turn {
+                    let mut generation = Generation {
+                        llm: &llm,
                         key,
-                        messages,
-                        params: params.clone(),
-                        cancel: cancel.clone(),
-                        tx,
-                    });
-                    while let Some(ev) = rx.recv().await {
-                        let done = matches!(ev, TurnEvent::Done(_));
-                        let out = match ev {
-                            TurnEvent::Token(t) => AgentEvent::Token(t),
-                            // A cut loop is a note, not a failure: the
-                            // text before it stands.
-                            TurnEvent::Notice(n) if n == REPEAT_STOPPED => AgentEvent::System(n),
-                            TurnEvent::Notice(n) => AgentEvent::Error(n),
-                            TurnEvent::Done(r) => AgentEvent::Done {
-                                usage: r.map(|r| Usage {
-                                    input_tokens: r.prompt_tokens as u32,
-                                    output_tokens: r.generated_tokens as u32,
-                                }),
-                            },
-                        };
-                        if event_tx.send(out).is_err() {
-                            return;
+                        params: &params,
+                        cancel: &cancel,
+                    };
+                    let excerpts = if look.sections > 0 {
+                        attachments.iter().position(|a| {
+                            matches!(a, kludge_tab_api::Attachment::Text { label, .. } if is_help_excerpts(label))
+                        })
+                    } else {
+                        None
+                    };
+                    let alive = match excerpts {
+                        None => stream_turn(&mut generation, turn_messages(&system, user), &event_tx).await,
+                        Some(at) => {
+                            let turn = HelpTurn {
+                                text: &text,
+                                ctx: &ctx,
+                                attachments: &attachments,
+                                at,
+                                system: &system,
+                                look,
+                            };
+                            help_turn(&mut generation, turn, user, &event_tx).await
                         }
-                        if done {
-                            break;
-                        }
+                    };
+                    if !alive {
+                        return;
                     }
                 }
             }
@@ -843,6 +984,268 @@ pub fn spawn_on(llm: Arc<LocalLlm>, settings: LocalSettings, cfg: &AgentConfig, 
         user_tx,
         event_rx,
     }
+}
+
+/// An agent's second-look settings (`[[agents]] second_look`,
+/// `second_look_guard`).
+#[derive(Clone, Copy, Debug)]
+struct SecondLook {
+    sections: usize,
+    guard: bool,
+}
+
+/// What every generation of one session turn shares.
+struct Generation<'a> {
+    llm: &'a Arc<LocalLlm>,
+    key: ModelKey,
+    params: &'a GenParams,
+    cancel: &'a Arc<AtomicBool>,
+}
+
+impl Generation<'_> {
+    /// Queue one generation of `messages`; its events come back on the
+    /// receiver.
+    fn submit(&mut self, messages: Vec<(MsgRole, String)>) -> tokio::sync::mpsc::UnboundedReceiver<TurnEvent> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        self.llm.submit(Turn {
+            key: self.key.clone(),
+            messages,
+            params: self.params.clone(),
+            cancel: self.cancel.clone(),
+            tx,
+        });
+        rx
+    }
+}
+
+/// A help turn's parts, for the second look.
+struct HelpTurn<'a> {
+    text: &'a str,
+    ctx: &'a Option<kludge_tab_api::ChatContext>,
+    attachments: &'a [kludge_tab_api::Attachment],
+    /// The excerpt attachment's index in `attachments`.
+    at: usize,
+    system: &'a Option<String>,
+    look: SecondLook,
+}
+
+fn turn_messages(system: &Option<String>, user: String) -> Vec<(MsgRole, String)> {
+    let mut messages = Vec::new();
+    if let Some(sp) = system {
+        messages.push((MsgRole::System, sp.clone()));
+    }
+    messages.push((MsgRole::User, user));
+    messages
+}
+
+/// A worker notice as the session forwards it: a cut loop is a note, not
+/// a failure (the text before it stands).
+fn notice_event(n: String) -> AgentEvent {
+    if n == REPEAT_STOPPED {
+        AgentEvent::System(n)
+    } else {
+        AgentEvent::Error(n)
+    }
+}
+
+/// The usage of a turn's generations, summed (`None` when none reported).
+fn usage_of(reports: &[&Option<GenReport>]) -> Option<Usage> {
+    let got: Vec<&GenReport> = reports.iter().filter_map(|r| r.as_ref()).collect();
+    (!got.is_empty()).then(|| Usage {
+        input_tokens: got.iter().map(|r| r.prompt_tokens as u32).sum(),
+        output_tokens: got.iter().map(|r| r.generated_tokens as u32).sum(),
+    })
+}
+
+/// One generation streamed as it comes (every turn without help excerpts,
+/// and every turn with `second_look = 0`). False when the session's
+/// receiver is gone.
+async fn stream_turn(
+    generation: &mut Generation<'_>,
+    messages: Vec<(MsgRole, String)>,
+    event_tx: &std::sync::mpsc::Sender<AgentEvent>,
+) -> bool {
+    let mut rx = generation.submit(messages);
+    while let Some(ev) = rx.recv().await {
+        let done = matches!(ev, TurnEvent::Done(_));
+        let out = match ev {
+            TurnEvent::Token(t) => AgentEvent::Token(t),
+            TurnEvent::Notice(n) => notice_event(n),
+            TurnEvent::Done(r) => AgentEvent::Done {
+                usage: usage_of(&[&r]),
+            },
+        };
+        if event_tx.send(out).is_err() {
+            return false;
+        }
+        if done {
+            break;
+        }
+    }
+    true
+}
+
+/// Holds a reply's pieces back while the text so far could still be the
+/// fixed refusal; the first piece that rules it out releases them.
+#[derive(Debug, Default)]
+struct RefusalHold {
+    held: String,
+    diverged: bool,
+}
+
+impl RefusalHold {
+    /// Take a piece: the text now safe to show (maybe empty).
+    fn push(&mut self, piece: &str) -> String {
+        if self.diverged {
+            return piece.to_string();
+        }
+        self.held.push_str(piece);
+        let so_far = self.held.trim_start();
+        if REFUSAL_PREFIX.starts_with(so_far) || so_far.starts_with(REFUSAL_PREFIX) {
+            return String::new();
+        }
+        self.diverged = true;
+        std::mem::take(&mut self.held)
+    }
+
+    /// Whether the reply held so far is the refusal.
+    fn is_refusal(&self) -> bool {
+        !self.diverged && is_refusal(&self.held)
+    }
+
+    /// Everything still held.
+    fn release(&mut self) -> String {
+        std::mem::take(&mut self.held)
+    }
+}
+
+/// Why a second look's answer was not shown (the refusal stood).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kept {
+    NoAnswer,
+    RefusedAgain,
+    Ungrounded,
+}
+
+/// A help turn: the first generation through a [`RefusalHold`]; a
+/// refusal gets the second look. False when the session's receiver is
+/// gone.
+async fn help_turn(
+    generation: &mut Generation<'_>,
+    turn: HelpTurn<'_>,
+    user: String,
+    event_tx: &std::sync::mpsc::Sender<AgentEvent>,
+) -> bool {
+    let send = |ev: AgentEvent| event_tx.send(ev).is_ok();
+    let mut rx = generation.submit(turn_messages(turn.system, user));
+    let mut hold = RefusalHold::default();
+    let mut first: Option<GenReport> = None;
+    // A notice (an error, a cut loop) means no clean refusal to look past.
+    let mut clean = true;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            TurnEvent::Token(t) => {
+                let out = hold.push(&t);
+                if !out.is_empty() && !send(AgentEvent::Token(out)) {
+                    return false;
+                }
+            }
+            TurnEvent::Notice(n) => {
+                clean = false;
+                let out = hold.release();
+                if !out.is_empty() && !send(AgentEvent::Token(out)) {
+                    return false;
+                }
+                if !send(notice_event(n)) {
+                    return false;
+                }
+            }
+            TurnEvent::Done(r) => {
+                first = r;
+                break;
+            }
+        }
+    }
+    let refused = clean && hold.is_refusal() && !generation.cancel.load(Ordering::Relaxed);
+    let refusal = hold.release();
+    let narrowed = match turn.attachments.get(turn.at) {
+        Some(kludge_tab_api::Attachment::Text { body, .. }) if refused => {
+            best_sections(&excerpt_sections(body), turn.look.sections)
+        }
+        _ => Vec::new(),
+    };
+    if narrowed.is_empty() {
+        if !refusal.is_empty() && !send(AgentEvent::Token(refusal)) {
+            return false;
+        }
+        return send(AgentEvent::Done {
+            usage: usage_of(&[&first]),
+        });
+    }
+
+    // The second look: the same system prompt, context and question, the
+    // excerpts cut to the best sections under their own intro.
+    let narrowed = narrowed
+        .iter()
+        .map(|s| format!("{s}\n"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut attachments = turn.attachments.to_vec();
+    if let kludge_tab_api::Attachment::Text { body, .. } = &mut attachments[turn.at] {
+        *body = format!("{SECOND_LOOK_INTRO}{narrowed}");
+    }
+    let user = user_message(turn.ctx, &attachments, turn.text);
+    let mut rx = generation.submit(turn_messages(turn.system, user));
+    let mut pieces: Vec<String> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    let mut failed = false;
+    let mut second: Option<GenReport> = None;
+    while let Some(ev) = rx.recv().await {
+        match ev {
+            TurnEvent::Token(t) => pieces.push(t),
+            TurnEvent::Notice(n) if n == REPEAT_STOPPED => notes.push(n),
+            TurnEvent::Notice(_) => failed = true,
+            TurnEvent::Done(r) => {
+                second = r;
+                break;
+            }
+        }
+    }
+    let answer = pieces.concat();
+    let system = loose(turn.system.as_deref().unwrap_or(""));
+    let kept = if failed || generation.cancel.load(Ordering::Relaxed) {
+        Some(Kept::NoAnswer)
+    } else if is_refusal(&answer) {
+        Some(Kept::RefusedAgain)
+    } else if turn.look.guard && keys_grounded(&answer, &[&loose(&narrowed), &system]) == Some(false) {
+        Some(Kept::Ungrounded)
+    } else {
+        None
+    };
+    match kept {
+        None => {
+            log("llm: second look answered");
+            for p in pieces {
+                if !send(AgentEvent::Token(p)) {
+                    return false;
+                }
+            }
+            for n in notes {
+                if !send(AgentEvent::System(n)) {
+                    return false;
+                }
+            }
+        }
+        Some(why) => {
+            log(&format!("llm: second look kept the refusal ({why:?})"));
+            if !send(AgentEvent::Token(refusal)) {
+                return false;
+            }
+        }
+    }
+    send(AgentEvent::Done {
+        usage: usage_of(&[&first, &second]),
+    })
 }
 
 fn log(msg: &str) {
@@ -1407,5 +1810,318 @@ mod tests {
         let v3 = install("llama3.2-3b-v3");
         assert_eq!(settings.key_for(&AgentConfig::default()).unwrap().path, v3);
         assert_eq!(settings.stand_in_for(), None);
+    }
+
+    // ---------------------------------------------- the second look
+
+    /// Replies with its script's next line, four characters a piece, and
+    /// records every prompt it was given.
+    struct Scripted {
+        replies: Arc<Mutex<std::collections::VecDeque<String>>>,
+        prompts: Arc<Mutex<Vec<Vec<(MsgRole, String)>>>>,
+    }
+
+    impl Generator for Scripted {
+        fn generate(
+            &mut self,
+            messages: &[(MsgRole, String)],
+            _: &GenParams,
+            on_token: &mut (dyn FnMut(&str) -> bool + Send),
+        ) -> Result<GenReport, String> {
+            self.prompts.lock().unwrap().push(messages.to_vec());
+            let reply = self.replies.lock().unwrap().pop_front().unwrap_or_default();
+            for p in pieces(&reply) {
+                if !on_token(&p) {
+                    break;
+                }
+            }
+            Ok(GenReport {
+                prompt_tokens: 10,
+                generated_tokens: 5,
+                ..Default::default()
+            })
+        }
+        fn resident_bytes(&self) -> u64 {
+            1
+        }
+        fn path_label(&self) -> &'static str {
+            "cpu"
+        }
+    }
+
+    /// `text` four characters a piece, as [`Scripted`] streams it.
+    fn pieces(text: &str) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        chars.chunks(4).map(|c| c.iter().collect()).collect()
+    }
+
+    struct LookRig {
+        llm: Arc<LocalLlm>,
+        prompts: Arc<Mutex<Vec<Vec<(MsgRole, String)>>>>,
+        dir: PathBuf,
+    }
+
+    impl Drop for LookRig {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn look_rig(tag: &str, replies: &[&str]) -> LookRig {
+        let dir = std::env::temp_dir().join(format!("kludge-local-{}-look-{tag}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("model.gguf"), b"not read by the fake").unwrap();
+        let replies = Arc::new(Mutex::new(replies.iter().map(|r| r.to_string()).collect()));
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let (r2, p2) = (replies.clone(), prompts.clone());
+        let loader: Loader = Arc::new(move |_k: &ModelKey| {
+            Ok(Box::new(Scripted {
+                replies: r2.clone(),
+                prompts: p2.clone(),
+            }) as Box<dyn Generator>)
+        });
+        LookRig {
+            llm: LocalLlm::new(loader, Arc::new(Instant::now), Duration::ZERO),
+            prompts,
+            dir,
+        }
+    }
+
+    const SECTION_A1: &str = "--- Git tab > Preview pane (ref) ---\n- `zM` - fold every hunk";
+    const SECTION_A2: &str = "--- Git tab > Preview pane (ref) ---\n- `zR` - open every hunk";
+    const SECTION_B: &str = "--- Folding (docs/guides/git.md) ---\nFolds close with `za`.";
+    const SECTION_C: &str = "--- Editor tab > LSP (ref) ---\n- `gd` - go to the definition";
+    const QUESTION: &str = "how do I fold all hunks";
+    const SYSTEM: &str = "You answer kludge questions. `?` opens the key help.";
+
+    /// The chat's excerpt attachment over sections A (two parts), B and C,
+    /// best first, as `help_corpus` packs it.
+    fn excerpt_attachment() -> kludge_tab_api::Attachment {
+        let body = format!(
+            "Excerpts from kludge's key reference and user guides, best first.\n\n{}",
+            [SECTION_A1, SECTION_A2, SECTION_B, SECTION_C]
+                .iter()
+                .map(|s| format!("{s}\n"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        kludge_tab_api::Attachment::Text {
+            label: format!("{HELP_EXCERPTS_LABEL} (4 excerpts, ~60 tokens)"),
+            body,
+        }
+    }
+
+    /// One turn of a local session over `r` (the agent tuned by `tune`):
+    /// its events, as `T:<text>` / `S:<note>` / `E:<error>` / `D:<in>/<out>`.
+    fn ask(
+        r: &LookRig,
+        tune: impl FnOnce(&mut AgentConfig),
+        attachments: Vec<kludge_tab_api::Attachment>,
+    ) -> Vec<String> {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let settings = LocalSettings {
+            config: LocalLlmConfig::default(),
+            models_dir: r.dir.clone(),
+        };
+        let mut cfg = AgentConfig {
+            name: "local".into(),
+            kind: "local".into(),
+            model: Some(r.dir.join("model.gguf").display().to_string()),
+            ..Default::default()
+        };
+        tune(&mut cfg);
+        let s = spawn_on(r.llm.clone(), settings, &cfg, rt.handle());
+        s.user_tx
+            .send(UserMsg::Prompt {
+                text: QUESTION.into(),
+                ctx: None,
+                attachments,
+                system_prompt: Some(SYSTEM.into()),
+            })
+            .unwrap();
+        let mut got = Vec::new();
+        while let Ok(ev) = s.event_rx.recv_timeout(Duration::from_secs(60)) {
+            let (line, done) = match ev {
+                AgentEvent::Token(t) => (format!("T:{t}"), false),
+                AgentEvent::System(n) => (format!("S:{n}"), false),
+                AgentEvent::Error(e) => (format!("E:{e}"), false),
+                AgentEvent::Done { usage } => (
+                    match usage {
+                        Some(u) => format!("D:{}/{}", u.input_tokens, u.output_tokens),
+                        None => "D:-".into(),
+                    },
+                    true,
+                ),
+            };
+            got.push(line);
+            if done {
+                break;
+            }
+        }
+        got
+    }
+
+    /// The shown text of a turn's events.
+    fn shown(events: &[String]) -> String {
+        events.iter().filter_map(|e| e.strip_prefix("T:")).collect()
+    }
+
+    /// The user message of generation `n`.
+    fn user_of(r: &LookRig, n: usize) -> String {
+        let prompts = r.prompts.lock().unwrap();
+        let (role, text) = prompts[n].last().unwrap().clone();
+        assert_eq!(role, MsgRole::User);
+        text
+    }
+
+    #[test]
+    fn a_refusal_is_held_and_asked_again_with_fewer_excerpts() {
+        let answer = "In the Preview pane, press `zM` to fold every hunk.";
+        let r = look_rig("again", &[NOT_COVERED, answer]);
+        let events = ask(&r, |_| {}, vec![excerpt_attachment()]);
+        // Only the answer is shown - never a refusal then a replacement -
+        // and one Done with both generations' usage.
+        assert_eq!(shown(&events), answer, "{events:?}");
+        assert_eq!(events.last().unwrap(), "D:20/10");
+        assert_eq!(events.iter().filter(|e| e.starts_with("D:")).count(), 1);
+        assert_eq!(r.prompts.lock().unwrap().len(), 2);
+        // The first prompt had every excerpt; the second only the best two
+        // sections (A's two parts count once), under the second-look
+        // intro, with the same system prompt and question.
+        let first = user_of(&r, 0);
+        assert!(first.contains(SECTION_C));
+        let second = user_of(&r, 1);
+        assert!(second.contains(SECOND_LOOK_INTRO), "{second}");
+        for s in [SECTION_A1, SECTION_A2, SECTION_B] {
+            assert!(second.contains(s), "{s} missing:\n{second}");
+        }
+        assert!(!second.contains(SECTION_C), "{second}");
+        assert!(!second.contains("Excerpts from kludge's"), "the first intro kept");
+        assert!(second.ends_with(QUESTION));
+        assert!(second.contains(&format!("[text | {HELP_EXCERPTS_LABEL} (4 excerpts")));
+        assert_eq!(r.prompts.lock().unwrap()[1][0], (MsgRole::System, SYSTEM.to_string()));
+        // `second_look = 1`: section A's parts alone.
+        let r = look_rig("again-one", &[NOT_COVERED, answer]);
+        let events = ask(&r, |c| c.second_look = 1, vec![excerpt_attachment()]);
+        assert_eq!(shown(&events), answer);
+        let second = user_of(&r, 1);
+        assert!(second.contains(SECTION_A1) && second.contains(SECTION_A2));
+        assert!(!second.contains(SECTION_B), "{second}");
+    }
+
+    #[test]
+    fn an_answer_streams_without_a_second_look() {
+        // Shares the refusal's first words, then leaves it: the held
+        // prefix goes out the moment it diverges, the rest as it comes.
+        let answer = "The excerpts say: press `zM` in the Preview pane.";
+        let r = look_rig("stream", &[answer]);
+        let events = ask(&r, |_| {}, vec![excerpt_attachment()]);
+        assert_eq!(shown(&events), answer);
+        assert_eq!(events.last().unwrap(), "D:10/5");
+        assert_eq!(r.prompts.lock().unwrap().len(), 1, "one generation");
+        let tokens = events.iter().filter(|e| e.starts_with("T:")).count();
+        assert!(tokens > 5, "streamed, not buffered: {events:?}");
+        // One that never looks like the refusal streams piece by piece.
+        let answer = "Press `zM` in the Preview pane.";
+        let r = look_rig("stream-plain", &[answer]);
+        let events = ask(&r, |_| {}, vec![excerpt_attachment()]);
+        let want: Vec<String> = pieces(answer).iter().map(|p| format!("T:{p}")).collect();
+        assert_eq!(events[..events.len() - 1], want[..]);
+    }
+
+    #[test]
+    fn a_second_refusal_stands() {
+        let r = look_rig("twice", &[NOT_COVERED, NOT_COVERED]);
+        let events = ask(&r, |_| {}, vec![excerpt_attachment()]);
+        assert_eq!(shown(&events), NOT_COVERED);
+        assert_eq!(events.last().unwrap(), "D:20/10");
+        assert_eq!(r.prompts.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_refusal_without_excerpts_never_looks_again() {
+        // No help attachment (a Git draft, a turn with only a file): one
+        // generation, the refusal streamed as it comes.
+        let r = look_rig("no-excerpts", &[NOT_COVERED, "never asked"]);
+        let file = kludge_tab_api::Attachment::Text {
+            label: "selection | a.py:1-3".into(),
+            body: "def f(): pass".into(),
+        };
+        let events = ask(&r, |_| {}, vec![file]);
+        let mut want: Vec<String> = pieces(NOT_COVERED).iter().map(|p| format!("T:{p}")).collect();
+        want.push("D:10/5".into());
+        assert_eq!(events, want);
+        assert_eq!(r.prompts.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_guard_keeps_the_refusal_for_an_ungrounded_key() {
+        // `gx` is in no excerpt and not in the system prompt.
+        let invented = "Press `gx` to open it.";
+        let r = look_rig("guard", &[NOT_COVERED, invented]);
+        assert_eq!(shown(&ask(&r, |_| {}, vec![excerpt_attachment()])), NOT_COVERED);
+        // `gd` was in the first excerpts, not in the best two sections.
+        let dropped = "Press `gd` to go to it.";
+        let r = look_rig("guard-dropped", &[NOT_COVERED, dropped]);
+        assert_eq!(shown(&ask(&r, |_| {}, vec![excerpt_attachment()])), NOT_COVERED);
+        // Guard off: the second look's answer stands as it is.
+        let r = look_rig("guard-off", &[NOT_COVERED, invented]);
+        let off = ask(&r, |c| c.second_look_guard = false, vec![excerpt_attachment()]);
+        assert_eq!(shown(&off), invented);
+        // A prose answer with no backticks is kept.
+        let prose = "kludge has no Jupyter support; the Files tab opens files.";
+        let r = look_rig("guard-prose", &[NOT_COVERED, prose]);
+        assert_eq!(shown(&ask(&r, |_| {}, vec![excerpt_attachment()])), prose);
+        // A key the system prompt holds is grounded too.
+        let system_key = "Press `?` to search the key help.";
+        let r = look_rig("guard-system", &[NOT_COVERED, system_key]);
+        assert_eq!(shown(&ask(&r, |_| {}, vec![excerpt_attachment()])), system_key);
+    }
+
+    #[test]
+    fn second_look_zero_streams_as_before() {
+        // `second_look = 0` is the turn as it was: every piece of the
+        // refusal as generated, one Done, one generation.
+        let r = look_rig("zero", &[NOT_COVERED, "never asked"]);
+        let events = ask(&r, |c| c.second_look = 0, vec![excerpt_attachment()]);
+        let mut want: Vec<String> = pieces(NOT_COVERED).iter().map(|p| format!("T:{p}")).collect();
+        want.push("D:10/5".into());
+        assert_eq!(events, want);
+        assert_eq!(r.prompts.lock().unwrap().len(), 1);
+        // And an answer the same.
+        let answer = "Press `zM` in the Preview pane.";
+        let r = look_rig("zero-answer", &[answer]);
+        let events = ask(&r, |c| c.second_look = 0, vec![excerpt_attachment()]);
+        let mut want: Vec<String> = pieces(answer).iter().map(|p| format!("T:{p}")).collect();
+        want.push("D:10/5".into());
+        assert_eq!(events, want);
+    }
+
+    #[test]
+    fn the_refusal_prefix_and_the_key_matcher() {
+        assert!(NOT_COVERED.starts_with(REFUSAL_PREFIX));
+        assert!(REFUSAL_PREFIX.ends_with("cover that"));
+        assert!(is_refusal(&format!("  {NOT_COVERED}")));
+        assert!(!is_refusal("The excerpts say otherwise."));
+        // Sections split at their headers, the intro dropped, a section's
+        // parts counted once.
+        let kludge_tab_api::Attachment::Text { body, .. } = excerpt_attachment() else {
+            panic!()
+        };
+        let all = excerpt_sections(&body);
+        assert_eq!(all, [SECTION_A1, SECTION_A2, SECTION_B, SECTION_C]);
+        assert_eq!(best_sections(&all, 1), [SECTION_A1, SECTION_A2]);
+        assert_eq!(best_sections(&all, 3), all);
+        assert!(excerpt_sections("no headers here\n--- not one ---\n").is_empty());
+        // Whole keys only; a span is loosened before it is looked for.
+        assert_eq!(keys_grounded("no keys", &["anything"]), None);
+        assert_eq!(keys_grounded("`s` stages", &["stage the hunk"]), Some(false));
+        assert_eq!(keys_grounded("`s` stages", &["`s/u` - stage"]), Some(true));
+        assert_eq!(keys_grounded("`a  b`", &[&loose("x a\n b y")]), Some(true));
+        assert_eq!(keys_grounded("`zM` and `zR`", &["zM", "zR here"]), Some(true));
     }
 }
