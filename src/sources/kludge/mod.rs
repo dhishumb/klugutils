@@ -81,6 +81,17 @@
 //! progress, a vector search's fallback rows (`"vectors": false`) tagged
 //! `text` in place of a score.
 //!
+//! 3.14.3: Kludge 6.12.0. `http history show` masks secrets itself
+//! (headers keep their scheme, JSON fields their place): an HTTP source's
+//! entry shows Kludge's masks hidden, `Ctrl+e` fetches it again with
+//! `--reveal` (masked again on leaving or hiding) and `Ctrl+c` copies the
+//! revealed entry, kept out of the clipboard history; Pluck masks the
+//! entry itself only for an older Kludge. The `Ask:` row's hint names the
+//! agent (`kludge ask --dry-run --json`, once a minute at most, off the UI
+//! thread; no retrieval, no model call) or says up front that there is
+//! none. A code source's own `root` opens it, with `kg roots` the
+//! fallback.
+//!
 //! The tree is an arena of nodes; a row's `id` is its node's index, so a
 //! detail view, a copy or a key can find what the row stands for.
 
@@ -687,6 +698,9 @@ enum DetailState {
     Ready(String, bool),
     /// Text in pieces (a `kg` verb's stderr dim below its stdout).
     Spans(Vec<Span>, bool),
+    /// `http history show` as Kludge 6.12.0 masked it (its masks secret
+    /// spans): `Ctrl+e` fetches it with `--reveal`.
+    Masked(Vec<Span>, bool),
     Failed(String),
     /// A `db get` answer (the whole value; the view shows `CAP` of it).
     Value(parse::DbValue),
@@ -781,13 +795,17 @@ enum Payload {
     Text(Result<(String, bool), String>),
     /// A detail in pieces (a `kg` verb's stdout, then its stderr dim).
     Spans(Result<(Vec<Span>, bool), String>),
+    /// `http history show`: its pieces, truncated, and whether Kludge
+    /// masked it (6.12.0).
+    History(Result<(Vec<Span>, bool, bool), String>),
     /// A search's hits and its stderr note; why a vector search's answer
     /// is empty or partial (`Hits::why`).
     Hits(
         Result<(Vec<parse::Scored>, Option<String>), String>,
         Option<String>,
     ),
-    AskVerb(bool),
+    /// Whether this Kludge has `ask`, and its dry run's plan (6.12.0).
+    AskVerb(bool, Option<Result<parse::AskPlan, String>>),
     Status(String),
     /// Tokens fetched (by preset prefix); `copied`: one, for `Ctrl+c`.
     Tokens {
@@ -917,10 +935,16 @@ pub struct KludgeSource {
     checked: Checked,
     /// The `kludge embeddings check` node (`Item::EmbedCheck`).
     check: usize,
-    /// Whether this Kludge has `ask` (None: not known yet), and whether
-    /// it was asked.
+    /// Whether this Kludge has `ask` (None: not known yet), and when it
+    /// was asked (again once `FRESH` is over: the config may change).
     ask_verb: Option<bool>,
-    ask_asked: bool,
+    ask_asked: Option<Instant>,
+    /// What `ask --dry-run --json` said (6.12.0): the agent an ask would
+    /// use, or why there is none. None: not known, or an older Kludge.
+    ask_plan: Option<Result<parse::AskPlan, String>>,
+    /// This Kludge answered a dry run, so it is 6.12.0 or newer: it masks
+    /// `http history show` itself, and Pluck does not.
+    masks_history: bool,
     /// An answer's sources (by question), once its run ended.
     answers: HashMap<String, Vec<Found>>,
     /// Each question's `Ask: <q>` row (one node per question, made as it
@@ -1161,9 +1185,34 @@ fn run_spans(o: Output) -> (Vec<Span>, bool) {
     (spans, o.truncated)
 }
 
-/// `http history show <id>` (an answer's HTTP source, 3.14.0) as a send's
-/// run view draws it: a header or JSON field that holds a secret hidden
-/// until `Ctrl+e` (the history keeps responses as they came).
+/// `http history show <id>` (an answer's HTTP source, 3.14.0): its
+/// pieces, truncated, and whether Kludge masked it. Kludge 6.12.0 masks
+/// it itself (`masks`, or its stderr says so): each of its masks a secret
+/// span, `masked by Kludge` dim below, nothing hidden by Pluck. An older
+/// Kludge as a send's run view draws it (`history_spans`).
+fn history_view(o: Output, masks: bool) -> (Vec<Span>, bool, bool) {
+    if parse::history_masked(&o.stderr) {
+        let mut spans = Vec::new();
+        for (i, piece) in parse::strip_ansi(&o.text).split(KLUDGE_MASK).enumerate() {
+            if i > 0 {
+                spans.push(Span::secret(KLUDGE_MASK));
+            }
+            spans.push(Span::plain(piece));
+        }
+        spans.push(Span::dim("\nmasked by Kludge\n"));
+        return (spans, o.truncated, true);
+    }
+    if masks {
+        let (text, truncated) = text_of(o);
+        return (vec![Span::plain(text)], truncated, false);
+    }
+    let (spans, truncated) = history_spans(o);
+    (spans, truncated, false)
+}
+
+/// `http history show <id>` from a Kludge before 6.12.0 as a send's run
+/// view draws it: a header or JSON field that holds a secret hidden until
+/// `Ctrl+e` (that history keeps responses as they came).
 fn history_spans(o: Output) -> (Vec<Span>, bool) {
     let mut spans = Vec::new();
     for line in parse::strip_ansi(&o.text).lines() {
@@ -1239,7 +1288,9 @@ impl KludgeSource {
             checked: Arc::new(Mutex::new(None)),
             check: 0,
             ask_verb: None,
-            ask_asked: false,
+            ask_asked: None,
+            ask_plan: None,
+            masks_history: false,
             answers: HashMap::new(),
             ask_nodes: HashMap::new(),
             last_answer: None,
@@ -1404,6 +1455,8 @@ impl KludgeSource {
             // Everything loads again; answers on their way are dropped.
             self.stale.clear();
             self.answers.clear();
+            // Another profile may pick another agent.
+            self.ask_asked = None;
         }
         self.details.clear();
         for q in self.queries.values() {
@@ -1596,7 +1649,19 @@ impl KludgeSource {
                         }
                     }
                 }
-                (Target::AskVerb, Payload::AskVerb(known)) => self.ask_verb = Some(known),
+                (Target::AskVerb, Payload::AskVerb(known, plan)) => {
+                    self.ask_verb = Some(known);
+                    self.masks_history |= plan.is_some();
+                    self.ask_plan = plan;
+                }
+                (Target::Detail(id), Payload::History(r)) => {
+                    let st = match r {
+                        Ok((spans, trunc, true)) => DetailState::Masked(spans, trunc),
+                        Ok((spans, trunc, false)) => DetailState::Spans(spans, trunc),
+                        Err(e) => DetailState::Failed(e),
+                    };
+                    self.details.insert(id, st);
+                }
                 (Target::Detail(id), Payload::Spans(r)) => {
                     let st = match r {
                         Ok((spans, trunc)) => DetailState::Spans(spans, trunc),
@@ -2217,15 +2282,26 @@ impl KludgeSource {
         });
     }
 
-    /// Ask once per run whether this Kludge has `ask` (`ask --help`: 6.10.0
-    /// prints its usage, an older one says `unknown argument "ask"`).
+    /// Ask whether this Kludge has `ask`, and which agent would answer
+    /// (once a minute at most, on a thread). `ask --dry-run --json`
+    /// (6.12.0) names the agent, or says there is none, with no retrieval
+    /// and no model call; a Kludge that refuses the flag is asked `ask
+    /// --help` (6.10.0 prints its usage, an older one says `unknown
+    /// argument "ask"`).
     fn ask_verb_known(&mut self, wake: &Waker) {
-        if self.ask_asked {
+        if self.ask_asked.is_some_and(|t| t.elapsed() < FRESH) {
             return;
         }
-        self.ask_asked = true;
-        let args = vec!["ask".to_string(), "--help".to_string()];
+        self.ask_asked = Some(Instant::now());
+        let mut dry: Vec<String> = ["ask", "--dry-run", "--json"].map(String::from).to_vec();
+        dry.extend(self.pflag());
         self.spawn(Target::AskVerb, wake, move |r| {
+            // Exit 1 with no agent: its `error` line is the answer.
+            let (_, out) = cli::answer(&TOOL, r, &dry, LIST_TIMEOUT, None);
+            if let Some(plan) = out.ok().and_then(|o| parse::ask_plan(&o.text)) {
+                return Payload::AskVerb(true, Some(plan));
+            }
+            let args = vec!["ask".to_string(), "--help".to_string()];
             let t = Instant::now();
             let (code, out) = r.run(&args, LIST_TIMEOUT, None);
             say!(
@@ -2236,10 +2312,26 @@ impl KludgeSource {
             let said = match out {
                 Ok(o) => format!("{}{}", o.text, o.stderr),
                 Err(Failure::Exit(e)) => e,
-                Err(_) => return Payload::AskVerb(false),
+                Err(_) => return Payload::AskVerb(false, None),
             };
-            Payload::AskVerb(parse::ask_known(&said))
+            Payload::AskVerb(parse::ask_known(&said), None)
         });
+    }
+
+    /// The `Ask:` row's hint: the agent the dry run named, or why there
+    /// is none (an ask would fail the same way), else what it does.
+    fn ask_hint(&self) -> String {
+        match &self.ask_plan {
+            Some(Ok(p)) => format!(
+                "Enter: ask {} from your notes, code and HTTP history",
+                p.agent
+            ),
+            Some(Err(m)) if m.starts_with("no agent configured") => {
+                "no agent configured: set [search] ask_agent (kludge config edit)".into()
+            }
+            Some(Err(m)) => parse::ask_failure(m),
+            None => "Enter: Kludge's agent answers from your notes, code and HTTP history".into(),
+        }
     }
 
     /// A DB table's level: its first page at once, then a page for the
@@ -2413,6 +2505,7 @@ impl KludgeSource {
             Item::EnvKey {
                 profile, part, key, ..
             } => self.env_hint(profile, part, key),
+            Item::Answer { .. } => self.ask_hint(),
             _ => node.hint.clone(),
         };
         // A leaf (or a collection) with a run says how it is going.
@@ -3960,11 +4053,13 @@ impl Source for KludgeSource {
                     text: t.clone(),
                     truncated: *trunc,
                 },
-                Some(DetailState::Spans(spans, trunc)) => Body::Rich {
-                    spans: spans.clone(),
-                    truncated: *trunc,
-                    run: None,
-                },
+                Some(DetailState::Spans(spans, trunc) | DetailState::Masked(spans, trunc)) => {
+                    Body::Rich {
+                        spans: spans.clone(),
+                        truncated: *trunc,
+                        run: None,
+                    }
+                }
                 Some(DetailState::Failed(e)) => Body::Failed(e.clone()),
                 Some(DetailState::Value(v)) => value_body(v, self.revealed == Some(id)),
             },
@@ -4102,6 +4197,7 @@ impl Source for KludgeSource {
         let mut s3 = false;
         let kg_verb = matches!(node.item, Item::Run { .. });
         let history = matches!(node.item, Item::History { .. });
+        let masks = self.masks_history;
         let args = match &node.item {
             Item::Request { path } => {
                 let mut a = s(&["http", "show", path]);
@@ -4150,7 +4246,7 @@ impl Source for KludgeSource {
                 return Payload::Spans(out.map(run_spans));
             }
             if history {
-                return Payload::Spans(out.map(history_spans));
+                return Payload::History(out.map(|o| history_view(o, masks)));
             }
             Payload::Text(out.and_then(|o| {
                 if s3 {
@@ -4201,13 +4297,18 @@ impl Source for KludgeSource {
         }
     }
 
-    /// A request (`http show` masks it), or a DB value Kludge masked.
+    /// A request (`http show` masks it), a history entry or a DB value
+    /// Kludge masked.
     fn can_reveal(&self, id: u64) -> bool {
         if id & (ERROR_ID | RUN_ID) != 0 {
             return false;
         }
         match self.node_of(id).map(|n| &n.item) {
             Some(Item::Request { .. }) => true,
+            Some(Item::History { .. }) => {
+                self.revealed == Some(id)
+                    || matches!(self.details.get(&id), Some(DetailState::Masked(..)))
+            }
             Some(Item::DbRow { .. }) => {
                 self.revealed == Some(id)
                     || matches!(self.details.get(&id), Some(DetailState::Value(v)) if v.masked)
@@ -4216,8 +4317,9 @@ impl Source for KludgeSource {
         }
     }
 
-    /// `http show` masks secrets itself: revealed, it runs again with
-    /// `--reveal` (kept until the view closes or is hidden again).
+    /// `http show` and 6.12.0's `http history show` mask secrets
+    /// themselves: revealed, they run again with `--reveal` (kept until the
+    /// view closes or is hidden again).
     fn reveal(&mut self, id: u64, on: bool, wake: &Waker) {
         if !self.can_reveal(id) {
             return;
@@ -4240,7 +4342,7 @@ impl Source for KludgeSource {
             });
             return;
         }
-        let Some(args) = self.reveal_args(id) else {
+        let Some((args, _)) = self.reveal_args(id) else {
             return;
         };
         self.details.insert(key, DetailState::Loading);
@@ -4250,8 +4352,8 @@ impl Source for KludgeSource {
     }
 
     /// The token view copies the token; `http show` copies the request
-    /// revealed (fetched when it is not here). Through the copy that
-    /// history skips.
+    /// revealed, a history entry Kludge masked the entry revealed (fetched
+    /// when it is not here). Through the copy that history skips.
     fn copy_detail(&mut self, id: u64, wake: &Waker) -> Option<String> {
         let n = self.node_index(id)?;
         if let Item::DbRow { table, key, .. } = &self.nodes[n].item
@@ -4282,24 +4384,24 @@ impl Source for KludgeSource {
         if !self.can_reveal(id) {
             return None;
         }
+        let (args, what) = self.reveal_args(id)?;
         if let Some(DetailState::Ready(t, _)) = self.details.get(&(REVEAL_ID | id)) {
             return Some(match crate::paste::copy_text(t, false) {
-                Ok(()) => "copied the request (revealed)".into(),
+                Ok(()) => format!("copied the {what} (revealed)"),
                 Err(e) => e,
             });
         }
-        let args = self.reveal_args(id)?;
         self.spawn(Target::Status, wake, move |r| {
             Payload::Status(
                 match call(r, &args, LIST_TIMEOUT, None)
                     .and_then(|o| crate::paste::copy_text(&text_of(o).0, false))
                 {
-                    Ok(()) => "copied the request (revealed)".into(),
+                    Ok(()) => format!("copied the {what} (revealed)"),
                     Err(e) => e.lines().next().unwrap_or("").to_string(),
                 },
             )
         });
-        Some("fetching the request…".into())
+        Some(format!("fetching the {what}…"))
     }
 
     fn detail_keys(&self, id: u64) -> Vec<String> {
@@ -4394,17 +4496,23 @@ impl KludgeSource {
             })
     }
 
-    /// `http show <path> --reveal` for request row `id`.
-    fn reveal_args(&self, id: u64) -> Option<Vec<String>> {
-        let Item::Request { path } = &self.node_of(id)?.item else {
-            return None;
-        };
-        let mut a: Vec<String> = ["http", "show", path, "--reveal"]
-            .iter()
-            .map(|x| x.to_string())
-            .collect();
-        a.extend(self.pflag());
-        Some(a)
+    /// `http show <path> --reveal` for request row `id`, `http history
+    /// show <id> --reveal` for a history entry; and what it is, for the
+    /// footer.
+    fn reveal_args(&self, id: u64) -> Option<(Vec<String>, &'static str)> {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        match &self.node_of(id)?.item {
+            Item::Request { path } => {
+                let mut a = s(&["http", "show", path, "--reveal"]);
+                a.extend(self.pflag());
+                Some((a, "request"))
+            }
+            Item::History { id } => Some((
+                s(&["http", "history", "show", id, "--reveal"]),
+                "history entry",
+            )),
+            _ => None,
+        }
     }
 }
 

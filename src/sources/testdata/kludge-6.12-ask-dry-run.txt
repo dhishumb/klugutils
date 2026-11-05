@@ -1,0 +1,4 @@
+agent     echo (kind echo, from [search] ask_agent)
+embedder  ollama nomic-embed-text
+budget    2000 tokens
+k         code 8  notes 6  http 3

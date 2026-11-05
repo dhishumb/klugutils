@@ -1,0 +1,12 @@
+{"type":"text","text":"GET /ping answers "}
+{"type":"text","text":"pong [1][4]; "}
+{"type":"text","text":"fibonacci adds the two numbers before it [2][3]."}
+{"type":"source","kind":"note","ref":"Ping endpoint","score":0.0328}
+{"type":"source","kind":"note","ref":"Fibonacci notes","score":0.0323}
+{"type":"source","kind":"code","ref":"fakeproj:main.py:1-5  fibonacci","root":"/tmp/pluck-scratch/code/fakeproj","score":0.6524}
+{"type":"source","kind":"code","ref":"fakeproj:main.py:8-9  ping","root":"/tmp/pluck-scratch/code/fakeproj","score":0.6262}
+{"type":"source","kind":"code","ref":"fakeproj:settings_fake.py:4-4  API_URL","root":"/tmp/pluck-scratch/code/fakeproj","score":0.4446}
+{"type":"source","kind":"code","ref":"fakeproj:settings_fake.py:3-3  PORT","root":"/tmp/pluck-scratch/code/fakeproj","score":0.4299}
+{"type":"source","kind":"code","ref":"fakeproj:settings_fake.py:1-2  DEBUG","root":"/tmp/pluck-scratch/code/fakeproj","score":0.4157}
+{"type":"source","kind":"http","ref":"GET http://127.0.0.1:18081/ping  #1793855605773628","score":0.0}
+{"type":"done","agent":"echo"}

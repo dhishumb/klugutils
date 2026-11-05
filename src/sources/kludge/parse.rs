@@ -34,6 +34,12 @@
 //! store: `server status --json` idle, re-embedding and off, `embeddings
 //! check --json` while the server re-embeds, the searches' fallback rows
 //! (`"vectors": false`), `db list` during a re-embed.
+//! 3.14.3: Kludge 6.12.0 on a scratch store (fake secrets, sends to a
+//! throwaway localhost server): `http history show` masked and revealed
+//! (text and JSON), the list's masked snippets, `http show`, `ask
+//! --dry-run --json` (ok, chat default, no agent, missing agent) and its
+//! plain form, `config export`'s stderr, an ask whose code sources carry
+//! `root`.
 
 use std::collections::BTreeMap;
 
@@ -1091,11 +1097,13 @@ pub enum AskEvent {
 /// (then two spaces and the symbol), or `<METHOD> <masked url>` (then two
 /// spaces and `#<history id>`). `score` is a cosine for code only: a
 /// note's is the neighbourhood's fused score (~0.016), an HTTP row's 0.
+/// `root` (6.12.0, code only): the indexed root's absolute path.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AskSource {
     pub kind: String,
     pub reference: String,
     pub score: Option<f64>,
+    pub root: Option<String>,
 }
 
 impl AskSource {
@@ -1117,6 +1125,7 @@ pub fn ask_event(line: &str) -> Option<AskEvent> {
             kind: s("kind").unwrap_or_default(),
             reference: s("ref")?,
             score: v.get("score").and_then(Value::as_f64),
+            root: s("root").filter(|r| !r.is_empty()),
         })),
         "done" => Some(AskEvent::Done { agent: s("agent") }),
         "error" => Some(AskEvent::Error(s("message").unwrap_or_default())),
@@ -1147,8 +1156,9 @@ pub fn http_ref_id(reference: &str) -> Option<&str> {
 /// A source of an answer as a row to open, tagged with its kind and (code
 /// only) its score: a note (`notes show <title>`: Kludge matches the title
 /// first), code as a code search hit (Enter its lines, `Ctrl+Enter` the
-/// file at its line in Kludge; `roots` are `kg roots`' paths, whose last
-/// part is the ref's root name), an HTTP source its history entry (`http
+/// file at its line in Kludge; its root is the source's own `root`
+/// (6.12.0), else the one of `roots`, `kg roots`' paths, whose last part
+/// is the ref's root name), an HTTP source its history entry (`http
 /// history show <id>`). A code ref under no known root, or a ref Pluck
 /// cannot read, is a row whose detail says so.
 pub fn ask_source(src: &AskSource, roots: &[String]) -> Scored {
@@ -1164,9 +1174,15 @@ pub fn ask_source(src: &AskSource, roots: &[String]) -> Scored {
         },
         "code" => match code_ref(r) {
             Some((name, path, line, symbol)) => {
-                let root = roots
-                    .iter()
-                    .find(|root| repo_name(root) == name)
+                let root = src
+                    .root
+                    .as_deref()
+                    .or_else(|| {
+                        roots
+                            .iter()
+                            .find(|root| repo_name(root) == name)
+                            .map(String::as_str)
+                    })
                     .map(|root| root.trim_end_matches('/'));
                 match (root, symbol) {
                     (Some(root), _) => Item::Hit {
@@ -1220,6 +1236,61 @@ pub fn ask_failure(message: &str) -> String {
     } else {
         m.to_string()
     }
+}
+
+/// The agent `kludge ask --dry-run --json` (Kludge 6.12.0) says an ask
+/// would use: its name, kind (`echo`, `ollama`, …) and where it was
+/// chosen (`--agent`, `[search] ask_agent` or `chat default`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct AskPlan {
+    pub agent: String,
+    pub kind: String,
+    pub source: String,
+}
+
+impl AskPlan {
+    /// `aalpaca, ollama, from chat default`.
+    pub fn words(&self) -> String {
+        format!("{}, {}, from {}", self.agent, self.kind, self.source)
+    }
+}
+
+/// `kludge ask --dry-run --json` (6.12.0): one `plan` line (`{"type":
+/// "plan", "agent": {kind, name, source}, "embedder", "budget", "k"}`,
+/// exit 0), or with no agent an `error` line alone (exit 1): Some(Err) with
+/// Kludge's message. None when it gave neither: a Kludge before 6.12.0
+/// refuses the flag (`ask: unknown flag`, exit 2) or has no `ask`.
+pub fn ask_plan(text: &str) -> Option<Result<AskPlan, String>> {
+    text.lines().find_map(|line| {
+        let v: Value = serde_json::from_str(line.trim()).ok()?;
+        match v.get("type")?.as_str()? {
+            "plan" => {
+                let a = v.get("agent")?;
+                let s = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_string);
+                Some(Ok(AskPlan {
+                    agent: s("name")?,
+                    kind: s("kind").unwrap_or_default(),
+                    source: s("source").unwrap_or_default(),
+                }))
+            }
+            "error" => Some(Err(v
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string())),
+            _ => None,
+        }
+    })
+}
+
+/// Whether `http history`'s stderr says Kludge masked secrets in what it
+/// printed (6.12.0: `http history: secret values masked (--reveal shows
+/// them)`); a note, never an error.
+pub fn history_masked(stderr: &str) -> bool {
+    strip_ansi(stderr).lines().any(|l| {
+        l.trim_start()
+            .starts_with("http history: secret values masked")
+    })
 }
 
 /// `[search] ask_agent` in a Kludge config document (TOML; `config export
@@ -3072,6 +3143,7 @@ mod tests {
             kind: "http".into(),
             reference: "GET http://h/x".into(),
             score: Some(0.0),
+            root: None,
         };
         assert!(matches!(
             ask_source(&s, &[]).row.item,
@@ -3266,6 +3338,148 @@ mod tests {
         assert_eq!(
             d[0].hint,
             "0 rows  0 B  (dropped, llama3.2:1b, re-embedding 0/302)"
+        );
+    }
+
+    // ───────── 3.14.3: Kludge 6.12.0 (scratch store, real output) ─────────
+
+    #[test]
+    fn a_6_12_code_source_carries_its_root_and_opens_without_kg_roots() {
+        let ev: Vec<AskEvent> = include_str!("../testdata/kludge-6.12-ask.jsonl")
+            .lines()
+            .filter_map(ask_event)
+            .collect();
+        assert_eq!(ev.len(), 12, "every line read");
+        let AskEvent::Source(code) = &ev[5] else {
+            panic!("{:?}", ev[5])
+        };
+        assert_eq!(
+            code.root.as_deref(),
+            Some("/tmp/pluck-scratch/code/fakeproj")
+        );
+        // Notes and HTTP sources have none.
+        let none: Vec<_> = ev
+            .iter()
+            .filter_map(|e| match e {
+                AskEvent::Source(s) if s.kind != "code" => Some(s.root.is_none()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(none, [true, true, true]);
+        // No `kg roots` needed: the source's own root.
+        match ask_source(code, &[]).row.item {
+            Item::Hit {
+                file, line, show, ..
+            } => {
+                assert_eq!(file, "/tmp/pluck-scratch/code/fakeproj/main.py");
+                assert_eq!(line, 1);
+                assert_eq!(show.as_deref(), Some("fakeproj:main.py#fibonacci"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // It wins over a listed root of the same name.
+        let other = ["/elsewhere/fakeproj".to_string()];
+        assert!(matches!(
+            ask_source(code, &other).row.item,
+            Item::Hit { file, .. } if file.starts_with("/tmp/pluck-scratch/")
+        ));
+    }
+
+    #[test]
+    fn ask_dry_run_names_the_agent_or_says_why_there_is_none() {
+        let ok = ask_plan(include_str!("../testdata/kludge-6.12-ask-dry-run.jsonl"));
+        let plan = ok.unwrap().unwrap();
+        assert_eq!(
+            plan,
+            AskPlan {
+                agent: "echo".into(),
+                kind: "echo".into(),
+                source: "[search] ask_agent".into()
+            }
+        );
+        assert_eq!(plan.words(), "echo, echo, from [search] ask_agent");
+        let default = ask_plan(include_str!(
+            "../testdata/kludge-6.12-ask-dry-run-chat-default.jsonl"
+        ));
+        assert_eq!(default.unwrap().unwrap().source, "chat default");
+        assert_eq!(
+            ask_plan(include_str!(
+                "../testdata/kludge-6.12-ask-dry-run-no-agent.jsonl"
+            )),
+            Some(Err(
+                "no agent configured: set [search] ask_agent or add an [[agents]] entry".into()
+            ))
+        );
+        assert_eq!(
+            ask_plan(include_str!(
+                "../testdata/kludge-6.12-ask-dry-run-missing-agent.jsonl"
+            )),
+            Some(Err("no agent `x` in [[agents]] ([search] ask_agent)".into()))
+        );
+        // The plain form, 6.10.0's refusal and an older Kludge: no plan.
+        assert_eq!(
+            ask_plan(include_str!("../testdata/kludge-6.12-ask-dry-run.txt")),
+            None
+        );
+        assert_eq!(
+            ask_plan(include_str!("../testdata/kludge-ask-usage.txt")),
+            None
+        );
+        assert_eq!(
+            ask_plan(include_str!("../testdata/kludge-old-ask.txt")),
+            None
+        );
+    }
+
+    #[test]
+    fn history_show_6_12_masks_itself_and_says_so_on_stderr() {
+        let masked = include_str!("../testdata/kludge-6.12-history-show.txt");
+        let revealed = include_str!("../testdata/kludge-6.12-history-show-reveal.txt");
+        assert!(history_masked(include_str!(
+            "../testdata/kludge-6.12-history-show-stderr.txt"
+        )));
+        assert!(!history_masked(""));
+        assert!(!history_masked(
+            "profile local: secret values masked (--reveal shows them)"
+        ));
+        // Headers keep their scheme, JSON fields their place; the fake
+        // secrets are only in the revealed one.
+        for fake in [
+            "fake-token-123",
+            "fake-cookie-222",
+            "fake-body-pass-333",
+            "fake-resp-token-456",
+            "fake-pass-789",
+            "fake-session-abc",
+            "fake-resp-key-321",
+        ] {
+            assert!(!masked.contains(fake) && revealed.contains(fake), "{fake}");
+        }
+        assert!(masked.contains("Authorization: Bearer ********\n"));
+        assert_eq!(
+            masked.lines().count(),
+            revealed.lines().count(),
+            "layout kept"
+        );
+        // The JSON says it too: `masked` on show and on each list row.
+        let show: Value =
+            serde_json::from_str(include_str!("../testdata/kludge-6.12-history-show.json"))
+                .unwrap();
+        assert_eq!(show["masked"], true);
+        let list: Vec<Value> =
+            serde_json::from_str(include_str!("../testdata/kludge-6.12-history.json")).unwrap();
+        assert!(
+            list.iter().all(|r| r["masked"] == true
+                && !r["snippet"].as_str().unwrap().contains("fake-resp-token"))
+        );
+        // 6.12.0's `http show` no longer masks an empty value; Cookie is
+        // masked.
+        let show = include_str!("../testdata/kludge-6.12-http-show.txt");
+        assert!(show.contains("X-Session-Token: \n") && show.contains("Cookie: ********\n"));
+        assert_eq!(
+            secret_span("X-Session-Token: "),
+            None,
+            "Pluck never masked it"
         );
     }
 }

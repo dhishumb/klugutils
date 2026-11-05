@@ -86,6 +86,25 @@ const ASK_NOTHING_STDERR: &str = include_str!("../testdata/kludge-ask-nothing-st
 const ASK_FALLBACK_STDERR: &str = include_str!("../testdata/kludge-ask-fallback-stderr.txt");
 const ASK_ROOTS: &str = include_str!("../testdata/kludge-6.10-kg-roots.json");
 const CONFIG_SEARCH: &str = include_str!("../testdata/kludge-config-search.toml");
+// Kludge 6.12.0 on a scratch store (fake secrets, a localhost server):
+// `http history show` masked and revealed, `ask --dry-run --json`, an
+// ask whose code sources carry their root.
+const HISTORY_612: &str = include_str!("../testdata/kludge-6.12-history-show.txt");
+const HISTORY_612_STDERR: &str = include_str!("../testdata/kludge-6.12-history-show-stderr.txt");
+const HISTORY_612_REVEAL: &str = include_str!("../testdata/kludge-6.12-history-show-reveal.txt");
+const ASK_612: &str = include_str!("../testdata/kludge-6.12-ask.jsonl");
+pub const DRY_612: (&str, &str) = (
+    include_str!("../testdata/kludge-6.12-ask-dry-run.jsonl"),
+    "",
+);
+pub const DRY_612_NO_AGENT: (&str, &str) = (
+    include_str!("../testdata/kludge-6.12-ask-dry-run-no-agent.jsonl"),
+    include_str!("../testdata/kludge-6.12-ask-dry-run-no-agent-stderr.txt"),
+);
+pub const DRY_612_MISSING: (&str, &str) = (
+    include_str!("../testdata/kludge-6.12-ask-dry-run-missing-agent.jsonl"),
+    include_str!("../testdata/kludge-6.12-ask-dry-run-missing-agent-stderr.txt"),
+);
 // Kludge 6.11.0 on a scratch store: the server's JSON status, a check
 // while it re-embeds, the searches' fallback rows.
 const STATUS_611: &str = include_str!("../testdata/kludge-6.11-server-status.json");
@@ -179,6 +198,11 @@ pub struct Fake {
     pub check: Mutex<CheckMode>,
     /// What `server status` says.
     pub status: Mutex<&'static str>,
+    /// Kludge 6.12.0: what `ask --dry-run --json` prints (stdout, stderr;
+    /// exit 1 with an `error` line); it masks `http history show` and
+    /// its code sources carry `root`. None: 6.10.0, which refuses the
+    /// flag.
+    pub v612: Mutex<Option<(&'static str, &'static str)>>,
 }
 
 impl Fake {
@@ -339,7 +363,8 @@ impl Runner for Fake {
         if a.starts_with(&["ask", "-"]) && !self.old_ask.load(Ordering::Relaxed) {
             self.calls.lock().unwrap().push(args.to_vec());
             let q = input.map(String::from_utf8_lossy).unwrap_or_default();
-            return ask_answer(q.trim(), cancel);
+            let v612 = self.v612.lock().unwrap().is_some();
+            return ask_answer(q.trim(), cancel, v612);
         }
         self.run(args, timeout, cancel)
     }
@@ -537,6 +562,17 @@ impl Runner for Fake {
                 "python/main.py:20-28\n",
             ),
             ["ask", ..] if !ask => usage(1, OLD_ASK),
+            ["ask", "--dry-run", ..] if self.v612.lock().unwrap().is_some() => {
+                let (out, err) = self.v612.lock().unwrap().unwrap();
+                (
+                    Some(if err.is_empty() { 0 } else { 1 }),
+                    Ok(Output {
+                        text: out.to_string(),
+                        truncated: false,
+                        stderr: err.to_string(),
+                    }),
+                )
+            }
             ["ask", "--help"] => ok(ASK_HELP),
             // A question on the command line, not on stdin.
             ["ask", ..] => usage(2, ASK_USAGE),
@@ -583,6 +619,13 @@ impl Runner for Fake {
                     ok(st)
                 }
             }
+            ["http", "history", "show", _, "--reveal"] => ok(HISTORY_612_REVEAL),
+            // 6.12.0 masks it and says so on stderr; an older Kludge
+            // prints it as it came.
+            ["http", "history", "show", _] if self.v612.lock().unwrap().is_some() => {
+                noted(HISTORY_612, HISTORY_612_STDERR)
+            }
+            ["http", "history", "show", _] => ok(HISTORY_612_REVEAL),
             ["http", "show", path, "--reveal", ..] => ok(&format!("GET {path} with secrets")),
             ["http", "show", path, ..] => ok(&format!("GET {path}")),
             // Kludge prints its help on stderr.
@@ -603,8 +646,13 @@ impl Runner for Fake {
 /// `kludge ask - --json` with `q` on stdin, as 6.10.0 answers: `no
 /// agent` fails (exit 1, the `error` event and `ask: …` on stderr),
 /// `nothing` and `fallback` carry Kludge's stderr notes, `hold on` waits to
-/// be stopped (2 s), anything else is the answer.
-fn ask_answer(q: &str, cancel: Option<&AtomicBool>) -> (Option<i32>, Result<Output, Failure>) {
+/// be stopped (2 s), anything else is the answer (`v612`: 6.12.0's, its
+/// code sources with their root).
+fn ask_answer(
+    q: &str,
+    cancel: Option<&AtomicBool>,
+    v612: bool,
+) -> (Option<i32>, Result<Output, Failure>) {
     let out = |code: i32, text: &str, stderr: &str| {
         (
             Some(code),
@@ -630,6 +678,7 @@ fn ask_answer(q: &str, cancel: Option<&AtomicBool>) -> (Option<i32>, Result<Outp
             }
             out(0, ASK_JSONL, "")
         }
+        _ if v612 => out(0, ASK_612, ""),
         _ => out(0, ASK_JSONL, ""),
     }
 }
@@ -650,6 +699,7 @@ pub fn fake_kludge(old: bool) -> (KludgeSource, Arc<Fake>) {
         unindexed: AtomicBool::new(false),
         check: Mutex::new(CheckMode::None),
         status: Mutex::new(STATUS_NOT_RUNNING),
+        v612: Mutex::new(None),
     });
     let mut k = KludgeSource::with_runner(f.clone(), PathBuf::from("/x/kludge"));
     k.debounce_scale = 0.1;
@@ -3665,6 +3715,7 @@ fn the_ask_row_runs_kludge_ask_on_stdin_and_its_sources_become_rows() {
         kind: "code".into(),
         reference: r.into(),
         score: Some(0.5),
+        root: None,
     };
     let item = |r: &str| parse::ask_source(&src(r), &roots).row.item;
     assert_eq!(
@@ -3761,6 +3812,220 @@ fn an_ask_says_why_it_failed_and_shows_kludges_notes_dim() {
         "(Ask: needs a newer Kludge (update Kludge))"
     );
     assert!(!t.iter().any(|r| r.starts_with("Ask: main")));
+}
+
+// ───────── 3.14.3: Kludge 6.12.0 ─────────
+
+/// The fake secrets the 6.12.0 history fixtures hold (revealed only).
+const FAKE_612_SECRETS: [&str; 7] = [
+    "fake-token-123",
+    "fake-cookie-222",
+    "fake-body-pass-333",
+    "fake-resp-token-456",
+    "fake-pass-789",
+    "fake-session-abc",
+    "fake-resp-key-321",
+];
+
+/// Ask `q` on Ask Kludge… and wait for the answer; the rows after.
+fn asked(k: &mut KludgeSource, q: &str) -> Vec<Row> {
+    let ask = [k.ask_child().unwrap()];
+    let rows = searched(k, &ask, q);
+    let Action::Kludge(Op::Run(n)) = k.activate(&rows[0]) else {
+        panic!("Enter asks")
+    };
+    let id = k.start_run(n, &waker()).unwrap();
+    finished(k, id);
+    k.rows_at(&ask, 0, q)
+}
+
+/// The row whose text is `text`.
+fn row_named<'a>(rows: &'a [Row], text: &str) -> &'a Row {
+    rows.iter()
+        .find(|r| texts(std::slice::from_ref(r))[0] == text)
+        .unwrap_or_else(|| panic!("no row {text:?} in {:?}", texts(rows)))
+}
+
+#[test]
+fn a_6_12_history_entry_shows_kludges_masks_and_ctrl_e_fetches_it_revealed() {
+    let (mut k, f) = fake();
+    *f.v612.lock().unwrap() = Some(DRY_612);
+    let rows = asked(&mut k, "what does ping answer");
+    let http = row_named(&rows, "GET http://127.0.0.1:18081/ping  #1793855605773628");
+    let id = id_of(http);
+    k.open_detail(id, &waker());
+    let d = loaded(&mut k, id);
+    assert_eq!(
+        called(&f, ["http", "history"]),
+        ["http", "history", "show", "1793855605773628"]
+    );
+    // Kludge's masks drawn hidden, `masked by Kludge` dim below; the
+    // stderr line is a note, not an error, and not shown again.
+    assert!(d.body.has_secret());
+    let looks = shown(&d);
+    assert!(
+        looks.contains("Authorization: Bearer ••••••••\n"),
+        "{looks}"
+    );
+    assert!(looks.contains("\"password\": \"••••••••\""), "{looks}");
+    assert!(looks.ends_with("\nmasked by Kludge\n"));
+    assert!(!looks.contains("secret values masked"));
+    assert!(
+        !FAKE_612_SECRETS.iter().any(|s| looks.contains(s)),
+        "{looks}"
+    );
+    // Every secret span is Kludge's mask: Pluck hid nothing of its own.
+    assert!(
+        spans(&d)
+            .iter()
+            .filter(|s| s.secret)
+            .all(|s| s.text == KLUDGE_MASK)
+    );
+    assert_eq!(spans(&d).iter().filter(|s| s.secret).count(), 7);
+    // Ctrl+e: `--reveal`, the title says so.
+    assert!(k.can_reveal(id));
+    k.reveal(id, true, &waker());
+    let d = loaded(&mut k, id);
+    assert_eq!(
+        d.title,
+        "GET http://127.0.0.1:18081/ping  #1793855605773628 (revealed)"
+    );
+    assert_eq!(
+        called(&f, ["http", "history"]),
+        ["http", "history", "show", "1793855605773628", "--reveal"]
+    );
+    assert!(body_text(&d.body).contains("Authorization: Bearer fake-token-123\n"));
+    // Ctrl+c copies the revealed entry (through the copy history skips).
+    assert_eq!(
+        k.reveal_args(id),
+        Some((
+            args(&["http", "history", "show", "1793855605773628", "--reveal"]),
+            "history entry"
+        ))
+    );
+    // Ctrl+e again, or leaving: masked again, the revealed text gone.
+    k.reveal(id, false, &waker());
+    assert!(shown(&k.detail(id).unwrap()).contains("Bearer ••••••••"));
+    k.reveal(id, true, &waker());
+    loaded(&mut k, id);
+    k.close_detail(id);
+    assert!(!k.details.contains_key(&(REVEAL_ID | id)));
+    let text = body_text(&k.detail(id).unwrap().body);
+    assert!(!FAKE_612_SECRETS.iter().any(|s| text.contains(s)));
+}
+
+#[test]
+fn an_older_kludges_history_entry_is_still_masked_by_pluck() {
+    // 6.10.0: no dry run, the entry as it came; Pluck hides what looks
+    // secret and the panel reveals it (nothing to fetch).
+    let (mut k, f) = fake();
+    let rows = asked(&mut k, "what does ping answer");
+    let http = row_named(&rows, "GET http://127.0.0.1:18080/ping  #1793849043217181");
+    let id = id_of(http);
+    k.open_detail(id, &waker());
+    let d = loaded(&mut k, id);
+    let looks = shown(&d);
+    assert!(!looks.contains("fake-token-123") && !looks.contains("fake-pass-789"));
+    assert!(!looks.contains("masked by Kludge"));
+    assert!(
+        body_text(&d.body).contains("Bearer fake-token-123"),
+        "the real text"
+    );
+    assert!(!k.can_reveal(id), "the panel reveals its spans");
+    assert_eq!(k.reveal_args(id).map(|a| a.1), Some("history entry"));
+    assert!(calls_of(&f, ["ask", "--dry-run"]).len() == 1);
+    assert!(
+        calls_of(&f, ["ask", "--help"]).len() == 1,
+        "asked as before"
+    );
+    // 6.12.0 when the entry has nothing secret: no stderr line, and
+    // nothing hidden by Pluck either.
+    let o = Output {
+        text: "GET http://h/x\nx-api-key: abc\n".into(),
+        truncated: false,
+        stderr: String::new(),
+    };
+    let (spans, _, masked) = history_view(o.clone(), true);
+    assert!(!masked && spans.iter().all(|s| !s.secret));
+    let (spans, _, masked) = history_view(o, false);
+    assert!(!masked && spans.iter().any(|s| s.secret && s.text == "abc"));
+}
+
+#[test]
+fn a_6_12_code_source_opens_by_its_own_root_with_no_kg_roots_call() {
+    let (mut k, f) = fake();
+    *f.v612.lock().unwrap() = Some(DRY_612);
+    let rows = asked(&mut k, "how is fib done");
+    assert!(calls_of(&f, ["kg", "roots"]).is_empty(), "no kg roots");
+    let code = row_named(&rows, "fakeproj:main.py:1-5  fibonacci");
+    assert_eq!(
+        k.ctrl_enter(id_of(code)),
+        Some(Op::Pick(vec![
+            k.bin.to_string_lossy().into_owned(),
+            "/tmp/pluck-scratch/code/fakeproj/main.py:1".into()
+        ]))
+    );
+    // 6.10.0's sources (no root): `kg roots` as before.
+    let (mut k, f) = fake();
+    *f.roots.lock().unwrap() = ASK_ROOTS;
+    asked(&mut k, "how is fib done");
+    assert_eq!(calls_of(&f, ["kg", "roots"]).len(), 1);
+}
+
+#[test]
+fn the_ask_rows_hint_names_the_agent_or_says_there_is_none() {
+    let hint = |dry: Option<(&'static str, &'static str)>| {
+        let (mut k, f) = fake();
+        *f.v612.lock().unwrap() = dry;
+        let ask = [k.ask_child().unwrap()];
+        searched(&mut k, &ask, "fib");
+        let t = Instant::now();
+        while k.ask_verb.is_none() && t.elapsed() < Duration::from_secs(2) {
+            k.receive();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let rows = k.rows_at(&ask, 0, "fib");
+        // The dry run once, never a real ask (Enter alone asks).
+        assert!(calls_of(&f, ["ask", "-"]).is_empty());
+        assert_eq!(calls_of(&f, ["ask", "--dry-run"]).len(), 1);
+        (hint_of(&rows[0]), k.masks_history)
+    };
+    assert_eq!(
+        hint(Some(DRY_612)),
+        (
+            "Enter: ask echo from your notes, code and HTTP history".into(),
+            true
+        )
+    );
+    assert_eq!(
+        hint(Some(DRY_612_NO_AGENT)),
+        (
+            "no agent configured: set [search] ask_agent (kludge config edit)".into(),
+            true
+        )
+    );
+    assert_eq!(
+        hint(Some(DRY_612_MISSING)),
+        (
+            "no agent `x` in [[agents]] ([search] ask_agent)".into(),
+            true
+        )
+    );
+    // 6.10.0 refuses the flag: the hint as before, Pluck masks history.
+    assert_eq!(
+        hint(None),
+        (
+            "Enter: Kludge's agent answers from your notes, code and HTTP history".into(),
+            false
+        )
+    );
+    // Asked again only once a minute: more typing asks no more.
+    let (mut k, f) = fake();
+    *f.v612.lock().unwrap() = Some(DRY_612);
+    let ask = [k.ask_child().unwrap()];
+    searched(&mut k, &ask, "fib");
+    searched(&mut k, &ask, "fibonacci");
+    assert_eq!(calls_of(&f, ["ask", "--dry-run"]).len(), 1);
 }
 
 #[test]
@@ -3981,7 +4246,12 @@ fn kludge_6_11_status_json_a_reembedding_check_and_text_fallback_rows() {
 fn the_doctor_says_whether_ask_is_there_and_which_agent_answers() {
     let (_, f) = fake();
     let r = doctor::ask(&*f, None);
-    assert!(r.starts_with("$ kludge ask --help\n  exit 0 in "), "{r}");
+    // 6.10.0 refuses `--dry-run`: `ask --help` and the config, as before.
+    assert!(
+        r.starts_with("$ kludge ask --dry-run --json\n  exit 2 in "),
+        "{r}"
+    );
+    assert!(r.contains("\n$ kludge ask --help\n  exit 0 in "), "{r}");
     assert!(
         r.ends_with("  ask: available (agent: the chat's default; [search] ask_agent is empty)\n"),
         "{r}"
@@ -3997,6 +4267,34 @@ fn the_doctor_says_whether_ask_is_there_and_which_agent_answers() {
     f.old_ask.store(true, Ordering::Relaxed);
     let r = doctor::ask(&*f, None);
     assert!(r.ends_with(&format!("  ask: {NEEDS_NEWER}\n")), "{r}");
+    // 6.12.0: the dry run alone, no TOML read.
+    for (dry, line) in [
+        (
+            DRY_612,
+            "  ask: available (agent echo, echo, from [search] ask_agent)\n",
+        ),
+        (
+            DRY_612_NO_AGENT,
+            "  ask: no agent configured: set [search] ask_agent or add an [[agents]] entry \
+             (kludge config edit)\n",
+        ),
+        (
+            DRY_612_MISSING,
+            "  ask: no agent `x` in [[agents]] ([search] ask_agent)\n",
+        ),
+    ] {
+        let (_, f) = fake();
+        *f.v612.lock().unwrap() = Some(dry);
+        let r = doctor::ask(&*f, None);
+        assert!(
+            r.starts_with("$ kludge ask --dry-run --json\n  exit "),
+            "{r}"
+        );
+        assert!(r.ends_with(line), "{r}");
+        assert!(calls_of(&f, ["ask", "--help"]).is_empty());
+        assert!(calls_of(&f, ["config", "export"]).is_empty());
+        assert!(calls_of(&f, ["ask", "-"]).is_empty(), "no real ask");
+    }
 }
 
 /// 3.12.1: `pluck doctor kludge` and Check Kludge add the embeddings
@@ -4180,20 +4478,30 @@ fn kludge_live_scratch_ask() {
     settle(&mut k, &[], "", |k| k.active.is_some());
     let ask = [k.ask_child().unwrap()];
     let t = Instant::now();
-    let rows = loop {
+    loop {
         let rows = searched(&mut k, &ask, &q);
         if !texts(&rows).iter().any(|r| r.contains("searching"))
             || t.elapsed() > Duration::from_secs(30)
         {
-            break rows;
+            break;
         }
-    };
+    }
+    // The dry run (6.12.0) lands off the UI thread: the hint follows.
+    let t2 = Instant::now();
+    while k.ask_verb.is_none() && t2.elapsed() < Duration::from_secs(5) {
+        k.receive();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let rows = k.rows_at(&ask, 0, &q);
     eprintln!(
-        "ask kludge… in {} ms: first row {:?}, keys {:?}, ask --help known: {:?}",
+        "ask kludge… in {} ms: first row {:?}, keys {:?}, ask known: {:?}, hint {:?}, \
+         Kludge masks history: {}",
         t.elapsed().as_millis(),
         texts(&rows)[0].starts_with("Ask: "),
         k.keys(&rows[0]),
-        k.ask_verb
+        k.ask_verb,
+        hint_of(&rows[0]),
+        k.masks_history
     );
     let Action::Kludge(Op::Run(n)) = k.activate(&rows[0]) else {
         panic!("Enter asks: {:?}", k.activate(&rows[0]))
@@ -4260,6 +4568,7 @@ fn kludge_live_scratch_ask() {
         }
         let Row::Node { id, .. } = r else { continue };
         let item = &k.nodes[*id as usize].item;
+        let history = matches!(item, Item::History { .. });
         let what = match item {
             Item::Hit {
                 file, line, show, ..
@@ -4293,6 +4602,49 @@ fn kludge_live_scratch_ask() {
                 body_text(&b).len(),
                 b.has_secret()
             );
+            // A history entry Kludge masked (6.12.0): its masks, then
+            // Ctrl+e and Ctrl+c (the clipboard only in an isolated run).
+            if history {
+                let masks = match &b {
+                    Body::Rich { spans, .. } => spans
+                        .iter()
+                        .filter(|s| s.secret && s.text == KLUDGE_MASK)
+                        .count(),
+                    _ => 0,
+                };
+                let hid = *id;
+                eprintln!(
+                    "      Kludge's masks: {masks}, Ctrl+e fetches it: {}",
+                    k.can_reveal(hid)
+                );
+                if k.can_reveal(hid) {
+                    k.reveal(hid, true, &waker());
+                    let t = Instant::now();
+                    let shown = loop {
+                        k.receive();
+                        let d = k.detail(hid).unwrap();
+                        if d.body != Body::Loading || t.elapsed() > Duration::from_secs(10) {
+                            break d;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    };
+                    let text = body_text(&shown.body);
+                    eprintln!(
+                        "      revealed: {:?}, {} chars, Kludge's mask left: {}",
+                        shown.title.ends_with("(revealed)"),
+                        text.len(),
+                        text.contains(KLUDGE_MASK)
+                    );
+                    if crate::store::isolated() {
+                        eprintln!("      Ctrl+c: {:?}", k.copy_detail(hid, &waker()));
+                    }
+                    k.close_detail(hid);
+                    eprintln!(
+                        "      closed: revealed text dropped: {}",
+                        !k.details.contains_key(&(REVEAL_ID | hid))
+                    );
+                }
+            }
         }
     }
     // A second question, stopped as soon as it runs.

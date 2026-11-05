@@ -21,6 +21,11 @@
 //! the file `KLUDGE_CONFIG_PATH` names, else from `kludge config export
 //! config` (only that key is kept). A real ask is never run: it is a
 //! model call.
+//!
+//! 3.14.3: `kludge ask --dry-run --json` (Kludge 6.12.0) first: `ask:
+//! available (agent <name>, <kind>, from <source>)`, or Kludge's reason
+//! there is none. It retrieves nothing and calls no model. The `ask
+//! --help` and TOML reading above is the fallback for 6.10.0 and 6.11.0.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -124,9 +129,44 @@ pub fn report_with(runner: Option<&dyn Runner>, bin: Option<&Path>, where_: &str
     out
 }
 
-/// `kludge ask --help`: whether this Kludge has `ask`, and which agent
-/// answers when that is cheap to know.
+/// `kludge ask --dry-run --json` (6.12.0), else `kludge ask --help`:
+/// whether this Kludge has `ask`, and which agent answers when that is
+/// cheap to know. Never a real ask.
 pub(super) fn ask(r: &dyn Runner, config_path: Option<&std::ffi::OsStr>) -> String {
+    let args = ["ask", "--dry-run", "--json"].map(String::from);
+    let t = Instant::now();
+    let (code, res) = cli::answer(&TOOL, r, &args, LIST_TIMEOUT, None);
+    let ms = t.elapsed().as_millis();
+    let mut out = "$ kludge ask --dry-run --json\n".to_string();
+    match res {
+        Ok(o) => {
+            let code = code.map_or("none".to_string(), |c| c.to_string());
+            out.push_str(&format!("  exit {code} in {ms} ms\n"));
+            match parse::ask_plan(&o.text) {
+                Some(Ok(plan)) => {
+                    out.push_str(&format!("  ask: available (agent {})\n", plan.words()));
+                    return out;
+                }
+                Some(Err(m)) => {
+                    out.push_str(&format!("  ask: {}\n", parse::ask_failure(&m)));
+                    return out;
+                }
+                // An older Kludge: what it has, below.
+                None => {}
+            }
+        }
+        Err(f) => {
+            out.push_str(&not_run(&f, LIST_TIMEOUT));
+            return out;
+        }
+    }
+    out.push_str(&ask_help(r, config_path));
+    out
+}
+
+/// Before 6.12.0: `kludge ask --help`, and the agent from the config
+/// (the file `KLUDGE_CONFIG_PATH` names, else `config export config`).
+fn ask_help(r: &dyn Runner, config_path: Option<&std::ffi::OsStr>) -> String {
     let args = ["ask", "--help"].map(String::from);
     let t = Instant::now();
     let (code, res) = cli::answer(&TOOL, r, &args, LIST_TIMEOUT, None);

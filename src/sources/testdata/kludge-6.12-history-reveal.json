@@ -1,0 +1,54 @@
+[
+  {
+    "elapsed_ms": 0,
+    "id": 1793855674749014,
+    "masked": false,
+    "method": "GET",
+    "profile": "local",
+    "request": "pmscratch/search",
+    "size_bytes": 149,
+    "snippet": "...true, \"[access_token]\": \"fake-resp-token-456\", \"user\": { \"name\": \"fake-user\", \"password...",
+    "status": 200,
+    "time": "2026-11-05 05:14",
+    "url": "http://127.0.0.1:18082/search"
+  },
+  {
+    "elapsed_ms": 1,
+    "id": 1793855645920072,
+    "masked": false,
+    "method": "POST",
+    "profile": "local",
+    "request": "scratch/login2",
+    "size_bytes": 149,
+    "snippet": "...true, \"[access_token]\": \"fake-resp-token-456\", \"user\": { \"name\": \"fake-user\", \"password...",
+    "status": 200,
+    "time": "2026-11-05 05:14",
+    "url": "http://127.0.0.1:18082/login"
+  },
+  {
+    "elapsed_ms": 0,
+    "id": 1793855605773628,
+    "masked": false,
+    "method": "GET",
+    "profile": "local",
+    "request": "scratch/ping",
+    "size_bytes": 149,
+    "snippet": "...true, \"[access_token]\": \"fake-resp-token-456\", \"user\": { \"name\": \"fake-user\", \"password...",
+    "status": 200,
+    "time": "2026-11-05 05:13",
+    "url": "http://127.0.0.1:18081/ping"
+  },
+  {
+    "elapsed_ms": 0,
+    "id": 1793855605755165,
+    "masked": false,
+    "method": "POST",
+    "profile": "local",
+    "request": "scratch/login",
+    "size_bytes": 149,
+    "snippet": "...true, \"[access_token]\": \"fake-resp-token-456\", \"user\": { \"name\": \"fake-user\", \"password...",
+    "status": 200,
+    "time": "2026-11-05 05:13",
+    "url": "http://127.0.0.1:18081/login"
+  }
+]

@@ -10,6 +10,9 @@
 //! sources, the agent, Kludge's error. Its log line has the exit code,
 //! the time, the sources per kind and the agent, never the question, the
 //! answer, a source or Kludge's stderr.
+//!
+//! 3.14.3: a 6.12.0 code source carries its root's path (`root`), so
+//! `kg roots` is asked only for one that does not.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -106,8 +109,9 @@ pub(super) struct AskOut {
     /// Kludge's `error` event (the last line of a failed ask).
     pub(super) error: Option<String>,
     pub(super) done: bool,
-    /// `kg roots`' paths (asked at the end when a source is code): what a
-    /// code ref's root name stands for.
+    /// `kg roots`' paths (asked at the end when a code source has no
+    /// `root` of its own, before 6.12.0): what a code ref's root name
+    /// stands for.
     pub(super) roots: Vec<String>,
 }
 
@@ -245,12 +249,14 @@ pub(super) fn run_thread(
     let took = t.elapsed();
     let verb = verb_of(args);
     let ms = took.as_millis();
-    // A code source names its root by name: `kg roots` says where it is.
+    // A code source names its root by name: `kg roots` says where it is,
+    // unless Kludge gave its path (`root`, 6.12.0).
     if kind == RunKind::Ask {
-        let code = lock(out)
-            .ask
-            .as_ref()
-            .is_some_and(|a| a.sources.iter().any(|s| s.kind == "code"));
+        let code = lock(out).ask.as_ref().is_some_and(|a| {
+            a.sources
+                .iter()
+                .any(|s| s.kind == "code" && s.root.is_none())
+        });
         if code {
             let roots = ["kg", "roots", "--json"].map(String::from);
             let found = call(r, &roots, LIST_TIMEOUT, None)
