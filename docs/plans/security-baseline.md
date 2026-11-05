@@ -39,7 +39,11 @@ key or PEM file in the home directory, files other users can read.
 - **Key.** 32 random bytes per product, made once, stored as a macOS
   Keychain generic password: service `dev.dhishumb.<product>`, account
   `db-key`, accessible `WhenUnlockedThisDeviceOnly` (never iCloud
-  synced). No key file on disk. The Keychain item's ACL trusts the
+  synced). Where that needs the data-protection keychain and an
+  entitlement a self-signed binary cannot have, the item goes in the
+  login keychain instead (never iCloud synced; its ACL trusts only the
+  product's signed binaries, so any other process gets a password
+  prompt). No key file on disk. The Keychain item's ACL trusts the
   product's binaries, so each product signs with its own **stable**
   self-signed identity (`<product>-codesign`, made once by the existing
   `scripts/codesign-lib.sh` pattern; Pluck, Ply and Tatami already do),
