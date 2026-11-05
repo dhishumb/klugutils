@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.18.2] — 2026-11-05
+
 ### Fixed
 
 - Processes Ermine started stayed behind as zombies (`<defunct>` in `ps`). A detached one,

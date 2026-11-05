@@ -9,6 +9,8 @@
 //! `docs/dev/ARCHITECTURE.md`.
 
 mod cef_check;
+// Posting is macOS-only; elsewhere only the tests use the key tables.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod keys;
 
 use anyhow::{Context, Result, bail};
