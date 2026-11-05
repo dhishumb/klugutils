@@ -6,6 +6,35 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Added
+
+- **`ply run`, `ply ls --json` and `ply close-pane`, for launchers.** A
+  script could only `ply send` keystrokes into a session's focused pane,
+  which may be busy in an editor or an agent. `ply run <session> -- <cmd>`
+  starts the command in a new tab (or `--split right|down`) in `--cwd`,
+  labels it `--title`, focuses it in every window on that session and
+  brings them forward, or opens one if none is; `--new` creates the
+  session first, `--keep` holds the pane open after the command exits.
+  `ply ls --json` reports every session's tabs and panes with each pane's
+  cwd, foreground process, title and whether it is an idle shell, so a
+  launcher can offer the session already sitting in a project.
+  `ply close-pane <id>` closes one.
+
+### Changed
+
+- **Closing a pane gives its program 5 s to tidy up.** ⌘w, closing a
+  tab and `ply close-pane` sent SIGHUP and then SIGKILL 200 ms later, too
+  soon for a program that restores state on hangup (Issei puts the
+  user's `.env` back). The foreground job now gets SIGHUP too, and
+  SIGKILL waits 5 s.
+
+### Fixed
+
+- **The session picker finds a pane by its title.** The daemon reported
+  every pane's title as empty, so the picker's search, which 2.6.0 said
+  matched what a pane is running, only matched names. Titles now come
+  from the daemon's own view of each pane.
+
 ## [2.6.0] — 2026-11-05
 
 ### Changed

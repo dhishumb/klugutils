@@ -86,6 +86,47 @@ ply send <name> 'cmd'     # type into a session's focused pane (-n: no newline)
 PLY_SESSION=foo ply      # one-shot override of which session to land in
 ```
 
+### Scripting: `ply run`, `ply ls --json`, `ply close-pane`
+
+For launchers and scripts that start a long-running job where the user
+can watch it, without typing into whatever pane has focus:
+
+```sh
+ply run <name> [--tab | --split right|down] [--cwd DIR] [--title T] \
+        [--keep] [--new] [--no-window] [--json] -- <cmd> [args…]
+ply ls --json
+ply close-pane <id>
+```
+
+- **`ply run`** starts the command in a new tab of the session (the
+  default) or a split of its focused pane, and prints the new pane's id
+  (`--json`: `{"session", "pane", "tab"}`). The command is run directly,
+  not through a shell, so quote nothing extra; a bare name is looked up
+  on *your* `PATH`, which is also passed to it. It starts in `--cwd`,
+  else the focused pane's directory, and `--title` labels the pane.
+  The new pane takes the focus of every window on that session and
+  those windows come forward; with none open, a window is opened on the
+  session (`--no-window` skips that). A missing session is an error and
+  nothing is created, unless `--new`: then the session is made with a
+  shell in `--cwd` as its first tab, and the command goes after it.
+  `--keep` leaves the pane open after the command exits, on a
+  `[… exited N — press any key to close]` line, so its last output can
+  be read.
+- **`ply ls --json`** lists every session with its tabs and panes. A
+  session has `name`, `live` (running, rather than only on disk),
+  `windows_open` (windows attached now), `last_used` (unix seconds of
+  the last attach or keystroke since the daemon started; 0 if none) and
+  `tabs`. A pane has `id`, `index`, `cwd`, `process` (its foreground
+  process), `idle`, `title`, `name` and `focused`. `idle` means the
+  pane's own shell has the terminal (a prompt is waiting), so typing into
+  it starts a command; a `ply run` pane is never idle. One caveat: after
+  a daemon hot-swap a pane is taken to have been started as a shell, so a
+  `ply run` whose own process is a shell script can read as idle.
+- **`ply close-pane`** closes a pane the way closing a terminal does:
+  SIGHUP to its foreground job and to its own process, then SIGKILL if
+  anything is still there after 5 s. ⌘w and closing a tab do the same, so
+  a program that tidies up on hangup gets to finish.
+
 On macOS, `open -a Plyterm` (or the Dock icon) launches the same
 binary; use that rather than running `Plyterm.app/Contents/MacOS/plyterm`
 directly so the Dock icon behaves.

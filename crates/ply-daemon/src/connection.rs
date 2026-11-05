@@ -127,6 +127,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 // and the first forwarded event.
                 let (snapshot, replays, rx) = {
                     let mut s = sess.lock().await;
+                    s.touch();
                     let size_changed = s.set_client_size(conn_id, cols, rows);
                     // A fresh client starts where the session last was.
                     let default = s.focused();
@@ -169,7 +170,8 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
 
             ClientMsg::SendInput { pane, bytes } => {
                 if let Some(s) = &session {
-                    let s = s.lock().await;
+                    let mut s = s.lock().await;
+                    s.touch();
                     // Synchronized input fans out to every pane of the window.
                     for target in s.input_targets(pane) {
                         if let Some(p) = s.panes.get(&target)
@@ -478,6 +480,44 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 }
             }
 
+            ClientMsg::RunIn {
+                session: name,
+                create,
+                place,
+                cwd,
+                title,
+                cmd,
+                env,
+            } => {
+                let spec = crate::mux::RunSpec {
+                    session: name.clone(),
+                    create,
+                    place,
+                    cwd: cwd.map(std::path::PathBuf::from),
+                    title,
+                    cmd,
+                    env,
+                };
+                let reply = match crate::mux::run_in(&mux, spec).await {
+                    Ok((pane, window, clients)) => ServerMsg::Spawned {
+                        session: name,
+                        pane,
+                        window: window as u32,
+                        clients: clients as u32,
+                    },
+                    Err(e) => ServerMsg::Error(format!("run: {e}")),
+                };
+                send(&writer, &reply).await?;
+            }
+
+            ClientMsg::ClosePaneById { pane } => {
+                let reply = match crate::mux::close_pane_by_id(&mux, pane).await {
+                    Ok(()) => ServerMsg::Ack,
+                    Err(e) => ServerMsg::Error(e.to_string()),
+                };
+                send(&writer, &reply).await?;
+            }
+
             ClientMsg::ListSessions => {
                 // Snapshot live sessions (we'll pull pane lists below) and
                 // the on-disk set in parallel so we don't hold the mux lock
@@ -491,52 +531,7 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                     std::collections::BTreeMap::new();
                 for (name, sess) in &live {
                     let s = sess.lock().await;
-                    let mut leaves: Vec<PaneId> =
-                        s.windows.iter().flat_map(|w| w.all_panes()).collect();
-                    leaves.sort_by_key(|id| id.0);
-                    let panes: Vec<ply_protocol::PaneSummary> = leaves
-                        .iter()
-                        .enumerate()
-                        .map(|(i, id)| ply_protocol::PaneSummary {
-                            id: *id,
-                            // Daemon doesn't parse output yet — titles are
-                            // empty until we route OSC 2 sniffing in. The
-                            // client falls back to "pane <index>" so this
-                            // is invisible to the user for now.
-                            title: String::new(),
-                            index: (i + 1) as u32,
-                        })
-                        .collect();
-                    let windows: Vec<ply_protocol::WindowSummary> = s
-                        .windows
-                        .iter()
-                        .enumerate()
-                        .map(|(wi, w)| ply_protocol::WindowSummary {
-                            index: wi as u32,
-                            name: w.name.clone(),
-                            active: wi == s.active,
-                            panes: w
-                                .all_panes()
-                                .iter()
-                                .enumerate()
-                                .map(|(i, id)| ply_protocol::PaneSummary {
-                                    id: *id,
-                                    title: String::new(),
-                                    index: (i + 1) as u32,
-                                })
-                                .collect(),
-                        })
-                        .collect();
-                    infos.insert(
-                        name.clone(),
-                        SessionInfo {
-                            name: name.clone(),
-                            pane_count: panes.len() as u32,
-                            attached: true,
-                            panes,
-                            windows,
-                        },
-                    );
+                    infos.insert(name.clone(), live_session_info(name, &s));
                 }
                 // A session nobody is attached to still has a layout on
                 // disk, and it is the same layout it will come back with.
@@ -556,6 +551,8 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                             attached: false,
                             panes: Vec::new(),
                             windows: Vec::new(),
+                            clients: 0,
+                            last_used: 0,
                         },
                     };
                     infos.insert(name, info);
@@ -867,6 +864,11 @@ async fn pump_events(
                     break;
                 }
             }
+            Ok(SessionEvent::Raise) => {
+                if send(&writer, &ServerMsg::Raise).await.is_err() {
+                    break;
+                }
+            }
             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                 // We dropped output on the floor; the client's parser is
                 // now out of sync (possibly mid-escape). Resend a clean
@@ -958,6 +960,11 @@ fn saved_session_info(name: &str, snap: &ply_protocol::LayoutSnapshot) -> Sessio
                 id: *id,
                 title: String::new(),
                 index: (i + 1) as u32,
+                cwd: snap.cwds.get(id).cloned().unwrap_or_default(),
+                process: String::new(),
+                idle: false,
+                focused: false,
+                name: snap.pane_names.get(id).cloned().unwrap_or_default(),
             })
             .collect()
     };
@@ -986,6 +993,75 @@ fn saved_session_info(name: &str, snap: &ply_protocol::LayoutSnapshot) -> Sessio
         attached: false,
         panes: summaries(&flat),
         windows,
+        clients: 0,
+        last_used: 0,
+    }
+}
+
+/// Describe a running session: its tabs and panes, and for each pane what
+/// it is running and where (`ply ls --json` reads this).
+fn live_session_info(name: &str, s: &Session) -> SessionInfo {
+    let focused = s.focused();
+    let summary = |i: usize, id: PaneId| {
+        let (title, status) = match s.panes.get(&id) {
+            Some(p) => (
+                p.term
+                    .lock()
+                    .map(|t| t.title().to_string())
+                    .unwrap_or_default(),
+                Some(p.status()),
+            ),
+            None => (String::new(), None),
+        };
+        ply_protocol::PaneSummary {
+            id,
+            title,
+            index: (i + 1) as u32,
+            cwd: status
+                .as_ref()
+                .and_then(|st| st.cwd.as_ref())
+                .map(|c| c.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            process: status
+                .as_ref()
+                .map(|st| st.process.clone())
+                .unwrap_or_default(),
+            idle: status.is_some_and(|st| st.idle),
+            focused: id == focused,
+            name: s.pane_names.get(&id).cloned().unwrap_or_default(),
+        }
+    };
+    let mut leaves: Vec<PaneId> = s.windows.iter().flat_map(|w| w.all_panes()).collect();
+    leaves.sort_by_key(|id| id.0);
+    let panes: Vec<ply_protocol::PaneSummary> = leaves
+        .iter()
+        .enumerate()
+        .map(|(i, id)| summary(i, *id))
+        .collect();
+    let windows = s
+        .windows
+        .iter()
+        .enumerate()
+        .map(|(wi, w)| ply_protocol::WindowSummary {
+            index: wi as u32,
+            name: w.name.clone(),
+            active: wi == s.active,
+            panes: w
+                .all_panes()
+                .iter()
+                .enumerate()
+                .map(|(i, id)| summary(i, *id))
+                .collect(),
+        })
+        .collect();
+    SessionInfo {
+        name: name.to_string(),
+        pane_count: panes.len() as u32,
+        attached: true,
+        panes,
+        windows,
+        clients: s.client_sizes.len() as u32,
+        last_used: s.last_used,
     }
 }
 

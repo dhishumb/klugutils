@@ -1,0 +1,238 @@
+// `ply run` (ClientMsg::RunIn) and `ply close-pane` (ClosePaneById)
+// against a real plyd: a refused run creates nothing, a run lands in a new
+// tab with the cwd it was given and takes an attached window's focus,
+// `ListSessions` reports what each pane runs, and closing a pane gives its
+// process time to tidy up on SIGHUP before anything harsher.
+
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use ply_protocol::{
+    ClientMsg, Hello, PROTOCOL_VERSION, PaneId, RunPlace, ServerMsg, SessionInfo, read_frame,
+    write_frame,
+};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::time::timeout;
+
+fn bin_path() -> std::path::PathBuf {
+    let mut p = std::env::current_exe().unwrap();
+    p.pop();
+    p.pop();
+    p.push("plyd");
+    p
+}
+
+async fn connect(sock: &std::path::Path) -> (OwnedReadHalf, OwnedWriteHalf) {
+    let stream = UnixStream::connect(sock).await.unwrap();
+    let (mut r, mut w) = stream.into_split();
+    write_frame(
+        &mut w,
+        &ClientMsg::Hello(Hello {
+            version: env!("CARGO_PKG_VERSION").into(),
+            protocol_version: PROTOCOL_VERSION,
+        }),
+    )
+    .await
+    .unwrap();
+    let _ = read_frame::<_, ServerMsg>(&mut r).await.unwrap();
+    (r, w)
+}
+
+/// One request on a fresh connection, the way the CLI does it.
+async fn ask(sock: &std::path::Path, msg: ClientMsg) -> ServerMsg {
+    let (mut r, mut w) = connect(sock).await;
+    write_frame(&mut w, &msg).await.unwrap();
+    read_frame::<_, ServerMsg>(&mut r).await.unwrap()
+}
+
+async fn sessions(sock: &std::path::Path) -> Vec<SessionInfo> {
+    match ask(sock, ClientMsg::ListSessions).await {
+        ServerMsg::Sessions(list) => list,
+        other => panic!("expected Sessions, got {other:?}"),
+    }
+}
+
+fn run(session: &str, create: bool, cwd: &std::path::Path, script: &str) -> ClientMsg {
+    ClientMsg::RunIn {
+        session: session.into(),
+        create,
+        place: RunPlace::Tab,
+        cwd: Some(cwd.to_string_lossy().into_owned()),
+        title: Some("job".into()),
+        cmd: vec!["/bin/sh".into(), "-c".into(), script.into()],
+        env: vec![],
+    }
+}
+
+#[tokio::test]
+async fn run_in_a_session_then_close_the_pane_gently() {
+    let bin = bin_path();
+    assert!(bin.exists(), "plyd not built at {bin:?}");
+    let tmp = std::path::PathBuf::from(format!("/tmp/p{:x}ri", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let work = tmp.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let work = std::fs::canonicalize(&work).unwrap();
+    let hup_file = work.join("hup");
+
+    let mut child = Command::new(&bin)
+        .env("XDG_RUNTIME_DIR", &tmp)
+        .env("PLY_STATE_DIR", &tmp)
+        .env("PLY_NO_RC", "1")
+        .env_remove("HOME")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn plyd");
+    let sock = tmp.join("ply/sock");
+    for _ in 0..100 {
+        if sock.exists() && UnixStream::connect(&sock).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+
+    // On SIGHUP, take a second over it (longer than the 200 ms the old
+    // kill allowed before SIGKILL), then leave a file behind.
+    let script = format!(
+        "trap 'sleep 1; echo tidy > {}; exit 0' HUP; printf 'PLY%s\\n' MARKER; \
+         while :; do sleep 0.1; done",
+        hup_file.display()
+    );
+
+    let res = timeout(Duration::from_secs(40), async {
+        // 1. No session, no `create`: refused, and nothing is left behind.
+        match ask(&sock, run("proj", false, &work, &script)).await {
+            ServerMsg::Error(e) => assert!(e.contains("no such session"), "{e}"),
+            other => panic!("expected Error, got {other:?}"),
+        }
+        assert!(
+            sessions(&sock).await.iter().all(|s| s.name != "proj"),
+            "a refused run created the session"
+        );
+
+        // 2. With `create`: a shell in `cwd` as tab 1, the command in tab 2.
+        let (pane, window) = match ask(&sock, run("proj", true, &work, &script)).await {
+            ServerMsg::Spawned {
+                pane,
+                window,
+                clients,
+                ..
+            } => {
+                assert_eq!(clients, 0);
+                (pane, window)
+            }
+            other => panic!("expected Spawned, got {other:?}"),
+        };
+        assert_eq!(window, 1);
+
+        // 3. ListSessions says where it runs and that it isn't a shell at
+        //    a prompt; the first tab's shell is (once it has started).
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let list = sessions(&sock).await;
+            let s = list.iter().find(|s| s.name == "proj").expect("session");
+            let shell = &s.windows[0].panes[0];
+            let job = &s.windows[1].panes[0];
+            assert_eq!(job.id, pane);
+            assert_eq!(job.name, "job");
+            assert!(job.focused, "the new pane is the session's focus");
+            assert!(!job.idle, "a ply run pane is never idle");
+            if job.cwd == work.to_string_lossy() && shell.idle && shell.cwd == job.cwd {
+                assert!(!job.process.is_empty());
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "never settled: {s:?}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // 4. An attached window: a second run takes its focus and asks it
+        //    to come forward. The first job's output shows it ran.
+        let (mut r, mut w) = connect(&sock).await;
+        write_frame(
+            &mut w,
+            &ClientMsg::Attach {
+                session: "proj".into(),
+                cols: 80,
+                rows: 24,
+            },
+        )
+        .await
+        .unwrap();
+        // The replays follow `Attached`; the run must come after it, or
+        // its Raise goes out before this client is listening.
+        let mut saw_marker = false;
+        match read_frame::<_, ServerMsg>(&mut r).await.unwrap() {
+            ServerMsg::Attached { .. } => {}
+            other => panic!("expected Attached, got {other:?}"),
+        }
+        let second = match ask(&sock, run("proj", false, &work, "sleep 30")).await {
+            ServerMsg::Spawned { pane, clients, .. } => {
+                assert_eq!(clients, 1);
+                pane
+            }
+            other => panic!("expected Spawned, got {other:?}"),
+        };
+        let (mut raised, mut focused) = (false, false);
+        while !(raised && focused && saw_marker) {
+            let m = timeout(Duration::from_secs(10), read_frame::<_, ServerMsg>(&mut r))
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("stuck: raised={raised} focused={focused} marker={saw_marker}")
+                })
+                .unwrap();
+            match m {
+                // On the screen the attach replays, or printed since.
+                ServerMsg::PaneReplay { pane: p, bytes }
+                | ServerMsg::PaneOutput { pane: p, bytes }
+                    if p == pane =>
+                {
+                    saw_marker |= String::from_utf8_lossy(&bytes).contains("PLYMARKER");
+                }
+                ServerMsg::Layout(l) => focused |= l.focused == second,
+                ServerMsg::Raise => raised = true,
+                _ => {}
+            }
+        }
+
+        // 5. close-pane: SIGHUP, and the pane outlives the old 200 ms
+        //    grace, so the trap gets to finish.
+        match ask(&sock, ClientMsg::ClosePaneById { pane }).await {
+            ServerMsg::Ack => {}
+            other => panic!("expected Ack, got {other:?}"),
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !hup_file.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the SIGHUP trap never finished: killed too soon?"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // …and then the pane is gone.
+        loop {
+            let list = sessions(&sock).await;
+            let s = list.iter().find(|s| s.name == "proj").unwrap();
+            if s.windows
+                .iter()
+                .all(|w| w.panes.iter().all(|p| p.id != pane))
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "pane never closed");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        match ask(&sock, ClientMsg::ClosePaneById { pane: PaneId(9999) }).await {
+            ServerMsg::Error(e) => assert!(e.contains("no such pane"), "{e}"),
+            other => panic!("expected Error, got {other:?}"),
+        }
+    })
+    .await;
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+    res.expect("test timed out");
+}

@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result};
 use ply_mux::{PaneTree, Rect, leaves, to_wire};
-use ply_protocol::{LayoutSnapshot, PROTOCOL_VERSION, PaneId, SplitDir};
+use ply_protocol::{LayoutSnapshot, PROTOCOL_VERSION, PaneId, RunPlace, SplitDir};
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::{Mutex, broadcast};
 
@@ -55,6 +55,9 @@ pub enum SessionEvent {
     /// again, so its clients are told to re-render it.
     PaneAdopted(PaneId),
     PaneExit(PaneId, Option<i32>),
+    /// Something was started in the session for the user to see
+    /// (`run_in`); attached windows come forward.
+    Raise,
 }
 
 /// A pane's screen as `Term::dump_state` renders it, with the size it was
@@ -198,6 +201,10 @@ pub struct Pane {
     /// daemon's — and an Ink app (Claude Code, Copilot) repaints only the
     /// lines it thinks changed, so the drift never healed.
     seq: Arc<AtomicU64>,
+    /// Spawned as the user's shell rather than a command (`ply run`, the
+    /// AI sidecar). Only a shell can be `idle`. A pane adopted across a
+    /// hot-swap is taken to be one; the manifest doesn't say.
+    shell: bool,
 }
 
 impl Pane {
@@ -476,6 +483,7 @@ impl Pane {
             term,
             events,
             seq,
+            shell: !use_override,
         })
     }
 
@@ -541,6 +549,7 @@ impl Pane {
             term,
             events,
             seq,
+            shell: true,
         })
     }
 
@@ -648,13 +657,111 @@ impl Pane {
         });
     }
 
+    /// Close the pane the way a terminal does when its window goes away:
+    /// SIGHUP to the foreground job and to the pane's own process, and
+    /// SIGKILL only if something is still there after `CLOSE_GRACE`.
+    /// Returns at once; the pane leaves the layout when its process exits.
+    ///
+    /// The grace is for programs that tidy up on hangup. Issei, run from a
+    /// pane by `ply run`, puts the user's `.env` back on SIGHUP; portable-
+    /// pty's own kill gave it 200 ms before SIGKILL, which ⌘w on such a
+    /// pane cut short. The foreground job is signalled too because a shell
+    /// that dies of SIGHUP does not always pass it on to a job it started.
     pub fn kill(&self) {
-        if let Ok(mut guard) = self.child.lock()
-            && let Some(c) = guard.as_mut()
-        {
-            let _ = c.kill();
+        let Some(own) = self.child_pid() else {
+            return; // already exited and reaped
+        };
+        let fg = self.foreground_pgrp().filter(|&g| g != own);
+        if let Some(g) = fg {
+            unsafe { libc::killpg(g, libc::SIGHUP) };
+        }
+        unsafe { libc::kill(own, libc::SIGHUP) };
+        let child = self.child.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("plyd-close-{}", self.id.0))
+            .spawn(move || {
+                let deadline = std::time::Instant::now() + CLOSE_GRACE;
+                while std::time::Instant::now() < deadline {
+                    // The reader reaps the child and empties the slot.
+                    if child.lock().map(|c| c.is_none()).unwrap_or(true) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                if let Some(g) = fg {
+                    unsafe { libc::killpg(g, libc::SIGKILL) };
+                }
+                if let Ok(mut guard) = child.lock()
+                    && let Some(c) = guard.as_mut()
+                {
+                    let _ = c.kill();
+                }
+            });
+    }
+
+    /// The pane's own process (the shell, or the command `ply run`
+    /// started), while it is running.
+    fn child_pid(&self) -> Option<libc::pid_t> {
+        let guard = self.child.lock().ok()?;
+        let pid = guard.as_ref()?.process_id()?;
+        Some(pid as libc::pid_t)
+    }
+
+    /// The terminal's foreground process group: the shell at its prompt,
+    /// or whatever job it is running.
+    fn foreground_pgrp(&self) -> Option<libc::pid_t> {
+        let master = self.master.try_lock().ok()?;
+        let fd = master.as_raw_fd()?;
+        match unsafe { libc::tcgetpgrp(fd) } {
+            g if g > 0 => Some(g),
+            _ => None,
         }
     }
+
+    /// What the pane is running right now, for `ply ls`.
+    pub fn status(&self) -> PaneStatus {
+        let own = self.child_pid();
+        let fg = self.foreground_pgrp();
+        let pid = fg.or(own);
+        let process = pid.and_then(proc_name).unwrap_or_default();
+        // A shell at its prompt owns the terminal itself; while it runs a
+        // job, the job's group does.
+        let idle = self.shell && own.is_some() && fg == own && is_shell(&process);
+        PaneStatus {
+            cwd: pid.and_then(proc_cwd),
+            process,
+            idle,
+        }
+    }
+}
+
+/// How long `Pane::kill` waits after SIGHUP before it uses SIGKILL.
+const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// See `Pane::status`.
+pub struct PaneStatus {
+    pub cwd: Option<std::path::PathBuf>,
+    pub process: String,
+    pub idle: bool,
+}
+
+/// Whether a process name is an interactive shell: the user's `$SHELL`
+/// or one of the usual ones. A login shell's `-zsh` counts.
+fn is_shell(name: &str) -> bool {
+    let name = name.trim_start_matches('-');
+    if name.is_empty() {
+        return false;
+    }
+    let own = std::env::var("SHELL").ok();
+    let own = own
+        .as_deref()
+        .and_then(|s| std::path::Path::new(s).file_name())
+        .and_then(|n| n.to_str());
+    own == Some(name)
+        || matches!(
+            name,
+            "sh" | "bash" | "zsh" | "fish" | "dash" | "ksh" | "mksh" | "tcsh" | "csh" | "nu"
+        )
 }
 
 /// One window (tab): its own pane tree, focus, zoom and sync state. Panes
@@ -857,9 +964,18 @@ pub struct Session {
     /// `Window::focused` remain the session default (last activity),
     /// used for new attaches and persistence.
     pub client_focus: HashMap<u64, PaneId>,
+    /// Unix seconds of the last attach or keystroke (`ply ls --json`);
+    /// 0 until there is one. Not persisted.
+    pub last_used: u64,
 }
 
 impl Session {
+    pub fn touch(&mut self) {
+        self.last_used = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+    }
+
     /// The pane this client is looking at: its own focus while that pane
     /// exists, else the session default.
     pub fn focused_for(&self, conn: u64) -> PaneId {
@@ -1332,8 +1448,37 @@ impl Mux {
         let session = if let Some(saved) = saved {
             self.recreate_from_saved(name, &saved, rows, cols, events_tx.clone())?
         } else {
-            self.create_fresh(name, rows, cols, events_tx.clone())?
+            self.create_fresh(name, rows, cols, None, events_tx.clone())?
         };
+        Ok(self.install_session(session, sup_rx))
+    }
+
+    /// A live session `name`, brought up from disk if it is saved there.
+    /// `None` when there is no such session at all.
+    pub fn get_existing(
+        &mut self,
+        name: &str,
+        rows: u16,
+        cols: u16,
+    ) -> Result<Option<Arc<Mutex<Session>>>> {
+        let known = self.sessions.contains_key(name)
+            || self.storage.load_layout(name).ok().flatten().is_some();
+        if !known {
+            return Ok(None);
+        }
+        self.get_or_create(name, rows, cols).map(Some)
+    }
+
+    /// A new session `name` whose one shell starts in `cwd`.
+    pub fn create_in(
+        &mut self,
+        name: &str,
+        rows: u16,
+        cols: u16,
+        cwd: Option<std::path::PathBuf>,
+    ) -> Result<Arc<Mutex<Session>>> {
+        let (events_tx, sup_rx) = broadcast::channel::<SessionEvent>(SESSION_EVENT_CAPACITY);
+        let session = self.create_fresh(name, rows, cols, cwd, events_tx)?;
         Ok(self.install_session(session, sup_rx))
     }
 
@@ -1370,10 +1515,11 @@ impl Mux {
         name: &str,
         rows: u16,
         cols: u16,
+        cwd: Option<std::path::PathBuf>,
         events_tx: broadcast::Sender<SessionEvent>,
     ) -> Result<Session> {
         let pane_id = self.alloc_pane_id();
-        let pane = Pane::spawn(pane_id, rows, cols, events_tx.clone())?;
+        let pane = Pane::spawn_in(pane_id, rows, cols, events_tx.clone(), cwd)?;
         let mut panes = HashMap::new();
         panes.insert(pane_id, Arc::new(pane));
         Ok(Session {
@@ -1388,6 +1534,7 @@ impl Mux {
             deleted: false,
             client_sizes: HashMap::new(),
             client_focus: HashMap::new(),
+            last_used: 0,
         })
     }
 
@@ -1456,6 +1603,7 @@ impl Mux {
             deleted: false,
             client_sizes: HashMap::new(),
             client_focus: HashMap::new(),
+            last_used: 0,
         })
     }
 
@@ -1677,6 +1825,7 @@ impl Mux {
                 deleted: false,
                 client_sizes: HashMap::new(),
                 client_focus: HashMap::new(),
+                last_used: 0,
             };
             self.install_session(session, sup_rx);
             sessions += 1;
@@ -1810,6 +1959,26 @@ fn remap_tree(tree: &PaneTree, mapping: &HashMap<PaneId, PaneId>) -> PaneTree {
             active: *active,
         },
     }
+}
+
+/// Short name of `pid`'s executable (`zsh`, `nvim`).
+#[cfg(target_os = "macos")]
+fn proc_name(pid: libc::pid_t) -> Option<String> {
+    let mut buf = [0u8; 256];
+    let n =
+        unsafe { libc::proc_name(pid, buf.as_mut_ptr() as *mut libc::c_void, buf.len() as u32) };
+    (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+}
+
+#[cfg(target_os = "linux")]
+fn proc_name(pid: libc::pid_t) -> Option<String> {
+    let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    Some(comm.trim_end().to_string()).filter(|c| !c.is_empty())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn proc_name(_pid: libc::pid_t) -> Option<String> {
+    None
 }
 
 /// Save the current snapshot + replay buffers to storage. Logs (doesn't fail)
@@ -2600,6 +2769,125 @@ pub async fn new_window(
     s.set_active(conn, last);
     layout_changed(&mut s, &storage).await;
     Ok(())
+}
+
+/// What `ply run` asked for (`ClientMsg::RunIn`).
+pub struct RunSpec {
+    pub session: String,
+    pub create: bool,
+    pub place: RunPlace,
+    pub cwd: Option<std::path::PathBuf>,
+    pub title: Option<String>,
+    pub cmd: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+/// `ply run`: start `spec.cmd` in a new tab of `spec.session`, or a split
+/// of its focused pane, without a client attached. Returns the new pane
+/// the tab it is in, and how many windows are attached.
+///
+/// The new pane takes every attached window's focus and those windows are
+/// asked to come forward: the user started this to watch it. In phases,
+/// per the lock rules — check everything first so a refused run leaves
+/// nothing behind, resolve the session under the mux, spawn with no lock
+/// held, then insert under the session lock alone.
+pub async fn run_in(mux: &Arc<Mutex<Mux>>, spec: RunSpec) -> Result<(PaneId, usize, usize)> {
+    if spec.cmd.first().is_none_or(|c| c.is_empty()) {
+        anyhow::bail!("nothing to run");
+    }
+    if let Some(dir) = &spec.cwd
+        && !dir.is_dir()
+    {
+        anyhow::bail!("no such directory: {}", dir.display());
+    }
+    let (session, storage, new_id) = {
+        let mut m = mux.lock().await;
+        let session = match m.get_existing(&spec.session, 24, 80)? {
+            Some(s) => s,
+            None if spec.create => m.create_in(&spec.session, 24, 80, spec.cwd.clone())?,
+            None => anyhow::bail!("no such session: {}", spec.session),
+        };
+        (session, m.storage(), m.alloc_pane_id())
+    };
+    let (rows, cols, events_tx, cwd) = {
+        let s = session.lock().await;
+        if let RunPlace::Split(_) = spec.place
+            && s.win().is_floating(s.focused())
+        {
+            anyhow::bail!("the focused pane is floating; run it in a tab instead");
+        }
+        let cwd = spec
+            .cwd
+            .clone()
+            .or_else(|| s.panes.get(&s.focused()).and_then(|p| p.cwd()));
+        (s.rows, s.cols, s.events_tx.clone(), cwd)
+    };
+    let pane = Pane::spawn_with(
+        new_id,
+        rows,
+        cols,
+        events_tx,
+        SpawnOpts {
+            argv_override: Some(spec.cmd),
+            extra_env: &spec.env,
+            cwd,
+            ..Default::default()
+        },
+    )?;
+    let mut s = session.lock().await;
+    let wi = match spec.place {
+        RunPlace::Tab => {
+            let name = s.next_window_name();
+            s.windows.push(Window::new(name, new_id));
+            s.windows.len() - 1
+        }
+        RunPlace::Split(dir) => {
+            let from = s.focused();
+            let wi = s
+                .window_of(from)
+                .filter(|&wi| !s.windows[wi].is_floating(from));
+            match wi {
+                Some(wi) if s.windows[wi].place(from, new_id, dir) => {
+                    s.windows[wi].zoomed = None;
+                    wi
+                }
+                _ => {
+                    // The focus moved under us between the check and now.
+                    pane.kill();
+                    anyhow::bail!("the focused pane changed; try again");
+                }
+            }
+        }
+    };
+    s.panes.insert(new_id, Arc::new(pane));
+    if let Some(title) = spec.title.filter(|t| !t.is_empty()) {
+        s.pane_names.insert(new_id, title);
+    }
+    let clients: Vec<u64> = s.client_sizes.keys().copied().collect();
+    let attached = clients.len();
+    if clients.is_empty() {
+        s.active = wi;
+        s.windows[wi].focused = new_id;
+    }
+    for conn in clients {
+        s.set_focus(conn, new_id);
+    }
+    layout_changed(&mut s, &storage).await;
+    let _ = s.events_tx.send(SessionEvent::Raise);
+    Ok((new_id, wi, attached))
+}
+
+/// `ply close-pane`: close `pane` in whichever session holds it.
+pub async fn close_pane_by_id(mux: &Arc<Mutex<Mux>>, pane: PaneId) -> Result<()> {
+    let sessions = mux.lock().await.snapshot_handles();
+    for (_, sess) in sessions {
+        let p = sess.lock().await.panes.get(&pane).cloned();
+        if let Some(p) = p {
+            p.kill();
+            return Ok(());
+        }
+    }
+    anyhow::bail!("no such pane: {}", pane.0)
 }
 
 /// Move a live pane into `window` of `to_name` — another tab of the same

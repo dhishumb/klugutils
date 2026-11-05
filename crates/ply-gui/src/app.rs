@@ -1607,6 +1607,15 @@ impl ApplicationHandler<UserEvent> for App {
                 state.notice = Some((e, Some(Instant::now() + NOTICE_TTL)));
                 state.window.request_redraw();
             }
+            // `ply run` started something here for the user to watch. A
+            // `PLY_NO_FOCUS` scratch window never takes the keyboard.
+            UserEvent::Server(ServerMsg::Raise) => {
+                if std::env::var_os("PLY_NO_FOCUS").is_none() {
+                    state.window.set_minimized(false);
+                    state.window.focus_window();
+                }
+                state.window.request_redraw();
+            }
             UserEvent::Server(_) => {}
             UserEvent::Reconnecting => {
                 // Usually a daemon upgrade: the same plyd answers again
@@ -6630,6 +6639,11 @@ mod tests {
                             id: PaneId(id),
                             title: title.to_string(),
                             index: pi as u32 + 1,
+                            cwd: String::new(),
+                            process: String::new(),
+                            idle: false,
+                            focused: false,
+                            name: String::new(),
                         }
                     })
                     .collect(),
@@ -6642,6 +6656,8 @@ mod tests {
             attached: false,
             panes,
             windows,
+            clients: 0,
+            last_used: 0,
         }
     }
 

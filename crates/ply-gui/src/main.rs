@@ -5,6 +5,7 @@ use tracing_subscriber::EnvFilter;
 use winit::event_loop::{ControlFlow, EventLoop};
 
 mod app;
+mod cli;
 mod client;
 mod image_pipeline;
 mod input_map;
@@ -55,7 +56,18 @@ fn main() -> Result<()> {
         return Ok(());
     }
     match args.get(1).map(|s| s.as_str()) {
-        Some("ls") | Some("list") => run_ls(),
+        Some("ls") | Some("list") => {
+            if args.iter().skip(2).any(|a| a == "--json") {
+                println!("{}", cli::ls_json(&fetch_sessions()?));
+                Ok(())
+            } else {
+                run_ls()
+            }
+        }
+        Some("run") => cli::run(&args[2..]),
+        Some("close-pane") => cli::close_pane(&args[2..]),
+        // `ply run --keep`'s wrapper, run inside the pane; not for people.
+        Some("__keep") => std::process::exit(cli::keep(&args[2..])?),
         Some("attach") => {
             let name = args.get(2).cloned().unwrap_or_else(|| "default".into());
             run_gui_with_mode(name, StartupMode::AutoAttach)
@@ -195,6 +207,14 @@ fn detach_from_shell(gui_args: &[String]) -> Result<bool> {
     {
         forward = vec!["attach".into(), s];
     }
+    launch_window(&forward)?;
+    Ok(true)
+}
+
+/// Open a window running `ply <forward…>`, detached from the caller:
+/// through Plyterm.app when it's installed, so it is a proper app with
+/// the real Dock icon, else a copy of ourselves in its own process group.
+pub(crate) fn launch_window(forward: &[String]) -> Result<()> {
     #[cfg(target_os = "macos")]
     {
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
@@ -206,11 +226,11 @@ fn detach_from_shell(gui_args: &[String]) -> Result<bool> {
             let mut cmd = std::process::Command::new("/usr/bin/open");
             cmd.arg("-na").arg(&app);
             if !forward.is_empty() {
-                cmd.arg("--args").args(&forward);
+                cmd.arg("--args").args(forward);
             }
             let status = cmd.status().context("open Plyterm.app")?;
             if status.success() {
-                return Ok(true);
+                return Ok(());
             }
             eprintln!("ply: `open {}` failed; launching directly", app.display());
         }
@@ -219,7 +239,7 @@ fn detach_from_shell(gui_args: &[String]) -> Result<bool> {
     // group with stdio closed, so the shell prompt comes straight back.
     let exe = std::env::current_exe().context("current exe")?;
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(&forward)
+    cmd.args(forward)
         .env("PLY_FOREGROUND", "1")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -230,7 +250,7 @@ fn detach_from_shell(gui_args: &[String]) -> Result<bool> {
         cmd.process_group(0);
     }
     cmd.spawn().context("spawn detached ply")?;
-    Ok(true)
+    Ok(())
 }
 
 fn print_help() {
@@ -244,7 +264,7 @@ fn print_help() {
     println!(
         "    ply -f | --foreground …   run the window attached to this terminal (logs on stderr)"
     );
-    println!("    ply ls                    list sessions on the daemon");
+    println!("    ply ls [--json]           list sessions (--json: tabs, panes, cwd, process)");
     println!("    ply rename <old> <new>    rename a session (in-memory + on-disk state)");
     println!("    ply delete <name>         remove a session (kills shells, drops on-disk state)");
     println!(
@@ -252,6 +272,15 @@ fn print_help() {
     );
     println!(
         "    ply checkpoint [--stop] [name]  save state + config to ~/.ply/checkpoints/<name>/ (before a reboot / OS upgrade)"
+    );
+    println!(
+        "    ply run <name> [--tab | --split right|down] [--cwd DIR] [--title T] [--keep] [--new] [--no-window] [--json] -- <cmd…>"
+    );
+    println!(
+        "                              run a command in a new tab or split of a session, and show it"
+    );
+    println!(
+        "    ply close-pane <id>       close a pane (SIGHUP, then SIGKILL after 5 s if it is still there)"
     );
     println!("    ply checkpoints           list checkpoints");
     println!(

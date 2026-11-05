@@ -18,8 +18,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// 14 = master layout (`WindowSnapshot::master`, `LayoutPreset::Master`,
 /// PromotePane). 15 = dwm's nmaster (`WindowSnapshot::masters`,
 /// IncMasters). 16 = `LayoutSnapshot::protocol`, and dwm tiling is the
-/// default for a tab.
-pub const PROTOCOL_VERSION: u32 = 16;
+/// default for a tab. 17 = `RunIn` / `ClosePaneById` / `Spawned` / `Raise`,
+/// and per-pane cwd, process, idle and focus in `PaneSummary`.
+pub const PROTOCOL_VERSION: u32 = 17;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -208,6 +209,20 @@ pub struct PaneSummary {
     /// 1-based index inside its list at snapshot time (the session's flat
     /// list in `SessionInfo::panes`, the tab's list in `WindowSummary`).
     pub index: u32,
+    /// Working directory of the pane's foreground process; for a session
+    /// that is only on disk, the one saved with its layout. Empty when
+    /// unknown.
+    pub cwd: String,
+    /// Name of the pane's foreground process (`zsh`, `nvim`, `cargo`).
+    /// Empty when unknown or the session is only on disk.
+    pub process: String,
+    /// The pane's own shell has the terminal: it is sitting at a prompt,
+    /// and typing into it starts a command rather than feeding one.
+    pub idle: bool,
+    /// The session's focused pane (its active tab's focus).
+    pub focused: bool,
+    /// The user-set label (`rename pane`); empty for none.
+    pub name: String,
 }
 
 /// One tab of a session as the session picker shows it.
@@ -234,6 +249,20 @@ pub struct SessionInfo {
     /// older than protocol 10 — clients fall back to `panes`.
     #[serde(default)]
     pub windows: Vec<WindowSummary>,
+    /// GUI windows attached to the session right now.
+    pub clients: u32,
+    /// Unix seconds of the last attach or keystroke since the daemon
+    /// started; 0 when there has been none (or it is only on disk).
+    pub last_used: u64,
+}
+
+/// Where `ClientMsg::RunIn` puts the new pane.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum RunPlace {
+    /// A new tab of its own.
+    Tab,
+    /// Split off the session's focused pane.
+    Split(SplitDir),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -437,6 +466,30 @@ pub enum ClientMsg {
     IncMasters {
         delta: i32,
     },
+    /// Run `cmd` in a new pane of `session` — a tab of its own or a split
+    /// of the focused pane — without attaching (`ply run`). The command is
+    /// spawned directly, not through a shell, in `cwd` (else the focused
+    /// pane's). With `create` a missing session is made first, its first
+    /// tab a shell in `cwd`; without it a missing session is an error and
+    /// nothing is created. `title` labels the pane. The new pane takes the
+    /// focus of every window attached to the session, and those windows
+    /// are asked to come forward (`ServerMsg::Raise`). Replies `Spawned`.
+    RunIn {
+        session: String,
+        create: bool,
+        place: RunPlace,
+        cwd: Option<String>,
+        title: Option<String>,
+        cmd: Vec<String>,
+        env: Vec<(String, String)>,
+    },
+    /// Close the pane with this id, whichever session holds it (`ply
+    /// close-pane`): SIGHUP to its foreground process group and to its own
+    /// process, then SIGKILL if it is still there after a grace period.
+    /// The pane goes when its process does. Replies `Ack` or `Error`.
+    ClosePaneById {
+        pane: PaneId,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -500,6 +553,18 @@ pub enum ServerMsg {
         rows: u16,
         cols: u16,
     },
+    /// Reply to `RunIn`: the pane it made, the 0-based tab it is in, and
+    /// how many windows are attached to the session (none: the caller may
+    /// want to open one).
+    Spawned {
+        session: String,
+        pane: PaneId,
+        window: u32,
+        clients: u32,
+    },
+    /// Bring this window forward: something was just started in the
+    /// session for the user to look at (`RunIn`).
+    Raise,
 }
 
 #[derive(Debug, thiserror::Error)]

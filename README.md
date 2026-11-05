@@ -594,7 +594,13 @@ ply ls
 ply rename <old> <new>
 ply delete <name>
 ply send <name> 'make test'    # type into a session's focused pane (-n: no newline)
+ply run <name> --cwd ~/proj -- cargo test   # run it in a new tab and show it
+ply ls --json                  # sessions, tabs, panes: cwd, process, idle
+ply close-pane <id>            # SIGHUP, SIGKILL after 5 s
 ```
+
+`ply run` and `ply ls --json` are for launchers and scripts; see
+[the user guide](docs/USER_GUIDE.md#scripting-ply-run-ply-ls---json-ply-close-pane).
 
 To wipe **everything** on the daemon at once: **`⌘s !`**, confirm with
 `y` (kills every shell, drops every redb entry, leaves you in a
