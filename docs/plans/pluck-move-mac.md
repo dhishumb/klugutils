@@ -29,6 +29,11 @@ only, and piped to each product on stdin; never argv, env, log or file.
     <path>)`
   - `--replace`: the current db kept as
     `kludge.db.before-import-<UTC stamp>` (encrypted, 0600)
+  - a store this Mac cannot open (no key, or a key that does not open
+    it) is moved aside as `kludge.db.before-import-<stamp>` even without
+    `--replace` (path in `--json` `backup`), so the closed-store hint's
+    `kludge db import <export>` works on a fresh Mac; a readable store
+    with data is still refused without `--replace`
   - prints `imported: <file> (<N> tables, <M> rows)`; `--json`
     `{"file","tables","rows","backup":<path|null>}`
 - Exit codes: 0 ok, 1 failure, 2 usage.

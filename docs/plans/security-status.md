@@ -8,7 +8,7 @@ The one place to check (kept by Pluck's session). The standard is
 | Tatami | 1.3.4 | done | `cd ~/source/rust/aerospace && git pull && scripts/install.sh --upgrade` |
 | Issei | 2.0.1 | done | `git fetch --tags && git checkout v2.0.1 && ./scripts/install.sh --upgrade` |
 | Pluck | 3.17.0 | done (installed here) | `git pull && ./scripts/install.sh --upgrade` |
-| Kludge | 6.15.1 out (deps); 7.0.0, 7.1.0 | in progress, real-Keychain step needs the user's approval in its window | (when out) |
+| Kludge | 6.15.1 out (deps); 7.0.0 in its final gate (tag, not installed); 7.1.0 next | in progress; signing identity made and real-Keychain proof passed | (when out) |
 | Ply | 2.9.0 out (deps, modes, egress); encryption release | in progress | `PLY_SKIP_MACAPP=1 ./scripts/install.sh --upgrade` |
 | Ermine | 1.18.2 | brief handed to its session by the user (`security-brief-ermine.md`) | (when out) |
 
