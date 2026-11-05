@@ -50,6 +50,36 @@ async fn shutdown(mux: &Arc<Mutex<Mux>>, sock: &std::path::Path) {
     let _ = fs::remove_file(sock);
 }
 
+/// The AI sidecar's hand-offs in `~/.ply/run`: `ctx-<pane>.txt` (a pane's
+/// last screenful) and `ai-diff-*.patch`. Nothing removed them, so every
+/// pane the AI was ever shown stayed on disk. Only on a cold start, when
+/// no pane, and so no sidecar reading one, has survived; a hot-swap keeps
+/// them for the panes it adopts.
+fn clear_ai_scratch() {
+    let Some(home) = std::env::var_os("HOME") else {
+        return;
+    };
+    let Ok(entries) = fs::read_dir(std::path::Path::new(&home).join(".ply/run")) else {
+        return;
+    };
+    let mut n = 0;
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        let ours = (name.starts_with("ctx-") && name.ends_with(".txt"))
+            || (name.starts_with("ai-diff-") && name.ends_with(".patch"));
+        if ours && fs::remove_file(e.path()).is_ok() {
+            n += 1;
+        }
+    }
+    if n > 0 {
+        tracing::info!(
+            n,
+            "removed the AI sidecar's leftover context and diff files"
+        );
+    }
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() -> Result<()> {
     // Cheap pre-runtime flag handling so `--version` / `--help` can
@@ -146,10 +176,14 @@ async fn main() -> Result<()> {
                     .with_context(|| format!("chmod 600 {path:?}"))?;
             }
             tracing::info!(?path, "plyd listening");
+            clear_ai_scratch();
             (listener, None)
         }
     };
 
+    // Older builds left ~/.ply 0755 and its files 0644; the state file
+    // holds every pane's scrollback.
+    ply_config::private::tighten_all();
     if let Some(dir) = shell_integration::ensure_files() {
         tracing::info!(?dir, "shell integration files ready");
     }

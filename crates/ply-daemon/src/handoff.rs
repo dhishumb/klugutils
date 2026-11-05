@@ -143,7 +143,7 @@ pub fn status_path() -> Result<PathBuf> {
 pub fn write_status(line: &str) {
     let Ok(p) = status_path() else { return };
     let tmp = p.with_extension("tmp");
-    if std::fs::write(&tmp, format!("{line}\n")).is_ok() {
+    if ply_config::private::write(&tmp, format!("{line}\n")).is_ok() {
         let _ = std::fs::rename(&tmp, &p);
     }
 }

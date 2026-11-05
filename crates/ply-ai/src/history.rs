@@ -12,7 +12,6 @@
 // Opening / closing the sidecar resumes the same thread.
 
 use anyhow::{Context, Result};
-use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -76,13 +75,8 @@ pub fn load(path: &Path) -> Vec<Message> {
 /// the error to the REPL, because a non-writable home directory
 /// shouldn't kill the chat. Creates the parent directory lazily.
 pub fn append(path: &Path, msg: &Message) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    }
-    let mut f = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
+    // What was asked of the model, and its answers: owner-only.
+    let mut f = ply_config::private::append(path)
         .with_context(|| format!("open {} for append", path.display()))?;
     let line = serde_json::to_string(msg).context("serialise message")?;
     f.write_all(line.as_bytes())?;

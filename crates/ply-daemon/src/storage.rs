@@ -316,11 +316,13 @@ fn with_windows(mut snap: LayoutSnapshot) -> LayoutSnapshot {
 impl Storage {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         if let Some(parent) = path.as_ref().parent() {
-            std::fs::create_dir_all(parent)
+            ply_config::private::create_dir(parent)
                 .with_context(|| format!("create_dir_all {parent:?}"))?;
         }
         let db =
             Database::create(&path).with_context(|| format!("open redb at {:?}", path.as_ref()))?;
+        // Every pane's scrollback is in here.
+        ply_config::private::tighten(path.as_ref());
         // Eagerly create tables so reads never see "table not found".
         {
             let txn = db.begin_write()?;

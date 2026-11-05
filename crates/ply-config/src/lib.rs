@@ -4,6 +4,8 @@
 // overrides font dimensions and theme colors. Missing fields fall back to
 // hardcoded defaults that match the historical look.
 
+pub mod private;
+
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -1110,11 +1112,8 @@ fn edit_config(
         return Err(ConfigError::Edit(format!("[{table}] is not a table")));
     };
     edit(t);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
     let tmp = path.with_extension("toml.tmp");
-    std::fs::write(&tmp, doc.to_string())?;
+    private::write(&tmp, doc.to_string())?;
     std::fs::rename(&tmp, path)?;
     Ok(())
 }

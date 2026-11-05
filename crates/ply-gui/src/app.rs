@@ -3508,9 +3508,7 @@ impl State {
     /// AI sidecar to `~/.ply/run/keymap.txt`.
     fn write_keymap_file(&self) -> Option<std::path::PathBuf> {
         let home = std::env::var_os("HOME")?;
-        let dir = std::path::Path::new(&home).join(".ply").join("run");
-        std::fs::create_dir_all(&dir).ok()?;
-        let path = dir.join("keymap.txt");
+        let path = std::path::Path::new(&home).join(".ply/run/keymap.txt");
         let mut out = format!("Keymap preset: {}\n", self.keymap_preset);
         for (title, binds) in self.keymap.help_sections() {
             out.push_str(&format!("\n## {title}\n"));
@@ -3520,7 +3518,7 @@ impl State {
         }
         out.push_str("\n## Palette commands (⌘: / `palette`)\n");
         out.push_str(ply_palette::COMMAND_REFERENCE);
-        std::fs::write(&path, out).ok()?;
+        ply_config::private::write(&path, out).ok()?;
         Some(path)
     }
 
@@ -3591,10 +3589,7 @@ impl State {
             out.push_str(l);
             out.push('\n');
         }
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        if let Err(e) = std::fs::write(&path, out) {
+        if let Err(e) = ply_config::private::write(&path, out) {
             tracing::warn!(error = %e, ?path, "write ai context");
             return None;
         }
@@ -5956,10 +5951,7 @@ fn decode_kitty_image(
 /// "default". Best-effort — failures are logged and ignored.
 fn save_last_session(name: &str) {
     let path = crate::last_session_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Err(e) = std::fs::write(&path, name) {
+    if let Err(e) = ply_config::private::write(&path, name) {
         tracing::warn!(error = %e, ?path, "couldn't persist last_session");
     }
 }

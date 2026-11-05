@@ -53,6 +53,7 @@ fn main() -> Result<()> {
         Some("--version" | "-V" | "--help" | "-h")
     ) {
         ply_config::migrate_legacy_home();
+        ply_config::private::tighten_all();
     }
     let is_gui_launch = matches!(args.get(1).map(|s| s.as_str()), None | Some("attach"));
     if is_gui_launch && !foreground && detach_from_shell(&args[1..])? {
@@ -490,7 +491,8 @@ fn copy_stable(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(200));
         let again = std::fs::read(src)?;
         if again == last {
-            std::fs::write(dst, &again).with_context(|| format!("write {}", dst.display()))?;
+            ply_config::private::write(dst, &again)
+                .with_context(|| format!("write {}", dst.display()))?;
             return Ok(());
         }
         last = again;
@@ -499,12 +501,12 @@ fn copy_stable(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
         "warning: {} kept changing; copied the latest read",
         src.display()
     );
-    std::fs::write(dst, &last)?;
+    ply_config::private::write(dst, &last)?;
     Ok(())
 }
 
 fn copy_dir(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
-    std::fs::create_dir_all(dst)?;
+    ply_config::private::create_dir(dst)?;
     for e in std::fs::read_dir(src)? {
         let e = e?;
         let to = dst.join(e.file_name());
@@ -549,7 +551,7 @@ fn run_checkpoint(stop: bool, name: Option<String>) -> Result<()> {
         println!("stopping plyd (every shell ends; layouts persist)…");
         stop_daemon_blocking()?;
     }
-    std::fs::create_dir_all(&dir)?;
+    ply_config::private::create_dir(&dir)?;
     for f in CHECKPOINT_FILES {
         let src = root.join(f);
         if !src.exists() {
@@ -603,7 +605,10 @@ fn run_checkpoint(stop: bool, name: Option<String>) -> Result<()> {
          2. only if that state is missing or broken:  ply restore {name}\n  \
          3. resume Claude Code where you were:  cd {cwd} && claude --continue\n"
     ));
-    std::fs::write(dir.join("README.txt"), &readme)?;
+    ply_config::private::write(&dir.join("README.txt"), &readme)?;
+    // `fs::copy` keeps the source's mode; a checkpoint holds the state
+    // file's scrollback either way.
+    ply_config::private::tighten(&dir);
     println!("checkpoint {name} written to {}\n", dir.display());
     print!("{readme}");
     if stop {
@@ -659,7 +664,7 @@ fn run_restore(name: String) -> Result<()> {
     let backup = root
         .join("checkpoints")
         .join(format!("{name}.replaced-{}", timestamp()));
-    std::fs::create_dir_all(&backup)?;
+    ply_config::private::create_dir(&backup)?;
     for f in CHECKPOINT_FILES {
         let cur = root.join(f);
         if cur.exists() {
@@ -680,6 +685,7 @@ fn run_restore(name: String) -> Result<()> {
             copy_dir(&src, &cur)?;
         }
     }
+    ply_config::private::tighten(&root);
     println!(
         "restored {name}; previous state kept at {}\nlaunch plyterm to reattach",
         backup.display()

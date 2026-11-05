@@ -18,3 +18,11 @@ __debug_bin*
 
 # Rustc / cargo PDB on Windows
 *.pdb
+
+# State and secrets never belong in the tree
+*.redb
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*

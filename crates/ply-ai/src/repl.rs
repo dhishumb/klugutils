@@ -871,13 +871,12 @@ async fn open_diff_pane(diff: &str) -> Result<&'static str> {
         .map(PaneId);
     let home = std::env::var_os("HOME").context("HOME not set")?;
     let dir = std::path::Path::new(&home).join(".ply").join("run");
-    std::fs::create_dir_all(&dir)?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let path = dir.join(format!("ai-diff-{}-{stamp}.patch", std::process::id()));
-    std::fs::write(&path, diff)?;
+    ply_config::private::write(&path, diff)?;
     let src = ply_finder::diff::DiffSource::Patch(path.to_string_lossy().into_owned());
     let cmd = ply_finder::diff::viewer_argv(&src, false);
     let viewer = ply_finder::diff::viewer_name();

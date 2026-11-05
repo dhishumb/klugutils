@@ -40,7 +40,9 @@ pub fn dir() -> Option<PathBuf> {
 pub fn ensure_files() -> Option<PathBuf> {
     let dir = dir()?;
     let zsh_dir = dir.join("zsh");
-    if let Err(e) = std::fs::create_dir_all(&zsh_dir) {
+    if let Err(e) = ply_config::private::create_dir(&dir)
+        .and_then(|_| ply_config::private::create_dir(&zsh_dir))
+    {
         tracing::warn!(error = %e, ?zsh_dir, "shell integration: create dir failed");
         return None;
     }
@@ -57,7 +59,7 @@ pub fn ensure_files() -> Option<PathBuf> {
         if std::fs::read_to_string(&path).ok().as_deref() == Some(body) {
             continue;
         }
-        if let Err(e) = std::fs::write(&path, body) {
+        if let Err(e) = ply_config::private::write(&path, body) {
             tracing::warn!(error = %e, ?path, "shell integration: write failed");
             return None;
         }

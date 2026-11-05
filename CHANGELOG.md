@@ -16,6 +16,22 @@ All notable changes to plyterm will be documented here. Format adapted from
   (`cargo audit --deny warnings`) is now a release gate. The warnings
   left, all in the GPU text stack, are listed with reasons in
   `.cargo/audit.toml` and `docs/security.md`.
+- **Ply's files are owner-only.** `~/.ply` and everything in it were
+  created 0755 / 0644, so any user on the Mac could read `state.redb`,
+  which holds every pane's scrollback, the checkpoints copying it, the AI
+  history and the config backups. New files are 0600 in 0700
+  directories, and `ply` and `plyd` tighten what is already there on
+  every start, without following symlinks. Shells keep your own umask.
+- **The AI sidecar's hand-off files no longer pile up.** Each pane shown
+  to the AI left `~/.ply/run/ctx-<pane>.txt`, its last 40 lines, and
+  every proposed diff left a patch, forever. A cold daemon start now
+  removes them; a hot-swap keeps them for the panes it adopts.
+
+### Added
+
+- **`docs/security.md`**: what ply stores, who can read it, and a table
+  of every way data leaves it: the environment shells get, AI providers
+  and what each is sent, clipboard and OSC 52, URLs, spawned processes.
 
 ## [2.8.0] — 2026-11-05
 
