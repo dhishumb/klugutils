@@ -9,8 +9,8 @@
 //! layered config ([`settings`], [`config`]), hints ([`hints`]), completion
 //! ([`completion`]). Ermine's own additions follow the same rule: the pane model
 //! ([`panes`]), which background panes give their memory back ([`discard`]), bookmark
-//! folders ([`urlmarks`]), the keyhint sheet ([`keyhint`]), the editor choice
-//! ([`editor`]), `--check-config` ([`check`]), the JSON and Markdown viewers ([`viewer`]),
+//! folders ([`urlmarks`]) and their picker ([`bookmark_jump`]), the keyhint sheet
+//! ([`keyhint`]), the editor choice ([`editor`]), `--check-config` ([`check`]), the JSON and Markdown viewers ([`viewer`]),
 //! the names 1.0.0 removed ([`removed`]), the settings accepted without effect
 //! ([`support`]), the tab focus stack ([`focusstack`]), URL arithmetic ([`navigate`]), the
 //! external file picker's command ([`fileselect`]), the Chromium update comparison
@@ -24,6 +24,7 @@
 //! The developer documentation starts at `docs/dev/README.md`; `docs/dev/ARCHITECTURE.md`
 //! describes how this crate and the shell fit together.
 
+pub mod bookmark_jump;
 pub mod check;
 pub mod chromium;
 pub mod command;

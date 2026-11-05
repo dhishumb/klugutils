@@ -358,6 +358,37 @@ pub fn builtin_commands() -> CommandRegistry {
         .maxsplit(1),
     );
     // Ermine-only end.
+    // Ermine-only: the bookmark picker (`<Space>b`) and the bookmarks' own keys.
+    r.register(
+        CommandSpec::new(
+            "bookmark-jump",
+            "Pick a bookmark by its key: a panel lists the folders and bookmarks of the top level, each with a label (its own key from `:bookmark-key`, else one made from `hints.chars`). Typing a label opens that bookmark at once (with Shift in a new tab) or shows that folder; Backspace goes up a level. Other characters, or `/` first, filter every bookmark below by title and URL, and a match's number picks it. Escape closes.",
+        )
+        .arg(ArgSpec::flag("tab", 't', "Open the bookmark in a new tab."))
+        .arg(ArgSpec::flag(
+            "bg",
+            'b',
+            "Open the bookmark in a new background tab.",
+        ))
+        .arg(ArgSpec::flag(
+            "window",
+            'w',
+            "Open the bookmark in a new window.",
+        )),
+    );
+    r.register(
+        CommandSpec::new(
+            "bookmark-key",
+            "Set the key `:bookmark-jump` opens a bookmark with: unique in its folder (no key there may start with another), lowercase, without spaces or `/`, up to 8 characters. Without a key, asks for one; an empty answer removes it, and a generated label takes its place.",
+        )
+        .arg(ArgSpec::option(
+            "url",
+            Some('u'),
+            "The url of the bookmark. If not given, the current page's bookmark.",
+        ))
+        .arg(ArgSpec::optional("key", "The key, such as `j` or `jr`.")),
+    );
+    // Ermine-only end.
     r.register(
         CommandSpec::new("bookmark-del", "Delete a bookmark.")
             .arg(ArgSpec::flag("all", 'a', "If given, delete all bookmarks."))

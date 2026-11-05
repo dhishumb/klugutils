@@ -109,6 +109,7 @@ on the screen: `;c` and a label. The statusbar lists the keys while caret mode i
 | `m` `b` `B` | save a quickmark (you name it), load one, load one in a new tab |
 | `M` | bookmark the page |
 | `gM` | bookmark the page in a folder (completion lists the folders); on a bookmarked page, move it |
+| `<Space>b` | pick a bookmark by its label (Shift: new tab); `:bookmark-key j` gives one its own |
 | `gb` `gB` | load a bookmark, in a new tab |
 | `Sq` `Sb` | list quickmarks and bookmarks (`ermine://bookmarks`) |
 | `Sh` | history (`ermine://history`) |

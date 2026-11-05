@@ -9,6 +9,32 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Added
+
+- A bookmark picker that opens a bookmark by its keys. Opening one by keyboard meant
+  `Sb` for the list page, then `f` and a hint label, or typing a name into `gb`'s
+  completion. `<Space>b` (`:bookmark-jump`) now lists the top level above the statusbar:
+  folders first, then a Quickmarks folder and the bookmarks, each with a short label
+  before its title and host. Typing a label opens that bookmark at once, with Shift in a
+  new tab (or every pick, with `-t`; `-b` and `-w` as for `:bookmark-load`); a folder's
+  label shows that folder and Backspace goes back up; Escape closes without going
+  anywhere. Characters that are no label (or `/` first) filter every bookmark below by
+  title and URL, numbered, and a number opens the match. Labels are made from
+  `hints.chars` in list order, as hints are; `:bookmark-key KEY` (or **key** on
+  `ermine://bookmarks`) gives a bookmark one of its own that stays when others are
+  added. Keys are unique per folder and no key may begin another there, so a clash is
+  refused with the bookmark it clashes with; a move into a folder where the key is
+  taken is refused too, and deleting a folder drops the moved bookmarks' clashing keys.
+  `ermine://bookmarks` shows every bookmark's keys before its title.
+  `Sb` still opens the list, as in qutebrowser.
+
+### Upgrading
+
+- `bookmarks.toml` gains an optional `key` per `[[bookmark]]`, written only for
+  bookmarks that have one, so a file without keys is unchanged. Earlier versions read a
+  file with keys (they ignore keys they do not know) but drop the keys when they write
+  it. RPC's `bookmark` object has a `key` (`null` without one).
+
 ## [1.17.0] — 2026-11-04
 
 ### Added

@@ -147,13 +147,48 @@ impl Quickmarks {
 }
 
 /// One bookmark. `folder` is a path like `Work/Jira`; the empty path is the top level.
-/// `added` is an RFC 3339 date (`2026-10-28T09:30:00Z`), empty when unknown.
+/// `added` is an RFC 3339 date (`2026-10-28T09:30:00Z`), empty when unknown. `key` is
+/// the label the user chose for it in `:bookmark-jump` (`:bookmark-key`), empty when the
+/// picker generates one; keys are unique per folder (see [`check_key`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bookmark {
     pub url: String,
     pub title: String,
     pub folder: String,
     pub added: String,
+    pub key: String,
+}
+
+/// The longest key `:bookmark-key` takes, in characters.
+pub const MAX_KEY_LEN: usize = 8;
+
+/// Why `key` can't be a bookmark key, if it can't: it is typed in `:bookmark-jump`, so
+/// no spaces, no `/` (which starts the filter), no capitals (Shift opens a new tab) and
+/// at most [`MAX_KEY_LEN`] characters.
+pub fn check_key(key: &str) -> Result<(), Error> {
+    let bad = |why: &str| Err(Error::Invalid(format!("Invalid key '{key}': {why}")));
+    if key.is_empty() {
+        return bad("empty");
+    }
+    if key.chars().count() > MAX_KEY_LEN {
+        return bad(&format!("longer than {MAX_KEY_LEN} characters"));
+    }
+    if key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return bad("no spaces");
+    }
+    if key.contains('/') {
+        return bad("'/' starts the filter");
+    }
+    if key.chars().any(char::is_uppercase) {
+        return bad("lowercase only (Shift opens the bookmark in a new tab)");
+    }
+    Ok(())
+}
+
+/// Two labels clash when one is a prefix of the other: typing the shorter one fires it
+/// before the longer one can be finished.
+pub fn keys_clash(a: &str, b: &str) -> bool {
+    a.starts_with(b) || b.starts_with(a)
 }
 
 impl Bookmark {
@@ -226,6 +261,15 @@ fn rebase(path: &str, from: &str, to: &str) -> String {
     }
 }
 
+/// `Work/Jira`, or `the top level` for the empty path.
+pub fn folder_or_top(folder: &str) -> &str {
+    if folder.is_empty() {
+        "the top level"
+    } else {
+        folder
+    }
+}
+
 fn folder_not_found(path: &str) -> Error {
     Error::DoesNotExist(format!("Folder '{path}' not found!"))
 }
@@ -248,6 +292,8 @@ impl Bookmarks {
         // Folders and URLs read so far, so a large file loads in linear time.
         let mut known = HashSet::new();
         let mut urls = HashSet::new();
+        // The keys taken per folder, so a clash in a hand edit drops the later key.
+        let mut keys: HashMap<String, Vec<String>> = HashMap::new();
         let text_of = |t: &toml::Table, key: &str| -> String {
             match t.get(key) {
                 Some(toml::Value::String(s)) => s.clone(),
@@ -282,11 +328,33 @@ impl Bookmarks {
                 }
                 let folder = normalize_folder(&text_of(t, "folder"));
                 marks.ensure_folder_in(&folder, &mut known);
+                let mut key = text_of(t, "key");
+                if !key.is_empty() {
+                    let why = match check_key(&key) {
+                        Err(e) => Some(e.to_string()),
+                        Ok(()) => keys
+                            .get(&folder)
+                            .and_then(|taken: &Vec<String>| {
+                                taken.iter().find(|k| keys_clash(k, &key))
+                            })
+                            .map(|k| {
+                                format!("it clashes with key '{k}' in {}", folder_or_top(&folder))
+                            }),
+                    };
+                    match why {
+                        Some(why) => {
+                            warnings.push(format!("bookmarks.toml: key of {url} dropped: {why}"));
+                            key.clear();
+                        }
+                        None => keys.entry(folder.clone()).or_default().push(key.clone()),
+                    }
+                }
                 marks.marks.push(Bookmark {
                     url,
                     title: text_of(t, "title"),
                     folder,
                     added: text_of(t, "added"),
+                    key,
                 });
             }
         }
@@ -294,7 +362,8 @@ impl Bookmarks {
     }
 
     /// `bookmarks.toml`: every folder as `[[folder]] path` (in display order, so empty
-    /// folders survive), then every bookmark as `[[bookmark]] url, title, folder, added`.
+    /// folders survive), then every bookmark as `[[bookmark]] url, title, folder, added`
+    /// and `key` when one is set.
     pub fn to_toml(&self) -> String {
         let quote = |s: &str| toml::Value::String(s.to_string()).to_string();
         let mut out = String::from(
@@ -317,6 +386,10 @@ impl Bookmarks {
                     Err(_) => quote(&b.added),
                 };
                 out.push_str(&format!("added = {added}\n"));
+            }
+            // Only when set: a file without keys is what 1.17 and earlier wrote.
+            if !b.key.is_empty() {
+                out.push_str(&format!("key = {}\n", quote(&b.key)));
             }
         }
         out
@@ -440,6 +513,7 @@ impl Bookmarks {
             title: title.to_string(),
             folder,
             added: added.to_string(),
+            key: String::new(),
         });
         Ok(Added::Added { new_folder })
     }
@@ -478,11 +552,54 @@ impl Bookmarks {
         if !self.contains(url) {
             return Err(Error::DoesNotExist(format!("Bookmark '{url}' not found!")));
         }
+        let key = self.get(url).map_or("", |b| b.key.as_str());
+        if !key.is_empty()
+            && let Some(other) = self.key_taken(&folder, key, url)
+        {
+            return Err(Error::Invalid(format!(
+                "Can't move it: its key '{key}' clashes with key '{}' of \"{}\" in {}; \
+                 change one of them first (:bookmark-key)",
+                other.key,
+                other.title,
+                folder_or_top(&folder)
+            )));
+        }
         let new_folder = self.ensure_folder(&folder);
         for b in self.marks.iter_mut().filter(|b| b.url == url) {
             b.folder = folder.clone();
         }
         Ok(new_folder)
+    }
+
+    /// The bookmark in `folder` (other than `url`) whose key clashes with `key`.
+    pub fn key_taken(&self, folder: &str, key: &str, url: &str) -> Option<&Bookmark> {
+        self.marks.iter().find(|b| {
+            b.folder == folder && b.url != url && !b.key.is_empty() && keys_clash(&b.key, key)
+        })
+    }
+
+    /// Set (or with `""` clear) the `:bookmark-jump` key of the bookmark of `url`. Refused
+    /// when the key is not one ([`check_key`]) or clashes with another key in its folder.
+    pub fn set_key(&mut self, url: &str, key: &str) -> Result<(), Error> {
+        let key = key.trim();
+        let Some(b) = self.get(url) else {
+            return Err(Error::DoesNotExist(format!("Bookmark '{url}' not found!")));
+        };
+        if !key.is_empty() {
+            check_key(key)?;
+            if let Some(other) = self.key_taken(&b.folder, key, url) {
+                return Err(Error::Invalid(format!(
+                    "Key '{key}' clashes with key '{}' of \"{}\" in {}",
+                    other.key,
+                    other.title,
+                    folder_or_top(&other.folder)
+                )));
+            }
+        }
+        for b in self.marks.iter_mut().filter(|b| b.url == url) {
+            b.key = key.to_string();
+        }
+        Ok(())
     }
 
     /// Rename (or move) folder `old` to `new`, subfolders included. Returns how many
@@ -562,6 +679,17 @@ impl Bookmarks {
             }
         }
         self.folders = folders;
+        // Keys already in the folders the moved bookmarks merge into stay; a moved
+        // bookmark whose key clashes with one there (or with an earlier moved one) loses it.
+        let mut taken: HashMap<String, Vec<String>> = HashMap::new();
+        for b in self.marks.iter().filter(|b| !in_folder(&b.folder, &path)) {
+            if !b.key.is_empty() {
+                taken
+                    .entry(b.folder.clone())
+                    .or_default()
+                    .push(b.key.clone());
+            }
+        }
         let mut moved = 0;
         for b in self
             .marks
@@ -570,6 +698,14 @@ impl Bookmarks {
         {
             b.folder = rebase(&b.folder, &path, &parent);
             moved += 1;
+            if !b.key.is_empty() {
+                let keys = taken.entry(b.folder.clone()).or_default();
+                if keys.iter().any(|k| keys_clash(k, &b.key)) {
+                    b.key.clear();
+                } else {
+                    keys.push(b.key.clone());
+                }
+            }
         }
         Ok(moved)
     }
@@ -721,6 +857,7 @@ pub fn parse_qutebrowser(text: &str) -> Imported {
             title: title.to_string(),
             folder: String::new(),
             added: String::new(),
+            key: String::new(),
         });
     }
     out
@@ -789,6 +926,7 @@ fn chrome_children(children: &[serde_json::Value], folder: &str, out: &mut Impor
                     title: name.to_string(),
                     folder: folder.to_string(),
                     added,
+                    key: String::new(),
                 });
             }
             Some("folder") => {
@@ -855,6 +993,7 @@ pub fn parse_netscape(text: &str) -> Imported {
                     title,
                     folder: current,
                     added,
+                    key: String::new(),
                 });
             }
             _ => {}
@@ -1274,6 +1413,95 @@ mod tests {
         );
         assert!(Bookmarks::from_toml("[[bookmark]\nurl=").is_err());
         assert_eq!(Bookmarks::from_toml("").unwrap().0, Bookmarks::default());
+    }
+
+    #[test]
+    fn keys_round_trip_only_when_set() {
+        let mut b = Bookmarks::default();
+        b.add("http://a/", "A", "", NOW, false).unwrap();
+        b.add("http://b/", "B", "Work", NOW, false).unwrap();
+        // Without keys the file is what 1.17 wrote: no `key` line at all.
+        assert!(!b.to_toml().contains("key"), "{}", b.to_toml());
+        b.set_key("http://a/", "j").unwrap();
+        let text = b.to_toml();
+        assert!(text.contains("folder = \"\"\nadded = 2026-10-28T09:30:00Z\nkey = \"j\"\n"));
+        let (back, warnings) = Bookmarks::from_toml(&text).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(back, b);
+        assert_eq!(back.get("http://a/").unwrap().key, "j");
+        assert_eq!(back.get("http://b/").unwrap().key, "");
+        // Clearing removes the line again.
+        b.set_key("http://a/", "").unwrap();
+        assert!(!b.to_toml().contains("key"));
+    }
+
+    #[test]
+    fn key_rules_and_conflicts() {
+        let mut b = Bookmarks::default();
+        b.add("http://a/", "A", "", NOW, false).unwrap();
+        b.add("http://b/", "B", "", NOW, false).unwrap();
+        b.add("http://c/", "C", "Work", NOW, false).unwrap();
+        b.set_key("http://a/", "jk").unwrap();
+        let err = |r: Result<(), Error>| r.unwrap_err().to_string();
+        // Unique per folder, and no key may be a prefix of another there.
+        assert_eq!(
+            err(b.set_key("http://b/", "jk")),
+            "Key 'jk' clashes with key 'jk' of \"A\" in the top level"
+        );
+        assert!(b.set_key("http://b/", "j").is_err());
+        assert!(b.set_key("http://b/", "jkl").is_err());
+        b.set_key("http://b/", "jl").unwrap();
+        // Another folder may reuse it; a bookmark may keep (re-set) its own.
+        b.set_key("http://c/", "jk").unwrap();
+        b.set_key("http://a/", "jk").unwrap();
+        assert!(err(b.set_key("http://a/", "J")).contains("lowercase only"));
+        assert!(err(b.set_key("http://a/", "a b")).contains("no spaces"));
+        assert!(err(b.set_key("http://a/", "a/b")).contains("starts the filter"));
+        assert!(err(b.set_key("http://a/", "abcdefghi")).contains("longer than 8"));
+        assert_eq!(
+            err(b.set_key("http://nope/", "x")),
+            "Bookmark 'http://nope/' not found!"
+        );
+        // A move into a folder where the key is taken is refused, and changes nothing.
+        let e = b.move_to("http://c/", "").unwrap_err().to_string();
+        assert!(
+            e.starts_with("Can't move it: its key 'jk' clashes with key 'jk' of \"A\""),
+            "{e}"
+        );
+        assert_eq!(b.get("http://c/").unwrap().folder, "Work");
+        // Deleting the folder moves C up; its clashing key goes, A keeps its own.
+        b.delete_folder("Work").unwrap();
+        assert_eq!(b.get("http://c/").unwrap().folder, "");
+        assert_eq!(b.get("http://c/").unwrap().key, "");
+        assert_eq!(b.get("http://a/").unwrap().key, "jk");
+    }
+
+    #[test]
+    fn hand_edited_keys_that_clash_or_are_invalid_are_dropped() {
+        let text = r#"
+            [[bookmark]]
+            url = "http://a/"
+            key = "j"
+
+            [[bookmark]]
+            url = "http://b/"
+            key = "jk"
+
+            [[bookmark]]
+            url = "http://c/"
+            key = "Big"
+
+            [[bookmark]]
+            url = "http://d/"
+            folder = "Work"
+            key = "j"
+        "#;
+        let (b, warnings) = Bookmarks::from_toml(text).unwrap();
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].contains("http://b/") && warnings[0].contains("clashes with key 'j'"));
+        assert!(warnings[1].contains("http://c/") && warnings[1].contains("lowercase"));
+        let keys: Vec<&str> = b.iter().map(|m| m.key.as_str()).collect();
+        assert_eq!(keys, ["j", "", "", "j"]);
     }
 
     const CHROME: &str = r#"{

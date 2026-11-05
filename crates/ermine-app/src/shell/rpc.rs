@@ -152,7 +152,8 @@ pub fn from_json(v: &Json) -> Value {
 /// A bookmark as RPC returns it: `{url, title, folder, added}` (`folder` `""` is the top
 /// level, `added` RFC 3339 or `""`).
 fn bookmark_json(b: &ermine_core::urlmarks::Bookmark) -> Json {
-    json!({"url": b.url, "title": b.title, "folder": b.folder, "added": b.added})
+    let key = (!b.key.is_empty()).then_some(&b.key);
+    json!({"url": b.url, "title": b.title, "folder": b.folder, "added": b.added, "key": key})
 }
 
 fn invalid(msg: &str) -> RpcError {

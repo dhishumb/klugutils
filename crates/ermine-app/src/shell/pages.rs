@@ -145,6 +145,11 @@ const GETTING_AROUND: &[(&str, Steps, &str)] = &[
         ":bookmark-add --ask-folder",
     ),
     (
+        "open a bookmark",
+        &[("normal", "bookmark-jump")],
+        ":bookmark-jump",
+    ),
+    (
         "bookmarks",
         &[("normal", "bookmark-list")],
         ":bookmark-list",
@@ -433,13 +438,19 @@ impl Shell {
     }
 
     fn page_bookmarks(&self) -> Page {
+        let paths = self.jump_key_paths();
         let mut body = String::from("<h1 id=\"quickmarks\">Quickmarks</h1>");
-        body.push_str(&rows(
-            self.urlmarks
-                .quickmarks
-                .iter()
-                .map(|(n, u)| (n.to_string(), link(u, u))),
-        ));
+        body.push_str(&rows_html(self.urlmarks.quickmarks.iter().enumerate().map(
+            |(i, (n, u))| {
+                let key = paths
+                    .quickmarks
+                    .get(i)
+                    .cloned()
+                    .flatten()
+                    .unwrap_or_default();
+                (format!("{}{}", key_html(&key, false), esc(n)), link(u, u))
+            },
+        )));
         body.push_str("<h1 id=\"bookmarks\">Bookmarks</h1>");
         let b = &self.urlmarks.bookmarks;
         if let Some(why) = &self.urlmarks.broken {
@@ -456,9 +467,10 @@ impl Shell {
                 .first_key("normal", command)
                 .unwrap_or_else(|| format!(":{fallback}")))
         };
-        let (add, add_folder) = (
+        let (add, add_folder, jump) = (
             key("bookmark-add", "bookmark-add"),
             key("bookmark-add --ask-folder", "bookmark-add --ask-folder"),
+            key("bookmark-jump", "bookmark-jump"),
         );
         if b.is_empty() && b.folders().is_empty() {
             body.push_str(&format!(
@@ -475,13 +487,14 @@ impl Shell {
              page already bookmarked it moves it). Here, <b>move</b> asks for a folder \
              (a new name creates it), <b>rename</b> renames or nests a folder \
              (<code>Work/Old</code>), <b>delete</b> on a folder moves its bookmarks up. \
-             <span class=\"acts\">{new_folder}</span></p>",
+             <code>{jump}</code> opens one by the keys before its title (with Shift in a new \
+             tab); <b>key</b> sets its own. <span class=\"acts\">{new_folder}</span></p>",
             b.len(),
             b.folders().len()
         ));
-        body.push_str(&bookmark_rows(b, "", token));
+        body.push_str(&bookmark_rows(b, "", token, &paths));
         for f in b.subfolders("") {
-            body.push_str(&folder_html(b, f, token));
+            body.push_str(&folder_html(b, f, token, &paths));
         }
         body.push_str(BOOKMARKS_EXTRA);
         page("Bookmarks", &body)
@@ -1099,18 +1112,44 @@ fn quote_arg(s: &str) -> String {
     }
 }
 
-/// The bookmarks directly in `folder`, one row each with move and delete actions; the
-/// row's `data-s` (title, URL, folder) is what the filter box searches.
-fn bookmark_rows(b: &ermine_core::urlmarks::Bookmarks, folder: &str, token: &str) -> String {
+/// What to type in `:bookmark-jump` for a row (`paths`' levels): the folders' labels
+/// dimmed, the row's own label bold when it is the bookmark's own key.
+fn key_html(path: &[String], own: bool) -> String {
+    let Some((last, folders)) = path.split_last() else {
+        return String::new();
+    };
+    let last = if own {
+        format!("<b>{}</b>", esc(last))
+    } else {
+        esc(last)
+    };
+    format!(
+        "<kbd class=\"jk\"><span class=\"kp\">{}</span>{last}</kbd> ",
+        esc(&folders.concat())
+    )
+}
+
+/// The bookmarks directly in `folder`, one row each with its `:bookmark-jump` keys and
+/// key, move and delete actions; the row's `data-s` (title, URL, folder) is what the
+/// filter box searches.
+fn bookmark_rows(
+    b: &ermine_core::urlmarks::Bookmarks,
+    folder: &str,
+    token: &str,
+    paths: &ermine_core::bookmark_jump::KeyPaths,
+) -> String {
     let mut out = String::new();
     for m in b.iter().filter(|m| m.folder == folder) {
         let search = format!("{} {} {}", m.title, m.url, m.folder).to_lowercase();
+        let keys = paths.bookmarks.get(&m.url).map_or(&[][..], Vec::as_slice);
         out.push_str(&format!(
-            "<tr data-s=\"{}\"><td class=\"t\">{}</td><td class=\"u\">{}</td>\
-             <td class=\"acts\">{} {}</td></tr>",
+            "<tr data-s=\"{}\"><td class=\"t\">{}{}</td><td class=\"u\">{}</td>\
+             <td class=\"acts\">{} {} {}</td></tr>",
             esc(&search),
+            key_html(keys, !m.key.is_empty()),
             link(&m.url, &m.title),
             esc(&m.url),
+            action(&format!("bookmark-key --url {}", m.url), token, "key"),
             action(&format!("bookmark-move {}", m.url), token, "move"),
             action(&format!("bookmark-del {}", m.url), token, "delete"),
         ));
@@ -1123,13 +1162,20 @@ fn bookmark_rows(b: &ermine_core::urlmarks::Bookmarks, folder: &str, token: &str
 
 /// A collapsible folder (`<details>`, so hints open it) with its count, rename/delete
 /// actions, its bookmarks and its subfolders.
-fn folder_html(b: &ermine_core::urlmarks::Bookmarks, folder: &str, token: &str) -> String {
+fn folder_html(
+    b: &ermine_core::urlmarks::Bookmarks,
+    folder: &str,
+    token: &str,
+    paths: &ermine_core::bookmark_jump::KeyPaths,
+) -> String {
     let name = folder.rsplit('/').next().unwrap_or(folder);
+    let keys = paths.folders.get(folder).map_or(&[][..], Vec::as_slice);
     let mut out = format!(
-        "<details data-folder=\"{}\"><summary><span class=\"fname\">{}</span> \
+        "<details data-folder=\"{}\"><summary>{}<span class=\"fname\">{}</span> \
          <span class=\"count\">{}</span> <span class=\"acts\">{} {}</span></summary>\
          <div class=\"fbody\">",
         esc(folder),
+        key_html(keys, false),
         esc(name),
         b.count_in(folder),
         action(
@@ -1143,14 +1189,14 @@ fn folder_html(b: &ermine_core::urlmarks::Bookmarks, folder: &str, token: &str) 
         ),
         action(&format!("bookmark-folder-del {folder}"), token, "delete"),
     );
-    let rows = bookmark_rows(b, folder, token);
+    let rows = bookmark_rows(b, folder, token, paths);
     let subs: Vec<&String> = b.subfolders(folder).collect();
     if rows.is_empty() && subs.is_empty() {
         out.push_str("<p class=\"empty\">Empty.</p>");
     }
     out.push_str(&rows);
     for sub in subs {
-        out.push_str(&folder_html(b, sub, token));
+        out.push_str(&folder_html(b, sub, token, paths));
     }
     out.push_str("</div></details>");
     out
@@ -1168,7 +1214,9 @@ summary{cursor:pointer;padding:.15em 0}summary .fname{font-weight:600}\
 .count{color:#777;font-size:.85em;background:#eee;border-radius:.6em;padding:0 .5em}\
 .acts a.act{color:#888;font-size:.8em;margin-left:.6em}.acts a.act:hover{color:#1a0dab}\
 p.warn{background:#fde8e8;border:1px solid #e0a0a0;padding:.5em .8em}\
-@media (prefers-color-scheme: dark){#filter{background:#26262b;color:#eee;border-color:#444}\
+kbd.jk{font-family:monospace;font-size:.85em;padding:0 .35em;margin-right:.2em;border:1px solid #ccc;\
+border-radius:.3em;background:#f6f6f6}kbd.jk .kp{opacity:.55}\
+@media (prefers-color-scheme: dark){kbd.jk{background:#26262b;border-color:#444}#filter{background:#26262b;color:#eee;border-color:#444}\
 .count{background:#2a2a2e;color:#aaa}details .fbody{border-color:#444}\
 p.warn{background:#3a2020;border-color:#704040}}</style>\
 <script>(function(){\
@@ -1388,6 +1436,20 @@ mod tests {
 
     /// The start page's key chips: the bound key, a step per mode, the command when
     /// unbound, everything escaped.
+    #[test]
+    fn bookmark_keys_markup() {
+        let path = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            key_html(&path(&["a", "jk"]), true),
+            "<kbd class=\"jk\"><span class=\"kp\">a</span><b>jk</b></kbd> "
+        );
+        assert_eq!(
+            key_html(&path(&["<"]), false),
+            "<kbd class=\"jk\"><span class=\"kp\"></span>&lt;</kbd> "
+        );
+        assert_eq!(key_html(&[], false), "");
+    }
+
     #[test]
     fn getting_around_chips() {
         let html = getting_around(|mode, command| match (mode, command) {

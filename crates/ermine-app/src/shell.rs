@@ -682,6 +682,13 @@ pub enum PromptKind {
         selected: usize,
         on_answer: ChoiceAnswer,
     },
+    /// `:bookmark-jump`: the picker (its keys go to `jump_key`), and where what it picks
+    /// opens besides Shift's new tab (`-b`, `-w`).
+    Jump {
+        picker: Box<ermine_core::bookmark_jump::Picker>,
+        bg: bool,
+        window: bool,
+    },
 }
 
 pub struct Prompt {
@@ -2611,7 +2618,7 @@ impl Shell {
 
     /// A key press meant for the chrome (command line). Returns whether a binding consumed it.
     fn chrome_key(&mut self, core_ev: &CoreKeyEvent) -> bool {
-        if self.choice_digit(core_ev) {
+        if self.jump_key(core_ev) || self.choice_digit(core_ev) {
             return true;
         }
         let filtered = self
@@ -3432,6 +3439,11 @@ impl Shell {
                         PromptKind::Choice {
                             items, selected, ..
                         } => items.get(*selected).cloned(),
+                        PromptKind::Jump { picker, .. } => picker
+                            .visible()
+                            .get(picker.selected())
+                            .map(|r| r.target.clone())
+                            .filter(|t| !t.is_empty()),
                         _ => Some(p.title.clone()),
                     },
                     None => None,
@@ -3678,6 +3690,8 @@ impl Shell {
             | "bookmark-folder-del"
             | "bookmark-folder-new"
             | "bookmark-import"
+            | "bookmark-jump"
+            | "bookmark-key"
             | "quickmark-add"
             | "quickmark-del"
             | "quickmark-load"
@@ -3861,7 +3875,7 @@ impl Shell {
             PromptKind::Alert { .. } => (false, false, false),
             PromptKind::Text { .. } => (true, false, false),
             PromptKind::UserPass { username, .. } => (true, username.is_some(), false),
-            PromptKind::Choice { .. } => (false, false, false),
+            PromptKind::Choice { .. } | PromptKind::Jump { .. } => (false, false, false),
         };
         self.state.cmdline = match &prompt.kind {
             PromptKind::Text { default, .. } => default.clone(),
@@ -3944,6 +3958,10 @@ impl Shell {
         }
         self.state.completion = match &self.active_prompt {
             Some(Prompt {
+                kind: PromptKind::Jump { picker, .. },
+                ..
+            }) => Some(urlmarks::jump_view(picker)),
+            Some(Prompt {
                 kind: PromptKind::Choice {
                     items, selected, ..
                 },
@@ -3969,6 +3987,13 @@ impl Shell {
 
     /// `prompt-accept [value]`.
     fn prompt_accept(&mut self, value: Option<String>) {
+        if let Some(Prompt {
+            kind: PromptKind::Jump { .. },
+            ..
+        }) = &self.active_prompt
+        {
+            return self.jump_accept(value);
+        }
         let Some(mut prompt) = self.active_prompt.take() else {
             return self.error("No prompt active".into());
         };
@@ -4019,6 +4044,7 @@ impl Shell {
                 };
                 PromptAnswer::Index(idx)
             }
+            PromptKind::Jump { .. } => PromptAnswer::Cancel, // `jump_accept` above
         };
         self.state.prompt = None;
         self.state.completion = None;
@@ -4069,6 +4095,16 @@ impl Shell {
     }
 
     fn prompt_item_focus(&mut self, which: &str) {
+        if let Some(Prompt {
+            kind: PromptKind::Jump { picker, .. },
+            ..
+        }) = &mut self.active_prompt
+        {
+            picker.focus(which != "prev");
+            self.sync_prompt_choices();
+            self.request_redraw();
+            return;
+        }
         if let Some(c) = &mut self.prompt_completion {
             let focus = if which == "prev" {
                 Focus::Prev
@@ -4126,6 +4162,7 @@ impl Shell {
                 on_answer(self, Some(i))
             }
             (PromptKind::Choice { on_answer, .. }, _) => on_answer(self, None),
+            (PromptKind::Jump { .. }, _) => {} // closed without a pick
         }
     }
 

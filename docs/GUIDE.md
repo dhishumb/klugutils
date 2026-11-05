@@ -324,12 +324,27 @@ titles and folders.
 | `M` | `:bookmark-add` | bookmark the page at the top level |
 | `gM` | `:bookmark-add --ask-folder` | ask for a folder, existing ones completed; on a page already bookmarked, move it |
 | | `:bookmark-add -f Work/Jira` | bookmark into that folder, created if needed |
+| `<Space>b` | `:bookmark-jump` | pick one by its label: type it and the bookmark opens (with Shift in a new tab) |
+| | `:bookmark-key KEY` | give the page's bookmark its own label in the picker |
 | `gb`, `gB` | `:bookmark-load` | open one; typing a folder name lists what is in it |
 | `Sq` | `:bookmark-list` | `ermine://bookmarks`: folders, filter box, move, rename, delete and new folder links |
 | | `:bookmark-move URL [Folder]` | move a bookmark; without a folder it asks |
 | | `:bookmark-folder-new Folder` | create an empty folder |
 | | `:bookmark-folder-rename`, `:bookmark-folder-del` | rename or delete a folder |
 | | `:bookmark-import FORMAT [PATH]` | import `firefox-html` (any browser's HTML export), `chrome` or `qutebrowser` |
+
+`<Space>b` opens the bookmark picker above the statusbar: the top level's folders, a
+Quickmarks folder and the bookmarks, each with a short label before its title and host.
+Typing a bookmark's label opens it at once, no Return; Shift with the label (or
+`:bookmark-jump -t`) opens it in a new tab. Typing a folder's label shows that folder,
+Backspace goes back up, Escape closes. With many bookmarks, type a word instead (or `/`
+first): every bookmark below the current folder whose title or URL has it is listed,
+numbered, and its number opens it (Return the selected one). Labels come from
+`hints.chars` in list order, like hint labels, so they can change as you add bookmarks;
+for one you open every day, set a label that stays: `:bookmark-key j` on its page (or
+**key** on `ermine://bookmarks`, which shows every bookmark's keys before its title).
+Keys are lowercase, unique in their folder, and no key there may begin another one
+(`j` and `jr` clash); generated labels go around the ones you set.
 
 Quickmarks are `~/.ermine/quickmarks` (qutebrowser's format), bookmarks
 `~/.ermine/bookmarks.toml`. If you edit `bookmarks.toml` by hand and break it, Ermine

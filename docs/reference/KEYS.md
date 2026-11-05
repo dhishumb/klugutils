@@ -169,6 +169,7 @@ Commands marked **Ermine** are Ermine's own; everything else is qutebrowser's de
 | `<Space>.` | `pane-ratio +` **Ermine** |
 | `<Space>i` | `pane-masters +` **Ermine** |
 | `<Space>d` | `pane-masters -` **Ermine** |
+| `<Space>b` | `bookmark-jump` **Ermine** |
 | `<Ctrl-Shift-L>` | `password-fill` **Ermine** |
 | `ZQ` | `quit` |
 | `ZZ` | `quit --save` |
