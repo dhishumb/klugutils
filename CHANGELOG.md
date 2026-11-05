@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [2.9.0] — 2026-11-05
+
 ### Security
 
 - **Dependencies have no known vulnerability.** `cargo audit` found 10
