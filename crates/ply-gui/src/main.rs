@@ -32,6 +32,9 @@ fn main() -> Result<()> {
                  cosmic_text=error,fontdb=error",
             )
         }))
+        // stdout is for what a command prints (`ply ls --json`); a log
+        // line there corrupts it.
+        .with_writer(std::io::stderr)
         .init();
 
     let mut args: Vec<String> = std::env::args().collect();
@@ -66,6 +69,7 @@ fn main() -> Result<()> {
         }
         Some("run") => cli::run(&args[2..]),
         Some("close-pane") => cli::close_pane(&args[2..]),
+        Some("daemon") => cli::daemon(&args[2..]),
         // `ply run --keep`'s wrapper, run inside the pane; not for people.
         Some("__keep") => std::process::exit(cli::keep(&args[2..])?),
         Some("attach") => {
@@ -264,7 +268,9 @@ fn print_help() {
     println!(
         "    ply -f | --foreground …   run the window attached to this terminal (logs on stderr)"
     );
-    println!("    ply ls [--json]           list sessions (--json: tabs, panes, cwd, process)");
+    println!(
+        "    ply ls [--json]           list sessions: * running, (N windows) open on it (--json: tabs, panes, cwd, process)"
+    );
     println!("    ply rename <old> <new>    rename a session (in-memory + on-disk state)");
     println!("    ply delete <name>         remove a session (kills shells, drops on-disk state)");
     println!(
@@ -280,7 +286,10 @@ fn print_help() {
         "                              run a command in a new tab or split of a session, and show it"
     );
     println!(
-        "    ply close-pane <id>       close a pane (SIGHUP, then SIGKILL after 5 s if it is still there)"
+        "    ply close-pane <id> [--session S] [--title T]  close a pane (SIGHUP, then SIGKILL after 5 s); refuses if it isn't in S or labelled T"
+    );
+    println!(
+        "    ply daemon stop [--force] save every session and stop plyd; refuses while shells run unless --force"
     );
     println!("    ply checkpoints           list checkpoints");
     println!(
@@ -423,7 +432,18 @@ fn fetch_sessions() -> Result<Vec<ply_protocol::SessionInfo>> {
 
 fn run_ls() -> Result<()> {
     for s in fetch_sessions()? {
-        println!("{}{}", if s.attached { "* " } else { "  " }, s.name);
+        // `*`: running in the daemon (vs only saved on disk); a window
+        // open on it says so in words.
+        let windows = match s.clients {
+            0 => String::new(),
+            1 => "  (1 window)".into(),
+            n => format!("  ({n} windows)"),
+        };
+        println!(
+            "{}{}{windows}",
+            if s.attached { "* " } else { "  " },
+            s.name
+        );
     }
     Ok(())
 }

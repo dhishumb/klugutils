@@ -510,12 +510,47 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 send(&writer, &reply).await?;
             }
 
-            ClientMsg::ClosePaneById { pane } => {
-                let reply = match crate::mux::close_pane_by_id(&mux, pane).await {
+            ClientMsg::ClosePaneById {
+                pane,
+                session: in_session,
+                name,
+            } => {
+                let reply = match crate::mux::close_pane_by_id(
+                    &mux,
+                    pane,
+                    in_session.as_deref(),
+                    name.as_deref(),
+                )
+                .await
+                {
                     Ok(()) => ServerMsg::Ack,
                     Err(e) => ServerMsg::Error(e.to_string()),
                 };
                 send(&writer, &reply).await?;
+            }
+
+            ClientMsg::StopDaemon { force } => {
+                let live = crate::mux::live_panes(&mux).await;
+                if !force && !live.is_empty() {
+                    let list: Vec<String> = live
+                        .iter()
+                        .map(|(s, n)| format!("{s} ({n} pane{})", if *n == 1 { "" } else { "s" }))
+                        .collect();
+                    send(
+                        &writer,
+                        &ServerMsg::Error(format!(
+                            "running shells would end: {}; --force to stop anyway",
+                            list.join(", ")
+                        )),
+                    )
+                    .await?;
+                } else {
+                    tracing::info!(force, "plyd: asked to stop");
+                    send(&writer, &ServerMsg::Ack).await?;
+                    // The same clean exit as SIGTERM: the accept loop
+                    // saves every session and removes the socket.
+                    unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+                }
             }
 
             ClientMsg::ListSessions => {

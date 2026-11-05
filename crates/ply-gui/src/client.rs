@@ -75,7 +75,7 @@ pub async fn connect_and_handshake() -> Result<UnixStream> {
 }
 
 /// Send our `Hello` on `stream` and read the daemon's reply.
-async fn hello(stream: UnixStream) -> Result<(UnixStream, ServerMsg)> {
+pub(crate) async fn hello(stream: UnixStream) -> Result<(UnixStream, ServerMsg)> {
     let (mut reader, mut writer) = stream.into_split();
     write_frame(
         &mut writer,

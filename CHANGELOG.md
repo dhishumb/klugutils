@@ -6,6 +6,30 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Added
+
+- **`ply daemon stop [--force]`.** The only way to stop a plyd was to
+  signal its pid, so a launcher's test suite that started scratch
+  daemons under a temp `HOME` couldn't end them, and they piled up
+  (and every one of them made the installer skip its hot-swap). The
+  command stops the daemon on the current environment's socket the way
+  SIGTERM does, saving every session first, and refuses while any
+  session has running panes unless `--force`.
+- **`ply close-pane <id> --session S --title T`.** Pane ids start over
+  when the daemon does, so an id read from `ply ls --json` before a
+  restart could close an unrelated pane. With either flag the close is
+  refused, and nothing signalled, unless the pane is in that session or
+  carries that `ply run --title` label.
+
+### Fixed
+
+- **`ply ls --json` is only JSON.** When `ply ls` had to start the
+  daemon, its "spawning daemon" log line went to stdout ahead of the
+  output. Logs now go to stderr, as `ply -f`'s help always said.
+- **`ply ls` says what `*` means.** It marked every session running in
+  the daemon, which read as "a window is open on it". `*` still means
+  running; a session with a window open now also shows `(1 window)`.
+
 ## [2.7.0] — 2026-11-05
 
 ### Added

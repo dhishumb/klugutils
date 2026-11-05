@@ -1,8 +1,9 @@
 // `ply run` (ClientMsg::RunIn) and `ply close-pane` (ClosePaneById)
 // against a real plyd: a refused run creates nothing, a run lands in a new
 // tab with the cwd it was given and takes an attached window's focus,
-// `ListSessions` reports what each pane runs, and closing a pane gives its
-// process time to tidy up on SIGHUP before anything harsher.
+// `ListSessions` reports what each pane runs, closing a pane gives its
+// process time to tidy up on SIGHUP before anything harsher, and
+// `StopDaemon` (`ply daemon stop`) won't end running shells unforced.
 
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -65,34 +66,62 @@ fn run(session: &str, create: bool, cwd: &std::path::Path, script: &str) -> Clie
     }
 }
 
+/// A scratch plyd in its own short /tmp dir. Dropping it kills the daemon
+/// and removes the dir, so a failed assert can't leave one running.
+struct Plyd {
+    child: std::process::Child,
+    tmp: std::path::PathBuf,
+    sock: std::path::PathBuf,
+}
+
+impl Plyd {
+    async fn start(tag: &str) -> Plyd {
+        let bin = bin_path();
+        assert!(bin.exists(), "plyd not built at {bin:?}");
+        let tmp = std::path::PathBuf::from(format!("/tmp/p{:x}{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let child = Command::new(&bin)
+            .env("XDG_RUNTIME_DIR", &tmp)
+            .env("PLY_STATE_DIR", &tmp)
+            .env("PLY_NO_RC", "1")
+            .env_remove("HOME")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn plyd");
+        let sock = tmp.join("ply/sock");
+        for _ in 0..100 {
+            if sock.exists() && UnixStream::connect(&sock).await.is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        Plyd { child, tmp, sock }
+    }
+
+    fn exited(&mut self) -> bool {
+        self.child.try_wait().unwrap().is_some()
+    }
+}
+
+impl Drop for Plyd {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.tmp);
+    }
+}
+
 #[tokio::test]
 async fn run_in_a_session_then_close_the_pane_gently() {
-    let bin = bin_path();
-    assert!(bin.exists(), "plyd not built at {bin:?}");
-    let tmp = std::path::PathBuf::from(format!("/tmp/p{:x}ri", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    let work = tmp.join("work");
+    let mut plyd = Plyd::start("ri").await;
+    let sock = plyd.sock.clone();
+    let work = plyd.tmp.join("work");
     std::fs::create_dir_all(&work).unwrap();
     let work = std::fs::canonicalize(&work).unwrap();
     let hup_file = work.join("hup");
-
-    let mut child = Command::new(&bin)
-        .env("XDG_RUNTIME_DIR", &tmp)
-        .env("PLY_STATE_DIR", &tmp)
-        .env("PLY_NO_RC", "1")
-        .env_remove("HOME")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn plyd");
-    let sock = tmp.join("ply/sock");
-    for _ in 0..100 {
-        if sock.exists() && UnixStream::connect(&sock).await.is_ok() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(40)).await;
-    }
 
     // On SIGHUP, take a second over it (longer than the 200 ms the old
     // kill allowed before SIGKILL), then leave a file behind.
@@ -197,9 +226,27 @@ async fn run_in_a_session_then_close_the_pane_gently() {
             }
         }
 
-        // 5. close-pane: SIGHUP, and the pane outlives the old 200 ms
-        //    grace, so the trap gets to finish.
-        match ask(&sock, ClientMsg::ClosePaneById { pane }).await {
+        // 5. close-pane: refused when the session or the label is wrong,
+        //    and then nothing is signalled…
+        for (session, name) in [(Some("other"), None), (None, Some("not-job"))] {
+            let msg = ClientMsg::ClosePaneById {
+                pane,
+                session: session.map(String::from),
+                name: name.map(String::from),
+            };
+            match ask(&sock, msg).await {
+                ServerMsg::Error(e) => assert!(e.contains("not"), "{e}"),
+                other => panic!("expected Error, got {other:?}"),
+            }
+        }
+        // …otherwise SIGHUP, and the pane outlives the old 200 ms grace,
+        // so the trap gets to finish.
+        let msg = ClientMsg::ClosePaneById {
+            pane,
+            session: Some("proj".into()),
+            name: Some("job".into()),
+        };
+        match ask(&sock, msg).await {
             ServerMsg::Ack => {}
             other => panic!("expected Ack, got {other:?}"),
         }
@@ -224,15 +271,52 @@ async fn run_in_a_session_then_close_the_pane_gently() {
             assert!(std::time::Instant::now() < deadline, "pane never closed");
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        match ask(&sock, ClientMsg::ClosePaneById { pane: PaneId(9999) }).await {
+        let msg = ClientMsg::ClosePaneById {
+            pane: PaneId(9999),
+            session: None,
+            name: None,
+        };
+        match ask(&sock, msg).await {
             ServerMsg::Error(e) => assert!(e.contains("no such pane"), "{e}"),
             other => panic!("expected Error, got {other:?}"),
         }
+
+        // 6. `ply daemon stop` won't end running shells unless forced…
+        match ask(&sock, ClientMsg::StopDaemon { force: false }).await {
+            ServerMsg::Error(e) => assert!(e.contains("proj"), "{e}"),
+            other => panic!("expected Error, got {other:?}"),
+        }
+        assert!(UnixStream::connect(&sock).await.is_ok(), "stopped anyway");
+        // …and forced, it saves and goes.
+        match ask(&sock, ClientMsg::StopDaemon { force: true }).await {
+            ServerMsg::Ack => {}
+            other => panic!("expected Ack, got {other:?}"),
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !plyd.exited() {
+            assert!(std::time::Instant::now() < deadline, "plyd never exited");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!sock.exists(), "the socket outlived the daemon");
     })
     .await;
-
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = std::fs::remove_dir_all(&tmp);
     res.expect("test timed out");
+}
+
+/// A scratch daemon nobody ran anything in, the kind a launcher's tests
+/// leave behind: `ply daemon stop` ends it without `--force`.
+#[tokio::test]
+async fn an_idle_daemon_stops_when_asked() {
+    let mut plyd = Plyd::start("st").await;
+    let res = timeout(Duration::from_secs(20), async {
+        match ask(&plyd.sock, ClientMsg::StopDaemon { force: false }).await {
+            ServerMsg::Ack => {}
+            other => panic!("expected Ack, got {other:?}"),
+        }
+        while !plyd.exited() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    res.expect("plyd never exited");
 }

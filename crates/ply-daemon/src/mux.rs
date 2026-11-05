@@ -2878,16 +2878,51 @@ pub async fn run_in(mux: &Arc<Mutex<Mux>>, spec: RunSpec) -> Result<(PaneId, usi
 }
 
 /// `ply close-pane`: close `pane` in whichever session holds it.
-pub async fn close_pane_by_id(mux: &Arc<Mutex<Mux>>, pane: PaneId) -> Result<()> {
+/// `session` and `name`, when given, must match, or nothing is closed:
+/// pane ids start over when the daemon does, so an id a launcher read
+/// before a restart may now be someone else's pane.
+pub async fn close_pane_by_id(
+    mux: &Arc<Mutex<Mux>>,
+    pane: PaneId,
+    session: Option<&str>,
+    name: Option<&str>,
+) -> Result<()> {
     let sessions = mux.lock().await.snapshot_handles();
-    for (_, sess) in sessions {
-        let p = sess.lock().await.panes.get(&pane).cloned();
-        if let Some(p) = p {
-            p.kill();
-            return Ok(());
+    for (sname, sess) in sessions {
+        let s = sess.lock().await;
+        let Some(p) = s.panes.get(&pane).cloned() else {
+            continue;
+        };
+        if let Some(want) = session
+            && want != sname
+        {
+            anyhow::bail!("pane {} is in session {sname}, not {want}", pane.0);
         }
+        if let Some(want) = name {
+            let has = s.pane_names.get(&pane).map_or("", String::as_str);
+            if want != has {
+                anyhow::bail!("pane {} is named {has:?}, not {want:?}", pane.0);
+            }
+        }
+        drop(s);
+        p.kill();
+        return Ok(());
     }
     anyhow::bail!("no such pane: {}", pane.0)
+}
+
+/// Live panes per session, for `StopDaemon` to refuse on. Sessions only
+/// on disk have none.
+pub async fn live_panes(mux: &Arc<Mutex<Mux>>) -> Vec<(String, usize)> {
+    let sessions = mux.lock().await.snapshot_handles();
+    let mut out = Vec::new();
+    for (name, sess) in sessions {
+        let n = sess.lock().await.panes.len();
+        if n > 0 {
+            out.push((name, n));
+        }
+    }
+    out
 }
 
 /// Move a live pane into `window` of `to_name` — another tab of the same

@@ -1,5 +1,5 @@
 // Scripting commands that talk to plyd without a window: `ply ls --json`,
-// `ply run`, `ply close-pane`, and `ply __keep`, the wrapper `ply run
+// `ply run`, `ply close-pane`, `ply daemon stop`, and `ply __keep`, the wrapper `ply run
 // --keep` puts around a command. Launchers (Pluck) drive these to start a
 // long-running job in a pane the user picked, instead of typing into
 // whatever pane happens to have focus.
@@ -214,16 +214,90 @@ pub fn run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+const CLOSE_USAGE: &str = "usage: ply close-pane <pane id> [--session S] [--title T]";
+
 pub fn close_pane(args: &[String]) -> Result<()> {
-    let id: u64 = args
-        .first()
-        .and_then(|a| a.trim_start_matches("pane#").parse().ok())
-        .context("usage: ply close-pane <pane id>")?;
-    match request(ClientMsg::ClosePaneById { pane: PaneId(id) })? {
+    let mut it = args.iter();
+    let (mut pane, mut session, mut name) = (None, None, None);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--session" => session = Some(it.next().context(CLOSE_USAGE)?.clone()),
+            // What `ply run --title` labelled it: `name` in `ls --json`.
+            "--title" => name = Some(it.next().context(CLOSE_USAGE)?.clone()),
+            id if pane.is_none() => {
+                pane = Some(
+                    id.trim_start_matches("pane#")
+                        .parse::<u64>()
+                        .ok()
+                        .context(CLOSE_USAGE)?,
+                )
+            }
+            _ => bail!("{CLOSE_USAGE}"),
+        }
+    }
+    let pane = PaneId(pane.context(CLOSE_USAGE)?);
+    match request(ClientMsg::ClosePaneById {
+        pane,
+        session,
+        name,
+    })? {
         ServerMsg::Ack => Ok(()),
         ServerMsg::Error(e) => bail!("{e}"),
         other => bail!("unexpected reply: {other:?}"),
     }
+}
+
+/// `ply daemon stop [--force]`: stop the plyd on this environment's socket
+/// (XDG_RUNTIME_DIR, else HOME), the way SIGTERM does, so a script that
+/// started one under a scratch HOME can end it without signalling pids.
+/// Never starts a daemon, and never looks at any other socket.
+pub fn daemon(args: &[String]) -> Result<()> {
+    const USAGE: &str = "usage: ply daemon stop [--force]";
+    let force = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["stop"] => false,
+        ["stop", "--force"] => true,
+        _ => bail!("{USAGE}"),
+    };
+    let path = client::daemon_socket_path();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("build runtime")?;
+    rt.block_on(async {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let Ok(stream) = tokio::net::UnixStream::connect(&path).await else {
+                eprintln!("plyd isn't running ({})", path.display());
+                return Ok(());
+            };
+            // A different build swaps onto the installed plyd (or exits)
+            // on our Hello; then ask the one that answers next.
+            if let Ok((stream, ServerMsg::Hello(_))) = client::hello(stream).await {
+                let (mut r, mut w) = stream.into_split();
+                write_frame(&mut w, &ClientMsg::StopDaemon { force }).await?;
+                match read_frame::<_, ServerMsg>(&mut r).await? {
+                    ServerMsg::Ack => break,
+                    ServerMsg::Error(e) => bail!("{e}"),
+                    other => bail!("unexpected reply: {other:?}"),
+                }
+            }
+            if tokio::time::Instant::now() > deadline {
+                bail!("plyd at {} never answered", path.display());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        // Done when it has saved and taken its socket away.
+        while tokio::net::UnixStream::connect(&path).await.is_ok() {
+            if tokio::time::Instant::now() > deadline {
+                bail!(
+                    "plyd at {} agreed to stop but is still there",
+                    path.display()
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        Ok(())
+    })
 }
 
 static HUNG_UP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

@@ -19,8 +19,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// PromotePane). 15 = dwm's nmaster (`WindowSnapshot::masters`,
 /// IncMasters). 16 = `LayoutSnapshot::protocol`, and dwm tiling is the
 /// default for a tab. 17 = `RunIn` / `ClosePaneById` / `Spawned` / `Raise`,
-/// and per-pane cwd, process, idle and focus in `PaneSummary`.
-pub const PROTOCOL_VERSION: u32 = 17;
+/// and per-pane cwd, process, idle and focus in `PaneSummary`. 18 =
+/// `ClosePaneById`'s session and name checks, `StopDaemon`.
+pub const PROTOCOL_VERSION: u32 = 18;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -486,9 +487,20 @@ pub enum ClientMsg {
     /// Close the pane with this id, whichever session holds it (`ply
     /// close-pane`): SIGHUP to its foreground process group and to its own
     /// process, then SIGKILL if it is still there after a grace period.
-    /// The pane goes when its process does. Replies `Ack` or `Error`.
+    /// The pane goes when its process does. With `session` or `name` the
+    /// pane must be in that session, or carry that label (`RunIn`'s
+    /// `title`), or nothing is closed: a launcher's id from an earlier
+    /// `ListSessions` can't hit some other pane. Replies `Ack` or `Error`.
     ClosePaneById {
         pane: PaneId,
+        session: Option<String>,
+        name: Option<String>,
+    },
+    /// Save every session and exit, as on SIGTERM (`ply daemon stop`).
+    /// Without `force`, a daemon with any live pane refuses with `Error`
+    /// and keeps running. Replies `Ack` before it goes.
+    StopDaemon {
+        force: bool,
     },
 }
 

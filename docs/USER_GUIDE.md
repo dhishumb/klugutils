@@ -79,14 +79,14 @@ verify-and-fix checklist for the machine you upgraded.
 ```sh
 ply                       # re-attach to the last session you used
 ply attach <name>         # attach (or create) a named session
-ply ls                    # list sessions on the daemon
+ply ls                    # list sessions: * running, (N windows) open on it
 ply rename <old> <new>    # rename a session
 ply delete <name>         # destroy a session (kills shells)
 ply send <name> 'cmd'     # type into a session's focused pane (-n: no newline)
 PLY_SESSION=foo ply      # one-shot override of which session to land in
 ```
 
-### Scripting: `ply run`, `ply ls --json`, `ply close-pane`
+### Scripting: `ply run`, `ply ls --json`, `ply close-pane`, `ply daemon stop`
 
 For launchers and scripts that start a long-running job where the user
 can watch it, without typing into whatever pane has focus:
@@ -95,7 +95,8 @@ can watch it, without typing into whatever pane has focus:
 ply run <name> [--tab | --split right|down] [--cwd DIR] [--title T] \
         [--keep] [--new] [--no-window] [--json] -- <cmd> [args…]
 ply ls --json
-ply close-pane <id>
+ply close-pane <id> [--session S] [--title T]
+ply daemon stop [--force]
 ```
 
 - **`ply run`** starts the command in a new tab of the session (the
@@ -125,7 +126,24 @@ ply close-pane <id>
 - **`ply close-pane`** closes a pane the way closing a terminal does:
   SIGHUP to its foreground job and to its own process, then SIGKILL if
   anything is still there after 5 s. ⌘w and closing a tab do the same, so
-  a program that tidies up on hangup gets to finish.
+  a program that tidies up on hangup gets to finish. With `--session S`
+  or `--title T` it refuses, closing nothing, unless the pane is in
+  session S and carries the label T (what `ply run --title` set, `name`
+  in `ls --json`). Pane ids start over when the daemon does, so a
+  launcher holding an id from before a restart can't close someone
+  else's pane by mistake.
+- **`ply daemon stop`** saves every session and stops the daemon on this
+  environment's socket (`$XDG_RUNTIME_DIR/ply/sock`, else
+  `$HOME/.ply/run/sock`), the way SIGTERM does, and waits for it to go.
+  It refuses while any session has running panes, naming them, unless
+  `--force`; layouts and scrollback come back on the next start, running
+  programs don't. It never starts a daemon and never touches another
+  socket, so a test suite that ran a scratch plyd under its own `HOME`
+  or `XDG_RUNTIME_DIR` can end it without knowing its pid.
+
+In plain `ply ls`, `*` marks a session that is running in the daemon
+(rather than only saved on disk), and `(1 window)` that a window is open
+on it.
 
 On macOS, `open -a Plyterm` (or the Dock icon) launches the same
 binary; use that rather than running `Plyterm.app/Contents/MacOS/plyterm`
