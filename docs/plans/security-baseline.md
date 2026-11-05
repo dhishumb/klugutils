@@ -361,3 +361,24 @@ shipped it first, so match it):
   when its level field is ERROR or its text contains `panicked at `. An
   INFO line that merely mentions "ERROR" in its message is kept for one
   hour, and a test pins that.
+
+## Addendum D - search text on stdin (7.1.0)
+
+Pluck asked for this because argv is visible to any process through
+`ps`, and a search query can be the secret being looked for.
+
+- **Which verbs.** `kludge notes search`, `kludge kg search` and
+  `kludge kg symbol` take `-` as the query, the same way `ask` does.
+  `kl http history [query]` and `kludge kg show` get the same form, since
+  they take search text too.
+- **Reading stdin.** `-` reads all of stdin, drops one trailing newline,
+  and trims the result. An empty result exits 2 ("the query is empty").
+  `-` must stand alone, or it exits 2, exactly as `ask`'s rule does.
+- **Terminal stdin.** If stdin is a terminal, the verb exits 2 with
+  `kludge: - reads the query from stdin, which is a terminal`; it does
+  not wait on a tty. `ask` gets the same refusal if it lacks one.
+- **Everything else is unchanged.** Output, `--json` and exit codes
+  stay the same. Completions offer `-`. The CLAUDE.md rows name it.
+- **Shared code.** One shared parser for every verb, in `cli_out` or
+  beside it, with tests: stdin read, `-` not alone, terminal refused,
+  and empty input.
