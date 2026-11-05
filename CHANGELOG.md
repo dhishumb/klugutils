@@ -1,5 +1,45 @@
 # Changelog
 
+## v3.14.2 — 2026-11-04
+
+Issei 1.7.0: Restore after a crash stops guessing. Issei 1.7.0 says
+what a real restore did with each file (`outcome`, and the `error` for
+one it could not put back) and keeps why a file could not go back
+(`last_error`) for every later dry run. Pluck used to match error text
+against paths and remember the last restore itself; with 1.7.0 it
+reads both from Issei. Every shape below was measured on a scratch
+Issei store (five fake Node projects, fake values), one run per
+outcome.
+
+- **A restore counts each outcome on its own.** The summary reads `put
+  back 1 file(s), deleted 1 (no original), 1 back already, 1 LOST
+  (backup gone), 1 error, stopped 0 app(s)`. Issei 1.7.0's `lost`
+  counts only lost backups, so a file in a directory it cannot write is
+  an `error`, not LOST and not `not put back`. Each run's line says the
+  same: `restored: 1 file put back, 1 app`, `closed: 1 file back
+  already, 1 app`, `still open: 1 file LOST (backup gone), 1 app`,
+  `still open: 1 error, 1 app`.
+- **The list says why a file is still there, from Issei itself.** A run
+  whose last restore failed starts its row with `last restore failed:
+  Permission denied: fix it, then restore again`, and `Enter` shows the
+  whole message under the file, paths shortened to `~`. It now also
+  shows after Pluck's daemon restarts or after a restore in Issei's own
+  TUI. A LOST file is still said once, from its state, and a file put
+  back by hand since says nothing (Issei keeps its old `last_error`).
+- **The restore at start** logs `issei: at start: 5 run(s) whose issei
+  was gone: put back 1 file(s), deleted 1 (no original), 1 back
+  already, 1 LOST (backup gone), 1 error, stopped 0 app(s); Run ›
+  Restore after a crash shows them`, counts only, no path, and keeps no
+  note of its own.
+- Issei 1.6.0 to 1.6.3 still work as in 3.14.1: the new fields are
+  optional, and the 3.13.1 note of the last restore's errors is kept
+  for them only.
+- Under the hood: `RunFile::outcome` (`Outcome`) / `error` /
+  `last_error`, `parse::OUTCOMES`, `RestorePlan::outcomes`,
+  `Auto::Restored { told }`, `restore::auto_noting` in tests, and
+  fixtures from Issei 1.7.0
+  (`issei-restore-outcomes{,-dry,-after,-fixed-dry,-again,-skip}.json`).
+
 ## v3.14.1 — 2026-11-04
 
 Issei 1.6.3: Restore after a crash knows a lost file before any
