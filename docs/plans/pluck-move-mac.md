@@ -167,3 +167,15 @@ a status `{"recovery": "sealed"|"stale"|"none", "recipient", "sealed_to",
   Issei (2.0.0+: `issei doctor --json`'s `store.recovery`, else `needs
   Issei 2.0.0`), Ply and Ermine (`pending their release`), each that is
   installed.
+
+## Pluck follow-ups waiting on releases
+
+- **Kludge 7.1.0: queries on stdin.** `kludge notes search`, `kg search`,
+  `kg symbol`, `kg show` and `kl http history` take `-` in place of the
+  query and read it from stdin (read whole, one trailing newline dropped,
+  trimmed; `-` stands alone; empty exits 2 `the query is empty`; a
+  terminal on stdin exits 2 `kludge: - reads the query from stdin, which
+  is a terminal`). Other flags and outputs unchanged. Pluck switches to
+  `-` + stdin for kludge >= 7.1.0 (argv below), proved live once 7.1.0 is
+  installed. Closes the "typed search text in argv" line of
+  docs/security.md.
