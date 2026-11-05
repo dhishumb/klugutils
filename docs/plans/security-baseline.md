@@ -64,6 +64,15 @@ key or PEM file in the home directory, files other users can read.
   key: its private half would still have to live somewhere, which is the
   Keychain's job. (A Secure Enclave key would need an Apple Developer
   team ID for its entitlement; out of reach for self-signed builds.)
+- **Every rebuild is a new binary to the Keychain** (found by Ply 3.0.x):
+  with no team ID, macOS partitions the item by cdhash, so a new build
+  reads it only after one prompt ("Always Allow" asks for the login
+  password); with interaction disabled it gets errSecAuthFailed. So the
+  installer opens the store once in the foreground after signing (the
+  prompt comes at install time), background processes read without
+  interaction under a short bound and report "locked" with the unlock
+  verb rather than hang, and a process that re-execs itself hands the
+  key across the exec (a pipe whose read end alone crosses, `--key-fd`).
 - **No Keychain** (an SSH session, a locked login keychain): the product
   says so and does not open the store. It never falls back to plaintext
   or to a key file. Tests use a test-only override (`<PRODUCT>_TEST_KEY`
