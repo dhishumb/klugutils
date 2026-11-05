@@ -537,6 +537,14 @@ pane's directory, the last command's exit status and output, and the
 visible screen, refreshed whenever the pane returns to a prompt. It
 is sent with each turn and kept out of the on-disk history.
 
+For any provider not on this machine (anything but `localhost`,
+`127.x`, `::1`), secret-looking text in the context, your question and
+the earlier turns (API keys, tokens, private key blocks, `PASSWORD=…`
+style assignments) is replaced with `[redacted]` before it is sent, and
+a dim `[N secrets redacted before sending to …]` line says so. Ollama
+on localhost gets the text unchanged; the list of patterns is in
+`docs/security.md`.
+
 The sidecar **knows plyterm**: its system prompt describes the
 multiplexer, palette, config and providers, and each launch hands it
 your live key bindings and the palette list

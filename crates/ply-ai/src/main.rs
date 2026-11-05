@@ -227,7 +227,7 @@ async fn list_models(provider: ply_ai::Provider) -> Result<()> {
 
 async fn run_once(
     mut provider: ply_ai::Provider,
-    _name: String,
+    name: String,
     prompt: String,
     system: Option<String>,
 ) -> Result<()> {
@@ -240,6 +240,20 @@ async fn run_once(
     if let Some(s) = system {
         messages.push(ply_ai::Message::system(s));
     }
+    // Same rule as the REPL: nothing secret-looking leaves the machine.
+    // The note goes to stderr so a piped answer stays just the answer.
+    let prompt = if provider.is_local() {
+        prompt
+    } else {
+        let (p, n) = ply_ai::redact::redact(&prompt);
+        if n > 0 {
+            eprintln!(
+                "[{n} secret{s} redacted before sending to {name}]",
+                s = if n == 1 { "" } else { "s" }
+            );
+        }
+        p
+    };
     messages.push(ply_ai::Message::user(prompt));
     let mut sink = repl::StdoutSink::new();
     provider.stream(&client, &messages, &mut sink).await

@@ -122,9 +122,9 @@ prints.
 | What | Where to | When | Carries | User asked? |
 | --- | --- | --- | --- | --- |
 | Shell and `ply run` processes | child processes on a PTY | a pane opens | the daemon's environment (what launched the first `ply`) minus version-manager variables, plus `TERM`, `COLORTERM`, `PLY=1`, `TERM_PROGRAM`, `KITTY_WINDOW_ID`, `ZDOTDIR`; `ply run` adds only the caller's `PATH` | yes |
-| AI sidecar → Ollama | `http://localhost:11434` (plain HTTP, loopback) | each question | the question, the conversation so far, and, when context is on, the pane's last 40 lines and the key bindings | yes (`⌘i`) |
-| AI sidecar → Anthropic / OpenAI / a custom gateway | `https://api.anthropic.com`, `https://api.openai.com/v1`, or the configured URL | each question, only with that provider configured | same as above; the API key from config or env | yes |
-| AI sidecar → GitHub Copilot | `https://api.github.com/copilot_internal/v2/token`, `https://api.githubcopilot.com` | first question, then each question | the token from `gh auth token` (kept in memory), then as above | yes |
+| AI sidecar → Ollama | `http://localhost:11434` (plain HTTP, loopback) | each question | the question, the conversation so far, and, when context is on, the pane's last 40 lines and the key bindings, all as they are | yes (`⌘i`) |
+| AI sidecar → Anthropic / OpenAI / a custom gateway | `https://api.anthropic.com`, `https://api.openai.com/v1`, or the configured URL | each question, only with that provider configured | as above, with secrets blanked first (see below); the API key from config or env | yes |
+| AI sidecar → GitHub Copilot | `https://api.github.com/copilot_internal/v2/token`, `https://api.githubcopilot.com` | first question, then each question | the token from `gh auth token` (kept in memory), then as above, secrets blanked | yes |
 | `gh auth token` | child process | Copilot provider only | nothing in; reads the token out | yes |
 | `ollama serve` | child process | the Ollama provider isn't answering | `--config` path only | yes |
 | Clipboard (copy) | system pasteboard | a selection is yanked or copied | the selected text | yes |
@@ -135,6 +135,21 @@ prints.
 | `$EDITOR`, the diff viewer | typed into a pane at a prompt | the finder or AI opens a file | the path | yes |
 | Files outside `~/.ply` | none at run time; `scripts/install.sh` writes `~/.local/bin/` and `/Applications/Plyterm.app` | install | the binaries | yes |
 
+Any provider whose URL is not `localhost`, `127.x` or `::1` gets the
+question, the earlier turns and the pane context through a redactor
+first (`crates/ply-ai/src/redact.rs`). Each secret becomes `[redacted]`
+and the sidecar prints `[N secrets redacted before sending to <name>]`
+(`ply-ai --once` prints it to stderr); `/ctx` shows the context as it
+will be sent. It blanks AWS access key ids (`AKIA…`, `ASIA…`), private
+key blocks (whole, or cut off by the 40-line window at either end),
+`Authorization:` header values and `Bearer` tokens, GitHub (`ghp_`
+`gho_` `ghu_` `ghs_` `ghr_` `github_pat_`), Slack (`xoxb-`, `xoxp-` and
+kin), OpenAI and Anthropic (`sk-…`) keys, JWTs, and the value of
+`NAME=value` / `NAME: value` assignments whose name says password,
+passwd, secret, api key or token (`key` alone only when the value looks
+generated). It is pattern matching: a secret in no known shape still
+goes out. The history file keeps what you typed.
+
 All HTTPS goes through reqwest with rustls and the bundled webpki roots;
 certificate checks are on and nothing turns them off. reqwest honours
 `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` from the environment. There is
@@ -144,6 +159,8 @@ no telemetry, crash upload or update check.
 
 The whole history (`git log -p --all`) was pattern-scanned for AWS,
 GitHub, Anthropic, OpenAI, Slack and Google keys, JWTs, private key
-blocks and `key/secret/token/password = "…"` assignments: no hits. No
-database, key or `.env` file has ever been committed; `.gitignore`
-covers `target/`, `dist/`, `*.redb`, `*.db*` and `.env*`.
+blocks and `key/secret/token/password = "…"` assignments: no hits.
+The redactor's tests hold made-up credentials on purpose; the
+token-shaped ones are assembled at run time, so no whole token is in
+the source. No database, key or `.env` file has ever been committed;
+`.gitignore` covers `target/`, `dist/`, `*.redb`, `*.db*` and `.env*`.

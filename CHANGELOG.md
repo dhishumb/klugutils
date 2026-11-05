@@ -24,6 +24,19 @@ All notable changes to plyterm will be documented here. Format adapted from
 - **AI context files are kept an hour.** `~/.ply/run/ctx-<pane>.txt`
   and the AI's diff files are deleted once they're an hour old, as well
   as on a cold daemon start.
+- **Secrets on screen no longer go to a remote AI provider.** The AI
+  sidecar sends the origin pane's last 40 lines with every question,
+  so an `env`, a `cat .env` or a curl with an `Authorization` header
+  still on screen went to Anthropic, OpenAI or Copilot along with an
+  unrelated question. For any provider not on localhost, the context,
+  the question and the earlier turns now pass through a redactor first:
+  AWS key ids, private key blocks, `Authorization` and `Bearer` values,
+  GitHub, Slack, OpenAI and Anthropic tokens, JWTs, and the values of
+  `TOKEN=` / `password:` style assignments become `[redacted]`, and a
+  dim `[N secrets redacted before sending to …]` line says so. Ollama on
+  localhost sees the text as before, and the local history keeps what
+  you typed. The rules leave ordinary code and command output alone, so
+  a secret in no known shape still goes out.
 
 ### Added
 

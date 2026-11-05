@@ -300,13 +300,22 @@ pub async fn run(
                                 reset = ansi::RESET
                             )?;
                         }
+                        // Show what a turn would send, redaction included.
                         _ => match read_context(context_path.as_deref(), context_on) {
-                            Some(c) => writeln!(
-                                out,
-                                "{dim}{c}{reset}",
-                                dim = ansi::DIM,
-                                reset = ansi::RESET
-                            )?,
+                            Some(c) => {
+                                let (c, n) = if provider.is_local() {
+                                    (c, 0)
+                                } else {
+                                    crate::redact::redact(&c)
+                                };
+                                writeln!(
+                                    out,
+                                    "{dim}{c}{reset}",
+                                    dim = ansi::DIM,
+                                    reset = ansi::RESET
+                                )?;
+                                print_redacted(n, &provider_name)?;
+                            }
                             None => writeln!(
                                 out,
                                 "{dim}no terminal context{reset}",
@@ -440,6 +449,7 @@ pub async fn run(
         if let Err(e) = run_turn(
             &client,
             &provider,
+            &provider_name,
             &mut messages,
             &persist,
             terminal_context,
@@ -930,13 +940,78 @@ fn daemon_socket_path() -> std::path::PathBuf {
     }
 }
 
+/// The messages one turn sends: `history` with the terminal context
+/// attached to the outgoing copy of the last user message only, so the
+/// history on disk stays the user's own words. With `redact` (a provider
+/// off this machine) the question, the earlier user and assistant turns
+/// and the context each go through `redact::redact` — at send time, so a
+/// later switch to a local model still has the original text. Returns
+/// how many secrets were blanked.
+fn outgoing(history: &[Message], context: Option<&str>, redact: bool) -> (Vec<Message>, usize) {
+    let mut count = 0usize;
+    let mut scrub = |s: &str| {
+        if !redact {
+            return s.to_string();
+        }
+        let (r, n) = crate::redact::redact(s);
+        count += n;
+        r
+    };
+    // System prompts are ply's own text and the keymap reference, not
+    // anything the user typed or a pane printed.
+    let mut v: Vec<Message> = history
+        .iter()
+        .map(|m| Message {
+            role: m.role.clone(),
+            content: if m.role == "system" {
+                m.content.clone()
+            } else {
+                scrub(&m.content)
+            },
+        })
+        .collect();
+    if let Some(ctx) = context
+        && let Some(last) = v.iter_mut().rev().find(|m| m.role == "user")
+    {
+        // Redacted on its own, not after joining: a key block cut off at
+        // the end of the question would otherwise swallow the context.
+        last.content = format!(
+            "{}\n\n[terminal context — the pane this chat was opened from]\n{}",
+            last.content,
+            scrub(ctx)
+        );
+    }
+    (v, count)
+}
+
+/// `[2 secrets redacted before sending to anthropic]`, dim, so the user
+/// knows why the model can't see something they can.
+fn print_redacted(n: usize, provider_name: &str) -> Result<()> {
+    if n == 0 {
+        return Ok(());
+    }
+    let mut out = std::io::stdout().lock();
+    writeln!(
+        out,
+        "{dim}[{n} secret{s} redacted before sending to {provider_name}]{reset}",
+        s = if n == 1 { "" } else { "s" },
+        dim = ansi::DIM,
+        reset = ansi::RESET,
+    )?;
+    out.flush()?;
+    Ok(())
+}
+
 async fn run_turn(
     client: &reqwest::Client,
     provider: &Provider,
+    provider_name: &str,
     history: &mut Vec<Message>,
     persist: &Persist,
     terminal_context: Option<String>,
 ) -> Result<()> {
+    let (to_send, redacted) = outgoing(history, terminal_context.as_deref(), !provider.is_local());
+    print_redacted(redacted, provider_name)?;
     // Print the header for the assistant's turn, then stream tokens
     // straight into stdout via a capturing sink so we can append the
     // full text back to history at the end + write it to disk.
@@ -953,21 +1028,6 @@ async fn run_turn(
         out.flush()?;
     }
     let mut sink = CapturingSink::default();
-    // Attach the terminal context to the outgoing copy of the last user
-    // message only — history on disk stays the user's own words.
-    let to_send: Vec<Message> = match terminal_context {
-        Some(ctx) => {
-            let mut v = history.clone();
-            if let Some(last) = v.iter_mut().rev().find(|m| m.role == "user") {
-                last.content = format!(
-                    "{}\n\n[terminal context — the pane this chat was opened from]\n{}",
-                    last.content, ctx
-                );
-            }
-            v
-        }
-        None => history.clone(),
-    };
     provider.stream(client, &to_send, &mut sink).await?;
     let assistant = Message::assistant(sink.captured);
     persist.append(&assistant);
@@ -1033,6 +1093,80 @@ mod tests {
         let text = "Try:\n```sh\nls -la\n```\nor\n```bash\ncargo test\n```\n";
         assert_eq!(last_code_block(text).as_deref(), Some("cargo test\n"));
         assert!(last_code_block("no code here").is_none());
+    }
+
+    // Fake secrets, assembled so the source holds no whole token.
+    fn fake_history() -> Vec<Message> {
+        let gh = format!("ghp_{}", "x".repeat(36));
+        vec![
+            Message::system("you are ply-ai; key: cmd+i opens you"),
+            Message::user(format!("why does GITHUB_TOKEN={gh} fail?")),
+            Message::assistant("Check that PGPASSWORD=hunter2 isn't also set."),
+            Message::user("and now? password: hunter2"),
+        ]
+    }
+
+    #[test]
+    fn outgoing_redacts_question_history_and_context_for_remote() {
+        let history = fake_history();
+        let before = format!("{history:?}");
+        let ctx = format!(
+            "$ env\nAWS_ID={}{}\nHOME=/Users/me",
+            "AKIA", "ABCDEFGHIJKLMNOP"
+        );
+        let (sent, n) = outgoing(&history, Some(&ctx), true);
+        assert_eq!(n, 4);
+        assert_eq!(sent[0].content, history[0].content, "system prompt as is");
+        assert_eq!(sent[1].content, "why does GITHUB_TOKEN=[redacted] fail?");
+        assert_eq!(
+            sent[2].content,
+            "Check that PGPASSWORD=[redacted] isn't also set."
+        );
+        assert_eq!(
+            sent[3].content,
+            "and now? password: [redacted]\n\n\
+             [terminal context — the pane this chat was opened from]\n\
+             $ env\nAWS_ID=[redacted]\nHOME=/Users/me"
+        );
+        // The history (what's on disk) keeps what the user typed.
+        assert_eq!(format!("{history:?}"), before);
+    }
+
+    #[test]
+    fn outgoing_leaves_local_requests_alone() {
+        let history = fake_history();
+        let ctx = format!("AWS_ID={}{}", "AKIA", "ABCDEFGHIJKLMNOP");
+        let (sent, n) = outgoing(&history, Some(&ctx), false);
+        assert_eq!(n, 0);
+        assert_eq!(sent[1].content, history[1].content);
+        assert!(sent[3].content.ends_with(&ctx));
+    }
+
+    #[test]
+    fn only_loopback_providers_are_local() {
+        let ollama = Provider::Ollama {
+            url: "http://localhost:11434".into(),
+            model: String::new(),
+        };
+        let lan = Provider::Ollama {
+            url: "http://192.168.1.20:11434".into(),
+            model: String::new(),
+        };
+        let anthropic = Provider::Anthropic {
+            url: "https://api.anthropic.com".into(),
+            api_key: String::new(),
+            model: String::new(),
+            max_tokens: 1,
+        };
+        let gateway = Provider::Openai {
+            url: "http://127.0.0.1:4000/v1".into(),
+            api_key: String::new(),
+            model: String::new(),
+        };
+        assert!(ollama.is_local());
+        assert!(gateway.is_local());
+        assert!(!lan.is_local());
+        assert!(!anthropic.is_local());
     }
 
     #[test]

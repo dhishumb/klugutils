@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod config;
 pub mod history;
+pub mod redact;
 pub mod repl;
 
 /// Default system prompt — used when neither `--system` nor
@@ -245,6 +246,20 @@ impl Provider {
             | Self::Openai { model, .. }
             | Self::Copilot { model, .. } => model,
         }
+    }
+
+    /// `true` when the endpoint that receives the conversation is on this
+    /// machine. Everything else gets `redact::redact` first. Copilot's
+    /// token exchange carries only the gh token, so its chat URL decides.
+    pub fn is_local(&self) -> bool {
+        let url = match self {
+            Self::Ollama { url, .. }
+            | Self::Aalpaca { url, .. }
+            | Self::Anthropic { url, .. }
+            | Self::Openai { url, .. } => url,
+            Self::Copilot { api_url, .. } => api_url,
+        };
+        redact::is_local_url(url)
     }
 
     /// Ollama-wire base URL, for providers that speak it.

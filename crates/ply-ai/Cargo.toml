@@ -22,6 +22,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 reqwest = { workspace = true }
 futures-util = { workspace = true }
+regex = { workspace = true }
 toml = { workspace = true }
 ply-protocol = { workspace = true }
 ply-finder = { workspace = true }
