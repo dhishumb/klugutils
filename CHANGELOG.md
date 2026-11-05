@@ -89,8 +89,11 @@ their `Upgrading` part here names each one.
   names; the languages Ermine guesses from Accept-Language are used only when their
   dictionary is there already.
 - Dependencies are current, and winit and egui-winit are built for X11 only, which drops
-  the unmaintained `ttf-parser` (RUSTSEC-2026-0192) and 45 other crates: `cargo audit`
-  reports 0 vulnerabilities and 0 warnings for 420 crates (466 and one warning before).
+  the unmaintained `ttf-parser` (RUSTSEC-2026-0192) and 45 other crates. With the store's
+  SQLCipher and `age`, `cargo audit` reports 0 vulnerabilities for 497 crates (466 and one
+  warning before) and two unmaintained compile-time crates of `age`'s localisation
+  macros, `basic-toml` and `proc-macro-error2`, which are not in the binary and which
+  `.cargo/audit.toml` keeps with their reason (`docs/SECURITY.md`, "Dependencies").
 - Your browsing history and sessions were plain files anyone with the disk could read:
   `history.sqlite`, a plain SQLite file (0644, in a 0700 directory), and
   `sessions/*.toml`; a work machine's scanners flag exactly that. They now live in one

@@ -229,12 +229,22 @@ Ermine's CEF. `chromium.components.enabled = true` brings them back.
 ## Dependencies
 
 `scripts/audit.sh` (`cargo audit --deny warnings`) is a release gate: no RustSec
-vulnerability and no unmaintained, unsound or yanked crate. `.cargo/audit.toml` lists the
-advisories kept with a reason; it is empty. 2.0.0 went from 466 crates with one warning
-(`ttf-parser`, unmaintained, pulled in by winit's Wayland decorations, which Ermine never
-used: it runs on X11, and on Wayland through XWayland) to 420 crates with none. Chromium is
-the larger part: `cargo xtask cef-check` compares the CEF in use with the newest CEF
-build and Chrome's stable releases at every release (`RELEASING.md`).
+vulnerability and no unmaintained, unsound or yanked crate but the ones
+`.cargo/audit.toml` keeps, each with its reason there and here. 2.0.0 went from 466 crates
+with one warning (`ttf-parser`, unmaintained, pulled in by winit's Wayland decorations,
+which Ermine never used: it runs on X11, and on Wayland through XWayland) to 497 crates
+(the store's SQLCipher and `age` added) with 0 vulnerabilities and two warnings kept:
+
+| Advisory | Crate | Why it stays |
+|---|---|---|
+| RUSTSEC-2026-0374 | `basic-toml` 0.1.10, unmaintained | parses `age`'s `i18n.toml` inside `age`'s localisation macros at compile time only (`i18n-config`); it is not in Ermine's binary. No `age` feature drops it, and `age` 0.12 keeps it and adds a vulnerable `crypto-bigint` (RUSTSEC-2026-0387) |
+| RUSTSEC-2026-0173 | `proc-macro-error2` 2.0.1, unmaintained | the error reporting of `age` 0.11's `i18n-embed-fl` macro, compile time only; not in the binary |
+
+Bundled C code: SQLCipher 4.19.0 on SQLite 3.53.4, the amalgamation in
+`sqlcipher-src` 419.0.6 (`rusqlite`'s `bundled-sqlcipher`), with CommonCrypto on macOS and
+the system's libcrypto on Linux; Ermine has no `vendor/` directory. Chromium is the larger
+part: `cargo xtask cef-check` compares the CEF in use with the newest CEF build and
+Chrome's stable releases at every release (`RELEASING.md`).
 
 ## Fingerprinting
 
