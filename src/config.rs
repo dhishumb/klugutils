@@ -60,6 +60,17 @@ pub struct Config {
     /// nvm's node, Homebrew, `/usr/local/bin`) before the daemon's own,
     /// which under launchd is only `/usr/bin:/bin:/usr/sbin:/sbin`.
     pub issei_path: String,
+    /// Artifactory's base URL (3.15.0), e.g.
+    /// `https://artifactory.example.com/artifactory`; empty: the
+    /// Artifactory source says to set it. Trailing `/` dropped.
+    pub artifactory_url: String,
+    /// The package-name prefix the Artifactory source lists from the trash
+    /// can (`xxx-xxxxxxx-`); a comma-separated list for more than one.
+    /// `-`, `_` and `.` count as the same, case is ignored.
+    pub artifactory_alias: String,
+    /// Opens the panel straight into the Artifactory source. Empty (the
+    /// default) means off, and a blank value stays blank.
+    pub artifactory_hotkey: String,
     /// The collection the Import curl form (3.11.0) last imported into:
     /// what it offers next time. Empty: none yet (the form asks).
     pub kludge_import_collection: String,
@@ -127,6 +138,9 @@ impl Default for Config {
             kludge_import_collection: String::new(),
             issei_hotkey: String::new(),
             issei_path: String::new(),
+            artifactory_url: String::new(),
+            artifactory_alias: String::new(),
+            artifactory_hotkey: String::new(),
             containers_show_all: false,
             terminal: "auto".into(),
             copy_hotkey: "Ctrl+Shift+c".into(),
@@ -335,6 +349,12 @@ impl Config {
         self.kludge_profile = self.kludge_profile.trim().to_string();
         self.kludge_import_collection = self.kludge_import_collection.trim().to_string();
         self.issei_path = self.issei_path.trim().to_string();
+        self.artifactory_url = self
+            .artifactory_url
+            .trim()
+            .trim_end_matches('/')
+            .to_string();
+        self.artifactory_alias = self.artifactory_alias.trim().to_string();
         let term = self.terminal.trim().to_lowercase();
         self.terminal = if crate::terminal::CONFIG_VALUES.contains(&term.as_str()) {
             term
@@ -443,6 +463,33 @@ mod tests {
             parse(r#"{"issei_hotkey": "Ctrl+Shift+i", "issei_path": " /a/bin:/b "}"#).unwrap();
         assert_eq!(set.issei_hotkey, "Ctrl+Shift+i");
         assert_eq!(set.issei_path, "/a/bin:/b", "trimmed");
+    }
+
+    #[test]
+    fn the_artifactory_keys_are_empty_unless_set_and_trimmed() {
+        let (cfg, rewrite) = parse("{}").unwrap();
+        assert_eq!(
+            (
+                cfg.artifactory_url.as_str(),
+                cfg.artifactory_alias.as_str(),
+                cfg.artifactory_hotkey.as_str()
+            ),
+            ("", "", ""),
+            "missing → unset, and the hotkey off"
+        );
+        assert!(!rewrite);
+        let (set, rewrite) = parse(
+            r#"{"artifactory_url": " https://artifactory.example.com/artifactory/ ",
+                "artifactory_alias": " xxx-xxxxxxx-, yyy- ", "artifactory_hotkey": "Ctrl+Shift+a"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            set.artifactory_url,
+            "https://artifactory.example.com/artifactory"
+        );
+        assert_eq!(set.artifactory_alias, "xxx-xxxxxxx-, yyy-");
+        assert_eq!(set.artifactory_hotkey, "Ctrl+Shift+a");
+        assert!(rewrite, "trimmed: config.json says what is in effect");
     }
 
     #[test]

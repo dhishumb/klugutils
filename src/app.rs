@@ -51,7 +51,8 @@ enum Mode {
     },
     /// The search field is the name of a new key of the open source (a
     /// Kludge profile's, 3.9.0; an Issei app's, 3.12.0; where it goes is
-    /// the source's, `sources::env::KeyEditor`).
+    /// the source's, `sources::env::KeyEditor`; Artifactory's user ID and
+    /// password, 3.15.0).
     KeyName,
     /// The search field is the value of the open source's key, drawn as
     /// a password for a secret until Ctrl+e (`value_shown`).
@@ -321,6 +322,7 @@ pub fn rows_on_show(panel_rows: usize, event: Event) -> usize {
         // Kludge's top level: Profile … Open Kludge; Issei's: Projects …
         Event::ShowKludge => sources::kludge::TOP_ROWS,
         Event::ShowIssei => sources::issei::TOP_ROWS,
+        Event::ShowArtifactory => sources::artifactory::TOP_ROWS,
         // The form has its own height.
         Event::ImportCurl => return FORM_ROWS.max(panel_rows),
         Event::Menu => menu::pending_len().unwrap_or(0),
@@ -594,6 +596,9 @@ impl PluckApp {
                 if let Some(i) = r.issei.as_mut() {
                     i.set_path(&cfg.issei_path);
                 }
+                if let Some(a) = r.artifactory.as_mut() {
+                    a.set_config(&cfg.artifactory_url, &cfg.artifactory_alias);
+                }
                 r
             },
             mode: Mode::Search,
@@ -686,6 +691,9 @@ impl PluckApp {
             }
             if let Some(i) = self.registry.issei.as_mut() {
                 i.set_path(&self.cfg.issei_path);
+            }
+            if let Some(a) = self.registry.artifactory.as_mut() {
+                a.set_config(&self.cfg.artifactory_url, &self.cfg.artifactory_alias);
             }
         }
         let pref = match self.cfg.theme {
@@ -1260,6 +1268,29 @@ impl PluckApp {
         }
     }
 
+    /// Something only Artifactory does.
+    fn artifactory_op(&mut self, ctx: &egui::Context, op: sources::artifactory::Op) {
+        use sources::artifactory::Op;
+        let Some(a) = self.registry.artifactory.as_mut() else {
+            return;
+        };
+        match op {
+            Op::EditCredentials => {
+                if let Some(msg) = a.begin_edit() {
+                    self.status = Some((msg, Instant::now()));
+                }
+            }
+            Op::Refresh => {
+                let msg = a.refresh();
+                self.status = Some((msg, Instant::now()));
+            }
+            Op::Settings => {
+                self.hide(ctx);
+                crate::open_settings();
+            }
+        }
+    }
+
     /// Ctrl+r in a tree source: load the level again.
     fn reload_level(&mut self) {
         let Some(id) = self.open_tree() else {
@@ -1579,6 +1610,9 @@ impl PluckApp {
         if let Some(i) = self.registry.issei.as_mut() {
             i.on_hide();
         }
+        if let Some(a) = self.registry.artifactory.as_mut() {
+            a.on_hide();
+        }
         if let Some(k) = self.registry.kludge.as_mut() {
             k.on_hide();
             // Nor does a curl command typed in the form (it can hold a
@@ -1669,6 +1703,13 @@ impl PluckApp {
                 self.cancel_menu();
                 self.show(ctx, View::open(SourceId::Issei, 0, false));
             }
+            Event::ShowArtifactory if self.registry.artifactory.is_none() => {
+                say!("artifactory hotkey: no /usr/bin/curl was found; nothing to show");
+            }
+            Event::ShowArtifactory => {
+                self.cancel_menu();
+                self.show(ctx, View::open(SourceId::Artifactory, 0, false));
+            }
             Event::ImportCurl if self.registry.kludge.is_none() => {
                 say!("import curl: no kludge CLI was found; nothing to show");
             }
@@ -1731,6 +1772,7 @@ impl PluckApp {
             Action::Detail(id) => self.open_detail(ctx, row.source(), id),
             Action::Kludge(op) => self.kludge_op(ctx, op),
             Action::Issei(op) => self.issei_op(ctx, op),
+            Action::Artifactory(op) => self.artifactory_op(ctx, op),
             Action::Refresh => self.refresh_processes(true),
             Action::Nothing => {}
         }
@@ -2719,6 +2761,17 @@ impl PluckApp {
         {
             self.issei_op(ctx, op);
         }
+        // An Artifactory version's detail: Ctrl+Enter restores it (twice).
+        if source == SourceId::Artifactory
+            && chord(Key::Enter)
+            && let Some(msg) = self
+                .registry
+                .artifactory
+                .as_mut()
+                .and_then(|a| a.restore(id, &wake))
+        {
+            self.status = Some((msg, Instant::now()));
+        }
     }
 
     /// The open source's key editor (Kludge's profiles, Issei's env).
@@ -2892,6 +2945,40 @@ impl PluckApp {
         false
     }
 
+    /// Artifactory's keys on a row (in the source, or a root search hit):
+    /// Ctrl+Enter restores a version, on a second press. True when one
+    /// acted.
+    fn artifactory_chords(
+        &mut self,
+        ctx: &egui::Context,
+        row: Option<&Row>,
+        chord: &impl Fn(Key) -> bool,
+    ) -> bool {
+        let Some(Row::Node {
+            source: SourceId::Artifactory,
+            id,
+            dim: false,
+            ..
+        }) = row
+        else {
+            return false;
+        };
+        let id = *id;
+        if chord(Key::Enter) {
+            let wake = self.waker(ctx);
+            if let Some(msg) = self
+                .registry
+                .artifactory
+                .as_mut()
+                .and_then(|a| a.restore(id, &wake))
+            {
+                self.status = Some((msg, Instant::now()));
+            }
+            return true;
+        }
+        false
+    }
+
     fn handle_keys(&mut self, ctx: &egui::Context, items: &[Row]) {
         if self.in_note() {
             self.handle_note_keys(ctx);
@@ -2934,6 +3021,7 @@ impl PluckApp {
         if self.mode == Mode::KeyValue {
             if chord(Key::S)
                 && let Some(e) = self.editor_mut()
+                && !e.secret_fixed()
             {
                 e.toggle_edit_secret();
             }
@@ -3020,6 +3108,7 @@ impl PluckApp {
                 if self.key_chords(ctx, selected, &chord)
                     || self.kludge_chords(ctx, selected, &chord)
                     || self.issei_chords(ctx, selected, &chord)
+                    || self.artifactory_chords(ctx, selected, &chord)
                 {
                     return;
                 }
@@ -3357,10 +3446,14 @@ impl PluckApp {
             Mode::KeyName => return "Enter next: its value   Esc cancel".to_string(),
             Mode::KeyValue => {
                 let secret = self.editor().and_then(|e| e.edit_secret()) == Some(true);
-                let mut v = vec![
-                    "Enter save".to_string(),
-                    format!("{m}s secret: {}", if secret { "on" } else { "off" }),
-                ];
+                let mut v = vec!["Enter save".to_string()];
+                // Artifactory's login: the password is always secret.
+                if !self.editor().is_some_and(|e| e.secret_fixed()) {
+                    v.push(format!(
+                        "{m}s secret: {}",
+                        if secret { "on" } else { "off" }
+                    ));
+                }
                 if secret {
                     v.push(if self.value_shown {
                         format!("{m}e hide")
@@ -3439,6 +3532,13 @@ impl PluckApp {
                     _ => Vec::new(),
                 }
             }
+            Some(SourceId::Artifactory) => match (
+                self.registry.artifactory.as_ref(),
+                self.rows().get(self.selected),
+            ) {
+                (Some(a), Some(row)) => a.keys(row),
+                _ => Vec::new(),
+            },
             Some(SourceId::Notes) => vec![
                 "Enter open".into(),
                 format!("{m}Enter paste"),
@@ -4239,6 +4339,7 @@ mod tests {
             containers: None,
             kludge: None,
             issei: None,
+            artifactory: None,
             menu: Some(MenuSource::new(
                 7,
                 vec!["alpha".into(), "beta".into()],
@@ -5573,6 +5674,105 @@ mod tests {
             Some("issei launch demo-shop --env local --mode run: torn down · 1 file restored")
         );
         assert!(app.footer_text().contains("Ctrl+Enter launch again"));
+    }
+
+    /// Artifactory on a fake server (127.0.0.1, the real curl): the login
+    /// typed through the key modes (the user ID plain, the password as
+    /// dots, no Ctrl+s), then a version restored with Ctrl+Enter twice.
+    #[test]
+    fn an_artifactory_login_is_typed_and_a_version_restored_from_the_panel() {
+        use crate::sources::artifactory::tests::{FakeArtifactory, source_on};
+        let curl = std::path::PathBuf::from("/usr/bin/curl");
+        if !crate::command::is_executable(&curl) {
+            return;
+        }
+        let ctx = egui::Context::default();
+        let fake = FakeArtifactory::start();
+        let (a, dir) = source_on(&fake, "panel", false, curl);
+        let mut reg = registry();
+        reg.artifactory = Some(a);
+        let mut app = PluckApp::for_test(reg);
+        let ids: Vec<SourceId> = app.registry.sources().iter().map(|s| s.id()).collect();
+        assert_eq!(
+            ids[ids.len() - 2..],
+            [SourceId::Artifactory, SourceId::Menu]
+        );
+        app.enter_view(View::open(SourceId::Artifactory, 0, true));
+        settle_app(&mut app, &ctx, |a| {
+            texts(a).first().is_some_and(|t| t == "Set credentials")
+        });
+        app.selected = 0;
+        assert_eq!(app.footer_text(), "Enter edit   Left back   Esc");
+        key(&mut app, &ctx, Key::Enter);
+        settle_app(&mut app, &ctx, |a| a.mode == Mode::KeyValue);
+        assert_eq!(
+            super::hint_text(&app.view, &app.registry, app.mode),
+            "Artifactory user ID, then Enter (the password next)"
+        );
+        assert_eq!(
+            app.footer_text(),
+            "Enter save   Esc cancel",
+            "no Ctrl+s, no Ctrl+e"
+        );
+        app.query = "user1".into();
+        key(&mut app, &ctx, Key::Enter);
+        assert!(app.query.is_empty(), "the user ID leaves the field");
+        settle_app(&mut app, &ctx, |a| a.mode == Mode::KeyValue);
+        assert_eq!(
+            app.editor().and_then(|e| e.edit_secret()),
+            Some(true),
+            "dots"
+        );
+        assert_eq!(app.footer_text(), "Enter save   Ctrl+e show   Esc cancel");
+        press(&mut app, &ctx, Key::S, Modifiers::CTRL);
+        assert_eq!(
+            app.editor().and_then(|e| e.edit_secret()),
+            Some(true),
+            "fixed"
+        );
+        app.query = "fake-pass".into();
+        key(&mut app, &ctx, Key::Enter);
+        assert_eq!(app.mode, Mode::Search);
+        assert!(app.query.is_empty(), "the password leaves the field");
+        settle_app(&mut app, &ctx, |a| {
+            texts(a).iter().any(|t| t == "xxx-xxxxxxx-billing")
+        });
+        app.selected = texts(&app)
+            .iter()
+            .position(|t| t == "xxx-xxxxxxx-billing")
+            .unwrap();
+        key(&mut app, &ctx, Key::Enter);
+        settle_app(&mut app, &ctx, |a| texts(a).len() == 4);
+        assert_eq!(texts(&app), ["2.4.1", "2.4.0", "2.4.0", "2.3.0rc1"]);
+        app.selected = 0;
+        assert!(app.footer_text().contains("Ctrl+Enter restore (twice)"));
+        press(&mut app, &ctx, Key::Enter, Modifiers::CTRL);
+        assert!(
+            app.status
+                .as_ref()
+                .is_some_and(|s| s.0.starts_with("Ctrl+Enter again within 3 s")),
+            "{:?}",
+            app.status
+        );
+        assert!(fake.calls("api/trash/restore").is_empty());
+        press(&mut app, &ctx, Key::Enter, Modifiers::CTRL);
+        settle_app(&mut app, &ctx, |a| {
+            a.status
+                .as_ref()
+                .is_some_and(|s| s.0.contains("restored tar.gz · whl"))
+        });
+        assert_eq!(
+            app.status.as_ref().map(|s| s.0.as_str()),
+            Some("xxx-xxxxxxx-billing 2.4.1: restored tar.gz · whl to pypi-local")
+        );
+        assert_eq!(fake.calls("api/trash/restore").len(), 2);
+        // Read again: 2.4.0 first now; its detail offers the restore too.
+        settle_app(&mut app, &ctx, |a| texts(a).len() == 3);
+        app.selected = 0;
+        key(&mut app, &ctx, Key::Enter);
+        assert!(app.detail.is_some());
+        assert!(app.footer_text().contains("Ctrl+Enter restore (twice)"));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

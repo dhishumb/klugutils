@@ -37,6 +37,9 @@ pub struct Form {
     kludge: Option<String>,
     kludge_profile: Option<String>,
     issei: Option<String>,
+    artifactory: Option<String>,
+    artifactory_url: Option<String>,
+    artifactory_alias: Option<String>,
     copy: Option<String>,
     slot: Option<String>,
 }
@@ -283,6 +286,17 @@ impl Form {
             cfg.issei_hotkey = v.clone();
             commit_hotkey(e, |c| c.issei_hotkey = v);
         }
+        if let Some(v) = hotkey_row_inner(
+            ui,
+            "Show Artifactory",
+            &mut self.artifactory,
+            &cfg.artifactory_hotkey,
+            "empty = off · Ctrl+Shift+a  (the trash can under your alias)",
+            true,
+        ) {
+            cfg.artifactory_hotkey = v.clone();
+            commit_hotkey(e, |c| c.artifactory_hotkey = v);
+        }
         if let Some(v) = hotkey_row(
             ui,
             "Copy chord",
@@ -341,6 +355,45 @@ impl Form {
             ui,
             "Passed as --profile to Kludge's HTTP and Cloud verbs (as --env to a \
              collection run). The panel's Kludge › Profile row picks one too.",
+        );
+    }
+}
+
+impl Form {
+    /// Artifactory (3.15.0): the base URL and the alias its trash can is
+    /// listed under. Each is saved when the field is left or Enter is
+    /// pressed, so a half-typed URL is never called.
+    pub fn artifactory(&mut self, ui: &mut Ui, cfg: &mut Config, e: &mut Edits) {
+        heading(ui, "Artifactory");
+        if let Some(v) = hotkey_row_inner(
+            ui,
+            "URL",
+            &mut self.artifactory_url,
+            &cfg.artifactory_url,
+            "https://artifactory.example.com/artifactory",
+            true,
+        ) {
+            let v = v.trim_end_matches('/').to_string();
+            cfg.artifactory_url = v.clone();
+            save(e, |c| c.artifactory_url = v);
+        }
+        if let Some(v) = hotkey_row_inner(
+            ui,
+            "Alias",
+            &mut self.artifactory_alias,
+            &cfg.artifactory_alias,
+            "xxx-xxxxxxx-  (a package-name prefix; a comma-separated list for more)",
+            true,
+        ) {
+            cfg.artifactory_alias = v.clone();
+            save(e, |c| c.artifactory_alias = v);
+        }
+        note(
+            ui,
+            "The launcher's Artifactory entry lists the packages under the alias in the trash \
+             can and restores a version (its .tar.gz and .whl) with Ctrl+Enter, twice. -, _ and . \
+             count as the same in the alias. The user ID and password are set in the panel \
+             (Artifactory › Update credentials) and kept encrypted in ~/.pluck/artifactory.json.",
         );
     }
 }

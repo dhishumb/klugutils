@@ -58,6 +58,9 @@ pub enum Event {
     ShowKludge,
     /// Open the panel straight into Issei (`issei_hotkey`, 3.12.0).
     ShowIssei,
+    /// Open the panel straight into Artifactory (`artifactory_hotkey`,
+    /// 3.15.0).
+    ShowArtifactory,
     /// Open the Import curl form (`pluck import-curl`, 3.11.0) on the
     /// newest curl command on the clipboard.
     ImportCurl,
@@ -267,6 +270,7 @@ fn dispatch(tx: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
         | Event::ShowContainers
         | Event::ShowKludge
         | Event::ShowIssei
+        | Event::ShowArtifactory
         | Event::ImportCurl
         | Event::Menu
             if !visible =>
@@ -338,6 +342,7 @@ pub fn reload_config() {
         || old.containers_hotkey != new.containers_hotkey
         || old.kludge_hotkey != new.kludge_hotkey
         || old.issei_hotkey != new.issei_hotkey
+        || old.artifactory_hotkey != new.artifactory_hotkey
         || old.copy_hotkey != new.copy_hotkey
         || old.slot_modifier != new.slot_modifier;
     // Also retry when registration had failed (another app held a chord).
@@ -527,6 +532,15 @@ fn bindings(cfg: &config::Config) -> Vec<(String, Event)> {
             out.push((normalize_accel(issei), Event::ShowIssei));
         } else {
             say!("issei_hotkey {issei} not registered: no issei CLI was found");
+        }
+    }
+    // Off unless set; and only with curl to call Artifactory through.
+    let artifactory = cfg.artifactory_hotkey.trim();
+    if !artifactory.is_empty() {
+        if sources::artifactory::detect().is_some() {
+            out.push((normalize_accel(artifactory), Event::ShowArtifactory));
+        } else {
+            say!("artifactory_hotkey {artifactory} not registered: no /usr/bin/curl was found");
         }
     }
     let slot_mod = normalize_accel(&cfg.slot_modifier);

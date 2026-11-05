@@ -1,0 +1,26 @@
+{
+  "properties": {
+    "trash.time": [
+      "1762178532480"
+    ],
+    "trash.deletedBy": [
+      "user1"
+    ],
+    "trash.originalRepository": [
+      "pypi-local"
+    ],
+    "trash.originalRepositoryType": [
+      "local"
+    ],
+    "trash.originalPath": [
+      "xxx-xxxxxxx-billing/2.4.1/xxx_xxxxxxx_billing-2.4.1-py3-none-any.whl"
+    ],
+    "pypi.name": [
+      "xxx-xxxxxxx-billing"
+    ],
+    "pypi.version": [
+      "2.4.1"
+    ]
+  },
+  "uri": "https://artifactory.example.com/artifactory/api/storage/auto-trashcan/pypi-local/xxx-xxxxxxx-billing/2.4.1/xxx_xxxxxxx_billing-2.4.1-py3-none-any.whl"
+}

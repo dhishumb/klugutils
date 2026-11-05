@@ -279,6 +279,12 @@ pub trait KeyEditor {
     /// Whether the value being typed is a secret (a password field until
     /// `Ctrl+e`); None: nothing is being edited.
     fn edit_secret(&self) -> Option<bool>;
+    /// Whether that is fixed (Artifactory's login: the password is always
+    /// secret, the user ID never), so `Ctrl+s` is neither offered nor
+    /// acted on.
+    fn secret_fixed(&self) -> bool {
+        false
+    }
     /// The fetched value an edit starts from, once; an error ends it.
     fn take_edit_value(&mut self) -> Option<Result<String, String>>;
     /// The new key's name, typed. Err: why it is refused.

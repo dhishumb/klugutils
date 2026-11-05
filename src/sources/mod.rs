@@ -7,9 +7,11 @@
 //! macOS, only when the `tatami` CLI is found), containers (3.6.0, macOS,
 //! only when `podman` or `docker` is found), Kludge (3.7.0, a tree: nested
 //! levels loaded from Kludge's CLI, only when `kludge` is found), Issei
-//! (3.12.0, a tree over Issei's CLI, only when `issei` is found) and a
-//! transient `pluck menu` (flat, lines from stdin, present only while one
-//! is pending). The panel's root lists them in `Registry` order.
+//! (3.12.0, a tree over Issei's CLI, only when `issei` is found),
+//! Artifactory (3.15.0, a tree over Artifactory's REST API through
+//! `/usr/bin/curl`, macOS) and a transient `pluck menu` (flat, lines from
+//! stdin, present only while one is pending). The panel's root lists them
+//! in `Registry` order.
 //!
 //! `cli.rs` and `env.rs` (3.12.0) are what the two tool sources share:
 //! running a tool and logging its calls, and a level of keys edited in
@@ -20,6 +22,7 @@
 //! selection of each level and the breadcrumb. Flat sources are trees of
 //! depth one: the default `rows_at` is `rows` at the top and nothing below.
 
+pub mod artifactory;
 pub mod cli;
 pub mod clipboard;
 pub mod containers;
@@ -33,6 +36,7 @@ pub mod tatami;
 
 use crate::app::Row;
 
+pub use artifactory::ArtifactorySource;
 pub use clipboard::ClipboardSource;
 pub use containers::{ContainerOp, ContainersSource};
 pub use issei::IsseiSource;
@@ -51,6 +55,7 @@ pub enum SourceId {
     Containers,
     Kludge,
     Issei,
+    Artifactory,
     Menu,
 }
 
@@ -65,6 +70,7 @@ impl SourceId {
             SourceId::Containers => "containers",
             SourceId::Kludge => "kludge",
             SourceId::Issei => "issei",
+            SourceId::Artifactory => "artifactory",
             SourceId::Menu => "menu",
         }
     }
@@ -102,6 +108,8 @@ pub enum Action {
     Kludge(kludge::Op),
     /// Something only Issei does: a launch, a key's edit, a Ply session.
     Issei(issei::Op),
+    /// Something only Artifactory does: the login's edit, a refresh.
+    Artifactory(artifactory::Op),
     /// Stay open and rebuild the rows. Nothing returns it in phase one; a
     /// phase-two `Run` item with `keep_open` will.
     #[allow(dead_code)]
@@ -294,7 +302,8 @@ pub trait Source {
 
 /// The sources in root order: Clipboard, Notes, Processes, Tatami (when its
 /// CLI was found), Containers (when Podman or Docker was found), Kludge
-/// and Issei (when their CLI was found), then Menu while one is pending.
+/// and Issei (when their CLI was found), Artifactory (when curl was found;
+/// last of the launcher's entries), then Menu while one is pending.
 /// The fields are typed because the panel drives a few
 /// source-specific things (the clipboard's snapshot, the process refresh,
 /// the menu's answer); everything else goes through `Source`.
@@ -306,6 +315,7 @@ pub struct Registry {
     pub containers: Option<ContainersSource>,
     pub kludge: Option<KludgeSource>,
     pub issei: Option<IsseiSource>,
+    pub artifactory: Option<ArtifactorySource>,
     pub menu: Option<MenuSource>,
 }
 
@@ -314,6 +324,7 @@ impl Registry {
         let mut r = Registry::with_tools(tatami::detect(), containers::detect());
         r.kludge = kludge::detect().map(KludgeSource::new);
         r.issei = issei::detect().map(IsseiSource::new);
+        r.artifactory = artifactory::detect().map(ArtifactorySource::new);
         r
     }
 
@@ -338,6 +349,7 @@ impl Registry {
             containers: engines.any().then(|| ContainersSource::new(engines)),
             kludge: None,
             issei: None,
+            artifactory: None,
             menu: None,
         }
     }
@@ -356,6 +368,9 @@ impl Registry {
         }
         if let Some(i) = &self.issei {
             v.push(i);
+        }
+        if let Some(a) = &self.artifactory {
+            v.push(a);
         }
         if let Some(m) = &self.menu {
             v.push(m);
@@ -376,16 +391,18 @@ impl Registry {
             SourceId::Containers => self.containers.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Kludge => self.kludge.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Issei => self.issei.as_mut().map(|s| s as &mut dyn Source),
+            SourceId::Artifactory => self.artifactory.as_mut().map(|s| s as &mut dyn Source),
             SourceId::Menu => self.menu.as_mut().map(|s| s as &mut dyn Source),
         }
     }
 
     /// The source's key editor, when it has levels of keys (Kludge's
-    /// profiles, Issei's env).
+    /// profiles, Issei's env) or a login (Artifactory's).
     pub fn editor(&self, id: SourceId) -> Option<&dyn env::KeyEditor> {
         match id {
             SourceId::Kludge => self.kludge.as_ref().map(|s| s as &dyn env::KeyEditor),
             SourceId::Issei => self.issei.as_ref().map(|s| s as &dyn env::KeyEditor),
+            SourceId::Artifactory => self.artifactory.as_ref().map(|s| s as &dyn env::KeyEditor),
             _ => None,
         }
     }
@@ -394,6 +411,10 @@ impl Registry {
         match id {
             SourceId::Kludge => self.kludge.as_mut().map(|s| s as &mut dyn env::KeyEditor),
             SourceId::Issei => self.issei.as_mut().map(|s| s as &mut dyn env::KeyEditor),
+            SourceId::Artifactory => self
+                .artifactory
+                .as_mut()
+                .map(|s| s as &mut dyn env::KeyEditor),
             _ => None,
         }
     }
@@ -407,6 +428,9 @@ impl Registry {
         if let Some(i) = self.issei.as_mut() {
             v.push(i);
         }
+        if let Some(a) = self.artifactory.as_mut() {
+            v.push(a);
+        }
         v
     }
 }
@@ -418,6 +442,7 @@ pub fn root_len_on_show() -> usize {
         + usize::from(containers::detect().any())
         + usize::from(kludge::detect().is_some())
         + usize::from(issei::detect().is_some())
+        + usize::from(artifactory::detect().is_some())
         + usize::from(menu::pending_len().is_some())
 }
 
