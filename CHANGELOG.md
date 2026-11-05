@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.0.1] — 2026-11-05
+
 ### Security
 
 - **A new signing identity's key is usable by codesign only.** The
