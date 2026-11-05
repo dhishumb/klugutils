@@ -1096,6 +1096,10 @@ spelled() {
     ((spell_red > 20))
 }
 open_page spell.html
+# Chromium starts spell checking (and the dictionary's download) when a field is first
+# used; the check relied on something earlier in the run having started it, which since
+# 2.0.0 (Chromium's background services off) nothing does.
+spelled || true
 if grep -q 'spellcheck: en-US' "$log" &&
     retry 30 compgen -G "$ERMINE_DIR/cache/cef/Dictionaries/en-US-*.bdic" >/dev/null &&
     retry 20 spelled; then
@@ -1378,7 +1382,10 @@ else
 fi
 cli close "id:$dtab" >/dev/null
 cli :tab-close >/dev/null
-mkdir -p "$ERMINE_DIR/sessions"
+# Made as Ermine would (0700/0600): the home directory's modes are checked after the quit,
+# and Ermine tightens what others left only at its next start.
+mkdir -p -m 700 "$ERMINE_DIR/sessions"
+(umask 077 && : >"$ERMINE_DIR/sessions/smoke-lazy.toml")
 cat >"$ERMINE_DIR/sessions/smoke-lazy.toml" <<TOML
 current = 2
 [[tabs]]

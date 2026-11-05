@@ -61,7 +61,14 @@ is mostly Chromium's; what Ermine adds must not open holes around it.
 
 What that means in practice:
 
-- your history, bookmarks, sessions and log are in a 0700 directory;
+- your history, bookmarks, sessions, cookies and log are in a 0700 directory, every file
+  in it 0600, and cookies are encrypted with a key in your Keychain (macOS);
+- Chromium's own background services (component updates, the clock check, Safe
+  Browsing, translate, network prediction) send nothing: [What leaves your
+  computer](#what-leaves-your-computer) lists every connection Ermine makes and every
+  program it starts;
+- logs keep an hour (errors a day) and no URL query, form value, typed text or
+  clipboard text;
 - the RPC socket is yours alone: 0600 in a 0700 directory, and a connection from another
   user is refused on both ends;
 - the `ermine://` pages escape everything they show, and their action links work only
@@ -73,6 +80,158 @@ What that means in practice:
   web page cannot press them or allow itself;
 - the Entra ID sign-in headers go to the configured sign-in hosts over https, and to no
   other host.
+
+## Your data on disk
+
+Everything Ermine keeps is in its home directory (`~/.ermine`, or `ERMINE_DIR`): the
+config, history, bookmarks, sessions, the log, saved-password exceptions, and Chromium's
+profile under `cache/cef/` (cookies, site storage, the HTTP cache).
+
+- **Yours alone.** Ermine runs with the umask 077, so what it and Chromium create is 0600
+  (directories 0700), and at every start it takes group and other permissions off
+  whatever it finds there (an older Ermine left 0755 directories and 0644 files; an
+  executable userscript keeps its owner's execute bit). `cache/` is walked once, on a
+  thread of its own, and marked with `cache/.private`. The programs Ermine starts for you
+  (`:spawn`, userscripts, the editor, the file picker, `open`) get the umask you started
+  Ermine with. The installer creates the home directory 0700.
+- **Cookies encrypted.** Chromium encrypts cookie values (and the other secrets of its
+  profile) with OSCrypt: the database keeps `encrypted_value` (`v10` and AES) and an
+  empty `value`. On macOS the key is in your login Keychain, in Ermine's own item:
+  service `dev.dhishumb.ermine`, account `cookies` (`cookies-<hash of the directory>`
+  for another `ERMINE_DIR`), made on the first start of 2.0.0. Until 1.18.2 Ermine ran
+  Chromium with `--use-mock-keychain`, whose key is a fixed, public one: the cookies were
+  encrypted in name only. On Linux the key comes from the Secret Service (GNOME Keyring,
+  KWallet, KeePassXC) when one runs (`v11`); without one Chromium falls back to its
+  fixed key (`v10`, the word `peanuts`), which protects nothing, and Ermine has no way to
+  do better: CEF takes no key of its own, and a key in a file next to the profile would
+  be no safer than the profile's 0600 mode, which is then what protects the cookies.
+  Ermine never passes `--password-store=basic`.
+- **Not moved to a new Mac.** The cookie key lives in this Mac's Keychain. Copying
+  `~/.ermine` to another Mac carries the config, bookmarks and sessions, but the copied
+  profile's cookies cannot be decrypted there: Chromium drops them and you sign in again.
+- **Test instances** (`ERMINE_TEST_BACKGROUND=1` or `ERMINE_TEST_MOCK_KEYCHAIN=1`) use
+  the mock key, so a test never reads or adds a Keychain item.
+
+## Logs
+
+`ermine.log` (a run started from a terminal, or wherever a launcher sends stderr) and
+Chromium's `cache/cef/cef.log` are plain text, kept for an hour, with errors and panics
+kept for a day so an overnight failure still leaves a trace: both are trimmed in place
+when Ermine starts and every 5 minutes, and rotated copies (`ermine.log.1`,
+`cef.log.old`) are deleted. A record is a stamped line with the unstamped lines after it
+(a backtrace); a panic is first written as a stamped `ERROR panic:` line.
+
+What a log line may hold: counts, ids, kinds, hosts and paths. Every URL in a line loses
+its query, fragment and user name and password on the way (`https://u:p@a.example/x?code=1#t`
+is logged as `https://a.example/x?…#…`), Chromium's lines too when they are trimmed. Not
+logged at any level: what you type into a page, a prompt or the command line (commands
+are logged by name), page titles and contents, a page's console messages (they stay in
+DevTools; until 1.18.2 Chromium wrote them to `cef.log` with their source URL), form
+values, cookies, request headers, the clipboard (a yank says what it copied in the
+statusbar only), the usernames of saved logins, the arguments and output of spawned
+programs and userscripts, and the login shell's environment.
+
+## What leaves your computer
+
+Measured with a net log (`--log-net-log`) on a fresh profile behind a local proxy that
+forwards nothing, a local page open, from the start to a minute of idling. Ermine 1.18.2
+contacted, within a second of starting: `update.googleapis.com` (Chromium's component
+updater, twice, for 21 components), `clients2.google.com/time` (Chromium's clock check)
+and `www.google.com/async/folae` (Chrome's "AI Mode" eligibility). 2.0.0 contacts none of
+them; what remains are Ermine's own downloads, listed below, which you can turn off. The
+one other entry in the log is Chromium's IPv6 reachability probe, a UDP `connect` to
+`2001:4860:4860::8888`, which sends no packet.
+
+Every request goes through `content.proxy` when one is set. Ermine's own downloads use
+https only, also after a redirect, and send no cookies or stored credentials.
+
+| What | Where to | When | What it carries | Asked for? |
+|---|---|---|---|---|
+| Pages and what they load | the sites | when you open them | the request, cookies by `content.cookies.*` (third-party cookies blocked) | yes |
+| Phishing and malware lists (`content.safety.lists`) | `malware-filter.gitlab.io` (two lists), https | after the first page load when the copy in `safety-lists.dat` is older than a day, on a change of the setting | a GET with Chromium's user agent | on by default; recommended on (checks pages on your computer instead of sending them to a lookup service) |
+| Chromium update check (`chromium.update_check.enabled`) | `versionhistory.googleapis.com`, https | 10 s after the first page load, then daily | the platform and the running Chromium version, in the query | on by default; recommended off: an update check should be opt-in, and Ermine's releases follow Chromium's anyway (`cargo xtask cef-check`) |
+| Block lists (`content.blocking.*`) | `raw.githubusercontent.com`, `easylist.to` (the defaults), https | only on `:adblock-update` | a GET | yes |
+| Chromium's component updater (`chromium.components.enabled`) | `update.googleapis.com` | at every start, only when on | component ids, Chromium version, OS | off by default since 2.0.0; on brings Widevine (DRM video) and the CRLSet |
+| Chromium's other background services | nowhere: switched off (below) | | | |
+| Start page icons | `https://HOST/favicon.ico` of the quickmarks, bookmarks and most visited sites | each time `ermine://start` opens | a GET, no referrer, the site's cookies blocked as third-party | implicit; https sites only since 2.0.0 |
+| Spell-check dictionaries (Linux) | Chromium's dictionary server (`redirector.gvt1.com`) | once per language you name in `spellcheck.languages` | the dictionary's name | yes (since 2.0.0 not for languages Ermine guessed) |
+| Entra ID sign-in (macOS, `auth.entra.*`) | the macOS Enterprise SSO extension (local XPC); its headers to the `auth.entra.authorities` hosts only, https, not past a redirect | a navigation to one of those hosts | the device and sign-in headers the extension returns | on by default; only for those hosts |
+| HTTP sign-in (401/407) | the server or proxy that asked | when it asks | the user name and password you type; from netrc only for a `machine` it names, and to a server only over https or on this machine (since 2.0.0; `default` entries answer no one) | yes (`auth.netrc.enabled`) |
+| Kerberos / Negotiate (`auth.kerberos.*`) | hosts on `server_allowlist`; delegation only to `delegate_allowlist` | when such a host asks | a Kerberos ticket | empty lists by default: nothing |
+| Client certificates (`auth.client_cert.*`) | the server that asked | when it asks | the certificate you pick (`ask` by default) | yes |
+| Downloads | the site; the file to your download directory | when you download | | yes |
+| Clipboard | the system clipboard | `yank`, a hint's yank, caret mode's `yank selection`, `completion-item-yank`, `prompt-yank`; read for `{clipboard}`/`{primary}` and `pp`/`Pp`/`wp` | what you yanked | yes; a page writes it only during your interaction with it (`content.safety.clipboard`; `clip.js` reports a write's length, never its text) |
+| RPC socket (`docs/RPC.md`) | `$XDG_RUNTIME_DIR` (else `$TMPDIR`, `/tmp`) `/ermine-<uid>/<hash>.sock`, 0600 in a 0700 directory | while Ermine runs | everything a script asks for (it drives Ermine) | programs of your user only: the peer's uid is checked on both ends |
+| Notifications | none of Ermine's own; a page's through Chromium | when a page shows one | the page's text | `content.notifications.enabled` (`ask`) |
+| AppleScript, Accessibility | none sent; Ermine only receives the system's "open URL" and "open file" Apple Events | | | |
+
+Programs Ermine starts, and what they get. None gets a password or token in its
+arguments, where `ps` shows it to every user; each gets Ermine's environment (what your
+session holds, as a shell would pass it) without Ermine's test knobs, and the umask you
+started Ermine with.
+
+| Program | When | Arguments | Environment, input |
+|---|---|---|---|
+| your editor (`editor.command`) | `edit-text`, `edit-url`, `cmd-edit`, `config-edit` | the editor and a 0600 file in `~/.ermine/runtime/` | `PATH` with the login shell's; stdin empty |
+| userscripts | `:spawn -u`, hint target `userscript` | the script and your arguments | `QUTE_*` (qutebrowser's: the URL, the title, the selected text, for hints the element's text and HTML, paths of 0600 page dumps); stdin empty |
+| `:spawn` | when you run it | as you typed it; `{url}` without the URL's password (`{url:password}` names it on purpose), `{clipboard}` when you use it | stdin empty |
+| hint target `spawn` | when you follow a hint with it | the link's URL without its password | stdin empty |
+| `secret-tool` (Linux) | saving, filling, deleting a login | the site and the user name | the password on stdin, never in the arguments |
+| the Keychain (macOS) | the same | none: Security.framework, no `security` command | |
+| `open` / `xdg-open` | opening a download, the fallback editor | the file's path | |
+| `$SHELL -lic` | once at start, only when `VISUAL` and `EDITOR` are unset (a Dock start) | a fixed `printf` of `VISUAL`, `EDITOR`, `PATH` | its own session, killed after 5 s |
+| `defaults` / `gsettings`, `ps` (macOS) | at start (the colour scheme), the sandbox check | fixed | |
+| `startup` entries, `ermine-extras` | once the first tab exists | as configured | `ERMINE_DIR`, `ERMINE_RPC_SOCKET`; ermine-extras runs `gh` for `:prs` and `:term` (GitHub, with `gh`'s own login) |
+| the file picker (`fileselect.*`) | an upload with `fileselect.handler = external` | the picker and a new 0600 file in `~/.ermine/runtime/` (in a shared `/tmp` until 1.18.2) | |
+
+Files Ermine writes outside its home directory: downloads (your download directory),
+`:screenshot FILE` (the file you name) and the RPC socket's directory. Nothing else.
+
+### Chromium switches and preferences
+
+What keeps Chromium's own services from calling out (`crates/ermine-app/src/early.rs`,
+`site_settings.rs`):
+
+- Switches: `--disable-background-networking` (variations, component and extension
+  updates, Safe Browsing list updates and the Chrome layer's other startup fetches),
+  `--disable-component-update` and `--component-updater=url-source=http://127.0.0.1:9/`
+  (unless `chromium.components.enabled`: the components Chromium asks for on demand go to
+  a port nothing listens on), `--disable-domain-reliability` (network error reports),
+  `--disable-client-side-phishing-detection` (Chromium's classifier and its model),
+  `--disable-breakpad` (no crash dumps; CEF ships no crash reporter configuration, so
+  none was ever uploaded), `--disable-sync`, `--no-first-run`,
+  `--no-default-browser-check`, `--disable-default-apps`, `--no-pings` (unless
+  `content.hyperlink_auditing`), `--disable-stack-profiler`.
+- Features off (`--disable-features`): `NetworkTimeServiceQuerying` (the clock check),
+  `AimEnabled`, `AimServerEligibilityEnabled`, `AimServerRequestOnStartupEnabled` ("AI
+  Mode"), `PreconnectToSearch`, `OptimizationHints`, `OptimizationTargetPrediction`,
+  `Translate`, `MediaRouter`, `DialMediaRouteProvider`, `CastMediaRouteProvider`
+  (casting, which searches the local network), `AutofillServerCommunication`, and the
+  ones Ermine turns off for memory (`EnableHangWatcher`, ...; PERFORMANCE.md).
+- Preferences, set at every start: `safebrowsing.enabled` and `safebrowsing.enhanced`
+  off (Chromium's Safe Browsing; Ermine's own `content.safety` checks pages on your
+  computer), `net.network_prediction_options` = never (DNS prefetch and preconnects),
+  `search.suggest_enabled`, `alternate_error_pages.enabled`,
+  `spellcheck.use_spelling_service` (Google's online spell checking),
+  `url_keyed_anonymized_data_collection.enabled`, `translate.enabled`,
+  `media_router.enable_media_router`, `credentials_enable_service` (Chromium's password
+  manager), `autofill.profile_enabled`, `autofill.credit_card_enabled`, all off.
+- Not set: `--use-mock-keychain` (tests only) and `--password-store=basic` (never).
+
+What turning the component updater off costs: Widevine is not downloaded, so DRM video
+does not play, and the certificate revocation list (CRLSet), Certificate Transparency's
+log list and the other components stay as Chromium was built, which is as fresh as
+Ermine's CEF. `chromium.components.enabled = true` brings them back.
+
+## Dependencies
+
+`scripts/audit.sh` (`cargo audit --deny warnings`) is a release gate: no RustSec
+vulnerability and no unmaintained, unsound or yanked crate. `.cargo/audit.toml` lists the
+advisories kept with a reason; it is empty. 2.0.0 went from 466 crates with one warning
+(`ttf-parser`, unmaintained, pulled in by winit's Wayland decorations, which Ermine never
+used: it runs on X11, and on Wayland through XWayland) to 420 crates with none. Chromium is
+the larger part: `cargo xtask cef-check` compares the CEF in use with the newest CEF
+build and Chrome's stable releases at every release (`RELEASING.md`).
 
 ## Fingerprinting
 
@@ -234,3 +393,9 @@ checked and the commit that fixed what was found.
 | Fuzzing (`fuzz/`, cargo-fuzz, 10 minutes per target): key strings, command lines, config and URL patterns, bookmarks and importers, Markdown, RPC lines, sessions | fixed: `<Shift-?>` bindings never fired, deep Markdown overflowed the stack, a deeply nested bookmark import ran out of memory and a deep folder in bookmarks.toml took seconds, 50,000 bookmarks took seconds to load | 39ff18a, 988f090, 8f70d4f, c25bb6b |
 | JSON and Markdown viewers: HTML rendered in Rust into the web page's own origin (never an `ermine://` page), every value escaped, links only http(s) (JSON) or the help pages' safe schemes (Markdown), nesting and size bounded, no page script needed | added, fuzzed (`json_view`) | d514dd0 |
 | `ermine URL` hand-off, Apple Events, `instance.open` | checked (same user only; action URLs refused without the token) | |
+| Security pass of 2.0.0 (pluck's baseline): cookies under the mock Keychain key, files 0644, logs with URL queries, typed command lines, clipboard text and page console output, kept forever (`cef.log`) or until the next start | fixed: Keychain key, umask 077 and tightening, redaction, one-hour retention | sec-rest |
+| Chromium calling Google unasked (component updater, network time, "AI Mode", preconnects) | fixed: switched off, measured with a net log | sec-rest |
+| netrc `default` entry answered every site's 401, also over http | fixed: named machines only, https or loopback | sec-rest |
+| File picker's temp file in a shared `/tmp` (predictable, no `O_EXCL`) | fixed: 0600 `O_EXCL` file in `~/.ermine/runtime/` | sec-rest |
+| `{url}` and hint `spawn` put a URL's password into argv | fixed: without the password (as qutebrowser) | sec-rest |
+| Secret scan of the whole history (`git log -p --all`: keys, tokens, PEM blocks, passwords) | checked: only fake test values | |

@@ -167,7 +167,8 @@ ERMINE_DIR=$(mktemp -d) ERMINE_FOREGROUND=1 RUST_LOG=ermine=debug \
 
 The log names every key decision (`definitive match for ...`), mode change
 (`entered insert`, `left insert -> normal`) and command line (`command line: ...`).
-Chromium's own log is `$ERMINE_DIR/cache/cef/cef.log` (warnings and up); the in-memory
+Chromium's own log is `$ERMINE_DIR/cache/cef/cef.log` (warnings and up). Both keep the
+last hour (errors a day) and no URL query (`docs/SECURITY.md`, "Logs"); the in-memory
 tail of Ermine's log is `ermine://log`.
 
 The test knobs `ERMINE_TEST_AUTH`, `ERMINE_TEST_CLIENT_CERT`,
