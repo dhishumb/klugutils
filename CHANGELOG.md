@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.0.3] — 2026-11-05
+
 ### Fixed
 
 - **An upgrade can't take a running session out of a known-good
