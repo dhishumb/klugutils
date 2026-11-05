@@ -503,20 +503,29 @@ check_new_build_key() {
     fi
     warn "the new plyd can't read the session state's key: ${out#plyd: }"
     warn "the daemon was left on the old build, with every shell, layout and the state as they were"
-    warn "run the installer again where you can answer the keychain prompt"
     return 1
 }
 
-# The swap went through but the new image couldn't open the state: put
-# the previous build back (all three binaries) and swap the daemon onto
-# it. Returns 0 when the daemon is on the previous build again.
-swap_back() {
-    local pid="$1" dir="$2" b status i=0
+# `pid` runs the installed build (it swapped, or the build it runs was
+# put back): no longer one to hold back for.
+unmark_stale() {
+    [[ -f "$STALE_DAEMONS" ]] || return 0
+    grep -vx "$1" "$STALE_DAEMONS" > "$STALE_DAEMONS.tmp" || true
+    if [[ -s "$STALE_DAEMONS.tmp" ]]; then
+        mv "$STALE_DAEMONS.tmp" "$STALE_DAEMONS"
+    else
+        rm -f "$STALE_DAEMONS.tmp" "$STALE_DAEMONS"
+    fi
+}
+
+# Put the binaries installed before this run back, so what is installed
+# is what the daemon runs: left in place, the new `ply` meeting the old
+# daemon would have it swap itself without the checks above. Returns 1
+# when there is no previous build to put back.
+restore_previous_build() {
+    local b
     for b in "${BINS[@]}"; do
-        if [[ ! -x "$BIN_DIR/.$b.prev" ]]; then
-            warn "no previous $b to go back to; the daemon stays on this build, locked"
-            return 1
-        fi
+        [[ -x "$BIN_DIR/.$b.prev" ]] || return 1
     done
     for b in "${BINS[@]}"; do
         cp -p "$BIN_DIR/.$b.prev" "$BIN_DIR/.$b.back" && mv -f "$BIN_DIR/.$b.back" "$BIN_DIR/$b"
@@ -524,6 +533,17 @@ swap_back() {
         rm -f "$BIN_DIR/.$b.sha256"
     done
     printf '%s\n' "$PREV_PLYD_VERSION" > "$PLYD_VERSION_FILE"
+}
+
+# The swap went through but the new image couldn't open the state: put
+# the previous build back (all three binaries) and swap the daemon onto
+# it. Returns 0 when the daemon is on the previous build again.
+swap_back() {
+    local pid="$1" dir="$2" status i=0
+    if ! restore_previous_build; then
+        warn "no previous build to go back to; the daemon stays on this one, locked"
+        return 1
+    fi
     rm -f "$dir/swap-status"
     kill -USR1 "$pid" 2>/dev/null || return 1
     while [[ ! -s "$dir/swap-status" && "$i" -lt 150 ]]; do
@@ -558,7 +578,15 @@ hot_swap_daemon() {
     if printf '%s\n' "$PREV_STALE_PIDS" | grep -qx "$pid"; then
         return 1   # running something older than the last install
     fi
-    check_new_build_key || return 1
+    if ! check_new_build_key; then
+        if restore_previous_build; then
+            unmark_stale "$pid"
+            warn "this build was not installed: the previous one is back in $BIN_DIR"
+            warn "run the installer again where you can answer the keychain prompt"
+            return 2
+        fi
+        return 1
+    fi
     dir="$(ply_runtime_dir)"
     rm -f "$dir/swap-status"
     info "switching the running daemon (pid $pid) to the new build in place…"
@@ -573,14 +601,7 @@ hot_swap_daemon() {
     case "$status" in
         ok\ *)
             ok "daemon is now plyd ${status#ok }, same pid; every shell kept running"
-            if [[ -f "$STALE_DAEMONS" ]]; then
-                grep -vx "$pid" "$STALE_DAEMONS" > "$STALE_DAEMONS.tmp" || true
-                if [[ -s "$STALE_DAEMONS.tmp" ]]; then
-                    mv "$STALE_DAEMONS.tmp" "$STALE_DAEMONS"
-                else
-                    rm -f "$STALE_DAEMONS.tmp" "$STALE_DAEMONS"
-                fi
-            fi
+            unmark_stale "$pid"
             # Safe now that the daemon is this build: a client of another
             # version would start the upgrade path. The old image handed
             # the key over, so the state should be open; if it isn't, the
@@ -589,6 +610,7 @@ hot_swap_daemon() {
                 warn "the new daemon couldn't open the session state:"
                 "$BIN_DIR/ply" store status 2>/dev/null | head -1 >&2 || true
                 if swap_back "$pid" "$dir"; then
+                    unmark_stale "$pid"
                     warn "switched back to plyd $PREV_PLYD_VERSION; every shell, layout and the state are as they were"
                     warn "this build is not installed; the previous one is back in $BIN_DIR"
                     return 2

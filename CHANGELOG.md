@@ -6,6 +6,17 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **A build that fails the key check isn't left installed.** When the
+  new plyd couldn't read the state key before a swap, 3.0.3 kept the
+  daemon on the old build but left the new binaries in place, so the
+  next `ply` command would have the old daemon swap itself onto them
+  without the check. The previous build's three binaries are now put
+  back (and the daemon is no longer counted as stale), so what is
+  installed is what runs; run the installer again where you can answer
+  the keychain prompt.
+
 ## [3.0.3] — 2026-11-05
 
 ### Fixed
