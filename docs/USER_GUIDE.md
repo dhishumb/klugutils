@@ -95,8 +95,9 @@ opens the [note editor](#notes).
 **Tatami** is listed only when the `tatami` command is installed (see
 [Tatami](#tatami)), **Containers** only when Podman or Docker is (see
 [Containers](#containers)), **Kludge** only when `kludge` is (see
-[Kludge](#kludge)), and **Issei**, the last one, only when `issei` is
-(see [Issei](#issei)).
+[Kludge](#kludge)), **Issei** only when `issei` is (see [Issei](#issei)),
+and **Artifactory**, the last one, on macOS (it calls Artifactory through
+`/usr/bin/curl`; see [Artifactory](#artifactory)).
 
 - `Enter` or `Right` opens the highlighted source; inside it the search
   field says `Search Clipboard` (or `Search Processes`), and the footer
@@ -595,7 +596,7 @@ under Kludge's own name, then shows it there.
 
 With Issei installed (Pluck looks for `issei` in your `PATH`,
 `~/.local/bin`, `/opt/homebrew/bin` and `/usr/local/bin` once when the
-daemon starts; macOS only), the launcher's last entry is **Issei**: your
+daemon starts; macOS only), the launcher has an **Issei** entry: your
 projects, their env values, their launches and your stories, as menus
 over Issei's command line. It needs Issei 1.4.0 or newer; with an older
 one every level but Help and Open Issei says `needs a newer Issei (1.4.0
@@ -678,6 +679,102 @@ crash, Open Issei and a key's save or delete change anything.
 **A hotkey for it.** Settings → Hotkeys → **Show Issei**
 (`issei_hotkey`) opens the panel straight into Issei. It is off (empty)
 by default; for example `Ctrl+Shift+i`.
+
+## Artifactory
+
+The launcher's last entry (macOS) is **Artifactory**: what was deleted
+into Artifactory's trash can under your alias, and putting one version
+back. Set two things first, in Settings → Artifactory: the **URL**
+(`artifactory_url`, the base, such as
+`https://artifactory.example.com/artifactory`) and the **Alias**
+(`artifactory_alias`, the package-name prefix, such as `xxx-xxxxxxx-`;
+a comma-separated list for more than one). Until both are set the top
+row says `Set the URL and alias in Settings`, and `Enter` on it opens
+Settings.
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ Search Artifactory                                             │
+│ ▸ xxx-xxxxxxx-auth-client  1 deleted version · newest dele… 1  │
+│ ▸ xxx-xxxxxxx-billing      4 deleted versions · newest del… 4  │
+│   Update credentials       user •••••••• · Enter: the user…    │
+│   Test connection          ping, the login, the trash can, AQL │
+│   Refresh                  read the trash can again · listed…  │
+│   Help                     what this does, the config keys     │
+│ Enter open   Ctrl+r reload   Left back   Esc                   │
+└──────────────────────────────────────────────────────────────┘
+```
+
+**Your login.** The first time, the top row is `Set credentials`.
+`Enter` on it (or on **Update credentials** later) asks for your user ID
+in the search field, then, after `Enter`, your password, shown as dots
+(`Ctrl+e` shows what you type). An API key or an identity token works
+as the password: Artifactory takes either with your user ID. When you
+update them, an empty field keeps what is saved, so you can change only
+the password. They are saved encrypted in `~/.pluck/artifactory.json`
+(owner-only, the same encryption as your history), never written to the
+log and never put on a command line: Pluck runs `/usr/bin/curl` with
+its settings on its standard input, so `ps` never shows them. The user
+ID is shown masked (`••••••••`, or the dots and its last four
+characters when it is long); the password is never shown.
+
+| Level | What it shows |
+| --- | --- |
+| **Artifactory** | One row per package under the alias, newest deletion first: its name (as Python normalises it, `xxx-xxxxxxx-billing`), how many versions of it are in the trash can and when the newest was deleted. Typing filters the packages. Then **Update credentials**, **Test connection**, **Refresh** and **Help**. A failed listing says why on a grey row (`Enter` shows all of it), never an empty list: `401: the user ID or password was refused (Update credentials)`, `403: this login may not do that`, `Could not resolve host: …`. |
+| **› a package** | Its deleted versions, newest deletion first. Each row: the version, its files (`tar.gz · whl`, `tar.gz · 3 whl`, or `whl only (no tar.gz)` when one is missing), when and by whom it was deleted (UTC) and the repo it was deleted from. The same version deleted from two repos is two rows. |
+| **› a version** | `Enter`: each file's name, its original path (`pypi-local/xxx-xxxxxxx-billing/2.4.1/…whl`), its size and when it was deleted, and how the last restore of it went. |
+
+**Restoring a version.** `Ctrl+Enter` on a version's row (or in its
+detail) says `Ctrl+Enter again within 3 s to restore xxx-xxxxxxx-billing
+2.4.1 (tar.gz · whl) to pypi-local`; pressing it again within 3 s
+restores that version only, all of its files (its `.tar.gz` and its
+`.whl`), each back to the repo and path it was deleted from. A press on
+another version, or after 3 s, starts over. The row says `restoring…`,
+then the footer says how it went, file by file:
+
+- `xxx-xxxxxxx-billing 2.4.1: restored tar.gz · whl to pypi-local`;
+- `… 1 of 2 restored · <file>: pypi-local/… already exists: left as it
+  is`: a file is never restored over one that is there (Pluck looks
+  first; a 409 says the same);
+- `… already gone from the trash can`: someone restored or emptied it
+  meanwhile (404);
+- `… not allowed (400: …): restoring needs Manage permission on
+  pypi-local`: Artifactory lets an admin, or a user with Manage
+  permission on the repo, restore.
+
+The row keeps `restored`, `1 of 2 restored` or `not restored`, and the
+trash can is read again after every restore.
+
+**How Pluck lists the trash can.** It asks AQL for the files in
+`auto-trashcan` whose name starts with the alias, with their `trash.*`
+properties (when and by whom it was deleted, and from where). Many
+corporate instances refuse AQL to non-admin users: then Pluck lists the
+trash can's files (`api/storage/auto-trashcan?list&deep=1`) and asks
+each matching file's properties, which is slower on a big trash can.
+The Refresh row says which it used (`listed 12 s ago via AQL`, or `via
+the file list (AQL refused: 403)`). Names are matched as Python
+normalises them: `-`, `_` and `.` count as the same and case is
+ignored, so `xxx_xxxxxxx_billing-2.4.1-py3-none-any.whl` and
+`xxx-xxxxxxx-billing-2.4.1.tar.gz` are one version of one package, and
+versions are compared as PEP 440 says (`1.0-1` is `1.0.post1`). Only
+`.tar.gz` and `.whl` files are listed; the Refresh row counts any other
+file under the alias it left out (a `.asc` signature, say).
+
+**Test connection** asks, one line each: the server (`api/system/ping`,
+no login), your login (`api/system/version`: `ok (200): Artifactory
+7.104.5`, or `401`), the trash can (`readable`, or `404: no
+auto-trashcan here: is the trash can turned on?`) and AQL (`allowed`,
+or `refused (403): Pluck lists the trash can's files instead`).
+
+Each call is logged as its verb, its HTTP status and its time, and a
+listing as its counts (`artifactory: POST api/search/aql → 200 in 85 ms`,
+`artifactory: restore of xxx-xxxxxxx-billing 2.4.1: 2 of 2 files
+restored`), never your user ID or password. A listing is kept for a
+minute across opens; `Ctrl+r` or Refresh reads it again.
+
+**A hotkey for it.** Settings → Hotkeys → **Show Artifactory**
+(`artifactory_hotkey`) opens the panel straight into Artifactory. It is
+off (empty) by default; for example `Ctrl+Shift+a`.
 
 ## `pluck menu`
 
@@ -767,11 +864,13 @@ Clipboard only; on macOS `Cmd` works in place of `Ctrl` for them.
 | `Ctrl+e` · `Ctrl+c` (Kludge, a DB value) | Reveal or hide what Kludge masked · copy the real value |
 | `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` (Kludge, a profile's keys) | Reveal or hide the values · new key · delete it (press twice within 3 s) |
 | `Ctrl+s` · `Ctrl+e` · `Enter` · `Esc` (editing a value) | Secret on or off · show what you type · save · cancel |
-| `Ctrl+r` (Kludge, Issei) | Load the level again                                            |
+| `Ctrl+r` (Kludge, Issei, Artifactory) | Load the level again                               |
 | `Enter` · `Ctrl+c` (Issei, Projects) | Open a project · copy its root; on an app, its details |
 | `Enter` · `Ctrl+c` · `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` (Issei, Env) | Edit a value · copy the real value · reveal or hide the project's values · new key · delete it (press twice within 3 s) |
 | `Enter` · `Ctrl+Enter` · `Ctrl+o` (Issei, Run) | Launch it in a run view (prod: press twice; Restore after a crash: press twice) · launch with `--force` after pre-flight warnings · its last run |
 | `Enter` · `Ctrl+Enter` · `Ctrl+c` (Issei, Stories) | Show the story · `story prep` in a run view · copy its URL |
+| `Enter` · `Ctrl+Enter` (Artifactory, a version) | Its files · restore that version only, its `.tar.gz` and `.whl` (press twice within 3 s; also in its detail) |
+| `Enter` (Artifactory, Update credentials) | Your user ID, `Enter`, then your password or API key (dots), `Enter` |
 | `Ctrl+e` (detail view) | Reveal its hidden values, or hide them again                     |
 | `Ctrl+k` (run view) | Stop the run (an Issei launch: one SIGTERM, then it tears down)    |
 
@@ -996,6 +1095,9 @@ window still edits `config.json`; the daemon reads it when it starts.
   [Kludge](#kludge). Registered only when `kludge` was found.
 - **Show Issei** — off (empty) by default: straight into
   [Issei](#issei). Registered only when `issei` was found.
+- **Show Artifactory** — off (empty) by default: straight into
+  [Artifactory](#artifactory). Registered only when `/usr/bin/curl` is
+  there (macOS).
 - **Copy chord** — default `Ctrl+Shift+c`. Pluck sends the OS copy
   keystroke to the app you're in; plain `Ctrl+c` is deliberately not
   used because it is the interrupt key in terminals.
@@ -1022,6 +1124,20 @@ quit hotkey (2.8.0).
 - **Profile** — the Kludge profile the HTTP and Cloud menus pass as
   `--profile` (`kludge_profile`). Empty (the default) follows Kludge's
   own `[profiles] active`. Kludge › Profile in the panel sets it too.
+
+### Artifactory
+
+- **URL** — Artifactory's base URL (`artifactory_url`), such as
+  `https://artifactory.example.com/artifactory`; a trailing `/` is
+  dropped.
+- **Alias** — the package-name prefix the trash can is listed under
+  (`artifactory_alias`), such as `xxx-xxxxxxx-`; a comma-separated list
+  for more than one. `-`, `_` and `.` count as the same, case is
+  ignored.
+
+Each is saved when you leave its field or press Enter. The user ID and
+password are not here: set them in the panel (Artifactory › Update
+credentials). See [Artifactory](#artifactory).
 
 ### Appearance
 
@@ -1062,6 +1178,11 @@ LaunchAgent's label and plist path.
   `~/.pluck/.key` (mode `0600`).
 - **Notes are encrypted the same way** (`~/.pluck/notes.json`), and
   their text is never written to the log.
+- **Your Artifactory login is encrypted the same way**
+  (`~/.pluck/artifactory.json`, mode `0600`). It goes to `curl` on its
+  standard input, never on a command line, and neither the user ID nor
+  the password is ever logged; the user ID is shown masked, the
+  password never.
 - **Secret values never touch disk in plaintext.** They live in the OS
   keychain, fetched on demand.
 - **Secrets don't stay on the system clipboard.** Saving one clears the

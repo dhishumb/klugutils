@@ -1,5 +1,56 @@
 # Changelog
 
+## v3.15.0 — 2026-11-05
+
+**Artifactory**, the launcher's last entry: what was deleted into
+Artifactory's trash can under your alias, and putting one version back.
+"one more entry called artifactory … look in the trash can. have all
+items under a certain alias (xxx-xxxxxxx-<package name>) be listed. it
+will have a tar gz and whl. pressing a key restores them."
+
+- **Packages, then versions.** One row per package under
+  `artifactory_alias` (`xxx-xxxxxxx-`, or a comma-separated list), with
+  how many of its versions are in the trash can and when the newest was
+  deleted. Inside, its deleted versions, newest deletion first. Each row
+  shows its files (`tar.gz · whl`, or `whl only (no tar.gz)`), when and
+  by whom it was deleted, and the repo it came from. `Enter` shows each
+  file's original path, size and deleted time. Typing filters the
+  packages.
+- **`Ctrl+Enter` twice within 3 s restores that version only**: its
+  `.tar.gz` and `.whl` together, each back to the repo and path it was
+  deleted from. Each file's result is reported, and a partial restore
+  says so: `restored`, `already gone from the trash can` (404), `already
+  exists: left as it is` (Pluck checks first and never restores over a
+  file), or `not allowed` (400 or 403: restoring needs Manage permission
+  or an admin). The list is read again afterwards.
+- **Names match as Python spells them.** `-`, `_` and `.` count as the
+  same and case is ignored, so `xxx_xxxxxxx_pkg-1.2.3-py3-none-any.whl`
+  and `xxx-xxxxxxx-pkg-1.2.3.tar.gz` are one version. Versions are read
+  as PEP 440 reads them (`1.0-1` is `1.0.post1`).
+- **Your login.** **Update credentials** asks for the user ID, then the
+  password, API key or identity token, in the search field (the
+  password as dots; empty keeps what is saved). They are kept encrypted
+  in `~/.pluck/artifactory.json` (0600, like `items.json`), never logged
+  and never on a command line: Pluck runs `/usr/bin/curl` with its
+  config on stdin. The user ID is shown masked; the password never is.
+- **Test connection** checks the server (ping), the login, the trash
+  can and AQL, one line each. When your instance refuses AQL, Pluck
+  lists the trash can's files and their properties instead, and the
+  Refresh row says which way it listed.
+- **Nothing is ever blank.** With no URL or alias set, the top row says
+  what to set and opens Settings. With no login it says `Enter: set
+  credentials`. A 401, a 403 or a network error is shown as such.
+- Settings → **Artifactory** (URL, alias) and Hotkeys → **Show
+  Artifactory** (`artifactory_hotkey`, off by default).
+- Under the hood:
+  - Code: `sources/artifactory/` (`mod.rs` the source, `api.rs` the REST
+    calls through curl, `names.rs` PEP 503 and 440, `creds.rs` the login
+    file); `KeyEditor::secret_fixed`; `Event::ShowArtifactory`. No new
+    crate.
+  - Tests: a fake Artifactory on 127.0.0.1 that the real curl talks to;
+    fixtures `artifactory-*`. No real host was contacted.
+  - Plan: `docs/plans/pluck-artifactory.md`.
+
 ## v3.14.3 — 2026-11-05
 
 Kludge 6.12.0: Pluck stops working around three things Kludge now does

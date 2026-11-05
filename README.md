@@ -17,7 +17,7 @@ pluck ls                   # index, kind, age, preview
 
 Press **`Ctrl+Shift+v`** anywhere for the panel: type to filter, `Up`/`Down`, `Enter` pastes.
 Press **`Ctrl+Shift+Space`** for the launcher (Clipboard, Notes, Processes,
-Tatami, Containers, Kludge, Issei), **`Ctrl+Shift+n`** to jot a note, and pipe lines into **`pluck
+Tatami, Containers, Kludge, Issei, Artifactory), **`Ctrl+Shift+n`** to jot a note, and pipe lines into **`pluck
 menu`** to pick one from a script, dmenu-style.
 
 ## How it works
@@ -113,7 +113,7 @@ short-lived clients that talk to it over a private Unix socket
   background; `Ctrl+r` reloads one. It complements the command line, it
   does not replace it.
 - **Issei** — with Issei 1.4.0 or later installed (`issei` in `PATH` or
-  `~/.local/bin`), the last launcher entry is your Issei store:
+  `~/.local/bin`), a launcher entry is your Issei store:
   **Projects** (each project's apps; `Enter` shows an app's dir, sample,
   port per env and run / test / debug commands; `Ctrl+c` copies a
   project's root), **Env** (project › local, dev, qa, prod › app › its
@@ -140,6 +140,26 @@ short-lived clients that talk to it over a private Unix socket
   with Issei 1.6.1 the daemon restores at start what a launch whose
   issei died left behind (only those runs, by id).
   An older Issei's levels say `needs a newer Issei (1.4.0 or later)`.
+- **Artifactory** — the last launcher entry lists what was deleted into
+  Artifactory's trash can under your alias (`artifactory_alias`, e.g.
+  `xxx-xxxxxxx-`; `-`, `_` and `.` count as the same, so an sdist and
+  its wheel pair up): one row per package with its count of deleted
+  versions and the newest deletion, then its versions, newest deletion
+  first, each with its files (`tar.gz · whl`, or which one is missing),
+  when and by whom it was deleted and its repo. `Enter` shows each
+  file's original path, size and deleted time; **`Ctrl+Enter` twice
+  within 3 s restores that version only**, its `.tar.gz` and `.whl`
+  together, each back where it was deleted from. Each file's outcome is
+  reported (restored, already gone from the trash can, already at the
+  target, not allowed), and the list is read again. **Update
+  credentials** takes your user ID, then your password, API key or
+  identity token, in the search field (the password as dots); they are
+  kept encrypted in `~/.pluck/artifactory.json`, never logged and never
+  on a command line (Pluck runs `/usr/bin/curl` with its config on
+  stdin). **Test connection** checks the server, the login, the trash
+  can and AQL; when your instance refuses AQL, Pluck lists the trash
+  can's files instead. Set `artifactory_url` and `artifactory_alias` in
+  Settings › Artifactory.
 - **Hidden until you reveal** — tokens, auth headers and cookies in a
   response, a request's secrets and your clipboard Secrets show as
   `••••••••abcd` until `Ctrl+e`; `Ctrl+c` copies the real value, and
@@ -270,7 +290,7 @@ command line.
 | Key | Where | Action |
 | --- | --- | --- |
 | `Ctrl+Shift+v` | anywhere | Toggle the panel (Clipboard) |
-| `Ctrl+Shift+Space` | anywhere | Open the launcher: Clipboard, Notes, Processes, Tatami, Containers, Kludge, Issei |
+| `Ctrl+Shift+Space` | anywhere | Open the launcher: Clipboard, Notes, Processes, Tatami, Containers, Kludge, Issei, Artifactory |
 | `Ctrl+Shift+p` | anywhere | Open Processes directly |
 | `Ctrl+Shift+n` | anywhere | New note (the panel as a note editor) |
 | `Ctrl+Shift+c` | anywhere | Copy in the current app |
@@ -308,9 +328,11 @@ command line.
 | `Enter` · `Ctrl+c` · `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` | Issei, Env › a key | Edit its value · copy the value · reveal or hide the project's values · new key · delete (press twice) |
 | `Enter` · `Ctrl+Enter` · `Ctrl+o` | Issei, Run › a profile or a launch | Launch it in the panel (prod: press twice) · launch with `--force` after pre-flight warnings · its last run |
 | `Enter` · `Ctrl+Enter` · `Ctrl+c` | Issei, a story | `story show` · `story prep` in the panel · copy its URL |
+| `Enter` · `Ctrl+Enter` | Artifactory, a deleted version (or its detail) | Its files: original path, size, deleted time · restore that version only (press twice within 3 s) |
+| `Enter` | Artifactory, Update credentials | Your user ID, then your password or API key, in the search field |
 | `Up` `Down` `PageUp` `PageDown` · `Ctrl+c` · `Left`/`Esc` | detail view | Scroll · copy the text (the real values) · back |
 | `Ctrl+e` · `Ctrl+k` | detail view | Reveal or hide its secrets · stop a running run |
-| `Ctrl+r` | Kludge, Issei | Load the level again |
+| `Ctrl+r` | Kludge, Issei, Artifactory | Load the level again |
 
 Everything is on Control, also on Windows. Full reference:
 [User Guide](docs/USER_GUIDE.md).
@@ -322,7 +344,8 @@ Open **Pluck** from Spotlight or Finder, run `pluck settings`, or press
 General (launch at login, paste on select, trim line breaks), Capture
 (history size, text and image caps, skip password-manager copies,
 pause), Hotkeys, Containers (show stopped containers, the terminal a
-shell opens in), Kludge (the profile), Appearance (theme, colours, panel width and rows),
+shell opens in), Kludge (the profile), Artifactory (the URL and the
+alias), Appearance (theme, colours, panel width and rows),
 Daemon (status, Restart, Quit, Open log), About. Every change applies to
 the running daemon at once.
 
@@ -355,6 +378,7 @@ tests and scratch daemons):
 | `blobs/<id>.png` | Image items | yes |
 | `secrets.json` | Secret labels (values are in the Keychain, service `Pluck`) | yes |
 | `notes.json` | Notes (label, body, times); never touched by history operations | yes |
+| `artifactory.json` | The Artifactory user ID and password (or API key), mode 0600 | yes |
 | `.key` | The XChaCha20-Poly1305 key, mode 0600 | — |
 | `pluck.sock` | The CLI's socket, mode 0600 | — |
 | `pluck.log` | The daemon's log: appended, timestamped, rotated at 1 MiB | — |
