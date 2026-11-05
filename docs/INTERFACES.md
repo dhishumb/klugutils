@@ -18,11 +18,14 @@ Every change to this list is called out in `CHANGELOG.md`. `tools/check-interfac
 | `config.example.toml` | that starter as this version writes it, never read | yes, at every start when it differs |
 | `extras.toml` | the bundled `ermine-extras`' settings (`extras/README.md`) | once, every key commented out, when it is missing |
 | `autoconfig.toml` | `:set` / `:bind` overrides, loaded after `config.toml` | yes |
-| `sessions/<name>.toml` | sessions; `_autosave` (`auto_save.session`), `_restart` (`:restart`) and `_upgrade` (`install.sh --upgrade`) are Ermine's | yes |
+| `store.db` | the encrypted store (2.0): browsing history in qutebrowser's tables and the sessions (below), SQLCipher 4 under a key in the Keychain / Secret Service; unreadable without it | yes |
+| `db-key.age`, `db-key.age.recipient` | the store's key sealed to the recovery key, and the recipient it was sealed to (below) | yes, when a recovery key is set up |
+| `store.db.before-import-<UTC stamp>` | the store `ermine store import` replaced, still encrypted | yes |
+| `sessions/<name>.toml` | a session file (an older Ermine's, or one written by hand): moved into the store, then deleted, at the next start or session command; `_autosave` (`auto_save.session`), `_restart` (`:restart`) and `_upgrade` (`install.sh --upgrade`) are Ermine's names | never (since 2.0) |
 | `quickmarks` | qutebrowser format: one `name url` per line | yes |
 | `bookmarks.toml` | bookmarks with folders (below) | yes |
 | `bookmarks/urls` | qutebrowser's format, read once into the top level while `bookmarks.toml` does not exist | never |
-| `history.sqlite` | browsing history, qutebrowser's schema | yes |
+| `history.sqlite` | a plain history in qutebrowser's schema (Ermine before 2.0, or copied from qutebrowser): moved into the store at the next start, then deleted with its `-wal`/`-shm` | never (since 2.0) |
 | `userscripts/` | `:spawn --userscript` looks here first, then qutebrowser's directories | never |
 | `greasemonkey/` | user scripts (`*.js`), then qutebrowser's directory | never |
 | `ermine.log` | the log when Ermine detached from a terminal | yes |
@@ -38,10 +41,11 @@ with an earlier one in its folder or is no key at all is dropped with a warning 
 reading). Unknown keys are ignored. Ermine writes the file
 through a temporary file and a rename, and never writes it when it could not read it.
 
-Ermine 1.x reads the files that any earlier 1.x wrote. The contents of `cache/`, and the
-files Ermine keeps in the home directory for itself (`runtime/`, `blocked-hosts`,
-`adblock-cache.dat`, `safety-lists.dat`, `config-offered`, `passwords-never`), are not part
-of the interface. Saved logins are not in the home directory at all: they live in the
+Ermine reads the files any earlier version wrote; since 2.0 it moves `history.sqlite`,
+`sessions/*.toml` and `passwords-never` into the store and deletes them. The contents of
+`cache/`, the store's tables beyond what this page names, and the files Ermine keeps in
+the home directory for itself (`runtime/`, `blocked-hosts`, `adblock-cache.dat`,
+`safety-lists.dat`, `config-offered`) are not part of the interface. Saved logins are not in the home directory at all: they live in the
 system's secret store (the macOS Keychain, the Linux Secret Service), and how Ermine names
 its items there is not promised either.
 
@@ -150,7 +154,8 @@ page act on the focused pane of the current tab, `tab-*` commands on whole tabs:
   as the tab completion and `ermine://tabs` list them; a substring focuses the first pane
   whose title or URL contains it.
 
-Sessions (`~/.ermine/sessions/*.toml`) keep panes: a tab with more than one pane (or a named
+Sessions live in the store since 2.0, each kept as the TOML document a session file holds;
+a `sessions/<name>.toml` in that format is taken in. They keep panes: a tab with more than one pane (or a named
 pane) adds `panes = [{url, title, name?}]`, `focused`, `layout`, `ratio` and `masters`; its
 `url`/`title` stay the focused pane's, and a single-pane tab is written as before, so
 sessions from older versions load as single-pane tabs. Since 1.4 each window also has
@@ -217,6 +222,12 @@ ermine [-f|--foreground] [URL...] [:command ...]
 ermine -V|--version
 ermine --check-config
 ermine -h|--help
+ermine store status [--json]
+ermine store export FILE [--json]
+ermine store import FILE [--replace] [--json]
+ermine store seal [--check] [--json]
+ermine store recover [--json]
+ermine store unlock [--json]
 ```
 
 URLs open in tabs in order, `:command` arguments run once the first tab exists; while an
@@ -228,18 +239,72 @@ replaces them), unknown settings, refused values, and bindings to unknown or rem
 commands. It exits 0 when it lists nothing and 1 otherwise; the wording of the lines is
 not promised.
 
+`ermine store` (2.0) manages the encrypted store without starting the browser, with the
+contract the other dhishumb tools share (Kludge's `db` verbs). Exit 0 done, 1 failed (one
+line on stderr, `ermine: ...`), 2 usage. A passphrase or the recovery secret is read from
+the terminal with echo off (an export asks twice), or as one line of stdin when stdin is
+not a terminal; never from arguments or the environment; under 12 characters exits 2,
+`ermine: the passphrase needs at least 12 characters`. The lines and JSON below are
+promised; `status`'s text is for people.
+
+- `export FILE`: the store under the passphrase (SQLCipher's passphrase KDF), `0600`,
+  written next to `FILE` and renamed; works while Ermine runs. `exported: FILE (N tables,
+  M rows)`; `--json` `{"file","tables","rows"}`. An existing `FILE`: `ermine: store
+  export: FILE already exists`.
+- `import FILE [--replace]`: refused while an Ermine runs on the home directory (`ermine:
+  store import needs Ermine stopped; run: ermine-cli :quit`). A wrong passphrase or a
+  file that is no export: `ermine: store import: wrong passphrase or not an ermine
+  export`, the store untouched. A store with data: `ermine: store import: the store
+  already has data; use --replace (the current store is kept as PATH)`; with `--replace`
+  it is kept as `store.db.before-import-<UTC stamp>`, as is, without `--replace`, a store
+  this Mac cannot open. `imported: FILE (N tables, M rows)`; `--json`
+  `{"file","tables","rows","backup"}` (`backup` a path or `null`).
+- `seal [--check]`: the recovery status, `recovery: sealed to R` | `recovery: sealed to an
+  old recipient (OLD); current is R` | `recovery: not sealed yet; current is R` |
+  `recovery: not sealed (no recovery.pub)`; `--json` `{"recovery": "sealed"|"stale"|
+  "none", "recipient", "sealed_to", "blob"}`. Without `--check` it seals first; with no
+  recovery key: `ermine: store seal: no recovery key (put its public half in
+  ~/.config/dhishumb/recovery.pub)`.
+- `recover`: refused while Ermine runs (`ermine: store recover needs Ermine stopped; run:
+  ermine-cli :quit`); reads the age secret (`AGE-SECRET-KEY-1...`), opens `db-key.age`,
+  proves the key opens the store and puts it in this Mac's Keychain: `recovered: the
+  store key is in this Mac's Keychain (account A)`, or `recovered: nothing to do, this
+  Mac's Keychain key already opens the store`; `--json` `{"account","changed"}`. Errors:
+  `ermine: store recover: no sealed key at PATH`, `... that secret does not open
+  db-key.age`, `... the sealed key does not open this store` (exit 1), `... not an age
+  secret key (AGE-SECRET-KEY-1...)` (exit 2).
+- `unlock`: reads the key in the foreground, where the Keychain may ask once for a new
+  build, and does what a start does (makes the key, moves a plain history in):
+  `unlocked: this build reads the store key (account A)`; `--json` `{"account","changed"}`.
+  Run headless (neither stdin nor stderr a terminal), the other verbs never show a
+  Keychain dialog: `ermine: this build cannot read the store key without a prompt
+  (account A); run in a terminal: ermine store unlock`.
+- A store this Mac's keyring cannot open says (here, in the log and in the statusbar)
+  `the store is encrypted but this Mac's Keychain has no key for it (account A); restore
+  it with: ermine store recover, or ermine store import <export>` or `this Mac's Keychain
+  key does not open the store (account A); restore it with: ...`; it is never replaced by
+  a new key or a plain-text store. On Linux the keyring is the Secret Service.
+
+The key is a Keychain generic password, service `dev.dhishumb.ermine`, account `db-key`
+for `~/.ermine` and `db-key-<12 hex of sha256 of the directory's canonical path>` for any
+other home directory. The recovery recipient is read from `$DHISHUMB_RECOVERY_PUB`, else
+`~/.config/dhishumb/recovery.pub`.
+
 | Variable | Effect |
 |---|---|
 | `ERMINE_DIR` | the home directory |
 | `ERMINE_RPC_SOCKET` | the socket path (server and clients) |
 | `ERMINE_FOREGROUND` | stay attached to the terminal, like `-f` |
 | `ERMINE_NEW_INSTANCE` | start a new instance instead of handing the arguments over |
+| `DHISHUMB_RECOVERY_PUB` | the recovery key's public half (`age1...`), in place of `~/.config/dhishumb/recovery.pub` |
 
 Not promised: `ERMINE_TEST_AUTH`, `ERMINE_TEST_CLIENT_CERT`,
 `ERMINE_TEST_IGNORE_CERT_ERRORS`, `ERMINE_TEST_ENTRA_AUTHORITY`, `ERMINE_AUTH_SERVER_ALLOWLIST`,
 `ERMINE_CHROMIUM_CHECK_URL`, `ERMINE_CHROMIUM_CHECK_NOW`, `ERMINE_TEST_RETENTION_SECONDS`, `ERMINE_TEST_BACKGROUND`,
 `ERMINE_TEST_PASSWORD_STORE` (a plain-text password store, tests only),
-`ERMINE_TEST_KEYCHAIN` (a throwaway keychain file instead of the default one, macOS tests)
+`ERMINE_TEST_KEYCHAIN` (a throwaway keychain file instead of the default one, macOS tests;
+never for `~/.ermine`'s store key), `ERMINE_TEST_KEY` (a fixed store key for scratch home
+directories, debug builds only)
 (test knobs),
 `ERMINE_BENCH_LISTS` (a benchmark's input), and `RUST_LOG` filters.
 

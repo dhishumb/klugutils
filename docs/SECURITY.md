@@ -61,7 +61,9 @@ is mostly Chromium's; what Ermine adds must not open holes around it.
 
 What that means in practice:
 
-- your history, bookmarks, sessions and log are in a 0700 directory;
+- your history, sessions and never-save list are encrypted (SQLCipher, the key in the
+  Keychain or Secret Service; [Data at rest](#data-at-rest) below), and they, bookmarks
+  and the log are in a 0700 directory;
 - the RPC socket is yours alone: 0600 in a 0700 directory, and a connection from another
   user is refused on both ends;
 - the `ermine://` pages escape everything they show, and their action links work only
@@ -118,6 +120,78 @@ Not covered:
   (`alice.github.io`). Two sites under a hosting domain that list does not know share
   their noise.
 
+## Data at rest
+
+**The store.** Since 2.0 your browsing history, your sessions and the sites you said
+never to save a password for are in one encrypted file, `~/.ermine/store.db`: SQLCipher 4
+(AES-256 with an HMAC on every page, its WAL encrypted too), opened with a random 32-byte
+key, never with a password. On macOS SQLCipher uses Apple's CommonCrypto (no OpenSSL in
+Ermine's process); on Linux the system's libcrypto. Without the key the file is noise: it
+does not even start with SQLite's header. At the first start of 2.0, Ermine copies a plain
+`history.sqlite` and `sessions/*.toml` into it (`sqlcipher_export`, then an integrity check
+and the row counts, then the copy opened with the key read back from the keychain), and
+only then deletes the plain files with their `-wal`/`-shm`; a crash halfway leaves the
+plain file and the next start finishes. The log says how many visits and sessions moved,
+never which.
+
+**The key** is a generic password in your login keychain, service `dev.dhishumb.ermine`,
+account `db-key` (any other home directory, such as `ERMINE_DIR=...`, has its own account
+`db-key-` plus 12 hex digits of the directory's hash). On Linux it is an item of the Secret
+Service (`secret-tool`, attributes `service` and `account`). There is no key file. The login
+keychain is never synced to iCloud, and macOS asks before it gives the item to another
+program. Without a readable key (no keychain, a locked one, an item that does not open
+the store) the store stays closed: history and sessions are off for the run, the
+statusbar and `ermine://history` say why and how to restore it, and Ermine never writes a
+plain-text history instead or makes a new key over an existing store.
+
+**macOS asks once per new build.** Ermine has no Apple team ID, so the Keychain ties the
+item to each build's code hash: the first read by a new version shows "ermine wants to use
+your confidential information" ("Always Allow" asks for your login password). `install.sh`
+does that read right after installing (`ermine store unlock`), so the dialog comes then
+and not at the browser's start; an `ermine store` command run without a terminal (another
+tool's call) never shows the dialog and says to run `ermine store unlock` instead. The
+installer signs Ermine with its own self-signed identity, `ermine-codesign`, whose private
+key only `codesign` may use (imported with `-T /usr/bin/codesign`, never `-A`): the
+Keychain trusts what that identity signs, so no other program may sign with it.
+
+**Chromium's own history.** Chromium keeps a history database of its own in the profile
+(`cache/cef/default/History`, plain SQLite), which Ermine never used. 2.0 turns it off
+(`history.saving_disabled`) and deletes it, with `Top Sites`, `Visited Links`, `Favicons`,
+`Network Action Predictor` and `Shortcuts`, at every start, so what earlier versions let
+Chromium record is gone too. The profile still holds Chromium's HTTP cache (whose entries
+name the URLs they came from), its cookies and site storage.
+
+**What stays plain text**, and why: `config.toml` and `autoconfig.toml` (your settings,
+which you edit), `bookmarks.toml` and `quickmarks` (you edit them too, and other tools
+read them in qutebrowser's formats), the block and phishing lists (public data) and the
+log. All of them are in the 0700 home directory.
+
+### Moving to a new Mac
+
+Migration Assistant carries the login keychain across, and with it the key. A Mac set up
+afresh does not have it, and the store would not open. Two ways out, both from a terminal
+with Ermine quit:
+
+- `ermine store export FILE` on the old Mac writes a copy of the store encrypted with a
+  passphrase you type (at least 12 characters, asked twice; SQLCipher's PBKDF2-HMAC-SHA512).
+  Copy `FILE` across and run `ermine store import FILE` there: it asks for the passphrase,
+  checks the copy and re-encrypts it under the new Mac's own key. A store already there is
+  kept aside as `store.db.before-import-<date>` (with `--replace` when it has data).
+- With a recovery key (`pluck recovery create`), Ermine seals its key to the recovery
+  key's public half at every start (`~/.ermine/db-key.age`; `ermine store seal --check`
+  says whether it is current). Copy the home directory across and run `ermine store
+  recover`, then type the recovery secret (`AGE-SECRET-KEY-1...`): it puts the key into
+  the new Mac's keychain once it has proved the key opens the store.
+
+The passphrase and the recovery secret are read from the terminal with echo off, or from
+one line of standard input; never from the command line or the environment.
+
+What does **not** move: the Chromium profile (`cache/`): cookies and site sign-ins, site
+storage, permissions. Neither the export nor the recovery key covers it, and copying
+`cache/` to another Mac is not supported; sign in to your sites again there. Saved
+passwords live in the keychain (or the Secret Service) and move with it, not with
+Ermine's export. Your settings, bookmarks and quickmarks are plain files: copy them.
+
 ## Saved passwords
 
 Ermine saves and fills logins itself (`passwords.save`, `:password-fill`,
@@ -144,8 +218,8 @@ Ermine's home directory:
   Secret Service, saving is off and the statusbar and `ermine://passwords` say what to
   install.
 
-The only file is `passwords-never` in the home directory: the origins you answered `N`
-(never) for.
+The origins you answered `N` (never) for are kept in the encrypted store (below; a
+`passwords-never` file in the home directory before 2.0).
 
 **When Ermine offers to save.** After a form with a filled password field is submitted,
 or after a click or Enter in a form-less login is followed by a request or by leaving the

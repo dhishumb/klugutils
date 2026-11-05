@@ -27,7 +27,7 @@ config needs translating.
 | one page per tab | a tab holds tiled panes ([GUIDE.md](GUIDE.md#tabs-and-panes)) |
 | flat bookmarks | bookmarks with folders (`gM`, `:bookmark-add -f`) in `bookmarks.toml` |
 | IPC socket, `:spawn`/userscripts for scripting | the same, plus a JSON-RPC socket with Python, Node and Rust SDKs ([RPC.md](RPC.md)) |
-| sessions in YAML | sessions in TOML under `~/.ermine/sessions/` |
+| sessions in YAML | sessions in TOML, kept in the encrypted store (`~/.ermine/sessions/NAME.toml` is taken in) |
 | `tabs.position` `left`/`right` | refused: the tab bar is top or bottom |
 | `<Escape>` in normal and insert mode is only the binding | the binding runs, then the page gets the key too, so menus and dropdowns close as in Chrome; `<Ctrl-[>` leaves insert mode unseen |
 
@@ -59,7 +59,7 @@ keys ([RPC.md](RPC.md)).
 |---|---|
 | quickmarks | copy `quickmarks` into `~/.ermine/`; the format is the same |
 | bookmarks | `:bookmark-import qutebrowser` (reads `~/.qutebrowser/bookmarks/urls` or `~/.config/qutebrowser/bookmarks/urls`, or the path you give); a `~/.ermine/bookmarks/urls` is also read once if `bookmarks.toml` does not exist |
-| history | copy qutebrowser's `history.sqlite` into `~/.ermine/` (same schema) |
+| history | copy qutebrowser's `history.sqlite` into `~/.ermine/` (same schema): the next start moves it into the encrypted store |
 | userscripts | Ermine looks in `~/.ermine/userscripts/`, then qutebrowser's directories |
 | greasemonkey | `~/.ermine/greasemonkey/`, then `~/.local/share/qutebrowser/greasemonkey/` |
 

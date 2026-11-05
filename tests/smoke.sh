@@ -100,6 +100,18 @@ persist_session = ["*://*.okta.com/*"]
 ",z" = "tile-zoom"
 TOML
 unset ERMINE_RPC_SOCKET
+# The encrypted store (store.db) needs a key, and megabox and CI have no Secret Service: the
+# debug build's scratch override supplies one (never honoured for ~/.ermine, nor by a
+# release build). A plain history.sqlite as 1.x left it, fake visits, is moved in at start.
+export ERMINE_TEST_KEY=${ERMINE_TEST_KEY:-$(od -An -tx1 -N32 /dev/urandom | tr -d ' \n')}
+python3 -I -c 'import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.executescript("CREATE TABLE History (url TEXT NOT NULL, title TEXT NOT NULL, atime INTEGER NOT NULL, redirect BOOLEAN NOT NULL);"
+                 "CREATE TABLE CompletionHistory (url TEXT PRIMARY KEY, title TEXT NOT NULL, last_atime INTEGER NOT NULL);")
+for i in range(3):
+    db.execute("INSERT INTO History VALUES (?, ?, ?, 0)", ("https://smoke-fake.invalid/%d" % i, "Smoke fake %d" % i, 1700000000 + i))
+    db.execute("INSERT INTO CompletionHistory VALUES (?, ?, ?)", ("https://smoke-fake.invalid/%d" % i, "Smoke fake %d" % i, 1700000000 + i))
+db.commit()' "$ERMINE_DIR/history.sqlite"
 
 # --- ermine --check-config, before CEF: the config above lists all four removed names and
 # exits 1; an empty home directory exits 0.
@@ -169,6 +181,25 @@ else
     fail "no tab after 60 s"
     exit 1
 fi
+
+# --- the store: the plain history moved into an encrypted store.db at start, gone itself
+store_json=$(timeout 20 "$bundle/ermine" store status --json 2>&1)
+store_head=$(head -c 15 "$ERMINE_DIR/store.db" 2>/dev/null)
+if [[ -s $ERMINE_DIR/store.db && $store_head != "SQLite format 3" && ! -e $ERMINE_DIR/history.sqlite &&
+    $store_json == *'"encrypted":true'* && $store_json == *'"history_visits":3'* && $store_json == *'"key":"ok"'* ]]; then
+    pass "store: history.sqlite moved into the encrypted store.db ($(grep -o '"cipher":"[^"]*"' <<<"$store_json"))"
+else
+    fail "store: head '$store_head', history.sqlite $([[ -e $ERMINE_DIR/history.sqlite ]] && echo left || echo gone), status $store_json"
+fi
+cli ":open -t ermine://history" >/dev/null
+history_links() { [[ $(cli eval "document.querySelectorAll('a[href^=\"https://smoke-fake.invalid/\"]').length" 2>/dev/null) == 3 ]]; }
+if retry 15 history_links; then
+    pass "ermine://history lists the 3 moved visits"
+else
+    fail "ermine://history: $(cli eval 'document.body.innerText.slice(0, 300)' 2>&1)"
+fi
+cli :tab-close >/dev/null
+retry 10 tab_count_is 1 || fail "closing ermine://history left $(tab_count) tabs"
 
 # --- the bundled ermine-extras starts with the first tab (`extras.enabled`) and binds
 # `<Space>o` to its `:jump` (only where the key is free, and gone when it exits).
@@ -2681,10 +2712,18 @@ cli ":open $pw_local/login.html" >/dev/null
 retry 15 pw_loaded "$pw_local/login.html"
 set_fields "user='dave'" "pass=$pw"
 cli :click-element id go >/dev/null
-if grep -qx "$pw_local" "$ERMINE_DIR/passwords-never" 2>/dev/null && no_prompt && ! stored "$pw_local" dave; then
-    pass "passwords: N puts the site on the never list; its next login is not offered"
+# The never list is in the encrypted store since 2.0; ermine://passwords lists it.
+never_list() {
+    cli ":open -t ermine://passwords" >/dev/null
+    retry 10 eval_is "location.href.startsWith('ermine://passwords')" true
+    cli eval "(document.querySelector('table.never') || {innerText: ''}).innerText"
+    cli :tab-close >/dev/null
+}
+never_now=$(no_prompt && ! stored "$pw_local" dave && never_list)
+if [[ $never_now == *"$pw_local"* && ! -e $ERMINE_DIR/passwords-never ]]; then
+    pass "passwords: N puts the site on the never list (in the store); its next login is not offered"
 else
-    fail "passwords: never: list '$(cat "$ERMINE_DIR/passwords-never" 2>&1)'; $(grep -a 'passwords' "$pw_log" | tail -n 3)"
+    fail "passwords: never: list '$never_now', file $([[ -e $ERMINE_DIR/passwords-never ]] && echo exists || echo none); $(grep -a 'passwords' "$pw_log" | tail -n 3)"
 fi
 
 # Nothing offered over http to another machine, nor in a private window.
