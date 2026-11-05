@@ -936,7 +936,25 @@ fn draw_chrome(ui: &mut egui::Ui, chrome: &mut ChromeState, pal: &Palette) {
                     if p.yesno {
                         ui.colored_label(pal.prompt_hint_fg, "[y/n]");
                     } else if !p.input {
-                        ui.colored_label(pal.prompt_hint_fg, "[Enter]");
+                        // Keys typed at a prompt without a text field (a choice's digits,
+                        // the bookmark picker's label or filter), then what keys do.
+                        if !chrome.cmdline.is_empty() {
+                            ui.label(
+                                egui::RichText::new(&chrome.cmdline)
+                                    .monospace()
+                                    .color(input_fg),
+                            );
+                        }
+                        // Not an alert's (yesno mode): its second line is the message's.
+                        let hint = if p.hint.is_empty() || chrome.mode != KeyMode::Prompt {
+                            "[Enter]"
+                        } else {
+                            &p.hint
+                        };
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(hint).color(pal.prompt_hint_fg))
+                                .truncate(),
+                        );
                     }
                 }
                 if chrome.mode == KeyMode::Command || prompt.as_ref().is_some_and(|p| p.input) {

@@ -3,7 +3,9 @@
 //! The data structures, file formats and importers are `ermine_core::urlmarks`.
 
 use super::*;
+use ermine_core::bookmark_jump::{self, Kind, Picker, Step};
 use ermine_core::completion::Item;
+use ermine_core::hints::{HintMode, HintSettings};
 use ermine_core::urlmarks::{self, Added, Bookmarks, Quickmarks};
 use std::path::PathBuf;
 
@@ -171,6 +173,48 @@ pub fn folder_name(folder: &str) -> &str {
     }
 }
 
+/// The picker's statusbar hint: what the keys do in its state.
+fn jump_hint(p: &Picker) -> String {
+    if p.filter().is_some() {
+        "a number opens, Enter the selected; Backspace edits, Escape closes".into()
+    } else {
+        "a label opens (with Shift in a new tab), / filters; Backspace goes up, Escape closes"
+            .into()
+    }
+}
+
+/// The picker's rows for the completion panel: label, title, host or count, under
+/// Folders / Bookmarks / Quickmarks.
+pub(super) fn jump_view(p: &Picker) -> ui::CompletionView {
+    let mut categories: Vec<(String, Vec<[String; 3]>)> = Vec::new();
+    let mut selected = None;
+    for (i, r) in p.visible().into_iter().enumerate() {
+        let name = match r.kind {
+            Kind::Folder | Kind::Quickmarks => "Folders",
+            Kind::Bookmark => "Bookmarks",
+            Kind::Quickmark => "Quickmarks",
+        };
+        if categories.last().is_none_or(|(n, _)| n != name) {
+            categories.push((name.to_string(), Vec::new()));
+        }
+        let ci = categories.len() - 1;
+        let rows = &mut categories[ci].1;
+        if i == p.selected() {
+            selected = Some((ci, rows.len()));
+        }
+        rows.push([r.label.clone(), r.title.clone(), r.detail.clone()]);
+    }
+    if categories.is_empty() {
+        categories.push(("No match".into(), Vec::new()));
+    }
+    let rows = categories.len() + categories.iter().map(|(_, r)| r.len()).sum::<usize>();
+    ui::CompletionView {
+        categories,
+        selected,
+        height: (rows as f32 * ui::COMPLETION_ROW_H).min(360.0),
+    }
+}
+
 /// `%XX` for everything but unreserved characters (the action links' query values).
 pub fn percent_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -295,6 +339,7 @@ const PAGE_ACTIONS: &[&str] = &[
     "bookmark-move",
     "bookmark-folder-del",
     "bookmark-folder-rename",
+    "bookmark-key",
     "cmd-set-text",
 ];
 
@@ -493,6 +538,7 @@ impl Shell {
                 | "bookmark-folder-del"
                 | "bookmark-folder-new"
                 | "bookmark-import"
+                | "bookmark-key"
         ) || (inv.name == "bookmark-load" && args.flag("delete"));
         if changes_bookmarks && self.bookmarks_locked() {
             return;
@@ -581,6 +627,42 @@ impl Shell {
                     args.flag("window"),
                     "bookmark-list",
                 );
+            }
+            "bookmark-jump" => {
+                self.jump_open(args.flag("tab"), args.flag("bg"), args.flag("window"));
+            }
+            "bookmark-key" => {
+                let url = match args.value("url") {
+                    Some(u) => u.to_string(),
+                    None => self.current_url_for_marks(),
+                };
+                let Some(b) = self.urlmarks.bookmarks.get(&url) else {
+                    let add = self
+                        .first_key("normal", "bookmark-add")
+                        .unwrap_or_else(|| ":bookmark-add".into());
+                    return self.error(format!("{url} is not bookmarked ({add} bookmarks it)"));
+                };
+                if let Some(key) = args.pos(0) {
+                    return self.bookmark_set_key(&url, key);
+                }
+                let (title, current) = (short_title(&b.title, &url), b.key.clone());
+                self.ask(Prompt {
+                    title: format!(
+                        "Key for \"{title}\" in {}:\nlowercase, up to {} characters; \
+                         empty: a generated label",
+                        folder_name(&b.folder),
+                        urlmarks::MAX_KEY_LEN
+                    ),
+                    kind: PromptKind::Text {
+                        default: current,
+                        suggest: None,
+                        on_answer: Box::new(move |s, answer| {
+                            if let Some(key) = answer {
+                                s.bookmark_set_key(&url, &key);
+                            }
+                        }),
+                    },
+                });
             }
             "bookmarks-reload" => {
                 let (marks, broken) = Urlmarks::read_bookmarks();
@@ -887,6 +969,192 @@ impl Shell {
         back
     }
 
+    /// `hints.*` as the bookmark picker's labels use them: letters (word hints have no
+    /// words to take here) or numbers.
+    fn jump_settings(&self) -> HintSettings {
+        let cfg = &self.core.config;
+        HintSettings {
+            mode: match HintMode::parse(&cfg.get_string("hints.mode")) {
+                Some(HintMode::Number) => HintMode::Number,
+                _ => HintMode::Letter,
+            },
+            chars: cfg.get_string("hints.chars"),
+            min_chars: cfg.get_int("hints.min_chars").max(1) as usize,
+            scatter: cfg.get_bool("hints.scatter"),
+            ..HintSettings::default()
+        }
+    }
+
+    /// What to type for every bookmark, folder and quickmark (`ermine://bookmarks`).
+    pub(super) fn jump_key_paths(&self) -> bookmark_jump::KeyPaths {
+        bookmark_jump::key_paths(
+            &self.urlmarks.bookmarks,
+            self.urlmarks.quickmarks.len(),
+            &self.jump_settings(),
+        )
+    }
+
+    /// `:bookmark-jump`: the picker, as a prompt (so it queues behind another one and
+    /// Escape closes it like any prompt).
+    fn jump_open(&mut self, tab: bool, bg: bool, window: bool) {
+        if let Some(why) = &self.urlmarks.broken {
+            return self.error(format!("Bookmarks not loaded: {why}"));
+        }
+        // One picker at a time: a second one would queue behind it as a prompt and show
+        // the bookmarks as they were when it was asked for.
+        let is_jump = |p: &Prompt| matches!(p.kind, PromptKind::Jump { .. });
+        if self.active_prompt.as_ref().is_some_and(is_jump) || self.prompts.iter().any(is_jump) {
+            return;
+        }
+        let picker = Picker::new(
+            self.urlmarks.bookmarks.clone(),
+            bookmark_jump::quickmark_pairs(&self.urlmarks.quickmarks),
+            self.jump_settings(),
+            tab,
+        );
+        if picker.is_empty() {
+            let add = self
+                .first_key("normal", "bookmark-add")
+                .unwrap_or_else(|| ":bookmark-add".into());
+            return self.error(format!("No bookmarks yet: {add} bookmarks the page"));
+        }
+        let labels: Vec<&str> = picker.visible().iter().map(|r| r.label.as_str()).collect();
+        tracing::info!(rows = labels.len(), ?labels, "bookmark-jump: top level");
+        self.ask(Prompt {
+            title: format!("{}\n{}", picker.title(), jump_hint(&picker)),
+            kind: PromptKind::Jump {
+                picker: Box::new(picker),
+                bg,
+                window,
+            },
+        });
+    }
+
+    /// A key while the picker is the active prompt: label characters, Backspace and
+    /// Return (with or without Shift). Escape, Tab and the arrows go on to the prompt
+    /// bindings. Runs synchronously from `chrome_key` (both platforms' key paths).
+    pub(super) fn jump_key(&mut self, ev: &CoreKeyEvent) -> bool {
+        let Some(Prompt {
+            kind: PromptKind::Jump { picker, .. },
+            ..
+        }) = &mut self.active_prompt
+        else {
+            return false;
+        };
+        let mods = Modifiers(ev.modifiers.0 & !Modifiers::KEYPAD.0);
+        if !(mods.is_empty() || mods == Modifiers::SHIFT) {
+            return false;
+        }
+        let step = if ev.key == Key::BACKSPACE {
+            picker.backspace()
+        } else if ev.key == Key::RETURN || ev.key == Key::ENTER {
+            picker.accept(mods == Modifiers::SHIFT)
+        } else {
+            let mut chars = ev.text.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) if !c.is_control() => picker.type_char(c),
+                _ => return false,
+            }
+        };
+        self.jump_step(step);
+        true
+    }
+
+    /// `prompt-accept [TEXT]` while the picker is open: TEXT typed as labels, else the
+    /// selected row (as Return).
+    pub(super) fn jump_accept(&mut self, value: Option<String>) {
+        let Some(Prompt {
+            kind: PromptKind::Jump { picker, .. },
+            ..
+        }) = &mut self.active_prompt
+        else {
+            return;
+        };
+        let step = match value {
+            Some(v) => picker.answer(&v),
+            None => picker.accept(false),
+        };
+        self.jump_step(step);
+    }
+
+    fn jump_step(&mut self, step: Step) {
+        match step {
+            Step::Stay => {}
+            Step::Error(e) => self.error(e),
+            Step::Open { url, tab } => return self.jump_done(url, tab),
+        }
+        let Some(Prompt {
+            kind: PromptKind::Jump { picker, .. },
+            ..
+        }) = &self.active_prompt
+        else {
+            return;
+        };
+        let (title, hint, typed) = (picker.title(), jump_hint(picker), picker.input_text());
+        if let Some(v) = &mut self.state.prompt {
+            v.title = title;
+            v.hint = hint;
+        }
+        self.state.cmdline = typed;
+        self.sync_prompt_choices();
+        self.request_redraw();
+    }
+
+    /// A bookmark was picked: close the picker, then open it (as `bookmark-load` would).
+    fn jump_done(&mut self, url: String, tab: bool) {
+        let Some(Prompt {
+            kind: PromptKind::Jump { bg, window, .. },
+            ..
+        }) = self.active_prompt.take()
+        else {
+            return;
+        };
+        tracing::debug!(url, tab, bg, window, "bookmark-jump: picked");
+        self.state.cmdline.clear();
+        self.state.prompt = None;
+        self.state.completion = None;
+        self.prompt_completion = None;
+        self.relayout();
+        let _ = self
+            .core
+            .modeman
+            .leave(KeyMode::Prompt, "bookmark picked", true);
+        self.process_mode_events();
+        self.open_mark(&url, tab, bg, window, "bookmark-jump");
+        self.show_next_prompt();
+        if self.active_prompt.is_none() && self.core.modeman.mode != KeyMode::Command {
+            self.focus_page();
+        }
+        self.request_redraw();
+    }
+
+    /// `:bookmark-key KEY` for the bookmark of `url` (`""` removes the key).
+    fn bookmark_set_key(&mut self, url: &str, key: &str) {
+        if self.bookmarks_locked() {
+            return;
+        }
+        let key = key.trim();
+        if let Err(e) = self.urlmarks.bookmarks.set_key(url, key) {
+            return self.error(e.to_string());
+        }
+        if !self.save_bookmarks() {
+            return;
+        }
+        let title = self.urlmarks.bookmarks.get(url).map_or("", |b| &b.title);
+        let title = short_title(title, url);
+        let path = self.jump_key_paths().bookmarks.remove(url);
+        let keys = match (self.first_key("normal", "bookmark-jump"), path) {
+            (Some(k), Some(p)) => format!("{k} {}", p.join(" ")),
+            (None, Some(p)) => format!(":bookmark-jump, then {}", p.join(" ")),
+            (_, None) => ":bookmark-jump".to_string(),
+        };
+        if key.is_empty() {
+            self.info(format!("Removed the key of \"{title}\"; {keys} opens it"));
+        } else {
+            self.info(format!("{keys} opens \"{title}\""));
+        }
+    }
+
     /// `quickmark_add` in qutebrowser: an existing name asks before being overwritten.
     fn quickmark_add(&mut self, url: String, name: String) {
         if name.is_empty() {
@@ -970,6 +1238,12 @@ mod tests {
         assert!(one("bookmark-folder-del \"Work stuff\"", PAGE_ACTIONS));
         // "move" asks for the folder; "new folder" presets the command line.
         assert!(one("bookmark-move https://a.example/", PAGE_ACTIONS));
+        // "key" asks for the bookmark's own key.
+        assert!(one("bookmark-key --url https://a.example/", PAGE_ACTIONS));
+        assert!(!one(
+            "bookmark-key --url https://evil.example/;;quit",
+            PAGE_ACTIONS
+        ));
         assert!(!one(
             "bookmark-move https://evil.example/;;quit",
             PAGE_ACTIONS
