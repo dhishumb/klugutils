@@ -109,6 +109,17 @@ mkdir -p "$BIN_DIR"
 install -m 755 "$SOURCE_BIN" "$BIN_DIR/issei"
 ok "installed $BIN_DIR/issei"
 
+# Sign with the stable issei-codesign identity (made on the first
+# install; one password prompt to trust it): the store's key is a
+# Keychain item whose ACL names this identity, so a rebuilt binary keeps
+# reading it without a prompt. See scripts/codesign-lib.sh.
+# shellcheck source=codesign-lib.sh
+source "$REPO_ROOT/scripts/codesign-lib.sh"
+if ! sign_for_tcc "$BIN_DIR/issei"; then
+    warn "issei is not signed with a stable identity: the Keychain will ask"
+    warn "(or refuse) each time a rebuilt issei opens the store."
+fi
+
 # 3. Smoke-test the freshly-installed binary. `--version` is a pure
 # print — no store, no TUI — so a clean exit confirms it spawns.
 if version_out="$("$BIN_DIR/issei" --version 2>&1)"; then

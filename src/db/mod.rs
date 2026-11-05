@@ -2,17 +2,22 @@
 //! nothing is written into the projects it manages except the `.env`
 //! handed to an app at launch (and taken back on stop).
 //!
-//! The file is 0600 inside a 0700 directory because prod values sit in
-//! it in plaintext. Values are never logged.
+//! The file is SQLCipher (encrypted at rest; the key is in the macOS
+//! Keychain, see [`key`]), 0600 inside a 0700 directory, because prod
+//! values sit in it. A plaintext store from before 2.0 is migrated on
+//! the first open and then deleted. Values are never logged.
 
 pub mod browse;
 mod envs;
 mod journal;
+pub mod key;
 mod profiles;
 mod projects;
+pub mod recovery;
 mod settings;
 mod stories;
 mod tokens;
+pub mod transfer;
 
 use std::{
     os::unix::fs::{DirBuilderExt, PermissionsExt},
@@ -242,6 +247,170 @@ pub fn private_dir(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Set by the TUI before it opens the store: nothing may reach the
+/// terminal from here while the alternate screen is up.
+static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_quiet() {
+    QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `issei.db` as SQLite's own file header reads: a store from before
+/// 2.0, or one some other tool wrote. An empty file is not one.
+pub fn is_plaintext(path: &Path) -> anyhow::Result<bool> {
+    use std::io::Read;
+    let mut head = [0u8; 16];
+    let mut f = std::fs::File::open(path)?;
+    match f.read_exact(&mut head) {
+        Ok(()) => Ok(&head == b"SQLite format 3\0"),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Open `path` with `k` and prove the key fits (SQLCipher only finds
+/// out on the first read). `cipher_memory_security` keeps key material
+/// out of freed memory.
+pub fn open_encrypted(path: &Path, k: &key::Key) -> anyhow::Result<Connection> {
+    let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+    apply_key(&conn, &k.pragma_literal())?;
+    conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "{} cannot be read with the key the Keychain holds ({e}); it was made with another key",
+                path.display()
+            )
+        })?;
+    Ok(conn)
+}
+
+/// `PRAGMA key` as the very first statement, with the literal as is:
+/// `"x'<hex>'"` is a raw key, `'<text>'` a passphrase (SQLCipher's
+/// default KDF). A bound parameter would turn the raw form into a
+/// passphrase, so this is text, never `pragma_update`.
+pub fn apply_key(conn: &Connection, key_literal: &str) -> anyhow::Result<()> {
+    if key_literal == "''" {
+        // A plaintext copy (tests, and a store from before 2.0): SQLCipher
+        // refuses an empty key, and there is nothing to apply.
+        return Ok(());
+    }
+    conn.execute_batch(&format!(
+        "PRAGMA key = {key_literal}; PRAGMA cipher_memory_security = ON;"
+    ))
+    .context("PRAGMA key")
+}
+
+/// A passphrase as a `PRAGMA key` literal.
+pub fn passphrase_literal(pass: &str) -> String {
+    format!("'{}'", pass.replace('\'', "''"))
+}
+
+fn plaintext_aside(path: &Path) -> PathBuf {
+    path.with_extension("db.plain")
+}
+
+/// Delete a SQLite file with its `-wal` and `-shm`, quietly.
+fn remove_with_sidecars(path: &Path) {
+    for p in [
+        path.to_path_buf(),
+        PathBuf::from(format!("{}-wal", path.display())),
+        PathBuf::from(format!("{}-shm", path.display())),
+    ] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// Rows per table, for the checks after a copy.
+pub fn table_counts(conn: &Connection) -> anyhow::Result<Vec<(String, i64)>> {
+    let names: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name")?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut out = Vec::new();
+    for n in names {
+        let c: i64 = conn.query_row(&format!("SELECT count(*) FROM \"{n}\""), [], |r| r.get(0))?;
+        out.push((n, c));
+    }
+    Ok(out)
+}
+
+/// Copy the database open in `from` into a new file at `to`, encrypted
+/// with `key` (`Some(raw key)` or a passphrase literal), through
+/// `sqlcipher_export`, keeping `user_version`. `to` must not exist.
+/// Checked after: `integrity_check` and the row counts of every table.
+pub fn export_copy(from: &Connection, to: &Path, key_literal: &str) -> anyhow::Result<()> {
+    let to_sql = to.display().to_string().replace('\'', "''");
+    from.execute_batch(&format!(
+        "ATTACH DATABASE '{to_sql}' AS copy KEY {key_literal};"
+    ))
+    .context("attach the copy")?;
+    let exported = from
+        .query_row("SELECT sqlcipher_export('copy')", [], |_| Ok(()))
+        .context("sqlcipher_export");
+    from.execute_batch("DETACH DATABASE copy;")
+        .context("detach the copy")?;
+    exported?;
+    let version: i32 = from.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let want = table_counts(from)?;
+    let copy = Connection::open(to)?;
+    apply_key(&copy, key_literal)?;
+    copy.pragma_update(None, "user_version", version)?;
+    let ok: String = copy.pragma_query_value(None, "integrity_check", |r| r.get(0))?;
+    anyhow::ensure!(ok == "ok", "integrity_check on the copy: {ok}");
+    let got = table_counts(&copy)?;
+    anyhow::ensure!(
+        got == want,
+        "the copy's row counts differ: {} table(s)",
+        want.len()
+    );
+    drop(copy);
+    std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o600))?;
+    Ok(())
+}
+
+/// Turn a plaintext `issei.db` into a SQLCipher one under `k`, once:
+/// export into a temp file beside it, check it (integrity, counts, and
+/// that the key read back from the Keychain opens it), swap the files
+/// and delete the plaintext with its `-wal` / `-shm`. A crash before
+/// the swap leaves the plaintext in place for the next start.
+fn migrate_plaintext(root: &Path, path: &Path, k: &key::Key) -> anyhow::Result<()> {
+    let tmp = path.with_extension("db.enc.tmp");
+    remove_with_sidecars(&tmp);
+    let plain = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+    plain.busy_timeout(std::time::Duration::from_secs(5))?;
+    // Fold the WAL in so the file is whole before it is copied.
+    let _ = plain.pragma_update(None, "wal_checkpoint", "TRUNCATE");
+    let counts = table_counts(&plain)?;
+    export_copy(&plain, &tmp, &k.pragma_literal())?;
+    drop(plain);
+    // The key as kept, not as generated: the plaintext only goes once
+    // the copy opens with what the Keychain gives back.
+    let back = key::reload(root)?;
+    anyhow::ensure!(
+        &back == k,
+        "the Keychain gave back a different key; the plaintext store is kept"
+    );
+    let check = open_encrypted(&tmp, &back)?;
+    anyhow::ensure!(table_counts(&check)? == counts, "the copy does not match");
+    drop(check);
+    let aside = plaintext_aside(path);
+    std::fs::rename(path, &aside)?;
+    std::fs::rename(&tmp, path)?;
+    remove_with_sidecars(&aside);
+    remove_with_sidecars(path.with_extension("db.plain").as_path());
+    // The plaintext file's own sidecars (its name, not the aside's).
+    for side in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{side}", path.display()));
+    }
+    let rows: i64 = counts.iter().map(|(_, n)| n).sum();
+    tracing::info!(
+        tables = counts.len(),
+        rows,
+        "store encrypted (SQLCipher); the plaintext file was deleted"
+    );
+    Ok(())
+}
+
 impl Db {
     /// Open (creating directory, file and schema as needed) the store
     /// under `root`. Idempotent; a newer schema than this binary knows
@@ -249,8 +418,56 @@ impl Db {
     pub fn open(root: &Path) -> anyhow::Result<Self> {
         private_dir(root)?;
         let path = root.join("issei.db");
+        // A crash between the two renames of a migration left the
+        // plaintext file aside and nothing in its place: put it back
+        // and redo the migration.
+        let plain_aside = plaintext_aside(&path);
+        if !path.exists() && plain_aside.exists() {
+            std::fs::rename(&plain_aside, &path)?;
+        }
+        // The key first: without it nothing is opened or created. An
+        // encrypted store only ever gets the key that is kept for it; a
+        // fresh key is made for a new store or a plaintext one only.
+        let encrypted_here = path.exists()
+            && !is_plaintext(&path)?
+            && std::fs::metadata(&path)
+                .map(|m| m.len() > 0)
+                .unwrap_or(false);
+        let account = key::account_for(root);
+        let k = if encrypted_here {
+            key::load(root)?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "the store is encrypted but this Mac's Keychain has no key for it (account {account}); restore it with: issei store recover, or issei store import <export>"
+                )
+            })?
+        } else {
+            key::load_or_create(root)?.0
+        };
+        if path.exists() && is_plaintext(&path)? {
+            migrate_plaintext(root, &path, &k)?;
+        }
+        if plain_aside.exists() {
+            // The migration finished; only the clean-up did not.
+            remove_with_sidecars(&plain_aside);
+        }
         let fresh = !path.exists();
-        let conn = Connection::open(&path).with_context(|| format!("open {}", path.display()))?;
+        let conn = open_encrypted(&path, &k).map_err(|_| {
+            anyhow::anyhow!(
+                "this Mac's Keychain key does not open the store (account {account}); restore it with: issei store recover, or issei store import <export>"
+            )
+        })?;
+        // The recovery copy of the key, when there is a recipient and
+        // the blob is missing or sealed to an older one.
+        match recovery::reseal_if_needed(root, &k) {
+            Ok(Some(recipient)) => {
+                tracing::info!(%recipient, "recovery: key sealed");
+                if !QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("recovery: key sealed to {recipient}");
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!("recovery: the key was not sealed: {e:#}"),
+        }
         if fresh {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
         }
@@ -433,6 +650,85 @@ mod tests {
                 "tokens"
             ]
         );
+    }
+
+    #[test]
+    fn a_plaintext_store_is_encrypted_on_the_first_open_and_the_plaintext_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("issei");
+        let path = root.join("issei.db");
+        // A store with something in it.
+        let db = Db::open(&root).unwrap();
+        db.conn()
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('probe', 'kept')",
+                [],
+            )
+            .unwrap();
+        let want = table_counts(db.conn()).unwrap();
+        let version = db.schema_version().unwrap();
+        // Make the pre-2.0 shape of it: a plaintext copy in its place,
+        // with a stale WAL sidecar beside it.
+        let plain = root.join("plain.db");
+        export_copy(db.conn(), &plain, "''").unwrap();
+        drop(db);
+        assert!(!is_plaintext(&path).unwrap(), "the store is SQLCipher");
+        assert!(is_plaintext(&plain).unwrap());
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&plain, &path).unwrap();
+        std::fs::write(format!("{}-wal", path.display()), b"").unwrap();
+        // The next open migrates: same rows, same schema version, no
+        // plaintext left in any name.
+        let db = Db::open(&root).unwrap();
+        assert_eq!(table_counts(db.conn()).unwrap(), want);
+        assert_eq!(db.schema_version().unwrap(), version);
+        let v: String = db
+            .conn()
+            .query_row("SELECT value FROM settings WHERE key = 'probe'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(v, "kept");
+        drop(db);
+        assert!(!is_plaintext(&path).unwrap());
+        let left: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains("plain") || n.contains("tmp") || n.ends_with("db-wal"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // Opened without the key, the file is not a database.
+        let raw = Connection::open(&path).unwrap();
+        assert!(
+            raw.query_row("SELECT count(*) FROM sqlite_master", [], |r| r
+                .get::<_, i64>(0))
+                .is_err()
+        );
+        // The wrong key is refused, in words that say so.
+        let other = key::Key::from_hex(&"ff".repeat(32)).unwrap();
+        let err = open_encrypted(&path, &other).unwrap_err().to_string();
+        assert!(err.contains("another key"), "{err}");
+    }
+
+    #[test]
+    fn a_crash_between_the_renames_is_picked_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("issei");
+        let path = root.join("issei.db");
+        let db = Db::open(&root).unwrap();
+        let plain = root.join("plain.db");
+        export_copy(db.conn(), &plain, "''").unwrap();
+        drop(db);
+        std::fs::remove_file(&path).unwrap();
+        // The plaintext was moved aside and the swap never happened.
+        std::fs::rename(&plain, plaintext_aside(&path)).unwrap();
+        let db = Db::open(&root).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+        drop(db);
+        assert!(!plaintext_aside(&path).exists());
+        assert!(!is_plaintext(&path).unwrap());
     }
 
     #[test]

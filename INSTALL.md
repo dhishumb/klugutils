@@ -8,21 +8,31 @@ the sqlite-vec extension are compiled in.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v1.8.0             # optional: pin to the latest tagged release
+git checkout v2.0.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # builds release + installs to ~/.local/bin/issei
 ```
 
 To upgrade to a newer release:
 
 ```sh
-git fetch --tags && git checkout v1.8.0
+git fetch --tags && git checkout v2.0.0
 ./scripts/install.sh --upgrade  # replaces only the binary
-issei --version                 # → issei 1.8.0
+issei --version                 # → issei 2.0.0
 ```
 
 Each release's CHANGELOG entry has an *Upgrading* line saying whether
 anything has to be run afterwards; the store upgrades itself when it is
 opened.
+
+The installer signs the binary with a self-signed identity it creates
+once, `issei-codesign` (macOS asks for your password to trust it). The
+store is encrypted and its key is a password in your login keychain:
+the first `issei` makes it (one Keychain prompt, *Always Allow*), and a
+2.0 upgrade of an older store migrates it in place and deletes the
+plaintext file. The stable signature is what keeps every later build
+reading the key without a prompt (`ISSEI_SKIP_CODESIGN=1` skips it; the
+Keychain then asks or refuses after each rebuild). Over SSH, or with
+the keychain locked, issei does not open the store.
 
 `PREFIX=/usr/local ./scripts/install.sh` installs elsewhere;
 `SKIP_BUILD=1` reuses an existing `target/release/issei`.
@@ -93,12 +103,30 @@ All optional; issei says in place what is missing.
 
 | Path | What |
 |---|---|
-| `issei.db` | the store: settings, projects, apps, env values, run history, stories, branches, agent transcripts |
+| `issei.db` | the store (SQLCipher; the key is in the login keychain): settings, projects, apps, env values, run history, stories, branches, agent transcripts |
+| `db-key.age`, `db-key.age.recipient` | the store key sealed to your recovery key (`~/.config/dhishumb/recovery.pub`, from `pluck recovery create`), for `issei store recover` on another Mac |
 | `launch/<project>.json` | last generated debug attach config |
 | `logs/issei.log` | the tool's own log |
 | `tmp/` | editor round-trip files (deleted after each) |
 
+## Moving to another Mac
+
+Migration Assistant carries the login keychain across, and with it the
+store key. For a fresh Mac, either `issei store export ~/issei.export`
+here (a passphrase, asked twice) and `issei store import ~/issei.export`
+there (`--rewrite /Users/old=/Users/new` when your home moved;
+`--replace` if issei already has data there), or copy `~/.config/issei`
+across and run `issei store recover` with the recovery secret that
+`pluck recovery create` showed you once.
+
 ## Troubleshooting
+
+- **"the store is encrypted but this Mac's Keychain has no key for it"**
+  — the key is gone (a new Mac, a reset keychain): `issei store
+  recover` with the recovery secret, or `issei store import` an export.
+- **The Keychain asks every time issei starts** — the binary is not
+  signed with the stable identity: run `./scripts/install.sh --upgrade`
+  (without `ISSEI_SKIP_CODESIGN`), and answer *Always Allow* once.
 
 - **`issei` not found** — add `~/.local/bin` to `PATH`.
 - **"another issei (pid N) has the store open"** — one TUI per store.

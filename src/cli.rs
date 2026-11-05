@@ -52,6 +52,12 @@ pub enum Command {
         #[command(subcommand)]
         cmd: AppCmd,
     },
+    /// The store itself: move it to another Mac (`export` / `import`
+    /// with a passphrase), the recovery key (`seal` / `recover`).
+    Store {
+        #[command(subcommand)]
+        cmd: StoreCmd,
+    },
     /// Give a project a short name to go by everywhere (sidebar, CLI,
     /// stories), e.g. `issei alias payments-service-backend pay`.
     Alias { slug: String, alias: String },
@@ -269,8 +275,19 @@ pub enum StoryCmd {
 
 pub fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    // A CLI call writes no log of its own, but keeps the retention
+    // rule for the file the TUI writes (the TUI sweeps as it runs).
+    if cli.command.is_some()
+        && let Ok(root) = crate::db::store_root()
+        && root.join("logs").is_dir()
+    {
+        crate::logs::sweep(&root.join("logs"));
+    }
     match cli.command {
-        None => tui_main(),
+        None => {
+            crate::db::set_quiet();
+            tui_main()
+        }
         Some(Command::Story { cmd }) => story(cmd),
         Some(Command::Add { path, dry_run }) => add(&path, dry_run),
         Some(Command::List { json }) => list(json),
@@ -298,6 +315,7 @@ pub fn main() -> anyhow::Result<()> {
             json,
         ),
         Some(Command::App { cmd }) => app_cmd(cmd),
+        Some(Command::Store { cmd }) => store_cmd(cmd),
         Some(Command::Profile { cmd }) => profile(cmd),
         Some(Command::Import {
             slug,
@@ -633,12 +651,15 @@ fn doctor(apply: bool, json: bool) -> anyhow::Result<()> {
         applied = true;
     }
     if json {
-        print_json(&cli_out::doctor_json(&report, &verdict, applied));
+        let mut v = cli_out::doctor_json(&report, &verdict, applied);
+        v["store"] = cli_out::store_json(db.root());
+        print_json(&v);
         return Ok(());
     }
     for l in doctor::lines(&report, &verdict, applied) {
         println!("{l}");
     }
+    println!("{}", cli_out::store_line(db.root()));
     Ok(())
 }
 
@@ -743,6 +764,191 @@ fn app_cmd(cmd: AppCmd) -> anyhow::Result<()> {
                     Some(p) => println!("{slug}/{app}: env policy {p}"),
                     None => println!("{slug}/{app}: env policy {effective} (the setting)"),
                 }
+            }
+            Ok(())
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub enum StoreCmd {
+    /// Write a copy of the store encrypted with a passphrase (asked
+    /// twice on a terminal; one line on stdin otherwise; 12+ chars).
+    /// The file is 0600; this Mac's key is never in it.
+    Export {
+        file: PathBuf,
+        /// `{"file","tables","rows"}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Take such a copy as this Mac's store, re-encrypted under this
+    /// Mac's own key. Refuses a store with data unless `--replace`,
+    /// which keeps the current one aside, still encrypted.
+    Import {
+        file: PathBuf,
+        #[arg(long)]
+        replace: bool,
+        /// Project roots that start with OLD get NEW there (repeatable).
+        #[arg(long, value_name = "OLD=NEW")]
+        rewrite: Vec<crate::db::transfer::Rewrite>,
+        /// `{"file","tables","rows","replaced","missing_roots":[{"project","root"}]}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Seal the store key to the recovery recipient
+    /// (~/.config/dhishumb/recovery.pub); `--check` only reports.
+    Seal {
+        #[arg(long)]
+        check: bool,
+        /// `{"recovery":"sealed"|"stale"|"none","recipient","sealed_to","blob"}`.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Put the store key back into this Mac's Keychain from the sealed
+    /// copy, with the recovery secret (asked on a terminal; one line on
+    /// stdin otherwise).
+    Recover {
+        /// `{"account","changed"}`.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// A passphrase or a secret, never from argv or env: one line from
+/// stdin when stdin is not a terminal (a program driving issei), else
+/// from `/dev/tty` with echo off, asked again when `confirm` says so.
+fn secret_input(prompt: &str, confirm: Option<&str>) -> anyhow::Result<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line)?;
+        return Ok(strip_one_newline(&line).to_string());
+    }
+    let ask = |prompt: &str| -> anyhow::Result<String> {
+        use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
+        let mut tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/tty")
+            .map_err(|e| anyhow::anyhow!("open /dev/tty: {e}"))?;
+        let saved = tcgetattr(&tty)?;
+        let mut quiet = saved.clone();
+        quiet.local_flags.remove(LocalFlags::ECHO);
+        tcsetattr(&tty, SetArg::TCSANOW, &quiet)?;
+        write!(tty, "{prompt}: ")?;
+        tty.flush()?;
+        let mut line = String::new();
+        let read = std::io::BufReader::new(&tty).read_line(&mut line);
+        let _ = tcsetattr(&tty, SetArg::TCSANOW, &saved);
+        let _ = writeln!(tty);
+        read?;
+        Ok(strip_one_newline(&line).to_string())
+    };
+    let first = ask(prompt)?;
+    if let Some(again) = confirm
+        && ask(again)? != first
+    {
+        cli_out::usage("the two passphrases differ");
+    }
+    Ok(first)
+}
+
+fn store_cmd(cmd: StoreCmd) -> anyhow::Result<()> {
+    use crate::db::{recovery, transfer};
+    let root = crate::db::store_root()?;
+    match cmd {
+        StoreCmd::Export { file, json } => {
+            let pass = secret_input("passphrase for the export", Some("again"))?;
+            if let Err(e) = transfer::check_passphrase(&pass) {
+                cli_out::usage(&format!("store export: {e}"));
+            }
+            let db = Db::open(&root)?;
+            let e = transfer::export(&db, &file, &pass)?;
+            if json {
+                print_json(
+                    &serde_json::json!({"file": e.file, "tables": e.tables, "rows": e.rows}),
+                );
+            } else {
+                println!(
+                    "exported: {} ({} table(s), {} row(s))",
+                    e.file.display(),
+                    e.tables,
+                    e.rows
+                );
+            }
+            Ok(())
+        }
+        StoreCmd::Import {
+            file,
+            replace,
+            rewrite,
+            json,
+        } => {
+            let pass = secret_input("passphrase of the export", None)?;
+            let i = transfer::import(&root, &file, &pass, replace, &rewrite)?;
+            if json {
+                print_json(&serde_json::json!({
+                    "file": i.file, "tables": i.tables, "rows": i.rows,
+                    "replaced": i.replaced,
+                    "missing_roots": i.missing_roots.iter().map(|(p, r)| serde_json::json!({"project": p, "root": r})).collect::<Vec<_>>(),
+                }));
+            } else {
+                println!(
+                    "imported: {} ({} table(s), {} row(s))",
+                    i.file.display(),
+                    i.tables,
+                    i.rows
+                );
+                if let Some(a) = &i.replaced {
+                    println!("replaced: the store that was here is at {}", a.display());
+                }
+                if !i.missing_roots.is_empty() {
+                    println!("projects whose directory is missing on this Mac:");
+                    for (slug, r) in &i.missing_roots {
+                        println!("  {slug:<16} {}", r.display());
+                    }
+                    println!("(clone them there, or import again with --rewrite OLD=NEW)");
+                }
+            }
+            Ok(())
+        }
+        StoreCmd::Seal { check, json } => {
+            if !check {
+                if recovery::recipient().is_none() {
+                    anyhow::bail!(
+                        "store seal: no recovery key (put its public half in ~/.config/dhishumb/recovery.pub)"
+                    );
+                }
+                let k = crate::db::key::load(&root)?.ok_or_else(|| {
+                    anyhow::anyhow!("store seal: this Mac's Keychain has no key for the store")
+                })?;
+                recovery::seal(&root, &k)?;
+            }
+            let st = recovery::status(&root);
+            if json {
+                print_json(&cli_out::recovery_json(&st));
+            } else {
+                println!("{}", st.line());
+            }
+            Ok(())
+        }
+        StoreCmd::Recover { json } => {
+            let secret = secret_input("recovery secret (AGE-SECRET-KEY-1...)", None)?;
+            if !secret.trim().starts_with("AGE-SECRET-KEY-1") {
+                cli_out::usage("store recover: not an age secret key (AGE-SECRET-KEY-1...)");
+            }
+            let r = recovery::recover(&root, &secret)?;
+            if json {
+                print_json(&serde_json::json!({"account": r.account, "changed": r.changed}));
+            } else if r.changed {
+                println!(
+                    "recovered: the store key is in this Mac's Keychain (account {})",
+                    r.account
+                );
+            } else {
+                println!(
+                    "recovered: nothing to do, this Mac's Keychain key already opens the store"
+                );
             }
             Ok(())
         }

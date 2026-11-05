@@ -4,7 +4,7 @@
 # this is the gate before a push (scripts/hooks/pre-push runs it).
 #
 #   ./scripts/check.sh          # everything
-#   ./scripts/check.sh --quick  # fmt, clippy, test, ignore audit; no clone build
+#   ./scripts/check.sh --quick  # fmt, clippy, test, cargo audit, ignore audit; no clone build
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -19,12 +19,14 @@ step "clippy"
 cargo clippy --all-targets -- -D warnings
 step "test"
 cargo test
+step "dependency audit"
+./scripts/audit.sh
 
 # Anything under the source tree that git ignores is a bug waiting for a
 # clone: a pattern meant for build output matching a module (src/debug
 # once vanished this way), or a fixture file dropped by a dotfile rule.
 step "ignore audit"
-ignored=$(git ls-files -o -i --exclude-standard -- src tests scripts vendor Cargo.toml Cargo.lock README.md INSTALL.md CHANGELOG.md CLAUDE.md LICENSE rustfmt.toml || true)
+ignored=$(git ls-files -o -i --exclude-standard -- src tests scripts vendor .cargo Cargo.toml Cargo.lock README.md INSTALL.md CHANGELOG.md CLAUDE.md LICENSE rustfmt.toml || true)
 if [[ -n "$ignored" ]]; then
   echo "ignored by .gitignore but needed by the build or tests:" >&2
   echo "$ignored" | sed 's/^/  /' >&2

@@ -22,6 +22,7 @@ pub mod envops;
 pub mod fake;
 pub mod launch;
 pub mod lint;
+pub mod logs;
 pub mod model;
 pub mod onboard;
 pub mod tui;

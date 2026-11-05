@@ -1,6 +1,6 @@
 [package]
 name = "issei"
-version = "1.8.0"
+version = "2.0.0"
 edition = "2024"
 rust-version = "1.91"
 description = "issei (一斉) — one place for every project's local/dev/qa/prod env, and a launcher that brings a set of apps up together or not at all."
@@ -25,10 +25,13 @@ unicode-width = "0.2"
 
 # Async + processes
 tokio = { version = "1", features = ["rt-multi-thread", "process", "sync", "io-util", "time", "net", "macros", "signal"] }
-nix = { version = "0.31", features = ["signal", "process", "hostname", "poll"] }
+nix = { version = "0.31", features = ["signal", "process", "hostname", "poll", "fs", "user", "term"] }
 
 # Store
-rusqlite = { version = "0.37", features = ["bundled"] }
+# SQLCipher 4 (the bundled amalgamation; CommonCrypto on macOS, no OpenSSL):
+# the store holds env values, so it is encrypted at rest. The key lives
+# in the macOS Keychain (`db::key`).
+rusqlite = { version = "0.38", features = ["bundled-sqlcipher"] }
 
 # Errors
 anyhow = "1"
@@ -52,11 +55,23 @@ tracing-appender = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
 
 # Misc
+# sha256 for the Keychain account of a scratch store (already in the
+# tree under rustls).
+ring = "0.17"
+# The recovery key: the store key sealed to an age X25519 recipient
+# (`db::recovery`); no plugins, no ssh keys.
+age = { version = "0.12", default-features = false }
 which = "8"
 directories = "6"
 regex = "1"
 glob = "0.3"
 chrono = { version = "0.4", features = ["serde"] }
+
+# The store key: a generic password in the login keychain (the same two
+# crates as pluck's secrets; the legacy keychain, which never syncs).
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring-core = "1"
+apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -1,0 +1,14 @@
+# cargo-audit's config (scripts/audit.sh). Every id here is kept on
+# purpose, with its reason; docs/security.md repeats the list.
+[advisories]
+ignore = [
+    # crypto-bigint 0.5 timing variability, reached only through
+    # p256 <- hpke <- age (age's HPKE / plugin recipient support).
+    # issei seals and opens its key with X25519 only (db::recovery);
+    # no P-256 code runs. Goes when age moves to crypto-bigint 0.7.
+    "RUSTSEC-2026-0387",
+    # basic-toml is unmaintained; it is reached only through
+    # i18n-config, a build-time dependency of age's i18n-embed
+    # proc-macros (they read a toml at compile time). No runtime code.
+    "RUSTSEC-2026-0374",
+]

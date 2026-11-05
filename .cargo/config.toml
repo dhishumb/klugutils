@@ -1,0 +1,7 @@
+# The store is SQLCipher with its key in the macOS Keychain (db::key).
+# Under cargo (tests, `cargo run`) a *scratch* store takes this fixed
+# key instead, so no test touches the Keychain; a debug binary honours
+# it for scratch directories only, the real store never does, and a
+# release binary ignores it altogether.
+[env]
+ISSEI_TEST_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

@@ -1159,6 +1159,185 @@ fn launch_env_policy_merges_the_project_s_own_env_file() {
 }
 
 #[test]
+fn store_export_import_seal_and_recover_on_scratch_dirs() {
+    use age::secrecy::ExposeSecret;
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let keys = tempfile::tempdir().unwrap();
+    // A scratch recovery pair; the real recovery.pub is never read.
+    let id = age::x25519::Identity::generate();
+    let recipient = id.to_public().to_string();
+    let pub_file = keys.path().join("recovery.pub");
+    std::fs::write(&pub_file, format!("{recipient}\n")).unwrap();
+    let issei = |home: &Path| {
+        let mut c = Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home)
+            .env("DHISHUMB_RECOVERY_PUB", &pub_file);
+        c
+    };
+    // Data on the first "Mac"; opening the store seals the key (one
+    // line on stderr, stdout stays one JSON value).
+    let out = issei(a.path())
+        .arg("add")
+        .arg(fixture("node-single"))
+        .assert()
+        .success();
+    assert!(
+        String::from_utf8_lossy(&out.get_output().stderr)
+            .contains(&format!("recovery: key sealed to {recipient}")),
+        "{out:?}"
+    );
+    let v = json_of(
+        &issei(a.path())
+            .args(["store", "seal", "--check", "--json"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(
+        v,
+        serde_json::json!({"recovery": "sealed", "recipient": recipient, "sealed_to": recipient,
+                           "blob": a.path().join("db-key.age")})
+    );
+    let v = json_of(
+        &issei(a.path())
+            .args(["doctor", "--json"])
+            .assert()
+            .success(),
+    );
+    assert_eq!(v["store"]["encrypted"], true, "{v}");
+    assert_eq!(v["store"]["recovery"], "sealed", "{v}");
+    assert_eq!(v["store"]["key"]["service"], "dev.dhishumb.issei", "{v}");
+    assert!(
+        v["store"]["key"]["account"]
+            .as_str()
+            .unwrap()
+            .starts_with("db-key-"),
+        "{v}"
+    );
+    let want = json_of(&issei(a.path()).args(["list", "--json"]).assert().success());
+    // Export: the passphrase on stdin (not a terminal), one line.
+    let file = keys.path().join("issei.export");
+    let out = issei(a.path())
+        .args(["store", "export", "--json"])
+        .arg(&file)
+        .write_stdin("short\n")
+        .assert()
+        .failure();
+    assert_eq!(out.get_output().status.code(), Some(2), "{out:?}");
+    assert!(!file.exists());
+    let v = json_of(
+        &issei(a.path())
+            .args(["store", "export", "--json"])
+            .arg(&file)
+            .write_stdin("correct horse battery\n")
+            .assert()
+            .success(),
+    );
+    assert_eq!(v["file"], serde_json::json!(file));
+    assert!(v["rows"].as_u64().unwrap() > 0, "{v}");
+    // Import on the second "Mac": a wrong passphrase is refused (exit 1)
+    // and nothing is made; the right one brings every row.
+    let out = issei(b.path())
+        .args(["store", "import", "--json"])
+        .arg(&file)
+        .write_stdin("wrong passphrase!\n")
+        .assert()
+        .failure();
+    assert_eq!(out.get_output().status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.get_output().stderr)
+            .contains("store import: that passphrase does not open"),
+        "{out:?}"
+    );
+    assert!(!b.path().join("issei.db").exists());
+    let v = json_of(
+        &issei(b.path())
+            .args(["store", "import", "--json"])
+            .arg(&file)
+            .write_stdin("correct horse battery\n")
+            .assert()
+            .success(),
+    );
+    assert!(v["replaced"].is_null(), "{v}");
+    assert_eq!(
+        v["missing_roots"],
+        serde_json::json!([]),
+        "the fixture is here too"
+    );
+    let got = json_of(&issei(b.path()).args(["list", "--json"]).assert().success());
+    assert_eq!(got, want);
+    // A second import refuses, --replace keeps the old one aside.
+    let out = issei(b.path())
+        .args(["store", "import"])
+        .arg(&file)
+        .write_stdin("correct horse battery\n")
+        .assert()
+        .failure();
+    assert!(
+        String::from_utf8_lossy(&out.get_output().stderr).contains("--replace"),
+        "{out:?}"
+    );
+    let v = json_of(
+        &issei(b.path())
+            .args(["store", "import", "--replace", "--json"])
+            .arg(&file)
+            .write_stdin("correct horse battery\n")
+            .assert()
+            .success(),
+    );
+    assert!(
+        v["replaced"]
+            .as_str()
+            .unwrap()
+            .contains("issei.db.replaced-"),
+        "{v}"
+    );
+    // Recover: a wrong secret, a non-secret, then the right one (which
+    // finds the key already opens the store).
+    let other = age::x25519::Identity::generate().to_string();
+    let out = issei(a.path())
+        .args(["store", "recover"])
+        .write_stdin(format!("{}\n", other.expose_secret()))
+        .assert()
+        .failure();
+    assert_eq!(out.get_output().status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&out.get_output().stderr)
+            .contains("issei: store recover: that secret does not open db-key.age"),
+        "{out:?}"
+    );
+    let out = issei(a.path())
+        .args(["store", "recover"])
+        .write_stdin("hunter2\n")
+        .assert()
+        .failure();
+    assert_eq!(out.get_output().status.code(), Some(2));
+    let v = json_of(
+        &issei(a.path())
+            .args(["store", "recover", "--json"])
+            .write_stdin(format!("{}\n", id.to_string().expose_secret()))
+            .assert()
+            .success(),
+    );
+    assert_eq!(v["changed"], false, "{v}");
+    assert!(v["account"].as_str().unwrap().starts_with("db-key-"), "{v}");
+    // The store files are the user's alone.
+    use std::os::unix::fs::PermissionsExt;
+    for name in ["issei.db", "db-key.age", "db-key.age.recipient"] {
+        let mode = std::fs::metadata(a.path().join(name))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "{name}");
+    }
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
 fn restore_reports_a_file_it_could_not_put_back_and_exits_1() {
     let home = tempfile::tempdir().unwrap();
     let work = tempfile::tempdir().unwrap();

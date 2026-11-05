@@ -136,6 +136,9 @@ where
     let root = crate::db::store_root().ok()?;
     let dir = root.join("logs");
     crate::db::private_dir(&dir).ok()?;
+    // One hour of lines (a day of errors), trimmed now and every five
+    // minutes while the TUI runs.
+    crate::logs::start_sweeper(dir.clone());
     let file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)

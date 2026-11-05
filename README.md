@@ -102,11 +102,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v1.8.0             # optional: pin to the latest tagged release
+git checkout v2.0.0             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v1.8.0 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v2.0.0 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -173,6 +173,9 @@ issei launch --profile checkout                  # the saved set; issei profile 
 issei alias payments-service-backend pay         # the name it goes by from now on
 issei restore                   # undo a run whose issei died: stop its apps, put back its .env files
 issei restore --dry-run         # say what that would do; --json on either; --run ID picks runs
+issei store export ~/issei.export   # the store for another Mac, under a passphrase (asked twice)
+issei store import ~/issei.export --rewrite /Users/old=/Users/new   # on the new Mac; --replace keeps the store here aside
+issei store seal --check        # is the store key sealed to the recovery key? (store recover puts it back)
 issei story add PAY-12 --repos payments,web      # fetch from Jira (or --from-file story.txt)
 issei story prep PAY-12         # every repo onto its feature branch
 issei story plan PAY-12         # the plan file, with kludge's related code when it has an index
@@ -184,15 +187,18 @@ issei env unset payments api qa OLD_KEY OTHER  # all or nothing
 
 **Driving issei from a program** (Pluck's launcher does, the way it
 drives kludge): `list`, `env show`, `profile list`, `story list`,
-`story show`, `lint`, `doctor`, `restore`, `env set`, `env unset` and
-`app set` take `--json` and print one JSON value with stable field names;
+`story show`, `lint`, `doctor`, `restore`, `env set`, `env unset`,
+`app set`, `store export`, `store import`, `store seal` and `store
+recover` take `--json` and print one JSON value with stable field names;
 `launch --json` prints one event per line (`type`: `preflight`,
 `planned`, `env`, `spawned`, `output`, `up`, `fail`, `all_up`,
 `stopping`, `down`). Data goes to stdout, messages to stderr; exit 0 is
 success, 1 the thing failed (not found, lint errors, an app that died),
 2 a usage error (an unknown verb or flag says `unrecognized`). `env
 set` reads the value from stdin and refuses a terminal, so a secret is
-never in a command line or a shell history. Secrets are masked in `env
+never in a command line or a shell history; `store export` / `import`
+take the passphrase and `store recover` the recovery secret the same
+way (one line on stdin when stdin is not a terminal). Secrets are masked in `env
 show` unless `--reveal`. A headless `launch` stops on SIGINT, SIGTERM or
 SIGHUP alike, and when the program that started it dies or stops
 reading its stdout: every app's process group is killed and every
@@ -205,6 +211,19 @@ file says what was done to it, `outcome`, and why it failed,
 `last_error`, which the next dry run still shows). A program that runs issei
 outside a login shell sets the *launch PATH* setting once, and apps
 and pre-flight see that PATH instead of the system's.
+
+## The store is encrypted
+
+`issei.db` is SQLCipher; its key is a password in your login keychain
+(`dev.dhishumb.issei`), made the first time issei runs, never written
+to disk. The installer signs issei with a stable self-signed identity
+(`issei-codesign`) so a rebuilt issei keeps reading it without a prompt.
+Over SSH, or with the keychain locked, issei says so and does not open
+the store. Keep a way back in: `pluck recovery create` once, and issei
+seals its key to that recovery key (`store seal`); `store recover` puts
+it back into a new Mac's keychain, and `store export` / `store import`
+move the whole store under a passphrase. `docs/security.md` has the
+details and the list of everything that leaves issei.
 
 ## How a launch works
 

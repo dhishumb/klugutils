@@ -225,6 +225,57 @@ pub fn doctor_json(r: &Report, v: &Verdict, applied: bool) -> Value {
     })
 }
 
+/// The shared recovery shape (every dhishumb product prints this one).
+pub fn recovery_json(st: &crate::db::recovery::Status) -> Value {
+    json!({
+        "recovery": st.recovery.as_str(),
+        "recipient": st.recipient,
+        "sealed_to": st.sealed_to,
+        "blob": st.blob,
+    })
+}
+
+/// `doctor --json`'s `store`: how the store is kept.
+pub fn store_json(root: &std::path::Path) -> Value {
+    use crate::db::{key, recovery};
+    let path = root.join("issei.db");
+    let encrypted = path.exists() && !crate::db::is_plaintext(&path).unwrap_or(true);
+    let keychain = key::load(root).ok().flatten().is_some();
+    let mut v = json!({
+        "path": path,
+        "encrypted": encrypted,
+        "key": {
+            "service": key::SERVICE,
+            "account": key::account_for(root),
+            "present": keychain,
+        },
+    });
+    let r = recovery_json(&recovery::status(root));
+    for (k, val) in r.as_object().unwrap() {
+        v[k] = val.clone();
+    }
+    v
+}
+
+/// The same as one line of `issei doctor`.
+pub fn store_line(root: &std::path::Path) -> String {
+    use crate::db::{key, recovery};
+    let path = root.join("issei.db");
+    let how = if path.exists() && !crate::db::is_plaintext(&path).unwrap_or(true) {
+        "encrypted (SQLCipher)"
+    } else if path.exists() {
+        "PLAINTEXT (migrates on the next open)"
+    } else {
+        "not created yet"
+    };
+    format!(
+        "store: {how}; key in the Keychain ({} / {}); {}",
+        key::SERVICE,
+        key::account_for(root),
+        recovery::status(root).line()
+    )
+}
+
 /// `issei restore [--dry-run] --json`: what was done (or would be),
 /// then every open run with its owner, files and apps.
 pub fn restore_json(r: &crate::launch::envwrite::Restored, dry_run: bool) -> Value {

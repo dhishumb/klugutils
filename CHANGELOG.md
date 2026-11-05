@@ -7,6 +7,71 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [2.0.0] — 2026-11-05
+
+**2.0.0** (major): the store is encrypted at rest (SQLCipher, key in the
+macOS Keychain), with an export for another Mac and a recovery key; the
+dependency audit is a release gate; `docs/security.md` lists every way
+data leaves issei.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.0.0 && ./scripts/install.sh
+--upgrade`. The installer creates the `issei-codesign` signing identity
+once (macOS asks for your password to trust it) and signs the binary;
+the first `issei` after that makes the store key (one Keychain prompt,
+*Always Allow*) and **migrates your store in place**: the plaintext
+`issei.db` is copied into a SQLCipher file, checked (integrity, row
+counts, and that the key read back from the Keychain opens it), swapped
+in, and the plaintext deleted with its `-wal`/`-shm`. Nothing else to
+run. Over SSH or with the login keychain locked, issei says so and does
+not open the store. **Back up the key**: `pluck recovery create` once,
+then `issei store seal` (or just start issei) writes `db-key.age`.
+
+### Added
+- **Encrypted store.** `issei.db` is SQLCipher 4 (raw 32-byte key,
+  `cipher_memory_security`), the key a generic password in the login
+  keychain (`dev.dhishumb.issei` / `db-key`), made once and never on
+  disk. No Keychain, no store: there is no plaintext fallback. A scratch
+  data directory gets its own Keychain account, so tests and scratch
+  runs cannot touch the real key; under cargo they use `ISSEI_TEST_KEY`
+  (debug builds, scratch directories only).
+- **`issei store export <file>` / `issei store import <file>
+  [--replace] [--rewrite OLD=NEW]`**: move the store to another Mac. The
+  export is the store re-encrypted with a passphrase (12+ characters,
+  asked twice on a terminal, one line on stdin otherwise; never argv or
+  env), `0600`, without the raw key. The import checks the passphrase,
+  the file's integrity and row counts, then re-encrypts under this Mac's
+  key; it refuses a store with data unless `--replace` (the old one is
+  kept aside, encrypted); `--rewrite` moves project roots that changed
+  and the report lists projects whose directory is missing here.
+- **Recovery key**: `issei store seal [--check]` seals the store key to
+  the recipient in `~/.config/dhishumb/recovery.pub` as `db-key.age`
+  (done on every store open too, when missing or stale);
+  `issei store recover` reads the age secret (terminal or stdin) and
+  puts the key back into this Mac's Keychain. `--json` on both, in the
+  shape every dhishumb tool prints; `doctor --json` gains `store`
+  (encrypted, key service/account, recovery state).
+- **`scripts/audit.sh`** (`cargo audit --deny warnings`) runs in
+  `scripts/check.sh`; `scripts/codesign-lib.sh` (pluck's pattern) signs
+  the installed binary with the stable `issei-codesign` identity.
+- **`docs/security.md`**: what is kept where and how, and the table of
+  everything that leaves the process (apps, `.env` files, git, Jira,
+  the story API, model servers, the ACP agent, the editor).
+- `umask 077` from the first line of `main`.
+- **Log retention**: `logs/issei.log` keeps one hour of lines and a day
+  of `ERROR` / panic lines, trimmed from the front in place on every
+  start and every five minutes while the TUI runs; any other file in
+  `logs/` goes after a day. App output was never written there.
+
+### Changed
+- rusqlite 0.37 → 0.38 (`bundled-sqlcipher`: SQLCipher 4.14.0 on SQLite
+  3.51.3, CommonCrypto on macOS); `cargo update` (rustls-webpki 0.103.16
+  closes RUSTSEC-2026-0382). `cargo audit`: 0 vulnerabilities, 0
+  warnings; two advisories reached only through `age` (P-256 code issei
+  never runs; a compile-time toml reader) are kept with their reasons in
+  `.cargo/audit.toml` and `docs/security.md`.
+
 ## [1.8.0] — 2026-11-05
 
 **1.8.0** (minor): an env policy says what a launch does with an app's
