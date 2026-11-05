@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.17.0] — 2026-11-04
+
 ### Added
 
 - Hints, `frame-focus` (`]f`/`[f`), scrolling, `gi`/`gI`, `:insert-text`, caret mode and
