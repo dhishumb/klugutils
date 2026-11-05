@@ -146,6 +146,9 @@ const COLLECTION_TIMEOUT: Duration = Duration::from_secs(600);
 const ASK_TIMEOUT: Duration = Duration::from_secs(180);
 /// `kludge embeddings check` reads each vector table.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+/// A search's own `embeddings check` (it embeds a probe) is reused this
+/// long.
+const CHECK_FRESH: Duration = Duration::from_secs(60);
 pub const COSTS_MONEY: &str = "costs money: Ctrl+Enter again within 3 s to run";
 /// What a secret value of a profile is until revealed (Kludge's own mask).
 const KLUDGE_MASK: &str = "********";
@@ -314,6 +317,16 @@ impl QueryKind {
     /// indexed: `kg roots` says).
     fn code(self) -> bool {
         matches!(self, QueryKind::KgSearch | QueryKind::KgSymbol)
+    }
+
+    /// The vector table it reads (what `server status` and `embeddings
+    /// check` say about it is what its empty or partial answer means).
+    fn table(self) -> &'static str {
+        if self.code() {
+            parse::CODE_TABLE
+        } else {
+            parse::NOTES_TABLE
+        }
     }
 
     /// It embeds the query (the first call loads the model).
@@ -624,11 +637,14 @@ struct QueryState {
 }
 
 /// One search's answer: its query, its rows (or the error) and the note
-/// Kludge wrote on stderr (`nothing matches …`, `vectors unavailable`).
+/// Kludge wrote on stderr (`nothing matches …`, `vectors unavailable`);
+/// `why`, for a vector search: the server's re-embed of its table, or
+/// what `embeddings check` says of it (3.12.1).
 struct Hits {
     q: String,
     rows: Result<Vec<Found>, String>,
     note: Option<String>,
+    why: Option<String>,
 }
 
 /// A row of a search's answer: its node, its kind and score.
@@ -737,8 +753,12 @@ enum Payload {
     Text(Result<(String, bool), String>),
     /// A detail in pieces (a `kg` verb's stdout, then its stderr dim).
     Spans(Result<(Vec<Span>, bool), String>),
-    /// A search's hits and its stderr note.
-    Hits(Result<(Vec<parse::Scored>, Option<String>), String>),
+    /// A search's hits and its stderr note; why a vector search's answer
+    /// is empty or partial (`Hits::why`).
+    Hits(
+        Result<(Vec<parse::Scored>, Option<String>), String>,
+        Option<String>,
+    ),
     AskVerb(bool),
     Status(String),
     /// Tokens fetched (by preset prefix); `copied`: one, for `Ctrl+c`.
@@ -861,6 +881,12 @@ pub struct KludgeSource {
     rx: Receiver<Done>,
     /// A verb that embeds has run once (later calls get the short timeout).
     warm: Arc<AtomicBool>,
+    /// The last `server status` showed a re-embed (3.12.1): each vector
+    /// search asks again, so its note follows the progress.
+    reembedding: Arc<AtomicBool>,
+    /// The last `embeddings check` an empty or failed search ran, and
+    /// when (one per `CHECK_FRESH`: it embeds a probe).
+    checked: Checked,
     /// The `kludge embeddings check` node (`Item::EmbedCheck`).
     check: usize,
     /// Whether this Kludge has `ask` (None: not known yet), and whether
@@ -1105,6 +1131,8 @@ impl KludgeSource {
             tx,
             rx,
             warm: Arc::new(AtomicBool::new(false)),
+            reembedding: Arc::new(AtomicBool::new(false)),
+            checked: Arc::new(Mutex::new(None)),
             check: 0,
             ask_verb: None,
             ask_asked: false,
@@ -1423,7 +1451,7 @@ impl KludgeSource {
                     };
                     self.details.insert(id, st);
                 }
-                (Target::Query { node, q, part }, Payload::Hits(r)) => {
+                (Target::Query { node, q, part }, Payload::Hits(r, why)) => {
                     let current = self
                         .queries
                         .get(&node)
@@ -1445,7 +1473,7 @@ impl KludgeSource {
                         }
                         Err(e) => (Err(e), None),
                     };
-                    let hits = Hits { q, rows, note };
+                    let hits = Hits { q, rows, note, why };
                     if let Some(s) = self.queries.get_mut(&node) {
                         match part {
                             Some(p) => {
@@ -1965,6 +1993,7 @@ impl KludgeSource {
                         score: None,
                     }]),
                     note: None,
+                    why: None,
                 });
             }
             return;
@@ -2033,6 +2062,8 @@ impl KludgeSource {
     ) {
         let args = kind.args(q);
         let warm = self.warm.clone();
+        let reembedding = self.reembedding.clone();
+        let checked = self.checked.clone();
         let embeds = kind.embeds();
         let parse = kind.parse();
         let flag = flag.clone();
@@ -2053,14 +2084,20 @@ impl KludgeSource {
             if embeds && out.is_ok() {
                 warm.store(true, Ordering::Relaxed);
             }
-            Payload::Hits(out.and_then(|o| {
+            let res = out.and_then(|o| {
                 let hits = read(&args, parse(&o.text))?;
                 let mut note = parse::stderr_note(&o.stderr);
                 if hits.is_empty() && note.is_none() && kind.code() {
                     note = nothing_indexed(r);
                 }
                 Ok((hits, note))
-            }))
+            });
+            let why = if embeds {
+                vector_why(r, &res, kind.table(), &reembedding, &checked)
+            } else {
+                None
+            };
+            Payload::Hits(res, why)
         });
     }
 
@@ -2422,13 +2459,19 @@ impl KludgeSource {
                 let first = e.lines().next().unwrap_or("failed");
                 let check = embeds && e != NEEDS_NEWER && e != "cancelled";
                 out.push(self.why_row(&label(first), check));
+                if let Some(w) = &h.why {
+                    out.push(self.why_row(&label(w), true));
+                }
             }
             Ok(rows) => {
                 if let Some(note) = &h.note {
                     let check = embeds && parse::embed_trouble(note);
                     out.push(self.why_row(&label(note), check));
-                } else if rows.is_empty() {
+                } else if rows.is_empty() && h.why.is_none() {
                     out.push(self.why_row(&label("no hits"), embeds));
+                }
+                if let Some(w) = &h.why {
+                    out.push(self.why_row(&label(w), true));
                 }
                 out.extend(rows.iter().map(|f| self.row(f.node, None, tag(f))));
             }
@@ -2909,10 +2952,12 @@ impl KludgeSource {
                     IMPORT_TIMEOUT,
                 )
             }
+            // `--json` (6.8.0); `run_thread` asks again without it when
+            // this Kludge does not know the flag.
             Item::EmbedCheck => (
                 RunKind::Check,
                 "kludge embeddings check".into(),
-                s(&["embeddings", "check"]),
+                s(&["embeddings", "check", "--json"]),
                 CHECK_TIMEOUT,
             ),
             Item::Answer { q } => (
@@ -3220,6 +3265,7 @@ impl KludgeSource {
             q: q.to_string(),
             rows: Ok(rows),
             note: None,
+            why: None,
         });
     }
 
@@ -4272,6 +4318,85 @@ fn env_groups(profile: &str, list: &[EnvEntry]) -> Vec<Built> {
 /// Kludge's mask (`masked`), which must not be copied or edited.
 fn find_value(list: Vec<EnvEntry>, part: &str, key: &str) -> Result<String, String> {
     super::env::find_value(list, part, key, "Kludge", "the profile")
+}
+
+/// The last `embeddings check` a search ran and when; None inside: this
+/// Kludge could not run it (too old, or it did not answer).
+type Checked = Arc<Mutex<Option<(Instant, Option<parse::EmbedCheck>)>>>;
+
+/// `kludge server status`'s embeddings parts (no server: not running).
+fn server_status(r: &dyn Runner) -> Option<parse::ServerStatus> {
+    let args = vec!["server".to_string(), "status".to_string()];
+    let o = call(r, &args, LIST_TIMEOUT, None).ok()?;
+    Some(parse::server_status(&o.text))
+}
+
+/// `kludge embeddings check --json`, its answer whether it exits 0 or 1;
+/// None from a Kludge without `--json` or one that did not answer.
+fn embed_check(r: &dyn Runner, timeout: Duration) -> Option<parse::EmbedCheck> {
+    let args: Vec<String> = ["embeddings", "check", "--json"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let (_, out) = cli::answer(&TOOL, r, &args, timeout, None);
+    parse::embed_check(&out.ok()?.text).ok()
+}
+
+/// Why a vector search's answer (`res`, on `table`) is empty, failed or
+/// partial, beyond what Kludge said: the server re-embedding the table
+/// (asked after every vector search while a re-embed runs, so the line
+/// follows it), else, for an empty or failed answer, `embeddings check`
+/// finding the table written by another model (with its fix). None when
+/// neither says anything.
+fn vector_why(
+    r: &dyn Runner,
+    res: &Result<(Vec<parse::Scored>, Option<String>), String>,
+    table: &str,
+    reembedding: &AtomicBool,
+    checked: &Checked,
+) -> Option<String> {
+    let empty = match res {
+        Err(e) => e != NEEDS_NEWER && e != "cancelled",
+        Ok((hits, _)) => hits.is_empty(),
+    };
+    let fell_back = matches!(res, Ok((_, Some(n))) if parse::embed_trouble(n));
+    if !(empty || fell_back || reembedding.load(Ordering::Relaxed)) {
+        return None;
+    }
+    if let Some(st) = server_status(r) {
+        reembedding.store(st.reembedding(), Ordering::Relaxed);
+        if let Some(line) = st.reembed_line(Some(table), false) {
+            return Some(format!("{line} results may be partial until it ends"));
+        }
+    }
+    if !empty {
+        return None;
+    }
+    let mut last = lock_checked(checked);
+    let fresh = last
+        .as_ref()
+        .is_some_and(|(at, _)| at.elapsed() < CHECK_FRESH);
+    if !fresh {
+        *last = Some((Instant::now(), embed_check(r, EMBED_LATER)));
+    }
+    let c = last.as_ref()?.1.as_ref()?;
+    let t = c
+        .tables
+        .iter()
+        .find(|t| t.table == table && t.verdict == "mismatch")?;
+    // A failed probe's fix is the search's own line already; the table's
+    // finding is what this adds.
+    let fix = match c.fix.as_deref() {
+        Some(f) if c.verdict == "mismatch" => format!("; {f}"),
+        _ => String::new(),
+    };
+    Some(format!("embeddings check: {table} {}{fix}", t.detail))
+}
+
+fn lock_checked(
+    c: &Checked,
+) -> std::sync::MutexGuard<'_, Option<(Instant, Option<parse::EmbedCheck>)>> {
+    c.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// Why a code search found nothing when Kludge said nothing: no root is

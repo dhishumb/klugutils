@@ -1,1 +1,1 @@
-vectors unavailable: 'notes/items' holds 768-dim embeddings, the query has 384
+kludge: vectors unavailable: error sending request for url (http://localhost:1/api/embeddings); text matches only

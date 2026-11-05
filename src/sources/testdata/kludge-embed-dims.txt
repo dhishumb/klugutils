@@ -1,1 +1,1 @@
-notes search --related: 'notes/items' holds 768-dim embeddings, the query has 384
+notes search --related: sqlite search: `notes/items` holds 768-dim embeddings, the query has 2048

@@ -6,7 +6,7 @@ use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 
 use super::*;
-use crate::command::{Failure, Output};
+use crate::command::{Failure, Output, Pipe};
 
 const LIST: &str = include_str!("../testdata/issei-list.json");
 const ENV_SHOW: &str = include_str!("../testdata/issei-env-show.json");

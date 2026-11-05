@@ -53,8 +53,12 @@ const IMPORT_EMPTY_FOLDER: &str = include_str!("../testdata/kludge-import-empty-
 // 3.11.1: the searches. Measured with 6.6.0 on a scratch store (fake
 // notes, a scratch repo): `nothing matches`, an embedder that does not
 // answer, `kg neighbourhood` with nothing indexed, `ask` and `embeddings`
-// unknown. From kludge-99's announcement, fake values: a dimension
-// mismatch, a missing model, `vectors unavailable`, `ask --json`.
+// unknown. From kludge-99's announcement, fake values: `ask --json`.
+// 3.12.1: measured with 6.8.0 on a scratch store (fake notes, a fake
+// code root; ollama's nomic-embed-text, then llama3.2:1b for a real
+// mismatch, a bundled model that is not there for a failed probe): the
+// fallback note, a dimension mismatch, a missing model, `embeddings
+// check` (text and `--json`), `server status` around a re-embed.
 const NOTES_SEARCH: &str = include_str!("../testdata/kludge-notes-search.json");
 const NOTES_RELATED: &str = include_str!("../testdata/kludge-notes-related.json");
 const KG_SYMBOL: &str = include_str!("../testdata/kludge-kg-symbol.json");
@@ -71,6 +75,33 @@ const OLD_ASK: &str = include_str!("../testdata/kludge-old-ask.txt");
 const OLD_EMBEDDINGS: &str = include_str!("../testdata/kludge-old-embeddings-check.txt");
 const ASK_JSONL: &str = include_str!("../testdata/kludge-ask.jsonl");
 const EMBEDDINGS_CHECK: &str = include_str!("../testdata/kludge-embeddings-check.txt");
+const VECTORS_NO_MODEL: &str = include_str!("../testdata/kludge-vectors-unavailable-no-model.txt");
+const KG_SEARCH_DIMS: &str = include_str!("../testdata/kludge-kg-search-dims.txt");
+const KG_SEARCH_UPGRADING: &str = include_str!("../testdata/kludge-kg-search-upgrading.txt");
+const CHECK_JSON: &str = include_str!("../testdata/kludge-embeddings-check.json");
+const CHECK_MISMATCH: &str = include_str!("../testdata/kludge-embeddings-check-mismatch.json");
+const CHECK_MISMATCH_TEXT: &str = include_str!("../testdata/kludge-embeddings-check-mismatch.txt");
+const CHECK_FAILED: &str = include_str!("../testdata/kludge-embeddings-check-failed.json");
+const CHECK_ASSUMED: &str = include_str!("../testdata/kludge-embeddings-check-assumed.json");
+const OLD_CHECK_JSON: &str = include_str!("../testdata/kludge-old-embeddings-check-json.txt");
+const STATUS_NOT_RUNNING: &str = include_str!("../testdata/kludge-server-status-not-running.txt");
+const STATUS_REEMBEDDING: &str = include_str!("../testdata/kludge-server-status-reembedding.txt");
+const STATUS_REEMBEDDED: &str = include_str!("../testdata/kludge-server-status-reembedded.txt");
+
+/// What `embeddings check` the fake has (3.12.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckMode {
+    /// 6.6.0: no `embeddings` verb.
+    None,
+    /// A check without `--json`: its text (a mismatch, exit 1).
+    Text,
+    /// 6.8.0's `--json`: all ok (exit 0), a mismatch or a failed probe
+    /// (exit 1, the JSON on stdout), a table written before 6.8.0.
+    Ok,
+    Mismatch,
+    Failed,
+    Assumed,
+}
 
 /// `db rows <table> --prefix <p>`: the table's fixture rows whose key
 /// starts with `p`, one page.
@@ -116,6 +147,9 @@ pub struct Fake {
     pub ask: AtomicBool,
     /// No root is indexed (`kg roots`).
     pub unindexed: AtomicBool,
+    pub check: Mutex<CheckMode>,
+    /// What `server status` says.
+    pub status: Mutex<&'static str>,
 }
 
 impl Fake {
@@ -224,6 +258,36 @@ impl Runner for FakePly {
 }
 
 impl Runner for Fake {
+    /// As the real one: stdout and stderr whatever the exit (`run`'s
+    /// `Ok` with a code other than 0 is an exit 1 that printed an answer).
+    fn stream(
+        &self,
+        args: &[String],
+        input: Option<&[u8]>,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+        sink: &mut dyn FnMut(crate::command::Pipe, &[u8]),
+    ) -> (Option<i32>, Result<(), Failure>) {
+        use crate::command::Pipe;
+        let (code, r) = self.run_in(args, input, timeout, cancel);
+        match r {
+            Ok(o) => {
+                sink(Pipe::Out, o.text.as_bytes());
+                sink(Pipe::Err, o.stderr.as_bytes());
+                if code == Some(0) {
+                    (code, Ok(()))
+                } else {
+                    (code, Err(Failure::Exit(String::new())))
+                }
+            }
+            Err(Failure::Exit(e)) => {
+                sink(Pipe::Err, e.as_bytes());
+                (code, Err(Failure::Exit(String::new())))
+            }
+            Err(f) => (code, Err(f)),
+        }
+    }
+
     fn run_in(
         &self,
         args: &[String],
@@ -385,11 +449,16 @@ impl Runner for Fake {
                     ok("[]")
                 }
             }
-            // The query word picks the trouble: `down` (no embedder),
-            // `nomodel`, `mismatch` (768 vs 384), `fallback` (text hits and
-            // `vectors unavailable`), `zzzz` (nothing).
-            ["kg", "search", "down", ..] => usage(1, KG_SEARCH_DOWN),
-            ["kg", "search", "nomodel", ..] => usage(1, EMBED_NO_MODEL),
+            // The query word picks the trouble: `down` (no embedder: 6.8.0
+            // falls back to the text hits, `down66` is 6.6.0's failure),
+            // `nomodel` (the same fallback), `mismatch` (768 vs 2048, no
+            // server), `upgrading` (the index re-embedding), `zzzz`
+            // (nothing).
+            ["kg", "search", "down", ..] => noted(KG_SEARCH, VECTORS_UNAVAILABLE),
+            ["kg", "search", "down66", ..] => usage(1, KG_SEARCH_DOWN),
+            ["kg", "search", "nomodel", ..] => noted(KG_SEARCH, VECTORS_NO_MODEL),
+            ["kg", "search", "mismatch", ..] => usage(1, KG_SEARCH_DIMS),
+            ["kg", "search", "upgrading", ..] => noted(KG_SEARCH, KG_SEARCH_UPGRADING),
             ["kg", "search", "zzzz", ..] => ok("[]"),
             ["kg", "search", ..] => ok(KG_SEARCH),
             ["kg", "symbol", "zzzz", ..] => ok("[]"),
@@ -402,8 +471,11 @@ impl Runner for Fake {
                         ok("[]")
                     }
                 }
+                // 6.8.0's related search does not fall back: it fails.
                 "down" => usage(1, RELATED_DOWN),
                 "mismatch" => usage(1, EMBED_DIMS),
+                "nomodel" => usage(1, EMBED_NO_MODEL),
+                // Should it fall back one day, as `kg search` does.
                 "fallback" => noted(NOTES_SEARCH, VECTORS_UNAVAILABLE),
                 "zzzz" => ok("[]"),
                 _ => ok(NOTES_RELATED),
@@ -425,17 +497,34 @@ impl Runner for Fake {
                 &format!("fake kg {verb} of {arg}\n"),
                 "python/main.py:20-28\n",
             ),
-            ["ask" | "embeddings", ..] if !ask => usage(
-                1,
-                if a[0] == "ask" {
-                    OLD_ASK
-                } else {
-                    OLD_EMBEDDINGS
-                },
-            ),
+            ["ask", ..] if !ask => usage(1, OLD_ASK),
             ["ask", "--help"] => said("kludge ask - answer a question from the store"),
             ["ask", ..] => ok(ASK_JSONL),
-            ["embeddings", "check", ..] => ok(EMBEDDINGS_CHECK),
+            ["embeddings", ..] => {
+                let json = a.contains(&"--json");
+                // Exit 1 with the answer on stdout (`stream` hands both).
+                let one = |t: &str| {
+                    (
+                        Some(1),
+                        Ok(Output {
+                            text: t.to_string(),
+                            truncated: false,
+                            stderr: String::new(),
+                        }),
+                    )
+                };
+                match *self.check.lock().unwrap() {
+                    CheckMode::None => usage(1, OLD_EMBEDDINGS),
+                    CheckMode::Text if json => usage(2, OLD_CHECK_JSON),
+                    CheckMode::Text => one(CHECK_MISMATCH_TEXT),
+                    CheckMode::Ok if json => ok(CHECK_JSON),
+                    CheckMode::Ok => ok(EMBEDDINGS_CHECK),
+                    CheckMode::Mismatch => one(CHECK_MISMATCH),
+                    CheckMode::Failed => one(CHECK_FAILED),
+                    CheckMode::Assumed => one(CHECK_ASSUMED),
+                }
+            }
+            ["server", "status"] => ok(*self.status.lock().unwrap()),
             ["http", "show", path, "--reveal", ..] => ok(&format!("GET {path} with secrets")),
             ["http", "show", path, ..] => ok(&format!("GET {path}")),
             // Kludge prints its help on stderr.
@@ -466,6 +555,8 @@ pub fn fake_kludge(old: bool) -> (KludgeSource, Arc<Fake>) {
         imported: Mutex::new(Vec::new()),
         ask: AtomicBool::new(false),
         unindexed: AtomicBool::new(false),
+        check: Mutex::new(CheckMode::None),
+        status: Mutex::new(STATUS_NOT_RUNNING),
     });
     let mut k = KludgeSource::with_runner(f.clone(), PathBuf::from("/x/kludge"));
     k.debounce_scale = 0.1;
@@ -2950,6 +3041,7 @@ fn an_empty_or_failed_search_says_why_and_offers_the_embeddings_check() {
     let (mut k, f) = fake();
     settle(&mut k, &[2], "", |k| !loading(k, &[2]));
     let check = "   Enter: check embeddings";
+    let model = "/tmp/pluck-scratch/home/.kludge/models/bge-small-en-v1.5";
     for (path, q, want) in [
         // Kludge's own note, as it said it.
         (
@@ -2957,7 +3049,8 @@ fn an_empty_or_failed_search_says_why_and_offers_the_embeddings_check() {
             "zzzz",
             "(notes search: nothing matches `zzzz`)".to_string(),
         ),
-        // The embedder does not answer, or answers at another dimension.
+        // 6.8.0's related search fails when the embedder does not
+        // answer, the model is missing or the dimensions differ.
         (
             [2, 1],
             "down",
@@ -2970,17 +3063,34 @@ fn an_empty_or_failed_search_says_why_and_offers_the_embeddings_check() {
             [2, 1],
             "mismatch",
             format!(
-                "(notes search --related: 'notes/items' holds 768-dim embeddings, the query \
-                 has 384 (exit 1){check})"
+                "(notes search --related: sqlite search: `notes/items` holds 768-dim \
+                 embeddings, the query has 2048 (exit 1){check})"
+            ),
+        ),
+        (
+            [2, 1],
+            "nomodel",
+            format!(
+                "(notes search --related: embeddings unavailable: bundled embedder init: \
+                 missing {model}/model.onnx; run `kludge fetch-models` or drop the bundle \
+                 into {model} (exit 1){check})"
             ),
         ),
         (
             [3, 0],
-            "nomodel",
+            "mismatch",
             format!(
-                "(kludge: search failed: bundled embedder init: missing \
-                 /home/fake/.kludge/models/bge-small-en-v1.5/model.onnx; run kludge \
-                 fetch-models (exit 1){check})"
+                "(kludge: search failed: vec search: sqlite search: `coder/index/chunks` \
+                 holds 768-dim embeddings, the query has 2048 (exit 1){check})"
+            ),
+        ),
+        // 6.6.0's code search when the embedder did not answer.
+        (
+            [3, 0],
+            "down66",
+            format!(
+                "(kludge: search failed: error sending request for url \
+                 (http://localhost:11434/api/embeddings) (exit 1){check})"
             ),
         ),
         ([3, 0], "zzzz", format!("(no hits{check})")),
@@ -3002,11 +3112,18 @@ fn an_empty_or_failed_search_says_why_and_offers_the_embeddings_check() {
         body_text(&d.body).starts_with(NEEDS_NEWER),
         "6.6.0 has no check"
     );
-    f.ask.store(true, Ordering::Relaxed);
+    *f.check.lock().unwrap() = CheckMode::Ok;
     let id = k.start_run(n, &waker()).unwrap();
     let d = finished(&mut k, id);
-    assert!(body_text(&d.body).starts_with("notes/items   3 rows  384-dim"));
-    assert_eq!(calls_of(&f, ["embeddings", "check"]).len(), 2);
+    assert!(
+        body_text(&d.body).starts_with("embedder  ollama nomic-embed-text (768-dim), probe ok"),
+        "{}",
+        body_text(&d.body)
+    );
+    assert_eq!(
+        calls_of(&f, ["embeddings", "check"]).last().unwrap(),
+        &["embeddings", "check", "--json"]
+    );
     // Nothing indexed: the code search says so (`kg roots`).
     f.unindexed.store(true, Ordering::Relaxed);
     k.reload(&[3, 0]);
@@ -3014,19 +3131,227 @@ fn an_empty_or_failed_search_says_why_and_offers_the_embeddings_check() {
         texts(&searched(&mut k, &[3, 0], "zzzz")),
         ["(nothing indexed yet: Code index (kg) › Index)"]
     );
-    // Vectors unavailable, the text hits instead: the note on top.
-    let rows = searched(&mut k, &[2, 1], "fallback");
-    let t = texts(&rows);
-    assert_eq!(
-        t[0],
-        format!(
-            "(vectors unavailable: 'notes/items' holds 768-dim embeddings, the query has \
-             384{check})"
-        )
+    f.unindexed.store(false, Ordering::Relaxed);
+    // Vectors unavailable (6.8.0's code search), the text hits instead:
+    // the note on top, then the hits; never an error or an empty answer.
+    for (q, why) in [
+        (
+            "down",
+            "error sending request for url (http://localhost:1/api/embeddings)".to_string(),
+        ),
+        (
+            "nomodel",
+            format!(
+                "bundled embedder init: missing {model}/model.onnx; run `kludge \
+                 fetch-models` or drop the bundle into {model}"
+            ),
+        ),
+    ] {
+        let rows = searched(&mut k, &[3, 0], q);
+        let t = texts(&rows);
+        assert_eq!(
+            t[0],
+            format!("(kludge: vectors unavailable: {why}; text matches only{check})")
+        );
+        assert_eq!(&t[1..], ["main", "main.py"], "then the hits");
+        let Action::Kludge(Op::Run(_)) = k.activate(&rows[0]) else {
+            panic!("Enter on the note checks embeddings")
+        };
+    }
+    // The same, should the related search fall back one day.
+    let t = texts(&searched(&mut k, &[2, 1], "fallback"));
+    assert!(
+        t[0].starts_with("(kludge: vectors unavailable: ") && t[0].ends_with(&format!("{check})"))
     );
     assert!(
         t.len() > 1 && !t[1].starts_with('('),
         "then the hits: {t:?}"
+    );
+    // The code index re-embedding: Kludge's note, the hits it has.
+    let t = texts(&searched(&mut k, &[3, 0], "upgrading"));
+    assert_eq!(
+        t,
+        [
+            "(kludge: index: upgrading in the background (0 repos left) - results may be \
+             partial until it ends)",
+            "main",
+            "main.py"
+        ]
+    );
+}
+
+/// 3.12.1: a store written by another model re-embeds by itself in a
+/// 6.8.0 server; a vector search's empty, failed or partial answer says
+/// so (`server status`), and stops saying it once it is done.
+#[test]
+fn a_reembed_in_progress_says_how_far_it_is() {
+    let (mut k, f) = fake();
+    settle(&mut k, &[2], "", |k| !loading(k, &[2]));
+    *f.status.lock().unwrap() = STATUS_REEMBEDDING;
+    let rows = searched(&mut k, &[2, 1], "mismatch");
+    let t = texts(&rows);
+    assert_eq!(t.len(), 2, "{t:?}");
+    assert!(t[0].starts_with("(notes search --related: sqlite search: "));
+    assert_eq!(
+        t[1],
+        "(re-embedding notes/items for nomic-embed-text: 19% (77/404)… results may be \
+         partial until it ends   Enter: check embeddings)"
+    );
+    // While it runs every vector search asks again: a full answer is
+    // partial too.
+    let t = texts(&searched(&mut k, &[2, 1], "debugger"));
+    assert!(t[0].starts_with("(re-embedding notes/items"), "{t:?}");
+    assert!(!t[1].starts_with('('));
+    // The code table is not the one being re-embedded: nothing said.
+    let t = texts(&searched(&mut k, &[3, 0], "fib"));
+    assert!(!t[0].starts_with('('), "{t:?}");
+    // Done: the next search says nothing more, and asks no more.
+    *f.status.lock().unwrap() = STATUS_REEMBEDDED;
+    let t = texts(&searched(&mut k, &[2, 1], "fib"));
+    assert!(!t[0].starts_with('('), "{t:?}");
+    let asked = calls_of(&f, ["server", "status"]).len();
+    let t = texts(&searched(&mut k, &[2, 1], "main"));
+    assert!(!t[0].starts_with('('), "{t:?}");
+    assert_eq!(calls_of(&f, ["server", "status"]).len(), asked);
+    // Ask Kludge… says it under the group it is about.
+    *f.status.lock().unwrap() = STATUS_REEMBEDDING;
+    let ask = [k.ask_child().unwrap()];
+    let t = texts(&searched(&mut k, &ask, "mismatch"));
+    assert!(
+        t.iter()
+            .any(|r| r.starts_with("(Notes: re-embedding notes/items for nomic-embed-text: 19%")),
+        "{t:?}"
+    );
+}
+
+/// 3.12.1: no server to re-embed: an empty or failed vector search
+/// asks `embeddings check` (once a minute) and says what it found of
+/// the table, with Kludge's fix.
+#[test]
+fn an_empty_vector_search_says_what_the_embeddings_check_found() {
+    let (mut k, f) = fake();
+    settle(&mut k, &[2], "", |k| !loading(k, &[2]));
+    *f.check.lock().unwrap() = CheckMode::Mismatch;
+    let t = texts(&searched(&mut k, &[2, 1], "mismatch"));
+    assert_eq!(
+        t[1],
+        "(embeddings check: notes/items written by ollama nomic-embed-text at 768-dim, the \
+         active model makes 2048; start or restart the server (kludge server restart): it \
+         re-embeds them by itself - kludge server status shows the progress   Enter: check \
+         embeddings)"
+    );
+    // An empty code answer: the code table's line, from the same check.
+    let t = texts(&searched(&mut k, &[3, 0], "zzzz"));
+    assert!(
+        t[0].starts_with("(embeddings check: coder/index/chunks written by "),
+        "{t:?}"
+    );
+    assert_eq!(calls_of(&f, ["embeddings", "check"]).len(), 1, "reused");
+    // All ok: nothing more than Kludge's own words.
+    let (mut k, f) = fake();
+    settle(&mut k, &[2], "", |k| !loading(k, &[2]));
+    *f.check.lock().unwrap() = CheckMode::Ok;
+    let t = texts(&searched(&mut k, &[2, 1], "zzzz"));
+    assert_eq!(t, ["(no hits   Enter: check embeddings)"]);
+    // A full answer needs no check.
+    let (mut k, f) = fake();
+    settle(&mut k, &[2], "", |k| !loading(k, &[2]));
+    *f.check.lock().unwrap() = CheckMode::Mismatch;
+    searched(&mut k, &[2, 1], "debugger");
+    assert!(calls_of(&f, ["embeddings", "check"]).is_empty());
+}
+
+/// 3.12.1: the Check embeddings view reads `--json` into rows; exit 1
+/// with a verdict is the answer, not a failure; a Kludge without
+/// `--json` shows its text.
+#[test]
+fn check_embeddings_shows_the_embedder_each_table_the_verdict_and_the_fix() {
+    let (mut k, f) = fake();
+    let run = |k: &mut KludgeSource| {
+        let id = k.start_run(k.check, &waker()).unwrap();
+        let d = finished(k, id);
+        assert_eq!(d.title, "kludge embeddings check");
+        (body_text(&d.body), k.take_status())
+    };
+    *f.check.lock().unwrap() = CheckMode::Mismatch;
+    let (body, status) = run(&mut k);
+    assert_eq!(
+        body,
+        "embedder  ollama llama3.2:1b (2048-dim), probe ok in 67 ms\n\
+         MISMATCH  coder/index/chunks  2 rows  768-dim  nomic-embed-text: written by ollama \
+         nomic-embed-text at 768-dim, the active model makes 2048\n\
+         MISMATCH  notes/items  3 rows  768-dim  nomic-embed-text: written by ollama \
+         nomic-embed-text at 768-dim, the active model makes 2048\n\
+         verdict   MISMATCH: coder/index/chunks, notes/items written by another model\n\
+         fix       start or restart the server (kludge server restart): it re-embeds them by \
+         itself - kludge server status shows the progress\n"
+    );
+    assert_eq!(
+        status.as_deref(),
+        Some(
+            "kludge embeddings check: MISMATCH · ollama llama3.2:1b (2048-dim) · mismatched: \
+             coder/index/chunks, notes/items"
+        )
+    );
+    // The server already re-embedding: its progress, and no fix to do.
+    *f.status.lock().unwrap() = STATUS_REEMBEDDING;
+    let (body, _) = run(&mut k);
+    assert!(body.contains(
+        "\nserver    re-embedding notes/items for nomic-embed-text: 19% (77/404)…; code index: \
+         re-embedding (1/1) (fakeproj)…\n\
+         fix       none needed: the server re-embeds by itself; check again when it ends\n"
+    ));
+    *f.status.lock().unwrap() = STATUS_NOT_RUNNING;
+    // A failed probe (the bundled model missing).
+    *f.check.lock().unwrap() = CheckMode::Failed;
+    let (body, status) = run(&mut k);
+    let lines: Vec<&str> = body.lines().collect();
+    assert!(lines[0].starts_with(
+        "embedder  bundled bge-small-en-v1.5 (dim unknown), probe FAILED: bundled embedder init: \
+         missing "
+    ));
+    assert_eq!(lines[3], "verdict   FAILED: the probe embed failed");
+    assert_eq!(
+        lines[4],
+        "fix       kludge fetch-models (a running server picks the files up on its next search)"
+    );
+    assert!(
+        status
+            .unwrap()
+            .contains("FAILED · bundled bge-small-en-v1.5 (dim unknown)")
+    );
+    // A table from before 6.8.0: its model unknown, assumed by dimension.
+    *f.check.lock().unwrap() = CheckMode::Assumed;
+    let (body, _) = run(&mut k);
+    assert!(body.contains(
+        "\nok        coder/index/chunks  12 rows  384-dim  model unknown (no record of its \
+         model; same dimension, assumed)\n"
+    ));
+    assert!(body.contains(
+        "\nMISMATCH  notes/items  3 rows  768-dim  model unknown: written by an unknown model \
+         at 768-dim, the active model makes 384\n"
+    ));
+    // All ok.
+    *f.check.lock().unwrap() = CheckMode::Ok;
+    let (body, status) = run(&mut k);
+    assert!(body.ends_with("\nverdict   ok\n"), "{body}");
+    assert!(
+        status
+            .unwrap()
+            .ends_with("ok · ollama nomic-embed-text (768-dim) · 2 vector tables")
+    );
+    // No `--json`: asked again for the text, shown as Kludge wrote it.
+    *f.check.lock().unwrap() = CheckMode::Text;
+    let before = calls_of(&f, ["embeddings", "check"]).len();
+    let (body, status) = run(&mut k);
+    assert_eq!(body, CHECK_MISMATCH_TEXT);
+    let calls = calls_of(&f, ["embeddings", "check"]);
+    assert_eq!(calls.len(), before + 2);
+    assert_eq!(calls.last().unwrap(), &["embeddings", "check"]);
+    assert!(
+        status
+            .unwrap()
+            .starts_with("kludge embeddings check: MISMATCH - tables written by another model")
     );
 }
 
@@ -3094,12 +3419,19 @@ fn ask_kludge_runs_code_and_note_searches_side_by_side_and_merges_them() {
     // Enter shows a hit as anywhere else.
     assert!(matches!(k.activate(&rows[0]), Action::Detail(_)));
     assert!(matches!(k.activate(&rows[2]), Action::Detail(_)));
-    // Each part says why it is empty, under its group's name.
+    // Each part says why it is empty or what it fell back to, under its
+    // group's name: 6.8.0's code search gives its text hits, the related
+    // search fails.
     let rows = searched(&mut k, &ask, "down");
     let t = texts(&rows);
+    assert!(t[0].starts_with("(Code: kludge: vectors unavailable: error sending request"));
+    assert!(t[0].ends_with("; text matches only   Enter: check embeddings)"));
+    assert_eq!(&t[1..3], ["main", "main.py"]);
+    assert!(t[3].starts_with("(Notes: notes search --related: embed: error"));
+    // 6.6.0's code search failed instead.
+    let t = texts(&searched(&mut k, &ask, "down66"));
     assert!(t[0].starts_with("(Code: kludge: search failed: error sending request"));
     assert!(t[0].ends_with("Enter: check embeddings)"));
-    assert!(t[1].starts_with("(Notes: notes search --related: embed: error"));
 }
 
 #[test]
@@ -3286,4 +3618,145 @@ fn check_kludge_reports_each_call_through_the_panels_runner() {
     // Closing it drops it: Enter runs it again.
     k.close_detail(id);
     assert!(k.detail(id).unwrap().body == Body::Loading);
+}
+
+/// 3.12.1: `pluck doctor kludge` and Check Kludge add the embeddings
+/// check and the server's status, one summary line each: never the
+/// probe's error, the store's path or a row.
+#[test]
+fn the_doctor_sums_up_the_embeddings_check_and_the_server() {
+    let (_, f) = fake();
+    let report = |f: &Arc<Fake>| {
+        doctor::report_with(
+            Some(&**f as &dyn Runner),
+            Some(Path::new("/x/kludge")),
+            "in a test",
+        )
+    };
+    *f.check.lock().unwrap() = CheckMode::Mismatch;
+    *f.status.lock().unwrap() = STATUS_REEMBEDDING;
+    let r = report(&f);
+    assert!(
+        r.contains("$ kludge embeddings check --json\n  exit 1 in "),
+        "{r}"
+    );
+    assert!(r.contains(
+        "  embeddings: MISMATCH · ollama llama3.2:1b (2048-dim) · mismatched: \
+         coder/index/chunks, notes/items\n"
+    ));
+    assert!(r.contains("$ kludge server status\n  exit 0 in "));
+    assert!(r.contains(
+        "  server: running · embeddings ollama nomic-embed-text (768-dim), remote · \
+         re-embedding notes/items for nomic-embed-text: 19% (77/404)…\n"
+    ));
+    assert!(
+        !r.contains("pluck-scratch"),
+        "no path from Kludge's answers: {r}"
+    );
+    // A failed probe: the verdict, never its error.
+    *f.check.lock().unwrap() = CheckMode::Failed;
+    let r = report(&f);
+    assert!(
+        r.contains("  embeddings: FAILED · bundled bge-small-en-v1.5 (dim unknown) · the probe")
+    );
+    assert!(!r.contains("model.onnx"));
+    // Without `--json`: the text's verdict line.
+    *f.check.lock().unwrap() = CheckMode::Text;
+    let r = report(&f);
+    assert!(r.contains("$ kludge embeddings check\n  exit 1 in "), "{r}");
+    assert!(r.contains("  embeddings: MISMATCH - tables written by another model: "));
+    // 6.6.0: no check at all.
+    *f.check.lock().unwrap() = CheckMode::None;
+    *f.status.lock().unwrap() = STATUS_NOT_RUNNING;
+    let r = report(&f);
+    assert!(r.contains(&format!("  embeddings: {NEEDS_NEWER}\n")), "{r}");
+    assert!(r.contains("  server: not running\n"));
+}
+
+/// Live (3.12.1), a SCRATCH store only (`KLUDGE_DB_PATH`, `HOME` and
+/// `XDG_RUNTIME_DIR` in a scratch dir; `KLUDGE_CONFIG_PATH` picks the
+/// embedder): Check embeddings, a code and a related search, Ask Kludge…
+/// and the doctor against the installed Kludge, through a scratch server
+/// when one runs. `PLUCK_LIVE_Q` is the query (default `fibonacci`).
+/// Prints the rows Pluck shows for the notes and verdicts, never a hit's
+/// text (only how many there are).
+#[test]
+#[ignore]
+fn kludge_live_scratch_embeddings() {
+    let db = std::env::var("KLUDGE_DB_PATH").expect("KLUDGE_DB_PATH: a scratch store");
+    let home = std::env::var("HOME").unwrap();
+    assert!(
+        db.starts_with(&home) && Path::new(&home).parent() != Some(Path::new("/Users")),
+        "a scratch HOME and store only"
+    );
+    let q = std::env::var("PLUCK_LIVE_Q").unwrap_or_else(|_| "fibonacci".into());
+    let bin = detect().expect("kludge installed");
+    let mut k = KludgeSource::new(bin.clone());
+    settle(&mut k, &[], "", |k| k.active.is_some());
+    // The Check embeddings view.
+    let t = Instant::now();
+    let id = k.start_run(k.check, &waker()).unwrap();
+    // The probe can load a model: longer than `finished`'s 2 s.
+    while k.running(id) && t.elapsed() < Duration::from_secs(60) {
+        k.receive();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let d = finished(&mut k, id);
+    eprintln!("check in {} ms:", t.elapsed().as_millis());
+    for l in body_text(&d.body).lines() {
+        eprintln!("  | {l}");
+    }
+    eprintln!("  footer: {:?}", k.take_status());
+    // The searches: their dim rows, and how many hits.
+    let notes = |rows: &[Row]| -> (Vec<String>, usize) {
+        let t = texts(rows);
+        let dim: Vec<String> = t.iter().filter(|r| r.starts_with('(')).cloned().collect();
+        let n = t.len() - dim.len();
+        (dim, n)
+    };
+    // A live search can take longer than `searched`'s 2 s.
+    let searched = |k: &mut KludgeSource, path: &[usize], q: &str| {
+        let t = Instant::now();
+        loop {
+            let rows = searched(k, path, q);
+            if !texts(&rows).iter().any(|r| r.contains("searching"))
+                || t.elapsed() > Duration::from_secs(30)
+            {
+                return rows;
+            }
+        }
+    };
+    settle(&mut k, &[2], "", |k| !loading(k, &[2]));
+    for (name, path) in [("code search", vec![3, 0]), ("related", vec![2, 1])] {
+        let t = Instant::now();
+        let rows = searched(&mut k, &path, &q);
+        let (dim, n) = notes(&rows);
+        eprintln!(
+            "{name} in {} ms: {n} hits; notes {dim:?}",
+            t.elapsed().as_millis()
+        );
+        for r in rows
+            .iter()
+            .filter(|r| texts(std::slice::from_ref(r))[0].starts_with('('))
+        {
+            eprintln!("  keys {:?}", k.keys(r));
+        }
+    }
+    let ask = [k.ask_child().unwrap()];
+    let t = Instant::now();
+    let (dim, n) = notes(&searched(&mut k, &ask, &q));
+    eprintln!(
+        "ask in {} ms: {n} rows; notes {dim:?}",
+        t.elapsed().as_millis()
+    );
+    // The doctor's two new lines.
+    let r = doctor::report(Some(&bin), "in a live test");
+    for l in r.lines().filter(|l| {
+        l.starts_with("$ kludge embeddings")
+            || l.starts_with("$ kludge server")
+            || l.starts_with("  embeddings:")
+            || l.starts_with("  server:")
+    }) {
+        eprintln!("doctor | {l}");
+    }
 }

@@ -1,0 +1,8 @@
+unknown flag `--json`
+
+usage:
+  kludge embeddings check
+  Build the embedder from [router.embeddings] in this process, embed one
+  probe and compare every vector table with it: the embedder, the probe's
+  time (a model load included), each table's rows / dim / model, a
+  verdict. Exit 1 on a failure or a mismatch, with the fix. Read-only.

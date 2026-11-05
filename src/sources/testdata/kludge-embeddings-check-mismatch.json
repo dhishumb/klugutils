@@ -1,0 +1,35 @@
+{
+  "embedder": {
+    "backend": "ollama",
+    "dim": 2048,
+    "model": "llama3.2:1b"
+  },
+  "fix": "start or restart the server (kludge server restart): it re-embeds them by itself - kludge server status shows the progress",
+  "probe": {
+    "dim": 2048,
+    "error": null,
+    "ms": 67,
+    "ok": true
+  },
+  "tables": [
+    {
+      "backend": "ollama",
+      "detail": "written by ollama nomic-embed-text at 768-dim, the active model makes 2048",
+      "dim": 768,
+      "model": "nomic-embed-text",
+      "rows": 2,
+      "table": "coder/index/chunks",
+      "verdict": "mismatch"
+    },
+    {
+      "backend": "ollama",
+      "detail": "written by ollama nomic-embed-text at 768-dim, the active model makes 2048",
+      "dim": 768,
+      "model": "nomic-embed-text",
+      "rows": 3,
+      "table": "notes/items",
+      "verdict": "mismatch"
+    }
+  ],
+  "verdict": "mismatch"
+}

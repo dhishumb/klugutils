@@ -17,6 +17,14 @@
 //! a dimension mismatch, a missing model, `vectors unavailable` and
 //! `kludge ask --json` written from the shapes kludge-99 announced, with
 //! fake values.
+//! 3.12.1: Kludge 6.8.0 measured on a scratch store (fake notes, a fake
+//! code root, ollama's nomic-embed-text, then llama3.2:1b to make a real
+//! mismatch, then a bundled model that is not there): `vectors
+//! unavailable: …; text matches only`, `embeddings check` (text and
+//! `--json`: ok, mismatch, failed), `server status` before, during and
+//! after a re-embed, `db list` with each vector table's dim and model.
+//! `kludge-embeddings-check-assumed.json` (a table written before 6.8.0)
+//! is built from kludge-99's field rules.
 
 use std::collections::BTreeMap;
 
@@ -538,6 +546,334 @@ pub fn embed_trouble(e: &str) -> bool {
         .any(|m| t.contains(m))
 }
 
+/// The vector tables a search reads (`kludge embeddings check`, `server
+/// status` and `db list` name them).
+pub const CODE_TABLE: &str = "coder/index/chunks";
+pub const NOTES_TABLE: &str = "notes/items";
+
+/// `kludge embeddings check --json` (6.8.0, one pretty-printed value; it
+/// exits 1 on a mismatch or a failed probe with the same JSON): the
+/// active embedder, a probe embed, each vector table against it, the
+/// verdict (`ok`, `mismatch`, `failed`) and, unless ok, the fix.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct EmbedCheck {
+    #[serde(default)]
+    pub embedder: Embedder,
+    #[serde(default)]
+    pub probe: Probe,
+    #[serde(default)]
+    pub tables: Vec<VecTable>,
+    pub verdict: String,
+    #[serde(default)]
+    pub fix: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Embedder {
+    #[serde(default)]
+    pub backend: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub dim: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct Probe {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub ms: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// A vector table: its verdict is `ok`, `empty`, `unknown` or
+/// `mismatch`; `dim`, `model` and `backend` are null when Kludge does not
+/// know them (a table written before 6.8.0 has no record of its model).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct VecTable {
+    pub table: String,
+    #[serde(default)]
+    pub rows: Option<u64>,
+    #[serde(default)]
+    pub dim: Option<u64>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub verdict: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
+impl EmbedCheck {
+    /// The tables written by another model.
+    pub fn mismatched(&self) -> Vec<&str> {
+        self.tables
+            .iter()
+            .filter(|t| t.verdict == "mismatch")
+            .map(|t| t.table.as_str())
+            .collect()
+    }
+
+    /// `ollama nomic-embed-text (768-dim)`, as Kludge writes it.
+    pub fn embedder_text(&self) -> String {
+        let e = &self.embedder;
+        let dim = e.dim.map_or("dim unknown".into(), |d| format!("{d}-dim"));
+        format!(
+            "{} {} ({dim})",
+            e.backend.as_deref().unwrap_or("?"),
+            e.model.as_deref().unwrap_or("?")
+        )
+    }
+
+    /// The verdict in a word (`ok`, `MISMATCH`, `FAILED`).
+    pub fn verdict_word(&self) -> String {
+        match self.verdict.as_str() {
+            "ok" => "ok".into(),
+            v => v.to_uppercase(),
+        }
+    }
+
+    /// The Check embeddings view, one row per line: the embedder and the
+    /// probe, each table with its verdict first, the verdict, the server's
+    /// re-embed when one runs (`reembed`, from `server status`), the fix.
+    pub fn lines(&self, reembed: Option<&str>) -> Vec<String> {
+        let probe = match (&self.probe.ok, &self.probe.error) {
+            (true, _) => match self.probe.ms {
+                Some(ms) => format!("probe ok in {ms} ms"),
+                None => "probe ok".into(),
+            },
+            (false, Some(e)) => format!("probe FAILED: {e}"),
+            (false, None) => "probe FAILED".into(),
+        };
+        let mut out = vec![format!("embedder  {}, {probe}", self.embedder_text())];
+        if self.tables.is_empty() {
+            out.push("          (no vector tables yet)".into());
+        }
+        for t in &self.tables {
+            let word = match t.verdict.as_str() {
+                "mismatch" => "MISMATCH".to_string(),
+                w => w.to_string(),
+            };
+            let rows = t.rows.map_or(String::new(), |r| format!("  {r} rows"));
+            let dim = t.dim.map_or("dim unknown".into(), |d| format!("{d}-dim"));
+            let model = t.model.as_deref().unwrap_or("model unknown");
+            let detail = match (t.verdict.as_str(), t.detail.is_empty()) {
+                (_, true) => String::new(),
+                ("mismatch", false) => format!(": {}", t.detail),
+                (_, false) => format!(" ({})", t.detail),
+            };
+            out.push(format!(
+                "{word:<9} {}{rows}  {dim}  {model}{detail}",
+                t.table
+            ));
+        }
+        let verdict = match self.verdict.as_str() {
+            "mismatch" => format!(
+                "MISMATCH: {} written by another model",
+                self.mismatched().join(", ")
+            ),
+            "failed" => "FAILED: the probe embed failed".into(),
+            _ => self.verdict_word(),
+        };
+        out.push(format!("verdict   {verdict}"));
+        if let Some(r) = reembed {
+            out.push(format!("server    {r}"));
+        }
+        match (&self.fix, reembed) {
+            // The server is already at it: the fix (start it) is done.
+            (Some(_), Some(_)) if self.verdict == "mismatch" => out.push(
+                "fix       none needed: the server re-embeds by itself; check again when it ends"
+                    .into(),
+            ),
+            (Some(f), _) => out.push(format!("fix       {f}")),
+            (None, _) => {}
+        }
+        out
+    }
+
+    /// One line for `pluck doctor kludge` and Check Kludge: the verdict,
+    /// the embedder and the tables written by another model (never a
+    /// probe's error or a row).
+    pub fn summary(&self) -> String {
+        let mut s = format!("{} · {}", self.verdict_word(), self.embedder_text());
+        if self.verdict == "failed" {
+            s.push_str(" · the probe embed failed");
+        }
+        let m = self.mismatched();
+        if !m.is_empty() {
+            s.push_str(&format!(" · mismatched: {}", m.join(", ")));
+        } else {
+            s.push_str(&format!(" · {} vector tables", self.tables.len()));
+        }
+        s
+    }
+}
+
+/// `kludge embeddings check --json`'s answer (exit 0 or 1 alike).
+pub fn embed_check(json: &str) -> Result<EmbedCheck, String> {
+    serde_json::from_str(json.trim()).map_err(|e| format!("embeddings check: {e}"))
+}
+
+/// The text `embeddings check` of a Kludge without `--json`, as one line
+/// (`MISMATCH - … · ollama llama3.2:1b (2048-dim)`); None when it holds
+/// no `verdict:` line.
+pub fn check_text_summary(text: &str) -> Option<String> {
+    let field = |k: &str| {
+        text.lines()
+            .find_map(|l| l.trim().strip_prefix(k))
+            .map(str::trim)
+    };
+    let verdict = field("verdict:")?;
+    Some(match field("embedder:") {
+        Some(e) => format!("{verdict} · {e}"),
+        None => verdict.to_string(),
+    })
+}
+
+/// `kludge server status` (text; it has no `--json`), the parts about
+/// embeddings (6.8.0): `embeddings: <backend> <model> (<dim>-dim),
+/// <state>`, a line per vector table under it (`notes/items  404 rows
+/// 2048-dim  llama3.2:1b  MISMATCH - re-embedding 77/404`), then the
+/// re-embed's notice (`embeddings: re-embedding notes/items for
+/// nomic-embed-text: 77/404`, `… re-embed waiting - <why>`, `…
+/// re-embedded for …`) and the code index's (`index: re-embedding (1/1)
+/// (repo)`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ServerStatus {
+    pub running: bool,
+    /// The embedder line after `embeddings: `.
+    pub embedder: Option<String>,
+    /// Each vector table and the end of its line (`ok`, `MISMATCH -
+    /// queued`, `MISMATCH - re-embedding 77/404`, `MISMATCH - waiting: …`).
+    pub tables: Vec<(String, String)>,
+    /// The re-embed's notice after `embeddings: ` (none when idle).
+    pub notice: Option<String>,
+    /// `index: re-embedding (1/1) (repo)`, after `index: `.
+    pub index: Option<String>,
+}
+
+pub fn server_status(text: &str) -> ServerStatus {
+    let mut st = ServerStatus::default();
+    let mut under_embedder = false;
+    for raw in strip_ansi(text).lines() {
+        let indent = raw.len() - raw.trim_start().len();
+        let line = raw.trim();
+        if let Some(rest) = line.strip_prefix("kludge server: ") {
+            st.running = rest.starts_with("running");
+            continue;
+        }
+        if under_embedder && indent >= 4 {
+            if let Some(name) = line.split_whitespace().next() {
+                // The table's verdict follows its model, two spaces apart.
+                let tail = line.rsplit("  ").next().unwrap_or("").trim();
+                let tail = match line.find("MISMATCH") {
+                    Some(i) => &line[i..],
+                    None => tail,
+                };
+                st.tables.push((name.to_string(), tail.to_string()));
+            }
+            continue;
+        }
+        under_embedder = false;
+        if let Some(rest) = line.strip_prefix("embeddings: ") {
+            if st.embedder.is_none() {
+                st.embedder = Some(rest.to_string());
+                under_embedder = true;
+            } else {
+                st.notice = Some(rest.to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("index: ")
+            && rest.starts_with("re-embedding")
+        {
+            st.index = Some(rest.to_string());
+        }
+    }
+    st
+}
+
+impl ServerStatus {
+    /// Whether a re-embed runs, waits or is queued (the searches then ask
+    /// again after each answer, so their note follows it and goes when
+    /// it ends).
+    pub fn reembedding(&self) -> bool {
+        self.index.is_some()
+            || self
+                .notice
+                .as_deref()
+                .is_some_and(|n| n.starts_with("re-embedding") || n.starts_with("re-embed waiting"))
+            || self.tables.iter().any(|(_, t)| t.starts_with("MISMATCH"))
+    }
+
+    /// What the server is doing about `table` (all tables when None):
+    /// `re-embedding notes/items for nomic-embed-text: 19% (77/404)…`,
+    /// `notes/items is queued to re-embed…`, `re-embed of notes/items
+    /// waiting: …`. `index`: the code index's re-embed too (a code
+    /// search's own note already says it).
+    pub fn reembed_line(&self, table: Option<&str>, index: bool) -> Option<String> {
+        let wanted = |t: &str| table.is_none_or(|w| w == t);
+        if let Some(n) = self.notice.as_deref()
+            && let Some(rest) = n.strip_prefix("re-embedding ")
+            && let Some((what, count)) = rest.rsplit_once(": ")
+            && wanted(what.split(" for ").next().unwrap_or(what))
+        {
+            return Some(match fraction(count) {
+                Some((d, t)) => format!("re-embedding {what}: {}% ({d}/{t})…", pct(d, t)),
+                None => format!("re-embedding {what}: {count}…"),
+            });
+        }
+        if index
+            && wanted(CODE_TABLE)
+            && let Some(i) = &self.index
+        {
+            return Some(format!("code index: {i}…"));
+        }
+        for (t, state) in self.tables.iter().filter(|(t, _)| wanted(t)) {
+            if let Some(r) = state.strip_prefix("MISMATCH - ") {
+                if r == "queued" {
+                    return Some(format!("{t} is queued to re-embed…"));
+                }
+                if let Some(why) = r.strip_prefix("waiting: ") {
+                    return Some(format!("re-embed of {t} waiting: {why}"));
+                }
+                if let Some(count) = r.strip_prefix("re-embedding ")
+                    && let Some((d, n)) = fraction(count)
+                {
+                    return Some(format!("re-embedding {t}: {}% ({d}/{n})…", pct(d, n)));
+                }
+            }
+        }
+        None
+    }
+
+    /// One line for `pluck doctor kludge`: running or not, the embedder,
+    /// the re-embed.
+    pub fn summary(&self) -> String {
+        if !self.running {
+            return "not running".into();
+        }
+        let mut s = "running".to_string();
+        if let Some(e) = &self.embedder {
+            s.push_str(&format!(" · embeddings {e}"));
+        }
+        if let Some(r) = self.reembed_line(None, true) {
+            s.push_str(&format!(" · {r}"));
+        }
+        s
+    }
+}
+
+/// `77/404` as numbers.
+fn fraction(s: &str) -> Option<(u64, u64)> {
+    let (a, b) = s.trim().split_once('/')?;
+    Some((a.trim().parse().ok()?, b.trim().parse().ok()?))
+}
+
+fn pct(done: u64, total: u64) -> u64 {
+    (done * 100).checked_div(total).unwrap_or(0)
+}
+
 /// One line of `kludge ask --json` (JSONL, announced by kludge-99): a
 /// piece of the answer, a source it used, or the end.
 #[derive(Clone, Debug, PartialEq)]
@@ -662,14 +998,16 @@ pub fn db_tables(text: &str) -> Vec<Built> {
         if cols.len() < 4 || cols[0] == "TABLE" || cols[0].starts_with("fts_") {
             continue;
         }
-        // name, rows, size number, size unit, then an optional `(config)`.
+        // name, rows, size number, size unit, then what Kludge adds:
+        // `(config)`, or a vector table's `(768-dim, nomic-embed-text)`
+        // (6.8.0), kept whole.
         if cols[1].parse::<u64>().is_err() {
             continue;
         }
         let mut hint = format!("{} rows  {} {}", cols[1], cols[2], cols[3]);
-        if let Some(extra) = cols.get(4) {
+        if cols.len() > 4 {
             hint.push_str("  ");
-            hint.push_str(extra);
+            hint.push_str(&cols[4..].join(" "));
         }
         out.push(Built {
             text: cols[0].to_string(),
@@ -2122,5 +2460,224 @@ mod tests {
         let (list, active) = profiles(R_PROFILES);
         assert_eq!(list.len(), 5);
         assert_eq!(active.as_deref(), Some("local"));
+    }
+    // 3.12.1: Kludge 6.8.0 on a scratch store (fake notes and code).
+    const R68_DB_LIST: &str = include_str!("../testdata/kludge-6.8-db-list.txt");
+    const R68_CHECK: &str = include_str!("../testdata/kludge-embeddings-check.json");
+    const R68_CHECK_MISMATCH: &str =
+        include_str!("../testdata/kludge-embeddings-check-mismatch.json");
+    const R68_CHECK_FAILED: &str = include_str!("../testdata/kludge-embeddings-check-failed.json");
+    const CHECK_ASSUMED: &str = include_str!("../testdata/kludge-embeddings-check-assumed.json");
+    const R68_CHECK_TEXT: &str = include_str!("../testdata/kludge-embeddings-check.txt");
+    const R68_CHECK_MISMATCH_TEXT: &str =
+        include_str!("../testdata/kludge-embeddings-check-mismatch.txt");
+    const R68_CHECK_FAILED_TEXT: &str =
+        include_str!("../testdata/kludge-embeddings-check-failed.txt");
+    const R68_STATUS: &str = include_str!("../testdata/kludge-server-status.txt");
+    const R68_STATUS_QUEUED: &str = include_str!("../testdata/kludge-server-status-queued.txt");
+    const R68_STATUS_REEMBEDDING: &str =
+        include_str!("../testdata/kludge-server-status-reembedding.txt");
+    const R68_STATUS_REEMBEDDED: &str =
+        include_str!("../testdata/kludge-server-status-reembedded.txt");
+    const R68_STATUS_OFF: &str = include_str!("../testdata/kludge-server-status-not-running.txt");
+    const R68_FALLBACK: &str = include_str!("../testdata/kludge-vectors-unavailable.txt");
+
+    #[test]
+    fn db_list_6_8_keeps_a_vector_tables_dim_and_model_whole() {
+        let t = db_tables(R68_DB_LIST);
+        let names: Vec<&str> = t.iter().map(|b| b.text.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "coder/index/chunks",
+                "coder/index/meta",
+                "env/meta",
+                "env/profiles",
+                "kg/edges",
+                "kg/meta",
+                "kg/names",
+                "kg/repos",
+                "kg/symbols",
+                "notes/items",
+                "vec/meta"
+            ]
+        );
+        assert_eq!(t[0].hint, "2 rows  16.7 KiB  (2048-dim, llama3.2:1b)");
+        assert_eq!(t[3].hint, "5 rows  2.4 KiB  (config)");
+        assert_eq!(t[9].hint, "403 rows  1.3 MiB  (768-dim, nomic-embed-text)");
+        assert_eq!(t[10].hint, "2 rows  139 B");
+        assert_eq!(
+            t[0].item,
+            Item::DbTable {
+                name: "coder/index/chunks".into()
+            }
+        );
+    }
+
+    #[test]
+    fn embeddings_check_json_6_8_reads_ok_mismatch_failed_and_an_older_table() {
+        let ok = embed_check(R68_CHECK).unwrap();
+        assert_eq!(ok.verdict, "ok");
+        assert_eq!(ok.embedder_text(), "ollama nomic-embed-text (768-dim)");
+        assert_eq!((ok.probe.ok, ok.probe.ms), (true, Some(35)));
+        assert_eq!(ok.tables.len(), 2);
+        assert!(ok.fix.is_none() && ok.mismatched().is_empty());
+        assert_eq!(
+            ok.summary(),
+            "ok · ollama nomic-embed-text (768-dim) · 2 vector tables"
+        );
+        let m = embed_check(R68_CHECK_MISMATCH).unwrap();
+        assert_eq!(m.mismatched(), ["coder/index/chunks", "notes/items"]);
+        assert_eq!(
+            m.summary(),
+            "MISMATCH · ollama llama3.2:1b (2048-dim) · mismatched: coder/index/chunks, \
+             notes/items"
+        );
+        assert!(
+            m.fix
+                .as_deref()
+                .unwrap()
+                .starts_with("start or restart the server")
+        );
+        let f = embed_check(R68_CHECK_FAILED).unwrap();
+        assert_eq!(f.verdict, "failed");
+        assert!(!f.probe.ok && f.probe.error.as_deref().unwrap().contains("model.onnx"));
+        assert_eq!(f.embedder.dim, None);
+        // The summary never carries the probe's error (a path).
+        assert_eq!(
+            f.summary(),
+            "FAILED · bundled bge-small-en-v1.5 (dim unknown) · the probe embed failed · \
+             mismatched: coder/index/chunks, notes/items"
+        );
+        let a = embed_check(CHECK_ASSUMED).unwrap();
+        assert_eq!(a.tables[0].model, None);
+        assert_eq!(a.mismatched(), ["notes/items"]);
+        // Nulls and an empty table, from kludge-99's field rules.
+        let e = embed_check(
+            r#"{"embedder":{"backend":"ollama","dim":null,"model":"m"},"fix":null,
+                "probe":{"dim":null,"error":null,"ms":3,"ok":true},
+                "tables":[{"table":"notes/items","rows":0,"dim":null,"model":null,
+                           "backend":null,"verdict":"empty","detail":""}],
+                "verdict":"ok"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            e.lines(None),
+            [
+                "embedder  ollama m (dim unknown), probe ok in 3 ms",
+                "empty     notes/items  0 rows  dim unknown  model unknown",
+                "verdict   ok"
+            ]
+        );
+        assert!(embed_check("not json").is_err());
+    }
+
+    #[test]
+    fn embeddings_check_text_reads_as_one_line() {
+        assert_eq!(
+            check_text_summary(R68_CHECK_TEXT).as_deref(),
+            Some("ok · ollama nomic-embed-text (768-dim)")
+        );
+        assert_eq!(
+            check_text_summary(R68_CHECK_MISMATCH_TEXT).as_deref(),
+            Some(
+                "MISMATCH - tables written by another model: coder/index/chunks, notes/items · \
+                 ollama llama3.2:1b (2048-dim)"
+            )
+        );
+        assert!(
+            check_text_summary(R68_CHECK_FAILED_TEXT)
+                .unwrap()
+                .starts_with("FAILED - bundled embedder init: missing ")
+        );
+        assert_eq!(check_text_summary("anything else"), None);
+    }
+
+    #[test]
+    fn server_status_6_8_reads_the_embedder_its_tables_and_the_reembed() {
+        let st = server_status(R68_STATUS);
+        assert!(st.running);
+        assert_eq!(
+            st.embedder.as_deref(),
+            Some("ollama nomic-embed-text (dim unknown), remote")
+        );
+        assert_eq!(
+            st.tables,
+            [
+                ("coder/index/chunks".to_string(), "ok".to_string()),
+                ("notes/items".to_string(), "ok".to_string())
+            ]
+        );
+        assert!(!st.reembedding());
+        assert_eq!(st.reembed_line(None, true), None);
+        assert_eq!(
+            st.summary(),
+            "running · embeddings ollama nomic-embed-text (dim unknown), remote"
+        );
+        let q = server_status(R68_STATUS_QUEUED);
+        assert!(q.reembedding());
+        assert_eq!(
+            q.reembed_line(Some(NOTES_TABLE), false).as_deref(),
+            Some("notes/items is queued to re-embed…")
+        );
+        assert_eq!(q.reembed_line(Some(CODE_TABLE), true), None);
+        let r = server_status(R68_STATUS_REEMBEDDING);
+        assert!(r.reembedding());
+        assert_eq!(
+            r.tables[1],
+            (
+                "notes/items".to_string(),
+                "MISMATCH - re-embedding 77/404".to_string()
+            )
+        );
+        assert_eq!(
+            r.notice.as_deref(),
+            Some("re-embedding notes/items for nomic-embed-text: 77/404")
+        );
+        assert_eq!(
+            r.reembed_line(Some(NOTES_TABLE), false).as_deref(),
+            Some("re-embedding notes/items for nomic-embed-text: 19% (77/404)…")
+        );
+        // The code index's own re-embed, only when asked for.
+        assert_eq!(r.reembed_line(Some(CODE_TABLE), false), None);
+        assert_eq!(
+            r.reembed_line(Some(CODE_TABLE), true).as_deref(),
+            Some("code index: re-embedding (1/1) (fakeproj)…")
+        );
+        let d = server_status(R68_STATUS_REEMBEDDED);
+        assert!(!d.reembedding());
+        assert_eq!(
+            d.notice.as_deref(),
+            Some(
+                "re-embedded for nomic-embed-text - the code index (1 repo queued), 404 notes (9s)"
+            )
+        );
+        assert_eq!(d.reembed_line(None, true), None);
+        let off = server_status(R68_STATUS_OFF);
+        assert!(!off.running);
+        assert_eq!(off.summary(), "not running");
+        // Waiting (from Kludge's format: `re-embed waiting - <why>`).
+        let w = server_status(
+            "kludge server: running (pid 1, kludge 6.8.0, protocol v18)\n  \
+             embeddings: ollama nomic-embed-text (768-dim), remote\n    \
+             notes/items  3 rows  2048-dim  llama3.2:1b  MISMATCH - waiting: embedder down\n  \
+             threads: 9\n  embeddings: re-embed waiting - embedder down\n",
+        );
+        assert!(w.reembedding());
+        assert_eq!(
+            w.reembed_line(Some(NOTES_TABLE), false).as_deref(),
+            Some("re-embed of notes/items waiting: embedder down")
+        );
+    }
+
+    #[test]
+    fn the_fallback_note_6_8_is_one_line_that_offers_the_check() {
+        let n = stderr_note(R68_FALLBACK).unwrap();
+        assert_eq!(
+            n,
+            "kludge: vectors unavailable: error sending request for url \
+             (http://localhost:1/api/embeddings); text matches only"
+        );
+        assert!(embed_trouble(&n));
     }
 }

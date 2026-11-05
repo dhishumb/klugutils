@@ -272,28 +272,96 @@ pub fn reported(
     code: Option<i32>,
     r: Result<Output, Failure>,
 ) -> Result<Output, String> {
+    log_end(tool, args, t, code, r.as_ref().err());
+    r.map_err(|f| failure_text(tool, args, timeout, code, f))
+}
+
+/// A call's end in the log: verb, exit code, time, and a failure's first
+/// stderr line (masked when it looks secret).
+fn log_end(tool: &Tool, args: &[String], t: Instant, code: Option<i32>, f: Option<&Failure>) {
     let ms = t.elapsed().as_millis();
     let verb = verb_of(args);
     let log = tool.log;
-    match (&r, code) {
-        (Err(Failure::Cancelled), _) => say!("{log}: {verb} cancelled after {ms} ms"),
-        (Err(Failure::TimedOut), _) => say!("{log}: {verb} timed out after {ms} ms"),
-        (Err(Failure::Spawn(e)), _) => say!("{log}: {verb} did not start ({ms} ms): {e}"),
-        (Err(Failure::Exit(err)), Some(c)) => {
+    match (f, code) {
+        (Some(Failure::Cancelled), _) => say!("{log}: {verb} cancelled after {ms} ms"),
+        (Some(Failure::TimedOut), _) => say!("{log}: {verb} timed out after {ms} ms"),
+        (Some(Failure::Spawn(e)), _) => say!("{log}: {verb} did not start ({ms} ms): {e}"),
+        (Some(Failure::Exit(err)), Some(c)) => {
             say!("{log}: {verb} exit {c} in {ms} ms: {}", log_line(err))
         }
         (_, Some(c)) => say!("{log}: {verb} exit {c} in {ms} ms"),
         (_, None) => say!("{log}: {verb} did not run ({ms} ms)"),
     }
-    r.map_err(|f| match f {
+}
+
+/// A failure in words: an older tool's usage error is its newer-version
+/// line; an exit, its first line and the exit code.
+pub fn failure_text(
+    tool: &Tool,
+    args: &[String],
+    timeout: Duration,
+    code: Option<i32>,
+    f: Failure,
+) -> String {
+    let log = tool.log;
+    match f {
         Failure::Exit(err) if needs_newer(&err) => tool.newer.into(),
         // The exit code after the first line: a level that failed says
         // how, never only that it is empty.
         Failure::Exit(err) => with_code(error_text(&err), code),
-        Failure::TimedOut => format!("{log} {verb} did not answer in {} s", timeout.as_secs()),
+        Failure::TimedOut => format!(
+            "{log} {} did not answer in {} s",
+            verb_of(args),
+            timeout.as_secs()
+        ),
         Failure::Cancelled => "cancelled".into(),
         Failure::Spawn(e) => format!("{log}: {e}"),
-    })
+    }
+}
+
+/// A call whose exit code is part of its answer (3.12.1: `kludge
+/// embeddings check` exits 1 on a mismatch with its JSON on stdout):
+/// the exit code and what it wrote, whatever the code (stdout up to
+/// `CAP`); Err only when it did not run to an end (did not start, timed
+/// out, cancelled), worded by `failure_text`. Logged as `call` is.
+/// Issei's `lint --json` (exit 1 with findings) is read the same way.
+pub fn answer(
+    tool: &Tool,
+    runner: &dyn Runner,
+    args: &[String],
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> (Option<i32>, Result<Output, Failure>) {
+    let t = Instant::now();
+    let (mut out, mut err, mut truncated) = (Vec::new(), Vec::new(), false);
+    let (code, r) = runner.stream(args, None, timeout, cancel, &mut |pipe, b| {
+        let buf = if pipe == Pipe::Out {
+            &mut out
+        } else {
+            &mut err
+        };
+        let room = CAP.saturating_sub(buf.len());
+        truncated |= b.len() > room;
+        buf.extend_from_slice(&b[..b.len().min(room)]);
+    });
+    let stderr = String::from_utf8_lossy(&err).into_owned();
+    let ran = match r {
+        Ok(()) => Ok(()),
+        Err(Failure::Exit(_)) => Err(Failure::Exit(stderr.clone())),
+        Err(f) => Err(f),
+    };
+    log_end(tool, args, t, code, ran.as_ref().err());
+    match ran {
+        Ok(()) | Err(Failure::Exit(_)) => (
+            code,
+            Ok(Output {
+                text: String::from_utf8_lossy(&out).into_owned(),
+                truncated,
+                stderr,
+            }),
+        ),
+        Err(f) => (code, Err(f)),
+    }
 }
 
 /// `call` with `input` on stdin (a value to store; it never goes on the

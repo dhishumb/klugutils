@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::{CAP, NEEDS_NEWER, Payload, Runner, log_line, now_secs, parse, verb_of};
+use super::{CAP, NEEDS_NEWER, Payload, Runner, log_line, now_secs, parse, server_status, verb_of};
 use crate::command::{Failure, Pipe};
 
 /// What a run is.
@@ -25,7 +25,8 @@ pub(super) enum RunKind {
     Import,
     /// `http run <collection[/folder]>` (3.9.0).
     Collection,
-    /// `kludge embeddings check` (3.11.1).
+    /// `kludge embeddings check` (3.11.1); `--json` since 3.12.1, read
+    /// into rows (`EmbedCheck::lines`), its exit 1 a result.
     Check,
     /// `kludge ask <q> --json` (3.11.1): JSONL, drawn as it comes.
     Ask,
@@ -151,10 +152,26 @@ pub(super) fn run_thread(
     title: &str,
 ) -> Payload {
     let t = Instant::now();
-    let json = kind.json();
+    let check_json = kind == RunKind::Check && args.iter().any(|a| a == "--json");
+    let json = kind.json() || check_json;
     let (code, res) = r.stream(args, input, timeout, Some(cancel), &mut |pipe, b| {
         lock(out).take(pipe, b, json)
     });
+    // A Kludge whose `embeddings check` has no `--json`: the text, asked
+    // again without it.
+    if check_json && res.is_err() && code.is_some() {
+        let said = lock(out).stderr();
+        if parse::needs_newer(&said) && said.contains("--json") {
+            say!("kludge: embeddings check has no --json here; asking for its text");
+            let viewing = lock(out).viewing;
+            *lock(out) = RunOut {
+                viewing,
+                ..RunOut::default()
+            };
+            let text: Vec<String> = args.iter().filter(|a| *a != "--json").cloned().collect();
+            return run_thread(r, &text, input, timeout, cancel, out, kind, title);
+        }
+    }
     let took = t.elapsed();
     let verb = verb_of(args);
     let ms = took.as_millis();
@@ -169,6 +186,25 @@ pub(super) fn run_thread(
         (_, Some(c)) => say!("kludge: {verb} exit {c} in {ms} ms"),
         (_, None) => say!("kludge: {verb} did not run ({ms} ms)"),
     }
+    // The check's answer (exit 0 or 1 alike), and what a running server
+    // is re-embedding (6.8.0 does it by itself: a table, the code index).
+    let checked = if check_json && matches!(res, Ok(()) | Err(Failure::Exit(_))) {
+        let text = String::from_utf8_lossy(&lock(out).json).into_owned();
+        parse::embed_check(&text).ok().map(|c| {
+            let reembed = server_status(r).and_then(|st| {
+                let index = st.index.as_ref().map(|i| format!("code index: {i}…"));
+                let parts: Vec<String> = st
+                    .reembed_line(None, false)
+                    .into_iter()
+                    .chain(index)
+                    .collect();
+                (!parts.is_empty()).then(|| parts.join("; "))
+            });
+            (c, reembed)
+        })
+    } else {
+        None
+    };
     let mut o = lock(out);
     o.flush();
     let secs = format!("{:.1} s", took.as_secs_f64());
@@ -181,6 +217,30 @@ pub(super) fn run_thread(
     };
     o.ok = res.is_ok();
     o.newer = !o.ok && parse::needs_newer(&o.stderr());
+    // Exit 1 with a verdict is the check's answer, not a failure.
+    let mut check_line = None;
+    if let Some((c, reembed)) = &checked {
+        o.ok = true;
+        o.newer = false;
+        o.summary = c.lines(reembed.as_deref());
+        check_line = Some(c.summary());
+    } else if kind == RunKind::Check && !check_json && matches!(res, Err(Failure::Exit(_))) {
+        let text: Vec<&str> = o
+            .lines
+            .iter()
+            .filter(|(e, _)| !*e)
+            .map(|(_, l)| l.as_str())
+            .collect();
+        if let Some(line) = parse::check_text_summary(&text.join("\n")) {
+            o.ok = true;
+            check_line = Some(line);
+        }
+    } else if check_json && res.is_ok() {
+        let msg = "couldn't read Kludge's answer (embeddings check --json)";
+        o.ok = false;
+        o.lines.push((true, msg.to_string()));
+        o.summary = vec![msg.to_string()];
+    }
     let mut token = None;
     let json_out = String::from_utf8_lossy(&o.json).into_owned();
     o.json.clear();
@@ -255,6 +315,8 @@ pub(super) fn run_thread(
         .map(str::to_string);
     let status = if o.newer {
         NEEDS_NEWER.to_string()
+    } else if let Some(line) = check_line {
+        format!("{title}: {line}")
     } else if let Some(line) = said.filter(|_| o.ok || kind == RunKind::Collection) {
         line
     } else if o.ok && matches!(kind, RunKind::Login | RunKind::Logout) {

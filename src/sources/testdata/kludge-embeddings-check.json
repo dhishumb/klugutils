@@ -1,0 +1,35 @@
+{
+  "embedder": {
+    "backend": "ollama",
+    "dim": 768,
+    "model": "nomic-embed-text"
+  },
+  "fix": null,
+  "probe": {
+    "dim": 768,
+    "error": null,
+    "ms": 35,
+    "ok": true
+  },
+  "tables": [
+    {
+      "backend": "ollama",
+      "detail": "",
+      "dim": 768,
+      "model": "nomic-embed-text",
+      "rows": 2,
+      "table": "coder/index/chunks",
+      "verdict": "ok"
+    },
+    {
+      "backend": "ollama",
+      "detail": "",
+      "dim": 768,
+      "model": "nomic-embed-text",
+      "rows": 3,
+      "table": "notes/items",
+      "verdict": "ok"
+    }
+  ],
+  "verdict": "ok"
+}

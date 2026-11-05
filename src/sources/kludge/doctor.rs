@@ -9,12 +9,21 @@
 //! ANSI gone, a line that looks secret masked), stdout's size and, only
 //! for output that holds no secrets, its first 200 bytes; then whether
 //! Pluck's parser reads it. Never a note's or a code chunk's text.
+//!
+//! 3.12.1: `kludge embeddings check` (`--json`, its text from a Kludge
+//! without it) and `kludge server status`, each as one line: the verdict,
+//! the embedder and the tables written by another model; whether the
+//! server runs, its embedder and its re-embed. Never a probe's error,
+//! the store's path or a row.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
 
 use super::super::mask;
-use super::{Bin, EMBED_FIRST, LIST_TIMEOUT, Runner, looks_secret, parse};
+use super::{
+    Bin, CHECK_TIMEOUT, EMBED_FIRST, LIST_TIMEOUT, NEEDS_NEWER, Runner, TOOL, cli, looks_secret,
+    parse,
+};
 use crate::command::Failure;
 
 /// What a call's stdout may show in the report.
@@ -97,7 +106,96 @@ pub fn report_with(runner: Option<&dyn Runner>, bin: Option<&Path>, where_: &str
         out.push('\n');
         out.push_str(&check(runner, args, timeout, show, read));
     }
+    out.push('\n');
+    out.push_str(&embeddings(runner));
+    out.push('\n');
+    out.push_str(&server(runner));
     out
+}
+
+/// `kludge embeddings check --json` (exit 1 on a mismatch is its answer),
+/// or its text from a Kludge without `--json`, as one summary line.
+fn embeddings(r: &dyn Runner) -> String {
+    let mut args: Vec<String> = ["embeddings", "check", "--json"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let mut out = String::new();
+    loop {
+        let t = Instant::now();
+        let (code, res) = cli::answer(&TOOL, r, &args, CHECK_TIMEOUT, None);
+        let ms = t.elapsed().as_millis();
+        out.push_str(&format!("$ kludge {}\n", args.join(" ")));
+        let o = match res {
+            Ok(o) => o,
+            Err(f) => {
+                out.push_str(&not_run(&f, CHECK_TIMEOUT));
+                return out;
+            }
+        };
+        let code = code.map_or("none".to_string(), |c| c.to_string());
+        out.push_str(&format!("  exit {code} in {ms} ms\n"));
+        let json = args.last().is_some_and(|a| a == "--json");
+        let line = if json {
+            parse::embed_check(&o.text).ok().map(|c| c.summary())
+        } else {
+            parse::check_text_summary(&o.text)
+        };
+        if let Some(line) = line {
+            out.push_str(&format!("  embeddings: {line}\n"));
+            return out;
+        }
+        if json && cli::needs_newer(&o.stderr) && o.stderr.contains("--json") {
+            // No `--json` in this Kludge: its text.
+            args.pop();
+            continue;
+        }
+        let err = stderr_text(&o.stderr);
+        if cli::needs_newer(&o.stderr) {
+            out.push_str(&format!("  embeddings: {NEEDS_NEWER}\n"));
+        } else if !err.is_empty() {
+            out.push_str(&format!("  stderr: {err}\n"));
+        }
+        out.push_str(&format!(
+            "  Pluck reads it: NO ({} bytes on stdout)\n",
+            o.text.len()
+        ));
+        return out;
+    }
+}
+
+/// `kludge server status`: whether it runs, its embedder, its re-embed.
+fn server(r: &dyn Runner) -> String {
+    let args = vec!["server".to_string(), "status".to_string()];
+    let t = Instant::now();
+    let (code, res) = cli::answer(&TOOL, r, &args, LIST_TIMEOUT, None);
+    let ms = t.elapsed().as_millis();
+    let mut out = "$ kludge server status\n".to_string();
+    match res {
+        Ok(o) => {
+            let code = code.map_or("none".to_string(), |c| c.to_string());
+            out.push_str(&format!("  exit {code} in {ms} ms\n"));
+            out.push_str(&format!(
+                "  server: {}\n",
+                parse::server_status(&o.text).summary()
+            ));
+        }
+        Err(f) => out.push_str(&not_run(&f, LIST_TIMEOUT)),
+    }
+    out
+}
+
+/// A call that did not run to an end, as `check` words it.
+fn not_run(f: &Failure, timeout: Duration) -> String {
+    match f {
+        Failure::TimedOut => format!(
+            "  no answer in {} s (timed out; Pluck gives it that long)\n",
+            timeout.as_secs()
+        ),
+        Failure::Cancelled => "  cancelled\n".into(),
+        Failure::Spawn(e) => format!("  did not start: {e}\n"),
+        Failure::Exit(e) => format!("  failed: {}\n", stderr_text(e)),
+    }
 }
 
 /// The report from inside the daemon (its env is launchd's).
@@ -273,7 +371,7 @@ mod tests {
             r.contains("$ kludge kg search test --k 20 --json\n  did not start: "),
             "{r}"
         );
-        assert_eq!(r.matches("did not start").count(), 5);
+        assert_eq!(r.matches("did not start").count(), 7);
         assert!(r.contains("\n  PATH="));
         let none = report(None, "in a test");
         assert!(none.contains("kludge: not found"));

@@ -1,0 +1,9 @@
+kludge server: running (pid 4242, kludge 6.8.0, protocol v18)
+  sessions: 0 attached, 0 detached
+  embeddings: ollama nomic-embed-text (dim unknown), remote
+    notes/items  404 rows  2048-dim  llama3.2:1b  MISMATCH - queued
+  threads: 12
+  store: /tmp/pluck-scratch/home/.kludge/kludge.db (27581856 bytes)
+  index: up to date (1 root)
+  llm: not loaded
+no kludge sessions running

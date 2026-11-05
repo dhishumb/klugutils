@@ -1,9 +1,1 @@
-kludge: search failed: bundled embedder init: missing /home/fake/.kludge/models/bge-small-en-v1.5/model.onnx; run kludge fetch-models
-Error: 
-   0: [91mkg: failed - see above[0m
-
-Location:
-   [35mcrates/kludge-core/src/kg_cmd.rs[0m:[35m177[0m
-
-Backtrace omitted. Run with RUST_BACKTRACE=1 environment variable to display it.
-Run with RUST_BACKTRACE=full to include source snippets.
+notes search --related: embeddings unavailable: bundled embedder init: missing /tmp/pluck-scratch/home/.kludge/models/bge-small-en-v1.5/model.onnx; run `kludge fetch-models` or drop the bundle into /tmp/pluck-scratch/home/.kludge/models/bge-small-en-v1.5

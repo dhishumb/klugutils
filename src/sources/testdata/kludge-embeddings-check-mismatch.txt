@@ -1,0 +1,6 @@
+embedder: ollama llama3.2:1b (2048-dim)
+probe: ok, 2048-dim, 1925 ms
+coder/index/chunks  2 rows  768-dim  nomic-embed-text  MISMATCH - written by ollama nomic-embed-text at 768-dim, the active model makes 2048
+notes/items  3 rows  768-dim  nomic-embed-text  MISMATCH - written by ollama nomic-embed-text at 768-dim, the active model makes 2048
+verdict: MISMATCH - tables written by another model: coder/index/chunks, notes/items
+fix: start or restart the server (kludge server restart): it re-embeds them by itself - kludge server status shows the progress

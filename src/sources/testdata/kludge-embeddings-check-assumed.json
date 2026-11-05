@@ -1,0 +1,35 @@
+{
+  "embedder": {
+    "backend": "bundled",
+    "dim": 384,
+    "model": "bge-small-en-v1.5"
+  },
+  "fix": "start or restart the server (kludge server restart): it re-embeds them by itself - kludge server status shows the progress",
+  "probe": {
+    "dim": 384,
+    "error": null,
+    "ms": 412,
+    "ok": true
+  },
+  "tables": [
+    {
+      "backend": null,
+      "detail": "no record of its model; same dimension, assumed",
+      "dim": 384,
+      "model": null,
+      "rows": 12,
+      "table": "coder/index/chunks",
+      "verdict": "ok"
+    },
+    {
+      "backend": null,
+      "detail": "written by an unknown model at 768-dim, the active model makes 384",
+      "dim": 768,
+      "model": null,
+      "rows": 3,
+      "table": "notes/items",
+      "verdict": "mismatch"
+    }
+  ],
+  "verdict": "mismatch"
+}

@@ -42,7 +42,7 @@ use super::cli::{self, Armed, Bin, Runner, Tool};
 use super::env::{EnvEntry, Envs, KeyEdit, KeyEditor};
 use super::{Action, Body, Detail, RunState, Source, SourceId, Span, Waker};
 use crate::app::Row;
-use crate::command::{self, Pipe};
+use crate::command;
 use crate::platform::MOD_LABEL;
 use launch::{Run, RunKind, RunOut, lock, run_tag, run_thread};
 pub use parse::NEEDS_NEWER;
@@ -673,30 +673,19 @@ fn read<T>(args: &[String], r: Result<T, String>) -> Result<T, String> {
 /// A call whose answer is on stdout also when it exits 1 (`lint --json`
 /// with errors): logged like `call`; Err for any other failure.
 fn call_stdout(r: &dyn Runner, args: &[String], timeout: Duration) -> Result<String, String> {
-    let t = Instant::now();
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let (code, res) = r.stream(args, None, timeout, None, &mut |pipe, b| match pipe {
-        Pipe::Out => out.extend_from_slice(b),
-        Pipe::Err => err.extend_from_slice(b),
-    });
-    let stdout = String::from_utf8_lossy(&out).into_owned();
-    let stderr = String::from_utf8_lossy(&err).into_owned();
-    let answered = matches!(code, Some(0 | 1)) && !stdout.trim().is_empty();
-    let r = match res {
-        Err(command::Failure::Exit(_)) if answered => Ok(command::Output {
-            text: stdout,
-            truncated: false,
-            stderr,
-        }),
-        Err(command::Failure::Exit(_)) => Err(command::Failure::Exit(stderr)),
-        Err(f) => Err(f),
-        Ok(()) => Ok(command::Output {
-            text: stdout,
-            truncated: false,
-            stderr,
-        }),
-    };
-    cli::reported(&TOOL, args, timeout, t, code, r).map(|o| o.text)
+    let (code, res) = cli::answer(&TOOL, r, args, timeout, None);
+    let o = res.map_err(|f| cli::failure_text(&TOOL, args, timeout, code, f))?;
+    match code {
+        Some(0) => Ok(o.text),
+        Some(1) if !o.text.trim().is_empty() => Ok(o.text),
+        _ => Err(cli::failure_text(
+            &TOOL,
+            args,
+            timeout,
+            code,
+            command::Failure::Exit(o.stderr),
+        )),
+    }
 }
 
 fn s(v: &[&str]) -> Vec<String> {
