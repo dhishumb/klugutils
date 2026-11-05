@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [1.16.0] — 2026-11-04
+
 ### Added
 
 - Saved passwords. Ermine had no password manager: every sign-in was typed, or filled
