@@ -6,6 +6,10 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [6.12.0] — 2026-11-04
+
+Upgrading: `git fetch --tags && git checkout v6.12.0 && ./scripts/install.sh --upgrade && kludge server restart`.
+
 ### Added
 
 - `kludge ask --dry-run [--json] ["<question>"]`: what an ask would use,
