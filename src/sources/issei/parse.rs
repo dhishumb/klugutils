@@ -1,5 +1,7 @@
 //! Issei's CLI output (1.4.0's program contract, measured with 1.5.0 on
-//! 2026-11-04) turned into rows, details and run lines. Every parser is
+//! 2026-11-04; 1.6.x's `restore --dry-run --json`, `env set | unset
+//! --json` and `stopping` reasons measured with 1.6.1 on 2026-11-04)
+//! turned into rows, details and run lines. Every parser is
 //! pure; the fixtures under `../testdata/issei-*` are real output from a
 //! scratch store (`ISSEI_HOME`, `HOME` in a scratch dir) holding two fake
 //! projects with fake values, the scratch path replaced by
@@ -21,6 +23,15 @@ use crate::sources::env::EnvEntry;
 pub const NEWEST_NEEDED: (u32, u32, u32) = (1, 4, 0);
 /// What an older Issei's usage error (or `--version`) turns into.
 pub const NEEDS_NEWER: &str = "needs a newer Issei (1.4.0 or later)";
+/// The first Issei whose `restore` knows a run's owner (skips a run whose
+/// issei is alive), has `--dry-run --json`, and answers `env set | unset
+/// --json`.
+pub const OWNER_AWARE: (u32, u32, u32) = (1, 6, 0);
+/// The first with `restore --run <ID>`.
+pub const RESTORE_BY_RUN: (u32, u32, u32) = (1, 6, 1);
+/// What an Issei without `restore --dry-run` turns into on the Restore row.
+pub const RESTORE_NEWER: &str =
+    "needs a newer Issei (1.6.0 or later) to list what it would restore";
 /// What a secret value is until revealed (Issei's own mask).
 pub const ISSEI_MASK: &str = "********";
 /// The envs, in Issei's order.
@@ -235,6 +246,312 @@ pub fn said(stdout: &str) -> Option<String> {
         .map(str::trim)
         .rfind(|l| !l.is_empty())
         .map(str::to_string)
+}
+
+/// `env set --json` (1.6.0): `{project, app, env, key, action, secret}`,
+/// as the line the text answer prints (`demo-shop/demo-api qa K:
+/// created`, `…: set (secret)`). None when it is not that shape.
+pub fn set_said(json: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let s = |k: &str| v[k].as_str().map(str::to_string);
+    Some(format!(
+        "{}/{} {} {}: {}{}",
+        s("project")?,
+        s("app")?,
+        s("env")?,
+        s("key")?,
+        s("action")?,
+        if v["secret"].as_bool() == Some(true) {
+            " (secret)"
+        } else {
+            ""
+        }
+    ))
+}
+
+/// `env unset --json` (1.6.0): `{project, app, env, removed: [K, …]}`, as
+/// the text answer's line (`demo-shop/demo-api qa: removed K1 K2`).
+pub fn unset_said(json: &str) -> Option<String> {
+    let v: Value = serde_json::from_str(json).ok()?;
+    let s = |k: &str| v[k].as_str().map(str::to_string);
+    let removed: Vec<&str> = v["removed"]
+        .as_array()?
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    Some(format!(
+        "{}/{} {}: removed {}",
+        s("project")?,
+        s("app")?,
+        s("env")?,
+        removed.join(" ")
+    ))
+}
+
+/// `restore [--dry-run] [--run ID …] --json` (1.6.0): what it did or
+/// would do, run by run.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct RestorePlan {
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub restored: u64,
+    #[serde(default)]
+    pub stopped: u64,
+    #[serde(default)]
+    pub skipped: u64,
+    #[serde(default)]
+    pub errors: Vec<String>,
+    #[serde(default)]
+    pub runs: Vec<OpenRun>,
+}
+
+/// A run that never ended (`runs` without `ended_at`).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct OpenRun {
+    pub run: u64,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub started_at: String,
+    /// The issei that ran it; None for a row written before 1.6.0.
+    #[serde(default)]
+    pub owner: Option<Owner>,
+    /// `restore` or `skip` (its issei is alive).
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub files: Vec<RunFile>,
+    #[serde(default)]
+    pub apps: Vec<RunApp>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Owner {
+    pub pid: u64,
+    pub alive: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct RunFile {
+    pub target: String,
+    #[serde(default)]
+    pub backup: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct RunApp {
+    pub app: String,
+    #[serde(default)]
+    pub pid: u64,
+    #[serde(default)]
+    pub program: String,
+    #[serde(default)]
+    pub running: bool,
+}
+
+pub fn restore_plan(json: &str) -> Result<RestorePlan, String> {
+    serde_json::from_str(json).map_err(|e| format!("restore: {e}"))
+}
+
+/// `n thing(s)` in words: `1 file`, `2 files`.
+fn count(n: usize, one: &str) -> String {
+    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+}
+
+impl OpenRun {
+    /// It would be restored (its issei is gone, or none was recorded).
+    pub fn restorable(&self) -> bool {
+        self.action == "restore"
+    }
+
+    /// Restorable, and its issei is known to be gone: what a restore at
+    /// daemon start may act on. A run with no owner (written before
+    /// 1.6.0) could be a launch running now, so never.
+    pub fn crashed(&self) -> bool {
+        self.restorable() && self.owner.as_ref().is_some_and(|o| !o.alive)
+    }
+
+    /// `owner dead (pid 4569)`, `owner alive (pid 5357)`, `owner unknown`.
+    pub fn owner_words(&self) -> String {
+        match &self.owner {
+            Some(o) if o.alive => format!("owner alive (pid {})", o.pid),
+            Some(o) => format!("owner dead (pid {})", o.pid),
+            None => "owner unknown".into(),
+        }
+    }
+
+    /// The row: `run 2 · demo-web`.
+    pub fn title(&self) -> String {
+        format!(
+            "run {} · {}",
+            self.run,
+            self.project.as_deref().unwrap_or("(project removed)")
+        )
+    }
+
+    /// The row's hint: `started 2026-11-05 02:27 · owner dead (pid 4569) ·
+    /// 1 file · 1 app (0 running)`.
+    pub fn hint(&self) -> String {
+        let running = self.apps.iter().filter(|a| a.running).count();
+        format!(
+            "started {} · {} · {} · {} ({running} running)",
+            started(&self.started_at),
+            self.owner_words(),
+            count(self.files.len(), "file"),
+            count(self.apps.len(), "app"),
+        )
+    }
+
+    /// Its detail: what `restore` would do with it, the files and apps.
+    pub fn text(&self, home: Option<&std::path::Path>) -> String {
+        let what = match (self.restorable(), &self.owner) {
+            (false, _) => "skip: its issei is still running it (a launch in Issei's TUI, a \
+                           terminal, or Pluck)"
+                .to_string(),
+            (true, Some(_)) => "restore: its issei is gone".into(),
+            (true, None) => "restore: no owner was recorded (a run from before Issei 1.6.0). \
+                             If it is a launch running now, a restore stops it too"
+                .into(),
+        };
+        let mut t = format!(
+            "{}\n\n\
+             started     {}\n\
+             owner       {}\n\
+             action      {what}\n",
+            self.title(),
+            self.started_at,
+            self.owner_words(),
+        );
+        if self.files.is_empty() {
+            t.push_str("files       none\n");
+        }
+        for (i, f) in self.files.iter().enumerate() {
+            t.push_str(&format!(
+                "{}{}  ← {}\n",
+                if i == 0 {
+                    "files       "
+                } else {
+                    "            "
+                },
+                tilde(&f.target, home),
+                f.backup
+                    .as_deref()
+                    .map_or("(no backup: removed)".into(), |b| tilde(b, home)),
+            ));
+        }
+        if self.apps.is_empty() {
+            t.push_str("apps        none\n");
+        }
+        for (i, a) in self.apps.iter().enumerate() {
+            t.push_str(&format!(
+                "{}{}  {} pid {}  {}\n",
+                if i == 0 {
+                    "apps        "
+                } else {
+                    "            "
+                },
+                a.app,
+                a.program,
+                a.pid,
+                if a.running { "running" } else { "not running" }
+            ));
+        }
+        t
+    }
+}
+
+/// `2026-11-05T02:27:42Z` as `2026-11-05 02:27` (UTC, as Issei stores it).
+fn started(stamp: &str) -> String {
+    match stamp.split_once('T') {
+        Some((d, t)) if t.len() >= 5 => format!("{d} {}", &t[..5]),
+        _ => stamp.to_string(),
+    }
+}
+
+impl RestorePlan {
+    /// The runs a restore at daemon start may act on (`OpenRun::crashed`).
+    pub fn crashed(&self) -> Vec<u64> {
+        self.runs
+            .iter()
+            .filter(|r| r.crashed())
+            .map(|r| r.run)
+            .collect()
+    }
+
+    /// Restorable runs with no owner recorded (left to the Restore row).
+    pub fn ownerless(&self) -> usize {
+        self.runs
+            .iter()
+            .filter(|r| r.restorable() && r.owner.is_none())
+            .count()
+    }
+
+    /// The runs a restore would act on.
+    pub fn restorable(&self) -> Vec<u64> {
+        self.runs
+            .iter()
+            .filter(|r| r.restorable())
+            .map(|r| r.run)
+            .collect()
+    }
+
+    /// Issei's own summary line: `restored 1 file(s), stopped 0 app(s)`,
+    /// `, skipped 1 run(s) still running` when some were, `nothing to
+    /// restore` when no run was open. Errors are their own lines
+    /// (`lines`), and never go in the log.
+    pub fn summary(&self) -> String {
+        if self.runs.is_empty() && self.errors.is_empty() {
+            return "nothing to restore".into();
+        }
+        let (did, files, apps) = if self.dry_run {
+            ("would restore", "file(s), stop", "app(s)")
+        } else {
+            ("restored", "file(s), stopped", "app(s)")
+        };
+        let mut t = format!("{did} {} {files} {} {apps}", self.restored, self.stopped);
+        if self.skipped > 0 {
+            t.push_str(&format!(", skipped {} run(s) still running", self.skipped));
+        }
+        if !self.errors.is_empty() {
+            t.push_str(&format!(", {}", count(self.errors.len(), "error")));
+        }
+        t
+    }
+
+    /// A run view: each run's line (`run 2 · demo-web  restored`, `run 3
+    /// · demo-shop  skipped: its issei (pid 5357) is still running`), the
+    /// summary, then each error on its own line.
+    pub fn lines(&self) -> Vec<(String, bool)> {
+        let mut v: Vec<(String, bool)> = self
+            .runs
+            .iter()
+            .map(|r| {
+                let what = match (&r.owner, r.restorable(), self.dry_run) {
+                    (Some(o), false, _) => {
+                        format!("skipped: its issei (pid {}) is still running", o.pid)
+                    }
+                    (None, false, _) => "skipped: still running".into(),
+                    (_, true, true) => format!(
+                        "would restore: {}, {}",
+                        count(r.files.len(), "file"),
+                        count(r.apps.len(), "app")
+                    ),
+                    (_, true, false) => format!(
+                        "restored: {}, {}",
+                        count(r.files.len(), "file"),
+                        count(r.apps.len(), "app")
+                    ),
+                };
+                (format!("{}  {what}", r.title()), !r.restorable())
+            })
+            .collect();
+        v.push((self.summary(), false));
+        for e in &self.errors {
+            v.push((format!("error  {}", super::super::cli::one_line(e)), false));
+        }
+        v
+    }
 }
 
 /// One saved run profile of `profile list --json`.
@@ -691,6 +1008,18 @@ pub fn restored_words(n: u64) -> String {
     }
 }
 
+/// `stopping.signal` (1.6.0: SIGINT, SIGTERM, SIGHUP, `parent exited`,
+/// `stdout closed`) as a run line.
+pub fn stopping_words(signal: &str) -> String {
+    match signal {
+        "SIGINT" => "stopping (SIGINT, Ctrl+C)".into(),
+        "SIGHUP" => "stopping (SIGHUP: its terminal went away)".into(),
+        "parent exited" => "stopping: the process that started it exited".into(),
+        "stdout closed" => "stopping: nothing reads its output any more".into(),
+        s => format!("stopping ({s})"),
+    }
+}
+
 /// What a run line of `event` reads as: its text and whether it is dim
 /// (`w`: the app column's width).
 pub fn event_line(ev: &Event, w: usize) -> (String, bool) {
@@ -762,7 +1091,7 @@ pub fn event_line(ev: &Event, w: usize) -> (String, bool) {
             ),
             reason == "stopped",
         ),
-        Event::Stopping { signal } => (format!("stopping ({signal})"), true),
+        Event::Stopping { signal } => (stopping_words(signal), true),
         Event::LaunchJson { path } => (format!("wrote {path}"), true),
         Event::Down { restored, errors } => (
             format!(
@@ -792,6 +1121,11 @@ mod tests {
     const LINT: &str = include_str!("../testdata/issei-lint.json");
     const DOCTOR: &str = include_str!("../testdata/issei-doctor.json");
     const LAUNCH: &str = include_str!("../testdata/issei-launch.jsonl");
+    const RESTORE_DRY: &str = include_str!("../testdata/issei-restore-dry.json");
+    const RESTORE_OWNERLESS: &str = include_str!("../testdata/issei-restore-dry-ownerless.json");
+    const RESTORE_NONE: &str = include_str!("../testdata/issei-restore-none.json");
+    const ENV_SET: &str = include_str!("../testdata/issei-env-set.json");
+    const ENV_UNSET: &str = include_str!("../testdata/issei-env-unset.json");
 
     #[test]
     fn the_version_is_read_from_its_line() {
@@ -902,5 +1236,104 @@ mod tests {
             Some(Event::Other("bloom".into()))
         );
         assert_eq!(restored_words(2), "2 files restored");
+    }
+
+    #[test]
+    fn a_dry_run_tells_crashed_runs_from_live_and_ownerless_ones() {
+        let p = restore_plan(RESTORE_DRY).unwrap();
+        assert!(p.dry_run);
+        assert_eq!(
+            (p.crashed(), p.restorable(), p.ownerless()),
+            (vec![1], vec![1], 0)
+        );
+        assert_eq!(p.runs[0].owner_words(), "owner dead (pid 4569)");
+        assert_eq!(p.runs[1].owner_words(), "owner alive (pid 4646)");
+        assert_eq!(p.runs[0].title(), "run 1 · demo-web");
+        assert_eq!(
+            p.summary(),
+            "would restore 1 file(s), stop 0 app(s), skipped 1 run(s) still running"
+        );
+        let o = restore_plan(RESTORE_OWNERLESS).unwrap();
+        assert_eq!(
+            (o.crashed(), o.restorable(), o.ownerless()),
+            (vec![], vec![4], 1)
+        );
+        assert_eq!(o.runs[1].owner_words(), "owner unknown");
+        let none = restore_plan(RESTORE_NONE).unwrap();
+        assert_eq!(none.summary(), "nothing to restore");
+    }
+
+    #[test]
+    fn a_restores_errors_are_their_own_lines_and_never_in_the_summary() {
+        // The shape of 1.6.0's answer; the errors' words are made up (none
+        // came on the scratch store, `Asked of Issei` in the plan).
+        let p = restore_plan(
+            r#"{"dry_run": false, "restored": 1, "stopped": 2, "skipped": 1,
+                "errors": ["put back /x/.env: permission denied", "stop pid 9: gone"],
+                "runs": [{"run": 4, "project": null, "started_at": "2026-11-05T02:28:13Z",
+                          "owner": null, "action": "restore",
+                          "files": [{"target": "/x/.env", "backup": null}],
+                          "apps": [{"app": "api", "pid": 9, "program": "npm",
+                                    "running": true}]}]}"#,
+        )
+        .unwrap();
+        let s = p.summary();
+        assert_eq!(
+            s,
+            "restored 1 file(s), stopped 2 app(s), skipped 1 run(s) still running, 2 errors"
+        );
+        assert!(!s.contains("/x"), "the summary is what the log gets");
+        let lines: Vec<String> = p.lines().into_iter().map(|l| l.0).collect();
+        assert_eq!(
+            lines,
+            [
+                "run 4 · (project removed)  restored: 1 file, 1 app",
+                s.as_str(),
+                "error  put back /x/.env: permission denied",
+                "error  stop pid 9: gone",
+            ]
+        );
+        let t = p.runs[0].text(None);
+        assert!(
+            t.contains("files       /x/.env  ← (no backup: removed)"),
+            "{t}"
+        );
+        assert!(t.contains("action      restore: no owner was recorded"));
+        assert!(p.runs[0].hint().ends_with("1 file · 1 app (1 running)"));
+    }
+
+    #[test]
+    fn env_set_and_unset_json_read_as_their_text_lines() {
+        assert_eq!(
+            set_said(ENV_SET).as_deref(),
+            Some("demo-shop/demo-api qa BRAND_NEW_KEY: set (secret)")
+        );
+        assert_eq!(
+            unset_said(ENV_UNSET).as_deref(),
+            Some("demo-shop/demo-api dev: removed K1 K2")
+        );
+        assert_eq!(set_said("demo-shop/demo-api qa K: set"), None);
+    }
+
+    #[test]
+    fn why_a_launch_stops_reads_in_words() {
+        let line = |sig: &str| {
+            event_line(
+                &event(&format!(r#"{{"type":"stopping","signal":"{sig}"}}"#)).unwrap(),
+                3,
+            )
+            .0
+        };
+        assert_eq!(line("SIGTERM"), "stopping (SIGTERM)");
+        assert_eq!(line("SIGINT"), "stopping (SIGINT, Ctrl+C)");
+        assert_eq!(line("SIGHUP"), "stopping (SIGHUP: its terminal went away)");
+        assert_eq!(
+            line("parent exited"),
+            "stopping: the process that started it exited"
+        );
+        assert_eq!(
+            line("stdout closed"),
+            "stopping: nothing reads its output any more"
+        );
     }
 }

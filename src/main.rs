@@ -162,8 +162,16 @@ fn run_daemon() {
     launchagent::sync_on_startup();
     // An Issei launch is the daemon's child: launchd's SIGTERM (logout,
     // `pluck daemon restart`) stops it first, so its .env files go back.
-    if sources::issei::detect().is_some() {
+    if let Some(issei) = sources::issei::detect() {
         sources::issei::launch::install_term_handler();
+        // What a killed launch left (Issei 1.6.0 knows which runs' issei
+        // is gone), off the UI thread. A scratch, isolated daemon only
+        // touches a store `ISSEI_HOME` names, never the user's.
+        if store::isolated() && std::env::var_os("ISSEI_HOME").is_none_or(|v| v.is_empty()) {
+            say!("issei: at start: isolated, no ISSEI_HOME: no restore");
+        } else {
+            sources::issei::restore::at_start(issei);
+        }
     }
     // The synthesized paste keystroke needs the Accessibility grant. When
     // that mode is on, ask now (the system dialog) rather than silently

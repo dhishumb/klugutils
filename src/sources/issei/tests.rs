@@ -22,6 +22,14 @@ const LAUNCH_FAIL: &str = include_str!("../testdata/issei-launch-fail.jsonl");
 const LAUNCH_WARN: &str = include_str!("../testdata/issei-launch-warn.jsonl");
 const LAUNCH_WARN_ERR: &str = include_str!("../testdata/issei-launch-warn.txt");
 const UNKNOWN_VERB: &str = include_str!("../testdata/issei-unknown-verb.txt");
+const UNKNOWN_FLAG: &str = include_str!("../testdata/issei-unknown-flag.txt");
+const RESTORE_DRY: &str = include_str!("../testdata/issei-restore-dry.json");
+const RESTORE_DRY_OWNERLESS: &str = include_str!("../testdata/issei-restore-dry-ownerless.json");
+const RESTORE_NONE: &str = include_str!("../testdata/issei-restore-none.json");
+const RESTORE_RUN: &str = include_str!("../testdata/issei-restore-run.json");
+const RESTORE_NO_RUN: &str = include_str!("../testdata/issei-restore-no-run.txt");
+const ENV_SET: &str = include_str!("../testdata/issei-env-set.json");
+const ENV_UNSET: &str = include_str!("../testdata/issei-env-unset.json");
 
 /// Answers by the call's first words; records every call, what went to
 /// stdin and a launch's environment. `old`: an Issei that knows none of
@@ -36,6 +44,12 @@ pub struct Fake {
     pub version: &'static str,
     /// `lint` answers clean.
     pub clean: std::sync::atomic::AtomicBool,
+    /// What `restore --dry-run --json` answers (1.6.0 and later;
+    /// `UNKNOWN_FLAG`: clap's usage error).
+    pub dry: Mutex<&'static str>,
+    /// The next `restore --json` answers 1.6.1's `no open run` (the run
+    /// closed after the dry run).
+    pub closed: AtomicBool,
 }
 
 fn out(code: i32, text: &str) -> (Option<i32>, Result<Output, Failure>) {
@@ -121,6 +135,8 @@ impl Runner for Fake {
                 out(0, &env_rows(json, &a))
             }
             ["env", "show", slug, ..] => fail(1, &format!("issei: no project `{slug}`\n")),
+            ["env", "set", ..] if a.contains(&"--json") => out(0, ENV_SET),
+            ["env", "unset", ..] if a.contains(&"--json") => out(0, ENV_UNSET),
             ["env", "set", slug, app, env, key, ..] => {
                 let known = ENV_SHOW.contains(&format!("\"{key}\""));
                 let secret = if a.contains(&"--secret") {
@@ -145,6 +161,25 @@ impl Runner for Fake {
                 }
             }
             ["restore"] => out(0, "nothing to restore\n"),
+            // 1.5.0 has no `--dry-run`: clap's usage error.
+            ["restore", ..] if parse::version(self.version) < Some(OWNER_AWARE) => {
+                fail(2, UNKNOWN_FLAG)
+            }
+            ["restore", "--dry-run", "--json", ..] => {
+                let d = *self.dry.lock().unwrap();
+                if d == UNKNOWN_FLAG {
+                    fail(2, d)
+                } else {
+                    out(0, d)
+                }
+            }
+            ["restore", ..] if a.contains(&"--json") => {
+                if self.closed.swap(false, Ordering::Relaxed) {
+                    fail(1, RESTORE_NO_RUN)
+                } else {
+                    out(0, RESTORE_RUN)
+                }
+            }
             _ => fail(2, UNKNOWN_VERB),
         }
     }
@@ -206,7 +241,7 @@ pub fn fake_issei(old: bool) -> (IsseiSource, Arc<Fake>) {
     )
 }
 
-fn fake_with(old: bool, version: &'static str) -> (IsseiSource, Arc<Fake>) {
+pub fn fake_with(old: bool, version: &'static str) -> (IsseiSource, Arc<Fake>) {
     let f = Arc::new(Fake {
         calls: Mutex::new(Vec::new()),
         inputs: Mutex::new(Vec::new()),
@@ -214,6 +249,8 @@ fn fake_with(old: bool, version: &'static str) -> (IsseiSource, Arc<Fake>) {
         old,
         version,
         clean: AtomicBool::new(false),
+        dry: Mutex::new(RESTORE_DRY),
+        closed: AtomicBool::new(false),
     });
     let mut k = IsseiSource::with_runner(f.clone(), PathBuf::from("/x/issei"));
     k.home = Some(PathBuf::from("/Users/me"));
@@ -858,6 +895,287 @@ fn restore_runs_on_a_second_press_and_never_beside_a_launch_of_ours() {
     status_soon(&mut k);
 }
 
+/// Issei 1.6.1 (`restore --run`), its Restore level loaded.
+fn restore_level_161(dry: &'static str) -> (IsseiSource, Arc<Fake>, Vec<Row>) {
+    let (mut k, f) = fake_with(false, "issei 1.6.1\n");
+    *f.dry.lock().unwrap() = dry;
+    let run = level(&mut k, &[2]);
+    assert_eq!(texts(&run)[4], "Restore after a crash");
+    let rows = level(&mut k, &[2, 4]);
+    (k, f, rows)
+}
+
+fn dry_runs(f: &Fake) -> usize {
+    calls(f)
+        .iter()
+        .filter(|c| c[..] == ["restore", "--dry-run", "--json"])
+        .count()
+}
+
+#[test]
+fn restore_lists_the_open_runs_then_restores_those_by_id_on_a_second_press() {
+    let (mut k, f, rows) = restore_level_161(RESTORE_DRY);
+    assert_eq!(
+        texts(&rows),
+        ["run 1 · demo-web", "run 2 · demo-shop", "Restore 1 run"]
+    );
+    assert_eq!(
+        hint_of(&rows[0]),
+        "started 2026-11-05 02:27 · owner dead (pid 4569) · 1 file · 1 app (0 running)"
+    );
+    assert_eq!(
+        hint_of(&rows[1]),
+        "started 2026-11-05 02:27 · owner alive (pid 4646) · 1 file · 1 app (0 running)"
+    );
+    assert_eq!(
+        rows.iter().map(tag_of).collect::<Vec<_>>(),
+        ["restore", "skip", ""]
+    );
+    assert_eq!(
+        hint_of(&rows[2]),
+        "issei restore --run 1: stops their apps, puts their .env files back"
+    );
+    // The Run level's row counts the open runs.
+    assert_eq!(tag_of(&k.rows_at(&[2], 0, "")[4]), "2");
+    // Enter on a run: what it holds, with `~`.
+    let Action::Detail(id) = k.activate(&rows[1]) else {
+        panic!("Enter shows the run")
+    };
+    let t = detail_text(&mut k, id);
+    assert!(t.starts_with("run 2 · demo-shop\n"), "{t}");
+    assert!(t.contains("owner       owner alive (pid 4646)"), "{t}");
+    assert!(t.contains("action      skip: its issei is still running it"));
+    assert!(
+        t.contains("files       ~/src/demo-shop/api/.env  ← ~/src/demo-shop/api/.env.issei.bak")
+    );
+    assert!(t.contains("apps        demo-api  npm pid 4663  not running"));
+    // A second press restores exactly the run listed.
+    assert_eq!(k.keys(&rows[2])[0], "Enter restore (twice)");
+    assert_eq!(start(&mut k, &rows[2]), None);
+    assert!(
+        k.take_status()
+            .unwrap()
+            .starts_with("Enter again within 3 s: restores the runs listed")
+    );
+    assert!(!calls(&f).iter().any(|c| c.contains(&"--run".to_string())));
+    let before = dry_runs(&f);
+    let id = start(&mut k, &rows[2]).unwrap();
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("issei restore --run 1: restored 1 file(s), stopped 0 app(s)")
+    );
+    assert!(called(&f, &["restore", "--run", "1", "--json"]));
+    assert_eq!(k.detail(id).unwrap().title, "issei restore --run 1");
+    let v = view_text(&k, id);
+    assert!(
+        v.starts_with(
+            "run 2 · demo-shop  restored: 1 file, 1 app\nrestored 1 file(s), stopped 0 app(s)\n"
+        ),
+        "{v}"
+    );
+    // The list is read again.
+    level(&mut k, &[2, 4]);
+    assert_eq!(dry_runs(&f), before + 1);
+}
+
+#[test]
+fn a_run_that_closed_after_the_dry_run_is_no_failure() {
+    let (mut k, f, rows) = restore_level_161(RESTORE_DRY);
+    f.closed.store(true, Ordering::Relaxed);
+    let before = dry_runs(&f);
+    start(&mut k, &rows[2]);
+    k.take_status();
+    let id = start(&mut k, &rows[2]).unwrap();
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("issei restore --run 1: those runs had closed already; the list is read again")
+    );
+    match k.detail(id).map(|d| d.body) {
+        Some(Body::Rich {
+            run: Some(RunState::Done(e)),
+            ..
+        }) => assert_eq!(e, "closed meanwhile · nothing to do"),
+        other => panic!("{other:?}"),
+    }
+    level(&mut k, &[2, 4]);
+    assert_eq!(dry_runs(&f), before + 1, "the dry run once more");
+}
+
+#[test]
+fn restore_lists_nothing_open_and_stays_refused_beside_a_launch_of_ours() {
+    let (mut k, f, rows) = restore_level_161(RESTORE_NONE);
+    assert_eq!(texts(&rows), ["(nothing to restore: no run was left open)"]);
+    *f.dry.lock().unwrap() = RESTORE_DRY;
+    k.reload(&[2, 4]);
+    let rows = level(&mut k, &[2, 4]);
+    let launches = level(&mut k, &[2, 2]);
+    let lid = start(&mut k, &launches[0]).unwrap();
+    assert_eq!(start(&mut k, &rows[2]), None);
+    assert_eq!(
+        k.take_status().as_deref(),
+        Some("a launch runs here: stop it first (Ctrl+k in its view)")
+    );
+    k.stop(lid);
+    status_soon(&mut k);
+}
+
+#[test]
+fn with_issei_1_6_0_restore_has_no_run_ids_and_warns_of_an_ownerless_run() {
+    let (mut k, f) = fake_with(false, "issei 1.6.0\n");
+    *f.dry.lock().unwrap() = RESTORE_DRY_OWNERLESS;
+    level(&mut k, &[2]);
+    let rows = level(&mut k, &[2, 4]);
+    assert_eq!(
+        texts(&rows),
+        ["run 3 · demo-shop", "run 4 · demo-web", "Restore 1 run"]
+    );
+    assert!(hint_of(&rows[1]).contains("owner unknown"));
+    assert_eq!(
+        hint_of(&rows[2]),
+        "issei restore: stops their apps, puts their .env files back · 1 with no owner \
+         recorded: if it is a launch running now, it is stopped too"
+    );
+    start(&mut k, &rows[2]);
+    k.take_status();
+    start(&mut k, &rows[2]).unwrap();
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("issei restore: restored 1 file(s), stopped 0 app(s)")
+    );
+    assert!(called(&f, &["restore", "--json"]));
+}
+
+#[test]
+fn before_1_6_0_restore_is_one_row_and_a_usage_error_says_what_it_needs() {
+    // 1.5.0: the 3.12.0 row (Enter twice runs `issei restore`).
+    let (mut old, f) = fake();
+    let run = level(&mut old, &[2]);
+    assert_eq!(old.keys(&run[4])[0], "Enter restore (twice)");
+    assert_eq!(dry_runs(&f), 0);
+    // One that says 1.6.0 but has no `--dry-run`.
+    let (_, _, rows) = restore_level_161(UNKNOWN_FLAG);
+    assert_eq!(
+        texts(&rows),
+        ["(needs a newer Issei (1.6.0 or later) to list what it would restore)"]
+    );
+}
+
+#[test]
+fn env_set_and_unset_read_issei_1_6s_json() {
+    let (mut k, f) = fake_with(false, "issei 1.6.1\n");
+    let p = env_keys(&mut k, 0);
+    assert!(k.begin_new(&p, None));
+    k.name_edit("BRAND_NEW_KEY").unwrap();
+    k.save_edit("fake-x", &waker());
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("demo-shop/demo-api qa BRAND_NEW_KEY: set (secret)")
+    );
+    let args = f.inputs.lock().unwrap()[0].0.clone();
+    assert_eq!(args.last().map(String::as_str), Some("--json"));
+    let gone = level(&mut k, &p).remove(1);
+    k.delete_key(id_of(&gone), &waker());
+    k.delete_key(id_of(&gone), &waker());
+    assert_eq!(
+        status_soon(&mut k).as_deref(),
+        Some("demo-shop/demo-api dev: removed K1 K2")
+    );
+    assert!(called(
+        &f,
+        &[
+            "env",
+            "unset",
+            "demo-shop",
+            "demo-api",
+            "local",
+            "GREETING",
+            "--json"
+        ]
+    ));
+}
+
+/// `RESTORE_DRY` with its live run turned into one with no owner.
+fn dry_with_ownerless() -> &'static str {
+    let mut v: serde_json::Value = serde_json::from_str(RESTORE_DRY).unwrap();
+    v["runs"][1]["owner"] = serde_json::Value::Null;
+    v["runs"][1]["action"] = "restore".into();
+    v["skipped"] = 0.into();
+    Box::leak(v.to_string().into_boxed_str())
+}
+
+#[test]
+fn at_start_only_runs_whose_issei_is_gone_are_restored_by_id() {
+    let (_, f) = fake_with(false, "issei 1.6.1\n");
+    assert_eq!(
+        restore::auto(&*f, &|| 0),
+        restore::Auto::Restored {
+            runs: 1,
+            summary: "restored 1 file(s), stopped 0 app(s)".into(),
+            left: 0
+        }
+    );
+    assert!(called(&f, &["restore", "--json", "--run", "1"]));
+    // A run with no owner is never restored unasked.
+    let (_, f) = fake_with(false, "issei 1.6.1\n");
+    *f.dry.lock().unwrap() = RESTORE_DRY_OWNERLESS;
+    assert_eq!(
+        restore::auto(&*f, &|| 0),
+        restore::Auto::Nothing { left: 1 }
+    );
+    assert_eq!(
+        calls(&f).len(),
+        2,
+        "--version, the dry run: {:?}",
+        calls(&f)
+    );
+    let (_, f) = fake_with(false, "issei 1.6.1\n");
+    *f.dry.lock().unwrap() = dry_with_ownerless();
+    assert!(matches!(
+        restore::auto(&*f, &|| 0),
+        restore::Auto::Restored {
+            runs: 1,
+            left: 1,
+            ..
+        }
+    ));
+    assert!(called(&f, &["restore", "--json", "--run", "1"]));
+}
+
+#[test]
+fn at_start_issei_1_6_0_restores_only_when_every_run_crashed() {
+    let (_, f) = fake_with(false, "issei 1.6.0\n");
+    assert!(matches!(
+        restore::auto(&*f, &|| 0),
+        restore::Auto::Restored { runs: 1, .. }
+    ));
+    assert!(called(&f, &["restore", "--json"]));
+    let (_, f) = fake_with(false, "issei 1.6.0\n");
+    *f.dry.lock().unwrap() = dry_with_ownerless();
+    assert_eq!(restore::auto(&*f, &|| 0), restore::Auto::Left { left: 2 });
+    assert!(!called(&f, &["restore", "--json"]));
+}
+
+#[test]
+fn at_start_nothing_runs_beside_a_launch_or_with_an_older_issei() {
+    let (_, f) = fake_with(false, "issei 1.6.1\n");
+    assert_eq!(restore::auto(&*f, &|| 1), restore::Auto::Busy);
+    assert_eq!(dry_runs(&f), 0);
+    let (_, f) = fake();
+    assert_eq!(restore::auto(&*f, &|| 0), restore::Auto::Older);
+    assert_eq!(calls(&f), [vec!["--version".to_string()]]);
+}
+
+#[test]
+fn at_start_a_run_that_closed_meanwhile_reads_the_dry_run_once_more() {
+    let (_, f) = fake_with(false, "issei 1.6.1\n");
+    f.closed.store(true, Ordering::Relaxed);
+    assert!(matches!(
+        restore::auto(&*f, &|| 0),
+        restore::Auto::Restored { runs: 1, .. }
+    ));
+    assert_eq!(dry_runs(&f), 2);
+}
+
 #[test]
 fn stories_show_their_text_prep_their_branches_and_copy_a_url() {
     let (mut k, f) = fake();
@@ -1163,6 +1481,60 @@ fn issei_live_scratch_levels_edits_and_a_launch() {
     eprintln!("doctor: {}", d.lines().next().unwrap_or(""));
     let stories = live_level(&mut k, &[3]);
     print_rows("stories", &stories);
+}
+
+/// The restore at start and the Restore level against the real Issei
+/// (1.6.1) on a scratch store holding a run whose issei is gone
+/// (`demo-web`), one with no owner (`demo-pay`) and a launch running in
+/// a terminal (`demo-shop`). Only the first may be restored at start; the
+/// level lists all three, and its Restore row restores the ownerless one
+/// by id while the running launch is skipped. Prints counts and names,
+/// never a value.
+#[test]
+#[ignore]
+fn issei_live_scratch_restore() {
+    let mut k = live();
+    let bin = detect().unwrap();
+    let t = Instant::now();
+    let got = restore::auto(&cli::Bin(bin), &|| 0);
+    eprintln!("at start: {got:?} in {} ms", t.elapsed().as_millis());
+    assert!(
+        matches!(
+            got,
+            restore::Auto::Restored {
+                runs: 1,
+                left: 1,
+                ..
+            }
+        ),
+        "{got:?}"
+    );
+    let run = live_level(&mut k, &[2]);
+    let i = texts(&run)
+        .iter()
+        .position(|t| t == "Restore after a crash")
+        .unwrap();
+    let rows = live_level(&mut k, &[2, i]);
+    for r in &rows {
+        eprintln!(
+            "restore level: {} · {} [{}]",
+            texts(std::slice::from_ref(r))[0],
+            hint_of(r),
+            tag_of(r)
+        );
+    }
+    let now = rows.last().unwrap().clone();
+    assert!(texts(std::slice::from_ref(&now))[0].starts_with("Restore 1 run"));
+    start(&mut k, &now);
+    k.take_status();
+    let id = start(&mut k, &now).unwrap();
+    let status = status_soon_long(&mut k);
+    eprintln!("restore: {status:?}");
+    for l in view_text(&k, id).lines() {
+        eprintln!("view: {l}");
+    }
+    let rows = live_level(&mut k, &[2, i]);
+    eprintln!("after: {:?}", texts(&rows));
 }
 
 fn status_soon_long(k: &mut IsseiSource) -> Option<String> {

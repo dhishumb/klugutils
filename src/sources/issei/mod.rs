@@ -7,7 +7,7 @@
 //!   Projects       each project's apps (Enter: an app's details)
 //!   Env            project › local | dev | qa | prod › app › its keys
 //!   Run            the saved profiles, each project's Launch rows,
-//!                  Restore after a crash
+//!                  Restore after a crash (1.6.0: the open runs first)
 //!   Stories        `story show` (Enter), `story prep` (Ctrl+Enter)
 //!   Lint           the findings, errors first
 //!   Doctor
@@ -26,10 +26,14 @@
 //!
 //! Issei 1.4.0 has the verbs (`--json`, `env`, `launch --json`); an older
 //! one's levels say `needs a newer Issei (1.4.0 or later)`, from `issei
-//! --version` or from clap's usage error.
+//! --version` or from clap's usage error. 1.6.0 (3.13.0) knows a run's
+//! owner: the Restore row lists `restore --dry-run --json` before it
+//! restores, the daemon restores the crashed runs at start
+//! (`restore.rs`), and `env set | unset` answer `--json`.
 
 pub mod launch;
 pub mod parse;
+pub mod restore;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -46,7 +50,7 @@ use crate::command;
 use crate::platform::MOD_LABEL;
 use launch::{Run, RunKind, RunOut, lock, run_tag, run_thread};
 pub use parse::NEEDS_NEWER;
-use parse::{ENVS, ISSEI_MASK, MODES, Project};
+use parse::{ENVS, ISSEI_MASK, MODES, OWNER_AWARE, Project, RESTORE_BY_RUN, RestorePlan};
 
 /// The root entry, the breadcrumb's first crumb.
 pub const NAME: &str = "Issei";
@@ -152,8 +156,16 @@ pub enum Item {
         env: String,
         mode: String,
     },
-    /// `issei restore`, on a second Enter.
+    /// Restore after a crash: `issei restore` on a second Enter (1.4–1.5);
+    /// 1.6.0, a level of the open runs `restore --dry-run --json` lists.
     Restore,
+    /// An open run of the dry run (`restore`: it would be restored).
+    OpenRun {
+        run: u64,
+        restore: bool,
+    },
+    /// Restore the runs listed, on a second Enter.
+    RestoreNow,
     Stories,
     Story {
         key: String,
@@ -193,6 +205,7 @@ impl Item {
                 | Item::RunProject { .. }
                 | Item::Story { .. }
                 | Item::Finding { .. }
+                | Item::OpenRun { .. }
         )
     }
 
@@ -352,6 +365,8 @@ enum Payload {
         slug: String,
         entries: Result<Vec<EnvEntry>, String>,
     },
+    /// The Restore level: what `restore --dry-run --json` said.
+    Plan(Result<RestorePlan, String>),
     Text(Result<String, String>),
     Version(Result<Option<(u32, u32, u32)>, String>),
     EditValue(Result<String, String>),
@@ -362,9 +377,10 @@ enum Payload {
         status: String,
     },
     Status(String),
-    /// A run ended: the footer line.
+    /// A run ended: the footer line; a restore's level lists again.
     Ran {
         status: String,
+        restore: bool,
     },
 }
 
@@ -390,6 +406,9 @@ pub struct IsseiSource {
     projects: Vec<Project>,
     /// The Lint row's tag once it ran (`6 errors · 9 warnings`).
     lint_tally: Option<String>,
+    /// What the Restore level's dry run said (its rows' details, the runs
+    /// Restore acts on).
+    restore_plan: Option<RestorePlan>,
     version: Version,
     runs: HashMap<Item, Run>,
     /// `ply`, when found: Open Issei lists `ply ls`.
@@ -560,8 +579,9 @@ fn env_project(slug: &str, apps: &[String], entries: &[EnvEntry]) -> Vec<Built> 
 }
 
 /// Run: the saved profiles, each project's Launch rows (`local · run`
-/// first), Restore after a crash, Help.
-fn run_level(profiles: &[parse::Profile], list: &[Project]) -> Vec<Built> {
+/// first), Restore after a crash (`preview`, Issei 1.6.0: the open runs
+/// listed first), Help.
+fn run_level(profiles: &[parse::Profile], list: &[Project], preview: bool) -> Vec<Built> {
     let mut v: Vec<Built> = profiles
         .iter()
         .map(|p| {
@@ -599,16 +619,73 @@ fn run_level(profiles: &[parse::Profile], list: &[Project]) -> Vec<Built> {
             rows,
         ));
     }
-    v.push(Built::leaf(
-        "Restore after a crash",
-        "issei restore: stops what a killed launch left running, puts its .env files back",
-        Item::Restore,
-    ));
+    v.push(if preview {
+        Built::lazy(
+            "Restore after a crash",
+            "the runs a killed launch left open, then issei restore",
+            Item::Restore,
+        )
+    } else {
+        Built::leaf(
+            "Restore after a crash",
+            "issei restore: stops what a killed launch left running, puts its .env files back",
+            Item::Restore,
+        )
+    });
     v.push(Built::help(Some("launch")));
     v.push(Built {
         text: "Help: profiles".into(),
         ..Built::help(Some("profile"))
     });
+    v
+}
+
+/// The Restore level (Issei 1.6.0): a row per open run (`run 2 ·
+/// demo-web`, started, owner alive or dead or unknown, files and apps;
+/// tagged `restore` or `skip`), then the row that restores those it
+/// would (`by_run`, 1.6.1: exactly those, by id).
+fn restore_level(plan: &RestorePlan, by_run: bool) -> Vec<Built> {
+    let mut v: Vec<Built> = plan
+        .runs
+        .iter()
+        .map(|r| {
+            Built::leaf(
+                &r.title(),
+                &r.hint(),
+                Item::OpenRun {
+                    run: r.run,
+                    restore: r.restorable(),
+                },
+            )
+        })
+        .collect();
+    let ids = plan.restorable();
+    if !ids.is_empty() {
+        let n = ids.len();
+        let unknown = plan.ownerless();
+        let mut hint = if by_run {
+            format!(
+                "issei restore {}: stops their apps, puts their .env files back",
+                ids.iter()
+                    .map(|i| format!("--run {i}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        } else {
+            "issei restore: stops their apps, puts their .env files back".to_string()
+        };
+        if unknown > 0 {
+            hint.push_str(&format!(
+                " · {unknown} with no owner recorded: if it is a launch running now, it is stopped \
+                 too"
+            ));
+        }
+        v.push(Built::leaf(
+            &format!("Restore {n} run{}", if n == 1 { "" } else { "s" }),
+            &hint,
+            Item::RestoreNow,
+        ));
+    }
     v
 }
 
@@ -710,6 +787,7 @@ impl IsseiSource {
             details: HashMap::new(),
             projects: Vec::new(),
             lint_tally: None,
+            restore_plan: None,
             version: Version::Unknown,
             runs: HashMap::new(),
             ply: None,
@@ -853,8 +931,13 @@ impl IsseiSource {
     fn receive(&mut self) {
         while let Ok(d) = self.rx.try_recv() {
             // A run's end is reported whatever happened since it started.
-            if let (Target::Run, Payload::Ran { status }) = (&d.target, &d.payload) {
+            if let (Target::Run, Payload::Ran { status, restore }) = (&d.target, &d.payload) {
                 self.status.push(status.clone());
+                // What is open changed (or a run named had closed): the
+                // dry run is read again.
+                if *restore && let Some(n) = self.find(&Item::Restore) {
+                    self.idle_below(n);
+                }
                 continue;
             }
             if d.epoch != self.epoch {
@@ -887,6 +970,15 @@ impl IsseiSource {
                 ) => {
                     let kids = got.map(|(kids, entries)| {
                         self.env.put(slug, revealed, entries);
+                        kids
+                    });
+                    self.loaded(n, kids);
+                }
+                (Target::Kids(n), Payload::Plan(got)) => {
+                    let by_run = self.at_least(RESTORE_BY_RUN);
+                    let kids = got.map(|plan| {
+                        let kids = restore_level(&plan, by_run);
+                        self.restore_plan = Some(plan);
                         kids
                     });
                     self.loaded(n, kids);
@@ -957,6 +1049,11 @@ impl IsseiSource {
         }
     }
 
+    /// Issei is `v` or newer, as far as `--version` said.
+    fn at_least(&self, v: (u32, u32, u32)) -> bool {
+        matches!(&self.version, Version::Known(Ok(Some(have)), _) if *have >= v)
+    }
+
     fn ask_version(&mut self, wake: &Waker) {
         if !matches!(self.version, Version::Unknown) {
             return;
@@ -996,25 +1093,42 @@ impl IsseiSource {
         match item {
             Item::Projects => self.spawn(target, wake, listed(projects_level, home)),
             Item::Env => self.spawn(target, wake, listed(|p, _| env_level(p), home)),
-            Item::Run => self.spawn(target, wake, move |r| {
-                let pa = s(&["profile", "list", "--json"]);
-                let la = s(&["list", "--json"]);
-                let profiles =
-                    call(r, &pa, LIST_TIMEOUT).and_then(|t| read(&pa, parse::profiles(&t)));
-                let projects =
-                    call(r, &la, LIST_TIMEOUT).and_then(|t| read(&la, parse::projects(&t)));
-                match (profiles, projects) {
-                    (Ok(pr), Ok(p)) => Payload::Kids {
-                        kids: Ok(run_level(&pr, &p)),
-                        projects: Some(p),
-                        tally: None,
-                    },
-                    (Err(e), _) | (_, Err(e)) => Payload::Kids {
-                        kids: Err(e),
-                        projects: None,
-                        tally: None,
-                    },
-                }
+            Item::Run => {
+                let preview = self.at_least(OWNER_AWARE);
+                self.spawn(target, wake, move |r| {
+                    let pa = s(&["profile", "list", "--json"]);
+                    let la = s(&["list", "--json"]);
+                    let profiles =
+                        call(r, &pa, LIST_TIMEOUT).and_then(|t| read(&pa, parse::profiles(&t)));
+                    let projects =
+                        call(r, &la, LIST_TIMEOUT).and_then(|t| read(&la, parse::projects(&t)));
+                    match (profiles, projects) {
+                        (Ok(pr), Ok(p)) => Payload::Kids {
+                            kids: Ok(run_level(&pr, &p, preview)),
+                            projects: Some(p),
+                            tally: None,
+                        },
+                        (Err(e), _) | (_, Err(e)) => Payload::Kids {
+                            kids: Err(e),
+                            projects: None,
+                            tally: None,
+                        },
+                    }
+                })
+            }
+            Item::Restore => self.spawn(target, wake, |r| {
+                let args = s(&["restore", "--dry-run", "--json"]);
+                Payload::Plan(
+                    call(r, &args, LIST_TIMEOUT)
+                        .and_then(|t| read(&args, parse::restore_plan(&t)))
+                        .map_err(|e| {
+                            if e == NEEDS_NEWER {
+                                parse::RESTORE_NEWER.to_string()
+                            } else {
+                                e
+                            }
+                        }),
+                )
             }),
             Item::EnvProject { slug } => {
                 let revealed = self.env.revealing() == Some(slug.as_str());
@@ -1163,6 +1277,9 @@ impl IsseiSource {
         let tag = match (&node.item, self.runs.get(&node.item)) {
             (_, Some(r)) => run_tag(r),
             (Item::Lint, None) => self.lint_tally.clone().unwrap_or(tag),
+            (Item::OpenRun { restore, .. }, None) => {
+                if *restore { "restore" } else { "skip" }.into()
+            }
             // A project in Run: its launch that is running.
             (Item::RunProject { .. }, None) => self
                 .kids_of(n)
@@ -1201,8 +1318,8 @@ impl IsseiSource {
         let kids = match &self.nodes[n].kids {
             Kids::Leaf => return Vec::new(),
             Kids::Lazy(Load::Idle | Load::Loading) => return vec![Self::info("loading…", INFO_ID)],
-            Kids::Lazy(Load::Failed(e)) if e == NEEDS_NEWER => {
-                return vec![Self::info(NEEDS_NEWER, INFO_ID)];
+            Kids::Lazy(Load::Failed(e)) if e == NEEDS_NEWER || e == parse::RESTORE_NEWER => {
+                return vec![Self::info(e, INFO_ID)];
             }
             Kids::Lazy(Load::Failed(e)) => {
                 let first = e.lines().next().unwrap_or("failed");
@@ -1289,7 +1406,9 @@ impl IsseiSource {
         let running = run.is_some_and(Run::running);
         let force = run.is_some_and(|r| lock(&r.out).needs_force);
         let mut v: Vec<String> = match &node.item {
-            Item::App { .. } | Item::Finding { .. } => vec!["Enter details".into()],
+            Item::App { .. } | Item::Finding { .. } | Item::OpenRun { .. } => {
+                vec!["Enter details".into()]
+            }
             Item::EnvKey { slug, .. } => vec![
                 "Enter edit".into(),
                 format!("{m}c copy value"),
@@ -1311,7 +1430,7 @@ impl IsseiSource {
                 }
                 v
             }
-            Item::Restore => vec!["Enter restore (twice)".into()],
+            Item::Restore | Item::RestoreNow => vec!["Enter restore (twice)".into()],
             Item::Story { .. } => vec![
                 "Enter details".into(),
                 format!("{m}Enter prep branches"),
@@ -1352,7 +1471,9 @@ impl IsseiSource {
     fn activate_node(&self, n: usize) -> Action {
         match &self.nodes[n].item {
             Item::EnvKey { .. } => Action::Issei(Op::EditKey(n)),
-            Item::Launch { .. } | Item::Profile { .. } | Item::Restore => Action::Issei(Op::Run(n)),
+            Item::Launch { .. } | Item::Profile { .. } | Item::Restore | Item::RestoreNow => {
+                Action::Issei(Op::Run(n))
+            }
             Item::Session {
                 name,
                 attached,
@@ -1404,6 +1525,28 @@ impl IsseiSource {
                 s(&["story", "prep", key]),
             ),
             Item::Restore => (RunKind::Restore, "issei restore".into(), s(&["restore"])),
+            // The runs the dry run listed as restorable; by id with 1.6.1,
+            // so a run that opened since is not touched.
+            Item::RestoreNow => {
+                let ids = self
+                    .restore_plan
+                    .as_ref()
+                    .map(RestorePlan::restorable)
+                    .unwrap_or_default();
+                if ids.is_empty() {
+                    self.status.push("nothing to restore".into());
+                    return None;
+                }
+                let mut a = s(&["restore"]);
+                if self.at_least(RESTORE_BY_RUN) {
+                    for id in &ids {
+                        a.extend(["--run".to_string(), id.to_string()]);
+                    }
+                }
+                let title = format!("issei {}", a.join(" "));
+                a.push("--json".into());
+                (RunKind::RestoreJson, title, a)
+            }
             _ => return None,
         };
         if kind == RunKind::Launch {
@@ -1412,18 +1555,23 @@ impl IsseiSource {
             }
             args.push("--json".into());
         }
-        if kind == RunKind::Restore {
-            // It would also stop a launch of Pluck's own as crashed.
+        if kind.restore() {
+            // Before 1.6.0 it would also stop a launch of Pluck's own as
+            // crashed; with it, a run listed with no owner could be one.
             if self.launching() {
                 self.status
                     .push("a launch runs here: stop it first (Ctrl+k in its view)".into());
                 return None;
             }
             if !self.armed.confirm("restore".into()) {
-                self.status.push(
+                self.status.push(if kind == RunKind::RestoreJson {
+                    "Enter again within 3 s: restores the runs listed (stops their apps, puts \
+                     their .env files back)"
+                        .into()
+                } else {
                     "Enter again within 3 s: stops any run Issei lost track of (its TUI's too)"
-                        .into(),
-                );
+                        .into()
+                });
                 return None;
             }
         } else if item.prod() {
@@ -1699,6 +1847,7 @@ fn empty_line(item: &Item) -> &'static str {
     match item {
         Item::Projects | Item::Env => "no projects: issei add <path> onboards one",
         Item::Run => "no profiles or projects",
+        Item::Restore => "nothing to restore: no run was left open",
         Item::Project { .. } | Item::RunProject { .. } => "no apps",
         Item::EnvName { .. } => "no apps",
         Item::EnvApp { .. } => "no keys (Ctrl+n adds one)",
@@ -1759,6 +1908,11 @@ impl KeyEditor for IsseiSource {
         if e.secret != e.was_secret {
             args.push(if e.secret { "--secret" } else { "--plain" }.into());
         }
+        // 1.6.0 answers in JSON (its errors stay text on stderr).
+        let json = self.at_least(OWNER_AWARE);
+        if json {
+            args.push("--json".into());
+        }
         let input = value.as_bytes().to_vec();
         let key = e.key.clone();
         self.spawn(Target::Status, wake, move |r| {
@@ -1766,7 +1920,11 @@ impl KeyEditor for IsseiSource {
             Payload::Saved {
                 slug,
                 status: match got {
-                    Ok(o) => parse::said(&o.text).unwrap_or_else(|| format!("saved {key}")),
+                    Ok(o) => json
+                        .then(|| parse::set_said(&o.text))
+                        .flatten()
+                        .or_else(|| parse::said(&o.text))
+                        .unwrap_or_else(|| format!("saved {key}")),
                     Err(e) => format!("{key}: {}", e.lines().next().unwrap_or("")),
                 },
             }
@@ -1835,13 +1993,21 @@ impl KeyEditor for IsseiSource {
         {
             return Some(format!("Ctrl+Backspace again within 3 s to delete {key}"));
         }
-        let args = s(&["env", "unset", &slug, &app, &env, &key]);
+        let mut args = s(&["env", "unset", &slug, &app, &env, &key]);
+        let json = self.at_least(OWNER_AWARE);
+        if json {
+            args.push("--json".into());
+        }
         self.spawn(Target::Status, wake, move |r| {
             let got = call(r, &args, LIST_TIMEOUT);
             Payload::Saved {
                 slug,
                 status: match got {
-                    Ok(t) => parse::said(&t).unwrap_or_else(|| format!("deleted {key}")),
+                    Ok(t) => json
+                        .then(|| parse::unset_said(&t))
+                        .flatten()
+                        .or_else(|| parse::said(&t))
+                        .unwrap_or_else(|| format!("deleted {key}")),
                     Err(e) => format!("{key}: {}", e.lines().next().unwrap_or("")),
                 },
             }
@@ -1964,6 +2130,15 @@ impl Source for IsseiSource {
                 local(a.text(p, self.home.as_deref()))
             }
             Item::Finding { text } => local(text.clone()),
+            Item::OpenRun { run, .. } => {
+                let r = self
+                    .restore_plan
+                    .as_ref()?
+                    .runs
+                    .iter()
+                    .find(|r| r.run == *run)?;
+                local(r.text(self.home.as_deref()))
+            }
             _ => match self.details.get(&id) {
                 None | Some(DetailState::Loading) => Body::Loading,
                 Some(DetailState::Ready(t)) => local(t.clone()),

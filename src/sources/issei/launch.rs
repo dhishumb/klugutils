@@ -1,4 +1,5 @@
-//! An Issei run (3.12.0): `issei launch … --json`, `story prep`, `restore`,
+//! An Issei run (3.12.0): `issei launch … --json`, `story prep`, `restore`
+//! (3.13.0, Issei 1.6.0: `restore --json [--run ID …]`, drawn run by run),
 //! streaming into a run view the source keeps, so leaving the view or
 //! hiding the panel does not stop it; the child is the daemon's.
 //!
@@ -39,8 +40,17 @@ pub enum RunKind {
     Launch,
     /// `issei story prep <key>`: plain lines.
     Prep,
-    /// `issei restore`: its one line.
+    /// `issei restore` (Issei 1.4–1.5): its one line.
     Restore,
+    /// `issei restore --json [--run ID …]` (1.6.0): one object, drawn as a
+    /// line per run, the summary, each error, once it ends.
+    RestoreJson,
+}
+
+impl RunKind {
+    pub fn restore(self) -> bool {
+        matches!(self, RunKind::Restore | RunKind::RestoreJson)
+    }
 }
 
 /// A command running (or done) for a row.
@@ -108,6 +118,9 @@ pub struct RunOut {
     pub newer: bool,
     /// Pre-flight warnings refused it: `--force` would start it.
     pub needs_force: bool,
+    /// A JSON restore's stdout until it ends, then what it said.
+    json: String,
+    pub restore: Option<parse::RestorePlan>,
 }
 
 impl RunOut {
@@ -120,12 +133,30 @@ impl RunOut {
         }
     }
 
-    /// The unfinished lines, once the run is over.
+    /// The unfinished lines, once the run is over (a JSON restore's
+    /// answer is drawn now; one it cannot read is shown as it came).
     pub fn flush(&mut self, kind: RunKind) {
         for i in 0..2 {
             if !self.partial[i].is_empty() {
                 let line = std::mem::take(&mut self.partial[i]);
                 self.line(i == 1, &line, kind);
+            }
+        }
+        let json = std::mem::take(&mut self.json);
+        if json.trim().is_empty() {
+            return;
+        }
+        match parse::restore_plan(&json) {
+            Ok(plan) => {
+                for (text, dim) in plan.lines() {
+                    self.push(text, dim, true, false);
+                }
+                self.restore = Some(plan);
+            }
+            Err(_) => {
+                for l in json.lines() {
+                    self.push(l.to_string(), false, true, false);
+                }
             }
         }
     }
@@ -136,6 +167,11 @@ impl RunOut {
         if err {
             // Issei's messages (`issei: pre-flight failed`).
             self.push(text, true, false, true);
+            return;
+        }
+        if kind == RunKind::RestoreJson {
+            self.json.push_str(&text);
+            self.json.push('\n');
             return;
         }
         if kind != RunKind::Launch {
@@ -329,17 +365,28 @@ pub(super) fn run_thread(
         (_, Some(c)) => say!("issei: {verb} exit {c} in {ms} ms{counts}"),
         (_, None) => say!("issei: {verb} ended by a signal after {ms} ms{counts}"),
     }
-    // `issei restore`'s one line goes to the log too (it is counts and
-    // words, never a value).
-    if kind == RunKind::Restore
-        && let Some(l) = o.last_said()
-    {
-        say!(
-            "issei: restore: {}",
-            l.chars().take(200).collect::<String>()
-        );
+    // `issei restore`'s counts go to the log too; never its errors (they
+    // name paths).
+    let counts = match (&o.restore, o.last_said()) {
+        (Some(p), _) => Some(p.summary()),
+        (None, Some(l)) if kind == RunKind::Restore => Some(match l.split_once("; errors:") {
+            Some((head, _)) => format!("{head}, with errors"),
+            None => l.chars().take(200).collect(),
+        }),
+        _ => None,
+    };
+    if let Some(c) = counts {
+        say!("issei: restore: {c}");
     }
-    o.ok = res.is_ok();
+    // A run named that closed after the dry run (1.6.1's `no open run`):
+    // nothing left to do there, not a failure.
+    let closed = kind == RunKind::RestoreJson
+        && res.is_err()
+        && super::restore::closed_meanwhile(&o.stderr());
+    if closed {
+        say!("issei: restore: the run(s) named had closed already");
+    }
+    o.ok = res.is_ok() || closed;
     o.newer = !o.ok && needs_newer(&o.stderr());
     o.needs_force = kind == RunKind::Launch
         && !o.ok
@@ -349,6 +396,7 @@ pub(super) fn run_thread(
     let end = match (&res, code) {
         (Err(Failure::Spawn(e)), _) => format!("did not start: {e}"),
         _ if o.needs_force => "pre-flight warnings · not started".into(),
+        _ if closed => "closed meanwhile · nothing to do".into(),
         (_, Some(0)) if stopped => format!("stopped · {took_}"),
         (_, Some(c)) if kind == RunKind::Launch && (c != 0 || o.failed) => {
             format!("failed · exit {c} · {took_}")
@@ -361,8 +409,14 @@ pub(super) fn run_thread(
         .lines()
         .map(|l| l.trim().trim_start_matches("issei:").trim().to_string())
         .find(|l| !l.is_empty());
-    let status = if o.newer {
+    let status = if o.newer && kind == RunKind::RestoreJson {
+        parse::RESTORE_NEWER.to_string()
+    } else if o.newer {
         NEEDS_NEWER.to_string()
+    } else if closed {
+        format!("{title}: those runs had closed already; the list is read again")
+    } else if let (true, Some(p)) = (o.ok, &o.restore) {
+        format!("{title}: {}", p.summary())
     } else if o.needs_force {
         format!("{title}: pre-flight warnings; Ctrl+Enter launches with --force")
     } else {
@@ -375,10 +429,12 @@ pub(super) fn run_thread(
                     _ => format!("{title}: {end}"),
                 },
             },
-            RunKind::Restore | RunKind::Prep if o.ok => match o.last_said() {
-                Some(l) => format!("{title}: {l}"),
-                None => format!("{title}: {end}"),
-            },
+            RunKind::Restore | RunKind::RestoreJson | RunKind::Prep if o.ok => {
+                match o.last_said() {
+                    Some(l) => format!("{title}: {l}"),
+                    None => format!("{title}: {end}"),
+                }
+            }
             _ => match first_err {
                 Some(e) => format!("{title}: {e}"),
                 None => format!("{title}: {end}"),
@@ -386,7 +442,10 @@ pub(super) fn run_thread(
         }
     };
     o.end = Some(end);
-    super::Payload::Ran { status }
+    super::Payload::Ran {
+        status,
+        restore: kind.restore(),
+    }
 }
 
 // ───────── live launches, for Pluck's own end ─────────
@@ -702,7 +761,7 @@ mod tests {
                 }
             });
             match run_thread(&sh, &args, &[], &stop, &out, RunKind::Prep, "sh") {
-                super::super::Payload::Ran { status } => status,
+                super::super::Payload::Ran { status, .. } => status,
                 _ => panic!("a run's end"),
             }
         });

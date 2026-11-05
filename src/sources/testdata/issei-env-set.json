@@ -1,0 +1,8 @@
+{
+  "action": "set",
+  "app": "demo-api",
+  "env": "qa",
+  "key": "BRAND_NEW_KEY",
+  "project": "demo-shop",
+  "secret": true
+}
