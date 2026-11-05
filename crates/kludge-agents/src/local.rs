@@ -535,15 +535,17 @@ pub struct LocalSettings {
 impl LocalSettings {
     /// The key a turn of agent `cfg` loads: the agent's own `model` (a
     /// `.gguf` path, or a directory name under `<models>/llm/`) when set,
-    /// else `[router.local]`'s. `None`: no model is named anywhere.
+    /// else `[router.local]`'s. The default model's name resolves through
+    /// `kludge_config::resolve_named_model` (an installed earlier default
+    /// while it is missing). `None`: no model is named anywhere.
     pub fn key_for(&self, cfg: &AgentConfig) -> Option<ModelKey> {
         let own = cfg.model.as_deref().map(str::trim).filter(|m| !m.is_empty());
         let path = match own {
             Some(m) if m.ends_with(".gguf") || m.contains('/') => {
                 Some(PathBuf::from(shellexpand_home(m)))
             }
-            Some(m) => Some(self.models_dir.join("llm").join(m).join("model.gguf")),
-            None => self.config.model_path(&self.models_dir),
+            Some(m) => Some(kludge_config::resolve_named_model(&self.models_dir, m).path),
+            None => self.config.resolve_model(&self.models_dir).map(|r| r.path),
         }?;
         Some(ModelKey {
             path,
@@ -551,6 +553,14 @@ impl LocalSettings {
             threads: self.config.threads,
             compute: self.config.compute.clone(),
         })
+    }
+
+    /// The default model `[router.local]` names but has not installed,
+    /// while an earlier default stands in for it.
+    pub fn stand_in_for(&self) -> Option<&'static str> {
+        self.config
+            .resolve_model(&self.models_dir)
+            .and_then(|r| r.stands_in_for)
     }
 }
 
@@ -601,13 +611,24 @@ pub fn global_llm() -> Option<Arc<LocalLlm>> {
 
 /// `kludge server status`'s line: `llm: <model> resident (metal), 2.4 GB`,
 /// `llm: not loaded`, `llm: loading`, `llm: failed: <why>`, or `llm: not in
-/// this build`.
+/// this build`; [`status_line_for`] adds the stand-in note.
 pub fn status_line() -> String {
     if !cfg!(feature = "bundled-llm") {
         return "llm: not in this build".into();
     }
     let state = global_llm().map_or(LlmState::NotLoaded, |l| l.state());
-    state_line(&state)
+    status_line_for(&state, settings().as_ref())
+}
+
+/// [`state_line`], then - while an earlier default stands in for the
+/// missing default model - ` (llama3.2-3b-v3 not installed: kludge
+/// fetch-models --llm)`.
+pub fn status_line_for(state: &LlmState, settings: Option<&LocalSettings>) -> String {
+    let line = state_line(state);
+    match settings.and_then(LocalSettings::stand_in_for) {
+        Some(missing) => format!("{line} ({missing} not installed: kludge fetch-models --llm)"),
+        None => line,
+    }
 }
 
 /// [`status_line`] for a given state.
@@ -748,7 +769,7 @@ impl AgentFactory for LocalFactory {
 pub fn spawn_on(llm: Arc<LocalLlm>, settings: LocalSettings, cfg: &AgentConfig, rt: &Handle) -> Session {
     let (event_tx, event_rx) = std::sync::mpsc::channel::<AgentEvent>();
     let (user_tx, mut user_rx) = tokio::sync::mpsc::unbounded_channel::<UserMsg>();
-    let key = settings.key_for(cfg);
+    let agent = cfg.clone();
     let params = GenParams {
         max_tokens: settings.config.max_tokens.max(1),
         temperature: 0.0,
@@ -770,7 +791,9 @@ pub fn spawn_on(llm: Arc<LocalLlm>, settings: LocalSettings, cfg: &AgentConfig, 
                     system_prompt,
                 } => {
                     cancel.store(false, Ordering::Relaxed);
-                    let Some(key) = key.clone() else {
+                    // Resolved per turn: a model installed meanwhile (the
+                    // default replacing its stand-in) is the next turn's.
+                    let Some(key) = settings.key_for(&agent) else {
                         let _ = event_tx.send(AgentEvent::Error(NO_MODEL.into()));
                         let _ = event_tx.send(AgentEvent::Done { usage: None });
                         continue;
@@ -1134,7 +1157,7 @@ mod tests {
         };
         r.llm.set_idle(settings.config.idle_unload());
         let key = settings.key_for(&AgentConfig::default()).unwrap();
-        assert_eq!(key.path, r.dir.join("llm/llama3.2-3b-v2/model.gguf"));
+        assert_eq!(key.path, r.dir.join("llm/llama3.2-3b-v3/model.gguf"));
         assert_eq!(r.llm.load_count(), 0);
         assert_eq!(r.llm.worker_count(), 0, "no thread without a local turn");
         assert_eq!(r.llm.state(), LlmState::NotLoaded);
@@ -1319,5 +1342,70 @@ mod tests {
             }),
             "llm: qwen3-4b resident (metal), 2.5 GB"
         );
+    }
+
+    /// Only v2 installed: the default's turns load v2, the status line
+    /// says v3 is missing, and installing v3 moves the next key to it. An
+    /// agent naming another model is never redirected.
+    #[test]
+    fn the_previous_default_stands_in_until_the_default_is_installed() {
+        let r = rig("stand-in", None);
+        let install = |m: &str| {
+            let d = r.dir.join("llm").join(m);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("model.gguf"), b"gguf").unwrap();
+            d.join("model.gguf")
+        };
+        let settings = LocalSettings {
+            config: LocalLlmConfig::default(),
+            models_dir: r.dir.clone(),
+        };
+        let resident = LlmState::Resident {
+            model: "llama3.2-3b-v2".into(),
+            bytes: 1 << 31,
+            path: "metal",
+        };
+        // Nothing installed: the default's path, no note.
+        assert_eq!(
+            settings.key_for(&AgentConfig::default()).unwrap().path,
+            r.dir.join("llm/llama3.2-3b-v3/model.gguf")
+        );
+        assert_eq!(settings.stand_in_for(), None);
+        assert_eq!(
+            status_line_for(&LlmState::NotLoaded, Some(&settings)),
+            "llm: not loaded"
+        );
+        let v2 = install("llama3.2-3b-v2");
+        assert_eq!(settings.key_for(&AgentConfig::default()).unwrap().path, v2);
+        let named = AgentConfig {
+            model: Some(kludge_config::LOCAL_MODEL.into()),
+            ..AgentConfig::default()
+        };
+        assert_eq!(settings.key_for(&named).unwrap().path, v2);
+        let other = AgentConfig {
+            model: Some("qwen3-4b".into()),
+            ..AgentConfig::default()
+        };
+        assert_eq!(
+            settings.key_for(&other).unwrap().path,
+            r.dir.join("llm/qwen3-4b/model.gguf")
+        );
+        assert_eq!(settings.stand_in_for(), Some("llama3.2-3b-v3"));
+        assert_eq!(
+            status_line_for(&resident, Some(&settings)),
+            "llm: llama3.2-3b-v2 resident (metal), 2.0 GB \
+             (llama3.2-3b-v3 not installed: kludge fetch-models --llm)"
+        );
+        assert_eq!(
+            status_line_for(&LlmState::NotLoaded, Some(&settings)),
+            "llm: not loaded (llama3.2-3b-v3 not installed: kludge fetch-models --llm)"
+        );
+        assert_eq!(
+            status_line_for(&resident, None),
+            "llm: llama3.2-3b-v2 resident (metal), 2.0 GB"
+        );
+        let v3 = install("llama3.2-3b-v3");
+        assert_eq!(settings.key_for(&AgentConfig::default()).unwrap().path, v3);
+        assert_eq!(settings.stand_in_for(), None);
     }
 }

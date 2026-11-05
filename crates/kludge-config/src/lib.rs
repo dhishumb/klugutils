@@ -1119,7 +1119,8 @@ pub struct RouterConfig {
 #[serde(default)]
 pub struct LocalLlmConfig {
     /// Model directory name: the GGUF is `<models>/llm/<model>/model.gguf`
-    /// (default [`LOCAL_MODEL`], the `models-v2` release's). Empty (and
+    /// (default [`LOCAL_MODEL`], the `models-v3` release's; while that is
+    /// not installed an earlier default stands in, [`resolve_named_model`]). Empty (and
     /// `path` empty) or a missing file = no model; a local agent says so
     /// and the next holder of the role answers.
     pub model: String,
@@ -1161,14 +1162,48 @@ pub struct LocalLlmConfig {
     pub chat_rag_tokens: usize,
 }
 
-/// `[router.local] model`'s default: the trained model the `models-v2`
+/// `[router.local] model`'s default: the trained model the `models-v3`
 /// release publishes.
-pub const LOCAL_MODEL: &str = "llama3.2-3b-v2";
+pub const LOCAL_MODEL: &str = "llama3.2-3b-v3";
 /// `[router.local] release_asset`'s default: one file, the tarball
 /// holding `model.gguf`, its LICENSE and SOURCE.
-pub const LOCAL_ASSET: &str = "llama3.2-3b-v2.tar.gz";
+pub const LOCAL_ASSET: &str = "llama3.2-3b-v3.tar.gz";
 /// `[router.local] sha256`'s default: the whole tarball's.
-pub const LOCAL_SHA256: &str = "b8475feb494a9a1bc59e2f25710b0d71f33641331a811539e5c95e41008b519f";
+pub const LOCAL_SHA256: &str = "ca7e038105cdcb7dc47c00a737ef7ee14c6b13e18a407a7c55f4b5a7be47240c";
+/// The earlier published defaults of [`LOCAL_MODEL`], newest first: one stands in while the default is not installed.
+pub const LOCAL_PREVIOUS: &[&str] = &["llama3.2-3b-v2"];
+
+/// A local model's GGUF resolved against the models directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalModelPath {
+    /// The GGUF a turn loads.
+    pub path: PathBuf,
+    /// `Some(LOCAL_MODEL)` when the default is not installed and an
+    /// earlier default ([`LOCAL_PREVIOUS`]) stands in for it.
+    pub stands_in_for: Option<&'static str>,
+}
+
+/// `<models_dir>/llm/<name>/model.gguf`, except for the built-in default
+/// [`LOCAL_MODEL`] while its file is missing: then the newest
+/// [`LOCAL_PREVIOUS`] model whose file exists (none: the default's path,
+/// so the turn's "no model" error stays the default's).
+pub fn resolve_named_model(models_dir: &std::path::Path, name: &str) -> LocalModelPath {
+    let gguf = |m: &str| models_dir.join("llm").join(m).join("model.gguf");
+    let path = gguf(name);
+    let stand_in = (name == LOCAL_MODEL && !path.is_file())
+        .then(|| LOCAL_PREVIOUS.iter().map(|m| gguf(m)).find(|p| p.is_file()))
+        .flatten();
+    match stand_in {
+        Some(p) => LocalModelPath {
+            path: p,
+            stands_in_for: Some(LOCAL_MODEL),
+        },
+        None => LocalModelPath {
+            path,
+            stands_in_for: None,
+        },
+    }
+}
 
 impl Default for LocalLlmConfig {
     fn default() -> Self {
@@ -1176,7 +1211,7 @@ impl Default for LocalLlmConfig {
             model: LOCAL_MODEL.into(),
             path: String::new(),
             release_repo: "dhishumb/kludge".into(),
-            release_tag: "models-v2".into(),
+            release_tag: "models-v3".into(),
             release_asset: vec![LOCAL_ASSET.into()],
             sha256: LOCAL_SHA256.into(),
             idle_unload_minutes: 15,
@@ -1203,6 +1238,20 @@ impl LocalLlmConfig {
         }
         let m = self.model.trim();
         (!m.is_empty()).then(|| models_dir.join("llm").join(m).join("model.gguf"))
+    }
+
+    /// The GGUF a turn loads: [`Self::model_path`], except that the
+    /// default `model` with no `path` goes through
+    /// [`resolve_named_model`] (an earlier default while it is missing).
+    pub fn resolve_model(&self, models_dir: &std::path::Path) -> Option<LocalModelPath> {
+        if !self.path.trim().is_empty() {
+            return Some(LocalModelPath {
+                path: expand_tilde(&self.path),
+                stands_in_for: None,
+            });
+        }
+        let m = self.model.trim();
+        (!m.is_empty()).then(|| resolve_named_model(models_dir, m))
     }
 
     /// `idle_unload_minutes` as a duration (`ZERO` = keep it resident).
@@ -1830,11 +1879,13 @@ threads             = 4
 # ~/.kludge/models/llm/<model>/model.gguf; `path` names a GGUF directly
 # instead. With no file there (or both empty) a local agent answers
 # "local: no model (kludge fetch-models --llm)" and the next holder of
-# the role drafts. The defaults name the trained model of the models-v2
-# release. Its repo is private, so the plain download gets a 404 without
-# access: fetch the asset yourself (`gh release download models-v2 -R
-# dhishumb/kludge -p 'llama3.2-3b-v2.tar.gz'`, or the release page) and
-# run `kludge fetch-models --llm --from llama3.2-3b-v2.tar.gz`.
+# the role drafts. The defaults name the trained model of the models-v3
+# release; while it is not installed, an installed llama3.2-3b-v2 (the
+# previous default) answers instead. Its repo is private, so the plain
+# download gets a 404 without access: fetch the asset yourself (`gh
+# release download models-v3 -R dhishumb/kludge -p
+# 'llama3.2-3b-v3.tar.gz'`, or the release page) and run `kludge
+# fetch-models --llm --from llama3.2-3b-v3.tar.gz`.
 # Size routing (the Git tab's commit / PR drafts): a local holder is
 # passed over for the next one when the change - identical hunks across
 # files counted once, lockfiles and binaries left out - has more than
@@ -1850,12 +1901,12 @@ threads             = 4
 # (`retrieved` for `kind = "local"`, `full` for every other kind).
 # See docs/guides/local-model.md.
 [router.local]
-model               = "llama3.2-3b-v2"
+model               = "llama3.2-3b-v3"
 path                = ""
 release_repo        = "dhishumb/kludge"
-release_tag         = "models-v2"
-release_asset       = ["llama3.2-3b-v2.tar.gz"]  # the release's file(s), in order
-sha256              = "b8475feb494a9a1bc59e2f25710b0d71f33641331a811539e5c95e41008b519f"  # of the whole asset, parts joined
+release_tag         = "models-v3"
+release_asset       = ["llama3.2-3b-v3.tar.gz"]  # the release's file(s), in order
+sha256              = "ca7e038105cdcb7dc47c00a737ef7ee14c6b13e18a407a7c55f4b5a7be47240c"  # of the whole asset, parts joined
 idle_unload_minutes = 15
 max_tokens          = 512
 ctx                 = 8192
@@ -3323,19 +3374,20 @@ mod tests {
         assert_eq!(d.idle_unload_minutes, 15);
         assert_eq!(d.max_tokens, 512);
         assert_eq!(d.ctx, 8192);
-        assert_eq!(d.release_tag, "models-v2");
+        assert_eq!(d.release_tag, "models-v3");
         assert_eq!(d.release_repo, "dhishumb/kludge");
         assert_eq!(d.max_changed_lines, 300);
         assert_eq!(d.max_prompt_tokens, 2500);
         assert_eq!(d.chat_budget_tokens, 700);
         assert_eq!(d.chat_rag_tokens, 0);
-        // The published model: models-v2's one tarball and its sha.
-        assert_eq!(d.model, "llama3.2-3b-v2");
-        assert_eq!(d.release_asset, ["llama3.2-3b-v2.tar.gz"]);
+        // The published model: models-v3's one tarball and its sha.
+        assert_eq!(d.model, "llama3.2-3b-v3");
+        assert_eq!(d.release_asset, ["llama3.2-3b-v3.tar.gz"]);
         assert_eq!(
             d.sha256,
-            "b8475feb494a9a1bc59e2f25710b0d71f33641331a811539e5c95e41008b519f"
+            "ca7e038105cdcb7dc47c00a737ef7ee14c6b13e18a407a7c55f4b5a7be47240c"
         );
+        assert_eq!(LOCAL_PREVIOUS, ["llama3.2-3b-v2"]);
         assert!(d.path.is_empty());
         // An older document (no [router.local]) parses unchanged, onto the
         // defaults.
@@ -3378,7 +3430,7 @@ mod tests {
         );
         assert_eq!(
             LocalLlmConfig::default().model_path(dir).unwrap(),
-            std::path::Path::new("/m/llm/llama3.2-3b-v2/model.gguf")
+            std::path::Path::new("/m/llm/llama3.2-3b-v3/model.gguf")
         );
         let none = LocalLlmConfig {
             model: String::new(),
@@ -3390,6 +3442,124 @@ mod tests {
             ..set.router.local.clone()
         };
         assert_eq!(explicit.model_path(dir).unwrap(), std::path::Path::new("/x/y.gguf"));
+    }
+
+    /// A models dir under the temp dir, removed on drop.
+    struct ModelsDir(PathBuf);
+    impl ModelsDir {
+        fn new(tag: &str) -> Self {
+            let d = std::env::temp_dir()
+                .join(format!("kludge-local-resolve-{}-{tag}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            Self(d)
+        }
+        fn install(&self, model: &str) -> PathBuf {
+            let dir = self.0.join("llm").join(model);
+            std::fs::create_dir_all(&dir).unwrap();
+            let gguf = dir.join("model.gguf");
+            std::fs::write(&gguf, b"gguf").unwrap();
+            gguf
+        }
+        fn gguf(&self, model: &str) -> PathBuf {
+            self.0.join("llm").join(model).join("model.gguf")
+        }
+    }
+    impl Drop for ModelsDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn the_default_model_resolves_v3_when_installed() {
+        let m = ModelsDir::new("v3");
+        m.install("llama3.2-3b-v2");
+        let v3 = m.install(LOCAL_MODEL);
+        let got = LocalLlmConfig::default().resolve_model(&m.0).unwrap();
+        assert_eq!(
+            got,
+            LocalModelPath {
+                path: v3,
+                stands_in_for: None
+            }
+        );
+    }
+
+    #[test]
+    fn the_default_model_falls_back_to_an_installed_v2() {
+        let m = ModelsDir::new("v2");
+        let v2 = m.install("llama3.2-3b-v2");
+        let want = LocalModelPath {
+            path: v2,
+            stands_in_for: Some(LOCAL_MODEL),
+        };
+        // Absent from the document (the struct default) or saved as the
+        // default's own name: both are "the default".
+        assert_eq!(LocalLlmConfig::default().resolve_model(&m.0).unwrap(), want);
+        let saved: Config = toml::from_str("[router.local]\nmodel = \"llama3.2-3b-v3\"\n").unwrap();
+        assert_eq!(saved.router.local.resolve_model(&m.0).unwrap(), want);
+        let absent: Config = toml::from_str("[router.local]\nmax_tokens = 256\n").unwrap();
+        assert_eq!(absent.router.local.resolve_model(&m.0).unwrap(), want);
+    }
+
+    #[test]
+    fn the_default_model_with_nothing_installed_names_v3() {
+        let m = ModelsDir::new("none");
+        let got = LocalLlmConfig::default().resolve_model(&m.0).unwrap();
+        assert_eq!(
+            got,
+            LocalModelPath {
+                path: m.gguf(LOCAL_MODEL),
+                stands_in_for: None
+            }
+        );
+    }
+
+    #[test]
+    fn an_explicit_model_never_falls_back() {
+        let m = ModelsDir::new("explicit-model");
+        m.install("llama3.2-3b-v2");
+        let other = LocalLlmConfig {
+            model: "qwen3-4b".into(),
+            ..LocalLlmConfig::default()
+        };
+        assert_eq!(
+            other.resolve_model(&m.0).unwrap(),
+            LocalModelPath {
+                path: m.gguf("qwen3-4b"),
+                stands_in_for: None
+            }
+        );
+        // Naming v2 itself is just v2.
+        let v2 = LocalLlmConfig {
+            model: "llama3.2-3b-v2".into(),
+            ..LocalLlmConfig::default()
+        };
+        assert_eq!(v2.resolve_model(&m.0).unwrap().stands_in_for, None);
+    }
+
+    #[test]
+    fn an_explicit_path_never_falls_back() {
+        let m = ModelsDir::new("explicit-path");
+        m.install("llama3.2-3b-v2");
+        let own = m.0.join("mine.gguf");
+        let cfg = LocalLlmConfig {
+            path: own.display().to_string(),
+            ..LocalLlmConfig::default()
+        };
+        assert_eq!(
+            cfg.resolve_model(&m.0).unwrap(),
+            LocalModelPath {
+                path: own,
+                stands_in_for: None
+            }
+        );
+        let none = LocalLlmConfig {
+            model: String::new(),
+            ..LocalLlmConfig::default()
+        };
+        assert_eq!(none.resolve_model(&m.0), None);
     }
 
     #[test]

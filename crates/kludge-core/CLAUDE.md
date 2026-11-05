@@ -2185,8 +2185,11 @@ also checks each code source's `root` and its place after `ref`); `kludge_storag
   sha256, dest, force)` - the files must exist, then `check_place` over
   them (the same sha / extract path; tarball by name or the gzip magic,
   so `split`'s `xaa` / `xab` work) and the files are **never** removed.
-  `[router.local]` defaults to the published `llama3.2-3b-v2` (`models-v2`,
-  one tarball, its sha; the repo is private). A download that fails with
+  `[router.local]` defaults to the published `llama3.2-3b-v3` (`models-v3`,
+  one tarball, its sha; the repo is private); while it is not installed an
+  installed `llama3.2-3b-v2` (`kludge_config::LOCAL_PREVIOUS`) answers, and
+  the status line ends `(llama3.2-3b-v3 not installed: kludge fetch-models
+  --llm)`. A download that fails with
   404 / 401 / 403 (`DownloadFailed { status }`) adds
   `private_release_hint(status, repo, tag, assets)`: `the release may be
   private: download <asset> yourself (gh release download <tag> -R <repo>

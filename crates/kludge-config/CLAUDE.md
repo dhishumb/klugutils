@@ -73,7 +73,7 @@ no-op.
 - `[router.local]` (`LocalLlmConfig`, 6.0, all serde defaults so an older
   document loads unchanged) — the in-process LLM behind `kind = "local"`
   agents: `model` (dir name under `<models>/llm/`; empty = none), `path`
-  (a GGUF, wins), `release_repo` / `release_tag` (`models-v2`) /
+  (a GGUF, wins), `release_repo` / `release_tag` (`models-v3`) /
   `release_asset` (a list: parts joined on fetch) / `sha256` (of the
   whole), `idle_unload_minutes` (15; 0 = keep), `max_tokens` (512), `ctx`
   (8192), `threads` (0 = one per core), `compute` (`auto` / `cpu` /
@@ -83,9 +83,19 @@ no-op.
   and `chat_rag_tokens` (0: no code RAG for a local chat turn unless set;
   `max_prompt_tokens` also caps a local chat turn's message). `model_path(models
   dir)`, `idle_unload()`. The model keys default to the published model
-  (`LOCAL_MODEL` `llama3.2-3b-v2`, `LOCAL_ASSET`
-  `llama3.2-3b-v2.tar.gz`, `LOCAL_SHA256`); `DEFAULT_TOML` carries the
-  same block. A document that sets the keys keeps them (the 6.0-6.3
+  (`LOCAL_MODEL` `llama3.2-3b-v3`, `LOCAL_ASSET`
+  `llama3.2-3b-v3.tar.gz`, `LOCAL_SHA256`); `DEFAULT_TOML` carries the
+  same block. `LOCAL_PREVIOUS` (`["llama3.2-3b-v2"]`, newest first) are
+  the earlier defaults: `resolve_model(models dir)` (`path` wins, no
+  fallback; else `resolve_named_model(dir, model)`) gives the newest of
+  them whose `model.gguf` exists while the default's is missing - only
+  when `model` is the default (absent or equal to `LOCAL_MODEL`), never
+  for another name - as `LocalModelPath { path, stands_in_for:
+  Some(LOCAL_MODEL) }`; nothing installed is the default's own path.
+  Tests: `the_default_model_resolves_v3_when_installed`,
+  `the_default_model_falls_back_to_an_installed_v2`,
+  `the_default_model_with_nothing_installed_names_v3`,
+  `an_explicit_model_never_falls_back`, `an_explicit_path_never_falls_back`. A document that sets the keys keeps them (the 6.0-6.3
   template's `model = ""` stays "no model"). Nothing reads the model but
   a `kind = "local"` agent's turn, and no default agent is local. Test:
   `router_local_defaults_parse_and_default_toml_round_trips` (struct =

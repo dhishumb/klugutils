@@ -159,10 +159,10 @@ fn print_help() {
          parts joined in order; one sha256 for the whole), into\n\
          <models>/llm/<model>/model.gguf.\n\
          \n\
-         The models-v2 release is in a private repo: where the download gets\n\
+         The models-v3 release is in a private repo: where the download gets\n\
          a 404, fetch the asset yourself and install it from the file:\n  \
-             gh release download models-v2 -R dhishumb/kludge -p 'llama3.2-3b-v2.tar.gz'\n  \
-             kludge fetch-models --llm --from llama3.2-3b-v2.tar.gz\n\
+             gh release download models-v3 -R dhishumb/kludge -p 'llama3.2-3b-v3.tar.gz'\n  \
+             kludge fetch-models --llm --from llama3.2-3b-v3.tar.gz\n\
          \n\
          options:\n  \
              --force          Re-download (or re-install) even if the model is already there.\n  \
@@ -679,7 +679,7 @@ mod tests {
         std::fs::write(&src, &tgz).unwrap();
         let c = cfg(&d, &sha(&tgz));
         super::fetch_llm(rt().handle(), &c, false, None, std::slice::from_ref(&src)).unwrap();
-        let dest = d.join("models/llm/llama3.2-3b-v2");
+        let dest = d.join("models/llm/llama3.2-3b-v3");
         assert_eq!(dest, llm_dest(&c, None).unwrap());
         assert_eq!(std::fs::read(dest.join("model.gguf")).unwrap(), model);
         assert_eq!(std::fs::read(dest.join("LICENSE")).unwrap(), b"MIT");
@@ -717,7 +717,7 @@ mod tests {
         let e = super::fetch_llm(rt().handle(), &c, false, None, std::slice::from_ref(&src))
             .unwrap_err();
         assert!(e.to_string().contains("sha256 mismatch"), "{e}");
-        let dest = d.join("models/llm/llama3.2-3b-v2");
+        let dest = d.join("models/llm/llama3.2-3b-v3");
         let left: Vec<_> = std::fs::read_dir(&dest)
             .map(|r| r.flatten().collect())
             .unwrap_or_default();
@@ -749,7 +749,7 @@ mod tests {
             super::fetch_llm(rt().handle(), &c, false, None, &[b.clone(), a.clone()]).unwrap_err();
         assert!(e.to_string().contains("sha256 mismatch"), "{e}");
         super::fetch_llm(rt().handle(), &c, false, None, &[a.clone(), b.clone()]).unwrap();
-        let dest = d.join("models/llm/llama3.2-3b-v2");
+        let dest = d.join("models/llm/llama3.2-3b-v3");
         assert_eq!(std::fs::read(dest.join("model.gguf")).unwrap(), model);
         assert!(
             a.exists() && b.exists(),

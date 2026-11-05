@@ -6,6 +6,26 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Upgrading: at work, download the new model with `gh release download models-v3 -R dhishumb/kludge -p 'llama3.2-3b-v3.tar.gz' && kludge fetch-models --llm --from llama3.2-3b-v3.tar.gz`; until then the installed v2 keeps running.
+
+### Changed
+
+- The local model's default is `llama3.2-3b-v3` (release `models-v3`,
+  one tarball, sha256 `ca7e0381...240c`): `[router.local]`'s `model`,
+  `release_tag`, `release_asset` and `sha256`, and the built-in
+  `config` document's block. Blind ratings against v2, share of 2s and
+  3s: kludge help chat 60% vs 50%, plyterm / ermine / tatami help 72% vs
+  53%, commits 77% vs 70%.
+- While `~/.kludge/models/llm/llama3.2-3b-v3/model.gguf` is missing, an
+  installed `llama3.2-3b-v2` answers the default's turns, and `kludge
+  server status` says so: `llm: llama3.2-3b-v2 resident (metal), 2.0 GB
+  (llama3.2-3b-v3 not installed: kludge fetch-models --llm)` (the JSON's
+  `llm.line` too). Only the default falls back - `model` absent or
+  `"llama3.2-3b-v3"`, no `path`; a model or path you named never does.
+  With neither installed, a local turn still answers `local: no model
+  (kludge fetch-models --llm)`. A local session picks the model per
+  turn, so the next turn after `fetch-models` runs on v3.
+
 ## [6.13.1] — 2026-11-05
 
 Upgrading: `git fetch --tags && git checkout v6.13.1 && ./scripts/install.sh --upgrade && kludge server restart` (the HTTP history's full-text index is rebuilt once, by itself, on the first start).

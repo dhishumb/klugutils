@@ -12,11 +12,15 @@ see `docs/plans/local-model.md`.)
 
 ## 1. Fetch the model (once)
 
-The model ships as a release asset: `llama3.2-3b-v2.tar.gz` (about 2 GB:
-the GGUF, its LICENSE and SOURCE) under the tag `models-v2` on
+The model ships as a release asset: `llama3.2-3b-v3.tar.gz` (about 2 GB:
+the GGUF, its LICENSE and SOURCE) under the tag `models-v3` on
 `dhishumb/kludge`. The `[router.local]` defaults name it - `model =
-"llama3.2-3b-v2"`, `release_asset = ["llama3.2-3b-v2.tar.gz"]` and its
-`sha256` - so there is nothing to configure. Then:
+"llama3.2-3b-v3"`, `release_asset = ["llama3.2-3b-v3.tar.gz"]` and its
+`sha256` - so there is nothing to configure. Until v3 is installed, an
+installed `llama3.2-3b-v2` (the previous default) answers in its place,
+and `kludge server status` says so (`llm: llama3.2-3b-v2 resident
+(metal), 2.0 GB (llama3.2-3b-v3 not installed: kludge fetch-models
+--llm)`); a `model` or `path` you set yourself never falls back. Then:
 
 ```sh
 kludge fetch-models --llm
@@ -33,14 +37,14 @@ the asset yourself - with `gh` (logged in) or from the release page in a
 browser - and install it from the file:
 
 ```sh
-gh release download models-v2 -R dhishumb/kludge -p 'llama3.2-3b-v2.tar.gz'
-kludge fetch-models --llm --from llama3.2-3b-v2.tar.gz
+gh release download models-v3 -R dhishumb/kludge -p 'llama3.2-3b-v3.tar.gz'
+kludge fetch-models --llm --from llama3.2-3b-v3.tar.gz
 ```
 
 `--from` takes the same path as the download: one sha256 over the
 file(s) against `[router.local] sha256` (a mismatch installs nothing and
 exits 1), then the tarball unpacked into
-`~/.kludge/models/llm/llama3.2-3b-v2/`. Your file is left where it is.
+`~/.kludge/models/llm/llama3.2-3b-v3/`. Your file is left where it is.
 For a split asset, list the parts in order (`--from a.part1 a.part2`).
 `--force` re-installs over a model already there.
 
@@ -296,6 +300,14 @@ share of 2s and 3s):
 | commits | 80% | 47% | 70% | passes |
 | chat | 42% | 50% | 80% | not yet |
 
+`llama3.2-3b-v3` (`models-v3`) against v2, blind, share of 2s and 3s:
+
+| Set | v3 | v2 |
+|---|---|---|
+| kludge help chat | 60% | 50% |
+| plyterm / ermine / tatami help | 72% | 53% |
+| commits | 77% | 70% |
+
 So the recommended local roles are `commit` and `pr_comment`. `help` is
 opt-in while the chat's retrieval is improved: add it to the local
 agent's roles only if your own `--set chat` rating says so.
@@ -380,11 +392,11 @@ Chat questions are back on Copilot the same way: remove `"help"` from the
 
 | Key | Default | Meaning |
 |---|---|---|
-| `model` | `llama3.2-3b-v2` | directory under `~/.kludge/models/llm/` |
+| `model` | `llama3.2-3b-v3` | directory under `~/.kludge/models/llm/` (the default falls back to an installed `llama3.2-3b-v2` while v3 is missing) |
 | `path` | `""` | a GGUF to use instead |
-| `release_repo` / `release_tag` | `dhishumb/kludge` / `models-v2` | where `fetch-models --llm` downloads from |
-| `release_asset` | `["llama3.2-3b-v2.tar.gz"]` | the asset file(s), in order |
-| `sha256` | `b8475feb...519f` | of the whole asset (also checked by `--from`) |
+| `release_repo` / `release_tag` | `dhishumb/kludge` / `models-v3` | where `fetch-models --llm` downloads from |
+| `release_asset` | `["llama3.2-3b-v3.tar.gz"]` | the asset file(s), in order |
+| `sha256` | `ca7e0381...240c` | of the whole asset (also checked by `--from`) |
 | `idle_unload_minutes` | 15 | drop the model after this long unused (0 = keep) |
 | `max_tokens` | 512 | longest reply |
 | `ctx` | 8192 | prompt + reply window, tokens |

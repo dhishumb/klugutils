@@ -66,7 +66,12 @@ portable CPU path elsewhere; see its `VENDORED.md`). Default-on;
 - **Which GGUF** (`LocalSettings::key_for`): the agent's own `model` (a
   `.gguf` path, or a directory name under `<models>/llm/`) when set, else
   `[router.local]`'s `path` / `<models>/llm/<model>/model.gguf` (`models`
-  = the bundled embedder's `resolved_model_dir`). The `ModelKey` (path,
+  = the bundled embedder's `resolved_model_dir`). The default model's name
+  (`kludge_config::LOCAL_MODEL`, from the config or the agent's own
+  `model`) resolves through `kludge_config::resolve_named_model`: while its
+  file is missing, the newest installed `LOCAL_PREVIOUS` model. A session
+  resolves the key per turn, so a model installed meanwhile is the next
+  turn's. The `ModelKey` (path,
   `ctx`, `threads`, `compute`) of a turn differing from the resident
   one's means a reload (the old model dropped first).
 - **The LazyModel shape for a generator.** Nothing at start: no model, no
@@ -92,7 +97,9 @@ portable CPU path elsewhere; see its `VENDORED.md`). Default-on;
   (another key retries).
 - `kludge server status`: `local::status_line()` - `llm: <model> resident
   (metal), 2.4 GB` / `llm: not loaded` / `llm: loading` / `llm: failed:
-  <why>`.
+  <why>`; `status_line_for(state, settings)` appends ` (llama3.2-3b-v3 not
+  installed: kludge fetch-models --llm)` while a previous default stands
+  in (`LocalSettings::stand_in_for`).
 - Turns are greedy (`temperature = 0`), `max_tokens` from `[router.local]`;
   the system prompt and the user message (`local::user_message`: the
   context block, a blank line, the question - the chat's size check and
@@ -130,7 +137,8 @@ names the published model by default: the settings alone load nothing),
 `a_missing_model_file_is_one_notice_and_no_panic` (also through a
 session), `generation_never_runs_on_the_caller_thread`,
 `an_agents_own_model_overrides_the_config`,
-`the_status_line_names_the_state`. The real model path is covered by
+`the_status_line_names_the_state`,
+`the_previous_default_stands_in_until_the_default_is_installed`. The real model path is covered by
 kludge-tab-git's role-walk tests on the tiny fixture GGUF.
 
 ## Model catalog + cost policy
