@@ -6,6 +6,8 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [1.3.2] - 2026-11-05
+
 ### Security
 
 - **Window titles are out of the log.** Lines about a window named it
