@@ -6,6 +6,18 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Security
+
+- **A new signing identity's key is usable by codesign only.** The
+  installer imported the self-signed `pyre-codesign` key with `-A`, so
+  any app could use it without asking; since 3.0 the state key's
+  keychain item trusts plyd as signed by that identity, so any app could
+  have signed its own "plyd" and read the state key. New identities are
+  imported for `/usr/bin/codesign` alone. An existing identity is left
+  as it is: narrow its private key's access in Keychain Access (the key
+  under `pyre-codesign`, Access Control, remove "Allow all applications"
+  and keep only codesign).
+
 ## [3.0.0] — 2026-11-05
 
 The session state is encrypted, and the change is one way: 2.x can't

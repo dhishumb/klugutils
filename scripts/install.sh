@@ -298,12 +298,13 @@ EOF
     fi
 
     local login_kc="$HOME/Library/Keychains/login.keychain-db"
-    # -A makes the imported key usable by any app without per-use
-    # prompts (notably codesign). -T whitelists specific binaries
-    # — keep both for belt-and-suspenders.
+    # Only codesign may use the private key (it asks once; pick Always
+    # Allow). Not -A: the state key's keychain item trusts plyd as signed
+    # by this identity, so an app that could sign with it could sign its
+    # own "plyd" and read the state key without a prompt.
     if ! security import "$tmpdir/bundle.p12" \
-            -k "$login_kc" -P "$p12_pass" -A \
-            -T /usr/bin/codesign -T /usr/bin/security \
+            -k "$login_kc" -P "$p12_pass" \
+            -T /usr/bin/codesign \
             >/dev/null 2>&1; then
         warn "security import failed — cert NOT created"
         rm -rf "$tmpdir"
