@@ -1,0 +1,36 @@
+{
+  "dry_run": false,
+  "errors": [],
+  "lost": 0,
+  "resolved": 1,
+  "restored": 0,
+  "runs": [
+    {
+      "action": "restore",
+      "apps": [
+        {
+          "app": "demo-api",
+          "pid": 26104,
+          "program": "npm",
+          "running": false
+        }
+      ],
+      "files": [
+        {
+          "backup": "/Users/me/src/demo-pay/api/.env.issei.bak",
+          "state": "resolved",
+          "target": "/Users/me/src/demo-pay/api/.env"
+        }
+      ],
+      "owner": {
+        "alive": false,
+        "pid": 26094
+      },
+      "project": "demo-pay",
+      "run": 3,
+      "started_at": "2026-11-05T04:02:23Z"
+    }
+  ],
+  "skipped": 0,
+  "stopped": 0
+}

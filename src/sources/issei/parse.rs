@@ -1,7 +1,8 @@
 //! Issei's CLI output (1.4.0's program contract, measured with 1.5.0 on
 //! 2026-11-04; 1.6.x's `restore --dry-run --json`, `env set | unset
 //! --json` and `stopping` reasons measured with 1.6.1 on 2026-11-04,
-//! 1.6.2's `restore` errors the same day)
+//! 1.6.2's `restore` errors the same day, 1.6.3's file states and
+//! `resolved` / `lost` counts the same night)
 //! turned into rows, details and run lines. Every parser is
 //! pure; the fixtures under `../testdata/issei-*` are real output from a
 //! scratch store (`ISSEI_HOME`, `HOME` in a scratch dir) holding two fake
@@ -291,13 +292,24 @@ pub fn unset_said(json: &str) -> Option<String> {
 
 /// `restore [--dry-run] [--run ID …] --json` (1.6.0): what it did or
 /// would do, run by run. 1.6.2 exits 1 when `errors` is not empty, with
-/// this still on stdout; `restored` counts the files put back.
+/// this still on stdout; `restored` counts the files put back. 1.6.3
+/// gives each file its `state` and counts `resolved` and `lost` beside
+/// it (a file found back already is no longer in `restored`).
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct RestorePlan {
     #[serde(default)]
     pub dry_run: bool,
     #[serde(default)]
     pub restored: u64,
+    /// Files found back already (by hand, edited since, or gone with no
+    /// original): nothing done. None before 1.6.3.
+    #[serde(default)]
+    pub resolved: Option<u64>,
+    /// A dry run: files whose backup is gone (`FileState::Lost`; `errors`
+    /// stays empty, exit 0). A restore: the files not put back, one error
+    /// each, a dir it cannot write included (measured). None before 1.6.3.
+    #[serde(default)]
+    pub lost: Option<u64>,
     #[serde(default)]
     pub stopped: u64,
     #[serde(default)]
@@ -339,6 +351,81 @@ pub struct RunFile {
     pub target: String,
     #[serde(default)]
     pub backup: Option<String>,
+    /// What a restore finds it in (1.6.3, the dry run too; a restore's
+    /// answer keeps the state it found before acting). None before.
+    #[serde(default)]
+    pub state: Option<FileState>,
+}
+
+/// A run's file as Issei 1.6.3 finds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FileState {
+    /// The backup is there: it goes back over the file.
+    Backup,
+    /// There was no original: issei's file is deleted.
+    Delete,
+    /// Nothing to do: back already (put back by hand, or edited since),
+    /// or there was no original and the file is gone already.
+    Resolved,
+    /// The backup is gone and the file still holds what issei wrote: a
+    /// restore reports an error for it and leaves the run open.
+    Lost,
+    /// A state this Pluck does not know.
+    #[serde(other)]
+    Other,
+}
+
+impl RunFile {
+    fn is(&self, s: FileState) -> bool {
+        self.state == Some(s)
+    }
+
+    /// Its lines in a run's detail: the file, then what a restore does
+    /// with it (1.6.3); before, the file and its backup on one line.
+    fn text(&self, lead: &str, home: Option<&std::path::Path>) -> String {
+        let target = tilde(&self.target, home);
+        let backup = self.backup.as_deref().map(|b| tilde(b, home));
+        let Some(state) = self.state else {
+            return format!(
+                "{lead}{target}  ← {}\n",
+                backup.unwrap_or_else(|| "(no backup: removed)".into())
+            );
+        };
+        let (word, what) = match state {
+            FileState::Backup => (
+                "backup",
+                format!(
+                    "{} goes back over it",
+                    backup.as_deref().unwrap_or("its backup")
+                ),
+            ),
+            FileState::Delete => (
+                "delete",
+                "there was no original: issei's file is deleted".into(),
+            ),
+            FileState::Resolved if backup.is_some() => (
+                "resolved",
+                "nothing to do: the backup is gone and the file no longer holds what issei \
+                 wrote (put back by hand, or edited since)"
+                    .into(),
+            ),
+            FileState::Resolved => (
+                "resolved",
+                "nothing to do: there was no original and the file is gone already".into(),
+            ),
+            FileState::Lost => (
+                "LOST",
+                format!(
+                    "the backup {} is gone and the file still holds what issei wrote: the \
+                     original is lost; fix the file by hand, then restore again",
+                    backup.as_deref().unwrap_or("")
+                ),
+            ),
+            FileState::Other => ("?", "a state this Pluck does not know".into()),
+        };
+        format!("{lead}{target}  {word}\n              {what}\n")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -405,36 +492,101 @@ impl OpenRun {
         )
     }
 
+    /// Its files the dry run says are LOST (1.6.3).
+    pub fn lost(&self) -> usize {
+        self.files.iter().filter(|f| f.is(FileState::Lost)).count()
+    }
+
+    /// Its files found back already (1.6.3).
+    fn resolved(&self) -> usize {
+        self.files
+            .iter()
+            .filter(|f| f.is(FileState::Resolved))
+            .count()
+    }
+
     /// The row's hint: `started 2026-11-05 02:27 · owner dead (pid 4569) ·
-    /// 1 file · 1 app (0 running)`; first `1 file could not be put back:
-    /// fix it by hand, then restore again` when the last restore said so
-    /// (`failed`: a dry run does not).
+    /// 1 file · 1 app (0 running)` (`2 files (1 back already)`); first `1
+    /// file LOST (backup gone): fix it by hand, then restore again` when
+    /// the dry run says so (1.6.3), and `1 file could not be put back: …`
+    /// when the last restore failed on a file the dry run still lists as
+    /// one to put back (`failed`: an unwritable dir, or any error before
+    /// 1.6.3, whose dry run says nothing).
     pub fn hint(&self, failed: &NotPutBack) -> String {
         let running = self.apps.iter().filter(|a| a.running).count();
+        let back = match self.resolved() {
+            0 => String::new(),
+            n => format!(" ({n} back already)"),
+        };
         let base = format!(
-            "started {} · {} · {} · {} ({running} running)",
+            "started {} · {} · {}{back} · {} ({running} running)",
             started(&self.started_at),
             self.owner_words(),
             count(self.files.len(), "file"),
             count(self.apps.len(), "app"),
         );
-        match self.failed(failed).len() {
-            0 => base,
-            n => format!(
-                "{} could not be put back: fix {} by hand, then restore again · {base}",
-                count(n, "file"),
-                if n == 1 { "it" } else { "them" }
-            ),
+        let fix = |n: usize| {
+            if !self.restorable() {
+                String::new()
+            } else if n == 1 {
+                ": fix it by hand, then restore again".into()
+            } else {
+                ": fix them by hand, then restore again".into()
+            }
+        };
+        let mut v = Vec::new();
+        if let n @ 1.. = self.lost() {
+            v.push(format!("{} LOST (backup gone){}", count(n, "file"), fix(n)));
         }
+        if let n @ 1.. = self.failed(failed).len() {
+            v.push(format!(
+                "{} could not be put back{}",
+                count(n, "file"),
+                fix(n)
+            ));
+        }
+        v.push(base);
+        v.join(" · ")
     }
 
-    /// The last restore's errors about this run.
-    fn failed<'a>(&self, failed: &'a NotPutBack) -> Vec<&'a str> {
+    /// The last restore's errors about this run's files.
+    fn errors_about<'a>(&self, failed: &'a NotPutBack) -> Vec<&'a str> {
         failed
             .iter()
             .filter(|(r, _)| *r == self.run)
             .map(|(_, e)| e.as_str())
             .collect()
+    }
+
+    /// The last restore's errors about files of this run the dry run
+    /// still has to put back: not one it calls LOST (it says so itself,
+    /// 1.6.3), nor one found back since.
+    fn failed<'a>(&self, failed: &'a NotPutBack) -> Vec<&'a str> {
+        self.errors_about(failed)
+            .into_iter()
+            .filter(|e| {
+                self.files.iter().any(|f| {
+                    names(e, &f.target) && !f.is(FileState::Lost) && !f.is(FileState::Resolved)
+                })
+            })
+            .collect()
+    }
+
+    /// `1 file`, `no file to put back`, then `, 1 back already` and `, 1
+    /// LOST (backup gone)` (1.6.3): what a restore would do with its files.
+    fn would(&self) -> String {
+        let (back, lost) = (self.resolved(), self.lost());
+        let mut t = match self.files.len() - back - lost {
+            0 => "no file to put back".to_string(),
+            n => count(n, "file"),
+        };
+        if back > 0 {
+            t.push_str(&format!(", {back} back already"));
+        }
+        if lost > 0 {
+            t.push_str(&format!(", {lost} LOST (backup gone)"));
+        }
+        t
     }
 
     /// Its detail: what `restore` would do with it, the files and apps,
@@ -462,17 +614,13 @@ impl OpenRun {
             t.push_str("files       none\n");
         }
         for (i, f) in self.files.iter().enumerate() {
-            t.push_str(&format!(
-                "{}{}  ← {}\n",
+            t.push_str(&f.text(
                 if i == 0 {
                     "files       "
                 } else {
                     "            "
                 },
-                tilde(&f.target, home),
-                f.backup
-                    .as_deref()
-                    .map_or("(no backup: removed)".into(), |b| tilde(b, home)),
+                home,
             ));
         }
         if self.apps.is_empty() {
@@ -579,41 +727,62 @@ impl RestorePlan {
 
     /// Issei's own counts: `restored 1 file(s), stopped 0 app(s)`, `,
     /// skipped 1 run(s) still running` when some were, `nothing to
-    /// restore` when no run was open; `no file put back, stopped 1
-    /// app(s)` when errors kept every file (1.6.2's `restored: 0`), so it
-    /// never reads as a restore. No errors: `summary` counts them.
+    /// restore` when no run was open. `restored: 0` reads `no file put
+    /// back` (a dry run `no file to put back`), so it never reads as a
+    /// restore. 1.6.3: `, 1 back already` (`resolved`) after the files,
+    /// and `lost`: a dry run's `, 1 LOST (backup gone)`, a restore's `, 1
+    /// not put back` (it also counts a dir it could not write). No
+    /// errors: `summary` counts them.
     pub fn counts(&self) -> String {
         if self.runs.is_empty() && self.errors.is_empty() {
             return "nothing to restore".into();
         }
-        let mut t = if self.dry_run {
-            format!(
-                "would restore {} file(s), stop {} app(s)",
-                self.restored, self.stopped
-            )
-        } else if self.restored == 0 && !self.errors.is_empty() {
-            format!("no file put back, stopped {} app(s)", self.stopped)
-        } else {
-            format!(
-                "restored {} file(s), stopped {} app(s)",
-                self.restored, self.stopped
-            )
+        let mut t = match (self.dry_run, self.restored) {
+            (true, 0) => "no file to put back".to_string(),
+            (true, n) => format!("would restore {n} file(s)"),
+            (false, 0) => "no file put back".to_string(),
+            (false, n) => format!("restored {n} file(s)"),
         };
+        if let Some(n @ 1..) = self.resolved {
+            t.push_str(&format!(", {n} back already"));
+        }
+        match self.lost {
+            Some(n @ 1..) if self.dry_run => t.push_str(&format!(", {n} LOST (backup gone)")),
+            Some(n @ 1..) => t.push_str(&format!(", {n} not put back")),
+            _ => {}
+        }
+        t.push_str(&if self.dry_run {
+            format!(", stop {} app(s)", self.stopped)
+        } else {
+            format!(", stopped {} app(s)", self.stopped)
+        });
         if self.skipped > 0 {
             t.push_str(&format!(", skipped {} run(s) still running", self.skipped));
         }
         t
     }
 
-    /// `counts`, then `, 1 error` when there were errors. The errors are
+    /// `counts`, then `, 1 error` when there were errors `lost` does not
+    /// count already (1.6.3: one per file not put back). The errors are
     /// their own lines (`lines`), and never go in the log (they name
     /// paths).
     pub fn summary(&self) -> String {
         let mut t = self.counts();
-        if !self.errors.is_empty() {
+        let counted = self.lost.is_some_and(|n| n as usize == self.errors.len());
+        if !self.errors.is_empty() && !counted {
             t.push_str(&format!(", {}", count(self.errors.len(), "error")));
         }
         t
+    }
+
+    /// The files a dry run calls LOST (1.6.3), in the runs it would
+    /// restore.
+    pub fn lost_files(&self) -> usize {
+        self.runs
+            .iter()
+            .filter(|r| r.restorable())
+            .map(OpenRun::lost)
+            .sum()
     }
 
     /// A run view: each run's line (`run 2 · demo-web  restored`, `run 3
@@ -631,17 +800,34 @@ impl RestorePlan {
                         format!("skipped: its issei (pid {}) is still running", o.pid)
                     }
                     (None, false, _) => "skipped: still running".into(),
-                    (_, true, true) => format!(
-                        "would restore: {}, {}",
-                        count(r.files.len(), "file"),
-                        count(r.apps.len(), "app")
-                    ),
-                    (_, true, false) => match r.failed(&failed).len() {
-                        0 => format!(
-                            "restored: {}, {}",
-                            count(r.files.len(), "file"),
+                    (_, true, true) => {
+                        format!(
+                            "would restore: {}, {}",
+                            r.would(),
                             count(r.apps.len(), "app")
-                        ),
+                        )
+                    }
+                    (_, true, false) => match r.errors_about(&failed).len() {
+                        // 1.6.3: a file found back already is not put back,
+                        // and a run with none put back is only closed.
+                        0 => match (r.files.len() - r.resolved(), r.resolved()) {
+                            (0, 0) => format!("closed: no file, {}", count(r.apps.len(), "app")),
+                            (0, b) => format!(
+                                "closed: {} back already, {}",
+                                count(b, "file"),
+                                count(r.apps.len(), "app")
+                            ),
+                            (n, 0) => format!(
+                                "restored: {}, {}",
+                                count(n, "file"),
+                                count(r.apps.len(), "app")
+                            ),
+                            (n, b) => format!(
+                                "restored: {}, {b} back already, {}",
+                                count(n, "file"),
+                                count(r.apps.len(), "app")
+                            ),
+                        },
                         n if n >= r.files.len() => {
                             format!("{} could not be put back: still open", count(n, "file"))
                         }
@@ -1234,6 +1420,14 @@ mod tests {
     const RESTORE_NONE: &str = include_str!("../testdata/issei-restore-none.json");
     const RESTORE_LOST_STOPPED: &str = include_str!("../testdata/issei-restore-lost-stopped.json");
     const RESTORE_DRY_LIVE: &str = include_str!("../testdata/issei-restore-dry-live.json");
+    const STATES_DRY: &str = include_str!("../testdata/issei-restore-states-dry.json");
+    const STATES: &str = include_str!("../testdata/issei-restore-states.json");
+    const STATES_GONE_DRY: &str = include_str!("../testdata/issei-restore-states-gone-dry.json");
+    const STATES_RESOLVED: &str = include_str!("../testdata/issei-restore-states-resolved.json");
+    const STATES_UNWRITABLE: &str =
+        include_str!("../testdata/issei-restore-states-unwritable.json");
+    const STATES_UNWRITABLE_AFTER: &str =
+        include_str!("../testdata/issei-restore-states-unwritable-after.json");
     const ENV_SET: &str = include_str!("../testdata/issei-env-set.json");
     const ENV_UNSET: &str = include_str!("../testdata/issei-env-unset.json");
 
@@ -1421,6 +1615,7 @@ mod tests {
         q.runs[0].files.push(RunFile {
             target: "/Users/me/src/demo-pay/web/.env".into(),
             backup: None,
+            state: None,
         });
         q.errors.push("stop pid 9: gone".into());
         assert_eq!(q.not_put_back().len(), 1);
@@ -1455,6 +1650,159 @@ mod tests {
             "{t}"
         );
         assert!(t.contains("action      skip: its issei is still running it"));
+    }
+
+    #[test]
+    fn issei_1_6_3_s_dry_run_gives_each_file_its_state() {
+        // Measured: a run per state (backup, lost, resolved by hand,
+        // delete: no original), every issei gone.
+        let p = restore_plan(STATES_DRY).unwrap();
+        let states: Vec<_> = p.runs.iter().map(|r| r.files[0].state).collect();
+        assert_eq!(
+            states,
+            [
+                Some(FileState::Backup),
+                Some(FileState::Lost),
+                Some(FileState::Resolved),
+                Some(FileState::Delete)
+            ]
+        );
+        assert_eq!((p.restored, p.resolved, p.lost), (2, Some(1), Some(1)));
+        assert!(p.errors.is_empty(), "a dry run warns by `lost` only");
+        assert_eq!(
+            p.summary(),
+            "would restore 2 file(s), 1 back already, 1 LOST (backup gone), stop 0 app(s)"
+        );
+        assert_eq!(p.lost_files(), 1);
+        assert_eq!(
+            p.runs[1].hint(&[]),
+            "1 file LOST (backup gone): fix it by hand, then restore again · started \
+             2026-11-05 04:02 · owner dead (pid 26029) · 1 file · 1 app (0 running)"
+        );
+        assert_eq!(
+            p.runs[2].hint(&[]),
+            "started 2026-11-05 04:02 · owner dead (pid 26094) · 1 file (1 back already) · 1 \
+             app (0 running)"
+        );
+        let lines: Vec<String> = p.lines().into_iter().map(|l| l.0).collect();
+        assert_eq!(
+            lines[..4],
+            [
+                "run 1 · demo-shop  would restore: 1 file, 1 app",
+                "run 2 · demo-web  would restore: no file to put back, 1 LOST (backup gone), 1 \
+                 app",
+                "run 3 · demo-pay  would restore: no file to put back, 1 back already, 1 app",
+                "run 4 · demo-new  would restore: 1 file, 1 app",
+            ]
+        );
+        let home = Some(std::path::Path::new("/Users/me"));
+        let t: Vec<String> = p.runs.iter().map(|r| r.text(home, &[])).collect();
+        assert!(
+            t[0].contains(
+                "files       ~/src/demo-shop/api/.env  backup\n              \
+                 ~/src/demo-shop/api/.env.issei.bak goes back over it\n"
+            ),
+            "{}",
+            t[0]
+        );
+        assert!(
+            t[1].contains(
+                "files       ~/src/demo-web/api/.env  LOST\n              the backup \
+                 ~/src/demo-web/api/.env.issei.bak is gone and the file still holds what issei \
+                 wrote: the original is lost; fix the file by hand, then restore again\n"
+            ),
+            "{}",
+            t[1]
+        );
+        assert!(t[2].contains(
+            "~/src/demo-pay/api/.env  resolved\n              nothing to do: the backup is gone \
+             and the file no longer holds what issei wrote"
+        ));
+        assert!(t[3].contains(
+            "~/src/demo-new/api/.env  delete\n              there was no original: issei's file \
+             is deleted"
+        ));
+        // No original and the file gone already: resolved too.
+        let g = restore_plan(STATES_GONE_DRY).unwrap();
+        assert_eq!(g.runs[3].files[0].state, Some(FileState::Resolved));
+        assert!(
+            g.runs[3]
+                .text(home, &[])
+                .contains("nothing to do: there was no original and the file is gone already")
+        );
+        assert_eq!(
+            g.summary(),
+            "would restore 1 file(s), 2 back already, 1 LOST (backup gone), stop 0 app(s)"
+        );
+        // Before 1.6.3 none of it is there.
+        let old = restore_plan(RESTORE_DRY).unwrap();
+        assert_eq!((old.resolved, old.lost), (None, None));
+        assert_eq!(old.runs[0].files[0].state, None);
+    }
+
+    #[test]
+    fn issei_1_6_3_s_restore_counts_files_back_already_and_never_claims_none() {
+        // Measured: the four runs restored, exit 1 for the lost one.
+        let p = restore_plan(STATES).unwrap();
+        assert_eq!((p.restored, p.resolved, p.lost), (2, Some(1), Some(1)));
+        assert_eq!(
+            p.summary(),
+            "restored 2 file(s), 1 back already, 1 not put back, stopped 0 app(s)"
+        );
+        let lines: Vec<String> = p.lines().into_iter().map(|l| l.0).collect();
+        assert_eq!(
+            lines[..4],
+            [
+                "run 1 · demo-shop  restored: 1 file, 1 app",
+                "run 2 · demo-web  1 file could not be put back: still open",
+                "run 3 · demo-pay  closed: 1 file back already, 1 app",
+                "run 4 · demo-new  restored: 1 file, 1 app",
+            ]
+        );
+        assert!(lines[5].starts_with("error  /Users/me/src/demo-web/api/.env: backup"));
+        // Only a file back already: exit 0, nothing put back.
+        let r = restore_plan(STATES_RESOLVED).unwrap();
+        assert_eq!(
+            r.summary(),
+            "no file put back, 1 back already, stopped 0 app(s)"
+        );
+        assert_eq!(
+            r.lines()[0].0,
+            "run 3 · demo-pay  closed: 1 file back already, 1 app"
+        );
+        // A dir it cannot write counts in `lost` too (measured), and the
+        // next dry run still calls that file `backup`: only the last
+        // restore's error says why it is listed again.
+        let u = restore_plan(STATES_UNWRITABLE).unwrap();
+        assert_eq!((u.lost, u.errors.len()), (Some(2), 2));
+        assert_eq!(
+            u.summary(),
+            "no file put back, 2 back already, 2 not put back, stopped 0 app(s)"
+        );
+        let failed = u.not_put_back();
+        let after = restore_plan(STATES_UNWRITABLE_AFTER).unwrap();
+        assert_eq!(after.runs[0].files[0].state, Some(FileState::Backup));
+        assert!(
+            after.runs[0].hint(&failed).starts_with(
+                "1 file could not be put back: fix it by hand, then restore again · started "
+            ),
+            "{}",
+            after.runs[0].hint(&failed)
+        );
+        // The LOST one says so once, from the dry run.
+        let h = after.runs[1].hint(&failed);
+        assert!(
+            h.starts_with("1 file LOST (backup gone): fix it by hand"),
+            "{h}"
+        );
+        assert!(!h.contains("could not be put back"), "{h}");
+        let t = after.runs[1].text(None, &failed);
+        assert!(!t.contains("\nerror "), "{t}");
+        assert!(
+            after.runs[0]
+                .text(None, &failed)
+                .contains("Permission denied")
+        );
     }
 
     #[test]

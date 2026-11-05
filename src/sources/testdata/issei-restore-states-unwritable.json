@@ -1,0 +1,114 @@
+{
+  "dry_run": false,
+  "errors": [
+    "/Users/me/src/demo-shop/api/.env: Permission denied (os error 13)",
+    "/Users/me/src/demo-web/api/.env: backup /Users/me/src/demo-web/api/.env.issei.bak is gone and the file still holds what issei wrote; the original is lost"
+  ],
+  "lost": 2,
+  "resolved": 2,
+  "restored": 0,
+  "runs": [
+    {
+      "action": "restore",
+      "apps": [
+        {
+          "app": "demo-api",
+          "pid": 25953,
+          "program": "npm",
+          "running": false
+        }
+      ],
+      "files": [
+        {
+          "backup": "/Users/me/src/demo-shop/api/.env.issei.bak",
+          "state": "backup",
+          "target": "/Users/me/src/demo-shop/api/.env"
+        }
+      ],
+      "owner": {
+        "alive": false,
+        "pid": 25943
+      },
+      "project": "demo-shop",
+      "run": 1,
+      "started_at": "2026-11-05T04:02:21Z"
+    },
+    {
+      "action": "restore",
+      "apps": [
+        {
+          "app": "demo-api",
+          "pid": 26041,
+          "program": "npm",
+          "running": false
+        }
+      ],
+      "files": [
+        {
+          "backup": "/Users/me/src/demo-web/api/.env.issei.bak",
+          "state": "lost",
+          "target": "/Users/me/src/demo-web/api/.env"
+        }
+      ],
+      "owner": {
+        "alive": false,
+        "pid": 26029
+      },
+      "project": "demo-web",
+      "run": 2,
+      "started_at": "2026-11-05T04:02:22Z"
+    },
+    {
+      "action": "restore",
+      "apps": [
+        {
+          "app": "demo-api",
+          "pid": 26104,
+          "program": "npm",
+          "running": false
+        }
+      ],
+      "files": [
+        {
+          "backup": "/Users/me/src/demo-pay/api/.env.issei.bak",
+          "state": "resolved",
+          "target": "/Users/me/src/demo-pay/api/.env"
+        }
+      ],
+      "owner": {
+        "alive": false,
+        "pid": 26094
+      },
+      "project": "demo-pay",
+      "run": 3,
+      "started_at": "2026-11-05T04:02:23Z"
+    },
+    {
+      "action": "restore",
+      "apps": [
+        {
+          "app": "demo-api",
+          "pid": 26161,
+          "program": "npm",
+          "running": false
+        }
+      ],
+      "files": [
+        {
+          "backup": null,
+          "state": "resolved",
+          "target": "/Users/me/src/demo-new/api/.env"
+        }
+      ],
+      "owner": {
+        "alive": false,
+        "pid": 26151
+      },
+      "project": "demo-new",
+      "run": 4,
+      "started_at": "2026-11-05T04:02:24Z"
+    }
+  ],
+  "skipped": 0,
+  "stopped": 0
+}

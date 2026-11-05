@@ -1,0 +1,29 @@
+{
+  "dry_run": true,
+  "errors": [],
+  "lost": 1,
+  "resolved": 0,
+  "restored": 0,
+  "runs": [
+    {
+      "action": "restore",
+      "apps": [],
+      "files": [
+        {
+          "backup": "/Users/me/src/demo-web/api/.env.issei.bak",
+          "state": "lost",
+          "target": "/Users/me/src/demo-web/api/.env"
+        }
+      ],
+      "owner": {
+        "alive": false,
+        "pid": 26029
+      },
+      "project": "demo-web",
+      "run": 2,
+      "started_at": "2026-11-05T04:02:22Z"
+    }
+  ],
+  "skipped": 0,
+  "stopped": 0
+}

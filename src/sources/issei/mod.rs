@@ -29,7 +29,9 @@
 //! --version` or from clap's usage error. 1.6.0 (3.13.0) knows a run's
 //! owner: the Restore row lists `restore --dry-run --json` before it
 //! restores, the daemon restores the crashed runs at start
-//! (`restore.rs`), and `env set | unset` answer `--json`.
+//! (`restore.rs`), and `env set | unset` answer `--json`. 1.6.3 (3.14.1)
+//! gives each file of a run its state, so the Restore level flags a LOST
+//! file (its backup gone) from the dry run itself.
 
 pub mod launch;
 pub mod parse;
@@ -412,7 +414,9 @@ pub struct IsseiSource {
     /// Restore acts on).
     restore_plan: Option<RestorePlan>,
     /// What the last restore here could not put back, by run (1.6.2);
-    /// None until one ran here, and the restore at start's is used.
+    /// None until one ran here, and the restore at start's is used. 1.6.3's
+    /// dry run says LOST itself, but not why a file it still lists as
+    /// `backup` was not put back (a dir it cannot write): this does.
     restore_failed: Option<Vec<(u64, String)>>,
     version: Version,
     runs: HashMap<Item, Run>,
@@ -648,8 +652,11 @@ fn run_level(profiles: &[parse::Profile], list: &[Project], preview: bool) -> Ve
 /// The Restore level (Issei 1.6.0): a row per open run (`run 2 ·
 /// demo-web`, started, owner alive or dead or unknown, files and apps;
 /// tagged `restore` or `skip`), then the row that restores those it
-/// would (`by_run`, 1.6.1: exactly those, by id). A run whose file the
-/// last restore could not put back (`failed`, 1.6.2) says so first.
+/// would (`by_run`, 1.6.1: exactly those, by id). A run with a LOST file
+/// (1.6.3: its backup gone, from the dry run itself) says so first, and
+/// so does one whose file the last restore could not put back (`failed`,
+/// 1.6.2; on 1.6.3 only a file the dry run still has to put back, as in a
+/// dir it cannot write).
 fn restore_level(plan: &RestorePlan, by_run: bool, failed: &parse::NotPutBack) -> Vec<Built> {
     let mut v: Vec<Built> = plan
         .runs
@@ -684,6 +691,13 @@ fn restore_level(plan: &RestorePlan, by_run: bool, failed: &parse::NotPutBack) -
             hint.push_str(&format!(
                 " · {unknown} with no owner recorded: if it is a launch running now, it is stopped \
                  too"
+            ));
+        }
+        // 1.6.3: a LOST file is left as it is and keeps its run open.
+        if let n @ 1.. = plan.lost_files() {
+            hint.push_str(&format!(
+                " · {} LOST (backup gone): left as it is, its run stays open",
+                parse::count(n, "file")
             ));
         }
         v.push(Built::leaf(

@@ -16,6 +16,14 @@
 //! counted in the log and kept here (`noted`) for the Restore level,
 //! which its next dry run does not explain. Exit 1 with no JSON is a
 //! failure (a store error), or `no open run` (closed meanwhile).
+//!
+//! Issei 1.6.3's dry run gives each file a state. Every crashed run is
+//! still restored, whatever its files' states: one whose files are all
+//! `resolved` (back already) is closed by it, which takes it off the
+//! Restore level and Issei's own prompt, and stops any app it left; one
+//! with a `lost` file has its apps stopped and stays open, Issei leaving
+//! the file as it is. A lost file is counted (`not put back`), never a
+//! failure, and its path never goes in the log.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -44,11 +52,13 @@ pub enum Auto {
         left: usize,
     },
     /// `summary`: the counts (`RestorePlan::counts`); `errors`: how many
-    /// it had (1.6.2: what could not be put back stays open).
+    /// it had (1.6.2: what could not be put back stays open); `lost`:
+    /// 1.6.3's count of the files not put back (None before).
     Restored {
         runs: usize,
         summary: String,
         errors: usize,
+        lost: Option<u64>,
         left: usize,
     },
     Failed,
@@ -123,13 +133,15 @@ fn log(got: &Auto) {
             runs,
             summary,
             errors,
+            lost,
             left,
         } => say!(
             "issei: at start: {runs} run(s) whose issei was gone: {summary}{}{}",
-            if *errors > 0 {
-                format!("; {errors} error(s); Run › Restore after a crash shows them")
-            } else {
-                String::new()
+            match (errors, lost) {
+                (0, _) => String::new(),
+                // 1.6.3: `lost` counts them (`summary` says `not put back`).
+                (_, Some(n)) => format!("; lost {n}; Run › Restore after a crash shows them"),
+                (n, None) => format!("; {n} error(s); Run › Restore after a crash shows them"),
             },
             if *left > 0 {
                 format!("; {left} with no owner left for Run › Restore after a crash")
@@ -189,6 +201,7 @@ fn auto_inner(r: &dyn Runner, live: &dyn Fn() -> usize) -> (Auto, Vec<(u64, Stri
                             runs: ids.len(),
                             summary: done.counts(),
                             errors: done.errors.len(),
+                            lost: done.lost,
                             left,
                         },
                         done.not_put_back(),
