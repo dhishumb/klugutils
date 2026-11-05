@@ -16,8 +16,8 @@
 //! external file picker's command ([`fileselect`]), the Chromium update comparison
 //! ([`chromium`]), which sites' data is forgotten when ([`retention`]), the tracking
 //! parameters taken out of navigations ([`urlclean`]), the colour themes ([`themes`]) and
-//! the phishing and malware checks ([`safety`]) and the fingerprinting levels
-//! ([`fingerprint`]).
+//! the phishing and malware checks ([`safety`]), the fingerprinting levels
+//! ([`fingerprint`]) and saved logins without their passwords ([`passwords`]).
 //! The browser (`crates/ermine-app`) owns all I/O and turns the values and events
 //! returned here into CEF calls.
 //!
@@ -45,6 +45,7 @@ pub mod markdown;
 pub mod modeman;
 pub mod navigate;
 pub mod panes;
+pub mod passwords;
 pub mod permissions;
 pub mod removed;
 pub mod retention;

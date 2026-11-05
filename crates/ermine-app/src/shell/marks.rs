@@ -203,6 +203,10 @@ impl Shell {
         if self.safety_signal(browser, signal) {
             return;
         }
+        // A login was submitted in some document of the pane (`passwords.rs` reads it).
+        if signal == "pw:submitted" {
+            return self.password_submitted(browser);
+        }
         self.with_browser_window(Some(browser), |s| {
             if s.current_id() != Some(browser) {
                 return;

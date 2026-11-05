@@ -1,0 +1,33 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>login</title>
+<body style="font: 15px sans-serif; margin: 20px">
+<h1>Sign in</h1>
+<p>A classic login form (saved logins, <code>passwords.js</code>): it posts to
+<code>/land/login-ok</code>. <code>window.results</code> counts the fields'
+<code>input</code> and <code>change</code> events and keeps the username and the
+password's length as the page saw them. In a frame it posts them to its parent
+(<code>{login: true, user, passLen, inputs}</code>).</p>
+<form id="f" method="post" action="/land/login-ok">
+<p><label>Username <input id="user" name="username" autocomplete="username"></label></p>
+<p><label>Password <input id="pass" name="password" type="password" autocomplete="current-password"></label></p>
+<p><button id="go">Sign in</button></p>
+</form>
+<script>
+window.results = { inputs: 0, changes: 0, user: "", passLen: 0 };
+const user = document.getElementById("user");
+const pass = document.getElementById("pass");
+function report() {
+  results.user = user.value;
+  results.passLen = pass.value.length;
+  if (parent !== window) {
+    parent.postMessage({ login: true, user: user.value, passLen: pass.value.length, inputs: results.inputs }, "*");
+  }
+}
+for (const el of [user, pass]) {
+  el.addEventListener("input", () => { results.inputs++; report(); });
+  el.addEventListener("change", () => { results.changes++; });
+}
+addEventListener("load", report);
+</script>
+</body>

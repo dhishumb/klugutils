@@ -28,6 +28,7 @@ mod keymap;
 mod logbuf;
 #[cfg(target_os = "macos")]
 mod mac;
+mod passwords;
 mod process;
 mod rpc;
 mod safety;

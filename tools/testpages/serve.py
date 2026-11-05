@@ -3,7 +3,8 @@
     python3 -I tools/testpages/serve.py [PORT]        # default 8790, binds 127.0.0.1
 
 Any path with a `/land` segment answers 200 with a page titled `landed <raw path>`, so a
-test can tell which URL a followed link really loaded. Everything else is a static file;
+test can tell which URL a followed link really loaded; a POST there (the login fixtures)
+answers the same, titled `landed POST <raw path>`. Everything else is a static file;
 a missing one is a 404 titled `404 not found <path>` (what an SPA route that the server
 does not know looks like when it is loaded directly).
 
@@ -63,6 +64,14 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if "/land" in self.path.split("?")[0]:
             return self._page(200, "landed " + self.path)
         return super().do_GET()
+
+    def do_POST(self):
+        # The login fixtures post here: the body is read and dropped (never logged).
+        length = int(self.headers.get("Content-Length") or 0)
+        self.rfile.read(min(length, 1 << 20))
+        if "/land" in self.path.split("?")[0]:
+            return self._page(200, "landed POST " + self.path)
+        return self._page(404, "404 not found " + self.path)
 
     def send_error(self, code, message=None, explain=None):
         if code == 404:

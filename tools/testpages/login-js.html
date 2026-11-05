@@ -1,0 +1,51 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>login-js</title>
+<body style="font: 15px sans-serif; margin: 20px">
+<h1>Sign in (script)</h1>
+<p>A React-like login: no form element, the button's click handler sends the fields with
+<code>fetch</code> (POST <code>/land/api-login</code>). Like React, the page tracks each
+field's value through a property on the element and takes an <code>input</code> event as a
+change only when the value differs from what it tracked, so a value set with a plain
+<code>el.value = x</code> goes unnoticed. <code>window.results.state</code> is what the
+page knows; <code>results.sent</code> is the status of what it posted.</p>
+<div class="login">
+<p><input id="user" placeholder="Email or username"></p>
+<p><input id="pass" type="password" placeholder="Password"></p>
+<p><span id="show" role="button" tabindex="0">show</span>
+<span id="go" role="button" tabindex="0" style="border: 1px solid; padding: 2px 8px">Continue</span></p>
+</div>
+<p id="status"></p>
+<script>
+window.results = { state: { user: "", pass: "" }, inputs: 0, sent: null };
+const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+function track(el, key) {
+  let tracked = desc.get.call(el);
+  Object.defineProperty(el, "value", {
+    configurable: true,
+    get() { return desc.get.call(this); },
+    set(v) { tracked = String(v); desc.set.call(this, v); },
+  });
+  el.addEventListener("input", () => {
+    const now = desc.get.call(el);
+    if (now !== tracked) {
+      tracked = now;
+      results.state[key] = now;
+      results.inputs++;
+    }
+  });
+}
+track(document.getElementById("user"), "user");
+track(document.getElementById("pass"), "pass");
+document.getElementById("show").addEventListener("click", () => {
+  const p = document.getElementById("pass");
+  p.type = p.type === "password" ? "text" : "password";
+});
+document.getElementById("go").addEventListener("click", async () => {
+  const body = JSON.stringify(results.state);
+  const r = await fetch("/land/api-login", { method: "POST", body, headers: { "Content-Type": "application/json" } });
+  results.sent = r.status;
+  document.getElementById("status").textContent = "Welcome, " + results.state.user;
+});
+</script>
+</body>

@@ -433,6 +433,26 @@ The checks are cheap: a navigation is checked in a few microseconds, the page sc
 run once per page with a sign-in field and once per copy, and the default lists take
 about 1.3 MiB.
 
+## Saved passwords
+
+After a sign-in Ermine asks whether to save the login in the system's secret store (the
+macOS Keychain, the Linux Secret Service); `<Ctrl-Shift-L>` (`:password-fill`) fills it
+later, `ermine://passwords` lists and deletes ([GUIDE.md](GUIDE.md#passwords),
+[SECURITY.md](SECURITY.md#saved-passwords)). `passwords.save` decides whether Ermine asks:
+
+```toml
+"passwords.save" = false              # never ask (:password-save still saves)
+
+[[pattern]]                           # or keep it on, but not for one site
+match = "*://*.example.com/*"
+"passwords.save" = false
+```
+
+`N` at the prompt (or `:password-never`) puts a site on the never list instead,
+`:password-never -r` takes it off. Filling needs no setting: it happens only on the key,
+in a frame of the login's exact origin. Another key: `[bindings.insert]
+"<Ctrl-Shift-k>" = "password-fill"` (and the same under `[bindings.normal]`).
+
 ## Forgetting sites
 
 Ermine keeps every site's cookies, storage and history until you clear them, as other

@@ -9,7 +9,7 @@ Ermine accepts every qutebrowser setting so a qutebrowser configuration loads, b
 
 ## Sections
 
-[general](#general) · [search](#search) · [session](#session) · [qt](#qt) · [auto_save](#auto_save) · [content](#content) · [completion](#completion) · [downloads](#downloads) · [editor](#editor) · [fileselect](#fileselect) · [hints](#hints) · [input](#input) · [keyhint](#keyhint) · [messages](#messages) · [prompt](#prompt) · [scrolling](#scrolling) · [spellcheck](#spellcheck) · [statusbar](#statusbar) · [tabs](#tabs) · [url](#url) · [window](#window) · [zoom](#zoom) · [colors](#colors) · [fonts](#fonts) · [bindings](#bindings) · [logging](#logging) · [auth](#auth) · [panes](#panes) · [extras](#extras) · [chromium](#chromium)
+[general](#general) · [search](#search) · [session](#session) · [qt](#qt) · [auto_save](#auto_save) · [content](#content) · [completion](#completion) · [downloads](#downloads) · [editor](#editor) · [fileselect](#fileselect) · [hints](#hints) · [input](#input) · [keyhint](#keyhint) · [messages](#messages) · [prompt](#prompt) · [scrolling](#scrolling) · [spellcheck](#spellcheck) · [statusbar](#statusbar) · [tabs](#tabs) · [url](#url) · [window](#window) · [zoom](#zoom) · [colors](#colors) · [fonts](#fonts) · [bindings](#bindings) · [logging](#logging) · [auth](#auth) · [panes](#panes) · [passwords](#passwords) · [extras](#extras) · [chromium](#chromium)
 
 ## general
 
@@ -3286,6 +3286,16 @@ Level for console (stdout/stderr) logs. Ignored if the `--loglevel` or `--debug`
 
 - Type: `Bool`
 - Default: `true`
+
+## passwords
+
+### passwords.save
+
+Offer to save a login when a form with a password is submitted: Ermine asks "Save password for USER on HOST?" (`y` saves, `n` not now, `N` never for this site) and keeps the password in the operating system's secret store (the macOS Keychain, the Secret Service of GNOME Keyring or KWallet on Linux), with the origin (scheme, host and port of the form's frame) and the username. A known username with another password asks to update it. Only on https pages and http pages of this machine (`localhost`, `127.0.0.1`), never in private windows. `false` never asks; `:password-save` still saves the focused form. Takes URL patterns. Saved logins are filled only on a key press (`:password-fill`, `<Ctrl-Shift-L>`), into a frame of the login's exact origin; `ermine://passwords` lists and deletes them.
+
+- Type: `Bool`
+- Default: `true`
+- Per-site (`[[pattern]]`, `:set -u`)
 
 ## extras
 

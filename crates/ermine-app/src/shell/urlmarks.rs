@@ -854,6 +854,7 @@ impl Shell {
         let allowed = match page {
             "tabs" => TABS_ACTIONS,
             "themes" => THEMES_ACTIONS,
+            "passwords" => super::passwords::PASSWORDS_ACTIONS,
             _ => PAGE_ACTIONS,
         };
         let param = |name: &str| {

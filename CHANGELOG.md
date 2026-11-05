@@ -9,6 +9,42 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Added
+
+- Saved passwords. Ermine had no password manager: every sign-in was typed, or filled
+  from `pass` through the example plugin. Now a submitted login (a form with a filled
+  password field, a form-less sign-in whose button sends a request, the username and
+  password pages of a two-step sign-in) is followed by "Save password for amy on
+  example.com? (y/n, N: never for this site)" in the statusbar; `y` keeps it in the
+  system's secret store, the macOS Keychain or the Linux Secret Service (GNOME Keyring,
+  KWallet, through `secret-tool`), never in a file of Ermine's. `<Ctrl-Shift-L>`
+  (`:password-fill`, in normal and insert mode; `-u` the username only) fills the login
+  form, asking which login when a site has several, with the field's native setter and
+  `input`/`change` events so React and Angular forms take the values. `:password-save`
+  saves a form on demand, `:password-delete` and `ermine://passwords` (origins and
+  usernames, never passwords, with delete links) remove logins, `:password-never` and
+  `N` keep a site from asking. A login belongs to its origin (scheme, host, port), taken
+  from the browser, not the page: it fills only a frame of exactly that origin, a frame
+  of another site in a page gets its own logins and never the page's, and nothing is
+  filled before you press the key, so an invisible form collects nothing. Nothing is
+  offered in private windows or on `http://` pages of other machines. `passwords.save`
+  (`true`) turns the question off, per site too. The page script sends the browser only
+  "a login was submitted"; the values travel through DevTools and appear in no console
+  message, log line or RPC event (docs/SECURITY.md, "Saved passwords"). No process or
+  thread is added; a store call runs on a short-lived thread, since a keychain may wait
+  for an unlock dialog.
+
+
+- Keys typed into a page or a prompt reached the log: at `RUST_LOG=ermine=debug` the key
+  parser wrote every character typed in insert mode ("giving up with 'p'"), the key
+  latency line carried each key's code and the chrome's line each character of an HTTP
+  sign-in prompt, and at trace level the page key line had the key itself, so a password
+  typed into a field could be read back from `ermine.log` or `ermine://log`. In insert,
+  passthrough and prompt mode the log now shows `<text>` for typed characters at every
+  level; bindings (Ctrl, Alt or Meta chords) and named keys stay visible for debugging,
+  and the latency lines keep their timing. A DevTools answer is no longer printed in the
+  trace of browser events either.
+
 ## [1.15.0] — 2026-11-04
 
 ### Added

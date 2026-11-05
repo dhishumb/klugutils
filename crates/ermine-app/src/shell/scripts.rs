@@ -153,7 +153,15 @@ impl Shell {
             let key = self.fp_key();
             out.push((farble_source(plan, key), false));
         }
-        out.push((super::marks::INSERT_JS.to_string(), true));
+        // The insert-mode signals and the login watch (`passwords.js`) as one source.
+        out.push((
+            format!(
+                "{}\n{}",
+                super::marks::INSERT_JS,
+                super::passwords::page_js()
+            ),
+            true,
+        ));
         // The safety checks as one source: one DevTools call per tab, not two.
         let safety: Vec<&str> = [
             (self.safety.scripts.0, super::safety::SIGNIN_JS),
