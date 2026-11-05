@@ -22,8 +22,16 @@ renderer rewrite of its own:
 | RUSTSEC-2026-0192 | ttf-parser | unmaintained | fontdb, ab_glyph (winit's Wayland decorations), our glyph-coverage probe; same input |
 | RUSTSEC-2026-0253 | lru | unsound | in `LruCache::pop` with a panicking key; glyphon calls only `peek_lru` / `pop_lru` |
 | RUSTSEC-2026-0002 | lru | unsound | in `IterMut`; glyphon never iterates mutably |
+| RUSTSEC-2026-0374 | basic-toml | unmaintained | age's i18n proc-macro, build time only, reads age's own translations |
+| RUSTSEC-2026-0173 | proc-macro-error2 | unmaintained | the same proc-macro, build time only |
 
-There is no bundled C library apart from what the Rust crates build.
+age is pinned to 0.11: 0.12 adds p256 "tag" recipients, which pull in
+crypto-bigint 0.5 (RUSTSEC-2026-0387, timing); ply only uses X25519.
+
+The one bundled C library is SQLCipher 4.19.0 on SQLite 3.53.4
+(`sqlcipher-src` 419.0.6, via `libsqlite3-sys` 0.39 `bundled-sqlcipher`),
+built against CommonCrypto on macOS and the system libcrypto on Linux.
+Neither version has an open advisory.
 
 ## Data at rest
 
