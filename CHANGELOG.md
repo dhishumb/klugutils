@@ -19,7 +19,8 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   `embeddings: bundled bge-small-en-v1.5 (384-dim), resident | unloaded
   | failed: <reason> | disabled: <reason>`, then one line per vector
   table (`notes/items  3 rows  768-dim  nomic-embed-text  MISMATCH -
-  re-embedding` / `... ok`). `kludge db list` shows each vector table's
+  re-embedding 2/3` while it converts, `MISMATCH - queued` / `MISMATCH -
+  waiting: <reason>` otherwise, `... ok`). `kludge db list` shows each vector table's
   dimension and model.
 
 ### Fixed
@@ -31,8 +32,8 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   `kludge kg index` skip unchanged items, so nothing ever re-embedded
   them. kludge now records which model wrote each vector table, and the
   server re-embeds a table another model wrote by itself, in the
-  background - at start, after a config change to `[router.embeddings]`,
-  and when the model becomes available: the notes from their text,
+  background, attached terminals or not - at start, after a config change
+  to `[router.embeddings]`, and when the model becomes available: the notes from their text,
   swapped in one transaction (no note is ever lost), the code index root
   by root (`index: re-embedding (1/3)` on the status row). A change
   between two models of the same size (whose searches ran but ranked
@@ -44,6 +45,9 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
   model whose files were missing at start is found within 30 s of
   `kludge fetch-models` (which now says so); a model that failed to load
   is tried again on the next use a minute later.
+
+- The index's upgrade pass and git watch run with no terminal attached
+  too (they waited for a session before).
 
 ### Upgrading
 

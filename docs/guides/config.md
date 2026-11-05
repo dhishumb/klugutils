@@ -222,7 +222,7 @@ notes were embedded with `nomic-embed-text` (768 numbers each) finds
 nothing with `bge-small-en-v1.5` (384), and two models of the same size
 rank garbage. kludge records which model wrote each vector table, and
 the server re-embeds a table another model wrote **by itself**, in the
-background: at start, after a save that changed `[router.embeddings]`
+background (no terminal needs to be attached): at start, after a save that changed `[router.embeddings]`
 (no restart - the running server swaps its embedder), and once the
 model becomes available. The notes are re-embedded from their text and
 swapped in one step (none is ever lost); the code index re-runs every
@@ -236,7 +236,7 @@ To check by hand:
 ```sh
 kludge embeddings check          # the embedder, a probe, every table, a verdict
 kludge server status             # embeddings: bundled bge-small-en-v1.5 (384-dim), resident
-                                 #   notes/items  3 rows  768-dim  nomic-embed-text  MISMATCH - re-embedding
+                                 #   notes/items  3 rows  768-dim  nomic-embed-text  MISMATCH - re-embedding 1/3
 kludge db list                   # each vector table's size and model
 ```
 

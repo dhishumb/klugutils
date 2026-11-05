@@ -1160,6 +1160,10 @@ run calls it too). Every session's `poll_async` calls `maybe_start(now,
   after; `index: upgrade waiting - <reason>` (also when a root failed).
   `kludge server status` prints it (`ServerStatus::index`, protocol 15;
   else `index: up to date (N roots)`, or the stale line).
+- **Driven by the server too** (6.7): `Services::background_tick` - from
+  `serve()`'s `kludge-bg-tick` thread every 2 s as well as every
+  session's `poll_async` - so a server with no session upgrades its
+  index and runs the git watch.
 - **Off in tests**: `IndexUpgrade::new` under `cfg(test)` never starts
   (no test session re-indexes behind its test); `live()` runs.
 - The chat's line while `needs_rebuild()` is
@@ -1190,8 +1194,16 @@ whatever the record says), `Unknown` (no record and an HTTP backend's
 dimension not known yet: the pass probes once with `PROBE_TEXT`).
 
 `Services::reembed: Arc<Reembed>` (+ `reembed_deps`), the
-`IndexUpgrade` shape: every session's `poll_async` calls
-`maybe_start(now, &deps)` - due when never checked, when
+`IndexUpgrade` shape, driven by **the server itself**:
+`Services::background_tick(now)` (the index's `maybe_start`, then the
+re-embed's) runs once in `serve()` before the accept loop and then every
+`BACKGROUND_TICK` (2 s) on a `kludge-bg-tick` thread
+(`app::spawn_background_ticker`, a `Weak` to `Services`), so a server
+with no session converts (and upgrades its index); every session's
+`poll_async` calls the same tick. (6.7.0's first cut ticked only from
+sessions: a server nobody attached to never converted - test
+`a_server_with_no_session_converts_an_unloaded_bundled_store`.)
+`maybe_start(now, &deps)` is due when never checked, when
 `embed.generation()` moved (a reload swapped the backend, missing bundled
 files turned up), or a minute (`RETRY`) after a check that waited - and
 the check and the conversion run on one `kludge-reembed` thread. Off in
@@ -1211,7 +1223,8 @@ tests (`Reembed::default()` under `cfg(test)`; `live()` runs).
   roots, then the chunk table dropped and every other index table
   emptied) and `IndexUpgrade::queue_reembed(index, roots, model)` - a
   `Why::Reembed` batch: `index: re-embedding (i/n) (<repo>)`, then `index:
-  re-embedded N repos (took)`.
+  re-embedded N repos (took)`; the pass starts the upgrade's worker at
+  once (`IndexUpgrade::maybe_start`), not on the next tick.
 - **Meanwhile** a search over the table answers `re-embedding for
   <model>: n/m` (`VectorStore::set_busy`; per store, never global).
 - **Waiting**: with a mismatch and `unavailable_reason()`, nothing runs;
@@ -1220,11 +1233,13 @@ tests (`Reembed::default()` under `cfg(test)`; `live()` runs).
 - **Status**: `notice(now)` (`embeddings: re-embedding notes/items for
   <model>: n/m`, `embeddings: re-embedded for <model> - 5 notes (2s)` for
   30 s); `table_lines` (`notes/items  3 rows  768-dim  nomic-embed-text
-  MISMATCH - re-embedding` / `... ok`), carried in
+  MISMATCH - queued` / `MISMATCH - re-embedding 2/3` only while a pass
+  converts that table / `MISMATCH - waiting: <reason>` / `... ok`), carried in
   `ServerStatus::model.state` after its first line and printed under the
   embeddings line (the wire type unchanged).
 
-Tests: `reembed::tests::{a_768_notes_table_is_re_embedded_for_a_384_model,
+Tests: `reembed::tests::{a_server_with_no_session_converts_an_unloaded_bundled_store,
+a_768_notes_table_is_re_embedded_for_a_384_model,
 a_same_dim_model_change_re_embeds,
 an_unknown_same_dim_table_is_recorded_not_re_embedded,
 the_code_index_re_embeds_through_the_upgrade_pass,

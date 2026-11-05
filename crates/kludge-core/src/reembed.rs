@@ -274,6 +274,8 @@ impl Reembed {
             );
         };
         busy(0, rows);
+        // Running from here (the first embed may load the model first).
+        self.progress(NOTES_TABLE, &active.model, 0, rows);
         let res = (|| {
             // id -> (payload embedded, vector): a retry re-embeds only
             // what changed.
@@ -330,6 +332,9 @@ impl Reembed {
         let roots = d.index.reset_for_reembed()?;
         let n = roots.len();
         d.upgrade.queue_reembed(&d.index, roots, &active.model);
+        // Start its worker now, not on the next tick.
+        let watch_git = false;
+        d.upgrade.maybe_start(Instant::now(), &d.index, watch_git);
         Ok(format!("the code index ({n} repo{} queued)", plural(n)))
     }
 
@@ -361,8 +366,9 @@ impl Reembed {
         }
     }
 
-    /// What a mismatched table's status line ends with: the conversion's
-    /// progress, the waiting reason, or that it is due.
+    /// What a mismatched table's status line ends with: `re-embedding
+    /// n/m` only while a pass is converting that table, else the waiting
+    /// reason, else `queued` (the next check converts it).
     pub fn table_state(&self, table: &str) -> String {
         match &self.lock().phase {
             Phase::Running {
@@ -372,7 +378,7 @@ impl Reembed {
                 ..
             } if t == table => format!("re-embedding {done}/{total}"),
             Phase::Waiting { reason } => format!("waiting: {reason}"),
-            _ => "re-embedding".to_string(),
+            _ => "queued".to_string(),
         }
     }
 
@@ -419,7 +425,7 @@ fn log(msg: &str) {
 
 /// `kludge server status`'s embeddings lines after the first: one per
 /// vector table, `notes/items  3 rows  768-dim  nomic-embed-text
-/// MISMATCH - re-embedding` / `... ok`. Store reads only.
+/// MISMATCH - queued` / `... ok`. Store reads only.
 pub fn table_lines(
     kv: &dyn KvStore,
     vec: &dyn VectorStore,
@@ -569,7 +575,7 @@ mod tests {
         let lines = table_lines(f.store.as_ref(), f.store.as_ref(), &active, &r);
         assert_eq!(
             lines,
-            vec!["notes/items  5 rows  768-dim  nomic-embed-text  MISMATCH - re-embedding"]
+            vec!["notes/items  5 rows  768-dim  nomic-embed-text  MISMATCH - queued"]
         );
         // The failure the user saw, before.
         let q = f.rt.block_on(embed.embed("sourdough")).unwrap();
@@ -608,6 +614,87 @@ mod tests {
         // Nothing left to do: a second run converts nothing.
         r.run(&d);
         assert_eq!(r.converted().len(), 1);
+    }
+
+    /// The review's repro, in-process: a server with **no session**, the
+    /// bundled-style model **unloaded** (its dimension known, nothing
+    /// embedded yet), 768-dim notes and chunks with **no record**, a
+    /// 384-dim model. The server's own ticker (`spawn_background_ticker`,
+    /// what `serve()` starts) converts both: the notes re-embedded in
+    /// place, the chunks dropped and their (rootless) index reset; the
+    /// status says `queued` before, never `re-embedding` while idle.
+    #[test]
+    fn a_server_with_no_session_converts_an_unloaded_bundled_store() {
+        let embed = Arc::new(EmbeddingClient::with_fake_model_named(
+            "bge-small-en-v1.5",
+            384,
+        ));
+        assert_eq!(
+            embed.model_state(),
+            kludge_agents::embeddings::ModelState::Unloaded
+        );
+        let services = crate::app::test_support::test_services_with_live_passes(embed.clone());
+        let row = |id: &str, dim: usize| VectorRow {
+            id: id.into(),
+            embedding: (0..dim).map(|j| (j % 5) as f32 + 0.5).collect(),
+            payload: serde_json::json!({"title": format!("bread {id}"), "body_md": "rye"}),
+        };
+        let notes: Vec<VectorRow> = ["a", "b", "c", "d"].iter().map(|i| row(i, 768)).collect();
+        services.vec.upsert(NOTES_TABLE, &notes).unwrap();
+        services
+            .vec
+            .upsert(CODER_CHUNKS_TABLE, &[row("k1", 768), row("k2", 768)])
+            .unwrap();
+        let active = embed.identity();
+        assert_eq!(active.dim, Some(384), "known before any embed");
+        let before = table_lines(
+            services.kv.as_ref(),
+            services.vec.as_ref(),
+            &active,
+            &services.reembed,
+        );
+        assert!(
+            before.iter().all(|l| l.ends_with("MISMATCH - queued")),
+            "{before:?}"
+        );
+        crate::app::spawn_background_ticker(&services, Duration::from_millis(5));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while services.reembed.running()
+            || VectorStore::dim(services.vec.as_ref(), NOTES_TABLE).unwrap() != Some(384)
+            || VectorStore::dim(services.vec.as_ref(), CODER_CHUNKS_TABLE)
+                .unwrap()
+                .is_some()
+        {
+            assert!(Instant::now() < deadline, "the ticker never converted");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(services.vec.count(NOTES_TABLE).unwrap(), 4);
+        assert_eq!(
+            vec_meta::recorded(services.kv.as_ref(), NOTES_TABLE),
+            Some(kludge_storage::VecIdentity::new(
+                "bundled",
+                "bge-small-en-v1.5",
+                384
+            ))
+        );
+        assert!(embed.load_count() >= 1, "the model loaded to convert");
+        let q = services.rt.block_on(embed.embed("bread")).unwrap();
+        assert_eq!(
+            VectorStore::search(services.vec.as_ref(), NOTES_TABLE, &q, 4)
+                .unwrap()
+                .len(),
+            4
+        );
+        let after = table_lines(
+            services.kv.as_ref(),
+            services.vec.as_ref(),
+            &embed.identity(),
+            &services.reembed,
+        );
+        assert_eq!(
+            after,
+            vec!["notes/items  4 rows  384-dim  bge-small-en-v1.5  ok"]
+        );
     }
 
     /// Two models of one dimension: nothing errors, the ranking is
@@ -682,12 +769,8 @@ mod tests {
         // the queue is what this test runs.
         r.run(&d);
         assert_eq!(r.converted(), vec![CODER_CHUNKS_TABLE.to_string()]);
-        assert!(upgrade.reembedding());
-        assert_eq!(
-            VectorStore::search(f.store.as_ref(), CODER_CHUNKS_TABLE, &[0.0; 384], 3).unwrap_err(),
-            "re-embedding for bge-small: 0/1"
-        );
-        assert!(upgrade.maybe_start(Instant::now(), &d.index, false));
+        // The pass started the upgrade worker itself.
+        assert_eq!(upgrade.started(), 1);
         settle(&upgrade);
         assert!(!upgrade.reembedding());
         assert!(

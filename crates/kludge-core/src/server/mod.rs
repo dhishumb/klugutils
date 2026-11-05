@@ -794,13 +794,11 @@ pub fn serve() -> color_eyre::Result<()> {
     restrict_socket(&sock_path)?;
 
     let services = startup_services()?;
-    // An older build's index starts upgrading now, not when the first
-    // session attaches (sessions keep it going: retries, the git watch).
-    services.index_upgrade.maybe_start(
-        std::time::Instant::now(),
-        &services.index,
-        services.config().coder.index.watch_git,
-    );
+    // The server's own background work - the index's upgrade pass and
+    // git watch, the re-embed conversion - starts now and keeps ticking
+    // with no session attached (sessions tick it too).
+    services.background_tick(std::time::Instant::now());
+    crate::app::spawn_background_ticker(&services, crate::app::BACKGROUND_TICK);
     let registry = Arc::new(Registry::new());
 
     std::fs::write(
@@ -2377,7 +2375,7 @@ mod tests {
             [
                 "unloaded",
                 "coder/index/chunks  1 row  384-dim  bge-small-en-v1.5  ok",
-                "notes/items  3 rows  768-dim  nomic-embed-text  MISMATCH - re-embedding",
+                "notes/items  3 rows  768-dim  nomic-embed-text  MISMATCH - queued",
             ]
         );
         let printed = crate::client::status_lines(&st);
@@ -2389,7 +2387,7 @@ mod tests {
         );
         assert!(
             printed.contains(
-                &"    notes/items  3 rows  768-dim  nomic-embed-text  MISMATCH - re-embedding"
+                &"    notes/items  3 rows  768-dim  nomic-embed-text  MISMATCH - queued"
                     .to_string()
             ),
             "{printed:?}"

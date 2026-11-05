@@ -175,8 +175,6 @@ pub struct App {
     started: Instant,
     /// `[ui] update_check` / `[ui] update_remote`, followed on reload.
     update_cfg: (bool, String),
-    /// `[coder.index] watch_git`, followed on reload.
-    watch_git: bool,
     /// The index notice the status row last drew (a change repaints).
     index_notice: Option<String>,
     /// What the search modal remembers between opens in this session:
@@ -658,6 +656,26 @@ fn tab_slots(picker: Picker, dap: Arc<DapManager>) -> Vec<TabSlot> {
     slots
 }
 
+/// How often the server ticks its background passes on its own.
+pub const BACKGROUND_TICK: Duration = Duration::from_secs(2);
+
+/// Tick [`Services::background_tick`] every `every` on a
+/// `kludge-bg-tick` thread for as long as `services` lives: the server's
+/// background work must not wait for a session to attach. One `Weak`
+/// upgrade and two locks a tick when nothing is due.
+pub fn spawn_background_ticker(services: &Arc<Services>, every: Duration) {
+    let weak = Arc::downgrade(services);
+    let _ = std::thread::Builder::new()
+        .name("kludge-bg-tick".into())
+        .spawn(move || {
+            loop {
+                std::thread::sleep(every);
+                let Some(s) = weak.upgrade() else { return };
+                s.background_tick(Instant::now());
+            }
+        });
+}
+
 /// The shared handles a session's search modal needs, with the
 /// session's own `ctx` (agents run where *this* terminal is).
 pub(crate) fn search_deps(s: &Services, ctx: SessionCtx) -> SearchDeps {
@@ -718,6 +736,17 @@ impl Services {
         let w = self.hub.reload();
         self.sync_embedder();
         w
+    }
+
+    /// The server's background passes, one tick: the index's upgrade
+    /// pass and git watch, then the re-embed check. Each is a lock when
+    /// nothing is due and runs its work on its own worker. The server
+    /// calls it from [`spawn_background_ticker`] (so a server with no
+    /// session converts too) and every session's `poll_async` calls it.
+    pub fn background_tick(&self, now: Instant) {
+        let watch_git = self.config().coder.index.watch_git;
+        self.index_upgrade.maybe_start(now, &self.index, watch_git);
+        self.reembed.maybe_start(now, &self.reembed_deps);
     }
 
     /// Swap the embedder's backend when the config's
@@ -980,7 +1009,6 @@ impl App {
             session_op: None,
             started: Instant::now(),
             update_cfg: (config.ui.update_check, config.ui.update_remote.clone()),
-            watch_git: config.coder.index.watch_git,
             index_notice: None,
             search_session: SearchSession::default(),
             search_deps,
@@ -1104,7 +1132,6 @@ impl App {
         self.confirm_quit = cfg.ui.confirm_quit;
         self.tab_bar = cfg.ui.tab_bar;
         self.update_cfg = (cfg.ui.update_check, cfg.ui.update_remote.clone());
-        self.watch_git = cfg.coder.index.watch_git;
         self.keymap = hub.keymap();
         self.search_deps.config = cfg.clone();
         // `[search] exclude` also shapes the shared index's walk.
@@ -1540,17 +1567,13 @@ impl App {
             },
             env!("CARGO_PKG_VERSION"),
         );
-        // The index's upgrade pass and git watch: a check a minute, a
-        // poll every 30 s, the runs on their worker.
+        // The index's upgrade pass and git watch (a check a minute, a
+        // poll every 30 s) and the re-embed check (at start, when the
+        // embedder swapped or became available, once a minute while it
+        // waits), the runs on their workers. The server ticks them too,
+        // with no session (`spawn_background_ticker`).
         let now = Instant::now();
-        self.services
-            .index_upgrade
-            .maybe_start(now, &self.services.index, self.watch_git);
-        // The re-embed check: at start, when the embedder swapped or
-        // became available, and once a minute while it waits.
-        self.services
-            .reembed
-            .maybe_start(now, &self.services.reembed_deps);
+        self.services.background_tick(now);
         let index_notice = self
             .services
             .reembed
@@ -3891,6 +3914,33 @@ pub(crate) mod test_support {
             )
             .expect("services"),
         )
+    }
+
+    /// [`test_services_with_embed`] whose background passes run (the
+    /// index's upgrade pass and the re-embed conversion are off in every
+    /// other test `Services`): what the server ticks with no session.
+    pub(crate) fn test_services_with_live_passes(
+        embed: Arc<kludge_agents::embeddings::EmbeddingClient>,
+    ) -> Arc<Services> {
+        let rt = runtime();
+        let dir = crate::search::test_dir("store-live");
+        let db = Arc::new(kludge_storage::SqliteStore::open(dir.join("kludge.db")).expect("sqlite"));
+        let kv: Arc<dyn KvStore> = db.clone();
+        let vec: Arc<dyn VectorStore> = db;
+        let mut s = Services::with_embed(
+            Arc::new(LspManager::new(rt.clone())),
+            kv.clone(),
+            vec,
+            rt,
+            ConfigHub::with_config(kv, with_draft_roles(Config::default())),
+            embed,
+        )
+        .expect("services");
+        let hook: crate::index_upgrade::RunHook = Arc::new(|_: &Index| {});
+        s.index_upgrade = Arc::new(crate::index_upgrade::IndexUpgrade::live(hook));
+        s.reembed_deps.upgrade = s.index_upgrade.clone();
+        s.reembed = Arc::new(crate::reembed::Reembed::live());
+        Arc::new(s)
     }
 
     /// A fresh, isolated `Services` over `config`.
