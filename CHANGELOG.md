@@ -1,5 +1,78 @@
 # Changelog
 
+## v3.14.0 — 2026-11-04
+
+Ask Kludge, for real: Kludge 6.10.0's `kludge ask` answers questions
+about your notes, code and HTTP history in the panel. "ask questions
+about data, code, whatever it has in its vector db". Kludge 6.11.0's
+status, re-embed and fallback output is read too. Every shape below was
+measured on a scratch Kludge store (fake notes and code, one localhost
+send), with Kludge's echo agent and a local llama3.2:1b.
+
+- **Ask: *your question*.** In Ask Kludge… (and when you type at
+  Kludge's top, or pick **Ask Kludge** in the root's search), the first
+  row is **Ask: *what you typed***. The code and note searches still
+  answer below as you type. Only `Enter` on the Ask row asks Kludge's
+  agent (`kludge ask - --json`), so there is one model call per
+  question, never one per keystroke.
+- **The answer streams into a run view.** Kludge's notes come first in
+  grey (`vectors unavailable: …; text matches only`, `ask: nothing in
+  the store matched; answering without context`), then the answer, then
+  its sources in grey (`code  fakeproj:main.py:1-5  fibonacci  0.43`,
+  `note  Ping endpoint`, `http  GET http://…/ping  #…`). Only code
+  shows its score; a note's or an HTTP row's is not comparable. `Ctrl+k`
+  stops the answer, `Esc` leaves it running, `Ctrl+c` copies it (kept
+  out of the history), and `Ctrl+Enter` asks again. The footer says
+  `Ask: answered by tiny · sources note 6, code 8, http 1 · 2.4 s`.
+- **Sources you can open.** Once the answer ends, its sources are rows
+  under the Ask row (`Source · code 0.43`).
+  - A code source works like a code search hit: `Enter` shows its
+    lines, and `Ctrl+Enter` opens Kludge at the file and line.
+  - A note source opens the note.
+  - An HTTP source opens its history entry (`kludge http history
+    show`), with secrets hidden until `Ctrl+e`.
+
+  `Enter` (or `Ctrl+o`) on an Ask row you already asked shows its
+  answer again. With nothing typed, **Last answer: …** brings back the
+  answer you asked for last.
+- **Failures say why.** For example, `Kludge could not answer: no agent
+  configured: set [search] ask_agent or add an [[agents]] entry (kludge
+  config edit)`, in Kludge's own words. An older Kludge's Ask row is a
+  grey `Ask: needs a newer Kludge` line.
+- **Private by construction.** The question goes to Kludge on stdin and
+  never on a command line (`ps`). Pluck's log has only the exit code,
+  the time, the sources per kind and the agent, never the question, the
+  answer or a source.
+- **Check Kludge and `pluck doctor kludge`** add `ask: available (agent
+  tiny)` or `needs a newer Kludge`, from `kludge ask --help`, never from
+  a real ask. The agent is `[search] ask_agent`.
+- **Kludge 6.11.0.**
+  - `server status` is read as `--json` (an older Kludge's text still
+    works).
+  - While the server re-embeds, Check embeddings says `re-embedding by
+    the server: notes/items 37% (153/403)` with `fix none needed`, not
+    a mismatch, and the doctor sums it up the same way.
+  - The related note search now falls back to text matches like the
+    code search, and the hits it falls back to show `text` in place of
+    a score (`Code · function text`, `Notes · text`).
+  - The code index's re-embed is said once, in Kludge's own words
+    (`index: re-embedding (1/2 repos, 59/307 chunks) …`).
+  - `db list`'s `(2048-dim, llama3.2:1b, re-embedding 288/307)` shows
+    whole.
+  - The bundled model's `embeddings: loaded …` line is not shown as a
+    search's note.
+- Under the hood:
+  - Code: `RunKind::Ask` reads its events into `run::AskOut`;
+    `parse::{AskEvent, AskSource, ask_source, code_ref, http_ref_id,
+    ask_known, ask_failure, ask_agent, server_status_json, Progress}`;
+    `Item::History` and `Item::AskSource`;
+    `KludgeSource::{ask_nodes, last_answer, copy_answer}`;
+    `read_server_status`; `Scored::text_only`.
+  - Fixtures: real 6.10.0 and 6.11.0 output (`kludge-ask*.{jsonl,txt}`,
+    `kludge-config-search.toml`, `kludge-6.10-kg-roots.json`,
+    `kludge-6.11-*`). The answer text in `kludge-ask.jsonl` was
+    rewritten.
+
 ## v3.13.1 — 2026-11-04
 
 Issei 1.6.2, as it really answers. Issei 1.6.2 made a lost `.env`

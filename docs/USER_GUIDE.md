@@ -366,6 +366,58 @@ the search brings back the level with the same row highlighted. Typing
 at the launcher's root also finds Kludge's HTTP requests and note
 titles (prefixed `Kludge`).
 
+**Asking Kludge.** Ask questions about your notes, code and HTTP history
+("what does the ping endpoint answer"). **Ask Kludge…** (a row at
+Kludge's top), typing at Kludge's top, and **Ask Kludge** in the root's
+search all lead to the same list. As you type, the code search and the
+note searches answer below (grouped Code, then Notes). The first row is
+**Ask: *your question***. Only `Enter` on it asks Kludge's agent
+(`kludge ask`, Kludge 6.10.0 or newer). That is one model call per
+question you ask, never one per key you type.
+
+The answer streams into a run view. Kludge's notes come first, in grey:
+`vectors unavailable: …; text matches only` when the embedder is down,
+`ask: nothing in the store matched; answering without context`. Then
+the answer, then the sources in grey: `code  fakeproj:main.py:1-5
+fibonacci  0.43`, `note  Ping endpoint`, `http  GET http://…/ping
+#1793849043217181`. Only code shows a score (its cosine). A note's and
+an HTTP row's scores do not compare with it, so they are left out.
+
+- `Ctrl+k` stops the answer. `Esc` goes back and leaves it running: the
+  row's grey tag says `running 3 s`, and the footer says when it is done
+  (`Ask: answered by tiny · sources note 6, code 8, http 1 · 2.4 s`).
+- `Ctrl+c` copies the answer, kept out of Pluck's history.
+- `Ctrl+Enter` asks again.
+
+Once the answer ends, its sources are rows under the **Ask:** row,
+tagged `Source · code 0.43`, `Source · note` or `Source · http`.
+
+- `Enter` on a code source shows its lines (`kg show`), and
+  `Ctrl+Enter` opens Kludge's editor at that file and line in a Ply
+  session, as on a code search hit.
+- `Enter` on a note shows the note.
+- `Enter` on an HTTP source shows that history entry (`kludge http
+  history show`), with secret headers and token fields hidden until
+  `Ctrl+e`.
+
+`Enter` (or `Ctrl+o`) on an **Ask:** row you already asked shows its
+answer again. With nothing typed, **Ask Kludge…** offers **Last
+answer: …**.
+
+When Kludge cannot answer, the view says why, in Kludge's words, with
+what to do: `Kludge could not answer: no agent configured: set [search]
+ask_agent or add an [[agents]] entry (kludge config edit)`. Kludge picks
+the agent from `[search] ask_agent`, else the chat's default, and gives
+it 180 s, as Pluck does.
+
+Kludge masks what it retrieves before the model sees it and leaves out
+files whose names look secret. The question goes to Kludge on stdin, so
+it never shows in `ps`. Pluck's log has only the exit code, the time,
+the number of sources of each kind and the agent's name, never the
+question, the answer or a source. With an older Kludge the Ask row is a
+grey `Ask: needs a newer Kludge (update Kludge)` line at the bottom, and
+the searches work as before.
+
 **Details.** `Enter` on most rows opens a detail view in the list area:
 Kludge's output, scrollable with `Up`, `Down`, `PageUp` and `PageDown`;
 `Ctrl+c` copies all of it; `Left` or `Esc` goes back. Output over 1 MiB
@@ -422,14 +474,20 @@ Neighbourhood) still gives its full-text hits: a grey `kludge: vectors
 unavailable: <why>; text matches only` row sits above them. The related
 note search has no such fallback in 6.8.0, so it shows Kludge's error
 instead (`notes search --related: embed: …`, `` `notes/items` holds
-768-dim embeddings, the query has 2048 ``). A second grey row may follow
-with what Pluck asked Kludge about it:
+768-dim embeddings, the query has 2048 ``). Kludge 6.11.0 falls back to
+text matches there too. The hits it falls back to show `text` in place
+of a score (`Code · function text`, `Notes · text`), since they were
+matched on words, not meaning. A second grey row may follow with what
+Pluck asked Kludge about it:
 
 - `re-embedding notes/items for nomic-embed-text: 19% (77/404)… results
   may be partial until it ends`: the Kludge server found the table
   written by another model and is re-embedding it by itself (`kludge
-  server status`). While it runs, every vector search asks again, so the
-  row follows the progress and goes away when it is done.
+  server status`, read as `--json` from Kludge 6.11.0). While it runs,
+  every vector search asks again, so the row follows the progress and
+  goes away when it is done. For the code index, Kludge's own grey line
+  says it (`index: re-embedding (1/2 repos, 59/307 chunks) - results may
+  be partial until it ends`).
 - `embeddings check: notes/items written by ollama nomic-embed-text at
   768-dim, the active model makes 2048; start or restart the server …`:
   with no server re-embedding, an empty or failed vector search runs
@@ -440,8 +498,13 @@ with what Pluck asked Kludge about it:
 embeddings**, `kludge embeddings check --json` as readable rows: the
 embedder and its probe (`embedder  ollama nomic-embed-text (768-dim),
 probe ok in 35 ms`), one row per vector table starting with `ok`,
-`empty`, `unknown` or `MISMATCH` (with Kludge's reason), the verdict,
-what the server is re-embedding when it is, and Kludge's fix. Exit 1 is
+`empty`, `unknown`, `MISMATCH` (with Kludge's reason) or, from Kludge
+6.11.0, `re-embed` with how far the server is (`re-embed
+notes/items  403 rows  768-dim  nomic-embed-text: 37% (153/403)…`), the
+verdict, what the server is re-embedding when it is, and Kludge's fix.
+While the server re-embeds, 6.11.0's verdict is `re-embedding by the
+server: …`. That is healthy and in progress, not a mismatch, so the fix
+line says `none needed`. Exit 1 is
 how Kludge reports a mismatch, so the view shows it as an answer, not an
 error, and the footer sums it up (`kludge embeddings check: MISMATCH ·
 ollama llama3.2:1b (2048-dim) · mismatched: notes/items`). A Kludge
@@ -449,11 +512,15 @@ whose check has no `--json` shows its text; one with no check at all
 says `needs a newer Kludge (update Kludge)`.
 
 **Check Kludge** (the last row of Kludge's top) and `pluck doctor
-kludge` also run the check and `kludge server status`. Each adds one
-line: `embeddings: MISMATCH · ollama llama3.2:1b (2048-dim) ·
-mismatched: notes/items`, and `server: running · embeddings ollama
-nomic-embed-text (768-dim), remote · re-embedding notes/items …`. They
-never show the probe's error, the store's path or anything from a note.
+kludge` also run the check, `kludge server status` and `kludge ask
+--help`. Each adds one line: `embeddings: MISMATCH · ollama llama3.2:1b
+(2048-dim) · mismatched: notes/items`; `server: running · embeddings
+ollama nomic-embed-text (768-dim), remote · re-embedding notes/items …`;
+`ask: available (agent tiny)`, or `ask: needs a newer Kludge`. The agent
+is `[search] ask_agent`, read from the file `KLUDGE_CONFIG_PATH` names,
+or else from `kludge config export config`. They never run a real ask,
+which would cost a model call. They never show the probe's error, the
+store's path or anything from a note.
 
 Every call runs `kludge` directly (no shell) in the background with a
 time limit; the log notes the verb, exit code and time

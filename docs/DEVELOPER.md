@@ -1071,6 +1071,76 @@ each:
     detail shows the error. The log never gets an error's text (paths).
     1.6.2 also reads `apps[].running` for a live run and matches npm by
     file name, so an orphaned npm app is stopped.
+31. **`kludge ask` (3.14.0, Kludge 6.10.0) and Kludge 6.11.0.** "ask
+    questions about data, code, whatever it has in its vector db".
+    Measured on a scratch store: fake notes, a fake code root, one send
+    to a throwaway server on 127.0.0.1. The agent was Kludge's
+    in-process `echo` kind, or an `ollama` agent on the local
+    llama3.2:1b. Both are free, and no hosted model was called.
+    - **What Kludge does.** `ask - --json` reads the question from
+      stdin, so it is never in argv. The output is JSONL, `type`
+      first, one object a line, flushed per line: `text` chunks, then
+      `source` (`kind`, `ref`, `score`), then `done` (`agent`), or
+      `error` (`message`) as the last line with exit 1. stderr has
+      `ask: <why>` on a failure, and the notes `vectors unavailable:
+      …; text matches only` (bare), `ask: code and notes unavailable:
+      …` and `ask: nothing in the store matched; answering without
+      context`.
+    - **Refs.** A note's ref is its title (`notes show` takes a title).
+      Code is `<root name>:<path>:<a>-<b>`, plus two spaces and the
+      symbol when it has one. HTTP is `<METHOD> <url>  #<history id>`.
+    - **Scores.** Code's score is a cosine. A note's is the fused rank
+      (~0.016), and an HTTP row's is 0.
+    - **Detection.** `ask --help` prints the usage. 6.6.0 says
+      `unknown argument "ask"` (`parse::ask_known`).
+    - **Run kind.** An ask is `RunKind::Ask`. `RunOut::ask`
+      (`run::AskOut`) takes its stdout event by event, so the view does
+      not parse JSON each frame, and an unknown line stays a line. At
+      the end, when a source is code, the run's thread asks `kg roots
+      --json`: a code ref names its root by its last path part, and
+      `parse::ask_source` needs the root to make an ordinary
+      `Item::Hit`. Under no known root, a code ref becomes `kg show`
+      (with a symbol) or an `Item::AskSource` that says so.
+    - **The rows.** `Item::History` is `http history show <id>`, drawn
+      as a send is (`secret_span` hidden until `Ctrl+e`). The `Ask:`
+      row's node is made once per question (`ask_nodes`) as it is typed,
+      so it is there before the searches' debounce; only `Enter` (or
+      `Ctrl+Enter`) runs it. `last_answer` feeds the empty level's
+      `Last answer:` row. `ask_spans` draws the view: the stderr notes
+      dim (the failure's own `ask: <message>` line left out, since the
+      error event says it), the text, then the failure
+      (`ask_failure`), or the sources dim. `copy_answer` copies with
+      `paste::copy_text(_, false)`.
+    - **Logging.** The log line is special-cased. It holds the exit
+      code, the time, the sources per kind and the agent (`kludge: ask
+      exit 0 in 2432 ms · sources note 6, code 8, http 1 · agent tiny`),
+      and never stderr, since a failure can quote retrieved text.
+    - **The doctor.** It runs `ask --help`, never a real ask. It reads
+      the agent from `[search] ask_agent` (`parse::ask_agent`, one key
+      read from the TOML text), from the `KLUDGE_CONFIG_PATH` file
+      (which wins over the store), else from `config export config`.
+      Its stdout is kept in memory only.
+    - **6.11.0: status.** `server status --json` gives `{"server":null}`
+      and exit 1 with no server, and exit 2 on an unknown flag. 6.8.0
+      ignores the flag and prints its text. `read_server_status` tries
+      the JSON, then the text in the same answer, then a call without
+      the flag. `server_status_json` maps the JSON onto the text's
+      `ServerStatus`, worded as the text is. It reads `store.path` and
+      `sessions` but never keeps them.
+    - **6.11.0: re-embeds.** A table being converted is `re-embedding
+      n/m`, without `MISMATCH - `. `reembed_line` reads both, and leaves
+      the code table's to Kludge's own `index: re-embedding (…)` note
+      on a code search, so it is not said twice. The check's
+      `reembedding` verdict, while the server converts, is healthy:
+      `verdict_word` is `re-embedding`, the tables' `progress` is shown,
+      and the fix is `none needed`.
+    - **6.11.0: fallback rows.** `notes search --related` now falls back
+      like `kg search`. The fallback rows carry `"vectors": false`;
+      `Scored::text_only` and `Found::text_only` show `text` in place of
+      the 0 score (`Code · function text`, `Notes · text`).
+      `stderr_note` skips the bundled model's `embeddings: loaded …`
+      line. `db list`'s `(2048-dim, llama3.2:1b, re-embedding 288/307)`
+      was already kept whole.
 
 ## Gotchas, in the order we hit them
 
@@ -1496,6 +1566,32 @@ keychain is manual:
   notes/items for llama3.2:1b: 6% (26/404)… results may be partial until
   it ends` under the related search, the view's `server` row and `fix
   none needed`, the doctor's `server: running · … · re-embedding …`
+- `kludge_live_scratch_ask` (3.14.0, `kludge/tests.rs`): the same
+  scratch setup, with `[search] ask_agent` in the `KLUDGE_CONFIG_PATH`
+  file (an `echo` agent, or an `ollama` one on a small local model:
+  never a paid one). It runs the `Ask:` row of Ask Kludge… with
+  `PLUCK_LIVE_Q` (or a question about the fake data), then a second ask
+  stopped after 0.3 s, then the doctor's line. It prints the run's end,
+  the time to the first text, the answer's size (never its text), the
+  stderr notes, the footer and keys, and each source row with what
+  `Enter` and `Ctrl+Enter` do. Measured 2026-11-04 (6.10.0, then
+  6.11.0):
+  - The echo agent: 6.3 s, sources note 6, code 8, http 1. Every code
+    source was a `Hit` at the scratch file and line. The HTTP source
+    was the history entry (288 B).
+  - llama3.2:1b: the first text at 1.2 s, all of it in 2.4 s.
+  - No agent configured: exit 1 in 13 ms, `Kludge could not answer: no
+    agent configured: set [search] ask_agent or add an [[agents]]
+    entry (kludge config edit)`.
+  - The stopped ask: `stopped · 0.3 s`.
+  - The doctor: `ask: available (agent tiny)`, or `(agent: the chat's
+    default; [search] ask_agent is empty)` through `config export`.
+
+  `kludge_live_scratch_embeddings` on 6.11.0 through a scratch server
+  restarted on the other model gave the view's `verdict re-embedding
+  by the server: coder/index/chunks 13% (41/307), notes/items 10%
+  (43/403)` and `fix none needed`. With the embedder down, the related
+  search showed text hits tagged `text`.
 - `kludge_live_scratch_import_form` (3.11.0), the same scratch setup,
   with or without a scratch Kludge server: the server needs a short
   socket path, so `XDG_RUNTIME_DIR=$(mktemp -d "${TMPDIR}pk.XXXX")`
