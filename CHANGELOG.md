@@ -6,6 +6,10 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [6.6.2] — 2026-11-04
+
+Upgrading: `git fetch --tags && git checkout v6.6.2 && ./scripts/install.sh --upgrade && kludge server restart`.
+
 ### Changed
 
 - Cloud > Valkey: connecting no longer lists every key. A connect reads
