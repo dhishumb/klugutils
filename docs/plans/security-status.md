@@ -6,7 +6,7 @@ The one place to check (kept by Pluck's session). The standard is
 | Product | Version | State | Upgrade (in its repo) |
 |---|---|---|---|
 | Tatami | 1.3.4 | done | `cd ~/source/rust/aerospace && git pull && scripts/install.sh --upgrade` |
-| Issei | 2.0.3 (2.0.4 coming: plaintext rollback) | done; safe upgrade in | `git fetch --tags && git checkout v2.0.3 && ./scripts/install.sh --upgrade` (TUI quit) |
+| Issei | 2.0.5 | done (safe upgrade with plaintext rollback; Pluck's `doctor --json` never deletes the rollback copy) | `git fetch --tags && git checkout v2.0.5 && ./scripts/install.sh --upgrade` (TUI quit first) |
 | Pluck | 3.17.0 | done (installed here) | `git pull && ./scripts/install.sh --upgrade` |
 | Kludge | 7.0.0 tagged (not installed); 7.1.0 building | in progress; the user installs 7.1.0, which encrypts the store on first start | `git fetch --tags && git checkout v7.1.0 && ./scripts/install.sh --upgrade && kludge server restart` |
 | Ply | 3.0.4 tagged (3.0.2 running here, open) | done; the user installs 3.0.4 at the screen | `cd ~/source/rust/plyterm && PLY_SKIP_MACAPP=1 ./scripts/install.sh --upgrade` (Always Allow) |

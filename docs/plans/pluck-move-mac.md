@@ -216,3 +216,7 @@ a status `{"recovery": "sealed"|"stale"|"none", "recipient", "sealed_to",
   hint): `issei: the store is in use by`. Backups `issei.db.pre-<version>`
   (newest two). The installer stages `issei.new`, proves the key with
   `store check`, swaps by rename, and puts `issei.prev` back on failure.
+- **Issei 2.0.4/2.0.5: rollback copy.** `issei.db.rollback-1x` kept until
+  the post-check; `store check --json` `rollback`, `doctor --json`
+  `store.rollback` / `store.rollback_deleted`. Only `doctor --apply` or a
+  doctor typed at a terminal deletes it; Pluck never passes `--apply`.
