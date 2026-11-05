@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.0.2] — 2026-11-05
+
 ### Fixed
 
 - **An upgrade no longer locks the state.** A self-signed build is a new
