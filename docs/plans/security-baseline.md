@@ -69,6 +69,32 @@ key or PEM file in the home directory, files other users can read.
   proved on scratch copies of fake data. The user's own store migrates
   when the user runs the installed new version.
 
+## 2b. Moving to a new Mac
+
+The key lives only in this Mac's login keychain. Migration Assistant
+carries the login keychain (and the `<product>-codesign` identity) across,
+but a fresh setup, which is what work IT often does, would leave every
+store unreadable. So each product with a store gets:
+
+- `<product> store export <file>`: writes a copy of the store encrypted
+  with a **passphrase** the user types (SQLCipher passphrase mode, its
+  default PBKDF2-HMAC-SHA512 KDF; Pluck: its files in one archive under
+  an Argon2id-derived key). The passphrase comes from the terminal or
+  stdin, never argv or env; at least 12 characters, asked twice. The raw
+  Keychain key is never exported. The file is `0600`.
+- `<product> store import <file>`: asks for the passphrase, checks the
+  copy (`integrity_check`, counts), then re-encrypts it under this Mac's
+  own Keychain key (`sqlcipher_export` into a new file, atomic rename).
+  It refuses when the store here already has data, unless `--replace`,
+  which first keeps the current store aside as an encrypted backup.
+- No `--json` change to anything else. Pluck gets a "Move to a new Mac"
+  action that runs every installed product's export into one folder
+  with one passphrase (sent to each on stdin), and the import the same
+  way.
+- Tests: export on scratch, import into a second scratch data dir with a
+  different scratch Keychain account, rows identical; wrong passphrase
+  refused without touching the store.
+
 ## 3. Files, sockets, processes
 
 - `umask 077` (or explicit modes) from the first line of `main`: data
@@ -110,7 +136,9 @@ Anything surprising is fixed, not just listed.
    signing identity, migration proved on scratch (how).
 3. Modes after the change (`ls -la` of the data dir, from a scratch HOME).
 4. The egress table, and what was fixed.
-5. Version released, and the one command the user runs to upgrade.
+5. `store export` / `store import` proved on scratch (rows identical,
+   wrong passphrase refused).
+6. Version released, and the one command the user runs to upgrade.
 
 The usual rules hold: scratch stores with fake values only; never read,
 print or log the user's real data or secrets; never send to real external
