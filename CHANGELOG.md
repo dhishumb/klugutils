@@ -9,6 +9,21 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Fixed
+
+- `]f ]f` pressed quickly could land on the first frame twice. A `frame-focus` reads where
+  the focus is from every frame's document and then moves it, a few DevTools round trips
+  that take longer while a frame's renderer is busy (a tab loading in the background in
+  the same process); a second one sent meanwhile read the focus where it had been, so both
+  went to the first frame, and a `gI`, `j` or `v` typed right after went to the document
+  the focus had left. `frame-focus` commands now take turns, each after the one before it
+  is done, and the calls that act where the focus is (`eval_focused`: scrolling,
+  `focus-input`, `insert-text`, caret mode) wait for a move on its way. The smoke check
+  `gI in the focused frame` failed 5 of 20 runs on Linux for this (its `]f ]f` landed in
+  `#same`, and `gI` focused that frame's field there), and `]f ]f gI` sent back to back
+  while a tab loaded in the background missed the second frame in 20 of 20; now none of
+  either in 20.
+
 ## [2.0.0] — 2026-11-05
 
 ### Security

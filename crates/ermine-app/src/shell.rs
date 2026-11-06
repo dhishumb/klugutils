@@ -874,6 +874,8 @@ pub struct Shell {
     /// Ermine's world asked for in a document, with the calls that wait for it
     /// (`world.rs`).
     world_waiting: world::WorldWaiting,
+    /// The `frame-focus` on its way and the calls waiting for it (`framemap.rs`).
+    focus_moves: framemap::FocusTurns,
     /// Next discard check (`discard.rs`); None while there is nothing to discard.
     discard_at: Option<Instant>,
     /// The system reported memory pressure and it has not eased yet.
@@ -978,6 +980,7 @@ impl Shell {
             pending_js: HashMap::new(),
             next_js_id: 0,
             world_waiting: HashMap::new(),
+            focus_moves: Default::default(),
             discard_at: None,
             memory_pressure: false,
             restoring: false,
@@ -2189,12 +2192,13 @@ impl Shell {
     /// call, as before frames counted; with them it goes through `eval_focused`, which
     /// follows the focus into those frames (two DevTools round trips for a key in such a
     /// frame: the page says which frame, the frame scrolls). A PDF answers where to send a
-    /// mouse wheel (Chromium's viewer scrolls in a frame no page script reaches).
+    /// mouse wheel (Chromium's viewer scrolls in a frame no page script reaches). While a
+    /// `frame-focus` moves the focus, `eval_focused` waits for it.
     fn scroll_js(&mut self, call: &str) {
         let Some(pane) = self.current_id() else {
             return;
         };
-        if !self.has_foreign_frames(pane) {
+        if !self.has_foreign_frames(pane) && !self.frame_focus_moving() {
             let code = format!("{SCROLL_JS}\n__ermine_scroll.outer.{call}");
             return self.world_eval(pane, &Doc::default(), &code, Eval::VALUE, move |s, r| {
                 s.scrolled(pane, None, r)

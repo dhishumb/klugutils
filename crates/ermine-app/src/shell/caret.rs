@@ -298,7 +298,8 @@ impl Shell {
     }
 
     /// Send `enable(from)` to document `doc` of pane `pane`, while the calls made meanwhile
-    /// wait (`CaretTarget::Finding`).
+    /// wait (`CaretTarget::Finding`); after a `frame-focus` on its way, as `enable` starts
+    /// where the focus is.
     fn caret_enable(&mut self, pane: i32, doc: Doc, from: &str, search: bool) {
         let queue = match std::mem::take(&mut self.caret_target) {
             CaretTarget::Finding { queue, .. } => queue,
@@ -310,10 +311,17 @@ impl Shell {
             doc: doc.clone(),
         };
         let generation = self.caret_gen;
-        let at = doc.clone();
-        self.caret_eval(pane, &at, &format!("enable({from})"), move |s, r| {
-            s.caret_enabled(generation, pane, doc, search, r)
-        });
+        let call = format!("enable({from})");
+        self.after_frame_focus(
+            pane,
+            false,
+            Box::new(move |s, _| {
+                let at = doc.clone();
+                s.caret_eval(pane, &at, &call, move |s, r| {
+                    s.caret_enabled(generation, pane, doc, search, r)
+                });
+            }),
+        );
     }
 
     /// `enable`'s answer from document `doc` of pane `pane`: caret mode runs there, and
