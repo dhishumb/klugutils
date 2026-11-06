@@ -26,12 +26,17 @@ mod bench;
 mod chat_bench;
 mod dataset;
 pub(crate) mod dataset_chat;
+pub(crate) mod dataset_pr;
 mod eval;
 mod eval_chat;
+mod eval_pr;
 pub(crate) mod recall;
+pub(crate) mod score;
 pub(crate) mod sets;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod tests_v4;
 
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -48,11 +53,11 @@ pub(crate) use eval::EvalArgs;
 pub(crate) const VERBS: &[(&str, &str)] = &[
     (
         "dataset",
-        "kludge slm dataset (--repo <root>... | --all) [--since <date>] [--author <email>] [--holdout 30] [--max-chars 12000] [--seed 7] [--json]\n  kludge slm dataset --set chat [--n 400] [--guides <file>] [--seed 7] [--json]",
+        "kludge slm dataset (--repo <root>... | --all) [--since <date>] [--author <email>] [--holdout 30] [--max-chars 12000] [--seed 7] [--json]\n  kludge slm dataset --set chat [--n 400] [--guides <file>] [--tools-train <file>] [--absent-train <file>] [--no-refuse-answerable | --refuse-answerable] [--gold <file>] [--emit-prompts <file>] [--seed 7] [--json]\n  kludge slm dataset --set pr (--repo <root>... | --all) [--holdout 20] [--no-releases] [--catch-releases 3] [--eval-ranges <file>] [--gold <file>] [--emit-prompts <file>] [--seed 7] [--json]",
     ),
     (
         "eval",
-        "kludge slm eval --set commits|chat|tests --agent <name>... [--repo <root>] [--data <dir>] [--items <file>] [--n 30] [--no-rate] [--seed 7] [--json]",
+        "kludge slm eval --set commits|chat|tools|absent|tests|pr --agent <name>... [--repo <root>] [--data <dir>] [--items <file>] [--gold <file>] [--n 30] [--no-rate] [--seed 7] [--json]",
     ),
     (
         "bench",

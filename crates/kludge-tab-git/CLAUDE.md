@@ -631,9 +631,25 @@ of its own loses its header); different hunks never merge. The
 truncation treats a `same change in` line as a section start too.
 
 **Size** (`change_size(diff)`): changed lines (`+` / `-`) of the
-collapsed diff, lockfiles (`*.lock`, `package-lock.json`, `yarn.lock`,
-`pnpm-lock.yaml`, `npm-shrinkwrap.json`: `is_lockfile`) and binary files
-left out; files counted the same way. No file-count limit.
+diff with secret files withheld (`withhold_secret_files`) and identical
+hunks collapsed, lockfiles (`*.lock`, `package-lock.json`, `yarn.lock`,
+`pnpm-lock.yaml`, `npm-shrinkwrap.json`: `is_lockfile`), the PR prompt's
+lock / generated files (`pr_draft::skipped_reason`: `*.min.js`, `*.map`,
+`*.snap`), secret files and binary files left out; files counted the same
+way. No file-count limit. `size_bucket(lines, max_change_lines)` ->
+`SizeBucket::{Small (<= SMALL_LINES 150), Mid (<= max_change_lines),
+Large}` (the PR sets of `kludge slm`).
+
+**Grounding** (`grounding.rs`, re-exported as `draft_prompt::{pr_refs,
+pr_grounded}`): `pr_refs(draft)` pulls out a draft's references - a
+backticked span with no whitespace (or a backticked call's callee), a
+path (a word with `/` whose last part has a `CODE_EXTENSIONS` extension
+or that ends in `/`, a bare `name.ext`; `:line` dropped, URLs not), a
+code name (a snake_case / CamelCase identifier with `(`, or identifiers
+joined by `::` / `.` one of which is snake / Camel); `pr_grounded(draft,
+diff, stat)` returns those that are no whole word (`has_whole`) of the
+diff or the stat (a qualified name: each of its snake / Camel parts).
+Tests: `grounding::tests`.
 
 **The role walk** (`run_body_draft(DraftPrompts, system, holders,
 [router.local], rescue endpoint, rescue model, tx, ctx)`): the commit
@@ -641,12 +657,23 @@ left out; files counted the same way. No file-count limit.
 `Config::agents_with_role(role)` - every holder, in config order - and try
 each through `try_primary_agent`; the ollama rescue (the first
 ollama-kind agent, else localhost + llama3.1:8b) runs only when every
-holder produced nothing. A `local`-kind holder that another holder
-follows is passed over when `local_skip_reason` says so - the change over
-`max_changed_lines` (300) or the system + user prompt over
-`max_prompt_tokens` (2500, chars / 4) - and the next holder's first
-notice says why: `drafting via copilot (412 distinct lines > 300 for
-local)`. The limits never skip the last holder. A failure says `<name>
+holder produced nothing. A local holder (`is_local_holder`: `kind =
+"local"`; in tests also an echo agent with `env.KLUDGE_TEST_AS_LOCAL`)
+that another holder follows is passed over when `local_skip_reason(size,
+[router.local])` says so - the change over `max_change_lines` (400) - and
+the next holder's first notice names it and why, headed by
+`DraftPrompts::label`: `pr: copilot (412 lines > 400 local)` / `commit:
+...`. The limit never skips the last holder. **The PR guard**
+(`[router.local] pr_guard`, with `DraftPrompts::ground` = the diff and
+stat: PR create and the review comment, never commits or approvals): a
+local holder's draft is collected unseen (`draft_hidden`); with
+`pr_grounded` non-empty and a holder after it, the next drafts (`pr:
+copilot (local draft named a, b - not in the diff)`); with none, the
+local draft is shown after `pr: local's draft names a, b - not in the
+diff, check it`. Tests (`draft_prompt_tests::walk`, echo agents):
+`max_change_lines_routes_local_then_the_frontier`,
+`the_pr_guard_redrafts_an_ungrounded_local_draft_once`,
+`the_buckets_and_what_the_size_leaves_out`. A failure says `<name>
 failed (<reason>) - trying <next>` (the last one: `- falling back to
 ollama`). `DraftPrompts { general, local, size }`: the local holder gets
 `local` (the local budget), everyone else `general`; PR drafts carry one

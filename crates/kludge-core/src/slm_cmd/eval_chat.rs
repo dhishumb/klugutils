@@ -17,6 +17,17 @@
 //!   temp dir when it is on `PATH`, else `not run`) - information for the
 //!   rater, not a score.
 //!
+//! - `tools` / `absent`: `docs/slm/tools-eval.jsonl` /
+//!   `absent-eval.jsonl` the same way (`--items` another file of the
+//!   format), with the run's `[[chat.help_docs]]` tools.
+//!
+//! **The automatic score** (the primary metric for chat / tools / absent,
+//! v4): every answer gets one `score::Label` - `correct` / `wrong_key` /
+//! `invented` / `refused` (`score::score_help` against the item's gold
+//! answer, its source section and the fixed prompt) - printed per agent and
+//! per kind (`kludge`, each tool, `absent`) and written per draft and per
+//! agent into the eval JSON. The blind sheet stays, second.
+//!
 //! Ratings, the blind labels, the file and the summary are the commits
 //! set's (`eval.rs`); the chat summary is also split by kind (`kludge` /
 //! `absent`).
@@ -29,6 +40,7 @@ use kludge_agents::AgentManager;
 use kludge_tab_api::Attachment;
 
 use super::eval::{EvalArgs, label, order, pct, rate, tally};
+use super::score::{Label, score_help_with};
 use super::sets::{self, Answer};
 use super::{Io, SlmEnv, percentile, private_dir, private_file};
 use crate::cli_out::{Out, table};
@@ -49,6 +61,10 @@ struct Item {
     record: serde_json::Value,
     /// Python tests get run.
     python: Option<String>,
+    /// The automatic score's inputs (chat-format sets): the gold answer,
+    /// the source section's text, whether the item is about a feature
+    /// that does not exist.
+    score: Option<(String, Option<Vec<String>>, String, bool)>,
 }
 
 pub(super) fn exec(env: &SlmEnv, a: &EvalArgs, json: bool, io: &mut Io) -> Out {
@@ -75,6 +91,7 @@ pub(super) fn exec(env: &SlmEnv, a: &EvalArgs, json: bool, io: &mut Io) -> Out {
     for p in &tools.problems {
         let _ = writeln!(io.display, "slm eval: {p}");
     }
+    let fixed_prompt = crate::help_corpus::compact_system_prompt_for(help_docs);
     let items = match load_items(a, &tools) {
         Ok(i) if !i.is_empty() => i,
         Ok(_) => return Out::failure(format!("slm eval --set {}: no items", a.set)),
@@ -121,6 +138,7 @@ pub(super) fn exec(env: &SlmEnv, a: &EvalArgs, json: bool, io: &mut Io) -> Out {
     let mut by_kind: BTreeMap<(String, String), Vec<u8>> = BTreeMap::new();
     let mut latency: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     let mut first: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+    let mut labels_by: BTreeMap<(String, String), BTreeMap<Label, usize>> = BTreeMap::new();
     let mut rows = Vec::new();
     let mut rating_open = !a.no_rate;
     for (i, it) in items.iter().enumerate() {
@@ -167,6 +185,15 @@ pub(super) fn exec(env: &SlmEnv, a: &EvalArgs, json: bool, io: &mut Io) -> Out {
             });
             if let Some(p) = &pytest {
                 d["pytest"] = p.clone().into();
+            }
+            if let Some((gold, required, source, absent)) = &it.score {
+                let l = score_help_with(&ans.text, gold, required.as_deref(), source, &fixed_prompt, *absent);
+                d["label"] = l.word().into();
+                *labels_by
+                    .entry((c.name.clone(), it.kind.clone()))
+                    .or_default()
+                    .entry(l)
+                    .or_default() += 1;
             }
             drafts.insert(c.name.clone(), d);
             texts.push(shown_answer(&ans, pytest.as_deref()));
@@ -263,6 +290,9 @@ pub(super) fn exec(env: &SlmEnv, a: &EvalArgs, json: bool, io: &mut Io) -> Out {
             })
             .collect();
         t["kinds"] = per_kind.into();
+        if !labels_by.is_empty() {
+            t["labels"] = label_json(&labels_by, name, &kinds);
+        }
         table_rows.push(vec![
             name.clone(),
             t["rated"].to_string(),
@@ -295,21 +325,114 @@ pub(super) fn exec(env: &SlmEnv, a: &EvalArgs, json: bool, io: &mut Io) -> Out {
     }) {
         return Out::failure(format!("slm eval: {}: {e}", path.display()));
     }
-    let mut text = table(&table_rows);
+    let mut text = String::new();
+    if !labels_by.is_empty() {
+        text.push_str(&label_table(&labels_by, &a.agents, &kinds));
+        text.push('\n');
+    }
+    text.push_str(&table(&table_rows));
     text.push_str(&format!("written {}\n", path.display()));
     let mut v = value;
     v["path"] = path.display().to_string().into();
     Out::data(json, v, text)
 }
 
-fn load_items(a: &EvalArgs, tools: &sets::ToolsCorpus) -> Result<Vec<Item>, String> {
-    if a.set == "chat" {
-        let (text, file) = sets::read_set(a.items.as_deref(), sets::CHAT_EVAL)?;
-        let file = if file.is_empty() {
-            "docs/slm/chat-eval.jsonl".into()
-        } else {
-            file
+/// The labels of `agent` per kind and in all, as counts and shares.
+fn label_json(by: &BTreeMap<(String, String), BTreeMap<Label, usize>>, agent: &str, kinds: &[String]) -> serde_json::Value {
+    let one = |counts: &BTreeMap<Label, usize>| {
+        let n: usize = counts.values().sum();
+        let mut v = serde_json::json!({"n": n});
+        for l in Label::ALL {
+            let c = counts.get(&l).copied().unwrap_or(0);
+            v[l.word()] = c.into();
+            v[format!("{}_share", l.word())] = (if n == 0 { 0.0 } else { c as f64 / n as f64 }).into();
+        }
+        v
+    };
+    let mut all: BTreeMap<Label, usize> = BTreeMap::new();
+    let mut out = serde_json::Map::new();
+    for k in kinds {
+        if let Some(c) = by.get(&(agent.to_string(), k.clone())) {
+            for (l, n) in c {
+                *all.entry(*l).or_default() += n;
+            }
+            out.insert(k.clone(), one(c));
+        }
+    }
+    out.insert("all".into(), one(&all));
+    out.into()
+}
+
+/// `agent  kind  n  correct  wrong_key  invented  refused`, a row per
+/// agent and kind and one for all its items.
+fn label_table(by: &BTreeMap<(String, String), BTreeMap<Label, usize>>, agents: &[String], kinds: &[String]) -> String {
+    let mut rows = vec![vec![
+        "agent".to_string(),
+        "kind".into(),
+        "n".into(),
+        "correct".into(),
+        "wrong_key".into(),
+        "invented".into(),
+        "refused".into(),
+    ]];
+    for a in agents {
+        let mut all: BTreeMap<Label, usize> = BTreeMap::new();
+        let mut row = |k: &str, c: &BTreeMap<Label, usize>| {
+            let n: usize = c.values().sum();
+            let mut r = vec![a.clone(), k.to_string(), n.to_string()];
+            for l in Label::ALL {
+                let x = c.get(&l).copied().unwrap_or(0);
+                r.push(format!("{x} ({})", pct(Some(if n == 0 { 0.0 } else { x as f64 / n as f64 }))));
+            }
+            rows.push(r);
         };
+        for k in kinds {
+            if let Some(c) = by.get(&(a.clone(), k.clone())) {
+                for (l, n) in c {
+                    *all.entry(*l).or_default() += n;
+                }
+                row(k, c);
+            }
+        }
+        if !all.is_empty() {
+            row("all", &all);
+        }
+    }
+    table(&rows)
+}
+
+/// The text a set's source names, headings included (the model sees each
+/// excerpt under its heading): every part of the section, in `full_corpus`
+/// for a kludge source, the tools' chunks for a tool's; empty for none.
+pub(crate) fn source_text(source: Option<&str>, tools: &sets::ToolsCorpus) -> String {
+    let Some(src) = source else {
+        return String::new();
+    };
+    let chunks = if crate::help_corpus::tool_of_source(src).is_some() {
+        tools.chunks.as_slice()
+    } else {
+        sets::full_corpus()
+    };
+    match crate::help_corpus::resolve_source(chunks, src) {
+        Ok(idx) => idx
+            .iter()
+            .map(|&i| format!("{}\n{}", chunks[i].heading, chunks[i].text))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(_) => String::new(),
+    }
+}
+
+fn load_items(a: &EvalArgs, tools: &sets::ToolsCorpus) -> Result<Vec<Item>, String> {
+    let shipped = match a.set.as_str() {
+        "chat" => Some((sets::CHAT_EVAL, "docs/slm/chat-eval.jsonl")),
+        "tools" => Some((sets::TOOLS_EVAL, "docs/slm/tools-eval.jsonl")),
+        "absent" => Some((sets::ABSENT_EVAL, "docs/slm/absent-eval.jsonl")),
+        _ => None,
+    };
+    if let Some((shipped, name)) = shipped {
+        let (text, file) = sets::read_set(a.items.as_deref(), shipped)?;
+        let file = if file.is_empty() { name.into() } else { file };
         let items = sets::parse_chat_eval_in(&text, &file, tools)?;
         return Ok(items
             .into_iter()
@@ -327,6 +450,12 @@ fn load_items(a: &EvalArgs, tools: &sets::ToolsCorpus) -> Result<Vec<Item>, Stri
                 record: serde_json::json!({
                     "id": c.id, "kind": c.kind, "question": c.q, "reference": c.a, "source": c.source,
                 }),
+                score: Some((
+                    c.a.clone(),
+                    c.required.clone(),
+                    source_text(c.source.as_deref(), tools),
+                    c.kind == "absent" || c.source.is_none(),
+                )),
                 id: c.id,
                 kind: c.kind,
                 question: c.q,
@@ -355,6 +484,7 @@ fn load_items(a: &EvalArgs, tools: &sets::ToolsCorpus) -> Result<Vec<Item>, Stri
             record: serde_json::json!({"id": t.id, "lang": t.lang, "name": t.name, "code": t.code}),
             atts: vec![selection(&t)],
             python: (t.lang == "python").then(|| t.code.clone()),
+            score: None,
             id: t.id,
             kind: t.lang,
             question: sets::TESTS_PROMPT.to_string(),

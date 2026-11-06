@@ -77,8 +77,9 @@ no-op.
   `release_asset` (a list: parts joined on fetch) / `sha256` (of the
   whole), `idle_unload_minutes` (15; 0 = keep), `max_tokens` (512), `ctx`
   (8192), `threads` (0 = one per core), `compute` (`auto` / `cpu` /
-  `metal`), and the Git tab's size routing: `max_changed_lines` (300),
-  `max_prompt_tokens` (2500), `commit_budget` (400); the chat (6.3):
+  `metal`), and the Git tab's size routing: `max_change_lines` (400,
+  7.2; `#[serde(alias = "max_changed_lines")]`, so an older document's
+  value still reads), `pr_guard` (true), `commit_budget` (400); the chat (6.3):
   `chat_budget_tokens` (700: a retrieved turn's excerpts, chars / 3.5)
   and `chat_rag_tokens` (0: no code RAG for a local chat turn unless set;
   `max_prompt_tokens` also caps a local chat turn's message). `model_path(models

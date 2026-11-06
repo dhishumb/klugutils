@@ -39,9 +39,35 @@
 //!   misses teach "not covered" now, and both would train it twice the
 //!   eval's rate. Absent items are built as in 6.3 (injection and that
 //!   exclusion included).
-//! - **Held out:** a question that near-duplicates a `chat-eval.jsonl`
-//!   one (token Jaccard 0.8 or more) is refused, naming both; a generated
-//!   key question that does is skipped and counted.
+//! - **Held out:** a question that near-duplicates an eval one
+//!   (`chat-eval.jsonl`, `tools-eval.jsonl`, `absent-eval.jsonl`; token
+//!   Jaccard 0.8 or more) is refused, naming both; a generated key question
+//!   that does is skipped and counted.
+//!
+//! **v4 (docs/plans/local-model-v4.md, pass 1):**
+//! - **Answerable items never refuse** (`--no-refuse-answerable`, the
+//!   default): `--keep-miss` is 0, so every answerable miss gets its source
+//!   part injected and keeps its own answer; `--refuse-answerable` (or a
+//!   `--keep-miss` share) is v3's rule.
+//! - **The other tools** (`[[chat.help_docs]]` of the run's config): their
+//!   chunks join the index, the fixed prompt is the live one naming them
+//!   (`compact_system_prompt_for`), and `docs/slm/chat-train-tools.jsonl`
+//!   (`--tools-train <file>`) adds their train items - a tool the config
+//!   does not name is skipped and counted.
+//! - **`--absent-train <file>`**: questions about features no tool has,
+//!   each with its real packed excerpts and the refusal ([`NOT_COVERED`])
+//!   as its target - the only place the refusal is trained by default.
+//! - Every line has an **id** (the file's, else `k-` / `g-` and a hash of
+//!   the question). **`--emit-prompts <file>`** writes `{id, kind, tool, q,
+//!   system, user, reference, target, source}` per line, the exact prompt
+//!   a gold answer is written from; **`--gold <file>`** (`{id, answer}`
+//!   lines) replaces those lines' targets, refusing (and logging) a gold
+//!   answer whose backticked keys are not all whole keys of its own
+//!   excerpts or the fixed prompt (`keys_grounded`).
+//! - **The automatic check**: a line whose target does not score `correct`
+//!   ([`super::score::score_help`], no expected keys) against its own
+//!   excerpts and the fixed prompt is never written; the count and ids are
+//!   in the manifest.
 //!
 //! Output: `<slm dir>/data/<stamp>-chat/{train,valid}.jsonl` (90 / 10 by a
 //! seeded hash) and `manifest.json`; 0700 / 0600.
@@ -52,7 +78,7 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
-use super::sets::{self, ChatItem, GuideItem};
+use super::sets::{self, ChatItem, GuideItem, ToolsCorpus};
 use super::{SlmEnv, private_dir, private_file};
 use crate::cli_out::{Out, table};
 use crate::help_corpus::{self, Chunk, HelpIndex, PackAdjust, RetrievalParams};
@@ -110,30 +136,67 @@ impl Excerpts {
 /// One training item before its excerpts.
 #[derive(Debug, Clone)]
 pub(crate) struct Raw {
-    /// `keys` / `guide` / `absent`.
+    /// `keys` / `guide` / `absent` / `tools` / `absent_train`.
     pub kind: &'static str,
+    /// The file's id, else `k-` (keys) / `g-` (the rest) and a hash of `q`.
+    pub id: String,
+    /// A tool's name (`tools`, a tool's `absent_train` item).
+    pub tool: Option<String>,
     pub q: String,
     pub a: String,
     /// The source's chunks in the index (empty: none).
     pub source: Vec<usize>,
+    /// The source as the file names it.
+    pub source_text: Option<String>,
 }
 
 /// One finished line.
 #[derive(Debug, Clone)]
 pub(crate) struct Example {
     pub kind: &'static str,
+    pub id: String,
+    pub tool: Option<String>,
     pub q: String,
     pub system: String,
     pub user: String,
     pub answer: String,
     pub state: Excerpts,
+    pub source: Option<String>,
 }
 
 impl Example {
-    /// An answerable item: a key or guide item (absent ones never are).
+    /// An answerable item: a key, guide or tools item (absent ones never
+    /// are).
     pub(crate) fn answerable(&self) -> bool {
-        self.kind != "absent"
+        !matches!(self.kind, "absent" | "absent_train")
     }
+
+    /// The excerpts the model is given: the user message before the
+    /// question.
+    pub(crate) fn excerpt_text(&self) -> &str {
+        self.user.strip_suffix(self.q.as_str()).unwrap_or(&self.user)
+    }
+
+    fn of(r: &Raw, system: String, user: String, answer: String, state: Excerpts) -> Self {
+        Example {
+            kind: r.kind,
+            id: r.id.clone(),
+            tool: r.tool.clone(),
+            q: r.q.clone(),
+            system,
+            user,
+            answer,
+            state,
+            source: r.source_text.clone(),
+        }
+    }
+}
+
+/// `<prefix>-` and 12 hex digits of the question's hash: a line's id when
+/// its file gives none.
+pub(crate) fn derived_id(prefix: &str, q: &str) -> String {
+    let h = Sha256::digest(q.as_bytes());
+    format!("{prefix}-{}", &format!("{h:x}")[..12])
 }
 
 /// What the build did.
@@ -154,6 +217,8 @@ pub(crate) struct Built {
     pub params: RetrievalParams,
     pub corpus_sha: String,
     pub questions: Questions,
+    /// Tools train items whose tool the run's config does not name.
+    pub tools_skipped: usize,
 }
 
 impl Built {
@@ -243,9 +308,12 @@ pub(crate) fn key_items(ix: &HelpIndex, seed: u64) -> Vec<Raw> {
             );
             out.push(Raw {
                 kind: "keys",
+                id: derived_id("k", &q),
+                tool: None,
                 q,
                 a,
                 source: vec![i],
+                source_text: Some(c.source.clone()),
             });
         }
     }
@@ -284,9 +352,76 @@ pub(crate) fn file_items(
             } else {
                 "guide"
             },
+            id: g.id.clone().unwrap_or_else(|| derived_id("g", &g.q)),
+            tool: None,
             q: g.q.clone(),
             a: g.a.clone(),
             source,
+            source_text: g.source.clone(),
+        });
+    }
+    Ok(out)
+}
+
+/// The near-duplicate refusal for a file item, or `None`.
+fn near_eval(q: &str, eval: &[ChatItem], file: &str, line: &str) -> Option<String> {
+    eval.iter().find(|e| sets::jaccard(q, &e.q) >= NEAR_DUP).map(|e| {
+        format!(
+            "{file}:{line}: \"{q}\" near-duplicates eval {} \"{}\" (token Jaccard {:.2} >= {NEAR_DUP}): \
+             the eval sets are held out",
+            e.id,
+            e.q,
+            sets::jaccard(q, &e.q)
+        )
+    })
+}
+
+/// The tools train items (`chat-train-tools.jsonl`) over `ix`: sources
+/// resolved in its chunks (the tools'), every backticked key of an answer
+/// a whole key of its source section, none near an eval question.
+pub(crate) fn tools_items(ix: &HelpIndex, items: &[ChatItem], eval: &[ChatItem], file: &str) -> Result<Vec<Raw>, String> {
+    let mut out = Vec::new();
+    for it in items {
+        if let Some(e) = near_eval(&it.q, eval, file, &it.id) {
+            return Err(e);
+        }
+        let src = it.source.as_deref().ok_or_else(|| format!("{file}:{}: a tools train item needs a source", it.id))?;
+        let source = help_corpus::resolve_source(&ix.chunks, src).map_err(|e| format!("{file}:{}: {e}", it.id))?;
+        let text = sets::loose(&sets::section_text(&ix.chunks, &source));
+        for k in sets::backticks(&it.a) {
+            if !super::recall::has_key(&text, &sets::loose(&k)) {
+                return Err(format!("{file}:{}: the answer names `{k}`, which its source ({src}) does not", it.id));
+            }
+        }
+        out.push(Raw {
+            kind: "tools",
+            id: it.id.clone(),
+            tool: Some(it.kind.clone()),
+            q: it.q.clone(),
+            a: it.a.clone(),
+            source,
+            source_text: Some(src.to_string()),
+        });
+    }
+    Ok(out)
+}
+
+/// The absent train items (`absent-train.jsonl`), none near an eval
+/// question: answered with the refusal.
+pub(crate) fn absent_items(items: &[ChatItem], eval: &[ChatItem], file: &str) -> Result<Vec<Raw>, String> {
+    let mut out = Vec::new();
+    for it in items {
+        if let Some(e) = near_eval(&it.q, eval, file, &it.id) {
+            return Err(e);
+        }
+        out.push(Raw {
+            kind: "absent_train",
+            id: it.id.clone(),
+            tool: (it.kind != "absent").then(|| it.kind.clone()),
+            q: it.q.clone(),
+            a: NOT_COVERED.into(),
+            source: Vec::new(),
+            source_text: None,
         });
     }
     Ok(out)
@@ -294,6 +429,7 @@ pub(crate) fn file_items(
 
 /// The system and user messages of a live retrieved turn asking `q` -
 /// `adjust` as the dataset needs it (none: exactly the live turn).
+#[cfg(test)]
 pub(crate) fn messages(
     ix: &HelpIndex,
     embedder: Option<&Arc<dyn kludge_kg::Embedder>>,
@@ -301,15 +437,24 @@ pub(crate) fn messages(
     budget: usize,
     adjust: &PackAdjust,
 ) -> (String, String, Option<Vec<usize>>) {
+    messages_with(ix, embedder, q, budget, adjust, &help_corpus::compact_system_prompt())
+}
+
+/// [`messages`] under the fixed prompt `system` (a config with tools:
+/// `compact_system_prompt_for` its `[[chat.help_docs]]`).
+pub(crate) fn messages_with(
+    ix: &HelpIndex,
+    embedder: Option<&Arc<dyn kludge_kg::Embedder>>,
+    q: &str,
+    budget: usize,
+    adjust: &PackAdjust,
+    system: &str,
+) -> (String, String, Option<Vec<usize>>) {
     let packed = sets::excerpts(ix, embedder, q, false, budget, adjust);
     let atts: Vec<kludge_tab_api::Attachment> =
         packed.iter().map(|p| p.attachment.clone()).collect();
     let user = kludge_agents::local::user_message(&None, &atts, q);
-    (
-        help_corpus::compact_system_prompt(),
-        user,
-        packed.map(|p| p.chunks),
-    )
+    (system.to_string(), user, packed.map(|p| p.chunks))
 }
 
 /// `r`'s source sits in the fixed system prompt (a `Global` key): the
@@ -331,6 +476,7 @@ fn injected(
     r: &Raw,
     budget: usize,
     packed: Option<&[usize]>,
+    system_prompt: &str,
 ) -> (String, String) {
     let qv = match (ix.vectors(), embedder) {
         (Some(_), Some(e)) => e.embed(&r.q).ok(),
@@ -375,7 +521,7 @@ fn injected(
         include: Some(best),
         exclude: Vec::new(),
     };
-    let (system, user, _) = messages(ix, embedder, &r.q, budget, &adjust);
+    let (system, user, _) = messages_with(ix, embedder, &r.q, budget, &adjust, system_prompt);
     (system, user)
 }
 
@@ -388,6 +534,7 @@ fn absent_example(
     r: &Raw,
     budget: usize,
     seed: u64,
+    system_prompt: &str,
 ) -> Example {
     let has_source = !r.source.is_empty() && !in_prompt(ix, r);
     let exclude = has_source && seeded(seed, &format!("exclude:{}", r.q))[0] % 10 == 0;
@@ -396,17 +543,10 @@ fn absent_example(
             include: None,
             exclude: r.source.clone(),
         };
-        let (system, user, _) = messages(ix, embedder, &r.q, budget, &adjust);
-        return Example {
-            kind: r.kind,
-            q: r.q.clone(),
-            system,
-            user,
-            answer: NOT_COVERED.into(),
-            state: Excerpts::LeftOut,
-        };
+        let (system, user, _) = messages_with(ix, embedder, &r.q, budget, &adjust, system_prompt);
+        return Example::of(r, system, user, NOT_COVERED.into(), Excerpts::LeftOut);
     }
-    let (system, user, got) = messages(ix, embedder, &r.q, budget, &PackAdjust::default());
+    let (system, user, got) = messages_with(ix, embedder, &r.q, budget, &PackAdjust::default(), system_prompt);
     let found = got
         .as_ref()
         .is_some_and(|g| r.source.iter().any(|s| g.contains(s)));
@@ -417,24 +557,10 @@ fn absent_example(
     } else if found {
         Excerpts::Retrieved
     } else {
-        let (system, user) = injected(ix, embedder, r, budget, None);
-        return Example {
-            kind: r.kind,
-            q: r.q.clone(),
-            system,
-            user,
-            answer: r.a.clone(),
-            state: Excerpts::Injected,
-        };
+        let (system, user) = injected(ix, embedder, r, budget, None, system_prompt);
+        return Example::of(r, system, user, r.a.clone(), Excerpts::Injected);
     };
-    Example {
-        kind: r.kind,
-        q: r.q.clone(),
-        system,
-        user,
-        answer: r.a.clone(),
-        state,
-    }
+    Example::of(r, system, user, r.a.clone(), state)
 }
 
 /// Whether an answerable item's answer misses the model: an answer naming
@@ -509,15 +635,28 @@ impl Questions {
 /// live tunables and `questions`' question index (`All`: exactly the
 /// CLI's live index, `sets::cli_index`), embedded now; the reason when
 /// it is lexical only.
+#[cfg(test)]
 pub(crate) fn dataset_index(
     embedder: Option<&Arc<dyn kludge_kg::Embedder>>,
     questions: Questions,
 ) -> (HelpIndex, Option<String>) {
+    dataset_index_with(embedder, questions, &ToolsCorpus::default())
+}
+
+/// [`dataset_index`] with `tools`' chunks after kludge's, as a server with
+/// the same `[[chat.help_docs]]` builds its corpus.
+pub(crate) fn dataset_index_with(
+    embedder: Option<&Arc<dyn kludge_kg::Embedder>>,
+    questions: Questions,
+    tools: &ToolsCorpus,
+) -> (HelpIndex, Option<String>) {
     if questions == Questions::All {
-        return sets::cli_index(embedder);
+        return sets::cli_index_with(embedder, tools);
     }
     let params = questions.params();
-    let ix = HelpIndex::with_params(help_corpus::shipped_chunks(&params), &[], params);
+    let mut chunks = help_corpus::shipped_chunks(&params);
+    chunks.extend(tools.chunks.iter().cloned());
+    let ix = HelpIndex::with_params(chunks, &tools.names, params);
     let Some(e) = embedder else {
         return (ix, Some("no embedder".into()));
     };
@@ -527,10 +666,37 @@ pub(crate) fn dataset_index(
     }
 }
 
+/// What [`build_with`] builds from (tests: [`build`]'s kludge-only set).
+pub(crate) struct Opts<'a> {
+    pub embedder: Option<&'a Arc<dyn kludge_kg::Embedder>>,
+    pub guides: &'a [GuideItem],
+    pub guides_file: &'a str,
+    /// Every held-out question: chat, tools and absent eval.
+    pub eval: &'a [ChatItem],
+    pub n: usize,
+    pub seed: u64,
+    pub budget: usize,
+    /// The effective share of kept misses (0 with `--no-refuse-answerable`).
+    pub keep_miss: f64,
+    pub questions: Questions,
+    /// The run's `[[chat.help_docs]]` tools, read.
+    pub tools: &'a ToolsCorpus,
+    /// Tools train items (every tool's; those of a tool `tools` lacks are
+    /// skipped and counted).
+    pub tools_train: &'a [ChatItem],
+    pub tools_file: &'a str,
+    pub absent_train: &'a [ChatItem],
+    pub absent_file: &'a str,
+    /// The fixed prompt of a live turn under the run's config.
+    pub system: String,
+}
+
 /// Build the set: the file items, then key items up to `n` in all (in a
 /// seeded order), each made a line - its excerpts what retrieval over
 /// [`dataset_index`] returns, a miss injected or kept (`keep_miss`, see
-/// the module docs).
+/// the module docs). Kludge only: [`build_with`] takes the tools and the
+/// absent train items too.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build(
     embedder: Option<&Arc<dyn kludge_kg::Embedder>>,
@@ -543,17 +709,52 @@ pub(crate) fn build(
     keep_miss: f64,
     questions: Questions,
 ) -> Result<Built, String> {
-    let (ix, lexical_only) = dataset_index(embedder, questions);
-    let mut raw = file_items(&ix, guides, eval, guides_file)?;
+    let tools = ToolsCorpus::default();
+    build_with(&Opts {
+        embedder,
+        guides,
+        guides_file,
+        eval,
+        n,
+        seed,
+        budget,
+        keep_miss,
+        questions,
+        tools: &tools,
+        tools_train: &[],
+        tools_file: "",
+        absent_train: &[],
+        absent_file: "",
+        system: help_corpus::compact_system_prompt(),
+    })
+}
+
+/// [`build`] with the tools, their train items and the absent train items
+/// (the module docs' v4 list).
+pub(crate) fn build_with(o: &Opts) -> Result<Built, String> {
+    let embedder = o.embedder;
+    let (budget, seed) = (o.budget, o.seed);
+    let (ix, lexical_only) = dataset_index_with(embedder, o.questions, o.tools);
+    let mut raw = file_items(&ix, o.guides, o.eval, o.guides_file)?;
+    let configured: Vec<ChatItem> = o
+        .tools_train
+        .iter()
+        .filter(|t| o.tools.names.contains(&t.kind))
+        .cloned()
+        .collect();
+    let tools_skipped = o.tools_train.len() - configured.len();
+    raw.extend(tools_items(&ix, &configured, o.eval, o.tools_file)?);
+    raw.extend(absent_items(o.absent_train, o.eval, o.absent_file)?);
+    let file_count = raw.len();
     let mut keys = key_items(&ix, seed);
     keys.sort_by_key(|k| seeded(seed, &k.q));
-    let want = n.saturating_sub(raw.len());
+    let want = o.n.saturating_sub(raw.len());
     let mut near_dup_keys = 0;
     for k in keys {
-        if raw.len() >= n.max(guides.len()) || want == 0 {
+        if raw.len() >= o.n.max(file_count) || want == 0 {
             break;
         }
-        if eval.iter().any(|e| sets::jaccard(&k.q, &e.q) >= NEAR_DUP) {
+        if o.eval.iter().any(|e| sets::jaccard(&k.q, &e.q) >= NEAR_DUP) {
             near_dup_keys += 1;
             continue;
         }
@@ -564,13 +765,18 @@ pub(crate) fn build(
     let mut examples = Vec::with_capacity(raw.len());
     let mut missed: Vec<(usize, Vec<usize>)> = Vec::new();
     let mut section_misses = 0;
-    let system_text = super::recall::loose_system();
+    let system_text = sets::loose(&o.system);
     for r in &raw {
         if r.kind == "absent" {
-            examples.push(absent_example(&ix, embedder, r, budget, seed));
+            examples.push(absent_example(&ix, embedder, r, budget, seed, &o.system));
             continue;
         }
-        let (system, user, got) = messages(&ix, embedder, &r.q, budget, &PackAdjust::default());
+        let (system, user, got) = messages_with(&ix, embedder, &r.q, budget, &PackAdjust::default(), &o.system);
+        if r.kind == "absent_train" {
+            // The real excerpts, the refusal.
+            examples.push(Example::of(r, system, user, NOT_COVERED.into(), Excerpts::NoSource));
+            continue;
+        }
         let got = got.unwrap_or_default();
         let prompt = in_prompt(&ix, r);
         let section = prompt || r.source.iter().any(|s| got.contains(s));
@@ -588,18 +794,11 @@ pub(crate) fn build(
         } else {
             Excerpts::KeysElsewhere
         };
-        examples.push(Example {
-            kind: r.kind,
-            q: r.q.clone(),
-            system,
-            user,
-            answer: r.a.clone(),
-            state,
-        });
+        examples.push(Example::of(r, system, user, r.a.clone(), state));
     }
     let answerable = examples.iter().filter(|e| e.answerable()).count();
     let qs: Vec<&str> = missed.iter().map(|(i, _)| raw[*i].q.as_str()).collect();
-    let keep = kept_misses(&qs, answerable, keep_miss, seed);
+    let keep = kept_misses(&qs, answerable, o.keep_miss, seed);
     for (j, (at, got)) in missed.iter().enumerate() {
         let ex = &mut examples[*at];
         if keep.contains(&j) {
@@ -607,7 +806,7 @@ pub(crate) fn build(
             ex.state = Excerpts::KeptMissing;
             ex.answer = NOT_COVERED.into();
         } else {
-            let (system, user) = injected(&ix, embedder, &raw[*at], budget, Some(got));
+            let (system, user) = injected(&ix, embedder, &raw[*at], budget, Some(got), &o.system);
             ex.system = system;
             ex.user = user;
         }
@@ -620,8 +819,109 @@ pub(crate) fn build(
         section_misses,
         params: ix.params.clone(),
         corpus_sha: ix.sha.clone(),
-        questions,
+        questions: o.questions,
+        tools_skipped,
     })
+}
+
+/// What [`finish`] did to the built lines.
+#[derive(Debug, Default)]
+pub(crate) struct Finished {
+    /// Gold answers that replaced a target.
+    pub gold_applied: usize,
+    /// Gold answers refused: (id, the keys its excerpts lack).
+    pub gold_refused: Vec<(String, Vec<String>)>,
+    /// Gold ids no line has.
+    pub gold_unmatched: Vec<String>,
+    /// Lines dropped because their target does not score `correct`
+    /// against their own excerpts: (id, the label).
+    pub dropped: Vec<(String, &'static str)>,
+}
+
+/// The backticked keys of `answer` that are no whole key of `texts`
+/// (each through `loose`).
+fn ungrounded_keys(answer: &str, texts: &[&str]) -> Vec<String> {
+    sets::backticks(answer)
+        .into_iter()
+        .filter(|k| {
+            let k = sets::loose(k);
+            !texts.iter().any(|t| super::recall::has_key(t, &k))
+        })
+        .collect()
+}
+
+/// The last steps over the built lines: `gold` (id -> answer) replaces a
+/// line's target unless one of its keys is not in that line's excerpts or
+/// its fixed prompt (`keys_grounded`); then every line whose target does
+/// not score `correct` against its own excerpts and fixed prompt
+/// (`score_help` with no expected keys; the refusal is right where it is
+/// the target) is dropped.
+pub(crate) fn finish(examples: &mut Vec<Example>, gold: &HashMap<String, String>) -> Finished {
+    let mut f = Finished::default();
+    let mut seen = std::collections::HashSet::new();
+    for e in examples.iter_mut() {
+        let Some(g) = gold.get(&e.id) else { continue };
+        seen.insert(e.id.clone());
+        let excerpts = sets::loose(e.excerpt_text());
+        let system = sets::loose(&e.system);
+        if kludge_agents::local::keys_grounded(g, &[&excerpts, &system]) == Some(false) {
+            f.gold_refused.push((e.id.clone(), ungrounded_keys(g, &[&excerpts, &system])));
+            continue;
+        }
+        e.answer = g.trim().to_string();
+        f.gold_applied += 1;
+    }
+    let mut unmatched: Vec<String> = gold.keys().filter(|k| !seen.contains(*k)).cloned().collect();
+    unmatched.sort();
+    f.gold_unmatched = unmatched;
+    examples.retain(|e| {
+        let refusal = kludge_agents::local::is_refusal(&e.answer);
+        let label = super::score::score_help(&e.answer, "", e.excerpt_text(), &e.system, refusal);
+        if label == super::score::Label::Correct {
+            true
+        } else {
+            f.dropped.push((e.id.clone(), label.word()));
+            false
+        }
+    });
+    f
+}
+
+/// A gold file's `{id, answer}` lines.
+pub(crate) fn parse_gold(text: &str, file: &str) -> Result<HashMap<String, String>, String> {
+    let mut out = HashMap::new();
+    for (i, l) in text.lines().enumerate() {
+        if l.trim().is_empty() {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_str(l).map_err(|e| format!("{file}:{}: {e}", i + 1))?;
+        let (Some(id), Some(a)) = (v["id"].as_str(), v["answer"].as_str()) else {
+            return Err(format!("{file}:{}: a gold line is {{\"id\", \"answer\"}}", i + 1));
+        };
+        if a.trim().is_empty() {
+            return Err(format!("{file}:{}: `answer` is empty", i + 1));
+        }
+        if out.insert(id.to_string(), a.to_string()).is_some() {
+            return Err(format!("{file}:{}: id `{id}` again", i + 1));
+        }
+    }
+    Ok(out)
+}
+
+/// One `--emit-prompts` line: the prompt a gold answer is written from.
+pub(crate) fn prompt_line(e: &Example) -> String {
+    serde_json::json!({
+        "id": e.id,
+        "kind": e.kind,
+        "tool": e.tool,
+        "q": e.q,
+        "system": e.system,
+        "user": e.user,
+        "reference": e.answer,
+        "target": if kludge_agents::local::is_refusal(&e.answer) { "refusal" } else { "answer" },
+        "source": e.source,
+    })
+    .to_string()
 }
 
 /// One mlx-lm chat line.
@@ -636,11 +936,30 @@ pub(crate) fn line(e: &Example) -> String {
     .to_string()
 }
 
+/// A JSONL set from `path`, else the shipped `text` (`what` names it).
+fn chat_items_from(
+    path: Option<&std::path::Path>,
+    shipped: &'static str,
+    default_name: &str,
+    tools: &ToolsCorpus,
+    all_tools: bool,
+) -> Result<(Vec<ChatItem>, String), String> {
+    let (text, file) = sets::read_set(path, shipped)?;
+    let file = if file.is_empty() { default_name.to_string() } else { file };
+    let items = if all_tools {
+        sets::parse_chat_items_any_tool(&text, &file)?
+    } else {
+        sets::parse_chat_eval_in(&text, &file, tools)?
+    };
+    Ok((items, file))
+}
+
 pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
     let started = std::time::Instant::now();
+    let fail = |e: String| Out::failure(format!("slm dataset: {e}"));
     let (gtext, gfile) = match sets::read_set(a.guides.as_deref(), sets::TRAIN_GUIDES) {
         Ok(x) => x,
-        Err(e) => return Out::failure(format!("slm dataset: {e}")),
+        Err(e) => return fail(e),
     };
     let gfile = if gfile.is_empty() {
         "docs/slm/chat-train-guides.jsonl".to_string()
@@ -649,30 +968,96 @@ pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
     };
     let guides = match sets::parse_train_guides(&gtext, &gfile) {
         Ok(g) => g,
-        Err(e) => return Out::failure(format!("slm dataset: {e}")),
+        Err(e) => return fail(e),
     };
-    let eval = match sets::parse_chat_eval(sets::CHAT_EVAL, "docs/slm/chat-eval.jsonl") {
+    // Every held-out question: the chat, tools and absent eval sets (the
+    // tools' by shape: their sources resolve only where the tools are).
+    let eval = match sets::all_eval_questions() {
         Ok(e) => e,
-        Err(e) => return Out::failure(format!("slm dataset: {e}")),
+        Err(e) => return fail(e),
+    };
+    let help_docs = &env.config.chat.help_docs;
+    let tools = sets::tools_corpus(help_docs);
+    let (tools_train, tools_file) = if tools.names.is_empty() && a.tools_train.is_none() {
+        (Vec::new(), String::new())
+    } else {
+        match chat_items_from(a.tools_train.as_deref(), sets::TOOLS_TRAIN, "docs/slm/chat-train-tools.jsonl", &tools, true) {
+            Ok(x) => x,
+            Err(e) => return fail(e),
+        }
+    };
+    let (absent_train, absent_file) = match &a.absent_train {
+        None => (Vec::new(), String::new()),
+        Some(p) => match chat_items_from(Some(p), "", "", &tools, true) {
+            Ok(x) => x,
+            Err(e) => return fail(e),
+        },
+    };
+    if absent_train.iter().any(|t| t.source.is_some()) {
+        return fail(format!("{absent_file}: an absent train item has a source"));
+    }
+    let gold = match &a.gold {
+        None => HashMap::new(),
+        Some(p) => match std::fs::read_to_string(p) {
+            Ok(t) => match parse_gold(&t, &p.display().to_string()) {
+                Ok(g) => g,
+                Err(e) => return fail(e),
+            },
+            Err(e) => return fail(format!("{}: {e}", p.display())),
+        },
     };
     let budget = env.config.router.local.chat_budget_tokens;
-    let built = match build(
-        env.embedder.as_ref(),
-        &guides,
-        &gfile,
-        &eval,
-        a.n,
-        a.seed,
+    let keep_miss = if a.refuse_answerable { a.keep_miss } else { 0.0 };
+    let system = help_corpus::compact_system_prompt_for(help_docs);
+    let built = match build_with(&Opts {
+        embedder: env.embedder.as_ref(),
+        guides: &guides,
+        guides_file: &gfile,
+        eval: &eval,
+        n: a.n,
+        seed: a.seed,
         budget,
-        a.keep_miss,
-        a.questions,
-    ) {
+        keep_miss,
+        questions: a.questions,
+        tools: &tools,
+        tools_train: &tools_train,
+        tools_file: &tools_file,
+        absent_train: &absent_train,
+        absent_file: &absent_file,
+        system: system.clone(),
+    }) {
         Ok(b) => b,
-        Err(e) => return Out::failure(format!("slm dataset: {e}")),
+        Err(e) => return fail(e),
     };
+    let mut built = built;
     let out: PathBuf = env.dir.join("data").join(format!("{}-chat", env.stamp));
     if let Err(e) = private_dir(&out) {
         return Out::failure(format!("slm dataset: {}: {e}", out.display()));
+    }
+    let mut notes: Vec<String> = Vec::new();
+    if let Some(p) = &a.emit_prompts {
+        let mut s = String::new();
+        for e in &built.examples {
+            s.push_str(&prompt_line(e));
+            s.push('\n');
+        }
+        if let Err(e) = private_file(p, &s) {
+            return fail(format!("{}: {e}", p.display()));
+        }
+        notes.push(format!("slm dataset: {} prompts written to {}", built.examples.len(), p.display()));
+    }
+    let fin = finish(&mut built.examples, &gold);
+    for (id, keys) in &fin.gold_refused {
+        notes.push(format!("slm dataset: gold {id} refused: names {} - not in its excerpts", keys.iter().map(|k| format!("`{k}`")).collect::<Vec<_>>().join(", ")));
+    }
+    if !fin.gold_unmatched.is_empty() {
+        notes.push(format!("slm dataset: {} gold id(s) match no line (first: {})", fin.gold_unmatched.len(), fin.gold_unmatched[0]));
+    }
+    if !fin.dropped.is_empty() {
+        notes.push(format!(
+            "slm dataset: {} line(s) dropped: the target does not score correct against its own excerpts",
+            fin.dropped.len()
+        ));
     }
     // 90 / 10 by a seeded hash of the question.
     let mut keyed: Vec<([u8; 32], &Example)> = built
@@ -699,8 +1084,13 @@ pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
     }
     let count = |k: &str| built.examples.iter().filter(|e| e.kind == k).count();
     let mut by_kind: HashMap<&str, usize> = HashMap::new();
-    for k in ["keys", "guide", "absent"] {
+    for k in ["keys", "guide", "absent", "tools", "absent_train"] {
         by_kind.insert(k, count(k));
+    }
+    let mut by_tool: std::collections::BTreeMap<String, usize> = Default::default();
+    for e in &built.examples {
+        let t = e.tool.clone().unwrap_or_else(|| "kludge".into());
+        *by_tool.entry(t).or_default() += 1;
     }
     let embedder = env.embedder_label(false);
     let c = Counts::of(&built);
@@ -708,10 +1098,11 @@ pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
         built
             .examples
             .iter()
-            .filter(|e| !e.answerable() && e.state == s)
+            .filter(|e| e.kind == "absent" && e.state == s)
             .count()
     };
-    let summary = summary_line(&built, a.keep_miss, &embedder);
+    let summary = summary_line(&built, keep_miss, &embedder);
+    let refusals = built.examples.iter().filter(|e| kludge_agents::local::is_refusal(&e.answer)).count();
     let manifest = serde_json::json!({
         "set": "chat",
         "n": a.n,
@@ -720,6 +1111,13 @@ pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
         "keys": by_kind["keys"],
         "guides": by_kind["guide"],
         "absent": by_kind["absent"],
+        "tools": by_kind["tools"],
+        "absent_train": by_kind["absent_train"],
+        "by_tool": by_tool,
+        "tools_configured": tools.names,
+        "tools_train_skipped": built.tools_skipped,
+        "refusal_targets": refusals,
+        "refuse_answerable": a.refuse_answerable,
         "train": train.len(),
         "valid": valid.len(),
         "summary": summary,
@@ -731,7 +1129,7 @@ pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
         "keys_elsewhere": c.keys_elsewhere,
         "answer_misses": built.misses,
         "section_misses": built.section_misses,
-        "keep_miss": a.keep_miss,
+        "keep_miss": keep_miss,
         "absent_excerpts": {
             "retrieved": absent_in(Excerpts::Retrieved),
             "injected": absent_in(Excerpts::Injected),
@@ -743,8 +1141,16 @@ pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
             .examples
             .iter()
             .filter(|e| e.answerable() && matches!(e.state, Excerpts::Injected | Excerpts::KeptMissing | Excerpts::KeysElsewhere))
-            .map(|e| serde_json::json!({"kind": e.kind, "q": e.q, "state": e.state.word()}))
+            .map(|e| serde_json::json!({"id": e.id, "kind": e.kind, "q": e.q, "state": e.state.word()}))
             .collect::<Vec<_>>(),
+        "gold": {
+            "file": a.gold.as_ref().map(|p| p.display().to_string()),
+            "applied": fin.gold_applied,
+            "refused": fin.gold_refused.iter().map(|(id, k)| serde_json::json!({"id": id, "keys": k})).collect::<Vec<_>>(),
+            "unmatched": fin.gold_unmatched,
+        },
+        "dropped_by_score": fin.dropped.iter().map(|(id, l)| serde_json::json!({"id": id, "label": l})).collect::<Vec<_>>(),
+        "emit_prompts": a.emit_prompts.as_ref().map(|p| p.display().to_string()),
         "embedder": embedder,
         "retrieval": {
             "params": super::recall::params_json(&built.params),
@@ -761,7 +1167,9 @@ pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
         "chat_budget_tokens": budget,
         "excerpts_lexical_only": built.lexical_only,
         "guides_file": gfile,
-        "system_prompt_sha256": format!("{:x}", Sha256::digest(help_corpus::compact_system_prompt().as_bytes())),
+        "tools_file": tools_file,
+        "absent_file": absent_file,
+        "system_prompt_sha256": format!("{:x}", Sha256::digest(system.as_bytes())),
     });
     if let Err(e) = private_file(
         &out.join("manifest.json"),
@@ -771,10 +1179,10 @@ pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
     }
     let rows = vec![
         vec![
-            "items (keys / guides / absent)".to_string(),
+            "items (keys / guides / absent / tools / absent train)".to_string(),
             format!(
-                "{} ({} / {} / {})",
-                manifest["items"], manifest["keys"], manifest["guides"], manifest["absent"]
+                "{} ({} / {} / {} / {} / {})",
+                manifest["items"], manifest["keys"], manifest["guides"], manifest["absent"], manifest["tools"], manifest["absent_train"]
             ),
         ],
         vec![
@@ -785,7 +1193,7 @@ pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
             "answerable: retrieved / injected / kept missing".to_string(),
             format!(
                 "{} ({} / {} / {}; {} answer misses, keep-miss {})",
-                c.answerable, c.retrieved, c.injected, c.kept_missing, built.misses, a.keep_miss
+                c.answerable, c.retrieved, c.injected, c.kept_missing, built.misses, keep_miss
             ),
         ],
         vec![
@@ -801,6 +1209,16 @@ pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
                 absent_in(Excerpts::LeftOut)
             ),
         ],
+        vec!["refusal targets".to_string(), refusals.to_string()],
+        vec![
+            "by tool".to_string(),
+            by_tool.iter().map(|(t, n)| format!("{t} {n}")).collect::<Vec<_>>().join(", "),
+        ],
+        vec![
+            "gold: applied / refused / unmatched".to_string(),
+            format!("{} / {} / {}", fin.gold_applied, fin.gold_refused.len(), fin.gold_unmatched.len()),
+        ],
+        vec!["dropped by the automatic check".to_string(), fin.dropped.len().to_string()],
         vec!["embedder".to_string(), embedder.clone()],
         vec![
             "skipped: key questions near the eval".to_string(),
@@ -825,7 +1243,11 @@ pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
     ];
     let mut value = manifest;
     value["path"] = out.display().to_string().into();
-    Out::data(json, value, format!("{summary}\n\n{}", table(&rows)))
+    let mut o = Out::data(json, value, format!("{summary}\n\n{}", table(&rows)));
+    for n in notes {
+        o = o.note(n);
+    }
+    o
 }
 
 /// The answerable items' excerpt counts.
@@ -862,7 +1284,7 @@ impl Counts {
 /// keep-miss 0.1); absent 40; embedder ollama:nomic-embed-text`.
 pub(crate) fn summary_line(b: &Built, keep_miss: f64, embedder: &str) -> String {
     let c = Counts::of(b);
-    let absent = b.examples.iter().filter(|e| !e.answerable()).count();
+    let absent = b.examples.iter().filter(|e| e.kind == "absent").count();
     format!(
         "answerable {} (retrieved {}, injected {}, kept missing {}; {} answer misses ({} section \
          misses), keep-miss {keep_miss}); absent {absent}; embedder {embedder}{}",

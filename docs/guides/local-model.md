@@ -110,15 +110,23 @@ description = "write, refactor, debug or review code"
 premium-request multiplier your org allows (the Copilot CLI's `/model`
 list shows them; a 0x one if there is one). Don't hard-code one here.
 
-**Size routing.** Small changes go local, big ones on down the list:
+**Size routing.** Small and mid-size changes go local, large ones to the
+frontier - the next holder of the role:
 
-- The draft counts the change's changed lines after collapsing
-  identical hunks across files (a version bump in 30 files counts once)
-  and leaving lockfiles and binaries out.
-- Over `[router.local] max_changed_lines` (300), or a prompt over
-  `max_prompt_tokens` (2500), the local agent is passed over - **only when
-  another agent follows it**. The status line says so: `drafting via
-  copilot-cheap (412 distinct lines > 300 for local)`.
+- The draft counts the change's changed lines after withholding secret
+  files, collapsing identical hunks across files (a version bump in 30
+  files counts once) and leaving lockfiles, generated files (`*.min.js`,
+  `*.map`, `*.snap`) and binaries out.
+- Over `[router.local] max_change_lines` (400; the pre-7.2 name
+  `max_changed_lines` still reads), the local agent is passed over - **only
+  when another agent follows it**. The status line names who drafts and
+  why: `pr: copilot (412 lines > 400 local)` / `commit: copilot (...)`.
+- **The PR guard** (`[router.local] pr_guard`, on): a local PR description
+  or review draft that names a file or identifier the diff and its
+  `--stat` lack is not shown; the next holder drafts it once more (`pr:
+  copilot (local draft named src/x.rs, retry_backoff - not in the
+  diff)`). With no holder after the local one, the local draft is shown
+  with a warning naming them. Off: the raw local drafts.
 - There is no file-count limit.
 - If the local model fails (no model file, a load error), the next
   holder drafts: `local failed (local: no model ...) - trying
@@ -427,6 +435,83 @@ kludge slm eval --set tests --agent local --agent copilot   # docs/slm/tests-eva
 - An agent without the `help` role answers without the reference, as in
   the chat.
 
+### v4: help scored automatically, and the PR set (7.2)
+
+`docs/plans/local-model-v4.md`. The help sets have a known answer, so they
+are scored without a rater:
+
+```sh
+kludge slm eval --set chat   --agent local --agent copilot --no-rate   # docs/slm/chat-eval.jsonl (60)
+kludge slm eval --set tools  --agent local --no-rate                   # docs/slm/tools-eval.jsonl (60)
+kludge slm eval --set absent --agent local --no-rate                   # docs/slm/absent-eval.jsonl (20)
+```
+
+Every answer gets one label, printed per agent and per kind (`kludge`,
+each tool, `absent`) and written per draft into the eval JSON:
+
+| Label | When |
+|---|---|
+| `correct` | it names every key the item requires and no key that the item's source section, the fixed prompt and the gold answer lack; an absent item: the refusal |
+| `wrong_key` | every key is grounded, but a required one is missing (an absent item: an answer where the refusal belongs) |
+| `invented` | a key that is nowhere in those |
+| `refused` | the refusal on an answerable item |
+
+An item's `"required": [...]` lists the keys or commands that answer
+its question (each a whole key of its gold answer; every answerable item
+of `chat-eval.jsonl` and `tools-eval.jsonl` has one, absent items none);
+the gold answer's other keys are optional but still grounded, so naming
+a grounded extra key is fine - `invented` is the hard failure. An item
+without the list requires all of its gold answer's keys.
+
+Keys compare after the notation is normalised: `<leader> f` = `Space f`,
+`Ctrl+R` = `ctrl-r` = `C-r`, `S-Tab` = `shift+tab`, `Return` = `Enter`, case
+and spacing of named keys; a letter keeps its case (`G` is not `g`), and
+`s/u` is either key. The blind sheet is still shown and written, second.
+
+**Training data** (`kludge slm dataset --set chat`):
+- an answerable item never trains the refusal (`--no-refuse-answerable`,
+  the default; `--refuse-answerable` / `--keep-miss` is v3's rule);
+- `--absent-train docs/slm/absent-train.jsonl` adds 80 questions about
+  features no tool has, answered with the refusal over their real excerpts;
+- with `[[chat.help_docs]]`, `docs/slm/chat-train-tools.jsonl` (300 items,
+  100 a tool) joins, retrieved from the tools' docs under the live prompt;
+- `--emit-prompts p.jsonl` writes each line's exact prompt for gold
+  writing, `--gold g.jsonl` (`{"id", "answer"}`) fills the targets (one
+  naming a key its excerpts lack is refused and logged);
+- a line whose target does not score `correct` against its own excerpts is
+  never written (the manifest's `dropped_by_score`).
+
+**GitHub comments** (`--set pr`): PR descriptions and review comments from
+the history of your repos, built with the Git tab's own prompt builders:
+
+```sh
+kludge slm dataset --set pr --all --emit-prompts pr-prompts.jsonl   # release + 3-15 commit ranges
+kludge slm dataset --set pr --all --gold pr-gold.jsonl              # the targets filled
+kludge slm eval --set pr --agent local --agent copilot --agent reference --gold pr-gold.jsonl
+```
+
+- Release ranges (`vPREV..vX`) take `CHANGELOG.md`'s `## [X.Y.Z]` section
+  as the description target (masked); commit ranges take gold.
+- Each range is bucketed: small (<= 150 changed lines), mid (<=
+  `max_change_lines`), large (routing examples only, `large.jsonl`). The
+  eval holds `--holdout` (20) small and 20 mid ranges per kind, newest
+  first across the repos; no train range shares a commit with one.
+  `eval-ranges.jsonl` pins them (`--eval-ranges` on the next build).
+- `eval --set pr` reports per agent and bucket the share of drafts with no
+  ungrounded file or identifier, and the catch rate: a later commit that
+  says `fix` and changes lines the range wrote is a catch when the review
+  names that file and the fix. `reference` is the gold answer, rated blind
+  next to the models.
+
+**One LoRA over all four sources** (`scripts/slm/build-model.sh`):
+
+```sh
+scripts/slm/build-model.sh --fuse-best --iters 800 \
+    --base ~/.kludge/slm/base/llama3.2-3b-instruct --license <Meta's LICENSE> \
+    --data ~/.kludge/slm/data/<stamp> --data ~/.kludge/slm/data/<stamp>-chat --data ~/.kludge/slm/data/<stamp>-pr \
+    --mix commits=1,chat=1,pr=2,absent=1 --out ~/.kludge/slm/out/llama3.2-3b-v4
+```
+
 ## 6. Measure it: `kludge slm bench`
 
 ```sh
@@ -468,8 +553,9 @@ Chat questions are back on Copilot the same way: remove `"help"` from the
 | `ctx` | 8192 | prompt + reply window, tokens |
 | `threads` | 0 | CPU threads (0 = one per core) |
 | `compute` | `auto` | `auto` / `metal` / `cpu` |
-| `max_changed_lines` | 300 | size routing: pass the local agent over above this |
-| `max_prompt_tokens` | 2500 | ... or above this prompt size (chars / 4) |
+| `max_change_lines` | 400 | size routing: pass the local agent over above this many changed lines (also the PR sets' mid bucket); reads `max_changed_lines` too |
+| `max_prompt_tokens` | 2500 | a local chat turn over this (chars / 4) goes to `[router] fallback` |
+| `pr_guard` | true | a local PR draft naming a file or identifier the diff lacks is re-drafted by the next holder |
 | `commit_budget` | 400 | diff lines in the local agent's commit prompt |
 | `chat_budget_tokens` | 700 | the excerpts a retrieved chat turn carries (characters / 3.5) |
 | `chat_rag_tokens` | 0 | code RAG for a local chat turn (0 = none) |

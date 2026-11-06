@@ -33,16 +33,21 @@ pub(crate) struct EvalArgs {
     pub n: usize,
     pub no_rate: bool,
     pub seed: u64,
-    /// `--items <file>`: a chat / tests set in place of the shipped one.
+    /// `--items <file>`: a chat / tests / tools / absent set in place of
+    /// the shipped one, or (`--set pr`) a ranges file.
     pub items: Option<PathBuf>,
+    /// `--set pr --gold <file>`: the `reference` agent's drafts.
+    pub gold: Option<PathBuf>,
 }
 
 pub(super) fn parse(a: &mut Args) -> Result<EvalArgs, Usage> {
     let set = a
         .value(&["--set"])?
-        .ok_or_else(|| Usage("--set commits|chat|tests is required".into()))?;
-    if !matches!(set.as_str(), "commits" | "chat" | "tests") {
-        return Err(Usage(format!("--set: `{set}` is not commits, chat or tests")));
+        .ok_or_else(|| Usage("--set commits|chat|tools|absent|tests|pr is required".into()))?;
+    if !matches!(set.as_str(), "commits" | "chat" | "tools" | "absent" | "tests" | "pr") {
+        return Err(Usage(format!(
+            "--set: `{set}` is not commits, chat, tools, absent, tests or pr"
+        )));
     }
     let agents = a.values(&["--agent"])?;
     if agents.is_empty() {
@@ -57,6 +62,7 @@ pub(super) fn parse(a: &mut Args) -> Result<EvalArgs, Usage> {
         no_rate: a.flag(&["--no-rate"]),
         seed: a.number(&["--seed"], 7)? as u64,
         items: a.value(&["--items"])?.map(PathBuf::from),
+        gold: a.value(&["--gold"])?.map(PathBuf::from),
         set,
     })
 }
@@ -197,6 +203,9 @@ pub(super) fn tally(ratings: &[u8], latencies: &[f64]) -> serde_json::Value {
 }
 
 pub(super) fn exec(env: &SlmEnv, a: &EvalArgs, json: bool, io: &mut Io) -> Out {
+    if a.set == "pr" {
+        return super::eval_pr::exec(env, a, json, io);
+    }
     if a.set != "commits" {
         return super::eval_chat::exec(env, a, json, io);
     }

@@ -1,0 +1,1295 @@
+//! v4 (docs/plans/local-model-v4.md, pass 1): the chat set's new flags,
+//! the automatic help score on the shipped items, the PR set and its eval.
+//! Fixture repos and a fixture tool only; no network, no model, nothing
+//! under `~/.kludge`.
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use super::dataset_chat::{
+    self, Excerpts, NOT_COVERED, Opts, Questions, build_with, finish, messages_with,
+};
+use super::dataset_pr::{self, Catch, Origin, Range};
+use super::score::{Label, score_help};
+use super::sets::{self, ChatItem, ToolsCorpus};
+use super::tests::{Repo, env_over, s, temp};
+use super::{Io, run_verb};
+
+const ME: &str = "me@example.invalid";
+
+fn emb() -> Arc<dyn kludge_kg::Embedder> {
+    Arc::new(kludge_kg::HashEmbedder)
+}
+
+fn item(id: &str, kind: &str, q: &str, a: &str, source: Option<&str>) -> ChatItem {
+    ChatItem {
+        id: id.into(),
+        kind: kind.into(),
+        q: q.into(),
+        a: a.into(),
+        source: source.map(str::to_string),
+        required: None,
+    }
+}
+
+fn io_pair() -> (std::io::Cursor<Vec<u8>>, Vec<u8>) {
+    (std::io::Cursor::new(Vec::new()), Vec::new())
+}
+
+// ------------------------------------------------------------ the chat set
+
+/// The v4 chat set over the fixture tool `ply`: the tool's train items
+/// join (another tool's are skipped and counted), the absent train items
+/// answer the refusal over their real excerpts, no answerable item refuses
+/// with `--no-refuse-answerable`'s keep-miss 0, the fixed prompt names the
+/// tool, every id is set, and every line that survives the automatic check
+/// has its target's keys in its own excerpts.
+#[test]
+fn the_chat_set_adds_tools_and_absent_train_and_never_refuses_an_answerable_item() {
+    let (dir, ply) = crate::help_corpus::tests::ply_tool("v4-chat-tools");
+    let tools = sets::tools_corpus(std::slice::from_ref(&ply));
+    let system = crate::help_corpus::compact_system_prompt_for(std::slice::from_ref(&ply));
+    assert!(system.contains("ply"), "the live prompt names the tool");
+    let guides = sets::parse_train_guides(sets::TRAIN_GUIDES, "g").unwrap();
+    let eval = sets::all_eval_questions().unwrap();
+    let tools_train = vec![
+        item(
+            "pt1",
+            "ply",
+            "how do i split a ply pane side by side",
+            "`ctrl+b %` splits it side by side.",
+            Some("ply:docs/USER_GUIDE.md#Panes"),
+        ),
+        item(
+            "pt2",
+            "ply",
+            "what opens a new tab in ply",
+            "`ctrl+b c` opens a tab.",
+            Some("ply:docs/USER_GUIDE.md#Tabs"),
+        ),
+        item(
+            "zt1",
+            "zed",
+            "how do i quit zed",
+            "`q`.",
+            Some("zed:README.md#Keys"),
+        ),
+    ];
+    let absent_train = vec![
+        item("at1", "absent", "can kludge play music files", "No.", None),
+        item(
+            "at2",
+            "ply",
+            "does ply have a built in music player",
+            "No.",
+            None,
+        ),
+    ];
+    let e = emb();
+    let o = Opts {
+        embedder: Some(&e),
+        guides: &guides,
+        guides_file: "g",
+        eval: &eval,
+        n: 260,
+        seed: 7,
+        budget: 700,
+        keep_miss: 0.0,
+        questions: Questions::Queries,
+        tools: &tools,
+        tools_train: &tools_train,
+        tools_file: "t",
+        absent_train: &absent_train,
+        absent_file: "a",
+        system: system.clone(),
+    };
+    let mut b = build_with(&o).unwrap();
+    assert_eq!(b.tools_skipped, 1, "zed is not configured");
+    let ids: HashSet<&str> = b.examples.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids.len(), b.examples.len(), "ids are unique");
+    assert!(
+        ids.contains("pt1") && ids.contains("pt2") && ids.contains("at1") && ids.contains("at2")
+    );
+    assert!(
+        b.examples.iter().any(|e| e.id.starts_with("k-"))
+            && b.examples.iter().any(|e| e.id.starts_with("g-"))
+    );
+    for e in &b.examples {
+        assert_eq!(e.system, system);
+        if e.answerable() {
+            assert_ne!(
+                e.answer, NOT_COVERED,
+                "an answerable item never refuses: {}",
+                e.q
+            );
+            assert_ne!(e.state, Excerpts::KeptMissing);
+        }
+    }
+    let (ix, _) = dataset_chat::dataset_index_with(Some(&e), Questions::Queries, &tools);
+    for id in ["at1", "at2"] {
+        let x = b.examples.iter().find(|x| x.id == id).unwrap();
+        assert_eq!(x.answer, NOT_COVERED);
+        let (_, plain, _) = messages_with(&ix, Some(&e), &x.q, 700, &Default::default(), &system);
+        assert_eq!(x.user, plain, "the real excerpts");
+    }
+    let pt1 = b.examples.iter().find(|x| x.id == "pt1").unwrap();
+    assert_eq!(pt1.tool.as_deref(), Some("ply"));
+    assert!(pt1.user.contains("ctrl+b %"), "{}", pt1.user);
+    let n = b.examples.len();
+    let f = finish(&mut b.examples, &HashMap::new());
+    assert_eq!(n, b.examples.len() + f.dropped.len());
+    for x in &b.examples {
+        let refusal = kludge_agents::local::is_refusal(&x.answer);
+        assert_eq!(
+            score_help(&x.answer, "", x.excerpt_text(), &x.system, refusal),
+            Label::Correct,
+            "{}",
+            x.q
+        );
+        if !refusal {
+            let ex = sets::loose(x.excerpt_text());
+            let sys = sets::loose(&x.system);
+            assert_ne!(
+                kludge_agents::local::keys_grounded(&x.answer, &[&ex, &sys]),
+                Some(false),
+                "{}",
+                x.q
+            );
+        }
+    }
+    // An absent or tools train question near an eval one is refused.
+    let near = vec![item(
+        "at9",
+        "absent",
+        &format!("{}?", eval[0].q),
+        "No.",
+        None,
+    )];
+    let err = build_with(&Opts {
+        absent_train: &near,
+        ..o
+    })
+    .map(|_| ())
+    .unwrap_err();
+    assert!(err.contains("a:at9") && err.contains(&eval[0].id), "{err}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `--gold`: a grounded gold answer replaces the target, one naming a key
+/// its excerpts lack is refused (and the line keeps its own), an unknown id
+/// is counted; then the automatic check drops a line whose target names a
+/// key its excerpts lack.
+#[test]
+fn gold_answers_are_checked_against_their_own_excerpts() {
+    let guides = sets::parse_train_guides(sets::TRAIN_GUIDES, "g").unwrap();
+    let e = emb();
+    let tools = ToolsCorpus::default();
+    let mut b = build_with(&Opts {
+        embedder: Some(&e),
+        guides: &guides[..20],
+        guides_file: "g",
+        eval: &[],
+        n: 20,
+        seed: 7,
+        budget: 700,
+        keep_miss: 0.0,
+        questions: Questions::Queries,
+        tools: &tools,
+        tools_train: &[],
+        tools_file: "",
+        absent_train: &[],
+        absent_file: "",
+        system: crate::help_corpus::compact_system_prompt(),
+    })
+    .unwrap();
+    // A key the first line's excerpts hold, and one no text has.
+    let first = b.examples[0].clone();
+    let key = sets::backticks(first.excerpt_text())
+        .into_iter()
+        .find(|k| k.len() > 1 && !k.contains(' '))
+        .expect("a key in the excerpts");
+    let second = b.examples[1].id.clone();
+    let gold: HashMap<String, String> = [
+        (first.id.clone(), format!("Press `{key}`.")),
+        (second.clone(), "Press `zzQQ-not-a-key`.".to_string()),
+        ("nope".to_string(), "x".to_string()),
+    ]
+    .into_iter()
+    .collect();
+    // A target the check must drop.
+    b.examples[2].answer = "Press `qqXX-nowhere`.".into();
+    let dropped_id = b.examples[2].id.clone();
+    let f = finish(&mut b.examples, &gold);
+    assert_eq!(f.gold_applied, 1);
+    assert_eq!(
+        f.gold_refused,
+        vec![(second.clone(), vec!["zzQQ-not-a-key".to_string()])]
+    );
+    assert_eq!(f.gold_unmatched, ["nope"]);
+    assert_eq!(b.examples[0].answer, format!("Press `{key}`."));
+    assert!(
+        f.dropped
+            .iter()
+            .any(|(id, l)| *id == dropped_id && *l == "invented"),
+        "{:?}",
+        f.dropped
+    );
+    assert!(b.examples.iter().all(|x| x.id != dropped_id));
+    assert!(
+        dataset_chat::parse_gold("{\"id\": \"a\"}", "g")
+            .unwrap_err()
+            .contains("g:1")
+    );
+}
+
+/// The verb end to end: `--emit-prompts` writes one `{id, system, user,
+/// ...}` line per built line, `--absent-train` adds its items with the
+/// refusal, `--gold` fills a target; the files stay private.
+#[test]
+fn the_chat_verb_emits_prompts_and_takes_gold_and_absent_train() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = temp("v4-chat-verb");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let env = env_over(&dir, rt.handle().clone(), "");
+    let absent = dir.join("absent.jsonl");
+    std::fs::write(
+        &absent,
+        sets::ABSENT_TRAIN
+            .lines()
+            .filter(|l| l.contains("\"absent\""))
+            .take(5)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let prompts = dir.join("prompts.jsonl");
+    let (mut inp, mut display) = io_pair();
+    let mut io = Io {
+        input: &mut inp,
+        display: &mut display,
+    };
+    let args = |extra: &[&str]| {
+        let mut v = vec![
+            "dataset",
+            "--set",
+            "chat",
+            "--n",
+            "200",
+            "--json",
+            "--absent-train",
+            absent.to_str().unwrap(),
+            "--emit-prompts",
+            prompts.to_str().unwrap(),
+        ];
+        v.extend_from_slice(extra);
+        s(&v)
+    };
+    let out = run_verb(&env, &args(&[]), &mut io);
+    assert_eq!(out.code(), 0, "{:?}", out.notes);
+    let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["absent_train"], 5);
+    assert_eq!(
+        v["refusal_targets"].as_u64().unwrap(),
+        5 + v["absent_excerpts"]["left_out"].as_u64().unwrap()
+    );
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&prompts)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(
+        lines.len() as u64,
+        v["items"].as_u64().unwrap() + v["dropped_by_score"].as_array().unwrap().len() as u64
+    );
+    assert_eq!(
+        std::fs::metadata(&prompts).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    for l in &lines {
+        for k in ["id", "system", "user", "reference", "target", "kind", "q"] {
+            assert!(!l[k].is_null(), "{k}: {l}");
+        }
+        assert!(
+            l["user"]
+                .as_str()
+                .unwrap()
+                .ends_with(l["q"].as_str().unwrap())
+        );
+    }
+    assert!(
+        lines
+            .iter()
+            .any(|l| l["kind"] == "absent_train" && l["target"] == "refusal")
+    );
+    // Gold for a key line: its answer becomes the target.
+    let dropped: HashSet<&str> = v["dropped_by_score"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["id"].as_str().unwrap())
+        .collect();
+    let key_line = lines
+        .iter()
+        .find(|l| l["kind"] == "keys" && !dropped.contains(l["id"].as_str().unwrap()))
+        .unwrap();
+    let gold = dir.join("gold.jsonl");
+    let answer = key_line["reference"]
+        .as_str()
+        .unwrap()
+        .replace("press", "use");
+    std::fs::write(
+        &gold,
+        serde_json::json!({"id": key_line["id"], "answer": answer}).to_string(),
+    )
+    .unwrap();
+    let (mut inp, mut display) = io_pair();
+    let mut io = Io {
+        input: &mut inp,
+        display: &mut display,
+    };
+    let out = run_verb(&env, &args(&["--gold", gold.to_str().unwrap()]), &mut io);
+    assert_eq!(out.code(), 0, "{:?}", out.notes);
+    let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["gold"]["applied"], 1, "{}", v["gold"]);
+    let set = PathBuf::from(v["path"].as_str().unwrap());
+    let written: Vec<String> = [set.join("train.jsonl"), set.join("valid.jsonl")]
+        .iter()
+        .flat_map(|f| {
+            std::fs::read_to_string(f)
+                .unwrap()
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .map(|l| {
+            serde_json::from_str::<serde_json::Value>(&l).unwrap()["messages"][2]["content"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    assert!(written.contains(&answer), "the gold target is written");
+}
+
+/// The new flags parse; `--no-refuse-answerable` is the default and takes
+/// neither `--refuse-answerable` nor `--keep-miss`.
+#[test]
+fn the_v4_flags_parse() {
+    let (cmd, _) = super::parse_verb(&s(&["dataset", "--set", "chat"])).unwrap();
+    let super::Cmd::Dataset(d) = cmd else {
+        panic!()
+    };
+    assert!(!d.refuse_answerable);
+    let (cmd, _) =
+        super::parse_verb(&s(&["dataset", "--set", "chat", "--keep-miss", "0.1"])).unwrap();
+    let super::Cmd::Dataset(d) = cmd else {
+        panic!()
+    };
+    assert!(d.refuse_answerable, "a keep-miss share is v3's rule");
+    let (cmd, _) = super::parse_verb(&s(&[
+        "dataset",
+        "--set",
+        "chat",
+        "--refuse-answerable",
+        "--gold",
+        "g",
+        "--emit-prompts",
+        "p",
+        "--absent-train",
+        "a",
+        "--tools-train",
+        "t",
+    ]))
+    .unwrap();
+    let super::Cmd::Dataset(d) = cmd else {
+        panic!()
+    };
+    assert!(d.refuse_answerable);
+    assert_eq!(
+        (d.gold, d.emit_prompts, d.absent_train, d.tools_train),
+        (
+            Some("g".into()),
+            Some("p".into()),
+            Some("a".into()),
+            Some("t".into())
+        )
+    );
+    for bad in [
+        &[
+            "dataset",
+            "--set",
+            "chat",
+            "--no-refuse-answerable",
+            "--keep-miss",
+            "0.1",
+        ][..],
+        &[
+            "dataset",
+            "--set",
+            "chat",
+            "--no-refuse-answerable",
+            "--refuse-answerable",
+        ],
+        &["dataset", "--set", "pr"],
+        &["eval", "--set", "prs", "--agent", "a"],
+    ] {
+        assert!(super::parse_verb(&s(bad)).is_err(), "{bad:?}");
+    }
+    let (cmd, _) = super::parse_verb(&s(&[
+        "dataset",
+        "--set",
+        "pr",
+        "--repo",
+        "r",
+        "--no-releases",
+        "--catch-releases",
+        "2",
+        "--eval-ranges",
+        "e",
+    ]))
+    .unwrap();
+    let super::Cmd::Dataset(d) = cmd else {
+        panic!()
+    };
+    assert_eq!(
+        (d.holdout, d.from_releases, d.catch_releases),
+        (dataset_pr::EVAL_PER_BUCKET, false, 2)
+    );
+    assert_eq!(d.eval_ranges, Some("e".into()));
+    for set in ["chat", "tools", "absent", "tests", "pr", "commits"] {
+        assert!(
+            super::parse_verb(&s(&["eval", "--set", set, "--agent", "a", "--gold", "g"])).is_ok(),
+            "{set}"
+        );
+    }
+}
+
+// ------------------------------------------------------ the shipped sets
+
+/// The v4 files: 60 kludge eval items, 60 tools eval items (20 a tool), the
+/// tools' train items (about 300, every one naming its tool and sourced in
+/// its docs) and the absent train items (80, no source); no train question
+/// near any eval one, ids unique across the files.
+#[test]
+fn the_v4_sets_ship_and_stay_disjoint() {
+    let chat = sets::parse_chat_eval(sets::CHAT_EVAL, "chat-eval").unwrap();
+    assert_eq!(chat.len(), 60);
+    let tools_eval = sets::parse_tools_eval_shape(sets::TOOLS_EVAL, "tools-eval").unwrap();
+    assert_eq!(tools_eval.len(), 60);
+    for t in ["plyterm", "ermine", "tatami"] {
+        assert_eq!(
+            tools_eval.iter().filter(|i| i.kind == t).count(),
+            18,
+            "{t}: 10 + 8 new"
+        );
+    }
+    let train = sets::parse_tools_eval_shape(sets::TOOLS_TRAIN, "chat-train-tools").unwrap();
+    assert_eq!(train.len(), 300);
+    for t in ["plyterm", "ermine", "tatami"] {
+        assert_eq!(train.iter().filter(|i| i.kind == t).count(), 100, "{t}");
+    }
+    assert!(
+        train
+            .iter()
+            .all(|i| i.source.is_some() && i.q.contains(&i.kind))
+    );
+    let absent = sets::parse_chat_items_any_tool(sets::ABSENT_TRAIN, "absent-train").unwrap();
+    assert_eq!(absent.len(), 80);
+    assert!(absent.iter().all(|a| a.source.is_none()));
+    assert_eq!(absent.iter().filter(|a| a.kind == "absent").count(), 40);
+    let eval = sets::all_eval_questions().unwrap();
+    let guides = sets::parse_train_guides(sets::TRAIN_GUIDES, "g").unwrap();
+    for t in train.iter().chain(&absent) {
+        for e in &eval {
+            assert!(
+                sets::jaccard(&t.q, &e.q) < dataset_chat::NEAR_DUP,
+                "{} ~ {} {}",
+                t.q,
+                e.id,
+                e.q
+            );
+        }
+    }
+    for g in &guides {
+        for e in &eval {
+            assert!(
+                sets::jaccard(&g.q, &e.q) < dataset_chat::NEAR_DUP,
+                "{} ~ {}",
+                g.q,
+                e.q
+            );
+        }
+    }
+    let mut ids = HashSet::new();
+    for i in eval.iter().chain(&train).chain(&absent) {
+        assert!(ids.insert(i.id.clone()), "id {} twice", i.id);
+    }
+    // The files on disk are the binary's.
+    let docs = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/slm");
+    for (f, text) in [
+        ("tools-eval.jsonl", sets::TOOLS_EVAL),
+        ("absent-eval.jsonl", sets::ABSENT_EVAL),
+        ("chat-train-tools.jsonl", sets::TOOLS_TRAIN),
+        ("absent-train.jsonl", sets::ABSENT_TRAIN),
+    ] {
+        assert_eq!(std::fs::read_to_string(docs.join(f)).unwrap(), text, "{f}");
+    }
+}
+
+/// Every shipped help eval item (`chat-eval`, `tools-eval`): an
+/// answerable item carries `required` keys, each a whole key of its gold
+/// answer, and its gold answer scores `correct` (against its source
+/// section and the fixed prompt; a tool item's section only resolves where
+/// the tool is configured, so against the fixed prompt and the gold); an
+/// absent item has no `required` and only the refusal scores `correct`.
+#[test]
+fn every_shipped_eval_items_gold_scores_correct() {
+    let fixed = crate::help_corpus::compact_system_prompt();
+    let tools = ToolsCorpus::default();
+    let chat = sets::parse_chat_eval(sets::CHAT_EVAL, "chat-eval").unwrap();
+    let tool_items = sets::parse_tools_eval_shape(sets::TOOLS_EVAL, "tools-eval").unwrap();
+    assert_eq!(chat.len() + tool_items.len(), 120);
+    for (c, src) in chat
+        .iter()
+        .map(|c| {
+            (
+                c,
+                super::eval_chat::source_text(c.source.as_deref(), &tools),
+            )
+        })
+        .chain(tool_items.iter().map(|c| (c, String::new())))
+    {
+        if c.kind == "absent" {
+            assert!(
+                c.required.is_none(),
+                "{}: an absent item requires nothing",
+                c.id
+            );
+            assert_eq!(
+                super::score::score_help_with(NOT_COVERED, &c.a, None, &src, &fixed, true),
+                Label::Correct,
+                "{}",
+                c.id
+            );
+            continue;
+        }
+        let req = c
+            .required
+            .as_deref()
+            .unwrap_or_else(|| panic!("{} has no `required`", c.id));
+        let gold = super::score::norm(&c.a);
+        for k in req {
+            assert!(
+                kludge_agents::local::has_key(&gold, &super::score::norm(k)),
+                "{}: `{k}` is not in the gold",
+                c.id
+            );
+        }
+        assert_eq!(
+            super::score::score_help_with(&c.a, &c.a, Some(req), &src, &fixed, false),
+            Label::Correct,
+            "{}",
+            c.id
+        );
+        assert_eq!(
+            super::score::score_help_with(NOT_COVERED, &c.a, Some(req), &src, &fixed, false),
+            Label::Refused,
+            "{}",
+            c.id
+        );
+        assert_eq!(
+            super::score::score_help_with(
+                "Press `qqZZ-nowhere`.",
+                &c.a,
+                Some(req),
+                &src,
+                &fixed,
+                false
+            ),
+            Label::Invented,
+            "{}",
+            c.id
+        );
+        // An answer that names only the required keys is enough.
+        let only: Vec<String> = req.iter().map(|k| format!("`{k}`")).collect();
+        let only = format!("Use {}.", only.join(" then "));
+        assert_eq!(
+            super::score::score_help_with(&only, &c.a, Some(req), &src, &fixed, false),
+            Label::Correct,
+            "{}: {only}",
+            c.id
+        );
+    }
+    // A required key missing from the gold, or one on an absent item, is
+    // refused when the set is read.
+    let bad = r#"{"id": "z1", "kind": "kludge", "q": "q?", "a": "Press `zM`.", "source": "ref:Global keys > Global", "required": ["zR"]}"#;
+    assert!(
+        sets::parse_chat_eval(bad, "x")
+            .unwrap_err()
+            .contains("required `zR` is not in the gold")
+    );
+    let bad =
+        r#"{"id": "z1", "kind": "absent", "q": "q?", "a": "No.", "source": null, "required": []}"#;
+    assert!(
+        sets::parse_chat_eval(bad, "x")
+            .unwrap_err()
+            .contains("absent item")
+    );
+}
+
+/// `score_help` on real items: the "main key only" answers to c01 - c09
+/// (the gold's first key), and a few by hand. `SCORE_DUMP=1` prints the
+/// table the report quotes.
+#[test]
+fn score_help_on_the_shipped_items() {
+    let chat = sets::parse_chat_eval(sets::CHAT_EVAL, "c").unwrap();
+    let fixed = crate::help_corpus::compact_system_prompt();
+    let tools = ToolsCorpus::default();
+    let src = |c: &ChatItem| super::eval_chat::source_text(c.source.as_deref(), &tools);
+    let score = |a: &str, c: &ChatItem| {
+        super::score::score_help_with(
+            a,
+            &c.a,
+            c.required.as_deref(),
+            &src(c),
+            &fixed,
+            c.kind == "absent",
+        )
+    };
+    let by = |id: &str| chat.iter().find(|c| c.id == id).unwrap();
+    let mut dump = Vec::new();
+    for c in chat.iter().filter(|c| c.kind == "kludge") {
+        let keys = sets::backticks(&c.a);
+        if keys.len() >= 2 {
+            let one = format!("Press `{}`.", keys[0]);
+            dump.push(format!(
+                "{}  {:?}  {one}  -> {}  (required {:?})",
+                c.id,
+                c.q,
+                score(&one, c).word(),
+                c.required
+            ));
+        }
+    }
+    // The main key answers c01 - c09 where it is the required one.
+    for (id, answer, want) in [
+        ("c01", "Press `zM`.", Label::Correct),
+        ("c02", "Press `<leader> r d`.", Label::Correct),
+        ("c02", "Press `Space r d`.", Label::Correct),
+        ("c03", "Select the lines and press `gc`.", Label::Correct),
+        ("c03", "Press `gcc`.", Label::WrongKey),
+        ("c04", "Press `F5`.", Label::Correct),
+        ("c05", "Press `zM`.", Label::Correct),
+        ("c06", "Press `s` on the hunk.", Label::Correct),
+        (
+            "c08",
+            "Press `Z` for the reflog, then `g` on the entry.",
+            Label::Correct,
+        ),
+        ("c08", "Press `Z`.", Label::WrongKey),
+        (
+            "c09",
+            "Press `P` and pick `--force-with-lease`.",
+            Label::Correct,
+        ),
+        // A grounded wrong key beside the required one is still correct.
+        ("c01", "Press `zM`, or `zR` to open them.", Label::Correct),
+        ("c01", "Press `zR`.", Label::WrongKey),
+        ("c01", "Press `zX`.", Label::Invented),
+        ("c07", NOT_COVERED, Label::Correct),
+    ] {
+        assert_eq!(score(answer, by(id)), want, "{id}: {answer}");
+    }
+    if std::env::var_os("SCORE_DUMP").is_some() {
+        for l in &dump {
+            println!("{l}");
+        }
+    }
+}
+
+// ------------------------------------------------------------ the PR set
+
+#[test]
+fn the_pr_helpers() {
+    assert_eq!(dataset_pr::tag_version("v7.1.0"), Some((7, 1, 0)));
+    assert_eq!(dataset_pr::tag_version("v7.1"), None);
+    assert_eq!(dataset_pr::tag_version("models-v3"), None);
+    let tags: Vec<String> = ["v0.10.0", "v0.2.0", "models-v1", "v0.9.1"]
+        .map(String::from)
+        .to_vec();
+    assert_eq!(
+        dataset_pr::release_pairs(&tags),
+        [
+            ("v0.2.0".to_string(), "v0.9.1".to_string()),
+            ("v0.9.1".into(), "v0.10.0".into())
+        ]
+    );
+    let log = "# Changelog\n\n## [Unreleased]\n\n## [1.2.0] — 2026-11-05\n\n- Adds `x`.\n\n### Fixed\n- y\n\n## [1.1.0]\n\n- old\n";
+    assert_eq!(
+        dataset_pr::changelog_section(log, "1.2.0").as_deref(),
+        Some("- Adds `x`.\n\n### Fixed\n- y")
+    );
+    assert_eq!(
+        dataset_pr::changelog_section(log, "1.1.0").as_deref(),
+        Some("- old")
+    );
+    assert_eq!(dataset_pr::changelog_section(log, "1.0.0"), None);
+    // Ranges are consecutive, 3..=15 long, seeded.
+    let r = dataset_pr::cut_ranges(100, 7, "repo");
+    assert_eq!(r, dataset_pr::cut_ranges(100, 7, "repo"));
+    assert_ne!(r, dataset_pr::cut_ranges(100, 8, "repo"));
+    let mut next = 0;
+    for (a, b) in &r {
+        assert_eq!(*a, next);
+        assert!((3..=15).contains(&(b - a + 1)) || *b == 99, "{a}..{b}");
+        next = b + 1;
+    }
+    assert!(dataset_pr::cut_ranges(2, 7, "x").is_empty());
+    // Hunks on the old side, with the function the header names.
+    let diff = "diff --git a/src/app.rs b/src/app.rs\n--- a/src/app.rs\n+++ b/src/app.rs\n@@ -4,2 +4,2 @@ pub fn load_user(id: u32) -> u32 {\n-a\n-b\n+c\n+d\n@@ -9,0 +10 @@ impl Store\n+e\n";
+    assert_eq!(
+        dataset_pr::old_hunks(diff),
+        [
+            dataset_pr::OldHunk {
+                file: "src/app.rs".into(),
+                start: 4,
+                len: 2,
+                function: Some("load_user".into())
+            },
+            dataset_pr::OldHunk {
+                file: "src/app.rs".into(),
+                start: 9,
+                len: 0,
+                function: Some("Store".into())
+            },
+        ]
+    );
+    assert_eq!(
+        dataset_pr::hunk_function("def parse(self, x):").as_deref(),
+        Some("parse")
+    );
+    assert_eq!(dataset_pr::hunk_function("  some prose").as_deref(), None);
+    assert!(
+        dataset_pr::is_fix_subject("Fix the retry loop")
+            && dataset_pr::is_fix_subject("hotfix: x")
+            && !dataset_pr::is_fix_subject("add retries")
+    );
+    let h = "a".repeat(40);
+    let por = format!("{h} 4 4 2\nauthor x\n\tline\n{h} 5 5\n\tline\n");
+    assert_eq!(dataset_pr::blame_commits(&por), [h].into_iter().collect());
+}
+
+#[test]
+fn a_review_catches_a_fix_by_file_and_subject_or_function() {
+    let c = Catch {
+        file: "src/net/client.rs".into(),
+        commit: "abc".into(),
+        subject: "Fix the retry backoff overflow".into(),
+        function: Some("next_delay".into()),
+    };
+    assert!(dataset_pr::review_catches(
+        "In `src/net/client.rs` the backoff can overflow.",
+        &c
+    ));
+    assert!(dataset_pr::review_catches(
+        "client.rs: next_delay doubles without a cap.",
+        &c
+    ));
+    assert!(
+        !dataset_pr::review_catches("The backoff can overflow.", &c),
+        "no file"
+    );
+    assert!(
+        !dataset_pr::review_catches("client.rs looks good.", &c),
+        "no word of the fix"
+    );
+    assert!(
+        !dataset_pr::review_catches("myclient.rs: overflow", &c),
+        "a whole file name"
+    );
+    assert_eq!(
+        dataset_pr::subject_words("Fix the retry backoff overflow"),
+        ["retry", "backoff", "overflow"]
+    );
+}
+
+fn range(repo: &str, head: &str, time: i64, commits: &[&str]) -> Range {
+    Range {
+        repo: PathBuf::from(repo),
+        base: format!("{head}-base"),
+        head: head.into(),
+        origin: Origin::Commits { n: commits.len() },
+        commits: commits.iter().map(|c| c.to_string()).collect(),
+        time,
+    }
+}
+
+/// The eval takes per bucket the newest ranges, round-robin across repos,
+/// never two that share a commit, and no large one.
+#[test]
+fn eval_ranges_are_the_newest_per_bucket_and_never_overlap() {
+    use kludge_tab_git::draft_prompt::SizeBucket::{Large, Mid, Small};
+    let rs = vec![
+        (range("/a", "a1", 10, &["x1", "x2"]), Small),
+        (range("/a", "a2", 20, &["x3"]), Small),
+        (range("/a", "a3", 30, &["x3", "x4"]), Small),
+        (range("/a", "a4", 40, &["x5"]), Large),
+        (range("/b", "b1", 5, &["y1"]), Mid),
+        (range("/b", "b2", 15, &["y2"]), Small),
+        (range("/b", "b3", 25, &["y3"]), Mid),
+    ];
+    let got: Vec<&str> = dataset_pr::choose_eval(&rs, 2)
+        .iter()
+        .map(|&i| rs[i].0.head.as_str())
+        .collect();
+    // a3 (newest small of a), b3 (newest mid of b), then a2 overlaps a3's
+    // x3 so a1, and b2 is small but small is full: b1 (mid).
+    assert_eq!(got, ["a3", "b3", "a1", "b1"]);
+    let mut seen = HashSet::new();
+    for &i in &dataset_pr::choose_eval(&rs, 2) {
+        assert_ne!(rs[i].1, Large);
+        for c in &rs[i].0.commits {
+            assert!(seen.insert(c.clone()), "{c} in two eval ranges");
+        }
+    }
+}
+
+/// A fixture repo for the PR set: three releases (`v0.1.0`..`v0.3.0`, each
+/// with a CHANGELOG section, v0.2.0's naming a secret), a `.env` changed
+/// with a secret, a function written in v0.2.0's range and fixed in
+/// v0.3.0's, and enough commits after for commit ranges.
+fn pr_repo(tag: &str) -> Option<Repo> {
+    let mut r = Repo::new(tag)?;
+    let changelog = |sections: &[(&str, &str)]| {
+        let mut s = String::from("# Changelog\n\n## [Unreleased]\n\n");
+        for (v, body) in sections.iter().rev() {
+            s.push_str(&format!("## [{v}] — 2026-11-05\n\n{body}\n\n"));
+        }
+        s
+    };
+    r.commit(
+        &[
+            ("README.md", "app\n"),
+            ("CHANGELOG.md", &changelog(&[("0.1.0", "- First.")])),
+        ],
+        "initial import of the app",
+        ME,
+    );
+    r.commit(
+        &[("src/app.rs", "pub fn hello() {}\n")],
+        "add the hello function",
+        ME,
+    );
+    r.git(&["tag", "v0.1.0"], ME)?;
+    r.commit(
+        &[(
+            "src/app.rs",
+            "pub fn hello() {}\n\npub fn load_user(id: u32) -> u32 {\n    id + 2\n}\n",
+        )],
+        "add load_user to the app",
+        ME,
+    );
+    r.commit(
+        &[(".env", "API_TOKEN=hunter2-secret\n")],
+        "read the token from the env file",
+        ME,
+    );
+    r.commit(
+        &[("src/store.rs", "pub struct Store;\n")],
+        "add the store",
+        ME,
+    );
+    r.commit(
+        &[(
+            "CHANGELOG.md",
+            &changelog(&[
+                ("0.1.0", "- First."),
+                (
+                    "0.2.0",
+                    "- Adds `load_user` to src/app.rs. api_key=sk-live-0123456789abcdef",
+                ),
+            ]),
+        )],
+        "release notes for 0.2.0",
+        ME,
+    );
+    r.git(&["tag", "v0.2.0"], ME)?;
+    r.commit(
+        &[(
+            "src/app.rs",
+            "pub fn hello() {}\n\npub fn load_user(id: u32) -> u32 {\n    id + 1\n}\n",
+        )],
+        "fix load_user off by one",
+        ME,
+    );
+    r.commit(
+        &[("src/other.rs", "pub fn other() {}\n")],
+        "add the other module",
+        ME,
+    );
+    r.commit(
+        &[(
+            "CHANGELOG.md",
+            &changelog(&[
+                ("0.1.0", "- First."),
+                ("0.2.0", "- Adds `load_user`."),
+                ("0.3.0", "- Fixes `load_user`."),
+            ]),
+        )],
+        "release notes for 0.3.0",
+        ME,
+    );
+    r.git(&["tag", "v0.3.0"], ME)?;
+    for i in 0..20 {
+        r.commit(
+            &[(
+                format!("src/m{i}.rs").as_str(),
+                format!("pub fn m{i}() {{}}\n").as_str(),
+            )],
+            &format!("add module number {i}"),
+            ME,
+        );
+    }
+    Some(r)
+}
+
+/// Plan test: the PR prompts are byte-identical to what the Git tab builds
+/// for the same range - `pr_draft::build_prompt` over `pr_draft::gather`
+/// for the description, `pr_comment_user_prompt` over the range's diff for
+/// the review - with the system prompts the tab sends; a secret file's
+/// hunks are withheld; the CHANGELOG target is masked; the fix is a catch
+/// of the range that wrote the line.
+#[test]
+fn the_pr_items_are_the_tabs_prompts_and_carry_the_catches() {
+    use kludge_tab_git::draft_prompt as dp;
+    let Some(r) = pr_repo("v4-pr-items") else {
+        return;
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let releases = dataset_pr::release_ranges(&r.dir).unwrap();
+    assert_eq!(releases.len(), 2);
+    let v2 = releases
+        .iter()
+        .find(|x| matches!(&x.origin, Origin::Release { tag, .. } if tag == "v0.2.0"))
+        .unwrap();
+    assert_eq!(v2.commits.len(), 4);
+    let [desc, review] = dataset_pr::items_of(rt.handle(), v2, 400).unwrap().unwrap();
+    // The tab's builders over the same range.
+    let input = rt
+        .block_on(dp::pr_gather(
+            &r.dir,
+            "main",
+            "release/v0.2.0",
+            Some((v2.base.as_str(), v2.head.as_str())),
+        ))
+        .unwrap();
+    let mask = |t: &str| kludge_storage::mask_text(t).0;
+    let tab_desc = dp::pr_description_prompt(&input);
+    assert_eq!(desc.prompt, mask(&tab_desc), "the tab's prompt, masked");
+    assert!(
+        tab_desc.contains("sk-live-0123456789abcdef")
+            && !desc.prompt.contains("sk-live-0123456789abcdef")
+    );
+    assert_eq!(
+        review.prompt,
+        mask(&dp::pr_comment_user_prompt(v2.number(), &input.diff).unwrap())
+    );
+    // A commit range with nothing to mask (the cut is seeded by the
+    // repo's path, so pick one whose diff holds no secret): byte for byte.
+    let ranges = dataset_pr::commit_ranges(&r.dir, 7).unwrap();
+    assert!(!ranges.is_empty());
+    let mut checked = 0;
+    for x in &ranges {
+        assert!(matches!(x.origin, Origin::Commits { n } if (3..=15).contains(&n)));
+        let input2 = rt
+            .block_on(dp::pr_gather(
+                &r.dir,
+                "main",
+                &x.head_label(),
+                Some((x.base.as_str(), x.head.as_str())),
+            ))
+            .unwrap();
+        let tab_d = dp::pr_description_prompt(&input2);
+        let tab_r = dp::pr_comment_user_prompt(x.number(), &input2.diff).unwrap();
+        if kludge_storage::mask_text(&tab_d).1 || kludge_storage::mask_text(&tab_r).1 {
+            continue;
+        }
+        let [d2, r2] = dataset_pr::items_of(rt.handle(), x, 400).unwrap().unwrap();
+        assert_eq!(d2.prompt, tab_d, "byte for byte");
+        assert_eq!(r2.prompt, tab_r, "byte for byte");
+        assert!(
+            d2.prompt
+                .contains(&format!("merging `{}` into `main`", x.head_label()))
+        );
+        checked += 1;
+    }
+    assert!(checked > 0, "a range with nothing to mask");
+    assert_eq!(desc.system, dp::PR_DESCRIPTION_SYSTEM_PROMPT);
+    assert_eq!(review.system, dp::PR_COMMENT_SYSTEM_PROMPT);
+    assert!(
+        desc.prompt.contains("merging `release/v0.2.0` into `main`"),
+        "{}",
+        desc.prompt
+    );
+    for p in [&desc.prompt, &review.prompt] {
+        assert!(p.contains(dp::SECRET_DIFF_WITHHELD), "{p}");
+        assert!(
+            !p.contains("hunter2"),
+            "a secret file's hunks never reach a prompt"
+        );
+        assert!(p.contains("load_user"));
+    }
+    assert!(!desc.diff.contains("hunter2"));
+    let (target, from) = desc.target.clone().unwrap();
+    assert_eq!(from, "changelog");
+    assert!(
+        target.contains("Adds `load_user`") && !target.contains("sk-live-0123456789abcdef"),
+        "{target}"
+    );
+    assert!(review.target.is_none(), "reviews take gold");
+    assert_eq!(desc.bucket, dp::SizeBucket::Small);
+    // The fix in v0.3.0's range rewrote a line v0.2.0's range wrote.
+    let fixes = dataset_pr::fixes(&r.dir).unwrap();
+    assert_eq!(fixes.len(), 1, "one subject says fix");
+    let times: Vec<i64> = dataset_pr::version_tags(&r.dir)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.2)
+        .collect();
+    let c = dataset_pr::find_catches(v2, &fixes, &times, 3);
+    assert_eq!(c.len(), 1, "{c:?}");
+    assert_eq!(
+        (c[0].file.as_str(), c[0].subject.as_str()),
+        ("src/app.rs", "fix load_user off by one")
+    );
+    let v3 = releases
+        .iter()
+        .find(|x| matches!(&x.origin, Origin::Release { tag, .. } if tag == "v0.3.0"))
+        .unwrap();
+    assert!(
+        dataset_pr::find_catches(v3, &fixes, &times, 3).is_empty(),
+        "its own fix is no catch of itself"
+    );
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+/// The verb end to end: eval ranges are held out per bucket, no train
+/// range shares a commit with one, the files are private, `--emit-prompts`
+/// lists every item; then `eval --set pr` runs headless with an echo agent
+/// and the gold `reference`: blind labels, grounding and catches per agent.
+#[test]
+fn the_pr_set_holds_out_its_eval_and_eval_runs_headless() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(r) = pr_repo("v4-pr-verb") else {
+        return;
+    };
+    let dir = temp("v4-pr-verb-slm");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let agents = "[[agents]]\nname = \"echo\"\nkind = \"echo\"\nroles = [\"pr_comment\"]\nenv = { KLUDGE_ECHO_DELAY_MS = \"0\" }\n";
+    let env = env_over(&dir, rt.handle().clone(), agents);
+    let prompts = dir.join("prompts.jsonl");
+    let repo = r.dir.display().to_string();
+    let (mut inp, mut display) = io_pair();
+    let mut io = Io {
+        input: &mut inp,
+        display: &mut display,
+    };
+    let out = run_verb(
+        &env,
+        &s(&[
+            "dataset",
+            "--set",
+            "pr",
+            "--repo",
+            &repo,
+            "--holdout",
+            "1",
+            "--emit-prompts",
+            prompts.to_str().unwrap(),
+            "--json",
+        ]),
+        &mut io,
+    );
+    assert_eq!(out.code(), 0, "{:?}", out.notes);
+    let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    let set = PathBuf::from(v["path"].as_str().unwrap());
+    assert_eq!(set, dir.join("data/20261102T210000Z-pr"));
+    let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&set), 0o700);
+    for f in [
+        "train.jsonl",
+        "valid.jsonl",
+        "eval.jsonl",
+        "eval-ranges.jsonl",
+        "large.jsonl",
+        "manifest.json",
+    ] {
+        assert_eq!(mode(&set.join(f)), 0o600, "{f}");
+    }
+    assert_eq!(v["kinds"]["pr_desc"]["eval_small"], 1);
+    assert_eq!(v["kinds"]["pr_review"]["eval_small"], 1);
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(&prompts)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let eval_ranges = dataset_pr::read_ranges(
+        &std::fs::read_to_string(set.join("eval-ranges.jsonl")).unwrap(),
+        "e",
+    )
+    .unwrap();
+    let eval_commits: HashSet<String> =
+        eval_ranges.iter().flat_map(|x| x.commits.clone()).collect();
+    assert!(!eval_commits.is_empty());
+    let mut train = 0;
+    for l in lines.iter().filter(|l| l["set"] == "train") {
+        train += 1;
+        let tr = dataset_pr::read_ranges(&l["range"].to_string(), "p").unwrap();
+        assert!(
+            tr[0].commits.iter().all(|c| !eval_commits.contains(c)),
+            "a train range overlaps the eval: {l}"
+        );
+    }
+    assert!(train > 0);
+    // A gold reference for every eval item, one naming a file the diff lacks.
+    let eval_lines: Vec<serde_json::Value> = std::fs::read_to_string(set.join("eval.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(eval_lines.len(), 2);
+    let gold = dir.join("gold.jsonl");
+    let g: String = eval_lines
+        .iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let text = if i == 0 {
+                "Touches src/nowhere.rs and `ghost_fn`."
+            } else {
+                "A grounded note."
+            };
+            serde_json::json!({"id": l["id"], "answer": text}).to_string() + "\n"
+        })
+        .collect();
+    std::fs::write(&gold, g).unwrap();
+    let (mut inp, mut display) = io_pair();
+    let mut io = Io {
+        input: &mut inp,
+        display: &mut display,
+    };
+    let out = run_verb(
+        &env,
+        &s(&[
+            "eval",
+            "--set",
+            "pr",
+            "--data",
+            set.to_str().unwrap(),
+            "--agent",
+            "echo",
+            "--agent",
+            "reference",
+            "--gold",
+            gold.to_str().unwrap(),
+            "--no-rate",
+            "--json",
+        ]),
+        &mut io,
+    );
+    assert_eq!(out.code(), 0, "{:?}", out.notes);
+    let shown = String::from_utf8(display).unwrap();
+    assert!(
+        !shown
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w == "echo" || w == "reference"),
+        "blind: {shown}"
+    );
+    assert!(shown.contains("-- A --") && shown.contains("-- B --"));
+    let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(
+        items[0]["drafts"]["reference"]["ungrounded"],
+        serde_json::json!(["ghost_fn", "src/nowhere.rs"])
+    );
+    assert_eq!(
+        items[1]["drafts"]["reference"]["ungrounded"],
+        serde_json::json!([])
+    );
+    assert_eq!(
+        v["summary"]["reference"]["grounding"]["grounded_share"],
+        0.5
+    );
+    assert!(
+        v["summary"]["echo"]["grounding"]["drafts"]
+            .as_u64()
+            .unwrap()
+            == 2
+    );
+    assert!(dir.join("evals/20261102T210000Z.json").exists());
+    // `reference` without `--gold` is a usage error.
+    let (mut inp, mut display) = io_pair();
+    let mut io = Io {
+        input: &mut inp,
+        display: &mut display,
+    };
+    let out = run_verb(
+        &env,
+        &s(&[
+            "eval",
+            "--set",
+            "pr",
+            "--data",
+            set.to_str().unwrap(),
+            "--agent",
+            "reference",
+        ]),
+        &mut io,
+    );
+    assert_eq!(out.code(), 2, "{:?}", out.notes);
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+/// Prints one emitted prompt per kind (chat, pr_desc, pr_review) over the
+/// fixtures, for the report: `cargo test -p kludge-core --bin kludge
+/// dump_sample_prompts -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn dump_sample_prompts() {
+    let guides = sets::parse_train_guides(sets::TRAIN_GUIDES, "g").unwrap();
+    let e = emb();
+    let b = dataset_chat::build(
+        Some(&e),
+        &guides[..3],
+        "g",
+        &[],
+        3,
+        7,
+        700,
+        0.0,
+        Questions::Queries,
+    )
+    .unwrap();
+    println!("==== chat\n{}", dataset_chat::prompt_line(&b.examples[0]));
+    let Some(r) = pr_repo("v4-dump") else {
+        return;
+    };
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let last = dataset_pr::commit_ranges(&r.dir, 7).unwrap().pop().unwrap();
+    let [d, v] = dataset_pr::items_of(rt.handle(), &last, 400)
+        .unwrap()
+        .unwrap();
+    for it in [d, v] {
+        println!(
+            "==== {} ({} {}, {} lines)\n-- system --\n{}\n-- user --\n{}",
+            it.id,
+            it.kind,
+            it.bucket.word(),
+            it.lines,
+            it.system,
+            it.prompt
+        );
+    }
+    let _ = std::fs::remove_dir_all(&r.dir);
+}

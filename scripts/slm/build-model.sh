@@ -2,7 +2,8 @@
 # Build the local model: LoRA train -> fuse -> GGUF -> Q4_K_M -> tarball.
 # Home Mac only. See scripts/slm/README.md and docs/plans/local-model.md (Design 5).
 #
-#   build-model.sh --base <bf16 hf dir> --out <dir> [--data <dir>]... [--iters N] [--fuse-best] [--no-train]
+#   build-model.sh --base <bf16 hf dir> --out <dir> [--data [label=]<dir>]... [--mix chat=1,commits=1,pr=1,absent=1]
+#                  [--iters N] [--fuse-best] [--no-train]
 #
 # Needs: ~/.kludge/slm/venv (mlx-lm, torch, gguf, transformers, sentencepiece),
 # llama-quantize (brew install llama.cpp) and llama.cpp's convert_hf_to_gguf.py
@@ -23,13 +24,19 @@ SAVE_EVERY="${SAVE_EVERY:-100}" # a checkpoint (and a validation loss) every N i
 
 usage() {
   cat <<'USAGE'
-usage: build-model.sh --base <dir> --out <dir> [--data <dir>]... [--iters N] [--fuse-best] [--no-train] [--license <file>]
+usage: build-model.sh --base <dir> --out <dir> [--data [label=]<dir>]... [--mix <weights>] [--iters N] [--fuse-best]
+                      [--no-train] [--license <file>]
   --base      bf16 Hugging Face model directory (safetensors)
   --out       output directory (created); gets model.gguf, the tarball(s), SHA256SUMS, train.log
   --data      directory with train.jsonl and valid.jsonl (chat "messages" lines); needed unless --no-train.
-              Give it more than once to mix sets (commits + chat): their lines are concatenated
-              and shuffled (seed 7) into <out>/work/data
-  --iters     LoRA iterations (default 600)
+              Give it more than once to mix sets (commits + chat + pr): their lines are mixed by
+              scripts/slm/mix-data.py and shuffled (seed 7) into <out>/work/data. The label is
+              commits / chat / pr: given (`chat=<dir>`), else from the directory's name
+              (`<stamp>-chat`, `<stamp>-pr`, anything else commits)
+  --mix       weights per source, `chat=1,commits=1,pr=2,absent=0.5` (a missing one is 1): a
+              weight repeats (2) or subsamples (0.5, seeded) that source's train lines; `absent`
+              is the chat set's refusal lines. The shares are printed; one under 15% is named
+  --iters     LoRA iterations (default 800)
   --fuse-best fuse the checkpoint with the lowest validation loss (from train.log), not the last
   --no-train  convert the vanilla base only (no LoRA, no fuse)
   --license   LICENSE file for the tarball (default: the base's LICENSE*)
@@ -39,13 +46,14 @@ Env: LEARNING_RATE (1e-5) NUM_LAYERS (16) BATCH_SIZE (2) GRAD_ACCUM (1) MAX_SEQ 
 USAGE
 }
 
-BASE="" DATA="" OUT="" ITERS=600 TRAIN=1 LICENSE_FILE="" FUSE_BEST=0
+BASE="" DATA="" OUT="" ITERS=800 TRAIN=1 LICENSE_FILE="" FUSE_BEST=0 MIX=""
 DATAS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --base) BASE="$2"; shift 2 ;;
     --data) DATAS+=("$2"); shift 2 ;;
     --fuse-best) FUSE_BEST=1; shift ;;
+    --mix) MIX="$2"; shift 2 ;;
     --out) OUT="$2"; shift 2 ;;
     --iters) ITERS="$2"; shift 2 ;;
     --no-train) TRAIN=0; shift ;;
@@ -58,8 +66,16 @@ done
 [ -d "$BASE" ] || { echo "no such base: $BASE" >&2; exit 2; }
 if [ "$TRAIN" = 1 ]; then
   [ "${#DATAS[@]}" -gt 0 ] || { echo "--data is required unless --no-train" >&2; exit 2; }
+  LABELED=()
   for d in "${DATAS[@]}"; do
+    case "$d" in
+      commits=* | chat=* | pr=*) label="${d%%=*}"; d="${d#*=}" ;;
+      *-chat | *-chat/) label="chat" ;;
+      *-pr | *-pr/) label="pr" ;;
+      *) label="commits" ;;
+    esac
     [ -f "$d/train.jsonl" ] && [ -f "$d/valid.jsonl" ] || { echo "$d needs train.jsonl and valid.jsonl" >&2; exit 2; }
+    LABELED+=("$label=$d")
   done
   case "$SAVE_EVERY" in '' | *[!0-9]* | 0) echo "SAVE_EVERY must be a positive number" >&2; exit 2 ;; esac
 fi
@@ -83,22 +99,15 @@ mkdir -p "$WORK"
 SRC="$BASE"
 FUSED_FROM=""
 if [ "$TRAIN" = 1 ]; then
-  if [ "${#DATAS[@]}" -eq 1 ]; then
-    DATA="${DATAS[0]}"
+  if [ "${#DATAS[@]}" -eq 1 ] && [ -z "$MIX" ]; then
+    DATA="${LABELED[0]#*=}"
   else
-    # Mixed sets (e.g. the commit lines and the chat lines): concatenated,
-    # then shuffled with a fixed seed, so a rerun trains on the same order.
+    # Mixed sets (the commit, chat and PR lines; the chat set's refusals as
+    # `absent`): weighted by --mix, then shuffled with a fixed seed, so a
+    # rerun trains on the same lines in the same order.
     DATA="$WORK/data"
-    mkdir -p "$DATA"
-    for part in train valid; do
-      files=()
-      for d in "${DATAS[@]}"; do files+=("$d/$part.jsonl"); done
-      echo "+ shuffle (seed 7) ${files[*]} > $DATA/$part.jsonl" >&2
-      "$PY" -I -c 'import random, sys
-lines = [l for f in sys.argv[2:] for l in open(f, encoding="utf-8") if l.strip()]
-random.Random(7).shuffle(lines)
-open(sys.argv[1], "w", encoding="utf-8").writelines(lines)' "$DATA/$part.jsonl" "${files[@]}"
-    done
+    MIXER="$(cd "$(dirname "$0")" && pwd)/mix-data.py"
+    run "$PY" -I "$MIXER" "$DATA" 7 "$MIX" "${LABELED[@]}"
   fi
   resume=()
   [ -z "$RESUME_ADAPTER" ] || resume=(--resume-adapter-file "$RESUME_ADAPTER")
@@ -170,7 +179,7 @@ fi
 {
   echo "base: $(basename "$BASE")"
   if [ "$TRAIN" = 1 ]; then
-    echo "trained: LoRA, $ITERS iters, fused from $FUSED_FROM, data ${DATAS[*]} (train $(wc -l <"$DATA/train.jsonl" | tr -d ' ') lines)"
+    echo "trained: LoRA, $ITERS iters, fused from $FUSED_FROM, data ${LABELED[*]}${MIX:+, mix $MIX} (train $(wc -l <"$DATA/train.jsonl" | tr -d ' ') lines)"
   else
     echo "trained: no (vanilla conversion)"
   fi

@@ -7,7 +7,7 @@
 //!   (the Copilot budget, the K/V cache emptied before each run);
 //! - per prompt budget (`--budgets`, default 800 / 400 / 200 diff lines,
 //!   the local prompt shape): over the newest `--n` commits within
-//!   `[router.local] max_changed_lines` of `--commits`, time to first text
+//!   `[router.local] max_change_lines` of `--commits`, time to first text
 //!   and the whole draft, p50 / p95 across commits of each commit's median
 //!   over `--runs`; generation tokens/s; the drafts run in order, so each
 //!   reuses the shared system prompt's K/V from the one before, as the tab
@@ -219,7 +219,7 @@ pub(crate) mod real {
         let Some(repo) = &a.commits else {
             return Ok(Vec::new());
         };
-        let limit = env.config.router.local.max_changed_lines;
+        let limit = env.config.router.local.max_change_lines;
         let all = items_from_repo(repo, (a.n * 6).max(60))?;
         let mut keep: Vec<Item> = all
             .iter()
@@ -292,7 +292,7 @@ pub(crate) mod real {
         ]);
         all_rows.push(vec![
             "commits".into(),
-            format!("{} (within {} changed lines), {} run(s) each", items.len(), env.config.router.local.max_changed_lines, a.runs),
+            format!("{} (within {} changed lines), {} run(s) each", items.len(), env.config.router.local.max_change_lines, a.runs),
         ]);
         all_rows.push(vec![
             "rss: start / after configure (no load)".into(),

@@ -58,15 +58,30 @@ SAVE_EVERY=50 scripts/slm/build-model.sh --iters 600 --fuse-best \
     --base ~/.kludge/slm/base/llama3.2-3b-instruct --license <Meta's LICENSE> \
     --data ~/.kludge/slm/data/<stamp> --data ~/.kludge/slm/data/<stamp>-chat \
     --out ~/.kludge/slm/out/llama3.2-3b-trained
+
+# v4 (docs/plans/local-model-v4.md): commits, chat (with the absent
+# refusals) and PR comments, weighted
+kludge slm dataset --set chat --absent-train docs/slm/absent-train.jsonl --gold chat-gold.jsonl
+kludge slm dataset --set pr --all --gold pr-gold.jsonl
+SAVE_EVERY=50 scripts/slm/build-model.sh --fuse-best \
+    --base ~/.kludge/slm/base/llama3.2-3b-instruct --license <Meta's LICENSE> \
+    --data ~/.kludge/slm/data/<stamp> --data ~/.kludge/slm/data/<stamp>-chat --data ~/.kludge/slm/data/<stamp>-pr \
+    --mix commits=1,chat=1,pr=2,absent=1 --out ~/.kludge/slm/out/llama3.2-3b-v4
 ```
 
-Flags: `--base` `--data` (repeatable) `--out` `--iters` (default 600) `--fuse-best` `--no-train` `--license`.
+Flags: `--base` `--data [label=]<dir>` (repeatable) `--mix` `--out` `--iters` (default 800) `--fuse-best` `--no-train` `--license`.
 Environment: `LEARNING_RATE` (1e-5), `NUM_LAYERS` (16), `BATCH_SIZE` (2), `GRAD_ACCUM` (1), `RESUME_ADAPTER` (continue from a checkpoint),
 `MAX_SEQ` (4096), `SAVE_EVERY` (100), `CONVERT_PY`, `LLAMA_QUANTIZE`, `SLM_VENV`.
 
-- **Mixing sets.** `--data` given more than once: each set's `train.jsonl`
-  lines are concatenated and shuffled (seed 7) into `<out>/work/data/`,
-  and the same for `valid.jsonl`; one `--data` is used as it is.
+- **Mixing sets** (`mix-data.py`). `--data` given more than once, or
+  `--mix`: each set is labelled `commits`, `chat` or `pr` (`chat=<dir>`, or
+  from the directory's name: `<stamp>-chat`, `<stamp>-pr`, else commits),
+  the chat set's refusal lines are their own source `absent`, and
+  `--mix chat=1,commits=1,pr=2,absent=0.5` weights each source's train
+  lines (2 repeats them, 0.5 keeps a seeded half; a source not named is 1;
+  `valid.jsonl` is never weighted). Everything is shuffled (seed 7) into
+  `<out>/work/data/`; the shares are printed, one under 15% named. One
+  `--data` without `--mix` is used as it is.
 - **The best checkpoint.** Training writes a checkpoint and a validation
   loss every `SAVE_EVERY` iterations and logs to `<out>/train.log`.
   `--fuse-best` reads the `Iter N: Val loss X` lines and fuses the

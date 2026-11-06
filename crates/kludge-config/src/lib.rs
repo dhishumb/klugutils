@@ -1208,12 +1208,23 @@ pub struct LocalLlmConfig {
     pub threads: usize,
     /// `"auto"` (Metal when it starts, else the CPU), `"cpu"` or `"metal"`.
     pub compute: String,
-    /// A local holder of a draft role is skipped (when another holder
-    /// follows) for a change with more changed lines than this, counted
-    /// after identical hunks collapse, lockfiles and binaries left out.
-    pub max_changed_lines: usize,
-    /// ... or whose prompt is longer than this (estimated: chars / 4).
+    /// A local holder of the `commit` / `pr_comment` role is skipped (when
+    /// another holder follows: the frontier) for a change with more
+    /// changed lines than this, counted after secret files are withheld,
+    /// identical hunks collapse and lockfiles, generated (`*.min.js`,
+    /// `*.map`, `*.snap`) and binary files are left out. Also the top of
+    /// the PR sets' "mid" bucket (`kludge slm dataset --set pr`). 0 = no
+    /// limit. Reads the pre-7.2 `max_changed_lines` too.
+    #[serde(alias = "max_changed_lines")]
+    pub max_change_lines: usize,
+    /// A local chat turn whose message is longer than this (estimated:
+    /// chars / 4) goes to `[router] fallback`.
     pub max_prompt_tokens: usize,
+    /// A local PR description or review draft naming a file or identifier
+    /// that is in neither the diff nor its `--stat` is not shown: the next
+    /// holder of the role drafts it once more (none: the local draft with
+    /// a warning naming them).
+    pub pr_guard: bool,
     /// Diff lines the local agent's commit prompt carries (50 per file);
     /// Copilot's prompt keeps the tab's 800.
     pub commit_budget: usize,
@@ -1282,8 +1293,9 @@ impl Default for LocalLlmConfig {
             ctx: 8192,
             threads: 0,
             compute: "auto".into(),
-            max_changed_lines: 300,
+            max_change_lines: 400,
             max_prompt_tokens: 2500,
+            pr_guard: true,
             commit_budget: 400,
             chat_budget_tokens: 700,
             chat_rag_tokens: 0,
@@ -2046,12 +2058,17 @@ threads             = 4
 # release download models-v3 -R dhishumb/kludge -p
 # 'llama3.2-3b-v3.tar.gz'`, or the release page) and run `kludge
 # fetch-models --llm --from llama3.2-3b-v3.tar.gz`.
-# Size routing (the Git tab's commit / PR drafts): a local holder is
-# passed over for the next one when the change - identical hunks across
-# files counted once, lockfiles and binaries left out - has more than
-# `max_changed_lines` changed lines, or its prompt is over
-# `max_prompt_tokens` (characters / 4). `commit_budget` caps the diff
-# lines of the local agent's commit prompt (Copilot's keeps 800).
+# Size routing (the Git tab's commit / PR drafts): the `commit` /
+# `pr_comment` holders are tried in config order, and a local holder is
+# passed over for the next one (the frontier) when the change - secret
+# files withheld, identical hunks across files counted once, lockfiles,
+# generated and binary files left out - has more than `max_change_lines`
+# changed lines (0 = no limit); the status line says so (`pr: copilot (412
+# lines > 400 local)`). `pr_guard` keeps a local PR description or review
+# draft that names a file or identifier the diff and its --stat lack off
+# the screen: the next holder drafts it once more (none: the local draft
+# with a warning). `commit_budget` caps the diff lines of the local
+# agent's commit prompt (Copilot's keeps 800).
 # Chat (6.3): a `help`-role local agent answers from a short fixed system
 # prompt plus excerpts of the key reference and the guides retrieved per
 # turn, at most `chat_budget_tokens` (characters / 3.5); a turn whose
@@ -2080,8 +2097,9 @@ max_tokens          = 512
 ctx                 = 8192
 threads             = 0         # 0 = one per core (the CPU path)
 compute             = "auto"    # "auto" (Metal, else the CPU) | "cpu" | "metal"
-max_changed_lines   = 300
+max_change_lines    = 400
 max_prompt_tokens   = 2500
+pr_guard            = true
 commit_budget       = 400
 chat_budget_tokens  = 700
 chat_rag_tokens     = 0
@@ -2128,6 +2146,31 @@ name    = "echo"
 kind    = "echo"
 roles   = ["debug"]
 weight  = 0.1
+
+# Commit messages and PR comments on the local model, the frontier for
+# large changes: list the `kind = "local"` agent FIRST on `commit` /
+# `pr_comment` and the frontier SECOND. The Git tab tries the holders in
+# config order and passes the local one over for a change past
+# `[router.local] max_change_lines` (and, with `pr_guard`, a PR draft
+# naming a file or identifier the diff lacks), so small and mid-size
+# changes draft locally and large ones go to the frontier. (Take the two
+# roles off "ollama" above when you do.)
+#
+# [[agents]]
+# name  = "local"
+# kind  = "local"
+# roles = ["commit", "pr_comment"]
+#
+# At home the frontier is a larger aalpaca model:
+# [[agents]]
+# name     = "aalpaca"
+# kind     = "ollama"
+# endpoint = "http://127.0.0.1:11435"
+# model    = "<a larger model aalpaca serves>"
+# roles    = ["commit", "pr_comment"]
+#
+# At work it is Copilot (add the roles to the "copilot" agent above):
+# roles       = ["snippet", "completion", "edit", "commit", "pr_comment"]
 
 # Uncomment as you install more ACP-backed agents.
 #
@@ -3594,8 +3637,12 @@ mod tests {
         assert_eq!(d.ctx, 8192);
         assert_eq!(d.release_tag, "models-v3");
         assert_eq!(d.release_repo, "dhishumb/kludge");
-        assert_eq!(d.max_changed_lines, 300);
+        assert_eq!(d.max_change_lines, 400);
         assert_eq!(d.max_prompt_tokens, 2500);
+        assert!(d.pr_guard);
+        // The pre-7.2 key still reads.
+        let older: Config = toml::from_str("[router.local]\nmax_changed_lines = 300\n").unwrap();
+        assert_eq!(older.router.local.max_change_lines, 300);
         assert_eq!(d.chat_budget_tokens, 700);
         assert_eq!(d.chat_rag_tokens, 0);
         // The published model: models-v3's one tarball and its sha.

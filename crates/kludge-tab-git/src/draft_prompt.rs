@@ -13,8 +13,11 @@
 //!   [`pr_description_prompt`] (`pr_draft::build_prompt`).
 //! - PR review comment / approval: [`PR_COMMENT_SYSTEM_PROMPT`],
 //!   [`pr_comment_user_prompt`], [`PR_APPROVE_SYSTEM_PROMPT`].
-//! - Size routing: [`change_size`] (identical hunks counted once,
-//!   lockfiles and binaries left out) and [`local_skip_reason`].
+//! - Size routing: [`change_size`] (secret files withheld, identical
+//!   hunks counted once, lockfiles, generated and binary files left out),
+//!   [`size_bucket`] and [`local_skip_reason`] (`[router.local]
+//!   max_change_lines`).
+//! - PR draft grounding: [`pr_grounded`] (`crate::grounding`).
 //! - [`draft_once`]: one draft through an agent, the text collected -
 //!   the tab's own agent path (`try_primary_agent`).
 
@@ -23,7 +26,8 @@ use std::collections::HashMap;
 use kludge_config::{AgentConfig, LocalLlmConfig};
 use kludge_tab_api::SessionCtx;
 
-pub use crate::pr_draft::{DraftInput, build_prompt as pr_description_prompt};
+pub use crate::grounding::{pr_grounded, pr_refs};
+pub use crate::pr_draft::{DraftInput, build_prompt as pr_description_prompt, gather as pr_gather, skipped_reason};
 
 /// System prompt used for *every* commit-message draft, regardless of
 /// which agent the router picked. Ollama agents see this as a proper
@@ -429,17 +433,33 @@ pub fn is_lockfile(path: &str) -> bool {
         || matches!(name, "package-lock.json" | "yarn.lock" | "pnpm-lock.yaml" | "npm-shrinkwrap.json")
 }
 
-/// The size of `diff` (a unified diff): repeated hunks collapsed first,
-/// lockfiles and binary files left out of both counts.
+/// A section the size leaves out: a lockfile, a lock / generated file the
+/// PR prompt skips (`*.min.js`, `*.map`, `*.snap`), a secret file.
+fn uncounted(path: &str) -> bool {
+    is_lockfile(path) || crate::pr_draft::skipped_reason(path).is_some() || kludge_storage::is_secret_path(path)
+}
+
+/// The size of `diff` (a unified diff): secret files' hunks withheld
+/// ([`withhold_secret_files`]), repeated hunks collapsed, lockfiles,
+/// generated and binary files left out of both counts. The size routing
+/// (`[router.local] max_change_lines`) and the PR sets' buckets count
+/// this way.
 pub fn change_size(diff: &str) -> ChangeSize {
-    let collapsed = collapse_repeated_hunks(diff);
+    let withheld = withhold_secret_files(diff);
+    let collapsed = collapse_repeated_hunks(&withheld);
     let mut size = ChangeSize::default();
     let mut counting = false;
     let mut in_header = false;
     for line in collapsed.lines() {
         if line.starts_with("diff --git ") {
             let path = header_path(line);
-            counting = !is_lockfile(&path);
+            let old_side = line
+                .trim_start_matches("diff --git ")
+                .split(" b/")
+                .next()
+                .unwrap_or("")
+                .trim_start_matches("a/");
+            counting = !uncounted(&path) && !kludge_storage::is_secret_path(old_side);
             in_header = true;
             if counting {
                 size.files += 1;
@@ -449,7 +469,7 @@ pub fn change_size(diff: &str) -> ChangeSize {
         if let Some(rest) = line.strip_prefix(SAME_CHANGE) {
             // `same change in N files: first, ...`: the first path decides.
             let first = rest.split(": ").nth(1).and_then(|p| p.split(", ").next()).unwrap_or("");
-            counting = !is_lockfile(first);
+            counting = !uncounted(first);
             in_header = false;
             if counting {
                 size.files += rest.split(' ').next().and_then(|n| n.parse::<usize>().ok()).unwrap_or(1);
@@ -480,31 +500,49 @@ pub fn estimate_tokens(text: &str) -> usize {
     text.chars().count().div_ceil(4)
 }
 
-/// Why a `local` holder of a draft role is passed over for this change
-/// (`412 distinct lines > 300 for local`), or `None` to let it draft.
-/// `size` is `None` for a draft with no diff (an approval).
-pub fn local_skip_reason(
-    size: Option<ChangeSize>,
-    system: &str,
-    prompt: &str,
-    cfg: &LocalLlmConfig,
-) -> Option<String> {
-    if let Some(s) = size {
-        if cfg.max_changed_lines > 0 && s.lines > cfg.max_changed_lines {
-            return Some(format!(
-                "{} distinct lines > {} for local",
-                s.lines, cfg.max_changed_lines
-            ));
+/// The PR sets' size buckets: up to [`SMALL_LINES`] changed lines, up to
+/// `[router.local] max_change_lines` (the local model's limit), past it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SizeBucket {
+    Small,
+    Mid,
+    Large,
+}
+
+/// The top of the small bucket.
+pub const SMALL_LINES: usize = 150;
+
+impl SizeBucket {
+    /// `small` / `mid` / `large`.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Small => "small",
+            Self::Mid => "mid",
+            Self::Large => "large",
         }
     }
-    let tokens = estimate_tokens(system) + estimate_tokens(prompt);
-    if cfg.max_prompt_tokens > 0 && tokens > cfg.max_prompt_tokens {
-        return Some(format!(
-            "prompt ~{tokens} tokens > {} for local",
-            cfg.max_prompt_tokens
-        ));
+}
+
+/// The bucket of a change of `lines` changed lines ([`change_size`]) under
+/// `max_change_lines` (0: no limit, so nothing is large).
+pub fn size_bucket(lines: usize, max_change_lines: usize) -> SizeBucket {
+    if lines <= SMALL_LINES {
+        SizeBucket::Small
+    } else if max_change_lines == 0 || lines <= max_change_lines {
+        SizeBucket::Mid
+    } else {
+        SizeBucket::Large
     }
-    None
+}
+
+/// Why a `local` holder of a draft role is passed over for this change
+/// (`412 lines > 400 local`: [`change_size`] over `[router.local]
+/// max_change_lines`), or `None` to let it draft. `size` is `None` for a
+/// draft with no diff (an approval).
+pub fn local_skip_reason(size: Option<ChangeSize>, cfg: &LocalLlmConfig) -> Option<String> {
+    let s = size?;
+    (cfg.max_change_lines > 0 && s.lines > cfg.max_change_lines)
+        .then(|| format!("{} lines > {} local", s.lines, cfg.max_change_lines))
 }
 
 /// One draft through `cfg`, the streamed text collected: the Git tab's

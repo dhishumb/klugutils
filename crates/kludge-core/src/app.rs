@@ -5124,6 +5124,19 @@ mod glyph_guard_tests {
         }
     }
 
+    /// [`settle`] waiting on the state `done` reads, not on the clock: the
+    /// 60 s deadline only catches a hang, and reaching it fails with the
+    /// screen (CLAUDE.md: a test waits on state it controls). The Git
+    /// screens' async refreshes ran past a 5 s deadline under the full
+    /// suite's load and were captured mid-refresh (`git:log-graph` showed
+    /// `refreshing...`); two conditions that no longer held (a review of
+    /// another file, a collapsed one) had been timing out silently.
+    fn settle_until(app: &mut App, done: impl Fn(&str) -> bool) -> ratatui::buffer::Buffer {
+        let buf = settle(app, 60, &done);
+        assert!(done(&screen_text(&buf)), "settle_until: not reached in 60 s:\n{}", screen_text(&buf));
+        buf
+    }
+
     fn type_str(app: &mut App, s: &str) {
         for c in s.chars() {
             let code = if c == '\n' {
@@ -5355,7 +5368,7 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Char(char::from(b'1' + git as u8)), NONE);
             // Let the async refresh land so the panes show real
             // branches / status, not the loading placeholders.
-            let buf = settle(&mut app, 5, |t| {
+            let buf = settle_until(&mut app, |t| {
                 !t.to_lowercase().contains("loading") && t.contains("untracked.txt")
             });
             out.push(("git:status".into(), buf));
@@ -5384,7 +5397,7 @@ mod glyph_guard_tests {
             // auto-diff fills the Diff pane with `git show`.
             press(&mut app, KeyCode::Char('L'), NONE);
             press(&mut app, KeyCode::Char('j'), NONE);
-            let buf = settle(&mut app, 5, |t| {
+            let buf = settle_until(&mut app, |t| {
                 t.contains("show:") && !t.to_lowercase().contains("loading")
             });
             out.push(("git:log+diff".into(), buf));
@@ -5399,18 +5412,20 @@ mod glyph_guard_tests {
             // Status: `c` in the Log pane checks out the commit instead.
             press(&mut app, KeyCode::Char('S'), NONE);
             press(&mut app, KeyCode::Char('c'), NONE);
-            let buf = settle(&mut app, 5, |t| !t.contains("drafting via"));
+            let buf = settle_until(&mut app, |t| !t.contains("drafting via"));
             out.push(("git:commit".into(), buf));
             press(&mut app, KeyCode::Esc, NONE);
             type_str(&mut app, ":q!\n");
 
-            // The review view: a Status file (the staged README ->
-            // a staged work-tree review), a Log commit (the root
+            // The review view: a Status file (`notes.txt` -> its
+            // unstaged work-tree review), a Log commit (the root
             // commit), and that review with a file collapsed.
             press(&mut app, KeyCode::Char('S'), NONE);
             press(&mut app, KeyCode::Enter, NONE);
-            let buf = settle(&mut app, 5, |t| {
-                t.contains("review: staged") && t.contains("staged line")
+            let buf = settle_until(&mut app, |t| {
+                // The cursor is on `notes.txt` (the mark above advanced it): its
+                // unstaged review, the diff rows in.
+                t.contains("review: unstaged changes") && t.contains("+ three")
             });
             out.push(("git:review-worktree".into(), buf));
             type_str(&mut app, "jjjwve");
@@ -5430,8 +5445,9 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Char('q'), NONE);
             press(&mut app, KeyCode::Char('L'), NONE);
             press(&mut app, KeyCode::Enter, NONE);
-            let buf = settle(&mut app, 5, |t| {
-                t.contains("review: commit") && t.contains("fn main")
+            let buf = settle_until(&mut app, |t| {
+                // Only the first file opens expanded: README.md's row.
+                t.contains("review: commit") && t.contains("+ # guard")
             });
             out.push(("git:review-commit".into(), buf));
             let buf = snapshot(&mut app, 160, 50);
@@ -5453,7 +5469,7 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Char('c'), NONE);
             out.push((
                 "git:review-collapsed".into(),
-                settle(&mut app, 1, |t| t.contains("[+]")),
+                settle_until(&mut app, |t| t.contains("[+]")),
             ));
             press(&mut app, KeyCode::Char('q'), NONE);
 
@@ -5475,7 +5491,7 @@ mod glyph_guard_tests {
             );
             press(&mut app, KeyCode::Char('O'), NONE);
             press(&mut app, KeyCode::Char('n'), NONE);
-            let buf = settle(&mut app, 5, |t| {
+            let buf = settle_until(&mut app, |t| {
                 t.contains("PR from feature into main (1 commit)") && t.contains("notes.txt")
             });
             assert!(
@@ -5496,7 +5512,7 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Char('P'), NONE);
             out.push((
                 "git:push-form".into(),
-                settle(&mut app, 1, |t| t.contains("no upstream yet")),
+                settle_until(&mut app, |t| t.contains("no upstream yet")),
             ));
             press(&mut app, KeyCode::Esc, NONE);
 
@@ -5523,7 +5539,7 @@ mod glyph_guard_tests {
             press(&mut app, KeyCode::Char('W'), NONE);
             out.push((
                 "git:ship-pipeline".into(),
-                settle(&mut app, 5, |t| {
+                settle_until(&mut app, |t| {
                     t.contains(" ship: ") && !t.contains("resolving commands")
                 }),
             ));
@@ -5571,7 +5587,7 @@ mod glyph_guard_tests {
             assert!(merged.is_some(), "guard merge");
             press(&mut app, KeyCode::Char('L'), NONE);
             press(&mut app, KeyCode::Char('R'), NONE);
-            let buf = settle(&mut app, 5, |t| {
+            let buf = settle_until(&mut app, |t| {
                 t.contains("Merge branch") && t.contains("|/")
             });
             assert!(screen_text(&buf).contains("|/"), "{}", screen_text(&buf));
@@ -5611,9 +5627,9 @@ mod glyph_guard_tests {
             .unwrap();
             press(&mut app, KeyCode::Char('S'), NONE);
             press(&mut app, KeyCode::Char('R'), NONE);
-            settle(&mut app, 5, |t| t.contains("conflict.rs"));
+            settle_until(&mut app, |t| t.contains("conflict.rs"));
             press(&mut app, KeyCode::Char('M'), NONE);
-            let buf = settle(&mut app, 5, |t| {
+            let buf = settle_until(&mut app, |t| {
                 t.contains("review: conflicts") && t.contains("ours: HEAD | theirs: side")
             });
             assert!(

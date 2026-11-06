@@ -36,7 +36,7 @@ impl Repo {
         Some(r)
     }
 
-    fn git(&self, args: &[&str], email: &str) -> Option<String> {
+    pub(crate) fn git(&self, args: &[&str], email: &str) -> Option<String> {
         let date = format!("@{} +0000", 1_700_000_000 + self.n * 60);
         let out = std::process::Command::new("git")
             .args(["-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"])
@@ -94,6 +94,14 @@ fn args(holdout: usize, max_chars: usize) -> DatasetArgs {
         seed: 7,
         keep_miss: super::dataset_chat::KEEP_MISS,
         questions: Default::default(),
+        refuse_answerable: false,
+        absent_train: None,
+        tools_train: None,
+        gold: None,
+        emit_prompts: None,
+        from_releases: true,
+        catch_releases: super::dataset_pr::CATCH_RELEASES,
+        eval_ranges: None,
     }
 }
 
@@ -1262,9 +1270,11 @@ fn the_chat_dataset_files_are_private_and_split() {
     assert_eq!(mode(&set), 0o700);
     let train = read_lines(&set.join("train.jsonl"));
     let valid = read_lines(&set.join("valid.jsonl"));
-    // 300 items (the guide lines, then keys), about one in ten held for
-    // validation by the seeded hash.
-    assert_eq!(train.len() + valid.len(), 300);
+    // 300 items (the guide lines, then keys) less those the automatic
+    // check drops, about one in ten held for validation by the seeded hash.
+    let dropped = v["dropped_by_score"].as_array().unwrap().len();
+    assert!(dropped < 30, "{dropped} dropped");
+    assert_eq!(train.len() + valid.len() + dropped, 300);
     assert!((15..=45).contains(&valid.len()), "{} valid", valid.len());
     for f in ["train.jsonl", "valid.jsonl", "manifest.json"] {
         assert_eq!(mode(&set.join(f)), 0o600, "{f}");
@@ -1280,10 +1290,19 @@ fn the_chat_dataset_files_are_private_and_split() {
     }
     let shipped =
         super::sets::parse_train_guides(super::sets::TRAIN_GUIDES, "g").unwrap();
-    let absent = shipped.iter().filter(|g| g.kind == "absent").count();
-    assert_eq!(v["items"], 300);
-    assert_eq!(v["guides"], (shipped.len() - absent) as u64);
-    assert_eq!(v["absent"], absent as u64);
+    let shipped_absent = shipped.iter().filter(|g| g.kind == "absent").count();
+    assert_eq!(v["items"], (300 - dropped) as u64);
+    let absent = v["absent"].as_u64().unwrap() as usize;
+    assert!(absent <= shipped_absent && absent + 10 >= shipped_absent, "{absent}");
+    assert!(v["guides"].as_u64().unwrap() as usize <= shipped.len() - shipped_absent);
+    assert_eq!(
+        v["keys"].as_u64().unwrap() + v["guides"].as_u64().unwrap() + absent as u64,
+        (300 - dropped) as u64
+    );
+    // No answerable line refuses (--no-refuse-answerable, the default).
+    assert_eq!(v["refusal_targets"], 0, "{}", v["refusal_targets"]);
+    assert_eq!(v["kept_missing"], 0);
+    assert_eq!(v["refuse_answerable"], false);
     // The counts design 6 asks for: answerable retrieved / injected / kept
     // missing, absent, the embedder - in the manifest, the JSON and the
     // summary line that leads the text.
@@ -1294,24 +1313,25 @@ fn the_chat_dataset_files_are_private_and_split() {
         v["injected"].as_u64().unwrap(),
         v["kept_missing"].as_u64().unwrap(),
     );
-    assert_eq!(v["answerable"], 300 - absent as u64);
-    assert_eq!(r + i + k, 300 - absent as u64);
-    assert_eq!(i + k, v["answer_misses"].as_u64().unwrap());
+    let answerable = (300 - dropped - absent) as u64;
+    assert_eq!(v["answerable"], answerable);
+    assert_eq!(r + i + k, answerable);
+    // The misses are counted before the check drops a line.
+    assert!(i + k <= v["answer_misses"].as_u64().unwrap());
     let section_misses = v["section_misses"].as_u64().unwrap();
     // Every answer miss but a keyed one whose section was packed is a
     // section miss too; a section miss whose keys all came is not one.
     assert!(v["keys_elsewhere"].as_u64().unwrap() <= section_misses);
-    assert_eq!(v["keep_miss"], super::dataset_chat::KEEP_MISS);
+    assert_eq!(v["keep_miss"], 0.0);
     assert_eq!(v["embedder"], "ollama:nomic-embed-text");
     assert_eq!(v["retrieval"]["questions"], "queries");
     assert_eq!(v["retrieval"]["live_tunables"], true);
     assert_eq!(v["retrieval"]["live_index"], false);
     let summary = format!(
-        "answerable {} (retrieved {r}, injected {i}, kept missing {k}; {} answer misses ({section_misses} section \
-         misses), keep-miss 0.1); absent {absent}; embedder \
+        "answerable {answerable} (retrieved {r}, injected {i}, kept missing {k}; {} answer misses ({section_misses} section \
+         misses), keep-miss 0); absent {absent}; embedder \
          ollama:nomic-embed-text",
-        300 - absent,
-        i + k
+        v["answer_misses"]
     );
     assert_eq!(v["summary"], summary.as_str());
     for key in [

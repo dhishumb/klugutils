@@ -231,22 +231,36 @@ fn the_local_skip_rule_names_its_reason() {
     use crate::draft_prompt::*;
     let cfg = kludge_config::LocalLlmConfig::default();
     let big = ChangeSize { lines: 412, files: 9 };
-    assert_eq!(
-        local_skip_reason(Some(big), "sys", "p", &cfg).as_deref(),
-        Some("412 distinct lines > 300 for local")
-    );
-    assert_eq!(local_skip_reason(Some(ChangeSize { lines: 300, files: 1 }), "s", "p", &cfg), None);
-    let long = "x".repeat(10_400);
-    assert_eq!(
-        local_skip_reason(None, "", &long, &cfg).as_deref(),
-        Some("prompt ~2600 tokens > 2500 for local")
-    );
+    assert_eq!(local_skip_reason(Some(big), &cfg).as_deref(), Some("412 lines > 400 local"));
+    assert_eq!(local_skip_reason(Some(ChangeSize { lines: 400, files: 1 }), &cfg), None);
+    assert_eq!(local_skip_reason(None, &cfg), None, "an approval has no size");
     let off = kludge_config::LocalLlmConfig {
-        max_changed_lines: 0,
-        max_prompt_tokens: 0,
+        max_change_lines: 0,
         ..cfg
     };
-    assert_eq!(local_skip_reason(Some(big), "", &long, &off), None, "0 = no limit");
+    assert_eq!(local_skip_reason(Some(big), &off), None, "0 = no limit");
+}
+
+#[test]
+fn the_buckets_and_what_the_size_leaves_out() {
+    use crate::draft_prompt::*;
+    assert_eq!(size_bucket(150, 400), SizeBucket::Small);
+    assert_eq!(size_bucket(151, 400), SizeBucket::Mid);
+    assert_eq!(size_bucket(400, 400), SizeBucket::Mid);
+    assert_eq!(size_bucket(401, 400), SizeBucket::Large);
+    assert_eq!(size_bucket(9_000, 0), SizeBucket::Mid, "0 = no limit");
+    assert_eq!(SizeBucket::Large.word(), "large");
+    // A secret file's hunks, a minified file and a source map are not
+    // counted; the source file is.
+    let hunk = |p: &str, n: usize| {
+        let mut d = format!("diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -0,0 +1,{n} @@\n");
+        for i in 0..n {
+            d.push_str(&format!("+{p} line {i}\n"));
+        }
+        d
+    };
+    let diff = [hunk("src/a.rs", 3), hunk(".env", 50), hunk("dist/app.min.js", 40), hunk("dist/app.js.map", 30)].concat();
+    assert_eq!(change_size(&diff), ChangeSize { lines: 3, files: 1 });
 }
 
 mod walk {
@@ -305,11 +319,23 @@ mod walk {
             general: "GENERAL prompt".into(),
             local: "the tether".into(),
             size: Some(crate::draft_prompt::ChangeSize { lines, files: 1 }),
+            label: "commit",
+            ground: None,
         }
     }
 
     /// Run the walk; every message it sent, the deltas joined.
     fn walk(holders: Vec<AgentConfig>, p: DraftPrompts, rescue: &str) -> (Vec<String>, String) {
+        walk_with(holders, p, rescue, LocalLlmConfig::default())
+    }
+
+    /// [`walk`] under `local` (`[router.local]`: the limit, the guard).
+    fn walk_with(
+        holders: Vec<AgentConfig>,
+        p: DraftPrompts,
+        rescue: &str,
+        local: LocalLlmConfig,
+    ) -> (Vec<String>, String) {
         // The tiny model's window is 256 tokens: a reply of the default
         // 512 would leave no room for any prompt (6.3's exact check
         // refuses a prompt over `window - max_tokens`). Every test here
@@ -331,7 +357,7 @@ mod walk {
             p,
             "SYSTEM",
             holders,
-            LocalLlmConfig::default(),
+            local,
             rescue.into(),
             "rescue-model".into(),
             tx,
@@ -379,7 +405,7 @@ mod walk {
         let (notices, text) = walk(holders, prompts(412), &rescue);
         assert_eq!(
             notices,
-            ["drafting via copilot (412 distinct lines > 300 for local)"]
+            ["commit: copilot (412 lines > 400 local)"]
         );
         assert!(text.contains("GENERAL"), "{text:?}");
         assert!(!hit.load(std::sync::atomic::Ordering::SeqCst));
@@ -394,6 +420,102 @@ mod walk {
         assert!(notices.is_empty(), "{notices:?}");
         assert!(!text.is_empty(), "the tiny model drafted");
         assert!(!text.contains("RESCUED"));
+        assert!(!hit.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// An echo agent the walk treats as the local model
+    /// (`KLUDGE_TEST_AS_LOCAL`): no model needed, it echoes its prompt.
+    fn fake_local(name: &str) -> AgentConfig {
+        let mut a = agent(name, "echo", None);
+        a.env.insert("KLUDGE_TEST_AS_LOCAL".into(), "1".into());
+        a.env.insert("KLUDGE_ECHO_DELAY_MS".into(), "0".into());
+        a.roles = vec!["commit".into(), "pr_comment".into()];
+        a
+    }
+
+    fn frontier(name: &str) -> AgentConfig {
+        let mut a = agent(name, "echo", None);
+        a.env.insert("KLUDGE_ECHO_DELAY_MS".into(), "0".into());
+        a.roles = vec!["commit".into(), "pr_comment".into()];
+        a
+    }
+
+    const DIFF: &str = "diff --git a/src/app.rs b/src/app.rs\n--- a/src/app.rs\n+++ b/src/app.rs\n@@ -1 +1 @@\n-fn main() {}\n+fn main() { run_once(); }\n";
+
+    /// A PR draft's prompts: the local holder echoes `local`, the frontier
+    /// `general`; grounded against [`DIFF`].
+    fn pr_prompts(local: &str, lines: usize) -> DraftPrompts {
+        DraftPrompts {
+            general: "FRONTIER prompt".into(),
+            local: local.into(),
+            size: Some(crate::draft_prompt::ChangeSize { lines, files: 1 }),
+            label: "pr",
+            ground: Some((DIFF.into(), " src/app.rs | 2 +-".into())),
+        }
+    }
+
+    /// `max_change_lines` routes: a local holder drafts a change at the
+    /// limit, the frontier one past it (the status line names who and
+    /// why), and the same limit holds for commits.
+    #[test]
+    fn max_change_lines_routes_local_then_the_frontier() {
+        let (rescue, hit) = fake_ollama("RESCUED");
+        let holders = || vec![fake_local("local"), frontier("copilot")];
+        let (notices, text) = walk(holders(), pr_prompts("the change calls run_once() in src/app.rs", 400), &rescue);
+        assert!(notices.is_empty(), "{notices:?}");
+        assert!(text.contains("run_once() in src/app.rs") && !text.contains("FRONTIER"), "{text:?}");
+        let (notices, text) = walk(holders(), pr_prompts("local", 412), &rescue);
+        assert_eq!(notices, ["pr: copilot (412 lines > 400 local)"]);
+        assert!(text.contains("FRONTIER"), "{text:?}");
+        let tight = LocalLlmConfig {
+            max_change_lines: 100,
+            ..LocalLlmConfig::default()
+        };
+        let (notices, _) = walk_with(holders(), prompts(150), &rescue, tight);
+        assert_eq!(notices, ["commit: copilot (150 lines > 100 local)"]);
+        assert!(!hit.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// `pr_guard`: a local draft naming a file and a function the diff
+    /// lacks is not shown - the frontier drafts it, the status line says
+    /// why; a grounded one is shown as it is; with the guard off, or no
+    /// holder after the local one, the local draft is shown (the latter
+    /// with a warning naming the references).
+    #[test]
+    fn the_pr_guard_redrafts_an_ungrounded_local_draft_once() {
+        let (rescue, hit) = fake_ollama("RESCUED");
+        let holders = || vec![fake_local("local"), frontier("copilot")];
+        let bad = "adds retry_backoff() to src/net/client.rs";
+        let (notices, text) = walk(holders(), pr_prompts(bad, 20), &rescue);
+        assert_eq!(
+            notices,
+            ["pr: copilot (local draft named retry_backoff, src/net/client.rs - not in the diff)"]
+        );
+        assert!(text.contains("FRONTIER") && !text.contains("retry_backoff"), "{text:?}");
+        // Grounded: the local draft stands.
+        let good = "calls run_once() from main in src/app.rs";
+        let (notices, text) = walk(holders(), pr_prompts(good, 20), &rescue);
+        assert!(notices.is_empty(), "{notices:?}");
+        assert!(text.contains(good) && !text.contains("FRONTIER"), "{text:?}");
+        // The guard off: raw local drafts.
+        let off = LocalLlmConfig {
+            pr_guard: false,
+            ..LocalLlmConfig::default()
+        };
+        let (notices, text) = walk_with(holders(), pr_prompts(bad, 20), &rescue, off);
+        assert!(notices.is_empty() && text.contains(bad), "{notices:?} {text:?}");
+        // No holder after the local one: shown, with the warning.
+        let (notices, text) = walk(vec![fake_local("local")], pr_prompts(bad, 20), &rescue);
+        assert_eq!(
+            notices,
+            ["pr: local's draft names retry_backoff, src/net/client.rs - not in the diff, check it"]
+        );
+        assert!(text.contains(bad), "{text:?}");
+        // A commit draft is never guarded.
+        let mut commit = prompts(10);
+        commit.local = bad.into();
+        let (notices, text) = walk(holders(), commit, &rescue);
+        assert!(notices.is_empty() && text.contains(bad), "{notices:?} {text:?}");
         assert!(!hit.load(std::sync::atomic::Ordering::SeqCst));
     }
 

@@ -40,6 +40,7 @@ mod conflict;
 #[cfg(test)]
 mod conflict_tests;
 pub mod draft_prompt;
+pub mod grounding;
 mod error_view;
 #[cfg(test)]
 mod error_view_tests;
@@ -2744,6 +2745,8 @@ impl GitTab {
                         general: p.clone(),
                         local: p,
                         size: (!input.no_range).then(|| draft_prompt::change_size(&input.diff)),
+                        label: "pr",
+                        ground: (!input.no_range).then(|| (input.diff.clone(), input.stat.clone())),
                     }
                 }
                 Err(e) => {
@@ -9223,11 +9226,16 @@ mod dlog_tests {
 
 /// A draft's user prompts: `general` for every role holder but a local
 /// one, `local` for those (the commit draft's local budget), and the
-/// change's size for the local holder's limits (`None`: no diff).
+/// change's size for the local holder's limit (`None`: no diff). `label`
+/// heads the status line a skip writes (`commit` / `pr`); `ground` is the
+/// diff and `--stat` a PR draft's references are checked against
+/// (`[router.local] pr_guard`; `None`: no guard - commits, approvals).
 struct DraftPrompts {
     general: String,
     local: String,
     size: Option<ChangeSize>,
+    label: &'static str,
+    ground: Option<(String, String)>,
 }
 
 impl DraftPrompts {
@@ -9237,12 +9245,22 @@ impl DraftPrompts {
             general: p.clone(),
             local: p,
             size: None,
+            label: "pr",
+            ground: None,
         }
     }
 }
 
-/// The agent kind of the in-process model, which the size limits apply to.
+/// The agent kind of the in-process model, which the size limit and the
+/// PR guard apply to.
 const LOCAL_KIND: &str = "local";
+
+/// A holder the size limit and the PR guard treat as the local model:
+/// `kind = "local"` (tests: an echo agent with `env.KLUDGE_TEST_AS_LOCAL`,
+/// so the walk is driven without a model).
+fn is_local_holder(cfg: &kludge_config::AgentConfig) -> bool {
+    cfg.kind == LOCAL_KIND || (cfg!(test) && cfg.env.contains_key("KLUDGE_TEST_AS_LOCAL"))
+}
 
 /// The body modal's first status: the first holder of the role (`drafting
 /// via copilot (acp)...`), or the ollama rescue when nobody holds it.
@@ -9254,12 +9272,48 @@ fn drafting_label(holders: &[kludge_config::AgentConfig], fallback_model: &str) 
     }
 }
 
+/// At most this many ungrounded references are named in a status line.
+const GUARD_NAMED: usize = 4;
+
+/// `a, b, c` (and `+N more` past [`GUARD_NAMED`]).
+fn named_refs(refs: &[String]) -> String {
+    let mut s = refs.iter().take(GUARD_NAMED).cloned().collect::<Vec<_>>().join(", ");
+    if refs.len() > GUARD_NAMED {
+        s.push_str(&format!(" +{} more", refs.len() - GUARD_NAMED));
+    }
+    s
+}
+
+/// One holder's draft collected without showing it (the PR guard's
+/// local try): the text, or the reason it produced none.
+async fn draft_hidden(
+    cfg: &kludge_config::AgentConfig,
+    system: &str,
+    prompt: &str,
+    ctx: &SessionCtx,
+) -> Result<String, String> {
+    let (tx, rx) = mpsc::channel();
+    try_primary_agent(cfg, system, prompt, &tx, ctx).await?;
+    let mut text = String::new();
+    while let Ok(m) = rx.try_recv() {
+        if let DraftMsg::Delta(d) = m {
+            text.push_str(&d);
+        }
+    }
+    Ok(text)
+}
+
 /// Draft through the role's holders in config order (`Config::
 /// agents_with_role`): each in turn until one produces text, the ollama
-/// rescue only when every holder produced nothing. A `local` holder that
-/// another holder follows is passed over for a change past `[router.local]
-/// max_changed_lines` / `max_prompt_tokens`; the notice says why
-/// (`drafting via copilot (412 distinct lines > 300 for local)`).
+/// rescue only when every holder produced nothing. A local holder that
+/// another holder follows is passed over for a change past
+/// `[router.local] max_change_lines`; the status line names who drafts and
+/// why (`pr: copilot (412 lines > 400 local)`). With `pr_guard` and a
+/// PR draft (`prompts.ground`), a local draft naming a file or identifier
+/// the diff and its stat lack ([`draft_prompt::pr_grounded`]) is not shown:
+/// the next holder drafts once more (`pr: copilot (local draft named
+/// src/x.rs - not in the diff)`); with none after it the local draft is
+/// shown with a warning naming them.
 #[allow(clippy::too_many_arguments)]
 async fn run_body_draft(
     prompts: DraftPrompts,
@@ -9280,23 +9334,57 @@ async fn run_body_draft(
             prompts.size
         ),
     );
+    let label = prompts.label;
     let mut skipped: Option<String> = None;
     for (i, cfg) in holders.iter().enumerate() {
         let name = cfg.name.clone();
         let next = holders.get(i + 1).map(|c| c.name.clone());
-        let is_local = cfg.kind == LOCAL_KIND;
+        let is_local = is_local_holder(cfg);
         let prompt = if is_local { &prompts.local } else { &prompts.general };
         if is_local && next.is_some() {
-            if let Some(why) = draft_prompt::local_skip_reason(prompts.size, system, prompt, &local) {
+            if let Some(why) = draft_prompt::local_skip_reason(prompts.size, &local) {
                 dlog("run_body_draft", format!("skipping {name}: {why}"));
                 skipped = Some(why);
                 continue;
             }
         }
         if let Some(why) = skipped.take() {
-            let _ = tx.send(DraftMsg::Notice(format!("drafting via {name} ({why})")));
+            let _ = tx.send(DraftMsg::Notice(format!("{label}: {name} ({why})")));
         }
         dlog("run_body_draft", format!("trying {name}"));
+        let guarded = is_local && local.pr_guard && prompts.ground.is_some();
+        if guarded {
+            let (diff, stat) = prompts.ground.as_ref().map(|(d, s)| (d.as_str(), s.as_str())).unwrap_or(("", ""));
+            match draft_hidden(cfg, system, prompt, &ctx).await {
+                Ok(text) => {
+                    let ungrounded = draft_prompt::pr_grounded(&text, diff, stat);
+                    if ungrounded.is_empty() || next.is_none() {
+                        if !ungrounded.is_empty() {
+                            let _ = tx.send(DraftMsg::Notice(format!(
+                                "{label}: {name}'s draft names {} - not in the diff, check it",
+                                named_refs(&ungrounded)
+                            )));
+                        }
+                        dlog("run_body_draft", format!("{name} ok ({} ungrounded)", ungrounded.len()));
+                        let _ = tx.send(DraftMsg::Delta(text));
+                        let _ = tx.send(DraftMsg::Done);
+                        return;
+                    }
+                    dlog("run_body_draft", format!("{name}: ungrounded {ungrounded:?}"));
+                    skipped = Some(format!("{name} draft named {} - not in the diff", named_refs(&ungrounded)));
+                    continue;
+                }
+                Err(reason) => {
+                    dlog("run_body_draft", format!("{name} failed: {reason}"));
+                    let then = match &next {
+                        Some(n) => format!("trying {n}"),
+                        None => "falling back to ollama".to_string(),
+                    };
+                    let _ = tx.send(DraftMsg::Notice(format!("{name} failed ({reason}) - {then}")));
+                    continue;
+                }
+            }
+        }
         match try_primary_agent(cfg, system, prompt, &tx, &ctx).await {
             Ok(()) => {
                 dlog("run_body_draft", format!("{name} ok"));
@@ -9807,6 +9895,8 @@ async fn build_commit_prompts(repo: &PathBuf, local_budget: DiffBudget) -> Resul
         general: draft_prompt::commit_user_prompt(&stat, &diff, DiffBudget::COPILOT),
         local: draft_prompt::commit_user_prompt(&stat, &diff, local_budget),
         size: Some(draft_prompt::change_size(&diff)),
+        label: "commit",
+        ground: None,
     })
 }
 
@@ -9915,6 +10005,8 @@ async fn build_pr_comment_prompts(repo: &PathBuf, number: u64) -> Result<DraftPr
         general: p.clone(),
         local: p,
         size: Some(draft_prompt::change_size(&diff)),
+        label: "pr",
+        ground: Some((diff, String::new())),
     })
 }
 

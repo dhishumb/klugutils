@@ -2219,7 +2219,7 @@ also checks each code source's `root` and its place after `ref`); `kludge_storag
     message without `Co-Authored-By:` / `Signed-off-by:` / `Change-Id:`.
     Skipped and counted: merge, root commit, another author (`git config
     user.email`), `wip` / `fixup!` / `squash!` / `Merge` subjects, under 10
-    characters, only secret paths, over `max_changed_lines`, prompt over
+    characters, only secret paths, over `max_change_lines`, prompt over
     `--max-chars` (never re-truncated). The newest `--holdout` kept commits
     -> `eval.jsonl` (with `commit` and `repo`), the rest 90/10 by a seeded
     sha256 into `train` / `valid`; `manifest.json` (counts, skips by
@@ -2311,6 +2311,60 @@ also checks each code source's `root` and its place after `ref`); `kludge_storag
     `the_dataset_index_leaves_the_training_questions_out`,
     `a_key_carried_by_a_neighbour_is_not_a_miss`,
     `a_binding_with_backticks_in_its_description_gives_no_key_item`.
+  - **v4 (`docs/plans/local-model-v4.md`, pass 1).**
+    - `score.rs`: `score_help(answer, gold, source_text, fixed_prompt,
+      absent) -> Label` (`correct` / `wrong_key` / `invented` /
+      `refused`; `score_help_with(.., required, ..)` takes the item's
+      `required` keys - `ChatItem::required`, `"required": [...]` in the
+      set, each checked a whole key of the gold by `sets::required`, none
+      on an absent item - and requires only those, the gold's other keys
+      still grounded; `None`: every gold key): keys are backticked spans after `norm` (the leader as
+      `space`, named keys lower case, `Return` = `enter`, `Ctrl+R` = `C-r` =
+      `ctrl+r`, `S-Tab` = `shift+tab`; a letter keeps its case), `s/u`
+      alternatives either key; grounded = a whole key (`has_key`) of the
+      source text, the fixed prompt or the gold answer's own keys; an
+      absent item is correct only as the refusal. `eval --set chat | tools
+      | absent` (`TOOLS_EVAL` / `ABSENT_EVAL` shipped; `--items` another)
+      labels every draft (`label` in the JSON, `summary.<agent>.labels`
+      per kind and `all`, `label_table` first in the text);
+      `eval_chat::source_text` is the section's parts with their headings.
+    - `dataset --set chat`: `refuse_answerable` (`--refuse-answerable`, or
+      a `--keep-miss` given; default off: keep-miss 0), `--absent-train`
+      (`absent_items`: the refusal, the real excerpts, `kind
+      absent_train`), the tools (`[[chat.help_docs]]` of the run's config:
+      `dataset_index_with`, `compact_system_prompt_for`, `TOOLS_TRAIN` /
+      `--tools-train`, `tools_items` - a tool not configured skipped and
+      counted), ids (`Raw::id`: the file's, else `derived_id("k"|"g", q)`),
+      `--emit-prompts` (`prompt_line`), `--gold` (`parse_gold`, `finish`:
+      `keys_grounded` against the line's excerpts + fixed prompt, else
+      refused and logged; then every line not `correct` under
+      `score_help(target, "", excerpts, system, is_refusal)` dropped -
+      `dropped_by_score`). `build_with(&Opts)`; `build(...)` is the
+      kludge-only test wrapper. Every file item is refused near any eval
+      question (`sets::all_eval_questions`: chat, tools, absent).
+    - `dataset_pr.rs` (`--set pr`): `release_ranges` (`release_pairs` of
+      `version_tags`; target `changelog_section` at the tag, masked),
+      `commit_ranges` (`cut_ranges`, first-parent), `items_of` (both kinds
+      through `draft_prompt::{pr_gather, pr_description_prompt,
+      pr_comment_user_prompt}`, masked; `change_size` / `size_bucket`),
+      `choose_eval` (per bucket the newest, round-robin by repo, no shared
+      commit; `--eval-ranges` pins them), train minus overlapping ranges,
+      large -> `large.jsonl`; catches: `fixes` (subjects with `fix`, the
+      blamed writers of every old-side hunk, `old_hunks` /
+      `hunk_function` / `blame_commits`) -> `find_catches` (after the
+      head, within `--catch-releases` tags); `--emit-prompts` / `--gold`
+      (refused when `pr_grounded`). Files: `train`, `valid`, `eval`
+      (range, bucket, catches, reference), `eval-ranges`, `large`,
+      `manifest`.
+    - `eval_pr.rs` (`eval --set pr`): items from `--data` / the newest
+      `*-pr` dataset's `eval.jsonl` or `--items <ranges>`, rebuilt by
+      `items_of`; agents through `draft_once`, `reference` from `--gold`;
+      per agent and bucket `grounding` (share with no `pr_grounded`
+      reference, the references counted) and catches
+      (`review_catches`: the file and a subject word or the function).
+    - Tests: `slm_cmd::tests_v4` (fixture repos with tags and a fix, the
+      fixture tool `ply`, echo agents; `every_shipped_eval_items_gold_scores_correct`
+      over all 120 shipped help eval items).
   - The sets (`sets.rs`): `docs/slm/{chat-eval,tests-eval,chat-train-
     guides}.jsonl` read in with `include_str!`; formats and the source
     forms in its module docs; every line checked (kinds, unique ids,

@@ -6,6 +6,45 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Local model v4, pass 1 (docs/plans/local-model-v4.md): the data and the
+measurements; no new model yet.
+
+- **Help is scored automatically.** `kludge slm eval --set chat | tools |
+  absent` gives every answer one label - `correct`, `wrong_key`,
+  `invented`, `refused` - against the item's gold answer, its source
+  section and the fixed prompt (key notation normalised: `<leader> f` =
+  `Space f`), per agent and per tool, in the table and the eval JSON.
+  Every answerable eval item lists its `required` keys (the ones that
+  answer the question); the gold's other keys are optional. The blind
+  sheet stays, second. 20 new kludge eval items (60 now) and 24 new
+  tool items (60).
+- **The chat training set never teaches an answerable question to
+  refuse** (`--no-refuse-answerable`, the default). New: `--absent-train
+  <file>` (80 shipped questions about features no tool has, trained to
+  the refusal), the tools' 300 train items (`docs/slm/chat-train-tools.jsonl`,
+  with `[[chat.help_docs]]`), `--emit-prompts` / `--gold` for gold answers
+  written from the exact prompts, and a line whose target fails the
+  automatic check against its own excerpts is never written.
+- **A GitHub-comments set.** `kludge slm dataset --set pr` builds PR
+  descriptions and review comments with the Git tab's own prompt builders
+  over release ranges (the CHANGELOG section as the target) and 3-15
+  commit ranges, bucketed small / mid / large, eval held out per bucket
+  and never overlapping train, later fix commits recorded as catches.
+  `kludge slm eval --set pr` measures grounding (files and identifiers
+  the diff lacks), catches and the blind rating, with the Opus reference
+  as the `reference` agent.
+- **Routing for drafts.** `[router.local] max_change_lines` (400; reads
+  the old `max_changed_lines`) replaces the 300 lines / 2500 tokens rule:
+  above it the local holder of `commit` / `pr_comment` is passed over for
+  the next, and the status line says who and why (`pr: copilot (412 lines
+  > 400 local)`). Changed lines are counted with secret files withheld and
+  lock / generated files left out. `[router.local] pr_guard` (on): a local
+  PR draft naming a file or identifier the diff lacks is drafted once
+  more by the next holder.
+- `scripts/slm/build-model.sh` mixes the sources with `--mix
+  chat=..,commits=..,pr=..,absent=..` (`mix-data.py`) and trains 800
+  iterations by default.
+
 ## [7.1.1] — 2026-11-05
 
 Upgrading: `git fetch --tags && git checkout v7.1.1 && ./scripts/install.sh --upgrade` (a patch; the server restarts as in 7.1.0, after it asks).

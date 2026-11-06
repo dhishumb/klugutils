@@ -10,7 +10,7 @@
 //! Skipped and counted: merges, root commits, other authors (`git config
 //! user.email`, or `--author`), `wip` / `fixup!` / `squash!` / `Merge`
 //! subjects, messages under 10 characters, commits that only touch secret
-//! paths, changes past `[router.local] max_changed_lines` (the local model
+//! paths, changes past `[router.local] max_change_lines` (the local model
 //! is never sent those) and prompts over `--max-chars` (skipped, never
 //! re-truncated). The newest `--holdout` kept commits across repos go to
 //! `eval.jsonl`; the rest split 90/10 into `train` / `valid` by a seeded
@@ -28,7 +28,8 @@ use crate::cli_out::{Args, Out, Usage, table};
 /// `slm dataset`'s flags.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct DatasetArgs {
-    /// `commits` (the default) or `chat` (`dataset_chat.rs`).
+    /// `commits` (the default), `chat` (`dataset_chat.rs`) or `pr`
+    /// (`dataset_pr.rs`).
     pub set: String,
     /// `--set chat`: how many items in all.
     pub n: usize,
@@ -50,19 +51,69 @@ pub(crate) struct DatasetArgs {
     /// the question index the dataset retrieves with - `queries` leaves
     /// the training questions out of it, `all` is the live index's.
     pub questions: super::dataset_chat::Questions,
+    /// `--set chat`: v3's rule (`--refuse-answerable`, or a `--keep-miss`
+    /// given): a share of the answerable misses keeps the refusal. Off by
+    /// default (`--no-refuse-answerable`): an answerable item never gets it.
+    pub refuse_answerable: bool,
+    /// `--set chat --absent-train <file>`: questions about features no tool
+    /// has, answered with the refusal over their real excerpts.
+    pub absent_train: Option<PathBuf>,
+    /// `--set chat --tools-train <file>`: the tools' train items (default:
+    /// the shipped `docs/slm/chat-train-tools.jsonl`, when the config names
+    /// tools).
+    pub tools_train: Option<PathBuf>,
+    /// `--set chat|pr --gold <file>`: `{id, answer}` lines that replace
+    /// targets.
+    pub gold: Option<PathBuf>,
+    /// `--set chat|pr --emit-prompts <file>`: `{id, system, user, ...}` per
+    /// item, the prompts gold answers are written from.
+    pub emit_prompts: Option<PathBuf>,
+    /// `--set pr`: release ranges (`vPREV..vX`, the CHANGELOG section the
+    /// description target) as well as commit ranges (`--no-releases`: off).
+    pub from_releases: bool,
+    /// `--set pr --catch-releases 3`: how many releases after a range its
+    /// later fix commits are looked for in.
+    pub catch_releases: usize,
+    /// `--set pr --eval-ranges <file>`: the eval ranges pinned (a dataset's
+    /// `eval-ranges.jsonl`, `docs/slm/pr-eval-ranges.jsonl`).
+    pub eval_ranges: Option<PathBuf>,
 }
 
 pub(super) fn parse(a: &mut Args) -> Result<DatasetArgs, Usage> {
     let set = a.value(&["--set"])?.unwrap_or_else(|| "commits".into());
-    if !matches!(set.as_str(), "commits" | "chat") {
-        return Err(Usage(format!("--set: `{set}` is not commits or chat")));
+    if !matches!(set.as_str(), "commits" | "chat" | "pr") {
+        return Err(Usage(format!("--set: `{set}` is not commits, chat or pr")));
     }
     let repos: Vec<PathBuf> = a.values(&["--repo"])?.into_iter().map(PathBuf::from).collect();
     let all = a.flag(&["--all"]);
-    if set == "commits" && repos.is_empty() && !all {
+    if set != "chat" && repos.is_empty() && !all {
         return Err(Usage("name a repo (--repo <root>) or --all".into()));
     }
+    let refuse = a.flag(&["--refuse-answerable"]);
+    let no_refuse = a.flag(&["--no-refuse-answerable"]);
+    let keep_given = a.value(&["--keep-miss"])?;
+    if no_refuse && (refuse || keep_given.is_some()) {
+        return Err(Usage(
+            "--no-refuse-answerable (the default) takes neither --refuse-answerable nor --keep-miss".into(),
+        ));
+    }
+    let holdout = a.value(&["--holdout"])?;
+    let holdout = match holdout {
+        None => if set == "pr" { super::dataset_pr::EVAL_PER_BUCKET } else { 30 },
+        Some(v) => v
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| Usage(format!("--holdout: `{v}` is not a number")))?,
+    };
     Ok(DatasetArgs {
+        refuse_answerable: refuse || keep_given.is_some(),
+        absent_train: a.value(&["--absent-train"])?.map(PathBuf::from),
+        tools_train: a.value(&["--tools-train"])?.map(PathBuf::from),
+        gold: a.value(&["--gold"])?.map(PathBuf::from),
+        emit_prompts: a.value(&["--emit-prompts"])?.map(PathBuf::from),
+        from_releases: !a.flag(&["--no-releases"]),
+        catch_releases: a.number(&["--catch-releases"], super::dataset_pr::CATCH_RELEASES)?,
+        eval_ranges: a.value(&["--eval-ranges"])?.map(PathBuf::from),
         n: a.number(&["--n", "-n"], 400)?,
         guides: a.value(&["--guides"])?.map(PathBuf::from),
         set,
@@ -70,10 +121,10 @@ pub(super) fn parse(a: &mut Args) -> Result<DatasetArgs, Usage> {
         all,
         since: a.value(&["--since"])?,
         author: a.value(&["--author"])?,
-        holdout: a.number(&["--holdout"], 30)?,
+        holdout,
         max_chars: a.number(&["--max-chars"], 12_000)?,
         seed: a.number(&["--seed"], 7)? as u64,
-        keep_miss: match a.value(&["--keep-miss"])? {
+        keep_miss: match keep_given {
             None => super::dataset_chat::KEEP_MISS,
             Some(v) => match v.trim().parse::<f64>() {
                 Ok(f) if (0.0..=1.0).contains(&f) => f,
@@ -231,7 +282,7 @@ pub(crate) fn collect(
                 bump(&mut b.skips, "only secret paths changed");
                 continue;
             }
-            if local.max_changed_lines > 0 && change_size(&diff).lines > local.max_changed_lines {
+            if local.max_change_lines > 0 && change_size(&diff).lines > local.max_change_lines {
                 bump(&mut b.skips, "over the local size limit");
                 continue;
             }
@@ -326,7 +377,7 @@ pub(crate) fn write(out: &Path, b: Built, args: &DatasetArgs, local: &kludge_con
         "seed": args.seed,
         "max_chars": args.max_chars,
         "commit_budget": local.commit_budget,
-        "max_changed_lines": local.max_changed_lines,
+        "max_change_lines": local.max_change_lines,
         "prompt_chars_p50": percentile(&lens, 50.0),
         "prompt_chars_p95": percentile(&lens, 95.0),
         "system_prompt_sha256": format!("{:x}", Sha256::digest(COMMIT_SYSTEM_PROMPT.as_bytes())),
@@ -380,6 +431,9 @@ pub(crate) fn configured_repos(roots: &[String]) -> Vec<PathBuf> {
 pub(super) fn exec(env: &SlmEnv, a: &DatasetArgs, json: bool) -> Out {
     if a.set == "chat" {
         return super::dataset_chat::exec(env, a, json);
+    }
+    if a.set == "pr" {
+        return super::dataset_pr::exec(env, a, json);
     }
     let started = std::time::Instant::now();
     let mut repos = a.repos.clone();
