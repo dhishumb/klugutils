@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.2.0] — 2026-11-06
+
 ### Added
 
 - **`ply focus-pane <id> [--session S] [--title T] [--no-window] [--json]`.**
