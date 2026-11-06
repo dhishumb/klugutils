@@ -152,10 +152,13 @@ ERMINE_BUNDLE=. ./scripts/install.sh --upgrade
 ermine --version          # -> ermine ${VERSION}
 ```
 
-A running Ermine need not be quit first: `--upgrade` saves its windows (session
-`_upgrade`), quits it, installs, and restarts the new version with them, then prints
-`restarted Ermine OLD → ${VERSION} with N windows, M tabs`. Check that line, and that
-`ermine-cli version` names the new version.
+A running Ermine need not be quit first: `--upgrade` proves the new build reads the store
+key (`ermine store unlock`, the Keychain dialogs come here: choose Always Allow), saves the
+running Ermine's windows (session `_upgrade`), quits it, installs, and restarts the new
+version with them, then prints `restarted Ermine OLD → ${VERSION} with N windows, M tabs;
+its store is open`. Check that line, and that `ermine-cli version` names the new version
+and `"store":{"error":null,"state":"open"}`. A new build whose store did not open is rolled
+back to the old one by the installer, which then exits 1.
 
 ## CEF updates
 

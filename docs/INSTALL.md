@@ -107,23 +107,40 @@ trusts what this identity signs, so no other program may sign with it. An identi
 install before 2.0 made is usable by every program: open Keychain Access, find the
 `ermine-codesign` private key, and under Access Control keep only `codesign`.
 
-After installing, the installer reads the store's key once with the new build (`ermine
-store unlock`): without an Apple team ID macOS ties the item to each build, so the first
-read of every new version asks ("Always Allow"), and this puts that dialog at install
-time.
+Before it replaces anything, the installer reads the store's key with the new build
+(`ermine store unlock`), and Chromium's cookie key with it: without an Apple team ID macOS
+ties each item to each build, so the first read of every new version asks, once per item
+(up to two dialogs, "ermine wants to use your confidential information stored in
+dev.dhishumb.ermine": the store key `db-key` and the cookie key `cookies`). Choose Always
+Allow (it asks for your login password); then Ermine's own start never asks. The upgrade
+from 1.x shows none: 2.0 makes both items itself. The browser never shows the store's
+dialog: a build the Keychain does not trust yet opens with history and sessions off and
+says to run `ermine store unlock` in a terminal.
 
 ## Upgrading
 
-Ermine can stay open. When the installed copy is running on your home directory, the
-installer swaps it in one step:
+Ermine can stay open. The installer first stages the new bundle next to the installed one
+(`.Ermine.app.new`) and signs it, then proves the new build reads the store key (above);
+`ermine store unlock` also tries a pending migration (a 1.x history) on an encrypted copy
+and prints what it will move, e.g. `dry run: history.sqlite (5321 visits, 2210 pages), 2
+sessions -> store.db`. If the new build cannot read the key, nothing is replaced and the
+running Ermine keeps running. Otherwise, when the installed copy is running on your home
+directory, the installer swaps it:
 
 1. it asks the running Ermine (over RPC, with its `ermine-cli`) to save every window to
    the session `_upgrade` and quit, and waits for it to exit (15 s at most);
-2. it replaces the bundle;
+2. it moves the old bundle aside (`.Ermine.app.prev`) and the new one in;
 3. it starts the new version detached from the terminal, which reopens the same windows
    where they were, with their tabs, panes, layouts and current tabs, and deletes
    `_upgrade`;
-4. it reports, e.g. `restarted Ermine 1.3.0 → 1.4.0 with 2 windows, 9 tabs`.
+4. it asks the new Ermine whether its store opened, and reports, e.g. `restarted Ermine
+   1.18.2 → 2.0.0 with 2 windows, 9 tabs; its store is open`. If the store did not open
+   (or the new Ermine does not answer within 30 s), it quits the new Ermine, puts the old
+   bundle back, starts the old version on the same windows and stops with an error. The
+   old bundle is deleted once the check passed.
+
+Before a migration moves the plain 1.x files in and deletes them, Ermine keeps them,
+encrypted with the store's key, as `~/.ermine/store.db.pre-2.0.0`.
 
 Private windows are never saved, so they close (the installer says so). Pages reload, so
 form input that was not submitted is lost, as with `:restart`. Window positions and sizes

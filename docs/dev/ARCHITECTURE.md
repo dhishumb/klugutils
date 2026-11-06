@@ -732,7 +732,14 @@ plain `history.sqlite` (`migrate_history`: `sqlcipher_export` into an empty stor
 merge in one transaction; `Step` marks the points a crash may fall between) and session
 files, and reseals the key to the recovery recipient. `store::connect` gives each thread
 its own connection (WAL); the main thread keeps one for sessions (`store::sessions`).
-`store::cli` is `ermine store ...`, run from `handle_cli_flags`.
+`store::cli` is `ermine store ...`, run from `handle_cli_flags`. The browser's first key
+read (`probe_key`) runs before `cef::initialize` with Keychain dialogs off (process-wide,
+so before Chromium reads its cookie key) and a 3 s bound; a key handed across an exec
+(`take_handed_key` first in `main`, `hand_key` in `detach_from_terminal` and
+`cmd_restart`; `ERMINE_KEY_FD` names a pipe only the child keeps) skips it. Before a
+migration `backup_before_migration` writes `store.db.pre-<version>` with the same copy
+`dry_run` (used by `store unlock`) makes and deletes; no backup, no migration.
+`store::state_now` is RPC `version`'s `store`, which `install.sh` checks after a swap.
 
 **History** (`history.rs`): qutebrowser's schema in the store, so a qutebrowser
 `history.sqlite` copied in is migrated. All database work happens on one worker thread;
