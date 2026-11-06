@@ -6,8 +6,8 @@ The one place to check (kept by Pluck's session). The standard is
 | Product | Version | State |
 |---|---|---|
 | Tatami | 1.3.4 | installed here |
-| Issei | 2.0.6 (2.0.5 installed here) | 2.0.6 reads Kludge through its CLI; install at the screen |
-| Pluck | 3.17.3 (3.17.2 installed here) | 3.17.3 shows Issei 2.0.6's Kludge line; install at the screen |
+| Issei | 2.0.6 | installed here (reads Kludge through its CLI: 1 repo) |
+| Pluck | 3.17.3 | installed here |
 | Kludge | 7.2.0 (includes 7.1.1) | installed here (store encrypted) |
 | Ply | 3.0.4 | installed here (state open) |
 | Ermine | 2.0.1 | installed here |
