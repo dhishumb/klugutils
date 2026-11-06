@@ -871,7 +871,10 @@ sleep 0.5
 cli ':frame-focus main' >/dev/null
 cli :frame-focus >/dev/null
 cli :frame-focus >/dev/null
+# Where the two frame-focus went, for the failure message (a second one sent while the
+# first was on its way once read the old focus and went to #same too).
 retry 5 eval_is 'document.activeElement.id' cross
+ff_at=$(cli eval 'document.activeElement.id')
 cli :focus-input >/dev/null
 if retry 5 fnav_is cross active field && retry 5 grep -q '"mode":"insert"' "$fmodes"; then
     cli ':insert-text typed' >/dev/null
@@ -881,11 +884,30 @@ if retry 5 fnav_is cross active field && retry 5 grep -q '"mode":"insert"' "$fmo
         fail "insert-text in the frame: $(cli eval 'JSON.stringify(window.results.cross)')"
     fi
 else
-    fail "gI in the focused frame: $(cli eval 'JSON.stringify(window.results.cross)'); modes: $(tr '\n' ' ' <"$fmodes")"
+    fail "gI in the focused frame (frame-focus reached '$ff_at'): $(cli eval 'JSON.stringify(window.results.cross)'); modes: $(tr '\n' ' ' <"$fmodes")"
 fi
 cli :mode-leave >/dev/null 2>&1
 kill "$fmodes_pid" 2>/dev/null
 cli ':frame-focus main' >/dev/null
+# `]f ]f gI` sent back to back, nothing waited for between them, while a tab loads in the
+# background in the frames' renderer: each frame-focus goes when the one before it has
+# moved the focus, and gI after both (`FocusMoves`); without the turns the second read the
+# focus where it had been and both went to #same (20 of 20 runs).
+cli eval 'document.getElementById("cross").contentWindow.postMessage({blur: true}, "*")' >/dev/null
+retry 5 fnav_is cross active body
+cli ":open -b http://localhost:$pages_port/frame-page.html?name=bg" >/dev/null
+cli :frame-focus >/dev/null
+cli :frame-focus >/dev/null
+cli :focus-input >/dev/null
+if retry 5 fnav_is cross active field; then
+    pass "]f ]f gI back to back: the second frame-focus reaches #cross, gI focuses its field"
+else
+    fail "]f ]f gI back to back: #same $(cli eval 'JSON.stringify(window.results.same)'), #cross $(cli eval 'JSON.stringify(window.results.cross)')"
+fi
+cli :mode-leave >/dev/null 2>&1
+cli ':frame-focus main' >/dev/null
+bg_at=$(cli tabs | grep -n 'name=bg' | cut -d: -f1 | head -n1)
+[[ -n $bg_at ]] && cli ":cmd-run-with-count $bg_at tab-close" >/dev/null 2>&1
 # A hung frame (its renderer busy for 3 s; every frame of localhost shares it) holds hints
 # up by FRAME_WAIT at most: the page's own 7 links are labelled at once.
 cli eval 'document.getElementById("cross").contentWindow.postMessage({hang: 3000}, "*")' >/dev/null
