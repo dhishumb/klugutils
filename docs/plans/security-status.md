@@ -37,3 +37,5 @@ each later install seals itself to the key at its first start.
 4. Later: Pluck's "Move to a new Mac" action.
 
 Home Mac: everything installed 2026-11-05 23:05; the recovery key is next (the user makes it). Work Mac: same order, Kludge 7.2.0.
+
+Home Mac: recovery key created by the user 2026-11-05 23:07 (public half age1grsvc8x…2fnq3); all six products sealed to it (pluck recovery status). Left: Issei 2.0.6, narrowing the old signing keys, the work Mac.
