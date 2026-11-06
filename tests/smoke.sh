@@ -194,6 +194,17 @@ if [[ -s $ERMINE_DIR/store.db && $store_head != "SQLite format 3" && ! -e $ERMIN
 else
     fail "store: head '$store_head', history.sqlite $([[ -e $ERMINE_DIR/history.sqlite ]] && echo left || echo gone), status $store_json"
 fi
+# Before it moved the plain files in, the start kept them, encrypted, as store.db.pre-VERSION
+# (0600); RPC `version` says the store is open (what install.sh checks after an upgrade).
+backup=$(compgen -G "$ERMINE_DIR/store.db.pre-*" | head -n 1)
+backup_mode=$(stat -c %a "$backup" 2>/dev/null)
+store_rpc=$(cli --json call version 2>/dev/null | grep -o '"store":{[^}]*}')
+if [[ -n $backup && $(head -c 15 "$backup") != "SQLite format 3" && $backup_mode == 600 &&
+    $store_rpc == *'"state":"open"'* ]]; then
+    pass "store: $(basename "$backup") kept before the migration (encrypted, $backup_mode); rpc $store_rpc"
+else
+    fail "store: backup '${backup:-none}' mode '$backup_mode', rpc '$store_rpc'"
+fi
 cli ":open -t ermine://history" >/dev/null
 history_links() { [[ $(cli eval "document.querySelectorAll('a[href^=\"https://smoke-fake.invalid/\"]').length" 2>/dev/null) == 3 ]]; }
 if retry 15 history_links; then

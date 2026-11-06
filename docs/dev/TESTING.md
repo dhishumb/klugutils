@@ -186,12 +186,21 @@ A second `ermine URL` with the same `ERMINE_DIR` is forwarded to the running ins
 command, so a whole session can be written on the command line:
 
 ```sh
-ERMINE_DIR=$(mktemp -d) ERMINE_FOREGROUND=1 RUST_LOG=ermine=debug \
+ERMINE_DIR=$(mktemp -d) ERMINE_FOREGROUND=1 ERMINE_NEW_INSTANCE=1 ERMINE_TEST_BACKGROUND=1 \
+ERMINE_TEST_KEY=$(openssl rand -hex 32) RUST_LOG=ermine=debug \
 ./bundle/Ermine.app/Contents/MacOS/ermine https://example.com \
     ':later 2000 open -t https://example.org' \
     ':later 4000 tab-close' \
     ':later 6000 quit'
 ```
+
+On macOS a test instance never touches the login Keychain: `ERMINE_TEST_BACKGROUND=1` (or
+`ERMINE_TEST_MOCK_KEYCHAIN=1`) gives Chromium its mock cookie key instead of a Keychain item
+per scratch profile (and keeps the window behind the app in front), and the store's key
+comes from `ERMINE_TEST_KEY` (64 hex, debug builds) or, for a release build, a throwaway
+keychain file in `ERMINE_TEST_KEYCHAIN` (`security create-keychain`, then put the search
+list back as it was). The real `~/.ermine` takes neither: with one set its store stays
+closed.
 
 Always end a session with a scheduled `quit` (the smoke test keeps `:later 90000 quit` as
 a safety net). Then read the log: `definitive match for ...` for keys, `command line:

@@ -21,6 +21,7 @@ Every change to this list is called out in `CHANGELOG.md`. `tools/check-interfac
 | `store.db` | the encrypted store (2.0): browsing history in qutebrowser's tables and the sessions (below), SQLCipher 4 under a key in the Keychain / Secret Service; unreadable without it | yes |
 | `db-key.age`, `db-key.age.recipient` | the store's key sealed to the recovery key, and the recipient it was sealed to (below) | yes, when a recovery key is set up |
 | `store.db.before-import-<UTC stamp>` | the store `ermine store import` replaced, still encrypted | yes |
+| `store.db.pre-<version>` | before a migration moves plain files into the store, what it moves (and the store's rows), encrypted with the store's key: renamed over `store.db` it is the store as that migration made it; the two newest are kept | yes, before a migration (2.0.0: the 1.x history and sessions) |
 | `sessions/<name>.toml` | a session file (an older Ermine's, or one written by hand): moved into the store, then deleted, at the next start or session command; `_autosave` (`auto_save.session`), `_restart` (`:restart`) and `_upgrade` (`install.sh --upgrade`) are Ermine's names | never (since 2.0) |
 | `quickmarks` | qutebrowser format: one `name url` per line | yes |
 | `bookmarks.toml` | bookmarks with folders (below) | yes |
@@ -280,9 +281,22 @@ promised; `status`'s text is for people.
   db-key.age`, `... the sealed key does not open this store` (exit 1), `... not an age
   secret key (AGE-SECRET-KEY-1...)` (exit 2).
 - `unlock`: reads the key in the foreground, where the Keychain may ask once for a new
-  build, and does what a start does (makes the key, moves a plain history in):
-  `unlocked: this build reads the store key (account A)`; `--json` `{"account","changed"}`.
-  Run headless (neither stdin nor stderr a terminal), the other verbs never show a
+  build, makes it when there is no key and no store, tries the migration of plain files
+  on an encrypted copy, and, unless an Ermine runs on the home directory, does what a
+  start does (a backup, the plain history and session files moved in). On macOS it then
+  reads Chromium's cookie key once, when Chromium made one (it never makes it). Lines:
+  `unlocked: this build reads the store key (account A)`, then `dry run: nothing to move
+  into store.db` or `dry run: WHAT -> store.db, checked on an encrypted copy` (`WHAT` like
+  `history.sqlite (N visits, M pages), K sessions, passwords-never`) followed by `moved:
+  WHAT into store.db (kept before as store.db.pre-VERSION)` or `moved at Ermine's next
+  start (Ermine runs now)`, and on macOS `cookies: this build reads Chromium's cookie key
+  too (account C)` or `cookies: no cookie key yet; Chromium makes it at its first start
+  (account C)`; a cookie key it cannot read adds `ermine: Chromium's cookie key could not
+  be read (...); ...` on stderr and still exits 0. `--json` `{"account","changed",
+  "running","migration","moved","cookies","cookies_account","cookies_error"}`
+  (`migration` `null` or `{"history_visits","history_pages","sessions","files",
+  "store_rows"}`, `cookies` `read`|`none`|`skipped`|`error`). A migration that fails on
+  the copy exits 1: `ermine: store unlock: the migration failed on a copy: ...`. Run headless (neither stdin nor stderr a terminal), the other verbs never show a
   Keychain dialog: `ermine: this build cannot read the store key without a prompt
   (account A); run in a terminal: ermine store unlock`.
 - A store this Mac's keyring cannot open says (here, in the log and in the statusbar)
@@ -293,7 +307,8 @@ promised; `status`'s text is for people.
 
 The key is a Keychain generic password, service `dev.dhishumb.ermine`, account `db-key`
 for `~/.ermine` and `db-key-<12 hex of sha256 of the directory's canonical path>` for any
-other home directory. The recovery recipient is read from `$DHISHUMB_RECOVERY_PUB`, else
+other home directory. Chromium's cookie key (macOS) is the same service's account `cookies`,
+or `cookies-<the same 12 hex>`. The recovery recipient is read from `$DHISHUMB_RECOVERY_PUB`, else
 `~/.config/dhishumb/recovery.pub`.
 
 | Variable | Effect |
@@ -312,7 +327,8 @@ Not promised: `ERMINE_TEST_AUTH`, `ERMINE_TEST_CLIENT_CERT`,
 never for `~/.ermine`'s store key), `ERMINE_TEST_KEY` (a fixed store key for scratch home
 directories, debug builds only), `ERMINE_TEST_MOCK_KEYCHAIN` (Chromium's mock cookie key
 instead of a login Keychain item, macOS tests; `ERMINE_TEST_BACKGROUND` implies it)
-(test knobs),
+(test knobs), `ERMINE_KEY_FD` (the pipe a relaunched Ermine gets its store key on, set by
+Ermine itself for the process it starts),
 `ERMINE_BENCH_LISTS` (a benchmark's input), and `RUST_LOG` filters.
 
 ## Pages

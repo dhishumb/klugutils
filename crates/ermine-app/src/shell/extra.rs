@@ -289,7 +289,15 @@ impl Shell {
             use std::os::unix::process::CommandExt;
             cmd.process_group(0);
         }
-        match cmd.spawn() {
+        // The store key goes along (a pipe through `sh`'s exec): the new process needs no
+        // Keychain read of its own, which a build macOS asks about could not do without
+        // a dialog.
+        let handed = crate::store::key()
+            .ok()
+            .and_then(|k| crate::store::hand_key(&mut cmd, &crate::ermine_dir(), k).ok());
+        let spawned = cmd.spawn();
+        drop(handed);
+        match spawned {
             Ok(_) => self.quit(),
             Err(e) => self.error(format!("restart: {e}")),
         }

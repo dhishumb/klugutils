@@ -191,27 +191,6 @@ pub fn test_mock_keychain() -> bool {
     test_background() || std::env::var_os("ERMINE_TEST_MOCK_KEYCHAIN").is_some()
 }
 
-/// The login Keychain item that holds the key Chromium encrypts cookies with (macOS):
-/// service `dev.dhishumb.ermine`, account `cookies` for `~/.ermine` and
-/// `cookies-<fnv1a64 of the directory>` for any other home directory, so two homes never
-/// share a key. Chromium's default, "Chromium Safe Storage", is shared by every
-/// Chromium-based program that keeps it.
-pub fn keychain_account(home: &std::path::Path) -> String {
-    let default = std::env::var_os("HOME")
-        .map(|h| PathBuf::from(h).join(".ermine"))
-        .is_some_and(|d| d == home);
-    if default {
-        "cookies".into()
-    } else {
-        format!(
-            "cookies-{:016x}",
-            ermine_rpc::fnv1a64(home.as_os_str().as_encoded_bytes())
-        )
-    }
-}
-
-pub const KEYCHAIN_SERVICE: &str = "dev.dhishumb.ermine";
-
 /// `ERMINE_TEST_BACKGROUND=1`: a test instance starts behind the app in front and its
 /// windows open inactive, so a test never takes the user's typing (RPC-driven checks need
 /// no activation; macOS only).
@@ -493,6 +472,16 @@ fn detach_from_terminal() {
     };
     let mut cmd = std::process::Command::new(exe);
     process::restore_umask(&mut cmd);
+    // The store key, read here where a Keychain dialog has a terminal in front of it,
+    // goes to the detached process through a pipe: the browser reads the Keychain
+    // without dialogs (`store::probe_key`), so a build macOS has not been told to trust
+    // yet still opens its store when started from a terminal.
+    let handed = match store::load_key(&dir) {
+        Ok(Some(k)) => store::hand_key(&mut cmd, &dir, &k)
+            .inspect_err(|e| eprintln!("ermine: the store key stays here ({e})"))
+            .ok(),
+        _ => None,
+    };
     cmd.args(&args)
         .env("ERMINE_FOREGROUND", "1")
         .env_remove("__CFBundleIdentifier")
@@ -500,7 +489,9 @@ fn detach_from_terminal() {
         .stdout(std::process::Stdio::from(out))
         .stderr(std::process::Stdio::from(file))
         .process_group(0);
-    match cmd.spawn() {
+    let spawned = cmd.spawn();
+    drop(handed);
+    match spawned {
         Ok(_) => {
             eprintln!(
                 "ermine: running in the background (log: {}); -f keeps it in the terminal",
@@ -535,6 +526,9 @@ fn main() {
     // Everything Ermine, Chromium and the processes they start create is this user's
     // only (`private.rs`).
     private::set_umask();
+    // A key handed across the exec (the detach below, `:restart`): taken while there is
+    // one thread, so the variable and the pipe reach no helper.
+    store::take_handed_key();
     // A shell started from another app (plyterm) inherits that app's bundle id from Launch
     // Services; CoreFoundation would take it as ours. Still single-threaded here.
     #[cfg(target_os = "macos")]
@@ -605,7 +599,10 @@ fn main() {
     // The encrypted store (history, sessions): its key from the keyring, a plain history
     // or session files moved in. Closed (and said so in the statusbar) when that fails.
     // On a thread, overlapping CEF's start; the history worker and the session restore
-    // wait for it (`store::key`).
+    // wait for it (`store::key`). `private::tighten_home` finished with the home
+    // directory above (only `cache/` is walked on a thread), so the migration's files
+    // (`store.db.migrating`, the backup) never meet a walk of their directory; they are
+    // made 0600 themselves.
     store::init_in_background();
     let forgot =
         store::forget_chromium_history(&ermine_dir().join("cache").join("cef").join("default"));
@@ -645,6 +642,13 @@ fn main() {
     }
 
     // 5. Initialize CEF with an external message pump driven by winit.
+    #[cfg(target_os = "macos")]
+    tracing::info!(
+        service = store::SERVICE,
+        account = store::cookie_account(&ermine_dir()),
+        mock = test_mock_keychain(),
+        "cookies: Chromium's key in the Keychain"
+    );
     let cache = ermine_dir().join("cache").join("cef");
     std::fs::create_dir_all(&cache).ok();
     #[allow(unused_mut)]
@@ -658,9 +662,11 @@ fn main() {
         cache_path: CefString::from(cache.join("default").to_str().unwrap()),
         log_file: CefString::from(cache.join("cef.log").to_str().unwrap()),
         log_severity: LogSeverity::WARNING,
-        // macOS: the Keychain item of the cookie key (`keychain_account`).
-        keychain_service_name: CefString::from(KEYCHAIN_SERVICE),
-        keychain_account_name: CefString::from(keychain_account(&ermine_dir()).as_str()),
+        // macOS: the Keychain item of the cookie key, Ermine's own rather than Chromium's
+        // shared "Chromium Safe Storage" (`store::cookie_account`; `ermine store unlock`
+        // reads the same item, so one "Always Allow" per build covers the start).
+        keychain_service_name: CefString::from(store::SERVICE),
+        keychain_account_name: CefString::from(store::cookie_account(&ermine_dir()).as_str()),
         accept_language_list: CefString::from(early::load().accept_languages.as_str()),
         ..Default::default()
     };

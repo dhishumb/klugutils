@@ -996,6 +996,13 @@ def main():
     ap.add_argument("--rounds", type=int, default=4, help="--ab rounds (default 4)")
     opts = ap.parse_args()
     opts.app = os.path.abspath(opts.app)
+    # 2.0's store key: every throwaway profile would add a login Keychain item (a scratch
+    # account per ERMINE_DIR). A throwaway keychain file (or a debug build's fixed key)
+    # keeps the measurement out of the user's Keychain.
+    if MAC and not (os.environ.get("ERMINE_TEST_KEYCHAIN") or os.environ.get("ERMINE_TEST_KEY")):
+        sys.exit("perf: set ERMINE_TEST_KEYCHAIN to a throwaway keychain file (or ERMINE_TEST_KEY "
+                 "for a debug build), so the store keys of the throwaway profiles stay out of "
+                 "the login Keychain (docs/dev/TESTING.md)")
     if opts.workdir:
         os.makedirs(opts.workdir, exist_ok=True)
     srv = Server()

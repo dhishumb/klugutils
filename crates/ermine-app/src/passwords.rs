@@ -566,6 +566,7 @@ pub(crate) mod keychain {
         fn SecItemDelete(query: CFTypeRef) -> OSStatus;
         fn SecKeychainOpen(path: *const c_char, keychain: *mut CFTypeRef) -> OSStatus;
         fn SecKeychainSetUserInteractionAllowed(allowed: u8) -> OSStatus;
+        fn SecKeychainGetUserInteractionAllowed(allowed: *mut u8) -> OSStatus;
         fn SecCopyErrorMessageString(status: OSStatus, reserved: *mut c_void) -> CFTypeRef;
     }
 
@@ -689,6 +690,7 @@ pub(crate) mod keychain {
         unsafe impl Sync for Kc {}
         static KC: OnceLock<Result<Kc, String>> = OnceLock::new();
         let kc = KC.get_or_init(|| {
+            TEST_KEYCHAIN_OPEN.store(true, std::sync::atomic::Ordering::Relaxed);
             // SAFETY: plain calls; `kc` receives a reference we keep for the process.
             unsafe {
                 SecKeychainSetUserInteractionAllowed(0);
@@ -923,6 +925,28 @@ pub(crate) mod keychain {
         unsafe { SecKeychainSetUserInteractionAllowed(allowed as u8) };
     }
 
+    /// A test keychain was opened: dialogs stay off for the rest of the process.
+    static TEST_KEYCHAIN_OPEN: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// `f` with Keychain dialogs off, then the setting as it was (off for good once a test
+    /// keychain was opened): a read that would ask fails at once instead (`needs_prompt`).
+    /// The setting is process-wide, so the browser calls this before Chromium starts.
+    pub fn without_interaction<T>(f: impl FnOnce() -> T) -> T {
+        let mut before: u8 = 1;
+        // SAFETY: plain calls on a process-wide setting; `before` is a live u8.
+        unsafe {
+            if SecKeychainGetUserInteractionAllowed(&mut before) != 0 {
+                before = 1;
+            }
+            SecKeychainSetUserInteractionAllowed(0);
+        }
+        let out = f();
+        let restore = before != 0 && !TEST_KEYCHAIN_OPEN.load(std::sync::atomic::Ordering::Relaxed);
+        set_interaction(restore);
+        out
+    }
+
     /// Whether an error from these calls means "only a dialog would have given access"
     /// (interaction not allowed, or the access check failed without one).
     pub fn needs_prompt(err: &str) -> bool {
@@ -978,6 +1002,27 @@ pub(crate) mod keychain {
                 )
                 .to_vec(),
             ))
+        }
+    }
+
+    /// Whether the item is there, without reading its secret (no dialog: only its
+    /// attributes are asked for).
+    pub fn generic_exists(kc: Option<&Path>, service: &str, account: &str) -> Result<bool, String> {
+        let mut q = generic_query(kc, service, account)?;
+        let mut out: CFTypeRef = std::ptr::null();
+        // SAFETY: a valid query; `out` receives a dictionary we own.
+        let st = unsafe {
+            q.set(kSecReturnAttributes, kCFBooleanTrue);
+            q.set(kSecMatchLimit, kSecMatchLimitOne);
+            SecItemCopyMatching(q.as_ptr(), &mut out)
+        };
+        match st {
+            0 => {
+                drop(Cf(out));
+                Ok(true)
+            }
+            ERR_NOT_FOUND => Ok(false),
+            _ => Err(status_text(st)),
         }
     }
 

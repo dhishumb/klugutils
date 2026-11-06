@@ -755,6 +755,10 @@ impl Shell {
                 if let Some(c) = self.chromium_check_json() {
                     v["chromium_stable"] = c;
                 }
+                // Since 2.0: whether the encrypted store opened (`install.sh` checks it
+                // after an upgrade and puts the old build back when it did not).
+                let (state, error) = crate::store::state_now();
+                v["store"] = json!({"state": state, "error": error});
                 Ok(v)
             }
             "command.run" => {

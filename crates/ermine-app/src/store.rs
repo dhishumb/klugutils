@@ -213,15 +213,32 @@ pub fn account_for(dir: &Path) -> String {
 
 /// [`account_for`] with the real directory given.
 fn account_rule(dir: &Path, real: Option<&Path>) -> String {
+    named_account(REAL_ACCOUNT, dir, real)
+}
+
+/// `base` for the real directory, `base-<12 hex of sha256(canonical dir)>` for any other.
+fn named_account(base: &str, dir: &Path, real: Option<&Path>) -> String {
     use sha2::Digest;
     let canon = canonical(dir);
     if real.is_some_and(|r| canonical(r) == canon) {
-        return REAL_ACCOUNT.to_string();
+        return base.to_string();
     }
     let digest = sha2::Sha256::digest(canon.as_os_str().as_encoded_bytes());
     let hex: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
-    format!("{REAL_ACCOUNT}-{hex}")
+    format!("{base}-{hex}")
 }
+
+/// The account of the login keychain item Chromium keeps the cookie key in (OSCrypt,
+/// macOS; `main` passes it to CEF as `keychain_account_name`, with [`SERVICE`]):
+/// `cookies` for the real directory, `cookies-<12 hex>` for any other, by the store
+/// key's rule.
+pub fn cookie_account(dir: &Path) -> String {
+    let real = if cfg!(test) { None } else { real_dir() };
+    named_account(COOKIE_ACCOUNT, dir, real.as_deref())
+}
+
+/// The cookie key's account for `~/.ermine`.
+pub const COOKIE_ACCOUNT: &str = "cookies";
 
 // ---------------------------------------------------------------------------------------
 // Where keys are kept
@@ -467,8 +484,13 @@ fn kr_delete(kr: &Keyring, account: &str) -> Result<bool, String> {
     }
 }
 
-/// The key kept for the store in `dir`, None when there is none.
+/// The key kept for the store in `dir`, None when there is none. For this run's
+/// directory a key handed across an exec ([`take_handed_key`]) answers instead of the
+/// keyring: the process that handed it read it from there.
 pub fn load_key(dir: &Path) -> Result<Option<Key>, String> {
+    if let Some(k) = handed_for(dir) {
+        return Ok(Some(k));
+    }
     let account = account_for(dir);
     kr_get(&keyring(&account), &account).map_err(|e| {
         #[cfg(target_os = "macos")]
@@ -878,7 +900,20 @@ pub fn describe() -> String {
 /// so the first caller may wait for it here.
 pub fn key() -> Result<&'static Key, String> {
     if STARTED.load(std::sync::atomic::Ordering::Acquire) {
-        return STATE.wait().as_ref().map_err(Clone::clone);
+        let deadline = std::time::Instant::now() + OPEN_WAIT;
+        loop {
+            if let Some(state) = STATE.get() {
+                return state.as_ref().map_err(Clone::clone);
+            }
+            if std::time::Instant::now() > deadline {
+                return Err(format!(
+                    "the store is still opening after {} s (is {} waiting for an answer?)",
+                    OPEN_WAIT.as_secs(),
+                    keyring_name()
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
     match STATE.get() {
         Some(Ok(k)) => Ok(k),
@@ -894,6 +929,11 @@ static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 /// migration overlap CEF's start instead of delaying it. [`key`] waits for the answer.
 pub fn init_in_background() {
     STARTED.store(true, std::sync::atomic::Ordering::Release);
+    if let Err(e) = probe_key(&crate::ermine_dir()) {
+        tracing::error!("store: {e}");
+        let _ = STATE.set(Err(e));
+        return;
+    }
     let spawned = std::thread::Builder::new().name("store".into()).spawn(|| {
         let started = std::time::Instant::now();
         if init().is_ok() {
@@ -904,6 +944,179 @@ pub fn init_in_background() {
         tracing::warn!("store: no thread ({e}); opening it here");
         let _ = init();
     }
+}
+
+/// How long the main thread waits for the store to open (a migration, the keyring's
+/// answer) before it goes on without it: the Secret Service may be showing an unlock
+/// dialog nobody answers.
+const OPEN_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long the start's first Keychain read may take (macOS; no dialog is shown, so a
+/// read that takes longer is a keychain daemon that does not answer).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const PROBE_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The browser's first Keychain read, before Chromium starts (macOS): with dialogs off,
+/// so a build the Keychain has not been told to trust fails at once with the unlock
+/// hint instead of a dialog that blocks the start (`install.sh` runs `ermine store
+/// unlock`, which may show it, after every install). The setting is process-wide, which
+/// is why this runs before `cef::initialize`: Chromium's own read of the cookie key
+/// comes later and may still ask. A key handed across an exec needs no read.
+fn probe_key(dir: &Path) -> Result<(), String> {
+    if handed_for(dir).is_some() {
+        tracing::info!("store: the key came from the process that started this one");
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let dir = dir.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::passwords::keychain::without_interaction(|| {
+            HEADLESS.store(true, std::sync::atomic::Ordering::Relaxed);
+            let spawned = std::thread::Builder::new()
+                .name("store-key".into())
+                .spawn(move || {
+                    let _ = tx.send(load_key(&dir).map(|_| ()));
+                });
+            let answer = match spawned {
+                Ok(_) => rx.recv_timeout(PROBE_WAIT).unwrap_or_else(|_| {
+                    Err(format!(
+                        "{} did not answer within {} s",
+                        keyring_name(),
+                        PROBE_WAIT.as_secs()
+                    ))
+                }),
+                Err(e) => Err(format!("no thread for the keyring: {e}")),
+            };
+            HEADLESS.store(false, std::sync::atomic::Ordering::Relaxed);
+            answer
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    Ok(())
+}
+
+/// Where this run's store stands, without waiting: `open`, `closed` (with why) or
+/// `opening`. RPC `version` reports it (`install.sh` checks it after an upgrade).
+pub fn state_now() -> (&'static str, Option<String>) {
+    match STATE.get() {
+        Some(Ok(_)) => ("open", None),
+        Some(Err(e)) => ("closed", Some(e.clone())),
+        None if STARTED.load(std::sync::atomic::Ordering::Acquire) => ("opening", None),
+        None => ("closed", Some("the store is not open yet".into())),
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// The key across an exec
+
+/// The environment variable naming the pipe a key comes on: a process that starts Ermine
+/// again (the detach from a terminal, `:restart`) hands it the key it read, so the new
+/// process needs no Keychain read of its own (macOS asks once per build, and only a
+/// terminal or the installer should show that). The variable holds a descriptor
+/// number, never the key; only the pipe's read end crosses the exec.
+pub const KEY_FD_VAR: &str = "ERMINE_KEY_FD";
+
+static HANDED: OnceLock<(PathBuf, Key)> = OnceLock::new();
+
+/// The handed key, when `dir` is the directory it was handed for.
+fn handed_for(dir: &Path) -> Option<Key> {
+    HANDED
+        .get()
+        .filter(|(d, _)| canonical(d) == canonical(dir))
+        .map(|(_, k)| k.clone())
+}
+
+/// Take a key handed across the exec ([`hand_key`]): read the pipe [`KEY_FD_VAR`] names,
+/// close it and unset the variable, so neither reaches Chromium's helpers. First thing in
+/// `main`, while the process is single-threaded. Anything but a pipe holding one key is
+/// ignored (the store then reads the keyring as usual).
+pub fn take_handed_key() {
+    let Some(v) = std::env::var_os(KEY_FD_VAR) else {
+        return;
+    };
+    // SAFETY: `main` calls this before any thread exists.
+    unsafe { std::env::remove_var(KEY_FD_VAR) };
+    let Some(fd) = v
+        .to_str()
+        .and_then(|s| s.parse::<i32>().ok())
+        .filter(|fd| *fd > 2)
+    else {
+        return;
+    };
+    // SAFETY: fstat on a descriptor number into a live struct; a closed one fails.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFIFO {
+        return;
+    }
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+    // SAFETY: a pipe this process inherited and nothing else owns; dropped (closed) here.
+    let mut pipe = unsafe { std::fs::File::from_raw_fd(fd) };
+    let mut buf = Vec::with_capacity(512);
+    let _ = (&mut pipe).take(4096).read_to_end(&mut buf);
+    drop(pipe);
+    let text = Wiped(String::from_utf8_lossy(&buf).into_owned());
+    buf.iter_mut().for_each(|b| *b = 0);
+    if let Some(handed) = parse_handed(&text) {
+        let _ = HANDED.set(handed);
+    }
+}
+
+/// What [`hand_key`] writes: the directory's path on one line, the key's hex on the next.
+fn parse_handed(text: &Wiped) -> Option<(PathBuf, Key)> {
+    let mut lines = text.expose().lines();
+    let dir = lines.next().filter(|d| !d.is_empty())?;
+    let k = Key::from_hex(lines.next()?)?;
+    Some((PathBuf::from(dir), k))
+}
+
+/// Hand `k` (the key of the store in `dir`) to the Ermine `cmd` starts: a pipe whose
+/// write end this process fills and closes now, and whose read end only the child keeps
+/// (close-on-exec everywhere else, cleared in the child just before its exec). The
+/// returned descriptor is the parent's copy of the read end: drop it once `cmd` spawned.
+pub fn hand_key(
+    cmd: &mut std::process::Command,
+    dir: &Path,
+    k: &Key,
+) -> Result<std::os::fd::OwnedFd, String> {
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    let mut fds = [0i32; 2];
+    // SAFETY: pipe fills two descriptors we then own.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(format!("pipe: {}", std::io::Error::last_os_error()));
+    }
+    // SAFETY: just made, owned from here on.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    for fd in [&read, &write] {
+        // SAFETY: fcntl on a descriptor we own.
+        unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+    }
+    let body = Wiped(format!(
+        "{}
+{}
+",
+        dir.display(),
+        k.hex().expose()
+    ));
+    // Far below a pipe's buffer: the write never waits for the reader.
+    std::fs::File::from(write)
+        .write_all(body.expose().as_bytes())
+        .map_err(|e| format!("pipe: {e}"))?;
+    let raw = read.as_raw_fd();
+    cmd.env(KEY_FD_VAR, raw.to_string());
+    // SAFETY: only fcntl, which is async-signal-safe, between fork and exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(raw, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Ok(read)
 }
 
 /// A connection to this run's store (each caller its own; WAL lets them share the file).
@@ -959,6 +1172,23 @@ pub fn prepare(dir: &Path) -> Result<Key, String> {
     let k = unlock(dir)?;
     // Create the file and tables now: a failure here is a store that cannot be used.
     drop(open_store(&store_path(dir), &k)?);
+    // What the migration below deletes is kept first, encrypted (`store.db.pre-VERSION`):
+    // without that copy nothing is moved, and the plain files stay for the next start.
+    match backup_before_migration(dir, &k) {
+        Ok(None) => {}
+        Ok(Some((path, plan))) => tracing::info!(
+            visits = plan.visits,
+            pages = plan.pages,
+            sessions = plan.sessions,
+            files = plan.files.len(),
+            "store: kept what the migration moves as {}",
+            path.display()
+        ),
+        Err(e) => {
+            tracing::error!("store: no backup before the migration ({e}); nothing moved");
+            return Ok(k);
+        }
+    }
     if let Err(e) = migrate_history(dir, &k) {
         tracing::error!("store: {PLAIN_HISTORY} not moved into the store: {e}");
     }
@@ -973,12 +1203,18 @@ pub fn prepare(dir: &Path) -> Result<Key, String> {
         Err(e) => tracing::error!("store: {e}"),
     }
     match recovery::reseal_if_needed(dir, &k) {
-        Ok(Some(r)) => eprintln!("recovery: key sealed to {r}"),
+        Ok(Some(r)) if CLI.load(std::sync::atomic::Ordering::Relaxed) => {
+            eprintln!("recovery: key sealed to {r}")
+        }
+        Ok(Some(r)) => tracing::info!("recovery: key sealed to {r}"),
         Ok(None) => {}
         Err(e) => tracing::warn!("recovery: {e}"),
     }
     Ok(k)
 }
+
+/// `ermine store` runs (its lines go to stderr; the browser's to the log).
+static CLI: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// `ErmineMeta` key of the last plain history moved in: its [`fingerprint`].
 const MIGRATED: &str = "migrated_history";
@@ -1297,6 +1533,24 @@ pub fn set_meta_text(key: &str, value: &str) -> Result<(), String> {
 /// The plain files of Ermine before 2.0 that move into `ErmineMeta` under their name.
 const META_FILES: &[&str] = &["passwords-never"];
 
+/// A plain file's lines into `ErmineMeta` under its name. A value the store has already
+/// wins (a file an older Ermine wrote after a downgrade adds its lines).
+fn merge_meta(conn: &Connection, name: &str, text: &str) -> rusqlite::Result<()> {
+    let merged = match meta_get(conn, name) {
+        Some(have) if !have.is_empty() => {
+            let mut lines: Vec<&str> = have.lines().collect();
+            for l in text.lines() {
+                if !lines.contains(&l) {
+                    lines.push(l);
+                }
+            }
+            lines.join("\n") + "\n"
+        }
+        _ => text.to_string(),
+    };
+    meta_set(conn, name, &merged)
+}
+
 /// Each of [`META_FILES`] there into the store, then deleted. The number moved.
 fn import_meta_files(dir: &Path, k: &Key) -> Result<usize, String> {
     let mut moved = 0;
@@ -1306,26 +1560,277 @@ fn import_meta_files(dir: &Path, k: &Key) -> Result<usize, String> {
             continue;
         };
         let conn = open_store(&store_path(dir), k)?;
-        // A value the store has already wins (a file an older Ermine wrote after a
-        // downgrade adds its lines).
-        let merged = match meta_get(&conn, name) {
-            Some(have) if !have.is_empty() => {
-                let mut lines: Vec<&str> = have.lines().collect();
-                for l in text.lines() {
-                    if !lines.contains(&l) {
-                        lines.push(l);
-                    }
-                }
-                lines.join("\n") + "\n"
-            }
-            _ => text,
-        };
-        meta_set(&conn, name, &merged).map_err(|e| e.to_string())?;
+        merge_meta(&conn, name, &text).map_err(|e| e.to_string())?;
         drop(conn);
         std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         moved += 1;
     }
     Ok(moved)
+}
+
+// ---------------------------------------------------------------------------------------
+// Before a migration: a dry run on a copy, and a backup
+
+/// What a migration of a data directory takes in (the dry run's report, a backup's
+/// contents): counts only.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Plan {
+    /// A plain `history.sqlite` that would move in, and its visits and pages.
+    pub history: bool,
+    pub visits: i64,
+    pub pages: i64,
+    /// Session files in `sessions/` that parse.
+    pub sessions: usize,
+    /// Plain files of [`META_FILES`] there.
+    pub files: Vec<String>,
+    /// Rows the store holds already.
+    pub store_rows: i64,
+}
+
+impl Plan {
+    /// Nothing to move in.
+    pub fn is_empty(&self) -> bool {
+        !self.history && self.sessions == 0 && self.files.is_empty()
+    }
+
+    /// One line: `history.sqlite (N visits, M pages), K sessions, passwords-never`.
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if self.history {
+            parts.push(format!(
+                "{PLAIN_HISTORY} ({} visits, {} pages)",
+                self.visits, self.pages
+            ));
+        }
+        if self.sessions > 0 {
+            parts.push(format!(
+                "{} session{}",
+                self.sessions,
+                if self.sessions == 1 { "" } else { "s" }
+            ));
+        }
+        parts.extend(self.files.iter().cloned());
+        parts.join(", ")
+    }
+
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "history_visits": self.history.then_some(self.visits),
+            "history_pages": self.history.then_some(self.pages),
+            "sessions": self.sessions,
+            "files": self.files,
+            "store_rows": self.store_rows,
+        })
+    }
+}
+
+/// A plain history the migration would take: there, SQLite, with a History table and a
+/// clean integrity check. Anything else stays where it is (`migrate_history` says so).
+fn plain_source(dir: &Path) -> Option<Connection> {
+    let plain = dir.join(PLAIN_HISTORY);
+    if !is_plaintext(&plain) {
+        return None;
+    }
+    let src = Connection::open(&plain).ok()?;
+    src.busy_timeout(std::time::Duration::from_secs(5)).ok()?;
+    let tables: i64 = src
+        .query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'History'",
+            [],
+            |r| r.get(0),
+        )
+        .ok()?;
+    let ok: String = src
+        .pragma_query_value(None, "integrity_check", |r| r.get(0))
+        .ok()?;
+    (tables == 1 && ok == "ok").then_some(src)
+}
+
+/// The session files the migration would take: (name, text, mtime) of each that parses.
+fn session_sources(dir: &Path) -> Vec<(String, String, i64)> {
+    let Ok(entries) = std::fs::read_dir(dir.join("sessions")) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, String, i64)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("toml") {
+                return None;
+            }
+            let name = p.file_stem()?.to_str()?.to_string();
+            if !crate::session::valid_name(&name) {
+                return None;
+            }
+            let text = std::fs::read_to_string(&p).ok()?;
+            crate::session::from_text(&text).ok()?;
+            let saved = std::fs::metadata(&p)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs() as i64);
+            Some((name, text, saved))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+/// What a migration of `dir` would take in, without copying anything.
+pub fn plan(dir: &Path) -> Plan {
+    let mut plan = Plan::default();
+    if let Some(src) = plain_source(dir) {
+        plan.history = true;
+        plan.visits = count(&src, "History");
+        plan.pages = count(&src, "CompletionHistory");
+    }
+    plan.sessions = session_sources(dir).len();
+    plan.files = META_FILES
+        .iter()
+        .filter(|n| dir.join(n).is_file())
+        .map(|n| n.to_string())
+        .collect();
+    plan
+}
+
+/// Write to `to` (which must not exist) an encrypted copy under `k` of everything a
+/// migration of `dir` deals with: the store's rows when it has some, the plain history's
+/// rows, the session files and the plain files, as a store of its own. Checked:
+/// `integrity_check`, and every visit and session there. Nothing is written in plain
+/// text, and nothing in `dir` changes but `to`.
+fn copy_before_migration(dir: &Path, k: &Key, to: &Path) -> Result<Plan, String> {
+    let lit = k.literal();
+    let mut plan = plan(dir);
+    let store = store_path(dir);
+    let here = if std::fs::metadata(&store).map_or(0, |m| m.len()) > 0 {
+        Some(open_store(&store, k)?)
+    } else {
+        None
+    };
+    let (store_rows, store_visits) = match &here {
+        Some(c) => (
+            table_counts(c)
+                .map_err(|e| e.to_string())?
+                .iter()
+                .map(|(_, n)| n)
+                .sum(),
+            count(c, "History"),
+        ),
+        None => (0, 0),
+    };
+    plan.store_rows = store_rows;
+    let src = plain_source(dir).filter(|_| plan.history);
+    match (&here, &src) {
+        (Some(c), _) if store_rows > 0 => drop(export_copy(c, to, &lit)?),
+        (_, Some(p)) => drop(export_copy(p, to, &lit)?),
+        _ => {}
+    }
+    drop(here);
+    let copy = open_store(to, k)?;
+    if store_rows > 0
+        && let Some(p) = &src
+    {
+        let mark = fingerprint(p).map_err(|e| e.to_string())?;
+        merge(&copy, &dir.join(PLAIN_HISTORY), &mark)?;
+    }
+    drop(src);
+    for (name, text, saved) in session_sources(dir) {
+        copy.execute(
+            "INSERT INTO ErmineSessions (name, body, saved) VALUES (?1, ?2, ?3)              ON CONFLICT(name) DO UPDATE SET body = excluded.body, saved = excluded.saved",
+            rusqlite::params![name, text, saved],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    for name in &plan.files {
+        let text = std::fs::read_to_string(dir.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        merge_meta(&copy, name, &text).map_err(|e| e.to_string())?;
+    }
+    let ok: String = copy
+        .pragma_query_value(None, "integrity_check", |r| r.get(0))
+        .map_err(|e| format!("integrity_check: {e}"))?;
+    if ok != "ok" {
+        return Err(format!("integrity_check on the copy: {ok}"));
+    }
+    let visits = count(&copy, "History");
+    let want = store_visits + if plan.history { plan.visits } else { 0 };
+    if visits != want || (count(&copy, "ErmineSessions") as usize) < plan.sessions {
+        return Err(format!(
+            "the copy has {visits} visits, {want} expected, and {} sessions",
+            count(&copy, "ErmineSessions")
+        ));
+    }
+    let _ = copy.pragma_update(None, "wal_checkpoint", "TRUNCATE");
+    drop(copy);
+    private(to);
+    Ok(plan)
+}
+
+/// The migration of `dir` tried on a copy (encrypted, next to the store, deleted
+/// after): what it would move in, or why it would fail. `ermine store unlock` reports
+/// it before the installer stops a running Ermine.
+pub fn dry_run(dir: &Path, k: &Key) -> Result<Plan, String> {
+    let quick = plan(dir);
+    if quick.is_empty() {
+        return Ok(quick);
+    }
+    let tmp = dir.join(format!("{FILE}.dry-run"));
+    remove_with_sidecars(&tmp);
+    let result = copy_before_migration(dir, k, &tmp);
+    remove_with_sidecars(&tmp);
+    result
+}
+
+/// The backups this version keeps: `store.db.pre-<version>`.
+fn backup_prefix() -> String {
+    format!("{FILE}.pre-")
+}
+
+/// Before a migration takes the plain files in and deletes them: the same copy as the
+/// dry run's, kept as `store.db.pre-<this version>` (0600, encrypted with the store's
+/// key; the two newest such backups stay). Renamed over `store.db` it is the store as
+/// the migration would have made it, from files the migration had not touched. None
+/// when there is nothing to move.
+fn backup_before_migration(dir: &Path, k: &Key) -> Result<Option<(PathBuf, Plan)>, String> {
+    if plan(dir).is_empty() {
+        return Ok(None);
+    }
+    let target = dir.join(format!("{}{}", backup_prefix(), crate::VERSION));
+    let tmp = PathBuf::from(format!("{}.part", target.display()));
+    remove_with_sidecars(&tmp);
+    let plan = copy_before_migration(dir, k, &tmp).inspect_err(|_| remove_with_sidecars(&tmp))?;
+    remove_with_sidecars(&target);
+    std::fs::rename(&tmp, &target).map_err(|e| format!("{}: {e}", target.display()))?;
+    for (from, to) in sidecars(&tmp).iter().zip(sidecars(&target)) {
+        let _ = std::fs::rename(from, to);
+    }
+    private(&target);
+    prune_backups(dir, 2);
+    Ok(Some((target, plan)))
+}
+
+/// Keep the `keep` newest `store.db.pre-*` backups, delete the older ones.
+fn prune_backups(dir: &Path, keep: usize) {
+    let prefix = backup_prefix();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut backups: Vec<(std::time::SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ours = name.starts_with(&prefix)
+                && !name.ends_with(".part")
+                && !name.ends_with("-wal")
+                && !name.ends_with("-shm")
+                && !name.ends_with("-journal");
+            ours.then(|| (e.metadata().and_then(|m| m.modified()).ok(), e.path()))
+                .and_then(|(t, p)| Some((t?, p)))
+        })
+        .collect();
+    backups.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (_, path) in backups.into_iter().skip(keep) {
+        remove_with_sidecars(&path);
+    }
 }
 
 pub mod sessions {
@@ -1963,6 +2468,7 @@ pub mod cli {
 
     /// Run `ermine store ARGS`; the exit code.
     pub fn run(args: &[String]) -> i32 {
+        CLI.store(true, std::sync::atomic::Ordering::Relaxed);
         let dir = crate::ermine_dir();
         // SAFETY: isatty only inspects the descriptors.
         let headless = unsafe { libc::isatty(0) == 0 && libc::isatty(2) == 0 };
@@ -2029,30 +2535,115 @@ pub mod cli {
     }
 
     /// `store unlock`: read the key in the foreground, where the Keychain may ask (once
-    /// per new build: "Always Allow"), then do what a start does (make the key, move a
-    /// plain history and session files in, reseal), or with Ermine running only prove
-    /// the key opens the store. `install.sh` runs it after signing, so the prompt comes
-    /// at install time and not at a headless call.
+    /// per new build: "Always Allow"), make it when there is none and no store, try the
+    /// migration on a copy (`dry_run`) and say what it moves, then do what a start does
+    /// (move a plain history and session files in, after a backup; reseal), or with
+    /// Ermine running leave that to its next start. On macOS it then reads Chromium's
+    /// cookie key once, when Chromium made one, with the same program the browser runs,
+    /// so one "Always Allow" each covers the browser's start. `install.sh` runs it before
+    /// it stops a running Ermine: a build that cannot read the key replaces nothing.
     fn unlock_cmd(dir: &Path, json: bool) -> Result<(), Fail> {
         let account = account_for(dir);
         let had_key = load_key(dir).map_err(fail)?.is_some();
-        let had_plain = dir.join(PLAIN_HISTORY).exists();
-        if running(dir) {
-            unlock(dir).map_err(fail)?;
-        } else {
+        let live = running(dir);
+        if !live {
             let _ = crate::make_private_dir(dir);
+        }
+        let k = unlock(dir).map_err(fail)?;
+        let plan = dry_run(dir, &k)
+            .map_err(|e| fail(format!("store unlock: the migration failed on a copy: {e}")))?;
+        let moved = !live && !plan.is_empty();
+        if !live {
             prepare(dir).map_err(fail)?;
         }
-        let changed = !had_key || (had_plain && !dir.join(PLAIN_HISTORY).exists());
+        let (cookies, cookie_error) = cookie_key(dir);
+        let changed = !had_key || moved;
         if json {
             println!(
                 "{}",
-                serde_json::json!({"account": account, "changed": changed})
+                serde_json::json!({
+                    "account": account,
+                    "changed": changed,
+                    "running": live,
+                    "migration": if plan.is_empty() { serde_json::Value::Null } else { plan.json() },
+                    "moved": moved,
+                    "cookies": cookies,
+                    "cookies_account": cookie_account(dir),
+                    "cookies_error": cookie_error,
+                })
             );
         } else {
             println!("unlocked: this build reads the store key (account {account})");
+            if plan.is_empty() {
+                println!("dry run: nothing to move into {FILE}");
+            } else {
+                println!(
+                    "dry run: {} -> {FILE}, checked on an encrypted copy",
+                    plan.describe()
+                );
+                if moved {
+                    println!(
+                        "moved: {} into {FILE} (kept before as {FILE}.pre-{})",
+                        plan.describe(),
+                        crate::VERSION
+                    );
+                } else {
+                    println!("moved at Ermine's next start (Ermine runs now)");
+                }
+            }
+            match cookies {
+                "read" => println!(
+                    "cookies: this build reads Chromium's cookie key too (account {})",
+                    cookie_account(dir)
+                ),
+                "none" => println!(
+                    "cookies: no cookie key yet; Chromium makes it at its first start (account {})",
+                    cookie_account(dir)
+                ),
+                _ => {}
+            }
+        }
+        if let Some(e) = cookie_error {
+            eprintln!(
+                "ermine: Chromium's cookie key could not be read ({e}); the browser asks for \
+                 it at its next start (account {})",
+                cookie_account(dir)
+            );
         }
         Ok(())
+    }
+
+    /// Read Chromium's cookie key once (macOS): `read`, `none` (Chromium has made none
+    /// yet; never made here), `skipped` (not macOS, or a test keychain set for the real
+    /// account) or `error` with why. The secret is dropped at once.
+    fn cookie_key(dir: &Path) -> (&'static str, Option<String>) {
+        #[cfg(target_os = "macos")]
+        {
+            use crate::passwords::keychain;
+            let account = cookie_account(dir);
+            let env = Overrides::from_env();
+            if account == COOKIE_ACCOUNT && env.any() {
+                return ("skipped", None);
+            }
+            let kc = env.keychain.as_deref();
+            match keychain::generic_exists(kc, SERVICE, &account) {
+                Ok(false) => ("none", None),
+                Ok(true) => match keychain::generic_get(kc, SERVICE, &account) {
+                    Ok(Some(mut secret)) => {
+                        secret.iter_mut().for_each(|b| *b = 0);
+                        ("read", None)
+                    }
+                    Ok(None) => ("none", None),
+                    Err(e) => ("error", Some(e)),
+                },
+                Err(e) => ("error", Some(e)),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = dir;
+            ("skipped", None)
+        }
     }
 
     fn report(verb: &str, c: &Copied, json: bool) {
@@ -2758,6 +3349,142 @@ mod tests {
         let c = open_store(&store_path(dir), k).unwrap();
         c.execute_batch("INSERT INTO History VALUES ('https://z.invalid/', 'z', 9, 0);")
             .unwrap();
+    }
+
+    #[test]
+    fn the_cookie_key_follows_the_store_keys_account_rule() {
+        let s = Scratch::new("cookie-acct");
+        let store = account_for(&s.0);
+        let cookies = cookie_account(&s.0);
+        assert_eq!(
+            cookies.strip_prefix("cookies-"),
+            store.strip_prefix("db-key-"),
+            "{cookies} / {store}"
+        );
+        let real = s.0.join("home/.ermine");
+        assert_eq!(named_account(COOKIE_ACCOUNT, &real, Some(&real)), "cookies");
+        assert_eq!(named_account(REAL_ACCOUNT, &real, Some(&real)), "db-key");
+    }
+
+    #[test]
+    fn a_key_crosses_an_exec_on_a_pipe_only_the_child_keeps() {
+        let s = Scratch::new("handoff");
+        let k = Key::generate().unwrap();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "cat <&\"$ERMINE_KEY_FD\""])
+            .stdout(std::process::Stdio::piped());
+        let read = hand_key(&mut cmd, &s.0, &k).unwrap();
+        // Another program started meanwhile does not get the read end.
+        use std::os::fd::AsRawFd;
+        let other = std::process::Command::new("sh")
+            .args(["-c", &format!("cat <&{} >/dev/null 2>&1", read.as_raw_fd())])
+            .status()
+            .unwrap();
+        assert!(!other.success(), "the read end leaked into another child");
+        let out = cmd.output().unwrap();
+        drop(read);
+        let text = Wiped(String::from_utf8(out.stdout).unwrap());
+        let (dir, back) = parse_handed(&text).unwrap();
+        assert_eq!(dir, s.0);
+        assert_eq!(back, k);
+        // The variable names a descriptor, never the key.
+        let var = cmd
+            .get_envs()
+            .find(|(n, _)| *n == KEY_FD_VAR)
+            .and_then(|(_, v)| v)
+            .unwrap();
+        assert!(var.to_str().unwrap().parse::<i32>().is_ok());
+        assert!(parse_handed(&Wiped("only a line".into())).is_none());
+        assert!(parse_handed(&Wiped("/x\nnot hex\n".into())).is_none());
+    }
+
+    #[test]
+    fn a_migration_is_tried_on_a_copy_and_backed_up_first() {
+        let s = Scratch::new("backup");
+        plain_history(
+            &s.0.join(PLAIN_HISTORY),
+            &[("https://b.invalid/1", 1), ("https://b.invalid/2", 2)],
+        );
+        let sdir = s.0.join("sessions");
+        std::fs::create_dir_all(&sdir).unwrap();
+        std::fs::write(
+            sdir.join("work.toml"),
+            "current = 0\n[[tabs]]\nurl = \"https://fake.invalid/\"\ntitle = \"F\"\n",
+        )
+        .unwrap();
+        std::fs::write(sdir.join("broken.toml"), "= not toml").unwrap();
+        std::fs::write(s.0.join("passwords-never"), "https://never.invalid\n").unwrap();
+        let k = unlock(&s.0).unwrap();
+        let listing = |d: &Path| {
+            let mut v: Vec<String> = std::fs::read_dir(d)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        let before = listing(&s.0);
+        // The dry run: the counts, and nothing left behind or moved.
+        let plan = dry_run(&s.0, &k).unwrap();
+        assert_eq!((plan.history, plan.visits, plan.pages), (true, 2, 2));
+        assert_eq!(plan.sessions, 1, "the broken file is not counted");
+        assert_eq!(plan.files, ["passwords-never"]);
+        assert_eq!(
+            plan.describe(),
+            "history.sqlite (2 visits, 2 pages), 1 session, passwords-never"
+        );
+        assert_eq!(listing(&s.0), before);
+        // The start: a backup first, encrypted and 0600, then the migration.
+        prepare(&s.0).unwrap();
+        assert!(!s.0.join(PLAIN_HISTORY).exists());
+        let backup = s.0.join(format!("{FILE}.pre-{}", crate::VERSION));
+        assert!(backup.is_file());
+        assert!(!is_plaintext(&backup));
+        let mode = std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let c = open_store(&backup, &k).unwrap();
+        assert_eq!(count(&c, "History"), 2);
+        assert_eq!(count(&c, "ErmineSessions"), 1);
+        assert_eq!(
+            meta_get(&c, "passwords-never").as_deref(),
+            Some("https://never.invalid\n")
+        );
+        drop(c);
+        assert!(open_raw(&backup, &Key::generate().unwrap().literal()).is_err());
+        // Nothing to move: no new backup. A later plain history: one more, two kept.
+        assert!(dry_run(&s.0, &k).unwrap().is_empty());
+        prepare(&s.0).unwrap();
+        let backups = |d: &Path| {
+            listing(d)
+                .into_iter()
+                .filter(|n| n.starts_with("store.db.pre-"))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(backups(&s.0).len(), 1);
+        for (i, name) in ["store.db.pre-0.1.0", "store.db.pre-0.2.0"]
+            .iter()
+            .enumerate()
+        {
+            std::fs::copy(&backup, s.0.join(name)).unwrap();
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(600 - i as u64);
+            std::fs::File::options()
+                .write(true)
+                .open(s.0.join(name))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        plain_history(&s.0.join(PLAIN_HISTORY), &[("https://b.invalid/3", 3)]);
+        prepare(&s.0).unwrap();
+        let kept = backups(&s.0);
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!(kept.contains(&format!("store.db.pre-{}", crate::VERSION)));
+        assert!(kept.contains(&"store.db.pre-0.2.0".to_string()), "{kept:?}");
+        // The newest backup holds the store's rows and the later history's.
+        let c = open_store(&backup, &k).unwrap();
+        assert_eq!(count(&c, "History"), 3);
+        assert_eq!(visits(&s.0).0, 3);
     }
 
     #[test]

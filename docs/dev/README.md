@@ -54,6 +54,7 @@ borrow held, and other threads reach the shell only through `call_on_main`.
 
 ```sh
 export ERMINE_DIR=$(mktemp -d) ERMINE_FOREGROUND=1 RUST_LOG=ermine=debug   # a throwaway profile
+export ERMINE_TEST_BACKGROUND=1 ERMINE_TEST_KEY=$(openssl rand -hex 32)      # macOS: no Keychain items (TESTING.md)
 
 cargo test -p ermine-core                                         # the core's suites; no CEF needed
 cargo xtask bundle                                                # the first run downloads CEF

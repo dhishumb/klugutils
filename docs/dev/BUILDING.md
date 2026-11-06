@@ -104,8 +104,13 @@ the `cef-dll-sys` build script:
   [ARCHITECTURE.md](ARCHITECTURE.md#processes).
 - **Sandbox**: the `sandbox` feature (on by default) enables CEF's macOS sandbox in the
   helpers.
-- **Keychain**: the browser passes `--use-mock-keychain`, so development builds do not ask
-  for "Chromium Safe Storage" in the keychain.
+- **Keychain**: the store key (`db-key`) and Chromium's cookie key (`cookies`) are login
+  Keychain items of service `dev.dhishumb.ermine` (a scratch `ERMINE_DIR` gets accounts of
+  its own). Every new build is a new program to the Keychain, so a development build run
+  on a real profile opens with its store closed until `ermine store unlock` (run from the
+  bundle in a terminal) has been allowed. Test instances use `ERMINE_TEST_BACKGROUND=1`
+  (Chromium's mock cookie key) and `ERMINE_TEST_KEY` or `ERMINE_TEST_KEYCHAIN` for the
+  store (TESTING.md), so they add no Keychain items.
 - **Codesigning**: a bundle from `cargo xtask bundle` is unsigned, which is fine for
   development. `scripts/install.sh` signs the installed copy with a stable self-signed
   identity, `ermine-codesign`, created in the login keychain on the first install (one
