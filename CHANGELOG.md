@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.1.0] — 2026-11-06
+
 ### Added
 
 - **Fullscreen, `⌃⌘f`.** There was no way to take the window
