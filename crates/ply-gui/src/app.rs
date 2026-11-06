@@ -694,16 +694,14 @@ impl FinderState {
     /// tab's panes, in that order — the session → tab → pane shape of the
     /// top strip. `self.items[i]` is the display text for `self.rows[i]`
     /// and `self.keys[i]` what a query matches; `rerank` decides which rows
-    /// show (a session's tabs and panes only when it is expanded, unless
-    /// there is a query, which searches all of them).
-    /// `current_session` is the one THIS client is attached to — the daemon
-    /// reports every live session as "attached" because it can't tell whose
-    /// connection holds it, so we resolve "attached" here client-side.
-    fn rebuild_session_rows(
-        &mut self,
-        pane_names: &HashMap<PaneId, String>,
-        current_session: Option<&str>,
-    ) {
+    /// show (every session and tab; a session's panes only when Tab has
+    /// expanded it).
+    ///
+    /// The rows are names and nothing else. They used to carry pane and
+    /// tab counts, "· active", "· attached" and every pane's title, which
+    /// for a session of agent panes is a screenful of "✳ Terminal crash"
+    /// to read past for the one tab name you came for.
+    fn rebuild_session_rows(&mut self, pane_names: &HashMap<PaneId, String>) {
         if self.kind != FinderKind::Sessions {
             return;
         }
@@ -712,26 +710,13 @@ impl FinderState {
         let mut items: Vec<String> = Vec::new();
         for (si, s) in self.sessions.iter().enumerate() {
             self.rows.push(SessionRowKind::Session(si));
-            items.push(format_session_row(s, current_session));
+            items.push(s.name.clone());
             self.keys.push(s.name.clone());
-            if s.windows.is_empty() {
-                // Shown under an expanded session only; never matches.
-                self.rows.push(SessionRowKind::Session(si));
-                items.push("    (no live panes — on-disk session)".to_string());
-                self.keys.push(String::new());
-            }
             for (wi, w) in s.windows.iter().enumerate() {
                 self.rows.push(SessionRowKind::Tab(si, wi));
-                let n = w.panes.len();
-                let panes = if n == 1 {
-                    "1 pane".to_string()
-                } else {
-                    format!("{n} panes")
-                };
-                let active = if w.active { "  · active" } else { "" };
-                let tab = tab_display_name(wi, &w.name);
-                items.push(format!("    ▸ {tab}  ({panes}){active}"));
-                self.keys.push(format!("{} {tab}", s.name));
+                let tab = tab_label(wi, &w.name);
+                items.push(format!("    ▸ {tab}"));
+                self.keys.push(tab);
                 for (pi, p) in w.panes.iter().enumerate() {
                     self.rows.push(SessionRowKind::Pane(si, wi, pi));
                     let name = pane_names
@@ -744,11 +729,8 @@ impl FinderState {
                         None => format!("        └ pane {}", p.index),
                     };
                     items.push(text);
-                    // The title too when the pane has a name: it is what
-                    // is running there, and worth finding it by.
                     self.keys.push(format!(
-                        "{} {tab} pane {} {} {}",
-                        s.name,
+                        "pane {} {} {}",
                         p.index,
                         name.unwrap_or(""),
                         p.title
@@ -1323,7 +1305,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Mode::Finder(fs) = &mut state.mode
                     && fs.kind == FinderKind::Sessions
                 {
-                    fs.rebuild_session_rows(&state.pane_names, state.current_session.as_deref());
+                    fs.rebuild_session_rows(&state.pane_names);
                     fs.rerank(&mut state.finder_matcher);
                 }
                 state.window.request_redraw();
@@ -1581,7 +1563,7 @@ impl ApplicationHandler<UserEvent> for App {
                     let alive: std::collections::HashSet<String> =
                         fs.sessions.iter().map(|s| s.name.clone()).collect();
                     fs.expanded.retain(|n| alive.contains(n));
-                    fs.rebuild_session_rows(&state.pane_names, state.current_session.as_deref());
+                    fs.rebuild_session_rows(&state.pane_names);
                     fs.rerank(&mut state.finder_matcher);
                     state.window.request_redraw();
                 }
@@ -2465,9 +2447,9 @@ impl State {
                     (FinderKind::Sessions, Some(RenameTarget::Tab(_))) => {
                         Some("Enter rename tab · Esc cancel")
                     }
-                    (FinderKind::Sessions, None) => Some(
-                        "Enter attach · ⌘n new · Tab expand · ⌘r rename · ⌘⌫ delete · Esc close",
-                    ),
+                    (FinderKind::Sessions, None) => {
+                        Some("Enter go · Tab panes · ⌘n new · ⌘r rename · ⌘⌫ delete · Esc close")
+                    }
                     (FinderKind::Files, _) | (FinderKind::Ripgrep, _) => {
                         Some("Enter open · Esc close")
                     }
@@ -2479,7 +2461,7 @@ impl State {
                 // attach" and "Enter move the pane here" are very
                 // different things to do by reflex.
                 let footer = if fs.move_pane.is_some() && fs.rename_target.is_none() {
-                    Some("Enter move the pane here · Tab expand tabs · Esc cancel")
+                    Some("Enter move the pane here · Esc cancel")
                 } else {
                     footer
                 };
@@ -2502,10 +2484,14 @@ impl State {
                     visible,
                     selected_visible,
                     total_matches: fs.matches.len(),
-                    // Sessions: everything a query could find, not the
-                    // collapsed tree on screen.
+                    // Sessions: the sessions and tabs a query searches,
+                    // not the panes it only sees once they are expanded.
                     total_items: match fs.kind {
-                        FinderKind::Sessions => fs.keys.iter().filter(|k| !k.is_empty()).count(),
+                        FinderKind::Sessions => fs
+                            .rows
+                            .iter()
+                            .filter(|r| !matches!(r, SessionRowKind::Pane(..)))
+                            .count(),
                         _ => fs.items.len(),
                     },
                     rename_kind: finder_rename_kind,
@@ -4673,20 +4659,15 @@ impl State {
                         self.window.request_redraw();
                         return;
                     }
-                    // Tab toggles inline pane drilldown on the highlighted
-                    // session row. On a pane row, Tab does nothing.
+                    // Tab shows or hides the panes of the highlighted
+                    // session (from its header or any of its tabs).
                     if matches!(&event.logical_key, WKey::Named(NamedKey::Tab)) {
-                        if let Some(SessionRowKind::Session(_)) = fs.selected_row()
-                            && let Some(info) = fs.selected_session()
-                        {
+                        if let Some(info) = fs.selected_session() {
                             let name = info.name.clone();
                             if !fs.expanded.remove(&name) {
                                 fs.expanded.insert(name);
                             }
-                            fs.rebuild_session_rows(
-                                &self.pane_names,
-                                self.current_session.as_deref(),
-                            );
+                            fs.rebuild_session_rows(&self.pane_names);
                             fs.rerank(&mut self.finder_matcher);
                         }
                         self.mode = Mode::Finder(fs);
@@ -6059,30 +6040,19 @@ fn save_last_session(name: &str) {
     }
 }
 
-fn format_session_row(info: &ply_protocol::SessionInfo, current_session: Option<&str>) -> String {
-    let panes = if info.pane_count == 1 {
-        "1 pane".to_string()
-    } else {
-        format!("{} panes", info.pane_count)
-    };
-    let counts = match info.windows.len() {
-        0 | 1 => panes,
-        n => format!("{n} tabs · {panes}"),
-    };
-    let is_current = current_session.map(|s| s == info.name).unwrap_or(false);
-    let attached = if is_current { "  · attached" } else { "" };
-    format!("{}   ({counts}){attached}", info.name)
-}
-
 /// Which session-picker rows to show, and which to highlight first.
 ///
-/// With no query it is the tree: every session, and the tabs and panes of
-/// the ones `expanded` says are open. A query searches every row — sessions,
-/// tabs and panes alike, expanded or not — against `keys`, and shows the
-/// rows that match plus the session and tab each sits under, still in tree
-/// order so a hit is read in its place. The best match is highlighted.
-/// `*` is accepted as a wildcard; the matcher is fuzzy, so it already
-/// means "anything here".
+/// With no query it is the tree of names: every session and every tab,
+/// and the panes of the sessions `expanded` says are open. A query matches
+/// session names, tab names and the panes on show, and lists the hits in
+/// tree order under their session (a session hit brings its tabs along,
+/// so typing a session's name lists what is in it). The best match is
+/// highlighted. `*` is accepted as a wildcard; the matcher is fuzzy, so it
+/// already means "anything here".
+///
+/// Fuzzy means the letters must come in order, so "klugde" finds nothing
+/// in "kludge". Two neighbouring letters swapped is the commonest slip, so
+/// when the query finds nothing, each such swap is tried instead.
 fn session_matches(
     rows: &[SessionRowKind],
     keys: &[String],
@@ -6095,27 +6065,40 @@ fn session_matches(
             si
         }
     };
+    let on_show =
+        |r: &SessionRowKind| !matches!(r, SessionRowKind::Pane(..)) || expanded(session_of(r));
     let query = query.replace('*', "");
     if query.trim().is_empty() {
-        let mut prev = None;
         let matches = rows
             .iter()
             .enumerate()
-            .filter(|(_, r)| {
-                let si = session_of(r);
-                let header = matches!(r, SessionRowKind::Session(_)) && prev != Some(si);
-                prev = Some(si);
-                header || expanded(si)
-            })
+            .filter(|(_, r)| on_show(r))
             .map(|(index, _)| RankedMatch { index, score: 0 })
             .collect();
         return (matches, 0);
     }
     let mut score: Vec<Option<u32>> = vec![None; rows.len()];
-    for m in finder.rank(keys, &query) {
-        score[m.index] = Some(m.score);
+    let mut rank = |q: &str, score: &mut Vec<Option<u32>>| {
+        for m in finder.rank(keys, q) {
+            if on_show(&rows[m.index]) {
+                let s = &mut score[m.index];
+                *s = Some(s.map_or(m.score, |old| old.max(m.score)));
+            }
+        }
+    };
+    rank(&query, &mut score);
+    if score.iter().all(Option::is_none) {
+        let chars: Vec<char> = query.chars().collect();
+        for i in 1..chars.len() {
+            if chars[i - 1] != chars[i] {
+                let mut swapped = chars.clone();
+                swapped.swap(i - 1, i);
+                rank(&swapped.iter().collect::<String>(), &mut score);
+            }
+        }
     }
-    // A hit keeps its session's header and its tab's row on screen.
+    // A hit keeps its session's header and its tab's row on screen, and a
+    // session hit keeps its tabs.
     let mut keep: Vec<bool> = score.iter().map(Option::is_some).collect();
     let mut session_row = HashMap::new();
     let mut tab_row = HashMap::new();
@@ -6126,6 +6109,9 @@ fn session_matches(
             }
             SessionRowKind::Tab(si, wi) => {
                 tab_row.insert((si, wi), i);
+                if session_row.get(&si).is_some_and(|&h| score[h].is_some()) {
+                    keep[i] = true;
+                }
             }
             SessionRowKind::Pane(si, wi, _) => {
                 if score[i].is_some()
@@ -6303,13 +6289,13 @@ fn editable_tab_name(wi: usize, name: &str) -> String {
     }
 }
 
-/// "Tab 3" for an unnamed tab (the daemon names them by index), else
-/// "Tab 3: name" — the same rule the top strip uses.
-fn tab_display_name(wi: usize, name: &str) -> String {
+/// A tab's name, or "Tab 3" for an unnamed one (the daemon names them by
+/// index).
+fn tab_label(wi: usize, name: &str) -> String {
     if name.is_empty() || name == (wi + 1).to_string() {
         format!("Tab {}", wi + 1)
     } else {
-        format!("Tab {}: {name}", wi + 1)
+        name.to_string()
     }
 }
 
@@ -6908,50 +6894,67 @@ mod tests {
     }
 
     #[test]
-    fn a_session_picker_query_searches_every_tab_and_pane() {
+    fn a_session_picker_query_searches_every_tab() {
         let mut fs = FinderState::new_sessions();
         fs.sessions = vec![
             session("main", &[("1", &["zsh"]), ("edit", &["nvim", "zsh"])], 0),
             session("work", &[("logs", &["docker compose up"])], 10),
         ];
         let mut finder = Finder::new();
-        fs.rebuild_session_rows(&HashMap::new(), Some("main"));
+        fs.rebuild_session_rows(&HashMap::new());
         fs.rerank(&mut finder);
-        // Nothing expanded, no query: just the sessions.
-        assert_eq!(fs.matches.len(), 2);
+        // No query: every session and tab, by name and nothing else.
+        assert_eq!(shown(&fs), ["main", "▸ Tab 1", "▸ edit", "work", "▸ logs"]);
 
-        // A pane in a session nobody expanded, found by what it runs; its
-        // session and tab come along so the hit reads in place.
+        // A tab in another session, shown under it and highlighted.
+        fs.input = "logs".into();
+        fs.rerank(&mut finder);
+        assert_eq!(shown(&fs), ["work", "▸ logs"]);
+        assert!(matches!(fs.selected_row(), Some(SessionRowKind::Tab(1, 0))));
+
+        // A session's name lists its tabs.
+        fs.input = "main".into();
+        fs.rerank(&mut finder);
+        assert_eq!(shown(&fs), ["main", "▸ Tab 1", "▸ edit"]);
+        assert!(matches!(
+            fs.selected_row(),
+            Some(SessionRowKind::Session(0))
+        ));
+
+        // What a pane runs is not a name to search by until Tab shows it.
         fs.input = "docker".into();
+        fs.rerank(&mut finder);
+        assert!(shown(&fs).is_empty());
+        fs.expanded.insert("work".into());
         fs.rerank(&mut finder);
         assert_eq!(
             shown(&fs),
-            [
-                "work   (1 pane)",
-                "▸ Tab 1: logs  (1 pane)  · active",
-                "└ pane 1: docker compose up",
-            ]
+            ["work", "▸ logs", "└ pane 1: docker compose up"]
         );
-        assert!(matches!(
-            fs.selected_row(),
-            Some(SessionRowKind::Pane(1, 0, 0))
-        ));
 
-        // A tab by name, and a wildcard spanning session and tab.
-        fs.input = "edit".into();
-        fs.rerank(&mut finder);
-        assert!(matches!(fs.selected_row(), Some(SessionRowKind::Tab(0, 1))));
-        fs.input = "wo*logs".into();
-        fs.rerank(&mut finder);
-        assert!(matches!(fs.selected_row(), Some(SessionRowKind::Tab(1, 0))));
-
-        // Clearing the query brings the collapsed tree back.
+        // Clearing the query brings the tree back, with the expanded panes.
         fs.input.clear();
         fs.rerank(&mut finder);
-        assert_eq!(fs.matches.len(), 2);
-        fs.expanded.insert("work".into());
+        assert_eq!(fs.matches.len(), 6);
+    }
+
+    #[test]
+    fn a_session_picker_query_forgives_two_letters_swapped() {
+        let mut fs = FinderState::new_sessions();
+        fs.sessions = vec![
+            session(
+                "claude-dev",
+                &[("kludge", &["✳ Terminal crash"]), ("signals", &["zsh"])],
+                0,
+            ),
+            session("editor", &[("flowsmith", &["nvim"])], 10),
+        ];
+        let mut finder = Finder::new();
+        fs.rebuild_session_rows(&HashMap::new());
+        fs.input = "klugde".into();
         fs.rerank(&mut finder);
-        assert_eq!(fs.matches.len(), 4);
+        assert_eq!(shown(&fs), ["claude-dev", "▸ kludge"]);
+        assert!(matches!(fs.selected_row(), Some(SessionRowKind::Tab(0, 0))));
     }
 
     #[test]

@@ -6,6 +6,21 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Changed
+
+- **The session picker is names, not a summary.** Every row carried
+  pane and tab counts, "· active", "· attached" and the title of every
+  pane, and a query matched those titles too. In a session of agent
+  panes, that meant a screen of near-identical lines like
+  "✳ Terminal crash", and typing a letter matched them, so the one tab
+  name you came for was hard to find. The picker now lists every
+  session and every tab, by name only. A query matches session and tab
+  names. Pane titles are searched only after Tab shows a session's
+  panes. Typing a session's name lists its tabs. Letters must still
+  come in order, so "klugde" used to find nothing; when a query finds
+  nothing, the picker now tries it with each pair of neighbouring
+  letters swapped.
+
 ## [3.0.4] — 2026-11-05
 
 ### Fixed

@@ -388,7 +388,7 @@ with.
 
 | Chord    | Action                                                  |
 | -------- | ------------------------------------------------------- |
-| `⌘o`     | Session picker: type to search every session, tab and pane; Tab expands a row |
+| `⌘o`     | Session picker: every session and tab by name; type to search, Tab shows panes |
 | `⌘r`     | Rename highlighted session / tab / pane in the picker    |
 | `⌘⌫`     | Delete the highlighted session (not the attached one)    |
 | `⌘s !`    | Wipe **all** sessions on the daemon (with confirmation) |

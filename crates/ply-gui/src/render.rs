@@ -4284,9 +4284,10 @@ fn style_rg_line(line: &str, content: &mut String, ranges: &mut Vec<(std::ops::R
     push_span(&line[p2 + 1..], 0, content, ranges);
 }
 
-/// Session-picker line. Two shapes:
-///   - session header: "name   (N panes) · attached"  → name accent, meta dim
-///   - pane sub-row:   "    └ pane N: label"           → arrow dim, body default
+/// Session-picker line. Three shapes:
+///   - session header: "name"                    → bright
+///   - tab row:        "    ▸ name"              → marker dim, name bright
+///   - pane sub-row:   "        └ pane N: label" → arrow dim, body default
 fn style_session_line(
     line: &str,
     content: &mut String,
