@@ -23,8 +23,8 @@ bundled BGE-small.
 | plyterm / ermine / tatami help (36 + 24 new) | 69% | **>= 85%** |
 | absent (20) | 90% | **>= 85%** (no new invention) |
 | commits (30) | 77% | **>= 80%** (no regression) |
-| PR description (new, 20) | - | **>= 80%** |
-| PR review comment (new, 20) | - | **>= 80%** |
+| PR description (new, 20 small + 20 mid) | - | **>= 80%**, within 10 pts of the frontier reference, grounding >= 95% |
+| PR review comment (new, 20 small + 20 mid) | - | **>= 80%**, within 10 pts of the frontier reference, grounding >= 95% |
 
 A model ships only when it beats the one before it on the set its pass
 targets, and stays within its bar on every other set.
@@ -87,6 +87,52 @@ the answers teach, rather than how many there are.
    absent-train (new) and PR (new). The mix is weighted so no source is
    under 15%. Same recipe as v3 (mlx-lm LoRA, fuse at the best val, GGUF
    Q4_K_M), 800 iterations. The resume path works if Metal faults again.
+
+### GitHub comments: accuracy on small and mid-size PRs, frontier for large ones
+
+The owner's rule (2026-11-05): the local model wins when it reads the
+diff as accurately as a frontier model on small and mid-size PRs. A large
+PR goes to the frontier agent configured in Settings. At home that is a
+larger aalpaca model; at work it is Copilot.
+
+- **Size buckets.** PRs are bucketed by changed lines, after
+  `withhold_secret_files` and lockfile / min / map skips:
+  - small: 150 lines or fewer;
+  - mid: up to `[router.local] max_change_lines`, default 400, the local
+    diff budget;
+  - large: anything over that.
+
+  The `pr` eval holds 20 small and 20 mid ranges per kind and no large
+  ones, because large ones never reach the local model.
+- **Routing.** It exists today, but is made explicit and configurable.
+  - The `commit` / `pr_comment` holders are tried in config order. A
+    `kind = "local"` holder is skipped when the change is over
+    `max_change_lines`. That generalises today's fixed 300 lines / 2500
+    tokens rule in `run_body_draft`, and PR create joins it.
+  - The default config puts the local agent first and the frontier agent
+    second on these roles: `aalpaca` at home, `copilot` at work.
+  - The status line names who drafted the comment, and why, e.g.
+    `pr: copilot (412 lines > 400 local)`.
+- **Accuracy, measured two ways.**
+  1. *Grounding* (mechanical, every item). Every file path, function or
+     type name, and backticked identifier in the draft must appear in the
+     PR's diff or its `--stat`. The score is the share of drafts with no
+     ungrounded reference. It works like `keys_grounded` for chat.
+  2. *Blind rating against the frontier.* The reference (Opus, writing
+     from the same prompt) is rated as one more blind agent, next to v3
+     and v4, by one rater. The rubric asks: are the claims about the
+     change true, does it name the right files and behaviour, and would a
+     reviewer keep it?
+
+  **Win** means all three of these:
+  - local >= 80% (2s + 3s);
+  - local within 10 points of the reference;
+  - grounding >= 95%, on both small and mid.
+- **Runtime guard.** This is the same idea as chat's key guard. A local
+  PR draft with an ungrounded file or identifier is not shown. It is
+  re-drafted once by the next role holder (the frontier), and the status
+  line says why. The guard is on by default (`[router.local] pr_guard`);
+  turn it off to see raw local drafts.
 
 ### Pass 2: v5 (only if v4 misses a bar)
 
