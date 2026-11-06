@@ -564,7 +564,9 @@ fn product_seals() -> Vec<ProductSeal> {
             "ply" => ply_seal_word(&said, || {
                 crate::command::run(&found, &["store", "status", "--json"], t)
             }),
-            _ => ERMINE_PENDING.into(),
+            _ => ermine_seal_word(&said, || {
+                crate::command::run(&found, &["store", "status", "--json"], t)
+            }),
         };
         out.push(ProductSeal {
             name: name.to_string(),
@@ -575,8 +577,43 @@ fn product_seals() -> Vec<ProductSeal> {
     out
 }
 
-/// Ermine's line until its recovery seal ships.
-pub const ERMINE_PENDING: &str = "pending its release";
+/// The first Ermine whose `store status --json` says `recovery`.
+pub const ERMINE_STORE: (u32, u32, u32) = (2, 0, 0);
+
+/// Ermine's closed-store lines (2.0.0), shown as they are: no key here,
+/// a key that does not open it, a build not allowed yet.
+const ERMINE_CLOSED: &[&str] = &[
+    "ermine: the store is encrypted but this Mac's Keychain has no key for it",
+    "ermine: this Mac's Keychain key does not open the store",
+    "ermine: this build cannot read the store key without a prompt",
+];
+
+/// Ermine 2.0.0+: `ermine store status --json`'s `recovery`; a store
+/// Ermine could not open is its line. Only `recovery` is read.
+pub fn ermine_seal_word(version: &str, status: impl FnOnce() -> Said) -> String {
+    if parse_version(version).is_none_or(|v| v < ERMINE_STORE) {
+        return "needs Ermine 2.0.0".into();
+    }
+    let out = match status() {
+        Ok(out) => out,
+        Err(crate::command::Failure::Exit(e)) => {
+            return e
+                .lines()
+                .map(str::trim)
+                .find(|l| ERMINE_CLOSED.iter().any(|p| l.starts_with(p)))
+                .map(str::to_string)
+                .unwrap_or_else(|| "unknown (ermine store status --json failed)".into());
+        }
+        Err(_) => return "unknown (ermine store status --json failed)".into(),
+    };
+    let word = serde_json::from_str::<serde_json::Value>(out.trim())
+        .ok()
+        .and_then(|v| v.get("recovery")?.as_str().map(str::to_string));
+    match word.as_deref() {
+        Some(w @ ("sealed" | "stale" | "none")) => product_word(w).into(),
+        _ => "unknown".into(),
+    }
+}
 
 /// The daemon's store, when it did not open (its doctor's line).
 fn pluck_closed_line() -> Option<String> {
@@ -1038,6 +1075,33 @@ mod tests {
             "unknown (ply store status --json failed)"
         );
         assert_eq!(ply_seal_word("ply 3.1.0", || Ok("{}".into())), "unknown");
+    }
+
+    #[test]
+    fn ermine_status_needs_200_and_a_closed_store_is_its_line() {
+        let never = || -> Said { panic!("must not run below 2.0.0") };
+        for v in ["ermine 1.18.2", "", "ermine"] {
+            assert_eq!(ermine_seal_word(v, never), "needs Ermine 2.0.0", "{v:?}");
+        }
+        let status = include_str!("sources/testdata/ermine-2.0-store-status.json");
+        assert_eq!(
+            ermine_seal_word("ermine 2.0.0", || Ok(status.into())),
+            "sealed to the current key"
+        );
+        let closed = "ermine: this build cannot read the store key without a prompt \
+                      (account db-key); run in a terminal: ermine store unlock\n";
+        assert_eq!(
+            ermine_seal_word("ermine 2.0.0", || Err(Failure::Exit(closed.into()))),
+            closed.trim()
+        );
+        assert_eq!(
+            ermine_seal_word("ermine 2.0.1", || Err(Failure::Exit("boom".into()))),
+            "unknown (ermine store status --json failed)"
+        );
+        assert_eq!(
+            ermine_seal_word("ermine 2.1.0", || Ok("{}".into())),
+            "unknown"
+        );
     }
 
     #[test]

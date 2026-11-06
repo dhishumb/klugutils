@@ -1,5 +1,14 @@
 # Changelog
 
+## v3.17.2 — 2026-11-05
+
+- **Recovery status reads Ermine.** Ermine 2.0.0 shipped its store, so
+  `pluck recovery status` and Settings › Security read `ermine store
+  status --json` (only `recovery`) instead of "pending its release"; an
+  older Ermine says `needs Ermine 2.0.0`, and a store Ermine could not
+  open shows Ermine's own line (no key here, a key that does not open
+  it, a build not allowed yet).
+
 ## v3.17.1 — 2026-11-05
 
 The follow-ups to the security pass, now that Kludge 7.1.0, Issei 2.0.5

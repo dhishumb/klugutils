@@ -1349,9 +1349,9 @@ instead of *Always Allow*, it says so (the daemon would still be locked).
   current key, to an old one, or unknown. Ply 3.0.0+ is read from `ply
   store status --json` (with "Ply's saved state is locked: run `ply store
   unlock`" when it is), Kludge 7.1.0+ from `kludge db seal --check
-  --json`, and Issei 2.0.0+ from `issei doctor --json` (never `--apply`).
-  An older version says what it needs (`needs Issei 2.0.0`). Ermine is
-  "pending its release". These are read-only calls.
+  --json`, Issei 2.0.0+ from `issei doctor --json` (never `--apply`),
+  and Ermine 2.0.0+ from `ermine store status --json`. An older version
+  says what it needs (`needs Issei 2.0.0`). These are read-only calls.
 - **The Keychain item is gone** (a password reset, a new Mac with
   `~/.pluck` copied over): `pluck daemon stop`, then `pluck store
   recover` and type the recovery key (it is not echoed; or pipe it as
