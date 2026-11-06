@@ -4,6 +4,18 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-11-05)
 
+- **2.0.0 published** (2026-11-05, v2.0.0 = 5d6a57a): Pluck's security pass
+  (`~/source/rust/clippro/pluck/docs/plans/security-brief-ermine.md`). `store.rs`: history,
+  sessions and the never-list in SQLCipher `store.db`, key in the login keychain
+  (`dev.dhishumb.ermine`/`db-key`), `ermine store status|export|import|seal|recover|unlock`;
+  real cookie key (`cookies`); Chromium background services off; umask 077 + modes; log
+  redaction and 1 h retention; `scripts/audit.sh` gate; install.sh signs with
+  `ermine-codesign` (`-T /usr/bin/codesign` only), proves the key before the swap, rolls
+  back. Test instances need `ERMINE_TEST_BACKGROUND=1` + `ERMINE_TEST_KEYCHAIN` (temp) or a
+  debug `ERMINE_TEST_KEY`; `$S/livecheck2.sh` is the 2.x live check. Install pending: the
+  user runs it (codesign identity + Keychain dialogs). Reported to pluck-a3. Known flake:
+  cross-site frame follow/gI smoke checks (builder `frame-flake`).
+
 - **1.18.2 published and installed** (2026-11-05, v1.18.2 = 5037fc0): spawned processes
   reaped at exit (`start_detached` on a thread; `read_lines` polls a pidfd / kqueue
   `NOTE_EXIT`; secret-tool error path). Linux clippy `-D warnings` now passes too (xtask
