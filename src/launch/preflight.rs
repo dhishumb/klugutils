@@ -189,6 +189,7 @@ mod tests {
             argv: argv.iter().map(|s| s.to_string()).collect(),
             cwd: std::env::temp_dir(),
             env: Vec::new(),
+            env_unset: Vec::new(),
             env_target: std::env::temp_dir().join(".env"),
             env_text: String::new(),
             env_policy: crate::model::EnvPolicy::Replace,

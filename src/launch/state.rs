@@ -116,10 +116,14 @@ impl RunState {
                 backed_up,
                 policy,
                 kept,
+                restored_run,
             } => {
                 let mut t = String::from(".env written");
                 if *backed_up {
                     t.push_str(" (original backed up)");
+                }
+                if let Some(run) = restored_run {
+                    t.push_str(&format!(", the backup run {run} left was put back first"));
                 }
                 if *policy != crate::model::EnvPolicy::Replace {
                     t.push_str(&format!(", {policy}: {kept} of its keys kept"));

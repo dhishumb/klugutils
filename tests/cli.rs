@@ -1928,3 +1928,99 @@ fn kludge_is_read_through_its_cli_and_a_refusal_is_said_not_hidden() {
         "{text}"
     );
 }
+
+/// A Python app runs in its venv (`.venv` from uv, or a pip-style
+/// `venv`): the process sees `VIRTUAL_ENV`, the venv's `bin` first on
+/// PATH and no `PYTHONHOME`, so `python` is the venv's. Without one,
+/// pre-flight says so instead of an import error later.
+#[test]
+fn a_python_app_launches_in_its_venv_and_pre_flight_names_a_missing_one() {
+    for (name, venv) in [("py-uv-venv", ".venv"), ("py-pip-venv", "venv")] {
+        let home = tempfile::tempdir().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join(name);
+        // A copy (the launch writes `.env` into it); `cp -R` keeps the
+        // stand-in interpreter executable.
+        assert!(
+            std::process::Command::new("cp")
+                .arg("-R")
+                .arg(fixture(name))
+                .arg(&repo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        // `add` stores the canonical root (a temp dir is a symlink away).
+        let repo = repo.canonicalize().unwrap();
+        let issei = || {
+            let mut c = Command::cargo_bin("issei").unwrap();
+            c.env("ISSEI_HOME", home.path());
+            c
+        };
+        issei().arg("add").arg(&repo).assert().success();
+        let v = json_of(&issei().args(["list", "--json"]).assert().success());
+        let slug = v[0]["slug"].as_str().unwrap().to_string();
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_issei"));
+        cmd.args(["launch", &slug, "--json"]);
+        let (mut child, rx, errs, _stop, _reader) = spawn_launch_with(home.path(), cmd);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let seen = wait_all_up(&rx, &errs, deadline);
+        assert!(
+            !seen.iter().any(|e| e["type"] == "preflight"),
+            "no warning with a venv there: {seen:?}"
+        );
+        let lines: Vec<&str> = seen
+            .iter()
+            .filter(|e| e["type"] == "output")
+            .filter_map(|e| e["line"].as_str())
+            .collect();
+        let venv_dir = repo.join(venv);
+        assert!(
+            lines.contains(&format!("python={}", venv_dir.join("bin/python").display()).as_str()),
+            "{name}: {lines:?}"
+        );
+        assert!(
+            lines.contains(&format!("VIRTUAL_ENV={}", venv_dir.display()).as_str()),
+            "{name}: {lines:?}"
+        );
+        assert!(lines.contains(&"PYTHONHOME=unset"), "{name}: {lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with(&format!("PATH={}:", venv_dir.join("bin").display()))),
+            "{name}: {lines:?}"
+        );
+        nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(child.id() as i32),
+            nix::sys::signal::Signal::SIGTERM,
+        )
+        .unwrap();
+        wait_exit(&mut child, deadline, "SIGTERM");
+    }
+
+    // No venv: one pre-flight warning (a launch needs --force past it).
+    let home = tempfile::tempdir().unwrap();
+    let issei = || {
+        let mut c = Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path());
+        c
+    };
+    issei()
+        .arg("add")
+        .arg(fixture("py-uv-fastapi"))
+        .assert()
+        .success();
+    let v = json_of(&issei().args(["list", "--json"]).assert().success());
+    let slug = v[0]["slug"].as_str().unwrap().to_string();
+    let out = issei().args(["launch", &slug, "--json"]).assert().failure();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    let warn: Vec<serde_json::Value> = text
+        .lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|e: &serde_json::Value| e["type"] == "preflight")
+        .collect();
+    assert_eq!(warn.len(), 1, "{text}");
+    assert_eq!(warn[0]["level"], "warn");
+    assert_eq!(warn[0]["text"], issei::launch::plan::NO_VENV);
+    assert!(String::from_utf8_lossy(&out.get_output().stderr).contains("pre-flight has warnings"),);
+}

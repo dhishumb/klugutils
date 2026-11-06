@@ -102,11 +102,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v2.0.6             # optional: pin to the latest tagged release
+git checkout v2.0.7             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v2.0.6 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v2.0.7 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -257,6 +257,10 @@ details and the list of everything that leaves issei.
    from several projects make one set; their ids read `project/app`). An
    existing `.env` is moved to `.env.issei.bak` first and the move is
    journaled in the store, so a crash can be undone (`issei restore`).
+   A backup already there is never written over: when the run that made
+   it crashed and was never restored, its original goes back first;
+   when that run is still going, or no run claims it, the launch stops
+   and says which.
    What the file holds is the app's **env policy**: `replace` (the
    default: the store's values and nothing else, so the repo's own
    `.env` is out of the picture for the run), `issei-wins` (the repo's
@@ -270,7 +274,12 @@ details and the list of everything that leaves issei.
    file's pairs, so the app sees the same values however it loads them.
 2. Every app starts in its own process group with the env injected into
    its environment as well (loaders that do not override existing vars
-   see the same values).
+   see the same values). A Python app runs in its venv (`.venv` or
+   `venv` holding `bin/python`, in the app's directory or else the
+   project root) the way `source bin/activate` would: `VIRTUAL_ENV`,
+   its `bin` first on `PATH`, no `PYTHONHOME`, for every command of the
+   app, `uv run …` included; without one, pre-flight says so. A Node
+   app gets its `node_modules/.bin` in front of `PATH`.
 3. Services are probed on their port; tasks must exit 0. When everything
    is up, the Run tab says *all up*.
 4. The first failure, a `q`, or `x` in the Run tab sends SIGTERM to every

@@ -12,10 +12,16 @@ use tokio::{
     process::{Child, Command},
 };
 
-/// Start `argv` in `cwd` with `env` overlaid on ours, in a new session
-/// (so a `killpg` later reaches children of children too). stdin is
-/// `/dev/null`; stdout and stderr are pipes.
-pub fn spawn(argv: &[String], cwd: &Path, env: &[(String, String)]) -> std::io::Result<Child> {
+/// Start `argv` in `cwd` with `env` overlaid on ours (`unset` taken
+/// out of ours first), in a new session (so a `killpg` later reaches
+/// children of children too). stdin is `/dev/null`; stdout and stderr
+/// are pipes.
+pub fn spawn(
+    argv: &[String],
+    cwd: &Path,
+    env: &[(String, String)],
+    unset: &[String],
+) -> std::io::Result<Child> {
     let (prog, args) = argv
         .split_first()
         .ok_or_else(|| std::io::Error::other("empty command"))?;
@@ -26,6 +32,9 @@ pub fn spawn(argv: &[String], cwd: &Path, env: &[(String, String)]) -> std::io::
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(false);
+    for k in unset {
+        cmd.env_remove(k);
+    }
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -181,7 +190,7 @@ mod tests {
         // Spawned as `./myapp`; ps shows `/bin/sh ./myapp` (then `sleep
         // 30` once the exec happened: the leader keeps its pid).
         let argv: Vec<String> = vec!["./myapp".into()];
-        let mut child = spawn(&argv, d.path(), &[]).unwrap();
+        let mut child = spawn(&argv, d.path(), &[], &[]).unwrap();
         let pid = child.id().unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let ps = std::process::Command::new("ps")
@@ -208,7 +217,7 @@ mod tests {
     #[tokio::test]
     async fn looks_like_checks_the_group_and_the_program() {
         let argv: Vec<String> = ["sleep", "30"].iter().map(|s| s.to_string()).collect();
-        let mut child = spawn(&argv, &std::env::temp_dir(), &[]).unwrap();
+        let mut child = spawn(&argv, &std::env::temp_dir(), &[], &[]).unwrap();
         let pid = child.id().unwrap();
         assert!(looks_like(pid, "sleep"), "the group leader running sleep");
         assert!(looks_like(pid, "/usr/bin/sleep"), "compared by file name");
@@ -221,12 +230,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn spawn_overlays_env_and_takes_unset_out_of_ours() {
+        // HOME is in every test's environment; the child is told to
+        // run without it, and with X.
+        let argv: Vec<String> = ["sh", "-c", "echo HOME=${HOME-unset} X=${X-unset}"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut child = spawn(
+            &argv,
+            Path::new("/"),
+            &[("X".into(), "1".into())],
+            &["HOME".into()],
+        )
+        .unwrap();
+        let out = child.stdout.take().unwrap();
+        let mut out = BufReader::new(out).lines();
+        assert_eq!(
+            out.next_line().await.unwrap().as_deref(),
+            Some("HOME=unset X=1")
+        );
+        let _ = child.wait().await;
+    }
+
+    #[tokio::test]
     async fn spawn_streams_output_and_the_group_dies_like_in_teardown() {
         let argv: Vec<String> = ["sh", "-c", "echo out; echo err 1>&2; sleep 30 & wait"]
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let mut child = spawn(&argv, Path::new("/"), &[("X".into(), "1".into())]).unwrap();
+        let mut child = spawn(&argv, Path::new("/"), &[("X".into(), "1".into())], &[]).unwrap();
         let pid = child.id().unwrap();
         let out = child.stdout.take().unwrap();
         let err = child.stderr.take().unwrap();

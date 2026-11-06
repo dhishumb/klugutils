@@ -54,6 +54,7 @@ fn app(id: &str, role: AppRole, port: Option<u16>, args: &[String], dir: &Path) 
         argv,
         cwd: dir.to_path_buf(),
         env: Vec::new(),
+        env_unset: Vec::new(),
         env_target: dir.join(format!("{id}.env")),
         env_text: format!("APP={id}\n"),
         env_policy: issei::model::EnvPolicy::Replace,
@@ -443,7 +444,7 @@ fn crash_recovery_restores_from_the_journal() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     let argv = vec![bin(), "fake".into(), "hang".into()];
     let mut left =
-        rt.block_on(async { issei::launch::child::spawn(&argv, work.path(), &[]).unwrap() });
+        rt.block_on(async { issei::launch::child::spawn(&argv, work.path(), &[], &[]).unwrap() });
     let left_pid = left.id().unwrap();
     db.run_add_pid(
         run,
@@ -490,4 +491,127 @@ fn crash_recovery_restores_from_the_journal() {
     let db = Db::open(store.path()).unwrap();
     assert!(db.runs_open().unwrap().is_empty());
     let _ = PathBuf::new();
+}
+
+/// A `.env.issei.bak` already beside the file is never written over.
+/// The journal says whose it is: a crashed run's original goes back
+/// first; a live run's, or one nobody claims, stops the launch with
+/// both files as they are.
+#[tokio::test]
+async fn a_backup_already_there_is_restored_first_or_the_launch_refuses() {
+    let store = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let target = work.path().join("a.env");
+    let bak = work.path().join("a.env.issei.bak");
+    let c = cfg(10, 2);
+
+    // 1. A crash left the file as issei wrote it and the original as
+    //    the backup, and nobody ran `issei restore`.
+    std::fs::write(&target, "ORIGINAL=yes\n").unwrap();
+    let left = issei::launch::envwrite::write_with_backup(&target, "APP=crashed\n").unwrap();
+    let db = Db::open(store.path()).unwrap();
+    let crashed = db.run_start(None, EnvName::Local, Mode::Run).unwrap();
+    db.run_add_backup(crashed, &left).unwrap();
+    db.run_disown(crashed).unwrap();
+    drop(db);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let sup = spawn_supervisor(store.path().to_path_buf(), tx);
+    let pa = free_port();
+    sup.launch(
+        plan(
+            vec![listen("a", pa, 0, work.path())],
+            work.path(),
+            Mode::Run,
+        ),
+        c.clone(),
+    );
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::AllReady)).await;
+    assert!(
+        has(
+            &evs,
+            |e| matches!(e, RunEvent::EnvWritten { app_id, backed_up: true, restored_run: Some(r), .. } if app_id == "a" && *r == crashed)
+        ),
+        "{evs:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "APP=a\n");
+    assert_eq!(
+        std::fs::read_to_string(&bak).unwrap(),
+        "ORIGINAL=yes\n",
+        "the original, put back and then backed up again"
+    );
+
+    // 2. A second launch while the first still holds the file: refused,
+    //    nothing touched.
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    let sup2 = spawn_supervisor(store.path().to_path_buf(), tx2);
+    let pb = free_port();
+    sup2.launch(
+        plan(
+            vec![listen("a", pb, 0, work.path())],
+            work.path(),
+            Mode::Run,
+        ),
+        c.clone(),
+    );
+    let evs = collect(&mut rx2, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    let reason = evs
+        .iter()
+        .find_map(|e| match e {
+            RunEvent::Failed { reason, .. } => Some(reason.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{evs:?}"));
+    assert!(
+        reason.contains("still holds it") && reason.contains("stop that launch first"),
+        "{reason}"
+    );
+    assert!(
+        !has(&evs, |e| matches!(e, RunEvent::EnvWritten { .. })),
+        "{evs:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "APP=a\n");
+    assert_eq!(std::fs::read_to_string(&bak).unwrap(), "ORIGINAL=yes\n");
+    sup2.shutdown().await.unwrap();
+
+    sup.stop();
+    let evs = collect(&mut rx, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    assert!(
+        matches!(evs.last(), Some(RunEvent::Stopped { restored: 1, errors }) if errors.is_empty()),
+        "{evs:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "ORIGINAL=yes\n");
+    assert!(!bak.exists());
+    sup.shutdown().await.unwrap();
+
+    // 3. Both files there and no run claims them: refused, both as
+    //    they were.
+    std::fs::write(&target, "WHICH=1\n").unwrap();
+    std::fs::write(&bak, "WHICH=2\n").unwrap();
+    let (tx3, mut rx3) = mpsc::unbounded_channel();
+    let sup3 = spawn_supervisor(store.path().to_path_buf(), tx3);
+    sup3.launch(
+        plan(
+            vec![listen("a", pa, 0, work.path())],
+            work.path(),
+            Mode::Run,
+        ),
+        c,
+    );
+    let evs = collect(&mut rx3, |e| matches!(e, RunEvent::Stopped { .. })).await;
+    let reason = evs
+        .iter()
+        .find_map(|e| match e {
+            RunEvent::Failed { reason, .. } => Some(reason.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{evs:?}"));
+    assert!(
+        reason.contains("no open run in issei's journal claims it"),
+        "{reason}"
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "WHICH=1\n");
+    assert_eq!(std::fs::read_to_string(&bak).unwrap(), "WHICH=2\n");
+    sup3.shutdown().await.unwrap();
+    let db = Db::open(store.path()).unwrap();
+    assert!(db.runs_open().unwrap().is_empty(), "every run is closed");
 }

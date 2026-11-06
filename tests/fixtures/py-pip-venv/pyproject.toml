@@ -1,0 +1,9 @@
+[project]
+name = "probe-pip"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["requests"]
+
+[tool.issei]
+run = ["python", "probe.py"]
+role = "task"

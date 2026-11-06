@@ -41,6 +41,10 @@ pub enum RunEvent {
         policy: crate::model::EnvPolicy,
         /// Keys of the app's own file kept with their own value.
         kept: usize,
+        /// The crashed run whose backup of this file was put back
+        /// before it was written (the file was still as that run left
+        /// it: nobody had run `issei restore`).
+        restored_run: Option<i64>,
     },
     PreStarted {
         app_id: String,
@@ -358,12 +362,51 @@ async fn start(
         if r.backups.iter().any(|b| b.target == a.env_target) {
             continue;
         }
+        // A backup already beside the file is never written over: the
+        // journal says whose it is. A crashed run's original goes
+        // back first; a live run's, or one nobody claims, stops the
+        // launch with both files as they are.
+        let bak = envwrite::backup_path(&a.env_target);
+        let mut restored_run = None;
+        if bak.exists() && a.env_target.exists() {
+            let held = db
+                .as_ref()
+                .map(|db| envwrite::held_by(db, &a.env_target))
+                .unwrap_or(envwrite::Held::Unknown);
+            match &held {
+                envwrite::Held::Crashed {
+                    run_id: left,
+                    backup,
+                } => match envwrite::restore_file(backup) {
+                    envwrite::Outcome::PutBack => {
+                        if let Some(db) = &db {
+                            let _ = db.run_drop_backup(*left, &a.env_target);
+                        }
+                        restored_run = Some(*left);
+                    }
+                    other => {
+                        let why = other
+                            .error(backup)
+                            .unwrap_or_else(|| other.as_str().to_string());
+                        emit(RunEvent::Failed {
+                            app_id: a.app_id.clone(),
+                            reason: format!("{}: {why}", held.refusal(&a.env_target)),
+                        });
+                        return Err(Box::new(r));
+                    }
+                },
+                _ => {
+                    emit(RunEvent::Failed {
+                        app_id: a.app_id.clone(),
+                        reason: held.refusal(&a.env_target),
+                    });
+                    return Err(Box::new(r));
+                }
+            }
+        }
         let planned = Backup {
             target: a.env_target.clone(),
-            backup: a
-                .env_target
-                .exists()
-                .then(|| envwrite::backup_path(&a.env_target)),
+            backup: (a.env_target.exists() || bak.exists()).then_some(bak),
             written: Some(envwrite::fingerprint(a.env_text.as_bytes())),
             last_error: None,
         };
@@ -377,6 +420,7 @@ async fn start(
                     backed_up: b.backup.is_some(),
                     policy: a.env_policy,
                     kept: a.env_kept,
+                    restored_run,
                 });
                 r.backups.push(b);
             }
@@ -428,7 +472,7 @@ async fn start(
         (cfg.timeouts.task_secs > 0).then(|| Duration::from_secs(cfg.timeouts.task_secs));
     let interval = Duration::from_millis(cfg.timeouts.probe_interval_ms.max(20));
     for a in r.plan.apps.clone() {
-        match child::spawn(&a.argv, &a.cwd, &a.env) {
+        match child::spawn(&a.argv, &a.cwd, &a.env, &a.env_unset) {
             Ok(mut ch) => {
                 let pid = ch.id().unwrap_or(0);
                 if let (Some(db), Some(id)) = (&db, run_id) {
@@ -537,7 +581,7 @@ async fn run_pre(
     timeout: Duration,
     itx: &mpsc::UnboundedSender<Internal>,
 ) -> bool {
-    let mut ch = match child::spawn(pre, &a.cwd, &a.env) {
+    let mut ch = match child::spawn(pre, &a.cwd, &a.env, &a.env_unset) {
         Ok(c) => c,
         Err(e) => {
             let _ = itx.send(Internal::Output(

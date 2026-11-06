@@ -30,15 +30,29 @@ pub fn fingerprint(text: &[u8]) -> String {
     format!("fnv1a:{h:016x}")
 }
 
-/// Move an existing `target` aside (overwriting a stale backup) and
-/// write `text` in its place with mode 0600.
+/// Move an existing `target` aside and write `text` in its place with
+/// mode 0600. A backup that is already there is never written over:
+/// with `target` there too, which of the two is the original is not
+/// this function's to guess (an error, nothing touched; the launcher
+/// asks the journal first, see [`held_by`]); with `target` gone, the
+/// backup is kept as this run's backup, so it goes back at the end.
 pub fn write_with_backup(target: &Path, text: &str) -> std::io::Result<Backup> {
+    let bak = backup_path(target);
     let backup = if target.exists() {
-        let b = backup_path(target);
-        std::fs::rename(target, &b)?;
-        Some(b)
+        if bak.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "{} already exists; {} is not moved over it",
+                    bak.display(),
+                    target.display()
+                ),
+            ));
+        }
+        std::fs::rename(target, &bak)?;
+        Some(bak)
     } else {
-        None
+        bak.exists().then_some(bak)
     };
     if let Some(dir) = target.parent()
         && !dir.exists()
@@ -58,6 +72,84 @@ pub fn write_with_backup(target: &Path, text: &str) -> std::io::Result<Backup> {
         written: Some(fingerprint(text.as_bytes())),
         last_error: None,
     })
+}
+
+/// Who has `target` when its backup is already there as a launch
+/// starts: the journal's answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Held {
+    /// A run whose issei is still running wrote it: the backup is its
+    /// original. The new launch refuses; nothing is touched.
+    Live {
+        run_id: i64,
+        project_slug: Option<String>,
+        owner_pid: Option<u32>,
+    },
+    /// A run whose issei is gone (a crash nobody restored yet) wrote
+    /// it: the launch puts its original back first, then goes on.
+    Crashed { run_id: i64, backup: Backup },
+    /// No open run claims it: which file is the original is not known.
+    /// The new launch refuses; nothing is touched.
+    Unknown,
+}
+
+impl Held {
+    /// Why a launch cannot write `target`, for the two cases that
+    /// refuse.
+    pub fn refusal(&self, target: &Path) -> String {
+        let bak = backup_path(target);
+        match self {
+            Held::Live {
+                run_id,
+                project_slug,
+                owner_pid,
+            } => format!(
+                "{}: a launch of {} (run {run_id}, issei pid {}) still holds it and {} is its original; stop that launch first",
+                target.display(),
+                project_slug.as_deref().unwrap_or("another project"),
+                owner_pid
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "?".into()),
+                bak.display()
+            ),
+            Held::Crashed { run_id, .. } => format!(
+                "{}: the backup run {run_id} left ({}) could not be put back first",
+                target.display(),
+                bak.display()
+            ),
+            Held::Unknown => format!(
+                "{} already exists and no open run in issei's journal claims it, so which file is the original is not known; keep the original as {}, remove the other, and launch again",
+                bak.display(),
+                target.display()
+            ),
+        }
+    }
+}
+
+/// The journal's answer for `target` (see [`Held`]): a live run that
+/// backed it up wins over a crashed one; with neither, [`Held::Unknown`].
+pub fn held_by(db: &crate::db::Db, target: &Path) -> Held {
+    let Ok(runs) = db.runs_open() else {
+        return Held::Unknown;
+    };
+    let mut crashed = None;
+    for run in runs {
+        let Some(b) = run.backups.iter().find(|b| b.target == target) else {
+            continue;
+        };
+        if run.owner_alive() {
+            return Held::Live {
+                run_id: run.run_id,
+                project_slug: run.project_slug.clone(),
+                owner_pid: run.owner_pid,
+            };
+        }
+        crashed = Some(Held::Crashed {
+            run_id: run.run_id,
+            backup: b.clone(),
+        });
+    }
+    crashed.unwrap_or(Held::Unknown)
 }
 
 /// What a restore finds a journaled file in, and so what it will do.
@@ -461,6 +553,61 @@ mod tests {
         assert!(!backup_path(&target).exists());
         assert!(!restore(&b).unwrap(), "idempotent: nothing to do");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "ORIGINAL=1\n");
+    }
+
+    #[test]
+    fn a_backup_already_there_is_never_written_over() {
+        use crate::model::{EnvName, Mode};
+        let d = tempfile::tempdir().unwrap();
+        let target = d.path().join(".env");
+        let bak = backup_path(&target);
+        // Both there: whichever is the original, neither moves.
+        std::fs::write(&target, "RUN=1\n").unwrap();
+        std::fs::write(&bak, "ORIGINAL=1\n").unwrap();
+        let err = write_with_backup(&target, "NEW=2\n").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "RUN=1\n");
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), "ORIGINAL=1\n");
+        // The backup alone: it is this run's backup and goes back.
+        std::fs::remove_file(&target).unwrap();
+        let b = write_with_backup(&target, "NEW=2\n").unwrap();
+        assert_eq!(b.backup.as_deref(), Some(bak.as_path()));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "NEW=2\n");
+        assert!(restore(&b).unwrap());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "ORIGINAL=1\n");
+        assert!(!bak.exists());
+
+        // The journal says who holds it.
+        let store = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(store.path()).unwrap();
+        assert_eq!(held_by(&db, &target), Held::Unknown);
+        let b = write_with_backup(&target, "RUN=1\n").unwrap();
+        let run = db.run_start(None, EnvName::Local, Mode::Run).unwrap();
+        db.run_add_backup(run, &b).unwrap();
+        let held = held_by(&db, &target);
+        assert!(
+            matches!(held, Held::Live { run_id, owner_pid: Some(p), .. } if run_id == run && p == std::process::id()),
+            "{held:?}"
+        );
+        assert!(
+            held.refusal(&target).contains("still holds it"),
+            "{}",
+            held.refusal(&target)
+        );
+        db.run_disown(run).unwrap();
+        let held = held_by(&db, &target);
+        assert_eq!(
+            held,
+            Held::Crashed {
+                run_id: run,
+                backup: Backup {
+                    last_error: None,
+                    ..b.clone()
+                }
+            }
+        );
+        assert!(Held::Unknown.refusal(&target).contains("not known"));
     }
 
     #[test]

@@ -316,6 +316,7 @@ mod tests {
             argv: vec!["x".into()],
             cwd: PathBuf::from("/repo").join(dir),
             env: vec![("PORT".into(), "1".into())],
+            env_unset: Vec::new(),
             env_target: PathBuf::from("/repo/.env"),
             env_text: String::new(),
             env_policy: crate::model::EnvPolicy::Replace,

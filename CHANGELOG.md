@@ -7,6 +7,53 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [2.0.7] — 2026-11-06
+
+**2.0.7** (patch): a Python app runs in its venv, and a `.env` backup
+already beside the file is never written over.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.0.7 && ./scripts/install.sh
+--upgrade`. Nothing to run. A Python app with no venv now gets a
+pre-flight warning (a headless `launch` needs `--force` past it, as for
+every warning); `uv sync` makes one.
+
+### Fixed
+- **Python apps see their venv.** issei never activated one, so a
+  `python` / `uvicorn` / `pytest` command found no packages. Now every
+  command of a Python app (run, test, debug and its pre-steps, `uv run
+  …` too) runs the way `source bin/activate` would: `VIRTUAL_ENV` set
+  to the venv, its `bin` first on `PATH` (so `python` is the venv's),
+  `PYTHONHOME` taken out of the environment. The venv is `.venv` or
+  `venv` holding `bin/python`, in the app's directory first, then the
+  project root (a uv workspace's members share the root's); uv takes a
+  `VIRTUAL_ENV` that is its project's environment without a word. With
+  none, pre-flight warns `python app: no .venv (or venv) found in the
+  app's dir or the project root, so its packages will not be found; run
+  \`uv sync\` (or create one)` instead of the import error later.
+  Fixtures `py-uv-venv` (`.venv`) and `py-pip-venv` (`venv`) carry a
+  stand-in `bin/python` that prints what it sees.
+- **A `.env.issei.bak` already there is never written over.** A launch
+  that found a backup beside `.env` (a second launch of the same app
+  while the first ran, or a crash nobody restored) renamed the live
+  `.env`, by then issei's text, over the original, which was lost. Now
+  `write_with_backup` refuses when both files are there, and the
+  launcher asks the journal first: the run that made the backup
+  crashed → its original is put back and the launch goes on (`launch
+  --json`'s `env` event gains `restored_run`: that run's id, else
+  `null`; the text line ends `, the backup run N left was put back
+  first`); the run is still going → the app fails with `<.env>: a
+  launch of <slug> (run N, issei pid M) still holds it and <.env.issei.bak>
+  is its original; stop that launch first`; no open run claims it → `<bak>
+  already exists and no open run in issei's journal claims it, so which
+  file is the original is not known; keep the original as <.env>, remove
+  the other, and launch again`. Nothing is touched on a refusal. A
+  backup there with no `.env` beside it is kept as the run's backup and
+  goes back at the end. Ten launches in a row still leave one backup,
+  put back after each.
+
+
 ## [2.0.6] — 2026-11-05
 
 **2.0.6** (patch): kludge's store is read through kludge's CLI; issei

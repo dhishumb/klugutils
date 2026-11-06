@@ -8,16 +8,16 @@ the sqlite-vec extension are compiled in.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v2.0.6             # optional: pin to the latest tagged release
+git checkout v2.0.7             # optional: pin to the latest tagged release
 ./scripts/install.sh            # builds release + installs to ~/.local/bin/issei
 ```
 
 To upgrade to a newer release:
 
 ```sh
-git fetch --tags && git checkout v2.0.6
+git fetch --tags && git checkout v2.0.7
 ./scripts/install.sh --upgrade  # replaces only the binary
-issei --version                 # → issei 2.0.6
+issei --version                 # → issei 2.0.7
 ```
 
 Each release's CHANGELOG entry has an *Upgrading* line saying whether
@@ -188,7 +188,13 @@ across and run `issei store recover` with the recovery secret that
   automatically.
 - **A crashed run left `.env` files behind** — `issei restore` puts the
   originals back (the TUI offers the same on its next start). The
-  originals sit beside them as `.env.issei.bak`.
+  originals sit beside them as `.env.issei.bak`. A launch that finds one
+  puts the original back first by itself; one it cannot place (a launch
+  still going, or a backup no run claims) stops with a line saying so,
+  and touches neither file.
+- **Pre-flight says `python app: no .venv (or venv) found…`** — run `uv
+  sync` in the project (or make a venv and install into it); issei runs
+  the app's commands in it, as `source bin/activate` would.
 - **Pre-flight says a port is in use** — something else listens on it;
   change the value on the Env tab or stop the other process.
 - **Debug attach fails for a `vite` / `next` app** — the inspector went

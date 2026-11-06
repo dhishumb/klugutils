@@ -424,9 +424,11 @@ pub fn run_event_json(ev: &RunEvent) -> Value {
             backed_up,
             policy,
             kept,
+            restored_run,
         } => {
             json!({"type": "env", "app": app_id, "backed_up": backed_up,
-                   "policy": policy.to_string(), "kept": kept})
+                   "policy": policy.to_string(), "kept": kept,
+                   "restored_run": restored_run})
         }
         RunEvent::PreStarted { app_id } => {
             json!({"type": "pre", "app": app_id, "phase": "start"})
@@ -499,8 +501,9 @@ pub fn run_event_text(ev: &RunEvent, tty: bool) -> String {
             backed_up,
             policy,
             kept,
+            restored_run,
         } => format!(
-            "issei: {app_id}: .env written{}{}",
+            "issei: {app_id}: .env written{}{}{}",
             if *backed_up {
                 " (original backed up)"
             } else {
@@ -510,6 +513,10 @@ pub fn run_event_text(ev: &RunEvent, tty: bool) -> String {
                 String::new()
             } else {
                 format!(", {policy}: {kept} of its keys kept")
+            },
+            match restored_run {
+                Some(run) => format!(", the backup run {run} left was put back first"),
+                None => String::new(),
             }
         ),
         RunEvent::PreStarted { app_id } => format!("issei: {app_id}: pre-step running"),
@@ -578,6 +585,7 @@ mod tests {
                 backed_up: true,
                 policy: crate::model::EnvPolicy::Replace,
                 kept: 0,
+                restored_run: None,
             },
             RunEvent::PreStarted {
                 app_id: "web".into(),

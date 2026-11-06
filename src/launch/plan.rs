@@ -39,6 +39,9 @@ pub struct AppLaunch {
     pub cwd: PathBuf,
     /// Overlaid on the parent environment.
     pub env: Vec<(String, String)>,
+    /// Taken out of the parent environment first (a Python app in a
+    /// venv runs without `PYTHONHOME`, as `bin/activate` does).
+    pub env_unset: Vec<String>,
     /// Absolute path of the `.env` written for this app.
     pub env_target: PathBuf,
     pub env_text: String,
@@ -352,10 +355,34 @@ fn build_app(
         );
         env_pairs.retain(|(k, _)| k != "PATH");
         env_pairs.push(("PATH".into(), bins));
-    } else if let Some(path) = launch_path
+    } else if let Some(path) = launch_path.clone()
         && !env_pairs.iter().any(|(k, _)| k == "PATH")
     {
         env_pairs.push(("PATH".into(), path));
+    }
+    // A Python app runs in its venv the way `source bin/activate` does:
+    // `VIRTUAL_ENV`, its `bin` first on PATH, no `PYTHONHOME`. Every
+    // command of the app (run, test, debug and its pre-steps) gets it,
+    // `uv run …` too (uv takes a `VIRTUAL_ENV` that is its project's
+    // env and says so when it is another). Without one its packages
+    // are not found: pre-flight says so before the import error would.
+    let mut env_unset = Vec::new();
+    if app.kind == AppKind::Python {
+        match find_venv(&cwd, &project.root) {
+            Some(venv) => {
+                let path = launch_path
+                    .or_else(|| std::env::var("PATH").ok())
+                    .unwrap_or_default();
+                env_pairs.retain(|(k, _)| k != "PATH" && k != "VIRTUAL_ENV");
+                env_pairs.push(("VIRTUAL_ENV".into(), venv.display().to_string()));
+                env_pairs.push((
+                    "PATH".into(),
+                    format!("{}:{path}", venv.join("bin").display()),
+                ));
+                env_unset.push("PYTHONHOME".into());
+            }
+            None => warnings.push(NO_VENV.into()),
+        }
     }
 
     let target_dir = crate::detect::rust::target_dir(&project.root, &app_dir);
@@ -390,6 +417,7 @@ fn build_app(
         argv,
         cwd,
         env: env_pairs,
+        env_unset,
         env_target,
         env_text,
         env_policy,
@@ -404,7 +432,23 @@ fn build_app(
     })
 }
 
-/// The program an argv runs, for `which`.
+/// The pre-flight warning for a Python app with no venv (Pluck reads
+/// it; keep it as it is).
+pub const NO_VENV: &str = "python app: no .venv (or venv) found in the app's dir or the project root, so its packages will not be found; run `uv sync` (or create one)";
+
+/// The virtualenv a Python app runs in: `.venv` or `venv` holding
+/// `bin/python`, in the app's dir first, then the project root (a uv
+/// workspace's members share the root's).
+pub fn find_venv(app_dir: &Path, root: &Path) -> Option<PathBuf> {
+    let mut dirs = vec![app_dir];
+    if root != app_dir {
+        dirs.push(root);
+    }
+    dirs.into_iter()
+        .flat_map(|d| [".venv", "venv"].into_iter().map(move |n| d.join(n)))
+        .find(|v| v.join("bin/python").is_file())
+}
+
 /// What [`merge`] makes of an app's own env file and the store's pairs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Merged {
@@ -701,6 +745,77 @@ mod tests {
         assert!(a.blank_required.is_empty());
         assert_eq!(a.cwd, p.root);
         assert_eq!(a.env_target, p.root.join(".env"));
+    }
+
+    #[test]
+    fn a_python_app_runs_in_its_venv_or_pre_flight_says_there_is_none() {
+        // uv's `.venv` and a pip-style `venv`: VIRTUAL_ENV, its bin
+        // first on PATH, PYTHONHOME taken out, for every command.
+        for (fixture, venv) in [("py-uv-venv", ".venv"), ("py-pip-venv", "venv")] {
+            let (_d, db, p) = stored(fixture);
+            let cfg = Config::default();
+            let venv_dir = p.root.join(venv);
+            assert_eq!(find_venv(&p.root, &p.root), Some(venv_dir.clone()));
+            for mode in [Mode::Run, Mode::Test, Mode::Debug] {
+                let plan = build(&db, &cfg, &p, EnvName::Local, mode, &[], &|_| true).unwrap();
+                let a = &plan.apps[0];
+                assert_eq!(a.kind, AppKind::Python);
+                let env = |k: &str| {
+                    a.env
+                        .iter()
+                        .find(|(key, _)| key == k)
+                        .map(|(_, v)| v.clone())
+                };
+                assert_eq!(
+                    env("VIRTUAL_ENV").as_deref(),
+                    Some(venv_dir.display().to_string().as_str()),
+                    "{fixture} {mode}"
+                );
+                let path = env("PATH").unwrap();
+                assert!(
+                    path.starts_with(&format!("{}:", venv_dir.join("bin").display())),
+                    "{fixture} {mode}: {path}"
+                );
+                assert_eq!(a.env_unset, vec!["PYTHONHOME".to_string()]);
+                assert!(
+                    !a.warnings.iter().any(|w| w.contains("no .venv")),
+                    "{:?}",
+                    a.warnings
+                );
+            }
+        }
+        // No venv: the warning, nothing else changes.
+        let (_d, db, p) = stored("py-uv-fastapi");
+        assert_eq!(find_venv(&p.root, &p.root), None);
+        let plan = build(
+            &db,
+            &Config::default(),
+            &p,
+            EnvName::Local,
+            Mode::Run,
+            &[],
+            &|_| true,
+        )
+        .unwrap();
+        let a = &plan.apps[0];
+        assert!(!a.env.iter().any(|(k, _)| k == "VIRTUAL_ENV"));
+        assert!(a.env_unset.is_empty());
+        assert!(
+            a.warnings.contains(&NO_VENV.to_string()),
+            "{:?}",
+            a.warnings
+        );
+        // The app's dir wins over the root; `bin/python` is what makes a venv.
+        let t = tempfile::tempdir().unwrap();
+        let (root, app) = (t.path().join("r"), t.path().join("r/app"));
+        std::fs::create_dir_all(root.join(".venv/bin")).unwrap();
+        std::fs::create_dir_all(app.join("venv")).unwrap();
+        assert_eq!(find_venv(&app, &root), None, "an empty dir is not a venv");
+        std::fs::write(root.join(".venv/bin/python"), "").unwrap();
+        assert_eq!(find_venv(&app, &root), Some(root.join(".venv")));
+        std::fs::create_dir_all(app.join("venv/bin")).unwrap();
+        std::fs::write(app.join("venv/bin/python"), "").unwrap();
+        assert_eq!(find_venv(&app, &root), Some(app.join("venv")));
     }
 
     #[test]
