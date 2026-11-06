@@ -6,6 +6,10 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [7.2.0] — 2026-11-05
+
+Upgrading: `git fetch --tags && git checkout v7.2.0 && ./scripts/install.sh --upgrade` (no data change; `[router.local] max_changed_lines` still reads as `max_change_lines`).
+
 Local model v4, pass 1 (docs/plans/local-model-v4.md): the data and the
 measurements; no new model yet.
 

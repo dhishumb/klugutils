@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aalpaca-gguf"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "aalpaca-kernels-portable",
  "bytemuck",
@@ -14,7 +14,7 @@ dependencies = [
 
 [[package]]
 name = "aalpaca-kernels-metal"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "objc2",
  "objc2-foundation",
@@ -23,7 +23,7 @@ dependencies = [
 
 [[package]]
 name = "aalpaca-kernels-portable"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "bytemuck",
  "half",
@@ -32,7 +32,7 @@ dependencies = [
 
 [[package]]
 name = "aalpaca-lite"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "aalpaca-gguf",
  "aalpaca-kernels-metal",
@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "aalpaca-quant"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "aalpaca-gguf",
  "aalpaca-kernels-portable",
@@ -65,7 +65,7 @@ dependencies = [
 
 [[package]]
 name = "aalpaca-sample"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "serde_json",
  "thiserror 2.0.21",
@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "aalpaca-tensor"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "aalpaca-kernels-portable",
  "bytemuck",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "aalpaca-tokenize"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "aalpaca-gguf",
  "regex",
@@ -2581,7 +2581,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-agent-azure-oauth"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "kludge-agents",
  "kludge-config",
@@ -2594,7 +2594,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-agents"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "aalpaca-lite",
  "fastembed",
@@ -2613,7 +2613,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-buffer"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "crossterm",
  "edtui",
@@ -2633,7 +2633,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-config"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "dirs 5.0.1",
  "serde",
@@ -2642,7 +2642,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-core"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "age",
  "arboard",
@@ -2707,7 +2707,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-dap"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "dirs 5.0.1",
  "kludge-log",
@@ -2721,7 +2721,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-ipc"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "bincode",
  "crossterm",
@@ -2731,7 +2731,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-kg"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "ignore",
  "kludge-config",
@@ -2745,11 +2745,11 @@ dependencies = [
 
 [[package]]
 name = "kludge-log"
-version = "7.1.1"
+version = "7.2.0"
 
 [[package]]
 name = "kludge-lsp"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "async-lsp",
  "futures",
@@ -2762,7 +2762,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-oauth"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2771,7 +2771,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-profiles"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "regex",
  "serde",
@@ -2780,14 +2780,14 @@ dependencies = [
 
 [[package]]
 name = "kludge-sigv4"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "sha2 0.10.9",
 ]
 
 [[package]]
 name = "kludge-storage"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "age",
  "dirs 5.0.1",
@@ -2804,7 +2804,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-api"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "crossterm",
  "kludge-config",
@@ -2816,7 +2816,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-cloud"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -2839,7 +2839,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-db"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "crossterm",
  "kludge-agents",
@@ -2855,7 +2855,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-editor"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "arboard",
  "crossterm",
@@ -2878,7 +2878,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-explorer"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "arboard",
  "crossterm",
@@ -2899,7 +2899,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-git"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "aalpaca-lite",
  "arboard",
@@ -2921,7 +2921,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-http"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "arboard",
  "base64 0.22.1",
@@ -2952,7 +2952,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-notes"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "chrono",
  "crossterm",
@@ -2976,7 +2976,7 @@ dependencies = [
 
 [[package]]
 name = "kludge-tab-settings"
-version = "7.1.1"
+version = "7.2.0"
 dependencies = [
  "arboard",
  "crossterm",
