@@ -19,8 +19,8 @@ bundled BGE-small.
 
 | set | v3 + second look (6.15) | v4 / v5 bar |
 |---|---|---|
-| kludge help chat (40 + 20 new) | 80% | **>= 85%** |
-| plyterm / ermine / tatami help (36 + 24 new) | 69% | **>= 85%** |
+| kludge help chat (40 + 20 new) | 80% | **>= 90% correct** (automatic), <= 2% invented |
+| plyterm / ermine / tatami help (36 + 24 new) | 69% | **>= 90% correct** (automatic), <= 2% invented |
 | absent (20) | 90% | **>= 85%** (no new invention) |
 | commits (30) | 77% | **>= 80%** (no regression) |
 | PR description (new, 20 small + 20 mid) | - | **>= 80%**, within 10 pts of the frontier reference, grounding >= 95% |
@@ -87,6 +87,36 @@ the answers teach, rather than how many there are.
    absent-train (new) and PR (new). The mix is weighted so no source is
    under 15%. Same recipe as v3 (mlx-lm LoRA, fuse at the best val, GGUF
    Q4_K_M), 800 iterations. The resume path works if Metal faults again.
+
+### Help is scored against a known answer (owner, 2026-11-05)
+
+For help, the right answer is known exactly. The kludge key reference is
+generated from the code and checked by a test. Every plyterm, ermine and
+tatami item names its source section and its gold answer. So the help
+sets get an **automatic score** as the primary metric, with no rater
+variance, which allows big eval sets and fast iteration:
+
+- **Correct:** the answer names every key or command in the item's gold
+  answer (backticked tokens, compared after normalising the key
+  notation, e.g. `<leader> f` = `Space f`), and names no key that is
+  absent from the item's source section and the fixed prompt. The
+  refusal is correct only on absent items.
+- **Wrong key:** the answer names a key that is grounded, but it is the
+  wrong one.
+- **Invented:** the answer names an ungrounded key.
+- **Refused:** the answer refuses an answerable item.
+
+Each item gets exactly one label. `eval --set chat|tools|absent` prints
+them per agent and per tool, and writes them into the eval JSON. The
+**bar becomes 90% correct** on kludge and on the tools, at most 2%
+invented, and absent at least 85%. The blind Opus rating stays as a
+secondary check on wording and helpfulness, once per pass, not per
+experiment.
+
+The same truth source grows the training data: every binding in the
+generated reference and every gold item yields questions with a verified
+answer. A train answer that fails the automatic check against its own
+excerpts is never written.
 
 ### GitHub comments: accuracy on small and mid-size PRs, frontier for large ones
 
