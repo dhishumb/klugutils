@@ -554,6 +554,11 @@ Two kinds, by how they reach the page:
   and `DOM.describeNode`'s `frameId`, which is a cross-site frame's target id (its
   session) or a frame of the same renderer (`Doc { frame }`). `frame_gather` asks the
   known documents at once and the ones a list reveals as their tags are learnt.
+  `frame-focus` picks its frame from that map, so it takes turns (`FocusMoves`): one sent
+  while another is on its way goes when that one has moved the focus (or after
+  `FOCUS_MOVE_WAIT`), and the calls that act where the focus is (`eval_focused`, the
+  scroll and `focus-input` fast paths, caret `enable`) wait for a move on its way;
+  otherwise `]f ]f` read the focus where it had been and landed on the first frame twice.
 
   Caret mode (`shell/caret.rs`, `js/caret.js`) works in the document the focus is in:
   the page's `caret.js` follows `activeElement` down through same-origin frames and runs

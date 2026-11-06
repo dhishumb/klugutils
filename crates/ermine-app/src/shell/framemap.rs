@@ -20,10 +20,18 @@
 //! The lists are asked for in parallel; once the page's own document answered, the frames
 //! get `FRAME_WAIT` more and a frame that has not answered by then is left out (a hung
 //! renderer must not hold hints up).
+//!
+//! `frame-focus` picks its frame from where the focus is, and so does a call in the
+//! document the focus is in (`eval_focused`); both read it from the documents' lists. A
+//! `frame-focus` sent while another one is still on its way (a gather, then the move:
+//! round trips to the frames' renderers, slower while one is busy) would read the focus
+//! where it was, and `]f ]f` would land on the first frame twice. So they take turns
+//! (`FocusMoves`): a move goes when the one before it is done, a call in the focused
+//! document when no move is on its way.
 
 use super::*;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 pub(super) const FRAMES_JS: &str = include_str!("../js/frames.js");
@@ -37,6 +45,79 @@ const MIN_FRAME: f64 = 40.0;
 
 /// DevTools' object group for the frame elements `resolve_tag` asks for.
 const GROUP: &str = "ermine-frames";
+
+/// How long a `frame-focus` holds the calls after it up at most: one whose answer never
+/// comes (a renderer gone or hung) must not stop them.
+const FOCUS_MOVE_WAIT: Duration = Duration::from_secs(1);
+
+/// `frame-focus` commands (`moves`) and the calls in the focused document, in turns: a
+/// move goes when no move is on its way, a call too; one that comes meanwhile waits, in
+/// order. Turn numbers name the moves (0: a call that moves nothing).
+pub(super) struct FocusMoves<T> {
+    moving: Option<u64>,
+    turns: u64,
+    waiting: VecDeque<(bool, T)>,
+}
+
+impl<T> Default for FocusMoves<T> {
+    fn default() -> Self {
+        FocusMoves {
+            moving: None,
+            turns: 0,
+            waiting: VecDeque::new(),
+        }
+    }
+}
+
+impl<T> FocusMoves<T> {
+    /// `item` with its turn when it may go now; None: it waits for the move on its way.
+    pub fn admit(&mut self, moves: bool, item: T) -> Option<(u64, T)> {
+        if self.moving.is_some() {
+            self.waiting.push_back((moves, item));
+            return None;
+        }
+        Some((self.begin(moves), item))
+    }
+
+    fn begin(&mut self, moves: bool) -> u64 {
+        if !moves {
+            return 0;
+        }
+        self.turns += 1;
+        self.moving = Some(self.turns);
+        self.turns
+    }
+
+    /// Move `turn` is done (or gave up); false when it is not the one on its way (its
+    /// time ran out before, `FOCUS_MOVE_WAIT`, or it was already done).
+    pub fn done(&mut self, turn: u64) -> bool {
+        if turn == 0 || self.moving != Some(turn) {
+            return false;
+        }
+        self.moving = None;
+        true
+    }
+
+    /// The next waiting item that may go now, with its turn.
+    pub fn next(&mut self) -> Option<(u64, T)> {
+        if self.moving.is_some() {
+            return None;
+        }
+        let (moves, item) = self.waiting.pop_front()?;
+        Some((self.begin(moves), item))
+    }
+
+    pub fn moving(&self) -> bool {
+        self.moving.is_some()
+    }
+}
+
+/// A turn of `FocusMoves`: gets its turn number (a move ends it with
+/// `frame_focus_done`).
+pub(super) type FocusCall = Box<dyn FnOnce(&mut Shell, u64)>;
+
+/// The shell's turns (`Shell::focus_moves`), each with its pane.
+pub(super) type FocusTurns = FocusMoves<(i32, FocusCall)>;
 
 /// A rectangle of a viewport, CSS px.
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -486,7 +567,8 @@ impl Shell {
     /// `doc` (the page's to start with) and answers there, or answers `{remote: tag}`
     /// when the focus is in a frame of another origin, which is then asked in turn; a frame
     /// answering `{none: true}` (nothing to scroll) passes the call to the document around
-    /// it as `code(true)`. `gesture`: with user activation (focusing a field).
+    /// it as `code(true)`. `gesture`: with user activation (focusing a field). Waits for a
+    /// `frame-focus` on its way (`FocusMoves`).
     pub(super) fn eval_focused(
         &mut self,
         pane: i32,
@@ -495,7 +577,42 @@ impl Shell {
         gesture: bool,
         then: FocusedThen,
     ) {
-        self.eval_focused_at(pane, doc, code, gesture, 0, then);
+        self.after_frame_focus(
+            pane,
+            false,
+            Box::new(move |s, _| s.eval_focused_at(pane, doc, code, gesture, 0, then)),
+        );
+    }
+
+    /// Whether a `frame-focus` is moving the focus (a call that reads it must wait).
+    pub(super) fn frame_focus_moving(&self) -> bool {
+        self.focus_moves.moving()
+    }
+
+    /// Run `call` in pane `pane` once no `frame-focus` is on its way (at once when none
+    /// is); `moves`: it is one, and ends its turn with `frame_focus_done`.
+    pub(super) fn after_frame_focus(&mut self, pane: i32, moves: bool, call: FocusCall) {
+        if let Some((turn, (_, call))) = self.focus_moves.admit(moves, (pane, call)) {
+            self.focus_turn(turn, call);
+        }
+    }
+
+    fn focus_turn(&mut self, turn: u64, call: FocusCall) {
+        if turn > 0 {
+            self.call_after(FOCUS_MOVE_WAIT, move |s| s.frame_focus_done(turn));
+        }
+        call(self, turn);
+    }
+
+    /// `frame-focus` turn `turn` moved the focus, or gave up: the calls that waited for it
+    /// go, up to the next move.
+    fn frame_focus_done(&mut self, turn: u64) {
+        if !self.focus_moves.done(turn) {
+            return;
+        }
+        while let Some((turn, (pane, call))) = self.focus_moves.next() {
+            self.with_browser_window(Some(pane), |s| s.focus_turn(turn, call));
+        }
     }
 
     fn eval_focused_at(
@@ -565,7 +682,8 @@ impl Shell {
     /// `frame-focus [next|prev|main]`: move the keyboard focus into the next (previous)
     /// frame on screen, in document order, frames of other origins and nested ones
     /// included; past the last back to the page's own document (`main`: there at once).
-    /// The frame is outlined for a moment and the statusbar names its host.
+    /// The frame is outlined for a moment and the statusbar names its host. One sent
+    /// while another is on its way goes when that one is done (`FocusMoves`).
     pub(super) fn cmd_frame_focus(&mut self, which: Option<&str>, count: usize) {
         let forward = match which.unwrap_or("next") {
             "next" => Some(true),
@@ -580,33 +698,41 @@ impl Shell {
         let Some(pane) = self.current_id() else {
             return self.error("No tab".into());
         };
-        let Some(forward) = forward else {
-            return self.frame_focus_main(pane);
-        };
-        let code = format!("{FRAMES_JS}\n({{frames: __ermine_frames.list()}})");
-        self.frame_gather(pane, code.clone(), code, move |s, g| {
-            s.frame_focus_go(pane, forward, count, g)
-        });
+        self.after_frame_focus(
+            pane,
+            true,
+            Box::new(move |s, turn| {
+                let Some(forward) = forward else {
+                    return s.frame_focus_main(pane, turn);
+                };
+                let code = format!("{FRAMES_JS}\n({{frames: __ermine_frames.list()}})");
+                s.frame_gather(pane, code.clone(), code, move |s, g| {
+                    s.frame_focus_go(pane, forward, count, g, turn)
+                });
+            }),
+        );
     }
 
-    fn frame_focus_go(&mut self, pane: i32, forward: bool, count: usize, g: Gathered) {
+    fn frame_focus_go(&mut self, pane: i32, forward: bool, count: usize, g: Gathered, turn: u64) {
         if self.current_id() != Some(pane) {
-            return;
+            return self.frame_focus_done(turn);
         }
         if let Err(e) = &g.top {
-            return self.error(format!("frame-focus: {e}"));
+            self.error(format!("frame-focus: {e}"));
+            return self.frame_focus_done(turn);
         }
         let visible = focusable(&g.map);
         tracing::debug!(frames = ?g.map.frames, focused = ?g.map.focused, ?visible, "frame-focus");
         if visible.is_empty() {
-            return self.error(if g.map.frames.is_empty() {
+            self.error(if g.map.frames.is_empty() {
                 "No frames on this page".into()
             } else {
                 "No frame on screen".into()
             });
+            return self.frame_focus_done(turn);
         }
         let Some(i) = cycle(&visible, g.map.focused, forward, count) else {
-            return self.frame_focus_main(pane);
+            return self.frame_focus_main(pane, turn);
         };
         let f = g.map.frames[i].clone();
         let pos = visible.iter().position(|&v| v == i).unwrap_or(0) + 1;
@@ -621,12 +747,8 @@ impl Shell {
             }
         );
         let root = f.root.clone();
-        self.world_eval(
-            pane,
-            &root,
-            &code,
-            Eval::VALUE.gesture(),
-            move |s, r| match r {
+        self.world_eval(pane, &root, &code, Eval::VALUE.gesture(), move |s, r| {
+            match r {
                 Ok(serde_json::Value::Bool(true)) => {
                     if let Some(v) = f.visible {
                         s.eval_js_in(
@@ -641,20 +763,24 @@ impl Shell {
                 }
                 Ok(_) => s.error("frame-focus: the frame is gone".into()),
                 Err(e) => s.error(format!("frame-focus: {e}")),
-            },
-        );
+            }
+            s.frame_focus_done(turn);
+        });
     }
 
-    fn frame_focus_main(&mut self, pane: i32) {
+    fn frame_focus_main(&mut self, pane: i32, turn: u64) {
         let code = format!("{FRAMES_JS}\n__ermine_frames.focusMain()");
         self.world_eval(
             pane,
             &Doc::default(),
             &code,
             Eval::VALUE.gesture(),
-            |s, r| match r {
-                Ok(_) => s.info("Main document focused".into()),
-                Err(e) => s.error(format!("frame-focus: {e}")),
+            move |s, r| {
+                match r {
+                    Ok(_) => s.info("Main document focused".into()),
+                    Err(e) => s.error(format!("frame-focus: {e}")),
+                }
+                s.frame_focus_done(turn);
             },
         );
     }
@@ -985,6 +1111,29 @@ mod tests {
         assert_eq!(cycle(&v, Some(2), true, 1), Some(3));
         assert_eq!(cycle(&v, Some(2), false, 1), Some(1));
         assert_eq!(cycle(&[], None, true, 1), None);
+    }
+
+    #[test]
+    fn frame_focus_takes_turns() {
+        let mut q = FocusMoves::default();
+        // Nothing on its way: a call in the focused document goes at once.
+        assert_eq!(q.admit(false, "j"), Some((0, "j")));
+        assert!(!q.moving());
+        // `]f ]f gI`: the second move and the gI wait for the first move.
+        assert_eq!(q.admit(true, "]f 1"), Some((1, "]f 1")));
+        assert_eq!(q.admit(true, "]f 2"), None);
+        assert_eq!(q.admit(false, "gI"), None);
+        assert_eq!(q.next(), None);
+        // An old turn (its time ran out, then it answered) changes nothing.
+        assert!(!q.done(0));
+        assert!(q.done(1));
+        assert!(!q.done(1));
+        assert_eq!(q.next(), Some((2, "]f 2")));
+        assert_eq!(q.next(), None);
+        assert!(q.done(2));
+        assert_eq!(q.next(), Some((0, "gI")));
+        assert_eq!(q.next(), None);
+        assert!(!q.moving());
     }
 
     #[test]

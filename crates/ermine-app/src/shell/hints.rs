@@ -361,12 +361,12 @@ impl Shell {
     /// In the document the keyboard focus is in: a frame's (`frame-focus`, a click), of
     /// another site too (`eval_focused`), else the page's. A frame without a field passes
     /// on to the page's documents, and those to the frames of other sites on screen, in
-    /// order.
+    /// order. After a `frame-focus` on its way (`eval_focused` waits for it).
     pub(super) fn cmd_focus_input(&mut self) {
         let Some(pane) = self.current_id() else {
             return self.error("No text field found".into());
         };
-        if !self.has_foreign_frames(pane) {
+        if !self.has_foreign_frames(pane) && !self.frame_focus_moving() {
             let code = format!("{HINTS_JS}\n__ermine_hints.focusInput()");
             return self.eval_js_result_in(pane, &code, |s, result| s.focus_input_done(result));
         }
