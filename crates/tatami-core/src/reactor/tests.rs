@@ -3915,6 +3915,63 @@ fn the_log_names_apps_by_bundle_and_never_carries_titles_or_typing() {
     );
 }
 
+#[test]
+fn live_restore_finds_a_missed_window_of_a_running_app() {
+    // Outlook shows its Inbox again without a create event. Matched only
+    // against the windows already managed, the Inbox's slot waited out
+    // the timeout and the neighbour then took the whole monitor.
+    let (mut t, h) = setup(
+        vec![mon("m1", 0.0)],
+        &[
+            win("com.outlook", "Inbox", 0.0),
+            win("com.shell", "shell", 400.0),
+        ],
+    );
+    let snap = t.r.snapshot();
+    let pid = t.r.wins[t.r.by_handle[&h[0]]].w.pid;
+    t.fake().remove_window(h[0]);
+    t.settle();
+    assert_eq!(t.order(), ["shell"]);
+    t.fake()
+        .add_window(pid, "Inbox", r(0.0, 100.0, 300.0, 300.0));
+    t.fake().take_events();
+    let o = t.r.restore(snap, t.now);
+    t.out.extend(o);
+    t.settle();
+    assert_eq!(t.order(), ["Inbox", "shell"]);
+    t.elapse(Duration::from_secs(61));
+    assert_eq!(t.order(), ["Inbox", "shell"], "nothing left to give up on");
+}
+
+#[test]
+fn a_hidden_window_shown_during_a_restore_takes_its_slot() {
+    // Teams' close button only puts the window away. Out of the layout
+    // when the profile was restored, it came back after the focused
+    // window, its saved slot expired, and the split was lost.
+    let (mut t, h) = setup(
+        vec![mon_bar("m1", 0.0)],
+        &[
+            win("com.teams", "teams", 0.0),
+            win("com.outlook", "outlook", 400.0),
+        ],
+    );
+    let snap = t.r.snapshot();
+    t.fake().set_hidden(h[0], true);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(t.order(), ["outlook"]);
+    let o = t.r.restore(snap, t.now);
+    t.out.extend(o);
+    t.settle();
+    assert_eq!(t.order(), ["?", "outlook"], "teams' slot waits for it");
+    t.fake().set_hidden(h[0], false);
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(t.order(), ["teams", "outlook"]);
+    assert!(t.r.restore.is_none(), "the session is done");
+}
+
 /// a and b tile workspace 1; c is alone on workspace 2; a goes native
 /// fullscreen while focused.
 fn native_fullscreen_on_ws1() -> (T, Vec<WindowHandle>) {
@@ -4005,4 +4062,41 @@ fn moving_a_fullscreen_window_and_following_it_keeps_it_focused() {
     t.ok("move-node-to-workspace --focus-follows-window 2");
     assert_eq!(t.focused(), Some(h[0]));
     assert_eq!(t.order(), ["c", "a"]);
+}
+
+#[test]
+fn a_window_shown_without_a_create_event_is_picked_up() {
+    // Outlook brings its Inbox back without a create event; a window
+    // on the desktop is missed by a scan made from a fullscreen Space.
+    // Nothing looked for either again: the window stayed unmanaged, and
+    // no key reached it.
+    let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.outlook", "mail", 0.0)]);
+    let pid = t.r.wins[t.r.by_handle[&h[0]]].w.pid;
+    let inbox = t
+        .fake()
+        .add_window(pid, "Inbox", r(400.0, 100.0, 300.0, 300.0));
+    t.fake().take_events();
+    t.elapse(super::APP_SCAN_EVERY);
+    assert!(
+        !t.r.by_handle.contains_key(&inbox),
+        "one sighting: its create event may still be on its way"
+    );
+    t.elapse(super::APP_SCAN_EVERY);
+    t.settle();
+    assert_eq!(t.order(), ["mail", "Inbox"]);
+    assert_eq!(t.frame(inbox).w, 500.0);
+}
+
+#[test]
+fn an_app_is_asked_once_about_a_window_that_is_not_ours() {
+    let (mut t, h) = setup(vec![mon("m1", 0.0)], &[win("com.a", "a", 0.0)]);
+    let pid = t.r.wins[t.r.by_handle[&h[0]]].w.pid;
+    let panel = t.fake().add_panel(pid, r(400.0, 100.0, 200.0, 100.0));
+    t.settle();
+    assert!(!t.r.by_handle.contains_key(&panel));
+    let before = t.fake().window_scans();
+    for _ in 0..5 {
+        t.elapse(super::APP_SCAN_EVERY);
+    }
+    assert_eq!(t.fake().window_scans() - before, 1);
 }

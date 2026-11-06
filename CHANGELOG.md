@@ -8,6 +8,21 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ### Fixed
 
+- **A restored split no longer collapses after a minute.** Outlook can
+  show its Inbox again without saying a window was created, and tatami
+  never looked for one it had not been told about: a profile restore
+  kept the Inbox's pane waiting, gave up when `restore.timeout_s` ran
+  out, and Teams took the whole monitor. A restore now asks every app
+  for its windows before matching, and a window put away and shown again
+  during a restore (Teams' close button) takes its saved pane instead of
+  joining after the focused window.
+- **A window nobody announced is managed.** Besides a missing create
+  event, a window on the desktop is invisible to a scan made while a
+  fullscreen Space is in front (macOS lists a Space's windows only while
+  it is shown), so after a hot swap from a fullscreen app the desktop's
+  windows stayed unmanaged, and no key reached them. The 3-second sweep
+  of the window server's list now notices a window on screen that tatami
+  does not manage and asks its app about it, once per window.
 - **Going back to a fullscreen window brings it back.** From an app in
   macOS fullscreen, `alt+<n>` to another workspace worked, but coming
   back raised the workspace's tiles and left the fullscreen window on

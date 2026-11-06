@@ -97,9 +97,12 @@ scripts/install.sh --upgrade                                                    
   Only a destroy event, a dead pid, a close the user asked for, or the
   window server no longer listing the window (`live_windows`, checked
   on every rescan; Chromium and Electron skip the destroy notification)
-  forgets a window. A list with none of our windows in it is ignored. Lock and unlock also report screen changes
-  with no screens, then the same screens; `on_screens_changed` does
-  nothing for either.
+  forgets a window. A list with none of our windows in it is ignored.
+  The reverse also happens: a window shown without a create event, or
+  missed by a scan from a fullscreen Space (`AXWindows` is per Space),
+  is found only by `pick_up_missed` reading that same list. Lock and
+  unlock also report screen changes with no screens, then the same
+  screens; `on_screens_changed` does nothing for either.
 - A new standard window is always a tile; a rule floats one, or the
   window's own word that it is a dialog (`Shape::dialog_like`: `AXModal`,
   or size not settable *and* the zoom button disabled or absent while

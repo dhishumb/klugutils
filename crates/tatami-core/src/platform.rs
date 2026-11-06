@@ -51,7 +51,11 @@ pub struct WindowInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiveWindow {
     pub handle: WindowHandle,
+    /// The owner; -1 when the window server does not say.
+    pub pid: i32,
     pub on_screen: bool,
+    /// On the normal window layer: not a menu, panel or overlay.
+    pub normal: bool,
 }
 
 /// What a window says about its own shape: the evidence that it is a

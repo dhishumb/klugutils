@@ -291,9 +291,11 @@ impl Platform for MacPlatform {
     fn live_windows(&self) -> Vec<LiveWindow> {
         apps::all_windows()
             .into_iter()
-            .map(|(id, on_screen)| LiveWindow {
-                handle: WindowHandle(u64::from(id)),
-                on_screen,
+            .map(|w| LiveWindow {
+                handle: WindowHandle(u64::from(w.id)),
+                pid: w.pid,
+                on_screen: w.on_screen,
+                normal: w.normal,
             })
             .collect()
     }

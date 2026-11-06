@@ -91,11 +91,20 @@ pub fn front_window() -> Option<(i32, u32)> {
 /// being shown). No Accessibility involved: this is what says whether a
 /// window still exists when its app never said it closed, and whether
 /// one its app hid or put away is still to be seen.
-pub fn all_windows() -> Vec<(u32, bool)> {
+pub struct ServerWindow {
+    pub id: u32,
+    pub pid: i32,
+    pub on_screen: bool,
+    /// On the normal layer (0), where documents are; not a menu, panel
+    /// or overlay.
+    pub normal: bool,
+}
+
+pub fn all_windows() -> Vec<ServerWindow> {
     use objc2_core_foundation::{CFBoolean, CFDictionary, CFString, CFType};
     use objc2_core_graphics::{
         CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID, kCGWindowIsOnscreen,
-        kCGWindowNumber,
+        kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerPID,
     };
     let mut out = Vec::new();
     let Some(list) = CGWindowListCopyWindowInfo(
@@ -105,7 +114,14 @@ pub fn all_windows() -> Vec<(u32, bool)> {
         return out;
     };
     // SAFETY: framework constants, valid for the process lifetime.
-    let (id_k, on_k) = unsafe { (kCGWindowNumber, kCGWindowIsOnscreen) };
+    let (id_k, on_k, pid_k, layer_k) = unsafe {
+        (
+            kCGWindowNumber,
+            kCGWindowIsOnscreen,
+            kCGWindowOwnerPID,
+            kCGWindowLayer,
+        )
+    };
     for i in 0..list.count() {
         // SAFETY: `i` is in range; each element of this list is a CFDictionary.
         let d = unsafe { &*(list.value_at_index(i) as *const CFDictionary) };
@@ -119,7 +135,12 @@ pub fn all_windows() -> Vec<(u32, bool)> {
             && unsafe { &*(v as *const CFType) }
                 .downcast_ref::<CFBoolean>()
                 .is_some_and(|b| b.as_bool());
-        out.push((id as u32, on));
+        out.push(ServerWindow {
+            id: id as u32,
+            pid: dict_num(d, pid_k).map_or(-1, |p| p as i32),
+            on_screen: on,
+            normal: dict_num(d, layer_k) == Some(0),
+        });
     }
     out
 }

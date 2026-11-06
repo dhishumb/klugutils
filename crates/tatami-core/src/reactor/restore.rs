@@ -109,6 +109,12 @@ impl<P: Platform> Reactor<P> {
     /// match nothing on their monitor's visible workspace.
     pub fn restore(&mut self, saved: SavedState, now: Instant) -> Vec<Outcome> {
         self.now = now;
+        // Every running app is asked for its windows first: one shown
+        // without a create event (Outlook bringing its Inbox back) was
+        // never managed, its slot waited out the timeout, and the
+        // neighbour then took the whole monitor. (A start has just
+        // scanned.)
+        self.rescan();
         self.restore_inner(saved, true);
         self.finish()
     }
@@ -429,7 +435,7 @@ impl<P: Platform> Reactor<P> {
         cands.extend(
             self.wins
                 .iter()
-                .filter(|(_, m)| m.w.kind == WindowKind::Floating && !m.w.minimized)
+                .filter(|(_, m)| m.w.kind == WindowKind::Floating && !m.w.away())
                 .map(|(id, _)| id),
         );
         let mut pairs: Vec<(u32, u32, usize)> = Vec::new();

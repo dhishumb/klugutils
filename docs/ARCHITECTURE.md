@@ -258,7 +258,16 @@ it as minimized (`Window::away`, `set_away`: out of the tree, back after
 the focused leaf when it is on screen again or gets focus). It is
 believed only on a monitor where another of our windows, not one
 covering the whole monitor, is on screen: behind a fullscreen Space or
-a lock every window is off screen.
+a lock every window is off screen. `pick_up_missed` reads the same
+list the other way: a normal-layer window on screen that we do not
+manage, owned by an observed app and seen on two sweeps in a row, has
+its app asked for its windows (`app_windows`), since nothing else
+would look again for a window whose create event never came or that a
+scan from a fullscreen Space could not see. What the app does not turn
+into a window of ours (`passed_over`) is not asked about again while
+it exists. A profile restore rescans every app before it matches.
+A window coming back from hidden or minimized during a restore takes
+its slot (`try_restore_slot` in `set_away`).
 
 **Frame transactions** (`request_frame`, `verify_frames`). A request
 within 1 pt of the current or pending frame is skipped. Every write is

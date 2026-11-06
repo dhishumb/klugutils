@@ -87,6 +87,8 @@ struct State {
     events: Vec<PlatformEvent>,
     next_pid: i32,
     next_handle: u64,
+    /// How many times an app was asked for its windows.
+    window_scans: usize,
 }
 
 impl State {
@@ -292,6 +294,29 @@ impl FakePlatform {
         st.events.push(PlatformEvent::AppActivated(pid));
     }
 
+    /// How many times an app was asked for its windows (`app_windows`).
+    pub fn window_scans(&self) -> usize {
+        self.st.borrow().window_scans
+    }
+
+    /// A window that is not a document (a floating panel, a popover):
+    /// on screen, listed by its app, not one to tile.
+    pub fn add_panel(&self, pid: i32, frame: Rect) -> WindowHandle {
+        let h = self.add_window(pid, "panel", frame);
+        let mut st = self.st.borrow_mut();
+        if let Ok(w) = st.window(h) {
+            w.info.subrole = "AXFloatingWindow".into();
+        }
+        for e in &mut st.events {
+            if let PlatformEvent::WindowCreated(i) = e
+                && i.handle == h
+            {
+                i.subrole = "AXFloatingWindow".into();
+            }
+        }
+        h
+    }
+
     /// The frame the app accepted.
     pub fn frame(&self, w: WindowHandle) -> Option<Rect> {
         self.st
@@ -353,7 +378,9 @@ impl Platform for FakePlatform {
                     });
                 LiveWindow {
                     handle: w.info.handle,
+                    pid: w.info.pid,
                     on_screen: !w.hidden && !w.info.minimized && !behind,
+                    normal: true,
                 }
             })
             .collect()
@@ -374,9 +401,9 @@ impl Platform for FakePlatform {
     /// Like `AXWindows`, only the windows on the Space being shown: a
     /// native fullscreen window, on a Space of its own, is not listed.
     fn app_windows(&mut self, pid: i32) -> Vec<WindowInfo> {
-        self.st
-            .borrow()
-            .windows
+        let st = self.st.get_mut();
+        st.window_scans += 1;
+        st.windows
             .iter()
             .filter(|w| w.info.pid == pid && !w.info.fullscreen)
             .map(|w| w.info.clone())

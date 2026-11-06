@@ -229,6 +229,12 @@ pub struct Reactor<P: Platform> {
     pending_focus: Option<WindowHandle>,
     /// Focus events our own z-order raises will echo; dropped once each.
     raise_echo: Vec<WindowHandle>,
+    /// Windows on screen that we do not manage, as of the last sweep
+    /// (`pick_up_missed`).
+    unknown_seen: Vec<WindowHandle>,
+    /// Unknown windows whose app was asked and did not give us a window
+    /// to manage (a panel, a popover, a rule's `ignore`): not asked again.
+    passed_over: Vec<WindowHandle>,
     /// Our last raise: the app's pid, the window, and when. Activating an
     /// app for one window makes macOS report the app's previous key window
     /// first, and when that one is parked on a hidden workspace, taking
@@ -530,6 +536,8 @@ impl<P: Platform> Reactor<P> {
             prev_focused: None,
             pending_focus: None,
             raise_echo: Vec::new(),
+            unknown_seen: Vec::new(),
+            passed_over: Vec::new(),
             last_raise: None,
             txs: Vec::new(),
             restore: None,
@@ -2629,6 +2637,7 @@ impl<P: Platform> Reactor<P> {
         if live.is_empty() {
             return;
         }
+        self.pick_up_missed(&live);
         let ours: Vec<(WindowId, WindowHandle)> =
             self.wins.iter().map(|(id, m)| (id, m.w.handle)).collect();
         let listed = |h: WindowHandle| live.iter().any(|l| l.handle == h);
@@ -2644,6 +2653,66 @@ impl<P: Platform> Reactor<P> {
         }
         self.sweep_hidden_windows(&live);
         self.sweep_native_fullscreen();
+    }
+
+    /// A window on screen that we never managed, of an app we observe, is
+    /// one whose create event never came (Outlook showing its Inbox
+    /// again) or one a scan could not see (`AXWindows` lists the current
+    /// Space only, so a scan from a fullscreen Space misses the desktop).
+    /// Nothing else would ever look for it again. Seen on two sweeps in a
+    /// row (a create event may still be on its way), its app is asked for
+    /// its windows; what that does not turn into a window of ours is not
+    /// asked about again.
+    fn pick_up_missed(&mut self, live: &[LiveWindow]) {
+        let unknown: Vec<(WindowHandle, i32)> = live
+            .iter()
+            .filter(|l| l.on_screen && l.normal && !self.by_handle.contains_key(&l.handle))
+            .filter(|l| self.apps.get(&l.pid).is_some_and(|a| a.observed))
+            .map(|l| (l.handle, l.pid))
+            .collect();
+        self.passed_over
+            .retain(|h| live.iter().any(|l| l.handle == *h));
+        let mut ask: Vec<i32> = Vec::new();
+        for &(h, pid) in &unknown {
+            if self.unknown_seen.contains(&h)
+                && !self.passed_over.contains(&h)
+                && !ask.contains(&pid)
+            {
+                ask.push(pid);
+            }
+        }
+        self.unknown_seen = unknown.iter().map(|u| u.0).collect();
+        if ask.is_empty() {
+            return;
+        }
+        let mut touched: Vec<WorkspaceId> = Vec::new();
+        for &pid in &ask {
+            for info in self.p.app_windows(pid) {
+                if self.by_handle.contains_key(&info.handle) {
+                    continue;
+                }
+                let h = info.handle;
+                self.adopt(info, false);
+                if let Some(&id) = self.by_handle.get(&h) {
+                    let m = &self.wins[id];
+                    tracing::info!(app = %m.w.app_label(), window = ?h, "a window nobody announced is on screen; managing it");
+                    if !touched.contains(&m.ws) {
+                        touched.push(m.ws);
+                    }
+                }
+            }
+        }
+        for &(h, pid) in &unknown {
+            if ask.contains(&pid)
+                && !self.by_handle.contains_key(&h)
+                && !self.passed_over.contains(&h)
+            {
+                self.passed_over.push(h);
+            }
+        }
+        for ws in touched {
+            self.relayout(ws);
+        }
     }
 
     /// A window its app hid (Cmd-H) or put away without closing it (Teams'
@@ -3086,7 +3155,8 @@ impl<P: Platform> Reactor<P> {
 
     /// Change what keeps a window out of sight (`f` sets `minimized` or
     /// `hidden`). Going out of sight it leaves its workspace's layout;
-    /// coming back it rejoins after the focused window.
+    /// coming back it takes its slot if a restore is waiting for it, and
+    /// otherwise rejoins after the focused window.
     fn set_away(&mut self, id: WindowId, f: impl FnOnce(&mut Window)) {
         let was = self.wins[id].w.away();
         f(&mut self.wins[id].w);
@@ -3098,7 +3168,7 @@ impl<P: Platform> Reactor<P> {
         if on {
             self.detach(id);
             self.relayout(ws);
-        } else {
+        } else if !self.try_restore_slot(id) {
             let ws = if self.workspaces.contains_key(ws) {
                 ws
             } else {
