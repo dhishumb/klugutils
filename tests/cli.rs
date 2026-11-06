@@ -1852,3 +1852,79 @@ fn a_plain_doctor_json_never_deletes_the_rollback_copy_but_apply_does() {
         "nothing left to delete"
     );
 }
+
+#[test]
+fn kludge_is_read_through_its_cli_and_a_refusal_is_said_not_hidden() {
+    let home = tempfile::tempdir().unwrap();
+    let bin = assert_cmd::cargo::cargo_bin("issei");
+    let fake = format!("{} fake kludge", bin.display());
+    let repo = fixture("node-single");
+    let issei = || {
+        let mut c = Command::cargo_bin("issei").unwrap();
+        c.env("ISSEI_HOME", home.path())
+            .env("ISSEI_KLUDGE_COMMAND", &fake)
+            .env("ISSEI_FAKE_KLUDGE_ROOTS", &repo)
+            .env("PATH", "/usr/bin:/bin");
+        c
+    };
+    // doctor: the roots come from `kludge kg roots --json`.
+    let v = json_of(&issei().args(["doctor", "--json"]).assert().success());
+    assert_eq!(v["kludge"]["via"], "cli", "{v}");
+    assert_eq!(v["kludge"]["repos"], 1);
+    assert_eq!(v["kludge"]["command"], serde_json::json!(bin));
+    assert!(v["kludge"]["error"].is_null());
+    let out = issei().arg("doctor").assert().success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(
+        text.contains("kludge        ") && text.contains("(1 repo(s) indexed; store "),
+        "{text}"
+    );
+    // The one-time agents import reads `kludge config export config`;
+    // only the agent fields are taken, the rest (a key) is never shown.
+    let config = "[embeddings]\nprovider = \"openai_compat\"\napi_key = \"sk-fake-never-shown\"\n\n[[agents]]\nname = \"copilot\"\nkind = \"acp\"\ncommand = [\"copilot\", \"--acp\"]\n";
+    let out = issei()
+        .arg("kludge")
+        .env("ISSEI_FAKE_KLUDGE_CONFIG", config)
+        .assert()
+        .success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(text.contains("copilot    acp"), "{text}");
+    assert!(!text.contains("sk-fake"), "{text}");
+    // kludge's own Keychain refusal: said in kludge's words, exit 0 for
+    // doctor (kludge is optional), never a hang.
+    let refusal = "kludge: this build cannot read the store key without a prompt (account db-key); run in a terminal: kludge db unlock";
+    let v = json_of(
+        &issei()
+            .args(["doctor", "--json"])
+            .env("ISSEI_FAKE_KLUDGE_FAIL", refusal)
+            .assert()
+            .success(),
+    );
+    assert_eq!(v["kludge"]["via"], "cli");
+    assert!(v["kludge"]["repos"].is_null());
+    assert_eq!(v["kludge"]["error"], refusal);
+    let out = issei()
+        .arg("doctor")
+        .env("ISSEI_FAKE_KLUDGE_FAIL", refusal)
+        .assert()
+        .success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(
+        text.contains(&format!("(did not answer: {refusal})")),
+        "{text}"
+    );
+    // No kludge at all, but an encrypted store: said, never opened.
+    let enc = home.path().join("kludge.db");
+    std::fs::write(&enc, [0xe5u8; 64]).unwrap();
+    let out = issei()
+        .arg("doctor")
+        .env("ISSEI_KLUDGE_COMMAND", "issei-no-kludge-here")
+        .env("KLUDGE_DB_PATH", &enc)
+        .assert()
+        .success();
+    let text = String::from_utf8_lossy(&out.get_output().stdout).to_string();
+    assert!(
+        text.contains("is encrypted (kludge 7.x); read through kludge, which is not on PATH"),
+        "{text}"
+    );
+}

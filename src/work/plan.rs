@@ -42,11 +42,11 @@ pub fn exists(root: &Path, key: &str) -> bool {
 /// engine builds [`document_rich`] instead when it can.
 pub fn document(cfg: &WorkConfig, story: &Story) -> String {
     let standards = prompt::standards_text(&cfg.standards);
-    let kdb = knowledge::kludge_db_path(&cfg.kludge_db);
+    let index = knowledge::Index::from(cfg);
     let per_repo = per_repo(cfg, story);
     let mut chunks = Vec::new();
     for r in &story.repos {
-        match knowledge::search(&kdb, &r.root, &query(story), per_repo) {
+        match index.search(&r.root, &query(story), per_repo) {
             Ok(mut c) => chunks.append(&mut c),
             Err(e) => tracing::warn!("kludge index: {e}"),
         }
@@ -58,10 +58,11 @@ pub fn document(cfg: &WorkConfig, story: &Story) -> String {
 /// [`knowledge::search_rich`]); says what was used.
 pub async fn document_rich(cfg: &WorkConfig, story: &Story) -> (String, Used) {
     let standards = prompt::standards_text(&cfg.standards);
-    let kdb = knowledge::kludge_db_path(&cfg.kludge_db);
+    let index = knowledge::Index::from(cfg);
     let roots: Vec<std::path::PathBuf> = story.repos.iter().map(|r| r.root.clone()).collect();
-    let (chunks, used) =
-        knowledge::search_rich(&kdb, &roots, &query(story), per_repo(cfg, story)).await;
+    let (chunks, used) = index
+        .search_rich(&roots, &query(story), per_repo(cfg, story))
+        .await;
     (
         prompt::initial(story, &story.repos, &standards, &chunks),
         used,

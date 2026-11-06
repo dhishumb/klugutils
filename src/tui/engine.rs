@@ -127,6 +127,30 @@ impl Engine {
         });
     }
 
+    /// Ask kludge which roots it has indexed (its CLI, off this
+    /// thread); arrives as `WorkEvent::KludgeRoots`.
+    pub fn kludge_roots(&self, cfg: WorkConfig) {
+        let tx = self.tx.clone();
+        self.rt.spawn(async move {
+            let roots = tokio::task::spawn_blocking(move || {
+                crate::work::knowledge::Index::from(&cfg).roots()
+            })
+            .await;
+            let roots = match roots {
+                Ok(Ok(r)) => r,
+                Ok(Err(e)) => {
+                    tracing::warn!("kludge: {e}");
+                    Vec::new()
+                }
+                Err(e) => {
+                    tracing::warn!("kludge: {e}");
+                    Vec::new()
+                }
+            };
+            tx.app(Msg::Work(WorkEvent::KludgeRoots { roots }));
+        });
+    }
+
     /// Start an agent; its events arrive as `Msg::Work(Agent(_))`.
     pub fn start_agent(&self, backend: AgentBackend) -> AgentHandle {
         let (etx, mut erx) = tokio::sync::mpsc::unbounded_channel::<AgentEvent>();

@@ -96,11 +96,20 @@ pub struct WorkConfig {
     /// kludge's store, for the repo index and the one-time import.
     /// Empty = `$KLUDGE_DB_PATH` or `~/.kludge/kludge.db`.
     pub kludge_db: String,
+    /// kludge's CLI, which reads that store for issei (kludge 7.x
+    /// encrypts it under its own key): `kg roots`, `kg search`,
+    /// `config export`. `$ISSEI_KLUDGE_COMMAND` overrides it (tests).
+    #[serde(default = "default_kludge_command")]
+    pub kludge_command: Vec<String>,
     /// How many index chunks are attached to the first prompt.
     pub knowledge_chunks: usize,
     /// The one-time copy of kludge's agents into the settings above
     /// has run (set once it finds kludge's store).
     pub kludge_agents_imported: bool,
+}
+
+fn default_kludge_command() -> Vec<String> {
+    vec![crate::work::kludge_cli::DEFAULT.to_string()]
 }
 
 impl Default for WorkConfig {
@@ -134,6 +143,7 @@ impl Default for WorkConfig {
             standards: String::new(),
             auto_approve: false,
             kludge_db: String::new(),
+            kludge_command: default_kludge_command(),
             knowledge_chunks: 12,
             kludge_agents_imported: false,
         }

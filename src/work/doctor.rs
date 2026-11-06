@@ -22,14 +22,49 @@ pub struct Server {
     pub models: Result<Vec<String>, String>,
 }
 
+/// kludge as the doctor found it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Kludge {
+    pub source: crate::work::kludge_cli::Source,
+    pub repos: Result<usize, String>,
+}
+
+impl Kludge {
+    /// The doctor's line.
+    pub fn line(&self) -> String {
+        use crate::work::kludge_cli::Source;
+        match (&self.source, &self.repos) {
+            (Source::Cli { binary, store, .. }, Ok(n)) => format!(
+                "kludge        {} ({n} repo(s) indexed; store {})",
+                binary.display(),
+                store.display()
+            ),
+            (Source::Cli { binary, .. }, Err(e)) => {
+                format!("kludge        {} (did not answer: {e})", binary.display())
+            }
+            (Source::File(p), Ok(n)) => format!(
+                "kludge store  {} ({n} repo(s) indexed; plaintext, kludge < 7)",
+                p.display()
+            ),
+            (Source::File(p), Err(e)) => format!("kludge store  {} ({e})", p.display()),
+            (Source::Encrypted(p), _) => format!(
+                "kludge store  {} is encrypted (kludge 7.x); read through kludge, which is not on PATH",
+                p.display()
+            ),
+            (Source::None, _) => "kludge store  none (fine: nothing needs it)".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
     pub servers: Vec<Server>,
     /// The ACP command and where its binary was found (`None` = not on PATH).
     pub acp: Vec<String>,
     pub acp_path: Option<PathBuf>,
-    /// kludge's store, when the file exists, and how many repos it has indexed.
-    pub kludge: Option<(PathBuf, usize)>,
+    /// kludge, when there is a store or a `kludge` to ask: how it is
+    /// reached and how many repos it has indexed (or why it did not say).
+    pub kludge: Option<Kludge>,
     /// *work: agent* as set.
     pub agent: String,
 }
@@ -93,11 +128,24 @@ pub async fn report(cfg: &WorkConfig) -> Report {
         servers.push(Server { name, url, models });
     }
     let acp_path = cfg.acp_command_name().and_then(|c| which::which(c).ok());
-    let kdb = knowledge::kludge_db_path(&cfg.kludge_db);
-    let kludge = kdb.is_file().then(|| {
-        let n = knowledge::indexed_roots(&kdb).map(|r| r.len()).unwrap_or(0);
-        (kdb, n)
-    });
+    let index = knowledge::Index::from(cfg);
+    let kludge = match &index.source {
+        crate::work::kludge_cli::Source::None => None,
+        crate::work::kludge_cli::Source::Encrypted(_) => Some(Kludge {
+            repos: Err(index.source.describe()),
+            source: index.source,
+        }),
+        _ => {
+            let repos = tokio::task::spawn_blocking(move || index.roots().map(|r| r.len()))
+                .await
+                .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
+                .map_err(|e| e.to_string());
+            Some(Kludge {
+                source: crate::work::kludge_cli::Source::from(cfg),
+                repos,
+            })
+        }
+    };
     Report {
         servers,
         acp: cfg.agent_command.clone(),
@@ -170,7 +218,7 @@ pub fn lines(r: &Report, v: &Verdict, applied: bool) -> Vec<String> {
         }
     ));
     out.push(match &r.kludge {
-        Some((p, n)) => format!("kludge store  {} ({n} repo(s) indexed)", p.display()),
+        Some(k) => k.line(),
         None => "kludge store  none (fine: nothing needs it)".into(),
     });
     out.push(format!("work: agent   {}", r.agent));

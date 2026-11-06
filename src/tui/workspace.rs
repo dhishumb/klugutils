@@ -25,6 +25,9 @@ pub struct Workspace {
     pub jump: Option<(crate::model::EnvName, Option<String>)>,
     /// The launch engine; `None` in tests that never launch.
     pub engine: Option<crate::tui::engine::Engine>,
+    /// The roots kludge has indexed, once the engine has asked
+    /// (`WorkEvent::KludgeRoots`); `None` until then or without one.
+    pub kludge_roots: Option<Vec<std::path::PathBuf>>,
     /// The current (or last) run, as the Run view shows it.
     pub run: Option<crate::launch::RunState>,
     /// The last plan started, for `R` (relaunch).
@@ -86,6 +89,7 @@ impl Workspace {
             notice: None,
             jump: None,
             engine: None,
+            kludge_roots: None,
             run: None,
             last_plan: None,
             side: SideState::default(),

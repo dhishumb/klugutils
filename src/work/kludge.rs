@@ -70,6 +70,24 @@ pub fn agents(db: &Path) -> anyhow::Result<Option<Vec<KludgeAgent>>> {
     Ok(Some(parse_agents(&text)))
 }
 
+/// The agents however kludge's config is reached (see
+/// `kludge_cli::Source`): `None` when there is no kludge at all, an
+/// error for an encrypted store with no `kludge` to ask or a kludge
+/// that did not answer. The config text may hold secrets: only the
+/// agent fields are taken from it and it is never logged.
+pub fn agents_via(cfg: &WorkConfig) -> anyhow::Result<Option<Vec<KludgeAgent>>> {
+    use super::kludge_cli::Source;
+    match Source::from(cfg) {
+        Source::Cli { command, .. } => {
+            let text = super::kludge_cli::config_text(&command)?;
+            Ok(Some(parse_agents(&text)))
+        }
+        Source::File(db) => agents(&db),
+        s @ Source::Encrypted(_) => anyhow::bail!("{}", s.describe()),
+        Source::None => Ok(None),
+    }
+}
+
 /// The `[[agents]]`, in file order, `echo` left out.
 pub fn parse_agents(config_toml: &str) -> Vec<KludgeAgent> {
     let doc: Doc = match toml::from_str(config_toml) {
@@ -171,12 +189,11 @@ pub fn import_once(cfg: &mut WorkConfig) -> Option<Vec<String>> {
     if cfg.kludge_agents_imported {
         return None;
     }
-    let db = super::knowledge::kludge_db_path(&cfg.kludge_db);
-    let found = match agents(&db) {
+    let found = match agents_via(cfg) {
         Ok(Some(a)) => a,
         Ok(None) => return None,
         Err(e) => {
-            tracing::warn!("kludge store {}: {e}", db.display());
+            tracing::warn!("kludge: {e}");
             return None;
         }
     };

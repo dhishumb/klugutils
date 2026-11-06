@@ -35,6 +35,9 @@ pub fn run_tui() -> anyhow::Result<()> {
         let mut w = ws.borrow_mut();
         let root = w.db.root().to_path_buf();
         w.engine = Some(crate::tui::engine::Engine::start(tx.clone(), root)?);
+        if let Some(e) = &w.engine {
+            e.kludge_roots(w.cfg.work.clone());
+        }
         // Once: kludge's agents become the agent settings.
         if let Some(lines) = crate::work::kludge::import_once(&mut w.cfg.work) {
             let saved = w.cfg.save(&w.db);

@@ -313,6 +313,94 @@ pub enum Used {
     Vectors(String),
     /// Term overlap, and why (no embedder, or it did not answer).
     Terms(String),
+    /// kludge's own hybrid search, through its CLI (which binary).
+    Kludge(String),
+}
+
+/// Kludge's index however it is reached: its CLI (kludge 7.x, the
+/// encrypted store issei never opens), a plaintext `kludge.db` of an
+/// older kludge in place, or nothing.
+pub struct Index {
+    pub source: super::kludge_cli::Source,
+}
+
+impl Index {
+    pub fn from(cfg: &crate::config::WorkConfig) -> Self {
+        Self {
+            source: super::kludge_cli::Source::from(cfg),
+        }
+    }
+
+    /// The roots kludge has indexed (`[]` without an index).
+    pub fn roots(&self) -> anyhow::Result<Vec<PathBuf>> {
+        use super::kludge_cli::Source;
+        match &self.source {
+            Source::Cli { command, .. } => super::kludge_cli::roots(command),
+            Source::File(db) => indexed_roots(db),
+            Source::Encrypted(_) | Source::None => Ok(Vec::new()),
+        }
+    }
+
+    /// The best `k` windows of `root` for `query`, by whatever the
+    /// source searches with; `[]` without an index; an error only when
+    /// there is one that did not answer.
+    pub fn search(&self, root: &Path, query: &str, k: usize) -> anyhow::Result<Vec<Chunk>> {
+        use super::kludge_cli::Source;
+        match &self.source {
+            Source::Cli { command, .. } => super::kludge_cli::search(command, root, query, k),
+            Source::File(db) => search(db, root, query, k),
+            Source::Encrypted(_) => anyhow::bail!("{}", self.source.describe()),
+            Source::None => Ok(Vec::new()),
+        }
+    }
+
+    /// [`search`](Self::search) over `roots`, off the async thread,
+    /// saying what was used. Never fails.
+    pub async fn search_rich(
+        &self,
+        roots: &[PathBuf],
+        query: &str,
+        per_root: usize,
+    ) -> (Vec<Chunk>, Used) {
+        use super::kludge_cli::Source;
+        match &self.source {
+            Source::Cli {
+                command, binary, ..
+            } => {
+                let command = command.clone();
+                let roots = roots.to_vec();
+                let query = query.to_string();
+                let found = tokio::task::spawn_blocking(move || {
+                    let mut all = Vec::new();
+                    let mut err = None;
+                    for r in &roots {
+                        match super::kludge_cli::search(&command, r, &query, per_root) {
+                            Ok(mut c) => all.append(&mut c),
+                            Err(e) => err = Some(e.to_string()),
+                        }
+                    }
+                    (all, err)
+                })
+                .await;
+                match found {
+                    Ok((all, None)) => (all, Used::Kludge(binary.display().to_string())),
+                    Ok((all, Some(e))) => (all, Used::Terms(format!("kludge did not answer: {e}"))),
+                    Err(e) => (
+                        Vec::new(),
+                        Used::Terms(format!("kludge did not answer: {e}")),
+                    ),
+                }
+            }
+            Source::File(db) => search_rich(db, roots, query, per_root).await,
+            Source::Encrypted(_) => (Vec::new(), Used::Terms(self.source.describe())),
+            Source::None => (Vec::new(), Used::Terms("no kludge index".into())),
+        }
+    }
+}
+
+/// Whether `root` (or a parent of it) is among `roots`.
+pub fn covers_roots(roots: &[PathBuf], root: &Path) -> bool {
+    roots.iter().any(|r| under(root, r))
 }
 
 /// The best `per_root` chunks of each root for `query`: by vectors

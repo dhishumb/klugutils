@@ -102,11 +102,11 @@ Lint, settings, store and logs are global.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v2.0.5             # optional: pin to the latest tagged release
+git checkout v2.0.6             # optional: pin to the latest tagged release
 ./scripts/install.sh            # cargo build --release → ~/.local/bin/issei
 ```
 
-To upgrade: `git fetch --tags && git checkout v2.0.5 && ./scripts/install.sh
+To upgrade: `git fetch --tags && git checkout v2.0.6 && ./scripts/install.sh
 --upgrade` (the binary only). `issei --version` says what is installed;
 [CHANGELOG.md](CHANGELOG.md) says what each version changed and whether
 anything has to be run after it (so far, nothing). See
@@ -401,7 +401,11 @@ On a machine with kludge, the first start copies its agents into these
 settings once: each `ollama`-kind agent becomes a local server (aalpaca
 first) and its `copilot` ACP agent the ACP command; claude is skipped.
 `issei kludge` shows what it finds and `issei kludge --apply` copies it
-again.
+again. Everything issei wants from kludge (its agents, which repos it
+has indexed, the related code for a brief) it asks the `kludge` CLI on
+`PATH` (*work: kludge command*); kludge 7.x keeps its store encrypted
+under its own key, which issei never holds or reads. `issei doctor`
+says what it found, in kludge's own words when kludge could not answer.
 
 On a local server issei is the agent: the model gets five tools
 (`read_file`, `list_files`, `search`, `write_file`, `run`), runs them

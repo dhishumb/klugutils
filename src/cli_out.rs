@@ -219,7 +219,22 @@ pub fn doctor_json(r: &Report, v: &Verdict, applied: bool) -> Value {
             "error": s.models.as_ref().err(),
         })).collect::<Vec<_>>(),
         "acp": {"command": r.acp, "path": r.acp_path},
-        "kludge": r.kludge.as_ref().map(|(p, n)| json!({"path": p, "repos": n})),
+        "kludge": r.kludge.as_ref().map(|k| {
+            use crate::work::kludge_cli::Source;
+            let (via, command) = match &k.source {
+                Source::Cli { binary, .. } => ("cli", Some(binary.clone())),
+                Source::File(_) => ("file", None),
+                Source::Encrypted(_) => ("encrypted", None),
+                Source::None => ("none", None),
+            };
+            json!({
+                "path": k.source.store(),
+                "repos": k.repos.as_ref().ok(),
+                "via": via,
+                "command": command,
+                "error": k.repos.as_ref().err(),
+            })
+        }),
         "agent": r.agent,
         "verdict": verdict,
     })

@@ -56,6 +56,18 @@ pub enum Fake {
         #[arg(long, default_value_t = 0)]
         port: u16,
     },
+    /// A scripted `kludge` CLI: `kg roots --json` lists
+    /// `$ISSEI_FAKE_KLUDGE_ROOTS` (paths, `:`-separated) as indexed;
+    /// `kg search - --repo R --k n --json` reads the query on stdin and
+    /// answers the rows of `$ISSEI_FAKE_KLUDGE_HITS` (a JSON array of
+    /// `{repo,path,start,end,snippet,score}`) whose repo is R, `n` of
+    /// them; `config export config` prints `$ISSEI_FAKE_KLUDGE_CONFIG`.
+    /// With `$ISSEI_FAKE_KLUDGE_FAIL` set, every call prints it on
+    /// stderr and exits 1 (a kludge whose Keychain refused).
+    Kludge {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 pub fn run(cmd: Fake) -> anyhow::Result<()> {
@@ -79,6 +91,7 @@ pub fn run(cmd: Fake) -> anyhow::Result<()> {
         Fake::Acp { ask, slow_ms } => acp::run(ask, slow_ms),
         Fake::Ollama { port, slow_ms } => ollama::run(port, slow_ms),
         Fake::Story { port } => story::run(port),
+        Fake::Kludge { args } => kludge::run(&args),
         Fake::Hang { ignore_term } => {
             if ignore_term {
                 // SAFETY: setting a signal disposition to SIG_IGN.
@@ -95,6 +108,59 @@ pub fn run(cmd: Fake) -> anyhow::Result<()> {
                 thread::sleep(Duration::from_secs(3600));
             }
         }
+    }
+}
+
+mod kludge {
+    use std::io::Read;
+
+    pub fn run(args: &[String]) -> anyhow::Result<()> {
+        let a: Vec<&str> = args.iter().map(String::as_str).collect();
+        if let Ok(line) = std::env::var("ISSEI_FAKE_KLUDGE_FAIL") {
+            eprintln!("{line}");
+            std::process::exit(1);
+        }
+        match a.as_slice() {
+            ["--version"] => println!("kludge 7.2.0-fake"),
+            ["kg", "roots", "--json"] => {
+                let roots: Vec<serde_json::Value> = std::env::var("ISSEI_FAKE_KLUDGE_ROOTS")
+                    .unwrap_or_default()
+                    .split(':')
+                    .filter(|r| !r.is_empty())
+                    .map(|r| serde_json::json!({"root": r, "indexed": true}))
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&roots)?);
+            }
+            ["kg", "search", "-", "--repo", repo, "--k", k, "--json"] => {
+                let mut query = String::new();
+                std::io::stdin().read_to_string(&mut query)?;
+                if query.is_empty() {
+                    eprintln!("kludge: kg search -: nothing on stdin");
+                    std::process::exit(2);
+                }
+                let k: usize = k.parse().unwrap_or(1);
+                let hits: Vec<serde_json::Value> = serde_json::from_str(
+                    &std::env::var("ISSEI_FAKE_KLUDGE_HITS").unwrap_or_else(|_| "[]".into()),
+                )?;
+                let mine: Vec<serde_json::Value> = hits
+                    .into_iter()
+                    .filter(|h| h["repo"].as_str() == Some(repo))
+                    .take(k)
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&mine)?);
+            }
+            ["config", "export", "config"] => {
+                print!(
+                    "{}",
+                    std::env::var("ISSEI_FAKE_KLUDGE_CONFIG").unwrap_or_default()
+                );
+            }
+            other => {
+                eprintln!("fake kludge: unknown call {other:?}");
+                std::process::exit(2);
+            }
+        }
+        Ok(())
     }
 }
 

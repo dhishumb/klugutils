@@ -15,6 +15,7 @@ pub mod git;
 pub mod intake;
 pub mod jira;
 pub mod kludge;
+pub mod kludge_cli;
 pub mod knowledge;
 pub mod local;
 pub mod oauth;
@@ -144,6 +145,9 @@ pub enum WorkEvent {
     },
     /// From the running agent.
     Agent(acp::AgentEvent),
+    /// The roots kludge has indexed, asked once at start (the pick-up
+    /// says whether a repo's related code will go into the brief).
+    KludgeRoots { roots: Vec<std::path::PathBuf> },
 }
 
 /// Why a brief was asked for.

@@ -5,3 +5,8 @@
 # release binary ignores it altogether.
 [env]
 ISSEI_TEST_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+# kludge's store is read through kludge's CLI (work::kludge_cli). Under
+# cargo no test reaches the user's kludge: the command is one that is
+# not there, and a test that wants the stand-in sets this itself to
+# `<issei> fake kludge`.
+ISSEI_KLUDGE_COMMAND = "issei-no-kludge-under-cargo"

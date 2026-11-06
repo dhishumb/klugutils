@@ -7,6 +7,42 @@ ships as one (see CLAUDE.md).
 
 ## [Unreleased]
 
+## [2.0.6] — 2026-11-05
+
+**2.0.6** (patch): kludge's store is read through kludge's CLI; issei
+never opens the encrypted `kludge.db` (kludge 7.x) and never holds its
+key.
+
+### Upgrading
+
+`git fetch --tags && git checkout v2.0.6 && ./scripts/install.sh
+--upgrade`. Nothing to run. A new setting, *work: kludge command*
+(default `kludge`), names the CLI.
+
+### Changed
+- **kludge through its CLI.** The indexed roots (`kludge kg roots
+  --json`), the related code for a brief (`kludge kg search - --repo
+  <root> --k n --json`, the query on stdin) and the `[[agents]]` for the
+  one-time import (`kludge config export config`, of which only the
+  agent fields are taken) come from the `kludge` binary on `PATH`,
+  bounded at 10 s. A plaintext `kludge.db` of a kludge older than 7 is
+  still read in place when there is no `kludge` to ask; an encrypted
+  one is never opened.
+- **doctor says what it found**: `kludge  <binary> (N repo(s) indexed;
+  store <path>)`, or kludge's own line when it did not answer (its
+  Keychain refusal, `kludge db unlock`), or `kludge store <path> is
+  encrypted (kludge 7.x); read through kludge, which is not on PATH`
+  instead of 2.0.5's `0 repo(s) indexed`. `doctor --json`'s `kludge`
+  keeps `path` and `repos` (now null when it did not answer) and gains
+  `via` (`cli` | `file` | `encrypted`), `command` and `error`.
+- The pick-up's "kludge's index covers it" comes from the roots the
+  engine asked kludge for once at start (`WorkEvent::KludgeRoots`), so
+  no view spawns a process.
+
+### Added
+- *work: kludge command* setting; `ISSEI_KLUDGE_COMMAND` overrides it
+  (tests); the `issei fake kludge` stand-in.
+
 ## [2.0.5] — 2026-11-05
 
 **2.0.5** (patch): `doctor --json` is a status query and never deletes

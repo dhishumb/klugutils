@@ -438,6 +438,10 @@ impl View<Msg> for StoryView {
                 pickup::scanned(&self.ws, &self.tx, *story_id, path, result);
                 true
             }
+            Msg::Work(WorkEvent::KludgeRoots { roots }) => {
+                self.ws.borrow_mut().kludge_roots = Some(roots.clone());
+                true
+            }
             Msg::Work(WorkEvent::PrepStep { slug, line, .. }) => {
                 self.ws.borrow_mut().notice(format!("{slug}: {line}"));
                 true
@@ -611,6 +615,7 @@ impl StoryView {
             Ok(fresh) => {
                 let how = match used {
                     Used::Vectors(e) => format!(" (related code by vectors: {e})"),
+                    Used::Kludge(b) => format!(" (related code from kludge: {b})"),
                     Used::Terms(_) => String::new(),
                 };
                 self.ws.borrow_mut().notice(if fresh {

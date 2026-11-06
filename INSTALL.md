@@ -8,16 +8,16 @@ the sqlite-vec extension are compiled in.
 
 ```sh
 git clone https://github.com/dhishumb/issei.git && cd issei
-git checkout v2.0.5             # optional: pin to the latest tagged release
+git checkout v2.0.6             # optional: pin to the latest tagged release
 ./scripts/install.sh            # builds release + installs to ~/.local/bin/issei
 ```
 
 To upgrade to a newer release:
 
 ```sh
-git fetch --tags && git checkout v2.0.5
+git fetch --tags && git checkout v2.0.6
 ./scripts/install.sh --upgrade  # replaces only the binary
-issei --version                 # → issei 2.0.5
+issei --version                 # → issei 2.0.6
 ```
 
 Each release's CHANGELOG entry has an *Upgrading* line saying whether
@@ -117,8 +117,11 @@ All optional; issei says in place what is missing.
 - Jira: an API token (Cloud: id.atlassian.com → API tokens, with your
   email as *jira user*) or a Data Center personal access token (*jira
   auth* = `bearer`). Without one, stories are pasted into your editor.
-- kludge, if you use it: `~/.kludge/kludge.db` is read for its repo
-  index. Never required.
+- kludge, if you use it: its repo index and its `[[agents]]` are read
+  through the `kludge` CLI on `PATH` (`kg roots`, `kg search` with the
+  query on stdin, `config export`), never from its encrypted store
+  (kludge 7.x), whose key issei never holds. Never required; a kludge
+  whose own Keychain refused is reported in kludge's words.
 
 ## Where things live
 

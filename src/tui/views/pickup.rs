@@ -334,8 +334,11 @@ pub(crate) fn line(ws: &Shared, tx: &UiSender<Msg>, text: &str) -> Result<Step, 
 /// "; kludge's index covers it" when it does (its related code goes
 /// into the brief), nothing otherwise.
 fn coverage(ws: &Workspace, root: &Path) -> &'static str {
-    let kdb = knowledge::kludge_db_path(&ws.cfg.work.kludge_db);
-    if knowledge::covers(&kdb, root) {
+    let covered = ws
+        .kludge_roots
+        .as_deref()
+        .is_some_and(|roots| knowledge::covers_roots(roots, root));
+    if covered {
         "; kludge's index covers it, related code goes into the brief"
     } else {
         ""
@@ -643,8 +646,13 @@ pub(crate) fn start_agent(ws: &Shared) -> Result<(), String> {
             let history = w.db.list_turns(story_id).unwrap_or_default();
             w.agent = Some(AgentState::intake(story_id, history));
         }
-        let kdb = knowledge::kludge_db_path(&cfg.kludge_db);
-        let what = if story.repos.iter().any(|r| knowledge::covers(&kdb, &r.root)) {
+        let covered = w.kludge_roots.as_deref().is_some_and(|roots| {
+            story
+                .repos
+                .iter()
+                .any(|r| knowledge::covers_roots(roots, &r.root))
+        });
+        let what = if covered {
             "building the brief; asking kludge's index for related code…"
         } else {
             "building the brief…"
@@ -732,6 +740,7 @@ fn launch(ws: &Shared, story: &Story, doc: String, used: Option<&Used>) -> Resul
     let context = match used {
         Some(Used::Vectors(e)) if fresh => format!("; related code by vectors ({e})"),
         Some(Used::Terms(why)) if fresh => format!("; related code by terms ({why})"),
+        Some(Used::Kludge(b)) if fresh => format!("; related code from kludge ({b})"),
         _ => String::new(),
     };
     state.system(

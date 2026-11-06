@@ -690,12 +690,12 @@ fn doctor(apply: bool, json: bool) -> anyhow::Result<()> {
 fn kludge(apply: bool) -> anyhow::Result<()> {
     let db = Db::open_default()?;
     let mut cfg = Config::load(&db)?;
-    let path = crate::work::knowledge::kludge_db_path(&cfg.work.kludge_db);
-    let Some(agents) = crate::work::kludge::agents(&path)? else {
-        println!("no kludge store at {}", path.display());
+    let source = crate::work::kludge_cli::Source::from(&cfg.work);
+    let Some(agents) = crate::work::kludge::agents_via(&cfg.work)? else {
+        println!("no kludge here (no `kludge` on PATH, no store)");
         return Ok(());
     };
-    println!("kludge store: {}", path.display());
+    println!("kludge: {}", source.describe());
     if agents.is_empty() {
         println!("no agents configured there");
     }
@@ -1503,6 +1503,8 @@ fn story(cmd: StoryCmd) -> anyhow::Result<()> {
                         format!("; related code by vectors: {e}"),
                     Some(crate::work::knowledge::Used::Terms(why)) =>
                         format!("; related code by terms: {why}"),
+                    Some(crate::work::knowledge::Used::Kludge(b)) =>
+                        format!("; related code from kludge ({b})"),
                     None => String::new(),
                 }
             );

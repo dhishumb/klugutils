@@ -41,7 +41,8 @@ user starts the action. No telemetry, crash upload or update check.
 | The local agent's shell tool | `sh -c <command>` in the story's repo | when the model calls `run` | the model's command; cwd confined to the story's repos, 120 s timeout, output capped | the user, by starting the agent |
 | **Editor** | the *editor command* setting | `e` (env values, the story), `w` (launch.json, the plan file) | the path of a `0600` temp file or the file in the repo | the user |
 | `ps` | local | `restore`, the TUI's start-up prompt | pid lookups (`lstart`, `command`) | internal |
-| kludge's store | `~/.config/kludge/…` (read-only) | `issei kludge`, the embedder/index lookups | reads only | the user |
+| **kludge's CLI** | the `kludge` binary on `PATH` (*work: kludge command*), a child on stdio, bounded at 10 s | `doctor`, the pick-up (which roots are indexed), the brief (related code), `issei kludge` / the one-time agents import | `kg roots --json`; `kg search - --repo <root> --k n --json` with the story's query on stdin (never argv); `config export config`, of which only the agent fields are parsed (the text may hold an API key or agent env values: never stored or logged) | the user |
+| kludge's store | `~/.kludge/kludge.db` | only a plaintext file of a kludge older than 7, read in place when no `kludge` is on `PATH`; an encrypted one is never opened (issei never holds kludge's key) and is said so | reads only | the user |
 | Clipboard, pasteboard, notifications, AppleScript, Accessibility, sockets | none | | | |
 
 ### Not in argv

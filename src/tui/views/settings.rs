@@ -594,6 +594,20 @@ pub(crate) const FIELDS: &[Field] = &[
         },
     },
     Field {
+        label: "work: kludge command",
+        kind: Kind::Text,
+        help: "kludge's CLI, which reads its (encrypted) store for issei: kg roots, kg search, config export",
+        get: |c| crate::model::shell_join(&c.work.kludge_command),
+        set: |c, v| {
+            let argv = crate::model::shell_split(v);
+            if argv.is_empty() {
+                return Err("a command is needed (kludge)".into());
+            }
+            c.work.kludge_command = argv;
+            Ok(())
+        },
+    },
+    Field {
         label: "work: index chunks",
         kind: Kind::Number,
         help: "how many kludge index chunks go into the first prompt (0 = none)",
