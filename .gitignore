@@ -1,5 +1,5 @@
 # Cargo build artefacts
-target/
+/target
 debug
 **/*.rs.bk
 *.pdb

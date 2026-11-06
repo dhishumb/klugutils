@@ -1140,11 +1140,12 @@ spelled() {
 open_page spell.html
 # Chromium starts spell checking (and the dictionary's download) when a field is first
 # used; the check relied on something earlier in the run having started it, which since
-# 2.0.0 (Chromium's background services off) nothing does.
+# 2.0.0 (Chromium's background services off) nothing does. A page that was open when the
+# dictionary arrived is not checked again until it loads anew, so the page is reloaded.
 spelled || true
 if grep -q 'spellcheck: en-US' "$log" &&
     retry 30 compgen -G "$ERMINE_DIR/cache/cef/Dictionaries/en-US-*.bdic" >/dev/null &&
-    retry 20 spelled; then
+    open_page spell.html && retry 20 spelled; then
     pass "spell checking: en-US (spellcheck.languages), $(basename "$(compgen -G "$ERMINE_DIR/cache/cef/Dictionaries/en-US-*.bdic")") downloaded, misspelt words underlined ($spell_red red pixels)"
 else
     fail "spell checking: log '$(grep -a -o 'spellcheck: .*' "$log" | head -n 1)', dictionaries: $(ls "$ERMINE_DIR/cache/cef/Dictionaries" 2>&1), red pixels in the field: $spell_red"

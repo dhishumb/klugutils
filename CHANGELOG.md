@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [2.0.0] — 2026-11-05
+
 ### Security
 
 - Cookies were encrypted in name only. Ermine ran Chromium with `--use-mock-keychain` to
@@ -97,7 +99,9 @@ their `Upgrading` part here names each one.
   http one the request told the network which sites were on the page each time it opened.
 - On Linux a spell-check dictionary is downloaded only for a language `spellcheck.languages`
   names; the languages Ermine guesses from Accept-Language are used only when their
-  dictionary is there already.
+  dictionary is there already. The download now starts when a field is first used (Chromium
+  no longer fetches it in the background at start), and pages open while it arrives are
+  checked once they load again.
 - Dependencies are current, and winit and egui-winit are built for X11 only, which drops
   the unmaintained `ttf-parser` (RUSTSEC-2026-0192) and 45 other crates. With the store's
   SQLCipher and `age`, `cargo audit` reports 0 vulnerabilities for 497 crates (466 and one
