@@ -6,6 +6,17 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **A bare `ply` from a script doesn't open a window.** A script or an
+  agent that ran `ply` to see its usage got a full Ply window on your
+  last session instead, and one more every time it ran. These windows
+  show nothing new and just pile up. With its output going to a pipe, a
+  file or a socket, and no terminal on its input, a bare `ply` now
+  prints the help and exits 2. Typing `ply` in a terminal and launching
+  Plyterm from the Dock still open a window. `ply attach <name>` still
+  opens one from a script, and so does `PLY_FOREGROUND=1`.
+
 ## [3.2.0] — 2026-11-06
 
 ### Added

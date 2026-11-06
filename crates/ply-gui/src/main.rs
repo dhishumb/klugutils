@@ -55,6 +55,14 @@ fn main() -> Result<()> {
         ply_config::migrate_legacy_home();
         ply_config::private::tighten_all();
     }
+    // A bare `ply` from a script or an agent's shell, run to see what it
+    // does, used to open a whole window on the user's last session, one
+    // more each time. Only a person or the Dock wants a window from it.
+    if args.len() == 1 && !foreground && bare_ply_is_from_a_script() {
+        print_help();
+        eprintln!("ply: no window opened from a script; `ply attach <name>` opens one");
+        std::process::exit(2);
+    }
     let is_gui_launch = matches!(args.get(1).map(|s| s.as_str()), None | Some("attach"));
     if is_gui_launch && !foreground && detach_from_shell(&args[1..])? {
         return Ok(());
@@ -192,6 +200,33 @@ fn main() -> Result<()> {
             run_gui_with_mode(session, StartupMode::AutoAttach)
         }
     }
+}
+
+/// Is a bare `ply` being run by a script rather than a person or the
+/// Dock? A person has a terminal on stdin; Plyterm.app's shim runs
+/// under launchd with stdin and stdout on /dev/null. A script or an
+/// agent reads what ply prints, so its stdout is a pipe, a file or a
+/// socket. `PLY_FOREGROUND` keeps the old behaviour for anyone who
+/// launches a window that way on purpose.
+fn bare_ply_is_from_a_script() -> bool {
+    use std::io::IsTerminal;
+    use std::os::fd::AsFd;
+    if std::io::stdin().is_terminal() || std::env::var_os("PLY_FOREGROUND").is_some() {
+        return false;
+    }
+    let Ok(fd) = std::io::stdout().as_fd().try_clone_to_owned() else {
+        return false;
+    };
+    std::fs::File::from(fd)
+        .metadata()
+        .is_ok_and(|m| output_is_read_back(m.file_type()))
+}
+
+/// Output that someone reads back: a pipe, a file or a socket, not a
+/// terminal or /dev/null.
+fn output_is_read_back(t: std::fs::FileType) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    t.is_fifo() || t.is_file() || t.is_socket()
 }
 
 /// A GUI launch typed into a shell shouldn't pin that shell: re-launch
