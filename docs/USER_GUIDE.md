@@ -490,7 +490,7 @@ close | x             close the focused pane
 focus left|right|up|down|next
 resize left|right|up|down | grow | shrink
 move pane [dir]       swap the pane with its neighbour
-zoom | fullscreen     toggle zoom of the focused pane
+zoom                  toggle zoom of the focused pane
 sync                  toggle synchronized input for the tab
 break pane            move the pane to its own tab
 float | embed         move the pane into / out of the floating layer
@@ -525,6 +525,7 @@ font size <pt>        set and save the size; font bigger | smaller | reset zoom 
 keys                  open the which-key sheet for this level (Esc closes)
 decorations           toggle the title bar (⌘b); see `[window] titlebar`
 maximize              toggle maximized
+fullscreen            toggle fullscreen (⌃⌘f)
 mode <name> | normal  enter / leave a key mode
 help                  the help overlay
 clear all sessions    wipe every session on the daemon

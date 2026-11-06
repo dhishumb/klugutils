@@ -6,6 +6,15 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Added
+
+- **Fullscreen, `⌃⌘f`.** There was no way to take the window
+  fullscreen: `fullscreen` in the palette was another name for pane
+  zoom (`⌘z`), and no chord did it. `⌃⌘f`, the macOS shortcut, and
+  `fullscreen` in the palette now toggle the window's own fullscreen
+  Space, as the green button does. A keymap of your own that bound
+  `fullscreen` to mean zoom should say `zoom`.
+
 ### Changed
 
 - **The session picker is names, not a summary.** Every row carried

@@ -822,6 +822,20 @@ extends = "ply"
         );
     }
 
+    /// ⌃⌘f is the window's fullscreen in every preset (zellij extends
+    /// ply), and the old `fullscreen` alias for pane zoom is gone.
+    #[test]
+    fn ctrl_cmd_f_fullscreens_the_window() {
+        for preset in ["ply", "zellij"] {
+            let km = Keymap::preset(preset);
+            assert_eq!(
+                km.lookup(None, &c("ctrl+cmd+f")),
+                Some(&[Action::ToggleFullscreen][..]),
+                "{preset}"
+            );
+        }
+    }
+
     #[test]
     fn hints_collapse_aliases_and_hide_back() {
         let km = Keymap::preset("ply");

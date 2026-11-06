@@ -3186,6 +3186,13 @@ impl State {
                 let now_maxed = !self.window.is_maximized();
                 self.window.set_maximized(now_maxed);
             }
+            // On macOS this is the green button's fullscreen: a Space of
+            // its own, menu bar and Dock out of the way.
+            Action::ToggleFullscreen => {
+                let full = self.window.fullscreen().is_some();
+                self.window
+                    .set_fullscreen((!full).then_some(winit::window::Fullscreen::Borderless(None)));
+            }
             Action::ClearAllSessions => {
                 self.mode = Mode::Confirm(ConfirmAction::ClearAllSessions);
             }

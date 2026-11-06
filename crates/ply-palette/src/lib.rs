@@ -135,6 +135,7 @@ pub enum Action {
     Sessions,
     ToggleDecorations,
     ToggleMaximize,
+    ToggleFullscreen,
     ClearAllSessions,
     AiRight,
     AiDown,
@@ -258,6 +259,7 @@ impl Action {
             Sessions => "sessions".into(),
             ToggleDecorations => "toggle borders".into(),
             ToggleMaximize => "toggle maximize".into(),
+            ToggleFullscreen => "toggle fullscreen".into(),
             ClearAllSessions => "clear all sessions".into(),
             AiRight => "AI split →".into(),
             AiDown => "AI split ↓".into(),
@@ -508,6 +510,7 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
             ToggleDecorations
         }
         ["maximize"] | ["toggle", "maximize"] | ["maximise"] => ToggleMaximize,
+        ["fullscreen"] | ["toggle", "fullscreen"] | ["full", "screen"] => ToggleFullscreen,
         ["clear", "all", "sessions"] | ["clear", "sessions"] => ClearAllSessions,
         ["ai"] | ["ai", "right"] => AiRight,
         ["ai", "down"] => AiDown,
@@ -538,7 +541,7 @@ pub fn parse(input: &str) -> Result<Action, ParseError> {
                 .ok_or(ParseError::BadTab)?,
         ),
         ["sync"] | ["toggle", "sync"] | ["sync", "input"] => ToggleSync,
-        ["zoom"] | ["fullscreen"] | ["toggle", "zoom"] => Zoom,
+        ["zoom"] | ["toggle", "zoom"] => Zoom,
         ["break", "pane"] => BreakPane,
         ["move", "pane", "to"] | ["send", "pane"] | ["move", "pane", "to", "session"] => MovePaneTo,
         ["move", "tab", arg] => MoveTab(dir_arg(arg).ok_or(ParseError::BadTab)?),
@@ -602,7 +605,7 @@ close | x             close the focused pane
 focus left|right|up|down|next
 resize left|right|up|down | grow | shrink
 move pane [dir]       swap the pane with its neighbour
-zoom | fullscreen     toggle zoom of the focused pane
+zoom                  toggle zoom of the focused pane
 sync                  toggle synchronized input for the tab
 break pane            move the pane to its own tab
 move pane to          pick a tab of any session; the pane moves there, still running
@@ -639,6 +642,7 @@ font size <pt>        font size, saved; font size +1 / -1, bigger, smaller, rese
 keys                  show the key panel for the current level (Esc closes)
 decorations           toggle window decorations
 maximize              toggle maximized
+fullscreen            toggle fullscreen (⌃⌘f)
 mode <name> | normal  enter / leave a key mode
 help                  the help overlay
 clear all sessions    wipe every session on the daemon
@@ -729,6 +733,16 @@ mod tests {
             Action::Resize(Direction::Left)
         );
         assert_eq!(parse("grow").unwrap(), Action::ResizeGrow);
+    }
+
+    #[test]
+    fn fullscreen_is_the_window_and_zoom_is_the_pane() {
+        assert_eq!(parse("fullscreen").unwrap(), Action::ToggleFullscreen);
+        assert_eq!(
+            parse("toggle fullscreen").unwrap(),
+            Action::ToggleFullscreen
+        );
+        assert_eq!(parse("zoom").unwrap(), Action::Zoom);
     }
 
     #[test]

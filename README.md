@@ -434,6 +434,7 @@ new sidecar as context — your first prompt asks *about* it.
 | Chord  | Action                                                          |
 | ------ | --------------------------------------------------------------- |
 | `⌘u`    | Toggle maximised window                                         |
+| `⌃⌘f`   | Toggle fullscreen                                               |
 | `⌘b`   | Toggle window decorations                                       |
 | `⌘.`   | Open the which-key sheet for this level and hold it (Esc closes) |
 | `⌘?`   | Open the full help overlay                                      |

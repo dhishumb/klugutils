@@ -30,7 +30,7 @@ ctrl_shift_alias = true
 
 # ---- Direct ⌘ chords: one press, one action. These are the ones you do
 # every minute — splitting, closing, moving focus, resizing, zooming.
-# ⌘z fullscreens the focused pane and ⌘n cycles panes; the zoom follows
+# ⌘z zooms the focused pane and ⌘n cycles panes; the zoom follows
 # focus, so ⌘z then ⌘n walks the tab one pane at a time, each full screen.
 # ⌘⏎ is dwm's zoom: the focused pane takes the master spot (⌘p t turns
 # the master layout on for the tab). Alt is left alone for window
@@ -84,6 +84,7 @@ ctrl_shift_alias = true
 "cmd+i" = "ai"
 "cmd+b" = "borders"
 "cmd+u" = "maximize"
+"ctrl+cmd+f" = "fullscreen"
 # ⌘+ arrives as cmd+shift+= (⌘ reports the unshifted key); bind both.
 "cmd+=" = "font bigger"
 "cmd+shift+=" = "font bigger"
