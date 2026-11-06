@@ -6,6 +6,8 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+## [3.2.1] — 2026-11-06
+
 ### Fixed
 
 - **A bare `ply` from a script doesn't open a window.** A script or an
