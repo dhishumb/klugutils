@@ -763,6 +763,115 @@ fn the_tools_eval_resolves_against_the_configured_docs() {
     assert!(checked > 0);
 }
 
+/// `slm eval --rescore`: a saved chat eval file scored again. An old row
+/// (no `required`, no `excerpts.texts`) takes the shipped item's
+/// `required` by id and its excerpts rebuilt from the recorded sections,
+/// each said in a note; a new row grounds the answer's compound keys in
+/// its recorded excerpt texts (`invented` before, `wrong_key` now); an
+/// absent row's refusal stays correct. Through the CLI: the table, the
+/// JSON, and `--rescore` alone.
+#[test]
+fn rescore_scores_a_saved_eval_file_again() {
+    let chat = sets::parse_chat_eval(sets::CHAT_EVAL, "c").unwrap();
+    let c01 = chat.iter().find(|c| c.id == "c01").unwrap();
+    let answer =
+        "`zz / zt / zb` scroll the cursor line, and `/  n  N  *  #  :N` lands inside a closed one.";
+    let saved = serde_json::json!({
+        "set": "chat",
+        "agents": ["a"],
+        "items": [
+            {"id": "c01", "kind": "kludge", "question": c01.q, "reference": c01.a, "source": c01.source,
+             "drafts": {"a": {"text": c01.a, "label": "correct"}},
+             "excerpts": {"chunks": [c01.source, c01.source], "tokens": 600}},
+            {"id": "x1", "kind": "kludge", "question": "fold all?", "reference": "`zM` closes all folds.",
+             "source": c01.source, "required": ["zM"],
+             "drafts": {"a": {"text": answer, "label": "invented", "excerpts_sent": true}},
+             "excerpts": {"chunks": [], "tokens": 50, "texts": [
+                 "--- Editor tab > Editor - view ---\n| `zz` `zt` `zb` | scroll |",
+                 "--- Editor tab > Editor - search ---\n| `/` `n` `N` `*` `#` `:N` | search |"]}},
+            {"id": "x2", "kind": "absent", "question": "minimap?", "reference": "No minimap.", "source": null,
+             "required": null, "drafts": {"a": {"text": NOT_COVERED, "label": "correct"}}},
+        ],
+    });
+    let tools = ToolsCorpus::default();
+    let fixed = crate::help_corpus::compact_system_prompt();
+    let r = super::eval_chat::rescore_value(&saved, &tools, &fixed).unwrap();
+    let notes = r.notes.join("\n");
+    assert!(
+        notes.contains(
+            "1 item(s) recorded no `required`: taken from docs/slm/chat-eval.jsonl by id"
+        ),
+        "{notes}"
+    );
+    assert!(
+        notes.contains("1 item(s) have no excerpts.texts: rebuilt"),
+        "{notes}"
+    );
+    assert!(notes.contains("1 of 3 label(s) differ"), "{notes}");
+    let d = |i: usize| &r.value["items"][i]["drafts"]["a"];
+    assert_eq!(d(0)["label"], "correct", "the gold answers itself");
+    assert_eq!(d(1)["label"], "wrong_key");
+    assert_eq!(d(1)["was"], "invented");
+    assert_eq!(d(1)["ungrounded"], serde_json::json!([]));
+    assert_eq!(d(1)["missing"], serde_json::json!(["zM"]));
+    assert_eq!(d(1)["keys"].as_array().unwrap().len(), 9);
+    assert_eq!(d(2)["label"], "correct");
+    assert!(r.table.contains("wrong_key"), "{}", r.table);
+    assert_eq!(r.value["summary"]["a"]["all"]["n"], 3);
+    // Without the recorded excerpt texts the same draft is invented.
+    let mut bare = saved.clone();
+    bare["items"][1]["excerpts"]["texts"] = serde_json::json!([]);
+    let r = super::eval_chat::rescore_value(&bare, &tools, &fixed).unwrap();
+    assert_eq!(r.value["items"][1]["drafts"]["a"]["label"], "invented");
+    // A commits file is not a help eval.
+    assert!(
+        super::eval_chat::rescore_value(
+            &serde_json::json!({"set": "commits", "items": []}),
+            &tools,
+            &fixed
+        )
+        .is_err()
+    );
+    // Through the CLI contract.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let dir = temp("v4-rescore");
+    let file = dir.join("eval.json");
+    std::fs::write(&file, serde_json::to_string(&saved).unwrap()).unwrap();
+    let env = env_over(&dir, rt.handle().clone(), "");
+    let (mut inp, mut display) = io_pair();
+    let mut io = Io {
+        input: &mut inp,
+        display: &mut display,
+    };
+    let f = file.to_str().unwrap();
+    let out = run_verb(&env, &s(&["eval", "--rescore", f, "--json"]), &mut io);
+    assert_eq!(out.code(), 0, "{:?}", out.notes);
+    let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(v["changed"], 1);
+    assert_eq!(v["path"], f);
+    let out = run_verb(&env, &s(&["eval", "--rescore", f]), &mut io);
+    assert!(
+        out.stdout
+            .contains("rescore: 1 item(s) have no excerpts.texts"),
+        "{}",
+        out.stdout
+    );
+    assert!(out.stdout.contains("correct"), "{}", out.stdout);
+    let out = run_verb(
+        &env,
+        &s(&["eval", "--rescore", f, "--set", "chat"]),
+        &mut io,
+    );
+    assert_eq!(out.code(), 2, "--rescore takes no other flags");
+    let out = run_verb(
+        &env,
+        &s(&["eval", "--rescore", "/nonexistent/x.json"]),
+        &mut io,
+    );
+    assert_eq!(out.code(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// `score_help` on real items: the "main key only" answers to c01 - c09
 /// (the gold's first key), and a few by hand. `SCORE_DUMP=1` prints the
 /// table the report quotes.

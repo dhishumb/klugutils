@@ -57,7 +57,7 @@ pub(crate) const VERBS: &[(&str, &str)] = &[
     ),
     (
         "eval",
-        "kludge slm eval --set commits|chat|tools|absent|tests|pr --agent <name>... [--repo <root>] [--data <dir>] [--items <file>] [--gold <file>] [--n 30] [--no-rate] [--seed 7] [--json]",
+        "kludge slm eval --set commits|chat|tools|absent|tests|pr --agent <name>... [--repo <root>] [--data <dir>] [--items <file>] [--gold <file>] [--n 30] [--no-rate] [--seed 7] [--json]\n  kludge slm eval --rescore <eval.json> [--json]",
     ),
     (
         "bench",

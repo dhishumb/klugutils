@@ -23,10 +23,13 @@
 //!
 //! **The automatic score** (the primary metric for chat / tools / absent,
 //! v4): every answer gets one `score::Label` - `correct` / `wrong_key` /
-//! `invented` / `refused` (`score::score_help` against the item's gold
-//! answer, its source section and the fixed prompt) - printed per agent and
-//! per kind (`kludge`, each tool, `absent`) and written per draft and per
-//! agent into the eval JSON. The blind sheet stays, second.
+//! `invented` / `refused` (`score::score_help_in` against the item's gold
+//! answer, its source section, the excerpts that agent was sent and the
+//! fixed prompt) - printed per agent and per kind (`kludge`, each tool,
+//! `absent`) and written per draft and per agent into the eval JSON, with
+//! each item's `required` and its excerpts' texts (`excerpts.texts`), so
+//! `--rescore <eval.json>` scores a run again offline. The blind sheet
+//! stays, second.
 //!
 //! Ratings, the blind labels, the file and the summary are the commits
 //! set's (`eval.rs`); the chat summary is also split by kind (`kludge` /
@@ -40,7 +43,7 @@ use kludge_agents::AgentManager;
 use kludge_tab_api::Attachment;
 
 use super::eval::{EvalArgs, label, order, pct, rate, tally};
-use super::score::{Label, score_help_with};
+use super::score::{Grounds, Label, score_help_in};
 use super::sets::{self, Answer};
 use super::{Io, SlmEnv, percentile, private_dir, private_file};
 use crate::cli_out::{Out, table};
@@ -152,13 +155,19 @@ pub(super) fn exec(env: &SlmEnv, a: &EvalArgs, json: bool, io: &mut Io) -> Out {
                 &Default::default(),
             )
         });
+        // What the packed excerpts said, chunk by chunk, as the model read
+        // them: they ground a key for an agent that was sent them, and go
+        // into the file so a run can be scored again offline.
+        let excerpt_texts: Vec<String> = match (&excerpt, &ix) {
+            (Some(p), Some(ix)) => p.chunks.iter().map(|&c| ix.chunks[c].excerpt()).collect(),
+            _ => Vec::new(),
+        };
         let mut drafts = serde_json::Map::new();
         let mut texts: Vec<String> = Vec::new();
         for c in &cfgs {
             let mut atts = it.atts.clone();
-            if let Some(p) = &excerpt
-                && crate::chat::wants_help_excerpts(&env.config, &c.name)
-            {
+            let sent = excerpt.is_some() && crate::chat::wants_help_excerpts(&env.config, &c.name);
+            if let Some(p) = excerpt.as_ref().filter(|_| sent) {
                 atts.push(p.attachment.clone());
             }
             // A fresh session per item: no history between items.
@@ -187,8 +196,14 @@ pub(super) fn exec(env: &SlmEnv, a: &EvalArgs, json: bool, io: &mut Io) -> Out {
                 d["pytest"] = p.clone().into();
             }
             if let Some((gold, required, source, absent)) = &it.score {
-                let l = score_help_with(&ans.text, gold, required.as_deref(), source, &fixed_prompt, *absent);
+                let g = Grounds {
+                    source,
+                    excerpts: if sent { &excerpt_texts } else { &[] },
+                    fixed: &fixed_prompt,
+                };
+                let l = score_help_in(&ans.text, gold, required.as_deref(), &g, *absent).label;
                 d["label"] = l.word().into();
+                d["excerpts_sent"] = sent.into();
                 *labels_by
                     .entry((c.name.clone(), it.kind.clone()))
                     .or_default()
@@ -255,6 +270,7 @@ pub(super) fn exec(env: &SlmEnv, a: &EvalArgs, json: bool, io: &mut Io) -> Out {
             row["excerpts"] = serde_json::json!({
                 "chunks": p.chunks.iter().map(|&c| ix.as_ref().map(|x| x.chunks[c].source.clone())).collect::<Vec<_>>(),
                 "tokens": p.tokens,
+                "texts": excerpt_texts,
             });
         }
         rows.push(row);
@@ -449,6 +465,7 @@ fn load_items(a: &EvalArgs, tools: &sets::ToolsCorpus) -> Result<Vec<Item>, Stri
                 ),
                 record: serde_json::json!({
                     "id": c.id, "kind": c.kind, "question": c.q, "reference": c.a, "source": c.source,
+                    "required": c.required,
                 }),
                 score: Some((
                     c.a.clone(),
@@ -646,4 +663,228 @@ fn run_with_limit(
         Some(s) => Ok((s.success(), text)),
         None => Ok((false, format!("timed out after {} s", limit.as_secs()))),
     }
+}
+
+/// `kludge slm eval --rescore <eval.json>`: the drafts of a saved chat /
+/// tools / absent eval scored again with today's scorer, the corpus and
+/// the run's config's tools; nothing runs, nothing is written.
+pub(super) fn rescore(env: &SlmEnv, path: &std::path::Path, json: bool) -> Out {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) => return Out::failure(format!("slm eval --rescore: {}: {e}", path.display())),
+    };
+    let saved: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => return Out::failure(format!("slm eval --rescore: {}: {e}", path.display())),
+    };
+    let help_docs = &env.config.chat.help_docs;
+    let tools = sets::tools_corpus(help_docs);
+    let fixed = crate::help_corpus::compact_system_prompt_for(help_docs);
+    match rescore_value(&saved, &tools, &fixed) {
+        Ok(mut r) => {
+            let mut out_text = String::new();
+            for n in &r.notes {
+                out_text.push_str(n);
+                out_text.push('\n');
+            }
+            out_text.push_str(&r.table);
+            r.value["path"] = path.display().to_string().into();
+            Out::data(json, r.value, out_text)
+        }
+        Err(e) => Out::failure(format!("slm eval --rescore: {}: {e}", path.display())),
+    }
+}
+
+/// What [`rescore_value`] gives back: the label table, one line per thing
+/// it had to make up for (an old file), and the JSON.
+pub(crate) struct Rescored {
+    pub table: String,
+    pub notes: Vec<String>,
+    pub value: serde_json::Value,
+}
+
+/// A saved eval file's drafts scored again ([`super::score::score_help_in`]):
+/// each item's gold (`reference`), `required` (recorded, else the shipped
+/// set's item of that id), source section (`tools` for a tool's), the
+/// excerpts it recorded (`excerpts.texts`; an older file's recorded
+/// sections rebuilt from the current corpus, said in a note) and `fixed`.
+pub(crate) fn rescore_value(
+    saved: &serde_json::Value,
+    tools: &sets::ToolsCorpus,
+    fixed: &str,
+) -> Result<Rescored, String> {
+    let set = saved["set"].as_str().unwrap_or_default();
+    let shipped = match set {
+        "chat" => (sets::CHAT_EVAL, "docs/slm/chat-eval.jsonl"),
+        "tools" => (sets::TOOLS_EVAL, "docs/slm/tools-eval.jsonl"),
+        "absent" => (sets::ABSENT_EVAL, "docs/slm/absent-eval.jsonl"),
+        other => {
+            return Err(format!(
+                "set `{other}`: only a chat, tools or absent eval file is scored"
+            ));
+        }
+    };
+    let rows = saved["items"]
+        .as_array()
+        .ok_or_else(|| "no `items` list".to_string())?;
+    let agents: Vec<String> = saved["agents"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    // The shipped set's `required` lists by id, for a file that predates them.
+    let by_id: BTreeMap<String, Option<Vec<String>>> =
+        sets::parse_chat_eval_in(shipped.0, shipped.1, tools)
+            .map(|v| v.into_iter().map(|c| (c.id, c.required)).collect())
+            .unwrap_or_default();
+    let mut notes = Vec::new();
+    let (mut req_from_set, mut req_unknown, mut rebuilt) = (0usize, 0usize, 0usize);
+    let mut labels_by: BTreeMap<(String, String), BTreeMap<Label, usize>> = BTreeMap::new();
+    let mut changed = 0usize;
+    let mut out_items = Vec::new();
+    for row in rows {
+        let (Some(id), Some(gold)) = (row["id"].as_str(), row["reference"].as_str()) else {
+            continue;
+        };
+        let kind = row["kind"].as_str().unwrap_or_default().to_string();
+        let source = row["source"].as_str();
+        let absent = kind == "absent" || source.is_none();
+        let required: Option<Vec<String>> = match row.get("required") {
+            Some(serde_json::Value::Array(a)) => Some(
+                a.iter()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect(),
+            ),
+            Some(serde_json::Value::Null) => None,
+            _ => match by_id.get(id) {
+                Some(r) => {
+                    req_from_set += 1;
+                    r.clone()
+                }
+                None => {
+                    req_unknown += 1;
+                    None
+                }
+            },
+        };
+        let source_text = source_text(source, tools);
+        let excerpts: Vec<String> = match row["excerpts"]["texts"].as_array() {
+            Some(t) => t
+                .iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect(),
+            None => match row["excerpts"]["chunks"].as_array() {
+                Some(c) => {
+                    rebuilt += 1;
+                    rebuild_excerpts(c, tools)
+                }
+                None => Vec::new(),
+            },
+        };
+        let mut drafts = serde_json::Map::new();
+        if let Some(d) = row["drafts"].as_object() {
+            for (agent, draft) in d {
+                let Some(answer) = draft["text"].as_str() else {
+                    continue;
+                };
+                let sent = draft["excerpts_sent"].as_bool().unwrap_or(true);
+                let g = super::score::Grounds {
+                    source: &source_text,
+                    excerpts: if sent { &excerpts } else { &[] },
+                    fixed,
+                };
+                let s = super::score::score_help_in(answer, gold, required.as_deref(), &g, absent);
+                let was = draft["label"].as_str().map(str::to_string);
+                if was.as_deref() != Some(s.label.word()) {
+                    changed += 1;
+                }
+                *labels_by
+                    .entry((agent.clone(), kind.clone()))
+                    .or_default()
+                    .entry(s.label)
+                    .or_default() += 1;
+                drafts.insert(
+                    agent.clone(),
+                    serde_json::json!({
+                        "label": s.label.word(), "was": was, "keys": s.keys,
+                        "ungrounded": s.ungrounded, "missing": s.missing,
+                    }),
+                );
+            }
+        }
+        out_items.push(serde_json::json!({"id": id, "kind": kind, "drafts": drafts}));
+    }
+    if req_from_set > 0 {
+        notes.push(format!(
+            "rescore: {req_from_set} item(s) recorded no `required`: taken from {} by id{}",
+            shipped.1,
+            if req_unknown > 0 {
+                format!(" ({req_unknown} not there: every gold key required)")
+            } else {
+                String::new()
+            }
+        ));
+    } else if req_unknown > 0 {
+        notes.push(format!(
+            "rescore: {req_unknown} item(s) recorded no `required` and {} has none for them: every gold key required",
+            shipped.1
+        ));
+    }
+    if rebuilt > 0 {
+        notes.push(format!(
+            "rescore: {rebuilt} item(s) have no excerpts.texts: rebuilt from their recorded sections \
+             against the current corpus (every part of each section, which can be more than was packed)"
+        ));
+    }
+    let mut kinds: Vec<String> = labels_by.keys().map(|(_, k)| k.clone()).collect();
+    kinds.sort();
+    kinds.dedup();
+    let mut names = agents;
+    for (a, _) in labels_by.keys() {
+        if !names.contains(a) {
+            names.push(a.clone());
+        }
+    }
+    let n: usize = labels_by.values().flat_map(|c| c.values()).sum();
+    notes.push(format!(
+        "rescore: {changed} of {n} label(s) differ from the file's"
+    ));
+    let summary: serde_json::Map<String, serde_json::Value> = names
+        .iter()
+        .map(|a| (a.clone(), label_json(&labels_by, a, &kinds)))
+        .collect();
+    Ok(Rescored {
+        table: label_table(&labels_by, &names, &kinds),
+        notes,
+        value: serde_json::json!({
+            "set": set, "agents": names, "changed": changed, "rebuilt_excerpts": rebuilt,
+            "required_from_set": req_from_set, "items": out_items, "summary": summary,
+        }),
+    })
+}
+
+/// An older eval file's recorded excerpt sections (`excerpts.chunks`:
+/// sources, one per packed part) as excerpt texts from the current corpus:
+/// every part of each section, once.
+fn rebuild_excerpts(chunks: &[serde_json::Value], tools: &sets::ToolsCorpus) -> Vec<String> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut out = Vec::new();
+    for src in chunks.iter().filter_map(|c| c.as_str()) {
+        if seen.contains(&src) {
+            continue;
+        }
+        seen.push(src);
+        let corpus = if crate::help_corpus::tool_of_source(src).is_some() {
+            tools.chunks.as_slice()
+        } else {
+            sets::full_corpus()
+        };
+        if let Ok(idx) = crate::help_corpus::resolve_source(corpus, src) {
+            out.extend(idx.iter().map(|&i| corpus[i].excerpt()));
+        }
+    }
+    out
 }

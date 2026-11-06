@@ -38,9 +38,26 @@ pub(crate) struct EvalArgs {
     pub items: Option<PathBuf>,
     /// `--set pr --gold <file>`: the `reference` agent's drafts.
     pub gold: Option<PathBuf>,
+    /// `--rescore <eval.json>`: score a saved chat / tools / absent eval
+    /// file's drafts again (no agent runs; `--set` / `--agent` not needed).
+    pub rescore: Option<PathBuf>,
 }
 
 pub(super) fn parse(a: &mut Args) -> Result<EvalArgs, Usage> {
+    if let Some(file) = a.value(&["--rescore"])? {
+        return Ok(EvalArgs {
+            set: String::new(),
+            agents: Vec::new(),
+            repo: None,
+            data: None,
+            n: usize::MAX,
+            no_rate: true,
+            seed: 7,
+            items: None,
+            gold: None,
+            rescore: Some(PathBuf::from(file)),
+        });
+    }
     let set = a
         .value(&["--set"])?
         .ok_or_else(|| Usage("--set commits|chat|tools|absent|tests|pr is required".into()))?;
@@ -63,6 +80,7 @@ pub(super) fn parse(a: &mut Args) -> Result<EvalArgs, Usage> {
         seed: a.number(&["--seed"], 7)? as u64,
         items: a.value(&["--items"])?.map(PathBuf::from),
         gold: a.value(&["--gold"])?.map(PathBuf::from),
+        rescore: None,
         set,
     })
 }
@@ -203,6 +221,9 @@ pub(super) fn tally(ratings: &[u8], latencies: &[f64]) -> serde_json::Value {
 }
 
 pub(super) fn exec(env: &SlmEnv, a: &EvalArgs, json: bool, io: &mut Io) -> Out {
+    if let Some(file) = &a.rescore {
+        return super::eval_chat::rescore(env, file, json);
+    }
     if a.set == "pr" {
         return super::eval_pr::exec(env, a, json, io);
     }

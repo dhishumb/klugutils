@@ -515,7 +515,9 @@ impl Chunk {
         self.tool.as_ref().map(|(n, r)| format!("{n}:{r}"))
     }
 
-    fn excerpt(&self) -> String {
+    /// The chunk as a retrieved turn packs it: `--- heading (source) ---`
+    /// then its text.
+    pub(crate) fn excerpt(&self) -> String {
         format!(
             "--- {} ({}) ---\n{}\n",
             self.heading,
