@@ -41,3 +41,9 @@ Home Mac: everything installed 2026-11-05 23:05; the recovery key is next (the u
 Home Mac: recovery key created by the user 2026-11-05 23:07 (public half age1grsvc8x…2fnq3); all six products sealed to it (pluck recovery status). Left: Issei 2.0.6, narrowing the old signing keys, the work Mac.
 
 Work Mac: done 2026-11-06. The user upgraded each product by hand (not upgrade-all.sh), made the work recovery key, narrowed the signing keys, and sealed Pluck and Ply by hand; every product reports "sealed to the current key". Gaps found: Settings › Create recovery key does not seal Pluck itself (only the daemon's next start does), and docs/upgrade-all.md says to choose Always Allow on every prompt, though the trust-settings and keychain-unlock prompts have no such button. Both are open; the user has not asked for a fix.
+
+2026-11-06, the user's feedback round:
+- Pluck 3.17.4 (9bd8962) adds Artifactory's repository setting, seals Pluck when the recovery key is created, and fixes the seal wording. It also changes the Ply picker: the open window's new pane comes first, and with Ply 3.2.0+ it offers to go to the launch already running. It renders Issei 2.0.7's lines. Tagged and pushed; not installed on the home Mac (the Keychain prompt needs the user).
+- Issei 2.0.7 (65f4107): Python apps run in their venv, and an existing .env.issei.bak is never overwritten.
+- Ply 3.2.0: adds `ply focus-pane`. A second window on a session was Pluck's picker choosing a session with no window, not a Ply bug.
+- Work install order: Ply 3.2.0, Issei 2.0.7, Pluck 3.17.4. scripts/upgrade-all.sh keeps its earlier minimums (the one-time pass is done).
