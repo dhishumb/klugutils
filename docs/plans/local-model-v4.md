@@ -134,6 +134,32 @@ larger aalpaca model; at work it is Copilot.
   line says why. The guard is on by default (`[router.local] pr_guard`);
   turn it off to see raw local drafts.
 
+### Where the PR data comes from (owner, 2026-11-05)
+
+The owner's own comments are not needed. The repos already hold Claude's
+work: what code changed, and what was written about it.
+
+- **Description targets.** About 200 release ranges have both a diff and
+  a CHANGELOG section written about exactly that diff: kludge has 122
+  tags, ermine (qute) 59, plyterm 28, pluck 4 plus its CHANGELOG. For
+  each range, `diff vPREV..vX` is the input and the CHANGELOG section for
+  vX is the `pr_desc` target. Both are masked by the 7.0 rules.
+  - A range over the mid limit is not dropped: it becomes a "large"
+    routing example and never a train item.
+  - The newest releases per repo are held out for eval.
+  - Opus gold fills the in-between ranges (3-15 commits), cut from the
+    same history.
+- **Review targets.** These are Opus gold answers written from the exact
+  prompt, plus a check that comes from the history itself: **later fix
+  commits**. A commit in the next N releases that changes the same lines
+  and says `fix` points at a real issue in the earlier range. A review
+  that names that file and that behaviour scores a *catch*, giving a
+  per-agent catch rate. It is an accuracy signal next to grounding, and
+  it is measured for the reference (Opus) too, so "close to frontier"
+  includes catches.
+- **Session transcripts** (`~/.claude/projects`) are too few to matter:
+  11 are left. They are not used.
+
 ### Pass 2: v5 (only if v4 misses a bar)
 
 - Read v4's rated-1 answers per set.
