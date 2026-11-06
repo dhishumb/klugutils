@@ -12,9 +12,14 @@ The one place to check (kept by Pluck's session). The standard is
 | Ply | 3.0.4 tagged (3.0.2 running here, open) | done; the user installs 3.0.4 at the screen | `cd ~/source/rust/plyterm && PLY_SKIP_MACAPP=1 ./scripts/install.sh --upgrade` (Always Allow) |
 | Ermine | 2.0.0 | done (not installed; first install makes ermine-codesign and shows the Keychain dialogs) | `gh release download v2.0.0 -R dhishumb/ermine -p '*darwin*' && tar xzf ermine-2.0.0-aarch64-apple-darwin.tar.gz && cd ermine-2.0.0-aarch64-apple-darwin && ERMINE_BUNDLE=. ./scripts/install.sh --upgrade` |
 
+## Every product is out (2026-11-05). Install order, on each Mac
+
+Pluck, then the recovery key, then Tatami, Kludge, Issei, Ply, Ermine;
+each later install seals itself to the key at its first start.
+
 ## After every product is out
 
-1. Pluck 3.17.1: Kludge 7.1.0 queries over stdin; recovery status read
+1. Done in Pluck 3.17.1 / 3.17.2: Kludge 7.1.0 queries over stdin; recovery status read
    from Ply (`ply store status --json`, 3.0.0+) and Ermine; the
    rebuild-per-cdhash Keychain rule (install.sh opens the store in the
    foreground once so the one prompt comes at install; the daemon reads
