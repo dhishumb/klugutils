@@ -17,8 +17,14 @@
 //!   Help
 //! ```
 //!
-//! Config `artifactory_url` and `artifactory_alias` (a comma-separated
-//! list of package-name prefixes) say where and what; the login is in
+//! Three settings say where and what (Settings › Artifactory, in this
+//! order): `artifactory_url` the base URL (`https://` assumed; a base not
+//! ending in `/artifactory` is pinged as typed and under `/artifactory`,
+//! and the one that answers is used, `api::resolve`), `artifactory_repo`
+//! the repositories files were deleted from (3.17.4; only
+//! `auto-trashcan/<repo>/` is read; empty: the whole trash can, and a row
+//! says the repository is recommended), and `artifactory_alias` the
+//! package prefixes (a comma-separated list for each). The login is in
 //! `~/.pluck/artifactory.json`, encrypted (`creds.rs`), and goes to curl
 //! on stdin only (`api.rs`). Names and versions are matched as Python
 //! normalises them (`names.rs`). Work runs on threads, as the tool
@@ -61,6 +67,8 @@ const REFRESH_ID: u64 = 3;
 const HELP_ID: u64 = 4;
 /// The URL or the alias is not set: Enter opens Settings.
 const SETTINGS_ID: u64 = 5;
+/// No repository set (recommended): Enter opens Settings.
+const REPO_ID: u64 = 6;
 /// A package row: this plus its child index.
 const PKG_BASE: u64 = 1 << 32;
 /// A version row: this plus its `Key`'s number.
@@ -226,13 +234,15 @@ pub enum Op {
     /// The user ID, then the password, in the search field.
     EditCredentials,
     Refresh,
-    /// The URL or alias is missing: open Settings.
+    /// The URL or alias is missing (or no repository is set): open
+    /// Settings.
     Settings,
 }
 
 enum Payload {
     Login(Login),
-    Listed(Result<api::Found, String>, Login),
+    /// The listing, the login, and the base the REST API answered under.
+    Listed(Result<api::Found, String>, Login, Option<String>),
     Tested(String),
     Saved(Result<String, String>),
     Restored {
@@ -249,7 +259,12 @@ struct Done {
 pub struct ArtifactorySource {
     http: Arc<dyn Http>,
     store: Arc<Store>,
+    /// The base URL as configured (`api::normalize_base`).
     url: String,
+    /// The base the REST API answered under (`api::resolve`): `url`, or
+    /// `url/artifactory`. None until a listing found it.
+    base: Option<String>,
+    repos: Vec<String>,
     aliases: Vec<String>,
     login: Login,
     listing: Load,
@@ -280,34 +295,44 @@ pub struct ArtifactorySource {
 }
 
 const HELP: &str = "\
-Artifactory (Pluck 3.15.0)
+Artifactory (Pluck 3.15.0; the repository 3.17.4)
 
-Lists the packages under your alias in Artifactory's trash can
-(auto-trashcan), then a package's deleted versions, newest deletion
-first. Enter on a version shows each of its files: where it was deleted
+Lists the packages under your package prefixes in Artifactory's trash
+can (auto-trashcan; with a repository set, only auto-trashcan/<repo>/),
+then a package's deleted versions, newest deletion first. Enter on a version shows each of its files: where it was deleted
 from, its size, when. Ctrl+Enter restores that version only, its .tar.gz
 and its .whl together, each back to the repo and path it was deleted
 from; press it again within 3 s to confirm. A file that is there already
 is left as it is and reported; the list is read again after each restore.
 Typing filters the packages; Ctrl+r reads the trash can again.
 
-Settings › Artifactory (config.json):
-  artifactory_url      the base, e.g. https://artifactory.example.com/artifactory
-  artifactory_alias    the package-name prefix, e.g. xxx-xxxxxxx-; a comma-separated
-                       list for more than one. -, _ and . count as the same and case
-                       is ignored, so xxx_xxxxxxx_pkg-1.2.3-py3-none-any.whl matches.
+Settings › Artifactory (config.json), in this order:
+  Base URL             artifactory_url, e.g. artifactory.example.com. https:// is
+                       assumed. On a JFrog Platform host the REST API is under
+                       /artifactory: a URL that does not end in it is tried as
+                       typed, then with /artifactory, and the one that answers
+                       is used (Test connection names each URL it tried).
+  Repository           artifactory_repo, e.g. pypi-prereleases-local: the
+                       repository the files were deleted from; only
+                       auto-trashcan/<repo>/ is read. A comma-separated list for
+                       more than one. Empty: the whole trash can (recommended
+                       to set; a login that is not an admin may need it).
+  Package prefixes     artifactory_alias, e.g. xxx-xxxx-; a comma-separated list
+                       for more than one. -, _ and . count as the same and case
+                       is ignored, so xxx_xxxx_pkg-1.2.3-py3-none-any.whl matches.
   artifactory_hotkey   opens this list (empty: off)
 
 Credentials: Update credentials asks for the user ID, then the password.
 An API key or an identity token works as the password. They are kept
 encrypted in ~/.pluck/artifactory.json (owner-only), never logged and
 never on a command line: Pluck runs /usr/bin/curl with its config on
-stdin. Test connection checks the server, the login, the trash can and
-AQL.
+stdin. Test connection checks the server (each URL it pinged), the
+login, the trash can and each repository in it, and AQL.
 
-How: AQL (POST api/search/aql) over auto-trashcan; when the instance
-refuses AQL, the trash can's file list (GET api/storage/auto-trashcan
-?list&deep=1) and each file's properties instead. A restore is
+How: AQL (POST api/search/aql) over auto-trashcan, with a repository
+matching the path <repo> or <repo>/*; when the instance refuses AQL, the
+file list (GET api/storage/auto-trashcan/<repo>?list&deep=1, or the whole
+trash can's) and each file's properties instead. A restore is
 POST api/trash/restore/<repo>/<path>?to=<repo>/<path>, one per file;
 Artifactory lets an admin, or a user with Manage permission on the repo,
 restore.";
@@ -323,6 +348,8 @@ impl ArtifactorySource {
             http,
             store: Arc::new(store),
             url: String::new(),
+            base: None,
+            repos: Vec::new(),
             aliases: Vec::new(),
             login: Login::Unknown,
             listing: Load::Idle,
@@ -344,15 +371,20 @@ impl ArtifactorySource {
         }
     }
 
-    /// Config `artifactory_url` and `artifactory_alias`; a change lists
-    /// the trash can again.
-    pub fn set_config(&mut self, url: &str, alias: &str) {
-        let url = url.trim().trim_end_matches('/').to_string();
+    /// Config `artifactory_url`, `artifactory_repo` and
+    /// `artifactory_alias`; a change lists the trash can again.
+    pub fn set_config(&mut self, url: &str, repo: &str, alias: &str) {
+        let url = api::normalize_base(url);
+        let repos = api::repos(repo);
         let aliases = names::aliases(alias);
-        if url == self.url && aliases == self.aliases {
+        if url == self.url && repos == self.repos && aliases == self.aliases {
             return;
         }
+        if url != self.url {
+            self.base = None;
+        }
         self.url = url;
+        self.repos = repos;
         self.aliases = aliases;
         self.epoch += 1;
         self.listing = Load::Idle;
@@ -396,10 +428,13 @@ impl ArtifactorySource {
             };
             match payload {
                 Payload::Login(l) => self.login = l,
-                Payload::Listed(r, l) => {
+                Payload::Listed(r, l, base) => {
                     self.login = l;
                     if !matches!(self.listing, Load::Loading) {
                         continue;
+                    }
+                    if base.is_some() {
+                        self.base = base;
                     }
                     self.listing = match r {
                         Ok(found) => {
@@ -495,17 +530,49 @@ impl ArtifactorySource {
             return;
         }
         self.listing = Load::Loading;
-        let (base, aliases) = (self.url.clone(), self.aliases.clone());
+        let (typed, known) = (self.url.clone(), self.base.clone());
+        let (repos, aliases) = (self.repos.clone(), self.aliases.clone());
         self.spawn(wake, move |http, store| match store.load() {
-            Ok(Some(c)) => Payload::Listed(
-                api::list_trash(http, &base, &c, &aliases),
-                Login::Saved(c.user_shown()),
-            ),
+            Ok(Some(c)) => {
+                let login = Login::Saved(c.user_shown());
+                // Where the REST API is: found once per URL, then kept.
+                let base = match known {
+                    Some(b) => b,
+                    None if api::needs_resolving(&typed) => {
+                        let r = api::resolve(http, &typed);
+                        if !r.found {
+                            return Payload::Listed(Err(r.failure()), login, None);
+                        }
+                        r.base
+                    }
+                    None => typed,
+                };
+                Payload::Listed(
+                    api::list_trash(http, &base, &c, &repos, &aliases),
+                    login,
+                    Some(base),
+                )
+            }
             other => Payload::Listed(
                 Err("no credentials saved: Update credentials".into()),
                 Self::login_of(other),
+                None,
             ),
         });
+    }
+
+    /// Where the listing looks: `auto-trashcan`, or its repositories'
+    /// folders.
+    fn looked_in(&self) -> String {
+        if self.repos.is_empty() {
+            api::TRASH.to_string()
+        } else {
+            self.repos
+                .iter()
+                .map(|r| format!("{}/{r}", api::TRASH))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
     }
 
     fn packages(&self) -> Option<&[Package]> {
@@ -559,13 +626,16 @@ impl ArtifactorySource {
         }
     }
 
-    /// What is missing from the config, for the Settings row.
+    /// What is missing from the config, for the Settings row: the
+    /// field and its config key.
     fn missing(&self) -> Option<String> {
         match (self.url.is_empty(), self.aliases.is_empty()) {
             (false, false) => None,
-            (true, true) => Some("artifactory_url and artifactory_alias".into()),
-            (true, false) => Some("artifactory_url".into()),
-            (false, true) => Some("artifactory_alias".into()),
+            (true, true) => {
+                Some("Base URL (artifactory_url) and Package prefixes (artifactory_alias)".into())
+            }
+            (true, false) => Some("Base URL (artifactory_url)".into()),
+            (false, true) => Some("Package prefixes (artifactory_alias)".into()),
         }
     }
 
@@ -576,10 +646,10 @@ impl ArtifactorySource {
         let mut v = Vec::new();
         if let Some(what) = self.missing() {
             v.push(Self::node(
-                "Set the URL and alias in Settings",
+                "Set the base URL and package prefixes in Settings",
                 format!(
-                    "Enter opens Settings · {what} (e.g. https://artifactory.example.com/artifactory, \
-                     xxx-xxxxxxx-)"
+                    "Enter opens Settings · {what} (e.g. artifactory.example.com, \
+                     pypi-prereleases-local, xxx-xxxx-)"
                 ),
                 String::new(),
                 SETTINGS_ID,
@@ -614,7 +684,11 @@ impl ArtifactorySource {
                     v.push(Self::info(e.lines().next().unwrap_or("failed"), ERROR_ID))
                 }
                 Load::Ready { packages, .. } if packages.is_empty() => v.push(Self::info(
-                    &format!("nothing under {} in the trash can", self.aliases.join(", ")),
+                    &format!(
+                        "nothing under {} in {}",
+                        self.aliases.join(", "),
+                        self.looked_in()
+                    ),
                     INFO_ID,
                 )),
                 Load::Ready { packages, .. } => {
@@ -659,7 +733,17 @@ impl ArtifactorySource {
                     Via::Aql => "AQL".to_string(),
                     Via::Storage(s) => format!("the file list (AQL refused: {s})"),
                 };
-                let mut s = format!(" · listed {} s ago via {how}", at.elapsed().as_secs());
+                let mut s = String::new();
+                if !self.repos.is_empty() {
+                    s.push_str(&format!(" · in {}", self.looked_in()));
+                }
+                if let Some(b) = self.base.as_ref().filter(|b| **b != self.url) {
+                    s.push_str(&format!(" · the API answered at {b}"));
+                }
+                s.push_str(&format!(
+                    " · listed {} s ago via {how}",
+                    at.elapsed().as_secs()
+                ));
                 if *skipped > 0 {
                     s.push_str(&format!(
                         " · {skipped} other file{} under the alias left out",
@@ -671,6 +755,17 @@ impl ArtifactorySource {
             _ => String::new(),
         };
         let mut actions = Vec::new();
+        if self.configured() && self.repos.is_empty() {
+            actions.push(Self::node(
+                "Set the repository in Settings (recommended)",
+                "Enter opens Settings · Repository (artifactory_repo), e.g. pypi-prereleases-local: \
+                 only auto-trashcan/<repo>/ is read, which a login that is not an admin may need"
+                    .into(),
+                String::new(),
+                REPO_ID,
+                None,
+            ));
+        }
         if !no_login {
             actions.push(Self::node(
                 "Update credentials",
@@ -682,7 +777,7 @@ impl ArtifactorySource {
         }
         actions.push(Self::node(
             "Test connection",
-            "ping, the login, the trash can, AQL".into(),
+            "ping (each URL tried), the login, the trash can and repositories, AQL".into(),
             String::new(),
             TEST_ID,
             None,
@@ -799,7 +894,7 @@ impl ArtifactorySource {
             TEST_ID => vec!["Enter run".into()],
             REFRESH_ID => vec!["Enter refresh".into()],
             HELP_ID => vec!["Enter show".into()],
-            SETTINGS_ID => vec!["Enter open Settings".into()],
+            SETTINGS_ID | REPO_ID => vec!["Enter open Settings".into()],
             _ => vec![
                 "Enter details".into(),
                 format!("{m}Enter restore (twice)"),
@@ -860,7 +955,7 @@ impl ArtifactorySource {
         }
         self.restoring = Some(key.clone());
         self.outcomes.remove(&key);
-        let base = self.url.clone();
+        let base = self.base.clone().unwrap_or_else(|| self.url.clone());
         let files: Vec<TrashFile> = v.files.into_iter().map(|(f, _)| f).collect();
         self.spawn(wake, move |http, store| {
             let outcomes = match store.load() {
@@ -1088,7 +1183,7 @@ impl Source for ArtifactorySource {
             INFO_ID => Action::Nothing,
             CREDS_ID => Action::Artifactory(Op::EditCredentials),
             REFRESH_ID => Action::Artifactory(Op::Refresh),
-            SETTINGS_ID => Action::Artifactory(Op::Settings),
+            SETTINGS_ID | REPO_ID => Action::Artifactory(Op::Settings),
             id => Action::Detail(id),
         }
     }
@@ -1183,14 +1278,17 @@ impl Source for ArtifactorySource {
         match id {
             TEST_ID => {
                 self.test = None;
-                let base = self.url.clone();
+                let (base, repos) = (self.url.clone(), self.repos.clone());
                 if base.is_empty() {
-                    self.test = Some("artifactory_url is not set: set it in Settings".into());
+                    self.test = Some(
+                        "the Base URL (artifactory_url) is not set: set it in Settings › Artifactory"
+                            .into(),
+                    );
                     return;
                 }
                 self.spawn(wake, move |http, store| {
                     let c = store.load().ok().flatten();
-                    Payload::Tested(api::test(http, &base, c.as_ref()))
+                    Payload::Tested(api::test(http, &base, c.as_ref(), &repos))
                 });
             }
             id if id >= VERSION_BASE => {

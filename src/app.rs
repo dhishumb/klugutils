@@ -612,7 +612,11 @@ impl PluckApp {
                     i.set_path(&cfg.issei_path);
                 }
                 if let Some(a) = r.artifactory.as_mut() {
-                    a.set_config(&cfg.artifactory_url, &cfg.artifactory_alias);
+                    a.set_config(
+                        &cfg.artifactory_url,
+                        &cfg.artifactory_repo,
+                        &cfg.artifactory_alias,
+                    );
                 }
                 r
             },
@@ -718,7 +722,11 @@ impl PluckApp {
                 i.set_places(&self.cfg.run_places);
             }
             if let Some(a) = self.registry.artifactory.as_mut() {
-                a.set_config(&self.cfg.artifactory_url, &self.cfg.artifactory_alias);
+                a.set_config(
+                    &self.cfg.artifactory_url,
+                    &self.cfg.artifactory_repo,
+                    &self.cfg.artifactory_alias,
+                );
             }
         }
         let pref = match self.cfg.theme {
@@ -2895,6 +2903,17 @@ impl PluckApp {
         {
             self.status = Some((msg, Instant::now()));
         }
+        // A Running in Ply row's detail: Ctrl+g goes to its pane.
+        if source == SourceId::Issei
+            && chord(Key::G)
+            && let Some(msg) = self
+                .registry
+                .issei
+                .as_mut()
+                .and_then(|i| i.focus(id, &wake))
+        {
+            self.status = Some((msg, Instant::now()));
+        }
         if let Some(OpenDetail {
             source: SourceId::Issei,
             id,
@@ -3084,6 +3103,20 @@ impl PluckApp {
                 self.status = Some((msg, Instant::now()));
             }
             return true;
+        }
+        // Ctrl+g on a "Running in Ply" row: go to its pane (Ply 3.2.0;
+        // older, or another row: as before, not handled here).
+        if chord(Key::G) {
+            let wake = self.waker(ctx);
+            if let Some(msg) = self
+                .registry
+                .issei
+                .as_mut()
+                .and_then(|i| i.focus(id, &wake))
+            {
+                self.status = Some((msg, Instant::now()));
+                return true;
+            }
         }
         // Ctrl+k on a "Running in Ply" row: close its pane through Ply.
         if chord(Key::K) {
@@ -5768,8 +5801,9 @@ mod tests {
     }
 
     /// 3.16.0: with Ply 2.7.0, Enter on a launch opens "where should this
-    /// run?" with the place picked last highlighted, and Enter there runs
-    /// it in a new Ply tab and leaves the picker.
+    /// run?" with the place picked last highlighted (3.17.4: while its
+    /// session has a window open), and Enter there runs it in a new Ply
+    /// tab and leaves the picker.
     #[test]
     fn an_issei_launch_asks_where_and_enter_twice_runs_it_in_ply() {
         let ctx = egui::Context::default();
@@ -5782,7 +5816,7 @@ mod tests {
         i.ply = Some(ply.clone());
         i.set_places(&std::collections::BTreeMap::from([(
             "issei:demo-shop".to_string(),
-            "ply:notes".to_string(),
+            "ply:demo".to_string(),
         )]));
         reg.issei = Some(i);
         let mut app = PluckApp::for_test(reg);
@@ -5796,19 +5830,21 @@ mod tests {
         app.selected = 0;
         key(&mut app, &ctx, Key::Enter);
         assert_eq!(path(&app), [2, 2, crate::sources::issei::PICK]);
-        settle_app(&mut app, &ctx, |a| a.selected == 1);
+        settle_app(&mut app, &ctx, |a| a.selected == 3);
         assert_eq!(
             texts(&app),
             [
-                "work",
+                "work · new pane here",
+                "work · new tab",
+                "demo · new pane here",
+                "demo · new tab",
                 "notes",
-                "demo",
                 "old",
                 "New Ply session demo-shop in ~/src/demo-shop",
                 "Here in Pluck"
             ]
         );
-        assert_eq!(app.selected, 1, "the place picked last");
+        assert_eq!(app.selected, 3, "the place picked last, its window open");
         key(&mut app, &ctx, Key::Enter);
         assert_eq!(path(&app), [2, 2], "out of the picker");
         assert!(app.detail.is_none());
@@ -5817,7 +5853,11 @@ mod tests {
                 .as_ref()
                 .is_some_and(|s| s.0.contains("running in Ply"))
         });
-        assert!(ply.calls().iter().any(|c| c[0] == "run" && c[1] == "notes"));
+        assert!(ply.calls().iter().any(|c| c.starts_with(&[
+            "run".into(),
+            "demo".into(),
+            "--tab".into()
+        ])));
         assert!(!f.calls.lock().unwrap().iter().any(|c| c[0] == "launch"));
     }
 

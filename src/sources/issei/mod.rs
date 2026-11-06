@@ -48,6 +48,12 @@
 //! policy, `app set --env-policy`), the one a launch will use in its
 //! row's hint, `Ctrl+p` for a one-off `--env-policy`, and the `env`
 //! event's policy and kept keys in the run view.
+//!
+//! 3.17.4: the picker offers a new pane in a Ply window already open
+//! first (`ply::choices`). With Ply 3.2.0 (`ply::FOCUS`), `Ctrl+g` on a
+//! Running in Ply row goes to it (`ply focus-pane`), and the picker of a
+//! launch that already runs in Ply starts with "Go to the running one"
+//! (`Item::GoTo`), highlighted.
 
 pub mod inply;
 pub mod launch;
@@ -251,6 +257,13 @@ pub enum Item {
         of: usize,
         place: ply::Place,
     },
+    /// The picker's "Go to the running one" (Ply 3.2.0): the pane of a
+    /// Running in Ply row with the launch's title.
+    GoTo {
+        session: String,
+        pane: u64,
+        title: String,
+    },
 }
 
 impl Item {
@@ -288,6 +301,7 @@ impl Item {
                 | Item::Session { .. }
                 | Item::Places { .. }
                 | Item::Place { .. }
+                | Item::GoTo { .. }
         )
     }
 
@@ -485,6 +499,14 @@ enum Payload {
     },
     /// `ply ls --json` for the "Running in Ply" rows.
     PlyPoll(Result<Vec<ply::Session>, String>),
+    /// `ply focus-pane` answered for the Running in Ply row of this
+    /// session, pane and title.
+    Focused {
+        session: String,
+        pane: u64,
+        title: String,
+        got: Result<ply::Started, ply::FocusRefused>,
+    },
     /// `app set … --env-policy … --json` answered.
     PolicySet(Result<parse::AppPolicy, String>),
 }
@@ -1238,6 +1260,42 @@ impl IsseiSource {
                 }
                 continue;
             }
+            // Where `focus-pane` found a pane, whatever happened since.
+            if let Payload::Focused {
+                session,
+                pane,
+                title,
+                got,
+            } = d.payload
+            {
+                let r = self
+                    .ply_runs
+                    .iter_mut()
+                    .find(|r| r.session == session && r.pane == pane && r.title == title);
+                match (got, r) {
+                    (Ok(st), r) => {
+                        if let Some(r) = r {
+                            r.focused(&st);
+                        }
+                        self.status.push(format!(
+                            "{title}: in Ply {} · tab {} · pane {}",
+                            st.session,
+                            st.tab + 1,
+                            st.pane
+                        ));
+                    }
+                    (Err(e), r) => {
+                        if let Some(r) = r
+                            && r.refused_by(&e)
+                        {
+                            say!("issei: {title}: ended in Ply (pane {pane})");
+                        }
+                        self.status
+                            .push(format!("{title}: Ply did not go to it: {}", e.said));
+                    }
+                }
+                continue;
+            }
             // A Ply launch is tracked whatever happened since it started.
             if let Payload::PlyStarted { title, track, got } = d.payload {
                 match got {
@@ -1818,7 +1876,7 @@ impl IsseiSource {
             return Vec::new();
         };
         if let Some(r) = self.ply_run(*id) {
-            return match r.state {
+            let mut v = match r.state {
                 ply::PaneState::Running { .. } => {
                     vec!["Enter details".into(), format!("{m}k stop (SIGHUP)")]
                 }
@@ -1827,6 +1885,10 @@ impl IsseiSource {
                 }
                 ply::PaneState::Gone => vec!["Enter details".into()],
             };
+            if r.reachable() && self.can_focus() {
+                v.insert(1, format!("{m}g go to it"));
+            }
+            return v;
         }
         if *id != INFO_ID && id & TYPED_ID != 0 {
             return vec!["Enter run it there".into()];
@@ -1888,6 +1950,7 @@ impl IsseiSource {
                 }
                 v
             }
+            Item::GoTo { .. } => vec!["Enter go to it".into()],
             Item::Place { of, .. } => {
                 let prod = self.nodes.get(*of).is_some_and(|n| n.item.prod());
                 vec![if prod {
@@ -1946,7 +2009,7 @@ impl IsseiSource {
             {
                 Action::Issei(Op::Pick(n))
             }
-            Item::Place { .. } => Action::Issei(Op::RunIn(n)),
+            Item::Place { .. } | Item::GoTo { .. } => Action::Issei(Op::RunIn(n)),
             Item::PolicyPick { .. } => Action::Issei(Op::SetPolicy(n)),
             Item::EnvKey { .. } => Action::Issei(Op::EditKey(n)),
             Item::Launch { .. } | Item::Profile { .. } | Item::Restore | Item::RestoreNow => {
@@ -2367,21 +2430,98 @@ impl IsseiSource {
             || "~".to_string(),
             |r| parse::tilde(&r.to_string_lossy(), home.as_deref()),
         );
+        // Ply 3.2.0: this launch already runs in Ply: going there first.
+        let running = Self::ply_title(&self.nodes[of].item)
+            .filter(|_| self.can_focus())
+            .and_then(|t| {
+                self.ply_runs
+                    .iter()
+                    .rev()
+                    .find(|r| r.title == t && r.running())
+            });
+        let go = running.map(|r| {
+            let ply::PaneState::Running { tab } = r.state else {
+                unreachable!("running")
+            };
+            Built::leaf(
+                &format!(
+                    "Go to the running one ({} · tab {} · pane {})",
+                    r.session,
+                    tab + 1,
+                    r.pane
+                ),
+                &ply::noted_hint("its tab, in the window open (Ply focus-pane)", locked),
+                Item::GoTo {
+                    session: r.session.clone(),
+                    pane: r.pane,
+                    title: r.title.clone(),
+                },
+            )
+        });
         self.preselect = Some((
             n,
-            ply::preselect(&choices, self.places.get(&key).map(String::as_str)),
+            if go.is_some() {
+                0
+            } else {
+                ply::preselect(&choices, self.places.get(&key).map(String::as_str))
+            },
         ));
         self.picked.insert(n, (sessions, at));
-        choices
-            .into_iter()
-            .map(|c| {
+        go.into_iter()
+            .chain(choices.into_iter().map(|c| {
                 Built::leaf(
                     &c.text,
                     &ply::noted_hint(&c.hint, locked),
                     Item::Place { of, place: c.place },
                 )
-            })
+            }))
             .collect()
+    }
+
+    /// Ply can go to a pane (3.2.0, `focus-pane`), as the probe last said.
+    fn can_focus(&self) -> bool {
+        self.ply.is_some()
+            && self
+                .ply_probe
+                .version()
+                .flatten()
+                .is_some_and(|v| v >= ply::FOCUS)
+    }
+
+    /// `ply focus-pane` for a Running in Ply pane, on a thread; the footer
+    /// line. None below Ply 3.2.0 (as before it: nothing).
+    fn go_to(&mut self, session: String, pane: u64, title: String, wake: &Waker) -> Option<String> {
+        let ply = self.ply.clone()?;
+        let known = self.ply_probe.version();
+        if known.is_some_and(|v| !v.is_some_and(|v| v >= ply::FOCUS)) {
+            return None;
+        }
+        let msg = format!("{title}: going to it in Ply…");
+        self.spawn_with(ply, Target::Status, wake, move |rn| {
+            let v = known.unwrap_or_else(|| ply::ask_version(rn, TOOL.log));
+            if !v.is_some_and(|v| v >= ply::FOCUS) {
+                return Payload::Status(format!("{title}: {}", ply::FOCUS_OLDER));
+            }
+            let got = ply::focus(rn, TOOL.log, &session, pane, &title);
+            Payload::Focused {
+                session,
+                pane,
+                title,
+                got,
+            }
+        });
+        Some(msg)
+    }
+
+    /// `Ctrl+g` on a Running in Ply row (or its detail): go to its pane.
+    /// None when `id` is not one, or Ply is older than 3.2.0.
+    pub fn focus(&mut self, id: u64, wake: &Waker) -> Option<String> {
+        let r = self.ply_run(id)?;
+        if !r.reachable() {
+            return Some(format!("{}: it has ended", r.title));
+        }
+        let (session, pane, title) = (r.session.clone(), r.pane, r.title.clone());
+        self.go_to(session, pane, title, wake)
     }
 
     /// The tab's title for a launch or a profile (`demo · local · run`).
@@ -2445,6 +2585,17 @@ impl IsseiSource {
     pub fn run_in(&mut self, n: usize, wake: &Waker) -> RunIn {
         match self.nodes.get(n).map(|x| x.item.clone()) {
             Some(Item::Place { of, place }) => self.run_at(of, place, wake),
+            Some(Item::GoTo {
+                session,
+                pane,
+                title,
+            }) => match self.go_to(session, pane, title, wake) {
+                Some(msg) => {
+                    self.status.push(msg);
+                    RunIn::Started
+                }
+                None => RunIn::Wait,
+            },
             _ => RunIn::Wait,
         }
     }
@@ -2980,7 +3131,7 @@ impl Source for IsseiSource {
             return Some(Detail {
                 title: format!("{} (in Ply)", r.title),
                 body: Body::Text {
-                    text: r.text(),
+                    text: r.text(self.can_focus()),
                     truncated: false,
                 },
             });
@@ -3179,11 +3330,15 @@ impl Source for IsseiSource {
     fn detail_keys(&self, id: u64) -> Vec<String> {
         let m = MOD_LABEL;
         if let Some(r) = self.ply_run(id) {
-            return match r.state {
+            let mut v = match r.state {
                 ply::PaneState::Running { .. } => vec![format!("{m}k stop (SIGHUP)")],
                 ply::PaneState::Held { .. } => vec![format!("{m}k close its tab")],
                 ply::PaneState::Gone => Vec::new(),
             };
+            if r.reachable() && self.can_focus() {
+                v.insert(0, format!("{m}g go to it"));
+            }
+            return v;
         }
         let Some(n) = self.node_index(id) else {
             return Vec::new();

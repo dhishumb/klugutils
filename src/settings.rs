@@ -39,6 +39,7 @@ pub struct Form {
     issei: Option<String>,
     artifactory: Option<String>,
     artifactory_url: Option<String>,
+    artifactory_repo: Option<String>,
     artifactory_alias: Option<String>,
     copy: Option<String>,
     slot: Option<String>,
@@ -360,29 +361,42 @@ impl Form {
 }
 
 impl Form {
-    /// Artifactory (3.15.0): the base URL and the alias its trash can is
-    /// listed under. Each is saved when the field is left or Enter is
-    /// pressed, so a half-typed URL is never called.
+    /// Artifactory (3.15.0; three fields since 3.17.4): the base URL, the
+    /// repositories files were deleted from, and the package prefixes its
+    /// trash can is listed under. Each is saved when the field is left or
+    /// Enter is pressed, so a half-typed URL is never called.
     pub fn artifactory(&mut self, ui: &mut Ui, cfg: &mut Config, e: &mut Edits) {
         heading(ui, "Artifactory");
         if let Some(v) = hotkey_row_inner(
             ui,
-            "URL",
+            "Base URL",
             &mut self.artifactory_url,
             &cfg.artifactory_url,
-            "https://artifactory.example.com/artifactory",
+            "artifactory.example.com  (https:// is assumed)",
             true,
         ) {
-            let v = v.trim_end_matches('/').to_string();
+            // As typed, with https:// when it names no scheme.
+            let v = crate::sources::artifactory::api::normalize_base(&v);
             cfg.artifactory_url = v.clone();
             save(e, |c| c.artifactory_url = v);
         }
         if let Some(v) = hotkey_row_inner(
             ui,
-            "Alias",
+            "Repository",
+            &mut self.artifactory_repo,
+            &cfg.artifactory_repo,
+            "pypi-prereleases-local  (the repository files were deleted from)",
+            true,
+        ) {
+            cfg.artifactory_repo = v.clone();
+            save(e, |c| c.artifactory_repo = v);
+        }
+        if let Some(v) = hotkey_row_inner(
+            ui,
+            "Package prefixes",
             &mut self.artifactory_alias,
             &cfg.artifactory_alias,
-            "xxx-xxxxxxx-  (a package-name prefix; a comma-separated list for more)",
+            "xxx-xxxx-  (a package-name prefix)",
             true,
         ) {
             cfg.artifactory_alias = v.clone();
@@ -390,10 +404,20 @@ impl Form {
         }
         note(
             ui,
-            "The launcher's Artifactory entry lists the packages under the alias in the trash \
-             can and restores a version (its .tar.gz and .whl) with Ctrl+Enter, twice. -, _ and . \
-             count as the same in the alias. The user ID and password are set in the panel \
-             (Artifactory › Update credentials) and kept encrypted in ~/.pluck/artifactory.json.",
+            "Base URL: e.g. artifactory.example.com. A URL that does not end in /artifactory is \
+             tried as typed, then with /artifactory (where a JFrog Platform host keeps the API); \
+             the panel's Test connection names each URL it tried. Repository: e.g. \
+             pypi-prereleases-local; only its part of the trash can is read (recommended; a \
+             login that is not an admin may need it). Package prefixes: e.g. xxx-xxxx-; -, _ and \
+             . count as the same. Repository and Package prefixes take a comma-separated list \
+             for more than one.",
+        );
+        note(
+            ui,
+            "The launcher's Artifactory entry lists the packages under the prefixes in the trash \
+             can and restores a version (its .tar.gz and .whl) with Ctrl+Enter, twice. The user \
+             ID and password are set in the panel (Artifactory › Update credentials) and kept \
+             encrypted in ~/.pluck/artifactory.json.",
         );
     }
 }

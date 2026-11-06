@@ -1,0 +1,3 @@
+{"apps":[{"app":"demo-api","argv":["npm","run","start"],"debug_port":null,"kind":"node","port":4517,"role":"service"}],"type":"planned"}
+{"app":"demo-api","reason":"/Users/me/src/demo-shop/api/.env: a launch of demo-shop (run 41, issei pid 52310) still holds it and /Users/me/src/demo-shop/api/.env.issei.bak is its original; stop that launch first","type":"fail"}
+{"errors":[],"restored":0,"type":"down"}

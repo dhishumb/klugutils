@@ -5,6 +5,13 @@
 //! on a last line, and timeouts bound every call. Each call is logged as
 //! its verb, status and time (and the caller's counts), never the login.
 //!
+//! The base URL is taken as typed (3.17.4): `https://` when it names no
+//! scheme. Every call is `<base>/api/...` (`url`), so on a JFrog Platform
+//! host the base must end in `/artifactory`. A base that does not is
+//! pinged as typed and, when that is not Artifactory's answer, as
+//! `<base>/artifactory` (`resolve`); whichever answers is used, and Test
+//! connection names each URL it tried. Nothing is guessed unasked.
+//!
 //! What it calls (JFrog's REST API reference):
 //!
 //! - `GET api/system/ping`: `OK`, no login needed.
@@ -15,9 +22,13 @@
 //!   `trash.time` (Unix ms), `trash.deletedBy`, `trash.originalRepository`
 //!   and `trash.originalPath`. A non-admin must include repo, path and
 //!   name, as this does; an instance that refuses AQL anyway answers 4xx.
+//!   With repositories set (`artifactory_repo`, 3.17.4) the query also
+//!   matches the path, `<repo>` or `<repo>/*`, so it reads only
+//!   `auto-trashcan/<repo>/`: what a non-admin's AQL may need to name.
 //! - `GET api/storage/auto-trashcan?list&deep=1&listFolders=0`: the
-//!   fallback, every file in the trash can; then each matching file's
-//!   `?properties` for who deleted it and when.
+//!   fallback, every file in the trash can (with repositories,
+//!   `auto-trashcan/<repo>?list&deep=1&listFolders=0` for each); then each
+//!   matching file's `?properties` for who deleted it and when.
 //! - `POST api/trash/restore/<repo>/<path>?to=<repo>/<path>`: puts one
 //!   file back (202 `Successfully restored trash items`); 404 when it is
 //!   not in the trash can, 400 when the user may not (needs Manage or
@@ -127,6 +138,130 @@ pub fn curl_config(base: &str, req: &Req, creds: Option<&Creds>) -> String {
     line("write-out", "\n%{http_code}");
     c.push_str("silent\nshow-error\nfail-with-body\n");
     c
+}
+
+/// The base URL as typed (3.17.4): trimmed, `https://` when it names no
+/// scheme, no `/` at the end. `/artifactory` is never added here: whether
+/// the REST API lives under it is asked of the server (`resolve`).
+pub fn normalize_base(s: &str) -> String {
+    let s = s.trim().trim_end_matches('/');
+    if s.is_empty() || s.contains("://") {
+        s.to_string()
+    } else {
+        format!("https://{s}")
+    }
+}
+
+/// Config `artifactory_repo` (3.17.4): the repository keys files were
+/// deleted from, comma-separated; each trimmed (its `/`s too), in order,
+/// no repeats.
+pub fn repos(config: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for r in config.split(',').map(|r| r.trim().trim_matches('/')) {
+        if !r.is_empty() && !v.iter().any(|x| x == r) {
+            v.push(r.to_string());
+        }
+    }
+    v
+}
+
+/// What a JFrog Platform host serves Artifactory's REST API under.
+pub const SUFFIX: &str = "/artifactory";
+
+/// Whether `base` must be asked where the REST API is: it does not end in
+/// `/artifactory`.
+pub fn needs_resolving(base: &str) -> bool {
+    !base.trim_end_matches('/').ends_with(SUFFIX)
+}
+
+/// Where the REST API answered.
+pub struct Resolved {
+    /// The base the calls go to.
+    pub base: String,
+    /// Each ping asked: its URL and the answer.
+    pub tries: Vec<(String, Result<Resp, String>)>,
+    /// Artifactory answered one of them.
+    pub found: bool,
+}
+
+impl Resolved {
+    /// Why nothing answered, for the listing's error row.
+    pub fn failure(&self) -> String {
+        let said: Vec<String> = self
+            .tries
+            .iter()
+            .map(|(u, r)| format!("{u}: {}", answer_words(r)))
+            .collect();
+        format!(
+            "Artifactory did not answer its ping ({}): check the base URL in Settings \
+             (Test connection says more)",
+            said.join("; ")
+        )
+    }
+}
+
+/// Whether a ping's answer is Artifactory's: `OK`, or a 401 or 403 (an
+/// instance that wants a login even for ping). A 404, or a page that is
+/// not `OK` (a web UI answering every path), is not.
+fn is_ping(r: &Resp) -> bool {
+    match r.status {
+        200 => r.body.trim() == "OK",
+        401 | 403 => true,
+        _ => false,
+    }
+}
+
+/// A ping's answer in words.
+fn answer_words(r: &Result<Resp, String>) -> String {
+    match r {
+        Err(e) => e.clone(),
+        Ok(resp) if (200..300).contains(&resp.status) => {
+            let first = message(&resp.body);
+            let first: String = first.chars().take(40).collect();
+            format!("{first} ({})", resp.status)
+        }
+        Ok(resp) => status_words(resp.status, &resp.body),
+    }
+}
+
+/// The base the REST API answers under: `base` pinged as typed; when
+/// that answer is not Artifactory's and `base` does not end in
+/// `/artifactory`, `<base>/artifactory` pinged too, and used when it
+/// answers. A base is only ever used for a URL Artifactory answered; when
+/// neither did, the base as typed with `found` false. No login is sent.
+pub fn resolve(http: &dyn Http, base: &str) -> Resolved {
+    let ping = |b: &str| {
+        call(
+            http,
+            b,
+            &Req::get("api/system/ping", "GET api/system/ping"),
+            None,
+        )
+    };
+    let typed = base.trim_end_matches('/').to_string();
+    let first = ping(&typed);
+    let found = matches!(&first, Ok(r) if is_ping(r));
+    let answered = first.is_ok();
+    let mut tries = vec![(url(&typed, "api/system/ping"), first)];
+    if found || !answered || !needs_resolving(&typed) {
+        return Resolved {
+            base: typed,
+            tries,
+            found,
+        };
+    }
+    let under = format!("{typed}{SUFFIX}");
+    let second = ping(&under);
+    let found = matches!(&second, Ok(r) if is_ping(r));
+    tries.push((url(&under, "api/system/ping"), second));
+    if found {
+        say!("artifactory: the base URL did not answer the ping; its /artifactory did: using that");
+    }
+    Resolved {
+        base: if found { under } else { typed },
+        tries,
+        found,
+    }
 }
 
 /// TLS only: `https://`, or `http://` to this Mac itself (loopback; the
@@ -365,8 +500,35 @@ fn size_of(v: &serde_json::Value) -> Option<u64> {
     }
 }
 
-/// The AQL query for `aliases` in the trash can.
-pub fn aql_query(aliases: &[String]) -> String {
+/// The AQL find over the trash can's files: `names` (each an AQL
+/// criterion), and with `repos` only under `auto-trashcan/<repo>/` (the
+/// path `<repo>` or `<repo>/*`), the output `include`.
+fn aql_find(names: &[String], repos: &[String], include: &str) -> String {
+    let or = |v: &[String]| format!("{{\"$or\":[{}]}}", v.join(","));
+    let names = or(names);
+    let filter = if repos.is_empty() {
+        names[1..names.len() - 1].to_string()
+    } else {
+        let paths: Vec<String> = repos
+            .iter()
+            .flat_map(|r| {
+                [
+                    format!("{{\"path\":{}}}", serde_json::Value::from(r.as_str())),
+                    format!(
+                        "{{\"path\":{{\"$match\":{}}}}}",
+                        serde_json::Value::from(format!("{r}/*"))
+                    ),
+                ]
+            })
+            .collect();
+        format!("\"$and\":[{},{names}]", or(&paths))
+    };
+    format!("items.find({{\"repo\":\"{TRASH}\",\"type\":\"file\",{filter}}}).include({include})")
+}
+
+/// The AQL query for `aliases` in the trash can (with `repos`, only in
+/// `auto-trashcan/<repo>/`).
+pub fn aql_query(aliases: &[String], repos: &[String]) -> String {
     let mut pats: Vec<String> = Vec::new();
     for a in aliases {
         let p = names::aql_pattern(a);
@@ -387,10 +549,22 @@ pub fn aql_query(aliases: &[String]) -> String {
             )
         })
         .collect();
-    format!(
-        "items.find({{\"repo\":\"{TRASH}\",\"type\":\"file\",\"$or\":[{}]}}).include(\"repo\",\"path\",\"name\",\"size\",\"created\",\"modified\",\"property.*\")",
-        ors.join(",")
+    aql_find(
+        &ors,
+        repos,
+        "\"repo\",\"path\",\"name\",\"size\",\"created\",\"modified\",\"property.*\"",
     )
+}
+
+/// Whether `f` sits in the trash can under one of `repos` (all do when
+/// none are set).
+fn in_repos(f: &TrashFile, repos: &[String]) -> bool {
+    repos.is_empty()
+        || repos.iter().any(|r| {
+            f.trash_path
+                .strip_prefix(r.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+        })
 }
 
 /// An AQL answer's files.
@@ -435,9 +609,10 @@ pub fn parse_aql(json: &str) -> Result<Vec<TrashFile>, String> {
         .collect())
 }
 
-/// A storage file list's files (`uri` relative to `auto-trashcan`), each
-/// with only its `lastModified` as the time until its properties come.
-pub fn parse_storage_list(json: &str) -> Result<Vec<TrashFile>, String> {
+/// A storage file list's files, each with only its `lastModified` as the
+/// time until its properties come. A `uri` is relative to the folder
+/// listed: `auto-trashcan` (`under` empty) or `auto-trashcan/<under>`.
+pub fn parse_storage_list(json: &str, under: &str) -> Result<Vec<TrashFile>, String> {
     #[derive(Deserialize)]
     struct F {
         uri: String,
@@ -459,7 +634,13 @@ pub fn parse_storage_list(json: &str) -> Result<Vec<TrashFile>, String> {
         .filter(|f| !f.folder)
         .filter_map(|f| {
             let uri = f.uri.trim_matches('/');
-            let (folder, name) = uri.rsplit_once('/').unwrap_or(("", uri));
+            let under = under.trim_matches('/');
+            let uri = if under.is_empty() {
+                uri.to_string()
+            } else {
+                format!("{under}/{uri}")
+            };
+            let (folder, name) = uri.rsplit_once('/').unwrap_or(("", &uri));
             let ms = f.last_modified.as_deref().and_then(parse_time);
             trash_file(folder, name, size_of(&f.size), ms, &|_| None)
         })
@@ -502,10 +683,11 @@ pub enum Via {
     Storage(u16),
 }
 
-/// The alias's files in the trash can: AQL, or when the instance refuses
-/// AQL (4xx but 401, or a 5xx), the storage file list and each matching
-/// file's properties. Only `.tar.gz` and `.whl` files under an alias are
-/// kept; `skipped` counts the others the alias matched.
+/// The alias's files in the trash can (with `repos`, only those in
+/// `auto-trashcan/<repo>/`): AQL, or when the instance refuses AQL (4xx
+/// but 401, or a 5xx), the storage file list and each matching file's
+/// properties. Only `.tar.gz` and `.whl` files under an alias are kept;
+/// `skipped` counts the others the alias matched.
 pub struct Found {
     pub files: Vec<TrashFile>,
     pub via: Via,
@@ -516,12 +698,13 @@ pub fn list_trash(
     http: &dyn Http,
     base: &str,
     creds: &Creds,
+    repos: &[String],
     aliases: &[String],
 ) -> Result<Found, String> {
     let aql = Req {
         method: "POST",
         path: "api/search/aql".into(),
-        body: Some(aql_query(aliases)),
+        body: Some(aql_query(aliases, repos)),
         log: "POST api/search/aql".into(),
     };
     let r = call(http, base, &aql, Some(creds))?;
@@ -534,11 +717,13 @@ pub fn list_trash(
         s => {
             say!("artifactory: AQL refused ({s}); listing the trash can instead");
             (
-                storage_listing(http, base, creds, aliases)?,
+                storage_listing(http, base, creds, repos, aliases)?,
                 Via::Storage(s),
             )
         }
     };
+    // What the server sent from elsewhere is not listed.
+    let files: Vec<TrashFile> = files.into_iter().filter(|f| in_repos(f, repos)).collect();
     let total = files.len();
     let (keep, skipped) = keep_alias(files, aliases);
     say!(
@@ -579,31 +764,71 @@ fn couldnt_read(what: &str, e: &str) -> String {
     format!("couldn't read Artifactory's {what} answer ({e})")
 }
 
-/// The fallback: the whole trash can's file list, the alias's files kept,
-/// then who deleted each and when (`?properties`, one call per file, at
-/// most `MAX_PROPS`; past that, or when a call fails, the file's
-/// `lastModified` stands for when).
+/// The 404 of a trash can that is not there.
+fn no_trash_can() -> String {
+    format!("404: no trash can ({TRASH}) here: is it turned on in Artifactory?")
+}
+
+/// The file list of the trash can (`repo` None) or of one repo's folder
+/// in it. A repo's folder that is not there, in a trash can that is,
+/// holds nothing (nothing deleted from that repo is in it).
+fn file_list(
+    http: &dyn Http,
+    base: &str,
+    creds: &Creds,
+    repo: Option<&str>,
+) -> Result<Vec<TrashFile>, String> {
+    let at = match repo {
+        Some(r) => format!("{TRASH}/{}", encode(r)),
+        None => TRASH.to_string(),
+    };
+    let req = Req::get(
+        format!("api/storage/{at}?list&deep=1&listFolders=0"),
+        format!("GET api/storage/{at}?list"),
+    );
+    let r = call(http, base, &req, Some(creds))?;
+    match (r.status, repo) {
+        (200..=299, _) => {}
+        (404, Some(repo)) => {
+            let top = Req::get(
+                format!("api/storage/{TRASH}"),
+                format!("GET api/storage/{TRASH}"),
+            );
+            return match call(http, base, &top, Some(creds))?.status {
+                200..=299 => {
+                    say!("artifactory: nothing from {repo} in the trash can");
+                    Ok(Vec::new())
+                }
+                404 => Err(no_trash_can()),
+                s => Err(status_words(s, &r.body)),
+            };
+        }
+        (404, None) => return Err(no_trash_can()),
+        (s, _) => return Err(status_words(s, &r.body)),
+    }
+    parse_storage_list(&r.body, repo.unwrap_or("")).map_err(|e| couldnt_read("file list", &e))
+}
+
+/// The fallback: the trash can's file list (with `repos`, each one's
+/// folder's), the alias's files kept, then who deleted each and when
+/// (`?properties`, one call per file, at most `MAX_PROPS`; past that, or
+/// when a call fails, the file's `lastModified` stands for when).
 fn storage_listing(
     http: &dyn Http,
     base: &str,
     creds: &Creds,
+    repos: &[String],
     aliases: &[String],
 ) -> Result<Vec<TrashFile>, String> {
-    let req = Req::get(
-        format!("api/storage/{TRASH}?list&deep=1&listFolders=0"),
-        format!("GET api/storage/{TRASH}?list"),
-    );
-    let r = call(http, base, &req, Some(creds))?;
-    match r.status {
-        200..=299 => {}
-        404 => {
-            return Err(format!(
-                "404: no trash can ({TRASH}) here: is it turned on in Artifactory?"
-            ));
+    let all = if repos.is_empty() {
+        file_list(http, base, creds, None)?
+    } else {
+        let mut all = Vec::new();
+        for r in repos {
+            all.extend(file_list(http, base, creds, Some(r))?);
         }
-        s => return Err(status_words(s, &r.body)),
-    }
-    let all = parse_storage_list(&r.body).map_err(|e| couldnt_read("file list", &e))?;
+        all
+    };
     let mut mine: Vec<TrashFile> = all
         .into_iter()
         .filter(|f| {
@@ -716,33 +941,43 @@ fn colon(s: &str) -> String {
 
 // ───────────────────────── Test connection ─────────────────────────
 
-/// Test connection: ping (no login), the login (`system/version`), the
-/// trash can (its top listed) and AQL (a query that finds nothing). One
-/// line each; the report, and whether the login worked.
-pub fn test(http: &dyn Http, base: &str, creds: Option<&Creds>) -> String {
+/// Test connection: ping (no login) at each URL `resolve` tried, the
+/// login (`system/version`), the trash can (its top listed, or each
+/// repository's folder in it) and AQL (a query that finds nothing, over
+/// the same repositories). One line each.
+pub fn test(http: &dyn Http, typed: &str, creds: Option<&Creds>, repos: &[String]) -> String {
     let mut out = Vec::new();
     let line = |r: &Result<Resp, String>, ok: &dyn Fn(&Resp) -> String| match r {
         Err(e) => format!("failed: {e}"),
         Ok(resp) if (200..300).contains(&resp.status) => ok(resp),
         Ok(resp) => status_words(resp.status, &resp.body),
     };
-    let ping = call(
-        http,
-        base,
-        &Req::get("api/system/ping", "GET api/system/ping"),
-        None,
-    );
-    out.push(format!(
-        "ping        {}",
-        line(&ping, &|r| format!("{} ({})", r.body.trim(), r.status))
-    ));
-    if let Err(e) = &ping {
+    let resolved = resolve(http, typed);
+    for (u, r) in &resolved.tries {
+        out.push(format!("ping        {u}: {}", answer_words(r)));
+    }
+    let typed = typed.trim_end_matches('/');
+    if !resolved.found {
         out.push(String::new());
-        out.push(format!(
-            "{} did not answer: {e}",
-            url(base, "api/system/ping")
-        ));
+        let (u, last) = resolved.tries.last().expect("resolve pings once at least");
+        out.push(match last {
+            Err(e) => format!("{u} did not answer: {e}"),
+            Ok(_) if resolved.tries.len() > 1 => format!(
+                "Neither is Artifactory's ping: check the base URL in Settings › Artifactory \
+                 (on a JFrog Platform host it ends in /artifactory, e.g. {typed}{SUFFIX})."
+            ),
+            Ok(_) => format!(
+                "{u} is not Artifactory's ping: check the base URL in Settings › Artifactory."
+            ),
+        });
         return out.join("\n");
+    }
+    let base = resolved.base.as_str();
+    if base != typed {
+        out.push(format!(
+            "base URL    the URL as typed is not Artifactory's; using {base} (set it as the \
+             Base URL in Settings to skip the first ping)"
+        ));
     }
     let Some(creds) = creds else {
         out.push("login       no credentials saved: Update credentials".into());
@@ -786,12 +1021,39 @@ pub fn test(http: &dyn Http, base: &str, creds: Option<&Creds>) -> String {
             other => line(other, &|r| format!("readable ({})", r.status)),
         }
     ));
+    for r in repos {
+        let at = format!("{TRASH}/{}", encode(r));
+        let got = call(
+            http,
+            base,
+            &Req::get(format!("api/storage/{at}"), format!("GET api/storage/{at}")),
+            Some(creds),
+        );
+        out.push(format!(
+            "repository  {r}: {}",
+            match &got {
+                Ok(x) if x.status == 404 => format!(
+                    "nothing from it in the trash can (404 for {at}); check the repository key \
+                     if files were deleted from it"
+                ),
+                other => line(other, &|x| format!("in the trash can ({})", x.status)),
+            }
+        ));
+    }
     let probe = Req {
         method: "POST",
         path: "api/search/aql".into(),
-        body: Some(format!(
-            "items.find({{\"repo\":\"{TRASH}\",\"name\":\"pluck-connection-test\"}}).include(\"repo\",\"path\",\"name\")"
-        )),
+        body: Some(if repos.is_empty() {
+            format!(
+                "items.find({{\"repo\":\"{TRASH}\",\"name\":\"pluck-connection-test\"}}).include(\"repo\",\"path\",\"name\")"
+            )
+        } else {
+            aql_find(
+                &["{\"name\":\"pluck-connection-test\"}".to_string()],
+                repos,
+                "\"repo\",\"path\",\"name\"",
+            )
+        }),
         log: "POST api/search/aql (test)".into(),
     };
     let aql = call(http, base, &probe, Some(creds));
@@ -1006,11 +1268,175 @@ mod tests {
 
     #[test]
     fn the_aql_query_names_the_trash_can_and_each_alias_loosely() {
-        let q = aql_query(&["xxx-xxxxxxx-".to_string()]);
+        let q = aql_query(&["xxx-xxxxxxx-".to_string()], &[]);
         assert_eq!(
             q,
             "items.find({\"repo\":\"auto-trashcan\",\"type\":\"file\",\"$or\":[{\"name\":{\"$match\":\"xxx?xxxxxxx?*\"}},{\"name\":{\"$match\":\"XXX?XXXXXXX?*\"}}]}).include(\"repo\",\"path\",\"name\",\"size\",\"created\",\"modified\",\"property.*\")"
         );
+    }
+
+    #[test]
+    fn with_a_repository_the_aql_query_matches_its_path_too() {
+        let q = aql_query(
+            &["xxx-xxxx".to_string()],
+            &["pypi-prereleases-local".to_string()],
+        );
+        assert_eq!(
+            q,
+            "items.find({\"repo\":\"auto-trashcan\",\"type\":\"file\",\"$and\":[{\"$or\":[{\"path\":\"pypi-prereleases-local\"},{\"path\":{\"$match\":\"pypi-prereleases-local/*\"}}]},{\"$or\":[{\"name\":{\"$match\":\"xxx?xxxx*\"}},{\"name\":{\"$match\":\"XXX?XXXX*\"}}]}]}).include(\"repo\",\"path\",\"name\",\"size\",\"created\",\"modified\",\"property.*\")"
+        );
+        serde_json::from_str::<serde_json::Value>(
+            q.trim_start_matches("items.find(")
+                .split(").include(")
+                .next()
+                .unwrap(),
+        )
+        .expect("the find is JSON");
+        // Two: either path, the names as before.
+        let q = aql_query(
+            &["xxx-".to_string()],
+            &["pypi-a-local".to_string(), "pypi-b-local".to_string()],
+        );
+        assert!(
+            q.contains("{\"$or\":[{\"path\":\"pypi-a-local\"},{\"path\":{\"$match\":\"pypi-a-local/*\"}},{\"path\":\"pypi-b-local\"},{\"path\":{\"$match\":\"pypi-b-local/*\"}}]}"),
+            "{q}"
+        );
+    }
+
+    #[test]
+    fn repositories_are_trimmed_listed_once_and_matched_by_folder() {
+        assert_eq!(
+            repos(" pypi-prereleases-local, pypi-local ,,/pypi-x/, pypi-local"),
+            ["pypi-prereleases-local", "pypi-local", "pypi-x"]
+        );
+        assert!(repos("  ").is_empty());
+        let f = |trash_path: &str| TrashFile {
+            trash_path: trash_path.into(),
+            repo: String::new(),
+            path: String::new(),
+            name: String::new(),
+            size: None,
+            deleted_ms: None,
+            deleted_by: None,
+        };
+        let r = repos("pypi-local");
+        assert!(in_repos(&f("pypi-local/a/1.0/a-1.0.tar.gz"), &r));
+        assert!(
+            !in_repos(&f("pypi-local-2/a/1.0/a-1.0.tar.gz"), &r),
+            "a longer key"
+        );
+        assert!(in_repos(&f("anything/x"), &[]), "none set: all");
+    }
+
+    #[test]
+    fn a_repositorys_file_list_is_relative_to_its_folder() {
+        let json = r#"{"uri":"x","files":[
+            {"uri":"/pkg","size":-1,"folder":true},
+            {"uri":"/pkg/1.0/pkg-1.0.tar.gz","size":12,"lastModified":"2025-07-15T09:30:00.000Z","folder":false}
+        ]}"#;
+        let files = parse_storage_list(json, "pypi-prereleases-local").unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            files[0].trash_path,
+            "pypi-prereleases-local/pkg/1.0/pkg-1.0.tar.gz"
+        );
+        assert_eq!(files[0].repo, "pypi-prereleases-local");
+        assert_eq!(files[0].path, "pkg/1.0/pkg-1.0.tar.gz");
+    }
+
+    #[test]
+    fn a_base_url_is_taken_as_typed_with_https_assumed() {
+        assert_eq!(
+            normalize_base("artifactor.xyz.com"),
+            "https://artifactor.xyz.com"
+        );
+        assert_eq!(
+            normalize_base(" artifactor.xyz.com/artifactory/ "),
+            "https://artifactor.xyz.com/artifactory"
+        );
+        assert_eq!(
+            normalize_base("https://a.example.com/artifactory/"),
+            "https://a.example.com/artifactory"
+        );
+        assert_eq!(
+            normalize_base("http://127.0.0.1:8081"),
+            "http://127.0.0.1:8081"
+        );
+        assert_eq!(normalize_base("  "), "");
+        // Plain http to another host stays refused.
+        assert!(check_base(&normalize_base("http://a.example.com")).is_err());
+        assert!(check_base(&normalize_base("a.example.com")).is_ok());
+        // Only a base without /artifactory is asked where the API is.
+        assert!(needs_resolving("https://artifactor.xyz.com"));
+        assert!(needs_resolving("https://a.example.com/artifactory-ui"));
+        assert!(!needs_resolving("https://a.example.com/artifactory"));
+        assert!(!needs_resolving("https://a.example.com/artifactory/"));
+    }
+
+    /// Answers by URL, for `resolve`.
+    struct Pings(Vec<(&'static str, Result<Resp, String>)>);
+
+    impl Http for Pings {
+        fn send(&self, base: &str, req: &Req, creds: Option<&Creds>) -> Result<Resp, String> {
+            assert!(creds.is_none(), "ping goes without the login");
+            let u = url(base, &req.path);
+            self.0
+                .iter()
+                .find(|(k, _)| *k == u)
+                .map(|(_, r)| r.clone())
+                .unwrap_or_else(|| panic!("unexpected {u}"))
+        }
+    }
+
+    fn ok(status: u16, body: &str) -> Result<Resp, String> {
+        Ok(Resp {
+            status,
+            body: body.into(),
+        })
+    }
+
+    #[test]
+    fn resolve_uses_a_url_only_when_artifactory_answered_there() {
+        let host = "https://h.example.com";
+        let under = "https://h.example.com/artifactory/api/system/ping";
+        let typed = "https://h.example.com/api/system/ping";
+        // As typed: Artifactory's OK (or a ping that wants a login).
+        for r in [ok(200, "OK"), ok(401, "{}")] {
+            let got = resolve(&Pings(vec![(typed, r)]), host);
+            assert!(got.found);
+            assert_eq!(got.base, host);
+            assert_eq!(got.tries.len(), 1);
+        }
+        // A 404, or a web page: then /artifactory, used when it answers.
+        for r in [ok(404, "Not Found"), ok(200, "<html>Platform</html>")] {
+            let got = resolve(&Pings(vec![(typed, r), (under, ok(200, "OK\n"))]), host);
+            assert!(got.found);
+            assert_eq!(got.base, "https://h.example.com/artifactory");
+            assert_eq!(got.tries.len(), 2);
+        }
+        // Neither: as typed, not found, and the failure names both URLs.
+        let got = resolve(
+            &Pings(vec![(typed, ok(404, "")), (under, ok(404, ""))]),
+            host,
+        );
+        assert!(!got.found);
+        assert_eq!(got.base, host);
+        let why = got.failure();
+        assert!(
+            why.contains(&format!("{typed}: 404: not found; {under}: 404: not found")),
+            "{why}"
+        );
+        // No answer at all: /artifactory is not tried on a dead host.
+        let got = resolve(&Pings(vec![(typed, Err("Failed to connect".into()))]), host);
+        assert!(!got.found);
+        assert_eq!(got.tries.len(), 1);
+        // A base ending in /artifactory is never moved.
+        let got = resolve(
+            &Pings(vec![(under, ok(404, ""))]),
+            "https://h.example.com/artifactory",
+        );
+        assert!(!got.found);
+        assert_eq!(got.tries.len(), 1);
     }
 
     #[test]

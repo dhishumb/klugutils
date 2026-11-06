@@ -1,0 +1,3 @@
+{"apps":[{"app":"demo-api","argv":["npm","run","start"],"debug_port":null,"kind":"node","port":4517,"role":"service"}],"type":"planned"}
+{"app":"demo-api","reason":"/Users/me/src/demo-shop/api/.env: the backup run 41 left (/Users/me/src/demo-shop/api/.env.issei.bak) could not be put back first: Permission denied (os error 13)","type":"fail"}
+{"errors":[],"restored":0,"type":"down"}

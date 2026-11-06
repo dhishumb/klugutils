@@ -33,8 +33,15 @@ To see first what it would do, without installing anything:
 scripts/upgrade-all.sh --check
 ```
 
-Every Keychain prompt: **enter your login password and choose Always
-Allow**. Deny, or any failure, leaves that product exactly as it was.
+At each Keychain prompt, enter your login password and **choose Always
+Allow where it is offered**. Not every prompt has that button:
+
+- "Change Certificate Trust Settings" only takes your password.
+- The "Keychain wants to unlock" prompt only has OK.
+
+If you click Allow alone, the app asks again next time. To fix that, run
+`<product> store unlock` (`kludge db unlock` for Kludge) and choose Always
+Allow then. Deny, or any failure, leaves that product exactly as it was.
 
 ## What each step does and asks
 
@@ -88,6 +95,9 @@ Each product's installer also keeps a backup from before the change
 
 ## Afterwards (optional)
 
+- If `pluck recovery status` shows a product as not sealed to the current
+  key, run that product's seal command: `pluck store seal`, `kludge db
+  seal`, `issei store seal`, `ply store seal` or `ermine store seal`.
 - `kludge db list` names leftovers from old Kludge versions; delete them
   when you no longer need them.
 - Time Machine local snapshots from before today still hold the old

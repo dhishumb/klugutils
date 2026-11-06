@@ -343,3 +343,60 @@ to fail at its first check) printed the panic, then `scratch plyd
 
 - **Ply:** none needed. (`ply daemon stop --help` is a usage error,
   exit 1, rather than help; harmless.)
+
+## 3.17.4: a new pane in the window already open
+
+An Issei launch sent from Pluck opened a second Ply window: the picker
+highlighted a session with no window open, and `ply run` opens one for
+it. The user: "it should be opening a new pane or attaching to a pane
+already there". Ply 3.0.4 (its session's answer) confirmed `ply run <s>
+--split right|down` splits the session's focused pane, inside its tab,
+and is refused when the focused pane is floating; `ls --json`'s
+`windows_open` is reliable. `--split` shipped with `run` itself (Ply
+2.7.0's changelog), so `RUNS` gates it; there is no separate version.
+
+### Decisions
+
+1. **The windows open come first.** `choices`: the live sessions with
+   `windows_open > 0`, most recently used first, each twice:
+   `<session> · new pane here` (`Place::Split`, `--split right`) and
+   `<session> · new tab`. A session with a pane in the project says
+   `in the project (tab N, <dir>)` in its hint. Then, as in 3.16.0, the
+   project's live sessions (now only those with no window), the other
+   live sessions, on disk, new, and Here. Every choice that will open a
+   window (no window open, on disk, a new session, a typed one) says
+   `opens a new window` in its hint (`ply::OPENS_WINDOW`).
+2. **The default lands in the window open.** `preselect`: the
+   remembered place when its session still has a window open (or it is
+   Here); else the first open window's new pane; only with no window
+   open anywhere the 3.16.0 rule (the kept one if listed, a new session
+   when it is gone). `Choice::window_open` carries it.
+3. **A refused split goes to a tab.** `start`: a `--split` run that
+   Ply refuses (exit non-zero: nothing started) is tried once more as
+   `--tab` on the same session, logged as `ply run <s> refused a new
+   pane (<what Ply said>); trying a new tab of <s>`. A timeout is not
+   retried (it may have started). Ply's exact words for a floating
+   pane are not pinned, so any refusal of a split counts.
+4. **Its own key.** `Place::Split(s)` is kept in `run_places` as
+   `ply-pane:<s>`; `ply:<s>` (a tab, 3.16.0) and `here` read as they
+   always did.
+
+Not done: going to the pane already running a launch (`ply
+focus-pane`), which Ply does not have yet.
+
+### Files
+
+- `src/ply.rs`: `Place::Split`, `Choice::window_open`, `OPENS_WINDOW`,
+  `choices`, `preselect`, `typed_choice`, `run_args`, `start` and
+  `start_once`; tests: the order and hints, preselect (kept with and
+  without a window, gone, no window anywhere), the keys, the split's
+  arguments, the refused split (`FakePly::split_err`).
+- `src/sources/issei/tests.rs`, `src/sources/kludge/tests.rs`,
+  `src/app.rs`: the pickers' rows and defaults in the new order.
+
+### Not verified
+
+- A real Ply refusing a split from a floating pane: stood in for by
+  `FakePly::split_err`. Its words are not matched, so any refusal
+  falls back to a tab.
+- No window was opened: every test runs on `FakePly`.

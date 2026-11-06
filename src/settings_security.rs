@@ -6,6 +6,12 @@
 //! false)`, marked so every Pluck daemon skips it), Esc or Close clears
 //! it (the text is zeroed on drop). Rotate needs a second press within a
 //! few seconds (`cli::Armed`).
+//!
+//! A key made or rotated here is sealed to at once (3.17.4): the daemon,
+//! which holds Pluck's store key, is asked over the socket
+//! (`storecli::seal_by_daemon`) on a thread, so this window never reads
+//! the Keychain. The section says how it went (and `pluck store seal`
+//! when it did not), then reads the status again.
 
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -32,6 +38,11 @@ pub struct Security {
     message: Option<(bool, String)>,
     status_tx: Option<Sender<Result<Vec<String>, String>>>,
     status_rx: Option<Receiver<Result<Vec<String>, String>>>,
+    /// The daemon's seal to a key just made: (sealed, the line).
+    seal_rx: Option<Receiver<(bool, String)>>,
+    /// A status read was on its way when the seal answered: what it brings
+    /// is from before the seal, so it is dropped and read again.
+    requery: bool,
 }
 
 /// The secret as the masked view shows it: the prefix, then dots.
@@ -66,7 +77,7 @@ impl Security {
         });
     }
 
-    fn create(&mut self, rotate: bool) {
+    fn create(&mut self, rotate: bool, ctx: &egui::Context) {
         let Some(path) = recovery::recipient_path() else {
             self.message = Some((false, "no home directory".into()));
             return;
@@ -83,8 +94,23 @@ impl Security {
                     revealed: false,
                     rotated: rotate,
                 });
-                self.message = None;
+                self.message = Some((true, "sealing Pluck's key to it…".into()));
                 self.lines = None;
+                // The daemon seals with the key it holds; the status is
+                // read again once it answers.
+                let (tx, rx) = mpsc::channel();
+                self.seal_rx = Some(rx);
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let r = crate::storecli::seal_by_daemon();
+                    say!(
+                        "settings: seal on {}: {}",
+                        if rotate { "rotate" } else { "create" },
+                        if r.0 { "sealed" } else { "not sealed" }
+                    );
+                    let _ = tx.send(r);
+                    ctx.request_repaint();
+                });
             }
             Err(e) => self.message = Some((false, e.to_string())),
         }
@@ -103,12 +129,23 @@ impl Security {
         {
             self.busy = false;
             match r {
+                // Read before the seal answered: dropped, read again below.
+                _ if std::mem::take(&mut self.requery) => {}
                 Ok(l) => self.lines = Some(l),
                 Err(e) => self.message = Some((false, e)),
             }
         }
+        if let Some(rx) = &self.seal_rx
+            && let Ok((ok, line)) = rx.try_recv()
+        {
+            self.seal_rx = None;
+            self.message = Some((ok, line));
+            self.lines = None;
+            self.requery = self.busy;
+        }
         settings::heading(ui, "Security");
-        if self.lines.is_none() && !self.busy {
+        // Not while the daemon seals: the status would be read too soon.
+        if self.lines.is_none() && !self.busy && self.seal_rx.is_none() {
             self.refresh(&ctx);
         }
         if self.shown.is_some() {
@@ -122,7 +159,7 @@ impl Security {
                     .clicked()
                 {
                     self.armed.clear();
-                    self.create(false);
+                    self.create(false, &ctx);
                 }
                 let rotate_label = if self.armed_for_rotate() {
                     "Press again to rotate"
@@ -135,7 +172,7 @@ impl Security {
                     .clicked()
                 {
                     if self.armed.confirm("rotate".into()) {
-                        self.create(true);
+                        self.create(true, &ctx);
                     } else {
                         self.message = Some((true, "press Rotate again to confirm".into()));
                     }

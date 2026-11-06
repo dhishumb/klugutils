@@ -1381,10 +1381,10 @@ fn open_kludge_lists_ply_sessions_or_says_there_are_none() {
 }
 
 /// 3.16.0, Ply 2.7.0: Open Kludge and a code hit ask where to open
-/// Kludge (a new tab, never typed), the place picked last for the root
-/// highlighted.
+/// Kludge (a new pane or tab, never typed), the place picked last for the
+/// root highlighted while its window is open (3.17.4).
 #[test]
-fn with_ply_2_7_open_kludge_and_a_hit_ask_where_and_open_a_new_tab() {
+fn with_ply_2_7_open_kludge_and_a_hit_ask_where_and_open_a_new_pane() {
     let (mut k, _) = fake();
     k.home = Some(PathBuf::from("/Users/me"));
     let ply = Arc::new(crate::ply::tests::FakePly::new(
@@ -1397,9 +1397,11 @@ fn with_ply_2_7_open_kludge_and_a_hit_ask_where_and_open_a_new_tab() {
     assert_eq!(
         texts(&rows),
         [
-            "work",
+            "work · new pane here",
+            "work · new tab",
+            "demo · new pane here",
+            "demo · new tab",
             "notes",
-            "demo",
             "old",
             "New Ply session kludge in ~"
         ]
@@ -1414,7 +1416,7 @@ fn with_ply_2_7_open_kludge_and_a_hit_ask_where_and_open_a_new_tab() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let run = ply.calls().into_iter().find(|c| c[0] == "run").unwrap();
-    assert_eq!(&run[..3], ["run", "work", "--tab"]);
+    assert_eq!(&run[..4], ["run", "work", "--split", "right"]);
     assert!(!run.contains(&"--keep".to_string()) && !run.contains(&"--new".to_string()));
     let cwd = run.iter().position(|a| a == "--cwd").unwrap();
     assert_eq!(run[cwd + 1], "/Users/me", "Open Kludge: from home");
@@ -1422,9 +1424,10 @@ fn with_ply_2_7_open_kludge_and_a_hit_ask_where_and_open_a_new_tab() {
     assert!(!ply.calls().iter().any(|c| c[0] == "send"), "never typed");
     assert_eq!(
         k.places.get("kludge:").map(String::as_str),
-        Some("ply:work")
+        Some("ply-pane:work")
     );
-    // A code hit under /Users/me/src/demo: that root's session first.
+    // A code hit under /Users/me/src/demo: the windows open first (most
+    // recently used), the root's session saying it is in the project.
     k.set_picker(
         vec!["/x/kludge".into(), "/Users/me/src/demo/a.py:3".into()],
         Some("/Users/me/src/demo".into()),
@@ -1432,7 +1435,9 @@ fn with_ply_2_7_open_kludge_and_a_hit_ask_where_and_open_a_new_tab() {
     let pick = [3, 0, PICK];
     settle(&mut k, &pick, "", |k| !loading(k, &pick));
     let rows = k.rows_at(&pick, 0, "");
-    assert_eq!(texts(&rows)[0], "demo · tab 1 · ~/src/demo · idle");
+    assert_eq!(texts(&rows)[0], "work · new pane here");
+    assert_eq!(texts(&rows)[2], "demo · new pane here");
+    assert!(hint_of(&rows[2]).contains("in the project (tab 1, ~/src/demo)"));
     assert_eq!(
         texts(&rows).last().map(String::as_str),
         Some("New Ply session demo-2 in ~/src/demo")
@@ -1446,7 +1451,7 @@ fn with_ply_2_7_open_kludge_and_a_hit_ask_where_and_open_a_new_tab() {
     k.visit(&pick, "edit", &waker());
     let typed = k.rows_at(&pick, 0, "edit");
     let last = typed.last().unwrap();
-    assert_eq!(hint_of(last), "the name typed");
+    assert_eq!(hint_of(last), "the name typed · opens a new window");
     let Action::Kludge(Op::RunTyped { of, place }) = k.activate(last) else {
         panic!()
     };
@@ -1473,14 +1478,15 @@ fn with_ply_2_7_open_kludge_and_a_hit_ask_where_and_open_a_new_tab() {
             .map(String::as_str),
         Some("ply:edit")
     );
-    // Next time, that session is highlighted (it is gone here: the new
-    // session row).
+    // Next time that session would be highlighted, but it is gone here
+    // (no window of it open): the window open's new pane, not a new
+    // session.
     k.set_picker(
         vec!["/x/kludge".into(), "/Users/me/src/demo/a.py:3".into()],
         Some("/Users/me/src/demo".into()),
     );
     settle(&mut k, &pick, "", |k| !loading(k, &pick));
-    assert_eq!(k.take_preselect(&pick), Some(4));
+    assert_eq!(k.take_preselect(&pick), Some(0));
 }
 
 #[test]

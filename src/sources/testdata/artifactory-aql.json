@@ -387,11 +387,87 @@
       "size": 3021,
       "created": "2025-08-01T10:00:00.000Z",
       "modified": "2025-10-01T09:12:44.501Z"
+    },
+    {
+      "repo": "auto-trashcan",
+      "path": "pypi-prereleases-local/xxx-xxxxxxx-scheduler/0.3.0.dev2",
+      "name": "xxx-xxxxxxx-scheduler-0.3.0.dev2.tar.gz",
+      "size": 5120,
+      "created": "2025-07-15T09:30:00.000Z",
+      "modified": "2025-07-01T08:00:00.000Z",
+      "properties": [
+        {
+          "key": "trash.time",
+          "value": "1752571800000"
+        },
+        {
+          "key": "trash.deletedBy",
+          "value": "ci-prerelease"
+        },
+        {
+          "key": "trash.originalRepository",
+          "value": "pypi-prereleases-local"
+        },
+        {
+          "key": "trash.originalRepositoryType",
+          "value": "local"
+        },
+        {
+          "key": "trash.originalPath",
+          "value": "xxx-xxxxxxx-scheduler/0.3.0.dev2/xxx-xxxxxxx-scheduler-0.3.0.dev2.tar.gz"
+        },
+        {
+          "key": "pypi.name",
+          "value": "xxx-xxxxxxx-scheduler"
+        },
+        {
+          "key": "pypi.version",
+          "value": "0.3.0.dev2"
+        }
+      ]
+    },
+    {
+      "repo": "auto-trashcan",
+      "path": "pypi-prereleases-local/xxx-xxxxxxx-scheduler/0.3.0.dev2",
+      "name": "xxx_xxxxxxx_scheduler-0.3.0.dev2-py3-none-any.whl",
+      "size": 4096,
+      "created": "2025-07-15T09:30:01.000Z",
+      "modified": "2025-07-01T08:00:00.000Z",
+      "properties": [
+        {
+          "key": "trash.time",
+          "value": "1752571801000"
+        },
+        {
+          "key": "trash.deletedBy",
+          "value": "ci-prerelease"
+        },
+        {
+          "key": "trash.originalRepository",
+          "value": "pypi-prereleases-local"
+        },
+        {
+          "key": "trash.originalRepositoryType",
+          "value": "local"
+        },
+        {
+          "key": "trash.originalPath",
+          "value": "xxx-xxxxxxx-scheduler/0.3.0.dev2/xxx_xxxxxxx_scheduler-0.3.0.dev2-py3-none-any.whl"
+        },
+        {
+          "key": "pypi.name",
+          "value": "xxx-xxxxxxx-scheduler"
+        },
+        {
+          "key": "pypi.version",
+          "value": "0.3.0.dev2"
+        }
+      ]
     }
   ],
   "range": {
     "start_pos": 0,
-    "end_pos": 11,
-    "total": 11
+    "end_pos": 13,
+    "total": 13
   }
 }

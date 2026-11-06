@@ -13,6 +13,12 @@
 //! the daemon's SIGTERM leave it running). Issei's own owner check keeps
 //! the restore at start off it (its owner, the issei in the pane, is
 //! alive).
+//!
+//! `Ctrl+g` on a row (or its detail) that runs or is held goes to it,
+//! from Ply 3.2.0 (`ply::FOCUS`, 3.17.4): `ply focus-pane <id> --session
+//! S --title T --json`, which makes its tab active and raises its
+//! windows. A refusal is kept for the detail view; `no such pane` marks
+//! the row ended (`refused`).
 
 use std::time::{Duration, Instant};
 
@@ -38,6 +44,8 @@ pub struct PlyRun {
     pub ended: Option<Instant>,
     /// When `Ctrl+k` asked Ply to close it.
     pub stop_at: Option<Instant>,
+    /// What Ply said when `Ctrl+g` could not go to it.
+    pub refused: Option<String>,
 }
 
 impl PlyRun {
@@ -50,7 +58,40 @@ impl PlyRun {
             state: PaneState::Running { tab: started.tab },
             ended: None,
             stop_at: None,
+            refused: None,
         }
+    }
+
+    /// Whether `Ctrl+g` can go to it: it runs, or its tab is held.
+    pub fn reachable(&self) -> bool {
+        matches!(
+            self.state,
+            PaneState::Running { .. } | PaneState::Held { .. }
+        )
+    }
+
+    /// `focus-pane` went there: where its tab is now.
+    pub fn focused(&mut self, at: &ply::Started) {
+        self.refused = None;
+        self.state = match self.state {
+            PaneState::Held { .. } => PaneState::Held { tab: at.tab },
+            _ => PaneState::Running { tab: at.tab },
+        };
+    }
+
+    /// `focus-pane` refused: kept for the detail; a pane that is gone has
+    /// ended. True when it was just seen to end.
+    pub fn refused_by(&mut self, why: &ply::FocusRefused) -> bool {
+        self.refused = Some(why.said.clone());
+        if !why.gone {
+            return false;
+        }
+        let was = self.running();
+        self.state = PaneState::Gone;
+        if was {
+            self.ended = Some(Instant::now());
+        }
+        was
     }
 
     pub fn running(&self) -> bool {
@@ -85,8 +126,8 @@ impl PlyRun {
         }
     }
 
-    /// Its detail view.
-    pub fn text(&self) -> String {
+    /// Its detail view (`focus`: Ply can go to it, 3.2.0 or later).
+    pub fn text(&self, focus: bool) -> String {
         let mut t = format!(
             "{}\n\nsession     {}\npane        {}\nstate       {}\nstarted     {} ago\n",
             self.title,
@@ -109,6 +150,12 @@ impl PlyRun {
             }
             PaneState::Gone => "\nIt has ended and its tab is gone.\n",
         });
+        if focus && self.reachable() {
+            t.push_str("Ctrl+g goes to it: its tab, in the window open (or a new one).\n");
+        }
+        if let Some(why) = &self.refused {
+            t.push_str(&format!("\nPly did not go to it: {why}\n"));
+        }
         t
     }
 
@@ -158,12 +205,15 @@ mod tests {
         assert!(r.update(&gone));
         assert!(!r.update(&gone));
         assert!(r.tag().starts_with("ended · ran "), "{}", r.tag());
-        assert!(r.text().contains("its tab is gone"));
+        assert!(r.text(true).contains("its tab is gone"));
+        assert!(!r.text(true).contains("Ctrl+g"), "nothing to go to");
         // Held by --keep.
         let mut held = PlyRun::new("quick".into(), &ply::Started { pane: 2, ..started });
         held.update(&all);
         assert_eq!(held.state, PaneState::Held { tab: 2 });
-        assert!(held.text().contains("Ctrl+k closes the tab"));
+        assert!(held.text(false).contains("Ctrl+k closes the tab"));
+        assert!(!held.text(false).contains("Ctrl+g"), "below Ply 3.2.0");
+        assert!(held.text(true).contains("Ctrl+g goes to it"));
         let mut many: Vec<PlyRun> = (0..KEEP + 3).map(|_| held.clone()).collect();
         many[0].state = PaneState::Running { tab: 0 };
         trim(&mut many);

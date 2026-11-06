@@ -23,17 +23,26 @@ const BIN: &str = env!("CARGO_BIN_EXE_pluck");
 /// these tests never touch the Keychain.
 const TEST_KEY_HEX: &str = "abababababababababababababababababababababababababababababababab";
 
+/// The scratch environment every daemon and client here runs in: the
+/// data dir, the test key, a scratch recovery key file (never
+/// `~/.config/dhishumb`), and Ply's runtime and state dirs under `home`
+/// (no stray plyd under the user's).
+fn scratch_env<'a>(c: &'a mut Command, home: &Path) -> &'a mut Command {
+    c.env("PLUCK_HOME", home)
+        .env("PLUCK_ISOLATED", "1")
+        .env("PLUCK_TEST_KEY", TEST_KEY_HEX)
+        .env("DHISHUMB_RECOVERY_PUB", home.join("recovery.pub"))
+        .env("XDG_RUNTIME_DIR", home.join("run"))
+        .env("PLY_STATE_DIR", home.join("ply"))
+}
+
 struct Daemon {
     child: Child,
 }
 
 impl Daemon {
     fn start(home: &Path) -> Daemon {
-        let child = Command::new(BIN)
-            .arg("daemon")
-            .env("PLUCK_HOME", home)
-            .env("PLUCK_ISOLATED", "1")
-            .env("PLUCK_TEST_KEY", TEST_KEY_HEX)
+        let child = scratch_env(Command::new(BIN).arg("daemon"), home)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -75,11 +84,7 @@ impl Drop for Daemon {
 }
 
 fn pluck(home: &Path, args: &[&str], stdin: Option<&[u8]>) -> Output {
-    let mut child = Command::new(BIN)
-        .args(args)
-        .env("PLUCK_HOME", home)
-        .env("PLUCK_ISOLATED", "1")
-        .env("PLUCK_TEST_KEY", TEST_KEY_HEX)
+    let mut child = scratch_env(Command::new(BIN).args(args), home)
         .stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -528,5 +533,66 @@ fn note_opens_the_editor_and_history_operations_leave_notes_alone() {
     assert!(!log.contains("walrus"), "note contents logged: {log}");
 
     drop(daemon);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// 3.17.4: a recovery key made while the daemon runs is sealed to at once,
+/// by the daemon, with the key it holds (`Request::Seal`); a rotation the
+/// same. Scratch only: `PLUCK_HOME`, the test key (no Keychain), the
+/// recovery file under it.
+#[test]
+#[ignore = "starts a real daemon; needs a macOS GUI session"]
+fn a_recovery_key_made_while_the_daemon_runs_is_sealed_to_at_once() {
+    let home = scratch_home("seal");
+    let d = Daemon::start(&home);
+    let check = |h: &Path| -> serde_json::Value {
+        serde_json::from_slice(&ok(h, &["store", "seal", "--check", "--json"], None)).unwrap()
+    };
+    assert_eq!(check(&home)["recovery"], "none", "no recovery key yet");
+    assert!(!home.join("db-key.age").exists());
+    // `pluck recovery create`: the daemon seals now, not at its next start.
+    let out = ok_text(&home, &["recovery", "create"]);
+    assert!(
+        out.contains("Pluck: sealed to the current key"),
+        "the output (holding a scratch secret, not printed) lacks the line"
+    );
+    assert!(out.contains("kludge db seal, issei store seal, ply store seal, ermine store seal"));
+    let st = check(&home);
+    assert_eq!(st["recovery"], "sealed", "{st}");
+    let r1 = st["recipient"].as_str().unwrap().to_string();
+    assert_eq!(st["sealed_to"], r1.as_str());
+    // The daemon is the same one: nothing restarted.
+    assert_eq!(
+        wait_log(&home, "recovery: key sealed to", 1, Duration::from_secs(2))
+            .matches("recovery: key sealed to")
+            .count(),
+        1
+    );
+    // Asked again: already sealed.
+    let again = raw_request(&home, r#""Seal""#);
+    assert!(
+        again.contains("already sealed to the current key"),
+        "{again}"
+    );
+    // Rotated: sealed to the new one at once.
+    let out = ok_text(&home, &["recovery", "rotate"]);
+    assert!(
+        out.contains("Pluck: sealed to the current key"),
+        "the output (holding a scratch secret, not printed) lacks the line"
+    );
+    let st = check(&home);
+    assert_eq!(st["recovery"], "sealed");
+    assert_ne!(st["recipient"].as_str().unwrap(), r1);
+    // The log names the recipient (public) and never the secret.
+    let log = std::fs::read_to_string(home.join("pluck.log")).unwrap_or_default();
+    assert!(!log.contains("AGE-SECRET-KEY-1"), "a secret in the log");
+    drop(d);
+    // No daemon: create says so and names the fix.
+    std::fs::remove_file(home.join("recovery.pub")).unwrap();
+    let out = ok_text(&home, &["recovery", "create"]);
+    assert!(
+        out.contains("Pluck is not running, so its key is not sealed to the new key yet: run `pluck store seal`"),
+        "the output (holding a scratch secret, not printed) lacks the line"
+    );
     let _ = std::fs::remove_dir_all(&home);
 }

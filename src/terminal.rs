@@ -295,8 +295,15 @@ pub fn reap(ply: &Path) -> Vec<String> {
     gone
 }
 
-/// `reap` on a thread, when `ply` is installed.
+/// `reap` on a thread, when `ply` is installed. Never from a scratch,
+/// isolated daemon (`PLUCK_ISOLATED`, 3.17.4): its `ply` would list (and
+/// delete leftover `pluck-*` sessions of) whatever Ply its environment
+/// reaches, the user's own, or start a daemon of its own and leave it.
 pub fn reap_in_background() {
+    if crate::store::isolated() {
+        say!("terminal: isolated: no reap of Ply sessions");
+        return;
+    }
     if let Some(ply) = Installed::detect().ply {
         std::thread::spawn(move || reap(&ply));
     }

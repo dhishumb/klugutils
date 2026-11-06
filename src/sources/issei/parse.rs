@@ -116,17 +116,15 @@ pub fn seal_word(version: &str, doctor_json: impl FnOnce() -> Option<String>) ->
     let Some(json) = doctor_json() else {
         return "unknown (issei doctor --json failed)".into();
     };
-    let doctor = serde_json::from_str::<Value>(&json).ok();
-    let recovery = doctor
+    // `store` has the shared shape (`recovery`, `sealed_to`, `blob`).
+    match serde_json::from_str::<Value>(&json)
+        .ok()
         .as_ref()
-        .and_then(|v| v.get("store")?.get("recovery")?.as_str());
-    match recovery {
-        Some("sealed") => "sealed to the current key",
-        Some("stale") => "sealed to an old key (or not yet); it reseals at its next start",
-        Some("none") => "unknown (no recovery key)",
-        _ => "unknown",
+        .and_then(|v| v.get("store"))
+    {
+        Some(store) => crate::storecli::shared_words(store, "issei store seal"),
+        None => "unknown".into(),
     }
-    .into()
 }
 
 /// One project of `list --json`.
@@ -1506,6 +1504,9 @@ pub enum Event {
         /// keys it kept.
         policy: Option<String>,
         kept: Option<u64>,
+        /// 2.0.7: the run whose leftover backup was put back before this
+        /// `.env` was written (None before 2.0.7, and when there was none).
+        restored_run: Option<String>,
     },
     Pre {
         app: String,
@@ -1596,6 +1597,12 @@ pub fn event(line: &str) -> Option<Event> {
             backed_up: v["backed_up"].as_bool().unwrap_or(false),
             policy: o("policy"),
             kept: v["kept"].as_u64(),
+            // A run id: a number, or a string as some ids are.
+            restored_run: match &v["restored_run"] {
+                Value::Number(n) => Some(n.to_string()),
+                Value::String(s) if !s.is_empty() => Some(s.clone()),
+                _ => None,
+            },
         },
         "pre" => Event::Pre {
             app: s("app"),
@@ -1699,16 +1706,21 @@ pub fn event_line(ev: &Event, w: usize) -> (String, bool) {
             backed_up,
             policy,
             kept,
+            restored_run,
         } => (
             format!(
-                "{}  .env written{}{}",
+                "{}  .env written{}{}{}",
                 col(app),
                 if *backed_up {
                     " (the original kept aside)"
                 } else {
                     ""
                 },
-                policy_said(policy.as_deref(), *kept)
+                policy_said(policy.as_deref(), *kept),
+                restored_run
+                    .as_ref()
+                    .map(|r| format!(", the backup run {r} left was put back first"))
+                    .unwrap_or_default()
             ),
             true,
         ),
@@ -1987,9 +1999,10 @@ mod tests {
             seal(v, Some(DOCTOR_20)),
             ("sealed to the current key".into(), true)
         );
+        // The fixture names `sealed_to`: an older key, and the fix.
         assert_eq!(
             seal("issei 2.1.3", Some(&doctor_with("stale".into()))).0,
-            "sealed to an old key (or not yet); it reseals at its next start"
+            "sealed to an older key; run `issei store seal`"
         );
         assert_eq!(
             seal(v, Some(&doctor_with("none".into()))).0,
@@ -2547,6 +2560,38 @@ mod tests {
         assert_eq!(
             event_line(&one, 3).0,
             "svc  .env written, issei-wins, 1 key kept"
+        );
+        // 2.0.7: the backup a run left was put back first; older Issei
+        // (no `restored_run`, or null) reads as before.
+        let evs: Vec<Event> = include_str!("../testdata/issei-2.0.7-launch-restored.jsonl")
+            .lines()
+            .filter_map(event)
+            .collect();
+        let env = evs.iter().find(|e| matches!(e, Event::Env { .. })).unwrap();
+        assert_eq!(
+            event_line(env, 8).0,
+            "demo-api  .env written (the original kept aside), replace, the backup run 41 left \
+             was put back first"
+        );
+        let null = event(
+            r#"{"app":"svc","backed_up":false,"kept":1,"policy":"issei-wins","restored_run":null,"type":"env"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            event_line(&null, 3).0,
+            "svc  .env written, issei-wins, 1 key kept"
+        );
+        let old = event(r#"{"app":"svc","backed_up":true,"type":"env"}"#).unwrap();
+        assert_eq!(
+            event_line(&old, 3).0,
+            "svc  .env written (the original kept aside)"
+        );
+        let named =
+            event(r#"{"app":"svc","backed_up":true,"restored_run":"r-7","type":"env"}"#).unwrap();
+        assert!(
+            event_line(&named, 3)
+                .0
+                .ends_with(", the backup run r-7 left was put back first")
         );
         let p = app_policy(include_str!("../testdata/issei-app-set.json")).unwrap();
         assert_eq!(

@@ -1,17 +1,29 @@
 //! Ply 2.7.0 (3.16.0, plan `docs/plans/pluck-ply.md`): "where should this
 //! run?" A run (an Issei launch, Open Kludge, a code hit opened at its
-//! line) goes to a new tab of a Ply session the user picks, never typed
-//! into a pane that is there: `ply run <session> --tab [--new] --cwd
-//! <root> --title <t> [--keep] --json -- <argv…>`, which execs the argv
-//! (no shell) with the caller's PATH, focuses the new pane and raises its
-//! windows (or opens one), and prints `{"pane","session","tab"}`.
+//! line) goes to a new pane or a new tab of a Ply session the user picks,
+//! never typed into a pane that is there: `ply run <session> --split right
+//! | --tab [--new] --cwd <root> --title <t> [--keep] --json -- <argv…>`,
+//! which execs the argv (no shell) with the caller's PATH, focuses the new
+//! pane and raises its windows (or opens one), and prints
+//! `{"pane","session","tab"}`. `--split right` splits the session's
+//! focused pane, inside its tab (3.17.4); Ply refuses it when that pane is
+//! floating, and then the run goes to a new tab of the same session
+//! instead (`start`, logged). `--split` came with `run` itself (2.7.0), so
+//! `RUNS` gates both.
 //!
-//! The picker's options, in order (`choices`): the live sessions with a
+//! The picker's options, in order (`choices`, 3.17.4: "it should be
+//! opening a new pane or attaching to a pane already there", the user):
+//! the live sessions with a window open (`windows_open`), most recently
+//! used first, each twice, "<session> · new pane here" (`Place::Split`)
+//! then "<session> · new tab"; then the live sessions without one with a
 //! pane inside the project's root (realpath'd: Ply's `cwd` is macOS's
 //! `/private/…`), the other live sessions, most recently used first, the
 //! sessions on disk, a new session named after the project (made unique,
 //! or the name typed), and, for an Issei launch, Pluck's own run view.
-//! Pluck's own `pluck-*` sessions (`terminal::open`) are left out.
+//! Every choice that will open a window says so in its hint. The first
+//! "new pane here" is highlighted (`preselect`), so a run lands in the
+//! window already open rather than a second one. Pluck's own `pluck-*`
+//! sessions (`terminal::open`) are left out.
 //!
 //! `ply ls --json` is read with 2.7.0's quirk: a `ply` that starts its
 //! daemon first prints that on stdout (`… INFO ply::client: spawning
@@ -26,6 +38,14 @@
 //! in Ply" rows), and from 2.8.0 (`CHECKS`, 3.16.1) names the session and
 //! title it expects (`--session S --title T`), so Ply itself refuses a
 //! pane that changed hands between the `ls` and the close.
+//!
+//! From Ply 3.2.0 (`FOCUS`, 3.17.4) `ply focus-pane <id> --session S
+//! --title T --json` goes to a pane Pluck started: its tab made active,
+//! the pane focused in every window on the session and those raised (one
+//! opened when none is), `{"session","pane","tab"}` printed. It refuses
+//! (exit 1, nothing changed) a pane that is gone (`no such pane: 7`) or
+//! not the one named (`pane 7 is in session …, not …`, `… is named "…",
+//! not "…"`); `focus` says which (`FocusRefused`).
 //!
 //! Below 2.7.0 (or without `ply`) nothing here runs: Issei launches in
 //! the panel and the Open … levels type into a session as before, with
@@ -46,6 +66,10 @@ pub const RUNS: (u32, u32, u32) = (2, 7, 0);
 /// The first Ply whose `close-pane` takes `--session` and `--title` and
 /// closes nothing when the pane is not that.
 pub const CHECKS: (u32, u32, u32) = (2, 8, 0);
+/// The first Ply with `focus-pane` (go to a pane: its tab, its windows).
+pub const FOCUS: (u32, u32, u32) = (3, 2, 0);
+/// What a Ply before `FOCUS` gets said when asked to go to a pane.
+pub const FOCUS_OLDER: &str = "going to a running launch needs Ply 3.2.0 or later";
 /// What an older Ply (or none) gets said.
 pub const OLDER: &str = "Ply 2.7.0 or later runs this in a Ply tab";
 /// `ply --version`, `ls`, `run`, `close-pane`: all answer at once.
@@ -146,6 +170,10 @@ pub fn started(out: &str) -> Result<Started, String> {
 /// Where a run goes.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Place {
+    /// A new pane beside this session's focused pane, in its tab
+    /// (`--split right`; 3.17.4). Only offered for a session with a
+    /// window open.
+    Split(String),
     /// A new tab of this session (live or on disk).
     Tab(String),
     /// A new session of this name (`--new`).
@@ -156,9 +184,11 @@ pub enum Place {
 
 impl Place {
     /// What config `run_places` keeps (a new session is that session the
-    /// next time).
+    /// next time). A new pane is `ply-pane:<session>` (3.17.4); the keys
+    /// before it (`ply:<session>`, `here`) read as they always did.
     pub fn key(&self) -> String {
         match self {
+            Place::Split(s) => format!("ply-pane:{s}"),
             Place::Tab(s) | Place::New(s) => format!("ply:{s}"),
             Place::Here => "here".into(),
         }
@@ -171,7 +201,12 @@ pub struct Choice {
     pub text: String,
     pub hint: String,
     pub place: Place,
+    /// Its session has a window open now (the run lands in it).
+    pub window_open: bool,
 }
+
+/// What a hint says of a choice that will open a window.
+pub const OPENS_WINDOW: &str = "opens a new window";
 
 /// `p` with symlinks resolved (`/tmp` → `/private/tmp`); as it is when
 /// it cannot be (gone).
@@ -271,8 +306,51 @@ pub fn choices(
         .collect();
     let mut out = Vec::new();
     let mut listed: Vec<&str> = Vec::new();
+    let used = |s: &Session| {
+        (s.last_used > 0).then(|| format!("used {}", ago(now.saturating_sub(s.last_used))))
+    };
+    // Most recently used first; never-known last, by name.
+    let by_use = |a: &&&Session, b: &&&Session| {
+        b.last_used
+            .cmp(&a.last_used)
+            .then_with(|| a.name.cmp(&b.name))
+    };
+    let mut open: Vec<&&Session> = theirs
+        .iter()
+        .filter(|s| s.live && s.windows_open > 0)
+        .collect();
+    open.sort_by(by_use);
+    for s in open {
+        let mut facts = Vec::new();
+        if let Some((t, p)) = root.as_ref().and_then(|r| pane_in(s, r)) {
+            facts.push(format!(
+                "in the project (tab {}, {})",
+                t.index + 1,
+                tilde(&p.cwd, home)
+            ));
+        }
+        facts.extend(used(s));
+        let tail = facts.iter().map(|f| format!(" · {f}")).collect::<String>();
+        out.push(Choice {
+            text: format!("{} · new pane here", s.name),
+            hint: format!("beside its focused pane, in the window open{tail}"),
+            place: Place::Split(s.name.clone()),
+            window_open: true,
+        });
+        out.push(Choice {
+            text: format!("{} · new tab", s.name),
+            hint: format!("a new tab, in the window open{tail}"),
+            place: Place::Tab(s.name.clone()),
+            window_open: true,
+        });
+        listed.push(&s.name);
+    }
     if let Some(root) = &root {
-        for s in theirs.iter().filter(|s| s.live) {
+        let rest: Vec<&&Session> = theirs
+            .iter()
+            .filter(|s| s.live && !listed.contains(&s.name.as_str()))
+            .collect();
+        for s in rest {
             if let Some((t, p)) = pane_in(s, root) {
                 let what = if p.idle {
                     "idle".to_string()
@@ -288,8 +366,9 @@ pub fn choices(
                         t.index + 1,
                         tilde(&p.cwd, home)
                     ),
-                    hint: "in the project: a new tab there".into(),
+                    hint: format!("in the project: a new tab there · {OPENS_WINDOW}"),
                     place: Place::Tab(s.name.clone()),
+                    window_open: false,
                 });
                 listed.push(&s.name);
             }
@@ -299,32 +378,23 @@ pub fn choices(
         .iter()
         .filter(|s| s.live && !listed.contains(&s.name.as_str()))
         .collect();
-    // Most recently used first; never-known last, by name.
-    live.sort_by(|a, b| {
-        b.last_used
-            .cmp(&a.last_used)
-            .then_with(|| a.name.cmp(&b.name))
-    });
+    live.sort_by(by_use);
     for s in live {
-        let mut hint = vec![if s.windows_open > 0 {
-            "a new tab · window open".to_string()
-        } else {
-            "a new tab · no window (Ply opens one)".to_string()
-        }];
-        if s.last_used > 0 {
-            hint.push(format!("used {}", ago(now.saturating_sub(s.last_used))));
-        }
+        let mut hint = vec![format!("a new tab · {OPENS_WINDOW}")];
+        hint.extend(used(s));
         out.push(Choice {
             text: s.name.clone(),
             hint: hint.join(" · "),
             place: Place::Tab(s.name.clone()),
+            window_open: false,
         });
     }
     for s in theirs.iter().filter(|s| !s.live) {
         out.push(Choice {
             text: s.name.clone(),
-            hint: "on disk: Ply brings it back, then a new tab".into(),
+            hint: format!("on disk: Ply brings it back, then a new tab · {OPENS_WINDOW}"),
             place: Place::Tab(s.name.clone()),
+            window_open: false,
         });
     }
     let name = unique_name(base, sessions);
@@ -333,14 +403,16 @@ pub fn choices(
         .map_or_else(|| "~".to_string(), |r| tilde(&r.to_string_lossy(), home));
     out.push(Choice {
         text: format!("New Ply session {name} in {at}"),
-        hint: "or type a name".into(),
+        hint: format!("or type a name · {OPENS_WINDOW}"),
         place: Place::New(name),
+        window_open: false,
     });
     if here {
         out.push(Choice {
             text: "Here in Pluck".into(),
             hint: "the run view in the panel".into(),
             place: Place::Here,
+            window_open: false,
         });
     }
     out
@@ -353,31 +425,48 @@ pub fn typed_choice(typed: &str, sessions: &[Session], at: &str) -> Option<Choic
     if name.is_empty() {
         return None;
     }
-    if sessions.iter().any(|s| s.name == name) {
+    if let Some(s) = sessions.iter().find(|s| s.name == name) {
+        let open = s.live && s.windows_open > 0;
         return Some(Choice {
             text: format!("{name}: a new tab"),
-            hint: "the session typed".into(),
+            hint: if open {
+                "the session typed".into()
+            } else {
+                format!("the session typed · {OPENS_WINDOW}")
+            },
             place: Place::Tab(name),
+            window_open: open,
         });
     }
     Some(Choice {
         text: format!("New Ply session {name} in {at}"),
-        hint: "the name typed".into(),
+        hint: format!("the name typed · {OPENS_WINDOW}"),
         place: Place::New(name),
+        window_open: false,
     })
 }
 
-/// The row of `choices` to highlight: the one config `run_places` keeps
-/// for this project (`remembered`, `Place::key`), a new session when the
-/// one kept is gone, else the first.
+/// The row of `choices` to highlight (3.17.4): the one config
+/// `run_places` keeps for this project (`remembered`, `Place::key`) when
+/// its session still has a window open (or it is Pluck's own run view);
+/// else the first session with a window open, its new pane; with no
+/// window open anywhere, the one kept when it is listed, a new session
+/// when the one kept is gone, else the first.
 pub fn preselect(choices: &[Choice], remembered: Option<&str>) -> usize {
-    let Some(r) = remembered else {
-        return 0;
-    };
-    if let Some(i) = choices.iter().position(|c| c.place.key() == r) {
+    let kept = remembered.and_then(|r| choices.iter().position(|c| c.place.key() == r));
+    if let Some(i) = kept.filter(|&i| choices[i].window_open || choices[i].place == Place::Here) {
         return i;
     }
-    if r.starts_with("ply:")
+    if let Some(i) = choices
+        .iter()
+        .position(|c| c.window_open && matches!(c.place, Place::Split(_)))
+    {
+        return i;
+    }
+    if let Some(i) = kept {
+        return i;
+    }
+    if remembered.is_some_and(|r| r.starts_with("ply:") || r.starts_with("ply-pane:"))
         && let Some(i) = choices
             .iter()
             .position(|c| matches!(c.place, Place::New(_)))
@@ -409,17 +498,16 @@ pub struct Job {
     pub path: Option<String>,
 }
 
-/// `ply run`'s arguments for `job` (None for `Place::Here`): always a
-/// new tab, `--new` for a new session.
+/// `ply run`'s arguments for `job` (None for `Place::Here`): a new pane
+/// beside the focused one (`--split right`), or a new tab, `--new` for a
+/// new session.
 pub fn run_args(job: &Job) -> Option<Vec<String>> {
-    let (session, new) = match &job.place {
-        Place::Tab(s) => (s, false),
-        Place::New(s) => (s, true),
+    let mut a: Vec<String> = vec!["run".into()];
+    match &job.place {
+        Place::Split(s) => a.extend([s.clone(), "--split".into(), "right".into()]),
+        Place::Tab(s) => a.extend([s.clone(), "--tab".into()]),
+        Place::New(s) => a.extend([s.clone(), "--tab".into(), "--new".into()]),
         Place::Here => return None,
-    };
-    let mut a: Vec<String> = vec!["run".into(), session.clone(), "--tab".into()];
-    if new {
-        a.push("--new".into());
     }
     a.extend([
         "--cwd".into(),
@@ -439,14 +527,51 @@ pub fn run_args(job: &Job) -> Option<Vec<String>> {
     Some(a)
 }
 
-/// Start `job` (module docs). Logged as the session, how and the pane,
-/// never the command. Blocking (tens of ms); run it on a thread.
+/// Start `job` (module docs). A new pane Ply refuses (the session's
+/// focused pane is floating, say) goes to a new tab of the same session
+/// instead, once, and the log says so; a call that timed out is not
+/// tried again (it may have started). Blocking (tens of ms); run it on a
+/// thread.
 pub fn start(ply: &dyn Runner, log: &str, job: &Job) -> Result<Started, String> {
-    let args = run_args(job).ok_or("not a Ply place")?;
-    let how = if matches!(job.place, Place::New(_)) {
-        "a new session"
-    } else {
-        "a new tab"
+    match (&job.place, start_once(ply, log, job)) {
+        (Place::Split(s), Err(Refused::Said(e))) => {
+            say!(
+                "{log}: ply run {s} refused a new pane ({}); trying a new tab of {s}",
+                log_line(&e)
+            );
+            let tab = Job {
+                place: Place::Tab(s.clone()),
+                ..job.clone()
+            };
+            start_once(ply, log, &tab).map_err(Refused::text)
+        }
+        (_, r) => r.map_err(Refused::text),
+    }
+}
+
+/// Why a `ply run` did not start: what Ply said (it exited non-zero, so
+/// nothing started), or anything else (a timeout, not started).
+enum Refused {
+    Said(String),
+    Other(String),
+}
+
+impl Refused {
+    fn text(self) -> String {
+        match self {
+            Refused::Said(e) | Refused::Other(e) => e,
+        }
+    }
+}
+
+/// One `ply run` for `job`, logged as the session, how and the pane,
+/// never the command.
+fn start_once(ply: &dyn Runner, log: &str, job: &Job) -> Result<Started, Refused> {
+    let args = run_args(job).ok_or(Refused::Other("not a Ply place".into()))?;
+    let how = match job.place {
+        Place::New(_) => "a new session",
+        Place::Split(_) => "a new pane",
+        _ => "a new tab",
     };
     let env: Vec<(String, String)> = job
         .path
@@ -458,9 +583,9 @@ pub fn start(ply: &dyn Runner, log: &str, job: &Job) -> Result<Started, String> 
     let ms = t.elapsed().as_millis();
     let session = &args[1];
     let got = match r {
-        Ok(o) => started(&o.text),
-        Err(Failure::Exit(e)) => Err(said(&e)),
-        Err(f) => Err(format!("ply run: {f}")),
+        Ok(o) => started(&o.text).map_err(Refused::Other),
+        Err(Failure::Exit(e)) => Err(Refused::Said(said(&e))),
+        Err(f) => Err(Refused::Other(format!("ply run: {f}"))),
     };
     match &got {
         Ok(s) => say!(
@@ -468,10 +593,80 @@ pub fn start(ply: &dyn Runner, log: &str, job: &Job) -> Result<Started, String> 
             s.pane,
             s.tab + 1
         ),
-        Err(e) => say!(
+        Err(Refused::Said(e) | Refused::Other(e)) => say!(
             "{log}: ply run {session} ({how}) exit {} in {ms} ms: {}",
             code.map_or("-".into(), |c| c.to_string()),
             log_line(e)
+        ),
+    }
+    got
+}
+
+/// `ply focus-pane`'s arguments: the pane, and the session and title it
+/// must have (Ply refuses one that changed hands).
+pub fn focus_args(session: &str, pane: u64, title: &str) -> Vec<String> {
+    let mut a = vec![
+        "focus-pane".to_string(),
+        pane.to_string(),
+        "--session".into(),
+        session.to_string(),
+        "--title".into(),
+        title.to_string(),
+    ];
+    if no_window() {
+        a.push("--no-window".into());
+    }
+    a.push("--json".into());
+    a
+}
+
+/// Why `ply focus-pane` did not go there: what Ply said, and whether the
+/// pane is gone (`no such pane`), not just someone else's now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FocusRefused {
+    pub said: String,
+    pub gone: bool,
+}
+
+/// Go to pane `pane` of `session`, titled `title` (module docs): where it
+/// is now (`Started`'s session, pane and tab). Logged as the session, the
+/// pane and the outcome; never a command. Blocking; run it on a thread.
+pub fn focus(
+    ply: &dyn Runner,
+    log: &str,
+    session: &str,
+    pane: u64,
+    title: &str,
+) -> Result<Started, FocusRefused> {
+    let t = Instant::now();
+    let (code, r) = ply.run(&focus_args(session, pane, title), TIMEOUT, None);
+    let ms = t.elapsed().as_millis();
+    let got = match r {
+        Ok(o) => started(&o.text).map_err(|e| FocusRefused {
+            said: e.replace("ply run", "ply focus-pane"),
+            gone: false,
+        }),
+        Err(Failure::Exit(e)) => {
+            let said = said(&e);
+            Err(FocusRefused {
+                gone: said.starts_with("no such pane"),
+                said,
+            })
+        }
+        Err(f) => Err(FocusRefused {
+            said: format!("ply focus-pane: {f}"),
+            gone: false,
+        }),
+    };
+    match &got {
+        Ok(s) => say!(
+            "{log}: ply focus-pane {pane} ({session}) in {ms} ms: tab {}",
+            s.tab + 1
+        ),
+        Err(e) => say!(
+            "{log}: ply focus-pane {pane} ({session}) exit {} in {ms} ms: {}",
+            code.map_or("-".into(), |c| c.to_string()),
+            log_line(&e.said)
         ),
     }
     got
@@ -754,6 +949,12 @@ pub(crate) mod tests {
     pub const LS_SPAWNING: &str = include_str!("sources/testdata/ply-ls-spawning.txt");
     pub const RUN: &str = include_str!("sources/testdata/ply-run.json");
     pub const RUN_NO_SESSION: &str = include_str!("sources/testdata/ply-run-no-session.txt");
+    /// Ply 3.2.0's `focus-pane --json` (its contract), and its refusals.
+    pub const FOCUSED: &str = include_str!("sources/testdata/ply-3.2-focus-pane.json");
+    pub const FOCUS_GONE: &str = "Error: no such pane: 1\n";
+    pub const FOCUS_OTHER_SESSION: &str = "Error: pane 1 is in session work, not demo\n";
+    pub const FOCUS_OTHER_TITLE: &str =
+        "Error: pane 1 is named \"job\", not \"demo-shop · local · run\"\n";
 
     /// A fake `ply`: `--version` says `version`, `ls --json` prints `ls`,
     /// `run` answers `RUN` (or exits 1 with `run_err`), `close-pane`
@@ -769,7 +970,13 @@ pub(crate) mod tests {
         /// `store status --json` (None: an unknown command, Ply before 3.0).
         pub store_status: Option<&'static str>,
         pub run_err: Option<&'static str>,
+        /// What a `run --split` says on stderr (a refusal) instead of
+        /// starting.
+        pub split_err: Option<&'static str>,
         pub close_err: Option<&'static str>,
+        /// What `focus-pane` says on stderr (a refusal) instead of going
+        /// there.
+        pub focus_err: Option<&'static str>,
         pub calls: Mutex<Vec<Vec<String>>>,
         pub envs: Mutex<Vec<Vec<(String, String)>>>,
     }
@@ -783,7 +990,9 @@ pub(crate) mod tests {
                 ls_stderr: String::new(),
                 store_status: None,
                 run_err: None,
+                split_err: None,
                 close_err: None,
+                focus_err: None,
                 calls: Mutex::new(Vec::new()),
                 envs: Mutex::new(Vec::new()),
             }
@@ -836,10 +1045,20 @@ pub(crate) mod tests {
                         None => (Some(1), Err(Failure::Exit("Error: unknown command".into()))),
                     }
                 }
-                Some("run") => match self.run_err {
-                    Some(e) => (Some(1), Err(Failure::Exit(e.into()))),
-                    None => ok(RUN),
+                Some("run") => match (self.run_err, self.split_err) {
+                    (Some(e), _) => (Some(1), Err(Failure::Exit(e.into()))),
+                    (None, Some(e)) if args.iter().any(|a| a == "--split") => {
+                        (Some(1), Err(Failure::Exit(e.into())))
+                    }
+                    _ => ok(RUN),
                 },
+                // As Ply 3.2.0: below it, an unknown command.
+                Some("focus-pane") if version(self.version).is_some_and(|v| v >= FOCUS) => {
+                    match self.focus_err {
+                        Some(e) => (Some(1), Err(Failure::Exit(e.into()))),
+                        None => ok(FOCUSED),
+                    }
+                }
                 Some("close-pane") => match self.close_err {
                     Some(e) => (Some(1), Err(Failure::Exit(e.into()))),
                     None => ok(""),
@@ -1106,7 +1325,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_picker_lists_the_projects_sessions_then_the_live_then_on_disk_then_new_and_here() {
+    fn the_picker_lists_the_open_windows_then_the_projects_sessions_then_the_live_then_on_disk_then_new_and_here()
+     {
         let all = sessions(LS).unwrap();
         let home = Path::new("/Users/me");
         let now = 1762365600 + 300;
@@ -1122,24 +1342,73 @@ pub(crate) mod tests {
         assert_eq!(
             texts,
             [
-                // Its idle shell names it, not the run in tab 2.
-                "demo · tab 1 · ~/src/demo · idle",
-                "work",
+                // A window open: most recently used first, each twice.
+                "work · new pane here",
+                "work · new tab",
+                "demo · new pane here",
+                "demo · new tab",
                 "notes",
                 "old",
                 "New Ply session demo-2 in ~/src/demo",
                 "Here in Pluck",
             ]
         );
-        // `demo-other` is not inside `demo`.
-        assert!(c[1].hint.contains("used 5 m ago"), "{}", c[1].hint);
-        assert!(c[2].hint.contains("used 1 h ago"), "{}", c[2].hint);
-        assert!(c[3].hint.starts_with("on disk"));
-        assert_eq!(c[4].place, Place::New("demo-2".into()), "made unique");
-        assert_eq!(c[5].place, Place::Here);
-        // No project (Open Kludge): no first group, no Here.
+        assert_eq!(c[0].place, Place::Split("work".into()));
+        assert_eq!(c[1].place, Place::Tab("work".into()));
+        assert!(c[..4].iter().all(|c| c.window_open));
+        assert!(c[4..].iter().all(|c| !c.window_open));
+        // `demo-other` is not inside `demo`; demo's idle shell names it.
+        assert_eq!(
+            c[0].hint,
+            "beside its focused pane, in the window open · used 5 m ago"
+        );
+        assert_eq!(
+            c[2].hint,
+            "beside its focused pane, in the window open · in the project (tab 1, ~/src/demo)"
+        );
+        assert_eq!(
+            c[3].hint,
+            "a new tab, in the window open · in the project (tab 1, ~/src/demo)"
+        );
+        // Every choice that will open a window says so; none that will not.
+        assert_eq!(c[4].hint, "a new tab · opens a new window · used 1 h ago");
+        assert!(c[5].hint.starts_with("on disk") && c[5].hint.ends_with(OPENS_WINDOW));
+        assert_eq!(c[6].hint, "or type a name · opens a new window");
+        assert!(c[..4].iter().all(|c| !c.hint.contains(OPENS_WINDOW)));
+        assert!(!c[7].hint.contains(OPENS_WINDOW));
+        assert_eq!(c[6].place, Place::New("demo-2".into()), "made unique");
+        assert_eq!(c[7].place, Place::Here);
+        // A project session with no window: after the open windows, before
+        // the other live sessions, and it opens one.
+        let mut shut = all.clone();
+        shut[0].windows_open = 0;
+        let c = choices(
+            &shut,
+            Some(Path::new("/Users/me/src/demo")),
+            "demo",
+            false,
+            Some(home),
+            now,
+        );
+        let texts: Vec<&str> = c.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(
+            texts[..4],
+            [
+                "work · new pane here",
+                "work · new tab",
+                // Its idle shell names it, not the run in tab 2.
+                "demo · tab 1 · ~/src/demo · idle",
+                "notes",
+            ]
+        );
+        assert_eq!(
+            c[2].hint,
+            "in the project: a new tab there · opens a new window"
+        );
+        // No project (Open Kludge): no project group, no Here.
         let c = choices(&all, None, "kludge", false, Some(home), now);
-        assert_eq!(c[0].text, "work");
+        assert_eq!(c[0].text, "work · new pane here");
+        assert_eq!(c[2].hint, "beside its focused pane, in the window open");
         assert_eq!(c.last().unwrap().text, "New Ply session kludge in ~");
         assert!(c.iter().all(|c| c.place != Place::Here));
         // Pluck's own sessions are never offered.
@@ -1160,17 +1429,58 @@ pub(crate) mod tests {
             None,
             0,
         );
+        // Nothing kept: the first open window's new pane.
         assert_eq!(preselect(&c, None), 0);
-        assert_eq!(preselect(&c, Some("ply:notes")), 2);
-        assert_eq!(preselect(&c, Some("here")), 5);
-        // A session kept that is gone: the new one.
-        assert_eq!(preselect(&c, Some("ply:deleted")), 4);
+        assert_eq!(c[0].place, Place::Split("work".into()));
+        // Kept and its window still open: it wins, a new pane or a tab
+        // (a 3.16 `ply:` key reads as the tab it always was).
+        assert_eq!(preselect(&c, Some("ply-pane:demo")), 2);
+        assert_eq!(preselect(&c, Some("ply:demo")), 3);
+        assert_eq!(preselect(&c, Some("ply:work")), 1);
+        assert_eq!(preselect(&c, Some("here")), 7);
+        // Kept but with no window open (or gone): the open-window default,
+        // never a new session.
+        assert_eq!(preselect(&c, Some("ply:notes")), 0);
+        assert_eq!(preselect(&c, Some("ply:old")), 0);
+        assert_eq!(preselect(&c, Some("ply:deleted")), 0);
+        assert_eq!(preselect(&c, Some("ply-pane:deleted")), 0);
+        // No window open anywhere: as before, the one kept or a new one.
+        let mut shut = all.clone();
+        for s in &mut shut {
+            s.windows_open = 0;
+        }
+        let d = choices(
+            &shut,
+            Some(Path::new("/Users/me/src/demo")),
+            "demo",
+            true,
+            None,
+            0,
+        );
+        assert!(d.iter().all(|c| !matches!(c.place, Place::Split(_))));
+        let at = |k: &str| d.iter().position(|c| c.place.key() == k).unwrap();
+        assert_eq!(preselect(&d, Some("ply:notes")), at("ply:notes"));
+        assert!(matches!(
+            d[preselect(&d, Some("ply:deleted"))].place,
+            Place::New(_)
+        ));
+        assert_eq!(preselect(&d, None), 0);
+        // The keys round-trip, each its own.
         assert_eq!(Place::New("x".into()).key(), "ply:x");
+        assert_eq!(Place::Tab("x".into()).key(), "ply:x");
+        assert_eq!(Place::Split("x".into()).key(), "ply-pane:x");
+        assert_eq!(Place::Here.key(), "here");
         let t = typed_choice("my proj!", &all, "~/src/demo").unwrap();
         assert_eq!(t.place, Place::New("my-proj".into()));
-        assert_eq!(
-            typed_choice("work", &all, "~").unwrap().place,
-            Place::Tab("work".into())
+        assert!(t.hint.ends_with(OPENS_WINDOW));
+        let w = typed_choice("work", &all, "~").unwrap();
+        assert_eq!(w.place, Place::Tab("work".into()));
+        assert!(w.window_open && !w.hint.contains(OPENS_WINDOW));
+        assert!(
+            typed_choice("notes", &all, "~")
+                .unwrap()
+                .hint
+                .ends_with(OPENS_WINDOW)
         );
         assert!(typed_choice(" !! ", &all, "~").is_none());
         assert_eq!(unique_name("a b", &[]), "a-b");
@@ -1178,7 +1488,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn run_arguments_always_take_a_new_tab() {
+    fn run_arguments_take_a_new_pane_beside_the_focused_one_or_a_new_tab() {
         let argv = s(&[
             "/u/bin/issei",
             "launch",
@@ -1206,6 +1516,105 @@ pub(crate) mod tests {
         assert_eq!(&a[..4], ["run", "demo-2", "--tab", "--new"]);
         assert!(!a.contains(&"--keep".to_string()));
         assert!(run_args(&job(Place::Here, false)).is_none());
+        // A new pane: the session's focused pane split right, no --tab.
+        let a = run_args(&job(Place::Split("work".into()), true)).unwrap();
+        let tail = a.iter().position(|x| x == "--").unwrap();
+        assert_eq!(&a[..4], ["run", "work", "--split", "right"]);
+        assert!(!a.contains(&"--tab".to_string()) && !a.contains(&"--new".to_string()));
+        assert!(a.contains(&"--keep".to_string()) && a.contains(&"--json".to_string()));
+        assert_eq!(a[tail + 1..], argv);
+    }
+
+    #[test]
+    fn focus_pane_names_the_session_and_title_and_says_why_it_refused() {
+        let a = focus_args("demo", 1, "demo-shop · local · run");
+        assert_eq!(
+            a[..6],
+            [
+                "focus-pane",
+                "1",
+                "--session",
+                "demo",
+                "--title",
+                "demo-shop · local · run"
+            ]
+        );
+        assert_eq!(a.last().map(String::as_str), Some("--json"));
+        let ply = FakePly::new("ply 3.2.0\n", LS);
+        assert_eq!(
+            focus(&ply, "test", "demo", 1, "demo-shop · local · run").unwrap(),
+            Started {
+                session: "demo".into(),
+                pane: 1,
+                tab: 1
+            }
+        );
+        assert_eq!(ply.calls(), [a]);
+        for (err, said, gone) in [
+            (FOCUS_GONE, "no such pane: 1", true),
+            (
+                FOCUS_OTHER_SESSION,
+                "pane 1 is in session work, not demo",
+                false,
+            ),
+            (
+                FOCUS_OTHER_TITLE,
+                "pane 1 is named \"job\", not \"demo-shop · local · run\"",
+                false,
+            ),
+        ] {
+            let mut f = FakePly::new("ply 3.2.0\n", LS);
+            f.focus_err = Some(err);
+            assert_eq!(
+                focus(&f, "test", "demo", 1, "demo-shop · local · run"),
+                Err(FocusRefused {
+                    said: said.into(),
+                    gone
+                })
+            );
+        }
+        assert!(version("ply 3.1.9").is_some_and(|v| v < FOCUS));
+        assert!(version("ply 3.2.0").is_some_and(|v| v >= FOCUS));
+    }
+
+    #[test]
+    fn a_refused_new_pane_goes_to_a_new_tab_of_the_same_session_once() {
+        let job = Job {
+            place: Place::Split("work".into()),
+            cwd: "/src/demo".into(),
+            title: "demo · local · run".into(),
+            keep: false,
+            argv: s(&["/u/bin/issei", "launch", "demo"]),
+            path: None,
+        };
+        let ply = FakePly::new("ply 3.0.4\n", LS);
+        assert_eq!(start(&ply, "test", &job).unwrap().pane, 1);
+        assert_eq!(ply.calls().len(), 1, "split as asked");
+        assert_eq!(&ply.calls()[0][..4], ["run", "work", "--split", "right"]);
+        // A floating focused pane: Ply says no to the split.
+        let mut floating = FakePly::new("ply 3.0.4\n", LS);
+        floating.split_err = Some("Error: split failed: the focused pane is floating\n");
+        assert_eq!(start(&floating, "test", &job).unwrap().pane, 1);
+        let calls = floating.calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(&calls[0][..3], ["run", "work", "--split"]);
+        assert_eq!(&calls[1][..3], ["run", "work", "--tab"]);
+        assert!(!calls[1].contains(&"--new".to_string()), "the same session");
+        // Refused both ways: what Ply said the second time, no third try.
+        let mut neither = FakePly::new("ply 3.0.4\n", LS);
+        neither.run_err = Some(RUN_NO_SESSION);
+        let e = start(&neither, "test", &job).unwrap_err();
+        assert!(e.contains("no such session"), "{e}");
+        assert_eq!(neither.calls().len(), 2);
+        // A tab that is refused is not tried again.
+        let mut tab = FakePly::new("ply 3.0.4\n", LS);
+        tab.run_err = Some(RUN_NO_SESSION);
+        let t = Job {
+            place: Place::Tab("work".into()),
+            ..job.clone()
+        };
+        assert!(start(&tab, "test", &t).is_err());
+        assert_eq!(tab.calls().len(), 1);
     }
 
     #[test]

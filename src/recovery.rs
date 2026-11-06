@@ -11,7 +11,10 @@
 //! (the 32 key bytes, age-encrypted) and `<data dir>/db-key.age.recipient`
 //! (the recipient it was sealed to; X25519 stanzas do not name it), both
 //! 0600. The daemon reseals at start when the blob is missing or sealed to
-//! another recipient; `pluck store seal` does it by hand. Sealing needs only
+//! another recipient, and on request (`ipc::Request::Seal`, 3.17.4) right
+//! after Settings › Security or `pluck recovery create | rotate` wrote a
+//! new recipient, with the key it already holds (`seal_now`); `pluck store
+//! seal` does it by hand. Sealing needs only
 //! the public half, so Pluck never holds the secret one after printing it.
 //! `pluck store recover` takes the secret (TTY with echo off, or one stdin
 //! line), opens the blob, proves the key opens the store and puts it into
@@ -220,6 +223,39 @@ pub fn seal_on_start(key: &[u8; 32]) {
     }
 }
 
+/// The daemon's seal on request (3.17.4: a recovery key was just made or
+/// rotated): `key` is the one it already holds (None: its store is
+/// closed), never the Keychain read again. The line to show.
+pub fn seal_now(
+    dir: &Path,
+    key: Option<&[u8; 32]>,
+    recipient: Result<Option<String>, String>,
+) -> Result<String, String> {
+    let recipient = recipient?.ok_or("there is no recovery key (recovery.pub) to seal to")?;
+    let key = key.ok_or("Pluck's store is closed, so its key is not here to seal")?;
+    match reseal(dir, key, Some(&recipient)) {
+        Ok(Some(r)) => {
+            say!("recovery: key sealed to {r} (on request)");
+            Ok("Pluck: sealed to the current key".into())
+        }
+        Ok(None) => Ok("Pluck: already sealed to the current key".into()),
+        Err(e) => {
+            say!("recovery: could not seal the key on request ({e})");
+            Err(format!("could not seal ({e})"))
+        }
+    }
+}
+
+/// `seal_now` for this daemon: its data dir, its key, `recovery.pub`.
+pub fn seal_held(key: Option<&[u8; 32]>) -> Result<String, String> {
+    let dir = crate::paths::dir().ok_or("no data directory")?;
+    let recipient = match recipient_path() {
+        Some(p) => read_recipient(&p),
+        None => Ok(None),
+    };
+    seal_now(&dir, key, recipient)
+}
+
 /// Why `unseal` failed. Each has one stable line (the CLI's).
 #[derive(Debug, PartialEq, Eq)]
 pub enum UnsealError {
@@ -318,6 +354,58 @@ mod tests {
             unseal(&root, &secret),
             Err(UnsealError::NoBlob(_))
         ));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_seal_on_request_uses_the_key_held_and_follows_a_rotation() {
+        let root = crate::paths::test_dir("recovery-seal-now");
+        let dir = root.join("data");
+        std::fs::create_dir_all(&dir).unwrap();
+        let pubf = root.join("cfg").join("recovery.pub");
+        let key = [0x37u8; 32];
+        let current = || read_recipient(&pubf);
+        // No recovery key yet: nothing to seal to, nothing written.
+        assert!(
+            seal_now(&dir, Some(&key), current())
+                .unwrap_err()
+                .contains("no recovery key")
+        );
+        assert!(!dir.join(BLOB_FILE).exists());
+        // Created: sealed at once, to it.
+        let (secret, r1) = create_at(&pubf, false).unwrap();
+        assert_eq!(status_of(&dir, Some(&r1)).recovery, "stale");
+        assert_eq!(
+            seal_now(&dir, Some(&key), current()).unwrap(),
+            "Pluck: sealed to the current key"
+        );
+        assert_eq!(status_of(&dir, Some(&r1)).recovery, "sealed");
+        assert_eq!(unseal(&dir, &secret).unwrap(), key);
+        assert_eq!(
+            seal_now(&dir, Some(&key), current()).unwrap(),
+            "Pluck: already sealed to the current key"
+        );
+        // Rotated: sealed to the new one at once.
+        let (secret2, r2) = create_at(&pubf, true).unwrap();
+        assert_eq!(status_of(&dir, Some(&r2)).recovery, "stale");
+        seal_now(&dir, Some(&key), current()).unwrap();
+        assert_eq!(
+            status_of(&dir, Some(&r2)).sealed_to.as_deref(),
+            Some(r2.as_str())
+        );
+        assert_eq!(unseal(&dir, &secret2).unwrap(), key);
+        // A closed store has no key to seal: said, nothing changed.
+        let (_s3, r3) = create_at(&pubf, true).unwrap();
+        let e = seal_now(&dir, None, current()).unwrap_err();
+        assert!(e.contains("store is closed"), "{e}");
+        assert_eq!(status_of(&dir, Some(&r3)).recovery, "stale");
+        // An unreadable recovery.pub is said as such.
+        std::fs::write(&pubf, "not a key\n").unwrap();
+        assert!(
+            seal_now(&dir, Some(&key), current())
+                .unwrap_err()
+                .contains("no age1")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

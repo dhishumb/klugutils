@@ -519,16 +519,62 @@ fn create(rotate: bool) -> Result<(), Fail> {
     if rotate {
         println!("Older copies (backups sealed before this rotation) still open with the old key.");
     }
-    println!("Every product seals its store key to the new recipient at its next start.");
+    // Pluck's own key, sealed now by the daemon that holds it.
+    let (_, said) = seal_by_daemon();
+    println!();
+    println!("{said}");
+    println!(
+        "Kludge, Issei, Ply and Ermine seal at their next start, or now with: {}.",
+        PRODUCTS
+            .iter()
+            .map(|(_, _, cmd)| *cmd)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     Ok(())
 }
 
-/// Installed products for `recovery status`, beside Pluck itself.
-const PRODUCTS: &[(&str, &str)] = &[
-    ("kludge", "Kludge"),
-    ("issei", "Issei"),
-    ("ply", "Ply"),
-    ("ermine", "Ermine"),
+/// Pluck's own seal command.
+pub const PLUCK_SEAL: &str = "pluck store seal";
+
+/// Ask the running daemon to seal its store key to the recovery key now
+/// (3.17.4, `ipc::Request::Seal`: it holds the key, so nothing reads the
+/// Keychain again). (sealed, the line to show, naming the fix when not.)
+pub fn seal_by_daemon() -> (bool, String) {
+    match ipc::request(&Request::Seal) {
+        Ok(Response::Text(line)) => (true, line),
+        Ok(Response::Error(e)) => (
+            false,
+            format!("Pluck is not sealed to the new key ({e}): run `{PLUCK_SEAL}`"),
+        ),
+        Ok(other) => (
+            false,
+            format!(
+                "Pluck is not sealed to the new key (the daemon answered {}): run `{PLUCK_SEAL}`",
+                other.kind()
+            ),
+        ),
+        Err(e) if e == ipc::DAEMON_NOT_RUNNING => (
+            false,
+            format!(
+                "Pluck is not running, so its key is not sealed to the new key yet: run \
+                 `{PLUCK_SEAL}` (or start Pluck: it seals at start)"
+            ),
+        ),
+        Err(e) => (
+            false,
+            format!("Pluck is not sealed to the new key ({e}): run `{PLUCK_SEAL}`"),
+        ),
+    }
+}
+
+/// Installed products for `recovery status`, beside Pluck itself: the
+/// binary, the name, the command that seals its key.
+const PRODUCTS: &[(&str, &str, &str)] = &[
+    ("kludge", "Kludge", "kludge db seal"),
+    ("issei", "Issei", "issei store seal"),
+    ("ply", "Ply", "ply store seal"),
+    ("ermine", "Ermine", "ermine store seal"),
 ];
 
 /// One installed product's seal, in words.
@@ -541,7 +587,7 @@ struct ProductSeal {
 
 fn product_seals() -> Vec<ProductSeal> {
     let mut out = Vec::new();
-    for (bin, name) in PRODUCTS {
+    for (bin, name, _) in PRODUCTS {
         let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
         let Some(found) = crate::sources::cli::find_binary(
             bin,
@@ -606,12 +652,9 @@ pub fn ermine_seal_word(version: &str, status: impl FnOnce() -> Said) -> String 
         }
         Err(_) => return "unknown (ermine store status --json failed)".into(),
     };
-    let word = serde_json::from_str::<serde_json::Value>(out.trim())
-        .ok()
-        .and_then(|v| v.get("recovery")?.as_str().map(str::to_string));
-    match word.as_deref() {
-        Some(w @ ("sealed" | "stale" | "none")) => product_word(w).into(),
-        _ => "unknown".into(),
+    match serde_json::from_str::<serde_json::Value>(out.trim()) {
+        Ok(v) => shared_words(&v, "ermine store seal"),
+        Err(_) => "unknown".into(),
     }
 }
 
@@ -639,7 +682,12 @@ pub fn status_lines() -> Result<Vec<String>, String> {
         "  {:<8} {:<8} {}",
         "Pluck",
         env!("CARGO_PKG_VERSION"),
-        product_word(own.recovery)
+        seal_words(
+            own.recovery,
+            own.sealed_to.as_deref(),
+            Some(&own.blob),
+            PLUCK_SEAL
+        )
     ));
     if let Some(l) = pluck_closed_line() {
         lines.push(format!("  {:<8} {:<8} {l}", "", ""));
@@ -700,11 +748,41 @@ fn issei_seal_word(version: &str, doctor: impl FnOnce() -> Said) -> String {
     closed.unwrap_or(word)
 }
 
-fn product_word(recovery: &str) -> &'static str {
+/// A product's seal in words (3.17.4). A stale one says whether it was
+/// sealed to an older key (`sealed_to` named) or not sealed yet (no blob
+/// at `blob`), where its status says; else that it is not sealed to the
+/// current key. Each names the product's seal command.
+pub fn seal_words(
+    recovery: &str,
+    sealed_to: Option<&str>,
+    blob: Option<&str>,
+    seal: &str,
+) -> String {
     match recovery {
-        "sealed" => "sealed to the current key",
-        "stale" => "sealed to an old key (or not yet); it reseals at its next start",
-        _ => "unknown (no recovery key)",
+        "sealed" => "sealed to the current key".into(),
+        "stale" => {
+            let what = if sealed_to.is_some_and(|s| !s.is_empty()) {
+                "sealed to an older key"
+            } else if blob.is_some_and(|b| !b.is_empty() && !Path::new(b).exists()) {
+                "not sealed yet"
+            } else {
+                "not sealed to the current key"
+            };
+            format!("{what}; run `{seal}`")
+        }
+        _ => "unknown (no recovery key)".into(),
+    }
+}
+
+/// `seal_words` from the shared status shape (`{"recovery", "sealed_to",
+/// "blob"}`); `unknown` when `recovery` is not one of the three.
+pub fn shared_words(v: &serde_json::Value, seal: &str) -> String {
+    let field = |k: &str| v.get(k).and_then(|x| x.as_str());
+    match field("recovery") {
+        Some(w @ ("sealed" | "stale" | "none")) => {
+            seal_words(w, field("sealed_to"), field("blob"), seal)
+        }
+        _ => "unknown".into(),
     }
 }
 
@@ -723,16 +801,9 @@ pub fn kludge_seal_word(version: &str, check: impl FnOnce() -> Said) -> String {
         }
         Err(_) => return "unknown (kludge db seal --check failed)".into(),
     };
-    let word = serde_json::from_str::<serde_json::Value>(out.trim())
-        .ok()
-        .and_then(|v| {
-            v.get("recovery")
-                .and_then(|r| r.as_str())
-                .map(str::to_string)
-        });
-    match word.as_deref() {
-        Some(w @ ("sealed" | "stale" | "none")) => product_word(w).into(),
-        _ => "unknown".into(),
+    match serde_json::from_str::<serde_json::Value>(out.trim()) {
+        Ok(v) => shared_words(&v, "kludge db seal"),
+        Err(_) => "unknown".into(),
     }
 }
 
@@ -753,9 +824,9 @@ pub fn ply_seal_word(version: &str, status: impl FnOnce() -> Said) -> String {
         v.as_ref()
             .and_then(|v| v.get(k)?.as_str().map(str::to_string))
     };
-    let word = match field("recovery").as_deref() {
-        Some(w @ ("sealed" | "stale" | "none")) => product_word(w).to_string(),
-        _ => "unknown".into(),
+    let word = match &v {
+        Some(v) => shared_words(v, "ply store seal"),
+        None => "unknown".into(),
     };
     match field("state").as_deref() {
         Some("open") | None => word,
@@ -1007,9 +1078,15 @@ mod tests {
             "sealed to the current key"
         );
         let stale = r#"{"recovery":"stale","recipient":"age1y","sealed_to":"age1x","blob":"/k/db-key.age"}"#;
-        assert!(
-            kludge_seal_word("kludge 7.2.3", || Ok(stale.into()))
-                .starts_with("sealed to an old key")
+        assert_eq!(
+            kludge_seal_word("kludge 7.2.3", || Ok(stale.into())),
+            "sealed to an older key; run `kludge db seal`"
+        );
+        // No blob where it says: not sealed yet.
+        let never = r#"{"recovery":"stale","recipient":"age1y","sealed_to":null,"blob":"/nonexistent-pluck-test/db-key.age"}"#;
+        assert_eq!(
+            kludge_seal_word("kludge 7.2.3", || Ok(never.into())),
+            "not sealed yet; run `kludge db seal`"
         );
         let none =
             r#"{"recovery":"none","recipient":null,"sealed_to":null,"blob":"/k/db-key.age"}"#;
@@ -1067,7 +1144,7 @@ mod tests {
         let locked = include_str!("sources/testdata/ply-3.0-store-status-locked.json");
         assert_eq!(
             ply_seal_word("ply 3.0.4", || Ok(locked.into())),
-            "sealed to an old key (or not yet); it reseals at its next start; \
+            "not sealed to the current key; run `ply store seal`; \
              Ply's saved state is locked: run `ply store unlock`"
         );
         assert_eq!(
@@ -1102,6 +1179,78 @@ mod tests {
             ermine_seal_word("ermine 2.1.0", || Ok("{}".into())),
             "unknown"
         );
+    }
+
+    #[test]
+    fn a_stale_seal_says_never_sealed_or_an_older_key_and_the_fix() {
+        let dir = crate::paths::test_dir("seal-words");
+        let blob = dir.join("db-key.age");
+        let b = blob.to_string_lossy().into_owned();
+        // Sealed_to named: an older key, whatever the blob.
+        assert_eq!(
+            seal_words("stale", Some("age1old"), Some(&b), PLUCK_SEAL),
+            "sealed to an older key; run `pluck store seal`"
+        );
+        // No blob: not sealed yet.
+        assert_eq!(
+            seal_words("stale", None, Some(&b), PLUCK_SEAL),
+            "not sealed yet; run `pluck store seal`"
+        );
+        // A blob but no word of whom it was sealed to, or no blob path:
+        // only that it is not sealed to the current key.
+        std::fs::write(&blob, b"age-encryption.org/v1").unwrap();
+        assert_eq!(
+            seal_words("stale", None, Some(&b), "ermine store seal"),
+            "not sealed to the current key; run `ermine store seal`"
+        );
+        assert_eq!(
+            seal_words("stale", None, None, "ply store seal"),
+            "not sealed to the current key; run `ply store seal`"
+        );
+        assert_eq!(
+            seal_words("sealed", None, None, PLUCK_SEAL),
+            "sealed to the current key"
+        );
+        assert_eq!(
+            seal_words("none", None, None, PLUCK_SEAL),
+            "unknown (no recovery key)"
+        );
+        // Pluck's own status: what `status_lines` shows after a create.
+        let (_s, r) = recovery::generate();
+        std::fs::remove_file(&blob).unwrap();
+        let own2 = recovery::status_of(&dir, Some(&r));
+        assert_eq!(
+            seal_words(
+                own2.recovery,
+                own2.sealed_to.as_deref(),
+                Some(&own2.blob),
+                PLUCK_SEAL
+            ),
+            "not sealed yet; run `pluck store seal`"
+        );
+        recovery::seal_into(&dir, &[1u8; 32], &r).unwrap();
+        let own3 = recovery::status_of(&dir, Some(&r));
+        assert_eq!(
+            seal_words(
+                own3.recovery,
+                own3.sealed_to.as_deref(),
+                Some(&own3.blob),
+                PLUCK_SEAL
+            ),
+            "sealed to the current key"
+        );
+        let (_s, newer) = recovery::generate();
+        let own4 = recovery::status_of(&dir, Some(&newer));
+        assert_eq!(
+            seal_words(
+                own4.recovery,
+                own4.sealed_to.as_deref(),
+                Some(&own4.blob),
+                PLUCK_SEAL
+            ),
+            "sealed to an older key; run `pluck store seal`"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

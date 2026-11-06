@@ -1,8 +1,11 @@
 //! The Artifactory source against a fake Artifactory: a small HTTP server
-//! on 127.0.0.1 that answers ping, version, AQL (or 403 to it), the trash
-//! can's file list and properties, a target's storage info and restore
-//! (202, 404, 409), and checks that every call but ping carried Basic
-//! auth with the fake login. The real `/usr/bin/curl` talks to it, so the
+//! on 127.0.0.1 that answers ping, version, AQL (or 403 to it; a query
+//! naming repositories' paths gets only their files), the trash can's
+//! file list (whole, or one repository's folder) and properties, a
+//! target's storage info and restore (202, 404, 409), and checks that
+//! every call but ping carried Basic auth with the fake login. It serves
+//! under `/artifactory/` as a JFrog Platform host does, or under another
+//! mount (`/` for an API at the root): anything outside it is a 404. The real `/usr/bin/curl` talks to it, so the
 //! curl config on stdin is exercised end to end. No real host is ever
 //! contacted, and the login is the fake `user1` / `fake-pass`, saved in a
 //! scratch dir with a fixed key, never `~/.pluck`.
@@ -49,6 +52,8 @@ pub struct FakeState {
     pub statuses: HashMap<String, u16>,
     pub login: (String, String),
     pub seen: Vec<Seen>,
+    /// Where the API is served: `/artifactory/`, or `/` at the root.
+    pub mount: String,
 }
 
 pub struct FakeArtifactory {
@@ -91,6 +96,12 @@ fn trash_path(item: &serde_json::Value) -> String {
 
 impl FakeArtifactory {
     pub fn start() -> FakeArtifactory {
+        FakeArtifactory::start_at("/artifactory/")
+    }
+
+    /// Served under `mount` (`/artifactory/`, `/`); `base` is the host and
+    /// that mount.
+    pub fn start_at(mount: &str) -> FakeArtifactory {
         let items = serde_json::from_str::<serde_json::Value>(AQL).unwrap()["results"]
             .as_array()
             .unwrap()
@@ -102,6 +113,7 @@ impl FakeArtifactory {
             statuses: HashMap::new(),
             login: ("user1".into(), "fake-pass".into()),
             seen: Vec::new(),
+            mount: mount.to_string(),
         }));
         let l = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1");
         let port = l.local_addr().unwrap().port();
@@ -113,8 +125,17 @@ impl FakeArtifactory {
             }
         });
         FakeArtifactory {
-            base: format!("http://127.0.0.1:{port}/artifactory"),
+            base: format!("http://127.0.0.1:{port}{}", mount.trim_end_matches('/')),
             state,
+        }
+    }
+
+    /// The host alone, `http://127.0.0.1:<port>` (no mount).
+    pub fn host(&self) -> String {
+        let at = self.base.find("://").map_or(0, |i| i + 3);
+        match self.base[at..].find('/') {
+            Some(i) => self.base[..at + i].to_string(),
+            None => self.base.clone(),
         }
     }
 
@@ -168,8 +189,21 @@ fn serve(mut c: TcpStream, st: &Mutex<FakeState>) {
         }
     }
     let body = String::from_utf8_lossy(&body).into_owned();
-    let path = decode(target.trim_start_matches("/artifactory/"));
-    let (status, answer) = answer(st, &method, &path, auth.as_deref(), &body);
+    let mount = lock(st).mount.clone();
+    let (status, answer) = match target.strip_prefix(mount.as_str()) {
+        Some(rest) => answer(st, &method, &decode(rest), auth.as_deref(), &body),
+        None => {
+            // Not under the API's mount: a web server's 404.
+            lock(st).seen.push(Seen {
+                method: method.clone(),
+                path: format!("outside {target}"),
+                authed: false,
+                auth_header: auth.clone(),
+                body: body.clone(),
+            });
+            (404, "<html><body>Not Found</body></html>".to_string())
+        }
+    };
     let reason = match status {
         200 => "OK",
         202 => "Accepted",
@@ -219,10 +253,27 @@ fn answer(
         ("GET", "api/system/version") => (200, VERSION.into()),
         ("POST", "api/search/aql") if s.aql_refused => (403, AQL_403.into()),
         ("POST", "api/search/aql") => {
+            // A query naming `"path":{"$match":"<repo>/*"}` gets only the
+            // files under those repositories.
+            let repos: Vec<String> = body
+                .split("\"path\":{\"$match\":\"")
+                .skip(1)
+                .filter_map(|s| s.split_once("/*\"").map(|(r, _)| r.to_string()))
+                .collect();
             let results: Vec<serde_json::Value> = if body.contains("pluck-connection-test") {
                 Vec::new()
             } else {
-                s.items.clone()
+                s.items
+                    .iter()
+                    .filter(|i| {
+                        let p = i["path"].as_str().unwrap_or("");
+                        repos.is_empty()
+                            || repos
+                                .iter()
+                                .any(|r| p == r || p.starts_with(&format!("{r}/")))
+                    })
+                    .cloned()
+                    .collect()
             };
             let n = results.len();
             (
@@ -279,6 +330,41 @@ fn answer(
                 }
                 None => (404, RESTORE_404.into()),
             }
+        }
+        // A repository's folder in the trash can: listed (uris relative to
+        // it), or looked at; a 404 when nothing from it is there.
+        ("GET", p) if p.starts_with("api/storage/auto-trashcan/") => {
+            let repo = &p["api/storage/auto-trashcan/".len()..];
+            let under: Vec<&serde_json::Value> = s
+                .items
+                .iter()
+                .filter(|i| {
+                    let p = i["path"].as_str().unwrap_or("");
+                    p == repo || p.starts_with(&format!("{repo}/"))
+                })
+                .collect();
+            if under.is_empty() {
+                return (404, RESTORE_404.into());
+            }
+            if !query.contains("list") {
+                return (200, format!(r#"{{"repo":"auto-trashcan","path":"/{repo}"}}"#));
+            }
+            let files: Vec<serde_json::Value> = under
+                .iter()
+                .map(|i| {
+                    serde_json::json!({
+                        "uri": format!("/{}", &trash_path(i)[repo.len() + 1..]),
+                        "size": i["size"],
+                        "lastModified": i["created"],
+                        "folder": false,
+                    })
+                })
+                .collect();
+            (
+                200,
+                serde_json::json!({"uri": "x", "created": "2024-03-12T10:01:13.554Z", "files": files})
+                    .to_string(),
+            )
         }
         ("GET", p) if p.starts_with("api/storage/") => {
             let t = &p["api/storage/".len()..];
@@ -337,7 +423,7 @@ pub fn source_on(
             .unwrap();
     }
     let mut a = ArtifactorySource::with_parts(Arc::new(api::Curl(curl)), store);
-    a.set_config(&fake.base, ALIAS);
+    a.set_config(&fake.base, "", ALIAS);
     (a, dir)
 }
 
@@ -373,6 +459,13 @@ fn texts(rows: &[Row]) -> Vec<String> {
             _ => panic!("artifactory rows are nodes"),
         })
         .collect()
+}
+
+/// The row whose text is `text`.
+fn named<'a>(rows: &'a [Row], text: &str) -> &'a Row {
+    rows.iter()
+        .find(|r| matches!(r, Row::Node { text: t, .. } if t == text))
+        .unwrap_or_else(|| panic!("no {text:?} row in {:?}", texts(rows)))
 }
 
 fn hint(r: &Row) -> &str {
@@ -430,7 +523,7 @@ fn status_until(a: &mut ArtifactorySource, want: &str) -> String {
 #[test]
 fn the_fixtures_read_as_trash_files_and_group_by_package_and_version() {
     let files = api::parse_aql(AQL).unwrap();
-    assert_eq!(files.len(), 11);
+    assert_eq!(files.len(), 13);
     let whl = &files[1];
     assert_eq!(
         whl.trash_path,
@@ -466,9 +559,17 @@ fn the_fixtures_read_as_trash_files_and_group_by_package_and_version() {
         [
             "xxx-xxxxxxx-auth-client",
             "xxx-xxxxxxx-billing",
-            "xxx-xxxxxxx-legacy"
+            "xxx-xxxxxxx-legacy",
+            "xxx-xxxxxxx-scheduler"
         ],
         "newest deletion first"
+    );
+    // Deleted from the prereleases repository, and going back there.
+    let pre = &packages[3].versions[0];
+    assert_eq!(pre.key.repo, "pypi-prereleases-local");
+    assert_eq!(
+        pre.files[0].0.target(),
+        "pypi-prereleases-local/xxx-xxxxxxx-scheduler/0.3.0.dev2/xxx-xxxxxxx-scheduler-0.3.0.dev2.tar.gz"
     );
     let billing = &packages[1];
     let rows: Vec<String> = billing
@@ -498,8 +599,8 @@ fn the_fixtures_read_as_trash_files_and_group_by_package_and_version() {
 
 #[test]
 fn the_storage_list_and_properties_read_as_trash_files() {
-    let files = api::parse_storage_list(STORAGE_LIST).unwrap();
-    assert_eq!(files.len(), 11, "folders skipped");
+    let files = api::parse_storage_list(STORAGE_LIST, "").unwrap();
+    assert_eq!(files.len(), 13, "folders skipped");
     let f = &files[1];
     assert_eq!(f.repo, "pypi-local");
     assert_eq!(
@@ -521,39 +622,61 @@ fn unconfigured_and_without_a_login_it_says_what_to_set() {
     };
     let fake = FakeArtifactory::start();
     let (mut a, dir) = source_on(&fake, "unset", false, curl);
-    a.set_config("", "");
+    a.set_config("", "", "");
     let rows = top(&mut a);
     assert_eq!(
         texts(&rows),
         [
-            "Set the URL and alias in Settings",
+            "Set the base URL and package prefixes in Settings",
             "Set credentials",
             "Test connection",
             "Refresh",
             "Help"
         ]
     );
-    assert!(hint(&rows[0]).contains("artifactory_url and artifactory_alias"));
+    assert!(
+        hint(&rows[0])
+            .contains("Base URL (artifactory_url) and Package prefixes (artifactory_alias)"),
+        "{}",
+        hint(&rows[0])
+    );
+    assert!(hint(&rows[0]).contains("artifactory.example.com, pypi-prereleases-local, xxx-xxxx-"));
     assert_eq!(a.activate(&rows[0]), Action::Artifactory(Op::Settings));
     assert!(hint(&rows[1]).starts_with("Enter: set credentials"));
     assert_eq!(
         a.activate(&rows[1]),
         Action::Artifactory(Op::EditCredentials)
     );
-    a.set_config(&fake.base, "");
+    a.set_config(&fake.base, "", "");
     let rows = top(&mut a);
-    assert!(hint(&rows[0]).contains("artifactory_alias"), "{rows:?}");
+    assert!(
+        hint(&rows[0]).ends_with("Package prefixes (artifactory_alias) (e.g. artifactory.example.com, pypi-prereleases-local, xxx-xxxx-)"),
+        "{rows:?}"
+    );
+    // A repository alone is not enough either.
+    a.set_config(&fake.base, "pypi-prereleases-local", "");
+    let rows = top(&mut a);
+    assert_eq!(a.activate(&rows[0]), Action::Artifactory(Op::Settings));
     // Configured but no login: nothing is asked of the server.
-    a.set_config(&fake.base, ALIAS);
+    a.set_config(&fake.base, "", ALIAS);
     let rows = top(&mut a);
     assert_eq!(texts(&rows)[0], "Set credentials");
     assert!(fake.seen().is_empty(), "{:?}", fake.seen());
-    // Help says the keys.
+    // No repository: listed as before, and a row recommends one.
+    let repo = named(&rows, "Set the repository in Settings (recommended)");
+    assert!(hint(repo).contains("artifactory_repo"), "{}", hint(repo));
+    assert_eq!(a.activate(repo), Action::Artifactory(Op::Settings));
+    assert_eq!(a.keys(repo), ["Enter open Settings"]);
+    // Help says the three settings, in order.
     let help = a.detail(HELP_ID).unwrap();
     let (t, _) = help.body.copy_text().unwrap();
+    let at = |k: &str| t.find(k).unwrap_or_else(|| panic!("{k} not in help"));
+    assert!(at("Base URL") < at("Repository") && at("Repository") < at("Package prefixes"));
     assert!(
         t.contains("artifactory_url")
+            && t.contains("artifactory_repo")
             && t.contains("artifactory_alias")
+            && t.contains("pypi-prereleases-local")
             && t.contains("Ctrl+Enter")
     );
     let _ = std::fs::remove_dir_all(dir);
@@ -573,6 +696,8 @@ fn packages_and_versions_list_from_aql_with_basic_auth_and_typing_filters() {
             "xxx-xxxxxxx-auth-client",
             "xxx-xxxxxxx-billing",
             "xxx-xxxxxxx-legacy",
+            "xxx-xxxxxxx-scheduler",
+            "Set the repository in Settings (recommended)",
             "Update credentials",
             "Test connection",
             "Refresh",
@@ -586,10 +711,15 @@ fn packages_and_versions_list_from_aql_with_basic_auth_and_typing_filters() {
         hint(&rows[1])
     );
     assert!(
-        hint(&rows[3]).starts_with("user •••••••• · "),
+        hint(named(&rows, "Update credentials")).starts_with("user •••••••• · "),
         "the user ID masked"
     );
-    assert!(hint(&rows[5]).contains("via AQL") && hint(&rows[5]).contains("1 other file under"));
+    let refresh = hint(named(&rows, "Refresh"));
+    assert!(refresh.contains("via AQL") && refresh.contains("1 other file under"));
+    assert!(
+        !refresh.contains(" · in ") && !refresh.contains("answered at"),
+        "no repository, and the URL as configured: {refresh}"
+    );
     // Every call but ping carried the fake login; AQL asked the trash can.
     let aql = fake.calls("api/search/aql");
     assert_eq!(aql.len(), 1);
@@ -827,14 +957,14 @@ fn when_aql_is_refused_the_trash_cans_file_list_and_properties_stand_in() {
         hint(refresh)
     );
     assert_eq!(fake.calls("api/storage/auto-trashcan?list").len(), 1);
-    // The properties of each alias file (9: the .asc and the other team's
+    // The properties of each alias file (11: the .asc and the other team's
     // are not asked for).
     let props = fake
         .seen()
         .into_iter()
         .filter(|s| s.path.ends_with("?properties"))
         .count();
-    assert_eq!(props, 9);
+    assert_eq!(props, 11);
     let Row::Node { child: Some(c), .. } = rows[1] else {
         panic!("billing");
     };
@@ -869,7 +999,7 @@ fn a_refused_login_and_a_dead_server_say_so_never_a_blank_list() {
             l.local_addr().unwrap().port()
         )
     };
-    a.set_config(&dead, ALIAS);
+    a.set_config(&dead, "", ALIAS);
     let rows = top(&mut a);
     let first = texts(&rows)[0].clone();
     assert!(
@@ -897,7 +1027,10 @@ fn test_connection_reports_ping_login_trash_can_and_aql() {
     let (report, _) = a.detail(TEST_ID).unwrap().body.copy_text().unwrap();
     assert_eq!(
         report,
-        "ping        OK (200)\nlogin       ok (200): Artifactory 7.104.5\ntrash can   readable (200)\nAQL         allowed (200)"
+        format!(
+            "ping        {}/api/system/ping: OK (200)\nlogin       ok (200): Artifactory 7.104.5\ntrash can   readable (200)\nAQL         allowed (200)",
+            fake.base
+        )
     );
     a.close_detail(TEST_ID);
     lock(&fake.state).aql_refused = true;
@@ -1046,5 +1179,302 @@ fn artifactory_sits_after_issei_and_before_the_menu() {
         [SourceId::Issei, SourceId::Artifactory, SourceId::Menu]
     );
     assert!(r.editor(SourceId::Artifactory).is_some());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Test connection's report, once it came (5 s at most).
+fn tested(a: &mut ArtifactorySource) -> String {
+    let w = waker();
+    a.close_detail(TEST_ID);
+    a.open_detail(TEST_ID, &w);
+    let t = Instant::now();
+    while a.test.is_none() && t.elapsed() < Duration::from_secs(5) {
+        a.visit(&[], "", &w);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    a.test.clone().expect("Test connection reported")
+}
+
+#[test]
+fn a_repository_reads_only_its_part_of_the_trash_can_and_restores_back_to_it() {
+    let Some(curl) = curl() else {
+        return;
+    };
+    let fake = FakeArtifactory::start();
+    let (mut a, dir) = source_on(&fake, "repo", true, curl);
+    a.set_config(&fake.base, " pypi-prereleases-local ", ALIAS);
+    let rows = top(&mut a);
+    assert_eq!(
+        texts(&rows),
+        [
+            "xxx-xxxxxxx-scheduler",
+            "Update credentials",
+            "Test connection",
+            "Refresh",
+            "Help"
+        ],
+        "only what was deleted from the repository, and no recommendation row"
+    );
+    let refresh = hint(named(&rows, "Refresh"));
+    assert!(
+        refresh.contains(" · in auto-trashcan/pypi-prereleases-local · "),
+        "{refresh}"
+    );
+    // The query named the repository's path in the trash can.
+    let aql = fake.calls("api/search/aql");
+    assert_eq!(aql.len(), 1);
+    assert!(
+        aql[0].body.contains(
+            r#""$and":[{"$or":[{"path":"pypi-prereleases-local"},{"path":{"$match":"pypi-prereleases-local/*"}}]},{"$or":[{"name":"#
+        ),
+        "{}",
+        aql[0].body
+    );
+    let Row::Node { child: Some(c), .. } = rows[0] else {
+        panic!("scheduler");
+    };
+    let vs = a.rows_at(&[c], 0, "");
+    assert_eq!(texts(&vs), ["0.3.0.dev2"]);
+    assert_eq!(
+        hint(&vs[0]),
+        "tar.gz · whl · deleted 2025-07-15 09:30 UTC by ci-prerelease · from pypi-prereleases-local"
+    );
+    // Restored back where it was deleted from (trash.originalRepository
+    // and trash.originalPath).
+    let w = waker();
+    a.restore(id(&vs[0]), &w);
+    a.restore(id(&vs[0]), &w);
+    let s = status_until(&mut a, "0.3.0.dev2");
+    assert_eq!(
+        s,
+        "xxx-xxxxxxx-scheduler 0.3.0.dev2: restored tar.gz · whl to pypi-prereleases-local"
+    );
+    let restores: Vec<String> = fake
+        .calls("api/trash/restore")
+        .into_iter()
+        .map(|s| s.path)
+        .collect();
+    assert_eq!(
+        restores,
+        [
+            "api/trash/restore/pypi-prereleases-local/xxx-xxxxxxx-scheduler/0.3.0.dev2/xxx-xxxxxxx-scheduler-0.3.0.dev2.tar.gz?to=pypi-prereleases-local/xxx-xxxxxxx-scheduler/0.3.0.dev2/xxx-xxxxxxx-scheduler-0.3.0.dev2.tar.gz",
+            "api/trash/restore/pypi-prereleases-local/xxx-xxxxxxx-scheduler/0.3.0.dev2/xxx_xxxxxxx_scheduler-0.3.0.dev2-py3-none-any.whl?to=pypi-prereleases-local/xxx-xxxxxxx-scheduler/0.3.0.dev2/xxx_xxxxxxx_scheduler-0.3.0.dev2-py3-none-any.whl",
+        ]
+    );
+    // Read again: nothing left from the repository.
+    settle(&mut a, &[], |a| {
+        texts(&a.rows_at(&[], 0, ""))
+            .first()
+            .is_some_and(|t| t.starts_with("(nothing"))
+    });
+    assert_eq!(
+        texts(&a.rows_at(&[], 0, ""))[0],
+        "(nothing under xxx-xxxxxxx- in auto-trashcan/pypi-prereleases-local)"
+    );
+    // Test connection looks at the repository's folder and asks AQL over it.
+    let report = tested(&mut a);
+    assert!(
+        report
+            .contains("repository  pypi-prereleases-local: nothing from it in the trash can (404"),
+        "{report}"
+    );
+    let probe = fake
+        .calls("api/search/aql")
+        .into_iter()
+        .find(|s| s.body.contains("pluck-connection-test"))
+        .unwrap();
+    assert!(
+        probe
+            .body
+            .contains(r#"{"path":{"$match":"pypi-prereleases-local/*"}}"#),
+        "{}",
+        probe.body
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn two_repositories_through_the_file_list_read_each_ones_folder_only() {
+    let Some(curl) = curl() else {
+        return;
+    };
+    let fake = FakeArtifactory::start();
+    lock(&fake.state).aql_refused = true;
+    let (mut a, dir) = source_on(&fake, "repos", true, curl);
+    // A third with nothing in the trash can holds nothing (not an error).
+    a.set_config(
+        &fake.base,
+        "pypi-prereleases-local, pypi-release,pypi-empty-local, pypi-release",
+        ALIAS,
+    );
+    let rows = top(&mut a);
+    assert_eq!(
+        texts(&rows)[..2],
+        ["xxx-xxxxxxx-billing", "xxx-xxxxxxx-scheduler"],
+        "{rows:?}"
+    );
+    let lists: Vec<String> = fake
+        .seen()
+        .into_iter()
+        .filter(|s| s.path.contains("?list"))
+        .map(|s| s.path)
+        .collect();
+    assert_eq!(
+        lists,
+        [
+            "api/storage/auto-trashcan/pypi-prereleases-local?list&deep=1&listFolders=0",
+            "api/storage/auto-trashcan/pypi-release?list&deep=1&listFolders=0",
+            "api/storage/auto-trashcan/pypi-empty-local?list&deep=1&listFolders=0",
+        ],
+        "each repository once, never the whole trash can"
+    );
+    // Billing from pypi-release only: its 2.4.0 wheel.
+    let Row::Node { child: Some(b), .. } = rows[0] else {
+        panic!("billing");
+    };
+    let vs = a.rows_at(&[b], 0, "");
+    assert_eq!(texts(&vs), ["2.4.0"]);
+    assert_eq!(
+        hint(&vs[0]),
+        "whl only (no tar.gz) · deleted 2025-10-28 09:45 UTC by ci-cleanup · from pypi-release"
+    );
+    // The scheduler's properties came (who and when), from its own folder.
+    let Row::Node { child: Some(s), .. } = rows[1] else {
+        panic!("scheduler");
+    };
+    assert!(hint(&a.rows_at(&[s], 0, "")[0]).contains("by ci-prerelease"));
+    let refresh = hint(named(&rows, "Refresh"));
+    assert!(
+        refresh.contains(
+            " · in auto-trashcan/pypi-prereleases-local, auto-trashcan/pypi-release, auto-trashcan/pypi-empty-local · "
+        ),
+        "{refresh}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_host_alone_finds_the_api_under_artifactory_and_says_which_url_it_tried() {
+    let Some(curl) = curl() else {
+        return;
+    };
+    // A JFrog Platform host: the API only under /artifactory.
+    let fake = FakeArtifactory::start_at("/artifactory/");
+    let (mut a, dir) = source_on(&fake, "host", true, curl);
+    let host = fake.host();
+    a.set_config(&host, "", ALIAS);
+    let rows = top(&mut a);
+    assert_eq!(texts(&rows)[0], "xxx-xxxxxxx-auth-client", "{rows:?}");
+    let refresh = hint(named(&rows, "Refresh"));
+    assert!(
+        refresh.contains(&format!(" · the API answered at {host}/artifactory · ")),
+        "{refresh}"
+    );
+    // The ping as typed (a 404 outside the API), then under /artifactory;
+    // the rest went there.
+    let seen = fake.seen();
+    assert_eq!(seen[0].path, "outside /api/system/ping");
+    assert_eq!(seen[1].path, "api/system/ping");
+    assert!(seen[2..].iter().all(|s| !s.path.starts_with("outside")));
+    // Found once: a second listing does not ask again.
+    a.refresh();
+    top(&mut a);
+    assert_eq!(fake.calls("outside").len(), 1);
+    assert_eq!(fake.calls("api/search/aql").len(), 2);
+    // A restore goes to the API found.
+    let Row::Node { child: Some(c), .. } = rows[0] else {
+        panic!("auth client");
+    };
+    let v = id(&a.rows_at(&[c], 0, "")[0]);
+    let w = waker();
+    a.restore(v, &w);
+    a.restore(v, &w);
+    status_until(&mut a, "0.9.2: restored");
+    assert_eq!(fake.calls("api/trash/restore").len(), 2);
+    // Test connection names both URLs and what it uses.
+    let report = tested(&mut a);
+    let lines: Vec<&str> = report.lines().collect();
+    assert!(
+        lines[0].starts_with(&format!(
+            "ping        {host}/api/system/ping: 404: not found"
+        )),
+        "{report}"
+    );
+    assert_eq!(
+        lines[1],
+        format!("ping        {host}/artifactory/api/system/ping: OK (200)")
+    );
+    assert_eq!(
+        lines[2],
+        format!(
+            "base URL    the URL as typed is not Artifactory's; using {host}/artifactory (set it \
+             as the Base URL in Settings to skip the first ping)"
+        )
+    );
+    assert!(lines[3].starts_with("login       ok (200)"), "{report}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn an_api_at_the_root_is_used_as_typed_and_never_moved() {
+    let Some(curl) = curl() else {
+        return;
+    };
+    // Artifactory served at the host's root (a reverse proxy).
+    let fake = FakeArtifactory::start_at("/");
+    let (mut a, dir) = source_on(&fake, "root", true, curl);
+    let host = fake.host();
+    assert_eq!(fake.base, host);
+    a.set_config(&format!("{host}/"), "", ALIAS);
+    let rows = top(&mut a);
+    assert_eq!(texts(&rows)[0], "xxx-xxxxxxx-auth-client", "{rows:?}");
+    assert!(!hint(named(&rows, "Refresh")).contains("answered at"));
+    assert!(fake.calls("outside").is_empty());
+    assert!(
+        !fake.seen().iter().any(|s| s.path.contains("artifactory")),
+        "/artifactory never tried"
+    );
+    let report = tested(&mut a);
+    assert!(
+        report.starts_with(&format!(
+            "ping        {host}/api/system/ping: OK (200)\nlogin       ok (200)"
+        )),
+        "{report}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn when_neither_form_answers_the_ping_it_says_to_check_the_base_url() {
+    let Some(curl) = curl() else {
+        return;
+    };
+    let fake = FakeArtifactory::start_at("/somewhere-else/");
+    let (mut a, dir) = source_on(&fake, "neither", true, curl);
+    let host = fake.host();
+    a.set_config(&host, "", ALIAS);
+    let rows = top(&mut a);
+    assert_eq!(
+        texts(&rows)[0],
+        format!(
+            "(Artifactory did not answer its ping ({host}/api/system/ping: 404: not found: \
+             <html><body>Not Found</body></html>; {host}/artifactory/api/system/ping: 404: not \
+             found: <html><body>Not Found</body></html>): check the base URL in Settings (Test \
+             connection says more))"
+        )
+    );
+    assert!(
+        fake.calls("outside").len() == 2 && fake.seen().len() == 2,
+        "nothing but the two pings: {:?}",
+        fake.seen()
+    );
+    let report = tested(&mut a);
+    assert!(
+        report.ends_with(&format!(
+            "\n\nNeither is Artifactory's ping: check the base URL in Settings › Artifactory \
+             (on a JFrog Platform host it ends in /artifactory, e.g. {host}/artifactory)."
+        )),
+        "{report}"
+    );
     let _ = std::fs::remove_dir_all(dir);
 }

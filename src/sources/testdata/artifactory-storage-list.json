@@ -162,6 +162,38 @@
       "lastModified": "2025-08-01T10:00:00.000Z",
       "folder": false,
       "sha1": "0000000000000000000000000b677732adb7be64"
+    },
+    {
+      "uri": "/pypi-prereleases-local",
+      "size": -1,
+      "lastModified": "2025-07-15T09:30:01.000Z",
+      "folder": true
+    },
+    {
+      "uri": "/pypi-prereleases-local/xxx-xxxxxxx-scheduler",
+      "size": -1,
+      "lastModified": "2025-07-15T09:30:01.000Z",
+      "folder": true
+    },
+    {
+      "uri": "/pypi-prereleases-local/xxx-xxxxxxx-scheduler/0.3.0.dev2",
+      "size": -1,
+      "lastModified": "2025-07-15T09:30:01.000Z",
+      "folder": true
+    },
+    {
+      "uri": "/pypi-prereleases-local/xxx-xxxxxxx-scheduler/0.3.0.dev2/xxx-xxxxxxx-scheduler-0.3.0.dev2.tar.gz",
+      "size": 5120,
+      "lastModified": "2025-07-15T09:30:00.000Z",
+      "folder": false,
+      "sha1": "0000000000000000000000000000000000000000"
+    },
+    {
+      "uri": "/pypi-prereleases-local/xxx-xxxxxxx-scheduler/0.3.0.dev2/xxx_xxxxxxx_scheduler-0.3.0.dev2-py3-none-any.whl",
+      "size": 4096,
+      "lastModified": "2025-07-15T09:30:01.000Z",
+      "folder": false,
+      "sha1": "0000000000000000000000000000000000000000"
     }
   ]
 }

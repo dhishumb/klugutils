@@ -1,5 +1,81 @@
 # Changelog
 
+## v3.17.4 — 2026-11-06
+
+- **Artifactory takes three settings: Base URL, Repository, Package
+  prefixes.** Settings › Artifactory lists them in that order, each with
+  an example (`artifactory.example.com`, `pypi-prereleases-local`,
+  `xxx-xxxx-`). "Alias" is now **Package prefixes**; its config key stays
+  `artifactory_alias`, so existing configs load unchanged.
+  - **Repository** (`artifactory_repo`, a comma-separated list) narrows
+    the listing to `auto-trashcan/<repo>/`. AQL matches the path
+    `<repo>` or `<repo>/*`, which a non-admin's query may need. The file
+    list asks only each repository's folder. Restores still go back
+    where each file was deleted from. With no repository set, the whole
+    trash can is listed as before, and a row says a repository is
+    recommended.
+  - **Base URL** is taken as typed, with `https://` assumed. Every call
+    is `<base>/api/…`, and a JFrog Platform host serves that under
+    `/artifactory`. So a URL that does not end in `/artifactory` is
+    pinged as typed, then with `/artifactory`, and the one Artifactory
+    answers is used (the Refresh row says so). When neither answers, the
+    listing says so with both URLs. Nothing is guessed.
+  - **Test connection** names each URL it pinged, says which base it
+    uses, suggests the `/artifactory` form when neither answered, and
+    checks each repository's folder in the trash can.
+- **Creating or rotating the recovery key seals Pluck right away.**
+  Settings › Security and `pluck recovery create | rotate` ask the
+  running daemon to seal its store key to the new recipient, using the
+  key it already holds (a new `Seal` request; the Keychain is not read
+  again). Before, Pluck stayed unsealed until the daemon restarted. The
+  status then shows "sealed to the current key". When it cannot seal
+  (Pluck not running, its store closed), it says so and names `pluck
+  store seal`.
+- **Recovery status says what is wrong and how to fix it.** "sealed to
+  an old key (or not yet); it reseals at its next start" is now one of
+  three lines, each ending with the product's seal command (`pluck
+  store seal`, `kludge db seal`, `issei store seal`, `ply store seal`,
+  `ermine store seal`):
+  - "not sealed yet" when there is no sealed key;
+  - "sealed to an older key" when the status names the old one;
+  - "not sealed to the current key" when it cannot tell.
+- **A run from Pluck lands in the Ply window you already have open.**
+  The picker lists each session with a window open first, most recently
+  used first, twice: "<session> · new pane here" (`ply run --split
+  right`, beside its focused pane, the default) and "<session> · new
+  tab". Choices that will open a window say "opens a new window". A
+  remembered place wins only while its session has a window open.
+  Otherwise the default is the open window's new pane, not a new
+  session. When Ply refuses the split (the focused pane is floating),
+  the run goes to a new tab of the same session instead, and the log
+  says so. A new pane is kept as `ply-pane:<session>`; older
+  `run_places` values still load.
+- **Go to the running one (Ply 3.2.0).** `Ctrl+g` on a Running in Ply
+  row, or its detail, runs `ply focus-pane <pane> --session <s> --title
+  <t>`. That makes the pane's tab active and raises its window. When
+  you launch the same project, env and mode again, the picker's first,
+  highlighted choice is "Go to the running one (<session> · tab N ·
+  pane M)". If Ply refuses, its reason shows in the row's detail, and
+  "no such pane" marks the row ended. Older Ply behaves as before.
+- **Issei 2.0.7's run output.** When Issei put back the backup an
+  earlier run left, the `.env` line says ", the backup run <N> left was
+  put back first". The new `.env` refusals (another launch holds it, a
+  backup nobody claims, a backup that could not be put back) show in
+  full as the run's error. The new "no .venv" pre-flight warning offers
+  `Ctrl+Enter` to launch with `--force`, like the other warnings. Older
+  Issei shows exactly what it did before.
+- **Scratch daemons leave Ply alone.** An isolated daemon
+  (`PLUCK_ISOLATED`, the tests') no longer lists or reaps Ply sessions
+  at start. Its `ply ls` could reach the user's own Ply, or start a
+  daemon of its own. The end-to-end tests now give every daemon and
+  client a scratch recovery key file and Ply runtime and state dirs.
+- **docs/upgrade-all.md** says which Keychain prompts have Always Allow.
+  "Change Certificate Trust Settings" takes only your password, and
+  "Keychain wants to unlock" has only OK. After a plain Allow, run
+  `<product> store unlock` (`kludge db unlock` for Kludge). Afterwards,
+  run the seal command of any product `pluck recovery status` shows as
+  not sealed.
+
 ## v3.17.3 — 2026-11-05
 
 - **Issei's doctor says how it read Kludge.** Issei 2.0.6 reads Kludge

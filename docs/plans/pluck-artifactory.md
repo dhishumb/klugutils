@@ -213,3 +213,91 @@ Settings), naming what is missing. No login: `Set credentials` first
   (both are handled), and whether a restore over an existing file
   answers 409 (Pluck checks first and never tries).
 - The exact text of a real 403 to AQL; any 4xx falls back.
+
+## 3.17.4: three settings, the repository among them
+
+"the artifactory view needs three entries. the base url, then the
+repository and then package prefixes. for example url is
+artifactor.xyz.com repository is pypi-prereleases-local, package prefix
+is xxx-xxxx." (the user, 2026-11-06)
+
+### Decisions
+
+1. **Three settings, in that order.** Settings › Artifactory: **Base
+   URL** (`artifactory_url`), **Repository** (`artifactory_repo`, new),
+   **Package prefixes** (the label only; the key stays
+   `artifactory_alias`, so a 3.15 config loads unchanged). Each field's
+   hint is an example; the note under them gives all three. Repository
+   and prefixes are comma-separated lists, trimmed (`api::repos`: each
+   repository's `/`s too, no repeats).
+2. **The base URL as typed.** `api::normalize_base`: trimmed, no
+   trailing `/`, `https://` when it names no scheme (config.json says so
+   after). Every call is `<base>/api/...` (`api::url`), and on a JFrog
+   Platform host the REST API lives under `/artifactory`, so a bare host
+   would 404. Appending `/artifactory` unasked would be wrong on an
+   instance served at the root (a reverse proxy), so neither is
+   guessed: a base not ending in `/artifactory` is pinged as typed and,
+   when that is not Artifactory's answer (`OK`, or a 401/403 from an
+   instance that wants a login even for ping; a 404, or a page that is
+   not `OK`, is not), as `<base>/artifactory` (`api::resolve`). The one
+   that answers is used and kept for that URL (the Refresh row says
+   `the API answered at …`); neither: the listing fails with both URLs
+   and what each said, and nothing else is asked. A dead host is not
+   pinged twice. Test connection prints a `ping` line per URL tried,
+   `base URL  … using <base>/artifactory` when it moved, and, when
+   neither answered, "check the base URL … e.g. `<host>/artifactory`".
+3. **The repository narrows the listing.** With repositories set, only
+   `auto-trashcan/<repo>/` is read: the AQL find becomes
+   `"$and":[{"$or":[{"path":"<repo>"},{"path":{"$match":"<repo>/*"}},…]},
+   {"$or":[names…]}]` (a non-admin's AQL may need the path named, which
+   is probably why the work account needs this); the fallback lists each
+   `api/storage/auto-trashcan/<repo>?list&deep=1&listFolders=0` (its
+   `uri`s relative to that folder) and never the whole trash can. A
+   repository's folder that 404s, in a trash can that is there, holds
+   nothing; a missing trash can is still the error. Whatever comes back
+   from outside those folders is dropped. Restores still go to
+   `trash.originalRepository`/`trash.originalPath`. Test connection adds
+   a `repository` line for each (its folder in the trash can) and asks
+   AQL over the same paths.
+4. **No repository: as before**, with a row "Set the repository in
+   Settings (recommended)" (Enter opens Settings). A missing URL or
+   prefixes still blocks the listing ("Set the base URL and package
+   prefixes in Settings").
+
+### Files
+
+- `src/config.rs` (`artifactory_repo`, `normalize_base` applied),
+  `src/settings.rs` (the three fields), `src/app.rs` (`set_config`).
+- `src/sources/artifactory/api.rs`: `normalize_base`, `repos`,
+  `needs_resolving`, `resolve`/`Resolved`, `aql_find`, `aql_query`'s
+  repositories, `in_repos`, `file_list`, `parse_storage_list`'s folder,
+  `test`'s ping and repository lines.
+- `src/sources/artifactory/mod.rs`: `set_config(url, repo, alias)`, the
+  base found (`base`), the recommendation row, Help, the module docs.
+- Fixtures: `artifactory-aql.json` and `artifactory-storage-list.json`
+  gain `xxx-xxxxxxx-scheduler 0.3.0.dev2` (sdist and wheel) deleted from
+  `pypi-prereleases-local`.
+
+### Tests
+
+- `config`: the round trip and trimming, a host alone getting
+  `https://`, a 3.15 config loading.
+- `api`: `normalize_base`, `repos`, `in_repos`, the AQL query with one
+  and two repositories (and that its find is JSON), a repository's file
+  list, `resolve` (as typed, moved, neither, a dead host, a base already
+  ending in `/artifactory`).
+- `artifactory::tests` on the fake (now served under `/artifactory/`,
+  `/` or elsewhere): a repository through AQL and its restore; two
+  repositories and an empty one through the file list; a host alone
+  finding `/artifactory` (and not asking again, restoring there, Test
+  connection's lines); an API at the root used as typed; neither
+  answering.
+
+### Not verified (no real Artifactory)
+
+- How the user's instance answers a bare host's `api/system/ping`
+  (assumed a 404 or the Platform UI's page; either moves to
+  `/artifactory`).
+- Whether AQL's `$match` on `path` reaches deep paths (`<repo>/*` for
+  `<repo>/a/b`); the fake assumes it does, and the results are filtered
+  by folder either way.

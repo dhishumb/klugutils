@@ -61,13 +61,21 @@ pub struct Config {
     /// nvm's node, Homebrew, `/usr/local/bin`) before the daemon's own,
     /// which under launchd is only `/usr/bin:/bin:/usr/sbin:/sbin`.
     pub issei_path: String,
-    /// Artifactory's base URL (3.15.0), e.g.
+    /// Artifactory's base URL (3.15.0), e.g. `artifactory.example.com` or
     /// `https://artifactory.example.com/artifactory`; empty: the
-    /// Artifactory source says to set it. Trailing `/` dropped.
+    /// Artifactory source says to set it. `https://` is added when it
+    /// names no scheme (3.17.4), a trailing `/` dropped; `/artifactory`
+    /// is never added here (the source asks the server, `api::resolve`).
     pub artifactory_url: String,
-    /// The package-name prefix the Artifactory source lists from the trash
-    /// can (`xxx-xxxxxxx-`); a comma-separated list for more than one.
-    /// `-`, `_` and `.` count as the same, case is ignored.
+    /// The repositories the Artifactory source looks in (3.17.4): the
+    /// repository keys files were deleted from (`pypi-prereleases-local`),
+    /// a comma-separated list for more than one; only
+    /// `auto-trashcan/<repo>/` is read. Empty: the whole trash can.
+    pub artifactory_repo: String,
+    /// The package-name prefixes the Artifactory source lists from the
+    /// trash can (`xxx-xxxxxxx-`; Settings calls them Package prefixes); a
+    /// comma-separated list for more than one. `-`, `_` and `.` count as
+    /// the same, case is ignored.
     pub artifactory_alias: String,
     /// Opens the panel straight into the Artifactory source. Empty (the
     /// default) means off, and a blank value stays blank.
@@ -146,6 +154,7 @@ impl Default for Config {
             issei_hotkey: String::new(),
             issei_path: String::new(),
             artifactory_url: String::new(),
+            artifactory_repo: String::new(),
             artifactory_alias: String::new(),
             artifactory_hotkey: String::new(),
             containers_show_all: false,
@@ -356,11 +365,9 @@ impl Config {
         self.kludge_profile = self.kludge_profile.trim().to_string();
         self.kludge_import_collection = self.kludge_import_collection.trim().to_string();
         self.issei_path = self.issei_path.trim().to_string();
-        self.artifactory_url = self
-            .artifactory_url
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
+        self.artifactory_url =
+            crate::sources::artifactory::api::normalize_base(&self.artifactory_url);
+        self.artifactory_repo = self.artifactory_repo.trim().to_string();
         self.artifactory_alias = self.artifactory_alias.trim().to_string();
         let term = self.terminal.trim().to_lowercase();
         self.terminal = if crate::terminal::CONFIG_VALUES.contains(&term.as_str()) {
@@ -478,15 +485,17 @@ mod tests {
         assert_eq!(
             (
                 cfg.artifactory_url.as_str(),
+                cfg.artifactory_repo.as_str(),
                 cfg.artifactory_alias.as_str(),
                 cfg.artifactory_hotkey.as_str()
             ),
-            ("", "", ""),
+            ("", "", "", ""),
             "missing → unset, and the hotkey off"
         );
         assert!(!rewrite);
         let (set, rewrite) = parse(
             r#"{"artifactory_url": " https://artifactory.example.com/artifactory/ ",
+                "artifactory_repo": " pypi-prereleases-local, pypi-local ",
                 "artifactory_alias": " xxx-xxxxxxx-, yyy- ", "artifactory_hotkey": "Ctrl+Shift+a"}"#,
         )
         .unwrap();
@@ -494,9 +503,47 @@ mod tests {
             set.artifactory_url,
             "https://artifactory.example.com/artifactory"
         );
+        assert_eq!(set.artifactory_repo, "pypi-prereleases-local, pypi-local");
         assert_eq!(set.artifactory_alias, "xxx-xxxxxxx-, yyy-");
         assert_eq!(set.artifactory_hotkey, "Ctrl+Shift+a");
         assert!(rewrite, "trimmed: config.json says what is in effect");
+        // Saved and read back, the three keep their values.
+        let json = serde_json::to_string(&set).unwrap();
+        let (back, rewrite) = parse(&json).unwrap();
+        assert_eq!(
+            (
+                back.artifactory_url.as_str(),
+                back.artifactory_repo.as_str(),
+                back.artifactory_alias.as_str()
+            ),
+            (
+                "https://artifactory.example.com/artifactory",
+                "pypi-prereleases-local, pypi-local",
+                "xxx-xxxxxxx-, yyy-"
+            )
+        );
+        assert!(!rewrite, "nothing left to trim");
+    }
+
+    #[test]
+    fn an_artifactory_host_alone_gets_https_and_keeps_its_path() {
+        // As the user typed it: a host only.
+        let (cfg, rewrite) = parse(
+            r#"{"artifactory_url": "artifactor.xyz.com", "artifactory_repo": "pypi-prereleases-local",
+                "artifactory_alias": "xxx-xxxx"}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.artifactory_url, "https://artifactor.xyz.com");
+        assert!(rewrite, "config.json says the https:// in effect");
+        // A config from 3.15 (no repository) still loads, unchanged.
+        let (old, rewrite) = parse(
+            r#"{"artifactory_url": "https://a.example.com/artifactory", "artifactory_alias": "xxx-"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.artifactory_url, "https://a.example.com/artifactory");
+        assert_eq!(old.artifactory_repo, "");
+        assert_eq!(old.artifactory_alias, "xxx-");
+        assert!(!rewrite);
     }
 
     #[test]

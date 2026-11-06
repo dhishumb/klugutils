@@ -68,6 +68,10 @@ pub enum Request {
     /// `pluck doctor` (3.17.0): the daemon's store key and counts, as
     /// `Text`; never key material or data.
     Doctor,
+    /// Seal the daemon's store key to `recovery.pub` now (3.17.4: a
+    /// recovery key was just made or rotated), with the key it holds;
+    /// `Text` says how it went, `Error` why not. Nothing secret crosses.
+    Seal,
     Quit,
 }
 
@@ -340,6 +344,11 @@ fn handle(req: Request) -> Response {
         }
         Request::DoctorKludge => Response::Text(crate::sources::kludge::doctor::daemon_report()),
         Request::Doctor => Response::Text(crate::storecli::daemon_doctor()),
+        // The key resolved at start (`crypto::init`): no Keychain read.
+        Request::Seal => match crate::recovery::seal_held(crate::crypto::state().key().as_ref()) {
+            Ok(line) => Response::Text(line),
+            Err(e) => Response::Error(e),
+        },
         // Answered (and flushed) by the connection handler before exiting.
         Request::Quit => Response::Ok,
     }
@@ -659,6 +668,7 @@ fn request_name(req: &Request) -> &'static str {
         Request::MigrateSecrets => "migrate secrets",
         Request::DoctorKludge => "doctor kludge",
         Request::Doctor => "doctor",
+        Request::Seal => "seal",
         Request::Quit => "quit",
     }
 }
@@ -731,6 +741,7 @@ mod tests {
             Request::MigrateSecrets,
             Request::DoctorKludge,
             Request::Doctor,
+            Request::Seal,
             Request::Quit,
         ] {
             round_trip(&req);

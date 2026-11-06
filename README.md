@@ -124,12 +124,17 @@ short-lived clients that talk to it over a private Unix socket
   copies the real value; values go to Issei on stdin, never on a command
   line), **Run** (your saved profiles, then each project's launches in
   each env and mode: with Ply 2.7.0, `Enter` asks **where should this
-  run?** (the Ply sessions in the project's root, your other sessions,
-  a new session named after the project, or here in Pluck; the place
-  you picked last is highlighted, so `Enter` twice launches there): a
-  launch in Ply gets a new tab, and a **Running in Ply** row at the top
-  of Run, where `Ctrl+k` closes its pane through Ply (SIGHUP, so Issei
-  puts the `.env` files back). Here in Pluck, it is a run view that
+  run?** (first a new pane or a new tab in each Ply window already
+  open, the default a new pane beside the focused one; then the Ply
+  sessions in the project's root, your other sessions, a new session
+  named after the project, or here in Pluck; a choice that opens a new
+  window says so; the place you picked last is highlighted while its
+  window is open, so `Enter` twice launches there): a launch in Ply gets
+  a **Running in Ply** row at the top of Run, where `Ctrl+k` closes its
+  pane through Ply (SIGHUP, so Issei puts the `.env` files back) and,
+  with Ply 3.2.0, `Ctrl+g` goes to it (its tab, its window raised); the
+  picker of a launch already running there starts with **Go to the
+  running one**. Here in Pluck, it is a run view that
   keeps going when you leave it or hide the panel; the row says `running
   3 m · 3 up`, `stopped` or `failed`; `Ctrl+k` stops it with one SIGTERM,
   so Issei stops the apps and puts the `.env` files back; prod asks for a
@@ -154,9 +159,11 @@ short-lived clients that talk to it over a private Unix socket
   issei died left behind (only those runs, by id).
   An older Issei's levels say `needs a newer Issei (1.4.0 or later)`.
 - **Artifactory** — the last launcher entry lists what was deleted into
-  Artifactory's trash can under your alias (`artifactory_alias`, e.g.
-  `xxx-xxxxxxx-`; `-`, `_` and `.` count as the same, so an sdist and
-  its wheel pair up): one row per package with its count of deleted
+  Artifactory's trash can under your package prefixes (`artifactory_alias`,
+  e.g. `xxx-xxxx-`; `-`, `_` and `.` count as the same, so an sdist and
+  its wheel pair up), from the repository you name (`artifactory_repo`,
+  e.g. `pypi-prereleases-local`: only `auto-trashcan/<repo>/` is read,
+  which a login that is not an admin may need): one row per package with its count of deleted
   versions and the newest deletion, then its versions, newest deletion
   first, each with its files (`tar.gz · whl`, or which one is missing),
   when and by whom it was deleted and its repo. `Enter` shows each
@@ -170,9 +177,14 @@ short-lived clients that talk to it over a private Unix socket
   kept encrypted in `~/.pluck/artifactory.json`, never logged and never
   on a command line (Pluck runs `/usr/bin/curl` with its config on
   stdin). **Test connection** checks the server, the login, the trash
-  can and AQL; when your instance refuses AQL, Pluck lists the trash
-  can's files instead. Set `artifactory_url` and `artifactory_alias` in
-  Settings › Artifactory.
+  can and AQL, and names each URL it tried; when your instance refuses
+  AQL, Pluck lists the trash can's files instead. Set three things in
+  Settings › Artifactory, in this order: **Base URL** (`artifactory_url`,
+  e.g. `artifactory.example.com`; `https://` is assumed, and a URL that
+  does not end in `/artifactory` is tried as typed, then with
+  `/artifactory`, where a JFrog Platform host keeps the API),
+  **Repository** (`artifactory_repo`) and **Package prefixes**
+  (`artifactory_alias`); the last two take a comma-separated list.
 - **Hidden until you reveal** — tokens, auth headers and cookies in a
   response, a request's secrets and your clipboard Secrets show as
   `••••••••abcd` until `Ctrl+e`; `Ctrl+c` copies the real value, and
@@ -341,7 +353,7 @@ command line.
 | `Enter` · `Ctrl+c` · `Ctrl+e` · `Ctrl+n` · `Ctrl+Backspace` | Issei, Env › a key | Edit its value · copy the value · reveal or hide the project's values · new key · delete (press twice) |
 | `Enter` · `Ctrl+Enter` · `Ctrl+o` · `Ctrl+p` | Issei, Run › a profile or a launch | Pick where it runs (Ply 2.7.0), or launch it in the panel (prod: press twice) · launch with `--force` after pre-flight warnings · its last run · a one-off env policy for the next launch |
 | `Enter` | Issei, Where should this run? | Run it there (prod: press twice); type a name for a new Ply session |
-| `Enter` · `Ctrl+k` | Issei, Run › Running in Ply | Where it runs · stop it through Ply (SIGHUP; Issei puts the `.env` back) |
+| `Enter` · `Ctrl+g` · `Ctrl+k` | Issei, Run › Running in Ply | Where it runs · go to its pane (Ply 3.2.0) · stop it through Ply (SIGHUP; Issei puts the `.env` back) |
 | `Enter` · `Ctrl+Enter` · `Ctrl+c` | Issei, a story | `story show` · `story prep` in the panel · copy its URL |
 | `Enter` · `Ctrl+Enter` | Artifactory, a deleted version (or its detail) | Its files: original path, size, deleted time · restore that version only (press twice within 3 s) |
 | `Enter` | Artifactory, Update credentials | Your user ID, then your password or API key, in the search field |
@@ -359,8 +371,8 @@ Open **Pluck** from Spotlight or Finder, run `pluck settings`, or press
 General (launch at login, paste on select, trim line breaks), Capture
 (history size, text and image caps, skip password-manager copies,
 pause), Hotkeys, Containers (show stopped containers, the terminal a
-shell opens in), Kludge (the profile), Artifactory (the URL and the
-alias), Appearance (theme, colours, panel width and rows),
+shell opens in), Kludge (the profile), Artifactory (the base URL, the
+repository and the package prefixes), Appearance (theme, colours, panel width and rows),
 Daemon (status, Restart, Quit, Open log), About. Every change applies to
 the running daemon at once.
 
@@ -411,7 +423,8 @@ it is protected: `docs/security.md`.
 ### A new Mac, a lost Keychain
 
 ```bash
-pluck recovery create            # once: prints a recovery key to keep offline
+pluck recovery create            # once: prints a recovery key to keep offline;
+                                 # the running daemon seals Pluck's key to it at once
 pluck store export ~/pluck.export   # asks a passphrase twice (12+ characters)
 # on the new Mac, after installing Pluck:
 pluck daemon stop
