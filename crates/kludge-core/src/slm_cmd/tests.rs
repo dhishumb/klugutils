@@ -101,6 +101,9 @@ fn args(holdout: usize, max_chars: usize) -> DatasetArgs {
         emit_prompts: None,
         from_releases: true,
         catch_releases: super::dataset_pr::CATCH_RELEASES,
+        catch_commits: super::dataset_pr::CATCH_COMMITS,
+        ranges: super::dataset_pr::RANGES_PER_REPO,
+        max_items: super::dataset_pr::MAX_ITEMS_PER_REPO,
         eval_ranges: None,
     }
 }

@@ -53,7 +53,7 @@ pub(crate) use eval::EvalArgs;
 pub(crate) const VERBS: &[(&str, &str)] = &[
     (
         "dataset",
-        "kludge slm dataset (--repo <root>... | --all) [--since <date>] [--author <email>] [--holdout 30] [--max-chars 12000] [--seed 7] [--json]\n  kludge slm dataset --set chat [--n 400] [--guides <file>] [--tools-train <file>] [--absent-train <file>] [--no-refuse-answerable | --refuse-answerable] [--gold <file>] [--emit-prompts <file>] [--seed 7] [--json]\n  kludge slm dataset --set pr (--repo <root>... | --all) [--holdout 20] [--no-releases] [--catch-releases 3] [--eval-ranges <file>] [--gold <file>] [--emit-prompts <file>] [--seed 7] [--json]",
+        "kludge slm dataset (--repo <root>... | --all) [--since <date>] [--author <email>] [--holdout 30] [--max-chars 12000] [--seed 7] [--json]\n  kludge slm dataset --set chat [--n 400] [--guides <file>] [--tools-train <file>] [--absent-train <file>] [--no-refuse-answerable | --refuse-answerable] [--gold <file>] [--emit-prompts <file>] [--seed 7] [--json]\n  kludge slm dataset --set pr (--repo <root>... | --all) [--holdout 20] [--no-releases] [--ranges 400] [--max-items 150] [--catch-releases 3] [--catch-commits 40] [--eval-ranges <file>] [--gold <file>] [--emit-prompts <file>] [--seed 7] [--json]",
     ),
     (
         "eval",

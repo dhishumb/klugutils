@@ -485,21 +485,29 @@ and spacing of named keys; a letter keeps its case (`G` is not `g`), and
 the history of your repos, built with the Git tab's own prompt builders:
 
 ```sh
-kludge slm dataset --set pr --all --emit-prompts pr-prompts.jsonl   # release + 3-15 commit ranges
+kludge slm dataset --set pr --all --emit-prompts pr-prompts.jsonl   # release + 1-15 commit ranges
 kludge slm dataset --set pr --all --gold pr-gold.jsonl              # the targets filled
 kludge slm eval --set pr --agent local --agent copilot --agent reference --gold pr-gold.jsonl
 ```
 
 - Release ranges (`vPREV..vX`) take `CHANGELOG.md`'s `## [X.Y.Z]` section
   as the description target (masked); commit ranges take gold.
+- Commit ranges are `--ranges` (400) seeded windows a repo of 1 to 15
+  first-parent commits, mostly 1-3 (a single commit is a small PR); a
+  repeated commit set and a change of only docs, CHANGELOGs or lockfiles
+  are dropped, and a repo stops once its small and mid ranges give
+  `--max-items` (150) items. The manifest's `per_repo` counts what each
+  repo's candidates became.
 - Each range is bucketed: small (<= 150 changed lines), mid (<=
   `max_change_lines`), large (routing examples only, `large.jsonl`). The
   eval holds `--holdout` (20) small and 20 mid ranges per kind, newest
   first across the repos; no train range shares a commit with one.
   `eval-ranges.jsonl` pins them (`--eval-ranges` on the next build).
 - `eval --set pr` reports per agent and bucket the share of drafts with no
-  ungrounded file or identifier, and the catch rate: a later commit that
-  says `fix` and changes lines the range wrote is a catch when the review
+  ungrounded file or identifier, and the catch rate: a later commit (within
+  `--catch-releases` (3) releases or `--catch-commits` (40) commits,
+  whichever reaches further) that says `fix` and changes code lines the
+  range wrote is a catch when the review
   names that file and the fix. `reference` is the gold answer, rated blind
   next to the models.
 

@@ -110,7 +110,7 @@ fn items_from_ranges(
 ) -> Result<Vec<EvalItem>, String> {
     let max = env.config.router.local.max_change_lines;
     let ranges = dataset_pr::read_ranges(text, file)?;
-    let mut fixes: HashMap<PathBuf, (Vec<dataset_pr::Fix>, Vec<i64>)> = HashMap::new();
+    let mut fixes: HashMap<PathBuf, (Vec<dataset_pr::Fix>, Vec<i64>, Vec<i64>)> = HashMap::new();
     let mut out = Vec::new();
     for r in ranges {
         if !fixes.contains_key(&r.repo) {
@@ -119,10 +119,17 @@ fn items_from_ranges(
                 .into_iter()
                 .map(|t| t.2)
                 .collect();
-            fixes.insert(r.repo.clone(), (f, t));
+            let c = dataset_pr::commit_times(&r.repo)?;
+            fixes.insert(r.repo.clone(), (f, t, c));
         }
-        let (f, t) = &fixes[&r.repo];
-        let catches = dataset_pr::find_catches(&r, f, t, catch_releases);
+        let (f, t, c) = &fixes[&r.repo];
+        let window = dataset_pr::CatchWindow {
+            tag_times: t,
+            releases: catch_releases,
+            commit_times: c,
+            commits: dataset_pr::CATCH_COMMITS,
+        };
+        let catches = dataset_pr::find_catches(&r, f, &window);
         let Some(items) = dataset_pr::items_of(&env.rt, &r, max)? else {
             continue;
         };

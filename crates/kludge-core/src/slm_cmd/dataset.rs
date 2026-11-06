@@ -74,6 +74,15 @@ pub(crate) struct DatasetArgs {
     /// `--set pr --catch-releases 3`: how many releases after a range its
     /// later fix commits are looked for in.
     pub catch_releases: usize,
+    /// `--set pr --catch-commits 40`: how many first-parent commits after a
+    /// range its later fix commits are looked for in (the longer window of
+    /// the two counts).
+    pub catch_commits: usize,
+    /// `--set pr --ranges 400`: commit-range candidates cut per repo.
+    pub ranges: usize,
+    /// `--set pr --max-items 150`: small and mid commit-range items kept
+    /// per repo (two a range); the rest of its candidates are not built.
+    pub max_items: usize,
     /// `--set pr --eval-ranges <file>`: the eval ranges pinned (a dataset's
     /// `eval-ranges.jsonl`, `docs/slm/pr-eval-ranges.jsonl`).
     pub eval_ranges: Option<PathBuf>,
@@ -113,6 +122,9 @@ pub(super) fn parse(a: &mut Args) -> Result<DatasetArgs, Usage> {
         emit_prompts: a.value(&["--emit-prompts"])?.map(PathBuf::from),
         from_releases: !a.flag(&["--no-releases"]),
         catch_releases: a.number(&["--catch-releases"], super::dataset_pr::CATCH_RELEASES)?,
+        catch_commits: a.number(&["--catch-commits"], super::dataset_pr::CATCH_COMMITS)?,
+        ranges: a.number(&["--ranges"], super::dataset_pr::RANGES_PER_REPO)?,
+        max_items: a.number(&["--max-items"], super::dataset_pr::MAX_ITEMS_PER_REPO)?,
         eval_ranges: a.value(&["--eval-ranges"])?.map(PathBuf::from),
         n: a.number(&["--n", "-n"], 400)?,
         guides: a.value(&["--guides"])?.map(PathBuf::from),

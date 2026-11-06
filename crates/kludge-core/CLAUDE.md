@@ -2399,15 +2399,24 @@ also checks each code source's `root` and its place after `ref`); `kludge_storag
       question (`sets::all_eval_questions`: chat, tools, absent).
     - `dataset_pr.rs` (`--set pr`): `release_ranges` (`release_pairs` of
       `version_tags`; target `changelog_section` at the tag, masked),
-      `commit_ranges` (`cut_ranges`, first-parent), `items_of` (both kinds
+      `commit_ranges` (`cut_ranges`: `--ranges` (400) seeded windows of
+      1-15 first-parent commits a repo, the lengths weighted to 1-3 by
+      `LEN_WEIGHTS`; built in that order, a repeated commit set `dup`, a
+      docs / CHANGELOG / lockfile-only one `docs_only` (`is_docs_path`),
+      until the repo's small + mid ranges give `--max-items` (150) items,
+      two a range; the manifest's `per_repo` / `commit_candidates` count
+      each), `items_of` (both kinds
       through `draft_prompt::{pr_gather, pr_description_prompt,
       pr_comment_user_prompt}`, masked; `change_size` / `size_bucket`),
       `choose_eval` (per bucket the newest, round-robin by repo, no shared
       commit; `--eval-ranges` pins them), train minus overlapping ranges,
-      large -> `large.jsonl`; catches: `fixes` (subjects with `fix`, the
-      blamed writers of every old-side hunk, `old_hunks` /
-      `hunk_function` / `blame_commits`) -> `find_catches` (after the
-      head, within `--catch-releases` tags); `--emit-prompts` / `--gold`
+      large -> `large.jsonl`; catches (small and mid ranges only): `fixes`
+      (subjects with `fix`, the blamed writers of every old-side hunk
+      outside docs / secret files, `old_hunks` / `hunk_function` /
+      `blame_commits`) -> `find_catches` (after the head, within the
+      longer `CatchWindow` half: `--catch-releases` (3) tags or
+      `--catch-commits` (40) first-parent commits; the summary counts eval
+      and train reviews with one); `--emit-prompts` / `--gold`
       (refused when `pr_grounded`). Files: `train`, `valid`, `eval`
       (range, bucket, catches, reference), `eval-ranges`, `large`,
       `manifest`.

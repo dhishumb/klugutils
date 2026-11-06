@@ -513,6 +513,12 @@ fn the_v4_flags_parse() {
         "--no-releases",
         "--catch-releases",
         "2",
+        "--catch-commits",
+        "9",
+        "--ranges",
+        "50",
+        "--max-items",
+        "12",
         "--eval-ranges",
         "e",
     ]))
@@ -521,10 +527,26 @@ fn the_v4_flags_parse() {
         panic!()
     };
     assert_eq!(
-        (d.holdout, d.from_releases, d.catch_releases),
-        (dataset_pr::EVAL_PER_BUCKET, false, 2)
+        (
+            d.holdout,
+            d.from_releases,
+            d.catch_releases,
+            d.catch_commits,
+            d.ranges,
+            d.max_items
+        ),
+        (dataset_pr::EVAL_PER_BUCKET, false, 2, 9, 50, 12)
     );
     assert_eq!(d.eval_ranges, Some("e".into()));
+    let (cmd, _) = super::parse_verb(&s(&["dataset", "--set", "pr", "--repo", "r"])).unwrap();
+    let super::Cmd::Dataset(d) = cmd else {
+        panic!()
+    };
+    assert_eq!(
+        (d.catch_commits, d.ranges, d.max_items),
+        (40, 400, 150),
+        "the defaults"
+    );
     for set in ["chat", "tools", "absent", "tests", "pr", "commits"] {
         assert!(
             super::parse_verb(&s(&["eval", "--set", set, "--agent", "a", "--gold", "g"])).is_ok(),
@@ -969,17 +991,69 @@ fn the_pr_helpers() {
         Some("- old")
     );
     assert_eq!(dataset_pr::changelog_section(log, "1.0.0"), None);
-    // Ranges are consecutive, 3..=15 long, seeded.
-    let r = dataset_pr::cut_ranges(100, 7, "repo");
-    assert_eq!(r, dataset_pr::cut_ranges(100, 7, "repo"));
-    assert_ne!(r, dataset_pr::cut_ranges(100, 8, "repo"));
-    let mut next = 0;
-    for (a, b) in &r {
-        assert_eq!(*a, next);
-        assert!((3..=15).contains(&(b - a + 1)) || *b == 99, "{a}..{b}");
-        next = b + 1;
+    // Docs, CHANGELOGs and lockfiles are not review material on their own.
+    for p in [
+        "CHANGELOG.md",
+        "README.md",
+        "docs/guides/git.md",
+        "crates/x/docs/notes.txt",
+        "Cargo.lock",
+        "web/package-lock.json",
+        "LICENSE-MIT",
+        "docs/slm/chat-eval.jsonl",
+    ] {
+        assert!(dataset_pr::is_docs_path(p), "{p}");
     }
-    assert!(dataset_pr::cut_ranges(2, 7, "x").is_empty());
+    for p in [
+        "src/app.rs",
+        "src/readme_parser.rs",
+        "Cargo.toml",
+        "scripts/install.sh",
+    ] {
+        assert!(!dataset_pr::is_docs_path(p), "{p}");
+    }
+    assert!(dataset_pr::docs_only(&["CHANGELOG.md", "Cargo.lock"]));
+    assert!(!dataset_pr::docs_only(&["CHANGELOG.md", "src/app.rs"]));
+    assert!(!dataset_pr::docs_only::<&str>(&[]));
+}
+
+/// The commit-range lengths are seeded (the same seed and salt: the same
+/// windows; another: others), 1..=15 long, weighted to 1-3 commits, every
+/// window inside the history; a history shorter than a length clips it.
+#[test]
+fn commit_range_lengths_are_seeded_and_mostly_small() {
+    let r = dataset_pr::cut_ranges(500, 2000, 7, "repo");
+    assert_eq!(r.len(), 2000);
+    assert_eq!(r, dataset_pr::cut_ranges(500, 2000, 7, "repo"));
+    assert_ne!(r, dataset_pr::cut_ranges(500, 2000, 8, "repo"));
+    assert_ne!(r, dataset_pr::cut_ranges(500, 2000, 7, "other"));
+    let mut by_len = [0usize; 16];
+    for (a, b) in &r {
+        assert!(a <= b && *b < 500, "{a}..{b}");
+        let len = b - a + 1;
+        assert!((1..=dataset_pr::MAX_COMMITS).contains(&len), "{len}");
+        by_len[len] += 1;
+    }
+    let small: usize = by_len[1..=3].iter().sum();
+    // 64 in 100 by the weights; 2000 draws land well inside 55..75.
+    assert!((1100..=1500).contains(&small), "{by_len:?}");
+    assert!(by_len[1] > by_len[2] && by_len[2] > by_len[3] && by_len[3] > by_len[8]);
+    assert!(
+        by_len[1..=15].iter().all(|n| *n > 0),
+        "every length drawn: {by_len:?}"
+    );
+    // Starts spread over the history.
+    assert!(r.iter().any(|(a, _)| *a < 50) && r.iter().any(|(_, b)| *b > 450));
+    // A short history: every window inside it.
+    for (a, b) in dataset_pr::cut_ranges(2, 50, 7, "x") {
+        assert!(a <= b && b < 2);
+    }
+    assert!(dataset_pr::cut_ranges(0, 50, 7, "x").is_empty());
+    assert!(dataset_pr::cut_ranges(10, 0, 7, "x").is_empty());
+}
+
+#[test]
+fn the_pr_hunk_helpers() {
     // Hunks on the old side, with the function the header names.
     let diff = "diff --git a/src/app.rs b/src/app.rs\n--- a/src/app.rs\n+++ b/src/app.rs\n@@ -4,2 +4,2 @@ pub fn load_user(id: u32) -> u32 {\n-a\n-b\n+c\n+d\n@@ -9,0 +10 @@ impl Store\n+e\n";
     assert_eq!(
@@ -1092,7 +1166,8 @@ fn eval_ranges_are_the_newest_per_bucket_and_never_overlap() {
 /// A fixture repo for the PR set: three releases (`v0.1.0`..`v0.3.0`, each
 /// with a CHANGELOG section, v0.2.0's naming a secret), a `.env` changed
 /// with a secret, a function written in v0.2.0's range and fixed in
-/// v0.3.0's, and enough commits after for commit ranges.
+/// v0.3.0's, enough commits after for commit ranges, and last a fix of the
+/// README only (docs: no catch).
 fn pr_repo(tag: &str) -> Option<Repo> {
     let mut r = Repo::new(tag)?;
     let changelog = |sections: &[(&str, &str)]| {
@@ -1185,6 +1260,7 @@ fn pr_repo(tag: &str) -> Option<Repo> {
             ME,
         );
     }
+    r.commit(&[("README.md", "the app\n")], "fix the readme wording", ME);
     Some(r)
 }
 
@@ -1231,11 +1307,11 @@ fn the_pr_items_are_the_tabs_prompts_and_carry_the_catches() {
     );
     // A commit range with nothing to mask (the cut is seeded by the
     // repo's path, so pick one whose diff holds no secret): byte for byte.
-    let ranges = dataset_pr::commit_ranges(&r.dir, 7).unwrap();
-    assert!(!ranges.is_empty());
+    let ranges = dataset_pr::commit_ranges(&r.dir, 7, 12).unwrap();
+    assert_eq!(ranges.len(), 12);
     let mut checked = 0;
     for x in &ranges {
-        assert!(matches!(x.origin, Origin::Commits { n } if (3..=15).contains(&n)));
+        assert!(matches!(x.origin, Origin::Commits { n } if (1..=15).contains(&n)));
         let input2 = rt
             .block_on(dp::pr_gather(
                 &r.dir,
@@ -1285,13 +1361,19 @@ fn the_pr_items_are_the_tabs_prompts_and_carry_the_catches() {
     assert_eq!(desc.bucket, dp::SizeBucket::Small);
     // The fix in v0.3.0's range rewrote a line v0.2.0's range wrote.
     let fixes = dataset_pr::fixes(&r.dir).unwrap();
-    assert_eq!(fixes.len(), 1, "one subject says fix");
+    assert_eq!(fixes.len(), 1, "one code fix; the README's is docs");
     let times: Vec<i64> = dataset_pr::version_tags(&r.dir)
         .unwrap()
         .into_iter()
         .map(|t| t.2)
         .collect();
-    let c = dataset_pr::find_catches(v2, &fixes, &times, 3);
+    let window = dataset_pr::CatchWindow {
+        tag_times: &times,
+        releases: 3,
+        commit_times: &[],
+        commits: 0,
+    };
+    let c = dataset_pr::find_catches(v2, &fixes, &window);
     assert_eq!(c.len(), 1, "{c:?}");
     assert_eq!(
         (c[0].file.as_str(), c[0].subject.as_str()),
@@ -1302,9 +1384,72 @@ fn the_pr_items_are_the_tabs_prompts_and_carry_the_catches() {
         .find(|x| matches!(&x.origin, Origin::Release { tag, .. } if tag == "v0.3.0"))
         .unwrap();
     assert!(
-        dataset_pr::find_catches(v3, &fixes, &times, 3).is_empty(),
+        dataset_pr::find_catches(v3, &fixes, &window).is_empty(),
         "its own fix is no catch of itself"
     );
+    let _ = std::fs::remove_dir_all(&r.dir);
+}
+
+/// A one-commit range (`add load_user`) and the fix four first-parent
+/// commits later (the `.env`, the store, the 0.2.0 notes, then the fix):
+/// `--catch-commits 3` misses it, 4 finds it; the release half alone needs
+/// two tags (v0.2.0 comes before the fix); the longer of the two windows
+/// counts; both halves off finds nothing.
+#[test]
+fn the_catch_commits_window_is_honoured() {
+    let Some(r) = pr_repo("v4-pr-catch-window") else {
+        return;
+    };
+    let log = r.git(&["log", "--format=%H %P %s"], ME).unwrap();
+    let (head, base) = log
+        .lines()
+        .find_map(|l| {
+            let mut f = l.splitn(3, ' ');
+            let (h, p, subj) = (f.next()?, f.next()?, f.next()?);
+            (subj == "add load_user to the app").then(|| (h.to_string(), p.to_string()))
+        })
+        .unwrap();
+    let line = serde_json::json!({
+        "repo_path": r.dir.display().to_string(),
+        "base": base,
+        "head": head,
+        "origin": {"type": "commits", "n": 1},
+    });
+    let range = dataset_pr::read_ranges(&line.to_string(), "t")
+        .unwrap()
+        .remove(0);
+    assert_eq!(range.commits.len(), 1);
+    let fixes = dataset_pr::fixes(&r.dir).unwrap();
+    let tags: Vec<i64> = dataset_pr::version_tags(&r.dir)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.2)
+        .collect();
+    let commits = dataset_pr::commit_times(&r.dir).unwrap();
+    let found = |releases: usize, n: usize| {
+        let w = dataset_pr::CatchWindow {
+            tag_times: &tags,
+            releases,
+            commit_times: &commits,
+            commits: n,
+        };
+        dataset_pr::find_catches(&range, &fixes, &w)
+            .iter()
+            .map(|c| c.subject.clone())
+            .collect::<Vec<_>>()
+    };
+    let fix = vec!["fix load_user off by one".to_string()];
+    assert!(
+        found(0, 3).is_empty(),
+        "three commits stop short of the fix"
+    );
+    assert_eq!(found(0, 4), fix, "the fourth commit is the fix");
+    assert!(found(1, 0).is_empty(), "v0.2.0 comes before the fix");
+    assert_eq!(found(2, 0), fix, "v0.3.0 comes after it");
+    assert_eq!(found(1, 4), fix, "the longer window counts");
+    assert_eq!(found(1, 3), Vec::<String>::new());
+    assert!(found(0, 0).is_empty(), "both halves off");
+    assert_eq!(found(0, 500), fix, "fewer commits than asked: no end");
     let _ = std::fs::remove_dir_all(&r.dir);
 }
 
@@ -1363,6 +1508,20 @@ fn the_pr_set_holds_out_its_eval_and_eval_runs_headless() {
     }
     assert_eq!(v["kinds"]["pr_desc"]["eval_small"], 1);
     assert_eq!(v["kinds"]["pr_review"]["eval_small"], 1);
+    // The candidates: small single commits kept, the CHANGELOG-only
+    // commits dropped as docs, repeats counted, nothing large.
+    let st = &v["per_repo"][&repo]["commits"];
+    assert_eq!(st["cut"], 400, "{st}");
+    assert!(st["small"].as_u64().unwrap() > 10, "{st}");
+    assert!(st["docs_only"].as_u64().unwrap() > 0, "{st}");
+    assert!(st["dup"].as_u64().unwrap() > 0, "{st}");
+    assert_eq!(st["large"], 0, "{st}");
+    assert_eq!(
+        v["per_repo"][&repo]["releases"]["small"], 2,
+        "{}",
+        v["per_repo"]
+    );
+    assert_eq!(v["commit_candidates"]["small"], st["small"]);
     let lines: Vec<serde_json::Value> = std::fs::read_to_string(&prompts)
         .unwrap()
         .lines()
@@ -1377,6 +1536,8 @@ fn the_pr_set_holds_out_its_eval_and_eval_runs_headless() {
         eval_ranges.iter().flat_map(|x| x.commits.clone()).collect();
     assert!(!eval_commits.is_empty());
     let mut train = 0;
+    let mut singles = 0;
+    let mut sets: HashSet<(String, Vec<String>)> = HashSet::new();
     for l in lines.iter().filter(|l| l["set"] == "train") {
         train += 1;
         let tr = dataset_pr::read_ranges(&l["range"].to_string(), "p").unwrap();
@@ -1384,8 +1545,23 @@ fn the_pr_set_holds_out_its_eval_and_eval_runs_headless() {
             tr[0].commits.iter().all(|c| !eval_commits.contains(c)),
             "a train range overlaps the eval: {l}"
         );
+        let mut set = tr[0].commits.clone();
+        set.sort();
+        assert!(
+            sets.insert((l["kind"].as_str().unwrap().to_string(), set)),
+            "one commit set, one item a kind: {l}"
+        );
+        let files = r
+            .git(&["diff", "--name-only", &tr[0].base, &tr[0].head], ME)
+            .unwrap();
+        let files: Vec<&str> = files.lines().collect();
+        assert!(!dataset_pr::docs_only(&files), "docs only: {l}");
+        if l["range"]["origin"]["n"] == 1 && l["bucket"] == "small" {
+            singles += 1;
+        }
     }
     assert!(train > 0);
+    assert!(singles > 0, "single commits are small PRs");
     // A gold reference for every eval item, one naming a file the diff lacks.
     let eval_lines: Vec<serde_json::Value> = std::fs::read_to_string(set.join("eval.jsonl"))
         .unwrap()
@@ -1482,6 +1658,42 @@ fn the_pr_set_holds_out_its_eval_and_eval_runs_headless() {
         &mut io,
     );
     assert_eq!(out.code(), 2, "{:?}", out.notes);
+    // `--max-items 4`: the repo stops after two small or mid ranges.
+    let (mut inp, mut display) = io_pair();
+    let mut io = Io {
+        input: &mut inp,
+        display: &mut display,
+    };
+    let out = run_verb(
+        &env,
+        &s(&[
+            "dataset",
+            "--set",
+            "pr",
+            "--repo",
+            &repo,
+            "--holdout",
+            "1",
+            "--no-releases",
+            "--ranges",
+            "60",
+            "--max-items",
+            "4",
+            "--json",
+        ]),
+        &mut io,
+    );
+    assert_eq!(out.code(), 0, "{:?}", out.notes);
+    let v: serde_json::Value = serde_json::from_str(&out.stdout).unwrap();
+    let st = &v["per_repo"][&repo]["commits"];
+    assert_eq!(st["cut"], 60, "{st}");
+    assert_eq!(
+        st["small"].as_u64().unwrap() + st["mid"].as_u64().unwrap(),
+        2,
+        "{st}"
+    );
+    assert!(st["not_reached"].as_u64().unwrap() > 0, "{st}");
+    assert_eq!(v["max_items_per_repo"], 4);
     let _ = std::fs::remove_dir_all(&r.dir);
 }
 
@@ -1510,7 +1722,10 @@ fn dump_sample_prompts() {
         return;
     };
     let rt = tokio::runtime::Runtime::new().unwrap();
-    let last = dataset_pr::commit_ranges(&r.dir, 7).unwrap().pop().unwrap();
+    let last = dataset_pr::commit_ranges(&r.dir, 7, 1)
+        .unwrap()
+        .pop()
+        .unwrap();
     let [d, v] = dataset_pr::items_of(rt.handle(), &last, 400)
         .unwrap()
         .unwrap();

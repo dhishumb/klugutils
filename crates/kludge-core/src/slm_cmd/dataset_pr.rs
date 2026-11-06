@@ -18,26 +18,37 @@
 //! - *releases* (`--no-releases` turns them off): each pair of version tags
 //!   `vPREV..vX`; the `pr_desc` target is `CHANGELOG.md`'s `## [X.Y.Z]`
 //!   section at `vX`, masked ([`changelog_section`]);
-//! - *commit ranges*: the first-parent history cut into consecutive
-//!   segments of [`MIN_COMMITS`]..=[`MAX_COMMITS`] commits, seeded
-//!   ([`cut_ranges`]); their targets are Opus gold (`--gold`).
+//! - *commit ranges*: `--ranges` (400) candidates per repo, each 1 to
+//!   [`MAX_COMMITS`] consecutive first-parent commits at a seeded place,
+//!   the lengths seeded and weighted to 1-3 ([`LEN_WEIGHTS`], [`cut_ranges`]:
+//!   a single commit is a small PR); their targets are Opus gold (`--gold`).
+//!   Taken in their seeded order: a range whose commit set an earlier range
+//!   (a release's included) already has is a `dup`, one that changes only
+//!   docs, CHANGELOGs or lockfiles ([`docs_only`]) is dropped, a large one
+//!   is kept for routing only; the repo stops once its small and mid ranges
+//!   give `--max-items` (150) items (two a range), the rest `not_reached`.
+//!   Every count is in the manifest's `per_repo`.
 //!
 //! **Buckets** (`draft_prompt::size_bucket` over `change_size`: secret files
 //! withheld, lockfile / min / map skipped): small (<= 150 lines), mid (<=
 //! `[router.local] max_change_lines`), large. A large range is a routing
-//! example (`large.jsonl`), never a train or eval item.
+//! example (`large.jsonl`), never a train or eval item; a release range
+//! mid or smaller keeps its CHANGELOG target.
 //!
 //! **Held out:** per kind `--holdout` (20) small and as many mid ranges,
 //! the newest first, taken round-robin across the repos (or the ranges of
 //! `--eval-ranges <file>`); a train range sharing any commit with an eval
 //! range is dropped, so no eval range overlaps a train one.
 //!
-//! **Catches** ([`find_catches`]): a later commit within the next
-//! `--catch-releases` (3) releases whose subject says `fix` and whose
-//! change touches lines the range wrote (`git blame` of the lines it
-//! changes, at its parent) is recorded on the range's items as `{file,
-//! commit, subject, function}`; `slm eval --set pr` scores a review that
-//! names that file and a word of the subject (or the function) a catch.
+//! **Catches** ([`find_catches`], small and mid ranges only): a later
+//! commit within the next `--catch-releases` (3) releases or the next
+//! `--catch-commits` (40) first-parent commits, whichever window is longer,
+//! whose subject says `fix` and whose change touches code lines the range
+//! wrote (`git blame` of the lines it changes, at its parent; a hunk in docs
+//! or a secret file never counts) is recorded on the
+//! range's items as `{file, commit, subject, function}`; `slm eval --set pr`
+//! scores a review that names that file and a word of the subject (or the
+//! function) a catch.
 //!
 //! **Gold** (`--emit-prompts` / `--gold`): as the chat set; a gold answer
 //! naming a file or identifier the range's diff and stat lack
@@ -66,10 +77,18 @@ use crate::cli_out::{Out, table};
 pub(crate) const EVAL_PER_BUCKET: usize = 20;
 /// `--catch-releases`' default.
 pub(crate) const CATCH_RELEASES: usize = 3;
-/// The shortest commit range.
-pub(crate) const MIN_COMMITS: usize = 3;
+/// `--catch-commits`' default.
+pub(crate) const CATCH_COMMITS: usize = 40;
+/// `--ranges`' default: commit-range candidates cut per repo.
+pub(crate) const RANGES_PER_REPO: usize = 400;
+/// `--max-items`' default: small and mid commit-range items kept per repo
+/// (two a range).
+pub(crate) const MAX_ITEMS_PER_REPO: usize = 150;
 /// The longest commit range.
 pub(crate) const MAX_COMMITS: usize = 15;
+/// The weight of each commit-range length, 1..=[`MAX_COMMITS`] (out of
+/// 100): 64 in 100 ranges are 1-3 commits.
+pub(crate) const LEN_WEIGHTS: [u32; MAX_COMMITS] = [30, 20, 14, 8, 6, 5, 4, 3, 2, 2, 2, 1, 1, 1, 1];
 /// The base branch a range's description prompt names.
 pub(crate) const BASE_LABEL: &str = "main";
 
@@ -125,23 +144,82 @@ pub(crate) fn changelog_section(text: &str, version: &str) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
-/// `commits` (oldest first) cut into consecutive `[start, end]` segments
-/// of [`MIN_COMMITS`]..=[`MAX_COMMITS`] commits (lengths seeded per
-/// `salt`); a tail shorter than [`MIN_COMMITS`] is left out.
-pub(crate) fn cut_ranges(n: usize, seed: u64, salt: &str) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    let span = (MAX_COMMITS - MIN_COMMITS + 1) as u8;
-    while i < n {
-        let len = MIN_COMMITS + (seeded(seed, &format!("cut:{salt}:{i}"))[0] % span) as usize;
-        if i + MIN_COMMITS > n {
-            break;
+/// A commit-range length drawn from `h` by [`LEN_WEIGHTS`].
+fn range_len(h: &[u8; 32]) -> usize {
+    let total: u32 = LEN_WEIGHTS.iter().sum();
+    let mut x = u32::from(u16::from_be_bytes([h[0], h[1]])) % total;
+    for (i, w) in LEN_WEIGHTS.iter().enumerate() {
+        if x < *w {
+            return i + 1;
         }
-        let end = (i + len).min(n) - 1;
-        out.push((i, end));
-        i = end + 1;
+        x -= w;
     }
-    out
+    MAX_COMMITS
+}
+
+/// `count` candidate `[start, end]` windows over `n` commits (oldest
+/// first): each a seeded length ([`LEN_WEIGHTS`], at most `n`) at a seeded
+/// start, seeded per `salt`, in the order drawn; repeats are left in (the
+/// caller counts them as duplicates).
+pub(crate) fn cut_ranges(n: usize, count: usize, seed: u64, salt: &str) -> Vec<(usize, usize)> {
+    if n == 0 {
+        return Vec::new();
+    }
+    (0..count)
+        .map(|i| {
+            let h = seeded(seed, &format!("cut:{salt}:{i}"));
+            let len = range_len(&h).min(n);
+            let start = u32::from_be_bytes([h[2], h[3], h[4], h[5]]) as usize % (n - len + 1);
+            (start, start + len - 1)
+        })
+        .collect()
+}
+
+/// Whether `path` is documentation, a CHANGELOG or a lockfile: not PR-review
+/// material on its own.
+pub(crate) fn is_docs_path(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let upper = name.to_ascii_uppercase();
+    let ext = name.rsplit_once('.').map(|x| x.1.to_ascii_lowercase());
+    kludge_tab_git::draft_prompt::is_lockfile(path)
+        || [
+            "CHANGELOG",
+            "README",
+            "LICENSE",
+            "CONTRIBUTING",
+            "NOTICE",
+            "AUTHORS",
+        ]
+        .iter()
+        .any(|p| {
+            upper
+                .strip_prefix(p)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '-']))
+        })
+        || matches!(
+            ext.as_deref(),
+            Some("md" | "markdown" | "rst" | "adoc" | "txt")
+        )
+        || path.starts_with("docs/")
+        || path.contains("/docs/")
+}
+
+/// Whether a change of `files` is only docs, CHANGELOGs or lockfiles (no
+/// files: no).
+pub(crate) fn docs_only<S: AsRef<str>>(files: &[S]) -> bool {
+    !files.is_empty() && files.iter().all(|f| is_docs_path(f.as_ref()))
+}
+
+/// The files `base..head` changes.
+fn changed_files(repo: &Path, base: &str, head: &str) -> Result<Vec<String>, String> {
+    Ok(
+        git(repo, &["diff", "--name-only", "--no-renames", base, head])?
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 /// One hunk of a `-U0` diff on its old side: the file and the lines it
@@ -423,9 +501,9 @@ pub(crate) fn release_ranges(repo: &Path) -> Result<Vec<Range>, String> {
     Ok(out)
 }
 
-/// The commit ranges of `repo`: its first-parent history cut by
-/// [`cut_ranges`] (a segment starts after a commit with a parent).
-pub(crate) fn commit_ranges(repo: &Path, seed: u64) -> Result<Vec<Range>, String> {
+/// The first-parent history of `repo`, oldest first: (commit, first
+/// parent, commit time).
+fn first_parent(repo: &Path) -> Result<Vec<(String, Option<String>, i64)>, String> {
     let log = git(
         repo,
         &[
@@ -446,14 +524,35 @@ pub(crate) fn commit_ranges(repo: &Path, seed: u64) -> Result<Vec<Range>, String
             (!h.is_empty()).then_some((h, p, t))
         })
         .collect();
-    // Commits with a parent only: the root has no diff to cut.
+    Ok(rows)
+}
+
+/// The commit times of `repo`'s first-parent history, in order: what
+/// `--catch-commits` counts.
+pub(crate) fn commit_times(repo: &Path) -> Result<Vec<i64>, String> {
+    Ok(first_parent(repo)?.into_iter().map(|r| r.2).collect())
+}
+
+/// The commit-range candidates of `repo`: `count` windows of its
+/// first-parent history by [`cut_ranges`] (commits with a parent only: the
+/// root has no diff), in the order drawn, repeats included.
+pub(crate) fn commit_ranges(repo: &Path, seed: u64, count: usize) -> Result<Vec<Range>, String> {
+    let rows = first_parent(repo)?;
     let rows: Vec<&(String, Option<String>, i64)> = rows.iter().filter(|r| r.1.is_some()).collect();
     let salt = repo.display().to_string();
     let mut out = Vec::new();
-    for (a, b) in cut_ranges(rows.len(), seed, &salt) {
+    let mut listed: HashMap<(usize, usize), Vec<String>> = HashMap::new();
+    for (a, b) in cut_ranges(rows.len(), count, seed, &salt) {
         let base = rows[a].1.clone().unwrap_or_default();
         let head = rows[b].0.clone();
-        let commits = rev_list(repo, &base, &head)?;
+        let commits = match listed.get(&(a, b)) {
+            Some(c) => c.clone(),
+            None => {
+                let c = rev_list(repo, &base, &head)?;
+                listed.insert((a, b), c.clone());
+                c
+            }
+        };
         out.push(Range {
             repo: repo.to_path_buf(),
             base,
@@ -498,7 +597,9 @@ pub(crate) fn blame_commits(porcelain: &str) -> HashSet<String> {
 }
 
 /// Every fix commit of `repo` (non-merge, a subject with `fix`), with the
-/// commits that wrote the lines it changes.
+/// commits that wrote the lines it changes - code only: a fix's hunks in a
+/// secret file or in docs / a CHANGELOG / a lockfile ([`is_docs_path`]) are
+/// no catch a review could make.
 pub(crate) fn fixes(repo: &Path) -> Result<Vec<Fix>, String> {
     let log = git(
         repo,
@@ -517,10 +618,7 @@ pub(crate) fn fixes(repo: &Path) -> Result<Vec<Fix>, String> {
         )?;
         let mut touched: Vec<(String, Option<String>, HashSet<String>)> = Vec::new();
         for h in old_hunks(&diff) {
-            if h.len == 0
-                || kludge_storage::is_secret_path(&h.file)
-                || kludge_tab_git::draft_prompt::is_lockfile(&h.file)
-            {
+            if h.len == 0 || kludge_storage::is_secret_path(&h.file) || is_docs_path(&h.file) {
                 continue;
             }
             let span = format!("{},+{}", h.start, h.len);
@@ -544,23 +642,49 @@ pub(crate) fn fixes(repo: &Path) -> Result<Vec<Fix>, String> {
     Ok(out)
 }
 
+/// How far after a range its later fixes are looked for: the next
+/// `releases` version tags or the next `commits` first-parent commits,
+/// whichever reaches further (0 turns that half off).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CatchWindow<'a> {
+    /// The repo's version tags' commit times.
+    pub tag_times: &'a [i64],
+    pub releases: usize,
+    /// The repo's first-parent commit times ([`commit_times`]).
+    pub commit_times: &'a [i64],
+    pub commits: usize,
+}
+
+impl CatchWindow<'_> {
+    /// The window's end after `time`: `None` when neither half is on,
+    /// `Some(None)` for no end (fewer tags or commits than asked for).
+    fn end(&self, time: i64) -> Option<Option<i64>> {
+        let half = |times: &[i64], n: usize| -> Option<Option<i64>> {
+            if n == 0 {
+                return None;
+            }
+            let mut after: Vec<i64> = times.iter().copied().filter(|t| *t > time).collect();
+            after.sort();
+            Some(after.get(n - 1).copied())
+        };
+        match (
+            half(self.tag_times, self.releases),
+            half(self.commit_times, self.commits),
+        ) {
+            (None, None) => None,
+            (Some(None), _) | (_, Some(None)) => Some(None),
+            (Some(Some(a)), Some(Some(b))) => Some(Some(a.max(b))),
+            (Some(e), None) | (None, Some(e)) => Some(e),
+        }
+    }
+}
+
 /// The catches of `range`: the fixes after its head and before the end of
-/// its window (the `n`-th release tag after the head; fewer tags: no end)
-/// that change lines one of its commits wrote. `tag_times`: the repo's
-/// version tags' commit times, in order.
-pub(crate) fn find_catches(
-    range: &Range,
-    fixes: &[Fix],
-    tag_times: &[i64],
-    n: usize,
-) -> Vec<Catch> {
-    let mut after: Vec<i64> = tag_times
-        .iter()
-        .copied()
-        .filter(|t| *t > range.time)
-        .collect();
-    after.sort();
-    let end = (n > 0).then(|| after.get(n - 1).copied()).flatten();
+/// its window ([`CatchWindow`]) that change lines one of its commits wrote.
+pub(crate) fn find_catches(range: &Range, fixes: &[Fix], window: &CatchWindow) -> Vec<Catch> {
+    let Some(end) = window.end(range.time) else {
+        return Vec::new();
+    };
     let own: HashSet<&str> = range.commits.iter().map(String::as_str).collect();
     let mut out: Vec<Catch> = Vec::new();
     for f in fixes {
@@ -804,6 +928,72 @@ fn prompt_line(it: &Item, set: &str) -> String {
     .to_string()
 }
 
+/// A repo's fixes and the times its catch window counts.
+struct History {
+    fixes: Vec<Fix>,
+    tag_times: Vec<i64>,
+    commit_times: Vec<i64>,
+}
+
+impl History {
+    fn window(&self, a: &super::DatasetArgs) -> CatchWindow<'_> {
+        CatchWindow {
+            tag_times: &self.tag_times,
+            releases: a.catch_releases,
+            commit_times: &self.commit_times,
+            commits: a.catch_commits,
+        }
+    }
+}
+
+/// The ranges built so far, by `base..head` and by commit set.
+#[derive(Default)]
+struct Seen {
+    keys: HashSet<String>,
+    sets: HashSet<(PathBuf, Vec<String>)>,
+}
+
+impl Seen {
+    /// Records `r`; false when its key or its commit set was there already.
+    fn insert(&mut self, r: &Range) -> bool {
+        let mut set = r.commits.clone();
+        set.sort();
+        let new_key = self.keys.insert(r.key());
+        let new_set = self.sets.insert((r.repo.clone(), set));
+        new_key && new_set
+    }
+}
+
+/// What became of one kind of a repo's ranges.
+#[derive(Debug, Default, serde::Serialize)]
+struct Tally {
+    cut: usize,
+    dup: usize,
+    docs_only: usize,
+    empty: usize,
+    large: usize,
+    small: usize,
+    mid: usize,
+    not_reached: usize,
+}
+
+impl Tally {
+    fn add(&mut self, b: SizeBucket) {
+        match b {
+            SizeBucket::Small => self.small += 1,
+            SizeBucket::Mid => self.mid += 1,
+            SizeBucket::Large => self.large += 1,
+        }
+    }
+}
+
+/// A repo's tallies: its commit-range candidates and its releases.
+#[derive(Debug, Default, serde::Serialize)]
+struct RepoStats {
+    commits: Tally,
+    releases: Tally,
+}
+
 pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
     let started = std::time::Instant::now();
     let fail = |e: String| Out::failure(format!("slm dataset --set pr: {e}"));
@@ -825,29 +1015,41 @@ pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
             Err(e) => return fail(format!("{}: {e}", p.display())),
         },
     };
-    // Every range of every repo, with its bucket and catches.
-    let mut ranges: Vec<Range> = Vec::new();
-    let mut fix_index: HashMap<PathBuf, (Vec<Fix>, Vec<i64>)> = HashMap::new();
+    // Every repo's release ranges, commit-range candidates and history.
+    let mut releases: Vec<Range> = Vec::new();
+    let mut candidates: Vec<(PathBuf, Vec<Range>)> = Vec::new();
+    let mut history: HashMap<PathBuf, History> = HashMap::new();
     for repo in &repos {
         if a.from_releases {
             match release_ranges(repo) {
-                Ok(r) => ranges.extend(r),
+                Ok(r) => releases.extend(r),
                 Err(e) => return fail(e),
             }
         }
-        match commit_ranges(repo, a.seed) {
-            Ok(r) => ranges.extend(r),
+        match commit_ranges(repo, a.seed, a.ranges) {
+            Ok(r) => candidates.push((repo.clone(), r)),
             Err(e) => return fail(e),
         }
-        let f = match fixes(repo) {
+        let fixes = match fixes(repo) {
             Ok(f) => f,
             Err(e) => return fail(e),
         };
-        let times = match version_tags(repo) {
+        let tag_times = match version_tags(repo) {
             Ok(t) => t.into_iter().map(|t| t.2).collect(),
             Err(e) => return fail(e),
         };
-        fix_index.insert(repo.clone(), (f, times));
+        let commit_times = match commit_times(repo) {
+            Ok(t) => t,
+            Err(e) => return fail(e),
+        };
+        history.insert(
+            repo.clone(),
+            History {
+                fixes,
+                tag_times,
+                commit_times,
+            },
+        );
     }
     let pinned = match &a.eval_ranges {
         None => None,
@@ -859,30 +1061,84 @@ pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
             Err(e) => return fail(format!("{}: {e}", p.display())),
         },
     };
-    // Build the items (both kinds) for the eval ranges and the rest.
+    // Build the items (both kinds): the pinned eval ranges and the
+    // releases whole, then each repo's candidates until its cap.
     let mut built: Vec<(Range, [Item; 2])> = Vec::new();
     let mut empty = 0usize;
-    let all_ranges: Vec<Range> = match &pinned {
-        Some(p) => p.iter().cloned().chain(ranges.iter().cloned()).collect(),
-        None => ranges.clone(),
-    };
-    let mut seen_keys: HashSet<String> = HashSet::new();
-    for r in all_ranges {
-        if !seen_keys.insert(r.key()) {
+    let mut seen = Seen::default();
+    let mut stats: BTreeMap<String, RepoStats> = BTreeMap::new();
+    for r in pinned.iter().flatten().cloned().chain(releases) {
+        let release = matches!(r.origin, Origin::Release { .. });
+        let st = stats.entry(r.repo.display().to_string()).or_default();
+        if release {
+            st.releases.cut += 1;
+        }
+        if !seen.insert(&r) {
+            if release {
+                st.releases.dup += 1;
+            }
             continue;
         }
         match items_of(&env.rt, &r, max_lines) {
-            Ok(Some(mut items)) => {
-                if let Some((f, times)) = fix_index.get(&r.repo) {
-                    let c = find_catches(&r, f, times, a.catch_releases);
-                    for it in items.iter_mut() {
-                        it.catches = c.clone();
-                    }
+            Ok(Some(items)) => {
+                if release {
+                    st.releases.add(items[0].bucket);
                 }
                 built.push((r, items));
             }
-            Ok(None) => empty += 1,
+            Ok(None) => {
+                empty += 1;
+                if release {
+                    st.releases.empty += 1;
+                }
+            }
             Err(e) => return fail(e),
+        }
+    }
+    for (repo, cands) in candidates {
+        let st = stats.entry(repo.display().to_string()).or_default();
+        st.commits.cut = cands.len();
+        let total = cands.len();
+        for (i, r) in cands.into_iter().enumerate() {
+            if 2 * (st.commits.small + st.commits.mid) >= a.max_items {
+                st.commits.not_reached = total - i;
+                break;
+            }
+            if !seen.insert(&r) {
+                st.commits.dup += 1;
+                continue;
+            }
+            match changed_files(&r.repo, &r.base, &r.head) {
+                Ok(f) if docs_only(&f) => {
+                    st.commits.docs_only += 1;
+                    continue;
+                }
+                Ok(_) => {}
+                Err(e) => return fail(e),
+            }
+            match items_of(&env.rt, &r, max_lines) {
+                Ok(Some(items)) => {
+                    st.commits.add(items[0].bucket);
+                    built.push((r, items));
+                }
+                Ok(None) => {
+                    empty += 1;
+                    st.commits.empty += 1;
+                }
+                Err(e) => return fail(e),
+            }
+        }
+    }
+    // Catches: small and mid ranges only.
+    for (r, items) in built.iter_mut() {
+        if items[0].bucket == SizeBucket::Large {
+            continue;
+        }
+        if let Some(h) = history.get(&r.repo) {
+            let c = find_catches(r, &h.fixes, &h.window(a));
+            for it in items.iter_mut() {
+                it.catches = c.clone();
+            }
         }
     }
     let buckets: Vec<(Range, SizeBucket)> = built
@@ -1064,6 +1320,30 @@ pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
         .iter()
         .filter(|i| i.kind == "pr_review" && !i.catches.is_empty())
         .count();
+    let train_with_catches = train_items
+        .iter()
+        .filter(|i| i.kind == "pr_review" && !i.catches.is_empty())
+        .count();
+    let mut per_repo = serde_json::Map::new();
+    let mut cut_total = Tally::default();
+    for (path, st) in &stats {
+        let name = Path::new(path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut v = serde_json::to_value(st).unwrap_or_default();
+        v["name"] = name.into();
+        per_repo.insert(path.clone(), v);
+        let c = &st.commits;
+        cut_total.cut += c.cut;
+        cut_total.dup += c.dup;
+        cut_total.docs_only += c.docs_only;
+        cut_total.empty += c.empty;
+        cut_total.large += c.large;
+        cut_total.small += c.small;
+        cut_total.mid += c.mid;
+        cut_total.not_reached += c.not_reached;
+    }
     let manifest = serde_json::json!({
         "set": "pr",
         "repos": repos.iter().map(|r| r.display().to_string()).collect::<Vec<_>>(),
@@ -1075,6 +1355,11 @@ pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
         "eval_pinned": a.eval_ranges.as_ref().map(|p| p.display().to_string()),
         "eval_per_bucket": a.holdout,
         "eval_review_items_with_catches": with_catches,
+        "train_review_items_with_catches": train_with_catches,
+        "ranges_per_repo": a.ranges,
+        "max_items_per_repo": a.max_items,
+        "commit_candidates": serde_json::to_value(&cut_total).unwrap_or_default(),
+        "per_repo": per_repo,
         "large_ranges": large.len(),
         "train_dropped_overlapping_eval": overlap_dropped,
         "kinds": per,
@@ -1091,6 +1376,7 @@ pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
         },
         "max_change_lines": max_lines,
         "catch_releases": a.catch_releases,
+        "catch_commits": a.catch_commits,
         "emit_prompts": a.emit_prompts.as_ref().map(|p| p.display().to_string()),
         "system_prompt_sha256": {
             "pr_desc": format!("{:x}", Sha256::digest(PR_DESCRIPTION_SYSTEM_PROMPT.as_bytes())),
@@ -1104,11 +1390,44 @@ pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
         return fail(format!("manifest.json: {e}"));
     }
     let k = |kind: &str, f: &str| manifest["kinds"][kind][f].to_string();
-    let rows = vec![
+    let c = &cut_total;
+    let mut rows = vec![
         vec![
             "ranges (empty, large)".to_string(),
             format!("{} ({empty}, {})", built.len(), large.len()),
         ],
+        vec![
+            "commit candidates cut".to_string(),
+            format!("{} ({} a repo, cap {} items)", c.cut, a.ranges, a.max_items),
+        ],
+        vec![
+            "  dup / docs-only / empty / large".to_string(),
+            format!("{} / {} / {} / {}", c.dup, c.docs_only, c.empty, c.large),
+        ],
+        vec![
+            "  kept small / mid (not reached)".to_string(),
+            format!("{} / {} ({})", c.small, c.mid, c.not_reached),
+        ],
+    ];
+    for (path, st) in &stats {
+        let name = Path::new(path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        rows.push(vec![
+            format!("  {name}: small / mid / large (releases)"),
+            format!(
+                "{} / {} / {} ({} / {} / {})",
+                st.commits.small,
+                st.commits.mid,
+                st.commits.large,
+                st.releases.small,
+                st.releases.mid,
+                st.releases.large
+            ),
+        ]);
+    }
+    rows.extend([
         vec![
             "eval pr_desc small / mid".to_string(),
             format!(
@@ -1126,8 +1445,8 @@ pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
             ),
         ],
         vec![
-            "eval reviews with catches".to_string(),
-            with_catches.to_string(),
+            "reviews with catches: eval / train".to_string(),
+            format!("{with_catches} / {train_with_catches}"),
         ],
         vec![
             "train items (targeted)".to_string(),
@@ -1154,7 +1473,7 @@ pub(super) fn exec(env: &SlmEnv, a: &super::DatasetArgs, json: bool) -> Out {
             format!("{:.1} s", started.elapsed().as_secs_f64()),
         ],
         vec!["written".to_string(), out.display().to_string()],
-    ];
+    ]);
     let mut value = manifest;
     value["path"] = out.display().to_string().into();
     let mut o = Out::data(json, value, table(&rows));
