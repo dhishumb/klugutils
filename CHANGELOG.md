@@ -6,6 +6,8 @@ follow [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [7.1.1] — 2026-11-05
+
 Upgrading: `git fetch --tags && git checkout v7.1.1 && ./scripts/install.sh --upgrade` (a patch; the server restarts as in 7.1.0, after it asks).
 
 - **Everything in `~/.kludge` is owner-only.** 7.1.0 tightened a fixed
