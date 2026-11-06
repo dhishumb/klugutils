@@ -39,3 +39,5 @@ each later install seals itself to the key at its first start.
 Home Mac: everything installed 2026-11-05 23:05; the recovery key is next (the user makes it). Work Mac: same order, Kludge 7.2.0.
 
 Home Mac: recovery key created by the user 2026-11-05 23:07 (public half age1grsvc8x…2fnq3); all six products sealed to it (pluck recovery status). Left: Issei 2.0.6, narrowing the old signing keys, the work Mac.
+
+Work Mac: done 2026-11-06. The user upgraded each product by hand (not upgrade-all.sh), made the work recovery key, narrowed the signing keys, and sealed Pluck and Ply by hand; every product reports "sealed to the current key". Gaps found: Settings › Create recovery key does not seal Pluck itself (only the daemon's next start does), and docs/upgrade-all.md says to choose Always Allow on every prompt, though the trust-settings and keychain-unlock prompts have no such button. Both are open; the user has not asked for a fix.
