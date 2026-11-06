@@ -86,7 +86,7 @@ ply send <name> 'cmd'     # type into a session's focused pane (-n: no newline)
 PLY_SESSION=foo ply      # one-shot override of which session to land in
 ```
 
-### Scripting: `ply run`, `ply ls --json`, `ply close-pane`, `ply daemon stop`
+### Scripting: `ply run`, `ply ls --json`, `ply close-pane`, `ply focus-pane`, `ply daemon stop`
 
 For launchers and scripts that start a long-running job where the user
 can watch it, without typing into whatever pane has focus:
@@ -96,6 +96,7 @@ ply run <name> [--tab | --split right|down] [--cwd DIR] [--title T] \
         [--keep] [--new] [--no-window] [--json] -- <cmd> [args…]
 ply ls --json
 ply close-pane <id> [--session S] [--title T]
+ply focus-pane <id> [--session S] [--title T] [--no-window] [--json]
 ply daemon stop [--force]
 ```
 
@@ -132,6 +133,16 @@ ply daemon stop [--force]
   in `ls --json`). Pane ids start over when the daemon does, so a
   launcher holding an id from before a restart can't close someone
   else's pane by mistake.
+- **`ply focus-pane`** goes to a pane that is already running, for a
+  launcher whose command is still going in a pane it started: the pane's
+  tab becomes the active one, the pane takes the focus in every window
+  on its session, and those windows come forward. With none open, a
+  window is opened on the session (`--no-window` skips that).
+  `--session` and `--title` are checked as for `close-pane`, and a
+  mismatch changes nothing. It prints nothing (`--json`:
+  `{"session", "pane", "tab"}`). Like every `ply` command, a refusal
+  exits 1 with `Error: <reason>` on stderr: `no such pane: 7`,
+  `pane 7 is in session work, not main`, `pane 7 is named "", not "build"`.
 - **`ply daemon stop`** saves every session and stops the daemon on this
   environment's socket (`$XDG_RUNTIME_DIR/ply/sock`, else
   `$HOME/.ply/run/sock`), the way SIGTERM does, and waits for it to go.

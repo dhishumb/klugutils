@@ -22,7 +22,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// and per-pane cwd, process, idle and focus in `PaneSummary`. 18 =
 /// `ClosePaneById`'s session and name checks, `StopDaemon`. 19 = `Store`
 /// (the encrypted state: status, unlock, export, import, recover, seal).
-pub const PROTOCOL_VERSION: u32 = 19;
+/// 20 = `FocusPaneById`.
+pub const PROTOCOL_VERSION: u32 = 20;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -506,6 +507,16 @@ pub enum ClientMsg {
     /// `ply store …`: the encrypted state file and its key, which only the
     /// daemon ever touches. Replies `Store` or `Error`.
     Store(StoreOp),
+    /// Bring `pane` to the front: its tab becomes the active one and the
+    /// pane takes the focus in every window on its session, and those
+    /// windows are raised (`ply focus-pane`). The same `session` / `name`
+    /// checks as `ClosePaneById`; a mismatch changes nothing. Replies
+    /// `Spawned` (for the pane that was already there) or `Error`.
+    FocusPaneById {
+        pane: PaneId,
+        session: Option<String>,
+        name: Option<String>,
+    },
 }
 
 /// A passphrase or key on the wire. Its `Debug` never shows it, so a
@@ -635,7 +646,8 @@ pub enum ServerMsg {
     },
     /// Reply to `RunIn`: the pane it made, the 0-based tab it is in, and
     /// how many windows are attached to the session (none: the caller may
-    /// want to open one).
+    /// want to open one). Also the reply to `FocusPaneById`, for the pane
+    /// it focused.
     Spawned {
         session: String,
         pane: PaneId,

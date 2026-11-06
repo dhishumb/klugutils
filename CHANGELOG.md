@@ -6,6 +6,19 @@ All notable changes to plyterm will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Added
+
+- **`ply focus-pane <id> [--session S] [--title T] [--no-window] [--json]`.**
+  A launcher could start a command with `ply run` and close it with
+  `ply close-pane`, but it couldn't get back to one already running.
+  The choices were to start it a second time, or `ply send` keystrokes
+  into whatever had focus. `focus-pane` makes the pane's tab active,
+  gives the pane the focus in every window on its session, and raises
+  those windows. When no window is open on that session, it opens one
+  there, as `ply run` does. `--session` and `--title` are checked the
+  way `close-pane` checks them: a mismatch changes nothing and exits 1
+  with the reason.
+
 ## [3.1.0] — 2026-11-06
 
 ### Added

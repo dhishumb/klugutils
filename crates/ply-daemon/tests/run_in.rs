@@ -2,7 +2,8 @@
 // against a real plyd: a refused run creates nothing, a run lands in a new
 // tab with the cwd it was given and takes an attached window's focus,
 // `ListSessions` reports what each pane runs, closing a pane gives its
-// process time to tidy up on SIGHUP before anything harsher, and
+// process time to tidy up on SIGHUP before anything harsher,
+// `FocusPaneById` (`ply focus-pane`) goes back to a running pane, and
 // `StopDaemon` (`ply daemon stop`) won't end running shells unforced.
 
 use std::process::{Command, Stdio};
@@ -298,6 +299,130 @@ async fn run_in_a_session_then_close_the_pane_gently() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(!sock.exists(), "the socket outlived the daemon");
+    })
+    .await;
+    res.expect("test timed out");
+}
+
+/// `ply focus-pane` (FocusPaneById): a launcher goes back to a command it
+/// started. A wrong session or label changes nothing; the right one makes
+/// the pane's tab active, gives the pane every attached window's focus
+/// and raises them; with no window it still becomes the session's focus,
+/// for the window the caller then opens.
+#[tokio::test]
+async fn focus_pane_goes_back_to_a_running_pane() {
+    let plyd = Plyd::start("fp").await;
+    let sock = plyd.sock.clone();
+    let work = std::fs::canonicalize(&plyd.tmp).unwrap();
+
+    let res = timeout(Duration::from_secs(40), async {
+        let spawned = |m: ServerMsg| match m {
+            ServerMsg::Spawned { pane, window, .. } => (pane, window),
+            other => panic!("expected Spawned, got {other:?}"),
+        };
+        // Tab 1 a shell, tab 2 the job, tab 3 something else.
+        let (job, job_tab) = spawned(ask(&sock, run("proj", true, &work, "sleep 30")).await);
+        let mut other_run = run("proj", false, &work, "sleep 30");
+        if let ClientMsg::RunIn { title, .. } = &mut other_run {
+            *title = Some("other".into());
+        }
+        let (other, _) = spawned(ask(&sock, other_run).await);
+        let focus_of = |list: &[SessionInfo]| {
+            let s = list.iter().find(|s| s.name == "proj").unwrap();
+            let active = s.windows.iter().position(|w| w.active);
+            let focused = s
+                .windows
+                .iter()
+                .flat_map(|w| &w.panes)
+                .find(|p| p.focused)
+                .map(|p| p.id);
+            (active, focused)
+        };
+        assert_eq!(focus_of(&sessions(&sock).await), (Some(2), Some(other)));
+
+        // A wrong session, a wrong label, a pane that isn't there: refused,
+        // and the focus stays where it was.
+        let focus = |pane, session: Option<&str>, name: Option<&str>| ClientMsg::FocusPaneById {
+            pane,
+            session: session.map(String::from),
+            name: name.map(String::from),
+        };
+        for (pane, session, name, says) in [
+            (
+                job,
+                Some("elsewhere"),
+                None,
+                "is in session proj, not elsewhere",
+            ),
+            (job, None, Some("other"), "is named \"job\", not \"other\""),
+            (PaneId(9999), None, None, "no such pane"),
+        ] {
+            match ask(&sock, focus(pane, session, name)).await {
+                ServerMsg::Error(e) => assert!(e.contains(says), "{e}"),
+                other => panic!("expected Error, got {other:?}"),
+            }
+        }
+        assert_eq!(focus_of(&sessions(&sock).await), (Some(2), Some(other)));
+
+        // No window open: the job becomes the session's focus, and the
+        // reply says nobody is looking, so the caller opens a window.
+        match ask(&sock, focus(job, Some("proj"), Some("job"))).await {
+            ServerMsg::Spawned {
+                session,
+                pane,
+                window,
+                clients,
+            } => {
+                assert_eq!(
+                    (session.as_str(), pane, window, clients),
+                    ("proj", job, job_tab, 0)
+                );
+            }
+            other => panic!("expected Spawned, got {other:?}"),
+        }
+        assert_eq!(
+            focus_of(&sessions(&sock).await),
+            (Some(job_tab as usize), Some(job))
+        );
+
+        // An attached window on the other tab: it is moved to the job's
+        // tab, focused on it, and raised.
+        let (mut r, mut w) = connect(&sock).await;
+        write_frame(
+            &mut w,
+            &ClientMsg::Attach {
+                session: "proj".into(),
+                cols: 80,
+                rows: 24,
+            },
+        )
+        .await
+        .unwrap();
+        match read_frame::<_, ServerMsg>(&mut r).await.unwrap() {
+            ServerMsg::Attached { .. } => {}
+            other => panic!("expected Attached, got {other:?}"),
+        }
+        write_frame(&mut w, &ClientMsg::FocusPane { pane: other })
+            .await
+            .unwrap();
+        match ask(&sock, focus(job, None, None)).await {
+            ServerMsg::Spawned { clients, .. } => assert_eq!(clients, 1),
+            other => panic!("expected Spawned, got {other:?}"),
+        }
+        let (mut raised, mut on_job) = (false, false);
+        while !(raised && on_job) {
+            let m = timeout(Duration::from_secs(10), read_frame::<_, ServerMsg>(&mut r))
+                .await
+                .unwrap_or_else(|_| panic!("stuck: raised={raised} on_job={on_job}"))
+                .unwrap();
+            match m {
+                ServerMsg::Layout(l) => {
+                    on_job = l.focused == job && l.active == job_tab as usize;
+                }
+                ServerMsg::Raise => raised = true,
+                _ => {}
+            }
+        }
     })
     .await;
     res.expect("test timed out");

@@ -2989,22 +2989,78 @@ pub async fn close_pane_by_id(
         let Some(p) = s.panes.get(&pane).cloned() else {
             continue;
         };
-        if let Some(want) = session
-            && want != sname
-        {
-            anyhow::bail!("pane {} is in session {sname}, not {want}", pane.0);
-        }
-        if let Some(want) = name {
-            let has = s.pane_names.get(&pane).map_or("", String::as_str);
-            if want != has {
-                anyhow::bail!("pane {} is named {has:?}, not {want:?}", pane.0);
-            }
-        }
+        check_pane(&s, &sname, pane, session, name)?;
         drop(s);
         p.kill();
         return Ok(());
     }
     anyhow::bail!("no such pane: {}", pane.0)
+}
+
+/// `ply focus-pane`: bring `pane` to the front of whichever session holds
+/// it — its tab active, the pane focused in every window on the session,
+/// and those windows raised — so a launcher can go back to a command it
+/// started instead of starting it again. The same checks as
+/// `close_pane_by_id`, and a mismatch changes nothing. Returns the
+/// session, the pane's 0-based tab and how many windows are attached
+/// (none: the caller may open one, where the pane will have the focus).
+pub async fn focus_pane_by_id(
+    mux: &Arc<Mutex<Mux>>,
+    pane: PaneId,
+    session: Option<&str>,
+    name: Option<&str>,
+) -> Result<(String, usize, usize)> {
+    let (sessions, storage) = {
+        let m = mux.lock().await;
+        (m.snapshot_handles(), m.storage())
+    };
+    for (sname, sess) in sessions {
+        let mut s = sess.lock().await;
+        if !s.panes.contains_key(&pane) {
+            continue;
+        }
+        check_pane(&s, &sname, pane, session, name)?;
+        let Some(wi) = s.window_of(pane) else {
+            anyhow::bail!("pane {} is in no tab", pane.0);
+        };
+        let clients: Vec<u64> = s.client_sizes.keys().copied().collect();
+        let attached = clients.len();
+        if clients.is_empty() {
+            s.active = wi;
+            s.windows[wi].focused = pane;
+        }
+        for conn in clients {
+            s.set_focus(conn, pane);
+        }
+        layout_changed(&mut s, &storage).await;
+        let _ = s.events_tx.send(SessionEvent::Raise);
+        return Ok((sname, wi, attached));
+    }
+    anyhow::bail!("no such pane: {}", pane.0)
+}
+
+/// Is `pane`, found in session `sname`, the one the caller means? A
+/// launcher names the session and the label it gave the pane, so an id
+/// from before a daemon restart can't land on someone else's pane.
+fn check_pane(
+    s: &Session,
+    sname: &str,
+    pane: PaneId,
+    session: Option<&str>,
+    name: Option<&str>,
+) -> Result<()> {
+    if let Some(want) = session
+        && want != sname
+    {
+        anyhow::bail!("pane {} is in session {sname}, not {want}", pane.0);
+    }
+    if let Some(want) = name {
+        let has = s.pane_names.get(&pane).map_or("", String::as_str);
+        if want != has {
+            anyhow::bail!("pane {} is named {has:?}, not {want:?}", pane.0);
+        }
+    }
+    Ok(())
 }
 
 /// Live panes per session, for `StopDaemon` to refuse on. Sessions only

@@ -250,6 +250,61 @@ pub fn close_pane(args: &[String]) -> Result<()> {
     }
 }
 
+const FOCUS_USAGE: &str =
+    "usage: ply focus-pane <pane id> [--session S] [--title T] [--no-window] [--json]";
+
+/// `ply focus-pane`: go to a pane that is already running — its tab, the
+/// focus, the window raised — rather than start the command again. The
+/// same checks as `close-pane`; a mismatch changes nothing. Opens a window
+/// when none is on the pane's session, as `ply run` does.
+pub fn focus_pane(args: &[String]) -> Result<()> {
+    let mut it = args.iter();
+    let (mut pane, mut session, mut name) = (None, None, None);
+    let (mut window, mut json) = (true, false);
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--session" => session = Some(it.next().context(FOCUS_USAGE)?.clone()),
+            "--title" => name = Some(it.next().context(FOCUS_USAGE)?.clone()),
+            "--no-window" => window = false,
+            "--json" => json = true,
+            id if pane.is_none() && !id.starts_with('-') => {
+                pane = Some(
+                    id.trim_start_matches("pane#")
+                        .parse::<u64>()
+                        .ok()
+                        .context(FOCUS_USAGE)?,
+                )
+            }
+            _ => bail!("{FOCUS_USAGE}"),
+        }
+    }
+    let pane = PaneId(pane.context(FOCUS_USAGE)?);
+    let (session, window_ix, clients) = match request(ClientMsg::FocusPaneById {
+        pane,
+        session,
+        name,
+    })? {
+        ServerMsg::Spawned {
+            session,
+            window,
+            clients,
+            ..
+        } => (session, window, clients),
+        ServerMsg::Error(e) => bail!("{e}"),
+        other => bail!("unexpected reply: {other:?}"),
+    };
+    if clients == 0 && window {
+        crate::launch_window(&["attach".into(), session.clone()])?;
+    }
+    if json {
+        println!(
+            "{}",
+            json!({ "session": session, "pane": pane.0, "tab": window_ix })
+        );
+    }
+    Ok(())
+}
+
 /// `ply daemon stop [--force]`: stop the plyd on this environment's socket
 /// (XDG_RUNTIME_DIR, else HOME), the way SIGTERM does, so a script that
 /// started one under a scratch HOME can end it without signalling pids.

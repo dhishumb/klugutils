@@ -600,11 +600,12 @@ ply send <name> 'make test'    # type into a session's focused pane (-n: no newl
 ply run <name> --cwd ~/proj -- cargo test   # run it in a new tab and show it
 ply ls --json                  # sessions, tabs, panes: cwd, process, idle
 ply close-pane <id>            # SIGHUP, SIGKILL after 5 s
+ply focus-pane <id>            # go to a running pane: its tab, focused, window raised
 ply daemon stop                # save and stop the daemon (refuses while shells run)
 ```
 
 `ply run` and `ply ls --json` are for launchers and scripts; see
-[the user guide](docs/USER_GUIDE.md#scripting-ply-run-ply-ls---json-ply-close-pane-ply-daemon-stop).
+[the user guide](docs/USER_GUIDE.md#scripting-ply-run-ply-ls---json-ply-close-pane-ply-focus-pane-ply-daemon-stop).
 
 To wipe **everything** on the daemon at once: **`⌘s !`**, confirm with
 `y` (kills every shell, drops every saved session, leaves you in a

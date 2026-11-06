@@ -529,6 +529,30 @@ pub async fn handle_client(stream: UnixStream, mux: Arc<Mutex<Mux>>) -> Result<(
                 send(&writer, &reply).await?;
             }
 
+            ClientMsg::FocusPaneById {
+                pane,
+                session: in_session,
+                name,
+            } => {
+                let reply = match crate::mux::focus_pane_by_id(
+                    &mux,
+                    pane,
+                    in_session.as_deref(),
+                    name.as_deref(),
+                )
+                .await
+                {
+                    Ok((session, window, clients)) => ServerMsg::Spawned {
+                        session,
+                        pane,
+                        window: window as u32,
+                        clients: clients as u32,
+                    },
+                    Err(e) => ServerMsg::Error(e.to_string()),
+                };
+                send(&writer, &reply).await?;
+            }
+
             ClientMsg::Store(op) => {
                 let storage = mux.lock().await.storage();
                 // Off the runtime: an export takes a moment, and `unlock`

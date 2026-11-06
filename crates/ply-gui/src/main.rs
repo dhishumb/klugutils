@@ -70,6 +70,7 @@ fn main() -> Result<()> {
         }
         Some("run") => cli::run(&args[2..]),
         Some("close-pane") => cli::close_pane(&args[2..]),
+        Some("focus-pane") => cli::focus_pane(&args[2..]),
         Some("daemon") => cli::daemon(&args[2..]),
         Some("store") => cli::store(&args[2..]),
         // `ply run --keep`'s wrapper, run inside the pane; not for people.
@@ -289,6 +290,10 @@ fn print_help() {
     );
     println!(
         "    ply close-pane <id> [--session S] [--title T]  close a pane (SIGHUP, then SIGKILL after 5 s); refuses if it isn't in S or labelled T"
+    );
+    println!("    ply focus-pane <id> [--session S] [--title T] [--no-window] [--json]");
+    println!(
+        "                              go to a running pane: its tab, the focus, the window raised"
     );
     println!(
         "    ply daemon stop [--force] save every session and stop plyd; refuses while shells run unless --force"
