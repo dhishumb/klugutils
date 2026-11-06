@@ -25,6 +25,10 @@ pub struct Workspace {
     pub focused: Option<NodeId>,
     pub fullscreen: Option<WindowId>,
     pub prev_focused: Option<NodeId>,
+    /// The window in macOS native fullscreen that was focused last here,
+    /// when nothing of the workspace's own was focused after it: coming
+    /// back to the workspace brings its Space back.
+    pub native: Option<WindowId>,
 }
 
 impl Workspace {
@@ -37,6 +41,7 @@ impl Workspace {
             focused: None,
             fullscreen: None,
             prev_focused: None,
+            native: None,
         }
     }
 }

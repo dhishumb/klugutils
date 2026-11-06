@@ -334,8 +334,16 @@ pub trait Platform {
     /// Activate the owning app, raise the window, make it main.
     fn raise(&self, w: WindowHandle) -> Result<(), PlatformError>;
     fn set_minimized(&self, w: WindowHandle, on: bool) -> Result<(), PlatformError>;
+    /// Enter or leave macOS native fullscreen (`AXFullScreen`). The app
+    /// animates to or from its Space; the frame events follow.
+    fn set_fullscreen(&self, w: WindowHandle, on: bool) -> Result<(), PlatformError>;
     fn close(&self, w: WindowHandle) -> Result<(), PlatformError>;
     fn focused_window(&self) -> Option<WindowHandle>;
+    /// The app's own focused window, asked of the app. For an app just
+    /// activated it beats `focused_window`: while macOS slides a
+    /// fullscreen Space in, the window server's front window is still
+    /// the one the user left.
+    fn app_focused_window(&self, pid: i32) -> Option<WindowHandle>;
     /// Start delivering `PlatformEvent`s for this app's windows.
     fn observe_app(&mut self, pid: i32) -> Result<(), PlatformError>;
     fn unobserve_app(&mut self, pid: i32);

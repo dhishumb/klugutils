@@ -47,6 +47,7 @@ pub enum FakeCall {
     },
     Raise(WindowHandle),
     SetMinimized(WindowHandle, bool),
+    SetFullscreen(WindowHandle, bool),
     Close(WindowHandle),
     Observe(i32),
     Unobserve(i32),
@@ -79,6 +80,9 @@ struct State {
     mouse: Option<tatami_protocol::Point>,
     observed: Vec<i32>,
     focused: Option<WindowHandle>,
+    /// What an app says its focused window is, where it differs from
+    /// `focused` (a fullscreen Space still sliding in).
+    app_focused: Vec<(i32, WindowHandle)>,
     calls: Vec<FakeCall>,
     events: Vec<PlatformEvent>,
     next_pid: i32,
@@ -275,6 +279,19 @@ impl FakePlatform {
         st.apply_frame(w, frame);
     }
 
+    /// The user brings an app forward to its window `w` on a native
+    /// fullscreen Space (Cmd-Tab, the Dock): the app says `w` is its
+    /// focused window, but while the Space slides in the window server's
+    /// front window is still the old one.
+    pub fn activate_mid_space_switch(&self, w: WindowHandle) {
+        let mut st = self.st.borrow_mut();
+        let Ok(win) = st.window(w) else { return };
+        let pid = win.info.pid;
+        st.app_focused.retain(|&(p, _)| p != pid);
+        st.app_focused.push((pid, w));
+        st.events.push(PlatformEvent::AppActivated(pid));
+    }
+
     /// The frame the app accepted.
     pub fn frame(&self, w: WindowHandle) -> Option<Rect> {
         self.st
@@ -417,6 +434,8 @@ impl Platform for FakePlatform {
             win.behaviour.invalid -= 1;
             return Err(PlatformError::NoWindow);
         }
+        let pid = win.info.pid;
+        st.app_focused.retain(|&(p, _)| p != pid);
         if st.focused != Some(w) {
             st.focused = Some(w);
             st.events.push(PlatformEvent::WindowFocused(w));
@@ -431,6 +450,22 @@ impl Platform for FakePlatform {
         if win.info.minimized != on {
             win.info.minimized = on;
             st.events.push(PlatformEvent::WindowMinimized(w, on));
+        }
+        Ok(())
+    }
+
+    /// Leaving fullscreen the window lands back on the desktop, where
+    /// it came from in a real app; here, a fixed frame inside it.
+    fn set_fullscreen(&self, w: WindowHandle, on: bool) -> Result<(), PlatformError> {
+        let mut st = self.st.borrow_mut();
+        st.calls.push(FakeCall::SetFullscreen(w, on));
+        let win = st.window(w)?;
+        if win.info.fullscreen != on {
+            win.info.fullscreen = on;
+            let f = win.info.frame;
+            if !on {
+                st.apply_frame(w, Rect::new(f.x + 100.0, f.y + 100.0, 300.0, 300.0));
+            }
         }
         Ok(())
     }
@@ -450,6 +485,21 @@ impl Platform for FakePlatform {
 
     fn focused_window(&self) -> Option<WindowHandle> {
         self.st.borrow().focused
+    }
+
+    fn app_focused_window(&self, pid: i32) -> Option<WindowHandle> {
+        let st = self.st.borrow();
+        st.app_focused
+            .iter()
+            .find(|&&(p, _)| p == pid)
+            .map(|&(_, h)| h)
+            .or_else(|| {
+                st.focused.filter(|&h| {
+                    st.windows
+                        .iter()
+                        .any(|x| x.info.handle == h && x.info.pid == pid)
+                })
+            })
     }
 
     fn observe_app(&mut self, pid: i32) -> Result<(), PlatformError> {

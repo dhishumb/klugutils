@@ -6,6 +6,22 @@ All notable changes to tatami will be documented here. Format adapted from
 
 ## [Unreleased]
 
+### Fixed
+
+- **Going back to a fullscreen window brings it back.** From an app in
+  macOS fullscreen, `alt+<n>` to another workspace worked, but coming
+  back raised the workspace's tiles and left the fullscreen window on
+  its Space, reachable only with the mouse. A workspace now remembers
+  that its fullscreen window was the one in use and raises it on return.
+- **A fullscreen window can be moved to another workspace.**
+  `alt+shift+<n>` only renamed its workspace and nothing on screen
+  changed; often it moved a different window, because bringing an app
+  forward to its fullscreen Space was taken as focus on the window left
+  behind (for the third of a second the Space takes to slide in, the
+  window server still has that one in front). The activated app is now
+  asked for its focused window first, and moving a fullscreen window
+  takes it out of fullscreen onto the workspace as a tile.
+
 ## [1.3.4] - 2026-11-05
 
 ### Changed

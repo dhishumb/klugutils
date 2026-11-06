@@ -3914,3 +3914,95 @@ fn the_log_names_apps_by_bundle_and_never_carries_titles_or_typing() {
         "our own chord is still traced:\n{log}"
     );
 }
+
+/// a and b tile workspace 1; c is alone on workspace 2; a goes native
+/// fullscreen while focused.
+fn native_fullscreen_on_ws1() -> (T, Vec<WindowHandle>) {
+    let (f, h) = fake_with(
+        vec![mon_bar("m1", 0.0)],
+        &[
+            win("com.a", "a", 0.0),
+            win("com.b", "b", 400.0),
+            win("com.c", "c", 600.0),
+        ],
+    );
+    let mut t = start(f, cfg(), None);
+    t.focus(h[2]);
+    t.ok("move-node-to-workspace 2");
+    t.ok("workspace 1");
+    t.focus(h[0]);
+    t.fake()
+        .set_native_fullscreen(h[0], true, r(0.0, 0.0, W, H));
+    t.settle();
+    assert_eq!(
+        t.r.wins[t.r.by_handle[&h[0]]].w.kind,
+        WindowKind::NativeFullscreen
+    );
+    (t, h)
+}
+
+#[test]
+fn coming_back_to_a_workspace_brings_its_fullscreen_window_back() {
+    // From a's fullscreen Space to workspace 2 and back: b was raised
+    // instead, the desktop came forward, and only the mouse found a.
+    let (mut t, h) = native_fullscreen_on_ws1();
+    t.ok("workspace 2");
+    assert_eq!(t.focused(), Some(h[2]));
+    t.calls();
+    t.ok("workspace 1");
+    assert_eq!(t.focused(), Some(h[0]));
+    let calls = t.calls();
+    assert!(calls.contains(&FakeCall::Raise(h[0])), "{calls:?}");
+    assert!(!calls.contains(&FakeCall::Raise(h[1])), "{calls:?}");
+    // Going to the desktop from fullscreen still works, and once a tile
+    // was focused, the workspace's front is that tile.
+    t.ok("workspace 1");
+    assert_eq!(t.focused(), Some(h[1]));
+    t.ok("workspace 2");
+    t.calls();
+    t.ok("workspace 1");
+    assert_eq!(t.focused(), Some(h[1]));
+    assert!(!t.calls().contains(&FakeCall::Raise(h[0])));
+}
+
+#[test]
+fn a_fullscreen_space_sliding_in_does_not_hand_focus_to_the_window_left() {
+    // Cmd-Tab to an app on its fullscreen Space: for the moment the Space
+    // takes to slide in, the window server's front window is still the
+    // tile left behind. Taken for focus, the next chord moved that tile.
+    let (mut t, h) = native_fullscreen_on_ws1();
+    t.ok("workspace 2");
+    assert_eq!(t.focused(), Some(h[2]));
+    t.fake().activate_mid_space_switch(h[0]);
+    t.settle();
+    assert_eq!(t.focused(), Some(h[0]));
+}
+
+#[test]
+fn moving_a_fullscreen_window_brings_it_out_onto_the_workspace() {
+    // Its workspace's name changed and nothing on screen did: the window
+    // stayed on its fullscreen Space.
+    let (mut t, h) = native_fullscreen_on_ws1();
+    t.calls();
+    t.ok("move-node-to-workspace 2");
+    assert!(t.calls().contains(&FakeCall::SetFullscreen(h[0], false)));
+    let id = t.r.by_handle[&h[0]];
+    assert_eq!(t.r.wins[id].w.kind, WindowKind::Tiled);
+    assert_eq!(t.r.ws_name(t.r.wins[id].ws), "2");
+    assert!(
+        is_parked(&t.frame(h[0]), &[r(0.0, 0.0, W, H)]),
+        "on a hidden workspace"
+    );
+    assert_eq!(t.order(), ["b"]);
+    t.ok("workspace 2");
+    assert_eq!(t.order(), ["c", "a"]);
+    assert_eq!(t.frame(h[0]).w, 500.0);
+}
+
+#[test]
+fn moving_a_fullscreen_window_and_following_it_keeps_it_focused() {
+    let (mut t, h) = native_fullscreen_on_ws1();
+    t.ok("move-node-to-workspace --focus-follows-window 2");
+    assert_eq!(t.focused(), Some(h[0]));
+    assert_eq!(t.order(), ["c", "a"]);
+}

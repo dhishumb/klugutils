@@ -670,7 +670,18 @@ impl<P: Platform> Reactor<P> {
             PlatformEvent::AppLaunched(info) => self.on_app_launched(info),
             PlatformEvent::AppTerminated(pid) => self.on_app_terminated(pid),
             PlatformEvent::AppActivated(pid) => {
-                match self.p.focused_window() {
+                // The activated app's own answer first: brought forward to
+                // a window on its fullscreen Space, for the third of a
+                // second the Space takes to slide in the window server's
+                // front window is still the one left behind, and taking
+                // that for focus put the next chord on the wrong window.
+                let ours = |h: &WindowHandle| self.by_handle.contains_key(h);
+                let focused = self
+                    .p
+                    .app_focused_window(pid)
+                    .filter(ours)
+                    .or_else(|| self.p.focused_window());
+                match focused {
                     Some(h) if self.by_handle.contains_key(&h) => self.on_window_focused(h),
                     _ => {
                         // An app we don't manage (or macOS can't tell us its
@@ -3128,6 +3139,10 @@ impl<P: Platform> Reactor<P> {
     fn note_focused(&mut self, id: WindowId) -> bool {
         let m = &self.wins[id];
         let (ws, leaf) = (m.ws, m.leaf);
+        let native = m.w.kind == WindowKind::NativeFullscreen;
+        if let Some(w) = self.workspaces.get_mut(ws) {
+            w.native = native.then_some(id);
+        }
         let mut relayout = false;
         if let (Some(leaf), Some(w)) = (leaf, self.workspaces.get_mut(ws))
             && w.focused != Some(leaf)
@@ -3214,11 +3229,19 @@ impl<P: Platform> Reactor<P> {
     }
 
     /// Focus what `ws` last had focused, or clear focus if it is empty.
+    /// A window in native fullscreen counts: switched away from, it was
+    /// left on its Space while the workspace's tiles came forward on
+    /// every return, and only the mouse found it again.
     fn focus_ws(&mut self, ws: WorkspaceId) {
-        if !self.workspaces.contains_key(ws) {
+        let Some(w) = self.workspaces.get(ws) else {
             return;
-        }
-        match self.ws_target(ws) {
+        };
+        let native = w.native.filter(|&n| {
+            self.wins
+                .get(n)
+                .is_some_and(|m| m.ws == ws && m.w.kind == WindowKind::NativeFullscreen)
+        });
+        match native.or_else(|| self.ws_target(ws)) {
             Some(id) => self.focus_window(id),
             None => {
                 self.focused_monitor = self.ws_monitor(ws);
@@ -3787,6 +3810,12 @@ impl<P: Platform> Reactor<P> {
             m.w.kind = WindowKind::NativeFullscreen;
             m.w.expected = None;
             self.txs.retain(|t| t.win != id);
+            // Fullscreen on the window in use: the workspace's front now.
+            if self.focused == Some(id)
+                && let Some(w) = self.workspaces.get_mut(ws)
+            {
+                w.native = Some(id);
+            }
             self.relayout(ws);
             self.dirty = true;
         } else if !full && was {

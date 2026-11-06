@@ -181,7 +181,14 @@ window's own element: on its own Space it is missing from the app's
 before the in-flight check, and on every rescan for such tiles; focus
 on it is recorded, a direction leads back to its workspace's
 `ws_target`, and `workspace` naming the visible workspace raises that
-target, which brings the desktop Space back); a float rule floats, and so does a window no rule
+target, which brings the desktop Space back. Focused last on its
+workspace, it is that workspace's `native`, and `focus_ws` raises it
+in place of the tiles, so switching back brings its Space back;
+focusing anything else of the workspace clears it.
+`move-node-to-workspace` takes it out of fullscreen
+(`Platform::set_fullscreen`) with its workspace already the target, and
+`check_native_fullscreen` tiles it there once it is back); a float
+rule floats, and so does a window no rule
 names whose `Shape` says dialog (`AXModal`, or size not settable with
 the zoom button disabled or absent while the close button answers; an
 unanswering app proves nothing); the rest tile, after the focused leaf
@@ -306,9 +313,12 @@ the window server's front window can be a floating utility window
 
 - `running_apps` adds every owner of a layer-0 on-screen window from
   `CGWindowListCopyWindowInfo`, with the window server's pid.
-- Each app's `AXApplicationActivated` is observed. An activation the
-  reactor cannot pin to a known window rescans for new apps and makes
-  the pointer's monitor the focused one.
+- Each app's `AXApplicationActivated` is observed. An activation asks
+  the activated app for its focused window first
+  (`app_focused_window`): while a fullscreen Space slides in (about a
+  third of a second) the window server's front window is still the one
+  left behind. An activation the reactor cannot pin to a known window
+  rescans for new apps and makes the pointer's monitor the focused one.
 - `focused_window()` falls back: AX focused app, the app whose own
   `AXFrontmost` is set, the window server's front window, then
   `frontmostApplication` / `menuBarOwningApplication`.

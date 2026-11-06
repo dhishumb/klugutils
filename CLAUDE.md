@@ -81,8 +81,10 @@ scripts/install.sh --upgrade                                                    
   pid -1 record for an app that re-exec'd itself (plyterm) and never
   lists the live pid; the system-wide `AXFocusedApplication` fails; the
   window server's front window can be a floating utility window (Google
-  Drive). Apps are therefore enumerated from `CGWindowListCopyWindowInfo`
-  owners too, per-app `AXApplicationActivated` is observed, and before
+  Drive), or for ~350 ms after an activation the window a fullscreen
+  Space is sliding over (so an activation asks the app first). Apps are
+  therefore enumerated from `CGWindowListCopyWindowInfo` owners too,
+  per-app `AXApplicationActivated` is observed, and before
   any chord or command runs `follow_mouse()` makes the pointer's monitor
   the focused one. Don't "fix" focus by trusting one source again.
 - The terminate notification is not delivered for every quit either (a

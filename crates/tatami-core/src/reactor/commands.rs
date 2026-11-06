@@ -101,6 +101,7 @@ impl<P: Platform> Reactor<P> {
                 // fullscreen window in front: raising its window brings
                 // the desktop back.
                 if sw.noop && self.in_native_fullscreen() {
+                    self.workspaces[ws].native = None;
                     self.focus_ws(ws);
                 }
                 self.apply_switch(sw, true);
@@ -618,6 +619,9 @@ impl<P: Platform> Reactor<P> {
         if from == to {
             return ok();
         }
+        if self.wins[id].w.kind == WindowKind::NativeFullscreen {
+            return self.move_native(id, to, follow);
+        }
         let was_focused = self.focused == Some(id);
         let next = self.detach(id);
         let (fm, tm) = (self.ws_monitor(from), self.ws_monitor(to));
@@ -651,6 +655,36 @@ impl<P: Platform> Reactor<P> {
                 Some(n) => self.focus_window(n),
                 None => self.focus_ws(from),
             }
+        }
+        self.dirty = true;
+        self.gc();
+        ok()
+    }
+
+    /// A window on a fullscreen Space of its own cannot be on a workspace,
+    /// and changing only its workspace's name moved nothing anyone could
+    /// see. It leaves fullscreen and, back on the desktop, joins `to` as
+    /// a tile (`check_native_fullscreen`); until then it is `to`'s front,
+    /// so following it, or switching to `to`, keeps it focused.
+    fn move_native(&mut self, id: WindowId, to: WorkspaceId, follow: bool) -> CmdResult {
+        let from = self.wins[id].ws;
+        self.p
+            .set_fullscreen(self.wins[id].w.handle, false)
+            .map_err(|e| format!("cannot leave fullscreen: {e}"))?;
+        let was_focused = self.focused == Some(id);
+        self.wins[id].ws = to;
+        if let Some(w) = self.workspaces.get_mut(from)
+            && w.native == Some(id)
+        {
+            w.native = None;
+        }
+        if was_focused && let Some(w) = self.workspaces.get_mut(to) {
+            w.native = Some(id);
+        }
+        if follow {
+            self.focus_by_key(id);
+        } else if was_focused {
+            self.focus_ws(from);
         }
         self.dirty = true;
         self.gc();

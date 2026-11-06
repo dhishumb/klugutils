@@ -381,6 +381,12 @@ impl Platform for MacPlatform {
             .map_err(|e| self.shared.win_err(w, e))
     }
 
+    fn set_fullscreen(&self, w: WindowHandle, on: bool) -> Result<(), PlatformError> {
+        let (_, el) = self.shared.win(w)?;
+        el.set_bool("AXFullScreen", on)
+            .map_err(|e| self.shared.win_err(w, e))
+    }
+
     fn close(&self, w: WindowHandle) -> Result<(), PlatformError> {
         let (_, el) = self.shared.win(w)?;
         el.attr_element("AXCloseButton")
@@ -417,6 +423,18 @@ impl Platform for MacPlatform {
             }
         }
         let pid = apps::frontmost_pid().or_else(apps::menu_bar_owner_pid)?;
+        let el = self
+            .shared
+            .app_el(pid)
+            .attr_element("AXFocusedWindow")
+            .ok()?;
+        self.shared.track(pid, &el)
+    }
+
+    fn app_focused_window(&self, pid: i32) -> Option<WindowHandle> {
+        if pid <= 0 {
+            return None;
+        }
         let el = self
             .shared
             .app_el(pid)

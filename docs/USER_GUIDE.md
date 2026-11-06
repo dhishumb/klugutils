@@ -232,7 +232,10 @@ is fullscreen; the newly focused tile is raised over it. macOS's own
 green-button fullscreen takes the window out of tatami's hands until it
 leaves that mode; its pane closes behind it. From such a window a
 direction key goes back to its workspace's tiles, and `alt+<n>` for
-that same workspace brings the desktop back. A window that is hidden
+that same workspace brings the desktop back. Switching to another
+workspace and back brings the fullscreen window back, and
+`alt+shift+<n>` takes it out of fullscreen and onto workspace `<n>` as
+a tile. A window that is hidden
 (Cmd-H, or put away by its app without closing, as Teams does) gives
 up its pane within a few seconds and gets it back when shown again.
 
