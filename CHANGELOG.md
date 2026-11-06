@@ -9,6 +9,24 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+### Fixed
+
+- `<Escape>` did nothing to a Jenkins menu you had opened with a hint: a job's or a
+  build's dropdown, a breadcrumb's, the "Add build step" list. Ermine delivered the Escape
+  to the page (on macOS and Linux, from normal mode, as a trusted key), but Jenkins builds
+  these on tippy.js and gives them no Escape handling at all, in any browser: they close
+  on a mousedown or click outside, or when the focus leaves the menu, so a mouse user
+  closes them with a click and a keyboard user could not. An Escape that reaches the page
+  (normal or insert mode) and that the page leaves unhandled (no listener cancels it:
+  CEF's `on_key_event`) now presses outside the open popup when
+  a control on the page says one is open (`aria-expanded="true"`, which tippy.js sets on
+  an interactive tippy's trigger, as ARIA menu buttons do): synthetic pointer and mouse
+  events on `<body>`, the focus left where it was. Jenkins's dialogs and command palette
+  already closed on the Escape and are unchanged; an Escape with nothing open sends
+  nothing. `tools/testpages/jenkins-dropdown.html` and `jenkins-dialog.html` run
+  Jenkins's own code on the tippy.js and Popper it ships (vendored, MIT), and the smoke
+  test opens each popup by a hint and presses a real Escape.
+
 ## [2.0.1] — 2026-11-05
 
 ### Fixed

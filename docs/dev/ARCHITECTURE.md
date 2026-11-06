@@ -279,7 +279,12 @@ Other key rules:
 - A bare `<Escape>` in normal mode runs its binding and is still reported unfiltered
   (`ModeManager::escape_reaches_page`), so `on_pre_key_event` returns 0 and CEF delivers
   it to the page (menus close on its keydown); its key-up passes too. Same path as any
-  forwarded unbound key, on macOS and X11.
+  forwarded unbound key, on macOS and X11. Insert mode's does the same after leaving the
+  mode. When the page leaves that Escape unhandled (CEF's `on_key_event`, which runs
+  for a key no listener cancelled, also when a `<dialog>` closed on it) and a control says
+  it has a popup open (`aria-expanded="true"`), `page_key_unhandled` runs `js/dismiss.js`
+  in Ermine's world: a synthetic press on `<body>`, which closes popups that only close on
+  a press outside (Jenkins's tippy.js dropdowns have no Escape handling).
 
 ### The command line: macOS and Linux differ
 

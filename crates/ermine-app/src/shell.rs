@@ -783,6 +783,9 @@ pub struct Shell {
     /// When a key last reached `page_key_press`: a page closing itself right after one
     /// (Escape) is reopened however often, see `page_closed`.
     last_page_key: Option<Instant>,
+    /// A bare Escape went on to the page (`ModeManager::escape_reaches_page`): which pane
+    /// and when, for `page_key_unhandled`.
+    escape_to_page: Option<(i32, Instant)>,
     /// Set by `quit`: if CEF has not reported the browser closed by then, exit anyway.
     quit_deadline: Option<Instant>,
     should_exit: bool,
@@ -931,6 +934,7 @@ impl Shell {
             quitting: false,
             page_close_kept: None,
             last_page_key: None,
+            escape_to_page: None,
             quit_deadline: None,
             should_exit: false,
             core: Core::new(),
@@ -2554,6 +2558,9 @@ impl Shell {
         // input.insert_mode.*), never from a keypress: bound keys work even while a page
         // has auto-focused a field, as in qutebrowser.
         self.editable_focused = cef_ev.focus_on_editable_field != 0;
+        self.escape_to_page = ModeManager::escape_reaches_page(self.core.modeman.mode, &core_ev)
+            .then(|| self.current_id().map(|id| (id, Instant::now())))
+            .flatten();
         let filtered = self
             .core
             .modeman
@@ -2572,6 +2579,35 @@ impl Shell {
             return true;
         }
         filtered
+    }
+
+    /// A key-down the page left unhandled (CEF's `on_key_event`: no listener called
+    /// `preventDefault`; a `<dialog>` closing on it does not count). An Escape that
+    /// `page_key_press` let through in normal or insert mode then closes a popup the page
+    /// does not close on Escape, with a press outside it (`js/dismiss.js`): Jenkins's
+    /// tippy.js dropdowns close only on a mousedown or click outside, so after a hint
+    /// opened one, no key closed it (2.0.1).
+    pub fn page_key_unhandled(&mut self, browser: i32, cef_ev: &KeyEvent) {
+        let Some((pane, at)) = self.escape_to_page.take() else {
+            return;
+        };
+        let escape = keymap::from_cef(cef_ev)
+            .is_some_and(|ev| ev.key == Key::ESCAPE && ev.modifiers == Modifiers::NONE);
+        if !escape || pane != browser || at.elapsed() > Duration::from_secs(2) {
+            return;
+        }
+        tracing::debug!(pane, "escape: the page left it unhandled");
+        self.world_eval(
+            pane,
+            &Doc::default(),
+            DISMISS_JS,
+            Eval::VALUE,
+            |_s, r| match r {
+                Ok(serde_json::Value::Null) => {}
+                Ok(n) => tracing::debug!(expanded = %n, "escape: pressed outside the open popup"),
+                Err(e) => tracing::debug!("escape: {e}"),
+            },
+        );
     }
 
     /// macOS: `⌘x`/`⌘c`/`⌘v`/`⌘a`/`⌘z`/`⌘⇧z` that no binding took run the edit command
@@ -5237,6 +5273,24 @@ wrap_keyboard_handler! {
                 _ => 0,
             }
         }
+
+        /// After the page: a key-down nothing in it handled (`page_key_unhandled`).
+        fn on_key_event(
+            &self,
+            browser: Option<&mut Browser>,
+            event: Option<&KeyEvent>,
+            _os_event: OsEvent<'_>,
+        ) -> ::std::os::raw::c_int {
+            let Some(event) = event else { return 0 };
+            if matches!(event.type_, KeyEventType::RAWKEYDOWN | KeyEventType::KEYDOWN) {
+                let id = browser.as_deref().map(|b| b.identifier());
+                let ev = event.clone();
+                with_shell(|s| {
+                    s.with_browser_window(id, |s| s.page_key_unhandled(id.unwrap_or(0), &ev))
+                });
+            }
+            0
+        }
     }
 }
 
@@ -5347,6 +5401,9 @@ wrap_life_span_handler! {
         }
     }
 }
+
+/// Closes the popup an unhandled Escape left open (`Shell::page_key_unhandled`).
+const DISMISS_JS: &str = include_str!("js/dismiss.js");
 
 /// The page-side scroller (`__ermine_scroll`), prepended to every scroll call.
 const SCROLL_JS: &str = include_str!("js/scroll.js");
