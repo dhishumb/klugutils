@@ -4,6 +4,11 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-11-05)
 
+- **2.0.1 published** (2026-11-05, v2.0.1 = faf5e63): `frame-focus` moves take turns
+  (`framemap::FocusMoves`); fixed the cross-site frame smoke flake (5/20 -> 0/20). megabox
+  212/212 vk+gl. Install pending: the user runs `ERMINE_BUNDLE=dist/ermine-2.0.1-... 
+  scripts/install.sh --upgrade` (codesign identity + Keychain dialogs).
+
 - **2.0.0 published** (2026-11-05, v2.0.0 = 5d6a57a): Pluck's security pass
   (`~/source/rust/clippro/pluck/docs/plans/security-brief-ermine.md`). `store.rs`: history,
   sessions and the never-list in SQLCipher `store.db`, key in the login keychain
