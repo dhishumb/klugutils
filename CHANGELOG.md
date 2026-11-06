@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [2.0.1] — 2026-11-05
+
 ### Fixed
 
 - `]f ]f` pressed quickly could land on the first frame twice. A `frame-focus` reads where
