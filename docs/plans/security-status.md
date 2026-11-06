@@ -45,5 +45,5 @@ Work Mac: done 2026-11-06. The user upgraded each product by hand (not upgrade-a
 2026-11-06, the user's feedback round:
 - Pluck 3.17.4 (9bd8962) adds Artifactory's repository setting, seals Pluck when the recovery key is created, and fixes the seal wording. It also changes the Ply picker: the open window's new pane comes first, and with Ply 3.2.0+ it offers to go to the launch already running. It renders Issei 2.0.7's lines. Tagged and pushed; not installed on the home Mac (the Keychain prompt needs the user).
 - Issei 2.0.7 (65f4107): Python apps run in their venv, and an existing .env.issei.bak is never overwritten.
-- Ply 3.2.0: adds `ply focus-pane`. A second window on a session was Pluck's picker choosing a session with no window, not a Ply bug.
-- Work install order: Ply 3.2.0, Issei 2.0.7, Pluck 3.17.4. scripts/upgrade-all.sh keeps its earlier minimums (the one-time pass is done).
+- Ply 3.2.0 adds `ply focus-pane`; 3.2.1 makes a bare `ply` from a script print help instead of opening a window. A second window on a session was Pluck's picker choosing a session with no window, not a Ply bug.
+- Work install order: Ply 3.2.1, Issei 2.0.7, Pluck 3.17.4. scripts/upgrade-all.sh keeps its earlier minimums (the one-time pass is done).
