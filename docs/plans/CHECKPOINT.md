@@ -4,6 +4,16 @@ Plan: `docs/plans/road-to-1.0.md` (done). Now: 1.1.0, driven by the user's feedb
 
 ## State (2026-11-05)
 
+- **2.0.2 published** (2026-11-06, v2.0.2 = d7a1674): `<Escape>` closes Jenkins's tippy.js
+  dropdowns, which have no Escape handling in any browser (the Escape already reached the
+  page, trusted, in normal mode). CEF `on_key_event` (key the page left unhandled) after an
+  Escape `escape_reaches_page` let through runs `js/dismiss.js`: a synthetic press on
+  `<body>` when a visible `aria-expanded="true"` control exists. Fixtures
+  `tools/testpages/jenkins-{dropdown,dialog}.html` run Jenkins's own code (vendored, MIT).
+  Open: popups in iframes/shadow roots not covered; a page acting on body clicks sees one
+  on an unhandled Escape while something is expanded. megabox 215/215 vk+gl. Install
+  pending (user runs install.sh; supersedes 2.0.1).
+
 - **2.0.1 published** (2026-11-05, v2.0.1 = faf5e63): `frame-focus` moves take turns
   (`framemap::FocusMoves`); fixed the cross-site frame smoke flake (5/20 -> 0/20). megabox
   212/212 vk+gl. Install pending: the user runs `ERMINE_BUNDLE=dist/ermine-2.0.1-... 
