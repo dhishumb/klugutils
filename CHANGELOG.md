@@ -1,5 +1,14 @@
 # Changelog
 
+## v3.17.3 — 2026-11-05
+
+- **Issei's doctor says how it read Kludge.** Issei 2.0.6 reads Kludge
+  7.x's encrypted store through `kludge`'s own CLI. Pluck's Issei doctor
+  view shows `via`: the repos counted through kludge, Kludge's own line
+  when it did not answer (instead of "0 repo(s) indexed"), or that the
+  store is encrypted and no `kludge` is on PATH. Older Issei reads as
+  before.
+
 ## v3.17.2 — 2026-11-05
 
 - **Recovery status reads Ermine.** Ermine 2.0.0 shipped its store, so

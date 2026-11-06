@@ -1450,11 +1450,24 @@ pub fn doctor_text(json: &str) -> Result<String, String> {
     t.push_str(&format!("acp command   {command}   {path}\n"));
     t.push_str(&match &v["kludge"] {
         Value::Null => "kludge store  none (fine: nothing needs it)\n".to_string(),
-        k => format!(
-            "kludge store  {}   {} repo(s) indexed\n",
-            s(&k["path"]),
-            k["repos"].as_u64().unwrap_or(0)
-        ),
+        // Issei 2.0.6 reads Kludge 7.x through its CLI: `via` says how,
+        // and `error` is Kludge's own line when it did not answer.
+        k => match (k["via"].as_str(), k["error"].as_str(), k["repos"].as_u64()) {
+            (_, Some(e), _) => format!("kludge        did not answer: {e}\n"),
+            (Some("encrypted"), ..) => format!(
+                "kludge store  {}   encrypted (kludge 7.x); read through kludge, which is not on PATH\n",
+                s(&k["path"])
+            ),
+            (Some("cli"), _, Some(n)) => format!(
+                "kludge        {}   {n} repo(s) indexed (through kludge)\n",
+                s(&k["command"])
+            ),
+            (_, _, n) => format!(
+                "kludge store  {}   {} repo(s) indexed\n",
+                s(&k["path"]),
+                n.map_or("?".to_string(), |n| n.to_string())
+            ),
+        },
     });
     t.push_str(&format!("work: agent   {}\n", s(&v["agent"])));
     let verdict = &v["verdict"];
@@ -1904,6 +1917,50 @@ mod tests {
         let store = v.as_object_mut().unwrap().remove("store").unwrap();
         assert_eq!(store["key"]["service"], "dev.dhishumb.issei");
         assert_eq!(doctor_text(&v.to_string()).unwrap(), d);
+    }
+
+    #[test]
+    fn issei_2_0_6s_kludge_line_says_how_it_was_read() {
+        let with = |k: Value| {
+            let mut v: Value = serde_json::from_str(DOCTOR_20).unwrap();
+            v["kludge"] = k;
+            doctor_text(&v.to_string()).unwrap()
+        };
+        let cli = with(
+            serde_json::json!({"path": "/Users/me/.kludge/kludge.db", "repos": 1,
+            "via": "cli", "command": "/Users/me/.local/bin/kludge", "error": null}),
+        );
+        assert!(
+            cli.contains(
+                "kludge        /Users/me/.local/bin/kludge   1 repo(s) indexed (through kludge)"
+            ),
+            "{cli}"
+        );
+        let refused = "kludge: this build cannot read the store key without a prompt (account db-key); \
+                       run in a terminal: kludge db unlock";
+        let down = with(
+            serde_json::json!({"path": "/Users/me/.kludge/kludge.db", "repos": null,
+            "via": "cli", "command": "/Users/me/.local/bin/kludge", "error": refused}),
+        );
+        assert!(
+            down.contains(&format!("kludge        did not answer: {refused}")),
+            "{down}"
+        );
+        assert!(!down.contains("0 repo(s)"), "{down}");
+        let enc = with(
+            serde_json::json!({"path": "/Users/me/.kludge/kludge.db", "repos": null,
+            "via": "encrypted", "command": null, "error": null}),
+        );
+        assert!(
+            enc.contains("encrypted (kludge 7.x); read through kludge, which is not on PATH"),
+            "{enc}"
+        );
+        // Before 2.0.6: no `via`, as it always was.
+        let old = with(serde_json::json!({"path": "/Users/me/.kludge/kludge.db", "repos": 3}));
+        assert!(
+            old.contains("kludge store  /Users/me/.kludge/kludge.db   3 repo(s) indexed"),
+            "{old}"
+        );
     }
 
     /// `seal_word` with a doctor answer, and whether it was asked.
