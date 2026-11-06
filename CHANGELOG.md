@@ -9,6 +9,8 @@ their `Upgrading` part here names each one.
 
 ## [Unreleased]
 
+## [2.0.2] — 2026-11-06
+
 ### Fixed
 
 - `<Escape>` did nothing to a Jenkins menu you had opened with a hint: a job's or a
