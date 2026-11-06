@@ -47,7 +47,7 @@ their `Upgrading` part here names each one.
   domain reliability reports, casting's network discovery, autofill's server queries,
   spelling suggestions from Google) are switched off; a net log of a start and a minute
   idle behind a proxy that forwards nothing shows no host contacted but Ermine's own
-  phishing lists and update check. `docs/SECURITY.md` has the table of everything that
+  phishing lists and its Chromium update check (now off by default too, below). `docs/SECURITY.md` has the table of everything that
   leaves the computer, every program Ermine starts and what it gets, and the switches.
 - A `default` entry in `~/.netrc` answered every site's sign-in request: any page could
   send a 401 and get its password, over plain http too. netrc now answers only a machine it
@@ -77,9 +77,12 @@ their `Upgrading` part here names each one.
   `~/.config/dhishumb/recovery.pub`, every start seals the store key to it
   (`db-key.age`); `seal` does it now, `seal --check` reports it, and `recover` puts the
   key back into a new Mac's keychain from the recovery secret. `unlock` reads the key in
-  the foreground: macOS asks once for every new build, and `install.sh` runs it right
-  after installing so the dialog comes then. Exit codes 0, 1, 2 and `--json` everywhere;
-  `docs/INTERFACES.md` lists the lines.
+  the foreground (macOS asks once for every new build), and Chromium's cookie key with
+  it, so one "Always Allow" each covers the browser's start; it tries a pending migration
+  on an encrypted copy and says what it moves. Exit codes 0, 1, 2 and `--json`
+  everywhere; `docs/INTERFACES.md` lists the lines.
+- RPC `version` says whether the store opened: `store` `{state, error}`, `state` `open`,
+  `closed` or `opening`.
 
 ### Changed
 
@@ -120,14 +123,60 @@ their `Upgrading` part here names each one.
   SQLite with every URL and title, plus `Top Sites`, `Favicons` and the predictor's
   table), which Ermine never used. It is turned off (`history.saving_disabled`), and those
   files are deleted at every start, so what earlier versions let it record goes too.
+- `install.sh` replaced the bundle first and found out later: it stopped a running Ermine,
+  swapped the bundle and restarted it, so a new build that could not read the store key
+  would have come back with no history and no sessions, and the old one was gone. It now
+  stages and signs the new bundle next to the installed one and runs `ermine store
+  unlock` with it in the foreground before anything else, which proves the new build
+  reads the key (or makes it, on a first install), tries the migration of a 1.x history on
+  an encrypted copy and prints what it will move. A build that cannot read the key
+  replaces nothing and a running Ermine keeps running. After the swap the old bundle stays
+  aside until the new Ermine answers over RPC that its store is open; if it does not, the
+  installer quits it, puts the old bundle back and starts the old Ermine on the same
+  windows.
+- Before a migration moves plain files into the store and deletes them, Ermine keeps what
+  it moves as `store.db.pre-<version>`, encrypted with the store's key and 0600 (the two
+  newest stay): renamed over `store.db`, it is the store as that migration made it. No
+  plain copy is ever kept.
+- The browser never waits on a Keychain dialog. Its first read of the store key happens
+  before Chromium starts, with dialogs off and for at most 3 seconds; a build the Keychain
+  has not been told to trust opens with its store closed and says `run in a terminal:
+  ermine store unlock`. Started from a terminal, Ermine reads the key there, where a
+  dialog has someone in front of it, and hands it to the detached browser through a pipe;
+  `:restart` hands its key to the new process the same way. On Linux the browser waits for
+  the Secret Service at most 30 seconds before it goes on with the store closed.
 
 ### Upgrading
 
+- History and sessions move into the encrypted `store.db` at the first start of 2.0:
+  `history.sqlite`, `sessions/<name>.toml` and `passwords-never` are gone after it (they
+  are kept, encrypted, in `store.db.pre-2.0.0`). A userscript or tool that read
+  `history.sqlite` (or copied it to qutebrowser) finds nothing; there is no plain-text
+  history any more. A session file you edit by hand or drop into `sessions/` is still
+  taken in (and deleted) at the next start or session command, so write one there to load
+  it; Ermine no longer writes them. An older Ermine started after 2.0 sees no history and
+  no sessions (it does not read `store.db`), and its plain `history.sqlite` is merged in
+  by the next 2.0 start.
+- Upgrade with `install.sh --upgrade` as before. With 1.x running, it shows what will
+  move (`dry run: history.sqlite (N visits, M pages), K sessions -> store.db`), saves the
+  windows, and 2.0 opens on them with the history moved in; no Keychain dialog comes up,
+  since 2.0 makes both its Keychain items. From 2.0 on every upgrade shows up to two
+  dialogs while `install.sh` runs, "ermine wants to use your confidential information
+  stored in dev.dhishumb.ermine": one for the store key (`db-key`) and one for the cookie
+  key (`cookies`). Choose Always Allow (it asks for your login password) and Ermine's own
+  start never asks. A build you start without the installer (from a source tree) opens
+  with its store closed until you run its `ermine store unlock` in a terminal.
 - On macOS the cookies of the profile become unreadable once: they were encrypted with the
   mock key, and the new key is a new one. Chromium drops them, so every site asks you to
   sign in again once (Entra ID sign-in through the system's SSO extension usually signs you
-  in by itself). The first start adds the Keychain item `dev.dhishumb.ermine` / `cookies`;
-  a build whose signature changed asks once for access to it ("Always Allow").
+  in by itself). The first start adds the Keychain item `dev.dhishumb.ermine` / `cookies`.
+- Moving to a new Mac: Migration Assistant brings the keychain and the store opens; a Mac
+  set up afresh does not, so run `ermine store export FILE` before, or set up a recovery
+  key. The Chromium profile (cookies, site sign-ins) does not move either way.
+- `install.sh` makes the `ermine-codesign` identity for codesign only; one made by an
+  earlier install keeps working, and you narrow its private key's access to codesign once
+  in Keychain Access (the key's Access Control tab: remove every application but
+  `codesign`).
 - File modes in `~/.ermine` change to 0600/0700 at the first start, and stay so.
 - `ermine.log` and `cache/cef/cef.log` keep the last hour (errors a day) instead of
   everything since the start; `ermine.log` is appended to, not rewritten at each start.
@@ -135,24 +184,13 @@ their `Upgrading` part here names each one.
   downloaded, so DRM video (Netflix, Spotify's web player) does not play until you set it
   to `true`; the CRLSet and the Certificate Transparency log list stay as built into
   Ermine's CEF.
+- The Chromium update check is off: set `chromium.update_check.enabled = true` to have the
+  statusbar and `ermine://version` say again when Chrome has a newer stable release.
 - A netrc `default` entry no longer answers any host, and netrc no longer answers a server
   over plain http (other than this machine): those sign-ins ask in the statusbar.
 - `{url}`, `{url:pretty}` and `{url:yank}` no longer contain the URL's password.
 - On Linux, with `spellcheck.languages` empty and no dictionary downloaded yet, nothing is
   spell-checked until you name a language.
-- The Chromium update check is off: set `chromium.update_check.enabled = true` to have the
-  statusbar and `ermine://version` say again when Chrome has a newer stable release.
-- `history.sqlite` and `sessions/<name>.toml` are gone after the first start: a userscript
-  or tool that read `history.sqlite` (or copied it to qutebrowser) finds nothing; there is
-  no plain-text history any more. A session file you edit by hand or drop into
-  `sessions/` is still taken in (and deleted) at the next start or session command, so
-  write one there to load it; Ermine no longer writes them. `install.sh --upgrade` reads
-  either kind when it restarts Ermine. An older Ermine started after 2.0 sees no history
-  and no sessions (it does not read `store.db`), and its plain `history.sqlite` is merged
-  in by the next 2.0 start.
-- Moving to a new Mac: Migration Assistant brings the keychain and the store opens; a Mac
-  set up afresh does not, so run `ermine store export FILE` before, or set up a recovery
-  key. The Chromium profile (cookies, site sign-ins) does not move either way.
 
 ## [1.18.2] — 2026-11-05
 

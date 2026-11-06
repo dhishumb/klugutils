@@ -15,14 +15,24 @@
 #
 #   --upgrade Bundle only: install the bundle and stop. ~/.ermine/ is not touched.
 #
-# A running Ermine is swapped, in both modes: when the Ermine installed here runs on this
-# ERMINE_DIR, the script asks it over RPC (its bundled ermine-cli) to save every window to
-# the session `_upgrade` and quit, waits for it to exit (15 s at most), installs the new
-# bundle and starts it detached from this terminal with `:session-load _upgrade`: the
-# same windows, where they were, with their tabs, panes, layouts and current tabs. Private
-# windows are never saved, so they close. If the running Ermine does not answer or does
-# not exit in time, nothing is replaced (it is never killed) and the script stops as
-# before, with ERMINE_FORCE=1 as the way past it.
+# The new bundle is staged next to the installed one (`.Ermine.app.new`, Linux
+# `.ermine.new`) and signed there, and it must read the store's key before anything else
+# happens: `ermine store unlock` runs in the foreground (macOS shows its Keychain dialogs
+# now, not at Ermine's start), makes the key on a first install, tries the migration of a
+# 1.x history on an encrypted copy and prints what it will move. A build that cannot read
+# the key replaces nothing, and a running Ermine keeps running.
+#
+# A running Ermine is then swapped, in both modes: when the Ermine installed here runs on
+# this ERMINE_DIR, the script asks it over RPC (its bundled ermine-cli) to save every
+# window to the session `_upgrade` and quit, waits for it to exit (15 s at most), moves the
+# old bundle aside (`.Ermine.app.prev`), moves the new one in and starts it detached from
+# this terminal with `:session-load _upgrade`: the same windows, where they were, with their
+# tabs, panes, layouts and current tabs. Private windows are never saved, so they close. It
+# then asks the new Ermine whether its store opened; if it did not (or the new Ermine does
+# not answer), it quits it, puts the old bundle back, starts the old Ermine on the same
+# windows and stops with an error. The old bundle is deleted once the check passed. If the
+# running Ermine does not answer or does not exit in time, nothing is replaced (it is never
+# killed) and the script stops as before, with ERMINE_FORCE=1 as the way past it.
 #
 # Sources for the bundle (checked in order):
 #
@@ -42,6 +52,8 @@
 #   ERMINE_FORCE=1               ./scripts/install.sh   # replace the bundle while Ermine runs
 #   ERMINE_NO_RESTART=1          ./scripts/install.sh   # no swap: stop if Ermine runs (as before 1.4)
 #   SKIP_BUILD=1                 ./scripts/install.sh   # reuse bundle/ as it is
+#   ERMINE_TEST_SWAP_ENV='N=V'   ./scripts/install.sh   # tests: environment of the swapped-in
+#                                                       # Ermine only (a store made to fail)
 #
 # macOS signs the bundle with a stable self-signed identity (`ermine-codesign`, created in
 # your login keychain on first run; one password prompt) so that macOS privacy grants such as
@@ -49,7 +61,10 @@
 # trusting Ermine across upgrades. Unsigned builds get a fresh identity on every install and
 # are asked again each time. The identity's private key is usable by codesign only (imported
 # with `-T /usr/bin/codesign`; codesign asks once, "Always Allow"): a program that could sign
-# with it could read the store key without a prompt.
+# with it could read the store key without a prompt. Even signed, every new build is a new
+# program to the Keychain (no Apple team ID, so items are tied to each build's code hash):
+# `ermine store unlock` reads the store key and Chromium's cookie key once each, so macOS
+# shows up to two dialogs per upgrade, here; choose Always Allow and Ermine's start never asks.
 #
 # Inside a release tarball:
 #   tar xzf ermine-0.1.0-aarch64-apple-darwin.tar.gz
@@ -310,32 +325,79 @@ swap_out() {
     ok "Ermine ${SWAP_FROM:-?} saved $(plural "$SWAP_WINDOWS" window), $(plural "$SWAP_TABS" tab) and quit"
 }
 
-# Start the new Ermine ($1) detached from this terminal, as `:restart` does: by path (Launch
-# Services might pick another copy), its own process group, no inherited bundle id, the
-# log in ERMINE_DIR. It loads `_upgrade` instead of the start page and deletes it. $2 is
-# its ermine-cli, to wait for it and report.
-swap_in() {
-    [[ "$SWAPPED" == 1 ]] || return 0
-    local exe="$1" cli="$2" log="$ERMINE_DIR/ermine.log"
+# Start Ermine ($1) detached from this terminal, as `:restart` does: by path (Launch Services
+# might pick another copy), its own process group, no inherited bundle id, the log in
+# ERMINE_DIR. It loads `_upgrade` instead of the start page and deletes it. Further
+# arguments are NAME=VALUE pairs for its environment.
+start_ermine() {
+    local exe="$1" log="$ERMINE_DIR/ermine.log"; shift
     (
         set -m
         # Appended to (Ermine keeps its last hour), and created 0600 if it is new.
         umask 077
-        env -u __CFBundleIdentifier ERMINE_NEW_INSTANCE=1 ERMINE_FOREGROUND=1 \
+        env -u __CFBundleIdentifier ERMINE_NEW_INSTANCE=1 ERMINE_FOREGROUND=1 "$@" \
             "$exe" ':session-load --force --temp --delete _upgrade' \
             </dev/null >>"$log" 2>&1 &
     ) 2>/dev/null
-    SWAP_CLI="$cli"
-    local ticks=0
+}
+
+# Wait (at most $1 seconds) for the Ermine behind SWAP_CLI to answer.
+wait_answer() {
+    local secs="$1" ticks=0
     until ASK_SECS=2 ask_ermine --json call version >/dev/null 2>&1; do
-        if (( ticks >= 30 )); then
-            warn "the new Ermine did not answer within 30 s (log: $log). Your windows are saved:"
-            warn "    ermine ':session-load --force --delete _upgrade'"
-            return 0
-        fi
+        (( ticks >= secs )) && return 1
         sleep 1
         ticks=$((ticks + 1))
     done
+}
+
+# The store as the running Ermine reports it (`version`'s `store`, 2.0 on): STORE_STATE
+# open, closed or opening, STORE_ERROR why it is closed.
+store_state() {
+    local v obj
+    STORE_STATE="" STORE_ERROR=""
+    v="$(ASK_SECS=5 ask_ermine --json call version 2>/dev/null)" || return 1
+    obj="$(printf '%s' "$v" | grep -o '"store":{[^}]*}' | head -n 1)"
+    STORE_STATE="$(printf '%s' "$obj" | sed -n 's/.*"state":"\([a-z]*\)".*/\1/p')"
+    STORE_ERROR="$(printf '%s' "$obj" | sed -nE 's/.*"error":"(([^"\\]|\\.)*)".*/\1/p')"
+}
+
+# Wait for the Ermine started from $1 (main process) to exit, at most $2 seconds.
+wait_exit() {
+    local pid="$1" secs="$2" ticks=0
+    while kill -0 "$pid" 2>/dev/null; do
+        (( ticks >= secs * 10 )) && return 1
+        sleep 0.1
+        ticks=$((ticks + 1))
+    done
+}
+
+# Start the new Ermine ($1, its ermine-cli $2) on the saved windows and check it: it
+# answers, and its store opened. On a failure SWAP_FAIL says why and it returns 1; the
+# caller puts the old bundle back (`roll_back`). ERMINE_TEST_SWAP_ENV (tests only):
+# NAME=VALUE words for the new Ermine's environment, to make its store fail on purpose.
+swap_in() {
+    [[ "$SWAPPED" == 1 ]] || return 0
+    local exe="$1" cli="$2" log="$ERMINE_DIR/ermine.log" extra=()
+    if [[ -n "${ERMINE_TEST_SWAP_ENV:-}" ]]; then
+        read -r -a extra <<<"$ERMINE_TEST_SWAP_ENV"
+    fi
+    start_ermine "$exe" ${extra[@]+"${extra[@]}"}
+    SWAP_CLI="$cli"
+    if ! wait_answer 30; then
+        SWAP_FAIL="it did not answer within 30 s (log: $log)"
+        return 1
+    fi
+    # The store opens on a thread of its own (a 1.x history is moved in first).
+    local ticks=0
+    while store_state && [[ "$STORE_STATE" == opening ]] && (( ticks < 600 )); do
+        sleep 0.1
+        ticks=$((ticks + 1))
+    done
+    if [[ "$STORE_STATE" != open ]]; then
+        SWAP_FAIL="its store did not open: ${STORE_ERROR:-${STORE_STATE:-no answer}}"
+        return 1
+    fi
     # The session is loaded (and deleted) once the first tab exists; further windows open
     # right after. A 1.x session file is moved into the store at start, so the tab count
     # tells, not the file.
@@ -350,83 +412,48 @@ swap_in() {
     sleep 1
     count_windows "$(ask_ermine --json call window.list 2>/dev/null || true)"
     to="$("$exe" --version 2>/dev/null | sed 's/^ermine //')"
-    ok "restarted Ermine ${SWAP_FROM:-?} → ${to:-?} with $(plural "$SWAP_WINDOWS" window), $(plural "$SWAP_TABS" tab)"
+    ok "restarted Ermine ${SWAP_FROM:-?} → ${to:-?} with $(plural "$SWAP_WINDOWS" window), $(plural "$SWAP_TABS" tab); its store is open"
     if [[ "$SWAP_WINDOWS" != "$before_w" || "$SWAP_TABS" != "$before_t" ]]; then
         warn "before the upgrade it had $(plural "$before_w" window), $(plural "$before_t" tab) (log: $log)"
     fi
 }
 
-# 3. Install the bundle.
-mkdir -p "$BIN_DIR"
-if [[ "$OS" == "Darwin" ]]; then
-    APP_DIR="${ERMINE_APP_DIR:-/Applications}"
-    if [[ ! -w "$APP_DIR" ]]; then
-        info "$APP_DIR is not writable; installing to ~/Applications instead"
-        APP_DIR="$HOME/Applications"
+# The new Ermine failed its check after the swap: stop it, put the old bundle ($PREV) back
+# where it was ($1), start the old Ermine on the saved windows, and stop with an error. The
+# new one never read the saved windows (its store did not open), so the old one finds them.
+roll_back() {
+    local dest="$1" exe_rel="$2" cli_rel="$3" before_w="$SWAP_WINDOWS" before_t="$SWAP_TABS" pid
+    warn "the new Ermine failed its check: $SWAP_FAIL"
+    warn "putting Ermine ${SWAP_FROM:-?} back"
+    pid="$(profile_pid)"
+    ASK_SECS=5 ask_ermine call quit >/dev/null 2>&1 || true
+    if [[ "$pid" =~ ^[0-9]+$ ]] && ! wait_exit "$pid" 15; then
+        warn "the new Ermine (pid $pid) did not quit within 15 s and was not killed. Quit it, then:"
+        warn "    rm -rf '$dest' && mv '$PREV' '$dest'"
+        exit 1
     fi
-    mkdir -p "$APP_DIR"
-    APP="$APP_DIR/Ermine.app"
-    swap_out "$APP/Contents/MacOS/ermine" "$APP/Contents/MacOS/ermine-cli" \
-        "$SRC/Ermine.app/Contents/MacOS/ermine-cli"
-    rm -rf "$APP"
-    # ditto keeps the framework's symlinks and resource layout intact; cp -R is fine too
-    # but ditto is what Apple's own tooling uses for bundles.
-    ditto "$SRC/Ermine.app" "$APP"
-    ok "installed $APP ($(du -sh "$APP" | cut -f1))"
-    # Register this copy with Launch Services so `open -a Ermine` and Spotlight resolve to it
-    # rather than to a bundle/Ermine.app left in a source tree (same bundle id).
-    LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
-    [[ -x "$LSREGISTER" ]] && "$LSREGISTER" -f "$APP" >/dev/null 2>&1 || true
-
-    # The launcher execs the bundled executable so `ermine URL` from a terminal and the Dock
-    # icon run the same code; ~/.local/bin stays the canonical PATH entry.
-    cat > "$BIN_DIR/ermine" <<LAUNCHER
-#!/bin/sh
-exec "$APP/Contents/MacOS/ermine" "\$@"
-LAUNCHER
-    chmod 755 "$BIN_DIR/ermine"
-    ok "installed launcher $BIN_DIR/ermine"
-    cat > "$BIN_DIR/ermine-cli" <<LAUNCHER
-#!/bin/sh
-exec "$APP/Contents/MacOS/ermine-cli" "\$@"
-LAUNCHER
-    chmod 755 "$BIN_DIR/ermine-cli"
-    ok "installed launcher $BIN_DIR/ermine-cli"
-else
-    mkdir -p "$LIB_DIR"
-    DEST="$LIB_DIR/ermine"
-    swap_out "$DEST/ermine" "$DEST/ermine-cli" "$SRC/ermine-cli"
-    rm -rf "$DEST"
-    cp -a "$SRC" "$DEST"
-    ok "installed $DEST ($(du -sh "$DEST" | cut -f1))"
-    # The binary carries an $ORIGIN rpath and the loader resolves it through the symlink, so
-    # libcef.so and the resources are found next to the real file.
-    ln -sfn "$DEST/ermine" "$BIN_DIR/ermine"
-    ok "linked $BIN_DIR/ermine -> $DEST/ermine"
-    if [[ -x "$DEST/ermine-cli" ]]; then
-        ln -sfn "$DEST/ermine-cli" "$BIN_DIR/ermine-cli"
-        ok "linked $BIN_DIR/ermine-cli -> $DEST/ermine-cli"
+    local ticks=0
+    while pgrep -f "^${dest}/" >/dev/null 2>&1 && (( ticks < 50 )); do
+        sleep 0.1
+        ticks=$((ticks + 1))
+    done
+    rm -rf "$dest"
+    mv "$PREV" "$dest"
+    [[ "$OS" == "Darwin" && -x "${LSREGISTER:-}" ]] && "$LSREGISTER" -f "$dest" >/dev/null 2>&1 || true
+    start_ermine "$dest/$exe_rel"
+    SWAP_CLI="$dest/$cli_rel"
+    if wait_answer 30; then
+        sleep 2
+        count_windows "$(ask_ermine --json call window.list 2>/dev/null || true)"
+        warn "Ermine ${SWAP_FROM:-?} is back with $(plural "$SWAP_WINDOWS" window), $(plural "$SWAP_TABS" tab) (it had $(plural "$before_w" window), $(plural "$before_t" tab)); nothing was upgraded."
+    else
+        warn "Ermine ${SWAP_FROM:-?} is back in place but did not answer within 30 s; start it, and restore"
+        warn "its windows with: ermine ':session-load --force --delete _upgrade'"
     fi
+    exit 1
+}
 
-    DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-    mkdir -p "$DESKTOP_DIR"
-    cat > "$DESKTOP_DIR/ermine.desktop" <<DESKTOP
-[Desktop Entry]
-Type=Application
-Name=Ermine
-Comment=Keyboard-driven web browser
-Exec=$BIN_DIR/ermine %u
-Icon=$DEST/ermine.png
-Terminal=false
-Categories=Network;WebBrowser;
-MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
-StartupWMClass=ermine
-DESKTOP
-    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
-    ok "installed desktop entry $DESKTOP_DIR/ermine.desktop"
-fi
-
-# 4. macOS: sign the bundle with a stable self-signed identity so privacy (TCC) grants and
+# macOS: sign the bundle with a stable self-signed identity so privacy (TCC) grants and
 #    the store key's Keychain ACL survive upgrades. The cert is created once in the login
 #    keychain (ERMINE_CODESIGN_KEYCHAIN: a test keychain file instead).
 codesign_keychain() {
@@ -504,6 +531,7 @@ CNF
 }
 
 sign_bundle() {
+    local app="$1"
     [[ "$OS" == "Darwin" ]] || return 0
     if [[ "${ERMINE_SKIP_CODESIGN:-0}" == "1" ]]; then
         info "ERMINE_SKIP_CODESIGN=1: leaving the bundle unsigned"
@@ -519,31 +547,146 @@ sign_bundle() {
             return 0
         fi
     fi
-    info "signing $APP with '$cert'…"
+    info "signing the new bundle with '$cert'…"
     # --deep signs the Chromium framework, its libraries and the five helper apps too.
-    if codesign --force --deep --keychain "$kc" --sign "$cert" "$APP" 2>/dev/null; then
+    if codesign --force --deep --keychain "$kc" --sign "$cert" "$app" 2>/dev/null; then
         ok "signed with '$cert' (privacy grants persist across upgrades)"
     else
         warn "codesign failed; the bundle is installed unsigned"
     fi
 }
-sign_bundle
-
-# 4b. macOS: every new build is a new program to the Keychain item that holds the store's key
-#     (no team ID, so macOS partitions the item by cdhash, signed or not): its first read
-#     asks once. Read it now, in the foreground, so that prompt comes here ("Always Allow")
-#     and not at Ermine's start or in a headless `ermine store` call. A fresh install has no
-#     store yet; its first start makes the key, which needs no prompt.
-unlock_store() {
-    [[ "$OS" == "Darwin" && -s "$ERMINE_DIR/store.db" ]] || return 0
-    info "reading the store key once with the new build (macOS may ask: choose Always Allow)…"
-    if ! ERMINE_DIR="$ERMINE_DIR" "$APP/Contents/MacOS/ermine" store unlock; then
-        warn "the store key was not read; Ermine will ask at its next start, or run: ermine store unlock"
-    fi
+# Whether ERMINE_DIR holds something the store must not lose: a store, a 1.x history or
+# session files.
+has_data() {
+    [[ -s "$ERMINE_DIR/store.db" || -e "$ERMINE_DIR/history.sqlite" ]] && return 0
+    compgen -G "$ERMINE_DIR/sessions/*.toml" >/dev/null 2>&1
 }
-unlock_store
 
-# 5. Smoke test and PATH checks.
+# The new build ($1) reads (or, on a first install, makes) the store key, in the
+# foreground, before anything that runs is touched; `ermine store unlock` also tries the
+# migration of a 1.x history on an encrypted copy and says what it will move, and on macOS
+# reads Chromium's cookie key once. A build that cannot read the key replaces nothing: a
+# running Ermine keeps running and the script stops.
+prove_key() {
+    local exe="$1" out status=0
+    if [[ "$OS" == "Darwin" ]]; then
+        info "the new build reads the store key now. Every new build is a new program to the"
+        info "Keychain, so macOS may show one or two dialogs, \"ermine wants to use your confidential"
+        info "information stored in dev.dhishumb.ermine\": one for the store key (db-key), one for"
+        info "the cookie key (cookies). Choose Always Allow (it asks for your login password) so"
+        info "that Ermine's own start never asks…"
+    else
+        info "the new build reads the store key now (the Secret Service may ask to unlock)…"
+    fi
+    out="$(ERMINE_DIR="$ERMINE_DIR" "$exe" store unlock 2>&1)" || status=$?
+    [[ -n "$out" ]] && printf '%s\n' "$out" | sed 's/^/    /'
+    if [[ "$status" == 0 ]]; then
+        ok "the new build reads the store key"
+        return 0
+    fi
+    if has_data || [[ -n "$(profile_pid)" ]]; then
+        warn "the new build cannot read the store key, so nothing was replaced and a running"
+        warn "Ermine keeps running. Re-run this script and choose Always Allow (macOS), or see"
+        warn "\`ermine store status\` and docs/SECURITY.md (\"Data at rest\")."
+        exit 1
+    fi
+    warn "the new build could not make the store key; Ermine starts with its store closed"
+    warn "(no history, no sessions) until \`ermine store unlock\` succeeds."
+}
+
+# 3. Stage the new bundle next to the installed one, sign it there and prove it reads the
+#    store key; only then swap a running Ermine, keep the old bundle aside, move the new one
+#    in, and check the restarted Ermine's store. The old bundle goes once that check passed;
+#    a failed check puts it back (`roll_back`).
+mkdir -p "$BIN_DIR"
+if [[ "$OS" == "Darwin" ]]; then
+    APP_DIR="${ERMINE_APP_DIR:-/Applications}"
+    if [[ ! -w "$APP_DIR" ]]; then
+        info "$APP_DIR is not writable; installing to ~/Applications instead"
+        APP_DIR="$HOME/Applications"
+    fi
+    mkdir -p "$APP_DIR"
+    DEST="$APP_DIR/Ermine.app"
+    STAGE="$APP_DIR/.Ermine.app.new"
+    PREV="$APP_DIR/.Ermine.app.prev"
+    EXE_REL=Contents/MacOS/ermine
+    CLI_REL=Contents/MacOS/ermine-cli
+    LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
+else
+    mkdir -p "$LIB_DIR"
+    DEST="$LIB_DIR/ermine"
+    STAGE="$LIB_DIR/.ermine.new"
+    PREV="$LIB_DIR/.ermine.prev"
+    EXE_REL=ermine
+    CLI_REL=ermine-cli
+fi
+trap 'rm -rf "$STAGE"' EXIT
+rm -rf "$STAGE"
+if [[ "$OS" == "Darwin" ]]; then
+    # ditto keeps the framework's symlinks and resource layout intact; cp -R is fine too
+    # but ditto is what Apple's own tooling uses for bundles.
+    ditto "$SRC/Ermine.app" "$STAGE"
+else
+    cp -a "$SRC" "$STAGE"
+fi
+sign_bundle "$STAGE"
+prove_key "$STAGE/$EXE_REL"
+
+swap_out "$DEST/$EXE_REL" "$DEST/$CLI_REL" "$STAGE/$CLI_REL"
+rm -rf "$PREV"
+[[ -e "$DEST" ]] && mv "$DEST" "$PREV"
+mv "$STAGE" "$DEST"
+ok "installed $DEST ($(du -sh "$DEST" | cut -f1))"
+
+if [[ "$OS" == "Darwin" ]]; then
+    APP="$DEST"
+    # Register this copy with Launch Services so `open -a Ermine` and Spotlight resolve to it
+    # rather than to a bundle/Ermine.app left in a source tree (same bundle id).
+    [[ -x "$LSREGISTER" ]] && "$LSREGISTER" -f "$APP" >/dev/null 2>&1 || true
+
+    # The launcher execs the bundled executable so `ermine URL` from a terminal and the Dock
+    # icon run the same code; ~/.local/bin stays the canonical PATH entry.
+    cat > "$BIN_DIR/ermine" <<LAUNCHER
+#!/bin/sh
+exec "$APP/Contents/MacOS/ermine" "\$@"
+LAUNCHER
+    chmod 755 "$BIN_DIR/ermine"
+    ok "installed launcher $BIN_DIR/ermine"
+    cat > "$BIN_DIR/ermine-cli" <<LAUNCHER
+#!/bin/sh
+exec "$APP/Contents/MacOS/ermine-cli" "\$@"
+LAUNCHER
+    chmod 755 "$BIN_DIR/ermine-cli"
+    ok "installed launcher $BIN_DIR/ermine-cli"
+else
+    # The binary carries an $ORIGIN rpath and the loader resolves it through the symlink, so
+    # libcef.so and the resources are found next to the real file.
+    ln -sfn "$DEST/ermine" "$BIN_DIR/ermine"
+    ok "linked $BIN_DIR/ermine -> $DEST/ermine"
+    if [[ -x "$DEST/ermine-cli" ]]; then
+        ln -sfn "$DEST/ermine-cli" "$BIN_DIR/ermine-cli"
+        ok "linked $BIN_DIR/ermine-cli -> $DEST/ermine-cli"
+    fi
+
+    DESKTOP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+    mkdir -p "$DESKTOP_DIR"
+    cat > "$DESKTOP_DIR/ermine.desktop" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=Ermine
+Comment=Keyboard-driven web browser
+Exec=$BIN_DIR/ermine %u
+Icon=$DEST/ermine.png
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+StartupWMClass=ermine
+DESKTOP
+    command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "$DESKTOP_DIR" 2>/dev/null || true
+    ok "installed desktop entry $DESKTOP_DIR/ermine.desktop"
+fi
+
+# 4. Smoke test and PATH checks.
 if version_out="$("$BIN_DIR/ermine" --version 2>&1)"; then
     ok "smoke test: $version_out"
 else
@@ -563,12 +706,16 @@ case ":${PATH}:" in
         ;;
 esac
 
-# 5b. The Ermine that swap_out stopped comes back, new version, same windows.
-if [[ "$OS" == "Darwin" ]]; then
-    swap_in "$APP/Contents/MacOS/ermine" "$APP/Contents/MacOS/ermine-cli"
-else
-    swap_in "$DEST/ermine" "$DEST/ermine-cli"
+# 5. The Ermine that swap_out stopped comes back, new version, same windows, its store
+#    open; or the old one comes back. The old bundle goes once that is settled.
+if ! swap_in "$DEST/$EXE_REL" "$DEST/$CLI_REL"; then
+    if [[ -d "$PREV" ]]; then
+        roll_back "$DEST" "$EXE_REL" "$CLI_REL"
+    fi
+    warn "the new Ermine failed its check ($SWAP_FAIL) and there is no old bundle to put back"
+    exit 1
 fi
+rm -rf "$PREV"
 
 if [[ "$MODE" == "upgrade" ]]; then
     ok "upgrade done"

@@ -100,8 +100,9 @@ profile under `cache/cef/` (cookies, site storage, the HTTP cache).
 - **Cookies encrypted.** Chromium encrypts cookie values (and the other secrets of its
   profile) with OSCrypt: the database keeps `encrypted_value` (`v10` and AES) and an
   empty `value`. On macOS the key is in your login Keychain, in Ermine's own item:
-  service `dev.dhishumb.ermine`, account `cookies` (`cookies-<hash of the directory>`
-  for another `ERMINE_DIR`), made on the first start of 2.0.0. Until 1.18.2 Ermine ran
+  service `dev.dhishumb.ermine`, account `cookies` (`cookies-` and the same 12 hex
+  digits as the store key's account for another `ERMINE_DIR`), made by Chromium on the
+  first start of 2.0.0. Until 1.18.2 Ermine ran
   Chromium with `--use-mock-keychain`, whose key is a fixed, public one: the cookies were
   encrypted in name only. On Linux the key comes from the Secret Service (GNOME Keyring,
   KWallet, KeePassXC) when one runs (`v11`); without one Chromium falls back to its
@@ -314,15 +315,39 @@ the store) the store stays closed: history and sessions are off for the run, the
 statusbar and `ermine://history` say why and how to restore it, and Ermine never writes a
 plain-text history instead or makes a new key over an existing store.
 
-**macOS asks once per new build.** Ermine has no Apple team ID, so the Keychain ties the
-item to each build's code hash: the first read by a new version shows "ermine wants to use
-your confidential information" ("Always Allow" asks for your login password). `install.sh`
-does that read right after installing (`ermine store unlock`), so the dialog comes then
-and not at the browser's start; an `ermine store` command run without a terminal (another
-tool's call) never shows the dialog and says to run `ermine store unlock` instead. The
-installer signs Ermine with its own self-signed identity, `ermine-codesign`, whose private
-key only `codesign` may use (imported with `-T /usr/bin/codesign`, never `-A`): the
-Keychain trusts what that identity signs, so no other program may sign with it.
+**macOS asks once per new build, at install time.** Ermine has no Apple team ID, so the
+Keychain ties its items to each build's code hash: the first read by a new version shows
+"ermine wants to use your confidential information stored in dev.dhishumb.ermine" ("Always
+Allow" asks for your login password). Two items are read: the store key (`db-key`) and
+Chromium's cookie key (`cookies`). `install.sh` reads both with the new build, in the
+foreground (`ermine store unlock`), before it touches a running Ermine, so the dialogs
+come then: up to two per upgrade, none on the upgrade from 1.x (2.0 makes both items, and
+the maker needs no dialog). The browser itself never shows the store's dialog: its first
+read, before Chromium starts, has dialogs turned off and bounded to 3 s, so a build the
+Keychain does not trust yet opens with its store closed and the statusbar says `run in a
+terminal: ermine store unlock`. An `ermine store` command run without a terminal (another
+tool's call) never shows it either. Started from a terminal, Ermine reads the key there,
+where a dialog has someone in front of it, and hands it to the detached browser through a
+pipe (`ERMINE_KEY_FD` names the descriptor, never the key); `:restart` hands its key on the
+same way, so a relaunch needs no read of its own. The installer signs Ermine with its own
+self-signed identity, `ermine-codesign`, whose private key only `codesign` may use
+(imported with `-T /usr/bin/codesign`, never `-A`): the Keychain trusts what that identity
+signs, so no other program may sign with it.
+
+**An upgrade never leaves you worse off.** `install.sh` stages the new bundle next to the
+installed one and signs it there; the new build must read (or, on a first install, make)
+the store key before anything else happens, and it tries the migration of a 1.x history on
+an encrypted copy and prints what it will move (`dry run: history.sqlite (N visits, M
+pages), K sessions -> store.db`). A build that cannot read the key replaces nothing: the
+running Ermine keeps running. Only then is a running Ermine asked to save its windows and
+quit (a 1.x Ermine saves them as a session file, which 2.0 moves into the store at its
+start; a 2.x one into the store, which the new build has just proved it reads). The old
+bundle is kept aside until the new Ermine answers over RPC that its store is open; if it
+does not, the installer quits it, puts the old bundle back and starts the old Ermine on
+the same windows. Before a migration moves plain files in and deletes them, Ermine keeps
+what it moves, encrypted with the store's key, as `store.db.pre-<version>` (0600; the two
+newest stay): renamed over `store.db` it is the store as that migration made it. No plain
+copy is kept.
 
 **Chromium's own history.** Chromium keeps a history database of its own in the profile
 (`cache/cef/default/History`, plain SQLite), which Ermine never used. 2.0 turns it off
